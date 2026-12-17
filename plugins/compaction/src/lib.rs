@@ -1,0 +1,940 @@
+//! Standalone non-native [`CompactionRuntime`] plugin supporting proactive (`step.start` /
+//! `step.done`) and reactive (`model.error` retry) 2-tier compaction over `core::rpc`.
+
+pub mod btw;
+pub mod commands;
+pub mod contract;
+pub mod runtime;
+pub mod strategies;
+
+pub use btw::{
+    build_btw_model_request, parse_btw_command, run_btw, BtwPreparedRequest, BtwReply, BtwRequest,
+};
+pub use commands::{
+    compact_with_focus, context_breakdown, ContextBreakdown, ContextParams, RoleContextStats,
+};
+pub use contract::{MAX_CHECKPOINT_SUMMARY_BYTES, MAX_COMPACTED_HEAD_BYTES};
+pub use runtime::{plugin_builder, run_plugin_io, run_stdio_plugin, CompactionRuntime};
+pub use strategies::{
+    align_cut_backward, benchmark_compaction_strategies, compact_slice_with_strategy,
+    compact_slice_with_strategy_and_pinned, default_benchmark_cases, tool_pairing_is_valid,
+    CompactionBenchmarkCase, CompactionBenchmarkReport, CompactionStrategy, StrategyAverageMetrics,
+    StrategyBenchmarkMetrics,
+};
+
+pub(crate) use impromptu_host::config::redact_secrets;
+use impromptu_host::config::{match_role_entry, opt_trimmed, redact_json};
+use impromptu_host::{Message, StatePatch, TurnState as State};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet};
+use std::fs::{create_dir_all, OpenOptions};
+use std::hash::Hasher;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_COMPACT_TOKENS: usize = 256_000;
+pub const COMPACTION_STATE_KEY: &str = "compaction";
+pub const COMPACTION_CONFIG_KEY: &str = "compaction.config";
+pub const COMPACTION_LAST_KEY: &str = "compaction.last";
+pub const COMPACTION_ROTATION_KEY: &str = "compaction.rotation";
+pub const COMPACTION_DONE_EVENT: &str = contract::EVENT_COMPACTION_DONE;
+pub const COMPACTION_LIMIT_REACHED_EVENT: &str = contract::EVENT_COMPACTION_LIMIT_REACHED;
+pub(crate) const DEFAULT_MODEL_KEY: &str = "default";
+const MAX_LEARNED_MODEL_CAPS: usize = 32;
+const MARKER: &str = "[Compacted history]";
+pub const CTX_ERRS: &[&str] = &[
+    "exceeds the maximum number of tokens",
+    "prompt is too long",
+    "context_length_exceeded",
+    "maximum context length",
+    "request payload size exceeds",
+    "too many tokens",
+];
+
+pub fn is_context_overflow_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    CTX_ERRS.iter().any(|p| lower.contains(p))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompactionConfig {
+    pub model: Option<String>,
+    #[schemars(range(min = 1))]
+    pub threshold_tokens: Option<usize>,
+    /// Per-role threshold overrides (`role -> tokens`, each `>= 1`), typically set under
+    /// `[plugins.compaction.role_thresholds]`. Overrides global `threshold_tokens` for the
+    /// agent's trusted `role` while explicit CLI `--context-tokens` wins.
+    #[serde(default)]
+    #[schemars(with = "BTreeMap<String, std::num::NonZeroUsize>")]
+    pub role_thresholds: BTreeMap<String, usize>,
+    #[schemars(range(min = 1))]
+    pub compaction_limit: Option<usize>,
+    pub strategy: CompactionStrategy,
+    pub local_history_path: Option<PathBuf>,
+    pub write_segments: bool,
+    pub directive_tools: Vec<String>,
+    pub directive_skip_substrings: Vec<String>,
+    pub spawn_depth: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct CompactionConfigOverlay {
+    model: Option<String>,
+    threshold_tokens: Option<usize>,
+    role_thresholds: Option<BTreeMap<String, usize>>,
+    compaction_limit: Option<usize>,
+    strategy: Option<CompactionStrategy>,
+    local_history_path: Option<PathBuf>,
+    write_segments: Option<bool>,
+    directive_tools: Option<Vec<String>>,
+    directive_skip_substrings: Option<Vec<String>>,
+    spawn_depth: Option<u64>,
+}
+
+fn validate_role_thresholds(map: &BTreeMap<String, usize>) -> Result<(), String> {
+    let mut seen_ci = BTreeSet::new();
+    for (role, &tokens) in map {
+        let trimmed = role.trim();
+        if trimmed.is_empty() || trimmed != role {
+            return Err(format!(
+                "invalid compaction plugin config: role_thresholds key {role:?} must be non-empty and trimmed"
+            ));
+        }
+        if tokens == 0 {
+            return Err(format!(
+                "invalid compaction plugin config: role_thresholds.{trimmed} must be >= 1"
+            ));
+        }
+        if !seen_ci.insert(trimmed.to_ascii_lowercase()) {
+            return Err(format!(
+                "invalid compaction plugin config: duplicate role_thresholds entry for '{trimmed}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+impl CompactionConfig {
+    fn validate(&self) -> Result<(), String> {
+        if self.threshold_tokens == Some(0) {
+            return Err(
+                "invalid compaction plugin config: threshold_tokens must be >= 1".into(),
+            );
+        }
+        if self.compaction_limit == Some(0) {
+            return Err(
+                "invalid compaction plugin config: compaction_limit must be >= 1".into(),
+            );
+        }
+        validate_role_thresholds(&self.role_thresholds)
+    }
+
+    /// Decodes a `plugin/hello` `config` JSON value (`Value::Null` yields
+    /// [`CompactionConfig::default()`]; non-object, unknown keys, `Some(0)` positive-bounded
+    /// fields, or malformed values fail closed).
+    pub fn from_plugin_value(val: &Value) -> Result<Self, String> {
+        match val {
+            Value::Null => Ok(Self::default()),
+            Value::Object(_) => {
+                let cfg: Self = serde_json::from_value(val.clone())
+                    .map_err(|e| format!("invalid compaction plugin config: {e}"))?;
+                cfg.validate()?;
+                Ok(cfg)
+            }
+            other => Err(format!(
+                "invalid compaction plugin config: expected object or null, got {other}"
+            )),
+        }
+    }
+
+    /// Loads `[compaction]` overlaid with `[plugins.compaction]` (including
+    /// `[plugins.compaction.role_thresholds]`) from `cfg_path`, failing closed on malformed fields.
+    pub fn load_from_config_path(cfg_path: &Path) -> Result<Self, String> {
+        let root_val = impromptu_host::config::load_config_json(cfg_path)?;
+        let root = root_val.as_object();
+        for (label, section) in [
+            ("[compaction]", root.and_then(|r| r.get(contract::PLUGIN_NAME))),
+            (
+                "[plugins.compaction]",
+                root.and_then(|r| r.get("plugins"))
+                    .and_then(Value::as_object)
+                    .and_then(|p| p.get(contract::PLUGIN_NAME)),
+            ),
+        ] {
+            if let Some(sec) = section {
+                let obj = sec
+                    .as_object()
+                    .ok_or_else(|| format!("invalid {label}: expected table"))?;
+                if obj.get("enabled").is_some_and(|v| !v.is_boolean()) {
+                    return Err(format!("invalid {label}: `enabled` must be a boolean"));
+                }
+            }
+        }
+        let mut merged = root
+            .and_then(|r| r.get(contract::PLUGIN_NAME))
+            .cloned()
+            .unwrap_or(Value::Null);
+        impromptu_host::plugin::merge_scoped_plugin_config_stripping_enabled(
+            &mut merged,
+            root,
+            "agent",
+            contract::PLUGIN_NAME,
+            None,
+            None,
+        );
+        Self::from_plugin_value(&merged)
+            .map_err(|e| format!("invalid [{}]: {e}", contract::PLUGIN_NAME))
+    }
+
+    fn role_threshold(&self, trusted_role: Option<&str>) -> Option<usize> {
+        match_role_entry(&self.role_thresholds, trusted_role).copied()
+    }
+
+    /// Precedence: defaults < `[compaction]`/`[plugins.compaction]` `threshold_tokens`
+    /// < `role_thresholds[trusted_role]` < `model_hint` (explicit CLI `--context-tokens`)
+    /// < `compaction.config`.
+    pub fn effective_for_state(&self, st: &State) -> Result<Self, String> {
+        self.effective_for_state_with_role(st, None)
+    }
+
+    /// Like [`Self::effective_for_state`], resolving `role_thresholds` for `trusted_role`
+    /// (delivered from trusted host handshake/wiring, never from untrusted turn payloads).
+    pub fn effective_for_state_with_role(
+        &self,
+        st: &State,
+        trusted_role: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut out = self.clone();
+        let ov = match st.plugin_state.get(COMPACTION_CONFIG_KEY) {
+            Some(raw) => Some(
+                serde_json::from_value::<CompactionConfigOverlay>(raw.clone()).map_err(|e| {
+                    format!("invalid plugin_state[\"{COMPACTION_CONFIG_KEY}\"]: {e}")
+                })?,
+            ),
+            None => None,
+        };
+        if let Some(rt) = ov.as_ref().and_then(|o| o.role_thresholds.as_ref()) {
+            validate_role_thresholds(rt)?;
+            out.role_thresholds = rt.clone();
+        } else if !out.role_thresholds.is_empty() {
+            validate_role_thresholds(&out.role_thresholds)?;
+        }
+        if let Some(role_toks) = out.role_threshold(trusted_role) {
+            out.threshold_tokens = Some(role_toks);
+        }
+        if let Some(hint) = st.plugin_state.get("model_hint") {
+            if let Some(m) = opt_trimmed(hint["model"].as_str()) {
+                out.model = Some(m);
+            }
+            if let Some(toks) = hint["context_tokens"].as_u64() {
+                out.threshold_tokens = Some(toks as usize);
+            }
+        }
+        if let Some(ov) = ov {
+            if ov.model.is_some() {
+                out.model = ov.model;
+            }
+            if ov.threshold_tokens.is_some() {
+                out.threshold_tokens = ov.threshold_tokens;
+            }
+            if ov.compaction_limit.is_some() {
+                out.compaction_limit = ov.compaction_limit;
+            }
+            if let Some(strat) = ov.strategy {
+                out.strategy = strat;
+            }
+            if ov.local_history_path.is_some() {
+                out.local_history_path = ov.local_history_path;
+            }
+            if let Some(ws) = ov.write_segments {
+                out.write_segments = ws;
+            }
+            if let Some(dt) = ov.directive_tools {
+                out.directive_tools = dt;
+            }
+            if let Some(ds) = ov.directive_skip_substrings {
+                out.directive_skip_substrings = ds;
+            }
+            if let Some(sd) = ov.spawn_depth {
+                out.spawn_depth = sd;
+            }
+        }
+        if out.spawn_depth == 0 {
+            out.spawn_depth = st
+                .plugin_state
+                .get("compaction.spawn_depth")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    std::env::var("IMP_SPAWN_DEPTH")
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(0);
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) fn msgs_bytes(msgs: &[Message]) -> usize {
+    msgs.iter().filter_map(|m| serde_json::to_vec(m).ok()).map(|v| v.len()).sum()
+}
+fn msgs_hash(sys: &str, msgs: &[Message]) -> u64 {
+    let mut h = DefaultHasher::new();
+    serde_json::to_vec(&(sys, msgs)).into_iter().for_each(|v| h.write(&v));
+    h.finish()
+}
+pub(crate) fn tok(b: usize) -> u32 {
+    (b / 4).min(u32::MAX as usize) as u32
+}
+pub(crate) fn clip(s: &str, max: usize) -> &str {
+    &s[..s.floor_char_boundary(max)]
+}
+pub(crate) fn sys_text(sys_msgs: &[Message], fallback_sys: &str) -> String {
+    if sys_msgs.is_empty() {
+        return fallback_sys.trim().to_string();
+    }
+    sys_msgs
+        .iter()
+        .filter_map(|m| (!m.content.trim().is_empty()).then_some(&*m.content))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+pub(crate) fn fixed_floor_tokens(sys: &str, tools: &[Value]) -> u32 {
+    tok(sys.len() + serde_json::to_string(tools).map_or(0, |s| s.len().saturating_sub(2)))
+}
+pub(crate) fn threshold_for(cfg: &CompactionConfig, sys: &str, tools: &[Value]) -> u32 {
+    let fl = fixed_floor_tokens(sys, tools);
+    let c = cfg.threshold_tokens.unwrap_or(DEFAULT_COMPACT_TOKENS).min(u32::MAX as usize) as u32;
+    if c == 0 || fl == 0 {
+        c
+    } else {
+        c.max(fl.saturating_add(c.min(20_000)))
+    }
+}
+pub(crate) fn resolve_model_key(
+    cfg: &CompactionConfig,
+    payload: &Value,
+    meta_model: Option<&str>,
+    hook: &HookState,
+) -> String {
+    opt_trimmed(payload.get("model").and_then(Value::as_str))
+        .or_else(|| opt_trimmed(cfg.model.as_deref()))
+        .or_else(|| opt_trimmed(meta_model))
+        .or_else(|| opt_trimmed(hook.last_model.as_deref()))
+        .unwrap_or_else(|| DEFAULT_MODEL_KEY.to_string())
+}
+pub(crate) fn clamp_threshold_for_model(
+    base_t: u32,
+    floor_tok: u32,
+    hook: &HookState,
+    model_key: &str,
+) -> u32 {
+    if base_t == 0 {
+        return 0;
+    }
+    let Some(&cap) = hook.learned_model_caps.get(model_key).filter(|&&c| c > 0) else {
+        return base_t;
+    };
+    let effective_cap = if floor_tok > 0 && cap <= floor_tok {
+        floor_tok.saturating_add(32)
+    } else {
+        cap
+    };
+    base_t.min(effective_cap)
+}
+
+fn parse_leading_u32(s: &str) -> Option<u32> {
+    let trimmed = s.trim_start_matches([' ', ':', '(']);
+    let mut digits = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if ch == ',' && !digits.is_empty() {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|&n| n >= 64)
+}
+
+fn parse_trailing_u32(s: &str) -> Option<u32> {
+    let trimmed = s.trim_end_matches([' ', '(']);
+    let start = trimmed
+        .rfind(|ch: char| !ch.is_ascii_digit() && ch != ',')
+        .map_or(0, |i| i + 1);
+    let digits: String = trimmed[start..].chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|&n| n >= 64)
+}
+
+/// Extracts `(optional_observed_tokens, max_limit_tokens)` from standard provider overflow errors
+/// (e.g. `"210000 tokens > 200000 maximum"`, `"maximum context length is 128000 tokens"`,
+/// `"input token count (1050000) exceeds the maximum number of tokens allowed (1048576)"`).
+fn parse_overflow_limit_tokens(err: &str) -> Option<(Option<u32>, u32)> {
+    let lower = err.to_ascii_lowercase();
+    if let Some((lhs, rhs)) = lower.split_once("tokens >") {
+        if let Some(limit) = parse_leading_u32(rhs) {
+            if rhs.contains("max") {
+                return Some((parse_trailing_u32(lhs), limit));
+            }
+        }
+    }
+    if let Some((_, rhs)) = lower.split_once("maximum context length is") {
+        if let Some(limit) = parse_leading_u32(rhs) {
+            let obs = lower
+                .split_once("resulted in")
+                .and_then(|(_, r)| parse_leading_u32(r));
+            return Some((obs, limit));
+        }
+    }
+    if let Some((lhs, rhs)) = lower.split_once("exceeds the maximum number of tokens") {
+        let after = rhs.trim_start();
+        let after = after.strip_prefix("allowed").unwrap_or(after);
+        if let Some(limit) = parse_leading_u32(after) {
+            let obs = lhs.trim_end().strip_suffix(')').and_then(parse_trailing_u32);
+            return Some((obs, limit));
+        }
+    }
+    None
+}
+
+pub(crate) fn compute_learned_model_cap(err: &str, eff_tok: u32, floor_tok: u32) -> u32 {
+    let observed_cap = ((u64::from(eff_tok) * 4) / 5)
+        .min(u64::from(eff_tok.saturating_sub(1)))
+        .max(1) as u32;
+    let mut cap = if let Some((obs_opt, limit)) = parse_overflow_limit_tokens(err) {
+        let est_limit = match obs_opt.filter(|&obs| obs > limit) {
+            Some(obs) => ((u64::from(eff_tok) * u64::from(limit)) / u64::from(obs))
+                .min(u64::from(limit))
+                .max(1) as u32,
+            None => limit,
+        };
+        let limit_cap = ((u64::from(est_limit) * 17) / 20).max(1) as u32;
+        observed_cap.min(limit_cap)
+    } else {
+        observed_cap
+    };
+    if floor_tok > 0 {
+        let min_viable = floor_tok.saturating_add((floor_tok / 8).max(32));
+        if cap < min_viable && eff_tok > min_viable {
+            cap = min_viable;
+        } else if cap <= floor_tok && eff_tok > floor_tok {
+            cap = floor_tok
+                .saturating_add((eff_tok - floor_tok) / 2)
+                .max(floor_tok.saturating_add(1))
+                .min(eff_tok.saturating_sub(1))
+                .max(1);
+        }
+    }
+    cap.max(1)
+}
+
+fn record_learned_model_cap(hook: &mut HookState, model_key: &str, cap: u32) {
+    if let Some(existing) = hook.learned_model_caps.get_mut(model_key) {
+        *existing = (*existing).min(cap.max(1));
+        return;
+    }
+    while hook.learned_model_caps.len() >= MAX_LEARNED_MODEL_CAPS {
+        let Some(evict) = hook.learned_model_caps.keys().next().cloned() else {
+            break;
+        };
+        hook.learned_model_caps.remove(&evict);
+    }
+    hook.learned_model_caps.insert(model_key.to_string(), cap.max(1));
+}
+fn archive_segment(
+    cfg: &CompactionConfig,
+    sys_len: usize,
+    seg: &[Message],
+    turns_after: usize,
+    emerg: bool,
+    spawn_depth: u64,
+) {
+    let Some(p) = &cfg.local_history_path else { return };
+    let ext = if spawn_depth > 0 {
+        format!("d{spawn_depth}.segments.jsonl")
+    } else {
+        "segments.jsonl".into()
+    };
+    let sp = p.with_extension(ext);
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let (rsn, mdl) = (
+        if emerg { "400_compact" } else { "proactive" },
+        cfg.model.as_deref().unwrap_or("default"),
+    );
+    let row = redact_json(
+        &json!({"ts": ts, "reason": rsn, "model": mdl, "sys_bytes": sys_len, "turns_after": turns_after, "messages": seg}),
+    );
+    let _ = sp.parent().map(create_dir_all);
+    let _ = OpenOptions::new().create(true).append(true).open(&sp).map(|mut f| writeln!(f, "{row}"));
+}
+
+pub fn compact_slice(
+    sys_len: usize,
+    msgs: &[Message],
+    eff_tok: u32,
+    thresh: u32,
+    emerg: bool,
+    cfg: &CompactionConfig,
+) -> (Vec<Message>, u32, u32) {
+    let (out, freed, after, _) =
+        compact_slice_with_strategy(sys_len, msgs, eff_tok, thresh, emerg, cfg, 0);
+    (out, freed, after)
+}
+
+pub(crate) struct FocusCompactReq<'a> {
+    pub sys_len: usize,
+    pub msgs: &'a [Message],
+    pub eff_tok: u32,
+    pub thresh: u32,
+    pub emerg: bool,
+    pub cfg: &'a CompactionConfig,
+    pub focus: Option<&'a str>,
+    pub pinned_prefix: usize,
+}
+
+pub(crate) fn compact_slice_with_focus_and_pinned(
+    req: FocusCompactReq<'_>,
+) -> (Vec<Message>, Vec<Message>, u32, u32, usize) {
+    let FocusCompactReq {
+        sys_len,
+        msgs,
+        eff_tok,
+        thresh,
+        emerg,
+        cfg,
+        focus,
+        pinned_prefix,
+    } = req;
+    let pctx = strategies::PrefixTryCtx {
+        sys_len,
+        msgs,
+        eff_tok,
+        thresh,
+        emerg,
+        cfg,
+        focus,
+    };
+    strategies::compact_prefix_preserving_with_focus(&pctx, pinned_prefix)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompactionDoneSignal {
+    pub compaction_count: usize,
+    pub freed_tokens: u32,
+    pub est_tokens_after: u32,
+    pub messages_before: usize,
+    pub messages_after: usize,
+    pub reason: String,
+    pub strategy: CompactionStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotationSignal {
+    pub compaction_count: usize,
+    pub compaction_limit: usize,
+    pub reason: String,
+    pub est_tokens_after: u32,
+}
+
+pub(crate) type HookState = contract::CompactionPluginState;
+
+impl HookState {
+    pub(crate) fn from_state(st: &State) -> Self {
+        let Some(v) = st.plugin_state.get(COMPACTION_STATE_KEY) else {
+            return Self::default();
+        };
+        let anchor = v["anchor"].as_array().and_then(|a| {
+            Some((a.first()?.as_u64()?, a.get(1)?.as_u64()? as usize, a.get(2)?.as_u64()?))
+        });
+        let prefix_anchor = v["prefix_anchor"]
+            .as_array()
+            .and_then(|a| Some((a.first()?.as_u64()? as usize, a.get(1)?.as_u64()?)));
+        let learned_model_caps = v["learned_model_caps"]
+            .as_object()
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, val)| {
+                        let key = opt_trimmed(Some(k.as_str()))?;
+                        let cap = val.as_u64()?.min(u32::MAX as u64) as u32;
+                        (cap > 0).then_some((key, cap))
+                    })
+                    .take(MAX_LEARNED_MODEL_CAPS)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            anchor,
+            prefix_anchor,
+            cooldown: v["cooldown"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
+            awaiting_reply: v["awaiting_reply"].as_bool().unwrap_or(false),
+            last_thresh: v["last_thresh"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,
+            compaction_count: v["compaction_count"].as_u64().unwrap_or(0) as usize,
+            limit_reached: v["limit_reached"].as_bool().unwrap_or(false),
+            emitted_done_count: v["emitted_done_count"].as_u64().unwrap_or(0) as usize,
+            emitted_limit_count: v["emitted_limit_count"].as_u64().unwrap_or(0) as usize,
+            last_model: opt_trimmed(v["last_model"].as_str()),
+            learned_model_caps,
+        }
+    }
+    pub(crate) fn to_value(&self) -> Value {
+        serde_json::to_value(self).expect("CompactionPluginState serializes cleanly")
+    }
+}
+pub(crate) fn bump(cd: &mut u32, floor: u32, thresh: u32) {
+    *cd = (*cd).max(floor.saturating_add((thresh / 10).clamp(16, 32_768)));
+}
+pub(crate) fn state_patch_out(
+    st: &State,
+    prev: &HookState,
+    next: &HookState,
+    replace_messages: Option<Vec<Message>>,
+    done: Option<CompactionDoneSignal>,
+    rotation: Option<RotationSignal>,
+) -> Option<StatePatch> {
+    let state_changed = next != prev
+        || (*next != HookState::default() && !st.plugin_state.contains_key(COMPACTION_STATE_KEY));
+    if replace_messages.is_none() && !state_changed && done.is_none() && rotation.is_none() {
+        return None;
+    }
+    let mut plugin_state_patch = BTreeMap::new();
+    if state_changed {
+        plugin_state_patch.insert(COMPACTION_STATE_KEY.into(), next.to_value());
+    }
+    if let Some(sig) = done.filter(|d| d.freed_tokens > 0) {
+        plugin_state_patch.insert(COMPACTION_LAST_KEY.into(), json!(sig));
+    }
+    if let Some(sig) = rotation {
+        plugin_state_patch.insert(COMPACTION_ROTATION_KEY.into(), json!(sig));
+    }
+    Some(StatePatch { replace_messages, plugin_state_patch, ..Default::default() })
+}
+
+pub(crate) struct CompactionOutcome<'a> {
+    pub reason: &'a str,
+    pub freed_tokens: u32,
+    pub est_tokens_after: u32,
+    pub messages_before: usize,
+    pub messages_after: usize,
+    pub model: Option<String>,
+}
+
+pub(crate) fn record_compaction_outcome(
+    hook: &mut HookState,
+    cfg: &CompactionConfig,
+    out: CompactionOutcome<'_>,
+) -> (Option<CompactionDoneSignal>, Option<RotationSignal>) {
+    hook.compaction_count = hook.compaction_count.saturating_add(1);
+    let done = if out.freed_tokens > 0 {
+        Some(CompactionDoneSignal {
+            compaction_count: hook.compaction_count,
+            freed_tokens: out.freed_tokens,
+            est_tokens_after: out.est_tokens_after,
+            messages_before: out.messages_before,
+            messages_after: out.messages_after,
+            reason: out.reason.to_string(),
+            strategy: cfg.strategy,
+            model: out.model.filter(|m| m != DEFAULT_MODEL_KEY),
+        })
+    } else {
+        // Explicit `compaction.done` contract: emit strictly when `freed_tokens > 0`.
+        hook.emitted_done_count = hook.compaction_count;
+        None
+    };
+    let rotation = cfg
+        .compaction_limit
+        .filter(|&l| l > 0 && hook.compaction_count >= l)
+        .map(|limit| {
+            hook.limit_reached = true;
+            RotationSignal {
+                compaction_count: hook.compaction_count,
+                compaction_limit: limit,
+                reason: out.reason.to_string(),
+                est_tokens_after: out.est_tokens_after,
+            }
+        });
+    (done, rotation)
+}
+
+pub fn handle_step_start(
+    base_cfg: &CompactionConfig,
+    payload: &Value,
+    st: &State,
+) -> Result<Option<StatePatch>, String> {
+    handle_step_start_for_role(base_cfg, payload, st, None)
+}
+
+pub fn handle_step_start_for_role(
+    base_cfg: &CompactionConfig,
+    payload: &Value,
+    st: &State,
+    trusted_role: Option<&str>,
+) -> Result<Option<StatePatch>, String> {
+    let cfg = base_cfg.effective_for_state_with_role(st, trusted_role)?;
+    let prev = HookState::from_state(st);
+    let mut hook = prev.clone();
+    let sys_n = st.messages.iter().take_while(|m| m.role == "system").count();
+    let sys = sys_text(&st.messages[..sys_n], &st.system_prompt);
+    let ns = &st.messages[sys_n..];
+    let model_key = resolve_model_key(&cfg, payload, None, &hook);
+    if model_key != DEFAULT_MODEL_KEY {
+        hook.last_model = Some(model_key.clone());
+    }
+    let floor_tok = fixed_floor_tokens(&sys, &st.tool_specs);
+    let base_t = clamp_threshold_for_model(
+        threshold_for(&cfg, &sys, &st.tool_specs),
+        floor_tok,
+        &hook,
+        &model_key,
+    );
+    hook.last_thresh = base_t;
+    if ns.is_empty() {
+        (hook.cooldown, hook.anchor, hook.prefix_anchor, hook.awaiting_reply) =
+            (0, None, None, false);
+        return Ok(state_patch_out(st, &prev, &hook, None, None, None));
+    }
+    let anc = hook.anchor.filter(|&(_, l, d)| l <= ns.len() && msgs_hash(&sys, &ns[..l]) == d);
+    let eff_tok = anc.map_or_else(
+        || {
+            hook.anchor = None;
+            let b = sys.len() + msgs_bytes(ns);
+            tok(b).max(u32::from(b > 0))
+        },
+        |(ti, l, _)| (ti.min(u32::MAX as u64) as u32).saturating_add(tok(msgs_bytes(&ns[l..]))),
+    );
+    if base_t == 0 || eff_tok <= base_t.max(hook.cooldown) {
+        if base_t == 0 || eff_tok <= base_t {
+            hook.cooldown = 0;
+        }
+        return Ok(state_patch_out(st, &prev, &hook, None, None, None));
+    }
+    hook.cooldown = 0;
+    let pinned_prefix = if hook.compaction_count > 0 {
+        hook.prefix_anchor
+            .filter(|&(l, h)| l <= ns.len() && msgs_hash(&sys, &ns[..l]) == h)
+            .map_or(0, |(l, _)| l)
+    } else {
+        0
+    };
+    let (after, freed, new_est, used_pinned) = compact_slice_with_strategy_and_pinned(
+        sys.len(),
+        ns,
+        eff_tok,
+        base_t,
+        false,
+        &cfg,
+        pinned_prefix,
+    );
+    if freed == 0 {
+        bump(&mut hook.cooldown, eff_tok, base_t);
+        return Ok(state_patch_out(st, &prev, &hook, None, None, None));
+    }
+    let (rep_freed, pre_len) = (eff_tok.saturating_sub(new_est).max(freed), ns.len());
+    let nibble = after.len() >= pre_len && rep_freed < eff_tok / 20 && new_est > base_t;
+    (hook.anchor, hook.awaiting_reply) = (None, true);
+    hook.prefix_anchor = (used_pinned > 0 && used_pinned <= after.len())
+        .then(|| (used_pinned, msgs_hash(&sys, &after[..used_pinned])));
+    if new_est > base_t || nibble {
+        bump(&mut hook.cooldown, eff_tok.max(new_est), base_t);
+    }
+    eprintln!(
+        "[compact] freed ~{rep_freed} tokens (proactive: {pre_len} -> {} msgs, est ~{new_est} tokens, strategy={})",
+        after.len(),
+        cfg.strategy.as_str()
+    );
+    let depth = payload.get("spawn_depth").and_then(Value::as_u64).unwrap_or(cfg.spawn_depth);
+    if cfg.write_segments {
+        archive_segment(&cfg, sys.len(), ns, after.len(), false, depth);
+    }
+    let (done, rotation) = record_compaction_outcome(
+        &mut hook,
+        &cfg,
+        CompactionOutcome {
+            reason: "proactive",
+            freed_tokens: rep_freed,
+            est_tokens_after: new_est,
+            messages_before: pre_len,
+            messages_after: after.len(),
+            model: Some(model_key),
+        },
+    );
+    let replaced = [&st.messages[..sys_n], &after].concat();
+    Ok(state_patch_out(st, &prev, &hook, Some(replaced), done, rotation))
+}
+
+pub fn handle_step_done(payload: &Value, st: &State) -> Option<StatePatch> {
+    if payload.get("error").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let prev = HookState::from_state(st);
+    let mut hook = prev.clone();
+    if let Some(m) = opt_trimmed(
+        payload
+            .get("model")
+            .or_else(|| payload.pointer("/reply/meta/model"))
+            .and_then(Value::as_str),
+    ) {
+        hook.last_model = Some(m);
+    }
+    let sys_n = st.messages.iter().take_while(|m| m.role == "system").count();
+    let sys = sys_text(&st.messages[..sys_n], &st.system_prompt);
+    let ns = &st.messages[sys_n..];
+    // `core` appends the assistant's `ModelReply` before dispatching `step.done`.
+    let out_len = ns.len().saturating_sub(1);
+    let tokens_in = payload
+        .get("tokens_in")
+        .or_else(|| payload.pointer("/reply/tokens_in"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let ti = tokens_in.min(u32::MAX as u64) as u32;
+    let t = hook.last_thresh;
+    if std::mem::take(&mut hook.awaiting_reply) && t > 0 && ti > t {
+        bump(&mut hook.cooldown, ti, t);
+    }
+    if tokens_in > 0 && out_len > 0 {
+        hook.anchor = Some((tokens_in, out_len, msgs_hash(&sys, &ns[..out_len])));
+    }
+    let prefix_valid = hook
+        .prefix_anchor
+        .is_some_and(|(l, h)| l <= ns.len() && msgs_hash(&sys, &ns[..l]) == h);
+    if !prefix_valid && out_len >= 2 {
+        let plen = align_cut_backward(ns, out_len.min(4));
+        if plen > 0 {
+            hook.prefix_anchor = Some((plen, msgs_hash(&sys, &ns[..plen])));
+        } else {
+            hook.prefix_anchor = None;
+        }
+    }
+    state_patch_out(st, &prev, &hook, None, None, None)
+}
+
+pub fn handle_model_error(
+    base_cfg: &CompactionConfig,
+    payload: &Value,
+    st: &State,
+) -> Result<(Option<StatePatch>, bool), String> {
+    handle_model_error_for_role(base_cfg, payload, st, None)
+}
+
+pub fn handle_model_error_for_role(
+    base_cfg: &CompactionConfig,
+    payload: &Value,
+    st: &State,
+    trusted_role: Option<&str>,
+) -> Result<(Option<StatePatch>, bool), String> {
+    let err = payload.get("error").and_then(Value::as_str).unwrap_or("");
+    if !is_context_overflow_error(err) {
+        return Ok((None, false));
+    }
+    let cfg = base_cfg.effective_for_state_with_role(st, trusted_role)?;
+    let prev = HookState::from_state(st);
+    let mut hook = prev.clone();
+    let sys_n = st.messages.iter().take_while(|m| m.role == "system").count();
+    let sys = sys_text(&st.messages[..sys_n], &st.system_prompt);
+    let ns = &st.messages[sys_n..];
+    if ns.is_empty() {
+        return Ok((None, false));
+    }
+    let b = sys.len() + msgs_bytes(ns);
+    let byte_tok = tok(b).max(u32::from(b > 0));
+    let eff_tok = hook
+        .anchor
+        .filter(|&(_, l, d)| l <= ns.len() && msgs_hash(&sys, &ns[..l]) == d)
+        .map_or(byte_tok, |(ti, l, _)| {
+            (ti.min(u32::MAX as u64) as u32)
+                .saturating_add(tok(msgs_bytes(&ns[l..])))
+                .max(byte_tok)
+        });
+    let floor_tok = fixed_floor_tokens(&sys, &st.tool_specs);
+    let model_key = resolve_model_key(&cfg, payload, None, &hook);
+    if model_key != DEFAULT_MODEL_KEY {
+        hook.last_model = Some(model_key.clone());
+    }
+    let learned_cap = compute_learned_model_cap(err, eff_tok, floor_tok);
+    record_learned_model_cap(&mut hook, &model_key, learned_cap);
+    let clamped_t = clamp_threshold_for_model(
+        threshold_for(&cfg, &sys, &st.tool_specs),
+        floor_tok,
+        &hook,
+        &model_key,
+    );
+    hook.last_thresh = clamped_t;
+    let active_cap = hook.learned_model_caps.get(&model_key).copied().unwrap_or(learned_cap);
+    let thresh = (eff_tok / 2).min(active_cap).max(1);
+    let pinned_prefix = if hook.compaction_count > 0 {
+        hook.prefix_anchor
+            .filter(|&(l, h)| l <= ns.len() && msgs_hash(&sys, &ns[..l]) == h)
+            .map_or(0, |(l, _)| l)
+    } else {
+        0
+    };
+    let (after, freed, new_est, used_pinned) = compact_slice_with_strategy_and_pinned(
+        sys.len(),
+        ns,
+        eff_tok,
+        thresh,
+        true,
+        &cfg,
+        pinned_prefix,
+    );
+    if freed == 0 {
+        if clamped_t > 0 {
+            bump(&mut hook.cooldown, eff_tok, clamped_t);
+        }
+        return Ok((state_patch_out(st, &prev, &hook, None, None, None), false));
+    }
+    let rep_freed = eff_tok.saturating_sub(new_est).max(freed);
+    eprintln!(
+        "[compact] freed ~{rep_freed} tokens (emergency: {} -> {} msgs, est ~{new_est} tokens, strategy={})",
+        ns.len(),
+        after.len(),
+        cfg.strategy.as_str()
+    );
+    let depth = payload.get("spawn_depth").and_then(Value::as_u64).unwrap_or(cfg.spawn_depth);
+    if cfg.write_segments {
+        archive_segment(&cfg, sys.len(), ns, after.len(), true, depth);
+    }
+    hook.anchor = None;
+    hook.prefix_anchor = (used_pinned > 0 && used_pinned <= after.len())
+        .then(|| (used_pinned, msgs_hash(&sys, &after[..used_pinned])));
+    hook.cooldown = 0;
+    if clamped_t > 0 && new_est > clamped_t {
+        bump(&mut hook.cooldown, new_est, clamped_t);
+    }
+    hook.awaiting_reply = false;
+    let (done, rotation) = record_compaction_outcome(
+        &mut hook,
+        &cfg,
+        CompactionOutcome {
+            reason: "emergency",
+            freed_tokens: rep_freed,
+            est_tokens_after: new_est,
+            messages_before: ns.len(),
+            messages_after: after.len(),
+            model: Some(model_key),
+        },
+    );
+    let replaced = [&st.messages[..sys_n], &after].concat();
+    Ok((state_patch_out(st, &prev, &hook, Some(replaced), done, rotation), true))
+}
+
+pub(crate) fn resolve_compaction_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
+    explicit
+        .map(Path::to_path_buf)
+        .or_else(|| opt_trimmed(std::env::var("IMP_CONFIG_PATH").ok().as_deref()).map(PathBuf::from))
+}

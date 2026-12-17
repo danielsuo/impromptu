@@ -1,0 +1,572 @@
+//! [`PluginModel`] adapter exposing out-of-process `[[models]]` plugins as [`crate::Model`].
+
+use super::protocol::ModelDecl;
+use super::rpc::{EventParams, METHOD_EVENT_HANDLE};
+use super::supervisor::{ModelCompleteArgs, PluginChildHandle};
+use crate::rpc::RpcPeer;
+use crate::{ChunkSink, Message, Model, ModelReply};
+use async_trait::async_trait;
+use impromptu_core::CancellationToken;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub(crate) const DEFAULT_MODEL_TIMEOUT_MS: u64 = 120_000;
+
+/// [`crate::Model`] backed by an out-of-process `plugin.toml` child process.
+#[derive(Clone)]
+pub struct PluginModel {
+    plugin_name: String,
+    model_name: String,
+    handle: Arc<PluginChildHandle>,
+    timeout: Duration,
+    stream: bool,
+}
+
+impl PluginModel {
+    pub(crate) fn new(
+        plugin_name: String,
+        model_name: String,
+        handle: Arc<PluginChildHandle>,
+        timeout_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            plugin_name,
+            model_name,
+            handle,
+            timeout: Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_MODEL_TIMEOUT_MS).max(1)),
+            stream: true,
+        }
+    }
+
+    pub fn plugin_name(&self) -> &str {
+        &self.plugin_name
+    }
+
+    pub fn model_name(&self) -> &str {
+        &self.model_name
+    }
+
+    pub fn handle(&self) -> &Arc<PluginChildHandle> {
+        &self.handle
+    }
+
+    pub fn for_model(&self, model_name: impl Into<String>) -> Self {
+        let mut cloned = self.clone();
+        cloned.model_name = model_name.into();
+        cloned
+    }
+
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout.max(Duration::from_millis(1));
+        self
+    }
+
+    pub fn with_stream(mut self, stream: bool) -> Self {
+        self.stream = stream;
+        self
+    }
+
+    pub async fn complete_detailed(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, (String, Option<ModelReply>)> {
+        self.handle
+            .request_model_complete_detailed(
+                ModelCompleteArgs {
+                    model: &self.model_name,
+                    messages,
+                    tool_specs: tools,
+                    stream: self.stream,
+                    timeout: self.timeout,
+                    cancel: None,
+                },
+                on_chunk,
+            )
+            .await
+    }
+
+    pub async fn complete_typed(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, super::rpc::ModelRpcError> {
+        self.complete_typed_with(&self.model_name, messages, tools, None, on_chunk).await
+    }
+
+    pub async fn complete_typed_with(
+        &self,
+        model: &str,
+        messages: &[Message],
+        tools: &[Value],
+        cancel: Option<&tokio_util::sync::CancellationToken>,
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, super::rpc::ModelRpcError> {
+        self.handle
+            .request_model_complete_typed(
+                ModelCompleteArgs {
+                    model,
+                    messages,
+                    tool_specs: tools,
+                    stream: self.stream,
+                    timeout: self.timeout,
+                    cancel,
+                },
+                on_chunk,
+            )
+            .await
+    }
+}
+
+#[async_trait]
+impl Model for PluginModel {
+    async fn complete(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, String> {
+        self.handle
+            .request_model_complete(
+                ModelCompleteArgs {
+                    model: &self.model_name,
+                    messages,
+                    tool_specs: tools,
+                    stream: self.stream,
+                    timeout: self.timeout,
+                    cancel: None,
+                },
+                on_chunk,
+            )
+            .await
+    }
+
+    async fn complete_cancellable(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        cancel: tokio_util::sync::CancellationToken,
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, String> {
+        self.handle
+            .request_model_complete(
+                ModelCompleteArgs {
+                    model: &self.model_name,
+                    messages,
+                    tool_specs: tools,
+                    stream: self.stream,
+                    timeout: self.timeout,
+                    cancel: Some(&cancel),
+                },
+                on_chunk,
+            )
+            .await
+    }
+
+    fn model_id(&self) -> Option<String> {
+        (!self.model_name.trim().is_empty()).then(|| self.model_name.clone())
+    }
+
+    fn fork(&self) -> Option<Arc<dyn Model>> {
+        Some(Arc::new(self.clone()))
+    }
+}
+
+fn model_decl_matches(decl: &ModelDecl, spec: &str) -> bool {
+    let (scheme, bare) = spec
+        .split_once(':')
+        .or_else(|| spec.split_once('/'))
+        .map_or((None, spec), |(s, r)| (Some(s.trim()), r.trim()));
+    if let Some(sc) = scheme {
+        if decl.schemes.iter().any(|s| s != "*" && s.eq_ignore_ascii_case(sc)) {
+            return true;
+        }
+    }
+    decl.models
+        .iter()
+        .any(|pat| crate::glob_match(pat, spec) || crate::glob_match(pat, bare))
+}
+
+/// Shared mutable active-model override slot used to propagate runtime model failover (such as
+/// in-process or out-of-process `QuotaGuard` updating `state["quota.budget"].active_model` /
+/// `state["model_hint"].model`) directly to [`OopModelRouter`].
+#[derive(Debug, Clone, Default)]
+pub struct ActiveModelSlot(Arc<std::sync::RwLock<Option<String>>>);
+
+impl ActiveModelSlot {
+    pub fn new(initial: Option<String>) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(
+            initial.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        )))
+    }
+
+    pub fn get(&self) -> Option<String> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone().filter(|s| !s.is_empty())
+    }
+
+    pub fn set(&self, model: Option<String>) {
+        let norm = model.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = norm;
+    }
+}
+
+/// Pure-OOP router dispatching model completions across loaded `[[models]]` [`PluginModel`]s and
+/// optionally forwarding configured metadata deltas via a plugin `delta_event` RPC on `delta_peer`.
+#[derive(Clone, Default)]
+pub struct OopModelRouter {
+    pub default_model: Option<String>,
+    pub active_model: Option<ActiveModelSlot>,
+    pub entries: Vec<(String, ModelDecl, PluginModel)>,
+    pub fallback_plugin: Option<String>,
+    pub delta_peer: Option<RpcPeer>,
+    pub delta_event: Option<String>,
+    pub strip_meta_keys: Vec<String>,
+}
+
+impl OopModelRouter {
+    fn is_fallback(&self, plugin_name: &str) -> bool {
+        self.fallback_plugin.as_deref().is_some_and(|fb| fb == plugin_name)
+    }
+
+    pub fn pick(&self, spec: Option<&str>) -> Option<(&str, PluginModel)> {
+        let target = spec.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(t) = target {
+            if let Some((pname, _, pm)) = self
+                .entries
+                .iter()
+                .filter(|(n, _, _)| !self.is_fallback(n))
+                .find(|(_, decl, _)| model_decl_matches(decl, t))
+            {
+                return Some((pname.as_str(), pm.for_model(t)));
+            }
+            if let Some((pname, _, pm)) = self
+                .entries
+                .iter()
+                .find(|(n, decl, _)| self.is_fallback(n) && model_decl_matches(decl, t))
+            {
+                return Some((pname.as_str(), pm.for_model(t)));
+            }
+            if let Some((pname, _, pm)) = self.entries.iter().find(|(n, _, _)| self.is_fallback(n))
+            {
+                return Some((pname.as_str(), pm.for_model(t)));
+            }
+        }
+        self.entries
+            .iter()
+            .find(|(n, _, _)| self.is_fallback(n))
+            .or_else(|| self.entries.first())
+            .map(|(pname, _, pm)| {
+                let chosen = match target {
+                    Some(t) => pm.for_model(t),
+                    None => pm.for_model(""),
+                };
+                (pname.as_str(), chosen)
+            })
+    }
+
+    async fn dispatch_catalog_delta(&self, payload: Value) {
+        let (Some(ref peer), Some(ref kind)) = (&self.delta_peer, &self.delta_event) else {
+            return;
+        };
+        let params = EventParams { kind: kind.clone(), payload, ..Default::default() };
+        if let Ok(v) = serde_json::to_value(params) {
+            let _ = peer.call(METHOD_EVENT_HANDLE, v, Some(Duration::from_secs(10)), None).await;
+        }
+    }
+}
+
+#[async_trait]
+impl Model for OopModelRouter {
+    async fn complete(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, String> {
+        self.complete_cancellable(messages, tools, CancellationToken::new(), on_chunk).await
+    }
+
+    async fn complete_cancellable(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        cancel: CancellationToken,
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, String> {
+        let active = self.active_model.as_ref().and_then(ActiveModelSlot::get);
+        let spec = active.as_deref().or(self.default_model.as_deref());
+        let Some((provider, pm)) = self.pick(spec) else {
+            return Err("no OOP model provider matched".into());
+        };
+        let target = spec.unwrap_or(pm.model_name()).to_string();
+        match pm.complete_typed_with(&target, messages, tools, Some(&cancel), on_chunk).await {
+            Ok(mut reply) => {
+                let mut delta_meta = serde_json::Map::new();
+                for k in &self.strip_meta_keys {
+                    if let Some(v) = reply.meta.remove(k) {
+                        delta_meta.insert(k.clone(), v);
+                    }
+                }
+                if !delta_meta.is_empty() {
+                    self.dispatch_catalog_delta(json!({
+                        "provider": provider,
+                        "target": target,
+                        "meta": Value::Object(delta_meta),
+                    }))
+                    .await;
+                }
+                Ok(reply)
+            }
+            Err(err) => {
+                self.dispatch_catalog_delta(json!({
+                    "provider": provider,
+                    "target": target,
+                    "error": err,
+                }))
+                .await;
+                Err(err.message)
+            }
+        }
+    }
+
+    fn model_id(&self) -> Option<String> {
+        self.active_model
+            .as_ref()
+            .and_then(ActiveModelSlot::get)
+            .or_else(|| self.default_model.clone())
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    fn active_model_slot(&self) -> Option<ActiveModelSlot> {
+        self.active_model.clone()
+    }
+
+    fn fork(&self) -> Option<Arc<dyn Model>> {
+        let mut forked = self.clone();
+        forked.active_model =
+            self.active_model.as_ref().map(|slot| ActiveModelSlot::new(slot.get()));
+        Some(Arc::new(forked))
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin::rpc::{
+        EventHandleResult, ModelCompleteParams, ModelCompleteResult, METHOD_MODEL_COMPLETE,
+    };
+    use crate::rpc::RpcRegistry;
+    use tokio::io::BufReader;
+
+    fn dummy_plugin_model(name: &str, schemes: &[&str]) -> (String, ModelDecl, PluginModel) {
+        let (a, _b) = tokio::io::duplex(1024);
+        let (ar, aw) = tokio::io::split(a);
+        let peer = RpcPeer::spawn(BufReader::new(ar), aw, RpcRegistry::new());
+        let handle = PluginChildHandle::for_test_peer(name, peer);
+        let decl = ModelDecl {
+            name: name.into(),
+            schemes: schemes.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        };
+        let pm = PluginModel::new(name.into(), name.into(), handle, Some(5_000));
+        (name.into(), decl, pm)
+    }
+
+    #[tokio::test]
+    async fn oop_model_router_pick_routing_and_fork() {
+        let fb = dummy_plugin_model("models", &["openai", "echo"]);
+        let gem = dummy_plugin_model("gemini", &["gemini"]);
+        let router = OopModelRouter {
+            default_model: None,
+            active_model: None,
+            entries: vec![fb.clone(), gem.clone()],
+            fallback_plugin: Some("models".into()),
+            delta_peer: None,
+            delta_event: Some("catalog.delta".into()),
+            strip_meta_keys: vec!["_plugin_usage".into()],
+        };
+
+        assert!(router.fork().is_some(), "OopModelRouter must support Model::fork");
+
+        let (p_none, pm_none) = router.pick(None).expect("pick(None)");
+        assert_eq!(p_none, "models");
+        assert_eq!(pm_none.model_name(), "", "pick(None) must clear fallback plugin name");
+
+        let (p_gem, pm_gem) = router.pick(Some("gemini:2.5-flash")).expect("pick(gemini)");
+        assert_eq!(p_gem, "gemini");
+        assert_eq!(pm_gem.model_name(), "gemini:2.5-flash");
+
+        let (p_oai, pm_oai) = router.pick(Some("openai:gpt-4o")).expect("pick(openai)");
+        assert_eq!(p_oai, "models");
+        assert_eq!(pm_oai.model_name(), "openai:gpt-4o");
+
+        let (p_unk, pm_unk) = router.pick(Some("custom-model")).expect("pick(unmatched)");
+        assert_eq!(p_unk, "models");
+        assert_eq!(pm_unk.model_name(), "custom-model");
+    }
+
+    #[tokio::test]
+    async fn oop_model_router_complete_strips_meta_and_forwards_delta() {
+        let seen_delta = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let seen_clone = seen_delta.clone();
+
+        let (c_io, s_io) = tokio::io::duplex(16 * 1024);
+        let (cr, cw) = tokio::io::split(c_io);
+        let (sr, sw) = tokio::io::split(s_io);
+
+        let mut srv_reg = RpcRegistry::new();
+        srv_reg
+            .register_rpc(METHOD_MODEL_COMPLETE, |p: ModelCompleteParams| async move {
+                let mut meta = serde_json::Map::new();
+                meta.insert("_plugin_usage".into(), json!({ "tokens_in": 7, "model": p.model }));
+                meta.insert("keep_me".into(), json!("ok"));
+                Ok(ModelCompleteResult {
+                    reply: ModelReply { text: "hi".into(), meta, ..Default::default() },
+                })
+            })
+            .unwrap();
+        srv_reg
+            .register_rpc(METHOD_EVENT_HANDLE, move |raw: Value| {
+                let seen = seen_clone.clone();
+                async move {
+                    seen.lock().unwrap().push(raw);
+                    Ok(EventHandleResult::default())
+                }
+            })
+            .unwrap();
+        let _srv = RpcPeer::spawn(BufReader::new(sr), sw, srv_reg);
+        let client_peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+        let handle = PluginChildHandle::for_test_peer("models", client_peer.clone());
+        let decl =
+            ModelDecl { name: "models".into(), schemes: vec!["echo".into()], ..Default::default() };
+        let pm = PluginModel::new("models".into(), "models".into(), handle, Some(5_000));
+
+        let router = OopModelRouter {
+            default_model: None,
+            active_model: None,
+            entries: vec![("models".into(), decl, pm)],
+            fallback_plugin: Some("models".into()),
+            delta_peer: Some(client_peer),
+            delta_event: Some("catalog.delta".into()),
+            strip_meta_keys: vec!["_plugin_usage".into(), "catalog_delta".into()],
+        };
+        let mut noop = |_| {};
+        let reply = router.complete(&[Message::user("hello")], &[], &mut noop).await.unwrap();
+        assert_eq!(reply.text, "hi");
+        assert!(!reply.meta.contains_key("_plugin_usage"));
+        assert_eq!(reply.meta.get("keep_me"), Some(&json!("ok")));
+        let deltas = seen_delta.lock().unwrap();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0]["kind"], "catalog.delta");
+        assert_eq!(deltas[0]["payload"]["meta"]["_plugin_usage"]["tokens_in"], 7);
+        assert_eq!(deltas[0]["payload"]["meta"]["_plugin_usage"]["model"], "");
+    }
+
+    #[tokio::test]
+    async fn oop_model_router_complete_cancellable_forwards_cancel_to_plugin() {
+        let (cr, sw) = tokio::io::duplex(64 * 1024);
+        let (sr, cw) = tokio::io::duplex(64 * 1024);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let cancelled = Arc::new(tokio::sync::Notify::new());
+        let started_c = started.clone();
+        let cancelled_c = cancelled.clone();
+
+        let mut srv_reg = RpcRegistry::new();
+        srv_reg
+            .register_stream(
+                METHOD_MODEL_COMPLETE,
+                move |_p: ModelCompleteParams,
+                      _sink: crate::rpc::RpcChunkSink<Value>,
+                      cancel: CancellationToken| {
+                    let s = started_c.clone();
+                    let c = cancelled_c.clone();
+                    async move {
+                        s.notify_one();
+                        cancel.cancelled().await;
+                        c.notify_one();
+                        Err::<ModelCompleteResult, _>(crate::rpc::RpcError::new(
+                            -32800,
+                            "cancelled",
+                        ))
+                    }
+                },
+            )
+            .unwrap();
+        let _srv = RpcPeer::spawn(BufReader::new(sr), sw, srv_reg);
+        let client_peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+        let handle = PluginChildHandle::for_test_peer("models", client_peer);
+        let decl =
+            ModelDecl { name: "models".into(), schemes: vec!["echo".into()], ..Default::default() };
+        let pm = PluginModel::new("models".into(), "models".into(), handle, Some(10_000));
+        let router = OopModelRouter {
+            default_model: Some("echo/slow".into()),
+            active_model: None,
+            entries: vec![("models".into(), decl, pm)],
+            fallback_plugin: Some("models".into()),
+            delta_peer: None,
+            delta_event: None,
+            strip_meta_keys: Vec::new(),
+        };
+
+        let cancel = impromptu_core::CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let task = tokio::spawn(async move {
+            let mut noop = |_| {};
+            router.complete_cancellable(&[Message::user("hi")], &[], cancel, &mut noop).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .expect("model/complete should start");
+        cancel_trigger.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(1), cancelled.notified())
+            .await
+            .expect("OopModelRouter::complete_cancellable must forward $/cancelRequest");
+        let res =
+            tokio::time::timeout(std::time::Duration::from_secs(1), task).await.unwrap().unwrap();
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn oop_model_router_fork_isolates_child_and_parent_active_model_slots() {
+        use crate::ContextTurnExt;
+        let fb = dummy_plugin_model("models", &["openai", "echo"]);
+        let parent_slot = ActiveModelSlot::new(Some("parent-model".into()));
+        let router = OopModelRouter {
+            default_model: Some("fallback-model".into()),
+            active_model: Some(parent_slot.clone()),
+            entries: vec![fb],
+            fallback_plugin: Some("models".into()),
+            delta_peer: None,
+            delta_event: None,
+            strip_meta_keys: Vec::new(),
+        };
+
+        let mut parent_ctx = impromptu_core::Context::default();
+        crate::install_host_hooks(&mut parent_ctx);
+        parent_ctx.set_model(Arc::new(router));
+        parent_ctx.extensions.insert(parent_slot.clone());
+
+        let child_ctx = parent_ctx.fork();
+        let child_slot =
+            child_ctx.extensions.get::<ActiveModelSlot>().expect("child ActiveModelSlot").clone();
+        let child_model = child_ctx.model().expect("child Model");
+        assert_eq!(child_model.model_id().as_deref(), Some("parent-model"));
+
+        // Mutating child's ActiveModelSlot updates child's OopModelRouter without mutating parent.
+        child_slot.set(Some("child-model".into()));
+        assert_eq!(child_model.model_id().as_deref(), Some("child-model"));
+        assert_eq!(parent_ctx.model().unwrap().model_id().as_deref(), Some("parent-model"));
+
+        // Mutating parent's ActiveModelSlot does not clobber child.
+        parent_slot.set(Some("parent-model-2".into()));
+        assert_eq!(parent_ctx.model().unwrap().model_id().as_deref(), Some("parent-model-2"));
+        assert_eq!(child_model.model_id().as_deref(), Some("child-model"));
+    }
+}

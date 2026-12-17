@@ -1,0 +1,73 @@
+//! OSS Store catalog/quota ORM (`models`, `quota`, `catalog`), branch-local cache-sticky
+//! virtual-model router (`router`, `virtual_model`), in-turn tool-less `advisor` consultation tool
+//! (`advisor`), and OOP `[models]` plugin server (`oop_bin`).
+
+pub mod advisor;
+pub mod catalog;
+pub mod models;
+pub mod oop_bin;
+pub mod policy;
+pub mod quota;
+pub mod router;
+pub mod virtual_model;
+
+pub use advisor::{
+    advisor_parameters_schema, advisor_tool_decl, build_advisor_messages,
+    build_advisor_messages_with_tools, estimate_messages_tokens, estimate_text_tokens,
+    extract_executor_tool_names, run_advisor_consultation, Advisor, AdvisorArgs,
+    AdvisorBudgetSnapshot, AdvisorConfig, AdvisorInvocation, AdvisorLedger,
+    ADVISOR_TOOL_DESCRIPTION, ADVISOR_TOOL_NAME, DEFAULT_ADVISOR_MAX_CALLS_PER_TURN,
+    DEFAULT_ADVISOR_MAX_CONTEXT_TOKENS, DEFAULT_ADVISOR_MAX_OUTPUT_TOKENS,
+    DEFAULT_ADVISOR_MAX_TOTAL_TOKENS, DEFAULT_ADVISOR_SYSTEM_PROMPT, DEFAULT_ADVISOR_TIMEOUT_MS,
+};
+pub use policy::{
+    clear_shared_quota_mark, deterministic_quota_jitter_ms, model_swap_event,
+    parse_model_slash_command, parse_store_state_node_key, persist_active_model_meta,
+    quota_cleared_event, quota_cleared_key, quota_mark_key, read_shared_quota_marks,
+    write_shared_quota_mark, ModelCandidates, Models, QuotaBudget, QuotaDecision, QuotaGuard,
+    QuotaMark, DEFAULT_MAX_QUOTA_COOLDOWN_MS, DEFAULT_MAX_RETRY_AFTER_MS,
+    DEFAULT_QUOTA_COOLDOWN_MS, DEFAULT_QUOTA_WAKE_EVENTS, DEFAULT_QUOTA_WAKE_JITTER_MS,
+    DEFAULT_WARN_AT_RATIO, EVENT_MODEL_SWAP, EVENT_QUOTA_CLEARED, EVENT_TRACE_QUOTA_COOLDOWN,
+    EVENT_TRACE_QUOTA_WARNING, MODELS_NAME, QUOTA_GUARD_NAME, STATE_MODELS_ACTIVE,
+    STATE_QUOTA_BUDGET, STATE_QUOTA_CLEARED_GLOB, STATE_QUOTA_CLEARED_PREFIX,
+    STATE_QUOTA_MARK_GLOB, STATE_QUOTA_MARK_PREFIX,
+};
+pub use router::{
+    last_cross_model_boundary_index, ActiveModelMeta, HedgeConfig, ModelRoute, ModelRouter,
+    RouteContext, RouteSelector, RouteStrategy,
+};
+pub use virtual_model::{
+    decode_scope_segment, encode_scope_segment, fork_branch_virtual_state,
+    load_branch_virtual_state, model_fork_event, parse_fork_slash_command,
+    parse_virtual_model_state_key, resolve_branch_lineage_from_state, save_branch_virtual_state,
+    virtual_model_state_key, ActiveBranchRecord, BranchScope, BranchVirtualState,
+    DeclarativeVirtualModel, ResolvedBranchLineage, RouteReason, StickyPolicy,
+    VirtualModelResolver, VirtualModelSpec, VirtualModelState, VirtualResolution,
+    VirtualResolveInput, DEFAULT_BRANCH_ID, DEFAULT_SESSION_ID, EVENT_MODEL_FORK,
+    STATE_MODELS_BRANCH, STATE_MODELS_VIRTUAL_GLOB, STATE_MODELS_VIRTUAL_NS,
+    STATE_MODELS_VIRTUAL_PREFIX, STATE_TAPE_META,
+};
+
+pub use catalog::{
+    apply_catalog_delta, apply_catalog_delta_value, apply_discovery_payload, record_completion_err,
+    record_completion_ok, CatalogApplyStats, USAGE_META_KEY,
+};
+pub use models::{
+    active_models_snapshot, effective_model_health, ensure_model_tables,
+    has_active_models_for_provider, list_active_models, model_from_json, model_row_matches_target,
+    model_to_ui_json, pick_default_model, record_model_status, status_means_unavailable,
+    upsert_models_for_provider, EffectiveModelHealth, Model,
+};
+pub use oop_bin::{build_models_plugin, run_models_plugin_stdio};
+pub use quota::{
+    append_quota_sample, compute_burn_pct_per_hr_1h, ensure_quota_tables, list_quota_buckets,
+    migrate_legacy_quota_from_primary, prune_quota_samples, query_quota_history, telemetry_store,
+    upsert_quota_bucket, BucketBurnState, ModelEndpoint, ModelMeta, ModelProbe, QuotaBucket,
+    QuotaSample, MAX_QUOTA_QUERY_LIMIT, MAX_QUOTA_SAMPLES_PER_BUCKET, QUOTA_BURN_WINDOW_LABEL,
+    QUOTA_BURN_WINDOW_MS, QUOTA_SAMPLE_RETENTION_MS,
+};
+pub mod store {
+    pub use crate::models::*;
+    pub use crate::quota::*;
+    pub use impromptu_store::*;
+}

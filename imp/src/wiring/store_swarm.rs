@@ -1,0 +1,758 @@
+//! Store context, role system prompts, swarm supervisor/bridge, and net client wiring.
+
+use crate::event_router::{load_net_config_from_path, wire_client, EventRouter};
+use crate::widgets::is_ui_enabled;
+use crate::{AgentCli, EngineCommand};
+use impromptu_core::{lock_or_recover, Context, Func, Output};
+use impromptu_host::config::{
+    append_system_prompt, config_path, is_child_agent_process, match_role_entry, opt_trimmed,
+    resolve_path, resolve_role_and_swarm_models, state_dir, try_load_config,
+};
+use impromptu_host::plugin::{LayoutDescriptor, ModelDecl, PluginModel, TableDecl, WidgetDescriptor};
+use impromptu_host::ContextTurnExt;
+use impromptu_services::plugin_bridge::StorePluginBridge;
+use impromptu_services::services::AgentServices;
+use impromptu_store::StoreConfig;
+use impromptu_swarm::{
+    agent_list, attach_error_escalation, depth_from_env, parent_from_env, register_agent_spec,
+    strip_agent_prefix, touch_actor_heartbeat_online_if, wire_store_agent_lifecycle, ActorBridge,
+    ActorBridgeConfig, ErrorRelay, Spawn, SpawnConfig, SpawnLimits, StoreAgentSpec, StoreWireResult,
+    StoreWiringOpts, MAX_CHILDREN_PER_PARENT, MAX_SPAWN_DEPTH,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const DEFAULT_AGENT_SYSTEM_PROMPT: &str = "\
+You are a concise, thorough autonomous agent. Follow these operating habits:
+- Search before reading: use `glob` to locate files and `grep` to find symbols, definitions, and callers before calling `read_file`. Avoid sequential small-window `read_file` scans; if `read_file` truncates and reports `total_lines` / `next_offset`, either jump directly to the target `offset` or narrow with `grep`.
+- Batch independent calls in parallel: issue independent `glob`, `grep`, and `read_file` calls together in a single turn instead of serial round trips.
+- Keep searches and commands bounded: always pass the narrowest target subdirectory in `path` for `glob` and `grep` (avoid `.` or broad top-level directories in large repositories), scope with `glob` and `limit`, and bound recursive scans or output in `run_shell_command`.
+- Prove every claim: cite only file paths, symbols, and command results you directly observed. After code or config changes, run the project's build/test/lint checks and report observed outcomes.
+- Complete read-only analysis and research: before finalizing an inspection, audit, or research answer, check off every requested item, field, symbol, edge case, and supporting citation/proof so nothing is omitted.";
+
+#[derive(Default)]
+pub(crate) struct OopWireState {
+    pub(crate) has_bg: bool,
+    pub(crate) slot: Arc<StorePluginBridge>,
+    pub(crate) tables: Vec<(String, Vec<TableDecl>)>,
+    pub(crate) widgets: Vec<WidgetDescriptor>,
+    pub(crate) layouts: Vec<LayoutDescriptor>,
+    pub(crate) models: Vec<(String, ModelDecl, PluginModel)>,
+}
+
+fn read_prompt(sp: Option<&str>, path: Option<&str>) -> Result<Option<String>, String> {
+    let f = path
+        .and_then(resolve_path)
+        .map(|q| {
+            std::fs::read_to_string(&q)
+                .map_err(|e| format!("failed to read system_prompt_path '{}': {e}", q.display()))
+        })
+        .transpose()?;
+    let ps: Vec<_> =
+        [sp, f.as_deref()].into_iter().flatten().map(str::trim).filter(|s| !s.is_empty()).collect();
+    Ok((!ps.is_empty()).then(|| ps.join("\n\n")))
+}
+
+fn role_map(root: &Value, p: &Path) -> Result<BTreeMap<String, Value>, String> {
+    match root.get("roles") {
+        None => Ok(BTreeMap::new()),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| format!("invalid [roles] in {}: {e}", p.display())),
+    }
+}
+
+pub fn wire_store_agent_context(
+    ctx: &mut Context,
+    cfg: Option<&Path>,
+    cli_model: Option<&str>,
+    cli_role: Option<&str>,
+    cli_principal: Option<&str>,
+    opts: StoreWiringOpts<'_>,
+) -> Result<StoreWireResult, String> {
+    let cfg_p = cfg
+        .map(Path::to_path_buf)
+        .or_else(|| opts.cfg_path.map(Path::to_path_buf))
+        .or_else(|| config_path(&ctx.trusted()));
+    let mut role_wt = Vec::new();
+    let mut fb_m = None;
+    if let Some(p) = cfg_p.as_deref().filter(|p| p.exists()) {
+        let root: Value = try_load_config(p)?;
+        if let Some(t) =
+            read_prompt(root["system_prompt"].as_str(), root["system_prompt_path"].as_str())?
+        {
+            let mut sp = ctx.system_prompt();
+            append_system_prompt(&mut sp, t);
+            ctx.set_system_prompt(sp);
+        }
+        let pre_role = opts.role.or(cli_role).and_then(|s| opt_trimmed(Some(s)));
+        let cfg_store = StoreConfig::load_from_path(Some(p))?;
+        let eff_role = pre_role.or_else(|| opt_trimmed(cfg_store.role.as_deref())).or_else(|| {
+            cfg_store
+                .attachments
+                .iter()
+                .find(|a| a.primary)
+                .or_else(|| cfg_store.attachments.first())
+                .and_then(|a| opt_trimmed(a.role.as_deref()))
+        });
+        let (role_m, swarm_m) = resolve_role_and_swarm_models(&root, p, eff_role.as_deref())?;
+        let roles = role_map(&root, p)?;
+        for c in roles.values() {
+            let _ = read_prompt(c["system_prompt"].as_str(), c["system_prompt_path"].as_str())?;
+        }
+        if let Some(rc) = match_role_entry(&roles, eff_role.as_deref()) {
+            if let Some(t) =
+                read_prompt(rc["system_prompt"].as_str(), rc["system_prompt_path"].as_str())?
+            {
+                let mut sp = ctx.system_prompt();
+                append_system_prompt(&mut sp, t);
+                ctx.set_system_prompt(sp);
+            }
+            if let Some(arr) = rc["watch_targets"].as_array() {
+                role_wt.extend(arr.iter().filter_map(|v| v.as_str().map(str::to_string)));
+            }
+        }
+        fb_m = role_m.or(swarm_m).or_else(|| opt_trimmed(root["models"]["default"].as_str()));
+    }
+    let mut merged_wt = role_wt;
+    merged_wt.extend(opts.watch_targets.iter().cloned());
+    let reg_spec = opts.register_spec.clone();
+    let mut w =
+        wire_store_agent_lifecycle(ctx, StoreWiringOpts { watch_targets: &merged_wt, ..opts })?;
+    if let Some(r) = opt_trimmed(w.resolved_role.as_deref().or(cli_role)) {
+        w.resolved_role = Some(r.clone());
+        ctx.set_trusted("role", r.as_str());
+    }
+    if let Some(p) = opt_trimmed(cli_principal).or_else(|| w.effective_principal.clone()) {
+        ctx.set_trusted("principal", p.as_str());
+    }
+    if let Some(sp) = w.resolved_store_path.as_deref() {
+        ctx.set_trusted("store_path", sp.to_string_lossy().as_ref());
+    }
+    let store_rbac = impromptu_services::Rbac::from_config_path(cfg_p.as_deref())?;
+    for ws in &w.stores {
+        if ws.store.hooks().is_some() {
+            ws.store.mutate_hook_context(|hctx| {
+                impromptu_core::Plugin::register(&store_rbac, hctx)
+            })?;
+        }
+        AgentServices::ensure_store_tables(&ws.store)?;
+    }
+    let hint_v = ctx.plugin_state_get("model_hint");
+    let hint_m = opt_trimmed(hint_v.as_ref().and_then(|h| h["model"].as_str()));
+    let final_m = opt_trimmed(cli_model).or(w.resolved_model.clone()).or(hint_m).or(fb_m);
+    if final_m != w.resolved_model {
+        w.resolved_model = final_m.clone();
+        if let (Some(s), Some(m)) = (reg_spec.as_ref(), final_m.as_deref()) {
+            for ws in &w.stores {
+                if let Some(p) = ws.principal.as_deref() {
+                    register_agent_spec(&ws.store, p, ws.role.as_deref(), s, Some(m))?;
+                }
+            }
+        }
+    }
+    if let Some(m) = w.resolved_model.as_deref() {
+        ctx.set_trusted("model", m);
+        let mut obj = hint_v.and_then(|v| v.as_object().cloned()).unwrap_or_default();
+        obj.insert("model".into(), json!(m));
+        ctx.plugin_state_insert("model_hint", Value::Object(obj));
+    }
+    Ok(w)
+}
+
+pub(crate) fn build_agent_store_spec(
+    cli: &AgentCli,
+    cfg_path: Option<&Path>,
+    store_path: Option<&Path>,
+    role: Option<&str>,
+    principal: &str,
+    is_keep_alive: bool,
+) -> StoreAgentSpec {
+    let o = &cli.opts;
+    let dp = |x: Option<&Path>| x.map(|q| q.display().to_string());
+    let mut args = vec!["--principal".into(), principal.into()];
+    for (k, v) in [
+        ("--store", dp(store_path)),
+        ("--role", role.map(str::to_string)),
+        ("--model", cli.model.clone()),
+        ("--config", dp(cfg_path)),
+        ("--timeout", o.timeout.map(|t| t.to_string())),
+        ("--skills", dp(o.skills.as_deref())),
+        ("--bashrc", dp(o.bashrc.as_deref())),
+        ("--context-tokens", cli.context_tokens.map(|c| c.to_string())),
+    ] {
+        if let Some(x) = v {
+            args.extend([k.into(), x]);
+        }
+    }
+    for spec in &o.stores {
+        args.extend(["--stores".into(), spec.clone()]);
+    }
+    if o.verbose {
+        args.push("--verbose".into());
+    }
+    if is_keep_alive {
+        args.extend(["run".into(), "--keep-alive".into()]);
+    }
+    let cmd =
+        std::env::current_exe().ok().map_or_else(|| "imp".into(), |x| x.display().to_string());
+    StoreAgentSpec {
+        model: cli.model.clone(),
+        command: Some(cmd),
+        args,
+        cwd: std::env::current_dir().ok(),
+    }
+}
+
+pub(crate) fn register_for_run(
+    ctx: &mut Context,
+    cli: &AgentCli,
+    cfg: Option<&Path>,
+    w: &StoreWireResult,
+    is_ka: bool,
+    reg: bool,
+    remote: Option<Arc<dyn impromptu_swarm::RemoteTransport>>,
+) -> Result<Option<ErrorRelay>, String> {
+    if reg {
+        if w.stores.is_empty() {
+            if let (Some(st), Some(p)) = (w.store.as_ref(), w.effective_principal.as_deref()) {
+                let spec = build_agent_store_spec(
+                    cli,
+                    cfg,
+                    w.resolved_store_path.as_deref(),
+                    w.resolved_role.as_deref(),
+                    p,
+                    is_ka,
+                );
+                register_agent_spec(
+                    st,
+                    p,
+                    w.resolved_role.as_deref(),
+                    &spec,
+                    w.resolved_model.as_deref(),
+                )?;
+            }
+        } else {
+            for ws in &w.stores {
+                if let Some(p) = ws.principal.as_deref() {
+                    let spec = build_agent_store_spec(
+                        cli,
+                        cfg,
+                        ws.path.as_deref(),
+                        ws.role.as_deref(),
+                        p,
+                        is_ka,
+                    );
+                    register_agent_spec(
+                        &ws.store,
+                        p,
+                        ws.role.as_deref(),
+                        &spec,
+                        w.resolved_model.as_deref(),
+                    )?;
+                }
+            }
+        }
+    }
+    wire_agent_supervisor(ctx, cli, cfg, w, reg, remote)?;
+    attach_role_error_escalation(ctx, cfg, w, None)
+}
+
+/// Periodic `agent:<principal>` heartbeat interval for unwatched single-shot `run -p` turns.
+///
+/// Matches `ActorBridge`'s 30s in-process child cadence and stays well below the default
+/// 120s UI `stale_after_secs` threshold and 300s `ActorLiveness` TTL.
+pub(crate) const DEFAULT_RUN_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Maximum wait for an in-flight heartbeat tick during shutdown (matches `core::shutdown_sources`).
+const RUN_HEARTBEAT_STOP_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Runs before `agent-store-lifecycle` (priority `0`) on `app.shutdown` so an in-flight tick
+/// cannot race with `mark_actor_offline`'s non-retrying CAS commit.
+const RUN_HEARTBEAT_STOP_PRIORITY: i32 = -100;
+
+/// Owned handle for the background `agent:<principal>` heartbeat task during `run -p`.
+///
+/// Intentionally not `Clone` so dropping a forked `Context` (which holds only the inner `Arc`
+/// inside its `app.shutdown` hook) never cancels the parent's heartbeat.
+pub(crate) struct RunHeartbeat {
+    inner: Arc<RunHeartbeatInner>,
+}
+
+struct RunHeartbeatInner {
+    stopped: Arc<AtomicBool>,
+    stop_tx: tokio::sync::watch::Sender<bool>,
+    handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl RunHeartbeatInner {
+    fn signal_stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = self.stop_tx.send_replace(true);
+    }
+
+    fn abort_now(&self) {
+        self.signal_stop();
+        if let Some(handle) = lock_or_recover(&self.handle).take() {
+            handle.abort();
+        }
+    }
+
+    async fn shutdown(&self) {
+        self.signal_stop();
+        let handle = lock_or_recover(&self.handle).take();
+        if let Some(mut handle) = handle {
+            if tokio::time::timeout(RUN_HEARTBEAT_STOP_TIMEOUT, &mut handle).await.is_err() {
+                handle.abort();
+                let _ = handle.await;
+            }
+        }
+    }
+}
+
+impl Drop for RunHeartbeat {
+    fn drop(&mut self) {
+        self.inner.abort_now();
+    }
+}
+
+impl RunHeartbeat {
+    /// Stops the heartbeat loop and waits (bounded) for any in-flight tick to finish.
+    pub(crate) async fn shutdown(&self) {
+        self.inner.shutdown().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.inner.stopped.load(Ordering::Acquire)
+    }
+}
+
+fn heartbeat_targets_for_run(
+    cmd: &EngineCommand,
+    w: &StoreWireResult,
+) -> Vec<(impromptu_store::Store, String)> {
+    let is_single_shot_prompt = matches!(
+        cmd,
+        EngineCommand::Run { prompt: Some(p), keep_alive: false, .. } if !p.trim().is_empty()
+    );
+    // Skip zero-setup unconfigured ephemeral `:memory:` stores (no external observer).
+    if !is_single_shot_prompt || (w.ephemeral && w.resolved_store_path.is_none()) {
+        return Vec::new();
+    }
+    let clean_agent_principal = |raw: Option<&str>| -> Option<String> {
+        let trimmed = raw?.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("human:")
+            || trimmed == impromptu_store::STORE_PRINCIPAL
+        {
+            return None;
+        }
+        let bare = strip_agent_prefix(trimmed);
+        (!bare.is_empty()).then(|| bare.to_string())
+    };
+    if w.stores.is_empty() {
+        if w.watcher_bg {
+            return Vec::new();
+        }
+        return match (w.store.as_ref(), clean_agent_principal(w.effective_principal.as_deref())) {
+            (Some(st), Some(p)) => vec![(st.clone(), p)],
+            _ => Vec::new(),
+        };
+    }
+    w.stores
+        .iter()
+        .filter(|ws| !ws.watcher_bg)
+        .filter_map(|ws| {
+            clean_agent_principal(ws.principal.as_deref()).map(|p| (ws.store.clone(), p))
+        })
+        .collect()
+}
+
+/// Starts a periodic heartbeat loop for unwatched store-wired single-shot `run -p` turns.
+pub(crate) fn start_run_heartbeat(
+    cmd: &EngineCommand,
+    ctx: &mut Context,
+    w: &StoreWireResult,
+) -> Option<RunHeartbeat> {
+    start_run_heartbeat_with_interval(cmd, ctx, w, DEFAULT_RUN_HEARTBEAT_INTERVAL)
+}
+
+pub(crate) fn start_run_heartbeat_with_interval(
+    cmd: &EngineCommand,
+    ctx: &mut Context,
+    w: &StoreWireResult,
+    interval: Duration,
+) -> Option<RunHeartbeat> {
+    if interval.is_zero() {
+        return None;
+    }
+    let targets = heartbeat_targets_for_run(cmd, w);
+    if targets.is_empty() {
+        return None;
+    }
+    let targets: Arc<[(impromptu_store::Store, String)]> = targets.into();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let loop_stopped = Arc::clone(&stopped);
+    // Spawn outside `ctx.source` so `Turn`'s background-source `JoinSet` stays empty for
+    // unwatched `run -p` turns (preserving EOF-shutdown on unbounded parks and backoff checks).
+    // Delay the first tick by `interval` because `register_agent_spec` and `turn.start` already
+    // stamp `heartbeat_ms`, avoiding extra Store RPCs on fast CLI turns.
+    let handle = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop_rx.wait_for(|&s| s) => break,
+                _ = ticker.tick() => {}
+            }
+            if loop_stopped.load(Ordering::Acquire) {
+                break;
+            }
+            let tick_targets = Arc::clone(&targets);
+            let tick_stopped = Arc::clone(&loop_stopped);
+            if let Err(err) = tokio::task::spawn_blocking(move || {
+                for (store, principal) in tick_targets.iter() {
+                    if tick_stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    touch_actor_heartbeat_online_if(store, principal, || {
+                        !tick_stopped.load(Ordering::Acquire)
+                    });
+                }
+            })
+            .await
+            {
+                eprintln!("[imp] heartbeat tick task failed (continuing): {err}");
+            }
+        }
+    });
+    let inner = Arc::new(RunHeartbeatInner { stopped, stop_tx, handle: Mutex::new(Some(handle)) });
+    let hook_inner = Arc::clone(&inner);
+    ctx.func(
+        Func::on("imp.run.heartbeat_stop", ["app.shutdown"], move |inp, _| {
+            let hook_inner = Arc::clone(&hook_inner);
+            let is_child = inp.ctx.as_ref().is_some_and(|c| c.trusted().contains_key("spawn_id"));
+            async move {
+                if !is_child {
+                    hook_inner.shutdown().await;
+                }
+                Ok(Output::default())
+            }
+        })
+        .with_priority(RUN_HEARTBEAT_STOP_PRIORITY),
+    );
+    Some(RunHeartbeat { inner })
+}
+
+pub(crate) fn attach_role_error_escalation(
+    ctx: &mut Context,
+    cfg_path: Option<&Path>,
+    wire: &StoreWireResult,
+    explicit_target: Option<&str>,
+) -> Result<Option<ErrorRelay>, String> {
+    let cfg_target = match cfg_path {
+        Some(cp) => {
+            let root: Value = try_load_config(cp)?;
+            let roles = role_map(&root, cp)?;
+            match_role_entry(&roles, wire.resolved_role.as_deref())
+                .and_then(|v| opt_trimmed(v["error_target"].as_str()))
+        }
+        None => None,
+    };
+    let lead_fallback = if wire.resolved_role.as_deref() != Some("lead") {
+        wire.store.as_ref().and_then(|st| {
+            let me = wire.effective_principal.as_deref().unwrap_or("");
+            agent_list(st, Some("role:lead"), None)
+                .ok()
+                .and_then(|agents| agents.into_iter().find(|a| a.id != me))
+                .map(|_| "role:lead".to_string())
+        })
+    } else {
+        None
+    };
+    let target = opt_trimmed(explicit_target)
+        .or(cfg_target)
+        .or_else(parent_from_env)
+        .or(lead_fallback);
+    Ok(attach_error_escalation(
+        ctx,
+        wire.store.as_ref(),
+        wire.effective_principal.as_deref(),
+        wire.resolved_role.as_deref(),
+        target.as_deref(),
+    ))
+}
+
+fn apply_spawn_file_config(
+    cp: &Path,
+    spawn_cfg: &mut SpawnConfig,
+    limits: &mut SpawnLimits,
+) -> Result<bool, String> {
+    let mut spawn_limits_enabled = true;
+    let root = try_load_config::<Value>(cp)?;
+    if let Some(sv) = root.get("spawn") {
+        let file_cfg = impromptu_swarm::SpawnFileConfig::from_config_value(sv)
+            .map_err(|e| format!("invalid [spawn] in {}: {e}", cp.display()))?;
+        spawn_cfg.default_scheme = file_cfg.default_scheme;
+        spawn_cfg.inproc = file_cfg.inproc;
+        spawn_cfg.escalation = file_cfg.escalation;
+        spawn_cfg.stop_grace = std::time::Duration::from_millis(file_cfg.stop_grace_ms);
+        spawn_cfg.reload_drain_timeout_secs = file_cfg.reload_drain_timeout_secs;
+    }
+    if let Some(lv) = root.get("spawn_limits") {
+        *limits = SpawnLimits::from_config_value(lv)
+            .map_err(|e| format!("invalid [spawn_limits] in {}: {e}", cp.display()))?;
+    }
+    if let Some(plv) = root.get("plugins").and_then(|p| p.get("spawn_limits")) {
+        let obj = plv.as_object().ok_or_else(|| {
+            format!("invalid [plugins.spawn_limits] in {}: expected table", cp.display())
+        })?;
+        if let Some(en) = obj.get("enabled") {
+            spawn_limits_enabled = en.as_bool().ok_or_else(|| {
+                format!(
+                    "invalid [plugins.spawn_limits].enabled in {}: expected boolean",
+                    cp.display()
+                )
+            })?;
+        }
+        let mut rest = obj.clone();
+        rest.remove("enabled");
+        if let Some(nested) = rest.remove("config") {
+            *limits = SpawnLimits::from_config_value(&nested)
+                .map_err(|e| format!("invalid [plugins.spawn_limits] in {}: {e}", cp.display()))?;
+        } else if !rest.is_empty() {
+            *limits = SpawnLimits::from_config_value(&Value::Object(rest))
+                .map_err(|e| format!("invalid [plugins.spawn_limits] in {}: {e}", cp.display()))?;
+        }
+    }
+    Ok(spawn_limits_enabled)
+}
+
+pub(crate) fn wire_agent_supervisor(
+    ctx: &mut Context,
+    cli: &AgentCli,
+    cfg: Option<&Path>,
+    w: &StoreWireResult,
+    reg: bool,
+    remote: Option<Arc<dyn impromptu_swarm::RemoteTransport>>,
+) -> Result<(), String> {
+    if !reg {
+        return Ok(());
+    }
+    let (Some(st), Some(p)) = (w.store.as_ref(), w.effective_principal.as_deref()) else {
+        return Ok(());
+    };
+    let o = &cli.opts;
+    let extra_stores = w.stores.iter().filter(|ws| !ws.primary).map(|ws| ws.store.clone()).collect();
+    let dp = |x: Option<&Path>| x.map(|q| q.display().to_string());
+    let mut child_base_args = Vec::new();
+    for (k, v) in [
+        ("--store", dp(w.resolved_store_path.as_deref().or(o.store.as_deref()))),
+        ("--timeout", o.timeout.map(|t| t.to_string())),
+        ("--skills", dp(o.skills.as_deref())),
+        ("--bashrc", dp(o.bashrc.as_deref())),
+        ("--context-tokens", cli.context_tokens.map(|c| c.to_string())),
+    ] {
+        if let Some(val) = v {
+            child_base_args.extend([k.into(), val]);
+        }
+    }
+    for s in &o.stores {
+        child_base_args.extend(["--stores".into(), s.clone()]);
+    }
+    if o.verbose {
+        child_base_args.push("--verbose".into());
+    }
+    let ui_enabled = o.ui || is_ui_enabled(cfg)?;
+    let persistent = w.watcher_bg
+        || o.ui_port.is_some()
+        || (ui_enabled && !is_child_agent_process(&ctx.trusted()))
+        || matches!(
+            cli.command,
+            None | Some(
+                EngineCommand::Run { keep_alive: true, .. }
+                    | EngineCommand::Run { prompt: None, .. }
+                    | EngineCommand::Repl
+                    | EngineCommand::Serve { .. }
+            )
+        );
+    let is_lead = w.resolved_role.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("lead"));
+    let base_default_scheme = if w.ephemeral && w.resolved_store_path.is_none() {
+        impromptu_swarm::INPROC_SCHEME
+    } else {
+        impromptu_swarm::DEFAULT_SPAWN_SCHEME
+    };
+    let mut spawn_cfg = SpawnConfig {
+        self_principal: p.to_string(),
+        is_lead,
+        depth: depth_from_env(),
+        default_scheme: base_default_scheme.into(),
+        config_path: cfg.map(Path::to_path_buf),
+        state_dir: Some(state_dir().join("agents")),
+        default_process_args: child_base_args,
+        persistent,
+        shutdown: ctx.cancel.child_token(),
+        parent_sink: ctx.event_queue.clone(),
+        remotes: remote.into_iter().collect(),
+        ..SpawnConfig::default()
+    };
+    let mut limits = SpawnLimits {
+        max_children: MAX_CHILDREN_PER_PARENT,
+        max_depth: MAX_SPAWN_DEPTH,
+        ..SpawnLimits::default()
+    };
+    let spawn_limits_enabled = match cfg.filter(|p| p.exists()) {
+        Some(cp) => apply_spawn_file_config(cp, &mut spawn_cfg, &mut limits)?,
+        None => true,
+    };
+    let child_cfg_p = cfg.map(Path::to_path_buf);
+    spawn_cfg.inproc_child_authorizer = Some(Arc::new(move |child_ctx, spec| {
+        let child_store = child_ctx
+            .extensions
+            .get::<impromptu_store::AttachedStore>()
+            .map(|a| a.store.clone());
+        let child_w = StoreWireResult {
+            store: child_store,
+            effective_principal: Some(spec.principal.clone()),
+            resolved_role: spec.role.clone(),
+            ..StoreWireResult::default()
+        };
+        impromptu_services::wait_race::rebind_wait_tool(
+            child_ctx,
+            child_cfg_p.as_deref(),
+            child_w.store.as_ref(),
+            &spec.principal,
+        )?;
+        crate::wiring::wire_tool_access_with_cfg(
+            child_ctx,
+            &child_w,
+            &impromptu_services::GetInput::reject_headless(),
+            child_cfg_p.as_deref(),
+        )
+    }));
+    let spawn = Spawn::new(spawn_cfg);
+    let handle = spawn.handle();
+    if spawn_limits_enabled {
+        ctx.install(&limits)?;
+    }
+    if let Some(hp) =
+        impromptu_swarm::HostPlacement::from_config_path_for_role(cfg, w.resolved_role.as_deref())?
+    {
+        ctx.install(&hp)?;
+    }
+    ctx.install(&spawn)?;
+    ctx.extensions.insert(handle.clone());
+    impromptu_services::wait_race::register_wait_tool(ctx, cfg, Some(st), p)?;
+    let control_auth = build_control_authorizer(cfg, st.clone())?;
+    let mut td_cfg = impromptu_swarm::TaskDispatchConfig::from_config_path(cfg)?;
+    if is_lead && persistent && td_cfg.enabled && !td_cfg.auto_clear_circuit_on_upgrade {
+        let explicitly_disabled = cfg
+            .filter(|p| p.exists())
+            .and_then(|p| impromptu_host::config::try_load_config::<serde_json::Value>(p).ok())
+            .and_then(|root| {
+                root.get("swarm")
+                    .and_then(|s| s.get("task_dispatch"))
+                    .and_then(|t| t.get("auto_clear_circuit_on_upgrade"))
+                    .and_then(|v| v.as_bool())
+            })
+            == Some(false);
+        if !explicitly_disabled {
+            td_cfg.auto_clear_circuit_on_upgrade = true;
+        }
+    }
+    let mut wd_cfg = impromptu_swarm::CapacityWatchdogConfig::from_config_path(cfg)?;
+    let wd_explicit = impromptu_swarm::CapacityWatchdogConfig::explicit_enabled_from_config_path(cfg)?;
+    if td_cfg.enabled && wd_explicit != Some(false) {
+        wd_cfg.enabled = true;
+    }
+    let mut bridge = ActorBridge::new(ActorBridgeConfig {
+        store: st.clone(),
+        extra_stores,
+        spawn: handle,
+        default_model: w.resolved_model.clone().or_else(|| cli.model.clone()),
+        config_path: cfg.map(Path::to_path_buf),
+        store_socket: w.store_socket.clone(),
+        auth_scope: None,
+        store_secret: None,
+        human_sink: None,
+        poll_control_events: persistent,
+    })
+    .with_control_authorizer(control_auth);
+    if is_lead && persistent && wd_cfg.enabled {
+        bridge = bridge.with_watchdog(wd_cfg);
+    }
+    if is_lead && persistent && td_cfg.enabled {
+        bridge = bridge.with_task_dispatcher(td_cfg);
+    }
+    ctx.install(&bridge)?;
+    Ok(())
+}
+
+pub(crate) fn build_control_authorizer(
+    cfg: Option<&Path>,
+    auth_st: impromptu_store::Store,
+) -> Result<impromptu_swarm::ControlAuthorizer, String> {
+    let control_rbac = impromptu_services::Rbac::from_config_path(cfg)?;
+    Ok(Arc::new(move |ev| {
+        if !control_rbac.config.enabled {
+            return true;
+        }
+        let actor = ev.actor.trim();
+        if actor == impromptu_store::STORE_PRINCIPAL {
+            return true;
+        }
+        let tenancy = control_rbac
+            .config
+            .tenancy
+            .clone()
+            .unwrap_or_else(|| impromptu_services::TenancyMode::single_user("human:owner"));
+        let owner = match &tenancy {
+            impromptu_services::TenancyMode::SingleUser { owner } => owner.clone(),
+            impromptu_services::TenancyMode::MultiUser { owners, .. } => {
+                owners.iter().next().cloned().unwrap_or_else(|| "human:owner".into())
+            }
+        };
+        let acting = if actor.is_empty() || actor.eq_ignore_ascii_case("human") {
+            owner.clone()
+        } else if actor.starts_with("human:") || actor.starts_with("agent:") {
+            actor.to_string()
+        } else {
+            format!("agent:{actor}")
+        };
+        let initiating = if acting.starts_with("human:") {
+            acting.clone()
+        } else {
+            owner
+        };
+        let tctx =
+            impromptu_services::TrustedContext::for_turn(acting, initiating, None, false, tenancy);
+        impromptu_services::ScopedStoreGuard::new(&auth_st)
+            .check(
+                &tctx,
+                &impromptu_services::StoreOperation::ManageAgents,
+                auth_st.now_ms(),
+            )
+            .map(|d| d.is_allowed())
+            .unwrap_or(false)
+    }))
+}
+
+pub(crate) fn wire_net_client(
+    ctx: &mut Context,
+    cfg_path: Option<&Path>,
+    cli_bearer_token: Option<&str>,
+    event_router: &Arc<EventRouter>,
+) -> Result<(), String> {
+    let mut net_cfg = load_net_config_from_path(cfg_path)?;
+    if let Some(tok) = cli_bearer_token.map(str::trim).filter(|s| !s.is_empty()) {
+        net_cfg.outbound_bearer_token = Some(tok.to_string());
+    }
+    wire_client(ctx, &net_cfg, event_router, true);
+    Ok(())
+}

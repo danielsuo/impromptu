@@ -1,0 +1,84 @@
+[workspace]
+resolver = "2"
+members = [
+    "core",
+    "host",
+    "imp",
+    "imp/tests/common",
+    "eval",
+    "ui",
+    "ui/tmux",
+    "plugins/*",
+]
+
+[workspace.package]
+version = "0.4.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/danielsuo/impromptu"
+
+[workspace.dependencies]
+impromptu_core = { path = "core" }
+impromptu_host = { path = "host" }
+impromptu = { path = "imp" }
+agent_test_common = { path = "imp/tests/common" }
+impromptu_eval = { path = "eval" }
+impromptu_ui = { path = "ui" }
+impromptu_codemode = { path = "plugins/codemode" }
+impromptu_compaction = { path = "plugins/compaction" }
+impromptu_cron = { path = "plugins/cron" }
+impromptu_feedback = { path = "plugins/feedback" }
+impromptu_fs = { path = "plugins/fs" }
+impromptu_gemini = { path = "plugins/gemini" }
+impromptu_knowledge = { path = "plugins/knowledge" }
+impromptu_mcp = { path = "plugins/mcp" }
+impromptu_models = { path = "plugins/models" }
+impromptu_net = { path = "plugins/net" }
+impromptu_services = { path = "plugins/services" }
+impromptu_skills = { path = "plugins/skills" }
+impromptu_store = { path = "plugins/store" }
+impromptu_swarm = { path = "plugins/swarm" }
+impromptu_tape = { path = "plugins/tape" }
+impromptu_telemetry = { path = "plugins/telemetry" }
+impromptu_turn = { path = "plugins/turn" }
+impromptu_shell = { path = "plugins/shell" }
+impromptu_workspace = { path = "plugins/workspace" }
+
+arc-swap = "1"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.23"
+boa_engine = "0.21"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dirs = "7"
+flate2 = "1"
+globset = "0.4"
+grep-matcher = ">=0.1.7, <0.1.10"
+grep-regex = ">=0.1.13, <0.1.15"
+grep-searcher = ">=0.1.14, <0.1.18"
+hex = { version = "0.4", features = ["serde"] }
+ignore = "0.4"
+infer = "0.19"
+json5 = "0.4"
+nix = { version = "0.31", features = ["signal", "process", "fs", "user", "term", "poll"] }
+notify = "8"
+process-wrap = { version = "9.1.1", features = ["std", "process-group", "kill-on-drop"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+reqwest = { version = "0.13", features = ["json"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+sha2 = "0.10"
+shellexpand = "3"
+shlex = "2"
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+toml = "1"
+toml_edit = "0.25"
+walkdir = "2"

@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Nightly headless Chromium CDP smoke at 08:00 UTC.
+    - cron: '0 8 * * *'
+  workflow_dispatch:
+    inputs:
+      run_cdp:
+        description: 'Run headless Chromium CDP smoke job'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  audit:
+    name: Architecture & OSS Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run strict architecture & boundary doctor
+        run: ./verifiers/doctor.sh --strict
+
+      - name: Run OSS & secret hygiene audit
+        run: ./verifiers/pre_push_audit.sh --skip-tests
+
+  frontend:
+    name: Frontend TypeScript Strict Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Install pinned TypeScript compiler outside workspace
+        run: |
+          mkdir -p "${RUNNER_TEMP}/tsc"
+          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
+
+      - name: Typecheck TypeScript sources & verify dist/ freshness
+        run: |
+          TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc" ./ui/scripts/build_frontend.sh --check
+          git diff --exit-code -- ui/ plugins/
+
+  rust:
+    name: Rust Clippy, Build & Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace test suite & CLI contract checks
+        run: ./verifiers/test.sh
+
+  cdp-smoke:
+    name: Headless Chromium CDP Smoke
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_cdp)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Ensure python3-websockets & Chrome availability
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-websockets
+          python3 -c 'import websockets'
+          if [[ ! -x /usr/bin/google-chrome ]]; then
+            CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+            if [[ -n "${CHROME_BIN}" ]]; then
+              sudo ln -sf "${CHROME_BIN}" /usr/bin/google-chrome
+            fi
+          fi
+          /usr/bin/google-chrome --version
+
+      - name: Build store binary & run Chrome CDP UI smoke tests
+        run: |
+          cargo build -p impromptu_store --features sqlite --bin impromptu-store
+          cargo test -p impromptu_ui --test workspace_p3e_p4_test --test impromptu_ui_test -- --test-threads=2

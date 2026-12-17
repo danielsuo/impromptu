@@ -1,0 +1,838 @@
+//! Explicit user-facing [`ConversationMessage`] boundary and lightweight branch forking over [`Store`].
+
+use crate::edges::EVENT_KIND_MESSAGE;
+use impromptu_store::backend::{
+    canonical_caller_principal, next_node_id, opt_trimmed, validate_id, Caller, CommitError,
+    CommitOp, Edge, Handle, Node, NodeQuery, Precondition, StoreEvent, DEFAULT_HUMAN_PRINCIPAL,
+};
+use impromptu_store::{commit_fresh_numbered_result, Store, StoreError, TagPredicate};
+use impromptu_host::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const MESSAGE_TAG: &str = "message";
+pub const BRANCH_TAG: &str = "branch";
+pub const EDGE_KIND_FORKED_FROM: &str = "forked_from";
+pub const THREAD_FORKED_EVENT: &str = "thread.forked";
+const MAX_LINEAGE_DEPTH: usize = 256;
+
+fn de_null_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Option::<Vec<String>>::deserialize(d).map(Option::unwrap_or_default)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationMessage {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<String>,
+    pub version: u64,
+    pub created_at: i64,
+}
+
+impl ConversationMessage {
+    pub fn from_node(n: &Node) -> Option<Self> {
+        if n.deleted || !n.has_tag(MESSAGE_TAG) {
+            return None;
+        }
+        let body = n
+            .body
+            .get("body")
+            .or_else(|| n.body.get("text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?
+            .to_string();
+        let to = n
+            .body
+            .get("to")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| opt_trimmed(v.as_str()))
+            .collect();
+        let author = if n.owner == DEFAULT_HUMAN_PRINCIPAL {
+            "human".to_string()
+        } else {
+            n.owner.strip_prefix("agent:").unwrap_or(&n.owner).to_string()
+        };
+        Some(Self {
+            id: n.id.clone(),
+            author,
+            body,
+            thread_id: opt_trimmed(n.body["thread_id"].as_str()),
+            node_id: opt_trimmed(n.body["node_id"].as_str()),
+            to,
+            version: n.version,
+            created_at: n.updated_at,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplyReq {
+    pub body: String,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default, deserialize_with = "de_null_vec")]
+    pub to: Vec<String>,
+    #[serde(default)]
+    pub store: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReplyOutcome {
+    pub message: Node,
+    pub event: StoreEvent,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConversationQuery {
+    #[serde(default)]
+    pub store: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub to: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub include_ancestors: bool,
+    #[serde(default, skip_serializing_if = "TagPredicate::is_empty")]
+    pub tags: TagPredicate,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct BranchSummary {
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lessons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub abandoned_attempts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_questions: Vec<String>,
+}
+
+impl BranchSummary {
+    pub fn validate(self) -> Result<Self, StoreError> {
+        let summary = validate_optional_clean_text("summary", &self.summary)?;
+        let lessons = validate_clean_list("lessons", self.lessons)?;
+        let abandoned_attempts =
+            validate_clean_list("abandoned_attempts", self.abandoned_attempts)?;
+        let open_questions = validate_clean_list("open_questions", self.open_questions)?;
+        if summary.is_empty()
+            && lessons.is_empty()
+            && abandoned_attempts.is_empty()
+            && open_questions.is_empty()
+        {
+            return Err(StoreError::BadRequest(
+                "branch summary must include summary text or at least one structured entry".into(),
+            ));
+        }
+        Ok(Self {
+            summary,
+            lessons,
+            abandoned_attempts,
+            open_questions,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ForkReq {
+    pub parent_id: String,
+    #[serde(default)]
+    pub branch_anchor: Option<String>,
+    #[serde(default)]
+    pub branch_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub summary: Option<BranchSummary>,
+    #[serde(default, deserialize_with = "de_null_vec")]
+    pub wake_targets: Vec<String>,
+    #[serde(default)]
+    pub store: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForkOutcome {
+    pub branch: Node,
+    pub edge: Edge,
+    pub event: StoreEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BranchHop {
+    pub branch_id: String,
+    pub parent_id: String,
+    pub branch_anchor: String,
+    pub owner: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<BranchSummary>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BranchLineage {
+    pub branch_id: String,
+    pub root_id: String,
+    pub hops: Vec<BranchHop>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherited_summaries: Vec<BranchSummary>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BranchLineageQuery {
+    pub branch_id: String,
+    #[serde(default)]
+    pub store: Option<String>,
+}
+
+fn require_existing_node_full(
+    s: &Store,
+    field: &str,
+    kind: &str,
+    raw: Option<&str>,
+) -> Result<Option<Node>, StoreError> {
+    opt_trimmed(raw)
+        .map(|r| {
+            let id = validate_id(field, &r)
+                .map_err(StoreError::BadRequest)?
+                .to_string();
+            s.node_get(&id)
+                .map_err(StoreError::Internal)?
+                .ok_or_else(|| StoreError::NotFound(format!("{kind} '{id}' not found")))
+        })
+        .transpose()
+}
+
+pub(crate) fn require_existing_node(
+    s: &Store,
+    field: &str,
+    kind: &str,
+    raw: Option<&str>,
+) -> Result<Option<String>, StoreError> {
+    Ok(require_existing_node_full(s, field, kind, raw)?.map(|n| n.id))
+}
+
+fn validate_clean_text(field: &str, raw: &str) -> Result<String, StoreError> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err(StoreError::BadRequest(format!("{field} must not be empty")));
+    }
+    if t.chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(StoreError::BadRequest(format!(
+            "{field} must not contain control characters"
+        )));
+    }
+    Ok(t.into())
+}
+
+fn validate_optional_clean_text(field: &str, raw: &str) -> Result<String, StoreError> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Ok(String::new());
+    }
+    validate_clean_text(field, t)
+}
+
+fn validate_clean_list(field: &str, items: Vec<String>) -> Result<Vec<String>, StoreError> {
+    let mut out = Vec::new();
+    for item in items {
+        let t = item.trim();
+        if !t.is_empty() {
+            out.push(validate_clean_text(field, t)?);
+        }
+    }
+    Ok(out)
+}
+
+fn validate_message_body(raw: &str) -> Result<String, StoreError> {
+    validate_clean_text("body", raw)
+}
+
+fn parse_reply_handle(raw: &str) -> Result<Handle, StoreError> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err(StoreError::BadRequest("to handle must not be empty".into()));
+    }
+    if t == "human" {
+        return Err(StoreError::BadRequest(
+            "bare 'human' handle is invalid; expected 'human:<id>'".into(),
+        ));
+    }
+    if t.contains(':') {
+        return Handle::parse(t).map_err(StoreError::BadRequest);
+    }
+    Ok(Handle::Agent(
+        validate_id("to handle", t)
+            .map_err(StoreError::BadRequest)?
+            .into(),
+    ))
+}
+
+pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutcome, StoreError> {
+    let actor = canonical_caller_principal(&c.principal).map_err(StoreError::BadRequest)?;
+    let body = validate_message_body(&req.body)?;
+    let thread_node =
+        require_existing_node_full(s, "thread_id", "thread", req.thread_id.as_deref())?;
+    let thread_id = thread_node.as_ref().map(|n| n.id.clone());
+    let isolated_branch = thread_node
+        .as_ref()
+        .is_some_and(|n| n.has_tag(BRANCH_TAG) && n.body["isolated"].as_bool().unwrap_or(true));
+    let node_id = require_existing_node(s, "node_id", "node", req.node_id.as_deref())?;
+    let mut to_handles = Vec::new();
+    for raw in &req.to {
+        let h = parse_reply_handle(raw)?;
+        if !to_handles.contains(&h) {
+            to_handles.push(h);
+        }
+    }
+    let to_strs: Vec<String> = to_handles.iter().map(Handle::as_str).collect();
+    let msg_id = next_node_id(s.now_ms());
+    let mut node_body = json!({ "body": body });
+    if let Some(ref tid) = thread_id {
+        node_body["thread_id"] = json!(tid);
+    }
+    if let Some(ref nid) = node_id {
+        node_body["node_id"] = json!(nid);
+    }
+    if !to_strs.is_empty() {
+        node_body["to"] = json!(to_strs);
+    }
+    let mut ops = vec![CommitOp::PutNode {
+        id: Some(msg_id.clone()),
+        tags: vec![MESSAGE_TAG.into()],
+        owner: actor.clone(),
+        body: node_body,
+    }];
+    let mut edge_dsts = Vec::new();
+    for id in thread_id.iter().chain(node_id.iter()) {
+        let h = Handle::Node(id.clone());
+        if !edge_dsts.contains(&h) {
+            edge_dsts.push(h);
+        }
+    }
+    for h in &to_handles {
+        if !edge_dsts.contains(h) {
+            edge_dsts.push(h.clone());
+        }
+    }
+    for dst in &edge_dsts {
+        ops.push(CommitOp::PutEdge {
+            actor: actor.clone(),
+            src: msg_id.clone(),
+            dst: dst.clone(),
+            kind: None,
+        });
+    }
+    // Replies inside an isolated branch with no explicit `to` target only `node:<branch_id>` so
+    // parent/human watchers do not wake on private branch activity.
+    let ev_target = to_strs.first().cloned().unwrap_or_else(|| {
+        if isolated_branch {
+            if let Some(ref tid) = thread_id {
+                return Handle::Node(tid.clone()).as_str();
+            }
+        }
+        DEFAULT_HUMAN_PRINCIPAL.to_string()
+    });
+    let mut ev_handles = to_strs.clone();
+    for h in edge_dsts.iter().map(Handle::as_str) {
+        if !ev_handles.contains(&h) {
+            ev_handles.push(h);
+        }
+    }
+    let mut pl = json!({
+        "tags": [MESSAGE_TAG],
+        "message_id": msg_id,
+        "author": actor,
+        "body": body,
+    });
+    if let Some(ref tid) = thread_id {
+        pl["thread_id"] = json!(tid);
+    }
+    if let Some(ref nid) = node_id {
+        pl["node_id"] = json!(nid);
+    }
+    if !to_strs.is_empty() {
+        pl["to"] = json!(to_strs);
+    }
+    if !ev_handles.is_empty() {
+        pl["handles"] = json!(ev_handles);
+    }
+    ops.push(CommitOp::EmitEvent {
+        kind: EVENT_KIND_MESSAGE.into(),
+        actor: actor.clone(),
+        target: ev_target,
+        payload: pl,
+    });
+    let res = s
+        .commit_as(&Caller::new(actor), &[], &ops)
+        .map_err(|e| StoreError::Internal(e.to_string()))?;
+    Ok(ReplyOutcome {
+        message: res
+            .nodes
+            .into_iter()
+            .next()
+            .ok_or_else(|| StoreError::Internal("no message".into()))?,
+        event: res
+            .events
+            .into_iter()
+            .last()
+            .ok_or_else(|| StoreError::Internal("no event".into()))?,
+    })
+}
+
+fn node_counter(id: &str) -> u64 {
+    id.rsplit('-')
+        .next()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0)
+}
+
+fn msg_order_key(m: &ConversationMessage) -> (i64, u64, &str) {
+    (m.created_at, node_counter(&m.id), m.id.as_str())
+}
+
+fn node_order_key(n: &Node) -> (i64, u64, String) {
+    (n.updated_at, node_counter(&n.id), n.id.clone())
+}
+
+struct ForkOpsSpec<'a> {
+    actor: &'a str,
+    parent_id: &'a str,
+    branch_anchor: &'a str,
+    anchor_cutoff: Option<&'a (i64, u64, String)>,
+    anchor_cutoff_empty: bool,
+    title: Option<&'a str>,
+    summary: Option<&'a BranchSummary>,
+    wake_strs: &'a [String],
+}
+
+fn build_fork_ops(bid: &str, spec: &ForkOpsSpec<'_>) -> Vec<CommitOp> {
+    let mut body = json!({
+        "parent_id": spec.parent_id,
+        "branch_anchor": spec.branch_anchor,
+        "isolated": true,
+    });
+    if let Some((at, cnt, id)) = spec.anchor_cutoff {
+        body["anchor_cutoff_at"] = json!(at);
+        body["anchor_cutoff_counter"] = json!(cnt);
+        body["anchor_cutoff_id"] = json!(id);
+    } else if spec.anchor_cutoff_empty {
+        body["anchor_cutoff_empty"] = json!(true);
+    }
+    if let Some(t) = spec.title {
+        body["title"] = json!(t);
+    }
+    if let Some(sum) = spec.summary {
+        body["summary"] = json!(sum);
+    }
+    if !spec.wake_strs.is_empty() {
+        body["wake_targets"] = json!(spec.wake_strs);
+    }
+
+    let branch_handle = Handle::Node(bid.to_string()).as_str();
+    let mut ev_handles = vec![branch_handle.clone()];
+    for h in spec.wake_strs {
+        if !ev_handles.contains(h) {
+            ev_handles.push(h.clone());
+        }
+    }
+    let ev_target = spec.wake_strs.first().cloned().unwrap_or(branch_handle);
+    // Keep `parent_id` and `node_id` out of event wake handles so parent watchers stay isolated.
+    let mut pl = json!({
+        "kind": THREAD_FORKED_EVENT,
+        "branch_id": bid,
+        "parent_id": spec.parent_id,
+        "branch_anchor": spec.branch_anchor,
+        "isolated": true,
+        "handles": ev_handles,
+    });
+    if let Some(t) = spec.title {
+        pl["title"] = json!(t);
+    }
+    if let Some(sum) = spec.summary {
+        pl["summary"] = json!(sum);
+    }
+
+    vec![
+        CommitOp::PutNode {
+            id: Some(bid.to_string()),
+            tags: vec![BRANCH_TAG.into()],
+            owner: spec.actor.to_string(),
+            body,
+        },
+        CommitOp::PutEdge {
+            actor: spec.actor.to_string(),
+            src: bid.to_string(),
+            dst: Handle::Node(spec.parent_id.to_string()),
+            kind: Some(EDGE_KIND_FORKED_FROM.into()),
+        },
+        CommitOp::EmitEvent {
+            kind: THREAD_FORKED_EVENT.into(),
+            actor: spec.actor.to_string(),
+            target: ev_target,
+            payload: pl,
+        },
+    ]
+}
+
+pub fn fork_node(
+    s: &Store,
+    c: &Caller,
+    parent_id: &str,
+    branch_anchor: Option<&str>,
+    summary: Option<BranchSummary>,
+) -> Result<ForkOutcome, StoreError> {
+    fork_conversation(
+        s,
+        c,
+        ForkReq {
+            parent_id: parent_id.to_string(),
+            branch_anchor: branch_anchor.map(str::to_string),
+            summary,
+            ..Default::default()
+        },
+    )
+}
+
+/// Creates a lightweight branch node + directed `forked_from` edge pointing to `parent_id`
+/// with zero message duplication and strictly isolated wake handles.
+pub fn fork_conversation(s: &Store, c: &Caller, req: ForkReq) -> Result<ForkOutcome, StoreError> {
+    s.isolate_edge_kind(EDGE_KIND_FORKED_FROM);
+    let actor = canonical_caller_principal(&c.principal).map_err(StoreError::BadRequest)?;
+    let parent_id = require_existing_node(s, "parent_id", "parent node", Some(&req.parent_id))?
+        .ok_or_else(|| StoreError::BadRequest("parent_id must not be empty".into()))?;
+    let anchor_node = require_existing_node_full(
+        s,
+        "branch_anchor",
+        "branch anchor",
+        req.branch_anchor.as_deref(),
+    )?;
+    if let Some(ref an) = anchor_node {
+        if an.id != parent_id && an.has_tag(MESSAGE_TAG) {
+            let anchor_tid = opt_trimmed(an.body["thread_id"].as_str());
+            if anchor_tid.as_deref() != Some(parent_id.as_str()) {
+                return Err(StoreError::BadRequest(format!(
+                    "branch_anchor '{}' does not belong to parent_id '{parent_id}'",
+                    an.id
+                )));
+            }
+        }
+    }
+    let branch_anchor = anchor_node
+        .as_ref()
+        .map_or_else(|| parent_id.clone(), |n| n.id.clone());
+    let title = opt_trimmed(req.title.as_deref())
+        .map(|t| validate_clean_text("title", &t))
+        .transpose()?;
+    let summary = req.summary.map(BranchSummary::validate).transpose()?;
+
+    let mut wake_handles = Vec::new();
+    for raw in &req.wake_targets {
+        let h = parse_reply_handle(raw)?;
+        if !wake_handles.contains(&h) {
+            wake_handles.push(h);
+        }
+    }
+    let wake_strs: Vec<String> = wake_handles.iter().map(Handle::as_str).collect();
+
+    // Snapshot the immutable parent cutoff order key at fork time so later anchor edits/deletions
+    // never widen or drop ancestor history.
+    let anchor_cutoff = if let Some(an) = anchor_node.as_ref().filter(|n| n.id != parent_id) {
+        Some(node_order_key(an))
+    } else {
+        query_conversation(
+            s,
+            ConversationQuery {
+                thread_id: Some(parent_id.clone()),
+                limit: Some(500),
+                ..Default::default()
+            },
+        )?
+        .into_iter()
+        .last()
+        .map(|m| (m.created_at, node_counter(&m.id), m.id))
+    };
+
+    let spec = ForkOpsSpec {
+        actor: &actor,
+        parent_id: &parent_id,
+        branch_anchor: &branch_anchor,
+        anchor_cutoff: anchor_cutoff.as_ref(),
+        anchor_cutoff_empty: anchor_cutoff.is_none(),
+        title: title.as_deref(),
+        summary: summary.as_ref(),
+        wake_strs: &wake_strs,
+    };
+
+    let res = if let Some(raw_bid) = opt_trimmed(req.branch_id.as_deref()) {
+        let bid = validate_id("branch_id", &raw_bid)
+            .map_err(StoreError::BadRequest)?
+            .to_string();
+        let ops = build_fork_ops(&bid, &spec);
+        match s.commit_as(
+            &Caller::new(actor),
+            &[Precondition::NodeVersion {
+                id: bid.clone(),
+                expected: 0,
+            }],
+            &ops,
+        ) {
+            Ok(res) => res,
+            Err(CommitError::PreconditionFailed(_)) => {
+                return Err(StoreError::BadRequest(format!(
+                    "branch '{bid}' already exists"
+                )));
+            }
+            Err(err) => return Err(StoreError::Internal(err.to_string())),
+        }
+    } else {
+        let existing = s
+            .node_query(NodeQuery {
+                tags: vec![BRANCH_TAG.into()],
+                limit: Some(500),
+                ..Default::default()
+            })
+            .map_err(StoreError::Internal)?;
+        let (_, res) =
+            commit_fresh_numbered_result(s, Some(&actor), "branch_", &existing, |bid| {
+                build_fork_ops(bid, &spec)
+            })
+            .map_err(StoreError::Internal)?;
+        res
+    };
+
+    Ok(ForkOutcome {
+        branch: res
+            .nodes
+            .into_iter()
+            .next()
+            .ok_or_else(|| StoreError::Internal("no branch node".into()))?,
+        edge: res
+            .edges
+            .into_iter()
+            .next()
+            .ok_or_else(|| StoreError::Internal("no forked_from edge".into()))?,
+        event: res
+            .events
+            .into_iter()
+            .last()
+            .ok_or_else(|| StoreError::Internal("no thread.forked event".into()))?,
+    })
+}
+
+fn parse_branch_summary_from_body(body: &Value) -> Option<BranchSummary> {
+    let val = body.get("summary").filter(|v| !v.is_null())?;
+    serde_json::from_value::<BranchSummary>(val.clone()).ok()
+}
+
+pub fn branch_lineage(s: &Store, branch_id: &str) -> Result<BranchLineage, StoreError> {
+    let start_id = validate_id("branch_id", branch_id)
+        .map_err(StoreError::BadRequest)?
+        .to_string();
+    let mut visited = BTreeSet::new();
+    let mut cur = start_id.clone();
+    let mut hops = Vec::new();
+
+    for _ in 0..MAX_LINEAGE_DEPTH {
+        if !visited.insert(cur.clone()) {
+            return Err(StoreError::Internal(format!(
+                "cycle detected in branch lineage at '{cur}'"
+            )));
+        }
+        let node = s
+            .node_get(&cur)
+            .map_err(StoreError::Internal)?
+            .ok_or_else(|| StoreError::NotFound(format!("branch '{cur}' not found")))?;
+        let edges = s
+            .edge_list_kind(Some(&cur), None, Some(EDGE_KIND_FORKED_FROM))
+            .map_err(StoreError::Internal)?;
+        let edge_parent = edges.into_iter().find_map(|e| match Handle::parse(&e.dst) {
+            Ok(Handle::Node(pid)) => Some(pid),
+            _ => None,
+        });
+        let parent_id = edge_parent.or_else(|| opt_trimmed(node.body["parent_id"].as_str()));
+        let Some(pid) = parent_id else {
+            break;
+        };
+        let branch_anchor =
+            opt_trimmed(node.body["branch_anchor"].as_str()).unwrap_or_else(|| pid.clone());
+        hops.push(BranchHop {
+            branch_id: cur.clone(),
+            parent_id: pid.clone(),
+            branch_anchor,
+            owner: node.owner,
+            title: opt_trimmed(node.body["title"].as_str()),
+            summary: parse_branch_summary_from_body(&node.body),
+            created_at: node.updated_at,
+        });
+        cur = pid;
+    }
+
+    if hops.len() >= MAX_LINEAGE_DEPTH {
+        return Err(StoreError::Internal(format!(
+            "branch lineage exceeded maximum depth ({MAX_LINEAGE_DEPTH})"
+        )));
+    }
+    hops.reverse();
+    let inherited_summaries = hops.iter().filter_map(|h| h.summary.clone()).collect();
+    Ok(BranchLineage {
+        branch_id: start_id,
+        root_id: cur,
+        hops,
+        inherited_summaries,
+    })
+}
+
+fn hop_parent_cutoff(s: &Store, hop: &BranchHop) -> Result<Option<(i64, u64, String)>, StoreError> {
+    let Some(bnode) = s.node_get(&hop.branch_id).map_err(StoreError::Internal)? else {
+        return Ok(None);
+    };
+    if bnode.body["anchor_cutoff_empty"].as_bool() == Some(true) {
+        return Ok(None);
+    }
+    if let (Some(at), Some(cnt), Some(id)) = (
+        bnode.body["anchor_cutoff_at"].as_i64(),
+        bnode.body["anchor_cutoff_counter"].as_u64(),
+        opt_trimmed(bnode.body["anchor_cutoff_id"].as_str()),
+    ) {
+        return Ok(Some((at, cnt, id)));
+    }
+    if hop.branch_anchor != hop.parent_id {
+        if let Some(anchor) = s
+            .node_get(&hop.branch_anchor)
+            .map_err(StoreError::Internal)?
+        {
+            return Ok(Some(node_order_key(&anchor)));
+        }
+    }
+    if let Some(cutoff_msg_id) = opt_trimmed(bnode.body["anchor_cutoff_msg"].as_str()) {
+        if let Some(mnode) = s.node_get(&cutoff_msg_id).map_err(StoreError::Internal)? {
+            return Ok(Some(node_order_key(&mnode)));
+        }
+        return Ok(None);
+    }
+    Ok(None)
+}
+
+/// Projects [`ConversationMessage`] rows from `"message"`-tagged nodes, filtering on `Node.tags`.
+pub fn query_conversation(
+    s: &Store,
+    filter: ConversationQuery,
+) -> Result<Vec<ConversationMessage>, StoreError> {
+    let tid = opt_trimmed(filter.thread_id.as_deref())
+        .map(|r| validate_id("thread_id", &r).map(str::to_string))
+        .transpose()
+        .map_err(StoreError::BadRequest)?;
+    let nid = opt_trimmed(filter.node_id.as_deref())
+        .map(|r| validate_id("node_id", &r).map(str::to_string))
+        .transpose()
+        .map_err(StoreError::BadRequest)?;
+    let to = opt_trimmed(filter.to.as_deref())
+        .map(|r| parse_reply_handle(&r).map(|h| h.as_str()))
+        .transpose()?;
+    let author_filter = opt_trimmed(filter.author.as_deref());
+    let lim = filter.limit.unwrap_or(100).clamp(1, 500);
+
+    let mut allowed_threads: BTreeMap<String, Option<(i64, u64, String)>> = BTreeMap::new();
+    if let Some(ref t) = tid {
+        allowed_threads.insert(t.clone(), None);
+        if filter.include_ancestors {
+            match branch_lineage(s, t) {
+                Ok(lineage) => {
+                    for hop in &lineage.hops {
+                        let cutoff = hop_parent_cutoff(s, hop)?;
+                        if let Some(c) = cutoff {
+                            allowed_threads
+                                .entry(hop.parent_id.clone())
+                                .and_modify(|prev| {
+                                    if prev.as_ref().is_none_or(|p| c < *p) {
+                                        *prev = Some(c.clone());
+                                    }
+                                })
+                                .or_insert(Some(c));
+                        }
+                    }
+                }
+                Err(StoreError::NotFound(_)) => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    let mut query_tags = vec![MESSAGE_TAG.to_string()];
+    query_tags.extend(filter.tags.all.iter().cloned());
+    let nodes = s
+        .node_query(NodeQuery {
+            owner: author_filter,
+            tags: query_tags,
+            any_tags: filter.tags.any.clone(),
+            exclude_tags: filter.tags.none.clone(),
+            limit: Some(500),
+        })
+        .map_err(StoreError::Internal)?;
+
+    let mut msgs: Vec<ConversationMessage> = Vec::new();
+    for node in &nodes {
+        if !filter.tags.is_empty() && !filter.tags.matches(&node.tags) {
+            continue;
+        }
+        let Some(m) = ConversationMessage::from_node(node) else {
+            continue;
+        };
+        let thread_ok = if allowed_threads.is_empty() {
+            true
+        } else if let Some(mtid) = m.thread_id.as_deref() {
+            match allowed_threads.get(mtid) {
+                None => false,
+                Some(None) => true,
+                Some(Some(cutoff)) => {
+                    let mk = msg_order_key(&m);
+                    (mk.0, mk.1, mk.2) <= (cutoff.0, cutoff.1, cutoff.2.as_str())
+                }
+            }
+        } else {
+            false
+        };
+        if !thread_ok {
+            continue;
+        }
+        if nid
+            .as_ref()
+            .is_some_and(|n| m.node_id.as_deref() != Some(n.as_str()))
+        {
+            continue;
+        }
+        if to.as_ref().is_some_and(|h| !m.to.iter().any(|x| x == h)) {
+            continue;
+        }
+        msgs.push(m);
+    }
+    msgs.sort_by(|a, b| msg_order_key(a).cmp(&msg_order_key(b)));
+    msgs.truncate(lim);
+    Ok(msgs)
+}

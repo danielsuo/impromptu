@@ -1,0 +1,293 @@
+name = "cron"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["impromptu-cron"]
+handshake = true
+handshake_timeout_ms = 5000
+consumes = ["cron.signal"]
+emit_schemes = ["cron"]
+lifecycle_emits = ["cron.tick", "cron._fire", "cron.signal"]
+
+[[callbacks]]
+pattern = "turn.start"
+mode = "blocking"
+state = "own"
+
+[[callbacks]]
+pattern = "cron._fire"
+mode = "blocking"
+state = "own"
+
+[[callbacks]]
+pattern = "cron.signal"
+mode = "observe"
+state = "none"
+
+
+[capabilities]
+allow = ["events.blocking", "events.observe", "events.emit", "tools"]
+emit_allow = ["cron._fire"]
+
+[[tools]]
+name = "cron_trigger_upsert"
+description = "Create or update a Store-backed cron trigger or per-tenant Source listener at runtime."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+title = "TriggerUpsertReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.name]
+type = "string"
+default = ""
+
+[tools.parameters.properties.source_kind]
+type = ["string", "null"]
+enum = ["schedule", "webhook", "queue", "websocket", "mail", "cdc", "signal"]
+
+[tools.parameters.properties.source_config]
+type = "object"
+additionalProperties = true
+default = {}
+
+[tools.parameters.properties.status]
+type = ["string", "null"]
+enum = ["active", "paused"]
+
+[tools.parameters.properties.every_secs]
+type = "integer"
+format = "uint64"
+minimum = 0
+default = 0
+
+[tools.parameters.properties.cron]
+type = ["string", "null"]
+
+[tools.parameters.properties.prompt]
+type = ["string", "null"]
+
+[tools.parameters.properties.cmd]
+type = ["string", "null"]
+
+[tools.parameters.properties.max_ticks]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+
+[tools.parameters.properties.filter]
+type = ["object", "null"]
+
+[tools.parameters.properties.filter.properties]
+
+[tools.parameters.properties.filter.properties.non_empty]
+type = ["boolean", "null"]
+
+[tools.parameters.properties.filter.properties.equals]
+type = ["string", "null"]
+
+[tools.parameters.properties.filter.properties.contains]
+type = "array"
+default = []
+
+[tools.parameters.properties.filter.properties.contains.items]
+type = "string"
+
+[tools.parameters.properties.filter.properties.all_contains]
+type = "array"
+default = []
+
+[tools.parameters.properties.filter.properties.all_contains.items]
+type = "string"
+
+[tools.parameters.properties.filter.properties.not_contains]
+type = "array"
+default = []
+
+[tools.parameters.properties.filter.properties.not_contains.items]
+type = "string"
+
+[tools.parameters.properties.filter.properties.min_lines]
+type = ["integer", "null"]
+format = "uint"
+minimum = 0
+
+[tools.parameters.properties.filter.properties.json_fields]
+type = "object"
+additionalProperties = true
+default = {}
+
+[tools.parameters.properties.dedup_key]
+type = ["string", "null"]
+
+[tools.parameters.properties.digest_window_ms]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+
+[tools.parameters.properties.max_digest_items]
+type = ["integer", "null"]
+format = "uint"
+minimum = 1
+
+[tools.parameters.properties.max_digest_bytes]
+type = ["integer", "null"]
+format = "uint"
+minimum = 1
+
+[tools.parameters.properties.signal_only]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.presence_aware]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.urgent]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.idle_backoff_multiplier]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+
+[tools.parameters.properties.max_idle_backoff_secs]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+
+[tools.parameters.properties.stale_presence_ms]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+
+[tools.parameters.properties.auto_title]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "cron_trigger_pause"
+description = "Pause an active Store-backed cron trigger or per-tenant listener without restarting."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+title = "TriggerKeyReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.name]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "cron_trigger_resume"
+description = "Resume a paused Store-backed cron trigger or per-tenant listener at runtime."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+title = "TriggerKeyReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.name]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "cron_trigger_delete"
+description = "Delete a Store-backed cron trigger or per-tenant listener node."
+door = "one_way"
+
+[tools.parameters]
+type = "object"
+title = "TriggerDeleteReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.name]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "cron_trigger_get"
+description = "Fetch a Store-backed cron trigger or per-tenant listener by ID or (tenant_id, name)."
+door = "read"
+
+[tools.parameters]
+type = "object"
+title = "TriggerGetReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.name]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[[tools]]
+name = "cron_trigger_list"
+description = "List Store-backed cron triggers and per-tenant listeners with optional filters."
+door = "read"
+
+[tools.parameters]
+type = "object"
+title = "TriggerListReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.tenant_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.source_kind]
+type = ["string", "null"]
+enum = ["schedule", "webhook", "queue", "websocket", "mail", "cdc", "signal"]
+
+[tools.parameters.properties.status]
+type = ["string", "null"]
+enum = ["active", "paused"]

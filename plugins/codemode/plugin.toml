@@ -1,0 +1,112 @@
+name = "codemode"
+version = "0.1.0"
+rpc_version = 1
+description = "Opt-in Code Mode plugin providing progressive tool_search and sandboxed JavaScript tool_execute for single-turn multi-tool composition."
+default_enabled = false
+cmd = ["impromptu-codemode"]
+handshake = true
+handshake_timeout_ms = 5000
+
+[capabilities]
+allow = ["tools", "tools.invoke"]
+allow_in_subagent = true
+
+[config_schema]
+type = "object"
+additionalProperties = false
+
+[config_schema.properties]
+timeout_ms = { type = "integer", minimum = 1, maximum = 60000, default = 10000, description = "Maximum wall-clock execution time per tool_execute call in milliseconds." }
+max_calls = { type = "integer", minimum = 1, maximum = 100, default = 32, description = "Maximum call(tool_name, args) invocations per tool_execute run." }
+max_searches = { type = "integer", minimum = 1, maximum = 100, default = 32, description = "Maximum search(filter?) invocations per tool_execute run." }
+max_loop_iterations = { type = "integer", minimum = 1, maximum = 5000000, default = 50000, description = "Maximum loop iterations per JS call frame." }
+max_recursion_depth = { type = "integer", minimum = 1, maximum = 512, default = 64, description = "Maximum JS call-stack recursion depth." }
+max_stack_size = { type = "integer", minimum = 64, maximum = 65536, default = 4096, description = "Maximum JS VM operand stack size." }
+max_memory_bytes = { type = "integer", minimum = 65536, maximum = 67108864, default = 16777216, description = "Memory budget in bytes for buffers, bounded string/array growth builtins, and cumulative host-bridge payloads." }
+max_output_bytes = { type = "integer", minimum = 256, maximum = 65536, default = 16384, description = "Maximum UTF-8 byte length of the JSON response returned to the model context." }
+max_code_bytes = { type = "integer", minimum = 1, maximum = 262144, default = 65536, description = "Maximum UTF-8 byte length of an input tool_execute script." }
+
+[[tools]]
+name = "tool_search"
+description = "Search and filter active authorized session tools by keyword, glob, door level, tags, parameter name, or a bounded read-only JS predicate over `tool` ({name, description, door, tags, plugin, parameters})."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.query]
+type = ["string", "null"]
+
+[tools.parameters.properties.name_pattern]
+type = ["string", "null"]
+
+[tools.parameters.properties.names]
+type = ["array", "null"]
+items = { type = "string" }
+
+[tools.parameters.properties.doors]
+type = ["array", "null"]
+items = { type = "string", enum = ["read", "two_way", "one_way"] }
+
+[tools.parameters.properties.max_door]
+anyOf = [
+  { type = "string", enum = ["read", "two_way", "one_way"] },
+  { type = "null" },
+]
+
+[tools.parameters.properties.tags]
+type = ["array", "null"]
+items = { type = "string" }
+
+[tools.parameters.properties.any_tags]
+type = ["array", "null"]
+items = { type = "string" }
+
+[tools.parameters.properties.has_param]
+type = ["string", "null"]
+
+[tools.parameters.properties.predicate]
+type = ["string", "null"]
+
+[tools.parameters.properties.include_schema]
+type = "boolean"
+default = true
+
+[tools.parameters.properties.limit]
+type = ["integer", "null"]
+minimum = 1
+maximum = 100
+
+[tools.parameters.properties.offset]
+type = "integer"
+minimum = 0
+default = 0
+
+[[tools]]
+name = "tool_execute"
+description = "Execute a bounded, sandboxed JavaScript snippet with zero filesystem, network, or ambient host access. Exposes only synchronous `search(filter?)` and `call(tool_name, args?)` bindings routed through the normal tool bus (RBAC, door gating, blocking hooks, and audit trace). `call()` returns parsed JSON when a tool outputs valid JSON, or the raw string otherwise. Recursive calls to `tool_execute` (and `tool_search`) are rejected."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["code"]
+
+[tools.parameters.properties.code]
+type = "string"
+
+[tools.parameters.properties.timeout_ms]
+type = ["integer", "null"]
+minimum = 1
+maximum = 60000
+
+[tools.parameters.properties.max_calls]
+type = ["integer", "null"]
+minimum = 1
+maximum = 100
+
+[tools.parameters.properties.max_output_bytes]
+type = ["integer", "null"]
+minimum = 256
+maximum = 65536

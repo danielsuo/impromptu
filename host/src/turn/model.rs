@@ -1,0 +1,179 @@
+use async_trait::async_trait;
+pub use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelReply {
+    pub thought: String,
+    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    pub calls: Vec<ToolCall>,
+    pub ms: u64,
+    pub ttft_ms: Option<u64>,
+    #[serde(flatten, default, skip_serializing_if = "Map::is_empty")]
+    pub meta: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolResult {
+    pub id: String,
+    pub name: String,
+    pub output: Result<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Part {
+    Text { text: String },
+    InlineData { mime_type: String, data_base64: String },
+    FileUri { mime_type: String, uri: String },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Message {
+    pub role: String,
+    pub content: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub thought: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<ToolCall>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<ToolResult>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
+}
+
+impl Message {
+    pub fn user(c: impl Into<String>) -> Self {
+        Self { role: "user".into(), content: c.into(), ..Default::default() }
+    }
+
+    pub fn assistant(c: impl Into<String>) -> Self {
+        Self { role: "model".into(), content: c.into(), ..Default::default() }
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        let m = model.into();
+        let trimmed = m.trim();
+        self.model = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", content = "text", rename_all = "snake_case")]
+pub enum StreamChunk {
+    Thought(String),
+    Text(String),
+}
+
+pub type ChunkSink<'a> = &'a mut (dyn FnMut(StreamChunk) + Send);
+
+#[async_trait]
+pub trait Model: Send + Sync {
+    async fn complete(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, String>;
+
+    /// Cancellable variant of [`Model::complete`]; defaults to racing `complete` against `cancel`.
+    async fn complete_cancellable(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        cancel: CancellationToken,
+        on_chunk: ChunkSink<'_>,
+    ) -> Result<ModelReply, String> {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err("cancelled".into()),
+            res = self.complete(messages, tools, on_chunk) => res,
+        }
+    }
+
+    /// Optional canonical identifier of the currently active model served by this handle.
+    fn model_id(&self) -> Option<String> {
+        None
+    }
+
+    /// Optional shared mutable active-model slot bound to this model handle so [`TurnForkHook`]
+    /// can bind a forked child's `ActiveModelSlot` extension to the exact same slot inside the
+    /// forked [`Model`].
+    fn active_model_slot(&self) -> Option<crate::plugin::ActiveModelSlot> {
+        None
+    }
+
+    fn fork(&self) -> Option<Arc<dyn Model>> {
+        None
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+}
+
+pub fn schema_for<T: JsonSchema>() -> Value {
+    let mut s = schemars::generate::SchemaSettings::draft07();
+    (s.meta_schema, s.inline_subschemas) = (None, true);
+    s.into_generator().into_root_schema_for::<T>().to_value()
+}
+
+/// Action reversibility class for tool governance and UI confirmation gates.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DoorClass {
+    Read,
+    #[default]
+    TwoWay,
+    OneWay,
+}
+
+impl DoorClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::TwoWay => "two_way",
+            Self::OneWay => "one_way",
+        }
+    }
+}

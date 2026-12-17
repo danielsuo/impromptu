@@ -1,0 +1,115 @@
+[package]
+name = "impromptu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[features]
+default = ["ui"]
+ui = ["dep:impromptu_ui"]
+
+[[bin]]
+name = "imp"
+path = "src/bin/imp.rs"
+required-features = ["ui"]
+
+[[test]]
+name = "architecture_test"
+path = "tests/architecture_test.rs"
+
+[[test]]
+name = "cli_test"
+path = "tests/cli_test.rs"
+
+[[test]]
+name = "cli_plugin_test"
+path = "tests/cli_plugin_test.rs"
+
+[[test]]
+name = "cli_ui_test"
+path = "tests/cli_ui_test.rs"
+
+[[test]]
+name = "headless_io_test"
+path = "tests/headless_test.rs"
+
+[[test]]
+name = "services_test"
+path = "tests/services_test.rs"
+
+[[test]]
+name = "store_skills_test"
+path = "tests/store_skills_test.rs"
+
+[[test]]
+name = "parallel_litmus_test"
+path = "tests/parallel_litmus_test.rs"
+
+[[test]]
+name = "inspect_cli_test"
+path = "tests/inspect_cli_test.rs"
+
+[[test]]
+name = "plugin_disable_modularity_test"
+path = "tests/plugin_disable_modularity_test.rs"
+
+[[test]]
+name = "knowledge_e2e_test"
+path = "tests/knowledge_e2e_test.rs"
+
+[[test]]
+name = "feedback_e2e_test"
+path = "tests/feedback_e2e_test.rs"
+
+[[test]]
+name = "inproc_builtins_test"
+path = "tests/inproc_builtins_test.rs"
+
+[dependencies]
+async-trait.workspace = true
+clap.workspace = true
+dirs.workspace = true
+flate2.workspace = true
+hex.workspace = true
+impromptu_compaction.workspace = true
+impromptu_core.workspace = true
+impromptu_cron.workspace = true
+impromptu_feedback.workspace = true
+impromptu_fs.workspace = true
+impromptu_gemini.workspace = true
+impromptu_host.workspace = true
+impromptu_knowledge.workspace = true
+impromptu_mcp.workspace = true
+impromptu_models.workspace = true
+impromptu_net.workspace = true
+impromptu_services.workspace = true
+impromptu_shell.workspace = true
+impromptu_skills.workspace = true
+impromptu_store = { workspace = true, features = ["sqlite"] }
+impromptu_swarm = { workspace = true, features = ["store"] }
+impromptu_tape.workspace = true
+impromptu_telemetry.workspace = true
+impromptu_turn.workspace = true
+impromptu_ui = { workspace = true, optional = true }
+impromptu_workspace.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+
+[dev-dependencies]
+agent_test_common.workspace = true
+impromptu_feedback.workspace = true
+impromptu_knowledge.workspace = true
+impromptu_skills.workspace = true
+impromptu_ui.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(split_store_sqlite)'] }

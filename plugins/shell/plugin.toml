@@ -1,0 +1,128 @@
+name = "shell"
+version = "0.1.0"
+rpc_version = 1
+description = "Local shell capability (run_shell_command, shell_dry_run) with default-on SafeShell and LoopBreaker policies."
+cmd = ["impromptu-shell"]
+handshake = true
+handshake_timeout_ms = 5000
+consumes = ["turn.start", "turn.done", "step.start", "tool.call", "tool.done"]
+emits = ["loop_breaker.escalate"]
+lifecycle_emits = ["loop_breaker.escalate"]
+
+[[groups]]
+name = "shell"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+tools = ["run_shell_command", "shell_dry_run"]
+
+[[groups]]
+name = "safe_shell"
+scope = "agent"
+kind = "policy"
+default_enabled = true
+requires = ["shell"]
+on = ["tool.call"]
+emits = []
+
+[[groups]]
+name = "loop_breaker"
+scope = "agent"
+kind = "policy"
+default_enabled = true
+requires = ["shell"]
+on = ["tool.call", "tool.done", "step.start", "turn.start", "turn.done"]
+emits = ["loop_breaker.escalate"]
+lifecycle_emits = ["loop_breaker.escalate"]
+state_reads = ["shell.loop_breaker"]
+state_writes = ["shell.loop_breaker"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+max_streak = { type = "integer", minimum = 1, default = 3, description = "Consecutive identical failing commands before tripping the breaker." }
+shell_tool_name = { type = "string", default = "run_shell_command", description = "Shell tool name monitored by the breaker." }
+emit_target = { type = "string", description = "Optional escalation actor handle." }
+emit_kind = { type = "string", default = "loop_breaker.escalate", description = "Escalation event topic emitted on trip." }
+agent_id = { type = "string", description = "Optional agent identifier stamped on escalation events." }
+
+[[callbacks]]
+pattern = "turn.start"
+mode = "blocking"
+priority = 20
+state = "none"
+
+[[callbacks]]
+pattern = "turn.done"
+mode = "blocking"
+priority = 20
+state = "none"
+
+[[callbacks]]
+pattern = "step.start"
+mode = "blocking"
+priority = 20
+state = "none"
+
+[[callbacks]]
+pattern = "tool.call"
+mode = "blocking"
+priority = 20
+state = "none"
+
+[[callbacks]]
+pattern = "tool.done"
+mode = "blocking"
+priority = 20
+state = "none"
+
+
+[capabilities]
+allow = ["tools", "events.blocking", "events.observe", "events.emit"]
+emit_allow = ["loop_breaker.escalate"]
+allow_in_subagent = true
+
+[[tools]]
+name = "run_shell_command"
+description = "Execute a shell command via bash -c."
+timeout_ms = 1800000
+door = "one_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["command"]
+title = "BashArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.command]
+type = "string"
+minLength = 1
+description = "The shell command to execute"
+
+[tools.parameters.properties.timeout_seconds]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 1
+description = "Maximum run time in seconds (default 30)"
+
+[[tools]]
+name = "shell_dry_run"
+description = "Dry-run shell guards, workspace jail, and sandbox capability checks without executing."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["command"]
+title = "DryRunArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.command]
+type = "string"
+minLength = 1
+description = "The shell command to dry-run check without spawning or mutating files"

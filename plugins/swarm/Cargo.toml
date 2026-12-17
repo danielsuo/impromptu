@@ -1,0 +1,101 @@
+[package]
+name = "impromptu_swarm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[features]
+default = []
+store = ["dep:impromptu_store", "dep:pulldown-cmark"]
+
+[[bin]]
+name = "impromptu-swarm"
+path = "src/bin/impromptu_swarm.rs"
+required-features = ["store"]
+
+[[test]]
+name = "spawn_store_free_test"
+path = "tests/spawn_store_free_test.rs"
+
+[[test]]
+name = "host_placement_test"
+path = "tests/host_placement_test.rs"
+
+[[test]]
+name = "rules_test"
+path = "tests/rules_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "channel_policy_test"
+path = "tests/channel_policy_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "goal_sync_test"
+path = "tests/goal_sync_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "wake_router_test"
+path = "tests/wake_router_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "oop_parity_test"
+path = "tests/oop_parity_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "supervisor_test"
+path = "tests/supervisor_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "lifecycle_test"
+path = "tests/lifecycle_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "node_watch_test"
+path = "tests/node_watch_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "task_dispatch_test"
+path = "tests/task_dispatch_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "workflow_tools_test"
+path = "tests/workflow_tools_test.rs"
+required-features = ["store"]
+
+[dependencies]
+async-trait.workspace = true
+globset.workspace = true
+impromptu_core.workspace = true
+impromptu_host.workspace = true
+impromptu_store = { workspace = true, optional = true }
+pulldown-cmark = { workspace = true, optional = true }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+agent_test_common.workspace = true
+impromptu_fs.workspace = true
+impromptu_models.workspace = true
+impromptu_services.workspace = true
+impromptu_shell.workspace = true
+impromptu_skills.workspace = true
+impromptu_store.workspace = true
+impromptu_turn.workspace = true
+impromptu_workspace.workspace = true
+tempfile.workspace = true
+toml.workspace = true

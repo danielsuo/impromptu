@@ -1,0 +1,55 @@
+[package]
+name = "impromptu_skills"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[features]
+default = ["store"]
+store = ["dep:impromptu_store"]
+
+[[bin]]
+name = "impromptu-skills"
+path = "src/bin/skills.rs"
+
+[[test]]
+name = "skills_test"
+path = "tests/skills_test.rs"
+
+[[test]]
+name = "skills_store_test"
+path = "tests/skills_store_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "skills_isolation_test"
+path = "tests/skills_isolation_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "rpc_contract_test"
+path = "tests/rpc_contract_test.rs"
+
+[[test]]
+name = "role_scoping_test"
+path = "tests/role_scoping_test.rs"
+
+[dependencies]
+impromptu_core.workspace = true
+impromptu_host.workspace = true
+impromptu_store = { workspace = true, optional = true }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+impromptu_fs.workspace = true
+impromptu_services.workspace = true
+impromptu_turn.workspace = true
+tempfile.workspace = true

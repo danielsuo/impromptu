@@ -1,0 +1,74 @@
+# `impromptu_cron` (`plugins/cron/`)
+
+Self-contained non-native periodic scheduler plugin (`plugin.toml` +
+`impromptu-cron` `core::rpc` binary) for `impromptu`.
+
+## Capability
+
+`plugins/cron/plugin.toml` declares `cmd = ["impromptu-cron"]`, `handshake =
+true`, and blocking callbacks on `turn.start` and `cron._fire` with
+`include_state = true`.
+
+`impromptu-cron` reads `[[cron]]` entries (`name`, `every_secs`, `cron`,
+`prompt`, `cmd`, `max_ticks`, `filter`, `dedup_key`, `digest_window_ms`,
+`max_digest_items`, `max_digest_bytes`, `signal_only`, `presence_aware`,
+`urgent`, `idle_backoff_multiplier`, `max_idle_backoff_secs`,
+`stale_presence_ms`, `auto_title`) from `IMP_CONFIG_PATH`
+(or `--config <path>`) via `impromptu_core::config`:
+
+-   Background tasks drive `every_secs` intervals and 5-field `cron`
+    expressions (`src/schedule.rs`), running `bash -c <cmd>` inside
+    `core::process` (`run_command_pgid`).
+-   Deterministic pre-filters (`src/filter.rs`) drop non-matching outputs or
+    inbound `cron.signal` events before buffering or waking an LLM turn.
+-   `dedup_key` + `digest_window_ms` (`src/digest.rs`) coalesce matching signals
+    and flush one bounded `cron._fire` -> `cron.tick` digest turn per window.
+-   Presence-aware backoff (`presence_aware = true`, `urgent = false`) scales
+    idle intervals exponentially on absent/stale `cron.signal`
+    `kind = "presence"` state and resets immediately when active presence
+    returns (`urgent = true` jobs never back off).
+-   Cheap auto-titling (`generate_cheap_title`, `auto_title`, and
+    `auto_title = true`) generates bounded titles without overwriting manual
+    non-empty titles.
+-   Store-backed runtime trigger nodes (`src/trigger.rs`,
+    `kind = "cron_trigger"`, `id = "cron_trigger:<tenant_id>:<name>"`) and
+    per-tenant `Source` listeners (`schedule`, `webhook`, `queue`,
+    `websocket`, `mail`, `cdc`, `signal`) persisted in `impromptu_store::Store`
+    and reconciled live via `Store::subscribe_all` + `Notify` (`src/runner.rs`)
+    so schedule, filter, digest, and pause/resume updates take effect without
+    restarting `impromptu-cron`.
+-   OOP RPC methods (`cron/trigger_upsert`, `cron/trigger_pause`,
+    `cron/trigger_resume`, `cron/trigger_delete`, `cron/trigger_get`,
+    `cron/trigger_list`, `cron/signal_ingest`) and matching `[[tools]]`
+    (`cron_trigger_upsert`, `cron_trigger_pause`, `cron_trigger_resume`,
+    `cron_trigger_delete`, `cron_trigger_get`, `cron_trigger_list`) scoped per
+    `(tenant_id, name)` across `DigestBuffer`, tick counters, and signal
+    routing.
+-   `turn.start` fails closed if `[cron]` config or `cron` expression syntax is
+    malformed and seeds `plugin_state["cron"]` (`CronState`) via `Result.next`.
+-   `cron._fire` updates `CronState` in `plugin_state["cron"]` via
+    `Result.next` and emits `"cron.tick"` with `turn = true`.
+
+## Configuration
+
+```toml
+[plugins]
+paths = ["/path/to/impromptu/plugins/cron"]
+
+[plugins.cron]
+allow = ["events.blocking", "events.observe", "events.emit", "tools"]
+
+[[cron]]
+name = "heartbeat"
+every_secs = 60
+prompt = "Check status:"
+cmd = "date"
+```
+
+## Build & Test
+
+-   Library target: `:impromptu_cron` (`impromptu_core`, `impromptu_store`,
+    `schemars`, `serde`, `serde_json`, `tokio`, `tokio-util`)
+-   Binary target: `:impromptu-cron` (`src/bin/cron.rs`)
+-   Behavioral tests: `:cron_test` (`tests/cron_test.rs`) and `:trigger_test`
+    (`tests/trigger_test.rs`)

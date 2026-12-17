@@ -1,0 +1,258 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Dry-run release tag (e.g. v0.4.0-rc1; does not publish)'
+        type: string
+        required: true
+        default: 'v0.4.0-dryrun'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Pre-Release Verification Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run doctor, OSS audit & TypeScript check
+        run: |
+          ./verifiers/doctor.sh --strict
+          ./verifiers/pre_push_audit.sh --skip-tests
+          mkdir -p "${RUNNER_TEMP}/tsc"
+          npm --prefix "${RUNNER_TEMP}/tsc" install --no-save --no-audit --no-fund typescript@6.0.3
+          TSC_BIN="${RUNNER_TEMP}/tsc/node_modules/.bin/tsc" ./ui/scripts/build_frontend.sh --check
+          git diff --exit-code -- ui/ plugins/
+
+      - name: Run cargo clippy & workspace test suite
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          ./verifiers/test.sh
+
+  build-tarballs:
+    name: Build Release Tarball (${{ matrix.target }})
+    needs: [verify]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-14
+            target: aarch64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          LOCK_ARGS=()
+          if [[ -f Cargo.lock ]]; then
+            LOCK_ARGS=(--locked)
+          fi
+          cargo build --release "${LOCK_ARGS[@]}" --target "${TARGET}" --workspace --bins
+          cargo build --release "${LOCK_ARGS[@]}" --target "${TARGET}" -p impromptu_store --features sqlite --bins
+
+      - name: Stage reproducible tarball & checksum
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SAFE_TAG="${RELEASE_TAG#refs/tags/}"
+          if [[ ! "${SAFE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag format: ${SAFE_TAG}" >&2
+            exit 1
+          fi
+
+          PKG_NAME="impromptu-${SAFE_TAG}-${TARGET}"
+          STAGE_ROOT="${RUNNER_TEMP}/stage/${PKG_NAME}"
+          OUT_DIR="${RUNNER_TEMP}/release-artifacts"
+          rm -rf "${STAGE_ROOT}"
+          mkdir -p "${STAGE_ROOT}/bin" "${OUT_DIR}"
+
+          BINS=(
+            imp
+            impromptu-ui
+            impromptu-store
+            store_cli
+            impromptu-compaction
+            impromptu-cron
+            impromptu-fs
+            impromptu-gemini
+            impromptu-net
+            impromptu-shell
+            impromptu-skills
+            impromptu-tape
+            impromptu-telemetry
+            impromptu-turn
+          )
+          for bin in "${BINS[@]}"; do
+            src="target/${TARGET}/release/${bin}"
+            if [[ ! -f "${src}" ]]; then
+              echo "Missing expected release binary: ${src}" >&2
+              exit 1
+            fi
+            install -m 0755 "${src}" "${STAGE_ROOT}/bin/${bin}"
+          done
+
+          # Bundle plugin manifests for shipped OOP plugins.
+          for manifest in plugins/*/plugin.toml; do
+            [[ -f "${manifest}" ]] || continue
+            plugin_dir="$(dirname "${manifest}")"
+            mkdir -p "${STAGE_ROOT}/${plugin_dir}"
+            cp "${manifest}" "${STAGE_ROOT}/${manifest}"
+          done
+
+          # Bundle compiled frontend dist/ assets & design tokens.
+          while IFS= read -r -d '' asset; do
+            dest="${STAGE_ROOT}/${asset}"
+            mkdir -p "$(dirname "${dest}")"
+            cp "${asset}" "${dest}"
+          done < <(
+            find ui/assets/dist ui/components/dist ui/core ui/sdk/dist ui/widgets \
+              -type f \( -path '*/dist/*.js' -o -path '*/dist/*.css' \) -print0 2>/dev/null \
+              | LC_ALL=C sort -z
+          )
+          mkdir -p "${STAGE_ROOT}/ui/assets"
+          cp ui/assets/tokens.css "${STAGE_ROOT}/ui/assets/tokens.css"
+
+          cp README.md "${STAGE_ROOT}/README.md"
+          cp LICENSE "${STAGE_ROOT}/LICENSE"
+
+          printf 'version=%s\ntarget=%s\ncommit=%s\n' "${SAFE_TAG}" "${TARGET}" "${GITHUB_SHA_VAL}" \
+            > "${STAGE_ROOT}/BUILD_INFO"
+
+          ARCHIVE="${OUT_DIR}/${PKG_NAME}.tar.gz"
+          (
+            cd "${RUNNER_TEMP}/stage"
+            if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+              tar --sort=name --owner=0 --group=0 --numeric-owner -czf "${ARCHIVE}" "${PKG_NAME}"
+            else
+              find "${PKG_NAME}" ! -type d -print | LC_ALL=C sort | tar -czf "${ARCHIVE}" -T -
+            fi
+          )
+
+          (
+            cd "${OUT_DIR}"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
+              sha256sum -c "${PKG_NAME}.tar.gz.sha256"
+            else
+              shasum -a 256 "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256"
+              shasum -a 256 -c "${PKG_NAME}.tar.gz.sha256"
+            fi
+          )
+
+      - name: Upload tarball artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/release-artifacts/*.tar.gz
+            ${{ runner.temp }}/release-artifacts/*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: Assemble SHA256SUMS & Publish GitHub Release
+    needs: [verify, build-tarballs]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/dist
+
+      - name: Generate & verify combined SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/dist"
+          rm -f SHA256SUMS
+          LC_ALL=C sha256sum ./*.tar.gz | sed 's| \./| |' > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Attest build provenance (tagged releases only)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/dist/*.tar.gz
+            ${{ runner.temp }}/dist/SHA256SUMS
+
+      - name: Create or update GitHub Release (tagged releases only)
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/dist"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" ./*.tar.gz ./*.tar.gz.sha256 SHA256SUMS --clobber
+          else
+            PRERELEASE_ARGS=()
+            if [[ "${RELEASE_TAG}" == *-* ]]; then
+              PRERELEASE_ARGS=(--prerelease)
+            fi
+            gh release create "${RELEASE_TAG}" \
+              ./*.tar.gz ./*.tar.gz.sha256 SHA256SUMS \
+              --title "Impromptu ${RELEASE_TAG}" \
+              --generate-notes \
+              "${PRERELEASE_ARGS[@]}"
+          fi

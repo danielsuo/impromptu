@@ -1,0 +1,138 @@
+name = "telemetry"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["impromptu-telemetry"]
+handshake = true
+handshake_timeout_ms = 5000
+consumes = ["app.*", "turn.*", "step.*", "tool.*", "model.*"]
+
+[[callbacks]]
+pattern = "app.shutdown"
+mode = "blocking"
+state = "none"
+priority = 0
+
+[[callbacks]]
+pattern = "*"
+mode = "observe"
+delivery = "reliable"
+priority = 0
+
+
+[capabilities]
+allow = ["events.blocking", "events.observe", "events.emit", "tables"]
+emit_allow = ["io.stdout"]
+read_tables = ["models"]
+write_tables = ["usage"]
+allow_in_subagent = true
+
+[[tables]]
+name = "models"
+access = "read"
+
+[[tables]]
+name = "usage"
+file = "telemetry.db"
+primary_key = "id"
+versioned = false
+
+[[tables.columns]]
+name = "id"
+type = "text"
+
+[[tables.columns]]
+name = "ts_ms"
+type = "int"
+
+[[tables.columns]]
+name = "agent_id"
+type = "text"
+
+[[tables.columns]]
+name = "provider"
+type = "text"
+
+[[tables.columns]]
+name = "endpoint"
+type = "text"
+
+[[tables.columns]]
+name = "bucket_key"
+type = "text"
+
+[[tables.columns]]
+name = "model"
+type = "text"
+
+[[tables.columns]]
+name = "requests"
+type = "int"
+
+[[tables.columns]]
+name = "tokens_in"
+type = "int"
+
+[[tables.columns]]
+name = "tokens_cached"
+type = "int"
+
+[[tables.columns]]
+name = "tokens_cache_write"
+type = "int"
+
+[[tables.columns]]
+name = "tokens_out"
+type = "int"
+
+[[tables.columns]]
+name = "tokens_thought"
+type = "int"
+
+[[tables.columns]]
+name = "weighted_units"
+type = "real"
+nullable = true
+
+[[tables.columns]]
+name = "billed_usd"
+type = "real"
+nullable = true
+
+[[tables.columns]]
+name = "shadow_usd"
+type = "real"
+nullable = true
+
+[[tables.columns]]
+name = "latency_ms"
+type = "int"
+nullable = true
+
+[[tables.columns]]
+name = "http_status"
+type = "int"
+nullable = true
+
+[[tables.columns]]
+name = "errors_429"
+type = "int"
+
+[[tables.columns]]
+name = "source"
+type = "text"
+
+[[tables.indexes]]
+name = "idx_usage_ts"
+columns = ["ts_ms", "id"]
+
+[[tables.indexes]]
+name = "idx_usage_endpoint_ts"
+columns = ["endpoint", "ts_ms", "id"]
+
+[[tables.indexes]]
+name = "idx_usage_bucket_ts"
+columns = ["bucket_key", "ts_ms", "id"]
+
+[[tables.indexes]]
+name = "idx_usage_agent_ts"
+columns = ["agent_id", "ts_ms", "id"]

@@ -1,0 +1,969 @@
+name = "swarm"
+version = "0.1.0"
+rpc_version = 1
+scope = "store"
+cmd = ["impromptu-swarm"]
+handshake = true
+handshake_timeout_ms = 5000
+consumes = [
+    "store.commit.before",
+    "store.commit.after",
+    "cron.tick",
+    "task.unblocked",
+    "task.approved",
+    "review.changes_requested",
+    "wake.dispatch",
+]
+emits = [
+    "trace.actor_offline",
+    "task.unblocked",
+    "trace.lock_released",
+    "trace.lock_expired",
+    "task.approved",
+    "review.changes_requested",
+    "trace.pool_cap_reached",
+    "wake.dispatch",
+    "wake.deliver",
+    "trace.wake_coalesced",
+    "trace.goal_nudge",
+]
+requires = ["store"]
+isolated_edge_kinds = ["forked_from"]
+
+[[callbacks]]
+pattern = "store.commit.before"
+mode = "blocking"
+state = "full"
+
+[[callbacks]]
+pattern = "store.commit.after"
+mode = "blocking"
+state = "full"
+
+[[callbacks]]
+pattern = "cron.tick"
+mode = "blocking"
+state = "full"
+
+[[callbacks]]
+pattern = "task.unblocked"
+mode = "blocking"
+state = "full"
+
+[[callbacks]]
+pattern = "task.approved"
+mode = "blocking"
+state = "full"
+
+[[callbacks]]
+pattern = "review.changes_requested"
+mode = "blocking"
+state = "full"
+
+[[callbacks]]
+pattern = "wake.dispatch"
+mode = "blocking"
+state = "full"
+
+[state_keys]
+read = [
+    "node:*",
+    "nodes?*",
+    "edges?*",
+    "swarm.locks.index",
+    "swarm.pool.*",
+    "swarm.review.rr_cursor",
+    "swarm.wake.cursor.*",
+    "swarm.attention.*",
+    "swarm.goal_sync.*",
+]
+write = [
+    "swarm.locks.index",
+    "swarm.pool.*",
+    "swarm.review.rr_cursor",
+    "swarm.wake.cursor.*",
+    "swarm.attention.*",
+    "swarm.goal_sync.*",
+]
+
+[capabilities]
+allow = ["events.blocking", "events.emit", "tools"]
+allow_in_subagent = true
+emit_allow = [
+    "trace.actor_offline",
+    "task.unblocked",
+    "trace.lock_released",
+    "trace.lock_expired",
+    "task.approved",
+    "review.changes_requested",
+    "trace.pool_cap_reached",
+    "wake.dispatch",
+    "wake.deliver",
+    "trace.wake_coalesced",
+    "trace.goal_nudge",
+    "store.commit.apply",
+]
+
+[[groups]]
+name = "actor_liveness"
+scope = "store"
+kind = "policy"
+requires = ["store"]
+on = ["store.commit.after", "cron.tick"]
+emits = ["trace.actor_offline"]
+state_reads = ["node:agent:*"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+ttl_ms = { type = "integer", minimum = 1, default = 300000, description = "Heartbeat staleness TTL in ms before marking an agent offline." }
+
+[[groups]]
+name = "task_dag"
+scope = "store"
+kind = "policy"
+requires = ["store"]
+on = ["store.commit.before", "store.commit.after"]
+emits = ["task.unblocked"]
+state_reads = ["node:*", "edges?kind=blocks", "edges?kind=depends_on"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+unblocked_status = { type = "string", default = "status:todo", description = "Status tag applied when all blocking tasks complete." }
+
+[[groups]]
+name = "path_locks"
+scope = "store"
+kind = "policy"
+requires = ["store"]
+on = ["store.commit.before", "store.commit.after", "cron.tick"]
+emits = ["trace.lock_released", "trace.lock_expired"]
+state_reads = ["node:lock:*", "edges?kind=claims", "swarm.locks.index"]
+state_writes = ["swarm.locks.index"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+default_ttl_ms = { type = "integer", minimum = 1, default = 900000, description = "Default path lock lease TTL in ms before automatic expiry." }
+
+[[groups]]
+name = "review_gate"
+scope = "store"
+kind = "policy"
+requires = ["store"]
+on = ["store.commit.before", "store.commit.after"]
+emits = ["task.approved", "review.changes_requested"]
+state_reads = [
+    "node:*",
+    "nodes?*",
+    "edges?kind=approves",
+    "edges?kind=requests_changes",
+    "edges?kind=review_by",
+    "edges?kind=working_on",
+    "edges?kind=assigned_to",
+    "swarm.review.rr_cursor",
+]
+state_writes = ["swarm.review.rr_cursor"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+default_required_approvals = { type = "integer", minimum = 0, default = 0, description = "Default required approvals when a task omits required_approvals." }
+block_self_approve = { type = "boolean", default = true, description = "Veto self-approval edges from the task owner, creator, or implementer." }
+mode = { type = "string", enum = ["none", "fixed", "pool", "round_robin"], default = "none", description = "Automatic reviewer assignment mode when a task enters status:in_review without review_by edges." }
+reviewers = { type = "array", items = { type = "string" }, default = [], description = "Configured reviewer actor IDs (required for fixed; optional candidate pool for pool/round_robin, defaulting to live role:reviewer actors)." }
+
+[[groups]]
+name = "pool_caps"
+scope = "store"
+kind = "policy"
+requires = ["store"]
+on = ["store.commit.before"]
+emits = ["trace.pool_cap_reached"]
+state_reads = ["swarm.pool.*"]
+state_writes = ["swarm.pool.*"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+caps = { type = "object", description = "Maximum concurrent claims per pool name." }
+count_actors = { type = "boolean", default = true, description = "Count active actors toward pool caps." }
+count_tasks = { type = "boolean", default = true, description = "Count in-progress tasks toward pool caps." }
+
+[[groups]]
+name = "wake_router"
+scope = "store"
+kind = "policy"
+requires = ["store"]
+on = [
+    "store.commit.after",
+    "task.unblocked",
+    "task.approved",
+    "review.changes_requested",
+]
+emits = ["wake.dispatch"]
+state_reads = ["edges?kind=subscribes", "swarm.wake.cursor.*"]
+state_writes = ["swarm.wake.cursor.*"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+default_agent_mentions_only = { type = "boolean", default = true, description = "Wake subscribed agents only on direct mentions/transitions by default." }
+default_human_mentions_only = { type = "boolean", default = false, description = "Wake subscribed humans only on direct mentions by default." }
+
+[[groups]]
+name = "attention_cap"
+scope = "store"
+kind = "policy"
+requires = ["store"]
+on = ["store.commit.before", "wake.dispatch", "cron.tick"]
+emits = ["wake.deliver", "trace.wake_coalesced"]
+state_reads = ["swarm.attention.*"]
+state_writes = ["swarm.attention.*"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+window_ms = { type = "integer", minimum = 0, default = 2000, description = "Burst wake coalescing window in ms for non-urgent wakes." }
+max_open_ideas_per_scope = { type = "integer", minimum = 1, default = 10, description = "Maximum open lightbulb ideas permitted per scope." }
+deliver_leading_edge = { type = "boolean", default = true, description = "Deliver the first wake of a quiet window immediately." }
+
+[[groups]]
+name = "spare_quota"
+scope = "store"
+kind = "policy"
+description = "Drain queued low-priority and spare-quota backlog tasks onto idle workers when tracked quota buckets approach reset with unspent headroom."
+requires = ["store"]
+on = ["cron.tick"]
+emits = ["wake.deliver", "trace.spare_quota_dispatch"]
+state_reads = ["table:quota_buckets?file=telemetry.db", "node:*", "nodes?*", "edges?*", "swarm.spare_quota.*"]
+state_writes = ["swarm.spare_quota.*"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+enabled = { type = "boolean", default = true, description = "Enable spare-quota backlog scheduling on cron.tick." }
+reset_horizon_ms = { type = "integer", minimum = 0, default = 1800000, description = "Maximum ms before quota bucket reset_time_ms during which spare capacity drains backlog." }
+min_remaining_pct = { type = "integer", minimum = 1, maximum = 100, default = 25, description = "Minimum remaining quota bucket percentage required to treat capacity as spare." }
+max_dispatch_per_tick = { type = "integer", minimum = 0, default = 2, description = "Maximum backlog tasks dispatched per cron.tick." }
+reserve_for_high_priority = { type = "boolean", default = true, description = "Yield when unparked high-priority todo tasks are queued." }
+high_priority_max = { type = "integer", minimum = 0, maximum = 4, default = 1, description = "Highest numeric priority (0=P0..4=P4) reserved ahead of spare-quota backlog." }
+min_backlog_priority = { type = "integer", minimum = 0, maximum = 4, default = 3, description = "Minimum numeric priority (default 3 = P3/P4) treated as backlog without explicit tags." }
+backlog_tags = { type = "array", items = { type = "string" }, default = ["spare-quota", "backlog"], description = "Task tags opting queued todo cards into spare-quota draining." }
+wake_role_tag = { type = "string", default = "role:worker", description = "Required tag on online idle agent Actor nodes selected for wake delivery." }
+
+[[groups]]
+name = "channel_policy"
+scope = "store"
+kind = "policy"
+description = "Veto task creation/moves onto channel-kind:human channels and enforce channel-scoped leads ownership."
+requires = ["store"]
+on = ["store.commit.before"]
+emits = []
+state_reads = ["node:*", "edges?kind=leads"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+primary_lead = { type = "string", default = "agent:lead", description = "Primary lead actor ID retaining board-wide scope when unbound or bound only to primary_channel." }
+primary_channel = { type = "string", default = "channel:general", description = "Primary channel scope whose sole leads binding keeps primary_lead board-wide." }
+
+[[groups]]
+name = "goal_sync"
+scope = "store"
+kind = "policy"
+description = "Enforce goal status and allow_unbound authorization, idempotently auto-bind task step_of edges, and nudge stale active goals on cron.tick."
+requires = ["store"]
+on = ["store.commit.before", "store.commit.after", "cron.tick"]
+emits = ["wake.deliver", "trace.goal_nudge"]
+state_reads = ["node:*", "nodes?*", "edges?*", "swarm.goal_sync.*"]
+state_writes = ["swarm.goal_sync.*"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+stale_after_ms = { type = "integer", minimum = 1, default = 3600000, description = "Inactivity threshold in ms before an active goal is flagged stale on cron.tick." }
+nudge_cooldown_ms = { type = "integer", minimum = 1, default = 3600000, description = "Minimum cooldown in ms between freshness nudges for the same goal." }
+max_nudges_per_sweep = { type = "integer", minimum = 0, maximum = 5, default = 5, description = "Maximum freshness nudges emitted in a single cron.tick sweep (hard-capped at 5)." }
+max_nudges_per_window = { type = "integer", minimum = 0, maximum = 20, default = 20, description = "Maximum freshness nudges emitted within the rolling 10-minute window (hard-capped at 20)." }
+
+[[groups]]
+name = "spawn"
+scope = "agent"
+kind = "capability"
+description = "Store-free URI-inferred child agent spawner, supervisor, and inproc:// / proc:// / stdio:// / unix:// / agent:// router (optional explicit workspace_create delegation)."
+emit_schemes = ["inproc", "proc", "stdio", "unix", "agent"]
+on = ["app.start", "turn.start", "turn.done", "app.shutdown", "loop_breaker.escalate", "turn.error"]
+lifecycle_emits = ["spawn.before", "spawn.started", "spawn.exited", "spawn.reloaded"]
+emits = ["trace.escalation"]
+
+[[groups]]
+name = "spawn_limits"
+scope = "agent"
+kind = "policy"
+description = "Child count/depth guard, exponential restart backoff, and rapid-crash circuit breaker."
+requires = ["spawn"]
+on = ["spawn.before", "spawn.started", "spawn.exited"]
+emits = ["trace.spawn_circuit_open"]
+state_reads = ["spawn.counts", "spawn.restart.*"]
+state_writes = ["spawn.counts", "spawn.restart.*"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+max_children = { type = "integer", minimum = 1, default = 8, description = "Maximum concurrent child agents per parent." }
+max_depth = { type = "integer", minimum = 1, default = 4, description = "Maximum nested spawn depth." }
+initial_backoff_ms = { type = "integer", minimum = 0, default = 250, description = "Initial crash-restart backoff in ms." }
+max_backoff_ms = { type = "integer", minimum = 0, default = 30000, description = "Maximum crash-restart backoff in ms." }
+max_rapid_crashes = { type = "integer", minimum = 1, default = 5, description = "Consecutive rapid crashes before opening the circuit breaker." }
+stable_uptime_secs = { type = "integer", minimum = 1, default = 60, description = "Uptime in seconds required to reset the crash counter." }
+
+[[groups]]
+name = "actor_bridge"
+scope = "agent"
+kind = "adapter"
+description = "Store <-> Spawn adapter synchronizing Actor nodes, waking actors, and routing human://."
+requires = ["spawn", "store://"]
+emit_schemes = ["human"]
+on = ["spawn.before", "spawn.started", "spawn.exited", "spawn.reloaded", "store.event"]
+state_reads = ["node:agent:*", "node:human:*"]
+tools = [
+    "node_readiness",
+    "store_reply",
+    "store_conversation",
+    "store_fork",
+    "store_branch_lineage",
+    "tags_merge",
+    "tags_similar",
+    "node_merge",
+    "task_create",
+    "task_update",
+    "task_review",
+    "goal_upsert",
+    "channel_subscribe",
+    "channel_unsubscribe",
+]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+poll_control_events = { type = "boolean", default = true, description = "Poll Store control & wake events for supervised actors." }
+
+[[tools]]
+name = "node_readiness"
+description = "Compute dependency readiness for a Store graph node"
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+title = "NodeGetArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[[tools]]
+name = "store_reply"
+description = "Post a message reply to a Store channel or thread"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["body"]
+title = "ReplyReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.body]
+type = "string"
+
+[tools.parameters.properties.thread_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.node_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.to]
+type = "array"
+items = { type = "string" }
+default = []
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[[tools]]
+name = "store_conversation"
+description = "Read messages from a Store channel or thread conversation"
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "ConversationQuery"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.thread_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.node_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.author]
+type = ["string", "null"]
+
+[tools.parameters.properties.to]
+type = ["string", "null"]
+
+[tools.parameters.properties.limit]
+type = ["integer", "null"]
+format = "uint"
+minimum = 0
+
+[tools.parameters.properties.include_ancestors]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.tags]
+type = "object"
+description = "Declarative tag predicate evaluated on canonicalized node tags (`all`, `any`, `none`, `prefix`)."
+
+[tools.parameters.properties.tags.properties]
+
+[tools.parameters.properties.tags.properties.all]
+type = "array"
+items = { type = "string" }
+
+[tools.parameters.properties.tags.properties.any]
+type = "array"
+items = { type = "string" }
+
+[tools.parameters.properties.tags.properties.none]
+type = "array"
+items = { type = "string" }
+
+[tools.parameters.properties.tags.properties.prefix]
+type = ["string", "null"]
+
+[[tools]]
+name = "store_fork"
+description = "Fork a lightweight thread branch anchored to a parent node with optional BranchSummary and isolated wake routing"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["parent_id"]
+title = "ForkReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.parent_id]
+type = "string"
+
+[tools.parameters.properties.branch_anchor]
+type = ["string", "null"]
+
+[tools.parameters.properties.branch_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.title]
+type = ["string", "null"]
+
+[tools.parameters.properties.summary]
+type = ["object", "null"]
+
+[tools.parameters.properties.summary.properties]
+
+[tools.parameters.properties.summary.properties.summary]
+type = "string"
+default = ""
+
+[tools.parameters.properties.summary.properties.lessons]
+type = "array"
+items = { type = "string" }
+
+[tools.parameters.properties.summary.properties.abandoned_attempts]
+type = "array"
+items = { type = "string" }
+
+[tools.parameters.properties.summary.properties.open_questions]
+type = "array"
+items = { type = "string" }
+
+[tools.parameters.properties.wake_targets]
+type = "array"
+items = { type = "string" }
+default = []
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[[tools]]
+name = "store_branch_lineage"
+description = "Inspect parent branch lineage and inherited BranchSummary records for a forked branch"
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["branch_id"]
+title = "BranchLineageQuery"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.branch_id]
+type = "string"
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[[tools]]
+name = "tags_merge"
+description = "Merge two tags across nodes or structurally merge two Store nodes with CAS preconditions"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "MergeTagsToolArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.source_tag]
+type = ["string", "null"]
+
+[tools.parameters.properties.target_tag]
+type = ["string", "null"]
+
+[tools.parameters.properties.source_node_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.target_node_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.expected_source_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[tools.parameters.properties.expected_target_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "tags_similar"
+description = "Find similar canonical tags and Jaccard-similar nodes"
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "SimilarTagsToolArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.node_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.threshold]
+type = ["number", "null"]
+format = "double"
+minimum = 0.0
+maximum = 1.0
+
+[[tools]]
+name = "node_merge"
+description = "CAS-guarded structural node merge copying tags, repointing edges, and recording a superseded_by edge"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["source_node_id", "target_node_id"]
+title = "NodeMergeToolArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.source_node_id]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.target_node_id]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.expected_source_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[tools.parameters.properties.expected_target_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "task_create"
+description = "Create a typed task node over the Store graph with assigned_to/review_by edges and an audit post"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["title"]
+title = "TaskCreateReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[tools.parameters.properties.title]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.description]
+type = ["string", "null"]
+
+[tools.parameters.properties.status]
+anyOf = [
+    { type = "string", enum = ["todo", "in_progress", "in_review", "approved", "blocked", "done"] },
+    { type = "null" },
+]
+
+[tools.parameters.properties.priority]
+type = ["integer", "null"]
+format = "uint8"
+minimum = 0
+maximum = 4
+
+[tools.parameters.properties.owner]
+type = ["string", "null"]
+
+[tools.parameters.properties.channel]
+type = ["string", "null"]
+
+[tools.parameters.properties.thread_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.acceptance]
+type = ["array", "null"]
+items = { type = "string" }
+
+[tools.parameters.properties.tags]
+type = ["array", "null"]
+items = { type = "string" }
+
+[tools.parameters.properties.reviewers]
+type = ["array", "null"]
+items = { type = "string" }
+
+[tools.parameters.properties.required_approvals]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[tools.parameters.properties.model]
+type = ["string", "null"]
+
+[tools.parameters.properties.active_form]
+type = ["string", "null"]
+maxLength = 160
+
+[tools.parameters.properties.steps]
+type = ["array", "null"]
+maxItems = 20
+items = { type = "string", maxLength = 200 }
+
+[tools.parameters.properties.goal_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.allow_unbound]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.goal_title]
+type = ["string", "null"]
+maxLength = 160
+
+[tools.parameters.properties.goal_summary]
+type = ["string", "null"]
+maxLength = 1024
+
+[[tools]]
+name = "task_update"
+description = "Update a task node with CAS claim_if_unassigned, engine wl:* tag protection, and quiet active_form/steps progress"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["task_id"]
+title = "TaskUpdateReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.task_id]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.status]
+anyOf = [
+    { type = "string", enum = ["todo", "in_progress", "in_review", "approved", "blocked", "done"] },
+    { type = "null" },
+]
+
+[tools.parameters.properties.owner]
+type = ["string", "null"]
+
+[tools.parameters.properties.title]
+type = ["string", "null"]
+
+[tools.parameters.properties.description]
+type = ["string", "null"]
+
+[tools.parameters.properties.priority]
+type = ["integer", "null"]
+format = "uint8"
+minimum = 0
+maximum = 4
+
+[tools.parameters.properties.channel]
+type = ["string", "null"]
+
+[tools.parameters.properties.thread_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.acceptance]
+type = ["array", "null"]
+items = { type = "string" }
+
+[tools.parameters.properties.tags]
+type = ["array", "null"]
+items = { type = "string" }
+
+[tools.parameters.properties.reviewers]
+type = ["array", "null"]
+items = { type = "string" }
+
+[tools.parameters.properties.required_approvals]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[tools.parameters.properties.model]
+type = ["string", "null"]
+
+[tools.parameters.properties.parked_reason]
+type = ["string", "null"]
+
+[tools.parameters.properties.pending_cl]
+type = ["string", "null"]
+
+[tools.parameters.properties.resolution]
+type = ["string", "null"]
+
+[tools.parameters.properties.active_form]
+type = ["string", "null"]
+maxLength = 160
+
+[tools.parameters.properties.steps]
+type = ["array", "null"]
+maxItems = 20
+items = { type = "string", maxLength = 200 }
+
+[tools.parameters.properties.comment]
+type = ["string", "null"]
+
+[tools.parameters.properties.claim_if_unassigned]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.force]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "task_review"
+description = "Atomically record a review node and approves/requests_changes edge on a task, retracting any prior opposite verdict"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["task_id", "verdict"]
+title = "TaskReviewReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.task_id]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.verdict]
+type = "string"
+enum = ["approve", "changes"]
+
+[tools.parameters.properties.comment]
+type = ["string", "null"]
+
+[[tools]]
+name = "goal_upsert"
+description = "Create or update a typed goal node and its task --step_of--> node:<goal> edges over the Store graph with CAS"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "GoalUpsertReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[tools.parameters.properties.title]
+type = ["string", "null"]
+maxLength = 160
+
+[tools.parameters.properties.summary]
+type = ["string", "null"]
+maxLength = 1024
+
+[tools.parameters.properties.status]
+anyOf = [
+    { type = "string", enum = ["active", "waiting_on_human", "shipped", "archived"] },
+    { type = "null" },
+]
+
+[tools.parameters.properties.owner]
+type = ["string", "null"]
+
+[tools.parameters.properties.channel]
+type = ["string", "null"]
+
+[tools.parameters.properties.tags]
+type = ["array", "null"]
+items = { type = "string" }
+
+[tools.parameters.properties.add_steps]
+type = ["array", "null"]
+items = { type = "string" }
+
+[tools.parameters.properties.remove_steps]
+type = ["array", "null"]
+items = { type = "string" }
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[tools.parameters.properties.include_timeline]
+type = "boolean"
+default = false
+
+[[tools]]
+name = "channel_subscribe"
+description = "Subscribe the caller to a channel or thread via a subscribes edge and clear any sticky opt-out"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "ChannelSubReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.channel]
+type = ["string", "null"]
+
+[tools.parameters.properties.thread_id]
+type = ["string", "null"]
+
+[[tools]]
+name = "channel_unsubscribe"
+description = "Unsubscribe the caller from a channel or thread by retracting subscribes and recording a sticky opt-out"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "ChannelSubReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.channel]
+type = ["string", "null"]
+
+[tools.parameters.properties.thread_id]
+type = ["string", "null"]

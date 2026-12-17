@@ -1,0 +1,1498 @@
+/* Canonical Impromptu Design Tokens, Cascade Layers & A11y/Motion Baseline */
+@layer kernel, tokens, base, components, widgets, overrides;
+
+@layer tokens {
+  :root {
+    color-scheme: light dark;
+
+    /* OKLCH 60/30/10 Semantic Palette via light-dark() (WCAG AA >= 4.5:1) */
+    --bg: light-dark(oklch(0.935 0.010 250), oklch(0.145 0.016 250));
+    --surface: light-dark(#ffffff, oklch(0.228 0.021 250));
+    --soft: light-dark(oklch(0.932 0.011 250), oklch(0.275 0.024 250));
+    --bd: light-dark(oklch(0.855 0.014 250), oklch(0.355 0.025 250));
+    --fg: light-dark(oklch(0.23 0.025 250), oklch(0.93 0.012 250));
+    --muted: light-dark(oklch(0.47 0.025 250), oklch(0.76 0.024 250));
+
+    --accent: light-dark(oklch(0.50 0.175 258), oklch(0.74 0.135 252));
+    --accent-fg: light-dark(#fcfcfd, oklch(0.16 0.02 252));
+
+    --ok: light-dark(oklch(0.49 0.135 149), oklch(0.75 0.145 148));
+    --working: var(--ok);
+    --warn: light-dark(oklch(0.51 0.115 65), oklch(0.80 0.14 78));
+    --waiting: var(--warn);
+    --bad: light-dark(oklch(0.50 0.20 27), oklch(0.72 0.155 24));
+    --err: var(--bad);
+    --info: light-dark(oklch(0.48 0.14 235), oklch(0.76 0.12 230));
+
+    /* Chart Semantic Overlays & Series Palette (Light & Dark OKLCH) */
+    --chart-threshold: light-dark(oklch(0.54 0.04 250 / 0.72), oklch(0.76 0.04 250 / 0.78));
+    --chart-overload-band: light-dark(oklch(0.55 0.20 27 / 0.13), oklch(0.70 0.16 24 / 0.16));
+    --chart-breach-warn: light-dark(oklch(0.72 0.15 72 / 0.24), oklch(0.78 0.14 78 / 0.24));
+    --chart-breach-bad: light-dark(oklch(0.55 0.21 25 / 0.26), oklch(0.70 0.17 24 / 0.28));
+    --imp-chart-1: var(--accent);
+    --imp-chart-2: var(--working);
+    --imp-chart-3: var(--waiting);
+    --imp-chart-4: light-dark(oklch(0.56 0.19 295), oklch(0.68 0.15 295));
+    --imp-chart-5: light-dark(oklch(0.54 0.13 205), oklch(0.68 0.13 200));
+    --imp-chart-6: light-dark(oklch(0.56 0.20 355), oklch(0.70 0.16 355));
+    --imp-chart-7: light-dark(oklch(0.54 0.15 128), oklch(0.72 0.15 130));
+    --imp-chart-8: light-dark(oklch(0.58 0.17 42), oklch(0.74 0.16 45));
+
+    /* 5-Tier OKLCH Tonal Surfaces + M3 Container Aliases (>=0.032 L per step, cool-slate B>=R) */
+    --imp-surface-canvas: light-dark(oklch(0.935 0.010 250), oklch(0.145 0.016 250));
+    --imp-surface-low: light-dark(oklch(0.966 0.006 250), oklch(0.188 0.019 250));
+    --imp-surface-base: light-dark(#ffffff, oklch(0.228 0.021 250));
+    --imp-surface-high: light-dark(oklch(0.932 0.011 250), oklch(0.275 0.024 250));
+    --imp-surface-highest: light-dark(oklch(0.892 0.015 250), oklch(0.325 0.027 250));
+
+    --imp-surface-container-lowest: var(--imp-surface-canvas);
+    --imp-surface-container-low: var(--imp-surface-low);
+    --imp-surface-container: var(--imp-surface-base);
+    --imp-surface-container-high: var(--imp-surface-high);
+    --imp-surface-container-highest: var(--imp-surface-highest);
+
+    --surface-1: var(--bg);
+    --surface-2: var(--surface);
+    --surface-3: var(--soft);
+    --surface2: var(--soft);
+    --panel2: var(--soft);
+
+    /* M3 Semantic Container, Scrim & Outline Roles (accent-derived OKLCH containers) */
+    --imp-accent-container: light-dark(
+      color-mix(in oklab, var(--accent) 13%, var(--imp-surface-base)),
+      color-mix(in oklab, var(--accent) 26%, var(--imp-surface-base))
+    );
+    --imp-on-accent-container: light-dark(
+      color-mix(in oklab, var(--accent) 58%, var(--fg)),
+      color-mix(in oklab, var(--accent) 55%, var(--fg))
+    );
+    --imp-ok-container: light-dark(
+      color-mix(in oklab, var(--ok) 14%, var(--imp-surface-base)),
+      oklch(0.31 0.070 148)
+    );
+    --imp-on-ok-container: light-dark(
+      color-mix(in oklab, var(--ok) 58%, var(--fg)),
+      oklch(0.87 0.080 148)
+    );
+    --imp-warn-container: light-dark(
+      color-mix(in oklab, var(--warn) 14%, var(--imp-surface-base)),
+      oklch(0.32 0.068 72)
+    );
+    --imp-on-warn-container: light-dark(
+      color-mix(in oklab, var(--warn) 58%, var(--fg)),
+      oklch(0.89 0.080 78)
+    );
+    --imp-bad-container: light-dark(
+      color-mix(in oklab, var(--bad) 14%, var(--imp-surface-base)),
+      oklch(0.31 0.082 24)
+    );
+    --imp-on-bad-container: light-dark(
+      color-mix(in oklab, var(--bad) 58%, var(--fg)),
+      oklch(0.87 0.080 24)
+    );
+    --imp-info-container: light-dark(
+      color-mix(in oklab, var(--info) 14%, var(--imp-surface-base)),
+      oklch(0.31 0.068 232)
+    );
+    --imp-on-info-container: light-dark(
+      color-mix(in oklab, var(--info) 58%, var(--fg)),
+      oklch(0.87 0.070 230)
+    );
+
+    --imp-scrim: light-dark(oklch(0.18 0.02 252 / 0.42), oklch(0.06 0.015 252 / 0.64));
+    --imp-outline: var(--bd);
+    --imp-outline-variant: var(--imp-hairline);
+
+    /* Hairlines & State Layers */
+    --imp-hairline: light-dark(
+      color-mix(in oklab, oklch(0.23 0.025 250) 6%, transparent),
+      color-mix(in oklab, oklch(0.93 0.012 250) 7%, transparent)
+    );
+    --imp-hairline-strong: light-dark(
+      color-mix(in oklab, oklch(0.23 0.025 250) 11%, transparent),
+      color-mix(in oklab, oklch(0.93 0.012 250) 14%, transparent)
+    );
+    --imp-state-hover: light-dark(
+      color-mix(in oklab, oklch(0.23 0.025 252) 5%, transparent),
+      color-mix(in oklab, oklch(0.93 0.012 252) 8%, transparent)
+    );
+    --imp-state-press: light-dark(
+      color-mix(in oklab, oklch(0.23 0.025 252) 9%, transparent),
+      color-mix(in oklab, oklch(0.93 0.012 252) 13%, transparent)
+    );
+    --imp-state-selected: light-dark(
+      color-mix(in oklab, var(--accent) 10%, var(--imp-surface-base)),
+      color-mix(in oklab, var(--accent) 16%, var(--imp-surface-base))
+    );
+    --imp-ring-active: light-dark(
+      color-mix(in oklab, var(--accent) 34%, transparent),
+      color-mix(in oklab, var(--accent) 44%, transparent)
+    );
+
+    /* Elevation Shadows */
+    --shadow-border: 0 0 0 1px var(--imp-hairline-strong);
+    --shadow-pane: light-dark(
+      0 1px 2px oklch(0.22 0.02 252 / 0.04),
+      0 1px 2px oklch(0.05 0.01 252 / 0.24)
+    ), light-dark(
+      0 4px 12px oklch(0.22 0.02 252 / 0.03),
+      0 4px 14px oklch(0.05 0.01 252 / 0.18)
+    );
+    --shadow-pane-active: light-dark(
+      0 2px 6px oklch(0.22 0.02 252 / 0.06),
+      0 2px 8px oklch(0.05 0.01 252 / 0.34)
+    ), light-dark(
+      0 8px 22px color-mix(in oklab, var(--accent) 10%, transparent),
+      0 8px 24px color-mix(in oklab, var(--accent) 15%, transparent)
+    );
+    --shadow-float: light-dark(
+      0 12px 32px oklch(0.18 0.02 252 / 0.14),
+      0 16px 40px oklch(0.08 0.015 252 / 0.55)
+    ), 0 0 0 1px var(--imp-hairline-strong);
+
+    /* Typography & Measure */
+    --imp-font-sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --imp-font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --imp-fs-2xs: 0.6875rem;
+    --imp-fs-xs: 0.75rem;
+    --imp-fs-sm: 0.8125rem;
+    --imp-fs-base: 0.875rem;
+    --imp-fs-md: 1rem;
+    --imp-fs-lg: 1.125rem;
+    --imp-fs-xl: clamp(1.125rem, 1rem + 0.5vw, 1.375rem);
+    --imp-measure: 68ch;
+
+    /* Z-Index Scale (including dedicated top-most Feedback modal + toast tier) */
+    --imp-z-base: 1;
+    --imp-z-sticky: 20;
+    --imp-z-dock: 40;
+    --imp-z-popover: 50;
+    --imp-z-modal: 60;
+    --imp-z-toast: 80;
+    --imp-z-tooltip: 90;
+    --imp-z-feedback: 300;
+    --imp-z-feedback-toast: 310;
+
+    /* 4px Spacing Scale */
+    --imp-space-1: 4px;
+    --imp-space-2: 8px;
+    --imp-space-3: 12px;
+    --imp-space-4: 16px;
+    --imp-space-5: 20px;
+    --imp-space-6: 24px;
+    --imp-space-7: 28px;
+    --imp-space-8: 32px;
+    --imp-space-9: 36px;
+    --imp-space-10: 40px;
+    --imp-space-11: 44px;
+    --imp-space-12: 48px;
+
+    /* Concentric Radii */
+    --imp-radius-xs: 4px;
+    --imp-radius-sm: 6px;
+    --imp-radius-md: 8px;
+    --imp-radius-lg: 10px;
+    --imp-radius-xl: 14px;
+    --imp-radius-pill: 999px;
+
+    /* Motion Tokens (Linear-calibrated CSS linear() Springs & Smooth Curves) */
+    --imp-spring-linear: linear(0, 0.008, 0.031, 0.068, 0.118, 0.178, 0.246, 0.319, 0.395, 0.471, 0.546, 0.618, 0.685, 0.747, 0.802, 0.851, 0.893, 0.928, 0.956, 0.979, 0.996, 1.007, 1.014, 1.017, 1.016, 1.014, 1.01, 1.006, 1.003, 1.001, 1);
+    --imp-spring-settled: linear(0, 0.01, 0.039, 0.084, 0.141, 0.207, 0.278, 0.351, 0.425, 0.498, 0.568, 0.635, 0.697, 0.753, 0.804, 0.849, 0.888, 0.921, 0.948, 0.969, 0.985, 0.995, 1.001, 1.003, 1.003, 1.002, 1.001, 1);
+    --imp-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    --imp-ease-drawer: cubic-bezier(0.22, 1, 0.36, 1);
+    --imp-spring-spatial: var(--imp-spring-linear);
+    --imp-spring-snappy: var(--imp-spring-settled);
+    --imp-ease-emphasized-decel: cubic-bezier(0.16, 1, 0.3, 1);
+    --imp-ease-emphasized-accel: cubic-bezier(0.4, 0, 1, 1);
+    --imp-dur-instant: 80ms;
+    --imp-dur-fast: 140ms;
+    --imp-dur-normal: 200ms;
+    --imp-dur-slow: 260ms;
+    --imp-dur-enter: 190ms;
+    --imp-dur-exit: 130ms;
+    --imp-dur-spring: 220ms;
+
+    --imp-touch-min: 28px;
+    --imp-density: 1;
+    --imp-row-pad: calc(6px * var(--imp-density));
+    --imp-gap: calc(8px * var(--imp-density));
+    --imp-bottom-chrome-h: env(safe-area-inset-bottom, 0px);
+    --imp-composer-dock-bottom: max(
+      12px,
+      var(
+        --imp-dock-bottom-clearance,
+        var(--imp-bottom-clearance, calc(var(--imp-bottom-chrome-h, env(safe-area-inset-bottom, 0px)) + 8px))
+      )
+    );
+    --imp-fab-clearance: 0px;
+    --vv-float-bottom: max(12px, calc(8px + env(safe-area-inset-bottom, 0px)));
+    --vv-toast-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+
+  [data-density="compact"] {
+    --imp-density: 0.82;
+  }
+
+  [data-density="comfortable"] {
+    --imp-density: 1.15;
+  }
+
+  @media (max-width: 768px) {
+    :root {
+      --imp-bottom-chrome-h: env(safe-area-inset-bottom, 0px);
+    }
+  }
+
+  :root,
+  html[data-theme="light"] {
+    color-scheme: light;
+    --select-chev: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%235a6678' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --select-chev: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%239aa7b8' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    }
+  }
+
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --select-chev: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%239aa7b8' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  }
+}
+
+@layer base {
+  html,
+  body {
+    height: 100%;
+    min-height: 100%;
+    overflow: hidden;
+    background: var(--imp-surface-canvas, var(--bg));
+  }
+
+  html {
+    font-size: 100%;
+  }
+
+  body {
+    font-family: var(--imp-font-sans);
+    font-size: var(--imp-fs-base);
+    line-height: 1.45;
+    color: var(--fg);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  code,
+  pre,
+  kbd,
+  .mono {
+    font-family: var(--imp-font-mono);
+  }
+
+  h1,
+  h2,
+  h3,
+  .pane-title {
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  .imp-prose {
+    max-width: var(--imp-measure);
+  }
+
+  .imp-num,
+  .imp-badge,
+  .imp-detail-kv dd,
+  [data-tabular],
+  input[type="number"],
+  progress,
+  meter {
+    font-variant-numeric: tabular-nums;
+  }
+
+  input::placeholder,
+  textarea::placeholder,
+  .imp-input::placeholder,
+  .imp-composer-input::placeholder {
+    color: color-mix(in oklch, var(--fg) 66%, var(--surface));
+    opacity: 1;
+  }
+
+  .app input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  .app textarea {
+    font: inherit;
+    color: var(--fg);
+    background-color: var(--imp-surface-high, var(--soft));
+    border: 1px solid var(--imp-hairline);
+    border-radius: var(--imp-radius-sm, 6px);
+  }
+
+  .app input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]) {
+    min-height: 28px;
+    padding: 4px 10px;
+  }
+
+  /* Global Keyboard Focus Ring */
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible,
+  summary:focus-visible,
+  [tabindex]:focus-visible,
+  [role="button"]:focus-visible,
+  [role="tab"]:focus-visible,
+  [role="menuitem"]:focus-visible,
+  [role="option"]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 3px var(--imp-ring-active);
+  }
+
+  /* Unified <select> & Top-Layer ::picker(select) */
+  select {
+    font: inherit;
+    line-height: 1.35;
+    color: var(--fg);
+    background-color: var(--imp-surface-high, var(--soft));
+    background-image: var(--select-chev);
+    background-repeat: no-repeat;
+    background-position: right 8px center;
+    background-size: 12px 12px;
+    border: 1px solid transparent;
+    border-radius: var(--imp-radius-sm, 6px);
+    min-height: 28px;
+    padding: 4px 26px 4px 10px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    transition: border-color var(--imp-dur-fast) var(--imp-ease-out),
+      background-color var(--imp-dur-fast) var(--imp-ease-out),
+      box-shadow var(--imp-dur-fast) var(--imp-ease-out);
+  }
+
+  select:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  select option,
+  select optgroup {
+    background-color: var(--surface);
+    color: var(--fg);
+  }
+
+  :root:not([data-theme="dark"]) select,
+  :root:not([data-theme="dark"]) .pane-split-select,
+  html[data-theme="light"] select,
+  html[data-theme="light"] .pane-split-select {
+    color-scheme: light;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) select,
+    :root:not([data-theme="light"]) .pane-split-select {
+      color-scheme: dark;
+    }
+  }
+
+  html[data-theme="dark"] select,
+  html[data-theme="dark"] .pane-split-select {
+    color-scheme: dark;
+  }
+
+  @media (max-width: 768px) {
+    select {
+      font-size: var(--imp-fs-xs, 12px);
+      padding: 4px 24px 4px 8px;
+    }
+  }
+
+  @supports (appearance: base-select) {
+    select,
+    select::picker(select) {
+      appearance: base-select;
+    }
+    select {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      padding-right: 26px;
+      background-image: none;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    @media (max-width: 768px) {
+      select {
+        padding: 4px 24px 4px 8px;
+      }
+    }
+    select::picker-icon {
+      content: '';
+      display: block;
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: 24px;
+      height: auto;
+      pointer-events: none;
+      background: var(--select-chev) no-repeat right 7px center / 12px 12px,
+        linear-gradient(90deg, transparent 0%, var(--imp-surface-high, var(--soft)) 30%);
+    }
+    select::picker(select) {
+      background-color: var(--surface);
+      color: var(--fg);
+      border: 1px solid var(--bd);
+      border-radius: var(--imp-radius-md, 8px);
+      padding: var(--imp-space-1, 4px);
+      box-shadow: var(--shadow-float);
+      font: inherit;
+      line-height: 1.35;
+      min-width: min(max(anchor-size(width), 140px), calc(100vw - 16px));
+      max-width: calc(100vw - 16px);
+      max-height: min(320px, 50dvh);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      margin-block: 4px;
+    }
+    :root:not([data-theme="dark"]) select::picker(select),
+    html[data-theme="light"] select::picker(select) {
+      color-scheme: light;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) select::picker(select) {
+        color-scheme: dark;
+      }
+    }
+    html[data-theme="dark"] select::picker(select) {
+      color-scheme: dark;
+    }
+    select option {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2, 8px);
+      padding: 6px 10px;
+      border-radius: var(--imp-radius-sm, 6px);
+      background: transparent;
+      color: var(--fg);
+      cursor: pointer;
+      min-height: 28px;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    select optgroup {
+      padding: 2px 0;
+      color: var(--muted);
+      background: transparent;
+      font-size: var(--imp-fs-xs, 12px);
+      font-weight: 600;
+    }
+    select option::checkmark {
+      order: 1;
+      margin-left: auto;
+      color: var(--accent);
+      font-size: var(--imp-fs-xs, 12px);
+    }
+    @media (hover: hover) {
+      select option:hover:not(:disabled) {
+        background-color: var(--imp-accent-container);
+      }
+    }
+    select option:focus-visible:not(:disabled) {
+      outline: none;
+      box-shadow: inset 0 0 0 1px var(--imp-ring-active);
+      background-color: color-mix(in oklch, var(--accent) 18%, var(--surface));
+    }
+    select option:checked {
+      background-color: color-mix(in oklch, var(--accent) 20%, var(--surface));
+      color: var(--fg);
+      font-weight: 600;
+    }
+    select option:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+    @media (pointer: coarse) {
+      select option {
+        min-height: 40px;
+        padding: 8px 10px;
+      }
+    }
+  }
+
+  /* Global Mobile Touch Ergonomics & Scroll Containment */
+  a,
+  button,
+  select,
+  summary,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="option"],
+  .w-win-tab,
+  .pane-pill,
+  .w-pill-btn,
+  .imp-interactive,
+  .imp-row-trigger {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .app .pane-body,
+  .tmux-popup-body {
+    overscroll-behavior: contain;
+  }
+
+  /* Restrained :active Press & Hover Tonal State Layers (zero hover scale jitter; list rows use tonal press only) */
+  button:not(:disabled),
+  .w-win-tab,
+  .pane-pill,
+  .w-pill-btn,
+  .imp-interactive {
+    transition: border-color var(--imp-dur-fast) var(--imp-ease-out),
+      background-color var(--imp-dur-fast) var(--imp-ease-out),
+      color var(--imp-dur-fast) var(--imp-ease-out),
+      box-shadow var(--imp-dur-fast) var(--imp-ease-out),
+      opacity var(--imp-dur-fast) var(--imp-ease-out),
+      transform var(--imp-dur-fast) var(--imp-ease-out);
+  }
+
+  @media (hover: hover) {
+    .imp-interactive:hover:not(:disabled) {
+      background-color: var(--imp-state-hover);
+    }
+  }
+
+  button:not(:disabled):not(.imp-row-trigger):not(.imp-list-row):not(.imp-menu-item):active,
+  [role="button"]:not([aria-disabled="true"]):not(.imp-row-trigger):not(.imp-list-row):active,
+  [role="tab"]:not([aria-disabled="true"]):not(:disabled):active,
+  .w-win-tab:not(:disabled):active,
+  .pane-pill:not(:disabled):active,
+  .w-pill-btn:not(:disabled):active,
+  .imp-interactive:not(.imp-list-row):active:not(:disabled) {
+    transform: scale(0.99);
+  }
+
+  .imp-interactive:active:not(:disabled),
+  .imp-list-row:active:not(:disabled) {
+    background-color: var(--imp-state-press);
+  }
+
+  /* Shared Hover / Focus / Tap Chrome Reveal */
+  .imp-reveal-chrome {
+    opacity: 0;
+    transition: opacity var(--imp-dur-fast) var(--imp-ease-out),
+      background-color var(--imp-dur-fast) var(--imp-ease-out),
+      color var(--imp-dur-fast) var(--imp-ease-out);
+  }
+
+  /* Keep pane collapse & kebab actions >= 3:1 non-text contrast at rest while keeping drag grip subtle until hover */
+  .pane-hdr > .pane-collapse-btn.imp-reveal-chrome,
+  .pane-hdr > .pane-more-wrap.imp-reveal-chrome {
+    opacity: 0.88;
+    color: var(--muted);
+  }
+
+  @media (hover: none), (pointer: coarse) {
+    .imp-reveal-chrome {
+      opacity: 0.88;
+    }
+  }
+
+  .pane.is-collapsed .pane-collapse-btn.imp-reveal-chrome {
+    opacity: 0.94;
+  }
+
+  .pane:hover .imp-reveal-chrome,
+  .pane:focus-within .imp-reveal-chrome,
+  .pane.is-chrome-revealed .imp-reveal-chrome,
+  .pane.is-pane-holding .imp-reveal-chrome,
+  .pane-hdr:hover .imp-reveal-chrome,
+  .pane-hdr:focus-within .imp-reveal-chrome,
+  .imp-reveal-chrome:hover,
+  .imp-reveal-chrome:focus-visible,
+  .imp-reveal-chrome[aria-expanded="true"] {
+    opacity: 1;
+  }
+
+  /* Coarse Pointer & Mobile Touch-Target Floor */
+  @media (pointer: coarse), (max-width: 768px) {
+    :root {
+      --imp-touch-min: 44px;
+    }
+    .w-btn-primary,
+    .imp-composer-btn:not(.is-icon-only),
+    .imp-fab,
+    .pane-pill,
+    .pane-switcher-more,
+    .imp-tab,
+    .imp-chip,
+    .w-inline-form button,
+    .w-inline-form select,
+    .w-inline-form input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+    .w-inline-form textarea,
+    .app select,
+    .app input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]) {
+      min-height: var(--imp-touch-min);
+    }
+    .app input[type="checkbox"],
+    .app input[type="radio"] {
+      position: relative;
+      min-width: 18px;
+      min-height: 18px;
+    }
+    .app input[type="checkbox"]::after,
+    .app input[type="radio"]::after {
+      content: '';
+      position: absolute;
+      inset: -13px;
+    }
+  }
+}
+
+@layer widgets {
+  /* Unified @imp/components focus-visible ring across all widgets */
+  .imp-field-control:not(.imp-filter-input):focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+    border-color: var(--imp-ring-active);
+    box-shadow: 0 0 0 3px var(--imp-ring-active);
+  }
+  .imp-row-trigger:focus-visible,
+  .imp-ts-chart:focus-visible .imp-ts-svg {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 3px var(--imp-ring-active);
+  }
+  .imp-filter-search:focus-within {
+    border-color: var(--imp-ring-active);
+    box-shadow: 0 0 0 3px var(--imp-ring-active);
+  }
+  .imp-filter-input:focus-visible,
+  .imp-composer.is-rich .imp-composer-input:focus-visible,
+  .w-omni .imp-composer-input:focus-visible,
+  .imp-ts-chart:focus-visible {
+    outline: none;
+    box-shadow: none;
+  }
+
+  /* Shared semantic state pills for <imp-badge variant="state" state="ok|warn|bad|info"> */
+  .imp-state-pill.ok {
+    color: var(--ok);
+    background: color-mix(in oklch, var(--ok) 12%, var(--imp-surface-base, var(--surface)));
+    border-color: color-mix(in oklch, var(--ok) 38%, transparent);
+  }
+  .imp-state-pill.warn {
+    color: var(--warn);
+    background: color-mix(in oklch, var(--warn) 12%, var(--imp-surface-base, var(--surface)));
+    border-color: color-mix(in oklch, var(--warn) 38%, transparent);
+  }
+  .imp-state-pill.bad {
+    color: var(--bad);
+    background: color-mix(in oklch, var(--bad) 12%, var(--imp-surface-base, var(--surface)));
+    border-color: color-mix(in oklch, var(--bad) 38%, transparent);
+  }
+  .imp-state-pill.info {
+    color: var(--info);
+    background: color-mix(in oklch, var(--info) 12%, var(--imp-surface-base, var(--surface)));
+    border-color: color-mix(in oklch, var(--info) 38%, transparent);
+  }
+}
+
+@layer overrides {
+  /* Tonal Shell & Modern Surface System */
+  .app > header {
+    height: 41px;
+    min-height: 41px;
+    max-height: 41px;
+    flex: 0 0 41px;
+    flex-wrap: nowrap;
+    overflow: hidden;
+    padding: 5px 10px;
+    gap: 6px;
+    background: var(--imp-surface-low);
+    border-bottom: 1px solid var(--imp-hairline);
+    box-shadow: none;
+  }
+
+  .app > header button:not(.imp-fb-fab),
+  .app > header select,
+  .w-window-bar button,
+  .w-window-bar select {
+    border-color: transparent;
+    background-color: var(--imp-surface-high);
+    color: var(--fg);
+    border-radius: var(--imp-radius-sm, 6px);
+  }
+
+  html[data-theme="light"] .app select,
+  html[data-theme="light"] .app .pane-split-select,
+  html[data-theme="light"] .app .pane-hdr select,
+  html[data-theme="light"] .app > header select,
+  html[data-theme="light"] .w-window-bar select {
+    color-scheme: light;
+    background-color: var(--imp-surface-high, var(--soft));
+    color: var(--fg);
+  }
+
+  html[data-theme="dark"] .app select,
+  html[data-theme="dark"] .app .pane-split-select,
+  html[data-theme="dark"] .app .pane-hdr select,
+  html[data-theme="dark"] .app > header select,
+  html[data-theme="dark"] .w-window-bar select {
+    color-scheme: dark;
+    background-color: var(--imp-surface-high, var(--soft));
+    color: var(--fg);
+  }
+
+  html[data-theme="light"],
+  html[data-theme="light"] body,
+  html[data-theme="light"] dialog,
+  html[data-theme="light"] .imp-modal,
+  html[data-theme="light"] .tmux-popup-card,
+  html[data-theme="light"] .tmux-popup-body {
+    color-scheme: light;
+  }
+
+  html[data-theme="dark"],
+  html[data-theme="dark"] body,
+  html[data-theme="dark"] dialog,
+  html[data-theme="dark"] .imp-modal,
+  html[data-theme="dark"] .tmux-popup-card,
+  html[data-theme="dark"] .tmux-popup-body {
+    color-scheme: dark;
+  }
+
+  .app > header button.active {
+    background-color: var(--accent);
+    color: var(--accent-fg);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .app > header button:not(.active):not(:disabled):not(.imp-fb-fab):hover,
+    .app > header select:not(:disabled):hover,
+    .w-window-bar button:not(.active):not(:disabled):hover,
+    .w-window-bar select:not(:disabled):hover {
+      background-color: color-mix(in oklch, var(--fg) 7%, var(--imp-surface-high));
+      border-color: transparent;
+    }
+  }
+
+  .app > header:has([data-widget-kind="window-bar"]) .brand,
+  .app > header:has([data-widget-kind="window-bar"]) #sessionSelect,
+  .app > header:has([data-widget-kind="window-bar"]) #newSessionBtn,
+  .app > header:has([data-widget-kind="window-bar"]) #layoutSelect {
+    display: none;
+  }
+
+  .app > header .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: var(--imp-radius-sm);
+    background: color-mix(in oklch, var(--accent) 11%, var(--imp-surface-high));
+    border: 1px solid transparent;
+    color: var(--fg);
+    font-size: var(--imp-fs-xs);
+    font-weight: 700;
+    letter-spacing: 0.03em;
+  }
+
+  .app > header .brand::before {
+    content: '';
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex: 0 0 auto;
+  }
+
+  .app {
+    position: fixed;
+    top: var(--vv-top, 0px);
+    left: 0;
+    right: 0;
+    width: 100%;
+    height: var(--vv-height, 100%);
+    min-height: var(--vv-height, 100%);
+    overflow: hidden;
+    overflow: clip;
+    background: var(--imp-surface-canvas, var(--bg));
+    padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) 0 env(safe-area-inset-left, 0px);
+  }
+
+  .app > main {
+    padding: 0;
+    background: var(--imp-surface-canvas);
+  }
+
+  .app .gutter {
+    position: relative;
+    flex: 0 0 2px;
+    background: var(--imp-surface-canvas);
+  }
+
+  .app .gutter::before {
+    content: '';
+    position: absolute;
+    z-index: 2;
+  }
+
+  .app .gutter.horizontal::before {
+    inset: 0 -3px;
+  }
+
+  .app .gutter.vertical::before {
+    inset: -3px 0;
+  }
+
+  .app .gutter::after {
+    content: '';
+    position: absolute;
+    border-radius: var(--imp-radius-pill);
+    background: var(--imp-hairline-strong);
+    opacity: 0.28;
+    transition: background-color var(--imp-dur-fast) var(--imp-ease-out),
+      opacity var(--imp-dur-fast) var(--imp-ease-out),
+      width var(--imp-dur-fast) var(--imp-ease-out),
+      height var(--imp-dur-fast) var(--imp-ease-out);
+  }
+
+  .app .gutter.horizontal::after {
+    top: 50%;
+    left: 0;
+    width: 2px;
+    height: 24px;
+    transform: translateY(-50%);
+  }
+
+  .app .gutter.vertical::after {
+    left: 50%;
+    top: 0;
+    height: 2px;
+    width: 24px;
+    transform: translateX(-50%);
+  }
+
+  .app .gutter:hover,
+  .app .gutter.dragging {
+    background: color-mix(in oklch, var(--accent) 28%, var(--imp-surface-canvas));
+  }
+
+  .app .gutter:hover::after,
+  .app .gutter.dragging::after {
+    background: var(--accent);
+    opacity: 1;
+  }
+
+  .app .gutter.horizontal:hover::after,
+  .app .gutter.horizontal.dragging::after {
+    left: -0.5px;
+    width: 3px;
+    height: 40px;
+  }
+
+  .app .gutter.vertical:hover::after,
+  .app .gutter.vertical.dragging::after {
+    top: -0.5px;
+    height: 3px;
+    width: 40px;
+  }
+
+  .app .pane-hdr > .pane-split-select {
+    display: none;
+  }
+
+  .app .pane {
+    border-radius: 0;
+    border: 0 solid transparent;
+    background: var(--imp-surface-base);
+    box-shadow: none;
+    transition: background-color var(--imp-dur-fast) var(--imp-ease-out),
+      box-shadow var(--imp-dur-normal) var(--imp-ease-out);
+  }
+
+  body.has-multi-pane .app .pane:not(.active) {
+    background: color-mix(in oklch, var(--imp-surface-low) 42%, var(--imp-surface-base));
+  }
+
+  .app .pane.active {
+    border-color: transparent;
+    background: var(--imp-surface-base);
+    box-shadow: none;
+  }
+
+  body.has-multi-pane .app .pane.active {
+    box-shadow: inset 0 2px 0 0 color-mix(in oklch, var(--accent) 72%, transparent);
+  }
+
+  .app .pane-hdr {
+    background: color-mix(in oklch, var(--imp-surface-low) 78%, var(--imp-surface-base));
+    border-bottom: 0;
+    padding: 4px 8px;
+    min-height: 40px;
+    transition: background-color var(--imp-dur-fast) var(--imp-ease-out);
+  }
+
+  body.has-multi-pane .app .pane:not(.active) .pane-hdr {
+    background: var(--imp-surface-low);
+  }
+
+  .app .pane.active .pane-hdr {
+    background: color-mix(in oklch, var(--imp-surface-low) 78%, var(--imp-surface-base));
+  }
+
+  body.has-multi-pane .app .pane.active > .pane-hdr {
+    background: color-mix(in oklch, var(--accent) 6%, var(--imp-surface-low));
+    box-shadow: inset 0 2px 0 0 color-mix(in oklch, var(--accent) 72%, transparent);
+  }
+
+  .app .pane-hdr > .pill {
+    display: none;
+  }
+
+  .app .pane-hdr button:not(.imp-menu-item) {
+    border-color: transparent;
+    background-color: transparent;
+  }
+
+  .app .pane-hdr select {
+    border-color: transparent;
+    background-color: var(--imp-surface-high);
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .app .pane-hdr button:not(.danger):not(.imp-menu-item):hover {
+      background-color: var(--imp-state-hover);
+      border-color: transparent;
+    }
+    .app .pane-hdr select:hover {
+      background-color: color-mix(in oklch, var(--fg) 7%, var(--imp-surface-high));
+      border-color: transparent;
+    }
+    .app .pane-hdr button.danger:not(.imp-menu-item):hover {
+      background-color: color-mix(in oklch, var(--bad) 14%, transparent);
+      border-color: transparent;
+      color: var(--bad);
+    }
+  }
+
+  .app,
+  .app .pane-body,
+  .app .w-list,
+  .tmux-popup-body,
+  dialog,
+  .imp-modal,
+  .imp-modal-body {
+    scrollbar-width: thin;
+    scrollbar-color: var(--bd) transparent;
+  }
+
+  .app .pane-body,
+  .tmux-popup-body {
+    overscroll-behavior: contain;
+    overflow-anchor: none;
+  }
+
+  .app .pane-body {
+    padding: 4px 6px;
+  }
+
+  .app .pane-body:not(:has(.imp-feed-composer-dock)) {
+    padding-bottom: var(--imp-bottom-chrome-h);
+  }
+
+  .app .imp-feed-composer-dock {
+    padding-bottom: var(--imp-composer-dock-bottom);
+  }
+
+  .app > footer:is(:not([data-imp-conn]), [data-imp-conn="connecting"], [data-imp-conn="live"]):not([data-imp-has-error="1"]) {
+    display: none;
+  }
+
+  .app > footer {
+    position: fixed;
+    left: max(16px, calc(env(safe-area-inset-left, 0px) + 12px));
+    bottom: max(8px, calc(var(--imp-bottom-chrome-h, env(safe-area-inset-bottom, 0px)) + 6px));
+    z-index: var(--imp-z-dock, 40);
+    width: auto;
+    max-width: calc(100vw - 32px);
+    min-height: 32px;
+    padding: 4px 12px;
+    gap: 8px;
+    border-radius: var(--imp-radius-pill, 999px);
+    background: color-mix(in oklch, var(--imp-surface-low) 94%, transparent);
+    backdrop-filter: blur(10px);
+    border: 1px solid var(--imp-hairline-strong);
+    box-shadow: var(--shadow-pane);
+  }
+
+  .app > footer[data-imp-has-error="1"] {
+    border-color: color-mix(in oklab, var(--bad) 60%, transparent);
+    background: var(--imp-bad-container);
+    color: var(--imp-on-bad-container);
+  }
+
+  #statusText {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    font-size: var(--imp-fs-xs, 12px);
+    color: var(--fg);
+    flex: 0 0 auto;
+  }
+
+  #statusText::before {
+    content: '';
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--ok);
+    box-shadow: 0 0 0 2px color-mix(in oklab, var(--ok) 22%, transparent);
+    flex: 0 0 auto;
+  }
+
+  .app > footer:is([data-imp-conn="connecting"], [data-imp-conn="reconnecting"]) #statusText::before {
+    background: var(--warn);
+    box-shadow: 0 0 0 2px color-mix(in oklab, var(--warn) 24%, transparent);
+  }
+
+  /* Dissolve `#floatingLayer`'s shared stacking context while non-top-layer
+     `<imp-popup>` overlays are active so interleaved `#floatingLayer` modals,
+     sibling floating drawers/sheets, `omni`, and body-mounted drawers order
+     strictly by `--imp-widget-z` / `--imp-popup-z` without lifting `window-bar`
+     or older floating modals above body drawers. */
+  .tmux-floating-layer:has(imp-popup:is(.is-open, .is-leaving):not([hidden])):not(:has(imp-popup[popover]:is(.is-open, .is-leaving):not([hidden]))) {
+    position: static;
+    z-index: auto;
+  }
+
+  .tmux-floating-layer:has(imp-popup:is(.is-open, .is-leaving):not([hidden])):not(:has(imp-popup[popover]:is(.is-open, .is-leaving):not([hidden]))) > .tmux-floating-widget[data-dock="bottom"]:not([hidden]):not(.w-update-pill-float-host):not(:has(imp-popup:is(.is-open, .is-leaving):not([hidden]))) {
+    position: fixed;
+    left: calc(var(--vv-left, 0px) + 16px);
+    width: calc(var(--vv-width, 100vw) - 32px);
+    bottom: var(--vv-float-bottom, 16px);
+    z-index: var(--imp-z-dock, 40);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    pointer-events: none;
+    --imp-floating-child-pe: auto;
+  }
+
+  .tmux-floating-widget[data-dock="bottom-left"] {
+    z-index: var(--imp-z-toast, 80);
+  }
+
+  .tmux-floating-widget:is([data-dock="modal"], [data-dock="drawer"], [data-dock="sheet"]),
+  .tmux-floating-widget:has(imp-popup:is(.is-open, .is-leaving):not([hidden])):not(:has(imp-popup[popover]:is(.is-open, .is-leaving):not([hidden]))) {
+    position: fixed;
+    inset: 0;
+    width: auto;
+    max-width: none;
+    pointer-events: none;
+    --imp-floating-child-pe: auto;
+    z-index: var(--imp-widget-z, var(--imp-z-modal, 60));
+  }
+
+  /* Avoid `:has(...) > *` universal subjects, which force whole-document style
+     recalc in Blink on any text or child mutation; carry the override via var(). */
+  .tmux-floating-widget > * {
+    pointer-events: var(--imp-floating-child-pe, revert-layer);
+  }
+
+  .tmux-floating-layer:has(imp-popup[popover]:is(.is-open, .is-leaving):not([hidden])) {
+    z-index: var(--imp-z-feedback, 300);
+  }
+
+  .tmux-popup-layer {
+    z-index: var(--imp-z-modal, 60);
+    background: var(--imp-scrim);
+    backdrop-filter: blur(4px);
+  }
+
+  .tmux-popup-card,
+  .imp-modal {
+    border-radius: var(--imp-radius-lg);
+    border: 1px solid var(--imp-hairline-strong);
+    box-shadow: var(--shadow-float);
+  }
+
+  .tmux-toast-layer {
+    z-index: var(--imp-z-toast, 80);
+  }
+
+  body:has(imp-popup[popover]:is(.is-open, .is-leaving):not([hidden])) .tmux-toast-layer,
+  body:has(imp-popup[popover]:is(.is-open, .is-leaving):not([hidden])) .imp-toast-stack {
+    z-index: var(--imp-z-feedback-toast, 310);
+  }
+
+  .tmux-toast {
+    border-radius: var(--imp-radius-md);
+    border: 1px solid var(--imp-hairline-strong);
+    box-shadow: var(--shadow-float);
+  }
+
+  .tmux-toast.ok,
+  .tmux-toast.imp-toast.ok {
+    border-color: color-mix(in oklab, var(--ok) 64%, transparent);
+    background-color: var(--imp-ok-container);
+    color: var(--imp-on-ok-container);
+    font-weight: 500;
+  }
+
+  .tmux-toast.warn,
+  .tmux-toast.imp-toast.warn {
+    border-color: color-mix(in oklab, var(--warn) 64%, transparent);
+    background-color: var(--imp-warn-container);
+    color: var(--imp-on-warn-container);
+    font-weight: 500;
+  }
+
+  .tmux-toast.err,
+  .tmux-toast.imp-toast.err {
+    border-color: color-mix(in oklab, var(--bad) 64%, transparent);
+    background-color: var(--imp-bad-container);
+    color: var(--imp-on-bad-container);
+    font-weight: 500;
+  }
+
+  .w-window-bar {
+    background: transparent;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  @media (max-width: 768px) {
+    :root {
+      --imp-touch-min: 44px;
+    }
+    .app > header {
+      padding: 0 6px;
+      gap: 2px;
+      height: 48px;
+      min-height: 48px;
+      max-height: 48px;
+      flex: 0 0 48px;
+    }
+    .app > header .brand {
+      display: none;
+    }
+    .app > header .w-shortcut-kbd {
+      display: none;
+    }
+    .app > header #sessionSelect {
+      min-width: 72px;
+      max-width: 112px;
+    }
+    .app > header #layoutSelect {
+      min-width: 60px;
+      max-width: 78px;
+    }
+    .app > header button,
+    .app > header select,
+    .w-window-bar button,
+    .w-window-bar select {
+      min-height: 44px;
+      height: 44px;
+    }
+    .app > header .hdr-icon-btn {
+      width: 44px;
+      min-width: 44px;
+      height: 44px;
+      min-height: 44px;
+    }
+    .app .pane-hdr button:not(.imp-menu-item) {
+      min-height: 44px;
+      height: 44px;
+    }
+    .app select {
+      font-size: 12px;
+    }
+    .app select,
+    .w-btn-primary,
+    .w-inline-form button,
+    .w-inline-form select,
+    .w-inline-form input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+    .w-inline-form textarea,
+    .imp-composer-btn:not(.is-icon-only),
+    .imp-fab,
+    .pane-pill {
+      min-height: 44px;
+    }
+    .app > main {
+      padding: 0;
+    }
+    .app .split {
+      gap: 2px;
+    }
+    .app .pane-hdr {
+      padding: 2px 6px;
+      min-height: 44px;
+    }
+    .app .pane-body {
+      padding: 3px 4px;
+    }
+    .app .pane-stage-body.is-phone-stack {
+      padding-bottom: var(--imp-bottom-chrome-h);
+    }
+    .app .pane-body:not(:has(.imp-feed-composer-dock)) {
+      padding-bottom: var(--imp-bottom-chrome-h);
+    }
+    .app > footer {
+      left: 10px;
+      bottom: 6px;
+      max-width: calc(100vw - 20px);
+      padding: 3px 10px;
+      gap: 6px;
+    }
+    .tmux-floating-layer {
+      left: calc(var(--vv-left, 0px) + 10px);
+      width: calc(var(--vv-width, 100%) - 20px);
+    }
+    body.has-mobile-omni .app > main,
+    html[data-imp-boot="loading"] .app > main {
+      padding-bottom: calc(var(--imp-mobile-omni-h, 52px) + var(--vv-float-bottom, 12px) + 4px);
+    }
+  }
+}
+
+@media (max-width: 768px) {
+  body.has-mobile-omni .app #stage .imp-feed-composer-dock,
+  body.has-mobile-omni .app #stage .pane[data-pane-kind="node-detail"] .pane-body > imp-composer {
+    display: none;
+  }
+}
+
+/* Unlayered 3-Role Grammar & Contrast Guard for Feature Widgets */
+/* Role 1: Primary CTAs (--accent fill + --accent-fg text) */
+.app .w-btn-primary,
+.app .imp-btn.is-primary,
+.app .imp-btn-filled,
+.app [data-action="settings-save"],
+.app [data-action="settings-save"] > button,
+.app .imp-composer-btn:not(.is-empty),
+.app .imp-fab {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  font-weight: 600;
+}
+
+.app .w-btn-primary:disabled,
+.app .imp-btn.is-primary:disabled,
+.app .imp-btn-filled:disabled,
+.app [data-action="settings-save"]:disabled,
+.app [data-action="settings-save"] > button:disabled {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Role 2: Navigation Tabs (crisp elevated dark surface ΔL >= 0.13 + bottom accent bar) */
+.w-window-bar .w-win-tab.active,
+.app .imp-tabs:not(.is-pills) .imp-tab.is-active {
+  background: light-dark(var(--imp-surface-base), var(--imp-surface-highest));
+  border-color: var(--imp-hairline-strong);
+  box-shadow: inset 0 -2px 0 var(--accent);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.w-window-bar .w-win-tabs[data-indicator-ready="1"] > .w-win-tab.active,
+.app .imp-tabs:not(.is-pills) .imp-tablist[data-indicator-ready="1"] > .imp-tab.is-active {
+  box-shadow: none;
+}
+
+.app .pane-pill.active {
+  background: light-dark(
+    transparent,
+    color-mix(in oklab, var(--imp-surface-highest) 45%, transparent)
+  );
+  border-color: transparent;
+  border-bottom: 2px solid var(--accent);
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.app .pane-switcher-tabs[data-indicator-ready="1"] > .pane-pill.active {
+  border-bottom-color: transparent;
+}
+
+/* Role 3: Filter & Segmented Chips (--imp-accent-container + --imp-on-accent-container + translucent border) */
+.app button.active:not(.w-win-tab):not(.pane-pill):not(.w-btn-primary):not(.imp-composer-btn):not(.imp-fab):not(.hdr-icon-btn):not([data-action="settings-save"]),
+.app .w-pill-btn.active {
+  background: var(--imp-accent-container);
+  border: 1px solid color-mix(in oklab, var(--accent) 44%, transparent);
+  color: var(--imp-on-accent-container);
+  font-weight: 600;
+}
+
+.app button.active:not(.w-win-tab):not(.pane-pill):not(.w-btn-primary):not([data-action="settings-save"]):disabled,
+.app .w-pill-btn.active:disabled {
+  background: var(--imp-surface-high);
+  border-color: var(--imp-hairline-strong);
+  color: var(--muted);
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+/* Role 4 (Mobile Paired Control Heights & Compact Read-Only Badges) */
+@media (pointer: coarse), (max-width: 768px) {
+  .app .w-inline-form input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]),
+  .app .w-inline-form select,
+  .app .w-inline-form button,
+  .app .w-composer-row input:not([type="checkbox"]):not([type="radio"]),
+  .app .w-composer-row button {
+    min-height: 44px;
+    box-sizing: border-box;
+  }
+
+  .app .w-inline-form select {
+    font-size: var(--imp-fs-xs, 12px);
+  }
+
+  .app .w-pill-row {
+    gap: 6px;
+  }
+
+  .app .w-pill-btn {
+    min-height: 36px;
+    height: auto;
+    padding: 6px 12px;
+    border-radius: var(--imp-radius-pill, 999px);
+  }
+
+  .app .imp-badge,
+  .app .w-tag-chip,
+  .app [data-node-row-tags] .imp-badge,
+  .app [data-node-row-tags] button {
+    min-height: 22px;
+    height: auto;
+    padding: 2px 8px;
+  }
+
+  .app .imp-badge button {
+    min-height: 0;
+    height: auto;
+    padding: 0;
+  }
+}
+
+.imp-dot.working,
+.imp-dot.in_progress,
+.imp-dot.active,
+.imp-dot.ok {
+  background: var(--ok);
+}
+
+.imp-dot.idle,
+.imp-dot.todo {
+  background: var(--accent);
+}
+
+.imp-dot.info {
+  background: var(--info);
+}
+
+.imp-dot.stale,
+.imp-dot.blocked,
+.imp-dot.in_review,
+.imp-dot.warn {
+  background: var(--warn);
+}
+
+.imp-dot.offline,
+.imp-dot.error,
+.imp-dot.dead,
+.imp-dot.bad {
+  background: var(--bad);
+}
+
+.imp-dot.done {
+  background: var(--muted);
+}
+
+.imp-state-pill.working,
+.imp-state-pill.in_progress,
+.imp-state-pill.active {
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.imp-state-pill.idle,
+.imp-state-pill.todo {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.imp-state-pill.stale,
+.imp-state-pill.blocked,
+.imp-state-pill.in_review {
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.imp-state-pill.offline,
+.imp-state-pill.error,
+.imp-state-pill.dead {
+  color: var(--bad);
+  border-color: var(--bad);
+}
+
+/* Hide un-upgraded custom elements until registered to prevent FOUC */
+:not(:defined) {
+  visibility: hidden;
+}
+
+/* Instant theme switch & initial boot: unlayered specificity suppresses @layer transition flash */
+html[data-theme-switching="1"] *,
+html[data-theme-switching="1"] *::before,
+html[data-theme-switching="1"] *::after,
+html[data-imp-boot="loading"] *,
+html[data-imp-boot="loading"] *::before,
+html[data-imp-boot="loading"] *::after {
+  transition-duration: 0s;
+}
+
+/* Reduced Motion Parity (keeps Mod+K / instant focus transitions at 0ms) */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

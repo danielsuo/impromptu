@@ -1,0 +1,115 @@
+name = "skills"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["impromptu-skills"]
+handshake = true
+handshake_timeout_ms = 5000
+consumes = ["app.start", "turn.start", "turn.done", "compaction.done", "tool.call", "tool.done"]
+
+[[callbacks]]
+pattern = "app.start"
+mode = "blocking"
+state = "own"
+timeout_ms = 20000
+on_timeout = "fail_open"
+
+[[callbacks]]
+pattern = "turn.start"
+mode = "blocking"
+state = "own"
+timeout_ms = 10000
+on_timeout = "fail_open"
+
+[[callbacks]]
+pattern = "turn.done"
+mode = "blocking"
+state = "own"
+timeout_ms = 10000
+on_timeout = "fail_open"
+
+[[callbacks]]
+pattern = "compaction.done"
+mode = "blocking"
+state = "own"
+timeout_ms = 10000
+on_timeout = "fail_open"
+
+[[callbacks]]
+pattern = "tool.call"
+mode = "blocking"
+state = "own"
+timeout_ms = 5000
+on_timeout = "fail_closed"
+
+[[callbacks]]
+pattern = "tool.done"
+mode = "blocking"
+state = "own"
+timeout_ms = 5000
+on_timeout = "fail_open"
+
+
+[[tables]]
+name = "skills"
+access = "read_write"
+
+[[tables]]
+name = "role_skills"
+access = "read_write"
+
+[[tables]]
+name = "agent_skills"
+access = "read_write"
+
+[[tables]]
+name = "skill_paths"
+access = "read_write"
+
+[capabilities]
+allow = ["events.blocking", "tables"]
+read_tables = ["skills", "role_skills", "agent_skills", "skill_paths"]
+write_tables = ["skills", "role_skills", "agent_skills", "skill_paths"]
+allow_in_subagent = true
+
+[[groups]]
+name = "skills"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+on = ["app.start", "turn.start", "turn.done", "compaction.done"]
+state_writes = ["skills.loaded"]
+
+[[groups]]
+name = "skill_guards"
+scope = "agent"
+kind = "policy"
+default_enabled = true
+requires = ["skills"]
+on = ["turn.start", "tool.call", "tool.done"]
+emits = []
+state_reads = ["skills.loaded", "skills.guard"]
+state_writes = ["skills.guard"]
+
+[[commands]]
+id = "skills.browse"
+title = "Skills"
+subtitle = "Browse installed workspace & global skills"
+kind = "focus_pane"
+target = "skills"
+category = "commands"
+aliases = ["skills", "/skills"]
+default_enabled = true
+
+[[objects]]
+id = "skills"
+title = "Skills"
+subtitle = "Installed workspace and global skills"
+kind = "skill"
+table = "skills"
+id_field = "name"
+title_field = "name"
+subtitle_field = "description"
+mention = "/{name}"
+action_kind = "split_pane"
+target = "skills"
+default_enabled = false

@@ -1,0 +1,471 @@
+name = "store"
+version = "0.1.0"
+rpc_version = 1
+description = "SQLite WAL and in-memory Store plugin speaking typed store/* core::rpc."
+cmd = ["impromptu-store"]
+handshake = true
+handshake_timeout_ms = 5000
+
+
+[contracts]
+store = 1
+
+[capabilities]
+allow = ["tools"]
+allow_in_subagent = true
+
+[[groups]]
+name = "store"
+scope = "store"
+kind = "capability"
+pinned = true
+description = "SQLite WAL and in-memory graph/event Store (owns store:// commits, store.commit.*, and Store cron.tick)."
+emit_schemes = ["store"]
+lifecycle_emits = ["store.commit.before", "store.commit.after", "cron.tick"]
+
+[[groups]]
+name = "protected_writes"
+scope = "store"
+kind = "policy"
+requires = ["store"]
+on = ["store.commit.before"]
+state_reads = ["node:*", "tag_entries:*"]
+
+[[groups]]
+name = "store_client"
+scope = "agent"
+kind = "adapter"
+pinned = true
+description = "Agent-side Store client bridge registering the store:// emit router, Store tools, and store.event delivery."
+emit_schemes = ["store"]
+lifecycle_emits = ["store.event"]
+tools = [
+    "event_emit",
+    "events_since",
+    "node_put",
+    "node_get",
+    "node_query",
+    "node_tag",
+    "node_untag",
+    "tags_list",
+    "node_delete",
+    "edge_put",
+    "edge_delete",
+    "edge_list",
+    "commit",
+    "tags_apply",
+    "tags_query",
+]
+
+[[tools]]
+name = "event_emit"
+description = "Append a typed event to the Store event log"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["kind", "target"]
+title = "EventEmitArgs"
+
+[tools.parameters.properties]
+payload = true
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.kind]
+type = "string"
+
+[tools.parameters.properties.target]
+type = "string"
+
+[[tools]]
+name = "events_since"
+description = "Read Store events emitted after a given sequence number"
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "EventsSinceArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.since_seq]
+type = "integer"
+format = "uint64"
+minimum = 0
+default = 0
+
+[tools.parameters.properties.limit]
+type = ["integer", "null"]
+format = "uint"
+minimum = 0
+
+[[tools]]
+name = "node_put"
+description = "Create or update a graph node (with normalized tags and JSON body) in the Store"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["body"]
+title = "NodePutArgs"
+
+[tools.parameters.properties]
+body = true
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[tools.parameters.properties.tags]
+type = "array"
+items = { type = "string" }
+default = []
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "node_get"
+description = "Fetch a single graph node by ID from the Store"
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+title = "NodeGetArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[[tools]]
+name = "node_query"
+description = "Query graph nodes in the Store by tags (all/any/exclude) or owner"
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "NodeQueryArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.owner]
+type = ["string", "null"]
+
+[tools.parameters.properties.tags]
+type = "array"
+items = { type = "string" }
+default = []
+
+[tools.parameters.properties.any_tags]
+type = "array"
+items = { type = "string" }
+default = []
+
+[tools.parameters.properties.exclude_tags]
+type = "array"
+items = { type = "string" }
+default = []
+
+[tools.parameters.properties.limit]
+type = ["integer", "null"]
+format = "uint"
+minimum = 0
+
+[[tools]]
+name = "node_tag"
+description = "Atomically add normalized tags to an existing Store node"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id", "tags"]
+title = "NodeTagsArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[tools.parameters.properties.tags]
+type = "array"
+items = { type = "string" }
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "node_untag"
+description = "Atomically remove tags from an existing Store node"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id", "tags"]
+title = "NodeTagsArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[tools.parameters.properties.tags]
+type = "array"
+items = { type = "string" }
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "tags_list"
+description = "List active tags and node counts in the Store"
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "TagsListArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.prefix]
+type = ["string", "null"]
+
+[tools.parameters.properties.limit]
+type = ["integer", "null"]
+format = "uint"
+minimum = 0
+
+[[tools]]
+name = "node_delete"
+description = "Delete a graph node by ID from the Store"
+door = "one_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+title = "NodeDeleteArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "edge_put"
+description = "Create or update a directed edge between two Store graph nodes"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["src", "dst"]
+title = "EdgeArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.src]
+type = "string"
+
+[tools.parameters.properties.dst]
+type = "string"
+
+[tools.parameters.properties.kind]
+type = ["string", "null"]
+
+[[tools]]
+name = "edge_delete"
+description = "Remove a directed edge between two Store graph nodes"
+door = "one_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["src", "dst"]
+title = "EdgeArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.src]
+type = "string"
+
+[tools.parameters.properties.dst]
+type = "string"
+
+[tools.parameters.properties.kind]
+type = ["string", "null"]
+
+[[tools]]
+name = "edge_list"
+description = "List incoming or outgoing edges for a Store graph node"
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "EdgeListArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.src]
+type = ["string", "null"]
+
+[tools.parameters.properties.dst]
+type = ["string", "null"]
+
+[tools.parameters.properties.kind]
+type = ["string", "null"]
+
+[[tools]]
+name = "commit"
+description = "Atomically evaluate preconditions and apply Store writes (nodes, edges, tables, events)"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["ops"]
+title = "CommitArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.preconditions]
+type = "array"
+items = true
+default = []
+
+[tools.parameters.properties.ops]
+type = "array"
+items = true
+
+[[tools]]
+name = "tags_apply"
+description = "Add or remove canonical normalized tags on a Store node"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "ApplyTagsToolArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.node_id]
+type = "string"
+default = ""
+
+[tools.parameters.properties.add]
+type = "array"
+items = { type = "string" }
+default = []
+
+[tools.parameters.properties.remove]
+type = "array"
+items = { type = "string" }
+default = []
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+format = "uint64"
+minimum = 0
+
+[[tools]]
+name = "tags_query"
+description = "Query tags and tagged node IDs using AND/OR/exclude/prefix filters"
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "QueryTagsToolArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.tags]
+type = "array"
+items = { type = "string" }
+default = []
+
+[tools.parameters.properties.exclude_tags]
+type = "array"
+items = { type = "string" }
+default = []
+
+[tools.parameters.properties.match_all]
+type = "boolean"
+default = true
+
+[tools.parameters.properties.node_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.prefix]
+type = ["string", "null"]
+
+[tools.parameters.properties.limit]
+type = ["integer", "null"]
+format = "uint"
+minimum = 0
+

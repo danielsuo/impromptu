@@ -1,0 +1,2452 @@
+//! SQLite WAL [`StoreBackend`], schema initialization, and transactional commit execution.
+
+use crate::backend::{
+    build_event, build_node, cas_conflict,
+    edge_event_payload, epoch_now_ms, id_event_payload, next_node_id, node_put_event_payload,
+    node_tags_delta_payload as node_tags_event_payload,
+    normalize_filter_tags as normalize_tag_filter, normalize_tag, normalize_tags, opt_trimmed,
+    table_event_payload, table_event_target, validate_commit_inputs, validate_droppable_table,
+    validate_edge_kind, validate_id, validate_sibling_filename, ClockFn, CommitError, CommitOp,
+    CommitResult, Edge, Handle, Node, NodeTagEntry, Precondition, StoreBackend, StoreEvent,
+    StoreEventKind, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, TagCount,
+    DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR,
+};
+use crate::orm::{validate_sql_ident, DeletedRowRef, TableSchema, TableSpec};
+use crate::pubsub::{notify_events, PublishHub, StoreSubscription};
+use crate::sqlite_orm::{
+    apply_table_patch, apply_table_put, orm_table_get, orm_table_get_with, orm_table_query,
+    orm_table_query_with, sql_val_to_sv, sqlite_ensure_table_tx, sqlite_introspect_table,
+};
+use crate::sqlite_util::{
+    ensure_sqlite_parent_dir, is_sqlite_busy, retry_if, retry_sqlite_busy, sq,
+    sqlite_wal_init_sql,
+};
+use impromptu_core::lock_or_recover;
+use rusqlite::{
+    params, params_from_iter, types::Value as Sv, Connection, ErrorCode, OptionalExtension, Row,
+    Transaction, TransactionBehavior,
+};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex, Once, RwLock, RwLockReadGuard, RwLockWriteGuard,
+};
+
+fn rw_read<T>(l: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn rw_write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
+
+const SCHEMA_SQL: &str = "PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS nodes (id TEXT PRIMARY KEY, tags TEXT NOT NULL DEFAULT '[]', owner TEXT NOT NULL, body TEXT NOT NULL, version INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS idx_nodes_owner_v3 ON nodes(owner, deleted, updated_at DESC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_nodes_active_updated ON nodes(updated_at DESC, id ASC) WHERE deleted = 0;
+CREATE TABLE IF NOT EXISTS node_tag_index (tag TEXT NOT NULL, node_id TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (tag, node_id));
+CREATE INDEX IF NOT EXISTS idx_node_tag_index_node ON node_tag_index(node_id);
+CREATE INDEX IF NOT EXISTS idx_node_tag_index_feed ON node_tag_index(tag, created_at DESC, node_id DESC);
+CREATE TABLE IF NOT EXISTS edges (src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (src, dst, kind));
+CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, actor TEXT NOT NULL, target TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT OR IGNORE INTO store_meta (key, value) VALUES ('after_cursor', '0');
+DROP INDEX IF EXISTS idx_events_target_seq;
+DROP INDEX IF EXISTS idx_events_kind_seq;";
+const NODE_COLS: &str = "id,tags,owner,body,version,updated_at,deleted";
+pub(crate) fn csq<E: std::fmt::Display>(op: &'static str) -> impl FnOnce(E) -> CommitError {
+    move |e| CommitError::Backend(sq(op)(e))
+}
+fn enc_val(v: &Value, lbl: &str) -> Result<String, CommitError> {
+    serde_json::to_string(v).map_err(|e| CommitError::Validation(format!("{lbl}: {e}")))
+}
+pub(crate) fn u64_col(r: &Row<'_>, i: usize) -> rusqlite::Result<u64> {
+    Ok(r.get::<_, i64>(i)?.max(0) as u64)
+}
+fn sq_row<T>(res: Result<T, String>) -> rusqlite::Result<T> {
+    res.map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, e.into())
+    })
+}
+fn row_to_node(r: &Row<'_>) -> rusqlite::Result<Node> {
+    sq_row(build_node((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get::<_, i64>(6)? != 0,
+    )))
+}
+fn row_to_edge(r: &Row<'_>) -> rusqlite::Result<Edge> {
+    Ok(Edge { src: r.get(0)?, dst: r.get(1)?, kind: r.get(2)?, created_at: r.get(3)? })
+}
+fn row_to_event(r: &Row<'_>) -> rusqlite::Result<StoreEvent> {
+    sq_row(build_event((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+}
+fn push_eq(sql: &mut String, args: &mut Vec<Sv>, col: &str, v: Option<&str>) {
+    if let Some(v) = v.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(Sv::Text(v.into()));
+        sql.push_str(&format!(" AND {col} = ?{}", args.len()));
+    }
+}
+fn query_rows<T>(
+    c: &Connection,
+    sql: &str,
+    args: Vec<Sv>,
+    lbl: &'static str,
+    map: fn(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, String> {
+    c.prepare(sql)
+        .map_err(sq(lbl))?
+        .query_map(params_from_iter(args), map)
+        .map_err(sq(lbl))?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(sq(lbl))
+}
+pub(crate) fn query_events_since(
+    c: &Connection,
+    since: u64,
+    limit: usize,
+) -> Result<Vec<StoreEvent>, String> {
+    query_rows(c, "SELECT seq,kind,actor,target,payload,created_at FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2", vec![Sv::Integer(since as i64), Sv::Integer(limit as i64)], "events_since", row_to_event)
+}
+fn query_head_seq(c: &Connection) -> Result<u64, String> {
+    c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| u64_col(r, 0))
+        .map_err(sq("head_seq"))
+}
+fn is_sqlite_lock_err(e: &rusqlite::Error) -> bool {
+    matches!(
+        e,
+        rusqlite::Error::SqliteFailure(i, _)
+            if matches!(i.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    ) || is_sqlite_busy(&e.to_string())
+}
+fn table_columns(tx: &Transaction<'_>, table: &str) -> rusqlite::Result<Vec<String>> {
+    tx.prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect()
+}
+
+fn has_schema_obj(tx: &Transaction<'_>, kind: &str, name: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type=?1 AND name=?2)",
+        params![kind, name],
+        |r| r.get(0),
+    )
+}
+
+fn resolve_tag_alias(raw: &str, aliases: &HashMap<String, String>) -> Option<String> {
+    let mut cur = raw.trim().to_ascii_lowercase();
+    if cur.is_empty() {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..16 {
+        if !seen.insert(cur.clone()) {
+            break;
+        }
+        match aliases.get(&cur) {
+            Some(next) if !next.is_empty() && next != &cur => cur = next.clone(),
+            _ => break,
+        }
+    }
+    normalize_tag(&cur).ok()
+}
+
+fn canonicalize_legacy_human(raw: &str) -> String {
+    let t = raw.trim();
+    if t == "human" {
+        DEFAULT_HUMAN_PRINCIPAL.to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+fn canonicalize_legacy_actor_id(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t == "human" {
+        return Some(DEFAULT_HUMAN_PRINCIPAL.to_string());
+    }
+    if t.starts_with("human:") || t.starts_with("agent:") {
+        return validate_id("actor id", t).ok().map(str::to_string);
+    }
+    let cand = format!("agent:{t}");
+    validate_id("actor id", &cand).ok().map(str::to_string)
+}
+
+fn sync_node_tag_index_tx(
+    tx: &Transaction<'_>,
+    node_id: &str,
+    tags: &[String],
+    source: &str,
+    created_at: i64,
+) -> rusqlite::Result<()> {
+    if tags.is_empty() {
+        tx.execute("DELETE FROM node_tag_index WHERE node_id = ?1", params![node_id])?;
+        return Ok(());
+    }
+    let mut placeholders = String::new();
+    let mut args: Vec<Sv> = Vec::with_capacity(tags.len() + 1);
+    args.push(Sv::Text(node_id.to_string()));
+    for (i, t) in tags.iter().enumerate() {
+        if i > 0 {
+            placeholders.push(',');
+        }
+        args.push(Sv::Text(t.clone()));
+        placeholders.push_str(&format!("?{}", args.len()));
+    }
+    let del_sql =
+        format!("DELETE FROM node_tag_index WHERE node_id = ?1 AND tag NOT IN ({placeholders})");
+    tx.execute(&del_sql, params_from_iter(args))?;
+    let mut ins = tx.prepare_cached(
+        "INSERT OR IGNORE INTO node_tag_index (tag, node_id, source, created_at) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for t in tags {
+        ins.execute(params![t, node_id, source, created_at])?;
+    }
+    Ok(())
+}
+
+fn migrate_edges_kind(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let has_kind = table_columns(&tx, "edges")?.iter().any(|col| col == "kind");
+    if !has_kind {
+        tx.execute_batch(
+            "CREATE TABLE edges_v2 (src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (src, dst, kind));
+             INSERT INTO edges_v2 (src, dst, kind, created_at) SELECT src, dst, '', created_at FROM edges;
+             DROP TABLE edges;
+             ALTER TABLE edges_v2 RENAME TO edges;",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst, kind, src);
+         CREATE INDEX IF NOT EXISTS idx_edges_kind ON edges(kind, src, dst);",
+    )?;
+    tx.commit()
+}
+
+/// Idempotent transactional migration upgrading legacy v2 SQLite stores to the unified Wave 2
+/// schema:
+/// - `nodes.kind` + alias-resolved `node_tags` -> `nodes.tags` + `node_tag_index` (`deleted = 0`)
+/// - `agents` rows -> actor `Node`s (`tags: ["actor", "agent"|"human", "role:*", ?"offline"]`) +
+///   `working_on` `Edge`s
+/// - bare `"human"` principal -> `"human:owner"`
+/// - drops `idx_nodes_kind_deleted_updated`, `nodes.kind`, `v_agents`, `agents`, `node_tags`,
+///   `edge_tags`, and `tags`
+fn migrate_v3_tags_and_actors(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let node_cols = table_columns(&tx, "nodes")?;
+    let has_tags_col = node_cols.iter().any(|c| c == "tags");
+    let has_kind_col = node_cols.iter().any(|c| c == "kind");
+    if !has_tags_col {
+        tx.execute_batch("ALTER TABLE nodes ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';")?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS node_tag_index (tag TEXT NOT NULL, node_id TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (tag, node_id));
+         CREATE INDEX IF NOT EXISTS idx_node_tag_index_node ON node_tag_index(node_id);
+         CREATE INDEX IF NOT EXISTS idx_node_tag_index_feed ON node_tag_index(tag, created_at DESC, node_id DESC);
+         CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT OR IGNORE INTO store_meta (key, value) VALUES ('after_cursor', '0');",
+    )?;
+
+    let has_tags_tbl = has_schema_obj(&tx, "table", "tags")?;
+    let has_node_tags_tbl = has_schema_obj(&tx, "table", "node_tags")?;
+    let has_edge_tags_tbl = has_schema_obj(&tx, "table", "edge_tags")?;
+    let has_agents_tbl = has_schema_obj(&tx, "table", "agents")?;
+    let has_v_agents = has_schema_obj(&tx, "view", "v_agents")?;
+
+    // 1. Load optional alias catalog from legacy `tags` table.
+    let mut aliases: HashMap<String, String> = HashMap::new();
+    if has_tags_tbl {
+        let tcols = table_columns(&tx, "tags")?;
+        if tcols.iter().any(|c| c == "tag") && tcols.iter().any(|c| c == "alias_of") {
+            let mut st = tx.prepare("SELECT tag, alias_of FROM tags WHERE alias_of IS NOT NULL")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let tag: String = r.get(0)?;
+                let target: Option<String> = r.get(1)?;
+                if let Some(target) = target {
+                    let k = tag.trim().to_ascii_lowercase();
+                    let v = target.trim().to_ascii_lowercase();
+                    if !k.is_empty() && !v.is_empty() && k != v {
+                        aliases.insert(k, v);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Harvest legacy `node_tags` entries grouped by `node_id`.
+    let mut legacy_node_tags: HashMap<String, Vec<(String, String, i64)>> = HashMap::new();
+    if has_node_tags_tbl {
+        let ntcols = table_columns(&tx, "node_tags")?;
+        if ntcols.iter().any(|c| c == "node_id") && ntcols.iter().any(|c| c == "tag") {
+            let src_expr =
+                if ntcols.iter().any(|c| c == "source") { "COALESCE(source, '')" } else { "''" };
+            let ts_expr = if ntcols.iter().any(|c| c == "created_at") {
+                "COALESCE(created_at, 0)"
+            } else if ntcols.iter().any(|c| c == "updated_at") {
+                "COALESCE(updated_at, 0)"
+            } else {
+                "0"
+            };
+            let q = format!("SELECT node_id, tag, {src_expr}, {ts_expr} FROM node_tags");
+            let mut st = tx.prepare(&q)?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                let nid: String = r.get(0)?;
+                let raw_tag: String = r.get(1)?;
+                let raw_src: String = r.get(2)?;
+                let ts: i64 = r.get(3)?;
+                if let Some(canon) = resolve_tag_alias(&raw_tag, &aliases) {
+                    legacy_node_tags.entry(nid).or_default().push((
+                        canon,
+                        canonicalize_legacy_human(&raw_src),
+                        ts,
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Migrate `nodes.kind` + `node_tags` -> `nodes.tags` + `node_tag_index`.
+    if !has_tags_col || has_kind_col || has_node_tags_tbl || has_tags_tbl {
+        let select_sql = if has_kind_col {
+            "SELECT id, tags, kind, owner, updated_at, deleted FROM nodes"
+        } else {
+            "SELECT id, tags, '', owner, updated_at, deleted FROM nodes"
+        };
+        let rows_data: Vec<(String, String, String, String, i64, bool)> = {
+            let mut st = tx.prepare(select_sql)?;
+            let rows = st.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, i64>(5)? != 0,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for (id, tags_json, raw_kind, raw_owner, updated_at, deleted) in rows_data {
+            let owner = canonicalize_legacy_human(&raw_owner);
+            let mut tag_meta: std::collections::BTreeMap<String, (String, i64)> =
+                std::collections::BTreeMap::new();
+            if let Ok(existing) = serde_json::from_str::<Vec<String>>(&tags_json) {
+                for t in existing {
+                    if let Some(canon) = resolve_tag_alias(&t, &aliases) {
+                        tag_meta.entry(canon).or_insert_with(|| (owner.clone(), updated_at));
+                    }
+                }
+            }
+            if let Some(canon_kind) = resolve_tag_alias(&raw_kind, &aliases) {
+                tag_meta.entry(canon_kind).or_insert_with(|| (owner.clone(), updated_at));
+            }
+            if let Some(extra) = legacy_node_tags.remove(&id) {
+                for (canon, src, ts) in extra {
+                    let eff_src = if src.is_empty() { owner.clone() } else { src };
+                    let eff_ts = if ts > 0 { ts } else { updated_at };
+                    tag_meta
+                        .entry(canon)
+                        .and_modify(|cur| *cur = (eff_src.clone(), eff_ts))
+                        .or_insert((eff_src, eff_ts));
+                }
+            }
+            let merged_tags: Vec<String> = tag_meta.keys().cloned().collect();
+            let enc_tags = serde_json::to_string(&merged_tags).unwrap_or_else(|_| "[]".into());
+            tx.execute(
+                "UPDATE nodes SET tags = ?1, owner = ?2 WHERE id = ?3",
+                params![&enc_tags, &owner, &id],
+            )?;
+            tx.execute("DELETE FROM node_tag_index WHERE node_id = ?1", params![&id])?;
+            if !deleted {
+                let mut ins = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO node_tag_index (tag, node_id, source, created_at) VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (tag, (src, ts)) in tag_meta {
+                    ins.execute(params![&tag, &id, &src, ts])?;
+                }
+            }
+        }
+    }
+
+    if has_kind_col {
+        tx.execute_batch(
+            "DROP INDEX IF EXISTS idx_nodes_kind_deleted_updated;
+             ALTER TABLE nodes DROP COLUMN kind;",
+        )?;
+    }
+
+    // 4. Migrate legacy `agents` rows -> actor `Node`s + `working_on` `Edge`s.
+    if has_agents_tbl {
+        let acols = table_columns(&tx, "agents")?;
+        let col_or = |name: &str, fallback: &str| {
+            if acols.iter().any(|c| c == name) {
+                name.to_string()
+            } else {
+                fallback.to_string()
+            }
+        };
+        let q = format!(
+            "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM agents",
+            col_or("handles", "'[]'"),
+            col_or("role", "''"),
+            col_or("working_on", "NULL"),
+            col_or("current_node_id", "NULL"),
+            col_or("spec", "'null'"),
+            col_or("meta", "'{}'"),
+            col_or("heartbeat_ms", "NULL"),
+            col_or("offline", "0"),
+            col_or("status", "''"),
+            col_or("version", "1"),
+            col_or("updated_at", "0"),
+        );
+        type LegacyAgentRow = (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            Option<i64>,
+            i64,
+            String,
+            i64,
+            i64,
+        );
+        let agent_rows: Vec<LegacyAgentRow> = {
+            let mut st = tx.prepare(&q)?;
+            let rows = st.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    r.get(7)?,
+                    r.get::<_, Option<i64>>(8)?.unwrap_or(0),
+                    r.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                    r.get::<_, Option<i64>>(10)?.unwrap_or(1),
+                    r.get::<_, Option<i64>>(11)?.unwrap_or(0),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+
+        for (
+            raw_id,
+            handles_json,
+            role_str,
+            working_on,
+            current_node_id,
+            spec_json,
+            meta_json,
+            heartbeat_ms,
+            offline_i,
+            status_str,
+            version,
+            updated_at,
+        ) in agent_rows
+        {
+            let Some(actor_id) = canonicalize_legacy_actor_id(&raw_id) else {
+                continue;
+            };
+            let is_human = actor_id.starts_with("human:");
+            let mut tags = vec![
+                "actor".to_string(),
+                if is_human { "human".to_string() } else { "agent".to_string() },
+            ];
+            if let Ok(hs) = serde_json::from_str::<Vec<String>>(&handles_json) {
+                for h in hs {
+                    let h = h.trim();
+                    if let Some(r) = h.strip_prefix("role:") {
+                        if let Ok(rt) = normalize_tag(&format!("role:{r}")) {
+                            tags.push(rt);
+                        }
+                    }
+                }
+            }
+            let r_trim = role_str.trim();
+            if !r_trim.is_empty() {
+                let cand = if r_trim.starts_with("role:") {
+                    r_trim.to_string()
+                } else {
+                    format!("role:{r_trim}")
+                };
+                if let Ok(rt) = normalize_tag(&cand) {
+                    tags.push(rt);
+                }
+            }
+            if offline_i != 0 || status_str.trim().eq_ignore_ascii_case("offline") {
+                tags.push("offline".to_string());
+            }
+            tags.sort();
+            tags.dedup();
+
+            let spec_val = serde_json::from_str::<Value>(&spec_json).ok().filter(|v| {
+                !v.is_null() && !v.as_object().is_some_and(serde_json::Map::is_empty)
+            });
+            let meta_val = serde_json::from_str::<Value>(&meta_json)
+                .ok()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| serde_json::json!({}));
+            let mut body_map = serde_json::Map::new();
+            if let Some(sv) = spec_val {
+                body_map.insert("spec".into(), sv);
+            }
+            if !meta_val.as_object().is_none_or(serde_json::Map::is_empty) {
+                body_map.insert("meta".into(), meta_val);
+            }
+            if let Some(hb) = heartbeat_ms {
+                body_map.insert("heartbeat_ms".into(), serde_json::json!(hb));
+            }
+            let body = Value::Object(body_map);
+            let enc_body = serde_json::to_string(&body).unwrap_or_else(|_| "{}".into());
+            let ver = version.max(1);
+            let ts = updated_at.max(heartbeat_ms.unwrap_or(0));
+
+            let existing_actor: Option<String> = tx
+                .query_row(
+                    "SELECT tags FROM nodes WHERE id = ?1 AND deleted = 0",
+                    params![&actor_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let already_migrated = existing_actor
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                .is_some_and(|ts| ts.iter().any(|t| t == "actor"));
+            if !already_migrated {
+                if let Some(prev) = existing_actor
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+                {
+                    for t in prev {
+                        if let Ok(nt) = normalize_tag(&t) {
+                            tags.push(nt);
+                        }
+                    }
+                    tags.sort();
+                    tags.dedup();
+                }
+                let enc_tags = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into());
+                tx.execute(
+                    "INSERT INTO nodes (id, tags, owner, body, version, updated_at, deleted)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
+                     ON CONFLICT(id) DO UPDATE SET
+                       tags = excluded.tags,
+                       owner = excluded.owner,
+                       body = excluded.body,
+                       version = MAX(nodes.version, excluded.version),
+                       updated_at = MAX(nodes.updated_at, excluded.updated_at),
+                       deleted = 0",
+                    params![&actor_id, &enc_tags, &actor_id, &enc_body, ver, ts],
+                )?;
+                sync_node_tag_index_tx(&tx, &actor_id, &tags, &actor_id, ts)?;
+            }
+
+            let target = working_on
+                .or(current_node_id)
+                .and_then(|s| opt_trimmed(Some(&s)));
+            if let Some(tgt) = target {
+                let raw_nid = tgt.strip_prefix("node:").unwrap_or(&tgt);
+                if let Ok(valid_nid) = validate_id("working_on node id", raw_nid) {
+                    let dst = Handle::Node(valid_nid.to_string()).as_str();
+                    tx.execute(
+                        "INSERT OR IGNORE INTO edges (src, dst, kind, created_at) VALUES (?1, ?2, 'working_on', ?3)",
+                        params![&actor_id, &dst, ts],
+                    )?;
+                }
+            }
+        }
+    }
+
+    // 5. Drop deprecated legacy views and tables unconditionally.
+    if has_v_agents {
+        tx.execute_batch("DROP VIEW IF EXISTS v_agents;")?;
+    }
+    if has_agents_tbl {
+        tx.execute_batch("DROP TABLE IF EXISTS agents;")?;
+    }
+    if has_node_tags_tbl {
+        tx.execute_batch("DROP TABLE IF EXISTS node_tags;")?;
+    }
+    if has_edge_tags_tbl {
+        tx.execute_batch("DROP TABLE IF EXISTS edge_tags;")?;
+    }
+    if has_tags_tbl {
+        tx.execute_batch("DROP TABLE IF EXISTS tags;")?;
+    }
+    if has_schema_obj(&tx, "table", "_orm_tables")? {
+        tx.execute(
+            "DELETE FROM _orm_tables WHERE name IN ('agents', 'tags', 'node_tags', 'edge_tags')",
+            [],
+        )?;
+    }
+
+    // 6. Rewrite legacy bare `'human'` principal to `'human:owner'` idempotently.
+    tx.execute(
+        "UPDATE nodes SET owner = ?1 WHERE owner = 'human'",
+        params![DEFAULT_HUMAN_PRINCIPAL],
+    )?;
+    tx.execute(
+        "UPDATE node_tag_index SET source = ?1 WHERE source = 'human'",
+        params![DEFAULT_HUMAN_PRINCIPAL],
+    )?;
+    tx.execute(
+        "UPDATE edges SET src = ?1 WHERE src = 'human'",
+        params![DEFAULT_HUMAN_PRINCIPAL],
+    )?;
+    tx.execute(
+        "UPDATE edges SET dst = ?1 WHERE dst = 'human'",
+        params![DEFAULT_HUMAN_PRINCIPAL],
+    )?;
+    tx.execute(
+        "UPDATE events SET actor = ?1 WHERE actor = 'human'",
+        params![DEFAULT_HUMAN_PRINCIPAL],
+    )?;
+    tx.execute(
+        "UPDATE events SET target = ?1 WHERE target = 'human'",
+        params![DEFAULT_HUMAN_PRINCIPAL],
+    )?;
+    // Drop any index artifacts for deleted nodes.
+    tx.execute_batch(
+        "DELETE FROM node_tag_index WHERE node_id IN (SELECT id FROM nodes WHERE deleted != 0);",
+    )?;
+    tx.commit()
+}
+
+struct WalWatcherGuard {
+    shutdown: Arc<AtomicBool>,
+    once: Once,
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Default for WalWatcherGuard {
+    fn default() -> Self {
+        Self {
+            shutdown: Arc::new(AtomicBool::new(false)),
+            once: Once::new(),
+            join: Mutex::new(None),
+        }
+    }
+}
+
+impl Drop for WalWatcherGuard {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = lock_or_recover(&self.join).take() {
+            handle.thread().unpark();
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SqliteBackend {
+    // Declared before `conn` so the read-only WAL watcher stops and closes its connection
+    // before the primary connection is dropped (and without a `strong_count` race).
+    wal_watcher: Arc<WalWatcherGuard>,
+    conn: Arc<Mutex<Connection>>,
+    path: Option<PathBuf>,
+    hub: Arc<PublishHub>,
+    clock: ClockFn,
+    last_notified_seq: Arc<AtomicU64>,
+    tables: Arc<RwLock<HashMap<String, TableSpec>>>,
+    mem_files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    siblings: Arc<Mutex<HashMap<String, Arc<SqliteBackend>>>>,
+}
+impl SqliteBackend {
+    pub fn open(p: impl AsRef<Path>) -> Result<Self, String> {
+        Self::init(Some(p.as_ref()))
+    }
+    pub fn open_in_memory() -> Result<Self, String> {
+        Self::init(None)
+    }
+    pub fn with_clock(mut self, clock: ClockFn) -> Self {
+        self.clock = clock;
+        self
+    }
+    fn init(path: Option<&Path>) -> Result<Self, String> {
+        let clock: ClockFn = Arc::new(epoch_now_ms);
+        ensure_sqlite_parent_dir(path)?;
+        let mut conn =
+            path.map_or_else(Connection::open_in_memory, Connection::open).map_err(sq("open"))?;
+        let sql = sqlite_wal_init_sql(path.is_some(), SCHEMA_SQL);
+        retry_if(|| conn.execute_batch(&sql), is_sqlite_lock_err).map_err(sq("schema init"))?;
+        retry_if(|| migrate_edges_kind(&mut conn), is_sqlite_lock_err)
+            .map_err(sq("edges.kind migration"))?;
+        retry_if(|| migrate_v3_tags_and_actors(&mut conn), is_sqlite_lock_err)
+            .map_err(sq("v3 tags/actors migration"))?;
+        let head = query_head_seq(&conn)?;
+        Ok(Self {
+            wal_watcher: Arc::new(WalWatcherGuard::default()),
+            conn: Arc::new(Mutex::new(conn)),
+            path: path.map(Path::to_path_buf),
+            hub: Arc::new(PublishHub::default()),
+            clock,
+            last_notified_seq: Arc::new(AtomicU64::new(head)),
+            tables: Arc::new(RwLock::new(HashMap::new())),
+            mem_files: Arc::new(Mutex::new(HashMap::new())),
+            siblings: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+    fn table_spec(&self, table: &str) -> Result<TableSpec, String> {
+        if let Some(spec) = rw_read(&self.tables).get(table).cloned() {
+            return Ok(spec);
+        }
+        self.with_conn(|c| {
+            if let Some(spec) = rw_read(&self.tables).get(table).cloned() {
+                return Ok(spec);
+            }
+            if let Some(spec) = sqlite_introspect_table(c, table)? {
+                let mut g = rw_write(&self.tables);
+                return Ok(g.entry(table.to_owned()).or_insert(spec).clone());
+            }
+            Err(format!("table '{table}' is not registered; call ensure_table first"))
+        })
+    }
+    fn tables_snapshot(&self) -> HashMap<String, TableSpec> {
+        rw_read(&self.tables).clone()
+    }
+    fn with_conn<T>(
+        &self,
+        mut f: impl FnMut(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        retry_sqlite_busy(|| f(&lock_or_recover(&self.conn)))
+    }
+    fn sub_inner(&self, hs: &[Handle], all: bool) -> StoreSubscription {
+        let sub = self.hub.subscribe(hs, all);
+        if let Some(p) = self.path.clone() {
+            let (h, s, st) = (
+                self.hub.clone(),
+                self.last_notified_seq.clone(),
+                self.wal_watcher.shutdown.clone(),
+            );
+            let watcher = &self.wal_watcher;
+            watcher.once.call_once(|| {
+                *lock_or_recover(&watcher.join) = spawn_wal_wakeup(p, h, s, st);
+            });
+        }
+        sub
+    }
+}
+
+fn resolve_existing_noncore_table_spec<'a>(
+    tx: &Transaction<'_>,
+    tables: &'a HashMap<String, TableSpec>,
+    table: &str,
+    introspected: &'a mut Option<TableSpec>,
+) -> Result<&'a TableSpec, CommitError> {
+    if let Some(spec) = tables.get(table) {
+        return Ok(spec);
+    }
+    validate_droppable_table(table).map_err(CommitError::Validation)?;
+    let spec = sqlite_introspect_table(tx, table)
+        .map_err(CommitError::Validation)?
+        .ok_or_else(|| {
+            CommitError::Validation(format!(
+                "table '{table}' is not registered; call ensure_table first"
+            ))
+        })?;
+    *introspected = Some(spec);
+    Ok(introspected.as_ref().expect("just assigned"))
+}
+
+fn chk_ver(
+    tx: &Transaction<'_>,
+    sql: &str,
+    kind: &str,
+    id: &str,
+    exp: u64,
+) -> Result<(), CommitError> {
+    let cur = tx
+        .query_row(sql, params![id], |r| u64_col(r, 0))
+        .optional()
+        .map_err(csq("version"))?
+        .unwrap_or(0);
+    (cur == exp)
+        .then_some(())
+        .ok_or_else(|| CommitError::PreconditionFailed(cas_conflict(kind, id, exp, cur)))
+}
+fn check_pre(
+    tx: &Transaction<'_>,
+    p: &Precondition,
+    tables: &HashMap<String, TableSpec>,
+) -> Result<(), CommitError> {
+    use CommitError::PreconditionFailed as Pf;
+    match p {
+        Precondition::NodeVersion { id, expected: e } => {
+            chk_ver(tx, "SELECT version FROM nodes WHERE id=?1 AND deleted=0", "node", id, *e)
+        }
+        Precondition::EdgeExists { src, dst, kind, exists } => {
+            let k = validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
+            let f = tx
+                .query_row(
+                    "SELECT 1 FROM edges WHERE src=?1 AND dst=?2 AND kind=?3",
+                    params![src, dst.as_str(), &k],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(csq("edge"))?
+                .is_some();
+            (f == *exists).then_some(()).ok_or_else(|| {
+                Pf(format!("edge {src} -> {} ({k}) exists={f}, expected {exists}", dst.as_str()))
+            })
+        }
+        Precondition::TableVersion { table, pk, expected } => {
+            let mut introspected = None;
+            let spec = resolve_existing_noncore_table_spec(tx, tables, table, &mut introspected)?;
+            if !spec.versioned {
+                return Err(CommitError::Validation(format!(
+                    "table '{table}' is not versioned"
+                )));
+            }
+            let pk = spec.validate_pk(pk.clone()).map_err(CommitError::Validation)?;
+            let sv = sql_val_to_sv(&pk).map_err(CommitError::Validation)?;
+            let sql = format!("SELECT version FROM {} WHERE {} = ?1", spec.name, spec.primary_key);
+            let cur = tx
+                .query_row(&sql, params![sv], |r| u64_col(r, 0))
+                .optional()
+                .map_err(csq("table version"))?
+                .unwrap_or(0);
+            (cur == *expected).then_some(()).ok_or_else(|| {
+                Pf(cas_conflict(table, &pk.display_key(), *expected, cur))
+            })
+        }
+    }
+}
+pub(crate) fn push_ev(
+    tx: &Transaction<'_>,
+    r: &mut CommitResult,
+    k: &str,
+    a: &str,
+    t: &str,
+    p: &Value,
+    now: i64,
+) -> Result<(), CommitError> {
+    let enc = serde_json::to_string(p).map_err(|e| CommitError::Backend(e.to_string()))?;
+    let sql = "INSERT INTO events (kind,actor,target,payload,created_at) VALUES (?1,?2,?3,?4,?5)";
+    tx.execute(sql, params![k, a, t, &enc, now]).map_err(csq("insert event"))?;
+    let seq = tx.last_insert_rowid().max(0) as u64;
+    r.events.push(StoreEvent {
+        seq,
+        kind: k.into(),
+        actor: a.into(),
+        target: t.into(),
+        payload: p.clone(),
+        created_at: now,
+    });
+    Ok(())
+}
+fn apply_op(
+    tx: &Transaction<'_>,
+    op: &CommitOp,
+    now: i64,
+    tables: &HashMap<String, TableSpec>,
+    r: &mut CommitResult,
+) -> Result<(), CommitError> {
+    use StoreEventKind::*;
+    match op {
+        CommitOp::PutNode { id, tags, owner, body } => {
+            let id = opt_trimmed(id.as_deref()).unwrap_or_else(|| next_node_id(now));
+            let raw_owner = owner.trim();
+            let norm_tags = normalize_tags(tags).map_err(CommitError::Validation)?;
+            let enc = enc_val(body, "node body")?;
+            let has_tags: i64 = i64::from(!norm_tags.is_empty());
+            let enc_tags =
+                serde_json::to_string(&norm_tags).map_err(|e| CommitError::Validation(e.to_string()))?;
+            let insert_owner = if raw_owner.is_empty() || raw_owner == OMITTED_ACTOR {
+                DEFAULT_HUMAN_PRINCIPAL
+            } else {
+                raw_owner
+            };
+            let sql = "INSERT INTO nodes (id,tags,owner,body,version,updated_at,deleted) VALUES (?1,?2,?3,?4,1,?5,0) \
+                       ON CONFLICT(id) DO UPDATE SET \
+                         tags = CASE WHEN ?6 != 0 THEN excluded.tags WHEN nodes.deleted = 1 THEN '[]' ELSE nodes.tags END, \
+                         owner = CASE WHEN nodes.deleted = 1 THEN excluded.owner ELSE nodes.owner END, \
+                         body = excluded.body, \
+                         version = nodes.version + 1, \
+                         updated_at = excluded.updated_at, \
+                         deleted = 0";
+            tx.execute(sql, params![&id, &enc_tags, insert_owner, &enc, now, has_tags])
+                .map_err(csq("put node"))?;
+            let n = tx
+                .query_row(
+                    &format!("SELECT {NODE_COLS} FROM nodes WHERE id=?1"),
+                    params![&id],
+                    row_to_node,
+                )
+                .map_err(csq("get node"))?;
+            let event_actor = if raw_owner.is_empty() || raw_owner == OMITTED_ACTOR {
+                n.owner.as_str()
+            } else {
+                raw_owner
+            };
+            sync_node_tag_index_tx(tx, &n.id, &n.tags, event_actor, now)
+                .map_err(csq("sync node_tag_index"))?;
+            push_ev(
+                tx,
+                r,
+                NodePut.as_str(),
+                event_actor,
+                &n.id,
+                &node_put_event_payload(&n.id, &n.tags, &n.owner, n.version, &n.body),
+                now,
+            )?;
+            r.nodes.push(n);
+        }
+        CommitOp::DeleteNode { id, actor } => {
+            let id = id.trim();
+            if tx
+                .execute(
+                    "UPDATE nodes SET deleted=1,version=version+1,updated_at=?2 WHERE id=?1 AND deleted=0",
+                    params![id, now],
+                )
+                .map_err(csq("del node"))?
+                > 0
+            {
+                tx.execute("DELETE FROM node_tag_index WHERE node_id=?1", params![id])
+                    .map_err(csq("del node_tag_index"))?;
+                push_ev(
+                    tx,
+                    r,
+                    NodeDeleted.as_str(),
+                    actor.trim(),
+                    id,
+                    &id_event_payload(id, None),
+                    now,
+                )?;
+            }
+        }
+        CommitOp::AddTags { id, tags, actor } => {
+            let (id, actor) = (id.trim(), actor.trim());
+            let add = normalize_tags(tags).map_err(CommitError::Validation)?;
+            let cur = tx
+                .query_row(
+                    &format!("SELECT {NODE_COLS} FROM nodes WHERE id=?1 AND deleted=0"),
+                    params![id],
+                    row_to_node,
+                )
+                .optional()
+                .map_err(csq("get node for add_tags"))?
+                .ok_or_else(|| CommitError::Validation(format!("node '{id}' does not exist")))?;
+            let mut added = Vec::new();
+            let mut merged = cur.tags.clone();
+            for t in add {
+                if !merged.contains(&t) {
+                    added.push(t.clone());
+                    merged.push(t);
+                }
+            }
+            merged.sort();
+            merged.dedup();
+            if added.is_empty() {
+                r.nodes.push(cur);
+            } else {
+                let enc_tags = serde_json::to_string(&merged)
+                    .map_err(|e| CommitError::Validation(e.to_string()))?;
+                let next_ver = cur.version + 1;
+                tx.execute(
+                    "UPDATE nodes SET tags=?1, version=?2, updated_at=?3 WHERE id=?4 AND deleted=0",
+                    params![&enc_tags, next_ver as i64, now, id],
+                )
+                .map_err(csq("add_tags update"))?;
+                {
+                    let mut ins = tx
+                        .prepare_cached(
+                            "INSERT OR IGNORE INTO node_tag_index (tag, node_id, source, created_at) VALUES (?1, ?2, ?3, ?4)",
+                        )
+                        .map_err(csq("add_tags index prep"))?;
+                    for t in &added {
+                        ins.execute(params![t, id, actor, now]).map_err(csq("add_tags index"))?;
+                    }
+                }
+                let node = Node { tags: merged, version: next_ver, updated_at: now, ..cur };
+                push_ev(
+                    tx,
+                    r,
+                    NodeTagsAdded.as_str(),
+                    actor,
+                    &node.id,
+                    &node_tags_event_payload(&node.id, &added, &node.tags, node.version),
+                    now,
+                )?;
+                r.nodes.push(node);
+            }
+        }
+        CommitOp::RemoveTags { id, tags, actor } => {
+            let (id, actor) = (id.trim(), actor.trim());
+            let rem = normalize_tags(tags).map_err(CommitError::Validation)?;
+            let cur = tx
+                .query_row(
+                    &format!("SELECT {NODE_COLS} FROM nodes WHERE id=?1 AND deleted=0"),
+                    params![id],
+                    row_to_node,
+                )
+                .optional()
+                .map_err(csq("get node for remove_tags"))?
+                .ok_or_else(|| CommitError::Validation(format!("node '{id}' does not exist")))?;
+            let mut removed = Vec::new();
+            let mut kept = Vec::with_capacity(cur.tags.len());
+            for t in &cur.tags {
+                if rem.contains(t) {
+                    removed.push(t.clone());
+                } else {
+                    kept.push(t.clone());
+                }
+            }
+            if removed.is_empty() {
+                r.nodes.push(cur);
+            } else {
+                let enc_tags = serde_json::to_string(&kept)
+                    .map_err(|e| CommitError::Validation(e.to_string()))?;
+                let next_ver = cur.version + 1;
+                tx.execute(
+                    "UPDATE nodes SET tags=?1, version=?2, updated_at=?3 WHERE id=?4 AND deleted=0",
+                    params![&enc_tags, next_ver as i64, now, id],
+                )
+                .map_err(csq("remove_tags update"))?;
+                {
+                    let mut del = tx
+                        .prepare_cached(
+                            "DELETE FROM node_tag_index WHERE tag=?1 AND node_id=?2",
+                        )
+                        .map_err(csq("remove_tags index prep"))?;
+                    for t in &removed {
+                        del.execute(params![t, id]).map_err(csq("remove_tags index"))?;
+                    }
+                }
+                let node = Node { tags: kept, version: next_ver, updated_at: now, ..cur };
+                push_ev(
+                    tx,
+                    r,
+                    NodeTagsRemoved.as_str(),
+                    actor,
+                    &node.id,
+                    &node_tags_event_payload(&node.id, &removed, &node.tags, node.version),
+                    now,
+                )?;
+                r.nodes.push(node);
+            }
+        }
+        CommitOp::PutEdge { actor, src, dst, kind } => {
+            let (s, d) = (src.trim(), dst.as_str());
+            let k = validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO edges (src,dst,kind,created_at) VALUES (?1,?2,?3,?4)",
+                params![s, &d, &k, now],
+            )
+            .map_err(csq("put edge"))?;
+            let e = tx
+                .query_row(
+                    "SELECT src,dst,kind,created_at FROM edges WHERE src=?1 AND dst=?2 AND kind=?3",
+                    params![s, &d, &k],
+                    row_to_edge,
+                )
+                .map_err(csq("get edge"))?;
+            push_ev(
+                tx,
+                r,
+                EdgePut.as_str(),
+                actor.trim(),
+                &d,
+                &edge_event_payload(&e.src, &e.dst, &e.kind),
+                now,
+            )?;
+            r.edges.push(e);
+        }
+        CommitOp::DeleteEdge { actor, src, dst, kind } => {
+            let (s, d) = (src.trim(), dst.as_str());
+            let k = validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
+            if tx
+                .execute(
+                    "DELETE FROM edges WHERE src=?1 AND dst=?2 AND kind=?3",
+                    params![s, &d, &k],
+                )
+                .map_err(csq("del edge"))?
+                > 0
+            {
+                push_ev(
+                    tx,
+                    r,
+                    EdgeDeleted.as_str(),
+                    actor.trim(),
+                    &d,
+                    &edge_event_payload(s, &d, &k),
+                    now,
+                )?;
+            }
+        }
+        CommitOp::EmitEvent { kind, actor, target, payload } => push_ev(tx, r, kind, actor, target, payload, now)?,
+        CommitOp::TablePut { table, pk, values, actor, silent } => {
+            let spec = tables.get(table).ok_or_else(|| {
+                CommitError::Validation(format!("table '{table}' is not registered; call ensure_table first"))
+            })?;
+            apply_table_put(tx, spec, pk, values, (actor, *silent, now), r)?;
+        }
+        CommitOp::TablePatch { table, pk, fields, actor, silent } => {
+            let spec = tables.get(table).ok_or_else(|| {
+                CommitError::Validation(format!("table '{table}' is not registered; call ensure_table first"))
+            })?;
+            apply_table_patch(tx, spec, pk, fields, (actor, *silent, now), r)?;
+        }
+        CommitOp::TableDelete { table, pk, actor, silent } => {
+            let mut introspected = None;
+            let spec = resolve_existing_noncore_table_spec(tx, tables, table, &mut introspected)?;
+            let pk = spec.validate_pk(pk.clone()).map_err(CommitError::Validation)?;
+            let sv = sql_val_to_sv(&pk).map_err(CommitError::Validation)?;
+            let sql = format!("DELETE FROM {} WHERE {}=?1", spec.name, spec.primary_key);
+            if tx.execute(&sql, params![sv]).map_err(csq("table_delete"))? > 0 {
+                r.deleted_rows.push(DeletedRowRef { table: spec.name.clone(), pk: pk.clone() });
+                if !silent {
+                    let pl = table_event_payload(&spec.name, &pk, None, None);
+                    push_ev(tx, r, TableDeleted.as_str(), actor.trim(), &table_event_target(&spec.name, &pk), &pl, now)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+impl StoreBackend for SqliteBackend {
+    fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+        self.ensure_table_spec(&TableSpec::from(schema))
+    }
+    fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+        spec.validate()?;
+        if rw_read(&self.tables).get(&spec.name) == Some(spec) {
+            return Ok(());
+        }
+        retry_if(
+            || {
+                let mut conn = lock_or_recover(&self.conn);
+                sqlite_ensure_table_tx(&mut conn, spec)?;
+                rw_write(&self.tables).insert(spec.name.clone(), spec.clone());
+                Ok::<_, String>(())
+            },
+            |e| is_sqlite_busy(e),
+        )?;
+        Ok(())
+    }
+    fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
+        validate_commit_inputs(pre, ops)?;
+        let tables = self.tables_snapshot();
+        let now = (self.clock)();
+        let res = retry_if(
+            || {
+                let mut conn = lock_or_recover(&self.conn);
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(csq("tx"))?;
+                for p in pre {
+                    check_pre(&tx, p, &tables)?;
+                }
+                let mut r = CommitResult::default();
+                for op in ops {
+                    apply_op(&tx, op, now, &tables, &mut r)?;
+                }
+                r.head_seq =
+                    r.events.last().map_or_else(|| query_head_seq(&tx).unwrap_or(0), |e| e.seq);
+                tx.commit().map_err(csq("commit"))?;
+                Ok(r)
+            },
+            |e| matches!(e, CommitError::Backend(m) if is_sqlite_busy(m)),
+        )?;
+        if !res.events.is_empty() {
+            self.last_notified_seq.fetch_max(res.head_seq, Ordering::AcqRel);
+            notify_events(&self.hub, res.head_seq, &res.events);
+        }
+        Ok(res)
+    }
+    fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+        use StoreReadResult as R;
+        match req {
+            StoreRead::Node { id } => {
+                let (id, q) = (validate_id("node id", &id)?, format!("SELECT {NODE_COLS} FROM nodes WHERE id=?1 AND deleted=0"));
+                self.with_conn(|c| c.query_row(&q, params![id], row_to_node).optional().map_err(sq("node"))).map(R::Node)
+            }
+            StoreRead::Nodes { owner, tags, any_tags, exclude_tags, limit } => {
+                let req_tags = normalize_tag_filter(&tags)?;
+                let any_tags = normalize_tag_filter(&any_tags)?;
+                let excl_tags = normalize_tag_filter(&exclude_tags)?;
+                self.with_conn(|c| {
+                    let mut s =
+                        "SELECT n.id,n.tags,n.owner,n.body,n.version,n.updated_at,n.deleted FROM nodes n WHERE n.deleted=0"
+                            .to_string();
+                    let mut a: Vec<Sv> = Vec::new();
+                    push_eq(&mut s, &mut a, "n.owner", owner.as_deref());
+                    for t in &req_tags {
+                        a.push(Sv::Text(t.clone()));
+                        s.push_str(&format!(
+                            " AND EXISTS (SELECT 1 FROM node_tag_index nti WHERE nti.tag = ?{} AND nti.node_id = n.id)",
+                            a.len()
+                        ));
+                    }
+                    if !any_tags.is_empty() {
+                        let mut ph = String::new();
+                        for (i, t) in any_tags.iter().enumerate() {
+                            if i > 0 {
+                                ph.push(',');
+                            }
+                            a.push(Sv::Text(t.clone()));
+                            ph.push_str(&format!("?{}", a.len()));
+                        }
+                        s.push_str(&format!(
+                            " AND EXISTS (SELECT 1 FROM node_tag_index nti WHERE nti.node_id = n.id AND nti.tag IN ({ph}))"
+                        ));
+                    }
+                    for t in &excl_tags {
+                        a.push(Sv::Text(t.clone()));
+                        s.push_str(&format!(
+                            " AND NOT EXISTS (SELECT 1 FROM node_tag_index nti WHERE nti.tag = ?{} AND nti.node_id = n.id)",
+                            a.len()
+                        ));
+                    }
+                    a.push(Sv::Integer(limit.unwrap_or(100).clamp(1, 500) as i64));
+                    s.push_str(&format!(" ORDER BY n.updated_at DESC, n.id ASC LIMIT ?{}", a.len()));
+                    query_rows(c, &s, a, "nodes", row_to_node)
+                })
+                .map(R::Nodes)
+            }
+            StoreRead::TagCounts { prefix } => {
+                let pfx = opt_trimmed(prefix.as_deref()).map(|s| s.to_ascii_lowercase());
+                self.with_conn(|c| {
+                    let (sql, args) = match &pfx {
+                        Some(p) => (
+                            "SELECT tag, COUNT(*) AS cnt, MIN(created_at) FROM node_tag_index WHERE substr(tag, 1, ?2) = ?1 GROUP BY tag ORDER BY cnt DESC, tag ASC",
+                            vec![Sv::Text(p.clone()), Sv::Integer(p.chars().count() as i64)],
+                        ),
+                        None => (
+                            "SELECT tag, COUNT(*) AS cnt, MIN(created_at) FROM node_tag_index GROUP BY tag ORDER BY cnt DESC, tag ASC",
+                            vec![],
+                        ),
+                    };
+                    query_rows(c, sql, args, "tag_counts", |r| {
+                        let cnt: i64 = r.get(1)?;
+                        let created_at: i64 = r.get(2)?;
+                        Ok(TagCount {
+                            tag: r.get(0)?,
+                            count: cnt.max(0) as usize,
+                            created_at,
+                        })
+                    })
+                })
+                .map(R::TagCounts)
+            }
+            StoreRead::NodeTagEntries { id, tag, before_ts, before_id, limit } => {
+                let tag_norm = opt_trimmed(tag.as_deref()).map(|s| s.to_ascii_lowercase());
+                let bid_norm = opt_trimmed(before_id.as_deref());
+                let lim = limit.unwrap_or(200).clamp(1, 5000);
+                let map_entry = |r: &Row<'_>| {
+                    Ok(NodeTagEntry {
+                        tag: r.get(0)?,
+                        node_id: r.get(1)?,
+                        source: r.get(2)?,
+                        created_at: r.get(3)?,
+                    })
+                };
+                self.with_conn(|c| {
+                    let run_slice = |eq_ts: Option<(i64, &str)>,
+                                     lt_ts: Option<i64>,
+                                     take: usize|
+                     -> Result<Vec<NodeTagEntry>, String> {
+                        let mut s =
+                            "SELECT tag, node_id, source, created_at FROM node_tag_index WHERE 1=1"
+                                .to_string();
+                        let mut a: Vec<Sv> = Vec::new();
+                        push_eq(&mut s, &mut a, "node_id", id.as_deref());
+                        push_eq(&mut s, &mut a, "tag", tag_norm.as_deref());
+                        if let Some((ts, bid)) = eq_ts {
+                            a.push(Sv::Integer(ts));
+                            let ts_i = a.len();
+                            a.push(Sv::Text(bid.to_string()));
+                            let bid_i = a.len();
+                            s.push_str(&format!(
+                                " AND created_at = ?{ts_i} AND node_id < ?{bid_i}"
+                            ));
+                        } else if let Some(ts) = lt_ts {
+                            a.push(Sv::Integer(ts));
+                            s.push_str(&format!(" AND created_at < ?{}", a.len()));
+                        }
+                        a.push(Sv::Integer(take as i64));
+                        s.push_str(&format!(
+                            " ORDER BY created_at DESC, node_id DESC, tag ASC LIMIT ?{}",
+                            a.len()
+                        ));
+                        query_rows(c, &s, a, "node_tag_entries", map_entry)
+                    };
+                    match (before_ts, bid_norm.as_deref()) {
+                        (Some(ts), Some(bid)) => {
+                            let mut rows = run_slice(Some((ts, bid)), None, lim)?;
+                            if rows.len() < lim {
+                                let rem = lim - rows.len();
+                                rows.extend(run_slice(None, Some(ts), rem)?);
+                            }
+                            Ok(rows)
+                        }
+                        (Some(ts), None) => run_slice(None, Some(ts), lim),
+                        (None, _) => run_slice(None, None, lim),
+                    }
+                })
+                .map(R::NodeTagEntries)
+            }
+            StoreRead::Edges { src, dst, kind } => {
+                let kind_filter =
+                    kind.as_deref().map(|k| validate_edge_kind(Some(k))).transpose()?;
+                self.with_conn(|c| {
+                    let (mut s, mut a) =
+                        ("SELECT src,dst,kind,created_at FROM edges WHERE 1=1".into(), vec![]);
+                    push_eq(&mut s, &mut a, "src", src.as_deref());
+                    push_eq(&mut s, &mut a, "dst", dst.as_deref());
+                    if let Some(ref k) = kind_filter {
+                        a.push(Sv::Text(k.clone()));
+                        s.push_str(&format!(" AND kind = ?{}", a.len()));
+                    }
+                    s.push_str(" ORDER BY created_at ASC, src ASC, dst ASC, kind ASC");
+                    query_rows(c, &s, a, "edges", row_to_edge)
+                })
+                .map(R::Edges)
+            }
+            StoreRead::EventsSince { since_seq, limit } => {
+                let lim = limit.unwrap_or(500).clamp(1, 5000);
+                self.with_conn(|c| query_events_since(c, since_seq, lim)).map(R::Events)
+            }
+            StoreRead::HeadSeq => self.with_conn(query_head_seq).map(R::HeadSeq),
+            StoreRead::AfterCursor => self.after_cursor().map(R::AfterCursor),
+            StoreRead::TableGet { table, pk } => {
+                let spec = self.table_spec(&table)?;
+                self.with_conn(|c| orm_table_get(c, &spec, pk.clone())).map(R::TableRow)
+            }
+            StoreRead::TableQuery { table, query } => {
+                let spec = self.table_spec(&table)?;
+                self.with_conn(|c| orm_table_query(c, &spec, &query)).map(R::TableRows)
+            }
+        }
+    }
+    fn try_read_table_spec(
+        &self,
+        spec: &TableSpec,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        spec.validate()?;
+        let req_table = match &req {
+            StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. } => table,
+            _ => return Err("try_read_table only supports TableGet and TableQuery".into()),
+        };
+        if *req_table != spec.name {
+            return Err(format!("table mismatch: expected '{}', got '{req_table}'", spec.name));
+        }
+        self.with_conn(|c| {
+            let Some(existing) = sqlite_introspect_table(c, &spec.name)? else {
+                return Ok(None);
+            };
+            match &req {
+                StoreRead::TableGet { pk, .. } => {
+                    orm_table_get_with(c, spec, pk.clone(), Some(&existing))
+                        .map(|row| Some(StoreReadResult::TableRow(row)))
+                }
+                StoreRead::TableQuery { query, .. } => {
+                    orm_table_query_with(c, spec, query, Some(&existing))
+                        .map(|rows| Some(StoreReadResult::TableRows(rows)))
+                }
+                _ => unreachable!(),
+            }
+        })
+    }
+    fn subscribe(&self, hs: &[Handle]) -> StoreSubscription {
+        self.sub_inner(hs, false)
+    }
+    fn subscribe_all(&self) -> StoreSubscription {
+        self.sub_inner(&[], true)
+    }
+    fn isolate_edge_kind(&self, kind: &str) {
+        self.hub.isolate_edge_kind(kind);
+    }
+    fn isolated_edge_kinds(&self) -> Vec<String> {
+        self.hub.isolated_edge_kinds()
+    }
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+    fn now_ms(&self) -> i64 {
+        (self.clock)()
+    }
+    fn after_cursor(&self) -> Result<u64, String> {
+        self.with_conn(|c| {
+            let raw: Option<String> = c
+                .query_row(
+                    "SELECT value FROM store_meta WHERE key = 'after_cursor'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(sq("after_cursor"))?;
+            Ok(raw.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0))
+        })
+    }
+    fn advance_after_cursor(&self, seq: u64) -> Result<u64, String> {
+        let clamped = seq.min(i64::MAX as u64) as i64;
+        self.with_conn(|c| {
+            c.execute(
+                "INSERT INTO store_meta (key, value) VALUES ('after_cursor', CAST(?1 AS TEXT)) \
+                 ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(store_meta.value AS INTEGER), ?1) AS TEXT)",
+                params![clamped],
+            )
+            .map_err(sq("advance_after_cursor"))?;
+            let raw: String = c
+                .query_row(
+                    "SELECT value FROM store_meta WHERE key = 'after_cursor'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(sq("read after_cursor"))?;
+            Ok(raw.trim().parse::<u64>().unwrap_or(seq))
+        })
+    }
+    fn simulate_scratch(
+        &self,
+        known_tables: &[TableSpec],
+        req: &crate::scratch::ScratchCommitRequest,
+    ) -> Result<crate::scratch::ScratchCommitResponse, String> {
+        crate::scratch::simulate_scratch_on_backend(Some(self), known_tables, req)
+    }
+    fn simulate_scratch_empty(
+        &self,
+        known_tables: &[TableSpec],
+        req: &crate::scratch::ScratchCommitRequest,
+    ) -> Result<crate::scratch::ScratchCommitResponse, String> {
+        crate::scratch::simulate_scratch_on_backend(None, known_tables, req)
+    }
+    fn file_action(&self, path: &str, action: StoreFileAction) -> Result<StoreFileResult, String> {
+        let rel = crate::backend::validate_store_relative_path(path)?;
+        if let StoreFileAction::Write { ref data, .. } = action {
+            if data.len() > crate::backend::MAX_STORE_FILE_ACTION_BYTES {
+                return Err(format!(
+                    "store file_action write exceeds {} bytes limit (got {})",
+                    crate::backend::MAX_STORE_FILE_ACTION_BYTES,
+                    data.len()
+                ));
+            }
+        }
+        let Some(base_dir) = self.path.as_deref().and_then(Path::parent) else {
+            let mut files = lock_or_recover(&self.mem_files);
+            return Ok(match action {
+                StoreFileAction::Write { data, overwrite } => {
+                    if !overwrite {
+                        if let Some(existing) = files.get(&rel) {
+                            return Ok(StoreFileResult::Written {
+                                wrote: false,
+                                size_bytes: u64::try_from(existing.len()).unwrap_or(u64::MAX),
+                            });
+                        }
+                    }
+                    let size_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                    files.insert(rel, data);
+                    StoreFileResult::Written { wrote: true, size_bytes }
+                }
+                StoreFileAction::Read => StoreFileResult::Bytes { data: files.get(&rel).cloned() },
+                StoreFileAction::Delete => {
+                    StoreFileResult::Deleted { deleted: files.remove(&rel).is_some() }
+                }
+                StoreFileAction::Exists => {
+                    StoreFileResult::Exists { exists: files.contains_key(&rel) }
+                }
+            });
+        };
+        sqlite_file_action_on_disk(base_dir, &rel, action)
+    }
+    fn open_sibling(&self, filename: &str) -> Result<Option<Arc<dyn StoreBackend>>, String> {
+        let primary_base =
+            self.path.as_deref().and_then(|p| p.file_name()).and_then(|s| s.to_str());
+        let clean = validate_sibling_filename(filename, primary_base)?;
+        {
+            let guard = lock_or_recover(&self.siblings);
+            if let Some(cached) = guard.get(&clean) {
+                return Ok(Some(Arc::clone(cached) as Arc<dyn StoreBackend>));
+            }
+            if guard.len() >= crate::backend::MAX_SIBLING_STORES {
+                return Err(format!(
+                    "sibling store limit ({}) exceeded; cannot open '{clean}'",
+                    crate::backend::MAX_SIBLING_STORES
+                ));
+            }
+        }
+        let opened = match self.path.as_deref() {
+            Some(p) => {
+                let base_dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+                let target = ensure_no_symlink_components(base_dir, &clean)?;
+                if let Ok(m) = std::fs::symlink_metadata(&target) {
+                    if !m.is_file() {
+                        return Err(format!(
+                            "sibling store target '{}' exists and is not a regular file",
+                            target.display()
+                        ));
+                    }
+                }
+                let existed = target.exists();
+                let mut sib = SqliteBackend::open(&target)?;
+                if base_dir.exists() {
+                    verify_parent_within_base(base_dir, base_dir)?;
+                }
+                if !existed {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &target,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                }
+                sib.clock = Arc::clone(&self.clock);
+                Arc::new(sib)
+            }
+            None => {
+                let mut sib = SqliteBackend::open_in_memory()?;
+                sib.clock = Arc::clone(&self.clock);
+                Arc::new(sib)
+            }
+        };
+        let mut guard = lock_or_recover(&self.siblings);
+        if let Some(existing) = guard.get(&clean) {
+            return Ok(Some(Arc::clone(existing) as Arc<dyn StoreBackend>));
+        }
+        if guard.len() >= crate::backend::MAX_SIBLING_STORES {
+            return Err(format!(
+                "sibling store limit ({}) exceeded; cannot open '{clean}'",
+                crate::backend::MAX_SIBLING_STORES
+            ));
+        }
+        let entry = guard.entry(clean).or_insert(opened);
+        Ok(Some(Arc::clone(entry) as Arc<dyn StoreBackend>))
+    }
+    fn drop_table(&self, table: &str) -> Result<bool, String> {
+        let clean = crate::backend::validate_droppable_table(table)?;
+        let existed = retry_if(
+            || {
+                let conn = lock_or_recover(&self.conn);
+                let had = sqlite_introspect_table(&conn, &clean)?.is_some();
+                if had {
+                    conn.execute_batch(&format!("DROP TABLE IF EXISTS \"{clean}\""))
+                        .map_err(sq("drop_table"))?;
+                }
+                rw_write(&self.tables).remove(&clean);
+                Ok::<_, String>(had)
+            },
+            |e| is_sqlite_busy(e),
+        )?;
+        Ok(existed)
+    }
+}
+
+fn ensure_no_symlink_components(base_dir: &Path, rel: &str) -> Result<PathBuf, String> {
+    if let Ok(m) = std::fs::metadata(base_dir) {
+        if !m.is_dir() {
+            return Err(format!("store base dir '{}' must be a directory", base_dir.display()));
+        }
+    }
+    let mut cur = base_dir.to_path_buf();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) => {
+                if m.file_type().is_symlink() {
+                    return Err(format!("refusing symlink in store path '{}'", cur.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("stat '{}': {e}", cur.display())),
+        }
+    }
+    Ok(cur)
+}
+
+fn verify_parent_within_base(base_dir: &Path, parent: &Path) -> Result<(), String> {
+    let base_canon = std::fs::canonicalize(base_dir)
+        .map_err(|e| format!("canonicalize base_dir '{}': {e}", base_dir.display()))?;
+    let parent_canon = std::fs::canonicalize(parent)
+        .map_err(|e| format!("canonicalize parent '{}': {e}", parent.display()))?;
+    if !parent_canon.starts_with(&base_canon) {
+        return Err(format!(
+            "store file path '{}' escapes state dir '{}'",
+            parent_canon.display(),
+            base_canon.display()
+        ));
+    }
+    Ok(())
+}
+
+fn sqlite_file_action_on_disk(
+    base_dir: &Path,
+    rel: &str,
+    action: StoreFileAction,
+) -> Result<StoreFileResult, String> {
+    use std::io::{Read, Write};
+    let target = ensure_no_symlink_components(base_dir, rel)?;
+    match action {
+        StoreFileAction::Write { data, overwrite } => {
+            if !overwrite {
+                match std::fs::symlink_metadata(&target) {
+                    Ok(m) => {
+                        if m.file_type().is_symlink() || !m.is_file() {
+                            return Err(format!(
+                                "store target '{}' exists and is not a regular file",
+                                target.display()
+                            ));
+                        }
+                        return Ok(StoreFileResult::Written { wrote: false, size_bytes: m.len() });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(format!("stat '{}': {e}", target.display())),
+                }
+            }
+            let parent = target
+                .parent()
+                .ok_or_else(|| format!("missing parent for '{}'", target.display()))?;
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create_dir_all '{}': {e}", parent.display()))?;
+            // Re-check no symlink along created components and verify canonical confinement.
+            let _ = ensure_no_symlink_components(base_dir, rel)?;
+            verify_parent_within_base(base_dir, parent)?;
+
+            let mut tmp = tempfile::Builder::new()
+                .prefix(".store_file_")
+                .tempfile_in(parent)
+                .map_err(|e| format!("create temp file in '{}': {e}", parent.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600));
+            }
+            tmp.write_all(&data).map_err(|e| format!("write temp file: {e}"))?;
+            tmp.as_file().sync_all().map_err(|e| format!("sync temp file: {e}"))?;
+            let size_bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+            if overwrite {
+                tmp.persist(&target).map_err(|e| format!("persist '{}': {}", target.display(), e.error))?;
+                Ok(StoreFileResult::Written { wrote: true, size_bytes })
+            } else {
+                match tmp.persist_noclobber(&target) {
+                    Ok(_) => Ok(StoreFileResult::Written { wrote: true, size_bytes }),
+                    Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let m = std::fs::symlink_metadata(&target)
+                            .map_err(|err| format!("stat existing '{}': {err}", target.display()))?;
+                        if m.file_type().is_symlink() || !m.is_file() {
+                            return Err(format!(
+                                "store target '{}' exists and is not a regular file",
+                                target.display()
+                            ));
+                        }
+                        Ok(StoreFileResult::Written { wrote: false, size_bytes: m.len() })
+                    }
+                    Err(e) => Err(format!("persist_noclobber '{}': {}", target.display(), e.error)),
+                }
+            }
+        }
+        StoreFileAction::Read => {
+            let sym_meta = match std::fs::symlink_metadata(&target) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(StoreFileResult::Bytes { data: None });
+                }
+                Err(e) => return Err(format!("stat '{}': {e}", target.display())),
+            };
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                return Err(format!("store target '{}' is not a regular file", target.display()));
+            }
+            if let Some(parent) = target.parent() {
+                verify_parent_within_base(base_dir, parent)?;
+            }
+            if sym_meta.len() > u64::try_from(crate::backend::MAX_STORE_FILE_ACTION_BYTES).unwrap_or(u64::MAX) {
+                return Err(format!("store file '{}' exceeds max read size", target.display()));
+            }
+            let mut f = std::fs::File::open(&target)
+                .map_err(|e| format!("open '{}': {e}", target.display()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let fd_meta = f.metadata().map_err(|e| format!("fstat '{}': {e}", target.display()))?;
+                if fd_meta.dev() != sym_meta.dev() || fd_meta.ino() != sym_meta.ino() {
+                    return Err(format!("store file '{}' changed across open", target.display()));
+                }
+            }
+            let mut buf = Vec::with_capacity(usize::try_from(sym_meta.len()).unwrap_or(0));
+            f.read_to_end(&mut buf).map_err(|e| format!("read '{}': {e}", target.display()))?;
+            Ok(StoreFileResult::Bytes { data: Some(buf) })
+        }
+        StoreFileAction::Delete => {
+            let sym_meta = match std::fs::symlink_metadata(&target) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(StoreFileResult::Deleted { deleted: false });
+                }
+                Err(e) => return Err(format!("stat '{}': {e}", target.display())),
+            };
+            if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+                return Err(format!("store target '{}' is not a regular file", target.display()));
+            }
+            if let Some(parent) = target.parent() {
+                verify_parent_within_base(base_dir, parent)?;
+            }
+            match std::fs::remove_file(&target) {
+                Ok(()) => Ok(StoreFileResult::Deleted { deleted: true }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(StoreFileResult::Deleted { deleted: false })
+                }
+                Err(e) => Err(format!("remove '{}': {e}", target.display())),
+            }
+        }
+        StoreFileAction::Exists => match std::fs::symlink_metadata(&target) {
+            Ok(m) => {
+                if m.file_type().is_symlink() {
+                    return Err(format!("refusing symlink in store path '{}'", target.display()));
+                }
+                if let Some(parent) = target.parent() {
+                    verify_parent_within_base(base_dir, parent)?;
+                }
+                Ok(StoreFileResult::Exists { exists: m.is_file() })
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(StoreFileResult::Exists { exists: false })
+            }
+            Err(e) => Err(format!("stat '{}': {e}", target.display())),
+        },
+    }
+}
+
+/// Options controlling domain-free [`SqliteBackend::compact`] pruning and reclamation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompactOptions {
+    pub event_kind: Option<String>,
+    pub target_prefix: Option<String>,
+    pub keep_latest_per_target: Option<usize>,
+    pub prune_node_ids: Vec<String>,
+    pub purge_deleted_nodes: bool,
+    pub purge_orphan_edges: bool,
+    #[serde(default)]
+    pub drop_empty_tables: Vec<String>,
+    pub vacuum: bool,
+    pub dry_run: bool,
+}
+
+/// Summary report emitted by [`SqliteBackend::compact`] and [`compact_sqlite_store`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CompactReport {
+    pub dry_run: bool,
+    pub nodes_before: u64,
+    pub nodes_after: u64,
+    pub nodes_deleted: u64,
+    pub orphan_tag_index_deleted: u64,
+    pub edges_deleted: u64,
+    pub events_before: u64,
+    pub events_after: u64,
+    pub events_deleted: u64,
+    pub head_seq_before: u64,
+    pub head_seq_after: u64,
+    pub after_cursor: u64,
+    pub db_bytes_before: u64,
+    pub db_bytes_after: u64,
+    pub wal_bytes_before: u64,
+    pub wal_bytes_after: u64,
+    pub vacuumed: bool,
+    pub wal_checkpoint_busy: bool,
+    #[serde(default)]
+    pub tables_dropped: Vec<String>,
+}
+
+struct ValidatedCompactOptions {
+    event_kind: Option<String>,
+    target_prefix: Option<String>,
+    keep_latest_per_target: Option<usize>,
+    prune_node_ids: Vec<String>,
+    purge_deleted_nodes: bool,
+    purge_orphan_edges: bool,
+    drop_empty_tables: Vec<String>,
+    vacuum: bool,
+    dry_run: bool,
+}
+
+fn validate_opt_non_empty(flag: &str, raw: Option<&str>) -> Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Err(format!("{flag} must not be empty"))
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+    }
+}
+
+fn validate_compact_options(opts: &CompactOptions) -> Result<ValidatedCompactOptions, String> {
+    let event_kind = validate_opt_non_empty("--event-kind", opts.event_kind.as_deref())?;
+    let target_prefix = validate_opt_non_empty("--target-prefix", opts.target_prefix.as_deref())?;
+    if opts.keep_latest_per_target.is_some() && event_kind.is_none() && target_prefix.is_none() {
+        return Err("--keep-latest-per-target requires --event-kind or --target-prefix".into());
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut prune_node_ids = Vec::with_capacity(opts.prune_node_ids.len());
+    for raw in &opts.prune_node_ids {
+        let id = validate_id("prune node id", raw)?;
+        if seen.insert(id.to_string()) {
+            prune_node_ids.push(id.to_string());
+        }
+    }
+    let mut seen_tbls = std::collections::BTreeSet::new();
+    let mut drop_empty_tables = Vec::with_capacity(opts.drop_empty_tables.len());
+    for raw in &opts.drop_empty_tables {
+        let tbl = validate_sql_ident("drop empty table", raw.trim())?;
+        if matches!(
+            tbl,
+            "nodes" | "node_tag_index" | "edges" | "events" | "store_meta" | "sqlite_sequence"
+        ) {
+            return Err(format!("cannot drop core store table '{tbl}'"));
+        }
+        if seen_tbls.insert(tbl.to_string()) {
+            drop_empty_tables.push(tbl.to_string());
+        }
+    }
+    Ok(ValidatedCompactOptions {
+        event_kind,
+        target_prefix,
+        keep_latest_per_target: opts.keep_latest_per_target,
+        prune_node_ids,
+        purge_deleted_nodes: opts.purge_deleted_nodes,
+        purge_orphan_edges: opts.purge_orphan_edges,
+        drop_empty_tables,
+        vacuum: opts.vacuum,
+        dry_run: opts.dry_run,
+    })
+}
+
+fn build_event_filter_sql(
+    kind: Option<&str>,
+    prefix: Option<&str>,
+    start_idx: usize,
+) -> (String, Vec<Sv>) {
+    let mut clauses = Vec::new();
+    let mut args = Vec::new();
+    if let Some(k) = kind {
+        args.push(Sv::Text(k.to_string()));
+        clauses.push(format!("kind = ?{}", start_idx + args.len() - 1));
+    }
+    if let Some(p) = prefix {
+        let char_len = p.chars().count() as i64;
+        args.push(Sv::Integer(char_len));
+        let len_idx = start_idx + args.len() - 1;
+        args.push(Sv::Text(p.to_string()));
+        let pfx_idx = start_idx + args.len() - 1;
+        clauses.push(format!("substr(target, 1, ?{len_idx}) = ?{pfx_idx}"));
+    }
+    (clauses.join(" AND "), args)
+}
+
+fn sql_in_placeholders(start_idx: usize, count: usize) -> String {
+    (0..count)
+        .map(|i| format!("?{}", start_idx + i))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn file_sizes(path: Option<&Path>) -> (u64, u64) {
+    let Some(p) = path else {
+        return (0, 0);
+    };
+    let db = std::fs::metadata(p).map_or(0, |m| m.len());
+    let wal_path = PathBuf::from(format!("{}-wal", p.display()));
+    let wal = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+    (db, wal)
+}
+
+fn read_after_cursor_conn(c: &Connection) -> Result<u64, String> {
+    let raw: Option<String> = c
+        .query_row("SELECT value FROM store_meta WHERE key = 'after_cursor'", [], |r| r.get(0))
+        .optional()
+        .map_err(sq("after_cursor"))?;
+    Ok(raw.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0))
+}
+
+fn count_query_u64(c: &Connection, sql: &str, args: Vec<Sv>, lbl: &'static str) -> Result<u64, String> {
+    c.query_row(sql, params_from_iter(args), |r| u64_col(r, 0)).map_err(sq(lbl))
+}
+
+fn compact_dry_run_conn(
+    c: &Connection,
+    path: Option<&Path>,
+    opts: &ValidatedCompactOptions,
+) -> Result<CompactReport, String> {
+    let (db_bytes_before, wal_bytes_before) = file_sizes(path);
+    let nodes_before = count_query_u64(c, "SELECT COUNT(*) FROM nodes", vec![], "nodes_before")?;
+    let events_before = count_query_u64(c, "SELECT COUNT(*) FROM events", vec![], "events_before")?;
+    let head_seq_before = query_head_seq(c)?;
+    let after_cursor = read_after_cursor_conn(c)?;
+
+    let mut node_clauses = Vec::new();
+    let mut node_args = Vec::new();
+    if !opts.prune_node_ids.is_empty() {
+        let ph = sql_in_placeholders(1, opts.prune_node_ids.len());
+        node_args.extend(opts.prune_node_ids.iter().cloned().map(Sv::Text));
+        node_clauses.push(format!("id IN ({ph})"));
+    }
+    if opts.purge_deleted_nodes {
+        node_clauses.push("deleted != 0".to_string());
+    }
+    let nodes_deleted = if node_clauses.is_empty() {
+        0
+    } else {
+        let sql = format!("SELECT COUNT(*) FROM nodes WHERE {}", node_clauses.join(" OR "));
+        count_query_u64(c, &sql, node_args, "dry_run nodes_deleted")?
+    };
+
+    let mut nti_clauses = Vec::new();
+    let mut nti_args = Vec::new();
+    if !opts.prune_node_ids.is_empty() {
+        let ph = sql_in_placeholders(1, opts.prune_node_ids.len());
+        nti_args.extend(opts.prune_node_ids.iter().cloned().map(Sv::Text));
+        nti_clauses.push(format!("node_id IN ({ph})"));
+    }
+    if opts.purge_deleted_nodes {
+        nti_clauses.push("node_id NOT IN (SELECT id FROM nodes WHERE deleted = 0)".to_string());
+    }
+    let orphan_tag_index_deleted = if nti_clauses.is_empty() {
+        0
+    } else {
+        let sql = format!("SELECT COUNT(*) FROM node_tag_index WHERE {}", nti_clauses.join(" OR "));
+        count_query_u64(c, &sql, nti_args, "dry_run orphan_tag_index")?
+    };
+
+    let mut edge_clauses = Vec::new();
+    let mut edge_args = Vec::new();
+    if !opts.prune_node_ids.is_empty() {
+        let ph_src = sql_in_placeholders(1, opts.prune_node_ids.len());
+        edge_args.extend(opts.prune_node_ids.iter().cloned().map(Sv::Text));
+        let ph_dst = sql_in_placeholders(edge_args.len() + 1, opts.prune_node_ids.len());
+        edge_args.extend(opts.prune_node_ids.iter().map(|id| Sv::Text(format!("node:{id}"))));
+        edge_clauses.push(format!("src IN ({ph_src}) OR dst IN ({ph_dst})"));
+    }
+    if opts.purge_orphan_edges {
+        edge_clauses.push(
+            "src NOT IN (SELECT id FROM nodes WHERE deleted = 0) \
+             OR (substr(dst, 1, 5) = 'node:' AND substr(dst, 6) NOT IN (SELECT id FROM nodes WHERE deleted = 0))"
+                .to_string(),
+        );
+    }
+    let edges_deleted = if edge_clauses.is_empty() {
+        0
+    } else {
+        let sql = format!("SELECT COUNT(*) FROM edges WHERE {}", edge_clauses.join(" OR "));
+        count_query_u64(c, &sql, edge_args, "dry_run edges_deleted")?
+    };
+
+    let (events_deleted, head_seq_after) =
+        if opts.event_kind.is_some() || opts.target_prefix.is_some() {
+            let (where_sql, mut ev_args) =
+                build_event_filter_sql(opts.event_kind.as_deref(), opts.target_prefix.as_deref(), 1);
+            let keep = opts.keep_latest_per_target.unwrap_or(0);
+            if keep > 0 {
+                ev_args.push(Sv::Integer(i64::try_from(keep).unwrap_or(i64::MAX)));
+                let keep_idx = ev_args.len();
+                let cnt_sql = format!(
+                    "WITH ranked AS (\
+                        SELECT seq, ROW_NUMBER() OVER (PARTITION BY kind, target ORDER BY seq DESC) AS rn \
+                        FROM events WHERE {where_sql}\
+                     ) SELECT COUNT(*) FROM ranked WHERE rn > ?{keep_idx}"
+                );
+                let del = count_query_u64(c, &cnt_sql, ev_args.clone(), "dry_run events_deleted")?;
+                let head_sql = format!(
+                    "WITH ranked AS (\
+                        SELECT seq, ROW_NUMBER() OVER (PARTITION BY kind, target ORDER BY seq DESC) AS rn \
+                        FROM events WHERE {where_sql}\
+                     ) SELECT COALESCE(MAX(seq), 0) FROM events WHERE seq NOT IN (SELECT seq FROM ranked WHERE rn > ?{keep_idx})"
+                );
+                let head_after = count_query_u64(c, &head_sql, ev_args, "dry_run head_seq_after")?;
+                (del, head_after)
+            } else {
+                let cnt_sql = format!("SELECT COUNT(*) FROM events WHERE {where_sql}");
+                let del = count_query_u64(c, &cnt_sql, ev_args.clone(), "dry_run events_deleted")?;
+                let head_sql =
+                    format!("SELECT COALESCE(MAX(seq), 0) FROM events WHERE NOT ({where_sql})");
+                let head_after = count_query_u64(c, &head_sql, ev_args, "dry_run head_seq_after")?;
+                (del, head_after)
+            }
+        } else {
+            (0, head_seq_before)
+        };
+
+    let mut tables_dropped = Vec::new();
+    for tbl in &opts.drop_empty_tables {
+        let exists: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![tbl],
+                |r| r.get(0),
+            )
+            .map_err(sq("dry_run table_exists"))?;
+        if exists > 0 {
+            let cnt = count_query_u64(
+                c,
+                &format!("SELECT COUNT(*) FROM \"{tbl}\""),
+                vec![],
+                "dry_run drop_empty_table count",
+            )?;
+            if cnt > 0 {
+                return Err(format!("cannot drop non-empty table '{tbl}' ({cnt} rows remain)"));
+            }
+            tables_dropped.push(tbl.clone());
+        }
+    }
+
+    Ok(CompactReport {
+        dry_run: true,
+        nodes_before,
+        nodes_after: nodes_before.saturating_sub(nodes_deleted),
+        nodes_deleted,
+        orphan_tag_index_deleted,
+        edges_deleted,
+        events_before,
+        events_after: events_before.saturating_sub(events_deleted),
+        events_deleted,
+        head_seq_before,
+        head_seq_after,
+        after_cursor,
+        db_bytes_before,
+        db_bytes_after: db_bytes_before,
+        wal_bytes_before,
+        wal_bytes_after: wal_bytes_before,
+        vacuumed: false,
+        wal_checkpoint_busy: false,
+        tables_dropped,
+    })
+}
+
+fn compact_apply_tx(
+    conn: &mut Connection,
+    opts: &ValidatedCompactOptions,
+) -> Result<CompactReport, String> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sq("compact tx"))?;
+    let nodes_before = count_query_u64(&tx, "SELECT COUNT(*) FROM nodes", vec![], "nodes_before")?;
+    let events_before = count_query_u64(&tx, "SELECT COUNT(*) FROM events", vec![], "events_before")?;
+    let head_seq_before = query_head_seq(&tx)?;
+
+    let mut nodes_deleted = 0u64;
+    let mut orphan_tag_index_deleted = 0u64;
+    let mut edges_deleted = 0u64;
+
+    for id in &opts.prune_node_ids {
+        orphan_tag_index_deleted += tx
+            .execute("DELETE FROM node_tag_index WHERE node_id = ?1", params![id])
+            .map_err(sq("prune node_tag_index"))? as u64;
+        let node_dst = format!("node:{id}");
+        edges_deleted += tx
+            .execute("DELETE FROM edges WHERE src = ?1 OR dst = ?2", params![id, &node_dst])
+            .map_err(sq("prune edges"))? as u64;
+        nodes_deleted += tx
+            .execute("DELETE FROM nodes WHERE id = ?1", params![id])
+            .map_err(sq("prune node"))? as u64;
+    }
+
+    if opts.purge_deleted_nodes {
+        orphan_tag_index_deleted += tx
+            .execute(
+                "DELETE FROM node_tag_index WHERE node_id NOT IN (SELECT id FROM nodes WHERE deleted = 0)",
+                [],
+            )
+            .map_err(sq("purge orphan node_tag_index"))? as u64;
+        nodes_deleted += tx
+            .execute("DELETE FROM nodes WHERE deleted != 0", [])
+            .map_err(sq("purge deleted nodes"))? as u64;
+    }
+
+    if opts.purge_orphan_edges {
+        edges_deleted += tx
+            .execute(
+                "DELETE FROM edges WHERE src NOT IN (SELECT id FROM nodes WHERE deleted = 0) \
+                 OR (substr(dst, 1, 5) = 'node:' AND substr(dst, 6) NOT IN (SELECT id FROM nodes WHERE deleted = 0))",
+                [],
+            )
+            .map_err(sq("purge orphan edges"))? as u64;
+    }
+
+    let events_deleted = if opts.event_kind.is_some() || opts.target_prefix.is_some() {
+        let (where_sql, mut ev_args) =
+            build_event_filter_sql(opts.event_kind.as_deref(), opts.target_prefix.as_deref(), 1);
+        let keep = opts.keep_latest_per_target.unwrap_or(0);
+        if keep > 0 {
+            ev_args.push(Sv::Integer(i64::try_from(keep).unwrap_or(i64::MAX)));
+            let keep_idx = ev_args.len();
+            let del_sql = format!(
+                "WITH ranked AS (\
+                    SELECT seq, ROW_NUMBER() OVER (PARTITION BY kind, target ORDER BY seq DESC) AS rn \
+                    FROM events WHERE {where_sql}\
+                 ) DELETE FROM events WHERE seq IN (SELECT seq FROM ranked WHERE rn > ?{keep_idx})"
+            );
+            tx.execute(&del_sql, params_from_iter(ev_args)).map_err(sq("prune events ranked"))? as u64
+        } else {
+            let del_sql = format!("DELETE FROM events WHERE {where_sql}");
+            tx.execute(&del_sql, params_from_iter(ev_args)).map_err(sq("prune events"))? as u64
+        }
+    } else {
+        0
+    };
+
+    let mut tables_dropped = Vec::new();
+    for tbl in &opts.drop_empty_tables {
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                params![tbl],
+                |r| r.get(0),
+            )
+            .map_err(sq("drop_empty_table exists"))?;
+        if exists > 0 {
+            let cnt = count_query_u64(
+                &tx,
+                &format!("SELECT COUNT(*) FROM \"{tbl}\""),
+                vec![],
+                "drop_empty_table count",
+            )?;
+            if cnt > 0 {
+                return Err(format!("cannot drop non-empty table '{tbl}' ({cnt} rows remain)"));
+            }
+            tx.execute(&format!("DROP TABLE IF EXISTS \"{tbl}\""), [])
+                .map_err(sq("drop empty table"))?;
+            tables_dropped.push(tbl.clone());
+        }
+    }
+
+    let nodes_after = count_query_u64(&tx, "SELECT COUNT(*) FROM nodes", vec![], "nodes_after")?;
+    let events_after = count_query_u64(&tx, "SELECT COUNT(*) FROM events", vec![], "events_after")?;
+    let head_seq_after = query_head_seq(&tx)?;
+    let after_cursor = read_after_cursor_conn(&tx)?;
+    tx.commit().map_err(sq("compact commit"))?;
+    Ok(CompactReport {
+        dry_run: false,
+        nodes_before,
+        nodes_after,
+        nodes_deleted,
+        orphan_tag_index_deleted,
+        edges_deleted,
+        events_before,
+        events_after,
+        events_deleted,
+        head_seq_before,
+        head_seq_after,
+        after_cursor,
+        tables_dropped,
+        ..Default::default()
+    })
+}
+
+impl SqliteBackend {
+    /// Idempotently prunes matching `events`, soft-deleted/specified `nodes`, and optional orphan
+    /// `edges`, then runs `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` outside the transaction.
+    pub fn compact(&self, opts: &CompactOptions) -> Result<CompactReport, String> {
+        let v = validate_compact_options(opts)?;
+        if v.dry_run {
+            return self.with_conn(|c| compact_dry_run_conn(c, self.path.as_deref(), &v));
+        }
+        let (db_bytes_before, wal_bytes_before) = file_sizes(self.path.as_deref());
+        let mut report = retry_sqlite_busy(|| {
+            let mut conn = lock_or_recover(&self.conn);
+            compact_apply_tx(&mut conn, &v)
+        })?;
+        if !report.tables_dropped.is_empty() {
+            let mut guard = rw_write(&self.tables);
+            for tbl in &report.tables_dropped {
+                guard.remove(tbl);
+            }
+        }
+        report.db_bytes_before = db_bytes_before;
+        report.wal_bytes_before = wal_bytes_before;
+        if v.vacuum {
+            let mut wal_checkpoint_busy = false;
+            retry_sqlite_busy(|| {
+                let conn = lock_or_recover(&self.conn);
+                conn.execute_batch("VACUUM;").map_err(sq("vacuum"))?;
+                if self.path.is_some() {
+                    let busy: i64 = conn
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                        .map_err(sq("wal_checkpoint"))?;
+                    wal_checkpoint_busy = busy != 0;
+                }
+                Ok(())
+            })?;
+            report.vacuumed = true;
+            report.wal_checkpoint_busy = wal_checkpoint_busy;
+        }
+        let (db_bytes_after, wal_bytes_after) = file_sizes(self.path.as_deref());
+        report.db_bytes_after = db_bytes_after;
+        report.wal_bytes_after = wal_bytes_after;
+        Ok(report)
+    }
+}
+
+/// Compacts a file-backed SQLite store using [`CompactOptions`]. In `dry_run` mode, opens with
+/// `PRAGMA query_only = ON` and performs zero writes.
+pub fn compact_sqlite_store(
+    p: impl AsRef<Path>,
+    opts: &CompactOptions,
+) -> Result<CompactReport, String> {
+    let v = validate_compact_options(opts)?;
+    let path = p.as_ref();
+    if v.dry_run {
+        if !path.exists() {
+            return Err(format!("sqlite compact: store '{}' does not exist", path.display()));
+        }
+        return retry_sqlite_busy(|| {
+            let conn = Connection::open(path).map_err(sq("open dry-run"))?;
+            conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA query_only=ON;")
+                .map_err(sq("query_only"))?;
+            compact_dry_run_conn(&conn, Some(path), &v)
+        });
+    }
+    SqliteBackend::open(path)?.compact(opts)
+}
+
+/// Opens a file-backed [`SqliteBackend`] [`crate::Store`].
+pub fn open_sqlite_store(p: impl AsRef<Path>) -> Result<crate::Store, String> {
+    Ok(crate::Store::from_backend(Arc::new(SqliteBackend::open(p)?)))
+}
+
+/// Opens an in-memory [`SqliteBackend`] [`crate::Store`].
+pub fn open_sqlite_in_memory() -> Result<crate::Store, String> {
+    Ok(crate::Store::from_backend(Arc::new(
+        SqliteBackend::open_in_memory()?,
+    )))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultStoreOpener;
+
+impl crate::StoreOpener for DefaultStoreOpener {
+    fn open(&self, target: &crate::StoreTarget) -> Result<crate::Store, String> {
+        match target {
+            crate::StoreTarget::Sqlite(p) => open_sqlite_store(p),
+            crate::StoreTarget::Memory => Ok(crate::in_memory_store()),
+            crate::StoreTarget::Uri(u) => Err(format!("unsupported store URI target '{u}'")),
+        }
+    }
+}
+
+pub(crate) fn spawn_wal_wakeup(
+    path: std::path::PathBuf,
+    hub: Arc<PublishHub>,
+    last_seq: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    use rusqlite::{Connection, OpenFlags};
+    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let dv = |c: &Connection| -> rusqlite::Result<i64> {
+        c.execute_batch("BEGIN DEFERRED; SELECT 1 FROM sqlite_schema LIMIT 1;")?;
+        let v = c.query_row("PRAGMA data_version", [], |r| r.get(0));
+        let _ = c.execute_batch("COMMIT;");
+        v
+    };
+    let fl = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    match std::thread::Builder::new()
+        .name("store-wal-wakeup".into())
+        .spawn(move || {
+            let Ok(c) = Connection::open_with_flags(&path, fl) else {
+                let _ = tx.send(());
+                return;
+            };
+            let _ = (
+                c.busy_timeout(std::time::Duration::from_millis(5000)),
+                c.pragma_update(None, "query_only", "ON"),
+            );
+            let mut last = dv(&c).unwrap_or(0);
+            let _ = tx.send(());
+            while !stop.load(Ordering::Acquire) {
+                std::thread::park_timeout(std::time::Duration::from_millis(25));
+                if stop.load(Ordering::Acquire) || !hub.has_subscribers() {
+                    continue;
+                }
+                let Some(cur) = dv(&c).ok().filter(|&v| v != last) else {
+                    continue;
+                };
+                last = cur;
+                if let Ok(evs) = query_events_since(&c, last_seq.load(Ordering::Acquire), 500) {
+                    if let Some(h) = evs.last().map(|e| e.seq) {
+                        let prev = last_seq.fetch_max(h, Ordering::AcqRel);
+                        if h > prev {
+                            notify_events(&hub, h, &evs[evs.partition_point(|e| e.seq <= prev)..]);
+                        }
+                    }
+                }
+            }
+        }) {
+        Ok(handle) => {
+            let _ = rx.recv();
+            Some(handle)
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::NodePutReq;
+    use serde_json::json;
+    use crate::{Caller, Store};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test] // allow_core_test
+    fn sqlite_busy_and_poisoned_mutex_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db, alice) = (dir.path().join("busy.db"), Caller::new("agent:alice"));
+        let backend = Arc::new(SqliteBackend::open(&db).unwrap());
+        backend.conn.lock().unwrap().pragma_update(None, "busy_timeout", 0i64).unwrap();
+        let s = Store::from_backend(backend);
+        let hold = |p: &Path| {
+            let ((tx, rx), p) = (mpsc::channel(), p.to_path_buf());
+            std::thread::spawn(move || {
+                let c = Connection::open(p).unwrap();
+                c.execute_batch("BEGIN IMMEDIATE;").unwrap();
+                let _ = tx.send(());
+                std::thread::sleep(Duration::from_millis(75));
+                c.execute_batch("COMMIT;").unwrap();
+            });
+            rx.recv().unwrap();
+        };
+        hold(&db);
+        let nr = |id: &str, body| NodePutReq {
+            id: Some(id.into()),
+            tags: Vec::new(),
+            body,
+            expected_version: None,
+        };
+        s.node_put(&alice, nr("n1", json!({"ok": true}))).unwrap();
+        hold(&db);
+        let op = CommitOp::PutEdge {
+            actor: "agent:alice".into(),
+            src: "n1".into(),
+            dst: Handle::Agent("alice".into()),
+            kind: None,
+        };
+        s.commit_as(&alice, &[], &[op]).unwrap();
+        hold(&db);
+        assert_eq!(s.node_get("n1").unwrap().unwrap().id, "n1");
+        let mem_b = Arc::new(SqliteBackend::open_in_memory().unwrap());
+        let p = Arc::clone(&mem_b);
+        let j = std::thread::spawn(move || {
+            let _g = p.conn.lock().unwrap();
+            panic!("p");
+        });
+        assert!(j.join().is_err());
+        let ms = Store::from_backend(mem_b);
+        ms.node_put(&alice, nr("p1", json!({"recovered": true}))).unwrap();
+        assert!(ms.node_get("p1").unwrap().is_some() && ms.events_since(0, None).is_ok());
+    }
+
+    #[test] // allow_core_test
+    fn sqlite_v3_migration_is_transactional_complete_and_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("legacy_v2.db");
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch(
+                "CREATE TABLE nodes (id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT '', owner TEXT NOT NULL, body TEXT NOT NULL, version INTEGER NOT NULL, updated_at INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0);
+                 CREATE INDEX idx_nodes_kind_deleted_updated ON nodes(kind, deleted, updated_at DESC, id ASC);
+                 CREATE TABLE edges (src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (src, dst, kind));
+                 CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, actor TEXT NOT NULL, target TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE tags (tag TEXT PRIMARY KEY, alias_of TEXT, version INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE node_tags (id TEXT PRIMARY KEY, node_id TEXT NOT NULL, tag TEXT NOT NULL, source TEXT NOT NULL, created_at INTEGER NOT NULL, version INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE TABLE edge_tags (id TEXT PRIMARY KEY, src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL, tag TEXT NOT NULL, source TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE agents (id TEXT PRIMARY KEY, handles TEXT NOT NULL, working_on TEXT, spec TEXT NOT NULL, meta TEXT NOT NULL, heartbeat_ms INTEGER, offline INTEGER NOT NULL DEFAULT 0, version INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 CREATE VIEW v_agents AS SELECT id FROM agents;
+                 INSERT INTO tags VALUES ('bugfix', 'bug', 1, 10), ('defect', 'bugfix', 1, 10);
+                 INSERT INTO nodes VALUES ('t-1', 'task', 'human', '{\"title\":\"fix\"}', 2, 100, 0);
+                 INSERT INTO nodes VALUES ('t-del', 'task', 'human', '{}', 3, 120, 1);
+                 INSERT INTO node_tags VALUES ('t-1::defect', 't-1', 'defect', 'human', 110, 1, 110);
+                 INSERT INTO node_tags VALUES ('t-1::p0', 't-1', 'status:todo', 'agent:w1', 115, 1, 115);
+                 INSERT INTO node_tags VALUES ('t-del::bug', 't-del', 'bug', 'human', 120, 1, 120);
+                 INSERT INTO agents VALUES ('w1', '[\"agent:w1\",\"role:coder\"]', 't-1', '{\"model\":\"m1\"}', '{\"host\":\"h1\"}', 500, 0, 4, 505);
+                 INSERT INTO agents VALUES ('w2', '[\"agent:w2\",\"role:reviewer\"]', NULL, 'null', '{}', 300, 1, 1, 305);
+                 INSERT INTO events (kind, actor, target, payload, created_at) VALUES ('steer', 'human', 'human', '{}', 90);",
+            )
+            .unwrap();
+        }
+
+        // First open migrates; second open is a no-op (strictly idempotent).
+        for pass in 0..2 {
+            let s = Store::from_backend(Arc::new(SqliteBackend::open(&db).unwrap()));
+            let t1 = s.node_get("t-1").unwrap().unwrap();
+            assert_eq!(t1.owner, "human:owner");
+            assert_eq!(t1.tags, vec!["bug", "status:todo", "task"]);
+            assert!(s.node_get("t-del").unwrap().is_none());
+            // Deleted node must have zero entries in `node_tag_index`.
+            assert!(s.tag_entries(Some("t-del"), None, None).unwrap().is_empty());
+            let entries = s.tag_entries(Some("t-1"), Some("bug"), None).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].source, "human:owner");
+
+            let w1 = s.node_get("agent:w1").unwrap().unwrap();
+            assert!(w1.has_tag("actor") && w1.has_tag("agent") && w1.has_tag("role:coder"));
+            assert!(!w1.has_tag("offline"));
+            assert_eq!(w1.body["heartbeat_ms"], json!(500));
+            assert_eq!(w1.body["meta"]["host"], "h1");
+            let edges = s.edge_list_kind(Some("agent:w1"), None, Some("working_on")).unwrap();
+            assert_eq!(edges.len(), 1);
+            assert_eq!(edges[0].dst, "node:t-1");
+
+            let w2 = s.node_get("agent:w2").unwrap().unwrap();
+            assert!(w2.has_tag("offline") && w2.has_tag("role:reviewer"));
+
+            let evs = s.events_since(0, None).unwrap();
+            assert_eq!(evs[0].actor, "human:owner");
+            assert_eq!(evs[0].target, "human:owner");
+            assert_eq!(s.after_cursor().unwrap(), if pass == 0 { 0 } else { 5 });
+            assert_eq!(s.advance_after_cursor(5).unwrap(), 5);
+            assert_eq!(s.advance_after_cursor(2).unwrap(), 5);
+        }
+
+        // Verify dropped columns, indexes, views, and legacy tables.
+        let c = Connection::open(&db).unwrap();
+        let cols: Vec<String> = c
+            .prepare("PRAGMA table_info(nodes)")
+            .unwrap()
+            .query_map([], |r| r.get(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(!cols.iter().any(|col| col == "kind"), "nodes.kind must be dropped: {cols:?}");
+        assert!(cols.iter().any(|col| col == "tags"));
+        for dropped in [
+            "agents",
+            "tags",
+            "node_tags",
+            "edge_tags",
+            "v_agents",
+            "idx_nodes_kind_deleted_updated",
+        ] {
+            let exists: bool = c
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = ?1)",
+                    params![dropped],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(!exists, "legacy schema object '{dropped}' must be dropped");
+        }
+    }
+}

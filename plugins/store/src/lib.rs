@@ -1,0 +1,143 @@
+//! Pure domain-agnostic graph (`Node`, `Edge`, normalized `tags`), typed ORM (`store_table!`,
+//! `TableSpec`), monotonic event-log [`Store`], `store.commit.before` / `store.commit.after`
+//! hook substrate, `StateFn` / `StatePutFn` / `store://` adapters, `core::rpc` OOP client &
+//! HMAC-authenticated server, `*scratch*` simulation, and feature-gated SQLite WAL backend
+//! (`features = ["sqlite"]`; `default = []` is 0-`rusqlite`).
+
+pub mod adapter;
+pub mod backend;
+pub mod daemon;
+pub mod hooks;
+pub mod memory;
+pub mod orm;
+pub mod plugin_bridge;
+pub mod policy;
+pub mod pubsub;
+pub mod rpc;
+pub mod rpc_backend;
+pub mod rpc_server;
+pub mod scratch;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
+#[cfg(feature = "sqlite")]
+mod sqlite_orm;
+pub mod sqlite_util;
+pub mod store;
+pub mod tags;
+pub mod tools;
+pub mod watcher;
+
+pub use adapter::{
+    caller_for_store_ctx, format_store_uri, is_memory_target, is_remote_store_target,
+    parse_store_override, parse_store_uri_scheme, parse_stores_value,
+    resolve_configured_store_path, resolve_configured_store_target, AttachedStore, CoreStoreSection,
+    ResolvedStoreTarget, StoreAdapter, StoreAttachment, StoreAttachmentInfo, StoreBackendKind,
+    StoreConfig, StoreHandle, StorePluginSection, DEFAULT_STORE_ALIAS, STORE_BACKEND_ENV_SCOPE,
+    STORE_BACKEND_ENV_TARGET,
+};
+pub use backend::{
+    build_event, build_node, canonical_agent_principal, canonical_caller_principal,
+    canonical_human_principal, cas_conflict, decode_scope_segment, edge_event_payload,
+    encode_scope_segment, epoch_now_ms, id_event_payload, is_actor_principal, is_agent_principal,
+    is_human_principal, is_store_principal, next_node_id, node_put_event_payload,
+    node_tags_delta_payload, normalize_filter_tags, normalize_fingerprint, normalize_tag,
+    normalize_tags, opt_trimmed, opt_trimmed_str, resolve_put_node_owner, stamp_ops_for_caller,
+    table_event_payload, table_event_target, tags_match_query, validate_canonical_principal,
+    validate_commit_inputs, validate_edge_kind, validate_id, validate_non_empty,
+    validate_store_relative_path, Caller, ClockFn, CommitError, CommitOp, CommitResult, Edge,
+    Handle, Node, NodePutReq, NodeQuery, NodeTagEntry, Precondition, StoreBackend, StoreEvent,
+    StoreEventKind, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, TagCount,
+    DEFAULT_AGENT_PRINCIPAL, DEFAULT_HUMAN_ID, DEFAULT_HUMAN_PRINCIPAL, DEFAULT_STORE_POLL_MS,
+    MAX_STORE_FILE_ACTION_BYTES, MAX_TAG_LEN, OMITTED_ACTOR, STORE_PRINCIPAL,
+};
+pub use daemon::{
+    canonical_store_path_str, ensure_store_daemon, ensure_store_daemon_with_roots, is_noop_target,
+    register_store_daemon_command,
+    open_store_path, open_store_target, resolve_shared_store_lock_path,
+    resolve_shared_store_pid_path, resolve_shared_store_socket_path, resolve_ui_discovery_path,
+    SharedStoreServer, StorePeerEndpoint,
+};
+pub use hooks::{
+    store_read_state_fn, store_write_state_fn, StoreAfterCommit, StoreHooks,
+    DEFAULT_MAX_COMMIT_DEPTH, EVENT_STORE_COMMIT_AFTER, EVENT_STORE_COMMIT_APPLY,
+    EVENT_STORE_COMMIT_BEFORE, MAX_DISTRIBUTED_BEFORE_RETRIES,
+};
+pub use memory::{in_memory_store, MemoryBackend, MemoryStoreOpener};
+pub use orm::{
+    validate_sql_ident, ColDef, ColSpec, ColType, DeletedRowRef, Filter, FilterOp, FromSqlVal,
+    IndexDef, IndexSpec, OrderBy, RowData, SqlVal, StoreRecord, TableQuery, TableRowResult,
+    TableSchema, TableSpec, VersionedRow,
+};
+pub use plugin_bridge::{
+    ensure_plugin_tables, exec_store_table_rpc, extract_store_table_and_write, row_to_json,
+    system_table_decl_to_spec, table_decl_to_spec, RowFormat,
+};
+pub use policy::{
+    format_state_node_id, generate_store_secret, hmac_sha256, host_protected_writes_rules,
+    is_authorized_self_target_caller, is_store_secret_env, mint_delegated_tag_token,
+    mint_delegated_tag_token_with_rules, mint_store_auth_token, normalize_auth_scope,
+    parse_actor_state_node_id, read_admin_token_env, read_admin_token_file,
+    socket_admin_token_path, verify_delegated_tag_token, verify_delegated_tag_token_with_rules,
+    verify_store_auth_token, write_admin_token_file, ProtectedWrites, ProtectedWritesRules,
+    DEFAULT_AUTH_SCOPE, PERMISSION_DENIED_PREFIX, PRIVILEGED_ROLE_TAGS, PROTECTED_WRITES_PLUGIN,
+    PROTECTED_WRITES_PRIORITY, STORE_ADMIN_TOKEN_ENV, STORE_AUTH_TOKEN_ENV,
+    STORE_DELEGATED_TAG_SCOPE_PREFIX,
+};
+pub use pubsub::{
+    event_matches_handles, event_matches_handles_isolated, notify_events, PublishHub,
+    StoreNotification, StoreSubscription,
+};
+pub use rpc::{
+    commit_error_to_rpc, methods as store_rpc_methods, rpc_error_to_commit, store_methods,
+    StoreCloseParams, StoreCloseResult, StoreCommitParams, StoreEnsureTableParams,
+    StoreFileActionParams, StoreOpenParams, StoreOpenResult, StoreReadParams,
+    StoreSimulateScratchParams, StoreTryReadTableParams, StoreTryReadTableResult, StoreWatchEnded,
+    StoreWatchParams, METHOD_STORE_FILE_ACTION, METHOD_STORE_SIMULATE_SCRATCH,
+};
+pub use rpc_backend::{
+    mint_principal_token_for_socket, resolve_unix_client_auth_token, RpcStoreBackend,
+    RpcStoreClient, RpcStoreOpener, STORE_SOCKET_ENV,
+};
+#[cfg(feature = "sqlite")]
+pub use rpc_server::SqliteStoreOpener;
+pub use rpc_server::{
+    build_authoritative_store, build_authoritative_store_for_session, build_store_registry,
+    build_store_registry_with_auth, connect_in_process_authenticated_for_test,
+    connect_in_process_for_test, run_stdio_store_server, run_unix_store_server,
+    run_unix_store_server_with_opts, MemoryStoreServerOpener, OpenedStore, SharedStoreOpener,
+    StoreServerAuth, StoreServerOpener, StoreSessionAuth, UnixStoreServerOpts, STORE_AUTH_SCOPE_ENV,
+};
+pub use scratch::{
+    simulate_scratch_commit, NodeUpdateDiff, ScratchCommitRequest, ScratchCommitResponse,
+    ScratchDiff, ScratchErrorKind, ScratchForkStats, ScratchReadOutcome, TableRowDeleteDiff,
+    TableRowUpsertDiff, DEFAULT_SCRATCH_MAX_ROWS,
+};
+#[cfg(feature = "sqlite")]
+pub use sqlite::{
+    compact_sqlite_store, open_sqlite_in_memory, open_sqlite_store, CompactOptions, CompactReport,
+    DefaultStoreOpener, SqliteBackend,
+};
+pub use sqlite_util::{ensure_sqlite_parent_dir, retry_sqlite_busy, sq, sqlite_wal_init_sql};
+pub use store::{
+    commit_fresh_numbered, commit_fresh_numbered_result, human_caller, next_numbered_id,
+    query_recent_nodes, resolve_store_db_path, store_caller, store_emit_func, validate_identifier,
+    is_ephemeral_temp_target, EphemeralStore, EphemeralStoreDir, EphemeralStoreMode, NoopBackend,
+    Store, StoreError, StoreOpener, StoreTarget,
+    DEFAULT_STORE_DB_NAME,
+};
+pub use tags::{
+    apply_tags, format_edge_id, list_tag_summaries, list_tags_snapshot, node_tag_entries,
+    parse_edge_id, query_tags, store_tag_lookup, ApplyTagsReq, ApplyTagsResult, QueryTagsReq,
+    QueryTagsResult, TagOpError, TagSummary, TagsSnapshot, EVENT_TAGS_APPLIED,
+};
+pub use tools::{store_tool_routed, store_tool_routed_meta, StoreRouter, StoreSlot};
+pub use watcher::{
+    event_inline_tags, event_node_ids, matches_urgent_kind, urgent_targets_principal, watch_since,
+    watch_since_with_tags, ControlEventPredicate, NodeTagLookup, StoreWatchFilter, StoreWatcher,
+    StoreWatcherConfig, StoreWatcherHooks, TagPredicate, UrgentEventPredicate,
+    DEFAULT_STORE_EVENT_KIND,
+};
+
+pub fn plugin_caller() -> Caller {
+    Caller::store()
+}

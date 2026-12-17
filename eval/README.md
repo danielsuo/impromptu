@@ -1,0 +1,217 @@
+# `eval` — Minimal Generic Agent Evaluation Runner
+
+A self-contained evaluation harness (`impromptu_eval` + `eval` CLI) that runs
+`tasks × candidates × trials` in isolated temporary working directories, records
+structured trial packages, and reduces `results.jsonl` into aggregate and
+per-task reports.
+
+## Commands
+
+```bash
+# Run tasks against TOML and/or inline candidates
+eval run \
+  --tasks ./tasks \
+  --candidates ./candidates.toml \
+  --trials 1 \
+  --jobs 4 \
+  --out ./results.jsonl \
+  --after-trial-cmd 'cp -r "$EVAL_ARTIFACT_DIR" /archive/"$EVAL_RUN_ID"/'
+
+# Resume an interrupted run (skips (task_id, candidate_id, trial) rows in --out)
+eval run --tasks ./tasks --candidates ./candidates.toml --out ./results.jsonl --resume
+
+# Filter tasks by substring or specify inline candidates
+eval run --tasks ./tasks --candidate baseline='my-agent --prompt "$EVAL_PROMPT"' --filter alpha
+
+# Summarize aggregate + per-task × candidate stats (text table or JSON)
+eval report ./results.jsonl
+eval report ./results.jsonl --json
+
+# Run missing cells into a sparse Task x Candidate grid (skips completed cells unless --force)
+eval run --grid ./grid --tasks ./tasks --candidate agent-v1
+
+# Inspect/slice the grid (by candidate, runner, model, revision, skills, kind, or timestamp)
+eval grid ./grid --candidates agent-v1,agent-v2 --active-only
+eval grid ./grid --runner store-swarm --model gpt-5.4 --json
+
+# Compare candidates on their exact paired shared-task intersection
+eval compare ./grid --candidates agent-v1,agent-v2 --active-only
+
+# Model capability & routing matrix across models x task categories (md, json, or csv)
+eval capabilities ./results.jsonl --tasks ./tasks --format md
+eval capabilities ./grid --active-only --format csv --out ./capabilities.csv
+
+# Quality & throughput telemetry (phase latency, token efficiency, defect/failure taxonomy, bottlenecks)
+eval telemetry ./grid --active-only --format md
+eval telemetry ./results.jsonl --json
+```
+
+## Task Format (`<task-id>/TASK.md`)
+
+Each task lives in a directory containing `TASK.md` with `+++ ... +++` TOML
+frontmatter followed by the Markdown prompt body:
+
+```markdown
++++
+id = "fix-parser-bug"
+kind = "code" # "code" (default), "response", "agentic", or custom string
+timeout_secs = 900
+grade = "cargo test --test parser_test"
+rubric = ["Fixes off-by-one header check", "Adds regression test"]
+
+[env]
+setup = "git clone --depth 1 /path/to/repo ."
+exec = "env -i PATH=\"$PATH\" sh -c {cmd}"
+teardown = "rm -rf ./tmp_cache"
+
+[source]
+origin = "issue-42"
++++
+Fix the off-by-one bug in `parse_header` so all existing and edge-case tests pass.
+```
+
+-   `id` (required): safe identifier without `/` or `\`.
+-   `kind` (optional, default `"code"`): extensible `TaskKind` (`"code"`,
+    `"response"`, `"agentic"`, or any non-empty custom string). `eval report`
+    includes a `by_kind` breakdown in `--json` and prints a `KIND` table when
+    more than one kind is present.
+-   `category` (optional): task capability slice (`"coding"`, `"ui"`,
+    `"architecture_docs"`, `"review"`, `"debugging_triage"`, `"vision"`, or
+    custom). When omitted, `eval capabilities` infers from `category:<val>`
+    tags, prompt/channel signals, and `kind`.
+-   `grade` (required): shell command run after candidate exit; `exit_code == 0`
+    determines `passed`.
+-   `rubric` (optional): list of checklist criteria; when non-empty, `eval`
+    writes `rubric.json` (`{ "task_id", "kind", "rubric" }`) to the trial
+    directory and exposes `EVAL_RUBRIC_FILE` to `grade`.
+-   `timeout_secs` (optional, default `900`): per-stage timeout for `setup`,
+    `cmd`, and `grade` (overridable via `--timeout-secs`). Set to `0` to disable
+    timeouts and wait for completion. When a positive timeout expires, `eval`
+    sends `SIGTERM` to the process group and waits up to `5s` grace for stdout/
+    stderr and trajectory flushing before escalating to `SIGKILL`.
+-   `env.setup` / `env.teardown` (optional): lifecycle hooks run directly via
+    `sh -c`. `env.teardown` always runs even on `setup` failure or timeout
+    (`120s` cap).
+-   `env.exec` (optional): wrapper applied to candidate `cmd` and `grade`
+    (replaces `{cmd}` with shell-quoted command, or passes `EVAL_CMD`).
+-   `source` (optional): arbitrary TOML metadata preserved in `task.json` (never
+    exposed to candidate prompts).
+
+### Environment Variables Passed to Commands
+
+-   `setup`, `candidate`, `grade`, `teardown`: `EVAL_RUN_ID`, `EVAL_WORKDIR`,
+    `EVAL_TASK_DIR`, `EVAL_TASK_ID`, `EVAL_TASK_KIND`, `EVAL_CANDIDATE_ID`,
+    `EVAL_TRIAL`, `EVAL_ARTIFACT_DIR`, `EVAL_TIMEOUT_SECS`
+-   `candidate` additionally receives: `EVAL_PROMPT`, `EVAL_PROMPT_FILE`,
+    `EVAL_TELEMETRY_FILE`, plus `[candidates.env]` entries.
+-   `grade` additionally receives: `EVAL_CANDIDATE_STDOUT` (`candidate.stdout`),
+    `EVAL_TRAJECTORY_FILE` (`trajectory.jsonl`, set when preserved), and
+    `EVAL_RUBRIC_FILE` (`rubric.json`, set when `rubric` is non-empty).
+
+### Dataset Loading (`Dataset` / `TASK.md`)
+
+`eval` (`--tasks` / `--dataset`) and `load_tasks_filtered` recursively discover
+`<task>/TASK.md` files via `Dataset::open` (accepting plain directory paths,
+single `TASK.md` files, or `taskmd://` prefixes).
+
+## Candidates Format (`candidates.toml`)
+
+```toml
+[[candidates]]
+id = "agent-v1"
+cmd = 'agent-cli --prompt-file "$EVAL_PROMPT_FILE" --telemetry-out "$EVAL_TELEMETRY_FILE"'
+
+[candidates.env]
+MODEL = "default"
+```
+
+### Telemetry Parsing
+
+`eval` scans JSONL lines in `candidate.stdout` and `$EVAL_TELEMETRY_FILE`
+(deduplicated across both), preferring `eval.telemetry` summaries (overwriting
+earlier summaries) and falling back to summing plain JSON objects carrying
+token/cost fields:
+
+-   `tokens_in`, `tokens_cached`, `tokens_out`, `cost_usd`, `turns`
+-   `trajectory_path` or `tape_path` (either accepted; `eval.telemetry` takes
+    precedence over other events). If the referenced file exists, it is copied
+    to `<trial_dir>/trajectory.jsonl` before `env.teardown` runs.
+
+## Trial Package Layout
+
+For `--out results.jsonl`, each trial writes a self-contained directory under
+`results_artifacts/<run_id>/<task_id>/<candidate_id>_t<trial>/`:
+
+```text
+<candidate_id>_t<trial>/
+  task.json         # id, kind, prompt, grade, rubric, env, timeout_secs, source
+  candidate.json    # id, cmd, env
+  rubric.json       # task_id, kind, rubric (written when rubric is non-empty)
+  telemetry.json    # TelemetrySummary (trajectory_path & tape_path updated to trajectory.jsonl)
+  trajectory.jsonl  # Preserved agent trajectory/tape copied before teardown (when present)
+  metrics.json      # Full EvalRecord row written to results.jsonl
+  prompt.txt        # Exact prompt body passed to the candidate
+  setup.stdout / setup.stderr
+  candidate.stdout / candidate.stderr
+  grade.stdout / grade.stderr
+  teardown.stdout / teardown.stderr
+  after_trial.log   # Captured output/warnings from --after-trial-cmd (when configured)
+```
+
+## Post-Trial Hook (`--after-trial-cmd`)
+
+When `--after-trial-cmd <CMD>` is supplied on `eval run`, it runs via `sh -c`
+after `env.teardown` completes and all trial package files (`task.json`,
+`candidate.json`, `telemetry.json`, `trajectory.jsonl`, `metrics.json`) are
+flushed to disk:
+
+-   **Working directory:** `$EVAL_ARTIFACT_DIR` (the trial package directory).
+-   **Environment variables:** `EVAL_ARTIFACT_DIR`, `EVAL_RUN_ID`,
+    `EVAL_TASK_ID`, `EVAL_CANDIDATE_ID`, `EVAL_TRIAL`, `EVAL_PASSED` (`"true"`
+    or `"false"`), plus `EVAL_WORKDIR`, `EVAL_TASK_DIR`.
+-   **Resilience:** Combined output is saved to `after_trial.log`. Any non-zero
+    exit, timeout (`120s`), or spawn error is logged as a warning to `stderr`
+    and `after_trial.log` without failing the run or dropping the `EvalRecord`
+    from `results.jsonl`.
+
+## Sparse Eval Grid (`--grid <dir>`)
+
+A grid directory stores append-only per-cell JSON files and immutable candidate
+specs:
+
+```text
+<grid>/
+  candidates/<candidate_id>.toml        # id, runner, model, revision, skills, config, cmd/command/args, env, meta, spec_hash
+  results/<candidate_id>/<task_id>/trial_<k>.json  # EvalRecord + optional wall_secs/boot_ms/ready_ms/steps/tool_calls/spec_hash/timestamp
+  artifacts/<task_id>/<candidate_id>_t<k>/         # trial package directory
+  retired.txt                           # optional newline-delimited retired task IDs (# comments allowed)
+```
+
+`eval run --grid` computes a deterministic SHA-256 `spec_hash` over `(runner,
+model, revision, skills, config, cmd, command, args, env)` and fails closed if a
+candidate spec changed under an existing `candidate_id` without `--force`.
+`eval grid` and `eval compare` compute both full-grid coverage (`completed /
+active_tasks`) and exact paired-intersection metrics across tasks completed by
+all selected candidates.
+
+## Compaction Strategy Evaluation (`eval compaction-bench`)
+
+Runs all 4 `impromptu_compaction` strategies (`structured_checkpoint`,
+`observational_memory`, `token_budget_eviction`, `cache_preserving`) across 5
+deterministic multi-turn workloads (`compaction_eval_workloads()`):
+
+```bash
+eval compaction-bench --out /tmp/compaction_eval
+eval compaction-bench --json --threshold-scale 0.85
+```
+
+Emits a comparative quality/cache-hit/budget/latency scorecard (`scorecard.txt`,
+`scorecard.json`) and standard `EvalRecord`s (`results.jsonl`) directly
+consumable by `eval report`.
+
+## Build & Test
+
+-   Library target: `:impromptu_eval` (depends on `impromptu_core::plugin`,
+    `impromptu_compaction`, `chrono`, `clap`, `hex`, `serde`, `serde_json`,
+    `sha2`, `shlex`, `tempfile`, `tokio`, `toml`)
+-   Binary & tests: `:eval`, `:eval_test`, `:eval_unit_test`

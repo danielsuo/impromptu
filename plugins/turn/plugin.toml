@@ -1,0 +1,139 @@
+name = "turn"
+version = "0.1.0"
+rpc_version = 1
+description = "Turn lifecycle coordinator (`turn.start`, `steer`, `turn.done`) over core::rpc."
+cmd = ["impromptu-turn"]
+handshake = true
+handshake_timeout_ms = 5000
+pinned = true
+consumes = ["turn.start", "steer", "turn.parked", "turn.resumed", "turn.done"]
+emits = ["model.call", "tool.exec", "turn.parked", "turn.resumed", "turn.done", "turn.error"]
+lifecycle_emits = [
+    "turn.start",
+    "turn.parked",
+    "turn.resumed",
+    "turn.done",
+    "turn.error",
+    "turn.steer",
+    "step.start",
+    "step.done",
+    "model.call",
+    "model.start",
+    "model.chunk",
+    "model.thought",
+    "model.done",
+    "model.error",
+    "model.usage",
+    "tool.exec",
+    "tool.error",
+]
+
+[[groups]]
+name = "turn"
+kind = "capability"
+scope = "agent"
+default_enabled = true
+pinned = true
+description = "Drives the Agent turn loop, model calls, streaming chunks, and step lifecycle events."
+on = ["turn.start", "steer", "turn.parked", "turn.resumed", "turn.done"]
+emits = [
+    "turn.start",
+    "turn.parked",
+    "turn.resumed",
+    "turn.done",
+    "turn.error",
+    "step.start",
+    "step.done",
+    "model.call",
+    "model.start",
+    "model.chunk",
+    "model.thought",
+    "model.done",
+    "model.error",
+    "model.usage",
+    "tool.exec",
+    "tool.error",
+]
+lifecycle_emits = [
+    "turn.start",
+    "turn.parked",
+    "turn.resumed",
+    "turn.done",
+    "turn.error",
+    "turn.steer",
+    "step.start",
+    "step.done",
+    "model.call",
+    "model.start",
+    "model.chunk",
+    "model.thought",
+    "model.done",
+    "model.error",
+    "model.usage",
+    "tool.exec",
+    "tool.error",
+]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+max_model_retries = { type = "integer", minimum = 0, default = 2, description = "Maximum model retries per step." }
+max_steps_per_turn = { type = "integer", minimum = 0, default = 100, description = "Maximum model steps per turn (0 disables)." }
+max_compactions_per_turn = { type = "integer", minimum = 0, default = 3, description = "Maximum compaction rewrites per turn (0 disables)." }
+max_identical_tool_steps = { type = "integer", minimum = 0, default = 4, description = "Maximum consecutive identical tool-call batches per turn (0 disables)." }
+timezone = { type = "string", default = "UTC", description = "IANA timezone name (e.g. UTC, America/Los_Angeles) for the now: envelope stamp." }
+
+[[groups]]
+name = "turn_retry"
+kind = "policy"
+scope = "agent"
+default_enabled = true
+requires = ["turn"]
+on = ["turn.start", "model.error", "turn.done", "turn.error"]
+state_reads = ["turn.error_guard"]
+state_writes = ["turn.error_guard"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+max_model_retries = { type = "integer", minimum = 0, default = 3, description = "Maximum transient model retries per step." }
+error_cooldown_ms = { type = "integer", minimum = 0, default = 2000, description = "Cooldown window in ms after terminal turn errors." }
+error_backoff_ms = { type = "integer", minimum = 0, default = 1000, description = "Base exponential backoff in ms across consecutive errors." }
+max_error_backoff_ms = { type = "integer", minimum = 0, default = 30000, description = "Maximum error backoff cap in ms." }
+retry_base_delay_ms = { type = "integer", minimum = 0, default = 250, description = "Base retry delay in ms between transient model attempts." }
+retry_max_delay_ms = { type = "integer", minimum = 0, default = 5000, description = "Maximum retry delay cap in ms." }
+auto_retry_transient = { type = "boolean", default = true, description = "Automatically retry transient 429/5xx model errors." }
+
+[[callbacks]]
+pattern = "turn.start"
+mode = "blocking"
+state = "meta"
+
+[[callbacks]]
+pattern = "steer"
+mode = "blocking"
+state = "meta"
+
+[[callbacks]]
+pattern = "turn.parked"
+mode = "blocking"
+state = "meta"
+
+[[callbacks]]
+pattern = "turn.resumed"
+mode = "blocking"
+state = "meta"
+
+[[callbacks]]
+pattern = "turn.done"
+mode = "blocking"
+state = "meta"
+
+[capabilities]
+allow = ["events.blocking", "events.emit", "events.observe"]
+emit_allow = ["model.call", "tool.exec", "turn.parked", "turn.resumed", "turn.done", "turn.error"]
+allow_in_subagent = true

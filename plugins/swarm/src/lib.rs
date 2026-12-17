@@ -1,0 +1,833 @@
+//! `impromptu_swarm`: Store-free agent spawning (`Spawn`, `SpawnLimits`, `HostPlacement`,
+//! `process`; `default = []`) plus opt-in `store`-feature symmetric Store-registered multi-agent
+//! coordination (`ActorBridge`, `ActorLiveness`, `TaskDag`, `PathLocks`, `ReviewGate`, `PoolCaps`,
+//! `WakeRouter`, `AttentionCap`, and the `Swarm` bundle + OOP `impromptu-swarm` runner).
+
+pub mod host_placement;
+pub mod limits;
+pub mod process;
+pub mod spawn;
+
+#[cfg(feature = "store")]
+pub mod actor_bridge;
+#[cfg(feature = "store")]
+pub mod actors;
+#[cfg(feature = "store")]
+pub mod attention_cap;
+#[cfg(feature = "store")]
+pub mod channel_policy;
+#[cfg(feature = "store")]
+pub mod conversation;
+#[cfg(feature = "store")]
+pub mod dedup;
+#[cfg(feature = "store")]
+pub mod edges;
+#[cfg(feature = "store")]
+pub mod goal_sync;
+#[cfg(feature = "store")]
+pub mod path_locks;
+#[cfg(feature = "store")]
+pub mod pool_caps;
+#[cfg(feature = "store")]
+pub mod review_gate;
+#[cfg(feature = "store")]
+pub mod spare_quota;
+#[cfg(feature = "store")]
+pub mod task_dag;
+#[cfg(feature = "store")]
+pub mod task_dispatch;
+#[cfg(feature = "store")]
+pub mod tools;
+#[cfg(feature = "store")]
+pub mod wake_router;
+
+pub use host_placement::{
+    validate_host_uri, HostAffinity, HostPlacement, HostPlacementConfig, HostPlacementState,
+    HostSpec, PlacementDecision, PlacementError, PlacementRequest, PreferredUnavailablePolicy,
+    DEFAULT_MAX_ACTIVE_PER_HOST, HOST_PLACEMENT_NAME, HOST_PLACEMENT_PRIORITY,
+    STATE_HOST_PLACEMENT,
+};
+pub use limits::{
+    SpawnCountsState, SpawnLimits, SpawnRestartState, EVENT_TRACE_SPAWN_CIRCUIT_OPEN,
+    SPAWN_LIMITS_NAME, STATE_SPAWN_COUNTS, STATE_SPAWN_RESTART_PREFIX,
+};
+pub use process::{
+    depth_from_env, describe_exit, now_epoch_ms, opt_trimmed, parent_from_env, read_log_tail,
+    reap_process_groups, spawn_process_group, terminate_process_group, validate_child_id,
+    ProcessChild, ProcessSpec, TerminateOutcome, DEFAULT_RELOAD_DRAIN_TIMEOUT_SECS,
+    DEFAULT_STOP_GRACE_MS, ENV_PARENT_AGENT_ID, ENV_SPAWN_DEPTH, ENV_STORE_ADMIN_TOKEN,
+    ENV_STORE_AUTH_TOKEN, MAX_CHILDREN_PER_PARENT, MAX_RELOAD_DRAIN_TIMEOUT_SECS, MAX_SPAWN_DEPTH,
+};
+pub use spawn::{
+    parse_agent_uri, parse_target_uri, validate_default_scheme, validate_endpoint_uri,
+    AfterExitReport, AgentListArgs, AgentReloadArgs, AgentReloadReport, AgentSendArgs,
+    AgentSpawnArgs, AgentStartArgs, AgentStopArgs, BeforeSpawnPatch, ChildExitInfo, ChildSpec,
+    ChildStatus, EscalationAction, InprocChildAuthorizer, InprocForkMode, InprocLifetime,
+    InprocOptions, InprocStateMode, InprocWorkspaceMode, ParsedTargetUri, ProvisionedWorkspace,
+    ReloadAgentOutcome, ReloadItemStatus, RemoteHandle, RemoteTransport, Spawn, SpawnConfig,
+    SpawnExtension, SpawnFileConfig, SpawnHandle, SpawnWorkspace, AGENT_SCHEME,
+    DEFAULT_SPAWN_SCHEME, EVENT_AGENT_EXIT, EVENT_AGENT_MESSAGE, EVENT_AGENT_REPLY,
+    EVENT_LOOP_BREAKER_ESCALATE, EVENT_SPAWN_BEFORE, EVENT_SPAWN_EXITED, EVENT_SPAWN_RELOADED,
+    EVENT_SPAWN_STARTED, EVENT_TRACE_ESCALATION, EVENT_TURN_ERROR, INPROC_SCHEME, PROC_SCHEME,
+    SPAWN_NAME, STATE_SPAWN_CWD_PREFIX, STATE_SPAWN_ENV_PREFIX, STATE_SPAWN_TARGET_PREFIX,
+    STDIO_SCHEME, TOOL_WORKSPACE_CREATE, UNIX_SCHEME,
+};
+
+#[cfg(feature = "store")]
+pub use actor_bridge::{
+    attach_error_escalation, is_ephemeral_agent, load_pending_in_review_cards,
+    prune_agent_state_nodes, register_agent_spec, register_agent_tools,
+    wire_store_agent_lifecycle, ActorBridge, ActorBridgeConfig, ActorLiveness,
+    CapacitySweepReport, CapacityWatchdogConfig, ControlAuthorizer, ErrorRelay,
+    InReviewReconcileConfig, InReviewReconciler, NudgeAction, NudgeKind, PendingReviewCard,
+    StoreAgentSpec, StoreWireResult, StoreWiringOpts, SwarmCapacityWatchdog, WiredStore,
+    ACTOR_BRIDGE_NAME, ACTOR_LIVENESS_NAME, DEFAULT_ACTOR_TTL_MS, DEFAULT_IN_REVIEW_COOLDOWN_MS,
+    DEFAULT_IN_REVIEW_POLL_INTERVAL_MS, DEFAULT_IN_REVIEW_STARTUP_DELAY_MS,
+    EVENT_TRACE_ACTOR_OFFLINE, HUMAN_SCHEME, IN_REVIEW_RECONCILE_PREFIX,
+    IN_REVIEW_RECONCILE_SOURCE, REPLY_BOUNDARY_PROMPT, TAG_STATUS_STARTING,
+};
+#[cfg(feature = "store")]
+pub use store_util::status_of;
+#[cfg(feature = "store")]
+pub use actors::{
+    actor_active_node_ids, actor_cursor_get, actor_cursor_set, actor_delete, actor_get,
+    actor_handles_for, actor_list, actor_merge_meta, actor_patch_meta, actor_patch_spec,
+    actor_to_ui_json, actor_upsert, actor_upsert_host_spawn, agent_list, canonical_actor_id,
+    eval_actor_liveness, human_list, mark_actor_offline, mark_actor_offline_as,
+    next_worker_principal, set_working_on, strip_actor_prefix, strip_agent_prefix,
+    strip_human_prefix, touch_actor_heartbeat,
+    touch_actor_heartbeat_online_if, Actor, ActorBody, ActorUpsertReq, META_MANUALLY_STOPPED,
+    TAG_ACTOR, TAG_AGENT, TAG_HUMAN, TAG_OFFLINE, TAG_STANDING, TAG_USER_CREATED,
+};
+#[cfg(feature = "store")]
+pub use attention_cap::{
+    idea_fingerprint, AttentionCap, IdeaScopeState, PendingWakeBucket, ATTENTION_CAP_NAME,
+    EVENT_TRACE_WAKE_COALESCED, EVENT_WAKE_DELIVER,
+};
+#[cfg(feature = "store")]
+pub use channel_policy::{
+    ChannelKind, ChannelPolicy, ChannelPolicyError, TaskAction, CHANNEL_POLICY_NAME,
+    DEFAULT_PRIMARY_CHANNEL, DEFAULT_PRIMARY_LEAD, TAG_CHANNEL, TAG_CHANNEL_KIND_AGENT,
+    TAG_CHANNEL_KIND_HUMAN, TAG_CHANNEL_KIND_PREFIX, TAG_CHANNEL_PREFIX,
+};
+#[cfg(feature = "store")]
+pub use conversation::{
+    branch_lineage, fork_conversation, fork_node, query_conversation, reply_in_store, BranchHop,
+    BranchLineage, BranchLineageQuery, BranchSummary, ConversationMessage, ConversationQuery,
+    ForkOutcome, ForkReq, ReplyOutcome, ReplyReq, BRANCH_TAG, EDGE_KIND_FORKED_FROM, MESSAGE_TAG,
+    THREAD_FORKED_EVENT,
+};
+#[cfg(feature = "store")]
+pub use dedup::{
+    find_similar_tags_and_nodes, merge_tags, node_merge, node_tag_jaccard, tag_similarity_score,
+    MergeTagsReq, MergeTagsResult, NodeMergeReq, SimilarNode, SimilarTag, SimilarityReport,
+    EVENT_NODES_MERGED, EVENT_TAGS_MERGED, TAG_SUPERSEDED,
+};
+#[cfg(feature = "store")]
+pub use edges::{
+    blocking_deps, blocking_deps_with, configure_swarm_store, dependency_edges_for,
+    dependency_pair, dependent_edges_for, detect_dependency_cycle, is_actor_subject_edge_kind,
+    is_authorized_supervisor_caller, is_dependency_edge_kind, is_node_ready,
+    is_node_resolved_default, is_non_post_node, is_non_post_tag, is_swarm_control_event,
+    is_urgent_event, is_urgent_event_for, node_readiness, steer_in_store,
+    swarm_protected_writes_rules, swarm_watcher_hooks, watcher_cursor_get, watcher_cursor_set,
+    with_swarm_watch_defaults, with_swarm_watcher_defaults, BlockingDep, BlockingDepState,
+    NodeReadiness, SteerOutcome, SteerReq, SwarmWatcherHooks, WatcherCursor,
+    ACTOR_SUBJECT_EDGE_KINDS, DEFAULT_STALE_AFTER_SECS, EDGE_KIND_APPROVES, EDGE_KIND_ASSIGNED_TO,
+    EDGE_KIND_BLOCKS, EDGE_KIND_CHILD_OF, EDGE_KIND_CLAIMS, EDGE_KIND_DEPENDS_ON,
+    EDGE_KIND_DISMISSES, EDGE_KIND_PROPOSES, EDGE_KIND_RELATES_TO, EDGE_KIND_REPLIES_TO,
+    EDGE_KIND_REQUESTS_CHANGES, EDGE_KIND_REVIEW_BY, EDGE_KIND_SUBSCRIBES, EDGE_KIND_SUPERSEDED_BY,
+    EDGE_KIND_WORKING_ON, EVENT_KIND_MESSAGE, EVENT_KIND_SHUTDOWN, EVENT_KIND_STEER,
+    NON_POST_NODE_TAGS, SWARM_CONTROL_KINDS, SWARM_URGENT_FIELDS, SWARM_URGENT_KINDS,
+};
+#[cfg(feature = "store")]
+pub use goal_sync::{
+    auto_goal_id, goal_steps, goal_timeline, goal_timeline_from_events, goal_upsert,
+    GoalDirective, GoalNudgeState, GoalOutcome, GoalStatus, GoalSync, GoalSyncError, GoalUpsertReq,
+    DEFAULT_GOAL_NUDGE_COOLDOWN_MS, DEFAULT_GOAL_STALE_AFTER_MS, EDGE_KIND_STEP_OF,
+    EVENT_TRACE_GOAL_NUDGE, GOAL_SYNC_NAME, MAX_GOAL_SUMMARY_CHARS, MAX_GOAL_TITLE_CHARS,
+    MAX_NUDGES_PER_SWEEP, MAX_NUDGES_PER_WINDOW, NUDGE_RATE_WINDOW_MS, STATE_GOAL_SYNC_NUDGES,
+    TAG_GOAL,
+};
+#[cfg(feature = "store")]
+pub use path_locks::{
+    patterns_overlap, LockIndex, LockLease, LockMode, PathLocks, EVENT_CRON_TICK,
+    EVENT_TRACE_LOCK_EXPIRED, EVENT_TRACE_LOCK_RELEASED, PATH_LOCKS_NAME, STATE_LOCKS_INDEX,
+};
+#[cfg(feature = "store")]
+pub use pool_caps::{PoolCaps, PoolCountState, EVENT_TRACE_POOL_CAP_REACHED, POOL_CAPS_NAME};
+#[cfg(feature = "store")]
+pub use review_gate::{
+    ReviewGate, EDGE_APPROVES, EDGE_ASSIGNED_TO, EDGE_REQUESTS_CHANGES, EDGE_REVIEW_BY,
+    EDGE_WORKING_ON, EVENT_REVIEW_CHANGES_REQUESTED, EVENT_TASK_APPROVED, REVIEW_GATE_NAME,
+};
+#[cfg(feature = "store")]
+pub use spare_quota::{
+    SpareDispatchRecord, SpareQuota, SpareQuotaBucketRow, SpareQuotaState,
+    DEFAULT_SPARE_HIGH_PRIORITY_MAX, DEFAULT_SPARE_MAX_DISPATCH_PER_TICK,
+    DEFAULT_SPARE_MIN_BACKLOG_PRIORITY, DEFAULT_SPARE_MIN_REMAINING_PCT,
+    DEFAULT_SPARE_RESET_HORIZON_MS, DEFAULT_SPARE_WAKE_ROLE_TAG, EVENT_TRACE_SPARE_QUOTA_DISPATCH,
+    SPARE_QUOTA_NAME, STATE_SPARE_QUOTA_DISPATCHED,
+};
+#[cfg(feature = "store")]
+pub use task_dag::{
+    reconcile_dependency_event, resolve_node_watch_enabled, try_unblock_node,
+    unblock_ready_dependents, NodeWatch, NodeWatchConfig, TaskDag, UnblockedNode,
+    DEFAULT_NODE_WATCH_ACTOR, DEFAULT_NODE_WATCH_CAS_RETRIES, EVENT_NODE_UNBLOCKED,
+    EVENT_TASK_UNBLOCKED, STATUS_BLOCKED, STATUS_DONE, STATUS_IN_PROGRESS, STATUS_TODO,
+    TASK_DAG_NAME,
+};
+#[cfg(feature = "store")]
+pub use task_dispatch::{
+    external_pause_state_ids, extract_task_file_scopes, lock_node_id_for_task, plan_dispatch_cycle,
+    CanaryPromotionGate, CmdCanaryPromotionGate, DispatchLedger, DispatchPlan, DispatchSweepReport,
+    GateError, PlannedDispatch, PromotionReceipt, StaleWorkerFailure, SubmitReceipt,
+    TaskDispatchConfig, TaskDispatchRecord, TaskDispatcher, DEFAULT_LOCK_TTL_MS,
+    DEFAULT_MAX_CONCURRENT_TASKS, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_POLL_INTERVAL_SECS,
+    EVENT_TASK_CIRCUIT_OPEN, EVENT_TASK_DISPATCHED, EVENT_TASK_DISPATCH_FAILED,
+    EVENT_TASK_DISPATCH_PAUSE, EVENT_TASK_DISPATCH_RESUME, EVENT_TASK_PROMOTED,
+    GATE_TEMPFAIL_EXIT_CODE, RESOLUTION_ALREADY_SHIPPED, STATE_TASK_DISPATCH_PAUSE,
+    STATE_TASK_DISPATCH_STATE, TAG_CIRCUIT_OPEN, TAG_PARKED, TAG_STATUS_APPROVED,
+    TAG_STATUS_IN_REVIEW, TASK_DISPATCH_NAME,
+};
+#[cfg(feature = "store")]
+pub use tools::{
+    attach_oop_swarm_domain_tools, register_swarm_domain_tools, swarm_domain_tool_door,
+    MergeTagsToolArgs, NodeMergeToolArgs, SimilarTagsToolArgs, SWARM_DOMAIN_TOOL_NAMES,
+};
+#[cfg(feature = "store")]
+pub use wake_router::{
+    extract_mentions_and_roles, WakeCursorState, WakeRouter, EDGE_SUBSCRIBES, EVENT_WAKE_DISPATCH,
+    WAKE_ROUTER_NAME,
+};
+
+#[cfg(feature = "store")]
+pub const SWARM_NAME: &str = "swarm";
+
+/// All Store-scoped coordination group names packaged in [`Swarm`].
+#[cfg(feature = "store")]
+pub const SWARM_STORE_GROUPS: &[&str] = &[
+    ACTOR_LIVENESS_NAME,
+    TASK_DAG_NAME,
+    PATH_LOCKS_NAME,
+    REVIEW_GATE_NAME,
+    POOL_CAPS_NAME,
+    WAKE_ROUTER_NAME,
+    ATTENTION_CAP_NAME,
+    SPARE_QUOTA_NAME,
+    CHANNEL_POLICY_NAME,
+    GOAL_SYNC_NAME,
+];
+
+/// Store-scoped convenience bundle registering the ten OSS multi-agent coordination plugins
+/// onto a Store hook `Context` (`name() == "swarm"`), each individually disableable as an atomic
+/// `core::Plugin` group.
+#[cfg(feature = "store")]
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct Swarm {
+    #[serde(default)]
+    pub disabled: Vec<String>,
+    #[serde(default)]
+    pub actor_liveness: ActorLiveness,
+    #[serde(default)]
+    pub task_dag: TaskDag,
+    #[serde(default)]
+    pub path_locks: PathLocks,
+    #[serde(default)]
+    pub review_gate: ReviewGate,
+    #[serde(default)]
+    pub pool_caps: PoolCaps,
+    #[serde(default)]
+    pub wake_router: WakeRouter,
+    #[serde(default)]
+    pub attention_cap: AttentionCap,
+    #[serde(default)]
+    pub spare_quota: SpareQuota,
+    #[serde(default)]
+    pub channel_policy: ChannelPolicy,
+    #[serde(default)]
+    pub goal_sync: GoalSync,
+}
+
+#[cfg(feature = "store")]
+impl Swarm {
+    /// Parses `[plugins.swarm]` configuration strictly, rejecting unknown keys or group names.
+    pub fn from_config_value(val: &serde_json::Value) -> Result<Self, String> {
+        let cfg: Self = if val.is_null() {
+            Self::default()
+        } else {
+            serde_json::from_value(val.clone())
+                .map_err(|e| format!("invalid [plugins.swarm] config: {e}"))?
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for raw in &self.disabled {
+            let name = raw.trim();
+            if !SWARM_STORE_GROUPS.contains(&name) {
+                return Err(format!(
+                    "unknown swarm group '{name}' in disabled list (expected one of: {})",
+                    SWARM_STORE_GROUPS.join(", ")
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn is_group_enabled(&self, group: &str) -> bool {
+        !self.disabled.iter().any(|d| d.trim() == group)
+    }
+}
+
+#[cfg(feature = "store")]
+impl impromptu_core::Plugin for Swarm {
+    fn name(&self) -> &str {
+        SWARM_NAME
+    }
+
+    fn register(&self, ctx: &mut impromptu_core::Context) -> Result<(), String> {
+        self.validate()?;
+        let guard = impromptu_store::ProtectedWrites::from(edges::swarm_protected_writes_rules());
+        ctx.func(
+            impromptu_host::annotate_contract(
+                impromptu_core::Func::on(
+                    SWARM_NAME,
+                    [impromptu_store::EVENT_STORE_COMMIT_BEFORE],
+                    move |inp: impromptu_core::Input, state: Option<impromptu_core::StateFn>| {
+                        let guard = guard.clone();
+                        async move {
+                            let (caller, ops) =
+                                store_util::parse_before_commit(&inp.event.payload)?;
+                            guard
+                                .validate_commit_async(
+                                    &caller,
+                                    &[],
+                                    &ops,
+                                    &std::collections::BTreeSet::new(),
+                                    &state,
+                                )
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            Ok(impromptu_core::Output::default())
+                        }
+                    },
+                )
+                .with_priority(impromptu_store::PROTECTED_WRITES_PRIORITY),
+                "Enforce swarm actor-subject edge and supervisor control-event caller invariants.",
+                &[],
+                &[],
+                &[],
+                &["store"],
+            )
+            .with_meta_field(
+                "isolated_edge_kinds",
+                serde_json::json!([conversation::EDGE_KIND_FORKED_FROM]),
+            ),
+        );
+        let groups: [&dyn impromptu_core::Plugin; 10] = [
+            &self.actor_liveness,
+            &self.task_dag,
+            &self.path_locks,
+            &self.review_gate,
+            &self.pool_caps,
+            &self.wake_router,
+            &self.attention_cap,
+            &self.spare_quota,
+            &self.channel_policy,
+            &self.goal_sync,
+        ];
+        for g in groups {
+            if self.is_group_enabled(g.name()) {
+                ctx.install(g)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Shared typed Store-hook state query & batch projection utilities for downstream store plugins.
+#[cfg(feature = "store")]
+pub mod store_util {
+    use impromptu_core::{
+        lock_or_recover, matches_event, BoxFut, Context, Event, Func, Input, Plugin, StateFn,
+    };
+    use impromptu_host::plugin::{
+        CallbackDecl, CallbackMode, EmitMsg, EventHandleResult, EventParams, HelloParams,
+        PluginBuilder, PluginPeerSlot, StateView,
+    };
+    use impromptu_host::rpc::{RpcError, RpcErrorCode};
+    use impromptu_store::{normalize_tags, CommitOp, Edge, Node, StoreEvent};
+    use serde::de::DeserializeOwned;
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex, RwLock};
+
+    #[derive(Clone, Debug)]
+    pub struct ProjectedNode {
+        pub id: String,
+        /// `true` when produced by `PutNode { id: None }` (or blank id); rules maintaining exact
+        /// node-ID holder sets must reject anonymous nodes instead of recording synthetic keys.
+        pub anonymous: bool,
+        pub existed: bool,
+        pub deleted: bool,
+        pub prev_tags: Vec<String>,
+        pub tags: Vec<String>,
+        pub prev_body: Value,
+        pub body: Value,
+        pub owner: String,
+    }
+
+    impl ProjectedNode {
+        pub fn status(&self) -> Option<String> {
+            (!self.deleted).then(|| status_of(&self.tags, &self.body)).flatten()
+        }
+
+        pub fn prev_status(&self) -> Option<String> {
+            self.existed.then(|| status_of(&self.prev_tags, &self.prev_body)).flatten()
+        }
+
+        pub fn statuses(&self) -> std::collections::BTreeSet<String> {
+            if self.deleted {
+                std::collections::BTreeSet::new()
+            } else {
+                statuses_of(&self.tags, &self.body)
+            }
+        }
+
+        pub fn prev_statuses(&self) -> std::collections::BTreeSet<String> {
+            if self.existed {
+                statuses_of(&self.prev_tags, &self.prev_body)
+            } else {
+                std::collections::BTreeSet::new()
+            }
+        }
+
+        /// Rejects a commit that leaves more than one distinct `status:*` tag on this node.
+        pub fn validate_single_status(&self) -> Result<(), String> {
+            if self.deleted {
+                return Ok(());
+            }
+            let sts = status_tags(&self.tags);
+            if sts.len() > 1 {
+                let joined: Vec<String> = sts.into_iter().map(|s| format!("status:{s}")).collect();
+                return Err(format!(
+                    "node '{}' cannot carry multiple conflicting status tags [{}]",
+                    self.id,
+                    joined.join(", ")
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    pub fn has_tag(tags: &[String], want: &str) -> bool {
+        tags.iter().any(|t| t.eq_ignore_ascii_case(want))
+    }
+
+    /// Returns all distinct normalized `status:*` tag values on `tags` (without the `"status:"` prefix).
+    pub fn status_tags(tags: &[String]) -> std::collections::BTreeSet<String> {
+        tags.iter()
+            .filter_map(|t| {
+                let rest = if t.len() > 7 && t[..7].eq_ignore_ascii_case("status:") {
+                    &t[7..]
+                } else {
+                    return None;
+                };
+                let clean = rest.trim().to_ascii_lowercase();
+                (!clean.is_empty()).then_some(clean)
+            })
+            .collect()
+    }
+
+    /// Returns all effective normalized statuses on `(tags, body)`: all `status:*` tags when any
+    /// are present, otherwise `body.status` if non-empty.
+    pub fn statuses_of(tags: &[String], body: &Value) -> std::collections::BTreeSet<String> {
+        let mut out = status_tags(tags);
+        if out.is_empty() {
+            if let Some(s) = body
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+            {
+                out.insert(s);
+            }
+        }
+        out
+    }
+
+    /// Resolves normalized status name (without `"status:"` prefix) from node tags or `body.status`.
+    pub fn status_of(tags: &[String], body: &Value) -> Option<String> {
+        statuses_of(tags, body).into_iter().next()
+    }
+
+    /// Injectively encodes `raw` (trimmed) into the valid state-key alphabet `[a-z0-9_-]`:
+    /// `[a-z0-9-]` pass through verbatim, every other UTF-8 byte (including `_`, `:`, `.`, `/`,
+    /// `+`, and uppercase ASCII) encodes as `_XX` (two uppercase hex digits), and empty encodes as
+    /// `"_"` (disjoint from every `_XX` sequence). Distinct inputs never collide.
+    pub fn sanitize_state_segment(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return "_".into();
+        }
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = String::with_capacity(trimmed.len() + 4);
+        for &b in trimmed.as_bytes() {
+            if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' {
+                out.push(b as char);
+            } else {
+                out.push('_');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+        out
+    }
+
+    pub fn parse_before_commit(payload: &Value) -> Result<(String, Vec<CommitOp>), String> {
+        let caller = payload.get("caller").and_then(Value::as_str).unwrap_or("").to_string();
+        let ops: Vec<CommitOp> = match payload.get("ops") {
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| format!("invalid store.commit.before ops: {e}"))?,
+            None => Vec::new(),
+        };
+        Ok((caller, ops))
+    }
+
+    pub fn parse_after_event(payload: &Value) -> Option<StoreEvent> {
+        serde_json::from_value::<StoreEvent>(payload.clone()).ok()
+    }
+
+    pub async fn read_node(sf: &StateFn, id: &str) -> Result<Option<Node>, String> {
+        match sf(format!("node:{}", id.trim())).await? {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => serde_json::from_value::<Node>(v).map(Some).map_err(|e| e.to_string()),
+        }
+    }
+
+    pub async fn read_nodes(sf: &StateFn, query: &str) -> Result<Vec<Node>, String> {
+        match sf(query.to_string()).await? {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(v) => serde_json::from_value::<Vec<Node>>(v).map_err(|e| e.to_string()),
+        }
+    }
+
+    pub async fn read_edges(sf: &StateFn, query: &str) -> Result<Vec<Edge>, String> {
+        match sf(query.to_string()).await? {
+            None | Some(Value::Null) => Ok(Vec::new()),
+            Some(v) => serde_json::from_value::<Vec<Edge>>(v).map_err(|e| e.to_string()),
+        }
+    }
+
+    pub async fn read_state_typed<T: DeserializeOwned>(
+        sf: &StateFn,
+        key: &str,
+    ) -> Result<Option<T>, String> {
+        match sf(key.to_string()).await? {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => serde_json::from_value::<T>(v).map(Some).map_err(|e| e.to_string()),
+        }
+    }
+
+    /// Projects the pre- and post-batch state of every Node mutated by `ops`.
+    pub async fn project_batch_nodes(
+        ops: &[CommitOp],
+        sf: &StateFn,
+    ) -> Result<BTreeMap<String, ProjectedNode>, String> {
+        let mut map: BTreeMap<String, ProjectedNode> = BTreeMap::new();
+        for (idx, op) in ops.iter().enumerate() {
+            match op {
+                CommitOp::PutNode { id, tags, owner, body } => {
+                    let norm = canonicalize_tags(tags);
+                    let (key, anonymous) =
+                        match id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(eid) => (eid.to_string(), false),
+                            None => (format!("__anon_put_{idx}"), true),
+                        };
+                    let entry = ensure_projected(&mut map, &key, !anonymous, anonymous, sf).await?;
+                    entry.deleted = false;
+                    entry.tags = norm;
+                    entry.body = body.clone();
+                    if !entry.existed || entry.owner.is_empty() {
+                        entry.owner = owner.clone();
+                    }
+                }
+                CommitOp::AddTags { id, tags, .. } => {
+                    let key = id.trim();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let norm = canonicalize_tags(tags);
+                    let entry = ensure_projected(&mut map, key, true, false, sf).await?;
+                    if !entry.deleted {
+                        entry.tags.extend(norm);
+                        entry.tags.sort();
+                        entry.tags.dedup();
+                    }
+                }
+                CommitOp::RemoveTags { id, tags, .. } => {
+                    let key = id.trim();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let norm = canonicalize_tags(tags);
+                    let entry = ensure_projected(&mut map, key, true, false, sf).await?;
+                    if !entry.deleted {
+                        entry.tags.retain(|t| !norm.contains(t));
+                    }
+                }
+                CommitOp::DeleteNode { id, .. } => {
+                    let key = id.trim();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let entry = ensure_projected(&mut map, key, true, false, sf).await?;
+                    entry.deleted = true;
+                    entry.tags.clear();
+                }
+                _ => {}
+            }
+        }
+        Ok(map)
+    }
+
+    fn canonicalize_tags(tags: &[String]) -> Vec<String> {
+        let mut out = normalize_tags(tags).unwrap_or_else(|_| {
+            tags.iter().map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect()
+        });
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    async fn ensure_projected<'a>(
+        map: &'a mut BTreeMap<String, ProjectedNode>,
+        id: &str,
+        fetch: bool,
+        anonymous: bool,
+        sf: &StateFn,
+    ) -> Result<&'a mut ProjectedNode, String> {
+        if !map.contains_key(id) {
+            let existing =
+                if fetch { read_node(sf, id).await?.filter(|n| !n.deleted) } else { None };
+            let proj = match existing {
+                Some(n) => {
+                    let prev_tags = canonicalize_tags(&n.tags);
+                    ProjectedNode {
+                        id: id.to_string(),
+                        anonymous: false,
+                        existed: true,
+                        deleted: false,
+                        tags: prev_tags.clone(),
+                        prev_tags,
+                        prev_body: n.body.clone(),
+                        body: n.body,
+                        owner: n.owner,
+                    }
+                }
+                None => ProjectedNode {
+                    id: id.to_string(),
+                    anonymous,
+                    existed: false,
+                    deleted: false,
+                    prev_tags: Vec::new(),
+                    tags: Vec::new(),
+                    prev_body: Value::Null,
+                    body: Value::Null,
+                    owner: String::new(),
+                },
+            };
+            map.insert(id.to_string(), proj);
+        }
+        Ok(map.get_mut(id).expect("inserted"))
+    }
+
+    /// Builds a JSON-RPC OOP store-scope [`PluginBuilder`] hosting any `core::Plugin` assembled
+    /// from the validated `HelloParams::config` payload (with zero direct database access).
+    fn merge_store_group_configs(
+        base: &Value,
+        group_configs: &std::collections::BTreeMap<
+            String,
+            impromptu_host::plugin::GroupConfigEntry,
+        >,
+    ) -> Value {
+        if group_configs.is_empty() {
+            return base.clone();
+        }
+        let mut obj = base.as_object().cloned().unwrap_or_default();
+        let mut disabled: Vec<String> = obj
+            .get("disabled")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        for (group, entry) in group_configs {
+            if entry.enabled {
+                disabled.retain(|d| !d.trim().eq_ignore_ascii_case(group));
+            } else if !disabled.iter().any(|d| d.trim().eq_ignore_ascii_case(group)) {
+                disabled.push(group.clone());
+            }
+            if !entry.config.is_null()
+                && !entry.config.as_object().is_some_and(serde_json::Map::is_empty)
+            {
+                obj.insert(group.clone(), entry.config.clone());
+            }
+        }
+        obj.insert(
+            "disabled".to_string(),
+            Value::Array(disabled.into_iter().map(Value::String).collect()),
+        );
+        Value::Object(obj)
+    }
+
+    pub fn build_oop_store_plugin<P, F>(
+        name: &'static str,
+        version: &'static str,
+        consumed_events: &[&str],
+        from_config: F,
+    ) -> PluginBuilder
+    where
+        P: Plugin + 'static,
+        F: Fn(&Value) -> Result<P, String> + Send + Sync + 'static,
+    {
+        let from_config = Arc::new(from_config);
+        let funcs: Arc<RwLock<Vec<Arc<Func>>>> = Arc::new(RwLock::new(Vec::new()));
+        let slot = PluginPeerSlot::new();
+        let funcs_hello = Arc::clone(&funcs);
+        let funcs_reload = Arc::clone(&funcs);
+        let funcs_ev = Arc::clone(&funcs);
+        let from_hello = Arc::clone(&from_config);
+        let from_reload = Arc::clone(&from_config);
+        let slot_ev = slot.clone();
+        let cbs: Vec<CallbackDecl> = consumed_events
+            .iter()
+            .map(|pat| CallbackDecl {
+                pattern: (*pat).to_string(),
+                mode: CallbackMode::Blocking,
+                state: StateView::Full,
+                include_state: true,
+                ..CallbackDecl::default()
+            })
+            .collect();
+        let cbs_reload = cbs.clone();
+
+        let rebuild_funcs = |merged: &Value,
+                             factory: &Arc<F>,
+                             target: &Arc<RwLock<Vec<Arc<Func>>>>|
+         -> Result<Vec<String>, RpcError> {
+            let plugin =
+                factory(merged).map_err(|m| RpcError::new(RpcErrorCode::InvalidParams, m))?;
+            let mut ctx = Context::new();
+            plugin.register(&mut ctx).map_err(|m| RpcError::new(RpcErrorCode::InvalidParams, m))?;
+            let active_groups: Vec<String> = ctx.funcs.iter().map(|f| f.name.clone()).collect();
+            let mut ordered: Vec<(i32, usize, Arc<Func>)> = ctx
+                .funcs
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| (f.priority, i, Arc::new(f)))
+                .collect();
+            ordered.sort_by_key(|(p, i, _)| (*p, *i));
+            *target.write().unwrap_or_else(|e| e.into_inner()) =
+                ordered.into_iter().map(|(_, _, f)| f).collect();
+            Ok(active_groups)
+        };
+
+        PluginBuilder::new(name)
+            .version(version)
+            .with_slot(slot)
+            .callbacks(cbs)
+            .on_hello(move |hello: HelloParams, _reply, _slot| {
+                let merged = merge_store_group_configs(&hello.config, &hello.group_configs);
+                let _ = rebuild_funcs(&merged, &from_hello, &funcs_hello)?;
+                Ok(())
+            })
+            .on_config_reload(move |params: impromptu_host::plugin::ConfigReloadParams| {
+                let funcs_reload = Arc::clone(&funcs_reload);
+                let from_reload = Arc::clone(&from_reload);
+                let cbs_reload = cbs_reload.clone();
+                async move {
+                    let merged = merge_store_group_configs(&params.config, &params.group_configs);
+                    let active_groups = rebuild_funcs(&merged, &from_reload, &funcs_reload)?;
+                    let events = if active_groups.is_empty() { Vec::new() } else { cbs_reload };
+                    Ok(impromptu_host::plugin::ConfigReloadResult {
+                        ok: true,
+                        active_groups,
+                        tools: Vec::new(),
+                        events,
+                    })
+                }
+            })
+            .on_event_handle(move |params: EventParams| {
+                let funcs = Arc::clone(&funcs_ev);
+                let peer = slot_ev.clone();
+                async move { handle_oop_store_event(funcs, peer, params).await }
+            })
+    }
+
+    async fn handle_oop_store_event(
+        funcs: Arc<RwLock<Vec<Arc<Func>>>>,
+        peer: PluginPeerSlot,
+        params: EventParams,
+    ) -> Result<EventHandleResult, RpcError> {
+        let matched: Vec<Arc<Func>> = funcs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|f| matches_event(&f.on, &params.kind))
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            return Ok(EventHandleResult::default());
+        }
+        let overlay: Arc<Mutex<BTreeMap<String, Option<Value>>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let overlay_sf = Arc::clone(&overlay);
+        let state_fn: StateFn =
+            Arc::new(move |key: String| -> BoxFut<Result<Option<Value>, String>> {
+                if let Some(staged) = lock_or_recover(&overlay_sf).get(&key).cloned() {
+                    return Box::pin(async move { Ok(staged) });
+                }
+                let peer = peer.clone();
+                Box::pin(async move { peer.state_get(&key).await.map_err(|e| e.to_string()) })
+            });
+
+        let mut merged_patch: BTreeMap<String, Option<Value>> = BTreeMap::new();
+        let mut merged_emit: Vec<EmitMsg> = Vec::new();
+        let ev = Event::new(params.kind, params.payload);
+        for f in matched {
+            let out = f
+                .invoke(Input::new(&f.name, ev.clone(), params.turn), Some(state_fn.clone()))
+                .await
+                .map_err(|m| RpcError::new(RpcErrorCode::InvalidRequest, m))?;
+            if !out.state_patch.is_empty() {
+                let mut ov = lock_or_recover(&overlay);
+                for (k, v) in out.state_patch {
+                    ov.insert(k.clone(), v.clone());
+                    merged_patch.insert(k, v);
+                }
+            }
+            for em in out.emit {
+                let targets: Vec<String> = em
+                    .meta
+                    .get("targets")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                merged_emit.push(EmitMsg {
+                    kind: em.kind,
+                    payload: em.payload,
+                    parts: Vec::new(),
+                    priority: em.priority,
+                    targets,
+                });
+            }
+        }
+        Ok(EventHandleResult { state_patch: merged_patch, emit: merged_emit, ..Default::default() })
+    }
+}

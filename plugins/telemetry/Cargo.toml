@@ -1,0 +1,56 @@
+[package]
+name = "impromptu_telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-telemetry"
+path = "src/bin/telemetry.rs"
+
+[[test]]
+name = "telemetry_test"
+path = "tests/telemetry_test.rs"
+
+[[test]]
+name = "usage_test"
+path = "tests/usage_test.rs"
+
+[[test]]
+name = "backfill_test"
+path = "tests/backfill_test.rs"
+
+[[test]]
+name = "rollups_test"
+path = "tests/rollups_test.rs"
+
+[[test]]
+name = "views_test"
+path = "tests/views_test.rs"
+
+[[test]]
+name = "rpc_contract_test"
+path = "tests/rpc_contract_test.rs"
+
+[dependencies]
+chrono.workspace = true
+impromptu_core.workspace = true
+impromptu_host.workspace = true
+impromptu_store.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+impromptu_models.workspace = true
+impromptu_services.workspace = true
+impromptu_turn.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
+toml.workspace = true

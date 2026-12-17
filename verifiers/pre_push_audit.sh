@@ -1,0 +1,893 @@
+#!/usr/bin/env bash
+# Manual pre-push audit script (unhooked: do NOT install into .git/hooks/).
+# Dynamically enumerates ALL files in the repository so new files and directories
+# are automatically audited for internal build/VCS artifacts, monorepo paths,
+# workstation home paths, internal domains, and secrets/credentials.
+set -euo pipefail
+
+ROOT=""
+SKIP_TESTS=0
+SKIP_CLIPPY=0
+CHECK_ONLY=0
+ALLOW_MONOREPO_LAYOUT=0
+DENYLIST_FILES=()
+
+usage() {
+  cat <<'EOF'
+Usage: verifiers/pre_push_audit.sh [OPTIONS]
+
+Manual pre-push OSS & secret audit across all repository files.
+
+Options:
+  --root <DIR>              Repository root to audit (default: git top-level or script parent)
+  --denylist <FILE>         Extra case-insensitive POSIX ERE denylist file (one pattern per line;
+                            repeatable; fails closed if missing or empty). In monorepo mode with
+                            an internal subdir present, auto-loads `<internal>/verifiers/oss_denylist.txt`
+                            when no `--denylist` is given.
+  --skip-tests              Skip workspace cargo check/clippy/test step
+  --skip-clippy             Skip `cargo clippy --workspace --all-targets -- -D warnings`
+  --check-only              Run `cargo check --workspace` instead of `cargo clippy` + `cargo test`
+  --allow-monorepo-layout   Allow monorepo layout (`BUILD` and internal subdir) while still
+                            auditing all OSS files and running oss_export_check.sh if installed
+  -h, --help                Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --root)
+      if [[ $# -lt 2 ]]; then
+        echo "  ✗ --root requires a directory argument" >&2
+        exit 2
+      fi
+      ROOT="$2"
+      shift 2
+      ;;
+    --denylist)
+      if [[ $# -lt 2 ]]; then
+        echo "  ✗ --denylist requires a file argument" >&2
+        exit 2
+      fi
+      DENYLIST_FILES+=("$2")
+      shift 2
+      ;;
+    --skip-tests)
+      SKIP_TESTS=1
+      shift
+      ;;
+    --skip-clippy)
+      SKIP_CLIPPY=1
+      shift
+      ;;
+    --check-only)
+      CHECK_ONLY=1
+      shift
+      ;;
+    --allow-monorepo-layout)
+      ALLOW_MONOREPO_LAYOUT=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "  ✗ Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${ROOT}" ]]; then
+  if command -v git >/dev/null 2>&1 && git rev-parse --show-toplevel >/dev/null 2>&1; then
+    ROOT="$(git rev-parse --show-toplevel)"
+  else
+    ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+  fi
+fi
+
+if [[ ! -d "${ROOT}" ]]; then
+  echo "  ✗ Repository root does not exist: ${ROOT}" >&2
+  exit 1
+fi
+ROOT="$(cd "${ROOT}" && pwd)"
+
+INTERNAL_DIR="goo""gle"
+INTERNAL_VCS_DIR=".c""itc"
+COPYBARA_CFG="copy"".bara.sky"
+
+IS_GIT_REPO=0
+if [[ -e "${ROOT}/.git" ]] && command -v git >/dev/null 2>&1; then
+  IS_GIT_REPO=1
+fi
+
+MONOREPO_MODE=0
+if [[ "${ALLOW_MONOREPO_LAYOUT}" == "1" ]]; then
+  MONOREPO_MODE=1
+elif [[ "${IS_GIT_REPO}" == "0" && -d "${ROOT}/${INTERNAL_DIR}" && -f "${ROOT}/BUILD" && -f "${ROOT}/${INTERNAL_DIR}/BUILD" ]]; then
+  MONOREPO_MODE=1
+fi
+
+echo "=== [pre-push-audit] Auditing ${ROOT} (git=${IS_GIT_REPO}, monorepo=${MONOREPO_MODE}) ==="
+
+# Enumerate ALL files dynamically so new files and directories are never missed.
+AUDIT_TMP_BASE="${SWARM_TMP_ROOT:-${TEST_TMPDIR:-${TMPDIR:-/tmp}}}"
+mkdir -p "${AUDIT_TMP_BASE}"
+TMP_LIST="$(mktemp "${AUDIT_TMP_BASE}/pre_push_audit.XXXXXX")"
+TMP_SCAN_LIST="$(mktemp "${AUDIT_TMP_BASE}/pre_push_audit.XXXXXX")"
+TMP_SCAN_MD_LIST="$(mktemp "${AUDIT_TMP_BASE}/pre_push_audit.XXXXXX")"
+TMP_DENY_LIST="$(mktemp "${AUDIT_TMP_BASE}/pre_push_audit.XXXXXX")"
+trap 'rm -f "${TMP_LIST}" "${TMP_SCAN_LIST}" "${TMP_SCAN_MD_LIST}" "${TMP_DENY_LIST}"' EXIT
+
+if [[ "${MONOREPO_MODE}" == "1" && -d "${ROOT}/${INTERNAL_DIR}" && "${#DENYLIST_FILES[@]}" -eq 0 ]]; then
+  DEFAULT_DENYLIST="${ROOT}/${INTERNAL_DIR}/verifiers/oss_denylist.txt"
+  if [[ ! -f "${DEFAULT_DENYLIST}" || ! -r "${DEFAULT_DENYLIST}" ]]; then
+    echo "  ✗ Monorepo mode requires readable denylist: ${DEFAULT_DENYLIST}" >&2
+    exit 1
+  fi
+  DENYLIST_FILES+=("${DEFAULT_DENYLIST}")
+fi
+
+DENYLIST_COUNT=0
+for df in "${DENYLIST_FILES[@]}"; do
+  if [[ ! -f "${df}" || ! -r "${df}" ]]; then
+    echo "  ✗ Denylist file missing or unreadable: ${df}" >&2
+    exit 1
+  fi
+  file_pats=0
+  while IFS= read -r raw_line || [[ -n "${raw_line}" ]]; do
+    raw_line="${raw_line%$'\r'}"
+    trimmed="${raw_line#"${raw_line%%[![:space:]]*}"}"
+    trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+    [[ -z "${trimmed}" || "${trimmed}" == \#* ]] && continue
+    printf '%s\n' "${trimmed}" >> "${TMP_DENY_LIST}"
+    file_pats=$((file_pats + 1))
+  done < "${df}"
+  if [[ "${file_pats}" -eq 0 ]]; then
+    echo "  ✗ Denylist file contains zero active patterns: ${df}" >&2
+    exit 1
+  fi
+  DENYLIST_COUNT=$((DENYLIST_COUNT + file_pats))
+done
+if [[ "${DENYLIST_COUNT}" -gt 0 ]]; then
+  deny_check_rc=0
+  grep -Ei -f "${TMP_DENY_LIST}" /dev/null >/dev/null 2>&1 || deny_check_rc=$?
+  if [[ "${deny_check_rc}" -gt 1 ]]; then
+    echo "  ✗ Invalid POSIX ERE pattern in denylist file(s)" >&2
+    exit 1
+  fi
+fi
+
+if [[ "${IS_GIT_REPO}" == "1" ]]; then
+  git -C "${ROOT}" ls-files -z -co --exclude-standard | LC_ALL=C sort -z > "${TMP_LIST}"
+else
+  (
+    cd "${ROOT}"
+    find . \
+      \( -path './.git' -o -path '*/.git' -o -path './target' -o -path '*/target' \) -prune \
+      -o -type f -print0 | sed -z 's|^\./||' | LC_ALL=C sort -z
+  ) > "${TMP_LIST}"
+fi
+
+FAILURES=0
+SCANNED_COUNT=0
+SCANNABLE_FILES=0
+SCANNABLE_MD_FILES=0
+
+report_fail() {
+  echo "  ✗ $1" >&2
+  FAILURES=$((FAILURES + 1))
+}
+
+# In strict OSS mode (git checkout or non-monorepo export), even gitignored internal dirs must fail.
+if [[ "${MONOREPO_MODE}" == "0" ]]; then
+  if [[ -e "${ROOT}/${INTERNAL_DIR}" ]]; then
+    report_fail "Forbidden internal directory present: ${INTERNAL_DIR}/"
+  fi
+  if [[ -e "${ROOT}/${INTERNAL_VCS_DIR}" ]]; then
+    report_fail "Forbidden VCS state directory present: ${INTERNAL_VCS_DIR}/"
+  fi
+fi
+
+while IFS= read -r -d '' rel; do
+  [[ -z "${rel}" ]] && continue
+  full="${ROOT}/${rel}"
+  # Skip broken symlinks or deleted-but-cached paths; audit regular files.
+  [[ -f "${full}" && ! -L "${full}" ]] || continue
+
+  base="$(basename "${rel}")"
+  is_monorepo_artifact=0
+
+  if [[ "${rel}" == "${INTERNAL_DIR}/"* || "${rel}" == *"/${INTERNAL_DIR}/"* ]]; then
+    is_monorepo_artifact=1
+  elif [[ "${rel}" == "${INTERNAL_VCS_DIR}/"* || "${rel}" == *"/${INTERNAL_VCS_DIR}/"* ]]; then
+    is_monorepo_artifact=1
+  elif [[ "${base}" == "BUILD" || "${base}" == "BUILD.bazel" || "${base}" == "METADATA" || "${base}" == "OWNERS" || "${base}" == "${COPYBARA_CFG}" || "${base}" == *.blueprint ]]; then
+    is_monorepo_artifact=1
+  fi
+
+  if [[ "${is_monorepo_artifact}" == "1" ]]; then
+    if [[ "${MONOREPO_MODE}" == "0" ]]; then
+      SCANNED_COUNT=$((SCANNED_COUNT + 1))
+      report_fail "Forbidden internal/build/VCS artifact: ${rel}"
+    fi
+    continue
+  fi
+
+  SCANNED_COUNT=$((SCANNED_COUNT + 1))
+  if [[ "${MONOREPO_MODE}" == "1" && "${rel}" == *.md ]]; then
+    SCANNABLE_MD_FILES=$((SCANNABLE_MD_FILES + 1))
+    printf './%s\0' "${rel}" >> "${TMP_SCAN_MD_LIST}"
+  else
+    SCANNABLE_FILES=$((SCANNABLE_FILES + 1))
+    printf './%s\0' "${rel}" >> "${TMP_SCAN_LIST}"
+  fi
+done < "${TMP_LIST}"
+
+echo "  [audit] Scanned ${SCANNED_COUNT} file(s)"
+
+if [[ "${SCANNED_COUNT}" -eq 0 ]]; then
+  report_fail "Zero files discovered under ${ROOT}"
+fi
+
+# Content regex constructed with character-class brackets so this script never
+# contains literal forbidden strings and safely audits itself.
+PAT_MONOREPO_CORE='//[d]epot/|//[e]xperimental/|//[t]hird_party/'
+PAT_MONOREPO_PROTO='//[p]rototypes/'
+PAT_HOME='/usr/local/[g]oogle/|(^|[^A-Za-z0-9_.-])/Users/[A-Za-z0-9._-]+/|(^|[^A-Za-z0-9_.-])/home/[a-z][a-z0-9._-]*/'
+PAT_DOMAIN='[A-Za-z0-9._-]+\.[c]orp\.[A-Za-z0-9._-]+|[A-Za-z0-9._-]+\.[g]oogleplex\.[A-Za-z0-9._-]+'
+PAT_SECRETS='-----BEGIN ([A-Z0-9 ]+ )?PRIVATE KEY-----|(^|[^A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9]{10,}-[0-9A-Za-z-]+|sk-(ant-|proj-)?[A-Za-z0-9_-]{32,})([^A-Za-z0-9_-]|$)|[Aa]uthorization:[[:space:]]*[Bb]earer[[:space:]]+[A-Za-z0-9._~+/=-]{32,}'
+PAT_INTERNAL_SYMS='(^|[^A-Za-z0-9_.-])[g]oogle3(/|[^A-Za-z0-9_-]|$)|(^|[^A-Za-z0-9_./-])[b]/[0-9]{6,}([^0-9]|$)|(^|[^A-Za-z0-9_-])([s]panner|[b]eekeeper|[b]limp|[c]itc|[s]tubby|[b]orgcfg|[g]cert|[p]iper)([^A-Za-z0-9_-]|$)'
+COMBINED_RE="(${PAT_MONOREPO_CORE}|${PAT_MONOREPO_PROTO}|${PAT_HOME}|${PAT_DOMAIN}|${PAT_SECRETS}|${PAT_INTERNAL_SYMS})"
+COMBINED_RE_MONOREPO_MD="(${PAT_MONOREPO_CORE}|${PAT_HOME}|${PAT_DOMAIN}|${PAT_SECRETS}|${PAT_INTERNAL_SYMS})"
+
+run_grep_scan() {
+  local list_file="$1"
+  local pattern="$2"
+  local out=""
+  local rc=0
+  out="$(
+    cd "${ROOT}" && xargs -0 sh -c '
+      pattern="$1"
+      shift
+      rc=0
+      grep -nEIH -- "$pattern" "$@" || rc=$?
+      if [ "$rc" -eq 1 ]; then
+        exit 0
+      fi
+      exit "$rc"
+    ' _ "${pattern}" < "${list_file}" 2>&1
+  )" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "  ✗ Content scan failed (exit ${rc}): ${out}" >&2
+    FAILURES=$((FAILURES + 1))
+    return 1
+  elif [[ -n "${out}" ]]; then
+    echo "  ✗ Forbidden path, internal domain, or secret detected:" >&2
+    echo "${out}" | sed -e 's|^\./||' -e 's|^|    |' >&2
+    FAILURES=$((FAILURES + 1))
+    return 1
+  fi
+  return 0
+}
+
+CONTENT_FAILED=0
+if [[ "${SCANNABLE_FILES}" -gt 0 ]]; then
+  run_grep_scan "${TMP_SCAN_LIST}" "${COMBINED_RE}" || CONTENT_FAILED=1
+fi
+if [[ "${SCANNABLE_MD_FILES}" -gt 0 ]]; then
+  run_grep_scan "${TMP_SCAN_MD_LIST}" "${COMBINED_RE_MONOREPO_MD}" || CONTENT_FAILED=1
+fi
+if [[ "${CONTENT_FAILED}" -eq 0 && ( "${SCANNABLE_FILES}" -gt 0 || "${SCANNABLE_MD_FILES}" -gt 0 ) ]]; then
+  echo "  ✓ Zero monorepo paths, workstation home paths, internal domains, internal symbols, or secrets"
+fi
+
+run_denylist_scan() {
+  local list_file="$1"
+  local out=""
+  local rc=0
+  local failed=0
+  out="$(
+    cd "${ROOT}" && xargs -0 sh -c '
+      deny_file="$1"
+      shift
+      rc=0
+      grep -nEiIH -f "$deny_file" -- "$@" || rc=$?
+      if [ "$rc" -eq 1 ]; then
+        exit 0
+      fi
+      exit "$rc"
+    ' _ "${TMP_DENY_LIST}" < "${list_file}" 2>&1
+  )" || rc=$?
+  if [[ "${rc}" -ne 0 ]]; then
+    echo "  ✗ Denylist content scan failed (exit ${rc}): ${out}" >&2
+    FAILURES=$((FAILURES + 1))
+    failed=1
+  elif [[ -n "${out}" ]]; then
+    echo "  ✗ Forbidden denylist term detected in file content:" >&2
+    echo "${out}" | sed -e 's|^\./||' -e 's|^|    |' >&2
+    FAILURES=$((FAILURES + 1))
+    failed=1
+  fi
+
+  local path_out=""
+  local path_rc=0
+  path_out="$(tr '\0' '\n' < "${list_file}" | sed 's|^\./||' | grep -Ei -f "${TMP_DENY_LIST}" 2>&1)" || path_rc=$?
+  if [[ "${path_rc}" -gt 1 ]]; then
+    echo "  ✗ Denylist path scan failed (exit ${path_rc}): ${path_out}" >&2
+    FAILURES=$((FAILURES + 1))
+    failed=1
+  elif [[ -n "${path_out}" ]]; then
+    echo "  ✗ Forbidden denylist term detected in file path:" >&2
+    echo "${path_out}" | sed 's|^|    |' >&2
+    FAILURES=$((FAILURES + 1))
+    failed=1
+  fi
+  return "${failed}"
+}
+
+if [[ "${DENYLIST_COUNT}" -gt 0 ]]; then
+  DENY_FAILED=0
+  if [[ "${SCANNABLE_FILES}" -gt 0 ]]; then
+    run_denylist_scan "${TMP_SCAN_LIST}" || DENY_FAILED=1
+  fi
+  if [[ "${SCANNABLE_MD_FILES}" -gt 0 ]]; then
+    run_denylist_scan "${TMP_SCAN_MD_LIST}" || DENY_FAILED=1
+  fi
+  if [[ "${DENY_FAILED}" -eq 0 ]]; then
+    echo "  ✓ Zero external denylist hits (${DENYLIST_COUNT} case-insensitive pattern(s), content + paths)"
+  fi
+fi
+
+# G1-OSS: Scoped internal-symbol leaks across TODO.md, todo/*.md + OSS tests and release.yml path existence (pure bash).
+G1_FAIL=0
+PAT_TODO_EXTRA='(^|[^A-Za-z0-9_.-])[g]oogle/|(^|[^A-Za-z0-9_./-])[c]l/[0-9]{6,}([^0-9]|$)'
+for todo_file in "${ROOT}/TODO.md" "${ROOT}"/todo/*.md; do
+  [[ -f "${todo_file}" ]] || continue
+  rel_todo="${todo_file#${ROOT}/}"
+  if todo_hits="$(grep -nEi "${PAT_TODO_EXTRA}" "${todo_file}" || true)" && [[ -n "${todo_hits}" ]]; then
+    echo "  ✗ Forbidden internal symbol/reference in ${rel_todo}:" >&2
+    echo "${todo_hits}" | sed "s|^|    ${rel_todo}:|" >&2
+    FAILURES=$((FAILURES + 1))
+    G1_FAIL=1
+  fi
+done
+
+# Ratcheted legacy OSS test files that pre-date the cl/<digits> gate (0 new allowed).
+PAT_TEST_CL='(^|[^A-Za-z0-9_./-])[c]l/[0-9]{6,}([^0-9]|$)'
+for top in core host imp plugins ui eval skills; do
+  [[ -d "${ROOT}/${top}" ]] || continue
+  while IFS= read -r -d '' tf; do
+    rel_tf="${tf#${ROOT}/}"
+    [[ "${rel_tf}" == */dist/* ]] && continue
+    case "${rel_tf}" in
+      */tests/*|*_test.rs|*_tests.rs) ;;
+      *) continue ;;
+    esac
+    case "${rel_tf}" in
+      *.rs|*.ts|*.py|*.sh|*.toml|*.md) ;;
+      *) continue ;;
+    esac
+    cl_hits="$(grep -nEi "${PAT_TEST_CL}" "${tf}" || true)"
+    [[ -n "${cl_hits}" ]] || continue
+    hit_count="$(printf '%s\n' "${cl_hits}" | wc -l | tr -d ' ')"
+    limit=0
+    case "${rel_tf}" in
+      eval/tests/suite/loader.rs) limit=2 ;;
+      host/tests/plugin_test.rs) limit=1 ;;
+      ui/tests/mobile_topbar_forehead_test.rs) limit=17 ;;
+    esac
+    if [[ "${hit_count}" -gt "${limit}" ]]; then
+      first_hit="$(printf '%s\n' "${cl_hits}" | head -n 1)"
+      report_fail "${rel_tf}:${first_hit%%:*}: internal change ref in OSS test (${hit_count} hit(s), limit ${limit})"
+      G1_FAIL=1
+    fi
+  done < <(find "${ROOT}/${top}" \( -name target -o -name .git -o -name node_modules \) -prune -o -type f -print0 | LC_ALL=C sort -z)
+done
+
+# Verify local repo paths and globs referenced in .github/workflows/release.yml exist on disk.
+RELEASE_YML="${ROOT}/.github/workflows/release.yml"
+if [[ -f "${RELEASE_YML}" ]]; then
+  _rel_is_repo_path() {
+    local tok="$1"
+    [[ -n "${tok}" ]] || return 1
+    case "${tok}" in
+      -*|\$*|/*|http://*|https://*|target/*) return 1 ;;
+      *\$*|*"{{"*|*"}}"*) return 1 ;;
+      true|false|then|do|done|fi|else|elif|if|'!'|'('|')'|'|'|';'|'&&'|'||') return 1 ;;
+    esac
+    return 0
+  }
+
+  _rel_path_exists() {
+    local tok="$1"
+    local clean="${tok#./}"
+    clean="${clean%/}"
+    [[ -n "${clean}" ]] || return 0
+    if [[ "${clean}" == *[\*\?\[]* ]]; then
+      (
+        shopt -s nullglob
+        cd "${ROOT}"
+        # shellcheck disable=SC2206
+        local matches=( ${clean} )
+        (( ${#matches[@]} > 0 ))
+      )
+      return $?
+    fi
+    [[ -e "${ROOT}/${clean}" ]]
+  }
+
+  _rel_check_cmd() {
+    local ln="$1"
+    local cmd="$2"
+    local toks=()
+    set -f
+    # shellcheck disable=SC2206
+    toks=( ${cmd} )
+    set +f
+    local n="${#toks[@]}"
+    (( n > 0 )) || return 0
+
+    local t clean_t idx=0
+    # 1. Explicit ./<path> invocations.
+    for t in "${toks[@]}"; do
+      t="${t%\"}"
+      t="${t#\"}"
+      t="${t%\'}"
+      t="${t#\'}"
+      if [[ "${t}" == ./* ]]; then
+        if _rel_is_repo_path "${t#./}" && ! _rel_path_exists "${t}"; then
+          report_fail ".github/workflows/release.yml:${ln}: missing local path \`${t}\`"
+          G1_FAIL=1
+        fi
+      fi
+    done
+
+    # 2. find <paths...> [-flags...|!|(|...]
+    for (( idx = 0; idx < n; idx++ )); do
+      if [[ "${toks[idx]}" == "find" ]]; then
+        local j
+        for (( j = idx + 1; j < n; j++ )); do
+          t="${toks[j]}"
+          case "${t}" in
+            -*|'!'|'('|')'|'|'|';'|'&&'|'||') break ;;
+          esac
+          if _rel_is_repo_path "${t}" && ! _rel_path_exists "${t}"; then
+            report_fail ".github/workflows/release.yml:${ln}: missing \`find\` path \`${t}\`"
+            G1_FAIL=1
+          fi
+        done
+        break
+      fi
+    done
+
+    # 3. cp [flags] <src...> <dst>
+    if [[ "${toks[0]}" == "cp" ]]; then
+      local cp_args=()
+      for (( idx = 1; idx < n; idx++ )); do
+        [[ "${toks[idx]}" == -* ]] && continue
+        cp_args+=("${toks[idx]}")
+      done
+      local cn="${#cp_args[@]}"
+      for (( idx = 0; idx < cn - 1; idx++ )); do
+        t="${cp_args[idx]}"
+        if _rel_is_repo_path "${t}" && ! _rel_path_exists "${t}"; then
+          report_fail ".github/workflows/release.yml:${ln}: missing \`cp\` source \`${t}\`"
+          G1_FAIL=1
+        fi
+      done
+    fi
+
+    # 4. git diff ... -- <paths...>
+    if (( n >= 4 )) && [[ "${toks[0]}" == "git" && "${toks[1]}" == "diff" ]]; then
+      local seen_dd=0
+      for (( idx = 2; idx < n; idx++ )); do
+        t="${toks[idx]}"
+        if [[ "${seen_dd}" == "0" ]]; then
+          [[ "${t}" == "--" ]] && seen_dd=1
+          continue
+        fi
+        case "${t}" in
+          '|'|';'|'&&'|'||') break ;;
+        esac
+        if _rel_is_repo_path "${t}" && ! _rel_path_exists "${t}"; then
+          report_fail ".github/workflows/release.yml:${ln}: missing \`git diff\` path \`${t}\`"
+          G1_FAIL=1
+        fi
+      done
+    fi
+
+    # 5. for <var> in <globs...>; do
+    if (( n >= 4 )) && [[ "${toks[0]}" == "for" && "${toks[2]}" == "in" ]]; then
+      for (( idx = 3; idx < n; idx++ )); do
+        t="${toks[idx]}"
+        clean_t="${t%;}"
+        case "${clean_t}" in
+          do|done|"") break ;;
+        esac
+        if _rel_is_repo_path "${clean_t}" && ! _rel_path_exists "${clean_t}"; then
+          report_fail ".github/workflows/release.yml:${ln}: missing/unmatched loop path \`${clean_t}\`"
+          G1_FAIL=1
+        fi
+        [[ "${t}" == *";" ]] && break
+      done
+    fi
+  }
+
+  in_run=0
+  run_indent=0
+  in_ext_dir=0
+  sub_depth=0
+  sub_ext_depth=-1
+  in_if_f=0
+  if_f_ln=0
+  if_f_has_elif=0
+  if_f_cands=()
+  buf=""
+  buf_ln=0
+  ln=0
+
+  _rel_process_cmd() {
+    local cln="$1"
+    local ccmd="$2"
+    if [[ "${ccmd}" == "(" ]]; then
+      sub_depth=$((sub_depth + 1))
+      return 0
+    fi
+    if [[ "${ccmd}" == ")" ]]; then
+      if [[ "${sub_ext_depth}" -ge 0 && "${sub_depth}" -eq "${sub_ext_depth}" ]]; then
+        in_ext_dir=0
+        sub_ext_depth=-1
+      fi
+      if [[ "${sub_depth}" -gt 0 ]]; then
+        sub_depth=$((sub_depth - 1))
+      fi
+      return 0
+    fi
+    if [[ "${in_if_f}" == "1" ]]; then
+      if [[ "${ccmd}" =~ ^elif[[:space:]]+\[\[[[:space:]]+-f[[:space:]]+([^][:space:]]+)[[:space:]]+\]\] ]]; then
+        if_f_has_elif=1
+        local ep="${BASH_REMATCH[1]}"
+        ep="${ep%\"}"; ep="${ep#\"}"; ep="${ep%\'}"; ep="${ep#\'}"
+        if_f_cands+=("${ep}")
+      elif [[ "${ccmd}" == fi || "${ccmd}" == fi\;* ]]; then
+        if [[ "${if_f_has_elif}" == "1" && "${in_ext_dir}" == "0" ]]; then
+          local any_ok=0 checked_any=0 cand
+          for cand in "${if_f_cands[@]}"; do
+            if _rel_is_repo_path "${cand}"; then
+              checked_any=1
+              if _rel_path_exists "${cand}"; then
+                any_ok=1
+                break
+              fi
+            fi
+          done
+          if [[ "${checked_any}" == "1" && "${any_ok}" == "0" ]]; then
+            report_fail ".github/workflows/release.yml:${if_f_ln}: none of fallback paths exist: ${if_f_cands[*]}"
+            G1_FAIL=1
+          fi
+        fi
+        in_if_f=0
+        if_f_has_elif=0
+        if_f_cands=()
+      fi
+      return 0
+    fi
+    if [[ "${ccmd}" =~ ^if[[:space:]]+\[\[[[:space:]]+-f[[:space:]]+([^][:space:]]+)[[:space:]]+\]\] ]]; then
+      in_if_f=1
+      if_f_ln="${cln}"
+      if_f_has_elif=0
+      local fp="${BASH_REMATCH[1]}"
+      fp="${fp%\"}"; fp="${fp#\"}"; fp="${fp%\'}"; fp="${fp#\'}"
+      if_f_cands=("${fp}")
+      return 0
+    fi
+    if [[ "${ccmd}" =~ ^cd[[:space:]]+([^[:space:]]+) ]]; then
+      local cd_tgt="${BASH_REMATCH[1]}"
+      cd_tgt="${cd_tgt%\"}"; cd_tgt="${cd_tgt#\"}"; cd_tgt="${cd_tgt%\'}"; cd_tgt="${cd_tgt#\'}"
+      if [[ "${cd_tgt}" == *\$* || "${cd_tgt}" == /* ]]; then
+        in_ext_dir=1
+        if [[ "${sub_depth}" -gt 0 && "${sub_ext_depth}" -lt 0 ]]; then
+          sub_ext_depth="${sub_depth}"
+        fi
+      fi
+      return 0
+    fi
+    if [[ "${in_ext_dir}" == "0" ]]; then
+      _rel_check_cmd "${cln}" "${ccmd}"
+    fi
+  }
+
+  while IFS= read -r raw || [[ -n "${raw}" ]]; do
+    ln=$((ln + 1))
+    trimmed="${raw#"${raw%%[![:space:]]*}"}"
+    indent=$(( ${#raw} - ${#trimmed} ))
+    if [[ "${in_run}" == "1" ]]; then
+      if [[ -n "${trimmed}" && "${indent}" -le "${run_indent}" ]]; then
+        if [[ -n "${buf}" ]]; then
+          _rel_process_cmd "${buf_ln}" "${buf}"
+          buf=""
+        fi
+        in_run=0
+        in_ext_dir=0
+        sub_depth=0
+        sub_ext_depth=-1
+        in_if_f=0
+      else
+        [[ -z "${trimmed}" || "${trimmed}" == \#* ]] && continue
+        [[ -z "${buf}" ]] && buf_ln="${ln}"
+        if [[ "${trimmed}" == *\\ ]]; then
+          buf+="${trimmed%\\} "
+        else
+          _rel_process_cmd "${buf_ln}" "${buf}${trimmed}"
+          buf=""
+        fi
+        continue
+      fi
+    fi
+    if [[ "${raw}" =~ ^[[:space:]]*(-\ +)?run:[[:space:]]*(.*)$ ]]; then
+      rest="${BASH_REMATCH[2]}"
+      rest="${rest%"${rest##*[![:space:]]}"}"
+      case "${rest}" in
+        '|'|'|-'|'|+'|'>'|'>-'|'>+')
+          in_run=1
+          run_indent="${indent}"
+          in_ext_dir=0
+          sub_depth=0
+          sub_ext_depth=-1
+          in_if_f=0
+          buf=""
+          ;;
+        "") ;;
+        *)
+          in_ext_dir=0
+          sub_depth=0
+          sub_ext_depth=-1
+          in_if_f=0
+          _rel_process_cmd "${ln}" "${rest}"
+          ;;
+      esac
+    fi
+  done < "${RELEASE_YML}"
+  if [[ -n "${buf}" ]]; then
+    _rel_process_cmd "${buf_ln}" "${buf}"
+  fi
+fi
+
+if [[ "${G1_FAIL}" -eq 0 ]]; then
+  echo "  ✓ G1-OSS checks passed (TODO.md/OSS test internal-symbol leaks & release.yml paths)"
+fi
+
+# Architectural invariants for `Agent = core + plugins`, thin `imp` CLI, and `core`/`host` trims.
+if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" || -d "${ROOT}/host/src" ]]; then
+  ARCH_FAIL=0
+  ARCH_AGENT_RE='(^|[^A-Za-z0-9_])impl[^;]*[^A-Za-z0-9_](Model|NativePlugin|Plugin|Func|Source)[[:space:]]+for([^A-Za-z0-9_]|$)|\.(on|observe|source|tool)\('
+  ARCH_CORE_RE='NoopModel|has_model|RecordPolicy|#\[serde\(alias|set_tap|clear_tap|as_observer|drain_observers'
+  if [[ -d "${ROOT}/imp/src" ]]; then
+    imp_scan_files=(imp/src/lib.rs imp/src/wiring.rs)
+    if [[ -d "${ROOT}/imp/src/wiring" ]]; then
+      while IFS= read -r -d '' wfile; do
+        [[ "$(basename "${wfile}")" == "tests.rs" ]] && continue
+        imp_scan_files+=("${wfile#${ROOT}/}")
+      done < <(find "${ROOT}/imp/src/wiring" -type f -name '*.rs' -print0 | sort -z)
+    fi
+    for rel_rs in "${imp_scan_files[@]}"; do
+      rs_file="${ROOT}/${rel_rs}"
+      [[ -f "${rs_file}" ]] || continue
+      if [[ "${rel_rs}" == "imp/src/lib.rs" ]]; then
+        lib_loc="$(wc -l < "${rs_file}" | tr -d ' ')"
+        if [[ "${lib_loc}" -gt 465 ]]; then
+          report_fail "Architecture violation: ${rel_rs} has ${lib_loc} LOC (cap 465; keep Agent = core + plugins)"
+          ARCH_FAIL=1
+        fi
+      fi
+      if hits="$(grep -nE "${ARCH_AGENT_RE}" <(sed 's|//.*||' "${rs_file}") || true)" && [[ -n "${hits}" ]]; then
+        echo "  ✗ Architecture violation in ${rel_rs} (Agent = core + plugins):" >&2
+        echo "${hits}" | sed 's/^/    /' >&2
+        FAILURES=$((FAILURES + 1))
+        ARCH_FAIL=1
+      fi
+    done
+  fi
+  if [[ -f "${ROOT}/imp/src/bin/imp.rs" ]]; then
+    for rs_file in "${ROOT}/imp/src/bin/imp.rs"; do
+      rel_rs="${rs_file#${ROOT}/}"
+      if [[ "${rel_rs}" == "imp/src/bin/imp.rs" ]]; then
+        imp_loc="$(wc -l < "${rs_file}" | tr -d ' ')"
+        if [[ "${imp_loc}" -gt 30 ]]; then
+          report_fail "Architecture violation: ${rel_rs} has ${imp_loc} LOC (cap 30; keep imp CLI thin)"
+          ARCH_FAIL=1
+        fi
+      fi
+      if hits="$(grep -nE "${ARCH_AGENT_RE}" <(sed 's|//.*||' "${rs_file}") || true)" && [[ -n "${hits}" ]]; then
+        echo "  ✗ Architecture violation in ${rel_rs} (thin imp CLI):" >&2
+        echo "${hits}" | sed 's/^/    /' >&2
+        FAILURES=$((FAILURES + 1))
+        ARCH_FAIL=1
+      fi
+    done
+  fi
+  for trim_root in core/src host/src; do
+    [[ -d "${ROOT}/${trim_root}" ]] || continue
+    while IFS= read -r -d '' rs_file; do
+      rel_rs="${rs_file#${ROOT}/}"
+      if [[ "${rel_rs}" == "core/src/lib.rs" ]]; then
+        core_loc="$(wc -l < "${rs_file}" | tr -d ' ')"
+        if [[ "${core_loc}" -gt 650 ]]; then
+          report_fail "Architecture violation: ${rel_rs} has ${core_loc} LOC (cap 650; keep core minimal)"
+          ARCH_FAIL=1
+        fi
+      fi
+      if hits="$(grep -nE "${ARCH_CORE_RE}" <(sed 's|//.*||' "${rs_file}") || true)" && [[ -n "${hits}" ]]; then
+        echo "  ✗ Architecture violation in ${rel_rs} (${trim_root%/src} trims):" >&2
+        echo "${hits}" | sed 's/^/    /' >&2
+        FAILURES=$((FAILURES + 1))
+        ARCH_FAIL=1
+      fi
+    done < <(find "${ROOT}/${trim_root}" -type f -name '*.rs' -print0 | LC_ALL=C sort -z)
+  done
+  NO_NATIVE_PLUGIN_RE='(^|[^A-Za-z0-9_])(trait[[:space:]]+NativePlugin|impl([^;]*[[:space:]]+)?NativePlugin[[:space:]]+for)([^A-Za-z0-9_]|$)'
+  for np_root in core host plugins imp ui eval; do
+    [[ -d "${ROOT}/${np_root}" ]] || continue
+    while IFS= read -r -d '' rs_file; do
+      rel_rs="${rs_file#${ROOT}/}"
+      [[ "${rel_rs}" == "imp/tests/architecture_test.rs" ]] && continue
+      if hits="$(grep -nE "${NO_NATIVE_PLUGIN_RE}" <(sed 's|//.*||' "${rs_file}") || true)" && [[ -n "${hits}" ]]; then
+        echo "  ✗ Architecture violation in ${rel_rs} (NativePlugin deleted):" >&2
+        echo "${hits}" | sed 's/^/    /' >&2
+        FAILURES=$((FAILURES + 1))
+        ARCH_FAIL=1
+      fi
+    done < <(find "${ROOT}/${np_root}" -type f -name '*.rs' -print0 | LC_ALL=C sort -z)
+  done
+  if [[ "${ARCH_FAIL}" -eq 0 ]]; then
+    echo "  ✓ Architectural invariants passed (Agent = core + plugins, thin imp CLI, core trimmed, zero NativePlugin)"
+  fi
+fi
+
+# TypeScript-only frontend invariant for ui/ and plugins/*/assets/.
+if [[ -d "${ROOT}/ui" || -d "${ROOT}/plugins" ]]; then
+  FE_FAIL=0
+  for fe_dir in "${ROOT}/ui" "${ROOT}"/plugins/*/assets; do
+    [[ -d "${fe_dir}" ]] || continue
+    while IFS= read -r -d '' js_file; do
+      rel_js="${js_file#${ROOT}/}"
+      if [[ "${rel_js}" == */dist/*.js ]]; then
+        first_line="$(head -n 1 "${js_file}" || true)"
+        if [[ "${first_line}" != "// Code generated by tsc from "* ]]; then
+          report_fail "Frontend TS violation: ${rel_js} in dist/ lacks tsc generated header"
+          FE_FAIL=1
+        fi
+        continue
+      fi
+      report_fail "Frontend TS violation: hand-authored JS ${rel_js} must be TypeScript (.ts)"
+      FE_FAIL=1
+    done < <(find "${fe_dir}" -type f \( -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.jsx' \) -print0 | LC_ALL=C sort -z)
+  done
+  if [[ -x "${ROOT}/ui/scripts/build_frontend.sh" && -f "${ROOT}/tsconfig.json" ]]; then
+    if [[ -n "${TSC_BIN:-}" ]] || command -v tsc >/dev/null 2>&1; then
+      if ! "${ROOT}/ui/scripts/build_frontend.sh" --check --root "${ROOT}"; then
+        report_fail "Frontend TS check failed (ui/scripts/build_frontend.sh --check)"
+        FE_FAIL=1
+      fi
+    fi
+  fi
+  if [[ "${FE_FAIL}" -eq 0 ]]; then
+    echo "  ✓ Frontend TypeScript invariant passed (ui/ & plugins/*/assets/)"
+  fi
+fi
+
+# Isolate shared Cargo target-dir per workspace before running OSS export or workspace Cargo tests.
+if [[ "${SKIP_TESTS}" == "0" ]]; then
+  CARGO_ENV_SH="${ROOT}/verifiers/_cargo_env.sh"
+  if [[ ! -f "${CARGO_ENV_SH}" && -f "${SCRIPT_DIR}/../verifiers/_cargo_env.sh" ]]; then
+    CARGO_ENV_SH="${SCRIPT_DIR}/../verifiers/_cargo_env.sh"
+  fi
+  if [[ -f "${CARGO_ENV_SH}" ]]; then
+    # shellcheck source=../verifiers/_cargo_env.sh
+    source "${CARGO_ENV_SH}"
+    scope_cargo_target_dir "${ROOT}"
+  fi
+fi
+
+# Optional downstream adapter doctor in monorepo mode.
+INTERNAL_DOCTOR="${ROOT}/${INTERNAL_DIR}/verifiers/doctor_${INTERNAL_DIR}.sh"
+if [[ "${MONOREPO_MODE}" == "1" && -x "${INTERNAL_DOCTOR}" ]]; then
+  if ! "${INTERNAL_DOCTOR}" --root "${ROOT}"; then
+    FAILURES=$((FAILURES + 1))
+  fi
+fi
+
+# Optional workstation verifier delegation in monorepo mode.
+OSS_CHECK="${HOME:-}/.config/impromptu/verifiers/oss_export_check.sh"
+if [[ "${MONOREPO_MODE}" == "1" && -n "${HOME:-}" && -x "${OSS_CHECK}" ]]; then
+  echo "  [audit] Delegating to ${OSS_CHECK}"
+  OSS_ARGS=(--imp-dir "${ROOT}")
+  OSS_ENV=()
+  if [[ "${SKIP_TESTS}" == "0" && "${CHECK_ONLY}" == "0" && -f "${ROOT}/${COPYBARA_CFG}" ]]; then
+    OSS_CARGO_TARGET_DIR=""
+    if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+      OSS_CARGO_TARGET_DIR="${CARGO_TARGET_DIR}-oss"
+    else
+      WS_HASH=""
+      if command -v sha256sum >/dev/null 2>&1; then
+        WS_HASH="$(printf '%s' "${ROOT}" | sha256sum | awk '{print substr($1, 1, 12)}')"
+      elif command -v shasum >/dev/null 2>&1; then
+        WS_HASH="$(printf '%s' "${ROOT}" | shasum -a 256 | awk '{print substr($1, 1, 12)}')"
+      elif command -v python3 >/dev/null 2>&1; then
+        WS_HASH="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:12])' "${ROOT}")"
+      fi
+      if [[ -n "${WS_HASH}" ]]; then
+        OSS_CARGO_TARGET_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/impromptu_oss_cargo_target/ws-${WS_HASH}"
+      fi
+    fi
+    if [[ -n "${OSS_CARGO_TARGET_DIR}" ]]; then
+      OSS_ENV=(env "CARGO_TARGET_DIR=${OSS_CARGO_TARGET_DIR}")
+    fi
+  fi
+  if [[ ! -f "${ROOT}/${COPYBARA_CFG}" ]]; then
+    if ! "${OSS_CHECK}" "${OSS_ARGS[@]}" --mode build-deps || ! "${OSS_CHECK}" "${OSS_ARGS[@]}" --mode scan-legacy; then
+      FAILURES=$((FAILURES + 1))
+    fi
+  else
+    if [[ "${SKIP_TESTS}" == "1" || "${CHECK_ONLY}" == "1" ]]; then
+      OSS_ARGS+=(--skip-cargo)
+    fi
+    if ! "${OSS_ENV[@]+"${OSS_ENV[@]}"}" "${OSS_CHECK}" "${OSS_ARGS[@]}"; then
+      FAILURES=$((FAILURES + 1))
+    fi
+  fi
+fi
+
+if [[ "${FAILURES}" -gt 0 ]]; then
+  echo "=== [pre-push-audit] FAILED (${FAILURES} check group(s) failed) ===" >&2
+  exit 1
+fi
+
+if [[ "${SKIP_TESTS}" == "1" ]]; then
+  echo "  [audit] Skipping cargo tests (--skip-tests)"
+elif [[ -f "${ROOT}/Cargo.toml" ]]; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "  ✗ Cargo.toml present at ${ROOT}/Cargo.toml but cargo binary not found in PATH" >&2
+    exit 1
+  fi
+  OFFLINE_ARGS=()
+  if [[ "${CARGO_OFFLINE:-0}" == "1" ]]; then
+    OFFLINE_ARGS+=(--offline)
+  fi
+  CARGO_ARGS=(--workspace "${OFFLINE_ARGS[@]}")
+  if [[ "${CHECK_ONLY}" == "1" ]]; then
+    echo "  [audit] Running cargo check ${CARGO_ARGS[*]}"
+    (cd "${ROOT}" && cargo check "${CARGO_ARGS[@]}")
+  else
+    if [[ "${SKIP_CLIPPY}" == "0" ]] && cargo clippy --version >/dev/null 2>&1; then
+      echo "  [audit] Running cargo clippy ${CARGO_ARGS[*]} --all-targets -- -D warnings"
+      (cd "${ROOT}" && cargo clippy "${CARGO_ARGS[@]}" --all-targets -- -D warnings)
+    fi
+    if [[ -f "${ROOT}/plugins/store/Cargo.toml" ]]; then
+      echo "  [audit] Building impromptu-store (sqlite) + impromptu-swarm (store) + impromptu-rbac and running cargo test ${CARGO_ARGS[*]}"
+      (
+        cd "${ROOT}" \
+          && cargo build "${OFFLINE_ARGS[@]}" -p impromptu_store --features sqlite --bin impromptu-store \
+          && if [[ -f "${ROOT}/plugins/swarm/Cargo.toml" ]]; then
+               cargo build "${OFFLINE_ARGS[@]}" -p impromptu_swarm --features store --bin impromptu-swarm
+             fi \
+          && if [[ -f "${ROOT}/plugins/services/Cargo.toml" ]]; then
+               cargo build "${OFFLINE_ARGS[@]}" -p impromptu_services --bin impromptu-rbac
+             fi \
+          && cargo test "${CARGO_ARGS[@]}" \
+          && if [[ -f "${ROOT}/plugins/swarm/Cargo.toml" ]]; then
+               cargo test "${OFFLINE_ARGS[@]}" -p impromptu_swarm --features store
+             fi
+      )
+    else
+      echo "  [audit] Running cargo test ${CARGO_ARGS[*]}"
+      (cd "${ROOT}" && cargo test "${CARGO_ARGS[@]}")
+    fi
+  fi
+  echo "  ✓ Cargo workspace check passed"
+fi
+
+echo "=== [pre-push-audit] PASSED (${SCANNED_COUNT} file(s) scanned, 0 leaks) ==="

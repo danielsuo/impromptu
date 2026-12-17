@@ -1,0 +1,126 @@
+{
+  "v": 1,
+  "id": "store-explorer",
+  "title": "Store Explorer",
+  "layout": "split",
+  "sources": {
+    "nodes": {
+      "read": {
+        "Nodes": {
+          "owner": null,
+          "tags": [],
+          "limit": 200
+        }
+      },
+      "sort": {
+        "path": "$row.updated_at",
+        "dir": "desc"
+      }
+    }
+  },
+  "params": {
+    "q": {
+      "type": "string",
+      "default": ""
+    },
+    "kind": {
+      "type": "string",
+      "default": ""
+    }
+  },
+  "capabilities": [
+    "store.read:nodes",
+    "store.write:nodes",
+    "ui.select",
+    "ui.filter"
+  ],
+  "actions": {
+    "touch_node": {
+      "label": "Touch node",
+      "door": "two_way",
+      "capability": "store.write:nodes",
+      "target": "store.node.patch",
+      "args": {
+        "id": "$selected.id",
+        "touched": true
+      },
+      "undo": {
+        "id": "$selected.id",
+        "touched": false
+      }
+    }
+  },
+  "atoms": [
+    {
+      "kind": "text",
+      "id": "intro",
+      "region": "main",
+      "variant": "muted",
+      "template": "Inspect live Store nodes via zero-JS ViewSpec."
+    },
+    {
+      "kind": "filter_bar",
+      "id": "node_filter",
+      "region": "main",
+      "source": "nodes",
+      "search_param": "q",
+      "placeholder": "Search nodes…",
+      "filters": [
+        {
+          "param": "kind",
+          "label": "Kind",
+          "from_source_field": "$row.kind"
+        }
+      ]
+    },
+    {
+      "kind": "table",
+      "id": "nodes_table",
+      "region": "main",
+      "source": "nodes",
+      "row_key": "$row.id",
+      "select_as": "$selected",
+      "empty_label": "No Store nodes matched current filters",
+      "columns": [
+        { "key": "id", "label": "ID", "path": "$row.id", "empty_label": "—" },
+        { "key": "kind", "label": "Kind", "path": "$row.kind", "empty_label": "— (untyped)" },
+        { "key": "owner", "label": "Owner", "path": "$row.owner", "empty_label": "— (unassigned)" },
+        { "key": "version", "label": "Ver", "path": "$row.version", "numeric": true, "empty_label": "0" }
+      ]
+    },
+    {
+      "kind": "list",
+      "id": "recent_list",
+      "region": "nav",
+      "source": "nodes",
+      "row_key": "$row.id",
+      "primary": "$row.id",
+      "secondary": "$row.owner",
+      "badge": "$row.kind",
+      "select_as": "$selected",
+      "empty_label": "No nodes in Store"
+    },
+    {
+      "kind": "kv",
+      "id": "node_kv",
+      "region": "detail",
+      "bind": "$selected",
+      "title": "Node Details",
+      "empty_label": "Select a row to inspect node metadata",
+      "fields": [
+        { "label": "ID", "path": "$selected.id", "empty_label": "—" },
+        { "label": "Kind", "path": "$selected.kind", "empty_label": "— (untyped)" },
+        { "label": "Owner", "path": "$selected.owner", "empty_label": "— (unassigned)" },
+        { "label": "Version", "path": "$selected.version", "empty_label": "—" }
+      ]
+    },
+    {
+      "kind": "button",
+      "id": "touch_btn",
+      "region": "detail",
+      "label": "Mark Reviewed",
+      "action_id": "touch_node",
+      "variant": "outlined"
+    }
+  ]
+}

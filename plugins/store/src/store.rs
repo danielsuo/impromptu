@@ -1,0 +1,1491 @@
+//! Pluggable graph [`Store`] facade, [`StoreError`], steer/ID helpers, and ORM convenience methods.
+
+use crate::backend::{
+    canonical_caller_principal, epoch_now_ms, is_actor_principal, next_node_id, normalize_tags,
+    opt_trimmed, resolve_put_node_owner, stamp_ops_for_caller, validate_commit_inputs,
+    validate_edge_kind, validate_id, Caller, ClockFn, CommitError, CommitOp,
+    CommitResult, Edge, Handle, Node, NodePutReq, NodeQuery, NodeTagEntry, Precondition,
+    StoreBackend, StoreEvent, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult,
+    StoreSubscription, TagCount, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, STORE_PRINCIPAL,
+};
+use crate::hooks::{
+    current_commit_meta, store_read_state_fn, store_write_state_fn, StoreHooks,
+};
+use crate::orm::{
+    Filter, RowData, SqlVal, StoreRecord, TableQuery, TableSchema, TableSpec, VersionedRow,
+};
+use crate::policy::{ProtectedWrites, PROTECTED_WRITES_PLUGIN};
+use crate::pubsub::PublishHub;
+use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
+use crate::tools::{StoreRouter, StoreSlot};
+use crate::watcher::{StoreWatcher, StoreWatcherConfig};
+use impromptu_core::{Context, Event, Func, Output, Plugin, StateFn, StatePutFn};
+use impromptu_host::config::{resolve_path, state_dir};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+macro_rules! rd {
+    ($s:expr, $r:expr, $v:ident) => {{
+        let StoreReadResult::$v(x) = $s.read($r)? else { unreachable!() };
+        Ok::<_, String>(x)
+    }};
+}
+macro_rules! rd_fn {
+    ($v:ident, $n:ident ($($a:ident : $t:ty),*) -> $ret:ty => $r:expr) => {
+        pub fn $n(&self, $($a: $t),*) -> Result<$ret, String> { rd!(self, $r, $v) }
+    };
+}
+
+#[derive(Clone, Default)]
+struct StorePluginOpts {
+    actor_id: Option<String>,
+    enable_tools: bool,
+    watcher: Option<StoreWatcherConfig>,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    backend: Arc<dyn StoreBackend>,
+    default_caller: Caller,
+    explicit_caller: bool,
+    protected_writes: ProtectedWrites,
+    hooks: Option<Arc<StoreHooks>>,
+    plugin_opts: StorePluginOpts,
+}
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store").finish_non_exhaustive()
+    }
+}
+fn first_of<T>(v: Vec<T>, k: &str) -> Result<T, String> {
+    v.into_iter().next().ok_or_else(|| format!("no {k}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum StoreTarget {
+    Sqlite(PathBuf),
+    Memory,
+    Uri(String),
+}
+
+impl StoreTarget {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let t = raw.trim();
+        if t.is_empty() {
+            return Err("store target must not be empty".into());
+        }
+        if t.eq_ignore_ascii_case("memory") || t.eq_ignore_ascii_case("memory://") {
+            return Ok(Self::Memory);
+        }
+        if let Some((scheme, rest)) = t.split_once("://") {
+            if !scheme.is_empty()
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            {
+                if scheme.eq_ignore_ascii_case("sqlite") {
+                    let p = rest.trim();
+                    if p.is_empty() {
+                        return Err("sqlite:// target requires a file path".into());
+                    }
+                    return Ok(Self::Sqlite(resolve_path(p).unwrap_or_else(|| PathBuf::from(p))));
+                }
+                return Ok(Self::Uri(t.to_string()));
+            }
+        }
+        Ok(Self::Sqlite(resolve_path(t).unwrap_or_else(|| PathBuf::from(t))))
+    }
+}
+
+pub trait StoreOpener: Send + Sync {
+    fn open(&self, target: &StoreTarget) -> Result<Store, String>;
+}
+
+impl Store {
+    pub fn noop() -> Self {
+        Self::from_backend_unhooked(Arc::new(NoopBackend::new()))
+    }
+    /// Wraps a local or distributed authoritative [`StoreBackend`] with default
+    /// [`ProtectedWrites`] (priority `-100`) and the 3-step commit hook engine. Remote RPC client
+    /// backends (`backend.is_remote_rpc() == true`) remain unhooked so hooks execute once on the
+    /// authoritative store server.
+    pub fn from_backend(backend: Arc<dyn StoreBackend>) -> Self {
+        let policy = ProtectedWrites::default();
+        let hooks = if backend.is_remote_rpc() {
+            None
+        } else {
+            let store_id = backend
+                .path()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "local".to_string());
+            StoreHooks::with_default_policy(store_id, Arc::clone(&backend), policy.clone()).ok()
+        };
+        Self {
+            backend,
+            default_caller: Caller::default(),
+            explicit_caller: false,
+            protected_writes: policy,
+            hooks,
+            plugin_opts: StorePluginOpts::default(),
+        }
+    }
+    /// Wraps `backend` with zero local hook engine (sync commits hit `backend.commit` directly).
+    pub fn from_backend_unhooked(backend: Arc<dyn StoreBackend>) -> Self {
+        Self {
+            backend,
+            default_caller: Caller::default(),
+            explicit_caller: false,
+            protected_writes: ProtectedWrites::default(),
+            hooks: None,
+            plugin_opts: StorePluginOpts::default(),
+        }
+    }
+    pub fn with_hooks(mut self, hooks: Arc<StoreHooks>) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+    pub fn without_hooks(mut self) -> Self {
+        self.hooks = None;
+        self
+    }
+    pub fn ensure_hooks(mut self, store_id: impl Into<String>) -> Result<Self, String> {
+        if self.hooks.is_none() {
+            self.hooks = Some(StoreHooks::with_default_policy(
+                store_id,
+                Arc::clone(&self.backend),
+                self.protected_writes.clone(),
+            )?);
+        }
+        Ok(self)
+    }
+    pub fn hooks(&self) -> Option<&Arc<StoreHooks>> {
+        self.hooks.as_ref()
+    }
+    /// Returns a snapshot of the attached `StoreHooks` `Context` when hooks are attached.
+    pub fn hooks_context_snapshot(&self) -> Option<Arc<Context>> {
+        self.hooks.as_ref().map(|h| h.context_snapshot())
+    }
+    /// Atomically enables or disables every `core::Func` belonging to `group` on this Store.
+    pub fn set_plugin_group_enabled(&self, group: &str, enabled: bool) -> Result<bool, String> {
+        let hooks = self
+            .hooks
+            .as_ref()
+            .ok_or_else(|| "store hooks are not attached".to_string())?;
+        hooks.set_group_enabled(group, enabled)
+    }
+    /// Atomically enables or disables a coupled set of `core::Plugin` groups on this Store
+    /// in a single lock acquisition (validating pinned/installed invariants before mutating).
+    pub fn set_plugin_groups_enabled(
+        &self,
+        groups: &[String],
+        enabled: bool,
+    ) -> Result<usize, String> {
+        let hooks = self
+            .hooks
+            .as_ref()
+            .ok_or_else(|| "store hooks are not attached".to_string())?;
+        hooks.set_groups_enabled(groups, enabled)
+    }
+    /// Installs a store-scoped `core::Plugin` (e.g. `ReviewGate`, `PathLocks`, `ExecPlugins`)
+    /// onto this store's authoritative commit-hook `Context`.
+    pub fn install_hook_plugin<P: Plugin>(&self, plugin: &P) -> Result<(), String> {
+        let hooks = self
+            .hooks
+            .as_ref()
+            .ok_or_else(|| "cannot install store hook plugin on unhooked/remote Store".to_string())?;
+        hooks.install_plugin(plugin)
+    }
+    /// Mutates this store's commit-hook `Context` (e.g. registering `store.commit.before`/`.after`
+    /// `Func`s or tuning `max_event_depth`).
+    pub fn mutate_hook_context<R>(
+        &self,
+        f: impl FnOnce(&mut Context) -> Result<R, String>,
+    ) -> Result<R, String> {
+        let hooks = self
+            .hooks
+            .as_ref()
+            .ok_or_else(|| "cannot mutate hook Context on unhooked/remote Store".to_string())?;
+        hooks.mutate_context(f)
+    }
+    pub fn set_max_event_depth(&self, max_depth: u32) {
+        if let Some(ref h) = self.hooks {
+            h.set_max_event_depth(max_depth);
+        }
+    }
+    pub fn after_cursor(&self) -> Result<u64, String> {
+        self.backend.after_cursor()
+    }
+    pub fn advance_after_cursor(&self, seq: u64) -> Result<u64, String> {
+        self.backend.advance_after_cursor(seq)
+    }
+    pub async fn replay_after_cursor(&self) -> Result<usize, String> {
+        match &self.hooks {
+            Some(h) => h.replay_after_cursor(&self.backend).await,
+            None => Ok(0),
+        }
+    }
+    pub fn start_periodic_cron_tick(
+        &self,
+        interval: std::time::Duration,
+        shutdown: Option<tokio_util::sync::CancellationToken>,
+    ) {
+        if let Some(h) = &self.hooks {
+            h.start_periodic_cron_tick(Arc::clone(&self.backend), interval, shutdown);
+        }
+    }
+    pub fn replay_after_cursor_sync(&self) -> Result<usize, String> {
+        match &self.hooks {
+            Some(h) => h.replay_after_cursor_sync(&self.backend),
+            None => Ok(0),
+        }
+    }
+    pub async fn dispatch_store_event(&self, event: Event) -> Result<Vec<Output>, CommitError> {
+        match &self.hooks {
+            Some(h) => h.dispatch_store_event(&self.backend, event).await,
+            None => Ok(Vec::new()),
+        }
+    }
+    pub fn scoped_state_fn(&self, actor_id: &str) -> StateFn {
+        let actor = canonical_caller_principal(actor_id).unwrap_or_else(|_| actor_id.trim().to_string());
+        store_read_state_fn(Arc::clone(&self.backend), &actor)
+    }
+    pub fn scoped_state_put_fn(&self, actor_id: &str) -> StatePutFn {
+        let actor = canonical_caller_principal(actor_id).unwrap_or_else(|_| actor_id.trim().to_string());
+        store_write_state_fn(self.clone(), &actor)
+    }
+    /// Configures the bound actor principal used when installing `Store` as a `core::Plugin`.
+    pub fn with_plugin_actor(mut self, actor_id: impl Into<String>) -> Self {
+        let raw = actor_id.into();
+        self.default_caller = Caller::new(raw.clone());
+        self.explicit_caller = true;
+        self.plugin_opts.actor_id = Some(self.default_caller.principal.clone());
+        self
+    }
+    /// Enables `store_*` tool registration when installing `Store` as a `core::Plugin`.
+    pub fn with_plugin_tools(mut self, enable: bool) -> Self {
+        self.plugin_opts.enable_tools = enable;
+        self
+    }
+    /// Enables push-woken `StoreWatcher` `Source` registration when installing `Store` as a
+    /// `core::Plugin`.
+    pub fn with_plugin_watcher(mut self, cfg: StoreWatcherConfig) -> Self {
+        self.plugin_opts.watcher = Some(cfg);
+        self
+    }
+    pub fn backend(&self) -> &Arc<dyn StoreBackend> {
+        &self.backend
+    }
+    pub fn simulate_scratch(
+        &self,
+        known_tables: &[TableSpec],
+        req: &ScratchCommitRequest,
+    ) -> Result<ScratchCommitResponse, String> {
+        self.backend.simulate_scratch(known_tables, req)
+    }
+    pub fn simulate_scratch_empty(
+        &self,
+        known_tables: &[TableSpec],
+        req: &ScratchCommitRequest,
+    ) -> Result<ScratchCommitResponse, String> {
+        self.backend.simulate_scratch_empty(known_tables, req)
+    }
+    pub fn path(&self) -> Option<&Path> {
+        self.backend.path()
+    }
+    /// Opens an independent sibling [`Store`] beside this store's primary database (same parent
+    /// directory, separate connection/WAL), or `Ok(None)` when the backend shares a single
+    /// distributed or noop namespace.
+    pub fn open_sibling(&self, filename: &str) -> Result<Option<Store>, String> {
+        let Some(sib_backend) = self.backend.open_sibling(filename)? else {
+            return Ok(None);
+        };
+        Ok(Some(
+            Store::from_backend(sib_backend).with_protected_writes(self.protected_writes.clone()),
+        ))
+    }
+    pub fn with_caller(mut self, c: Caller) -> Self {
+        self.default_caller = c;
+        self.explicit_caller = true;
+        self
+    }
+    pub fn with_protected_writes(mut self, policy: ProtectedWrites) -> Self {
+        if let Some(ref existing) = self.hooks {
+            // Rebuild a fresh hook engine with the updated `ProtectedWrites` policy while
+            // preserving any non-`protected_writes` hook functions already installed.
+            let prev = existing.context_snapshot();
+            let mut next = Context::new();
+            next.max_event_depth = prev.max_event_depth;
+            let _ = next.install(&policy);
+            for f in &prev.funcs {
+                if f.name != PROTECTED_WRITES_PLUGIN
+                    && f.meta.get("plugin").and_then(Value::as_str) != Some(PROTECTED_WRITES_PLUGIN)
+                {
+                    next.func(f.clone());
+                }
+            }
+            if let Ok(rebuilt) =
+                StoreHooks::new(existing.store_id().to_string(), Arc::clone(&self.backend), next)
+            {
+                self.hooks = Some(rebuilt);
+            }
+        }
+        self.protected_writes = policy;
+        self
+    }
+    pub fn without_protected_writes(mut self) -> Self {
+        self.protected_writes = ProtectedWrites::empty();
+        if let Some(ref existing) = self.hooks {
+            let _ = existing.mutate_context(|ctx| {
+                ctx.funcs.retain(|f| {
+                    f.name != PROTECTED_WRITES_PLUGIN
+                        && f.meta.get("plugin").and_then(Value::as_str)
+                            != Some(PROTECTED_WRITES_PLUGIN)
+                });
+                Ok(())
+            });
+        }
+        self
+    }
+    pub fn protected_writes(&self) -> &ProtectedWrites {
+        &self.protected_writes
+    }
+    pub fn default_caller(&self) -> &Caller {
+        &self.default_caller
+    }
+    /// Returns `true` when this handle was bound to an explicit caller principal (such as a
+    /// per-agent HMAC RPC session or [`Self::with_plugin_actor`]).
+    pub fn has_explicit_caller(&self) -> bool {
+        self.explicit_caller
+    }
+    fn actor(&self, c: &Caller) -> Result<String, String> {
+        canonical_caller_principal(&c.principal)
+    }
+    fn c1(&self, c: &Caller, pre: &[Precondition], op: CommitOp) -> Result<CommitResult, String> {
+        self.commit_as(c, pre, &[op]).map_err(String::from)
+    }
+    fn c1_ev(&self, c: &Caller, pre: &[Precondition], op: CommitOp) -> Result<bool, String> {
+        Ok(!self.c1(c, pre, op)?.events.is_empty())
+    }
+    fn act_id(&self, c: &Caller, l: &str, id: &str) -> Result<(String, String), String> {
+        Ok((self.actor(c)?, validate_id(l, id)?.into()))
+    }
+    fn infer_default_caller(&self, ops: &[CommitOp]) -> Caller {
+        if self.explicit_caller {
+            return self.default_caller.clone();
+        }
+        let mut seen: Option<String> = None;
+        for op in ops {
+            let raw = match op {
+                CommitOp::PutNode { owner, .. } => owner.as_str(),
+                CommitOp::DeleteNode { actor, .. }
+                | CommitOp::AddTags { actor, .. }
+                | CommitOp::RemoveTags { actor, .. }
+                | CommitOp::PutEdge { actor, .. }
+                | CommitOp::DeleteEdge { actor, .. }
+                | CommitOp::EmitEvent { actor, .. }
+                | CommitOp::TablePut { actor, .. }
+                | CommitOp::TablePatch { actor, .. }
+                | CommitOp::TableDelete { actor, .. } => actor.as_str(),
+            };
+            if raw == OMITTED_ACTOR {
+                return self.default_caller.clone();
+            }
+            // Never auto-infer internal `"store"` or bare `"human"` — only explicit
+            // `commit_as(&Caller::store())` may authenticate as `"store"`.
+            let t = raw.trim();
+            let canonical = if is_actor_principal(t) {
+                t.to_string()
+            } else if !t.is_empty()
+                && t != STORE_PRINCIPAL
+                && t != "human"
+                && !t.contains(':')
+                && validate_id("principal", t).is_ok()
+            {
+                format!("agent:{t}")
+            } else {
+                return self.default_caller.clone();
+            };
+            match &seen {
+                None => seen = Some(canonical),
+                Some(prev) if prev == &canonical => {}
+                Some(_) => return self.default_caller.clone(),
+            }
+        }
+        seen.map(Caller::raw).unwrap_or_else(|| self.default_caller.clone())
+    }
+    fn commit_direct(
+        &self,
+        caller: &Caller,
+        pre: &[Precondition],
+        ops: &[CommitOp],
+        delegated_tags: &[String],
+    ) -> Result<CommitResult, CommitError> {
+        if self.backend.is_remote_rpc() {
+            return self.backend.commit_as_caller(
+                &caller.principal,
+                pre,
+                ops,
+                delegated_tags,
+            );
+        }
+        let stamped = stamp_ops_for_caller(&caller.principal, ops);
+        let finalized: Vec<CommitOp> = stamped
+            .into_iter()
+            .map(|op| match op {
+                CommitOp::PutNode { id, tags, owner, body } if owner == OMITTED_ACTOR => {
+                    let resolved =
+                        resolve_put_node_owner(&owner, &caller.principal, None).to_string();
+                    CommitOp::PutNode { id, tags, owner: resolved, body }
+                }
+                other => other,
+            })
+            .collect();
+        self.backend.commit(pre, &finalized)
+    }
+    /// Primary asynchronous commit entry point (executes `store.commit.before`, atomic
+    /// `backend.commit`, and ordered `store.commit.after` drain).
+    pub async fn commit_async_as(
+        &self,
+        caller: &Caller,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+    ) -> Result<CommitResult, CommitError> {
+        self.commit_async_with_delegated_tags(caller, preconditions, ops, Vec::new()).await
+    }
+    /// Asynchronous commit with optional host-verified initial non-privileged `role:*` tags.
+    pub async fn commit_async_with_delegated_tags(
+        &self,
+        caller: &Caller,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+        delegated_tags: Vec<String>,
+    ) -> Result<CommitResult, CommitError> {
+        match &self.hooks {
+            Some(hooks) => {
+                let mut meta = current_commit_meta();
+                if !delegated_tags.is_empty() {
+                    meta.delegated_tags.extend(delegated_tags);
+                }
+                hooks.commit_async(&self.backend, caller, preconditions, ops, meta).await
+            }
+            None => self.commit_direct(caller, preconditions, ops, &delegated_tags),
+        }
+    }
+    pub async fn commit_async(
+        &self,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+    ) -> Result<CommitResult, CommitError> {
+        let caller = self.infer_default_caller(ops);
+        self.commit_async_as(&caller, preconditions, ops).await
+    }
+    /// Synchronous commit bound to `caller`. Direct zero-runtime call when unhooked (including
+    /// `RpcStoreBackend`); non-panicking across plain threads, MultiThread Tokio, and
+    /// CurrentThread Tokio (`#[tokio::test]`) when hooked.
+    pub fn commit_as(
+        &self,
+        caller: &Caller,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+    ) -> Result<CommitResult, CommitError> {
+        match &self.hooks {
+            Some(hooks) => hooks.commit_sync(&self.backend, caller, preconditions, ops, Vec::new()),
+            None => self.commit_direct(caller, preconditions, ops, &[]),
+        }
+    }
+    pub fn commit_with_delegated_tags(
+        &self,
+        caller: &Caller,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+        delegated_tags: Vec<String>,
+    ) -> Result<CommitResult, CommitError> {
+        match &self.hooks {
+            Some(hooks) => {
+                hooks.commit_sync(&self.backend, caller, preconditions, ops, delegated_tags)
+            }
+            None => self.commit_direct(caller, preconditions, ops, &delegated_tags),
+        }
+    }
+    pub fn commit(&self, p: &[Precondition], o: &[CommitOp]) -> Result<CommitResult, CommitError> {
+        let caller = self.infer_default_caller(o);
+        self.commit_as(&caller, p, o)
+    }
+    pub fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+        self.backend.read(req)
+    }
+    pub fn subscribe(&self, hs: &[Handle]) -> Result<StoreSubscription, String> {
+        Ok(self.backend.subscribe(hs))
+    }
+    pub fn subscribe_all(&self) -> Result<StoreSubscription, String> {
+        Ok(self.backend.subscribe_all())
+    }
+    rd_fn!(Node, node_get(id: &str) -> Option<Node> => StoreRead::Node { id: id.into() });
+    rd_fn!(Nodes, node_query(q: NodeQuery) -> Vec<Node> => StoreRead::Nodes {
+        owner: q.owner,
+        tags: q.tags,
+        any_tags: q.any_tags,
+        exclude_tags: q.exclude_tags,
+        limit: q.limit,
+    });
+    rd_fn!(TagCounts, tag_counts(prefix: Option<&str>) -> Vec<TagCount> => StoreRead::TagCounts {
+        prefix: prefix.map(str::to_string),
+    });
+    rd_fn!(NodeTagEntries, tag_entries(id: Option<&str>, tag: Option<&str>, limit: Option<usize>) -> Vec<NodeTagEntry> => StoreRead::NodeTagEntries {
+        id: id.map(str::to_string),
+        tag: tag.map(str::to_string),
+        before_ts: None,
+        before_id: None,
+        limit,
+    });
+    rd_fn!(NodeTagEntries, tag_entries_page(tag: &str, before_ts: Option<i64>, before_id: Option<&str>, limit: Option<usize>) -> Vec<NodeTagEntry> => StoreRead::NodeTagEntries {
+        id: None,
+        tag: Some(tag.to_string()),
+        before_ts,
+        before_id: before_id.map(str::to_string),
+        limit,
+    });
+    rd_fn!(Edges, edge_list(s: Option<&str>, d: Option<&str>) -> Vec<Edge> => StoreRead::Edges { src: s.map(str::to_string), dst: d.map(str::to_string), kind: None });
+    rd_fn!(Edges, edge_list_kind(s: Option<&str>, d: Option<&str>, k: Option<&str>) -> Vec<Edge> => StoreRead::Edges { src: s.map(str::to_string), dst: d.map(str::to_string), kind: k.map(str::to_string) });
+    pub fn edge_list_by_kind(
+        &self,
+        s: Option<&str>,
+        d: Option<&str>,
+        k: Option<&str>,
+    ) -> Result<Vec<Edge>, String> {
+        self.edge_list_kind(s, d, k)
+    }
+    rd_fn!(Events, events_since(since_seq: u64, limit: Option<usize>) -> Vec<StoreEvent> => StoreRead::EventsSince { since_seq, limit });
+    rd_fn!(HeadSeq, head_seq() -> u64 => StoreRead::HeadSeq);
+    pub fn node_put(&self, c: &Caller, r: NodePutReq) -> Result<Node, String> {
+        let (actor, now) = (self.actor(c)?, self.backend.now_ms());
+        let (id, pre, is_explicit_id) = match (&r.id, r.expected_version) {
+            (Some(i), Some(e)) => {
+                let id = validate_id("node id", i)?.to_string();
+                (id.clone(), Some(Precondition::NodeVersion { id, expected: e }), true)
+            }
+            (Some(i), None) => (validate_id("node id", i)?.into(), None, true),
+            (None, Some(0) | None) => (next_node_id(now), None, false),
+            (None, Some(_)) => return Err("expected_version requires node id".into()),
+        };
+        let tags = normalize_tags(&r.tags)?;
+        // Preserve `existing.owner` on collaborative updates (omitted owner), stamp `actor` on
+        // fresh inserts.
+        let owner = if is_explicit_id { OMITTED_ACTOR.to_string() } else { actor.clone() };
+        let op = CommitOp::PutNode { id: Some(id), tags, owner, body: r.body };
+        let caller = Caller::raw(actor);
+        first_of(self.c1(&caller, pre.as_slice(), op)?.nodes, "node")
+    }
+    pub fn node_add_tags(
+        &self,
+        c: &Caller,
+        id: &str,
+        tags: Vec<String>,
+        expected_version: Option<u64>,
+    ) -> Result<Node, String> {
+        let (actor, id) = self.act_id(c, "node id", id)?;
+        let tags = normalize_tags(&tags)?;
+        let pre = expected_version.map(|expected| Precondition::NodeVersion { id: id.clone(), expected });
+        let caller = Caller::raw(actor.clone());
+        first_of(self.c1(&caller, pre.as_slice(), CommitOp::AddTags { id, tags, actor })?.nodes, "node")
+    }
+    pub fn node_remove_tags(
+        &self,
+        c: &Caller,
+        id: &str,
+        tags: Vec<String>,
+        expected_version: Option<u64>,
+    ) -> Result<Node, String> {
+        let (actor, id) = self.act_id(c, "node id", id)?;
+        let tags = normalize_tags(&tags)?;
+        let pre = expected_version.map(|expected| Precondition::NodeVersion { id: id.clone(), expected });
+        let caller = Caller::raw(actor.clone());
+        first_of(
+            self.c1(&caller, pre.as_slice(), CommitOp::RemoveTags { id, tags, actor })?.nodes,
+            "node",
+        )
+    }
+    pub fn node_delete(&self, c: &Caller, id: &str, v: Option<u64>) -> Result<bool, String> {
+        let (actor, id) = self.act_id(c, "node id", id)?;
+        let pre = v.map(|expected| Precondition::NodeVersion { id: id.clone(), expected });
+        let caller = Caller::raw(actor.clone());
+        self.c1_ev(&caller, pre.as_slice(), CommitOp::DeleteNode { id, actor })
+    }
+    pub fn edge_put(&self, c: &Caller, src: &str, dst: &Handle) -> Result<Edge, String> {
+        let (actor, src) = self.act_id(c, "edge src", src)?;
+        let caller = Caller::raw(actor.clone());
+        first_of(
+            self.c1(&caller, &[], CommitOp::PutEdge { actor, src, dst: dst.clone(), kind: None })?
+                .edges,
+            "edge",
+        )
+    }
+    pub fn edge_put_kind(
+        &self,
+        c: &Caller,
+        src: &str,
+        dst: &Handle,
+        kind: &str,
+    ) -> Result<Edge, String> {
+        let (actor, src) = self.act_id(c, "edge src", src)?;
+        let kind = validate_edge_kind(Some(kind))?;
+        let kind = (!kind.is_empty()).then_some(kind);
+        let caller = Caller::raw(actor.clone());
+        first_of(
+            self.c1(&caller, &[], CommitOp::PutEdge { actor, src, dst: dst.clone(), kind })?.edges,
+            "edge",
+        )
+    }
+    pub fn edge_delete(&self, c: &Caller, src: &str, dst: &Handle) -> Result<bool, String> {
+        let (actor, src) = self.act_id(c, "edge src", src)?;
+        let caller = Caller::raw(actor.clone());
+        self.c1_ev(&caller, &[], CommitOp::DeleteEdge { actor, src, dst: dst.clone(), kind: None })
+    }
+    pub fn edge_delete_kind(
+        &self,
+        c: &Caller,
+        src: &str,
+        dst: &Handle,
+        kind: &str,
+    ) -> Result<bool, String> {
+        let (actor, src) = self.act_id(c, "edge src", src)?;
+        let kind = validate_edge_kind(Some(kind))?;
+        let kind = (!kind.is_empty()).then_some(kind);
+        let caller = Caller::raw(actor.clone());
+        self.c1_ev(&caller, &[], CommitOp::DeleteEdge { actor, src, dst: dst.clone(), kind })
+    }
+    pub fn isolate_edge_kind(&self, kind: &str) {
+        self.backend.isolate_edge_kind(kind);
+    }
+    pub fn isolated_edge_kinds(&self) -> Vec<String> {
+        self.backend.isolated_edge_kinds()
+    }
+    pub fn event_matches_handles(&self, ev: &StoreEvent, handles: &[Handle]) -> bool {
+        let isolated = self.backend.isolated_edge_kinds();
+        crate::pubsub::event_matches_handles_isolated(ev, handles, &isolated)
+    }
+    pub fn emit_event(
+        &self,
+        c: &Caller,
+        kind: &str,
+        tgt: &str,
+        pl: Option<Value>,
+    ) -> Result<StoreEvent, String> {
+        let actor = self.actor(c)?;
+        let caller = Caller::raw(actor.clone());
+        let op = CommitOp::EmitEvent {
+            kind: kind.into(),
+            actor,
+            target: tgt.into(),
+            payload: pl.unwrap_or_else(|| json!({})),
+        };
+        first_of(self.c1(&caller, &[], op)?.events, "event")
+    }
+    pub fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+        self.backend.ensure_table(schema)
+    }
+    pub fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+        self.backend.ensure_table_spec(spec)
+    }
+    pub fn ensure_record_table<R: StoreRecord>(&self) -> Result<(), String> {
+        self.backend.ensure_table(&R::SCHEMA)
+    }
+    /// Drops a non-core table (if it exists) without emitting store events.
+    pub fn drop_table(&self, table: &str) -> Result<bool, String> {
+        self.backend.drop_table(table)
+    }
+    pub fn table_get<R: StoreRecord>(&self, pk: impl Into<SqlVal>) -> Result<Option<R>, String> {
+        Ok(self.table_get_versioned::<R>(pk)?.map(|v| v.record))
+    }
+    pub fn table_get_versioned<R: StoreRecord>(
+        &self,
+        pk: impl Into<SqlVal>,
+    ) -> Result<Option<VersionedRow<R>>, String> {
+        self.ensure_record_table::<R>()?;
+        let row: Option<RowData> = rd!(
+            self,
+            StoreRead::TableGet { table: R::SCHEMA.name.into(), pk: pk.into() },
+            TableRow
+        )?;
+        row.map(|r| decode_versioned::<R>(&r)).transpose()
+    }
+    pub fn table_query<R: StoreRecord>(&self, query: TableQuery) -> Result<Vec<R>, String> {
+        Ok(self.table_query_versioned::<R>(query)?.into_iter().map(|v| v.record).collect())
+    }
+    pub fn table_query_versioned<R: StoreRecord>(
+        &self,
+        query: TableQuery,
+    ) -> Result<Vec<VersionedRow<R>>, String> {
+        self.ensure_record_table::<R>()?;
+        let rows: Vec<RowData> =
+            rd!(self, StoreRead::TableQuery { table: R::SCHEMA.name.into(), query }, TableRows)?;
+        rows.iter().map(decode_versioned::<R>).collect()
+    }
+    /// Non-DDL read against an owned [`TableSpec`] (returns `Ok(None)` if the table does not
+    /// exist on the backend yet, without creating or registering it).
+    pub fn try_read_table_spec(
+        &self,
+        spec: &TableSpec,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        self.backend.try_read_table_spec(spec, req)
+    }
+
+    pub fn try_table_get<R: StoreRecord>(
+        &self,
+        pk: impl Into<SqlVal>,
+    ) -> Result<Option<R>, String> {
+        Ok(self.try_table_get_versioned::<R>(pk)?.map(|v| v.record))
+    }
+    pub fn try_table_get_versioned<R: StoreRecord>(
+        &self,
+        pk: impl Into<SqlVal>,
+    ) -> Result<Option<VersionedRow<R>>, String> {
+        let req = StoreRead::TableGet { table: R::SCHEMA.name.into(), pk: pk.into() };
+        match self.backend.try_read_table(&R::SCHEMA, req)? {
+            Some(StoreReadResult::TableRow(row)) => {
+                row.map(|r| decode_versioned::<R>(&r)).transpose()
+            }
+            Some(_) => Err("unexpected result".into()),
+            None => Ok(None),
+        }
+    }
+    pub fn try_table_query<R: StoreRecord>(&self, query: TableQuery) -> Result<Vec<R>, String> {
+        Ok(self.try_table_query_versioned::<R>(query)?.into_iter().map(|v| v.record).collect())
+    }
+    pub fn try_table_query_versioned<R: StoreRecord>(
+        &self,
+        query: TableQuery,
+    ) -> Result<Vec<VersionedRow<R>>, String> {
+        let req = StoreRead::TableQuery { table: R::SCHEMA.name.into(), query };
+        match self.backend.try_read_table(&R::SCHEMA, req)? {
+            Some(StoreReadResult::TableRows(rows)) => {
+                rows.iter().map(decode_versioned::<R>).collect()
+            }
+            Some(_) => Err("unexpected result".into()),
+            None => Ok(Vec::new()),
+        }
+    }
+    pub fn try_table_list<R: StoreRecord>(&self) -> Result<Vec<R>, String> {
+        self.try_table_query(TableQuery::new())
+    }
+    pub fn try_table_list_versioned<R: StoreRecord>(&self) -> Result<Vec<VersionedRow<R>>, String> {
+        self.try_table_query_versioned(TableQuery::new())
+    }
+    pub fn try_table_filter<R: StoreRecord>(&self, filter: Filter) -> Result<Vec<R>, String> {
+        self.try_table_query(TableQuery::new().filter(filter))
+    }
+    pub fn now_ms(&self) -> i64 {
+        self.backend.now_ms()
+    }
+    /// Executes a domain-free file action (`Write`/`Read`/`Delete`/`Exists`) on a validated
+    /// store-relative path inside the backend's state directory.
+    pub fn file_action(&self, path: &str, action: StoreFileAction) -> Result<StoreFileResult, String> {
+        let rel = crate::backend::validate_store_relative_path(path)?;
+        if let StoreFileAction::Write { ref data, .. } = action {
+            if data.len() > crate::backend::MAX_STORE_FILE_ACTION_BYTES {
+                return Err(format!(
+                    "store file_action write exceeds {} bytes limit (got {})",
+                    crate::backend::MAX_STORE_FILE_ACTION_BYTES,
+                    data.len()
+                ));
+            }
+        }
+        self.backend.file_action(&rel, action)
+    }
+    pub fn file_write(&self, path: &str, data: &[u8], overwrite: bool) -> Result<(bool, u64), String> {
+        match self.file_action(path, StoreFileAction::Write { data: data.to_vec(), overwrite })? {
+            StoreFileResult::Written { wrote, size_bytes } => Ok((wrote, size_bytes)),
+            other => Err(format!("unexpected file_write result: {other:?}")),
+        }
+    }
+    pub fn file_read(&self, path: &str) -> Result<Option<Vec<u8>>, String> {
+        match self.file_action(path, StoreFileAction::Read)? {
+            StoreFileResult::Bytes { data } => Ok(data),
+            other => Err(format!("unexpected file_read result: {other:?}")),
+        }
+    }
+    pub fn file_delete(&self, path: &str) -> Result<bool, String> {
+        match self.file_action(path, StoreFileAction::Delete)? {
+            StoreFileResult::Deleted { deleted } => Ok(deleted),
+            other => Err(format!("unexpected file_delete result: {other:?}")),
+        }
+    }
+    pub fn file_exists(&self, path: &str) -> Result<bool, String> {
+        match self.file_action(path, StoreFileAction::Exists)? {
+            StoreFileResult::Exists { exists } => Ok(exists),
+            other => Err(format!("unexpected file_exists result: {other:?}")),
+        }
+    }
+    pub fn delete_legacy_nodes(&self, tag: &str, id_prefix: &str) -> Result<(), String> {
+        let mut by_owner: std::collections::BTreeMap<String, Vec<CommitOp>> =
+            std::collections::BTreeMap::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for n in self
+            .node_query(NodeQuery {
+                tags: vec![tag.into()],
+                limit: Some(500),
+                ..Default::default()
+            })?
+            .into_iter()
+            .chain(
+                self.node_query(NodeQuery { limit: Some(500), ..Default::default() })?
+                    .into_iter()
+                    .filter(|n| n.id.starts_with(id_prefix)),
+            )
+        {
+            if seen.insert(n.id.clone()) {
+                let actor =
+                    if n.owner.trim().is_empty() || crate::backend::is_store_principal(&n.owner) {
+                    DEFAULT_HUMAN_PRINCIPAL.to_string()
+                } else {
+                    Caller::new(&n.owner).principal
+                };
+                by_owner
+                    .entry(actor.clone())
+                    .or_default()
+                    .push(CommitOp::DeleteNode { id: n.id, actor });
+            }
+        }
+        for (actor, ops) in by_owner {
+            self.commit_as(&Caller::raw(actor), &[], &ops).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+    pub fn table_list<R: StoreRecord>(&self) -> Result<Vec<R>, String> {
+        self.table_query(TableQuery::new())
+    }
+    pub fn table_list_versioned<R: StoreRecord>(&self) -> Result<Vec<VersionedRow<R>>, String> {
+        self.table_query_versioned(TableQuery::new())
+    }
+    pub fn table_filter<R: StoreRecord>(&self, filter: Filter) -> Result<Vec<R>, String> {
+        self.table_query(TableQuery::new().filter(filter))
+    }
+    pub fn table_put<R: StoreRecord>(
+        &self,
+        c: &Caller,
+        record: &R,
+        expected_version: Option<u64>,
+        silent: bool,
+    ) -> Result<VersionedRow<R>, String> {
+        self.ensure_record_table::<R>()?;
+        let actor = self.actor(c)?;
+        let caller = Caller::raw(actor.clone());
+        let pre = table_pre::<R>(record.primary_key_val(), expected_version)?;
+        let op = CommitOp::table_put(&actor, record, silent)?;
+        let row = first_of(self.c1(&caller, pre.as_slice(), op)?.table_rows, "table row")?.row;
+        decode_versioned::<R>(&row)
+    }
+    pub fn table_patch<R: StoreRecord>(
+        &self,
+        c: &Caller,
+        pk: impl Into<SqlVal>,
+        fields: BTreeMap<String, SqlVal>,
+        expected_version: Option<u64>,
+        silent: bool,
+    ) -> Result<VersionedRow<R>, String> {
+        self.ensure_record_table::<R>()?;
+        let (actor, pk) = (self.actor(c)?, pk.into());
+        let caller = Caller::raw(actor.clone());
+        let pre = table_pre::<R>(pk.clone(), expected_version)?;
+        let op = CommitOp::table_patch::<R>(&actor, pk, fields, silent);
+        let row = first_of(self.c1(&caller, pre.as_slice(), op)?.table_rows, "table row")?.row;
+        decode_versioned::<R>(&row)
+    }
+    pub fn table_touch<R: StoreRecord>(
+        &self,
+        c: &Caller,
+        pk: impl Into<SqlVal>,
+        col: &str,
+        expected_version: Option<u64>,
+        silent: bool,
+    ) -> Result<VersionedRow<R>, String> {
+        self.table_patch(
+            c,
+            pk,
+            BTreeMap::from([(col.to_owned(), self.now_ms().into())]),
+            expected_version,
+            silent,
+        )
+    }
+    pub fn table_merge_json<R: StoreRecord>(
+        &self,
+        c: &Caller,
+        pk: impl Into<SqlVal>,
+        col: &str,
+        patch: impl IntoIterator<Item = (String, Option<Value>)>,
+        silent: bool,
+    ) -> Result<VersionedRow<R>, String> {
+        self.ensure_record_table::<R>()?;
+        let pk = pk.into();
+        let cur = self.table_get_versioned::<R>(pk.clone())?.ok_or_else(|| {
+            format!("row '{}' in table '{}' does not exist", pk.display_key(), R::SCHEMA.name)
+        })?;
+        let expected = Some(cur.version);
+        let cols = cur.record.to_columns()?;
+        let cur_json = match cols.get(col) {
+            Some(SqlVal::Json(v)) => v.clone(),
+            Some(SqlVal::Null) | None => Value::Object(Default::default()),
+            other => return Err(format!("column '{col}' is not Json: {other:?}")),
+        };
+        let merged = merge_json_object(cur_json, patch);
+        self.table_patch::<R>(
+            c,
+            pk,
+            BTreeMap::from([(col.to_owned(), merged.into())]),
+            expected,
+            silent,
+        )
+    }
+    pub fn table_upsert_cas<R: StoreRecord>(
+        &self,
+        c: &Caller,
+        pk: impl Into<SqlVal>,
+        expected_version: Option<u64>,
+        silent: bool,
+        f: impl FnOnce(Option<R>) -> Result<R, String>,
+    ) -> Result<VersionedRow<R>, String> {
+        self.ensure_record_table::<R>()?;
+        let pk = pk.into();
+        let cur = self.table_get_versioned::<R>(pk.clone())?;
+        let ver = expected_version.or_else(|| cur.as_ref().map(|v| v.version));
+        let next = f(cur.map(|v| v.record))?;
+        self.table_put(c, &next, ver, silent)
+    }
+    pub fn table_delete<R: StoreRecord>(
+        &self,
+        c: &Caller,
+        pk: impl Into<SqlVal>,
+        expected_version: Option<u64>,
+        silent: bool,
+    ) -> Result<bool, String> {
+        self.ensure_record_table::<R>()?;
+        let (actor, pk) = (self.actor(c)?, pk.into());
+        let caller = Caller::raw(actor.clone());
+        let pre = table_pre::<R>(pk.clone(), expected_version)?;
+        let op = CommitOp::table_delete::<R>(&actor, pk, silent);
+        Ok(!self.c1(&caller, pre.as_slice(), op)?.deleted_rows.is_empty())
+    }
+    pub fn raw_table_get(
+        &self,
+        table: &str,
+        pk: impl Into<SqlVal>,
+    ) -> Result<Option<RowData>, String> {
+        match self.backend.read(StoreRead::TableGet { table: table.into(), pk: pk.into() }) {
+            Ok(StoreReadResult::TableRow(r)) => Ok(r),
+            Ok(_) => Err("unexpected result".into()),
+            Err(e) if e.contains("is not registered") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn raw_table_query(&self, table: &str, query: TableQuery) -> Result<Vec<RowData>, String> {
+        match self.backend.read(StoreRead::TableQuery { table: table.into(), query }) {
+            Ok(StoreReadResult::TableRows(rs)) => Ok(rs),
+            Ok(_) => Err("unexpected result".into()),
+            Err(e) if e.contains("is not registered") => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+    pub fn raw_table_merge_json(
+        &self,
+        c: &Caller,
+        table: &str,
+        pk: impl Into<SqlVal>,
+        col: &str,
+        patch: impl IntoIterator<Item = (String, Option<Value>)>,
+        silent: bool,
+    ) -> Result<RowData, String> {
+        let (actor, pk) = (self.actor(c)?.to_string(), pk.into());
+        let row = self.raw_table_get(table, pk.clone())?.ok_or_else(|| {
+            format!("row '{}' in table '{table}' does not exist", pk.display_key())
+        })?;
+        let is_text = matches!(row.columns.get(col), Some(SqlVal::Text(_)));
+        let merged = merge_json_object(row.get_json(col)?, patch);
+        let val = if is_text { SqlVal::Text(merged.to_string()) } else { SqlVal::Json(merged) };
+        let pre: Vec<Precondition> = row
+            .version
+            .map(|expected| Precondition::TableVersion {
+                table: table.into(),
+                pk: pk.clone(),
+                expected,
+            })
+            .into_iter()
+            .collect();
+        let caller = Caller::raw(actor.clone());
+        let op = CommitOp::TablePatch {
+            table: table.into(),
+            pk,
+            fields: BTreeMap::from([(col.to_owned(), val)]),
+            actor,
+            silent,
+        };
+        Ok(first_of(self.c1(&caller, &pre, op)?.table_rows, "table row")?.row)
+    }
+    pub fn raw_table_delete(
+        &self,
+        c: &Caller,
+        table: &str,
+        pk: impl Into<SqlVal>,
+        silent: bool,
+    ) -> Result<bool, String> {
+        let pk = pk.into();
+        if self.raw_table_get(table, pk.clone())?.is_none() {
+            return Ok(false);
+        }
+        let actor = self.actor(c)?;
+        let caller = Caller::raw(actor.clone());
+        let op = CommitOp::TableDelete { table: table.into(), pk, actor, silent };
+        Ok(!self.commit_as(&caller, &[], &[op])?.deleted_rows.is_empty())
+    }
+}
+
+/// Builds the `store://` emit route [`Func`] forwarding agent/rule emissions into `store`.
+///
+/// - `store://<target>` emits a `StoreEvent` with `target = <target>` (defaulting to
+///   `event.payload["target"]` or `"*"` when `<target>` is empty).
+/// - When `event.kind == "store.commit"` and `event.payload["ops"]` is an array of [`CommitOp`],
+///   commits those ops (plus optional `event.payload["preconditions"]`) atomically as `caller`.
+pub fn store_emit_func(store: Store, caller: Caller) -> Func {
+    Func::on("emit.store", std::iter::empty::<&str>(), move |input, _state| {
+        let store = store.clone();
+        let caller = caller.clone();
+        async move {
+            let route = input.name.trim().to_string();
+            let Some((scheme, raw_rest)) = route.split_once("://") else {
+                return Err(format!("invalid store:// target '{route}': missing '://'"));
+            };
+            if !scheme.eq_ignore_ascii_case("store") {
+                return Err(format!(
+                    "invalid store:// target '{route}': expected scheme 'store'"
+                ));
+            }
+            let ev = input.event;
+            let actor = canonical_caller_principal(&caller.principal)?;
+            let eff_caller = Caller::raw(actor.clone());
+            if ev.kind == "store.commit" {
+                if let Some(ops_val) = ev.payload.get("ops") {
+                    let ops: Vec<CommitOp> = serde_json::from_value(ops_val.clone())
+                        .map_err(|e| format!("invalid store.commit ops: {e}"))?;
+                    let pre: Vec<Precondition> = match ev.payload.get("preconditions") {
+                        Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                            .map_err(|e| format!("invalid store.commit preconditions: {e}"))?,
+                        _ => Vec::new(),
+                    };
+                    store
+                        .commit_async_as(&eff_caller, &pre, &ops)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    return Ok(Output::default());
+                }
+            }
+            let suffix = opt_trimmed(Some(raw_rest))
+                .or_else(|| {
+                    ev.payload.get("target").and_then(Value::as_str).and_then(|s| opt_trimmed(Some(s)))
+                })
+                .ok_or_else(|| format!("invalid store:// target '{route}': target must not be empty"))?;
+            let op = CommitOp::EmitEvent {
+                kind: ev.kind,
+                actor,
+                target: suffix,
+                payload: ev.payload,
+            };
+            store.commit_async_as(&eff_caller, &[], &[op]).await.map_err(|e| e.to_string())?;
+            Ok(Output::default())
+        }
+    })
+}
+
+/// First-class `core::Plugin` registration for [`Store`]: installs actor-scoped `StateFn` +
+/// `StatePutFn`, registers the `store://` emit sink, optionally registers `store_*` tools, and
+/// installs the push-woken [`StoreWatcher`] `Source` when configured.
+impl Plugin for Store {
+    fn name(&self) -> &str {
+        "store"
+    }
+
+    fn register(&self, ctx: &mut Context) -> Result<(), String> {
+        use impromptu_host::ContextTurnExt;
+        let actor_id = self
+            .plugin_opts
+            .actor_id
+            .clone()
+            .or_else(|| opt_trimmed(ctx.trusted().get("principal").and_then(Value::as_str)))
+            .unwrap_or_else(|| self.default_caller.principal.clone());
+        let actor_id = canonical_caller_principal(&actor_id)?;
+        let caller = Caller::raw(actor_id.clone());
+        if ctx.trusted().get("principal").is_none() {
+            ctx.set_trusted("principal", json!(actor_id));
+        }
+        ctx.set_state_io(self.scoped_state_fn(&actor_id), self.scoped_state_put_fn(&actor_id));
+        ctx.emit_handler("store", store_emit_func(self.clone(), caller.clone()));
+        {
+            use impromptu_host::{ContextContractExt, EntityScope, PluginContractMeta};
+            ctx.declare_plugin_contract(
+                PluginContractMeta::new("store_client", EntityScope::Agent)
+                    .kind(impromptu_host::plugin::PluginGroupKind::Adapter)
+                    .pinned(true)
+                    .binary("impromptu-store")
+                    .description("Agent-side Store client bridge registering the store:// emit router, Store tools, and store.event delivery.")
+                    .emit_schemes(&["store"])
+                    .lifecycle_emits(&["store.event"]),
+            );
+        }
+        if self.plugin_opts.enable_tools {
+            let slot = StoreSlot {
+                alias: crate::adapter::DEFAULT_STORE_ALIAS.to_string(),
+                store: self.clone(),
+                default_caller: caller,
+                primary: true,
+            };
+            StoreRouter::from_stores(vec![slot])?.register(ctx);
+        }
+        if let Some(ref wcfg) = self.plugin_opts.watcher {
+            StoreWatcher::new(self.clone(), wcfg.clone()).register_source(ctx);
+        }
+        Ok(())
+    }
+}
+fn merge_json_object(
+    cur: Value,
+    patch: impl IntoIterator<Item = (String, Option<Value>)>,
+) -> Value {
+    let mut obj = match cur {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    for (k, v) in patch {
+        match v {
+            Some(val) => {
+                obj.insert(k, val);
+            }
+            None => {
+                obj.remove(&k);
+            }
+        }
+    }
+    Value::Object(obj)
+}
+fn decode_versioned<R: StoreRecord>(row: &RowData) -> Result<VersionedRow<R>, String> {
+    Ok(VersionedRow {
+        record: R::from_row(row)?,
+        version: row.version.unwrap_or(0),
+        updated_at: row.updated_at.unwrap_or(0),
+    })
+}
+fn table_pre<R: StoreRecord>(
+    pk: SqlVal,
+    expected_version: Option<u64>,
+) -> Result<Option<Precondition>, String> {
+    let Some(expected) = expected_version else { return Ok(None) };
+    if !R::SCHEMA.versioned {
+        return Err(format!("table '{}' is not versioned", R::SCHEMA.name));
+    }
+    Ok(Some(Precondition::TableVersion { table: R::SCHEMA.name.into(), pk, expected }))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoreError {
+    BadRequest(String),
+    NotFound(String),
+    Internal(String),
+}
+impl StoreError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::BadRequest(m) | Self::NotFound(m) | Self::Internal(m) => m,
+        }
+    }
+}
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+impl std::error::Error for StoreError {}
+impl From<StoreError> for String {
+    fn from(e: StoreError) -> Self {
+        e.to_string()
+    }
+}
+
+pub fn human_caller() -> Caller {
+    Caller::new(DEFAULT_HUMAN_PRINCIPAL)
+}
+pub fn store_caller() -> Caller {
+    Caller::store()
+}
+pub fn validate_identifier(field: &str, raw: &str) -> Result<String, StoreError> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 64 {
+        let m = if t.is_empty() { "must not be empty" } else { "must be <= 64 characters" };
+        return Err(StoreError::BadRequest(format!("{field} {m}")));
+    }
+    t.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        .then(|| t.into())
+        .ok_or_else(|| StoreError::BadRequest(format!("{field} '{t}' must match [A-Za-z0-9_-]+")))
+}
+pub const DEFAULT_STORE_DB_NAME: &str = "store.db";
+
+/// RAII handle for a collision-free, owner-only (`0700` on Unix) temporary directory housing an
+/// auto-temp `store.db` and its sidecars (`-wal`, `-shm`, `.sock`, `.lock`, `.pid`, `.sock.token`),
+/// backed by [`tempfile::TempDir`] so dropping the last clone removes the entire directory.
+#[derive(Clone, Debug)]
+pub struct EphemeralStoreDir {
+    dir: Arc<tempfile::TempDir>,
+    db_path: PathBuf,
+}
+
+impl EphemeralStoreDir {
+    /// Allocates a unique temporary directory for an ephemeral `store.db`.
+    pub fn allocate() -> Result<Self, String> {
+        let dir = tempfile::Builder::new()
+            .prefix("impromptu-ephemeral-")
+            .tempdir()
+            .map_err(|e| format!("failed to create ephemeral store dir: {e}"))?;
+        let db_path = dir.path().join(DEFAULT_STORE_DB_NAME);
+        Ok(Self { dir: Arc::new(dir), db_path })
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+}
+
+/// Returns `true` when `raw` names the RAII-cleaned auto-temp SQLite ephemeral target (`":temp:"`).
+pub fn is_ephemeral_temp_target(raw: &str) -> bool {
+    raw.trim().eq_ignore_ascii_case(":temp:")
+}
+
+/// Fallback mode when opening a zero-setup [`Store`] without an explicit configured path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EphemeralStoreMode {
+    /// Zero-setup isolated in-process `:memory:` Store (default; zero filesystem or socket state).
+    #[default]
+    Memory,
+    /// Collision-free `0700` auto-temp `store.db` SQLite Store with RAII cleanup on drop.
+    TempSqlite,
+}
+
+/// Zero-setup ephemeral [`Store`] (in-process `:memory:` or RAII-cleaned auto-temp `store.db`).
+#[derive(Clone)]
+pub struct EphemeralStore {
+    store: Store,
+    temp_dir: Option<EphemeralStoreDir>,
+}
+
+impl EphemeralStore {
+    /// Opens an isolated zero-setup in-process `:memory:` [`Store`] (zero filesystem artifacts).
+    pub fn memory() -> Self {
+        Self {
+            store: crate::memory::in_memory_store(),
+            temp_dir: None,
+        }
+    }
+
+    /// Opens an isolated auto-temp `store.db` SQLite [`Store`] inside a unique `0700` directory
+    /// that cleans up all database, WAL, lock, and socket sidecars when dropped.
+    #[cfg(feature = "sqlite")]
+    pub fn temp_sqlite() -> Result<Self, String> {
+        let dir = EphemeralStoreDir::allocate()?;
+        let store = crate::sqlite::open_sqlite_store(dir.db_path())?;
+        Ok(Self { store, temp_dir: Some(dir) })
+    }
+
+    /// Opens a zero-setup ephemeral [`Store`] for an unconfigured run using `mode`.
+    pub fn open_mode(mode: EphemeralStoreMode) -> Result<Self, String> {
+        match mode {
+            EphemeralStoreMode::Memory => Ok(Self::memory()),
+            EphemeralStoreMode::TempSqlite => {
+                #[cfg(feature = "sqlite")]
+                {
+                    Self::temp_sqlite()
+                }
+                #[cfg(not(feature = "sqlite"))]
+                {
+                    Err("ephemeral temp SQLite store requires the `sqlite` feature".into())
+                }
+            }
+        }
+    }
+
+    /// Wraps an already-opened [`Store`] paired with an [`EphemeralStoreDir`] cleanup guard.
+    pub fn from_temp_dir(store: Store, dir: EphemeralStoreDir) -> Self {
+        Self { store, temp_dir: Some(dir) }
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    pub fn is_memory(&self) -> bool {
+        self.temp_dir.is_none()
+    }
+
+    pub fn db_path(&self) -> Option<&Path> {
+        self.temp_dir.as_ref().map(EphemeralStoreDir::db_path)
+    }
+
+    pub fn temp_dir(&self) -> Option<&EphemeralStoreDir> {
+        self.temp_dir.as_ref()
+    }
+
+    pub fn target(&self) -> String {
+        match self.db_path() {
+            Some(p) => p.to_string_lossy().into_owned(),
+            None => ":memory:".to_string(),
+        }
+    }
+}
+
+pub fn resolve_store_db_path(raw: Option<&str>) -> PathBuf {
+    raw.and_then(resolve_path).unwrap_or_else(|| state_dir().join(DEFAULT_STORE_DB_NAME))
+}
+pub fn query_recent_nodes(s: &Store) -> Result<Vec<Node>, String> {
+    s.node_query(NodeQuery { limit: Some(500), ..Default::default() })
+}
+pub fn next_numbered_id<'a>(prefix: &str, ids: impl IntoIterator<Item = &'a str>) -> String {
+    let (m, b) = ids.into_iter().fold((0usize, false), |(m, b), id| {
+        if id == prefix {
+            (m.max(1), true)
+        } else {
+            (m.max(id.strip_prefix(prefix).and_then(|r| r.parse().ok()).unwrap_or(0)), b)
+        }
+    });
+    format!("{prefix}{}", if m == 0 && !b { 1 } else { m + 1 })
+}
+pub fn commit_fresh_numbered_result(
+    store: &Store,
+    actor: Option<&str>,
+    prefix: &str,
+    nodes: &[Node],
+    mut build: impl FnMut(&str) -> Vec<CommitOp>,
+) -> Result<(String, CommitResult), String> {
+    let next = next_numbered_id(prefix, nodes.iter().map(|n| n.id.as_str()));
+    let mut seq = next.strip_prefix(prefix).and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
+    loop {
+        let id = format!("{prefix}{seq}");
+        let pre = [Precondition::NodeVersion { id: id.clone(), expected: 0 }];
+        let ops = build(&id);
+        let outcome = match actor {
+            Some(a) => store.commit_as(&Caller::new(a), &pre, &ops),
+            None => store.commit(&pre, &ops),
+        };
+        match outcome {
+            Ok(res) => return Ok((id, res)),
+            Err(CommitError::PreconditionFailed(_)) if seq < 10_000 => seq += 1,
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+}
+
+pub fn commit_fresh_numbered(
+    store: &Store,
+    prefix: &str,
+    nodes: &[Node],
+    build: impl FnMut(&str) -> Vec<CommitOp>,
+) -> Result<(String, u64), String> {
+    let (id, res) = commit_fresh_numbered_result(store, None, prefix, nodes, build)?;
+    Ok((id, res.events.last().map_or(0, |e| e.seq)))
+}
+
+/// Stateless null-sink [`StoreBackend`] for `--store noop` and schema-only tool inspection.
+#[derive(Clone)]
+pub struct NoopBackend {
+    hub: Arc<PublishHub>,
+    clock: ClockFn,
+}
+
+impl Default for NoopBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NoopBackend {
+    pub fn new() -> Self {
+        Self {
+            hub: Arc::new(PublishHub::default()),
+            clock: Arc::new(epoch_now_ms),
+        }
+    }
+    pub fn with_clock(mut self, clock: ClockFn) -> Self {
+        self.clock = clock;
+        self
+    }
+}
+
+impl StoreBackend for NoopBackend {
+    fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+        schema.validate()
+    }
+
+    fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+        spec.validate()
+    }
+
+    fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
+        validate_commit_inputs(pre, ops)?;
+        Ok(CommitResult::default())
+    }
+
+    fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+        use StoreReadResult as R;
+        Ok(match req {
+            StoreRead::Node { id } => {
+                validate_id("node id", &id)?;
+                R::Node(None)
+            }
+            StoreRead::Nodes { .. } => R::Nodes(Vec::new()),
+            StoreRead::TagCounts { .. } => R::TagCounts(Vec::new()),
+            StoreRead::NodeTagEntries { .. } => R::NodeTagEntries(Vec::new()),
+            StoreRead::Edges { .. } => R::Edges(Vec::new()),
+            StoreRead::EventsSince { .. } => R::Events(Vec::new()),
+            StoreRead::HeadSeq => R::HeadSeq(0),
+            StoreRead::TableGet { .. } => R::TableRow(None),
+            StoreRead::TableQuery { .. } => R::TableRows(Vec::new()),
+            StoreRead::AfterCursor => R::AfterCursor(0),
+        })
+    }
+
+    fn try_read_table(
+        &self,
+        schema: &TableSchema,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        schema.validate()?;
+        let req_table = match &req {
+            StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. } => table,
+            _ => return Err("try_read_table only supports TableGet and TableQuery".into()),
+        };
+        if req_table != schema.name {
+            return Err(format!(
+                "table mismatch: expected '{}', got '{req_table}'",
+                schema.name
+            ));
+        }
+        Ok(None)
+    }
+
+    fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+        self.hub.subscribe(handles, false)
+    }
+
+    fn subscribe_all(&self) -> StoreSubscription {
+        self.hub.subscribe(&[], true)
+    }
+
+    fn now_ms(&self) -> i64 {
+        (self.clock)()
+    }
+}

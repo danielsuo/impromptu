@@ -1,0 +1,645 @@
+#!/usr/bin/env bash
+# Hermetic automated positive & negative tests for verifiers/pre_push_audit.sh.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AUDIT_SH="${SCRIPT_DIR}/pre_push_audit.sh"
+REAL_HOME="${HOME:-}"
+export RUSTUP_HOME="${RUSTUP_HOME:-${REAL_HOME}/.rustup}"
+export CARGO_HOME="${CARGO_HOME:-${REAL_HOME}/.cargo}"
+
+if [[ ! -x "${AUDIT_SH}" ]]; then
+  echo "  ✗ pre_push_audit.sh is missing or not executable: ${AUDIT_SH}" >&2
+  exit 1
+fi
+
+TMP_BASE="${SWARM_TMP_ROOT:-${TEST_TMPDIR:-${TMPDIR:-/tmp}}}"
+mkdir -p "${TMP_BASE}"
+TMP_ROOT="$(mktemp -d "${TMP_BASE}/pre_push_audit_test.XXXXXX")"
+trap 'rm -rf "${TMP_ROOT}"' EXIT
+
+if ! command -v git >/dev/null 2>&1; then
+  mkdir -p "${TMP_ROOT}/bin"
+  cat > "${TMP_ROOT}/bin/git" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+dir="."
+if [[ "${1:-}" == "-C" ]]; then
+  dir="$2"
+  shift 2
+fi
+cmd="${1:-}"
+shift || true
+case "${cmd}" in
+  init)
+    mkdir -p "${dir}/.git"
+    ;;
+  config|add|commit)
+    ;;
+  rev-parse)
+    if [[ "${1:-}" == "--show-toplevel" ]]; then
+      if [[ -e "${PWD}/.git" ]]; then
+        pwd
+        exit 0
+      fi
+      exit 128
+    fi
+    ;;
+  ls-files)
+    # Emulate `git ls-files -z -co --exclude-standard` for hermetic sandboxes without git.
+    (
+      cd "${dir}"
+      ignores=()
+      if [[ -f ".gitignore" ]]; then
+        while IFS= read -r line; do
+          line="${line%/}"
+          [[ -n "${line}" ]] && ignores+=("${line}")
+        done < ".gitignore"
+      fi
+      find . -path './.git' -prune -o -type f -print0 | while IFS= read -r -d '' f; do
+        rel="${f#./}"
+        skip=0
+        for ig in "${ignores[@]+${ignores[@]}}"; do
+          if [[ "${rel}" == "${ig}" || "${rel}" == "${ig}/"* ]]; then
+            skip=1
+            break
+          fi
+        done
+        [[ "${skip}" -eq 0 ]] && printf '%s\0' "${rel}"
+      done
+    )
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+  chmod +x "${TMP_ROOT}/bin/git"
+  export PATH="${TMP_ROOT}/bin:${PATH}"
+fi
+
+PASS_COUNT=0
+assert_pass() {
+  local desc="$1"
+  shift
+  local out=""
+  if ! out="$("$@" 2>&1)"; then
+    echo "  ✗ FAIL (expected pass): ${desc}" >&2
+    echo "${out}" | sed 's/^/    /' >&2
+    exit 1
+  fi
+  echo "  ✓ PASS: ${desc}"
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+
+assert_fail_contains() {
+  local desc="$1"
+  local expected="$2"
+  shift 2
+  local out=""
+  local rc=0
+  out="$("$@" 2>&1)" || rc=$?
+  if [[ "${rc}" -eq 0 ]]; then
+    echo "  ✗ FAIL (expected non-zero exit): ${desc}" >&2
+    echo "${out}" | sed 's/^/    /' >&2
+    exit 1
+  fi
+  if [[ -n "${expected}" ]] && ! echo "${out}" | grep -qF -- "${expected}"; then
+    echo "  ✗ FAIL (missing expected text '${expected}'): ${desc}" >&2
+    echo "${out}" | sed 's/^/    /' >&2
+    exit 1
+  fi
+  echo "  ✓ PASS (caught): ${desc}"
+  PASS_COUNT=$((PASS_COUNT + 1))
+}
+
+init_clean_git_repo() {
+  local dir="$1"
+  mkdir -p "${dir}/src" "${dir}/verifiers"
+  cp "${AUDIT_SH}" "${dir}/verifiers/pre_push_audit.sh"
+  chmod +x "${dir}/verifiers/pre_push_audit.sh"
+  printf '# Clean OSS Repo\n' > "${dir}/README.md"
+  printf 'pub fn ok() -> i32 { 1 }\n' > "${dir}/src/lib.rs"
+  git -C "${dir}" init -q
+  git -C "${dir}" config user.email "test@example.com"
+  git -C "${dir}" config user.name "Test User"
+  git -C "${dir}" add .
+  git -C "${dir}" commit -q -m "initial"
+}
+
+echo "=== [test_pre_push_audit] Running automated tests ==="
+
+# 1. Clean git repo passes, prints exact count, and never installs .git/hooks/pre-push.
+REPO_OK="${TMP_ROOT}/repo_ok"
+init_clean_git_repo "${REPO_OK}"
+OUT_OK="$(HOME="${TMP_ROOT}/empty_home" "${REPO_OK}/verifiers/pre_push_audit.sh" --root "${REPO_OK}" --skip-tests)"
+echo "${OUT_OK}" | grep -qF "Scanned 3 file(s)"
+if [[ -e "${REPO_OK}/.git/hooks/pre-push" ]]; then
+  echo "  ✗ FAIL: pre_push_audit.sh installed a git hook!" >&2
+  exit 1
+fi
+echo "  ✓ PASS: clean git repo (3 files) and zero .git/hooks/pre-push installed"
+PASS_COUNT=$((PASS_COUNT + 1))
+
+# 2. Dynamic discovery of a brand-new untracked subdir + clean file increments exact count.
+mkdir -p "${REPO_OK}/new_feature/sub"
+printf 'pub fn added() -> bool { true }\n' > "${REPO_OK}/new_feature/sub/mod.rs"
+OUT_ADDED="$(HOME="${TMP_ROOT}/empty_home" "${REPO_OK}/verifiers/pre_push_audit.sh" --root "${REPO_OK}" --skip-tests)"
+echo "${OUT_ADDED}" | grep -qF "Scanned 4 file(s)"
+echo "  ✓ PASS: dynamic discovery incremented count to 4 file(s) for untracked subdir"
+PASS_COUNT=$((PASS_COUNT + 1))
+
+# 3. Negative content checks in dynamically discovered newly added subdirectories/files.
+# Construct leak payloads dynamically so this test file itself remains 100% OSS-clean.
+INT_CORP_HOST="app.$(printf '%s.%s.com' 'corp' 'goo''gle')"
+INT_GPLEX_HOST="dash.$(printf '%s.com' 'google''plex')"
+PAYLOADS=(
+  "monorepo-depot|$(printf '//%s/project/foo.rs' 'de''pot')"
+  "monorepo-proto|$(printf '//%s/team/foo:bar' 'proto''types')"
+  "monorepo-exp|$(printf '//%s/team/bar' 'experi''mental')"
+  "monorepo-3p|$(printf '//%s/rust/serde' 'third_''party')"
+  "home-workstation|$(printf '/usr/local/%s/home/dev/bin' 'goo''gle')"
+  "home-macos|$(printf '/%s/alice/work/key' 'Us''ers')"
+  "home-linux|$(printf '/%s/alice/work/key' 'ho''me')"
+  "domain-corp|https://${INT_CORP_HOST}/api"
+  "domain-gplex|https://${INT_GPLEX_HOST}/ui"
+  "secret-pem|$(printf '%s%s' '-----BEGIN RSA ' 'PRIVATE KEY-----')"
+  "secret-gh|$(printf 'ghp_%s' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789')"
+  "secret-aiza|$(printf 'AIza%s' 'SyA1234567890abcdefghijklmnopqrstuv')"
+  "secret-akia|$(printf 'AKIA%s' 'IOSFODNN7EXAMPLE')"
+  "secret-sk|$(printf 'sk-proj-%s' 'AbCdEfGhIjKlMnOpQrStUvWxYz0123456789')"
+  "secret-bearer|$(printf 'Authorization: Bearer %s' 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_abcdef')"
+)
+
+for entry in "${PAYLOADS[@]}"; do
+  label="${entry%%|*}"
+  payload="${entry#*|}"
+  repo_neg="${TMP_ROOT}/neg_${label}"
+  init_clean_git_repo "${repo_neg}"
+  mkdir -p "${repo_neg}/brand_new_dir/nested"
+  printf '%s\n' "${payload}" > "${repo_neg}/brand_new_dir/nested/leak.txt"
+  assert_fail_contains \
+    "dynamic discovery catches ${label} in new untracked subdir" \
+    "brand_new_dir/nested/leak.txt" \
+    env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${repo_neg}" --skip-tests
+done
+
+# 4. Forbidden repo/build/VCS artifacts in git mode (including gitignored internal dirs).
+FORBIDDEN_FILES=(
+  "BUILD"
+  "nested/BUILD.bazel"
+  "METADATA"
+  "impromptu.blueprint"
+  "nested/sub.blueprint"
+  "nested/OWNERS"
+  "$(printf '%s.%s.%s' 'co''py' 'ba''ra' 'sky')"
+  "$(printf '%s/internal.rs' 'goo''gle')"
+)
+
+for rel in "${FORBIDDEN_FILES[@]}"; do
+  safe_name="$(echo "${rel}" | tr '/.' '__')"
+  repo_art="${TMP_ROOT}/art_${safe_name}"
+  init_clean_git_repo "${repo_art}"
+  mkdir -p "${repo_art}/$(dirname "${rel}")"
+  printf '# artifact\n' > "${repo_art}/${rel}"
+  assert_fail_contains \
+    "git mode rejects forbidden artifact ${rel}" \
+    "${rel}" \
+    env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${repo_art}" --skip-tests
+done
+
+REPO_VCS="${TMP_ROOT}/art_vcs_ignored"
+init_clean_git_repo "${REPO_VCS}"
+VCS_DIR=".c""itc"
+mkdir -p "${REPO_VCS}/${VCS_DIR}"
+printf 'state\n' > "${REPO_VCS}/${VCS_DIR}/manifest.pb"
+printf '%s/\n' "${VCS_DIR}" > "${REPO_VCS}/.gitignore"
+assert_fail_contains \
+  "git mode rejects gitignored VCS state directory" \
+  "Forbidden VCS state directory" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${REPO_VCS}" --skip-tests
+
+# 5. Non-git directory fallback walk excludes target/ and catches leaks in new subdirs.
+NONGIT_DIR="${TMP_ROOT}/nongit"
+mkdir -p "${NONGIT_DIR}/src" "${NONGIT_DIR}/target/debug"
+printf 'pub fn clean() {}\n' > "${NONGIT_DIR}/src/lib.rs"
+printf '// %s/ignored\n' 'de''pot' > "${NONGIT_DIR}/target/debug/junk.txt"
+OUT_NONGIT="$(HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${NONGIT_DIR}" --skip-tests)"
+echo "${OUT_NONGIT}" | grep -qF "Scanned 1 file(s)"
+echo "  ✓ PASS: non-git tree walk excludes target/ and scans 1 file"
+PASS_COUNT=$((PASS_COUNT + 1))
+
+mkdir -p "${NONGIT_DIR}/added_pkg"
+printf 'let p = "%s";\n' "$(printf '//%s/foo' 'de''pot')" > "${NONGIT_DIR}/added_pkg/leak.rs"
+assert_fail_contains \
+  "non-git tree walk catches leak in newly added directory" \
+  "added_pkg/leak.rs" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${NONGIT_DIR}" --skip-tests
+
+# 6. Monorepo layout mode skips BUILD & internal dir while scanning OSS files and delegating.
+MONO_DIR="${TMP_ROOT}/monorepo"
+INT_SUB="goo""gle"
+mkdir -p "${MONO_DIR}/${INT_SUB}" "${MONO_DIR}/imp/src" "${MONO_DIR}/new_oss_dir"
+printf 'rust_library(name = "impromptu")\n' > "${MONO_DIR}/BUILD"
+printf 'blueprint_file = { owned = "//%s/foo" };\n' 'de''pot' > "${MONO_DIR}/project.blueprint"
+printf 'rust_library(name = "internal")\n' > "${MONO_DIR}/${INT_SUB}/BUILD"
+printf '// internal\n' > "${MONO_DIR}/${INT_SUB}/internal.rs"
+mkdir -p "${MONO_DIR}/core/src"
+printf 'pub fn oss() {}\n' > "${MONO_DIR}/core/src/lib.rs"
+printf 'pub fn clean_new() {}\n' > "${MONO_DIR}/new_oss_dir/mod.rs"
+
+MOCK_HOME="${TMP_ROOT}/mock_home"
+mkdir -p "${MOCK_HOME}/.config/impromptu/verifiers"
+MARKER_FILE="${TMP_ROOT}/oss_delegated.txt"
+cat > "${MOCK_HOME}/.config/impromptu/verifiers/oss_export_check.sh" <<EOF
+#!/usr/bin/env bash
+echo "\$*" > "${MARKER_FILE}"
+exit 0
+EOF
+chmod +x "${MOCK_HOME}/.config/impromptu/verifiers/oss_export_check.sh"
+
+assert_fail_contains \
+  "monorepo mode fails closed when internal oss_denylist.txt is missing" \
+  "oss_denylist.txt" \
+  env HOME="${MOCK_HOME}" "${AUDIT_SH}" --root "${MONO_DIR}" --skip-tests
+
+mkdir -p "${MONO_DIR}/${INT_SUB}/verifiers"
+printf '# synthetic test denylist\nzxq-secret-codename\n' > "${MONO_DIR}/${INT_SUB}/verifiers/oss_denylist.txt"
+
+assert_pass \
+  "monorepo mode allows BUILD + internal dir, scans new OSS dir, and delegates" \
+  env HOME="${MOCK_HOME}" "${AUDIT_SH}" --root "${MONO_DIR}" --skip-tests
+if [[ ! -f "${MARKER_FILE}" ]]; then
+  echo "  ✗ FAIL: monorepo mode did not invoke oss_export_check.sh" >&2
+  exit 1
+fi
+echo "  ✓ PASS: monorepo mode invoked oss_export_check.sh ($(cat "${MARKER_FILE}"))"
+PASS_COUNT=$((PASS_COUNT + 1))
+
+printf 'const BAD: &str = "%s";\n' "$(printf '//%s/foo' 'proto''types')" > "${MONO_DIR}/new_oss_dir/leak.rs"
+assert_fail_contains \
+  "monorepo mode still catches leaks in new OSS subdirs" \
+  "new_oss_dir/leak.rs" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${MONO_DIR}" --skip-tests
+
+# 7. Cargo workspace integration (if cargo is installed).
+if command -v cargo >/dev/null 2>&1; then
+  CARGO_REPO="${TMP_ROOT}/cargo_repo"
+  init_clean_git_repo "${CARGO_REPO}"
+  cat > "${CARGO_REPO}/Cargo.toml" <<'EOF'
+[package]
+name = "audit_smoke"
+version = "0.1.0"
+edition = "2021"
+EOF
+  cat > "${CARGO_REPO}/src/lib.rs" <<'EOF'
+pub fn add(a: i32, b: i32) -> i32 { a + b }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn works() { assert_eq!(super::add(2, 2), 4); }
+}
+EOF
+  export CARGO_TARGET_DIR="${TMP_ROOT}/cargo_target"
+  assert_pass \
+    "cargo test --workspace passes on clean Cargo repo" \
+    env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${CARGO_REPO}"
+
+  cat > "${CARGO_REPO}/src/lib.rs" <<'EOF'
+pub fn add(a: i32, b: i32) -> i32 { a + b }
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn fails() { assert_eq!(super::add(2, 2), 5); }
+}
+EOF
+  assert_fail_contains \
+    "failing cargo test fails pre_push_audit.sh" \
+    "fails" \
+    env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${CARGO_REPO}"
+  assert_pass \
+    "--skip-tests skips failing cargo test for fast static audit" \
+    env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${CARGO_REPO}" --skip-tests
+
+  if cargo clippy --version >/dev/null 2>&1; then
+    cat > "${CARGO_REPO}/src/lib.rs" <<'EOF'
+pub fn add(a: i32, b: i32) -> i32 {
+    let unused_val = 1;
+    let _ = unused_val;
+    if a == a { a + b } else { 0 }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn works() { assert_eq!(super::add(2, 2), 4); }
+}
+EOF
+    assert_fail_contains \
+      "clippy -D warnings catches bug in pre_push_audit.sh" \
+      "eq_op" \
+      env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${CARGO_REPO}"
+    assert_pass \
+      "--skip-clippy bypasses clippy while keeping cargo test active" \
+      env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${CARGO_REPO}" --skip-clippy
+  fi
+else
+  echo "  ~ SKIP: cargo not in PATH inside sandbox; cargo test integration skipped"
+fi
+
+# 8. Self-audit both scripts (dereferenced copy works even inside hermetic symlink runfiles)
+# and, when running in a full checkout, audit the real parent repository too.
+SELF_DIR="${TMP_ROOT}/self_audit/verifiers"
+mkdir -p "${SELF_DIR}"
+cp -L "${AUDIT_SH}" "${SELF_DIR}/pre_push_audit.sh"
+cp -L "${BASH_SOURCE[0]}" "${SELF_DIR}/test_pre_push_audit.sh"
+chmod +x "${SELF_DIR}/pre_push_audit.sh" "${SELF_DIR}/test_pre_push_audit.sh"
+assert_pass \
+  "pre_push_audit.sh passes on clean copy of verifiers/ (0 self-leaks)" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${TMP_ROOT}/self_audit" --skip-tests
+
+REAL_IMP_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+if [[ -f "${REAL_IMP_ROOT}/core/src/lib.rs" && ! -L "${REAL_IMP_ROOT}/core/src/lib.rs" ]]; then
+  assert_pass \
+    "pre_push_audit.sh passes on real parent directory (${REAL_IMP_ROOT})" \
+    env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${REAL_IMP_ROOT}" --allow-monorepo-layout --skip-tests
+fi
+
+# 9. Architectural invariant checks for `Agent = core + plugins`, thin `imp`, and `core` trims.
+ARCH_OK="${TMP_ROOT}/arch_ok"
+init_clean_git_repo "${ARCH_OK}"
+mkdir -p "${ARCH_OK}/imp/src" "${ARCH_OK}/core/src" "${ARCH_OK}/imp/src/bin"
+printf 'pub fn wire() {}\n' > "${ARCH_OK}/imp/src/lib.rs"
+printf 'pub struct Context;\n' > "${ARCH_OK}/core/src/lib.rs"
+printf 'fn main() {}\n' > "${ARCH_OK}/imp/src/bin/imp.rs"
+assert_pass \
+  "clean imp/src + core/src + imp/src passes architectural invariants" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${ARCH_OK}" --skip-tests
+
+ARCH_BAD_AGENT_IMPL="${TMP_ROOT}/arch_bad_agent_impl"
+init_clean_git_repo "${ARCH_BAD_AGENT_IMPL}"
+mkdir -p "${ARCH_BAD_AGENT_IMPL}/imp/src" "${ARCH_BAD_AGENT_IMPL}/core/src"
+printf 'struct Foo; impl Model for Foo {}\n' > "${ARCH_BAD_AGENT_IMPL}/imp/src/lib.rs"
+printf 'pub struct Context;\n' > "${ARCH_BAD_AGENT_IMPL}/core/src/lib.rs"
+assert_fail_contains \
+  "pre_push_audit.sh rejects impl Model in imp/src/lib.rs" \
+  "Agent = core + plugins" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${ARCH_BAD_AGENT_IMPL}" --skip-tests
+
+ARCH_BAD_AGENT_HOOK="${TMP_ROOT}/arch_bad_agent_hook"
+init_clean_git_repo "${ARCH_BAD_AGENT_HOOK}"
+mkdir -p "${ARCH_BAD_AGENT_HOOK}/imp/src" "${ARCH_BAD_AGENT_HOOK}/core/src"
+printf 'fn f(ctx: &mut Ctx) { ctx.observe("x", ["*"], |_, _| async { Ok(()) }); }\n' > "${ARCH_BAD_AGENT_HOOK}/imp/src/lib.rs"
+printf 'pub struct Context;\n' > "${ARCH_BAD_AGENT_HOOK}/core/src/lib.rs"
+assert_fail_contains \
+  "pre_push_audit.sh rejects ctx.observe in imp/src/lib.rs" \
+  "Agent = core + plugins" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${ARCH_BAD_AGENT_HOOK}" --skip-tests
+
+ARCH_BAD_IMP="${TMP_ROOT}/arch_bad_imp"
+init_clean_git_repo "${ARCH_BAD_IMP}"
+mkdir -p "${ARCH_BAD_IMP}/imp/src" "${ARCH_BAD_IMP}/core/src"
+printf 'pub fn wire() {}\n' > "${ARCH_BAD_IMP}/imp/src/lib.rs"
+printf 'pub struct NoopModel;\n' > "${ARCH_BAD_IMP}/core/src/lib.rs"
+assert_fail_contains \
+  "pre_push_audit.sh rejects trimmed symbols in core/src" \
+  "core trims" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${ARCH_BAD_IMP}" --skip-tests
+
+# 10. Frontend TypeScript-only invariant checks (zero raw .js exemptions).
+FE_OK="${TMP_ROOT}/fe_ok"
+init_clean_git_repo "${FE_OK}"
+mkdir -p "${FE_OK}/ui/assets/dist" "${FE_OK}/plugins/skills/assets/dist"
+printf 'console.log("ok");\n' > "${FE_OK}/ui/assets/runtime.ts"
+printf '// Code generated by tsc from ui/assets/runtime.ts. DO NOT EDIT.\nconsole.log("ok");\n' > "${FE_OK}/ui/assets/dist/runtime.js"
+printf 'console.log("ok");\n' > "${FE_OK}/ui/assets/tags_widget.ts"
+printf '// Code generated by tsc from ui/assets/tags_widget.ts. DO NOT EDIT.\nconsole.log("ok");\n' > "${FE_OK}/ui/assets/dist/tags_widget.js"
+printf 'console.log("ok");\n' > "${FE_OK}/plugins/skills/assets/widget.ts"
+printf '// Code generated by tsc from plugins/skills/assets/widget.ts. DO NOT EDIT.\nconsole.log("ok");\n' > "${FE_OK}/plugins/skills/assets/dist/widget.js"
+printf 'console.log("ok");\n' > "${FE_OK}/ui/assets/agent_manager.ts"
+printf '// Code generated by tsc from ui/assets/agent_manager.ts. DO NOT EDIT.\nconsole.log("ok");\n' > "${FE_OK}/ui/assets/dist/agent_manager.js"
+assert_pass \
+  "TypeScript sources + dist/ generated JS pass frontend TS check (zero exemptions)" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${FE_OK}" --skip-tests
+
+FE_BAD_AGENT="${TMP_ROOT}/fe_bad_agent"
+init_clean_git_repo "${FE_BAD_AGENT}"
+mkdir -p "${FE_BAD_AGENT}/ui/assets"
+printf '(() => {})();\n' > "${FE_BAD_AGENT}/ui/assets/agent_manager.js"
+assert_fail_contains \
+  "pre_push_audit.sh rejects raw .js in ui/assets/ (zero exemptions)" \
+  "ui/assets/agent_manager.js" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${FE_BAD_AGENT}" --skip-tests
+
+FE_BAD_UI="${TMP_ROOT}/fe_bad_ui"
+init_clean_git_repo "${FE_BAD_UI}"
+mkdir -p "${FE_BAD_UI}/ui/assets"
+printf 'console.log("raw js");\n' > "${FE_BAD_UI}/ui/assets/raw.js"
+assert_fail_contains \
+  "pre_push_audit.sh rejects raw .js in ui/" \
+  "ui/assets/raw.js" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${FE_BAD_UI}" --skip-tests
+
+FE_BAD_PLUGIN="${TMP_ROOT}/fe_bad_plugin"
+init_clean_git_repo "${FE_BAD_PLUGIN}"
+mkdir -p "${FE_BAD_PLUGIN}/plugins/skills/assets"
+printf 'console.log("raw js");\n' > "${FE_BAD_PLUGIN}/plugins/skills/assets/widget.js"
+assert_fail_contains \
+  "pre_push_audit.sh rejects raw .js in plugins/*/assets/" \
+  "plugins/skills/assets/widget.js" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${FE_BAD_PLUGIN}" --skip-tests
+
+# 11. Cargo target-dir isolation across distinct workspaces and OSS export delegation.
+CARGO_ENV_SRC="${SCRIPT_DIR}/_cargo_env.sh"
+if [[ -f "${CARGO_ENV_SRC}" ]]; then
+  SHARED_HOME="${TMP_ROOT}/cargo_home"
+  mkdir -p "${SHARED_HOME}/.cargo" "${SHARED_HOME}/.config/impromptu/verifiers" "${TMP_ROOT}/stub_bin"
+  cat > "${SHARED_HOME}/.cargo/config.toml" <<EOF
+[build]
+target-dir = "${TMP_ROOT}/shared_cargo_target"
+EOF
+  cat > "${TMP_ROOT}/stub_bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${CARGO_TARGET_DIR:-UNSET}" >> "${STUB_CARGO_LOG:?}"
+exit 0
+EOF
+  chmod +x "${TMP_ROOT}/stub_bin/cargo"
+  cat > "${SHARED_HOME}/.config/impromptu/verifiers/oss_export_check.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "${CARGO_TARGET_DIR:-UNSET}" >> "${STUB_OSS_LOG:?}"
+exit 0
+EOF
+  chmod +x "${SHARED_HOME}/.config/impromptu/verifiers/oss_export_check.sh"
+
+  setup_cargo_monorepo_fixture() {
+    local dir="$1"
+    local int_sub="goo""gle"
+    local export_cfg="copy"".bara.sky"
+    mkdir -p "${dir}/verifiers" "${dir}/${int_sub}/verifiers"
+    cp "${AUDIT_SH}" "${dir}/verifiers/pre_push_audit.sh"
+    chmod +x "${dir}/verifiers/pre_push_audit.sh"
+    cp "${CARGO_ENV_SRC}" "${dir}/verifiers/_cargo_env.sh"
+    printf '# Clean\n' > "${dir}/README.md"
+    printf '[workspace]\n' > "${dir}/Cargo.toml"
+    printf '# build\n' > "${dir}/BUILD"
+    printf '# internal build\n' > "${dir}/${int_sub}/BUILD"
+    printf 'zxq-secret-codename\n' > "${dir}/${int_sub}/verifiers/oss_denylist.txt"
+    printf '# export cfg\n' > "${dir}/${export_cfg}"
+  }
+
+  REPO_CARGO_A="${TMP_ROOT}/cargo_ws_a"
+  REPO_CARGO_B="${TMP_ROOT}/cargo_ws_b"
+  setup_cargo_monorepo_fixture "${REPO_CARGO_A}"
+  setup_cargo_monorepo_fixture "${REPO_CARGO_B}"
+  STUB_LOG="${TMP_ROOT}/stub_cargo.log"
+  OSS_LOG="${TMP_ROOT}/stub_oss.log"
+  rm -f "${STUB_LOG}" "${OSS_LOG}"
+
+  assert_pass \
+    "pre_push_audit.sh isolates CARGO_TARGET_DIR for workspace A" \
+    env -u CARGO_TARGET_DIR HOME="${SHARED_HOME}" CARGO_HOME="${SHARED_HOME}/.cargo" \
+      STUB_CARGO_LOG="${STUB_LOG}" STUB_OSS_LOG="${OSS_LOG}" \
+      PATH="${TMP_ROOT}/stub_bin:${PATH}" \
+      "${REPO_CARGO_A}/verifiers/pre_push_audit.sh" --root "${REPO_CARGO_A}" --skip-clippy
+  assert_pass \
+    "pre_push_audit.sh isolates CARGO_TARGET_DIR for workspace B" \
+    env -u CARGO_TARGET_DIR HOME="${SHARED_HOME}" CARGO_HOME="${SHARED_HOME}/.cargo" \
+      STUB_CARGO_LOG="${STUB_LOG}" STUB_OSS_LOG="${OSS_LOG}" \
+      PATH="${TMP_ROOT}/stub_bin:${PATH}" \
+      "${REPO_CARGO_B}/verifiers/pre_push_audit.sh" --root "${REPO_CARGO_B}" --skip-clippy
+
+  TD_A="$(sed -n '1p' "${STUB_LOG}")"
+  TD_B="$(sed -n '2p' "${STUB_LOG}")"
+  OSS_A="$(sed -n '1p' "${OSS_LOG}")"
+  OSS_B="$(sed -n '2p' "${OSS_LOG}")"
+  if [[ "${TD_A}" != "${TMP_ROOT}/shared_cargo_target/ws-"* || "${TD_B}" != "${TMP_ROOT}/shared_cargo_target/ws-"* || "${TD_A}" == "${TD_B}" ]]; then
+    echo "  ✗ FAIL: expected distinct ws-* CARGO_TARGET_DIR values, got A='${TD_A}' B='${TD_B}'" >&2
+    exit 1
+  fi
+  if [[ "${OSS_A}" != "${TD_A}-oss" || "${OSS_B}" != "${TD_B}-oss" || "${OSS_A}" == "${OSS_B}" ]]; then
+    echo "  ✗ FAIL: expected isolated *-oss CARGO_TARGET_DIR for oss_export_check.sh, got A='${OSS_A}' B='${OSS_B}'" >&2
+    exit 1
+  fi
+  echo "  ✓ PASS: pre_push_audit.sh isolates CARGO_TARGET_DIR per workspace (A=${TD_A##*/}, B=${TD_B##*/}) and for oss_export_check.sh"
+  PASS_COUNT=$((PASS_COUNT + 1))
+fi
+
+# 12. G1-OSS: internal-symbol leaks in TODO.md & OSS tests + .github/workflows/release.yml path checks.
+G1_TODO_LEAK="${TMP_ROOT}/g1_todo_leak"
+init_clean_git_repo "${G1_TODO_LEAK}"
+printf '# Roadmap\n- Track %s%s/foo\n' "goo" "gle3" > "${G1_TODO_LEAK}/TODO.md"
+assert_fail_contains \
+  "pre_push_audit.sh catches internal-symbol leak in TODO.md" \
+  "TODO.md:2" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${G1_TODO_LEAK}" --skip-tests
+
+G1_TEST_LEAK="${TMP_ROOT}/g1_test_leak"
+init_clean_git_repo "${G1_TEST_LEAK}"
+mkdir -p "${G1_TEST_LEAK}/core/tests"
+printf '// regression from %s/999999999\n' "cl" > "${G1_TEST_LEAK}/core/tests/leak_test.rs"
+assert_fail_contains \
+  "pre_push_audit.sh catches internal symbol / CL leak in OSS tests" \
+  "core/tests/leak_test.rs:1" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${G1_TEST_LEAK}" --skip-tests
+
+G1_REL_BAD="${TMP_ROOT}/g1_rel_bad"
+init_clean_git_repo "${G1_REL_BAD}"
+mkdir -p "${G1_REL_BAD}/.github/workflows" "${G1_REL_BAD}/ui/assets/dist"
+cat > "${G1_REL_BAD}/.github/workflows/release.yml" <<'EOF'
+name: Release
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          ./verifiers/pre_push_audit.sh --skip-tests
+          find ui/assets/dist ui/deleted_features -type f
+EOF
+assert_fail_contains \
+  "pre_push_audit.sh catches missing local path in .github/workflows/release.yml" \
+  "ui/deleted_features" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${G1_REL_BAD}" --skip-tests
+
+G1_REL_GOOD="${TMP_ROOT}/g1_rel_good"
+init_clean_git_repo "${G1_REL_GOOD}"
+mkdir -p "${G1_REL_GOOD}/.github/workflows" "${G1_REL_GOOD}/ui/assets/dist" "${G1_REL_GOOD}/plugins/demo"
+printf 'name = "demo"\n' > "${G1_REL_GOOD}/plugins/demo/plugin.toml"
+printf 'MIT\n' > "${G1_REL_GOOD}/LICENSE.md"
+cat > "${G1_REL_GOOD}/.github/workflows/release.yml" <<'EOF'
+name: Release
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          ./verifiers/pre_push_audit.sh --skip-tests
+          for manifest in plugins/*/plugin.toml; do
+            echo "${manifest}"
+          done
+          find ui/assets/dist -type f
+          cp README.md "${RUNNER_TEMP}/README.md"
+          if [[ -f LICENSE ]]; then
+            cp LICENSE "${RUNNER_TEMP}/LICENSE"
+          elif [[ -f LICENSE.md ]]; then
+            cp LICENSE.md "${RUNNER_TEMP}/LICENSE"
+          fi
+          cd "${RUNNER_TEMP}/dist"
+          sha256sum ./*.tar.gz
+EOF
+assert_pass \
+  "pre_push_audit.sh passes valid .github/workflows/release.yml with actions/*, globs, if/elif fallback, and external cd" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${G1_REL_GOOD}" --skip-tests
+
+rm -f "${G1_REL_GOOD}/LICENSE.md"
+assert_fail_contains \
+  "pre_push_audit.sh catches if/elif fallback when neither LICENSE nor LICENSE.md exists" \
+  "none of fallback paths exist" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${G1_REL_GOOD}" --skip-tests
+
+# 13. External --denylist (case-insensitive content + path scan, fail-closed on missing/empty/invalid).
+DENY_REPO="${TMP_ROOT}/deny_repo"
+init_clean_git_repo "${DENY_REPO}"
+DENY_FILE="${TMP_ROOT}/synthetic_denylist.txt"
+printf '# comment line\n\n  zxq-codename-[0-9]+  \n(^|[^A-Za-z])qvx([^A-Za-z]|$)\n' > "${DENY_FILE}"
+assert_pass \
+  "--denylist passes on clean repo without false positives" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${DENY_REPO}" --denylist "${DENY_FILE}" --skip-tests
+assert_fail_contains \
+  "--denylist fails closed when file is missing" \
+  "missing or unreadable" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${DENY_REPO}" --denylist "${TMP_ROOT}/nope.txt" --skip-tests
+EMPTY_DENY="${TMP_ROOT}/empty_denylist.txt"
+printf '# only comments\n   \n' > "${EMPTY_DENY}"
+assert_fail_contains \
+  "--denylist fails closed when file has zero active patterns" \
+  "zero active patterns" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${DENY_REPO}" --denylist "${EMPTY_DENY}" --skip-tests
+BAD_DENY="${TMP_ROOT}/bad_denylist.txt"
+printf '([unclosed\n' > "${BAD_DENY}"
+assert_fail_contains \
+  "--denylist fails closed on invalid POSIX ERE" \
+  "Invalid POSIX ERE" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${DENY_REPO}" --denylist "${BAD_DENY}" --skip-tests
+mkdir -p "${DENY_REPO}/ui/widgets/demo/dist"
+printf 'export const x = "ZXQ-CODENAME-42";\n' > "${DENY_REPO}/ui/widgets/demo/dist/index.js"
+assert_fail_contains \
+  "--denylist catches case-insensitive content leak inside dist/" \
+  "ui/widgets/demo/dist/index.js:1" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${DENY_REPO}" --denylist "${DENY_FILE}" --skip-tests
+rm -f "${DENY_REPO}/ui/widgets/demo/dist/index.js"
+mkdir -p "${DENY_REPO}/src"
+: > "${DENY_REPO}/src/ZXQ-CODENAME-7_test.rs"
+assert_fail_contains \
+  "--denylist catches case-insensitive filename leak even in empty file" \
+  "src/ZXQ-CODENAME-7_test.rs" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${DENY_REPO}" --denylist "${DENY_FILE}" --skip-tests
+rm -f "${DENY_REPO}/src/ZXQ-CODENAME-7_test.rs"
+rm -f "${MONO_DIR}/new_oss_dir/leak.rs"
+printf 'See ZXQ-SECRET-CODENAME in docs.\n' > "${MONO_DIR}/new_oss_dir/notes.md"
+assert_fail_contains \
+  "monorepo mode auto-loads oss_denylist.txt and catches leaks in .md" \
+  "new_oss_dir/notes.md:1" \
+  env HOME="${TMP_ROOT}/empty_home" "${AUDIT_SH}" --root "${MONO_DIR}" --skip-tests
+
+echo "=== [test_pre_push_audit] ALL ${PASS_COUNT} ASSERTIONS PASSED ==="

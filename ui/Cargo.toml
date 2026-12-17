@@ -1,0 +1,177 @@
+[package]
+name = "impromptu_ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-ui"
+path = "src/bin/impromptu_ui.rs"
+
+[[test]]
+name = "ui_test"
+path = "tests/store_ui_test.rs"
+
+[[test]]
+name = "ui_cdp_core_test"
+path = "tests/ui_cdp_core_test.rs"
+
+[[test]]
+name = "ui_cdp_feedback_test"
+path = "tests/ui_cdp_feedback_test.rs"
+
+[[test]]
+name = "ui_cdp_layout_test"
+path = "tests/ui_cdp_layout_test.rs"
+
+[[test]]
+name = "health_probes_test"
+path = "tests/health_probes_test.rs"
+
+[[test]]
+name = "impromptu_ui_test"
+path = "tests/impromptu_ui_test.rs"
+
+[[test]]
+name = "models_widget_test"
+path = "tests/models_widget_test.rs"
+
+[[test]]
+name = "model_detail_widget_test"
+path = "tests/model_detail_widget_test.rs"
+
+[[test]]
+name = "models_reconciliation_cdp_test"
+path = "tests/models_reconciliation_cdp_test.rs"
+
+[[test]]
+name = "agent_manager_test"
+path = "tests/agent_manager_test.rs"
+
+[[test]]
+name = "components_wave1c_test"
+path = "tests/components_wave1c_test.rs"
+
+[[test]]
+name = "wave1b_ui_test"
+path = "tests/wave1b_ui_test.rs"
+
+[[test]]
+name = "pet_widget_test"
+path = "tests/pet_widget_test.rs"
+
+[[test]]
+name = "motion_library_test"
+path = "tests/motion_library_test.rs"
+
+[[test]]
+name = "construction_mode_test"
+path = "tests/construction_mode_test.rs"
+
+[[test]]
+name = "settings_widget_test"
+path = "tests/settings_widget_test.rs"
+
+[[test]]
+name = "sdk_esm_test"
+path = "tests/sdk_esm_test.rs"
+
+[[test]]
+name = "aux_artifacts_test"
+path = "tests/aux_artifacts_test.rs"
+
+[[test]]
+name = "inbox_input_test"
+path = "tests/inbox_input_test.rs"
+
+[[test]]
+name = "thread_forking_test"
+path = "tests/thread_forking_test.rs"
+
+[[test]]
+name = "api_latency_cache_test"
+path = "tests/api_latency_cache_test.rs"
+
+[[test]]
+name = "theme_plugins_test"
+path = "tests/theme_plugins_test.rs"
+
+[[test]]
+name = "floating_chrome_back_test"
+path = "tests/floating_chrome_back_test.rs"
+
+[[test]]
+name = "sse_mux_presence_test"
+path = "tests/sse_mux_presence_test.rs"
+
+[[test]]
+name = "friction_ui_test"
+path = "tests/friction_ui_test.rs"
+
+[[test]]
+name = "onboarding_ui_test"
+path = "tests/onboarding_ui_test.rs"
+
+[[test]]
+name = "view_spec_and_widget_frame_test"
+path = "tests/view_spec_and_widget_frame_test.rs"
+
+[[test]]
+name = "workspace_p3e_p4_test"
+path = "tests/workspace_p3e_p4_test.rs"
+
+[[test]]
+name = "usage_quota_test"
+path = "tests/usage_quota_test.rs"
+
+[[test]]
+name = "full_ui_cdp_sweep_test"
+path = "tests/full_ui_cdp_sweep_test.rs"
+
+[[test]]
+name = "inspector_test"
+path = "tests/inspector_test.rs"
+
+[[test]]
+name = "plugin_disable_modularity_test"
+path = "tests/plugin_disable_modularity_test.rs"
+
+[[test]]
+name = "sse_idle_dom_churn_cdp_test"
+path = "tests/sse_idle_dom_churn_cdp_test.rs"
+
+[[test]]
+name = "component_gallery_test"
+path = "tests/component_gallery_test.rs"
+
+[dependencies]
+axum.workspace = true
+base64.workspace = true
+clap.workspace = true
+hex.workspace = true
+impromptu_core.workspace = true
+impromptu_feedback.workspace = true
+impromptu_host.workspace = true
+impromptu_models.workspace = true
+impromptu_services.workspace = true
+impromptu_skills.workspace = true
+impromptu_store.workspace = true
+impromptu_swarm = { workspace = true, features = ["store"] }
+impromptu_telemetry.workspace = true
+impromptu_tmux = { path = "tmux" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+agent_test_common.workspace = true
+impromptu_cron.workspace = true
+impromptu_tape.workspace = true
+impromptu_turn.workspace = true

@@ -1,0 +1,3140 @@
+//! UI read-through cache and re-exported headless [`AgentServices`] / [`StartupDiagnostic`].
+
+pub use impromptu_services::services::{
+    validate_models_config_from_path, AgentConfigState, AgentModelsState, AgentOopPluginsState,
+    AgentServices, AgentServicesInitOpts, AgentToolsState, DiagnosticSeverity, StartupDiagnostic,
+};
+
+use impromptu_host::plugin::ExecPlugins;
+use impromptu_store::Store;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
+
+pub(crate) const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
+pub(crate) const OBSERVATORY_CACHE_TTL: Duration = Duration::from_secs(10);
+pub(crate) const USAGE_SUMMARY_CACHE_TTL: Duration = Duration::from_secs(60);
+pub(crate) const STATE_CACHE_TTL: Duration = Duration::from_secs(10);
+pub(crate) const MAX_QUOTA_HISTORY_CACHE_ENTRIES: usize = 64;
+pub(crate) const MAX_STATE_CACHE_ENTRIES: usize = 16;
+
+pub(crate) const OBSERVATORY_TABLES: &[&str] =
+    &["models", "quota_buckets", "quota_samples", "usage", "agents"];
+pub(crate) const OBSERVATORY_EVENTS: &[&str] = &[
+    "quota.updated",
+    "usage.synced",
+    "models.refresh",
+    "agent.start",
+    "agent.stop",
+    "agent.delete",
+];
+
+pub(crate) fn rw_read<T>(lock: &StdRwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn rw_write<T>(lock: &StdRwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// File-level freshness stamp for a local SQLite database and its `-wal`/`-shm` sidecars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct SqliteFileStamp {
+    pub db_len: u64,
+    pub db_mtime_ns: u128,
+    pub wal_len: u64,
+    pub wal_mtime_ns: u128,
+    /// Hash of the 48-byte SQLite `-shm` WAL-index header (`iChange`, `mxFrame`, `nPage`,
+    /// `aCksum`), or the SQLite header file-change counter (bytes `24..28`) when `-shm` is
+    /// absent, so commits stay distinguishable even after a WAL reset on coarse-mtime filesystems.
+    pub change_sig: u64,
+}
+
+pub(crate) type DbFileStamp = Option<SqliteFileStamp>;
+
+pub(crate) fn file_len_mtime(path: &Path) -> Option<(u64, u128)> {
+    let m = std::fs::metadata(path).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((m.len(), t))
+}
+
+pub(crate) fn resolved_config_stamp(
+    cfg_path: Option<&Path>,
+) -> (Option<PathBuf>, Option<(u64, u128)>) {
+    let resolved = impromptu_host::config::resolve_config_path(cfg_path);
+    let stamp = resolved.as_deref().and_then(file_len_mtime);
+    (resolved, stamp)
+}
+
+fn sqlite_change_sig(store_path: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let shm = PathBuf::from(format!("{}-shm", store_path.display()));
+    let mut hdr = [0u8; 48];
+    if let Ok(mut f) = std::fs::File::open(&shm) {
+        if f.read_exact(&mut hdr).is_ok() {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            1u8.hash(&mut h);
+            hdr.hash(&mut h);
+            return h.finish();
+        }
+    }
+    let mut db_hdr = [0u8; 28];
+    if let Ok(mut f) = std::fs::File::open(store_path) {
+        if f.read_exact(&mut db_hdr).is_ok() {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            2u8.hash(&mut h);
+            db_hdr[24..28].hash(&mut h);
+            return h.finish();
+        }
+    }
+    0
+}
+
+pub(crate) fn db_file_stamp(store_path: &Path) -> DbFileStamp {
+    let (db_len, db_mtime_ns) = file_len_mtime(store_path)?;
+    let wal = PathBuf::from(format!("{}-wal", store_path.display()));
+    let (wal_len, wal_mtime_ns) = file_len_mtime(&wal).unwrap_or((0, 0));
+    let change_sig = sqlite_change_sig(store_path);
+    Some(SqliteFileStamp { db_len, db_mtime_ns, wal_len, wal_mtime_ns, change_sig })
+}
+
+pub(crate) fn telemetry_db_stamp(store_path: &Path) -> DbFileStamp {
+    let sib = impromptu_telemetry::telemetry_db_path_for_store(store_path);
+    db_file_stamp(&sib)
+}
+
+pub(crate) struct CatalogSnapshot {
+    pub config_path: Option<PathBuf>,
+    pub frontend_gen: u64,
+    pub cached_at: Instant,
+    pub available_stores: Vec<String>,
+    pub ui_version: String,
+    pub shortcuts: Value,
+    pub commands: Value,
+    pub feedback: Value,
+    pub skills: Value,
+    pub role_skills: Value,
+    pub agent_skills: Value,
+    pub skill_paths: Value,
+    pub plugins: Value,
+    pub disabled_plugins: BTreeSet<String>,
+    pub exec_plugins: Arc<ExecPlugins>,
+    pub ui_commands: BTreeMap<String, crate::settings::UiCommandTomlConfig>,
+    pub construction_mode: Option<bool>,
+    pub skills_marker: SilentCatalogMarker,
+    pub diagnostics: Vec<StartupDiagnostic>,
+    pub plugin_widgets: Value,
+    pub plugin_layouts: Value,
+    pub plugin_objects: Value,
+}
+
+impl std::fmt::Debug for CatalogSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogSnapshot")
+            .field("config_path", &self.config_path)
+            .field("frontend_gen", &self.frontend_gen)
+            .field("ui_version", &self.ui_version)
+            .field("skills_marker", &self.skills_marker)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone)]
+struct CatalogCacheSlot {
+    snap: Arc<CatalogSnapshot>,
+    head_seq: u64,
+    db_stamp: DbFileStamp,
+    cfg_stamp: Option<(u64, u128)>,
+    manifest_paths: Vec<PathBuf>,
+    manifest_stamp: u64,
+    skills_marker: SilentCatalogMarker,
+    prewarmed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct BundleCacheEntry {
+    pub frontend_gen: u64,
+    pub body: axum::body::Bytes,
+    pub etag: String,
+}
+
+use impromptu_models::{BucketBurnState, QuotaBucket};
+use impromptu_store::VersionedRow;
+
+#[derive(Debug)]
+pub(crate) struct ObservatoryCacheEntry {
+    pub cached_at: Instant,
+    pub models: Vec<Value>,
+    pub slim_models: Vec<Value>,
+    pub default_model: Option<String>,
+    pub quota_buckets: Vec<Value>,
+    pub bucket_rows: Vec<VersionedRow<QuotaBucket>>,
+    pub switch_plan: Vec<Value>,
+    pub usage_summary: Value,
+    pub slot_rollups: Vec<Value>,
+    pub slim_slot_rollups: Vec<Value>,
+    pub endpoint_rollups: Vec<Value>,
+    pub mine_usage_summary: Value,
+    pub models_json_bytes: std::sync::OnceLock<axum::body::Bytes>,
+}
+
+impl ObservatoryCacheEntry {
+    fn state_fields_eq(&self, other: &Self) -> bool {
+        self.default_model == other.default_model
+            && self.usage_summary == other.usage_summary
+            && self.mine_usage_summary == other.mine_usage_summary
+            && self.quota_buckets == other.quota_buckets
+            && self.switch_plan == other.switch_plan
+            && self.slim_slot_rollups == other.slim_slot_rollups
+            && self.endpoint_rollups == other.endpoint_rollups
+            && self.slim_models == other.slim_models
+            && self.models == other.models
+            && self.bucket_rows.len() == other.bucket_rows.len()
+            && self.bucket_rows.iter().zip(other.bucket_rows.iter()).all(|(a, b)| {
+                a.record.bucket_key == b.record.bucket_key
+                    && a.version == b.version
+                    && a.updated_at == b.updated_at
+            })
+    }
+}
+
+#[derive(Clone)]
+struct UsageSummarySlot {
+    summary: Value,
+    telemetry_stamp: DbFileStamp,
+    meta_digest: u64,
+    now_ms: i64,
+    cached_at: Instant,
+}
+
+#[derive(Clone)]
+struct ObservatorySlot {
+    snap: Arc<ObservatoryCacheEntry>,
+    head_seq: u64,
+    db_stamp: DbFileStamp,
+    telemetry_stamp: DbFileStamp,
+    quota_buckets_marker: u64,
+    prewarmed: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct ObservatoryStoreCache {
+    snapshot: Option<ObservatorySlot>,
+    usage_summary: Option<UsageSummarySlot>,
+    pub burn_by_bucket: HashMap<String, BucketBurnState>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct QuotaHistoryCacheKey {
+    pub store_path: PathBuf,
+    pub store_id: String,
+    pub window: String,
+    pub endpoint: Option<String>,
+    pub bucket: Option<String>,
+    pub agent: Option<String>,
+    pub model: Option<String>,
+    pub slot: Option<String>,
+    pub query: Option<String>,
+    pub group_by: Option<String>,
+    pub focus: Option<String>,
+    pub rank_by: Option<String>,
+    pub since_override: Option<i64>,
+    pub until_override: Option<i64>,
+}
+
+pub(crate) type SilentTableMarker = (Option<(i64, String, u64)>, Option<(i64, String, u64)>);
+
+pub(crate) type SilentCatalogMarker = u64;
+
+pub(crate) const CATALOG_TABLES: &[&str] = &[
+    "skills",
+    "role_skills",
+    "skill_paths",
+    "agent_skills",
+    "plugins",
+    "oop_widgets",
+    "oop_layouts",
+];
+
+fn sorted_raw_table_values(store: &Store, table: &str) -> Vec<Value> {
+    let mut rows: Vec<Value> = store
+        .raw_table_query(table, impromptu_store::TableQuery::new())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|r| serde_json::to_value(r).ok())
+        .collect();
+    rows.sort_by(|a, b| {
+        let ka = a.get("id").and_then(Value::as_str).unwrap_or_default();
+        let kb = b.get("id").and_then(Value::as_str).unwrap_or_default();
+        ka.cmp(kb)
+    });
+    rows
+}
+
+pub(crate) fn query_oop_layouts_hash(store: &Store) -> u64 {
+    let rows = sorted_raw_table_values(store, "oop_layouts");
+    crate::multistore::hash_json_value(&Value::Array(rows))
+}
+
+fn try_query_versioned_pk_markers<R: impromptu_store::StoreRecord>(
+    store: &Store,
+    pk_of: fn(&R) -> &str,
+) -> Result<Vec<(String, u64, i64)>, String> {
+    use impromptu_store::{
+        ColSpec, ColType, SqlVal, StoreRead, StoreReadResult, TableQuery, TableSpec,
+    };
+    // Project only `(pk, version, updated_at)` on file-backed stores so large columns such as
+    // `skills.content` or `quota_buckets.meta` are never serialized over the store RPC pipe just
+    // to fingerprint rows. Non-file/remote backends may cache the supplied `TableSpec`, so keep
+    // the full schema there.
+    let mut rows: Vec<(String, u64, i64)> = if store.path().is_some_and(Path::is_file) {
+        let schema = &R::SCHEMA;
+        let spec = TableSpec {
+            name: schema.name.to_string(),
+            primary_key: schema.primary_key.to_string(),
+            columns: vec![ColSpec::new(schema.primary_key, ColType::Text)],
+            indexes: Vec::new(),
+            versioned: schema.versioned,
+        };
+        let req = StoreRead::TableQuery { table: schema.name.to_string(), query: TableQuery::new() };
+        match store.try_read_table_spec(&spec, req)? {
+            Some(StoreReadResult::TableRows(raw)) => raw
+                .into_iter()
+                .filter_map(|r| match r.columns.get(schema.primary_key) {
+                    Some(SqlVal::Text(pk)) => {
+                        Some((pk.clone(), r.version.unwrap_or(0), r.updated_at.unwrap_or(0)))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            None => Vec::new(),
+            Some(_) => return Err(format!("unexpected read result for table '{}'", schema.name)),
+        }
+    } else {
+        store
+            .table_query_versioned::<R>(TableQuery::new())?
+            .into_iter()
+            .map(|r| (pk_of(&r.record).to_string(), r.version, r.updated_at))
+            .collect()
+    };
+    rows.sort();
+    Ok(rows)
+}
+
+fn query_versioned_pk_markers<R: impromptu_store::StoreRecord>(
+    store: &Store,
+    pk_of: fn(&R) -> &str,
+) -> Vec<(String, u64, i64)> {
+    try_query_versioned_pk_markers(store, pk_of).unwrap_or_default()
+}
+
+fn hash_pk_markers(rows: &[(String, u64, i64)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    rows.hash(&mut h);
+    h.finish()
+}
+
+fn quota_buckets_marker_from_rows(rows: &[VersionedRow<QuotaBucket>]) -> u64 {
+    let mut markers: Vec<(String, u64, i64)> =
+        rows.iter().map(|r| (r.record.bucket_key.clone(), r.version, r.updated_at)).collect();
+    markers.sort();
+    hash_pk_markers(&markers)
+}
+
+fn try_query_quota_buckets_marker(store: &Store) -> Option<u64> {
+    let target = impromptu_telemetry::telemetry_store(store).ok()?;
+    let rows = try_query_versioned_pk_markers::<QuotaBucket>(&target, |r| &r.bucket_key).ok()?;
+    Some(hash_pk_markers(&rows))
+}
+
+pub(crate) fn query_silent_catalog_marker(store: &Store) -> SilentCatalogMarker {
+    use impromptu_skills::store::{AgentSkill, RoleSkill, Skill};
+    let skills = query_versioned_pk_markers::<Skill>(store, |r| &r.name);
+    let role_skills = query_versioned_pk_markers::<RoleSkill>(store, |r| &r.id);
+    let agent_skills = query_versioned_pk_markers::<AgentSkill>(store, |r| &r.id);
+    let oop_w = sorted_raw_table_values(store, "oop_widgets");
+    let oop_l = sorted_raw_table_values(store, "oop_layouts");
+    crate::multistore::hash_json_value(&serde_json::json!([
+        skills.len(),
+        skills,
+        role_skills.len(),
+        role_skills,
+        agent_skills.len(),
+        agent_skills,
+        oop_w.len(),
+        oop_w,
+        oop_l.len(),
+        oop_l,
+    ]))
+}
+
+pub(crate) fn query_silent_usage_marker(store: &Store) -> SilentTableMarker {
+    use impromptu_models::QuotaSample;
+    use impromptu_store::{OrderBy, TableQuery};
+    use impromptu_telemetry::UsageRecord;
+    use std::hash::{Hash, Hasher};
+
+    // Both `usage` and `quota_samples` set `versioned: false` and live in sibling `telemetry.db`
+    // (when file-backed), so fingerprint their mutable counters to catch silent in-place
+    // minute-bucket upserts sharing the same `(ts_ms, id)`.
+    let usage_target = impromptu_telemetry::telemetry_store(store).unwrap_or_else(|_| store.clone());
+    let latest_usage = usage_target
+        .table_query::<UsageRecord>(TableQuery::new().order_by(OrderBy::desc("ts_ms")).limit(1))
+        .ok()
+        .and_then(|rows| {
+            rows.into_iter().next().map(|r| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (
+                    r.requests,
+                    r.tokens_in,
+                    r.tokens_cached,
+                    r.tokens_cache_write,
+                    r.tokens_out,
+                    r.tokens_thought,
+                    r.errors_429,
+                    r.weighted_units.map(f64::to_bits),
+                    r.billed_usd.map(f64::to_bits),
+                    r.shadow_usd.map(f64::to_bits),
+                    r.latency_ms,
+                    r.http_status,
+                )
+                    .hash(&mut h);
+                (r.ts_ms, r.id, h.finish())
+            })
+        });
+    let sample_target = impromptu_models::telemetry_store(store).unwrap_or_else(|_| store.clone());
+    let latest_sample = sample_target
+        .table_query::<QuotaSample>(TableQuery::new().order_by(OrderBy::desc("ts_ms")).limit(1))
+        .ok()
+        .and_then(|rows| {
+            rows.into_iter().next().map(|r| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (
+                    r.remaining_fraction.map(f64::to_bits),
+                    r.requests,
+                    r.tokens_in,
+                    r.tokens_cached,
+                    r.tokens_out,
+                    r.tokens_thought,
+                    r.errors_429,
+                    r.latency_p50_ms.map(f64::to_bits),
+                )
+                    .hash(&mut h);
+                (r.ts_ms, r.id, h.finish())
+            })
+        });
+    (latest_usage, latest_sample)
+}
+
+#[derive(Clone)]
+struct QuotaHistorySlot {
+    body: axum::body::Bytes,
+    cached_at: Instant,
+    head_seq: u64,
+    db_stamp: DbFileStamp,
+    telemetry_stamp: DbFileStamp,
+    silent_marker: SilentTableMarker,
+    has_usage: bool,
+    prewarmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct StateCacheKey {
+    pub store_path: PathBuf,
+    pub active_store_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StateCacheStamp {
+    pub head_seq: u64,
+    pub db_stamp: DbFileStamp,
+    pub cfg_stamp: Option<(u64, u128)>,
+    pub active_generation: u64,
+    pub mounted_ids: Vec<String>,
+    pub frontend_gen: u64,
+    pub plugin_digest: u64,
+    pub update_digest: u64,
+    pub construction_mode: bool,
+}
+
+#[derive(Clone)]
+struct StateCacheSlot {
+    body: axum::body::Bytes,
+    stamp: StateCacheStamp,
+    telemetry_stamp: DbFileStamp,
+    silent_marker: SilentTableMarker,
+    silent_skills: SilentCatalogMarker,
+    cached_at: Instant,
+}
+
+#[derive(Clone)]
+struct TagsCacheSlot {
+    snap: Arc<impromptu_store::TagsSnapshot>,
+    head_seq: u64,
+    db_stamp: DbFileStamp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct StateInflightKey {
+    pub store_path: PathBuf,
+    pub active_store_id: String,
+    pub active_generation: u64,
+    pub construction_mode: bool,
+    pub head_seq: u64,
+    pub db_stamp: DbFileStamp,
+    pub telemetry_stamp: DbFileStamp,
+}
+
+pub(crate) enum StateFastLookup {
+    Fresh(axum::body::Bytes),
+    Stale { body: axum::body::Bytes, head_seq: u64 },
+    Miss,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct FederatedStateCacheKey {
+    pub active_store_path: PathBuf,
+    pub active_store_id: String,
+    pub selected_store_ids: Vec<String>,
+}
+
+#[derive(Clone)]
+struct FederatedStateCacheSlot {
+    body: axum::body::Bytes,
+    stamp: StateCacheStamp,
+    active_telemetry_stamp: DbFileStamp,
+    selected_stamps: Vec<(PathBuf, DbFileStamp)>,
+    cached_at: Instant,
+}
+
+type ConstructionModeSlot = (Option<PathBuf>, Option<(u64, u128)>, Option<bool>);
+
+type StateInflightVal = Option<Result<axum::body::Bytes, String>>;
+
+pub(crate) enum StateInflight {
+    Leader(Box<StateInflightGuard>, watch::Receiver<StateInflightVal>),
+    Waiter(watch::Receiver<StateInflightVal>),
+}
+
+pub(crate) struct StateInflightGuard {
+    cache: Arc<UiReadCache>,
+    key: StateInflightKey,
+    tx: Option<watch::Sender<StateInflightVal>>,
+}
+
+impl StateInflightGuard {
+    pub(crate) fn finish(mut self, res: Result<axum::body::Bytes, String>) {
+        self.cache.state_inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(res));
+        }
+    }
+}
+
+impl Drop for StateInflightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            self.cache.state_inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+            let _ = tx.send(Some(Err("state refresh cancelled".into())));
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct WindowsCacheKey {
+    pub store_ids: Vec<(String, PathBuf)>,
+    pub include_presets: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsCacheStamp {
+    pub store_stamps: Vec<(u64, DbFileStamp)>,
+    pub active_store_id: String,
+    pub active_generation: u64,
+    pub active_head_seq: u64,
+    pub active_db_stamp: DbFileStamp,
+    pub active_tmux_window: Option<String>,
+    pub frontend_gen: u64,
+    pub cfg_stamp: Option<(u64, u128)>,
+}
+
+#[derive(Clone)]
+struct WindowsCacheSlot {
+    body: axum::body::Bytes,
+    stamp: WindowsCacheStamp,
+    oop_layouts_hash: Option<u64>,
+    cached_at: Instant,
+}
+
+fn put_bounded_slot<K: Eq + std::hash::Hash + Clone, V>(
+    map: &mut HashMap<K, V>,
+    cap: usize,
+    key: K,
+    val: V,
+    cached_at: impl Fn(&V) -> Instant,
+) {
+    if map.len() >= cap && !map.contains_key(&key) {
+        if let Some(oldest) = map.iter().min_by_key(|(_, v)| cached_at(v)).map(|(k, _)| k.clone()) {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, val);
+}
+
+pub(crate) struct UiReadCache {
+    catalog: StdRwLock<HashMap<PathBuf, CatalogCacheSlot>>,
+    pub observatory: StdRwLock<HashMap<PathBuf, ObservatoryStoreCache>>,
+    quota_history: StdRwLock<HashMap<QuotaHistoryCacheKey, QuotaHistorySlot>>,
+    state_snapshot: StdRwLock<HashMap<StateCacheKey, StateCacheSlot>>,
+    federated_snapshot: StdRwLock<HashMap<FederatedStateCacheKey, FederatedStateCacheSlot>>,
+    windows_snapshot: StdRwLock<HashMap<WindowsCacheKey, WindowsCacheSlot>>,
+    tags_snapshot: StdRwLock<HashMap<PathBuf, TagsCacheSlot>>,
+    construction_mode: StdRwLock<Option<ConstructionModeSlot>>,
+    bg_stores: StdMutex<HashMap<PathBuf, (PathBuf, Store)>>,
+    pub components_js: StdRwLock<Option<BundleCacheEntry>>,
+    pub widgets_js: StdRwLock<Option<(Vec<String>, BundleCacheEntry)>>,
+    pub esm_modules: StdRwLock<HashMap<String, BundleCacheEntry>>,
+    pub ui_version: StdRwLock<Option<(u64, String)>>,
+    frontend_gen: StdMutex<Option<watch::Receiver<u64>>>,
+    observatory_refreshing: StdMutex<HashSet<PathBuf>>,
+    observatory_flight: StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>,
+    catalog_refreshing: StdMutex<HashSet<PathBuf>>,
+    catalog_flight: StdMutex<HashMap<PathBuf, Arc<StdMutex<()>>>>,
+    quota_history_refreshing: StdMutex<HashSet<QuotaHistoryCacheKey>>,
+    state_inflight: StdMutex<HashMap<StateInflightKey, watch::Receiver<StateInflightVal>>>,
+    pub catalog_ttl: Duration,
+    pub observatory_ttl: Duration,
+    pub state_ttl: Duration,
+    #[cfg(test)]
+    pub(crate) catalog_builds: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    pub(crate) usage_scans: std::sync::atomic::AtomicU64,
+}
+
+impl Default for UiReadCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UiReadCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            catalog: StdRwLock::new(HashMap::new()),
+            observatory: StdRwLock::new(HashMap::new()),
+            quota_history: StdRwLock::new(HashMap::new()),
+            state_snapshot: StdRwLock::new(HashMap::new()),
+            federated_snapshot: StdRwLock::new(HashMap::new()),
+            windows_snapshot: StdRwLock::new(HashMap::new()),
+            tags_snapshot: StdRwLock::new(HashMap::new()),
+            construction_mode: StdRwLock::new(None),
+            bg_stores: StdMutex::new(HashMap::new()),
+            components_js: StdRwLock::new(None),
+            widgets_js: StdRwLock::new(None),
+            esm_modules: StdRwLock::new(HashMap::new()),
+            ui_version: StdRwLock::new(None),
+            frontend_gen: StdMutex::new(None),
+            observatory_refreshing: StdMutex::new(HashSet::new()),
+            observatory_flight: StdMutex::new(HashMap::new()),
+            catalog_refreshing: StdMutex::new(HashSet::new()),
+            catalog_flight: StdMutex::new(HashMap::new()),
+            quota_history_refreshing: StdMutex::new(HashSet::new()),
+            state_inflight: StdMutex::new(HashMap::new()),
+            catalog_ttl: CATALOG_CACHE_TTL,
+            observatory_ttl: OBSERVATORY_CACHE_TTL,
+            state_ttl: STATE_CACHE_TTL,
+            #[cfg(test)]
+            catalog_builds: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            usage_scans: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn set_frontend_gen(&self, rx: watch::Receiver<u64>) {
+        *self.frontend_gen.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+    }
+
+    pub(crate) fn current_frontend_gen(&self) -> u64 {
+        self.frontend_gen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |rx| *rx.borrow())
+    }
+
+    pub(crate) fn invalidate_windows(&self) {
+        rw_write(&self.windows_snapshot).clear();
+    }
+
+    pub(crate) fn invalidate_state(&self) {
+        rw_write(&self.state_snapshot).clear();
+        rw_write(&self.federated_snapshot).clear();
+        self.invalidate_windows();
+    }
+
+    pub(crate) fn invalidate_catalog(&self) {
+        rw_write(&self.catalog).clear();
+        *rw_write(&self.construction_mode) = None;
+        *rw_write(&self.widgets_js) = None;
+        self.invalidate_state();
+    }
+
+    pub(crate) fn has_catalog(&self, store_path: &Path) -> bool {
+        rw_read(&self.catalog).contains_key(store_path)
+    }
+
+    pub(crate) fn cached_construction_mode(&self, cfg: &crate::ServerConfig) -> bool {
+        let (resolved, stamp) = resolved_config_stamp(cfg.config_path.as_deref());
+        if let Some((ref p, s, val)) = *rw_read(&self.construction_mode) {
+            if *p == resolved && s == stamp {
+                return val.unwrap_or(cfg.construction_mode);
+            }
+        }
+        let val = crate::settings::load_ui_settings(cfg.config_path.as_deref())
+            .ok()
+            .and_then(|s| s.core.construction_mode);
+        *rw_write(&self.construction_mode) = Some((resolved, stamp, val));
+        val.unwrap_or(cfg.construction_mode)
+    }
+
+    /// Returns a dedicated RPC connection to an already-running shared store Unix socket for
+    /// heavy background refreshes (such as 24h `telemetry.db` usage scans) so they never
+    /// head-of-line block foreground `store.db` reads on the primary `store-rpc-driver`.
+    /// Never spawns a new subprocess; returns `fallback` when no shared socket exists.
+    pub(crate) fn background_store(
+        &self,
+        cfg: &crate::ServerConfig,
+        fallback: &Store,
+        store_path: &Path,
+    ) -> Store {
+        if !store_path.is_file() || fallback.path().is_none() {
+            return fallback.clone();
+        }
+        let cfg_sock = || cfg.store_socket.clone().filter(|p| p.exists());
+        let shared_sock = || {
+            let p = impromptu_store::resolve_shared_store_socket_path(store_path);
+            p.exists().then_some(p)
+        };
+        let sock = if store_path == cfg.store_path {
+            cfg_sock().or_else(shared_sock)
+        } else {
+            shared_sock().or_else(cfg_sock)
+        };
+        let Some(sock) = sock else {
+            return fallback.clone();
+        };
+        let mut g = self.bg_stores.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_sock, st)) = g.get(store_path) {
+            if *cached_sock == sock {
+                return st.clone();
+            }
+        }
+        let opened = impromptu_store::RpcStoreOpener::from_config_path(cfg.config_path.as_deref())
+            .and_then(|opener| {
+                use impromptu_store::StoreOpener as _;
+                opener
+                    .with_store_socket(&sock)
+                    .open(&impromptu_store::StoreTarget::Sqlite(store_path.to_path_buf()))
+            });
+        match opened {
+            Ok(st) => {
+                g.insert(store_path.to_path_buf(), (sock, st.clone()));
+                st
+            }
+            Err(_) => fallback.clone(),
+        }
+    }
+
+    pub(crate) fn drop_background_store(&self, store_path: &Path) {
+        self.bg_stores.lock().unwrap_or_else(|e| e.into_inner()).remove(store_path);
+    }
+
+    pub(crate) fn invalidate_observatory(&self, store_path: Option<&Path>) {
+        let mut g = rw_write(&self.observatory);
+        match store_path {
+            Some(p) => {
+                if let Some(entry) = g.get_mut(p) {
+                    entry.snapshot = None;
+                }
+            }
+            None => {
+                for entry in g.values_mut() {
+                    entry.snapshot = None;
+                }
+            }
+        }
+        drop(g);
+        let mut qh = rw_write(&self.quota_history);
+        match store_path {
+            Some(p) => qh.retain(|k, _| k.store_path != p),
+            None => qh.clear(),
+        }
+        drop(qh);
+        self.invalidate_state();
+    }
+
+    pub(crate) fn observatory_flight_lock(&self, store_path: &Path) -> Arc<StdMutex<()>> {
+        let mut g = self.observatory_flight.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(g.entry(store_path.to_path_buf()).or_insert_with(|| Arc::new(StdMutex::new(()))))
+    }
+
+    pub(crate) fn catalog_flight_lock(&self, store_path: &Path) -> Arc<StdMutex<()>> {
+        let mut g = self.catalog_flight.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(g.entry(store_path.to_path_buf()).or_insert_with(|| Arc::new(StdMutex::new(()))))
+    }
+
+    pub(crate) fn mark_prewarmed(&self, store_path: &Path) {
+        if let Some(c) = rw_write(&self.catalog).get_mut(store_path) {
+            c.prewarmed = true;
+        }
+        if let Some(o) = rw_write(&self.observatory).get_mut(store_path).and_then(|s| s.snapshot.as_mut()) {
+            o.prewarmed = true;
+        }
+        for (k, v) in rw_write(&self.quota_history).iter_mut() {
+            if k.store_path == store_path {
+                v.prewarmed = true;
+            }
+        }
+    }
+
+    pub(crate) fn join_or_start_state_inflight(
+        self: &Arc<Self>,
+        key: &StateInflightKey,
+    ) -> StateInflight {
+        let mut g = self.state_inflight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rx) = g.get(key) {
+            return StateInflight::Waiter(rx.clone());
+        }
+        let (tx, rx) = watch::channel(None);
+        g.insert(key.clone(), rx.clone());
+        StateInflight::Leader(
+            Box::new(StateInflightGuard {
+                cache: Arc::clone(self),
+                key: key.clone(),
+                tx: Some(tx),
+            }),
+            rx,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_get_state_bytes(
+        &self,
+        key: &StateCacheKey,
+        stamp: &StateCacheStamp,
+    ) -> Option<axum::body::Bytes> {
+        let g = rw_read(&self.state_snapshot);
+        let slot = g.get(key)?;
+        if slot.stamp == *stamp && slot.cached_at.elapsed() < self.state_ttl {
+            return Some(slot.body.clone());
+        }
+        None
+    }
+
+    /// Zero-RPC fast-path lookup for file-backed `/api/state` snapshots.
+    /// Deliberately takes no `&Store` so unchanged `store.db` + `telemetry.db` file stamps
+    /// (including the SQLite `-shm` WAL-index header) never queue behind the store RPC driver.
+    pub(crate) fn try_get_state_bytes_fast(
+        &self,
+        key: &StateCacheKey,
+        stamp: &StateCacheStamp,
+        cur_tel_stamp: DbFileStamp,
+    ) -> StateFastLookup {
+        if stamp.db_stamp.is_none() {
+            return StateFastLookup::Miss;
+        }
+        let g = rw_read(&self.state_snapshot);
+        let Some(slot) = g.get(key) else {
+            return StateFastLookup::Miss;
+        };
+        if slot.stamp.db_stamp != stamp.db_stamp
+            || slot.telemetry_stamp != cur_tel_stamp
+            || !state_stamp_static_eq(&slot.stamp, stamp)
+        {
+            return StateFastLookup::Miss;
+        }
+        if slot.cached_at.elapsed() < self.state_ttl {
+            StateFastLookup::Fresh(slot.body.clone())
+        } else {
+            StateFastLookup::Stale { body: slot.body.clone(), head_seq: slot.stamp.head_seq }
+        }
+    }
+
+    pub(crate) fn try_get_state_bytes_checked(
+        &self,
+        store: &Store,
+        key: &StateCacheKey,
+        stamp: &StateCacheStamp,
+    ) -> Option<axum::body::Bytes> {
+        let slot = {
+            let g = rw_read(&self.state_snapshot);
+            g.get(key)?.clone()
+        };
+        if slot.cached_at.elapsed() >= self.state_ttl
+            || !state_stamp_static_eq(&slot.stamp, stamp)
+            || stamp.head_seq < slot.stamp.head_seq
+        {
+            return None;
+        }
+        let cur_tel_stamp = telemetry_db_stamp(&key.store_path);
+        if cur_tel_stamp != slot.telemetry_stamp {
+            return None;
+        }
+        // When sibling `telemetry.db` exists and its file stamp matches, `usage` and
+        // `quota_samples` cannot have changed, so skip the `telemetry.db` marker RPC.
+        let silent_changed = || {
+            (cur_tel_stamp.is_none() && query_silent_usage_marker(store) != slot.silent_marker)
+                || query_silent_catalog_marker(store) != slot.silent_skills
+        };
+        if stamp.head_seq == slot.stamp.head_seq {
+            if stamp.db_stamp == slot.stamp.db_stamp {
+                if stamp.db_stamp.is_none() && silent_changed() {
+                    return None;
+                }
+                return Some(slot.body);
+            }
+            if silent_changed() {
+                return None;
+            }
+            if let Some(entry) = rw_write(&self.state_snapshot).get_mut(key) {
+                if entry.stamp == slot.stamp {
+                    entry.stamp.db_stamp = stamp.db_stamp;
+                }
+            }
+            return Some(slot.body);
+        }
+        let Ok(events) = store.events_since(slot.stamp.head_seq, Some(512)) else {
+            return None;
+        };
+        if events.is_empty()
+            || events.len() >= 512
+            || events.first().is_some_and(|e| e.seq > slot.stamp.head_seq + 1)
+            || events.last().is_none_or(|e| e.seq < stamp.head_seq)
+            || events.iter().any(|ev| !is_state_cache_ignorable_event(ev))
+        {
+            return None;
+        }
+        if (stamp.db_stamp != slot.stamp.db_stamp || stamp.db_stamp.is_none()) && silent_changed() {
+            return None;
+        }
+        if let Some(entry) = rw_write(&self.state_snapshot).get_mut(key) {
+            if entry.stamp == slot.stamp {
+                entry.stamp.head_seq = stamp.head_seq;
+                entry.stamp.db_stamp = stamp.db_stamp;
+                entry.telemetry_stamp = cur_tel_stamp;
+            }
+        }
+        Some(slot.body)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_state_bytes(
+        &self,
+        key: StateCacheKey,
+        stamp: StateCacheStamp,
+        body: axum::body::Bytes,
+    ) {
+        self.put_state_bytes_with_marker(key, stamp, (None, None), 0, body);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_state_bytes_with_marker(
+        &self,
+        key: StateCacheKey,
+        stamp: StateCacheStamp,
+        silent_marker: SilentTableMarker,
+        silent_skills: SilentCatalogMarker,
+        body: axum::body::Bytes,
+    ) {
+        let telemetry_stamp = telemetry_db_stamp(&key.store_path);
+        self.put_state_bytes_with_stamps(
+            key,
+            stamp,
+            telemetry_stamp,
+            silent_marker,
+            silent_skills,
+            body,
+        );
+    }
+
+    pub(crate) fn put_state_bytes_with_stamps(
+        &self,
+        key: StateCacheKey,
+        stamp: StateCacheStamp,
+        telemetry_stamp: DbFileStamp,
+        silent_marker: SilentTableMarker,
+        silent_skills: SilentCatalogMarker,
+        body: axum::body::Bytes,
+    ) {
+        let mut g = rw_write(&self.state_snapshot);
+        if let Some(existing) = g.get(&key) {
+            if existing.stamp.active_generation == stamp.active_generation
+                && existing.stamp.head_seq > stamp.head_seq
+            {
+                return;
+            }
+        }
+        put_bounded_slot(
+            &mut g,
+            MAX_STATE_CACHE_ENTRIES,
+            key,
+            StateCacheSlot {
+                body,
+                stamp,
+                telemetry_stamp,
+                silent_marker,
+                silent_skills,
+                cached_at: Instant::now(),
+            },
+            |s| s.cached_at,
+        );
+    }
+
+    pub(crate) fn try_get_federated_state_bytes(
+        &self,
+        key: &FederatedStateCacheKey,
+        stamp: &StateCacheStamp,
+        active_telemetry_stamp: DbFileStamp,
+        selected_stamps: &[(PathBuf, DbFileStamp)],
+    ) -> Option<axum::body::Bytes> {
+        if stamp.db_stamp.is_none() || selected_stamps.iter().any(|(_, s)| s.is_none()) {
+            return None;
+        }
+        let g = rw_read(&self.federated_snapshot);
+        let slot = g.get(key)?;
+        if slot.cached_at.elapsed() < self.state_ttl
+            && slot.stamp.db_stamp == stamp.db_stamp
+            && slot.active_telemetry_stamp == active_telemetry_stamp
+            && slot.selected_stamps == selected_stamps
+            && state_stamp_static_eq(&slot.stamp, stamp)
+        {
+            return Some(slot.body.clone());
+        }
+        None
+    }
+
+    pub(crate) fn put_federated_state_bytes(
+        &self,
+        key: FederatedStateCacheKey,
+        stamp: StateCacheStamp,
+        active_telemetry_stamp: DbFileStamp,
+        selected_stamps: Vec<(PathBuf, DbFileStamp)>,
+        body: axum::body::Bytes,
+    ) {
+        if stamp.db_stamp.is_none() || selected_stamps.iter().any(|(_, s)| s.is_none()) {
+            return;
+        }
+        let mut g = rw_write(&self.federated_snapshot);
+        put_bounded_slot(
+            &mut g,
+            MAX_STATE_CACHE_ENTRIES,
+            key,
+            FederatedStateCacheSlot {
+                body,
+                stamp,
+                active_telemetry_stamp,
+                selected_stamps,
+                cached_at: Instant::now(),
+            },
+            |s| s.cached_at,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_get_windows_bytes(
+        &self,
+        key: &WindowsCacheKey,
+        stamp: &WindowsCacheStamp,
+    ) -> Option<axum::body::Bytes> {
+        let g = rw_read(&self.windows_snapshot);
+        let slot = g.get(key)?;
+        if slot.stamp == *stamp && slot.cached_at.elapsed() < self.observatory_ttl {
+            return Some(slot.body.clone());
+        }
+        None
+    }
+
+    pub(crate) fn try_get_windows_bytes_checked(
+        &self,
+        selected: &[crate::multistore::MountedStore],
+        active: &crate::server::ActiveStore,
+        key: &WindowsCacheKey,
+        stamp: &WindowsCacheStamp,
+    ) -> Option<axum::body::Bytes> {
+        let slot = {
+            let g = rw_read(&self.windows_snapshot);
+            g.get(key)?.clone()
+        };
+        if slot.cached_at.elapsed() >= self.observatory_ttl
+            || slot.stamp.active_store_id != stamp.active_store_id
+            || slot.stamp.active_generation != stamp.active_generation
+            || slot.stamp.active_tmux_window != stamp.active_tmux_window
+            || slot.stamp.frontend_gen != stamp.frontend_gen
+            || slot.stamp.cfg_stamp != stamp.cfg_stamp
+            || slot.stamp.store_stamps.len() != stamp.store_stamps.len()
+            || stamp.active_head_seq < slot.stamp.active_head_seq
+        {
+            return None;
+        }
+        let mut checked: HashMap<(&Path, u64, u64), bool> = HashMap::new();
+        for ((m, &(cur_seq, _)), &(cached_seq, _)) in
+            selected.iter().zip(stamp.store_stamps.iter()).zip(slot.stamp.store_stamps.iter())
+        {
+            if cur_seq < cached_seq {
+                return None;
+            }
+            if cur_seq > cached_seq {
+                let k = (m.store_path.as_path(), cached_seq, cur_seq);
+                let dirty = *checked
+                    .entry(k)
+                    .or_insert_with(|| store_events_touch_windows(&m.store, cached_seq, cur_seq));
+                if dirty {
+                    return None;
+                }
+            }
+        }
+        if stamp.active_head_seq > slot.stamp.active_head_seq {
+            let k = (active.store_path.as_path(), slot.stamp.active_head_seq, stamp.active_head_seq);
+            let dirty = *checked
+                .entry(k)
+                .or_insert_with(|| {
+                    store_events_touch_windows(
+                        &active.store,
+                        slot.stamp.active_head_seq,
+                        stamp.active_head_seq,
+                    )
+                });
+            if dirty {
+                return None;
+            }
+        }
+        if key.include_presets
+            && (stamp.active_db_stamp != slot.stamp.active_db_stamp
+                || stamp.active_db_stamp.is_none())
+            && Some(query_oop_layouts_hash(&active.store)) != slot.oop_layouts_hash
+        {
+            return None;
+        }
+        if slot.stamp != *stamp {
+            if let Some(entry) = rw_write(&self.windows_snapshot).get_mut(key) {
+                if entry.stamp == slot.stamp {
+                    entry.stamp.store_stamps = stamp.store_stamps.clone();
+                    entry.stamp.active_head_seq = stamp.active_head_seq;
+                    entry.stamp.active_db_stamp = stamp.active_db_stamp;
+                }
+            }
+        }
+        Some(slot.body)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_windows_bytes(
+        &self,
+        key: WindowsCacheKey,
+        stamp: WindowsCacheStamp,
+        body: axum::body::Bytes,
+    ) {
+        self.put_windows_bytes_checked(key, stamp, None, body);
+    }
+
+    pub(crate) fn put_windows_bytes_checked(
+        &self,
+        key: WindowsCacheKey,
+        stamp: WindowsCacheStamp,
+        oop_layouts_hash: Option<u64>,
+        body: axum::body::Bytes,
+    ) {
+        let mut g = rw_write(&self.windows_snapshot);
+        put_bounded_slot(
+            &mut g,
+            MAX_STATE_CACHE_ENTRIES,
+            key,
+            WindowsCacheSlot { body, stamp, oop_layouts_hash, cached_at: Instant::now() },
+            |s| s.cached_at,
+        );
+    }
+
+    pub(crate) fn try_get_quota_history_swr(
+        &self,
+        store: &Store,
+        key: &QuotaHistoryCacheKey,
+    ) -> (Option<axum::body::Bytes>, bool) {
+        let slot = match rw_read(&self.quota_history).get(key).cloned() {
+            Some(s) => s,
+            None => return (None, false),
+        };
+        let Ok(cur_seq) = store.head_seq() else {
+            return (None, false);
+        };
+        if cur_seq < slot.head_seq {
+            return (None, false);
+        }
+        let cur_stamp = db_file_stamp(&key.store_path);
+        let cur_tel_stamp = telemetry_db_stamp(&key.store_path);
+        if cur_tel_stamp != slot.telemetry_stamp {
+            return (None, false);
+        }
+        if cur_seq == slot.head_seq {
+            if cur_stamp != slot.db_stamp {
+                return (None, false);
+            }
+            // Remote / non-file Stores have `db_file_stamp == None`, so WAL mtime/size cannot
+            // detect silent `usage` / `quota_samples` writes; check the O(1) marker.
+            if (cur_stamp.is_none() || cur_tel_stamp.is_none())
+                && query_silent_usage_marker(store) != slot.silent_marker
+            {
+                return (None, false);
+            }
+            let ttl_expired = slot.cached_at.elapsed() >= self.observatory_ttl;
+            if slot.prewarmed {
+                if let Some(st) = rw_write(&self.quota_history).get_mut(key) {
+                    st.prewarmed = false;
+                }
+            }
+            return (Some(slot.body), ttl_expired);
+        }
+        let Ok(events) = store.events_since(slot.head_seq, Some(512)) else {
+            return (None, false);
+        };
+        if events.is_empty() || events.first().is_some_and(|e| e.seq > slot.head_seq + 1) {
+            return (None, false);
+        }
+        for ev in &events {
+            if matches!(
+                ev.kind.as_str(),
+                "quota.updated"
+                    | "usage.synced"
+                    | "models.refresh"
+                    | "agent.start"
+                    | "agent.stop"
+                    | "agent.delete"
+            ) {
+                return (None, false);
+            }
+            if ev.kind.starts_with("table.") {
+                match ev.payload.get("table").and_then(Value::as_str) {
+                    None
+                    | Some("models")
+                    | Some("quota_buckets")
+                    | Some("quota_samples")
+                    | Some("usage")
+                    | Some("agents") => return (None, false),
+                    _ => {}
+                }
+            }
+        }
+        // Only allow burst SWR after confirming none of the fetched 512 events hard-invalidated.
+        if events.len() >= 512 && slot.has_usage {
+            return (Some(slot.body), true);
+        }
+        if events.len() >= 512 || events.last().is_none_or(|e| e.seq < cur_seq) {
+            return (None, false);
+        }
+        // `usage` and `quota_samples` write with `silent = true` (no Store event).
+        // When any unrelated event advanced `head_seq`, verify the latest silent row markers
+        // via two O(1) indexed LIMIT-1 queries so a piggybacked silent append never serves stale.
+        if query_silent_usage_marker(store) != slot.silent_marker {
+            return (None, false);
+        }
+        let ttl_expired = slot.cached_at.elapsed() >= self.observatory_ttl;
+        if let Some(st) = rw_write(&self.quota_history).get_mut(key) {
+            if st.head_seq < cur_seq {
+                st.head_seq = cur_seq;
+            }
+            st.db_stamp = cur_stamp;
+            st.telemetry_stamp = cur_tel_stamp;
+            st.prewarmed = false;
+        }
+        (Some(slot.body), ttl_expired)
+    }
+
+    pub(crate) fn put_quota_history(
+        &self,
+        key: QuotaHistoryCacheKey,
+        head_seq: u64,
+        db_stamp: DbFileStamp,
+        silent_marker: SilentTableMarker,
+        body: axum::body::Bytes,
+        has_usage: bool,
+    ) {
+        let telemetry_stamp = telemetry_db_stamp(&key.store_path);
+        let mut g = rw_write(&self.quota_history);
+        if g.len() >= MAX_QUOTA_HISTORY_CACHE_ENTRIES && !g.contains_key(&key) {
+            if let Some(oldest) =
+                g.iter().min_by_key(|(_, v)| v.cached_at).map(|(k, _)| k.clone())
+            {
+                g.remove(&oldest);
+            }
+        }
+        g.insert(
+            key,
+            QuotaHistorySlot {
+                body,
+                cached_at: Instant::now(),
+                head_seq,
+                db_stamp,
+                telemetry_stamp,
+                silent_marker,
+                has_usage,
+                prewarmed: false,
+            },
+        );
+    }
+
+    pub(crate) fn begin_quota_history_refresh(
+        self: &Arc<Self>,
+        key: &QuotaHistoryCacheKey,
+    ) -> Option<QuotaHistoryRefreshGuard> {
+        let mut guard =
+            self.quota_history_refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key.clone()).then(|| QuotaHistoryRefreshGuard {
+            cache: Arc::clone(self),
+            key: key.clone(),
+        })
+    }
+
+    pub(crate) fn try_get_observatory(
+        &self,
+        store: &Store,
+        store_path: &Path,
+    ) -> Option<Arc<ObservatoryCacheEntry>> {
+        let slot = rw_read(&self.observatory)
+            .get(store_path)
+            .and_then(|s| s.snapshot.as_ref())
+            .filter(|s| s.snap.cached_at.elapsed() < self.observatory_ttl)
+            .cloned()?;
+        let cur_stamp = db_file_stamp(store_path);
+        let cur_tel_stamp = telemetry_db_stamp(store_path);
+        if cur_tel_stamp != slot.telemetry_stamp {
+            return None;
+        }
+        if cur_stamp.is_some() && cur_stamp == slot.db_stamp {
+            if slot.prewarmed {
+                if let Some(st) = rw_write(&self.observatory)
+                    .get_mut(store_path)
+                    .and_then(|e| e.snapshot.as_mut())
+                {
+                    st.prewarmed = false;
+                }
+            }
+            return Some(slot.snap);
+        }
+        let (cur_seq, changed) = store_events_touch_any(
+            store,
+            slot.head_seq,
+            OBSERVATORY_TABLES,
+            OBSERVATORY_EVENTS,
+        )
+        .ok()?;
+        if changed || (cur_seq == slot.head_seq && cur_stamp != slot.db_stamp) {
+            return None;
+        }
+        if cur_seq > slot.head_seq
+            || cur_stamp != slot.db_stamp
+            || cur_tel_stamp != slot.telemetry_stamp
+            || slot.prewarmed
+        {
+            if let Some(st) = rw_write(&self.observatory).get_mut(store_path).and_then(|e| e.snapshot.as_mut()) {
+                if st.head_seq < cur_seq {
+                    st.head_seq = cur_seq;
+                }
+                st.db_stamp = cur_stamp;
+                st.telemetry_stamp = cur_tel_stamp;
+                st.prewarmed = false;
+            }
+        }
+        Some(slot.snap)
+    }
+
+    pub(crate) fn try_get_usage_summary(
+        &self,
+        store_path: &Path,
+        telemetry_stamp: DbFileStamp,
+        meta_digest: u64,
+        now_ms: i64,
+    ) -> Option<Value> {
+        telemetry_stamp?;
+        let max_drift_ms = USAGE_SUMMARY_CACHE_TTL.as_millis() as i64;
+        let g = rw_read(&self.observatory);
+        let slot = g.get(store_path)?.usage_summary.as_ref()?;
+        if slot.telemetry_stamp == telemetry_stamp
+            && slot.meta_digest == meta_digest
+            && slot.cached_at.elapsed() < USAGE_SUMMARY_CACHE_TTL
+            && (now_ms - slot.now_ms).abs() < max_drift_ms
+        {
+            return Some(slot.summary.clone());
+        }
+        None
+    }
+
+    pub(crate) fn put_usage_summary(
+        &self,
+        store_path: &Path,
+        telemetry_stamp: DbFileStamp,
+        meta_digest: u64,
+        now_ms: i64,
+        summary: Value,
+    ) {
+        if telemetry_stamp.is_none() {
+            return;
+        }
+        rw_write(&self.observatory).entry(store_path.to_path_buf()).or_default().usage_summary =
+            Some(UsageSummarySlot {
+                summary,
+                telemetry_stamp,
+                meta_digest,
+                now_ms,
+                cached_at: Instant::now(),
+            });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_observatory(
+        &self,
+        store_path: &Path,
+        head_seq: u64,
+        snap: Arc<ObservatoryCacheEntry>,
+    ) {
+        self.put_observatory_with_stamps(
+            store_path,
+            head_seq,
+            db_file_stamp(store_path),
+            telemetry_db_stamp(store_path),
+            snap,
+        );
+    }
+
+    pub(crate) fn put_observatory_with_stamps(
+        &self,
+        store_path: &Path,
+        head_seq: u64,
+        db_stamp: DbFileStamp,
+        telemetry_stamp: DbFileStamp,
+        snap: Arc<ObservatoryCacheEntry>,
+    ) {
+        let quota_buckets_marker = quota_buckets_marker_from_rows(&snap.bucket_rows);
+        let slot = ObservatorySlot {
+            snap,
+            head_seq,
+            db_stamp,
+            telemetry_stamp,
+            quota_buckets_marker,
+            prewarmed: false,
+        };
+        let changed = {
+            let mut g = rw_write(&self.observatory);
+            let entry = g.entry(store_path.to_path_buf()).or_default();
+            let changed =
+                entry.snapshot.as_ref().is_none_or(|prev| !prev.snap.state_fields_eq(&slot.snap));
+            entry.snapshot = Some(slot);
+            changed
+        };
+        // Clear cached `/api/state` Bytes whenever observatory fields actually changed (or on
+        // first population) so background SWR refreshes become visible immediately without
+        // forcing redundant `/api/state` rebuilds on identical TTL-only refreshes.
+        if changed {
+            self.invalidate_state();
+        }
+    }
+
+    pub(crate) fn is_observatory_current(
+        &self,
+        store_path: &Path,
+        expected: &Arc<ObservatoryCacheEntry>,
+    ) -> bool {
+        rw_read(&self.observatory)
+            .get(store_path)
+            .and_then(|s| s.snapshot.as_ref())
+            .is_some_and(|slot| {
+                Arc::ptr_eq(&slot.snap, expected) || slot.snap.state_fields_eq(expected)
+            })
+    }
+
+    /// Re-checks `observatory` after publishing a cached `/api/state` body so a concurrent
+    /// background SWR `put_observatory_with_stamps` (which writes `observatory` before calling
+    /// `invalidate_state`) cannot leave stale state bytes pinned behind a newer `telemetry_stamp`.
+    /// Never nests `observatory` and `state_snapshot` locks.
+    pub(crate) fn evict_state_if_observatory_changed(
+        &self,
+        key: &StateCacheKey,
+        published: &axum::body::Bytes,
+        expected: &Arc<ObservatoryCacheEntry>,
+    ) {
+        if self.is_observatory_current(&key.store_path, expected) {
+            return;
+        }
+        let mut g = rw_write(&self.state_snapshot);
+        if g.get(key).is_some_and(|slot| std::ptr::eq(slot.body.as_ptr(), published.as_ptr())) {
+            g.remove(key);
+        }
+    }
+
+    pub(crate) fn evict_federated_if_observatory_changed(
+        &self,
+        key: &FederatedStateCacheKey,
+        active_store_path: &Path,
+        published: &axum::body::Bytes,
+        expected: &Arc<ObservatoryCacheEntry>,
+    ) {
+        if self.is_observatory_current(active_store_path, expected) {
+            return;
+        }
+        let mut g = rw_write(&self.federated_snapshot);
+        if g.get(key).is_some_and(|slot| std::ptr::eq(slot.body.as_ptr(), published.as_ptr())) {
+            g.remove(key);
+        }
+    }
+
+    pub(crate) fn snapshot_burn_map(&self, store_path: &Path) -> HashMap<String, BucketBurnState> {
+        rw_read(&self.observatory)
+            .get(store_path)
+            .map(|s| s.burn_by_bucket.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn store_burn_map(&self, store_path: &Path, map: HashMap<String, BucketBurnState>) {
+        rw_write(&self.observatory).entry(store_path.to_path_buf()).or_default().burn_by_bucket = map;
+    }
+
+    pub(crate) fn try_get_observatory_swr_at(
+        &self,
+        store: &Store,
+        store_path: &Path,
+        cur_seq: u64,
+    ) -> (Option<Arc<ObservatoryCacheEntry>>, bool) {
+        let slot = match rw_read(&self.observatory)
+            .get(store_path)
+            .and_then(|s| s.snapshot.as_ref())
+            .cloned()
+        {
+            Some(s) => s,
+            None => return (None, false),
+        };
+        if cur_seq < slot.head_seq {
+            return (None, false);
+        }
+        let cur_stamp = db_file_stamp(store_path);
+        let cur_tel_stamp = telemetry_db_stamp(store_path);
+        let has_zero_usage = slot
+            .snap
+            .usage_summary
+            .get("requests")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            == 0;
+        let tel_changed = cur_tel_stamp != slot.telemetry_stamp;
+        // Once non-zero usage is cached, serve stale-while-revalidate for `telemetry.db`
+        // `usage`/`quota_samples` ticks (matching the `table.usage` / `table.quota_samples` rule
+        // below) so a single live usage write never stalls `/api/state` on a multi-second 24h
+        // scan. Because `quota_buckets` also lives in sibling `telemetry.db` (and may be written
+        // with `silent = true`), fingerprint its projected `(bucket_key, version, updated_at)`
+        // rows on `tel_changed` so any `quota_buckets` write or delete still hard-invalidates
+        // synchronously (failing closed on read errors or a removed `telemetry.db`).
+        if tel_changed
+            && (has_zero_usage
+                || (cur_tel_stamp.is_none() && slot.telemetry_stamp.is_some())
+                || try_query_quota_buckets_marker(store) != Some(slot.quota_buckets_marker))
+        {
+            return (None, false);
+        }
+        if cur_seq == slot.head_seq {
+            if cur_stamp != slot.db_stamp {
+                return (None, false);
+            }
+            let needs_bg = tel_changed || slot.snap.cached_at.elapsed() >= self.observatory_ttl;
+            if slot.prewarmed && !tel_changed {
+                if let Some(st) =
+                    rw_write(&self.observatory).get_mut(store_path).and_then(|e| e.snapshot.as_mut())
+                {
+                    st.prewarmed = false;
+                }
+            }
+            return (Some(slot.snap), needs_bg);
+        }
+        let Ok(events) = store.events_since(slot.head_seq, Some(512)) else {
+            return (None, false);
+        };
+        if events.is_empty() || events.first().is_some_and(|e| e.seq > slot.head_seq + 1) {
+            return (None, false);
+        }
+        let mut soft_changed = tel_changed || slot.snap.cached_at.elapsed() >= self.observatory_ttl;
+        for ev in &events {
+            if matches!(ev.kind.as_str(), "quota.updated" | "usage.synced" | "models.refresh") {
+                return (None, false);
+            }
+            if matches!(ev.kind.as_str(), "agent.start" | "agent.stop" | "agent.delete") {
+                soft_changed = true;
+            }
+            if ev.kind.starts_with("table.") {
+                match ev.payload.get("table").and_then(Value::as_str) {
+                    None | Some("models") | Some("quota_buckets") => return (None, false),
+                    Some("usage") | Some("quota_samples") if has_zero_usage => {
+                        return (None, false);
+                    }
+                    Some("quota_samples") | Some("usage") | Some("agents") => {
+                        soft_changed = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Only serve burst SWR after verifying none of the fetched 512 events hard-invalidated.
+        if events.len() >= 512 && !has_zero_usage {
+            return (Some(slot.snap), true);
+        }
+        if events.len() >= 512 || events.last().is_none_or(|e| e.seq < cur_seq) {
+            return (None, false);
+        }
+        if !soft_changed {
+            if let Some(st) =
+                rw_write(&self.observatory).get_mut(store_path).and_then(|e| e.snapshot.as_mut())
+            {
+                if st.head_seq < cur_seq {
+                    st.head_seq = cur_seq;
+                }
+                st.db_stamp = cur_stamp;
+                st.telemetry_stamp = cur_tel_stamp;
+                st.prewarmed = false;
+            }
+        }
+        (Some(slot.snap), soft_changed)
+    }
+
+    pub(crate) fn begin_observatory_refresh(self: &Arc<Self>, store_path: &Path) -> Option<RefreshGuard> {
+        let mut guard = self.observatory_refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(store_path.to_path_buf()).then(|| RefreshGuard {
+            cache: Arc::clone(self),
+            store_path: store_path.to_path_buf(),
+            is_catalog: false,
+        })
+    }
+
+    pub(crate) fn begin_catalog_refresh(self: &Arc<Self>, store_path: &Path) -> Option<RefreshGuard> {
+        let mut guard = self.catalog_refreshing.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(store_path.to_path_buf()).then(|| RefreshGuard {
+            cache: Arc::clone(self),
+            store_path: store_path.to_path_buf(),
+            is_catalog: true,
+        })
+    }
+}
+
+pub(crate) struct RefreshGuard {
+    cache: Arc<UiReadCache>,
+    store_path: PathBuf,
+    is_catalog: bool,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        let set = if self.is_catalog {
+            &self.cache.catalog_refreshing
+        } else {
+            &self.cache.observatory_refreshing
+        };
+        set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.store_path);
+    }
+}
+
+pub(crate) struct QuotaHistoryRefreshGuard {
+    cache: Arc<UiReadCache>,
+    key: QuotaHistoryCacheKey,
+}
+
+impl Drop for QuotaHistoryRefreshGuard {
+    fn drop(&mut self) {
+        self.cache
+            .quota_history_refreshing
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct UiCachesHook(pub Arc<UiReadCache>);
+
+impl std::fmt::Debug for UiCachesHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UiCachesHook(..)")
+    }
+}
+
+impl PartialEq for UiCachesHook {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for UiCachesHook {}
+
+fn state_stamp_static_eq(a: &StateCacheStamp, b: &StateCacheStamp) -> bool {
+    a.active_generation == b.active_generation
+        && a.cfg_stamp == b.cfg_stamp
+        && a.mounted_ids == b.mounted_ids
+        && a.frontend_gen == b.frontend_gen
+        && a.plugin_digest == b.plugin_digest
+        && a.update_digest == b.update_digest
+        && a.construction_mode == b.construction_mode
+}
+
+fn is_state_cache_ignorable_event(ev: &impromptu_store::StoreEvent) -> bool {
+    ev.kind == "plugin.status" || crate::tmux_ui::is_tmux_state_event(ev)
+}
+
+fn event_payload_has_tag(payload: &Value, tag: &str) -> bool {
+    payload
+        .get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(tag)))
+}
+
+fn is_windows_relevant_event(ev: &impromptu_store::StoreEvent) -> bool {
+    if ev.kind == "node.put" {
+        return ev.payload.get("tags").is_none() || event_payload_has_tag(&ev.payload, "window");
+    }
+    if matches!(ev.kind.as_str(), "tags.added" | "tags.removed") {
+        return event_payload_has_tag(&ev.payload, "window");
+    }
+    if ev.kind == "tags.merged" {
+        return ev.payload.get("source_tag").and_then(Value::as_str) == Some("window")
+            || ev.payload.get("target_tag").and_then(Value::as_str) == Some("window");
+    }
+    if ev.kind == "node.deleted" {
+        return ev.target != crate::tmux_ui::TMUX_STATE_NODE_ID;
+    }
+    if matches!(ev.kind.as_str(), "fs.changed" | "plugin.reconciled" | "plugins.reloaded") {
+        return true;
+    }
+    if ev.kind.starts_with("table.") {
+        return ev
+            .payload
+            .get("table")
+            .and_then(Value::as_str)
+            .is_none_or(|t| matches!(t, "plugins" | "oop_layouts"));
+    }
+    false
+}
+
+fn store_events_touch_windows(store: &Store, cached_seq: u64, cur_seq: u64) -> bool {
+    let Ok(events) = store.events_since(cached_seq, Some(512)) else {
+        return true;
+    };
+    if events.is_empty()
+        || events.len() >= 512
+        || events.first().is_some_and(|e| e.seq > cached_seq + 1)
+        || events.last().is_none_or(|e| e.seq < cur_seq)
+    {
+        return true;
+    }
+    events.iter().any(is_windows_relevant_event)
+}
+
+pub(crate) fn store_events_touch_any(
+    store: &Store,
+    cached_seq: u64,
+    tables: &[&str],
+    event_kinds: &[&str],
+) -> Result<(u64, bool), String> {
+    let cur_seq = store.head_seq()?;
+    let changed = store_events_touch_any_at(store, cur_seq, cached_seq, tables, event_kinds)?;
+    Ok((cur_seq, changed))
+}
+
+pub(crate) fn store_events_touch_any_at(
+    store: &Store,
+    cur_seq: u64,
+    cached_seq: u64,
+    tables: &[&str],
+    event_kinds: &[&str],
+) -> Result<bool, String> {
+    if cur_seq == cached_seq {
+        return Ok(false);
+    }
+    if cur_seq < cached_seq {
+        return Ok(true);
+    }
+    let mut since = cached_seq;
+    for _ in 0..4 {
+        let events = store.events_since(since, Some(512))?;
+        if events.is_empty() || events.first().is_some_and(|e| e.seq > since + 1) {
+            return Ok(true);
+        }
+        let last_seq = events.last().map(|e| e.seq).unwrap_or(since);
+        for ev in &events {
+            if event_kinds.contains(&ev.kind.as_str()) {
+                return Ok(true);
+            }
+            if ev.kind.starts_with("table.") {
+                let tbl = ev.payload.get("table").and_then(Value::as_str);
+                if tbl.is_none_or(|t| tables.contains(&t)) {
+                    return Ok(true);
+                }
+            }
+        }
+        if last_seq >= cur_seq || events.len() < 512 {
+            return Ok(false);
+        }
+        since = last_seq;
+    }
+    Ok(true)
+}
+
+fn collect_manifest_paths_for_records(
+    cfg: &crate::ServerConfig,
+    rows: &[impromptu_store::VersionedRow<impromptu_services::plugin_bridge::PluginRecord>],
+) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for r in rows {
+        if !r.removed && !r.path.trim().is_empty() {
+            let p = PathBuf::from(&r.path);
+            paths.push(if p.is_dir() { p.join("plugin.toml") } else { p });
+        }
+    }
+    for root in &cfg.plugin_roots {
+        if root.exists() {
+            paths.push(root.clone());
+        }
+        let direct = root.join("plugin.toml");
+        if direct.is_file() {
+            paths.push(direct);
+        } else if let Ok(rd) = std::fs::read_dir(root) {
+            for ent in rd.flatten() {
+                let sub = ent.path().join("plugin.toml");
+                if sub.is_file() {
+                    paths.push(sub);
+                }
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn hash_manifest_paths(paths: &[PathBuf]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in paths {
+        p.hash(&mut h);
+        file_len_mtime(p).hash(&mut h);
+    }
+    h.finish()
+}
+
+fn build_catalog_snapshot(
+    cfg: &crate::ServerConfig,
+    store: &Store,
+    store_path: &Path,
+    frontend_gen: u64,
+) -> Result<CatalogCacheSlot, String> {
+    AgentServices::ensure_store_tables(store)?;
+    let _ = impromptu_skills::seed_skill_paths_from_config(
+        store,
+        &impromptu_store::human_caller(),
+        cfg.config_path.as_deref(),
+    );
+    let (records, plugin_issues) = match crate::plugins::seed_and_list_plugins_with_builtins_and_issues(
+        store,
+        cfg.config_path.as_deref(),
+        &cfg.plugin_roots,
+        &cfg.builtin_plugin_roots,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("[ui] seed_and_list_plugins_with_builtins (build_catalog_snapshot): {e}");
+            (impromptu_services::plugin_bridge::list_plugins(store).unwrap_or_default(), Vec::new())
+        }
+    };
+    let live_diags = AgentServices::collect_config_and_plugin_diagnostics(
+        cfg.config_path.as_deref(),
+        plugin_issues,
+    );
+    let diagnostics = AgentServices::merge_diagnostics(&cfg.diagnostics, live_diags);
+    let exec_plugins = crate::plugins::build_exec_plugins_from_records(&records, cfg.config_path.as_deref())?;
+    if let Err(e) = crate::plugins::sync_plugin_skills_for_specs(store, exec_plugins.specs()) {
+        eprintln!("[ui] sync_plugin_skills_for_specs (build_catalog_snapshot): {e}");
+    }
+    let head_seq = store.head_seq().unwrap_or(0);
+    let db_stamp = db_file_stamp(store_path);
+    let cfg_stamp = resolved_config_stamp(cfg.config_path.as_deref()).1;
+    let manifest_paths = collect_manifest_paths_for_records(cfg, &records);
+    let manifest_stamp = hash_manifest_paths(&manifest_paths);
+    let skills_marker = query_silent_catalog_marker(store);
+    let (skills, role_skills, agent_skills) = impromptu_skills::list_skills_snapshot_json(store)?;
+    let skill_paths = impromptu_skills::list_skill_paths_json(store)?;
+    let plugins = crate::plugins::list_plugins_json_for_config_from_records(&records, cfg.config_path.as_deref())?;
+    let hidden = crate::plugins::disabled_plugin_names_from_records(&records, cfg.config_path.as_deref())?;
+    let (plugin_widgets, plugin_layouts) = crate::plugins::query_plugin_ui_metadata_with(
+        store,
+        cfg.config_path.as_deref(),
+        &cfg.plugin_roots,
+        &exec_plugins,
+        &hidden,
+    )?;
+    let ui_settings = crate::settings::load_ui_settings(cfg.config_path.as_deref())?;
+    let merged_commands = crate::plugins::merge_plugin_and_ui_commands_with(
+        cfg.config_path.as_deref(),
+        &exec_plugins,
+        &ui_settings.commands,
+    )?;
+    let plugin_objects = crate::plugins::query_plugin_omnibox_objects_with(
+        store,
+        cfg.config_path.as_deref(),
+        &exec_plugins,
+        &hidden,
+        &[],
+    )?;
+    let feedback = ui_settings.feedback_state(!hidden.contains(impromptu_feedback::PLUGIN_NAME));
+    let available_stores = crate::discover_store_paths(store_path);
+    let ui_version = crate::compute_ui_version(cfg.frontend_dir.as_deref(), None, &cfg.extra_widgets);
+    let snap = Arc::new(CatalogSnapshot {
+        config_path: cfg.config_path.clone(),
+        frontend_gen,
+        cached_at: Instant::now(),
+        available_stores,
+        ui_version,
+        shortcuts: serde_json::to_value(&ui_settings.shortcuts).map_err(|e| e.to_string())?,
+        commands: serde_json::to_value(&merged_commands).map_err(|e| e.to_string())?,
+        feedback: serde_json::to_value(&feedback).map_err(|e| e.to_string())?,
+        skills,
+        role_skills,
+        agent_skills,
+        skill_paths,
+        plugins,
+        disabled_plugins: hidden,
+        exec_plugins: Arc::new(exec_plugins),
+        ui_commands: ui_settings.commands,
+        construction_mode: ui_settings.core.construction_mode,
+        skills_marker,
+        diagnostics,
+        plugin_widgets: serde_json::to_value(&plugin_widgets).map_err(|e| e.to_string())?,
+        plugin_layouts: serde_json::to_value(&plugin_layouts).map_err(|e| e.to_string())?,
+        plugin_objects: serde_json::to_value(&plugin_objects).map_err(|e| e.to_string())?,
+    });
+    #[cfg(test)]
+    if let Some(ref cache) = cfg.caches {
+        cache.0.catalog_builds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(CatalogCacheSlot {
+        snap,
+        head_seq,
+        db_stamp,
+        cfg_stamp,
+        manifest_paths,
+        manifest_stamp,
+        skills_marker,
+        prewarmed: false,
+    })
+}
+
+fn try_get_fresh_catalog(
+    cfg: &crate::ServerConfig,
+    store: &Store,
+    store_path: &Path,
+    cur_gen: u64,
+    cur_cfg_stamp: Option<(u64, u128)>,
+) -> Option<Arc<CatalogSnapshot>> {
+    let cache = cfg.caches.as_ref()?;
+    let cached = rw_read(&cache.0.catalog)
+        .get(store_path)
+        .filter(|slot| {
+            slot.snap.config_path == cfg.config_path
+                && slot.snap.frontend_gen == cur_gen
+                && slot.cfg_stamp == cur_cfg_stamp
+                && slot.snap.cached_at.elapsed() < cache.0.catalog_ttl
+        })
+        .cloned()?;
+    let cur_seq = store.head_seq().ok()?;
+    let cur_stamp = db_file_stamp(store_path);
+    let cur_manifest_stamp = hash_manifest_paths(&cached.manifest_paths);
+    let silent_skills_changed = (cur_stamp != cached.db_stamp || cur_stamp.is_none())
+        && query_silent_catalog_marker(store) != cached.skills_marker;
+    if silent_skills_changed
+        || cur_manifest_stamp != cached.manifest_stamp
+        || !store_events_touch_any_at(
+            store,
+            cur_seq,
+            cached.head_seq,
+            CATALOG_TABLES,
+            &["fs.changed", "plugin.reconciled", "plugins.reloaded"],
+        )
+        .is_ok_and(|changed| !changed)
+    {
+        return None;
+    }
+    if cur_seq > cached.head_seq || cur_stamp != cached.db_stamp || cached.prewarmed {
+        let mut g = rw_write(&cache.0.catalog);
+        if let Some(entry) = g.get_mut(store_path) {
+            if entry.head_seq == cached.head_seq && entry.db_stamp == cached.db_stamp {
+                entry.head_seq = cur_seq;
+                entry.db_stamp = cur_stamp;
+                entry.prewarmed = false;
+            }
+        }
+    }
+    Some(cached.snap)
+}
+
+pub(crate) fn get_or_refresh_catalog(
+    cfg: &crate::ServerConfig,
+    store: &Store,
+    store_path: &Path,
+) -> Result<Arc<CatalogSnapshot>, String> {
+    let cur_gen = cfg.caches.as_ref().map_or(0, |c| c.0.current_frontend_gen());
+    let cur_cfg_stamp = resolved_config_stamp(cfg.config_path.as_deref()).1;
+    if let Some(snap) = try_get_fresh_catalog(cfg, store, store_path, cur_gen, cur_cfg_stamp) {
+        return Ok(snap);
+    }
+    let flight = cfg.caches.as_ref().map(|c| c.0.catalog_flight_lock(store_path));
+    let _flight_guard = flight.as_ref().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(snap) = try_get_fresh_catalog(cfg, store, store_path, cur_gen, cur_cfg_stamp) {
+        return Ok(snap);
+    }
+    let slot = build_catalog_snapshot(cfg, store, store_path, cur_gen)?;
+    let out = Arc::clone(&slot.snap);
+    if let Some(ref cache) = cfg.caches {
+        rw_write(&cache.0.catalog).insert(store_path.to_path_buf(), slot);
+        cache.0.invalidate_state();
+    }
+    Ok(out)
+}
+
+/// Stale-while-revalidate catalog lookup for `/api/state`: serves cached snapshot immediately
+/// whenever `skills`/`plugins` tables haven't changed, refreshing in the background when TTL elapses.
+pub(crate) fn get_or_refresh_catalog_swr_at(
+    cfg: &crate::ServerConfig,
+    store: &Store,
+    store_path: &Path,
+    cur_seq: u64,
+) -> Result<Arc<CatalogSnapshot>, String> {
+    let cur_gen = cfg.caches.as_ref().map_or(0, |c| c.0.current_frontend_gen());
+    let cur_cfg_stamp = resolved_config_stamp(cfg.config_path.as_deref()).1;
+    if let Some(ref cache) = cfg.caches {
+        let cached = rw_read(&cache.0.catalog)
+            .get(store_path)
+            .filter(|slot| {
+                slot.snap.config_path == cfg.config_path
+                    && slot.snap.frontend_gen == cur_gen
+                    && slot.cfg_stamp == cur_cfg_stamp
+            })
+            .cloned();
+        if let Some(slot) = cached {
+            let cur_stamp = db_file_stamp(store_path);
+            let cur_manifest_stamp = hash_manifest_paths(&slot.manifest_paths);
+            let silent_skills_changed = (cur_stamp != slot.db_stamp || cur_stamp.is_none())
+                && query_silent_catalog_marker(store) != slot.skills_marker;
+            if !silent_skills_changed && cur_manifest_stamp == slot.manifest_stamp {
+                let hard_changed = store_events_touch_any_at(
+                    store,
+                    cur_seq,
+                    slot.head_seq,
+                    CATALOG_TABLES,
+                    &["fs.changed", "plugin.reconciled", "plugins.reloaded"],
+                )
+                .unwrap_or(true);
+                let ttl_expired = slot.snap.cached_at.elapsed() >= cache.0.catalog_ttl;
+                if !hard_changed && !ttl_expired {
+                    if cur_seq > slot.head_seq || cur_stamp != slot.db_stamp || slot.prewarmed {
+                        let mut g = rw_write(&cache.0.catalog);
+                        if let Some(entry) = g.get_mut(store_path) {
+                            if entry.head_seq == slot.head_seq && entry.db_stamp == slot.db_stamp {
+                                entry.head_seq = cur_seq;
+                                entry.db_stamp = cur_stamp;
+                                entry.prewarmed = false;
+                            }
+                        }
+                    }
+                    return Ok(slot.snap);
+                }
+                if ttl_expired && !hard_changed {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        if let Some(_refresh_guard) = cache.0.begin_catalog_refresh(store_path) {
+                            let cfg_c = cfg.clone();
+                            let store_c = store.clone();
+                            let path_c = store_path.to_path_buf();
+                            handle.spawn_blocking(move || {
+                                let _guard = _refresh_guard;
+                                let _ = get_or_refresh_catalog(&cfg_c, &store_c, &path_c);
+                            });
+                        }
+                        return Ok(slot.snap);
+                    }
+                }
+            }
+        }
+    }
+    get_or_refresh_catalog(cfg, store, store_path)
+}
+
+fn store_events_touch_tags_at(
+    store: &Store,
+    snap: &impromptu_store::TagsSnapshot,
+    cur_seq: u64,
+    cached_seq: u64,
+) -> Result<bool, String> {
+    if cur_seq == cached_seq {
+        return Ok(false);
+    }
+    if cur_seq < cached_seq {
+        return Ok(true);
+    }
+    let events = store.events_since(cached_seq, Some(512))?;
+    if events.is_empty()
+        || events.len() >= 512
+        || events.first().is_some_and(|e| e.seq > cached_seq + 1)
+        || events.last().is_none_or(|e| e.seq < cur_seq)
+    {
+        return Ok(true);
+    }
+    for ev in &events {
+        if crate::tmux_ui::is_tmux_state_event(ev) {
+            continue;
+        }
+        match ev.kind.as_str() {
+            impromptu_store::EVENT_TAGS_APPLIED
+            | impromptu_swarm::EVENT_TAGS_MERGED
+            | impromptu_swarm::EVENT_NODES_MERGED
+            | "tags.added"
+            | "tags.removed"
+            | "node.tags_added"
+            | "node.tags_removed" => return Ok(true),
+            "node.deleted" | "node.delete" => {
+                if snap.node_tags.iter().any(|nt| nt.node_id == ev.target) {
+                    return Ok(true);
+                }
+            }
+            "node.put" => {
+                let has_new_tags = ev
+                    .payload
+                    .get("tags")
+                    .and_then(Value::as_array)
+                    .is_none_or(|arr| !arr.is_empty());
+                if has_new_tags || snap.node_tags.iter().any(|nt| nt.node_id == ev.target) {
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn get_or_refresh_tags_snapshot_at(
+    cfg: &crate::ServerConfig,
+    store: &Store,
+    store_path: &Path,
+    cur_seq: u64,
+) -> Result<Arc<impromptu_store::TagsSnapshot>, String> {
+    if let Some(ref cache) = cfg.caches {
+        let cached = rw_read(&cache.0.tags_snapshot).get(store_path).cloned();
+        if let Some(slot) = cached {
+            let cur_stamp = db_file_stamp(store_path);
+            let unchanged = if cur_seq == slot.head_seq && cur_stamp == slot.db_stamp {
+                true
+            } else if cur_seq >= slot.head_seq {
+                store_events_touch_tags_at(store, &slot.snap, cur_seq, slot.head_seq)
+                    .is_ok_and(|changed| !changed)
+            } else {
+                false
+            };
+            if unchanged {
+                if cur_seq > slot.head_seq || cur_stamp != slot.db_stamp {
+                    if let Some(entry) = rw_write(&cache.0.tags_snapshot).get_mut(store_path) {
+                        if entry.head_seq <= cur_seq {
+                            entry.head_seq = cur_seq;
+                            entry.db_stamp = cur_stamp;
+                        }
+                    }
+                }
+                return Ok(slot.snap);
+            }
+        }
+    }
+    let mut raw_snap = impromptu_store::list_tags_snapshot(store)?;
+    // Keep /api/state tags aligned with state_excluded_node_tags() so internal
+    // nodes (e.g. ui_tmux_state, skipped by store_events_touch_tags_at) never
+    // leak into the tag catalog on a subsequent unrelated node write.
+    let excluded = crate::state_excluded_node_tags();
+    raw_snap.tags.retain(|t| !excluded.iter().any(|e| e == &t.name));
+    raw_snap.node_tags.retain(|nt| {
+        nt.node_id != crate::tmux_ui::TMUX_STATE_NODE_ID
+            && !excluded.iter().any(|e| e == &nt.tag)
+    });
+    let snap = Arc::new(raw_snap);
+    if let Some(ref cache) = cfg.caches {
+        let head_seq = store.head_seq().unwrap_or(cur_seq);
+        rw_write(&cache.0.tags_snapshot).insert(
+            store_path.to_path_buf(),
+            TagsCacheSlot {
+                snap: Arc::clone(&snap),
+                head_seq,
+                db_stamp: db_file_stamp(store_path),
+            },
+        );
+    }
+    Ok(snap)
+}
+
+#[cfg(test)]
+mod read_cache_tests {
+    use super::*;
+    use impromptu_models::ensure_model_tables;
+    use impromptu_store::{epoch_now_ms, human_caller};
+    use impromptu_telemetry::{append_usage_batch, ensure_usage_tables, UsageRecord};
+
+    #[test]
+    fn remote_non_file_store_silent_write_invalidates_quota_history_cache() {
+        let store = impromptu_store::in_memory_store();
+        ensure_model_tables(&store).unwrap();
+        ensure_usage_tables(&store).unwrap();
+        let caller = human_caller();
+        let now = epoch_now_ms();
+        let remote_path = PathBuf::from("/nonexistent/remote-rpc-store");
+        assert!(db_file_stamp(&remote_path).is_none());
+
+        append_usage_batch(
+            &store,
+            &caller,
+            &[UsageRecord {
+                id: "u1".into(),
+                ts_ms: now - 1000,
+                agent_id: "w0".into(),
+                model: "provider-a/m0".into(),
+                provider: "provider-a".into(),
+                endpoint: "api-v1".into(),
+                bucket_key: "primary:b0".into(),
+                tokens_in: 100,
+                tokens_out: 50,
+                requests: 1,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        let cache = UiReadCache::new();
+        let key = QuotaHistoryCacheKey {
+            store_path: remote_path.clone(),
+            store_id: "primary".into(),
+            window: "24h".into(),
+            endpoint: None,
+            bucket: None,
+            agent: None,
+            model: None,
+            slot: None,
+            query: None,
+            group_by: None,
+            focus: None,
+            rank_by: None,
+            since_override: None,
+            until_override: None,
+        };
+        let seq = store.head_seq().unwrap();
+        let marker = query_silent_usage_marker(&store);
+        cache.put_quota_history(
+            key.clone(),
+            seq,
+            db_file_stamp(&remote_path),
+            marker,
+            axum::body::Bytes::from_static(b"{\"requests\":1}"),
+            true,
+        );
+        // Steady-state hit with db_stamp == None.
+        let (hit, _) = cache.try_get_quota_history_swr(&store, &key);
+        assert!(hit.is_some());
+
+        // Silent write keeps head_seq unchanged AND db_stamp == None: must invalidate immediately!
+        append_usage_batch(
+            &store,
+            &caller,
+            &[UsageRecord {
+                id: "u2".into(),
+                ts_ms: now,
+                agent_id: "w0".into(),
+                model: "provider-a/m0".into(),
+                provider: "provider-a".into(),
+                endpoint: "api-v1".into(),
+                bucket_key: "primary:b0".into(),
+                tokens_in: 200,
+                tokens_out: 75,
+                requests: 1,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        assert_eq!(store.head_seq().unwrap(), seq);
+        let (after, _) = cache.try_get_quota_history_swr(&store, &key);
+        assert!(after.is_none(), "remote Store (db_stamp==None) must invalidate on silent append");
+    }
+
+    #[test]
+    fn put_observatory_invalidates_cached_state_snapshot() {
+        let cache = UiReadCache::new();
+        let store_path = PathBuf::from("/tmp/test-store.db");
+        let key = StateCacheKey {
+            store_path: store_path.clone(),
+            active_store_id: "primary".into(),
+        };
+        let stamp = StateCacheStamp {
+            head_seq: 1,
+            db_stamp: None,
+            cfg_stamp: None,
+            active_generation: 0,
+            mounted_ids: vec!["primary".into()],
+            frontend_gen: 0,
+            plugin_digest: 0,
+            update_digest: 0,
+            construction_mode: false,
+        };
+        cache.put_state_bytes(key.clone(), stamp.clone(), axum::body::Bytes::from_static(b"{}"));
+        assert!(cache.try_get_state_bytes(&key, &stamp).is_some());
+
+        // Background SWR completing `put_observatory` must clear `state_snapshot` immediately.
+        let obs = Arc::new(ObservatoryCacheEntry {
+            models: vec![],
+            slim_models: vec![],
+            default_model: None,
+            quota_buckets: vec![],
+            bucket_rows: vec![],
+            usage_summary: serde_json::json!({}),
+            slot_rollups: vec![],
+            slim_slot_rollups: vec![],
+            endpoint_rollups: vec![],
+            mine_usage_summary: serde_json::json!({}),
+            switch_plan: vec![],
+            cached_at: Instant::now(),
+            models_json_bytes: std::sync::OnceLock::new(),
+        });
+        cache.put_observatory(&store_path, 1, obs);
+        assert!(
+            cache.try_get_state_bytes(&key, &stamp).is_none(),
+            "put_observatory must invalidate cached /api/state Bytes"
+        );
+    }
+
+    #[test]
+    fn windows_snapshot_stamp_and_invalidation_semantics() {
+        let cache = UiReadCache::new();
+        let store_path = PathBuf::from("/tmp/win-store.db");
+        let key = WindowsCacheKey {
+            store_ids: vec![("default".into(), store_path.clone())],
+            include_presets: true,
+        };
+        let stamp = WindowsCacheStamp {
+            store_stamps: vec![(1, None)],
+            active_store_id: "default".into(),
+            active_generation: 1,
+            active_head_seq: 1,
+            active_db_stamp: None,
+            active_tmux_window: Some("impromptu".into()),
+            frontend_gen: 0,
+            cfg_stamp: None,
+        };
+        cache.put_windows_bytes(key.clone(), stamp.clone(), axum::body::Bytes::from_static(b"{}"));
+        assert!(cache.try_get_windows_bytes(&key, &stamp).is_some());
+
+        let mut changed_tmux = stamp.clone();
+        changed_tmux.active_tmux_window = Some("channels".into());
+        assert!(cache.try_get_windows_bytes(&key, &changed_tmux).is_none());
+
+        let mut changed_seq = stamp.clone();
+        changed_seq.store_stamps = vec![(2, None)];
+        assert!(cache.try_get_windows_bytes(&key, &changed_seq).is_none());
+
+        cache.invalidate_windows();
+        assert!(cache.try_get_windows_bytes(&key, &stamp).is_none());
+    }
+
+    #[test]
+    fn state_and_windows_caches_ignore_tmux_state_and_plugin_status_but_invalidate_on_real_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache_filter.db");
+        let store = impromptu_store::open_store_path(&db).unwrap();
+        let cache = UiReadCache::new();
+        let eng = impromptu_tmux::TmuxEngine::from_script(crate::tmux_ui::DEFAULT_LAYOUT_TMUX)
+            .unwrap();
+
+        let seq0 = store.head_seq().unwrap();
+        let state_key = StateCacheKey {
+            store_path: db.clone(),
+            active_store_id: "default".into(),
+        };
+        let state_stamp0 = StateCacheStamp {
+            head_seq: seq0,
+            db_stamp: db_file_stamp(&db),
+            cfg_stamp: None,
+            active_generation: 0,
+            mounted_ids: vec!["default".into()],
+            frontend_gen: 0,
+            plugin_digest: 0,
+            update_digest: 0,
+            construction_mode: false,
+        };
+        cache.put_state_bytes_with_marker(
+            state_key.clone(),
+            state_stamp0.clone(),
+            query_silent_usage_marker(&store),
+            query_silent_catalog_marker(&store),
+            axum::body::Bytes::from_static(b"{\"ok\":true}"),
+        );
+
+        let win_key = WindowsCacheKey {
+            store_ids: vec![("default".into(), db.clone())],
+            include_presets: true,
+        };
+        let win_stamp0 = WindowsCacheStamp {
+            store_stamps: vec![(seq0, db_file_stamp(&db))],
+            active_store_id: "default".into(),
+            active_generation: 0,
+            active_head_seq: seq0,
+            active_db_stamp: db_file_stamp(&db),
+            active_tmux_window: Some("w1".into()),
+            frontend_gen: 0,
+            cfg_stamp: None,
+        };
+        cache.put_windows_bytes_checked(
+            win_key.clone(),
+            win_stamp0.clone(),
+            Some(query_oop_layouts_hash(&store)),
+            axum::body::Bytes::from_static(b"{\"windows\":[]}"),
+        );
+        let mounted = vec![crate::multistore::MountedStore {
+            store_id: "default".into(),
+            store: store.clone(),
+            store_path: db.clone(),
+            is_primary: true,
+        }];
+        let active = crate::server::ActiveStore {
+            store_id: "default".into(),
+            store_path: db.clone(),
+            store: store.clone(),
+            generation: 0,
+        };
+
+        // Committing internal ui_tmux_state + plugin.status must NOT invalidate either cache.
+        crate::tmux_ui::save_tmux_state_to_store(&store, eng.state()).unwrap();
+        store
+            .commit(
+                &[],
+                &[impromptu_store::CommitOp::EmitEvent {
+                    kind: "plugin.status".into(),
+                    actor: "agent:ui".into(),
+                    target: "*".into(),
+                    payload: serde_json::json!({ "plugin": "fs", "state": "running" }),
+                }],
+            )
+            .unwrap();
+        let seq1 = store.head_seq().unwrap();
+        assert!(seq1 >= seq0 + 2);
+        let mut state_stamp1 = state_stamp0.clone();
+        state_stamp1.head_seq = seq1;
+        state_stamp1.db_stamp = db_file_stamp(&db);
+        assert!(
+            cache.try_get_state_bytes_checked(&store, &state_key, &state_stamp1).is_some(),
+            "state cache must ignore ui_tmux_state + plugin.status noise"
+        );
+        let mut win_stamp1 = win_stamp0.clone();
+        win_stamp1.store_stamps = vec![(seq1, db_file_stamp(&db))];
+        win_stamp1.active_head_seq = seq1;
+        win_stamp1.active_db_stamp = db_file_stamp(&db);
+        assert!(
+            cache
+                .try_get_windows_bytes_checked(&mounted, &active, &win_key, &win_stamp1)
+                .is_some(),
+            "windows cache must ignore ui_tmux_state + plugin.status noise"
+        );
+
+        // A real task node write must invalidate state cache immediately, while windows cache
+        // stays warm (task != window).
+        store
+            .commit(
+                &[],
+                &[impromptu_store::CommitOp::PutNode {
+                    id: Some("task-cache-inv".into()),
+                    tags: vec!["task".into()],
+                    owner: "human:owner".into(),
+                    body: serde_json::json!({ "title": "real" }),
+                }],
+            )
+            .unwrap();
+        let seq2 = store.head_seq().unwrap();
+        let mut state_stamp2 = state_stamp1.clone();
+        state_stamp2.head_seq = seq2;
+        state_stamp2.db_stamp = db_file_stamp(&db);
+        assert!(
+            cache.try_get_state_bytes_checked(&store, &state_key, &state_stamp2).is_none(),
+            "state cache must invalidate immediately on task node.put"
+        );
+        let mut win_stamp2 = win_stamp1.clone();
+        win_stamp2.store_stamps = vec![(seq2, db_file_stamp(&db))];
+        win_stamp2.active_head_seq = seq2;
+        win_stamp2.active_db_stamp = db_file_stamp(&db);
+        assert!(
+            cache
+                .try_get_windows_bytes_checked(&mounted, &active, &win_key, &win_stamp2)
+                .is_some(),
+            "windows cache must stay warm on non-window task node.put"
+        );
+
+        // A real window node write must invalidate windows cache immediately.
+        store
+            .commit(
+                &[],
+                &[impromptu_store::CommitOp::PutNode {
+                    id: Some("win-cache-inv".into()),
+                    tags: vec!["window".into()],
+                    owner: "human:owner".into(),
+                    body: serde_json::json!({ "title": "Win" }),
+                }],
+            )
+            .unwrap();
+        let seq3 = store.head_seq().unwrap();
+        let mut win_stamp3 = win_stamp2;
+        win_stamp3.store_stamps = vec![(seq3, db_file_stamp(&db))];
+        win_stamp3.active_head_seq = seq3;
+        win_stamp3.active_db_stamp = db_file_stamp(&db);
+        assert!(
+            cache
+                .try_get_windows_bytes_checked(&mounted, &active, &win_key, &win_stamp3)
+                .is_none(),
+            "windows cache must invalidate immediately on window node.put"
+        );
+    }
+
+    #[test]
+    fn tags_snapshot_cache_advances_on_unrelated_writes_and_invalidates_on_tag_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("tags_cache.db");
+        let store = impromptu_store::open_store_path(&db).unwrap();
+        let mut cfg = crate::ServerConfig::new(&db);
+        cfg.caches = Some(UiCachesHook(Arc::new(UiReadCache::new())));
+
+        let seq0 = store.head_seq().unwrap();
+        let s0 = get_or_refresh_tags_snapshot_at(&cfg, &store, &db, seq0).unwrap();
+        assert!(s0.tags.is_empty());
+
+        // Untagged node write must reuse the cached Arc<TagsSnapshot>.
+        store
+            .commit(
+                &[],
+                &[impromptu_store::CommitOp::PutNode {
+                    id: Some("n-unrelated".into()),
+                    tags: Vec::new(),
+                    owner: "human:owner".into(),
+                    body: serde_json::json!({ "text": "hi" }),
+                }],
+            )
+            .unwrap();
+        let seq1 = store.head_seq().unwrap();
+        let s1 = get_or_refresh_tags_snapshot_at(&cfg, &store, &db, seq1).unwrap();
+        assert!(Arc::ptr_eq(&s0, &s1));
+
+        // Tag application must invalidate and return fresh tags.
+        impromptu_store::apply_tags(
+            &store,
+            &human_caller(),
+            impromptu_store::ApplyTagsReq {
+                node_id: "n-unrelated".into(),
+                add: vec!["perf".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seq2 = store.head_seq().unwrap();
+        let s2 = get_or_refresh_tags_snapshot_at(&cfg, &store, &db, seq2).unwrap();
+        assert_eq!(s2.tags.len(), 1);
+    }
+
+    #[test]
+    fn windows_cache_invalidates_on_silent_oop_layouts_write() {
+        use impromptu_store::{ColDef, ColType, CommitOp, SqlVal, TableSchema};
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("win_oop_silent.db");
+        let store = impromptu_store::open_store_path(&db).unwrap();
+        store
+            .ensure_table(&TableSchema {
+                name: "oop_layouts",
+                primary_key: "id",
+                columns: &[
+                    ColDef { name: "id", ty: ColType::Text, nullable: false },
+                    ColDef { name: "plugin", ty: ColType::Text, nullable: false },
+                    ColDef { name: "name", ty: ColType::Text, nullable: false },
+                    ColDef { name: "path", ty: ColType::Text, nullable: false },
+                ],
+                indexes: &[],
+                versioned: false,
+            })
+            .unwrap();
+        let cache = UiReadCache::new();
+        let seq0 = store.head_seq().unwrap();
+        let key = WindowsCacheKey {
+            store_ids: vec![("default".into(), db.clone())],
+            include_presets: true,
+        };
+        let stamp0 = WindowsCacheStamp {
+            store_stamps: vec![(seq0, db_file_stamp(&db))],
+            active_store_id: "default".into(),
+            active_generation: 0,
+            active_head_seq: seq0,
+            active_db_stamp: db_file_stamp(&db),
+            active_tmux_window: Some("w1".into()),
+            frontend_gen: 0,
+            cfg_stamp: None,
+        };
+        let oop_hash0 = query_oop_layouts_hash(&store);
+        cache.put_windows_bytes_checked(
+            key.clone(),
+            stamp0.clone(),
+            Some(oop_hash0),
+            axum::body::Bytes::from_static(b"{\"windows\":[]}"),
+        );
+        let mounted = vec![crate::multistore::MountedStore {
+            store_id: "default".into(),
+            store: store.clone(),
+            store_path: db.clone(),
+            is_primary: true,
+        }];
+        let active = crate::server::ActiveStore {
+            store_id: "default".into(),
+            store_path: db.clone(),
+            store: store.clone(),
+            generation: 0,
+        };
+        assert!(cache.try_get_windows_bytes_checked(&mounted, &active, &key, &stamp0).is_some());
+
+        // Silent TablePut to oop_layouts does NOT advance head_seq, only db_stamp.
+        let mut values = BTreeMap::new();
+        values.insert("id".into(), SqlVal::Text("ops:extra".into()));
+        values.insert("plugin".into(), SqlVal::Text("ops".into()));
+        values.insert("name".into(), SqlVal::Text("extra".into()));
+        values.insert("path".into(), SqlVal::Text("extra.tmux".into()));
+        store
+            .commit(
+                &[],
+                &[CommitOp::TablePut {
+                    table: "oop_layouts".into(),
+                    pk: SqlVal::Text("ops:extra".into()),
+                    values,
+                    actor: "human:owner".into(),
+                    silent: true,
+                }],
+            )
+            .unwrap();
+        assert_eq!(store.head_seq().unwrap(), seq0);
+
+        let mut stamp1 = stamp0;
+        stamp1.store_stamps = vec![(seq0, db_file_stamp(&db))];
+        stamp1.active_db_stamp = db_file_stamp(&db);
+        assert!(
+            cache.try_get_windows_bytes_checked(&mounted, &active, &key, &stamp1).is_none(),
+            "silent oop_layouts write must immediately invalidate /api/windows cache"
+        );
+    }
+
+    #[test]
+    fn silent_non_latest_agent_skill_delete_invalidates_catalog_and_state() {
+        use impromptu_skills::store::{ensure_skill_tables, AgentSkill};
+        use impromptu_store::{CommitOp, SqlVal};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("silent_del.db");
+        let store = impromptu_store::open_store_path(&db).unwrap();
+        ensure_skill_tables(&store).unwrap();
+        let mut cfg = crate::ServerConfig::new(&db);
+        let cache = Arc::new(UiReadCache::new());
+        cfg.caches = Some(UiCachesHook(Arc::clone(&cache)));
+
+        let put_as = |agent: &str, name: &str| {
+            let rec = AgentSkill {
+                id: format!("{agent}::{name}"),
+                agent: agent.into(),
+                skill: name.into(),
+                enabled: true,
+                override_state: None,
+            };
+            CommitOp::table_put("ui", &rec, true).unwrap()
+        };
+        store.commit(&[], &[put_as("w1", "sk-old"), put_as("w1", "sk-new")]).unwrap();
+
+        let seq0 = store.head_seq().unwrap();
+        let cat0 = get_or_refresh_catalog_swr_at(&cfg, &store, &db, seq0).unwrap();
+        assert_eq!(cat0.agent_skills.as_array().unwrap().len(), 2);
+
+        let key = StateCacheKey { store_path: db.clone(), active_store_id: "default".into() };
+        let stamp0 = StateCacheStamp {
+            head_seq: seq0,
+            db_stamp: db_file_stamp(&db),
+            cfg_stamp: None,
+            active_generation: 0,
+            mounted_ids: vec!["default".into()],
+            frontend_gen: 0,
+            plugin_digest: 0,
+            update_digest: 0,
+            construction_mode: false,
+        };
+        cache.put_state_bytes_with_marker(
+            key.clone(),
+            stamp0.clone(),
+            query_silent_usage_marker(&store),
+            query_silent_catalog_marker(&store),
+            axum::body::Bytes::from_static(b"{\"ok\":true}"),
+        );
+
+        // Silently delete the NON-latest AgentSkill row ("w1::sk-old").
+        store
+            .commit(
+                &[],
+                &[CommitOp::table_delete::<AgentSkill>(
+                    "ui",
+                    SqlVal::Text("w1::sk-old".into()),
+                    true,
+                )],
+            )
+            .unwrap();
+
+        let cat1 = get_or_refresh_catalog_swr_at(&cfg, &store, &db, seq0).unwrap();
+        assert_eq!(
+            cat1.agent_skills.as_array().unwrap().len(),
+            1,
+            "catalog must invalidate immediately on silent delete of non-latest AgentSkill"
+        );
+        let mut stamp1 = stamp0;
+        stamp1.db_stamp = db_file_stamp(&db);
+        assert!(
+            cache.try_get_state_bytes_checked(&store, &key, &stamp1).is_none(),
+            "state cache must invalidate immediately on silent delete of non-latest AgentSkill"
+        );
+    }
+
+    #[test]
+    fn file_backed_silent_telemetry_db_write_invalidates_state_and_quota_caches() {
+        use impromptu_models::{append_quota_sample, ensure_quota_tables, QuotaSample};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let store = impromptu_store::open_store_path(&db).unwrap();
+        ensure_model_tables(&store).unwrap();
+        ensure_usage_tables(&store).unwrap();
+        ensure_quota_tables(&store).unwrap();
+        let caller = human_caller();
+        let now = epoch_now_ms();
+        append_usage_batch(
+            &store,
+            &caller,
+            &[UsageRecord {
+                id: "u-init".into(),
+                ts_ms: now - 1000,
+                agent_id: "w0".into(),
+                model: "provider-a/m0".into(),
+                provider: "provider-a".into(),
+                endpoint: "api-v1".into(),
+                bucket_key: "primary:b0".into(),
+                tokens_in: 100,
+                tokens_out: 50,
+                requests: 1,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        let seq0 = store.head_seq().unwrap();
+        let cache = UiReadCache::new();
+        let qkey = QuotaHistoryCacheKey {
+            store_path: db.clone(),
+            store_id: "default".into(),
+            window: "24h".into(),
+            endpoint: None,
+            bucket: None,
+            agent: None,
+            model: None,
+            slot: None,
+            query: None,
+            group_by: None,
+            focus: None,
+            rank_by: None,
+            since_override: None,
+            until_override: None,
+        };
+        cache.put_quota_history(
+            qkey.clone(),
+            seq0,
+            db_file_stamp(&db),
+            query_silent_usage_marker(&store),
+            axum::body::Bytes::from_static(b"{\"samples\":[]}"),
+            true,
+        );
+        let skey = StateCacheKey { store_path: db.clone(), active_store_id: "default".into() };
+        let sstamp = StateCacheStamp {
+            head_seq: seq0,
+            db_stamp: db_file_stamp(&db),
+            cfg_stamp: None,
+            active_generation: 0,
+            mounted_ids: vec!["default".into()],
+            frontend_gen: 0,
+            plugin_digest: 0,
+            update_digest: 0,
+            construction_mode: false,
+        };
+        cache.put_state_bytes_with_marker(
+            skey.clone(),
+            sstamp.clone(),
+            query_silent_usage_marker(&store),
+            query_silent_catalog_marker(&store),
+            axum::body::Bytes::from_static(b"{\"ok\":true}"),
+        );
+        let obs = Arc::new(ObservatoryCacheEntry {
+            models: vec![],
+            slim_models: vec![],
+            default_model: None,
+            quota_buckets: vec![],
+            bucket_rows: vec![],
+            usage_summary: serde_json::json!({}),
+            slot_rollups: vec![],
+            slim_slot_rollups: vec![],
+            endpoint_rollups: vec![],
+            mine_usage_summary: serde_json::json!({}),
+            switch_plan: vec![],
+            cached_at: Instant::now(),
+            models_json_bytes: std::sync::OnceLock::new(),
+        });
+        cache.put_observatory(&db, seq0, obs);
+        // Re-populate state_snapshot & quota_history (put_observatory calls invalidate_state()).
+        cache.put_quota_history(
+            qkey.clone(),
+            seq0,
+            db_file_stamp(&db),
+            query_silent_usage_marker(&store),
+            axum::body::Bytes::from_static(b"{\"samples\":[]}"),
+            true,
+        );
+        cache.put_state_bytes_with_marker(
+            skey.clone(),
+            sstamp.clone(),
+            query_silent_usage_marker(&store),
+            query_silent_catalog_marker(&store),
+            axum::body::Bytes::from_static(b"{\"ok\":true}"),
+        );
+
+        assert!(cache.try_get_quota_history_swr(&store, &qkey).0.is_some());
+        assert!(cache.try_get_observatory(&store, &db).is_some());
+        assert!(cache.try_get_state_bytes_checked(&store, &skey, &sstamp).is_some());
+
+        // Silent write to sibling `telemetry.db` must NOT touch `store.db` seq, yet must
+        // immediately invalidate `quota_history`, `observatory`, and `state_snapshot` caches.
+        append_quota_sample(
+            &store,
+            &caller,
+            QuotaSample {
+                id: format!("primary:b0:{now}"),
+                bucket_key: "primary:b0".into(),
+                ts_ms: now,
+                remaining_fraction: Some(0.5),
+                ..Default::default()
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(store.head_seq().unwrap(), seq0);
+        assert!(
+            cache.try_get_quota_history_swr(&store, &qkey).0.is_none(),
+            "quota_history cache must invalidate on silent telemetry.db write"
+        );
+        assert!(
+            cache.try_get_observatory(&store, &db).is_none(),
+            "observatory cache must invalidate on silent telemetry.db write"
+        );
+        assert!(
+            cache.try_get_state_bytes_checked(&store, &skey, &sstamp).is_none(),
+            "state cache must invalidate on silent telemetry.db write"
+        );
+    }
+
+    #[test]
+    fn state_fast_path_ttl_swr_and_no_redundant_catalog_or_usage_scans() {
+        use impromptu_models::{ensure_quota_tables, upsert_quota_bucket, QuotaBucket};
+        use impromptu_skills::store::{ensure_skill_tables, Skill};
+        use impromptu_store::CommitOp;
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let store = impromptu_store::open_store_path(&db).unwrap();
+        ensure_model_tables(&store).unwrap();
+        ensure_usage_tables(&store).unwrap();
+        ensure_quota_tables(&store).unwrap();
+        ensure_skill_tables(&store).unwrap();
+        let caller = human_caller();
+        let now = epoch_now_ms();
+
+        // Seed a large skill body and a usage record in sibling `telemetry.db`.
+        let big_skill = Skill {
+            name: "big-skill".into(),
+            description: "large content".into(),
+            source: "test".into(),
+            path: "/tmp/big-skill/SKILL.md".into(),
+            content: Some("x".repeat(256 * 1024)),
+            model_invocable: true,
+            user_invocable: true,
+        };
+        store.commit(&[], &[CommitOp::table_put("ui", &big_skill, true).unwrap()]).unwrap();
+        append_usage_batch(
+            &store,
+            &caller,
+            &[UsageRecord {
+                id: "u-1".into(),
+                ts_ms: now - 5_000,
+                agent_id: "w0".into(),
+                model: "provider-a/m0".into(),
+                provider: "provider-a".into(),
+                endpoint: "api-v1".into(),
+                bucket_key: "primary:b0".into(),
+                tokens_in: 100,
+                tokens_out: 25,
+                requests: 3,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        let mut raw_cache = UiReadCache::new();
+        raw_cache.state_ttl = Duration::from_millis(150);
+        let cache = Arc::new(raw_cache);
+        let mut cfg = crate::ServerConfig::new(&db);
+        cfg.caches = Some(UiCachesHook(Arc::clone(&cache)));
+
+        // 1. Catalog builds once and stays cached across ordinary node writes and repeated reads.
+        let seq0 = store.head_seq().unwrap();
+        let cat0 = get_or_refresh_catalog_swr_at(&cfg, &store, &db, seq0).unwrap();
+        assert_eq!(cache.catalog_builds.load(Ordering::Relaxed), 1);
+        store
+            .commit_as(
+                &caller,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("note-1".into()),
+                    tags: vec!["note".into()],
+                    owner: caller.principal.clone(),
+                    body: serde_json::json!({"title": "hello"}),
+                }],
+            )
+            .unwrap();
+        let seq1 = store.head_seq().unwrap();
+        let cat1 = get_or_refresh_catalog_swr_at(&cfg, &store, &db, seq1).unwrap();
+        assert!(Arc::ptr_eq(&cat0, &cat1));
+        assert_eq!(cache.catalog_builds.load(Ordering::Relaxed), 1);
+
+        // Projected catalog marker still detects silent updates to `skills`.
+        let m_before = query_silent_catalog_marker(&store);
+        let mut updated_skill = big_skill;
+        updated_skill.description = "updated".into();
+        store.commit(&[], &[CommitOp::table_put("ui", &updated_skill, true).unwrap()]).unwrap();
+        assert_ne!(query_silent_catalog_marker(&store), m_before);
+
+        // 2. Observatory reuses cached `usage_summary` when `telemetry.db` is unchanged across
+        //    `invalidate_observatory` (e.g. TTL expiry or unrelated observatory refresh).
+        let obs0 = crate::api_observatory::get_or_refresh_observatory_snapshot(
+            &cfg, &store, &db, None, now,
+        )
+        .unwrap();
+        assert_eq!(cache.usage_scans.load(Ordering::Relaxed), 1);
+        cache.invalidate_observatory(Some(&db));
+        let obs1 = crate::api_observatory::get_or_refresh_observatory_snapshot(
+            &cfg,
+            &store,
+            &db,
+            None,
+            now + 10_000,
+        )
+        .unwrap();
+        assert_eq!(obs1.usage_summary, obs0.usage_summary);
+        assert_eq!(
+            cache.usage_scans.load(Ordering::Relaxed),
+            1,
+            "unchanged telemetry.db must not re-scan 24h usage rows"
+        );
+
+        // 3. Zero-RPC `try_get_state_bytes_fast` serves Fresh, then Stale after TTL, and
+        //    identical `put_observatory_with_stamps` preserves the cached state bytes while a
+        //    changed observatory snapshot invalidates them.
+        let key = StateCacheKey { store_path: db.clone(), active_store_id: "default".into() };
+        let db_s = db_file_stamp(&db);
+        let tel_s = telemetry_db_stamp(&db);
+        let stamp = StateCacheStamp {
+            head_seq: seq1,
+            db_stamp: db_s,
+            cfg_stamp: None,
+            active_generation: 0,
+            mounted_ids: vec!["default".into()],
+            frontend_gen: 0,
+            plugin_digest: 0,
+            update_digest: 0,
+            construction_mode: false,
+        };
+        cache.put_state_bytes_with_stamps(
+            key.clone(),
+            stamp.clone(),
+            tel_s,
+            (None, None),
+            0,
+            axum::body::Bytes::from_static(b"{\"v\":1}"),
+        );
+        // Identical observatory refresh must not evict `state_snapshot`.
+        cache.put_observatory_with_stamps(&db, seq1, db_s, tel_s, Arc::clone(&obs1));
+        assert!(matches!(
+            cache.try_get_state_bytes_fast(&key, &stamp, tel_s),
+            StateFastLookup::Fresh(_)
+        ));
+        // Older `head_seq` must never overwrite a newer cached `state_snapshot`.
+        let mut older = stamp.clone();
+        older.head_seq = seq1.saturating_sub(1);
+        cache.put_state_bytes_with_stamps(
+            key.clone(),
+            older,
+            tel_s,
+            (None, None),
+            0,
+            axum::body::Bytes::from_static(b"{\"v\":0}"),
+        );
+        match cache.try_get_state_bytes_fast(&key, &stamp, tel_s) {
+            StateFastLookup::Fresh(b) => assert_eq!(&b[..], b"{\"v\":1}"),
+            _ => panic!("expected fresh v1 state bytes"),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        match cache.try_get_state_bytes_fast(&key, &stamp, tel_s) {
+            StateFastLookup::Stale { body, head_seq } => {
+                assert_eq!(&body[..], b"{\"v\":1}");
+                assert_eq!(head_seq, seq1);
+            }
+            _ => panic!("expected Stale SWR hit after state_ttl elapsed"),
+        }
+        // Non-file stores (`db_stamp == None`) always miss the zero-RPC fast path.
+        let mut remote_stamp = stamp.clone();
+        remote_stamp.db_stamp = None;
+        assert!(matches!(
+            cache.try_get_state_bytes_fast(&key, &remote_stamp, tel_s),
+            StateFastLookup::Miss
+        ));
+
+        // 4. Silent `telemetry.db` tick with non-zero cached usage returns SWR `(Some, true)`
+        //    from `try_get_observatory_swr_at`, while `quota_buckets` upsert still hard-misses.
+        append_usage_batch(
+            &store,
+            &caller,
+            &[UsageRecord {
+                id: "u-2".into(),
+                ts_ms: now,
+                agent_id: "w0".into(),
+                model: "provider-a/m0".into(),
+                provider: "provider-a".into(),
+                endpoint: "api-v1".into(),
+                bucket_key: "primary:b0".into(),
+                tokens_in: 50,
+                tokens_out: 10,
+                requests: 2,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let (swr_snap, needs_bg) = cache.try_get_observatory_swr_at(&store, &db, seq1);
+        assert!(swr_snap.is_some() && needs_bg, "telemetry tick should trigger SWR");
+        upsert_quota_bucket(
+            &store,
+            &caller,
+            QuotaBucket {
+                bucket_key: "primary:b0".into(),
+                provider: "provider-a".into(),
+                surface: "api-v1".into(),
+                bucket_id: "b0".into(),
+                display_name: "B0".into(),
+                sharing_scope: "shared".into(),
+                remaining_fraction: Some(0.75),
+                meta: serde_json::json!({}),
+                updated_ms: now,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let seq2 = store.head_seq().unwrap();
+        assert!(
+            cache.try_get_observatory_swr_at(&store, &db, seq2).0.is_none(),
+            "quota_buckets write must hard-invalidate observatory SWR"
+        );
+        let obs2 = crate::api_observatory::get_or_refresh_observatory_snapshot(
+            &cfg, &store, &db, None, now,
+        )
+        .unwrap();
+        assert_eq!(obs2.usage_summary["requests"].as_u64(), Some(5));
+        assert_eq!(cache.usage_scans.load(Ordering::Relaxed), 2);
+        assert!(
+            matches!(cache.try_get_state_bytes_fast(&key, &stamp, tel_s), StateFastLookup::Miss),
+            "changed observatory snapshot must evict state_snapshot (not merely expire TTL)"
+        );
+
+        // 5. Concurrent SWR publish-race guard: a foreground build rendered from `obs1` that
+        //    publishes after `obs2` landed must be evicted without evicting a newer `obs2` body.
+        let tel_s2 = telemetry_db_stamp(&db);
+        let stale_body = axum::body::Bytes::from_static(b"{\"stale\":1}");
+        cache.put_state_bytes_with_stamps(
+            key.clone(),
+            stamp.clone(),
+            tel_s2,
+            (None, None),
+            0,
+            stale_body.clone(),
+        );
+        cache.evict_state_if_observatory_changed(&key, &stale_body, &obs1);
+        assert!(matches!(
+            cache.try_get_state_bytes_fast(&key, &stamp, tel_s2),
+            StateFastLookup::Miss
+        ));
+        let fresh_body = axum::body::Bytes::from_static(b"{\"fresh\":2}");
+        cache.put_state_bytes_with_stamps(
+            key.clone(),
+            stamp.clone(),
+            tel_s2,
+            (None, None),
+            0,
+            fresh_body.clone(),
+        );
+        cache.evict_state_if_observatory_changed(&key, &stale_body, &obs1);
+        cache.evict_state_if_observatory_changed(&key, &fresh_body, &obs2);
+        assert!(matches!(
+            cache.try_get_state_bytes_fast(&key, &stamp, tel_s2),
+            StateFastLookup::Fresh(_)
+        ));
+
+        // 6. Silent (`silent = true`) `quota_buckets` write in sibling `telemetry.db` also
+        //    hard-invalidates observatory SWR.
+        let tel_store = impromptu_telemetry::telemetry_store(&store).unwrap();
+        tel_store
+            .table_put(
+                &caller,
+                &QuotaBucket {
+                    bucket_key: "primary:b-silent".into(),
+                    provider: "provider-a".into(),
+                    surface: "api-v1".into(),
+                    bucket_id: "b-silent".into(),
+                    display_name: "Silent".into(),
+                    sharing_scope: "shared".into(),
+                    remaining_fraction: Some(0.5),
+                    meta: serde_json::json!({}),
+                    updated_ms: now,
+                    ..Default::default()
+                },
+                None,
+                true,
+            )
+            .unwrap();
+        assert!(
+            cache.try_get_observatory_swr_at(&store, &db, seq2).0.is_none(),
+            "silent quota_buckets write in telemetry.db must hard-invalidate observatory SWR"
+        );
+    }
+}

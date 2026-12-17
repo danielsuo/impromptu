@@ -1,0 +1,29 @@
+name = "compaction"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["impromptu-compaction"]
+handshake = true
+handshake_timeout_ms = 5000
+consumes = ["step.start", "step.done", "model.error"]
+emits = ["compaction.done", "compaction.limit_reached"]
+lifecycle_emits = ["compaction.done", "compaction.limit_reached"]
+
+[[callbacks]]
+pattern = "step.start"
+mode = "blocking"
+state = "meta"
+
+[[callbacks]]
+pattern = "step.done"
+mode = "blocking"
+state = "meta"
+
+[[callbacks]]
+pattern = "model.error"
+mode = "blocking"
+state = "meta"
+
+[capabilities]
+allow = ["events.blocking", "events.observe", "events.emit"]
+emit_allow = ["compaction.done", "compaction.limit_reached"]
+allow_in_subagent = true

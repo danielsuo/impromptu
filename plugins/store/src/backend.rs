@@ -1,0 +1,1500 @@
+//! Core Store wire types, tag-native [`Node`], typed [`Handle`]s, CAS commit protocol,
+//! and [`StoreBackend`] trait.
+
+pub use crate::orm::{
+    validate_sql_ident, ColSpec, DeletedRowRef, IndexSpec, RowData, SqlVal, StoreRecord,
+    TableQuery, TableRowResult, TableSchema, TableSpec,
+};
+pub use crate::pubsub::{StoreNotification, StoreSubscription};
+pub use impromptu_host::config::opt_trimmed;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use schemars::JsonSchema;
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+use std::{
+    fmt::{self, Write as _},
+    path::Path,
+    str::FromStr,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub const DEFAULT_STORE_POLL_MS: u64 = 200;
+pub const DEFAULT_HUMAN_ID: &str = "owner";
+pub const DEFAULT_HUMAN_PRINCIPAL: &str = "human:owner";
+pub const DEFAULT_AGENT_PRINCIPAL: &str = "agent:default";
+pub const STORE_PRINCIPAL: &str = "store";
+pub const MAX_TAG_LEN: usize = 128;
+
+pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+pub fn epoch_now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+pub fn opt_trimmed_str(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub fn validate_non_empty<'a>(lbl: &str, s: &'a str) -> Result<&'a str, String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Err(format!("{lbl} must not be empty"));
+    }
+    if t.chars().any(char::is_control) {
+        return Err(format!("{lbl} must not contain control characters"));
+    }
+    Ok(t)
+}
+
+pub fn validate_id<'a>(lbl: &str, id: &'a str) -> Result<&'a str, String> {
+    let t = validate_non_empty(lbl, id)?;
+    if t.len() > 256 {
+        return Err(format!("{lbl} exceeds 256 bytes"));
+    }
+    if t.contains("://") {
+        return Err(format!("{lbl} must not be a URL"));
+    }
+    (!t.chars().any(char::is_whitespace))
+        .then_some(t)
+        .ok_or_else(|| format!("{lbl} must not contain whitespace"))
+}
+
+/// Normalizes a single tag into canonical lowercase form (`1..=128` bytes, `[a-z0-9:._/-]`,
+/// no leading/trailing `:`, no `::` or `://`).
+pub fn normalize_tag(raw: &str) -> Result<String, String> {
+    let trimmed = validate_non_empty("tag", raw)?;
+    let mut out = String::with_capacity(trimmed.len());
+    let mut last_dash = false;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() && !last_dash {
+                out.push('-');
+                last_dash = true;
+            }
+            continue;
+        }
+        let lc = ch.to_ascii_lowercase();
+        if !(lc.is_ascii_alphanumeric() || matches!(lc, ':' | '.' | '_' | '/' | '-')) {
+            return Err(format!("invalid character '{ch}' in tag '{trimmed}'"));
+        }
+        last_dash = lc == '-';
+        out.push(lc);
+    }
+    let clean = out.trim_matches('-').to_string();
+    if clean.is_empty() || clean.len() > MAX_TAG_LEN {
+        return Err(format!("tag '{trimmed}' must be 1..={MAX_TAG_LEN} bytes"));
+    }
+    if clean.contains("::") || clean.contains("://") {
+        return Err(format!("tag '{clean}' cannot contain '::' or '://'"));
+    }
+    if clean.starts_with(':') || clean.ends_with(':') {
+        return Err(format!("tag '{clean}' cannot start or end with ':'"));
+    }
+    Ok(clean)
+}
+
+/// Normalizes, deduplicates, and sorts a sequence of tags.
+pub fn normalize_tags<I, S>(tags: I) -> Result<Vec<String>, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut set = BTreeSet::new();
+    for raw in tags {
+        set.insert(normalize_tag(raw.as_ref())?);
+    }
+    Ok(set.into_iter().collect())
+}
+
+/// Normalizes non-empty tags for read filters.
+pub fn normalize_filter_tags(tags: &[String]) -> Result<Vec<String>, String> {
+    let mut set = BTreeSet::new();
+    for raw in tags {
+        let t = raw.trim();
+        if !t.is_empty() {
+            set.insert(normalize_tag(t)?);
+        }
+    }
+    Ok(set.into_iter().collect())
+}
+
+/// Normalizes free-form text into a stable lowercase alphanumeric fingerprint (`<= 160` bytes/chars
+/// budget, collapsed single spaces, trimmed) for cross-component deduplication keys.
+pub fn normalize_fingerprint(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(160));
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if out.len() >= 160 {
+            break;
+        }
+        if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Bijective `[A-Za-z0-9_-]` + uppercase `%XX` segment encoder so arbitrary UTF-8 `session_id`
+/// and `branch_id` values (including `.`, `:`, `/`, `@`, and `%`) compose into dot-delimited
+/// `<namespace>.<session>.<branch>` state keys with zero collisions.
+pub fn encode_scope_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Strict inverse of [`encode_scope_segment`]; returns `None` on empty input, unencoded
+/// delimiters, malformed `%XX` escapes, or invalid UTF-8.
+pub fn decode_scope_segment(encoded: &str) -> Option<String> {
+    if encoded.is_empty() {
+        return None;
+    }
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            let hi = hex_nibble(*bytes.get(i + 1)?)?;
+            let lo = hex_nibble(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            out.push(b);
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    String::from_utf8(out).ok().filter(|s| !s.is_empty())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+pub fn tags_match_query(
+    node_tags: &[String],
+    all: &[String],
+    any: &[String],
+    exclude: &[String],
+) -> bool {
+    let has = |t: &String| node_tags.binary_search(t).is_ok() || node_tags.contains(t);
+    all.iter().all(has)
+        && (any.is_empty() || any.iter().any(has))
+        && !exclude.iter().any(has)
+}
+
+static NODE_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_node_id(now_ms: i64) -> String {
+    format!("node-{now_ms}-{}", NODE_ID_COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+macro_rules! event_kinds {
+    ($($v:ident => $s:literal),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum StoreEventKind { $($v),* }
+        impl StoreEventKind {
+            pub const fn as_str(self) -> &'static str { match self { $(Self::$v => $s),* } }
+            pub fn parse(r: &str) -> Option<Self> {
+                match r.trim().to_ascii_lowercase().as_str() { $($s => Some(Self::$v),)* _ => None }
+            }
+        }
+        impl fmt::Display for StoreEventKind {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+        }
+    };
+}
+
+event_kinds!(
+    NodePut => "node.put",
+    NodeDeleted => "node.deleted",
+    NodeTagsAdded => "node.tags_added",
+    NodeTagsRemoved => "node.tags_removed",
+    EdgePut => "edge.put",
+    EdgeDeleted => "edge.deleted",
+    TablePut => "table.put",
+    TablePatch => "table.patch",
+    TableDeleted => "table.deleted",
+);
+
+/// Returns `true` iff `principal` is a canonical `"human:<valid_id>"` principal
+/// (bare `"human"` is rejected).
+pub fn is_human_principal(principal: &str) -> bool {
+    let t = principal.trim();
+    t.strip_prefix("human:")
+        .is_some_and(|id| !id.contains(':') && validate_id("human id", id).is_ok())
+}
+
+/// Returns `true` iff `principal` is a canonical `"agent:<valid_id>"` principal.
+pub fn is_agent_principal(principal: &str) -> bool {
+    let t = principal.trim();
+    t.strip_prefix("agent:")
+        .is_some_and(|id| !id.contains(':') && validate_id("agent id", id).is_ok())
+}
+
+/// Returns `true` iff `principal` is the internal in-daemon `"store"` principal.
+pub fn is_store_principal(principal: &str) -> bool {
+    principal.trim() == STORE_PRINCIPAL
+}
+
+/// Returns `true` iff `principal` is a canonical `"human:<id>"` or `"agent:<id>"` actor principal.
+pub fn is_actor_principal(principal: &str) -> bool {
+    is_human_principal(principal) || is_agent_principal(principal)
+}
+
+/// Canonicalizes a human identifier or `"human:<id>"` into `"human:<id>"`.
+pub fn canonical_human_principal(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t == "human" {
+        return Err("bare 'human' principal is invalid; expected 'human:<id>'".into());
+    }
+    let id = t.strip_prefix("human:").unwrap_or(t);
+    let clean = validate_id("human id", id)?;
+    if clean.contains(':') {
+        return Err(format!("human id '{clean}' must not contain ':'"));
+    }
+    Ok(format!("human:{clean}"))
+}
+
+/// Canonicalizes an agent identifier or `"agent:<id>"` into `"agent:<id>"`.
+pub fn canonical_agent_principal(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    let id = t.strip_prefix("agent:").unwrap_or(t);
+    let clean = validate_id("agent id", id)?;
+    if clean.contains(':') {
+        return Err(format!("agent id '{clean}' must not contain ':'"));
+    }
+    Ok(format!("agent:{clean}"))
+}
+
+/// Validates a strict canonical caller principal (`"human:<id>"`, `"agent:<id>"`, or `"store"`).
+pub fn validate_canonical_principal(raw: &str) -> Result<String, String> {
+    let t = validate_id("principal", raw)?;
+    if t == STORE_PRINCIPAL || is_human_principal(t) || is_agent_principal(t) {
+        Ok(t.to_string())
+    } else {
+        Err(format!(
+            "invalid principal '{t}': expected 'human:<id>', 'agent:<id>', or 'store'"
+        ))
+    }
+}
+
+/// Canonicalizes a user/config-supplied principal: preserves `"store"`, `"human:<id>"`, and
+/// `"agent:<id>"`, rejects bare `"human"`, and prefixes bare agent IDs with `"agent:"`.
+pub fn canonical_caller_principal(raw: &str) -> Result<String, String> {
+    let t = validate_id("principal", raw)?;
+    if t == STORE_PRINCIPAL {
+        return Ok(STORE_PRINCIPAL.to_string());
+    }
+    if t == "human" {
+        return Err("bare 'human' principal is invalid; expected 'human:<id>'".into());
+    }
+    if t.starts_with("human:") {
+        return canonical_human_principal(t);
+    }
+    if t.starts_with("agent:") {
+        return canonical_agent_principal(t);
+    }
+    if t.contains(':') {
+        return Err(format!(
+            "invalid principal '{t}': expected 'human:<id>', 'agent:<id>', or 'store'"
+        ));
+    }
+    Ok(format!("agent:{t}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Caller {
+    pub principal: String,
+}
+
+impl Default for Caller {
+    fn default() -> Self {
+        Self { principal: DEFAULT_AGENT_PRINCIPAL.into() }
+    }
+}
+
+impl Caller {
+    /// Normalizes a caller principal string, prefixing bare identifiers with `agent:`.
+    ///
+    /// Never yields the reserved internal [`STORE_PRINCIPAL`] (`"store"`): passing `"store"`
+    /// becomes `"agent:store"`. Only explicit [`Caller::store`] constructs the internal `"store"`
+    /// principal, so untrusted inputs passed to `Caller::new` cannot escalate privileges.
+    pub fn new(p: impl Into<String>) -> Self {
+        let raw = p.into();
+        let trimmed = raw.trim();
+        let principal = if trimmed.is_empty()
+            || trimmed == "human"
+            || trimmed.contains(':')
+            || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            raw
+        } else {
+            format!("agent:{trimmed}")
+        };
+        Self { principal }
+    }
+
+    /// Parses and validates an external caller string, rejecting the reserved internal `"store"`
+    /// principal with a `permission denied:` error and normalizing bare `<id>` to `agent:<id>`.
+    pub fn from_external(raw: &str) -> Result<Self, String> {
+        let t = raw.trim();
+        if t == STORE_PRINCIPAL {
+            return Err(
+                "permission denied: reserved principal 'store' is forbidden for external callers"
+                    .into(),
+            );
+        }
+        if t.starts_with("human:") {
+            return Self::human(t);
+        }
+        if t.starts_with("agent:") {
+            return Self::agent(t);
+        }
+        if t.is_empty() || t == "human" || t.contains(':') {
+            return Err(format!(
+                "invalid principal '{t}': expected 'human:<id>', 'agent:<id>', or bare agent '<id>'"
+            ));
+        }
+        Self::agent(t)
+    }
+
+    pub fn raw(p: impl Into<String>) -> Self {
+        Self { principal: p.into() }
+    }
+
+    pub fn human(id: &str) -> Result<Self, String> {
+        Ok(Self { principal: canonical_human_principal(id)? })
+    }
+
+    pub fn human_owner() -> Self {
+        Self { principal: DEFAULT_HUMAN_PRINCIPAL.into() }
+    }
+
+    pub fn agent(id: &str) -> Result<Self, String> {
+        Ok(Self { principal: canonical_agent_principal(id)? })
+    }
+
+    pub fn store() -> Self {
+        Self { principal: STORE_PRINCIPAL.into() }
+    }
+
+    pub fn is_human(&self) -> bool {
+        is_human_principal(&self.principal)
+    }
+
+    pub fn is_agent(&self) -> bool {
+        is_agent_principal(&self.principal)
+    }
+
+    pub fn is_store(&self) -> bool {
+        is_store_principal(&self.principal)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Node {
+    pub id: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub owner: String,
+    pub body: Value,
+    pub version: u64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+}
+
+impl Node {
+    pub fn has_tag(&self, tag: &str) -> bool {
+        let want = tag.trim().to_ascii_lowercase();
+        !want.is_empty()
+            && (self.tags.binary_search(&want).is_ok() || self.tags.iter().any(|t| t == &want))
+    }
+
+    /// Returns the suffix after `<prefix>` (or `<prefix>:`) on the first matching tag.
+    pub fn tag_value(&self, prefix: &str) -> Option<&str> {
+        let p = prefix.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            return None;
+        }
+        let colon = if p.ends_with(':') { p } else { format!("{p}:") };
+        self.tags.iter().find_map(|t| t.strip_prefix(&colon).filter(|v| !v.is_empty()))
+    }
+
+    /// Returns all suffixes after `<prefix>` (or `<prefix>:`) in sorted tag order.
+    pub fn tag_values(&self, prefix: &str) -> Vec<&str> {
+        let p = prefix.trim().to_ascii_lowercase();
+        if p.is_empty() {
+            return Vec::new();
+        }
+        let colon = if p.ends_with(':') { p } else { format!("{p}:") };
+        self.tags
+            .iter()
+            .filter_map(|t| t.strip_prefix(&colon).filter(|v| !v.is_empty()))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NodePutReq {
+    pub id: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub body: Value,
+    pub expected_version: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct NodeQuery {
+    pub owner: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub any_tags: Vec<String>,
+    #[serde(default)]
+    pub exclude_tags: Vec<String>,
+    pub limit: Option<usize>,
+}
+
+/// Active-node entry from `node_tag_index` (retains per-tag source provenance & timestamp).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeTagEntry {
+    pub tag: String,
+    pub node_id: String,
+    pub source: String,
+    pub created_at: i64,
+}
+
+/// Aggregated tag count from `node_tag_index` across active (`deleted = false`) nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TagCount {
+    pub tag: String,
+    pub count: usize,
+    pub created_at: i64,
+}
+
+pub fn validate_edge_kind(kind: Option<&str>) -> Result<String, String> {
+    let Some(raw) = kind else {
+        return Ok(String::new());
+    };
+    let k = raw.trim();
+    if k.is_empty() {
+        return Ok(String::new());
+    }
+    if k.len() > 64 {
+        return Err(format!("edge kind '{k}' exceeds 64 bytes"));
+    }
+    if !k.bytes().all(|b| {
+        b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b':')
+    }) {
+        return Err(format!("invalid edge kind '{k}': expected lowercase ASCII [a-z0-9_:-]"));
+    }
+    Ok(k.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Edge {
+    pub src: String,
+    pub dst: String,
+    #[serde(default)]
+    pub kind: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreEvent {
+    pub seq: u64,
+    pub kind: String,
+    pub actor: String,
+    pub target: String,
+    pub payload: Value,
+    pub created_at: i64,
+}
+
+/// Canonical graph target handle (`"human:<id>" | "agent:<id>" | "role:<r>" | "node:<id>"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Handle {
+    Human(String),
+    Agent(String),
+    Role(String),
+    Node(String),
+}
+
+impl Serialize for Handle {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Handle {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+impl JsonSchema for Handle {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("Handle")
+    }
+    fn json_schema(gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        <String as JsonSchema>::json_schema(gen)
+    }
+}
+
+impl Handle {
+    pub fn human_owner() -> Self {
+        Self::Human(DEFAULT_HUMAN_ID.to_string())
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let t = validate_id("handle", raw)?;
+        let (k, r) = t.split_once(':').ok_or_else(|| format!("invalid handle '{t}'"))?;
+        let v = validate_id("handle value", r)?.to_string();
+        match k {
+            "human" => {
+                if v.contains(':') {
+                    return Err(format!("invalid handle '{t}'"));
+                }
+                Ok(Self::Human(v))
+            }
+            "agent" => {
+                if v.contains(':') {
+                    return Err(format!("invalid handle '{t}'"));
+                }
+                Ok(Self::Agent(v))
+            }
+            "role" => Ok(Self::Role(v)),
+            "node" => Ok(Self::Node(v)),
+            _ => Err(format!("invalid handle '{t}'")),
+        }
+    }
+
+    pub fn as_str(&self) -> String {
+        self.to_string()
+    }
+
+    pub const fn is_actor(&self) -> bool {
+        !matches!(self, Self::Node(_))
+    }
+
+    pub const fn is_human(&self) -> bool {
+        matches!(self, Self::Human(_))
+    }
+
+    pub const fn is_agent(&self) -> bool {
+        matches!(self, Self::Agent(_))
+    }
+}
+
+impl fmt::Display for Handle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Human(i) => write!(f, "human:{i}"),
+            Self::Agent(i) => write!(f, "agent:{i}"),
+            Self::Role(r) => write!(f, "role:{r}"),
+            Self::Node(i) => write!(f, "node:{i}"),
+        }
+    }
+}
+
+impl FromStr for Handle {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+pub const OMITTED_ACTOR: &str = "\0";
+fn om() -> String {
+    OMITTED_ACTOR.into()
+}
+fn ej() -> Value {
+    json!({})
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum Precondition {
+    NodeVersion {
+        id: String,
+        expected: u64,
+    },
+    EdgeExists {
+        src: String,
+        dst: Handle,
+        #[serde(default)]
+        kind: Option<String>,
+        exists: bool,
+    },
+    TableVersion {
+        table: String,
+        pk: SqlVal,
+        expected: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum CommitOp {
+    PutNode {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default = "om")]
+        owner: String,
+        body: Value,
+    },
+    DeleteNode {
+        id: String,
+        #[serde(default = "om")]
+        actor: String,
+    },
+    AddTags {
+        id: String,
+        tags: Vec<String>,
+        #[serde(default = "om")]
+        actor: String,
+    },
+    RemoveTags {
+        id: String,
+        tags: Vec<String>,
+        #[serde(default = "om")]
+        actor: String,
+    },
+    PutEdge {
+        #[serde(default = "om")]
+        actor: String,
+        src: String,
+        dst: Handle,
+        #[serde(default)]
+        kind: Option<String>,
+    },
+    DeleteEdge {
+        #[serde(default = "om")]
+        actor: String,
+        src: String,
+        dst: Handle,
+        #[serde(default)]
+        kind: Option<String>,
+    },
+    EmitEvent {
+        kind: String,
+        #[serde(default = "om")]
+        actor: String,
+        target: String,
+        #[serde(default = "ej")]
+        payload: Value,
+    },
+    TablePut {
+        table: String,
+        pk: SqlVal,
+        values: BTreeMap<String, SqlVal>,
+        #[serde(default = "om")]
+        actor: String,
+        #[serde(default)]
+        silent: bool,
+    },
+    TablePatch {
+        table: String,
+        pk: SqlVal,
+        fields: BTreeMap<String, SqlVal>,
+        #[serde(default = "om")]
+        actor: String,
+        #[serde(default)]
+        silent: bool,
+    },
+    TableDelete {
+        table: String,
+        pk: SqlVal,
+        #[serde(default = "om")]
+        actor: String,
+        #[serde(default)]
+        silent: bool,
+    },
+}
+
+impl CommitOp {
+    pub fn table_put<R: StoreRecord>(
+        actor: &str,
+        record: &R,
+        silent: bool,
+    ) -> Result<Self, String> {
+        Ok(Self::TablePut {
+            table: R::SCHEMA.name.into(),
+            pk: record.primary_key_val(),
+            values: record.to_columns()?,
+            actor: actor.into(),
+            silent,
+        })
+    }
+
+    pub fn table_patch<R: StoreRecord>(
+        actor: &str,
+        pk: impl Into<SqlVal>,
+        fields: BTreeMap<String, SqlVal>,
+        silent: bool,
+    ) -> Self {
+        Self::TablePatch {
+            table: R::SCHEMA.name.into(),
+            pk: pk.into(),
+            fields,
+            actor: actor.into(),
+            silent,
+        }
+    }
+
+    pub fn table_delete<R: StoreRecord>(
+        actor: &str,
+        pk: impl Into<SqlVal>,
+        silent: bool,
+    ) -> Self {
+        Self::TableDelete {
+            table: R::SCHEMA.name.into(),
+            pk: pk.into(),
+            actor: actor.into(),
+            silent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CommitResult {
+    pub nodes: Vec<Node>,
+    pub edges: Vec<Edge>,
+    #[serde(default)]
+    pub table_rows: Vec<TableRowResult>,
+    #[serde(default)]
+    pub deleted_rows: Vec<DeletedRowRef>,
+    pub events: Vec<StoreEvent>,
+    pub head_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum CommitError {
+    PreconditionFailed(String),
+    PermissionDenied(String),
+    Vetoed { func: String, reason: String },
+    DepthExceeded { depth: u32, max: u32 },
+    Validation(String),
+    Backend(String),
+}
+
+impl fmt::Display for CommitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PreconditionFailed(m)
+            | Self::PermissionDenied(m)
+            | Self::Validation(m)
+            | Self::Backend(m) => f.write_str(m),
+            Self::Vetoed { func, reason } => write!(f, "commit vetoed by '{func}': {reason}"),
+            Self::DepthExceeded { depth, max } => {
+                write!(f, "store commit depth {depth} exceeds max_event_depth {max}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CommitError {}
+
+impl From<CommitError> for String {
+    fn from(e: CommitError) -> Self {
+        e.to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum StoreRead {
+    Node {
+        id: String,
+    },
+    Nodes {
+        #[serde(default)]
+        owner: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default)]
+        any_tags: Vec<String>,
+        #[serde(default)]
+        exclude_tags: Vec<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    TagCounts {
+        #[serde(default)]
+        prefix: Option<String>,
+    },
+    NodeTagEntries {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        tag: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_ts: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_id: Option<String>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    Edges {
+        src: Option<String>,
+        dst: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
+    },
+    EventsSince {
+        since_seq: u64,
+        limit: Option<usize>,
+    },
+    HeadSeq,
+    AfterCursor,
+    TableGet {
+        table: String,
+        pk: SqlVal,
+    },
+    TableQuery {
+        table: String,
+        query: TableQuery,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub enum StoreReadResult {
+    Node(Option<Node>),
+    Nodes(Vec<Node>),
+    TagCounts(Vec<TagCount>),
+    NodeTagEntries(Vec<NodeTagEntry>),
+    Edges(Vec<Edge>),
+    Events(Vec<StoreEvent>),
+    HeadSeq(u64),
+    AfterCursor(u64),
+    TableRow(Option<RowData>),
+    TableRows(Vec<RowData>),
+}
+
+pub fn cas_conflict(kind: &str, id: &str, expected: u64, got: u64) -> String {
+    format!("CAS conflict on {kind} '{id}': expected version {expected}, got {got}")
+}
+
+pub fn node_put_event_payload(
+    id: &str,
+    tags: &[String],
+    owner: &str,
+    version: u64,
+    body: &Value,
+) -> Value {
+    let mut obj = serde_json::Map::from_iter([
+        ("id".into(), json!(id)),
+        ("tags".into(), json!(tags)),
+        ("owner".into(), json!(owner)),
+        ("version".into(), json!(version)),
+    ]);
+    if let Some(v) = opt_trimmed_str(body["title"].as_str()) {
+        obj.insert("title".into(), json!(v));
+    }
+    if let Some(v) = tags
+        .iter()
+        .find_map(|t| t.strip_prefix("status:").filter(|s| !s.is_empty()))
+        .or_else(|| opt_trimmed_str(body["status"].as_str()))
+    {
+        obj.insert("status".into(), json!(v));
+    }
+    Value::Object(obj)
+}
+
+pub fn node_tags_delta_payload(
+    id: &str,
+    delta: &[String],
+    tags: &[String],
+    version: u64,
+) -> Value {
+    json!({
+        "id": id,
+        "delta": delta,
+        "tags": tags,
+        "version": version,
+    })
+}
+
+pub fn id_event_payload(id: &str, version: Option<u64>) -> Value {
+    match version {
+        Some(v) => json!({ "id": id, "version": v }),
+        None => json!({ "id": id }),
+    }
+}
+
+pub fn edge_event_payload(src: &str, dst: &str, kind: &str) -> Value {
+    if kind.is_empty() {
+        json!({ "src": src, "dst": dst })
+    } else {
+        json!({ "src": src, "dst": dst, "kind": kind })
+    }
+}
+
+pub(crate) fn extend_unique<T: PartialEq>(out: &mut Vec<T>, items: impl IntoIterator<Item = T>) {
+    for x in items {
+        if !out.contains(&x) {
+            out.push(x);
+        }
+    }
+}
+
+pub fn table_event_payload(
+    table: &str,
+    pk: &SqlVal,
+    version: Option<u64>,
+    fields: Option<&[&str]>,
+) -> Value {
+    let mut obj = serde_json::Map::from_iter([
+        ("table".into(), json!(table)),
+        ("pk".into(), json!(pk.display_key())),
+    ]);
+    if let Some(v) = version {
+        obj.insert("version".into(), json!(v));
+    }
+    if let Some(fs) = fields {
+        obj.insert("fields".into(), json!(fs));
+    }
+    Value::Object(obj)
+}
+
+pub fn table_event_target(table: &str, pk: &SqlVal) -> String {
+    format!("{table}:{}", pk.display_key())
+}
+
+fn validate_table_pk_val(table: &str, pk: &SqlVal) -> Result<(), CommitError> {
+    match pk {
+        SqlVal::Text(s) => {
+            validate_non_empty("table pk", s).map(|_| ()).map_err(CommitError::Validation)
+        }
+        SqlVal::Int(_) => Ok(()),
+        other => Err(CommitError::Validation(format!(
+            "table '{table}' primary key must be Text or Int, got {other:?}"
+        ))),
+    }
+}
+
+pub fn validate_commit_inputs(pre: &[Precondition], ops: &[CommitOp]) -> Result<(), CommitError> {
+    let vid = |f, r: &str| validate_id(f, r).map(|_| ()).map_err(CommitError::Validation);
+    let vne = |f, r: &str| validate_non_empty(f, r).map(|_| ()).map_err(CommitError::Validation);
+    let vsql = |f, r: &str| validate_sql_ident(f, r).map(|_| ()).map_err(CommitError::Validation);
+    let vo = |f, o: &Option<String>| o.as_deref().map_or(Ok(()), |s| vid(f, s));
+    let vtags = |ts: &[String]| normalize_tags(ts).map(|_| ()).map_err(CommitError::Validation);
+    for p in pre {
+        match p {
+            Precondition::NodeVersion { id, .. } => vid("id", id)?,
+            Precondition::EdgeExists { src: id, kind, .. } => {
+                vid("id", id)?;
+                validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
+            }
+            Precondition::TableVersion { table, pk, .. } => {
+                vsql("table", table)?;
+                validate_table_pk_val(table, pk)?;
+            }
+        }
+    }
+    for op in ops {
+        match op {
+            CommitOp::PutNode { id, tags, owner, .. } => {
+                vo("node id", id)?;
+                vtags(tags)?;
+                if owner != OMITTED_ACTOR {
+                    vid("owner", owner)?;
+                }
+            }
+            CommitOp::DeleteNode { id, actor } => {
+                vid("id", id)?;
+                vid("actor", actor)?;
+            }
+            CommitOp::AddTags { id, tags, actor } | CommitOp::RemoveTags { id, tags, actor } => {
+                vid("id", id)?;
+                if tags.is_empty() {
+                    return Err(CommitError::Validation(
+                        "tag mutation requires at least one tag".into(),
+                    ));
+                }
+                vtags(tags)?;
+                vid("actor", actor)?;
+            }
+            CommitOp::PutEdge { actor, src: id, kind, .. } => {
+                vid("id", id)?;
+                vid("actor", actor)?;
+                validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
+            }
+            CommitOp::DeleteEdge { actor, src: id, kind, .. } => {
+                vid("id", id)?;
+                vid("actor", actor)?;
+                validate_edge_kind(kind.as_deref()).map_err(CommitError::Validation)?;
+            }
+            CommitOp::EmitEvent { kind, actor, target, .. } => {
+                vne("event kind", kind)?;
+                vid("actor", actor)?;
+                vne("target", target)?;
+            }
+            CommitOp::TablePut { table, pk, values, actor, .. } => {
+                vsql("table", table)?;
+                validate_table_pk_val(table, pk)?;
+                vid("actor", actor)?;
+                for col in values.keys() {
+                    vsql("column", col)?;
+                }
+            }
+            CommitOp::TablePatch { table, pk, fields, actor, .. } => {
+                vsql("table", table)?;
+                validate_table_pk_val(table, pk)?;
+                vid("actor", actor)?;
+                if fields.is_empty() {
+                    return Err(CommitError::Validation(format!(
+                        "table_patch on '{table}' requires at least one field"
+                    )));
+                }
+                for col in fields.keys() {
+                    vsql("column", col)?;
+                }
+            }
+            CommitOp::TableDelete { table, pk, actor, .. } => {
+                vsql("table", table)?;
+                validate_table_pk_val(table, pk)?;
+                vid("actor", actor)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stamps omitted actors with `caller` while preserving `OMITTED_ACTOR` on `PutNode.owner`
+/// when `id` is `Some(_)` so collaborative updates retain `existing.owner` (and inserts
+/// default to `caller`).
+pub fn stamp_ops_for_caller(caller: &str, ops: &[CommitOp]) -> Vec<CommitOp> {
+    let c = caller.trim();
+    let is_same_bare_agent = |s: &str| {
+        let t = s.trim();
+        !t.is_empty()
+            && t != "human"
+            && t != STORE_PRINCIPAL
+            && c.strip_prefix("agent:") == Some(t)
+    };
+    let f = |s: &str| {
+        if s == OMITTED_ACTOR || is_same_bare_agent(s) {
+            c.to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    ops.iter()
+        .map(|op| match op {
+            CommitOp::PutNode { id, tags, owner, body } => CommitOp::PutNode {
+                id: id.clone(),
+                tags: tags.clone(),
+                owner: if (owner == OMITTED_ACTOR && id.is_none()) || is_same_bare_agent(owner) {
+                    c.to_string()
+                } else {
+                    owner.clone()
+                },
+                body: body.clone(),
+            },
+            CommitOp::DeleteNode { id, actor } => {
+                CommitOp::DeleteNode { id: id.clone(), actor: f(actor) }
+            }
+            CommitOp::AddTags { id, tags, actor } => {
+                CommitOp::AddTags { id: id.clone(), tags: tags.clone(), actor: f(actor) }
+            }
+            CommitOp::RemoveTags { id, tags, actor } => {
+                CommitOp::RemoveTags { id: id.clone(), tags: tags.clone(), actor: f(actor) }
+            }
+            CommitOp::PutEdge { actor, src, dst, kind } => CommitOp::PutEdge {
+                actor: f(actor),
+                src: src.clone(),
+                dst: dst.clone(),
+                kind: kind.clone(),
+            },
+            CommitOp::DeleteEdge { actor, src, dst, kind } => CommitOp::DeleteEdge {
+                actor: f(actor),
+                src: src.clone(),
+                dst: dst.clone(),
+                kind: kind.clone(),
+            },
+            CommitOp::EmitEvent { kind, actor, target, payload } => CommitOp::EmitEvent {
+                kind: kind.clone(),
+                actor: f(actor),
+                target: target.clone(),
+                payload: payload.clone(),
+            },
+            CommitOp::TablePut { table, pk, values, actor, silent } => CommitOp::TablePut {
+                table: table.clone(),
+                pk: pk.clone(),
+                values: values.clone(),
+                actor: f(actor),
+                silent: *silent,
+            },
+            CommitOp::TablePatch { table, pk, fields, actor, silent } => CommitOp::TablePatch {
+                table: table.clone(),
+                pk: pk.clone(),
+                fields: fields.clone(),
+                actor: f(actor),
+                silent: *silent,
+            },
+            CommitOp::TableDelete { table, pk, actor, silent } => CommitOp::TableDelete {
+                table: table.clone(),
+                pk: pk.clone(),
+                actor: f(actor),
+                silent: *silent,
+            },
+        })
+        .collect()
+}
+
+/// Resolves any remaining `OMITTED_ACTOR` on `PutNode.owner` against `caller` (used when
+/// serializing over RPC or finalizing backend inserts).
+pub fn resolve_put_node_owner<'a>(
+    raw_owner: &'a str,
+    caller: &'a str,
+    existing_owner: Option<&'a str>,
+) -> &'a str {
+    if raw_owner == OMITTED_ACTOR {
+        existing_owner.unwrap_or(caller)
+    } else {
+        raw_owner
+    }
+}
+
+fn dec<T: DeserializeOwned>(raw: &str, l: &str) -> Result<T, String> {
+    serde_json::from_str(raw).map_err(|e| format!("invalid {l}: {e}"))
+}
+
+pub fn build_node(
+    (id, tags_json, owner, body, v, updated_at, deleted): (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        bool,
+    ),
+) -> Result<Node, String> {
+    let raw_tags: Vec<String> = if tags_json.trim().is_empty() {
+        Vec::new()
+    } else {
+        dec(&tags_json, "node tags")?
+    };
+    let tags = normalize_tags(raw_tags)?;
+    Ok(Node {
+        id,
+        tags,
+        owner,
+        body: dec(&body, "node body")?,
+        version: v.max(0) as u64,
+        updated_at,
+        deleted,
+    })
+}
+
+pub fn build_event(
+    (seq, kind, actor, target, p, created_at): (i64, String, String, String, String, i64),
+) -> Result<StoreEvent, String> {
+    Ok(StoreEvent {
+        seq: seq.max(0) as u64,
+        kind,
+        actor,
+        target,
+        payload: dec(&p, "event payload")?,
+        created_at,
+    })
+}
+
+pub trait StoreBackend: Send + Sync {
+    fn ensure_table(&self, schema: &TableSchema) -> Result<(), String>;
+    fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+        let _ = spec;
+        Err("ensure_table_spec not supported by backend".into())
+    }
+    fn commit(
+        &self,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+    ) -> Result<CommitResult, CommitError>;
+    /// Caller-aware commit entrypoint used by remote RPC backends to forward the caller principal
+    /// (and optional host-verified initial non-privileged `role:*` tags) over `store/commit`.
+    fn commit_as_caller(
+        &self,
+        _caller: &str,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+        _delegated_tags: &[String],
+    ) -> Result<CommitResult, CommitError> {
+        self.commit(preconditions, ops)
+    }
+    fn read(&self, req: StoreRead) -> Result<StoreReadResult, String>;
+    /// Read from `schema.name` only if the table already exists or is registered,
+    /// without executing any DDL. Returns `Ok(None)` when the table is absent.
+    fn try_read_table(
+        &self,
+        schema: &TableSchema,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        self.try_read_table_spec(&TableSpec::from(schema), req)
+    }
+    /// Owned-[`TableSpec`] variant of [`Self::try_read_table`] for dynamic/RPC callers.
+    fn try_read_table_spec(
+        &self,
+        spec: &TableSpec,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        let _ = spec;
+        match self.read(req) {
+            Ok(res) => Ok(Some(res)),
+            Err(e) if e.contains("is not registered") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    fn subscribe(&self, handles: &[Handle]) -> StoreSubscription;
+    fn subscribe_all(&self) -> StoreSubscription;
+    /// Marks `kind` as source-isolated for pubsub fanout (edge mutations notify only `node:<src>`,
+    /// not `dst`, e.g. branch edges registered by higher-level plugins).
+    fn isolate_edge_kind(&self, _kind: &str) {}
+    fn isolated_edge_kinds(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn path(&self) -> Option<&Path> {
+        None
+    }
+    fn now_ms(&self) -> i64 {
+        epoch_now_ms()
+    }
+    /// Reads the durable monotonic `store.commit.after` cursor (`0` when fresh).
+    fn after_cursor(&self) -> Result<u64, String> {
+        match self.read(StoreRead::AfterCursor)? {
+            StoreReadResult::AfterCursor(seq) => Ok(seq),
+            other => Err(format!("unexpected AfterCursor result: {other:?}")),
+        }
+    }
+    /// Monotonically advances `after_cursor` to `MAX(after_cursor, seq)` out-of-band without
+    /// invoking `Store::commit` or emitting any `StoreEvent`.
+    fn advance_after_cursor(&self, seq: u64) -> Result<u64, String> {
+        let _ = seq;
+        Ok(0)
+    }
+    /// True for distributed multi-writer backends (remote SQL/RPC stores) that run
+    /// `store.commit.before` lock-free with bounded CAS retries on recorded preconditions.
+    fn is_distributed(&self) -> bool {
+        false
+    }
+    /// True for remote RPC client proxies (`RpcStoreBackend`) where commit hooks execute once
+    /// on the authoritative store server.
+    fn is_remote_rpc(&self) -> bool {
+        false
+    }
+    fn simulate_scratch(
+        &self,
+        known_tables: &[TableSpec],
+        req: &crate::scratch::ScratchCommitRequest,
+    ) -> Result<crate::scratch::ScratchCommitResponse, String> {
+        let _ = (known_tables, req);
+        Err("store/simulate_scratch is not supported by this backend".into())
+    }
+    fn simulate_scratch_empty(
+        &self,
+        known_tables: &[TableSpec],
+        req: &crate::scratch::ScratchCommitRequest,
+    ) -> Result<crate::scratch::ScratchCommitResponse, String> {
+        let _ = (known_tables, req);
+        Err("store/simulate_scratch (empty) is not supported by this backend".into())
+    }
+    /// Executes a domain-free file operation (`Write`/`Read`/`Delete`/`Exists`) on a validated
+    /// store-relative path inside the backend's state directory.
+    fn file_action(&self, path: &str, action: StoreFileAction) -> Result<StoreFileResult, String> {
+        let _ = (path, action);
+        Err("store/file_action is not supported by this backend".into())
+    }
+    /// Opens (or returns a cached handle to) an independent domain-free sibling store file
+    /// adjacent to this backend's primary database, or `Ok(None)` for backends that store all
+    /// tables in a single distributed or noop namespace.
+    fn open_sibling(&self, filename: &str) -> Result<Option<Arc<dyn StoreBackend>>, String> {
+        let _ = filename;
+        Ok(None)
+    }
+    /// Drops a non-core dynamic/plugin table (if it exists) without touching `events` or
+    /// built-in store tables (`nodes`, `edges`, `events`, `node_tag_index`, `store_meta`).
+    fn drop_table(&self, table: &str) -> Result<bool, String> {
+        let _ = validate_droppable_table(table)?;
+        Ok(false)
+    }
+}
+
+/// Validates that `table` is a legal SQL identifier and not a built-in core store table.
+pub fn validate_droppable_table(raw: &str) -> Result<String, String> {
+    let clean = validate_sql_ident("table", raw)?.to_string();
+    let low = clean.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "nodes" | "node_tag_index" | "store_meta" | "edges" | "events"
+    ) || low.starts_with("sqlite_")
+    {
+        return Err(format!("cannot drop built-in store table '{clean}'"));
+    }
+    Ok(clean)
+}
+
+const MAX_STORE_REL_PATH_LEN: usize = 512;
+const MAX_STORE_SIBLING_NAME_LEN: usize = 128;
+const MAX_STORE_REL_PATH_COMPONENTS: usize = 16;
+pub const MAX_SIBLING_STORES: usize = 16;
+pub const MAX_STORE_FILE_ACTION_BYTES: usize = 16 * 1024 * 1024;
+
+/// Validates a domain-free single-segment sibling database filename inside the primary store's
+/// parent directory, rejecting paths/separators, `.`/`..`, hidden dotfiles, SQLite sidecar
+/// suffixes (`-wal`/`-shm`/`-journal`), NUL/control bytes, and the primary store's own basename.
+pub fn validate_sibling_filename(
+    raw: &str,
+    primary_basename: Option<&str>,
+) -> Result<String, String> {
+    if raw.is_empty()
+        || raw.len() > MAX_STORE_SIBLING_NAME_LEN
+        || raw != raw.trim()
+        || raw.starts_with('.')
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains(':')
+        || raw.bytes().any(|b| b == 0 || b.is_ascii_control())
+    {
+        return Err(format!("invalid sibling store filename '{raw}'"));
+    }
+    let low = raw.to_ascii_lowercase();
+    if low.ends_with("-wal") || low.ends_with("-shm") || low.ends_with("-journal") {
+        return Err(format!("invalid sibling store sidecar filename '{raw}'"));
+    }
+    if let Some(base) = primary_basename.map(str::trim).filter(|b| !b.is_empty()) {
+        if raw == base {
+            return Err(format!("sibling store filename must differ from primary '{base}'"));
+        }
+    }
+    let mut comps = Path::new(raw).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(raw.to_string()),
+        _ => Err(format!("invalid sibling store filename '{raw}'")),
+    }
+}
+
+/// Validates a domain-free relative file path inside a store state directory, rejecting
+/// absolute paths, `..`/`.` traversal, backslashes, NUL/control bytes, and whitespace padding.
+pub fn validate_store_relative_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty()
+        || raw.len() > MAX_STORE_REL_PATH_LEN
+        || raw != raw.trim()
+        || raw.bytes().any(|b| b == 0 || b.is_ascii_control() || b == b'\\')
+    {
+        return Err(format!("invalid store relative path '{raw}'"));
+    }
+    if raw.starts_with('/') || raw.ends_with('/') || Path::new(raw).is_absolute() {
+        return Err(format!("store relative path must not be absolute or trailing '/': '{raw}'"));
+    }
+    let mut parts = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.starts_with('.')
+            || seg != seg.trim()
+            || seg.contains(':')
+        {
+            return Err(format!("invalid component '{seg}' in store relative path '{raw}'"));
+        }
+        parts.push(seg);
+    }
+    if parts.len() < 2 || parts.len() > MAX_STORE_REL_PATH_COMPONENTS {
+        return Err(format!(
+            "store relative path '{raw}' must target a subdirectory file (2..={MAX_STORE_REL_PATH_COMPONENTS} segments)"
+        ));
+    }
+    for comp in Path::new(raw).components() {
+        if !matches!(comp, std::path::Component::Normal(_)) {
+            return Err(format!("non-normal component in store relative path '{raw}'"));
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+mod serde_b64 {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&B64.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let raw = String::deserialize(d)?;
+        B64.decode(raw.as_bytes()).map_err(serde::de::Error::custom)
+    }
+}
+
+mod serde_opt_b64 {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(bytes: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        match bytes {
+            Some(b) => s.serialize_some(&B64.encode(b)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        let raw: Option<String> = Option::deserialize(d)?;
+        raw.map(|s| B64.decode(s.as_bytes()).map_err(serde::de::Error::custom)).transpose()
+    }
+}
+
+/// Domain-free file operation dispatched to [`StoreBackend::file_action`] (`store/file_action`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum StoreFileAction {
+    Write {
+        #[serde(with = "serde_b64")]
+        #[schemars(with = "String")]
+        data: Vec<u8>,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    Read,
+    Delete,
+    Exists,
+}
+
+/// Result returned by [`StoreBackend::file_action`] (`store/file_action`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum StoreFileResult {
+    Written { wrote: bool, size_bytes: u64 },
+    Bytes {
+        #[serde(with = "serde_opt_b64")]
+        #[schemars(with = "Option<String>")]
+        data: Option<Vec<u8>>,
+    },
+    Deleted { deleted: bool },
+    Exists { exists: bool },
+}

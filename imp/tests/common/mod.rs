@@ -1,0 +1,508 @@
+pub mod http;
+#[path = "../../../host/tests/common/mod.rs"]
+mod imp_common;
+pub use imp_common::{
+    reply_calls, reply_text, tc, with_test_turn_driver, AsyncModel, EchoModel, MockModel, MockStep,
+};
+use impromptu_core::{Context, Event};
+use impromptu_host::plugin::Capability;
+use impromptu_host::plugin::{load_plugins_from_roots, ExecPlugins};
+pub use impromptu_host::process::{is_pid_alive, ChildProcessGroup};
+use impromptu_host::{ContextTurnExt, Message, ModelReply, TurnState as State};
+use serde_json::{json, Value};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+static STATE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+impl EnvRestore {
+    pub fn capture(key: &'static str) -> Self {
+        Self(key, std::env::var_os(key))
+    }
+}
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        if let Some(v) = &self.1 {
+            std::env::set_var(self.0, v);
+        } else {
+            std::env::remove_var(self.0);
+        }
+    }
+}
+pub fn env_lock() -> MutexGuard<'static, ()> {
+    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn with_env<T>(key: &'static str, val: Option<&str>, f: impl FnOnce() -> T) -> T {
+    let _g = env_lock();
+    let _prev = EnvRestore::capture(key);
+    match val {
+        Some(v) => std::env::set_var(key, v),
+        None => std::env::remove_var(key),
+    }
+    f()
+}
+
+pub fn iso_state() -> &'static Path {
+    STATE_DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("imp_test_state_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("XDG_STATE_HOME", &dir);
+        dir
+    })
+}
+
+fn walk_find(dir: &Path, pred: &impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for p in fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()) {
+        if p.is_dir() {
+            out.extend(walk_find(&p, pred));
+        } else if pred(&p) {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+pub fn find_runfile_any(names: &[&str]) -> PathBuf {
+    let matches_name =
+        |p: &Path| p.file_name().and_then(|s| s.to_str()).is_some_and(|n| names.contains(&n));
+    let bin =
+        option_env!("CARGO_BIN_EXE_imp").filter(|_| names.contains(&"imp")).map(PathBuf::from);
+    let exe = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from));
+    let exe_parent = exe.as_deref().and_then(Path::parent).map(PathBuf::from);
+    let md = option_env!("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    let ws =
+        md.as_deref().and_then(|p| p.parent()?.parent()?.parent()?.parent()).map(PathBuf::from);
+    let sub = ["imp/recipes", "imp/examples", "examples"];
+    bin.into_iter()
+        .chain(exe.into_iter().flat_map(|d| names.iter().map(move |n| d.join(n))))
+        .chain(exe_parent.into_iter().flat_map(|d| names.iter().map(move |n| d.join(n))))
+        .chain(md.iter().chain(ws.iter()).flat_map(|m| {
+            sub.into_iter().flat_map(move |s| names.iter().map(move |n| m.join(s).join(n)))
+        }))
+        .find(|p| p.exists())
+        .or_else(|| {
+            let td = std::env::var("TEST_SRCDIR").ok()?;
+            walk_find(Path::new(&td), &matches_name).into_iter().next()
+        })
+        .unwrap_or_else(|| panic!("could not locate runfile `{names:?}`"))
+}
+
+pub fn find_runfile(name: &str) -> PathBuf {
+    find_runfile_any(&[name])
+}
+
+pub fn find_imp_binary() -> PathBuf {
+    std::env::current_dir().unwrap().join(find_runfile_any(&["imp"]))
+}
+
+pub fn find_plugin_manifest(name: &str) -> PathBuf {
+    let rel = PathBuf::from("plugins").join(name).join("plugin.toml");
+    let md = option_env!("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    let cwd = std::env::current_dir().ok();
+    for base in md.iter().chain(cwd.iter()) {
+        for anc in base.ancestors() {
+            let p = anc.join(&rel);
+            if p.is_file() {
+                return p;
+            }
+        }
+    }
+    if let Ok(td) = std::env::var("TEST_SRCDIR") {
+        if let Some(found) = walk_find(Path::new(&td), &|p| p.ends_with(&rel)).into_iter().next() {
+            return found;
+        }
+    }
+    panic!("could not locate plugin.toml for `{name}`")
+}
+
+pub fn oss_plugins_toml(names: &[&str]) -> String {
+    let paths: Vec<String> =
+        names.iter().map(|n| format!("\"{}\"", find_plugin_manifest(n).display())).collect();
+    let mut out = format!("[plugins]\npaths = [{}]\n", paths.join(", "));
+    for n in names {
+        match *n {
+            "fs" => out.push_str("\n[plugins.fs]\nallow = [\"tools\", \"events.emit\", \"tables\"]\nemit_allow = [\"fs.changed\"]\nallow_in_subagent = true\n"),
+            "shell" => out.push_str("\n[plugins.shell]\nallow = [\"tools\", \"events.blocking\", \"events.observe\", \"events.emit\"]\nemit_allow = [\"*\"]\nallow_in_subagent = true\n"),
+            "skills" => out.push_str("\n[plugins.skills]\nallow = [\"events.blocking\", \"events.observe\", \"tables\"]\nread_tables = [\"skills\", \"role_skills\", \"agent_skills\", \"skill_paths\"]\nwrite_tables = [\"skills\", \"role_skills\", \"agent_skills\", \"skill_paths\"]\nallow_in_subagent = true\n"),
+            "knowledge" => out.push_str("\n[plugins.knowledge]\nallow = [\"tools\", \"events.blocking\"]\nallow_in_subagent = true\n"),
+            "feedback" => out.push_str("\n[plugins.feedback]\nallow = [\"tools\", \"events.blocking\", \"events.emit\"]\nemit_allow = [\"store.commit.apply\", \"trace.feedback_promoted\", \"trace.feedback_resolved\"]\nallow_in_subagent = true\n"),
+            "tape" => out.push_str("\n[plugins.tape]\nallow = [\"events.blocking\", \"events.async\", \"events.observe\"]\nallow_in_subagent = true\n"),
+            "telemetry" => out.push_str("\n[plugins.telemetry]\nallow = [\"events.blocking\", \"events.observe\", \"events.emit\", \"tables\"]\nemit_allow = [\"io.stdout\"]\nread_tables = [\"models\"]\nwrite_tables = [\"usage\"]\nallow_in_subagent = true\n"),
+            "net" => out.push_str("\n[plugins.net]\nallow = [\"events.emit\"]\nemit_allow = [\"external\"]\n"),
+            "compaction" => out.push_str("\n[plugins.compaction]\nallow = [\"events.blocking\", \"events.observe\"]\nallow_in_subagent = true\n"),
+            "cron" => out.push_str("\n[plugins.cron]\nallow = [\"events.blocking\", \"events.observe\", \"events.emit\"]\nemit_allow = [\"cron._fire\"]\n"),
+            "turn" => out.push_str("\n[plugins.turn]\nallow = [\"events.blocking\", \"events.emit\", \"events.observe\"]\nallow_in_subagent = true\n"),
+            "gemini" => out.push_str("\n[plugins.gemini]\nallow = [\"models\", \"tools\", \"events.observe\", \"events.emit\"]\nemit_allow = [\"gemini.discovered\", \"gemini.usage\"]\nallow_in_subagent = true\n"),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub async fn attach_skills_oop_for_test(ctx: &mut Context, cfg_p: Option<&Path>) {
+    let manifest = find_plugin_manifest("skills");
+    let mut specs = load_plugins_from_roots(&[manifest.parent().unwrap().to_path_buf()]).unwrap();
+    let mut spec = specs.pop().expect("skills plugin.toml");
+    spec.allowed.0.insert(Capability::EventsBlocking);
+    spec.allowed.0.insert(Capability::EventsObserve);
+    spec.allow_in_subagent = true;
+    let mut env = std::collections::BTreeMap::new();
+    if let Some(p) = cfg_p {
+        env.insert("IMP_CONFIG_PATH".into(), p.display().to_string());
+    }
+    if let Some(sp) = ctx.trusted().get("store_path").and_then(Value::as_str) {
+        env.insert("IMP_STORE_PATH".into(), sp.to_string());
+    }
+    if let Some(pr) = ctx.trusted().get("principal").and_then(Value::as_str) {
+        env.insert("IMP_PRINCIPAL".into(), pr.to_string());
+    }
+    if let Some(r) = ctx.trusted().get("role").and_then(Value::as_str) {
+        env.insert("IMP_ROLE".into(), r.to_string());
+    }
+    let mut oop = ExecPlugins::from_specs(vec![spec]).with_extra_env(env);
+    oop.prepare().await.unwrap();
+    oop.register(ctx);
+}
+
+pub fn agent_cmd(home: &Path, state_home: &Path) -> Command {
+    agent_cmd_for(&find_imp_binary(), home, state_home)
+}
+
+pub fn agent_cmd_for(bin: &Path, home: &Path, state_home: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    for (k, _) in std::env::vars_os() {
+        if k.to_str().is_some_and(|s| s.starts_with("IMP_")) {
+            cmd.env_remove(k);
+        }
+    }
+    cmd.env("HOME", home)
+        .env("XDG_STATE_HOME", state_home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_CACHE_HOME", home.join(".cache"));
+    cmd
+}
+
+pub fn run_agent_ok(home: &Path, state_home: &Path, args: &[&str]) -> Output {
+    let out = agent_cmd(home, state_home).args(args).output().unwrap();
+    assert!(out.status.success(), "args={args:?} stderr={}", String::from_utf8_lossy(&out.stderr));
+    out
+}
+
+pub fn run_cfg_ok(h: &Path, sh: &Path, cfg: &Path, fmt: &str, extra: &[&str]) -> Output {
+    let cs = cfg.display().to_string();
+    run_agent_ok(h, sh, &[&["--config", &cs, "--output-format", fmt], extra].concat())
+}
+
+pub fn parse_jsonl(bytes: &[u8]) -> Vec<Value> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect(l))
+        .collect()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TestRunOutcome {
+    pub ok: bool,
+    pub output: Option<Value>,
+    pub error: Option<String>,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub tokens_thought: u64,
+    pub tokens_cached: u64,
+    pub cost_usd: Option<f64>,
+    pub turns: u64,
+    pub tape_path: Option<String>,
+}
+
+pub fn parse_run_outcome(bytes: &[u8]) -> TestRunOutcome {
+    let v: Value = serde_json::from_str(String::from_utf8_lossy(bytes).trim()).unwrap();
+    TestRunOutcome {
+        ok: v["ok"].as_bool().unwrap_or(false),
+        output: v.get("output").cloned().filter(|x| !x.is_null()),
+        error: v["error"].as_str().map(String::from),
+        tokens_in: v["tokens_in"].as_u64().unwrap_or(0),
+        tokens_out: v["tokens_out"].as_u64().unwrap_or(0),
+        tokens_thought: v["tokens_thought"].as_u64().unwrap_or(0),
+        tokens_cached: v["tokens_cached"].as_u64().unwrap_or(0),
+        cost_usd: v["cost_usd"].as_f64(),
+        turns: v["turns"].as_u64().unwrap_or(0),
+        tape_path: v["tape_path"].as_str().map(String::from),
+    }
+}
+
+pub fn find_tapes(root: &Path) -> Vec<PathBuf> {
+    walk_find(&root.join("trajectories"), &|p| p.extension() == Some("jsonl".as_ref()))
+}
+
+pub fn has_all_msgs(msgs: &[Message], needles: &[&str]) -> bool {
+    needles.iter().all(|s| msgs.iter().any(|m| m.content.contains(s)))
+}
+
+pub fn ext_ev(text: &str) -> Event {
+    Event::new("external", json!({"source": "cli", "text": text}))
+}
+
+pub fn write_file(path: &Path, body: &str) -> PathBuf {
+    path.parent().map(fs::create_dir_all).transpose().unwrap();
+    fs::write(path, body).unwrap();
+    path.to_path_buf()
+}
+
+pub fn write_executable(path: &Path, body: &str) -> PathBuf {
+    write_file(path, body);
+    fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.to_path_buf()
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TapeHeaderInfo {
+    pub session_id: Option<String>,
+    pub parent_tape: Option<PathBuf>,
+    pub parent_node_id: Option<String>,
+    pub init_state: Option<impromptu_host::TurnState>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TapeLogSummary {
+    pub header: TapeHeaderInfo,
+    pub own_turn_done_count: usize,
+    pub turn_done_count: usize,
+    pub messages: Vec<impromptu_host::Message>,
+}
+
+pub fn read_tape_summary(path: &Path) -> TapeLogSummary {
+    read_tape_summary_until(path, None)
+}
+
+fn read_tape_summary_until(path: &Path, stop_node: Option<&str>) -> TapeLogSummary {
+    let raw = fs::read_to_string(path).expect("read tape jsonl");
+    let mut header = TapeHeaderInfo::default();
+    let mut nodes: Vec<(Option<String>, String, Value, Value)> = Vec::new();
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        if let Ok(v) = serde_json::from_str::<Value>(line) {
+            if let Some(h) = v.get("header") {
+                header = TapeHeaderInfo {
+                    session_id: h.get("session_id").and_then(Value::as_str).map(String::from),
+                    parent_tape: h.get("parent_tape").and_then(Value::as_str).map(PathBuf::from),
+                    parent_node_id: h
+                        .get("parent_node_id")
+                        .and_then(Value::as_str)
+                        .map(String::from),
+                    init_state: h.get("init_state").and_then(|s| {
+                        serde_json::from_value::<impromptu_host::TurnState>(s.clone()).ok()
+                    }),
+                };
+                continue;
+            }
+            if let Some(kind) = v.get("kind").and_then(Value::as_str) {
+                let id = v.get("id").and_then(Value::as_str).map(String::from);
+                let input = v.get("input").cloned().unwrap_or(Value::Null);
+                let output = v.get("output").cloned().unwrap_or(Value::Null);
+                let stop = stop_node.is_some_and(|s| id.as_deref() == Some(s));
+                nodes.push((id, kind.to_string(), input, output));
+                if stop {
+                    break;
+                }
+            }
+        }
+    }
+    let own_turn_done_count = nodes.iter().filter(|(_, k, _, _)| k == "turn.done").count();
+    let mut turn_done_count = own_turn_done_count;
+    let mut messages = header.init_state.clone().unwrap_or_default().messages.to_vec();
+    if let Some(pt) = header.parent_tape.as_deref() {
+        let parent = read_tape_summary_until(pt, header.parent_node_id.as_deref());
+        turn_done_count += parent.turn_done_count;
+        if messages.is_empty() {
+            messages = parent.messages;
+        }
+    }
+    for (_, k, inp, out) in &nodes {
+        if k == "event" {
+            let ek = out.get("kind").and_then(Value::as_str).unwrap_or("");
+            if matches!(ek, "user_input" | "prompt" | "spawn") {
+                let txt = out
+                    .get("payload")
+                    .and_then(|p| {
+                        p.as_str().map(str::to_string).or_else(|| {
+                            ["text", "prompt", "input"]
+                                .iter()
+                                .find_map(|f| p.get(*f).and_then(Value::as_str).map(str::to_string))
+                        })
+                    })
+                    .unwrap_or_else(|| out["payload"].to_string());
+                messages.push(impromptu_host::Message::user(txt));
+            }
+        } else if k == "callback" && inp.get("kind").and_then(Value::as_str) == Some("turn.start") {
+            if let Some(txt) = inp.get("payload").and_then(|p| {
+                p.as_str().map(str::to_string).or_else(|| {
+                    ["text", "prompt", "input", "user_input"]
+                        .iter()
+                        .find_map(|f| p.get(*f).and_then(Value::as_str).map(str::to_string))
+                })
+            }) {
+                if !messages.iter().any(|m| m.role == "user" && m.content == txt) {
+                    messages.push(impromptu_host::Message::user(txt));
+                }
+            }
+        } else if k == "model" {
+            let raw_reply = out.get("Ok").unwrap_or(out);
+            if let Ok(r) = serde_json::from_value::<impromptu_host::ModelReply>(raw_reply.clone()) {
+                let model = r
+                    .meta
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .map(String::from);
+                messages.push(impromptu_host::Message {
+                    role: "assistant".into(),
+                    content: r.text,
+                    parts: Vec::new(),
+                    thought: r.thought,
+                    signature: r.signature,
+                    model,
+                    calls: r.calls,
+                    results: Vec::new(),
+                });
+            }
+        }
+    }
+    TapeLogSummary { header, own_turn_done_count, turn_done_count, messages }
+}
+
+pub fn write_exec_model_config(dir: &Path, sh_body: &str) -> PathBuf {
+    let script = write_executable(&dir.join("model.sh"), &format!("#!/bin/sh\n{sh_body}"));
+    let cfg = format!("[models]\ncmd = \"/bin/sh {}\"\ntimeout_secs = 15\n", script.display());
+    write_file(&dir.join("config.toml"), &cfg)
+}
+
+pub fn write_skill(skills_root: &Path, name: &str, extra_fm: &str) {
+    let fm = format!("---\nname: {name}\ndescription: {name} desc\n{extra_fm}---\n{name} body.\n");
+    write_file(&skills_root.join(name).join("SKILL.md"), &fm);
+}
+
+pub fn count_script(cnt: &Path, body: &str) -> String {
+    format!("#!/usr/bin/env bash\nset -euo pipefail\nc=$(($(cat '{0}' 2>/dev/null || echo 0)+1)); echo \"$c\" > '{0}'\n{body}\n", cnt.display())
+}
+
+pub fn read_counter(p: &Path) -> u32 {
+    std::fs::read_to_string(p).ok().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0)
+}
+
+pub async fn poll_until(ms: u64, label: &str, mut cond: impl FnMut() -> bool) {
+    let dl = tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while !cond() {
+        assert!(tokio::time::Instant::now() < dl, "timed out: {label}");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+pub fn find_tool_decl<'a>(tools: &'a Value, name: &str) -> &'a Value {
+    let arr = tools
+        .get("function_declarations")
+        .or_else(|| tools.get("functionDeclarations"))
+        .and_then(Value::as_array)
+        .expect("function_declarations");
+    arr.iter().find(|d| d["name"] == name).unwrap_or_else(|| panic!("missing decl {name}"))
+}
+
+pub fn s_ctx(steps: Vec<Result<ModelReply, String>>) -> (Context, Arc<MockModel>) {
+    let m = Arc::new(MockModel::scripted(steps));
+    let mut ctx = Context::with_model(m.clone());
+    impromptu_turn::Turn::default().register(&mut ctx);
+    (ctx, m)
+}
+
+pub fn d_ctx(
+    f: impl Fn(&[Message]) -> Result<ModelReply, String> + Send + Sync + 'static,
+) -> Context {
+    let mut ctx = Context::with_model(Arc::new(MockModel::dynamic(f)));
+    impromptu_turn::Turn::default().register(&mut ctx);
+    ctx
+}
+
+pub fn slow_ctx(ms: u64) -> Context {
+    let mut ctx = Context::with_model(Arc::new(AsyncModel(move |_| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        reply_text("ok")
+    })));
+    impromptu_turn::Turn::default().register(&mut ctx);
+    ctx
+}
+
+pub async fn run_turn(mut ctx: Context, text: &str) -> Result<State, String> {
+    if ctx.run_driver().is_none() {
+        impromptu_turn::Turn::default().register(&mut ctx);
+    }
+    let t = text.to_string();
+    ctx.source(move |s, _| {
+        let t = t.clone();
+        async move {
+            s.push(Event::new("external", json!({"source": "u", "text": t})));
+            s.push(Event::new("shutdown", Value::Null));
+        }
+    });
+    ctx.run().await?;
+    Ok(ctx.turn_state())
+}
+
+pub async fn send_spawn(mut ctx: Context, ev: Event, shutdown_after: bool) -> State {
+    if ctx.run_driver().is_none() {
+        impromptu_turn::Turn::default().register(&mut ctx);
+    }
+    ctx.source(move |sink, _| {
+        let ev = ev.clone();
+        async move {
+            sink.push(ev);
+            if shutdown_after {
+                sink.push(Event::new("shutdown", Value::Null));
+            }
+        }
+    });
+    ctx.run().await.unwrap();
+    ctx.turn_state()
+}
+
+pub fn hook_model(
+    reply: &'static str,
+    f: impl FnOnce(&mut Context) + Send + 'static,
+) -> impl FnOnce(&mut Context) + Send + 'static {
+    move |ctx: &mut Context| {
+        f(ctx);
+        ctx.set_model(Arc::new(MockModel::static_reply(reply)));
+    }
+}
+
+pub struct EnvGuard(Vec<(&'static str, Option<String>)>);
+
+impl EnvGuard {
+    pub fn set(pairs: &[(&'static str, Option<&str>)]) -> Self {
+        let prev = pairs.iter().map(|(k, _)| (*k, std::env::var(k).ok())).collect();
+        for (k, v) in pairs {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+        Self(prev)
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, prev) in &self.0 {
+            match prev {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}

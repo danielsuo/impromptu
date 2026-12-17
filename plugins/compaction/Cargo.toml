@@ -1,0 +1,42 @@
+[package]
+name = "impromptu_compaction"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-compaction"
+path = "src/bin/compaction.rs"
+
+[[test]]
+name = "compaction_test"
+path = "tests/compaction_test.rs"
+
+[[test]]
+name = "compaction_plugin_test"
+path = "tests/compaction_plugin_test.rs"
+
+[[test]]
+name = "rpc_contract_test"
+path = "tests/rpc_contract_test.rs"
+
+[[test]]
+name = "compaction_parity_test"
+path = "tests/compaction_parity_test.rs"
+
+[dependencies]
+impromptu_core.workspace = true
+impromptu_host.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+impromptu_turn.workspace = true
+tempfile.workspace = true
+toml.workspace = true

@@ -1,0 +1,426 @@
+//! Pure config-only OOP plugin wiring, Store/role context setup, and tool/input access wiring.
+
+mod oop;
+mod setup;
+mod store_swarm;
+#[cfg(test)]
+mod tests;
+
+pub use oop::{resolve_effective_oop_specs, ModelWiringHook};
+#[cfg(test)]
+pub(crate) use oop::apply_per_plugin_env;
+pub(crate) use setup::{
+    build_bootstrap_opts, init_agent_context, wire_plugins_and_models, AgentContextInitOpts,
+    BootstrapBuildOpts, PluginHook, PluginModelWireOpts, PluginSetupHooks,
+};
+pub use store_swarm::{wire_store_agent_context, DEFAULT_AGENT_SYSTEM_PROMPT};
+pub(crate) use store_swarm::start_run_heartbeat;
+use store_swarm::OopWireState;
+#[cfg(test)]
+pub(crate) use store_swarm::wire_agent_supervisor;
+
+use crate::widgets::is_ui_enabled;
+use crate::AgentCli;
+use impromptu_core::Context;
+#[cfg(test)]
+use impromptu_host::plugin::PluginSpec;
+use impromptu_host::{ContextTurnExt, FuncToolExt};
+use impromptu_services::GetInput;
+use impromptu_services::services::{AgentServices, AgentServicesInitOpts};
+use impromptu_services::tool_access::{
+    ensure_tool_grant_table, is_roster_admin_tier3_tool, new_session_grant_cache,
+    register_request_tool_access, store_runtime_allow, sync_tools_into_store, ToolAccessPolicy,
+    ToolAccessRuntime, ToolProjectionSpec,
+};
+use impromptu_services::{Rbac, TenancyMode, TrustedContext};
+use impromptu_swarm::{depth_from_env, parent_from_env, StoreWireResult, StoreWiringOpts};
+#[cfg(test)]
+use serde_json::json;
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::path::Path;
+
+pub fn init_services_for_cli(cli: &AgentCli, cfg: Option<&Path>) -> Result<AgentServices, String> {
+    init_services_for_cli_with_builtins_and_daemon(cli, cfg, &[], false)
+}
+
+pub(crate) fn init_services_for_cli_with_builtins_and_daemon(
+    cli: &AgentCli,
+    cfg: Option<&Path>,
+    builtin_plugin_roots: &[std::path::PathBuf],
+    allow_ui_bin_fallback: bool,
+) -> Result<AgentServices, String> {
+    let o = &cli.opts;
+    let ui_enabled = o.ui || o.ui_port.is_some() || is_ui_enabled(cfg)?;
+    let is_child = parent_from_env().is_some() || depth_from_env() > 0;
+    let host_shared_store = o.store_listen
+        && !is_child
+        && std::env::var_os(impromptu_store::STORE_SOCKET_ENV).is_none();
+    let auto_shared_store = !host_shared_store
+        && allow_ui_bin_fallback
+        && (o.ui || o.ui_port.is_some())
+        && !is_child
+        && std::env::var_os(impromptu_store::STORE_SOCKET_ENV).is_none();
+    AgentServices::init(AgentServicesInitOpts {
+        cfg_path: cfg.map(Path::to_path_buf),
+        store_override: o.store.clone(),
+        store_overrides: o.stores.clone(),
+        bashrc_path: o.bashrc.clone(),
+        open_store: false,
+        open_default_store: ui_enabled,
+        ensure_daemon: host_shared_store || auto_shared_store,
+        ensure_daemon_required: host_shared_store,
+        strict_plugins: true,
+        require_config_exists: o.config.is_some(),
+        role: cli.role.clone(),
+        principal: o.principal.clone(),
+        plugin_roots: Vec::new(),
+        builtin_plugin_roots: builtin_plugin_roots.to_vec(),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn store_wiring_opts<'a>(
+    cli: &'a AgentCli,
+    cfg_path: Option<&'a Path>,
+    fallback_principal: Option<&'a str>,
+    force_keep_alive_watch: bool,
+    allow_ui_bin_fallback: bool,
+) -> StoreWiringOpts<'a> {
+    let o = &cli.opts;
+    let is_child = parent_from_env().is_some() || depth_from_env() > 0;
+    let host_shared_store = o.store_listen
+        && !is_child
+        && std::env::var_os(impromptu_store::STORE_SOCKET_ENV).is_none();
+    let auto_shared_store = !host_shared_store
+        && allow_ui_bin_fallback
+        && (o.ui || o.ui_port.is_some())
+        && !is_child
+        && std::env::var_os(impromptu_store::STORE_SOCKET_ENV).is_none();
+    let ephemeral_when_unconfigured = if !host_shared_store
+        && !o.ui
+        && o.ui_port.is_none()
+        && is_store_plugin_enabled_in_config(cfg_path, cli.role.as_deref())
+    {
+        Some(impromptu_store::EphemeralStoreMode::Memory)
+    } else {
+        None
+    };
+    StoreWiringOpts {
+        cfg_path,
+        store_override: o.store.as_deref(),
+        store_overrides: &o.stores,
+        principal: o.principal.as_deref(),
+        fallback_principal,
+        role: cli.role.as_deref(),
+        force_keep_alive_watch,
+        host_shared_store,
+        auto_shared_store,
+        ephemeral_when_unconfigured,
+        ..Default::default()
+    }
+}
+
+fn is_store_plugin_enabled_in_config(cfg_path: Option<&Path>, role: Option<&str>) -> bool {
+    let Some(path) = cfg_path.filter(|p| p.is_file()) else {
+        return true;
+    };
+    let Ok(root) = impromptu_host::config::load_config_json(path) else {
+        return true;
+    };
+    impromptu_host::plugin::resolve_named_plugin_group(
+        root.as_object(),
+        "store",
+        "store",
+        true,
+        role,
+        None,
+    )
+    .map(|g| g.enabled)
+    .unwrap_or(true)
+}
+
+pub(crate) fn attach_oop_store(oop: &OopWireState, w: &StoreWireResult) -> Result<(), String> {
+    if let Some(st) = w.store.as_ref() {
+        let actor = w
+            .effective_principal
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| st.default_caller().principal.as_str());
+        oop.slot.attach(st, actor, &oop.tables, &oop.widgets, &oop.layouts)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_get_input_with_tty(
+    ctx: &Context,
+    w: &StoreWireResult,
+    explicit_handler: Option<impromptu_services::InputHandler>,
+    headless: bool,
+    imp_headless: bool,
+    stdin_is_tty: bool,
+) -> GetInput {
+    if let Some(handler) = explicit_handler {
+        return GetInput::new(handler);
+    }
+    if imp_headless {
+        return GetInput::reject_headless();
+    }
+    let non_interactive =
+        !stdin_is_tty || headless || impromptu_host::config::is_child_agent_process(&ctx.trusted());
+    if non_interactive {
+        let externally_reachable =
+            !(w.ephemeral && w.resolved_store_path.is_none() && w.store_socket.is_none());
+        if externally_reachable {
+            if let Some(store) = w.store.as_ref() {
+                let principal = w.effective_principal.as_deref().unwrap_or("agent");
+                return impromptu_services::store_get_input_handler(
+                    store.clone(),
+                    principal,
+                    Some(ctx.cancel.clone()),
+                );
+            }
+        }
+        return GetInput::reject_headless();
+    }
+    GetInput::default()
+}
+
+pub(crate) fn resolve_get_input(
+    ctx: &Context,
+    w: &StoreWireResult,
+    explicit_handler: Option<impromptu_services::InputHandler>,
+    headless: bool,
+    imp_headless: bool,
+) -> GetInput {
+    use std::io::IsTerminal;
+    resolve_get_input_with_tty(
+        ctx,
+        w,
+        explicit_handler,
+        headless,
+        imp_headless,
+        std::io::stdin().is_terminal(),
+    )
+}
+
+fn build_agent_trusted_context(
+    ctx: &Context,
+    cfg_path: Option<&Path>,
+    principal: &str,
+) -> TrustedContext {
+    let tenancy = Rbac::from_config_path(cfg_path)
+        .ok()
+        .and_then(|r| r.config.tenancy)
+        .unwrap_or_else(|| TenancyMode::single_user("human:owner"));
+    let owner = match &tenancy {
+        TenancyMode::SingleUser { owner } => owner.clone(),
+        TenancyMode::MultiUser { owners, .. } => {
+            owners.iter().next().cloned().unwrap_or_else(|| "human:owner".into())
+        }
+    };
+    let clean = principal.trim();
+    let acting = if clean.is_empty() {
+        "agent:agent".to_string()
+    } else if clean.starts_with("human:") || clean.starts_with("agent:") {
+        clean.to_string()
+    } else {
+        format!("agent:{clean}")
+    };
+    let initiating = if acting.starts_with("human:") { acting.clone() } else { owner };
+    let from_untrusted = ctx.turn_state().tainted
+        || ctx.trusted().get("untrusted").and_then(serde_json::Value::as_bool) == Some(true);
+    TrustedContext::for_turn(acting, initiating, None, from_untrusted, tenancy)
+}
+
+fn install_model_swap_guard(ctx: &mut Context) {
+    ctx.funcs.retain(|f| f.name != "models.swap_guard");
+    let swap_guard = impromptu_core::Func::on(
+        "models.swap_guard",
+        [impromptu_services::EVENT_MODEL_SWAP],
+        |inp, _| async move {
+            if inp.payload().get("untrusted").and_then(serde_json::Value::as_bool) == Some(true)
+                || inp.event.meta.get("untrusted").and_then(serde_json::Value::as_bool)
+                    == Some(true)
+            {
+                return Err("permission denied: untrusted event cannot swap model".into());
+            }
+            let trusted_swap = inp
+                .event
+                .meta
+                .get("trusted_swap")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true);
+            if !trusted_swap {
+                if let Some(c) = inp.ctx() {
+                    if let Some(auth) =
+                        c.extensions.get::<std::sync::Arc<dyn impromptu_host::ToolAuthorizer>>()
+                    {
+                        let call = impromptu_host::ToolCall {
+                            id: String::new(),
+                            name: "model_swap".into(),
+                            args: inp.payload().clone(),
+                            signature: None,
+                        };
+                        auth.check_call(
+                            &c.turn_state(),
+                            &call,
+                            impromptu_host::DoorClass::OneWay,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Ok(impromptu_core::Output::default())
+        },
+    )
+    .with_priority(-100);
+    ctx.funcs.push(swap_guard);
+}
+
+pub(crate) fn wire_tool_access(
+    ctx: &mut Context,
+    w: &StoreWireResult,
+    get_input: &GetInput,
+) -> Result<(), String> {
+    wire_tool_access_with_cfg(ctx, w, get_input, None)
+}
+
+pub(crate) fn wire_tool_access_with_cfg(
+    ctx: &mut Context,
+    w: &StoreWireResult,
+    get_input: &GetInput,
+    cfg_override: Option<&Path>,
+) -> Result<(), String> {
+    use impromptu_services::ContextPolicyExt;
+    let cur_policy = ctx.tool_policy();
+    let has_policy_func =
+        ctx.funcs.iter().any(|f| f.name == impromptu_services::TOOL_POLICY_NAME);
+    let principal = w
+        .effective_principal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            ctx.trusted()
+                .get("principal")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "agent".to_string());
+    let cfg_p = cfg_override
+        .map(Path::to_path_buf)
+        .or_else(|| impromptu_host::config::config_path(&ctx.trusted()));
+    let rbac_enabled = impromptu_services::Rbac::from_config_path(cfg_p.as_deref())
+        .map(|r| r.config.enabled)
+        .unwrap_or(true);
+    let trusted_ctx = build_agent_trusted_context(ctx, cfg_p.as_deref(), &principal);
+    let role_opt = w
+        .resolved_role
+        .clone()
+        .or_else(|| {
+            ctx.trusted()
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+
+    let Some(store) = w.store.as_ref() else {
+        let mut policy = cur_policy;
+        if policy.require_one_way_confirmation && policy.confirm_one_way.is_none() {
+            policy = policy.with_door_confirm(get_input.into_door_confirm());
+        }
+        if has_policy_func {
+            ctx.install(&policy)?;
+        } else {
+            ctx.set_tool_policy(policy.clone());
+        }
+        let specs: Vec<ToolProjectionSpec> = ctx
+            .funcs
+            .iter()
+            .filter(|f| f.is_tool() && !f.name.is_empty())
+            .map(|f| ToolProjectionSpec::from_func(f, None).with_tier3(is_roster_admin_tier3_tool(&f.name)))
+            .collect();
+        let mut runtime = ToolAccessRuntime::new(principal)
+            .with_trusted_context(trusted_ctx)
+            .with_rbac_enabled(rbac_enabled)
+            .with_tool_specs(specs);
+        if let Some(ref role) = role_opt {
+            runtime = runtime.with_role(role);
+        }
+        let access_policy = ToolAccessPolicy::new(policy, runtime);
+        let auth: std::sync::Arc<dyn impromptu_host::ToolAuthorizer> =
+            std::sync::Arc::new(access_policy.clone());
+        ctx.extensions.insert(auth);
+        ctx.extensions.insert(access_policy);
+        install_model_swap_guard(ctx);
+        return Ok(());
+    };
+    ensure_tool_grant_table(store)?;
+    let session_grants = new_session_grant_cache();
+    let mut policy = cur_policy.with_runtime_allow(store_runtime_allow(
+        store.clone(),
+        Some(session_grants.clone()),
+        principal.clone(),
+    ));
+    if !policy.is_tool_denied("request_tool_access")
+        && !policy.exempt.iter().any(|e| e == "request_tool_access")
+    {
+        policy.exempt.push("request_tool_access".to_string());
+    }
+    if policy.require_one_way_confirmation && policy.confirm_one_way.is_none() {
+        policy = policy.with_door_confirm(get_input.into_door_confirm());
+    }
+    if has_policy_func {
+        ctx.install(&policy)?;
+    } else {
+        ctx.set_tool_policy(policy.clone());
+    }
+    register_request_tool_access(
+        ctx,
+        store.clone(),
+        session_grants.clone(),
+        principal.clone(),
+        get_input.clone(),
+        BTreeSet::new(),
+    );
+    let specs: Vec<ToolProjectionSpec> = ctx
+        .funcs
+        .iter()
+        .filter(|f| f.is_tool() && !f.name.is_empty())
+        .map(|f| {
+            ToolProjectionSpec::from_func(f, None)
+                .with_tier3(is_roster_admin_tier3_tool(&f.name))
+        })
+        .collect();
+    if !specs.is_empty() {
+        if let Err(e) = sync_tools_into_store(store, &impromptu_store::human_caller(), &specs) {
+            if !e.starts_with("permission denied:")
+                || std::env::var_os(impromptu_store::STORE_AUTH_TOKEN_ENV).is_none()
+            {
+                return Err(e);
+            }
+        }
+    }
+    let mut runtime = ToolAccessRuntime::with_store(store.clone(), principal)
+        .with_session_grants(session_grants)
+        .with_trusted_context(trusted_ctx)
+        .with_rbac_enabled(rbac_enabled)
+        .with_tool_specs(specs);
+    if let Some(ref role) = role_opt {
+        runtime = runtime.with_role(role);
+    }
+    let access_policy = ToolAccessPolicy::new(policy, runtime);
+    let auth: std::sync::Arc<dyn impromptu_host::ToolAuthorizer> =
+        std::sync::Arc::new(access_policy.clone());
+    ctx.extensions.insert(auth);
+    ctx.extensions.insert(access_policy);
+    install_model_swap_guard(ctx);
+    Ok(())
+}

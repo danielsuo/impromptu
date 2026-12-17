@@ -1,0 +1,40 @@
+[package]
+name = "impromptu_cron"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-cron"
+path = "src/bin/cron.rs"
+
+[[test]]
+name = "cron_test"
+path = "tests/cron_test.rs"
+
+[[test]]
+name = "trigger_test"
+path = "tests/trigger_test.rs"
+
+[[test]]
+name = "rpc_contract_test"
+path = "tests/rpc_contract_test.rs"
+
+[dependencies]
+impromptu_core.workspace = true
+impromptu_host.workspace = true
+impromptu_store.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+impromptu_turn.workspace = true
+schemars.workspace = true
+tempfile.workspace = true
+toml.workspace = true

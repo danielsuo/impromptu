@@ -1,0 +1,2039 @@
+{
+  "rpc_version": 1,
+  "manifest": {
+    "type": "object",
+    "properties": {
+      "name": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null
+      },
+      "version": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null
+      },
+      "rpc_version": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint32",
+        "minimum": 0,
+        "default": null
+      },
+      "contracts": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "default": {}
+      },
+      "cmd": {
+        "anyOf": [
+          {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            ]
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "args": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "cwd": {
+        "type": [
+          "string",
+          "null"
+        ],
+        "default": null
+      },
+      "env": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "string"
+        },
+        "default": {}
+      },
+      "handshake": {
+        "type": [
+          "boolean",
+          "null"
+        ],
+        "default": null
+      },
+      "handshake_timeout_ms": {
+        "type": [
+          "integer",
+          "null"
+        ],
+        "format": "uint64",
+        "minimum": 0,
+        "default": null
+      },
+      "skills": {
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "default": ""
+                },
+                "description": {
+                  "type": "string",
+                  "default": ""
+                },
+                "path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                },
+                "tags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": []
+                },
+                "allowed_tools": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": []
+                },
+                "user_invoked": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "disable_model_invocation": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "body": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                },
+                "lazy": {
+                  "type": "boolean",
+                  "default": false
+                }
+              }
+            }
+          ]
+        },
+        "default": []
+      },
+      "tools": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "default": ""
+            },
+            "description": {
+              "type": "string",
+              "default": ""
+            },
+            "parameters": {
+              "default": null
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0,
+              "default": null
+            }
+          }
+        },
+        "default": []
+      },
+      "callbacks": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string",
+              "default": ""
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "blocking",
+                "async",
+                "observe"
+              ],
+              "default": "blocking"
+            },
+            "command": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              },
+              "default": null
+            },
+            "priority": {
+              "type": "integer",
+              "format": "int32",
+              "default": 0
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0,
+              "default": null
+            },
+            "on_timeout": {
+              "type": "string",
+              "enum": [
+                "fail_closed",
+                "fail_open"
+              ],
+              "default": "fail_closed"
+            },
+            "include_state": {
+              "type": "boolean",
+              "default": false
+            },
+            "non_lossy": {
+              "type": "boolean",
+              "default": false
+            },
+            "delivery": {
+              "type": "string",
+              "enum": [
+                "default",
+                "reliable"
+              ],
+              "default": "default"
+            }
+          }
+        },
+        "default": []
+      },
+      "events": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "pattern": {
+              "type": "string",
+              "default": ""
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "blocking",
+                "async",
+                "observe"
+              ],
+              "default": "blocking"
+            },
+            "command": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              },
+              "default": null
+            },
+            "priority": {
+              "type": "integer",
+              "format": "int32",
+              "default": 0
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0,
+              "default": null
+            },
+            "on_timeout": {
+              "type": "string",
+              "enum": [
+                "fail_closed",
+                "fail_open"
+              ],
+              "default": "fail_closed"
+            },
+            "include_state": {
+              "type": "boolean",
+              "default": false
+            },
+            "non_lossy": {
+              "type": "boolean",
+              "default": false
+            },
+            "delivery": {
+              "type": "string",
+              "enum": [
+                "default",
+                "reliable"
+              ],
+              "default": "default"
+            }
+          }
+        },
+        "default": []
+      },
+      "widgets": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "default": ""
+            },
+            "title": {
+              "type": "string",
+              "default": ""
+            },
+            "mode": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "enum": [
+                "module",
+                "iframe",
+                "spec",
+                null
+              ],
+              "default": null
+            },
+            "entry": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "subscribes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            },
+            "tables": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": []
+            }
+          }
+        },
+        "default": []
+      },
+      "layouts": {
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "default": ""
+                },
+                "path": {
+                  "type": "string",
+                  "default": ""
+                }
+              }
+            }
+          ]
+        },
+        "default": []
+      },
+      "tables": {
+        "type": "array",
+        "items": {
+          "anyOf": [
+            {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "access": {
+                  "type": "string",
+                  "enum": [
+                    "owner",
+                    "read",
+                    "read_write"
+                  ]
+                }
+              },
+              "required": [
+                "name",
+                "access"
+              ]
+            },
+            {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "default": ""
+                },
+                "primary_key": {
+                  "type": "string",
+                  "default": ""
+                },
+                "versioned": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "columns": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "default": ""
+                      },
+                      "type": {
+                        "type": "string",
+                        "default": ""
+                      },
+                      "nullable": {
+                        "type": "boolean",
+                        "default": false
+                      }
+                    }
+                  },
+                  "default": []
+                },
+                "indexes": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "default": ""
+                      },
+                      "columns": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "default": []
+                      },
+                      "unique": {
+                        "type": "boolean",
+                        "default": false
+                      }
+                    }
+                  },
+                  "default": []
+                }
+              }
+            }
+          ]
+        },
+        "default": []
+      },
+      "models": {
+        "type": "array",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "type": "string",
+              "default": ""
+            },
+            "schemes": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "models": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            }
+          }
+        },
+        "default": []
+      },
+      "consumes": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "emits": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      }
+    },
+    "title": "PluginManifest"
+  },
+  "rpc_methods": [
+    {
+      "method": "plugin/hello",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "rpc_version": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "default": 0
+          },
+          "agent_id": {
+            "type": "string",
+            "default": ""
+          },
+          "runtime_id": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "default": 0
+          },
+          "granted": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          }
+        },
+        "title": "HelloParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "rpc_version": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0,
+            "default": 1
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "events": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "pattern": {
+                  "type": "string",
+                  "default": ""
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": [
+                    "blocking",
+                    "async",
+                    "observe"
+                  ],
+                  "default": "blocking"
+                },
+                "command": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": null
+                },
+                "priority": {
+                  "type": "integer",
+                  "format": "int32",
+                  "default": 0
+                },
+                "timeout_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint64",
+                  "minimum": 0,
+                  "default": null
+                },
+                "on_timeout": {
+                  "type": "string",
+                  "enum": [
+                    "fail_closed",
+                    "fail_open"
+                  ],
+                  "default": "fail_closed"
+                },
+                "include_state": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "non_lossy": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "delivery": {
+                  "type": "string",
+                  "enum": [
+                    "default",
+                    "reliable"
+                  ],
+                  "default": "default"
+                }
+              }
+            },
+            "default": []
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "default": ""
+                },
+                "description": {
+                  "type": "string",
+                  "default": ""
+                },
+                "parameters": {
+                  "default": null
+                },
+                "timeout_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint64",
+                  "minimum": 0,
+                  "default": null
+                }
+              }
+            },
+            "default": []
+          },
+          "skills": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "default": ""
+                },
+                "description": {
+                  "type": "string",
+                  "default": ""
+                },
+                "path": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                },
+                "tags": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": []
+                },
+                "allowed_tools": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": []
+                },
+                "user_invoked": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "disable_model_invocation": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "body": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                },
+                "lazy": {
+                  "type": "boolean",
+                  "default": false
+                }
+              }
+            },
+            "default": []
+          },
+          "widgets": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "default": ""
+                },
+                "title": {
+                  "type": "string",
+                  "default": ""
+                },
+                "mode": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "enum": [
+                    "module",
+                    "iframe",
+                    "spec",
+                    null
+                  ],
+                  "default": null
+                },
+                "entry": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                },
+                "url": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "default": null
+                },
+                "subscribes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": []
+                },
+                "tables": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": []
+                }
+              }
+            },
+            "default": []
+          },
+          "layouts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "default": ""
+                },
+                "path": {
+                  "type": "string",
+                  "default": ""
+                }
+              }
+            },
+            "default": []
+          },
+          "tables": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "default": ""
+                },
+                "primary_key": {
+                  "type": "string",
+                  "default": ""
+                },
+                "versioned": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "columns": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "default": ""
+                      },
+                      "type": {
+                        "type": "string",
+                        "default": ""
+                      },
+                      "nullable": {
+                        "type": "boolean",
+                        "default": false
+                      }
+                    }
+                  },
+                  "default": []
+                },
+                "indexes": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "default": ""
+                      },
+                      "columns": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "default": []
+                      },
+                      "unique": {
+                        "type": "boolean",
+                        "default": false
+                      }
+                    }
+                  },
+                  "default": []
+                }
+              }
+            },
+            "default": []
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "default": ""
+                },
+                "schemes": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "models": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "timeout_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint64",
+                  "minimum": 0
+                }
+              }
+            },
+            "default": []
+          },
+          "denied": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          }
+        },
+        "title": "HelloReply"
+      }
+    },
+    {
+      "method": "plugin/shutdown",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "default": ""
+          }
+        },
+        "title": "ShutdownParams"
+      }
+    },
+    {
+      "method": "tools/list",
+      "input_schema": {
+        "type": "object",
+        "title": "ToolsListParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "default": ""
+                },
+                "description": {
+                  "type": "string",
+                  "default": ""
+                },
+                "parameters": {
+                  "default": null
+                },
+                "timeout_ms": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "format": "uint64",
+                  "minimum": 0,
+                  "default": null
+                }
+              }
+            },
+            "default": []
+          }
+        },
+        "title": "ToolsListResult"
+      }
+    },
+    {
+      "method": "tools/call",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "default": ""
+          },
+          "args": {
+            "default": null
+          },
+          "turn": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "default": 0
+          }
+        },
+        "title": "ToolCallParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parts": {
+            "type": "array",
+            "items": true
+          }
+        },
+        "title": "ToolCallResult"
+      }
+    },
+    {
+      "method": "model/complete",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "model": {
+            "type": "string",
+            "default": ""
+          },
+          "messages": {
+            "type": "array",
+            "items": true,
+            "default": []
+          },
+          "tool_specs": {
+            "type": "array",
+            "items": true
+          },
+          "stream": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "title": "ModelCompleteParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "reply": true
+        },
+        "required": [
+          "reply"
+        ],
+        "title": "ModelCompleteResult"
+      },
+      "chunk_schema": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "thought"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "text"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "text"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "text"
+            ]
+          }
+        ],
+        "title": "StreamChunk"
+      }
+    },
+    {
+      "method": "prompt",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "default": ""
+          },
+          "system_prompt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stream": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "title": "PromptParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "reply": true
+        },
+        "required": [
+          "reply"
+        ],
+        "title": "ModelCompleteResult"
+      },
+      "chunk_schema": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "thought"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "text"
+            ]
+          },
+          {
+            "type": "object",
+            "properties": {
+              "type": {
+                "type": "string",
+                "const": "text"
+              },
+              "text": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "text"
+            ]
+          }
+        ],
+        "title": "StreamChunk"
+      }
+    },
+    {
+      "method": "event/handle",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "default": ""
+          },
+          "turn": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "default": 0
+          },
+          "payload": {
+            "default": null
+          },
+          "state": true
+        },
+        "title": "EventParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "next": true,
+          "patch": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "append_system": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "prepend_system": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "allow_tools": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string"
+                }
+              },
+              "deny_tools": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": {
+                  "type": "string"
+                }
+              },
+              "replace_messages": {
+                "type": [
+                  "array",
+                  "null"
+                ],
+                "items": true
+              },
+              "plugin_state_patch": {
+                "type": "object",
+                "additionalProperties": true
+              }
+            }
+          },
+          "state": true,
+          "emit": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "type": "string",
+                  "default": ""
+                },
+                "payload": {
+                  "default": null
+                },
+                "parts": {
+                  "type": "array",
+                  "items": true
+                },
+                "priority": {
+                  "type": "integer",
+                  "format": "int32",
+                  "default": 0
+                }
+              }
+            }
+          },
+          "retry": {
+            "type": "boolean"
+          }
+        },
+        "title": "EventHandleResult"
+      }
+    },
+    {
+      "method": "event/observe",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "default": ""
+          },
+          "turn": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0,
+            "default": 0
+          },
+          "payload": {
+            "default": null
+          },
+          "state": true
+        },
+        "title": "EventParams"
+      }
+    },
+    {
+      "method": "context/compact",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "messages": {
+            "type": "array",
+            "items": true,
+            "default": []
+          },
+          "budget": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint",
+            "minimum": 0
+          },
+          "last_tokens_in": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "title": "CompactParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "messages": {
+            "type": "array",
+            "items": true,
+            "default": []
+          }
+        },
+        "title": "CompactResult"
+      }
+    },
+    {
+      "method": "tape/load",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "default": ""
+          },
+          "branch_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "TapeLoadParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "messages": {
+            "type": "array",
+            "items": true,
+            "default": []
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "TapeLoadResult"
+      }
+    },
+    {
+      "method": "tape/latest_seq",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "store_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "TapeLatestSeqParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "default": 0
+          }
+        },
+        "title": "TapeLatestSeqResult"
+      }
+    },
+    {
+      "method": "tape/since_seq",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "store_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "since_seq": {
+            "type": "integer",
+            "format": "int64",
+            "default": 0
+          },
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0,
+            "default": 0
+          },
+          "tail": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "title": "TapeSinceSeqParams"
+      },
+      "output_schema": {
+        "title": "AnyValue"
+      }
+    },
+    {
+      "method": "tape/skill_usage",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "store_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "skill": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "turn": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          },
+          "limit": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0,
+            "default": 0
+          }
+        },
+        "title": "TapeSkillUsageParams"
+      },
+      "output_schema": {
+        "title": "AnyValue"
+      }
+    },
+    {
+      "method": "skill/read",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "default": ""
+          }
+        },
+        "title": "SkillReadParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "body": {
+            "type": "string",
+            "default": ""
+          }
+        },
+        "title": "SkillReadResult"
+      }
+    },
+    {
+      "method": "widget/action",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "widget_kind": {
+            "type": "string",
+            "default": ""
+          },
+          "action": {
+            "type": "string",
+            "default": ""
+          },
+          "payload": {
+            "default": null
+          }
+        },
+        "title": "WidgetActionParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "default": false
+          },
+          "state": true,
+          "emit": {
+            "type": "array",
+            "items": true
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "WidgetActionResult"
+      }
+    },
+    {
+      "method": "agent/ping",
+      "input_schema": {
+        "type": "null",
+        "title": "null"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "default": false
+          },
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "PingResult"
+      }
+    },
+    {
+      "method": "event/emit",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "default": ""
+          },
+          "payload": {
+            "default": null
+          },
+          "parts": {
+            "type": "array",
+            "items": true
+          },
+          "priority": {
+            "type": "integer",
+            "format": "int32",
+            "default": 0
+          }
+        },
+        "title": "EmitMsg"
+      }
+    },
+    {
+      "method": "store/ensure_tables",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "tables": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "default": ""
+                },
+                "primary_key": {
+                  "type": "string",
+                  "default": ""
+                },
+                "versioned": {
+                  "type": "boolean",
+                  "default": false
+                },
+                "columns": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "default": ""
+                      },
+                      "type": {
+                        "type": "string",
+                        "default": ""
+                      },
+                      "nullable": {
+                        "type": "boolean",
+                        "default": false
+                      }
+                    }
+                  },
+                  "default": []
+                },
+                "indexes": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "default": ""
+                      },
+                      "columns": {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        },
+                        "default": []
+                      },
+                      "unique": {
+                        "type": "boolean",
+                        "default": false
+                      }
+                    }
+                  },
+                  "default": []
+                }
+              }
+            },
+            "default": []
+          }
+        },
+        "title": "StoreEnsureTablesParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "title": "StoreOkResult"
+      }
+    },
+    {
+      "method": "store/table_query",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "table": {
+            "type": "string",
+            "default": ""
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint",
+            "minimum": 0,
+            "default": null
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "nested",
+              "flat",
+              null
+            ]
+          },
+          "store_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "StoreTableQueryParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "rows": {
+            "type": "array",
+            "items": true,
+            "default": []
+          }
+        },
+        "title": "StoreRowsResult"
+      }
+    },
+    {
+      "method": "store/table_get",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "table": {
+            "type": "string",
+            "default": ""
+          },
+          "pk": {
+            "default": null
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "nested",
+              "flat",
+              null
+            ]
+          },
+          "store_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "StoreTableGetParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "row": {
+            "default": null
+          }
+        },
+        "title": "StoreRowResult"
+      }
+    },
+    {
+      "method": "store/table_put",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "table": {
+            "type": "string",
+            "default": ""
+          },
+          "pk": {
+            "default": null
+          },
+          "row": {
+            "default": null
+          },
+          "expected_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "default": null
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "nested",
+              "flat",
+              null
+            ]
+          },
+          "store_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "StoreTablePutParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "row": {
+            "default": null
+          }
+        },
+        "title": "StoreRowResult"
+      }
+    },
+    {
+      "method": "store/table_patch",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "table": {
+            "type": "string",
+            "default": ""
+          },
+          "pk": {
+            "default": null
+          },
+          "fields": {
+            "type": "object",
+            "additionalProperties": true,
+            "default": {}
+          },
+          "expected_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "default": null
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "nested",
+              "flat",
+              null
+            ]
+          },
+          "store_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "StoreTablePatchParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "row": {
+            "default": null
+          }
+        },
+        "title": "StoreRowResult"
+      }
+    },
+    {
+      "method": "store/table_delete",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "table": {
+            "type": "string",
+            "default": ""
+          },
+          "pk": {
+            "default": null
+          },
+          "expected_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0,
+            "default": null
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "nested",
+              "flat",
+              null
+            ]
+          },
+          "store_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "title": "StoreTableDeleteParams"
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "deleted": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "title": "StoreDeletedResult"
+      }
+    },
+    {
+      "method": "store/open",
+      "input_schema": {
+        "title": "AnyValue"
+      },
+      "output_schema": {
+        "title": "AnyValue"
+      }
+    },
+    {
+      "method": "store/close",
+      "input_schema": {
+        "title": "AnyValue"
+      },
+      "output_schema": {
+        "title": "AnyValue"
+      }
+    },
+    {
+      "method": "store/ensure_table",
+      "input_schema": {
+        "title": "AnyValue"
+      },
+      "output_schema": {
+        "title": "AnyValue"
+      }
+    },
+    {
+      "method": "store/read",
+      "input_schema": {
+        "title": "AnyValue"
+      },
+      "output_schema": {
+        "title": "AnyValue"
+      }
+    },
+    {
+      "method": "store/try_read_table",
+      "input_schema": {
+        "title": "AnyValue"
+      },
+      "output_schema": {
+        "title": "AnyValue"
+      }
+    },
+    {
+      "method": "store/commit",
+      "input_schema": {
+        "title": "AnyValue"
+      },
+      "output_schema": {
+        "title": "AnyValue"
+      }
+    },
+    {
+      "method": "store/watch",
+      "input_schema": {
+        "title": "AnyValue"
+      },
+      "output_schema": {
+        "title": "AnyValue"
+      },
+      "chunk_schema": {
+        "title": "AnyValue"
+      }
+    }
+  ],
+  "capability": {
+    "type": "string",
+    "enum": [
+      "tools",
+      "events.blocking",
+      "events.async",
+      "events.observe",
+      "events.emit",
+      "skills",
+      "widgets",
+      "layouts",
+      "tables",
+      "models"
+    ],
+    "title": "Capability"
+  }
+}

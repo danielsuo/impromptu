@@ -1,0 +1,140 @@
+name = "models"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["impromptu-models"]
+handshake = true
+handshake_timeout_ms = 5000
+description = "OSS [models] exec/echo completion provider, branch-local virtual-model router, in-turn advisor tool, Store CatalogDelta applier, and decoupled QuotaGuard policy."
+emits = ["trace.quota_cooldown", "trace.quota_warning"]
+
+[[groups]]
+name = "models"
+kind = "capability"
+scope = "agent"
+default_enabled = true
+on = ["catalog.delta", "models.refresh", "model.swap", "model.fork", "model.call", "model.done", "model.error", "*.discovered", "*.usage"]
+lifecycle_emits = ["models.refresh", "catalog.delta", "model.swap", "model.fork"]
+state_reads = ["model_hint", "models.active", "models.branch", "models.virtual.*", "tape"]
+state_writes = ["model_hint", "models.active", "models.branch", "models.virtual.*"]
+
+[[groups]]
+name = "quota_guard"
+kind = "policy"
+scope = "agent"
+default_enabled = true
+on = ["model.call", "model.error", "model.done", "quota.cleared", "store.event"]
+emits = ["trace.quota_cooldown", "trace.quota_warning"]
+lifecycle_emits = ["quota.cleared"]
+state_reads = ["quota.mark.*", "quota.cleared.*", "quota.budget", "model_hint"]
+state_writes = ["quota.mark.*", "quota.cleared.*", "quota.budget", "model_hint"]
+
+[[models]]
+name = "models"
+schemes = ["echo"]
+
+[[callbacks]]
+pattern = "catalog.delta"
+mode = "blocking"
+
+[[callbacks]]
+pattern = "models.refresh"
+mode = "blocking"
+
+[[callbacks]]
+pattern = "model.swap"
+mode = "blocking"
+priority = -25
+state = "delta"
+
+[[callbacks]]
+pattern = "model.fork"
+mode = "blocking"
+priority = -25
+state = "delta"
+
+[[callbacks]]
+pattern = "model.call"
+mode = "blocking"
+priority = -20
+state = "delta"
+
+[[callbacks]]
+pattern = "model.error"
+mode = "blocking"
+priority = -20
+state = "delta"
+
+[[callbacks]]
+pattern = "model.done"
+mode = "blocking"
+priority = -20
+state = "delta"
+
+[[callbacks]]
+pattern = "quota.cleared"
+mode = "blocking"
+priority = -20
+state = "own"
+
+[[callbacks]]
+pattern = "store.event"
+mode = "blocking"
+priority = -20
+state = "own"
+
+[[callbacks]]
+pattern = "*.discovered"
+mode = "observe"
+
+[[callbacks]]
+pattern = "*.usage"
+mode = "observe"
+
+[[tables]]
+name = "models"
+access = "read_write"
+
+[[tables]]
+name = "quota_buckets"
+access = "read_write"
+file = "telemetry.db"
+
+[[tables]]
+name = "quota_samples"
+access = "read_write"
+file = "telemetry.db"
+
+[state_keys]
+read = ["quota.mark.*", "quota.cleared.*", "quota.budget", "model_hint", "models.active", "models.branch", "models.virtual.*", "tape"]
+write = ["quota.mark.*", "quota.cleared.*", "quota.budget", "model_hint", "models.active", "models.branch", "models.virtual.*"]
+
+[capabilities]
+allow = ["models", "tools", "events.blocking", "events.observe", "events.emit", "tables"]
+emit_allow = ["trace.quota_cooldown", "trace.quota_warning", "quota.cleared", "model.swap", "model.fork"]
+read_tables = ["models", "quota_buckets", "quota_samples"]
+write_tables = ["models", "quota_buckets", "quota_samples"]
+allow_in_subagent = true
+
+[[commands]]
+id = "models.switch"
+title = "Models"
+subtitle = "Inspect configured models, providers & quota buckets"
+kind = "open_window"
+target = "preset:models"
+category = "commands"
+aliases = ["models", "/models"]
+default_enabled = true
+
+[[objects]]
+id = "models"
+title = "Models"
+subtitle = "Configured models & providers"
+kind = "model"
+table = "models"
+id_field = "id"
+title_field = "display_name"
+subtitle_field = "provider"
+mention = "{id}"
+action_kind = "open_window"
+target = "preset:models"
+default_enabled = true

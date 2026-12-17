@@ -1,0 +1,441 @@
+//! RPC server builder and query/rewind handlers for the `impromptu-tape` plugin.
+
+use crate::friction::{
+    diagnose_friction_with_db, FrictionDiagnosisInput, FrictionDiagnosisReport,
+    METHOD_TAPE_DIAGNOSE_FRICTION,
+};
+use crate::lightbulb::{EVENT_TURN_ERROR, LIGHTBULB_EVENTS, LIGHTBULB_NAME};
+use crate::stdio_plugin::{
+    is_tape_group_enabled, parse_lightbulb_group, tape_callback_decls, TapeEnvConfig,
+    TapeHelloConfig, TapePluginRuntime, METHOD_TAPE_BRANCH_SUMMARY, METHOD_TAPE_REWIND,
+    PLUGIN_NAME, PLUGIN_VERSION,
+};
+use crate::trace_db::{
+    traces_db_path_for_store, SkillUsageRecord, SkillUsageSummary, TraceDb, TraceEntry,
+};
+use crate::{
+    non_empty, read_tape_log, resolve_tape_target, rewind_tape_turns, split_tape_ref,
+    summarize_abandoned_branch, TapeBranchSummary, TapeRewindResult,
+};
+use impromptu_host::plugin::{
+    ConfigReloadParams, ConfigReloadResult, EventParams, PluginBuilder, TapeLatestSeqParams,
+    TapeLatestSeqResult, TapeSinceSeqParams, TapeSkillUsageParams, METHOD_TAPE_LATEST_SEQ,
+    METHOD_TAPE_SINCE_SEQ, METHOD_TAPE_SKILL_USAGE,
+};
+use impromptu_host::rpc::{RpcError, RpcErrorCode};
+use impromptu_host::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::Mutex as AsyncMutex;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TapeSinceSeqResult {
+    pub entries: Vec<TraceEntry>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TapeSkillUsageResult {
+    pub usage: Vec<SkillUsageRecord>,
+    pub summary: Vec<SkillUsageSummary>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct TapeBranchSummaryParams {
+    pub tape_path: Option<String>,
+    pub fork_node_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TapeBranchSummaryResult {
+    pub branch_summary: TapeBranchSummary,
+    pub has_abandoned_branch: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct TapeRewindParams {
+    pub tape_path: Option<String>,
+    #[schemars(range(min = 1))]
+    pub steps: Option<usize>,
+    pub node_id: Option<String>,
+}
+
+async fn handle_latest_seq_rpc(
+    rt: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+    cfg: &TapeEnvConfig,
+    p: TapeLatestSeqParams,
+) -> Result<TapeLatestSeqResult, RpcError> {
+    let Some(db) = resolve_query_db(rt, cfg, p.store_path.as_deref()).await? else {
+        return Ok(TapeLatestSeqResult { seq: 0 });
+    };
+    let seq = tokio::task::spawn_blocking(move || db.latest_seq())
+        .await
+        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+        .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+    Ok(TapeLatestSeqResult { seq })
+}
+
+async fn handle_since_seq_rpc(
+    rt: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+    cfg: &TapeEnvConfig,
+    p: TapeSinceSeqParams,
+) -> Result<TapeSinceSeqResult, RpcError> {
+    let Some(db) = resolve_query_db(rt, cfg, p.store_path.as_deref()).await? else {
+        return Ok(TapeSinceSeqResult { entries: Vec::new() });
+    };
+    let limit = if p.limit == 0 { 500 } else { p.limit.clamp(1, 5000) };
+    let entries = tokio::task::spawn_blocking(move || {
+        if p.tail {
+            if let Some(aid) = p.agent_id.as_deref() {
+                return db.tail(aid, limit);
+            }
+        }
+        db.since_seq(p.since_seq, p.agent_id.as_deref(), limit)
+    })
+    .await
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+    Ok(TapeSinceSeqResult { entries })
+}
+
+async fn handle_skill_usage_rpc(
+    rt: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+    cfg: &TapeEnvConfig,
+    p: TapeSkillUsageParams,
+) -> Result<TapeSkillUsageResult, RpcError> {
+    let Some(db) = resolve_query_db(rt, cfg, p.store_path.as_deref()).await? else {
+        return Ok(TapeSkillUsageResult { usage: Vec::new(), summary: Vec::new() });
+    };
+    let limit = if p.limit == 0 { 100 } else { p.limit.clamp(1, 5000) };
+    let (usage, summary) = tokio::task::spawn_blocking(move || {
+        let u = db.skill_usage(p.agent_id.as_deref(), p.skill.as_deref(), p.turn, limit)?;
+        let s = db.skill_usage_summary(p.agent_id.as_deref(), p.skill.as_deref(), limit)?;
+        Ok::<_, String>((u, s))
+    })
+    .await
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+    Ok(TapeSkillUsageResult { usage, summary })
+}
+
+async fn handle_diagnose_friction_rpc(
+    rt: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+    cfg: &TapeEnvConfig,
+    p: FrictionDiagnosisInput,
+) -> Result<FrictionDiagnosisReport, RpcError> {
+    let explicit_store = p.store_path.as_deref().and_then(non_empty);
+    let explicit_tape = p.tape_path.as_deref().and_then(non_empty).map(PathBuf::from);
+    let db = if explicit_store.is_none() && explicit_tape.is_some() {
+        None
+    } else {
+        resolve_readonly_db(rt, cfg, explicit_store).await?
+    };
+    let active_tape = {
+        let g = rt.lock().await;
+        g.as_ref().and_then(|r| r.tape_path.clone())
+    };
+    tokio::task::spawn_blocking(move || {
+        let tape_log = if let Some(tp) = explicit_tape {
+            Some(read_tape_log(&tp)?)
+        } else if db.is_none() {
+            active_tape.filter(|tp| tp.is_file()).map(|tp| read_tape_log(&tp)).transpose()?
+        } else {
+            None
+        };
+        diagnose_friction_with_db(db.as_ref(), tape_log.as_ref(), &p)
+    })
+    .await
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+}
+
+async fn handle_rewind_rpc(
+    rt: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+    p: TapeRewindParams,
+) -> Result<TapeRewindResult, RpcError> {
+    let mut g = rt.lock().await;
+    let explicit = p.tape_path.as_deref().and_then(non_empty).map(PathBuf::from);
+    let active_path = g.as_ref().and_then(|r| r.tape_path.clone());
+    let target_path = explicit.or_else(|| active_path.clone()).ok_or_else(|| {
+        RpcError::new(
+            RpcErrorCode::InvalidParams,
+            "no tape_path specified and no active session tape open",
+        )
+    })?;
+    if p.steps == Some(0) {
+        return Err(RpcError::new(RpcErrorCode::InvalidParams, "undo steps must be >= 1"));
+    }
+    let matches_active = active_path.as_deref() == Some(target_path.as_path());
+    let (active_open, active_head) = if matches_active {
+        if let Some(rec) = g.as_mut().and_then(|r| r.recorder.as_mut()) {
+            rec.flush().map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+            (rec.is_active(), rec.active_head_id().map(str::to_owned))
+        } else {
+            (false, None)
+        }
+    } else {
+        (false, None)
+    };
+    if active_open
+        && active_head.is_none()
+        && p.node_id.as_deref().and_then(non_empty).is_none()
+    {
+        return Err(RpcError::new(
+            RpcErrorCode::InvalidParams,
+            "nothing to undo on current tape branch",
+        ));
+    }
+    let res: TapeRewindResult =
+        rewind_tape_turns(&target_path, active_head.as_deref(), p.steps, p.node_id.as_deref())
+            .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+    if matches_active {
+        if let Some(r) = g.as_mut() {
+            r.apply_rewind(&target_path, &res)
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))?;
+        }
+    }
+    Ok(res)
+}
+
+async fn handle_branch_summary_rpc(
+    rt: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+    cfg: &TapeEnvConfig,
+    p: TapeBranchSummaryParams,
+) -> Result<TapeBranchSummaryResult, RpcError> {
+    let explicit = p.tape_path.as_deref().and_then(non_empty);
+    let active_path = {
+        let g = rt.lock().await;
+        g.as_ref().and_then(|r| r.tape_path.clone())
+    };
+    let (path, fork_id) = match (explicit, active_path, cfg.state_dir.as_deref()) {
+        (Some(spec), _, Some(dir)) if !std::path::Path::new(split_tape_ref(spec).0).is_file() => {
+            resolve_tape_target(dir, spec)
+                .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?
+        }
+        (Some(p_str), _, _) => {
+            let (p_ref, nid) = split_tape_ref(p_str);
+            (PathBuf::from(p_ref), nid.map(str::to_owned))
+        }
+        (None, Some(ap), _) => (ap, None),
+        (None, None, _) => {
+            return Err(RpcError::new(
+                RpcErrorCode::InvalidParams,
+                "no tape_path specified and no active session tape open",
+            ));
+        }
+    };
+    let fork_node_id = p.fork_node_id.or(fork_id);
+    let log = read_tape_log(&path).map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+    let summary = summarize_abandoned_branch(&log, fork_node_id.as_deref())
+        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+    let has_abandoned_branch = summary.abandoned_branch_id.is_some();
+    Ok(TapeBranchSummaryResult { branch_summary: summary, has_abandoned_branch })
+}
+
+pub fn build_tape_plugin(
+    runtime: Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+    cfg: TapeEnvConfig,
+) -> PluginBuilder {
+    let cfg_shared: Arc<AsyncMutex<TapeEnvConfig>> = Arc::new(AsyncMutex::new(cfg.clone()));
+    let (rt_hello, cfg_hello) = (runtime.clone(), cfg_shared);
+    let (rt_ev, cfg_ev) = (runtime.clone(), cfg.clone());
+    let (rt_obs, cfg_obs) = (runtime.clone(), cfg.clone());
+    let (rt1, cfg1) = (runtime.clone(), cfg.clone());
+    let (rt2, cfg2) = (runtime.clone(), cfg.clone());
+    let (rt3, cfg3) = (runtime.clone(), cfg.clone());
+    let (rt4, cfg4) = (runtime.clone(), cfg.clone());
+    let (rt5, rt6, cfg6) = (runtime.clone(), runtime.clone(), cfg.clone());
+    let (rt_reload, cfg_reload) = (runtime, cfg);
+
+    let mut builder = PluginBuilder::new(PLUGIN_NAME)
+        .version(PLUGIN_VERSION)
+        .config_schema(serde_json::json!({
+            "section": "tape",
+            "title": "Tape Recorder Plugin",
+            "fields": [
+                { "key": "retention_days", "type": "integer", "label": "Retention (days)" },
+                { "key": "max_files", "type": "integer", "label": "Max tape files" }
+            ]
+        }));
+    for cb in tape_callback_decls() {
+        builder = builder.callback(cb);
+    }
+    builder
+        .on_hello(move |p, reply, _| {
+            let mut eff = cfg_hello
+                .try_lock()
+                .map_err(|_| RpcError::new(RpcErrorCode::InternalError, "tape cfg lock busy"))?;
+            eff.apply_hello_checked(&p)
+                .map_err(|msg| RpcError::new(RpcErrorCode::InvalidParams, msg))?;
+            let tape_enabled = is_tape_group_enabled(&p.group_configs);
+            let lightbulb = parse_lightbulb_group(&p.group_configs)
+                .map_err(|msg| RpcError::new(RpcErrorCode::InvalidParams, msg))?;
+            if !tape_enabled || !lightbulb.enabled {
+                reply.events.retain(|cb| {
+                    let wanted_by_lb =
+                        lightbulb.enabled && LIGHTBULB_EVENTS.contains(&cb.pattern.as_str());
+                    let wanted_by_tape = tape_enabled && cb.pattern != EVENT_TURN_ERROR;
+                    wanted_by_lb || wanted_by_tape
+                });
+            }
+            let initialized = TapePluginRuntime::from_config_with_groups(
+                eff.clone(),
+                &p.agent_id,
+                tape_enabled,
+                lightbulb,
+            );
+            let mut g = rt_hello.try_lock().map_err(|_| {
+                RpcError::new(RpcErrorCode::InternalError, "tape runtime lock busy during hello")
+            })?;
+            *g = Some(initialized);
+            Ok(())
+        })
+        .on_config_reload(move |params: ConfigReloadParams| {
+            let (rt, cfg) = (rt_reload.clone(), cfg_reload.clone());
+            async move {
+                if !params.config.is_null() {
+                    let _ = TapeHelloConfig::from_plugin_value(&params.config)
+                        .map_err(|msg| RpcError::new(RpcErrorCode::InvalidParams, msg))?;
+                }
+                let mut g = rt.lock().await;
+                let r = g.get_or_insert_with(|| TapePluginRuntime::from_config(cfg, "agent"));
+                r.apply_group_reload(&params.group_configs)
+                    .map_err(|msg| RpcError::new(RpcErrorCode::InvalidParams, msg))?;
+                let mut active_groups = Vec::new();
+                if r.tape_enabled {
+                    active_groups.push(PLUGIN_NAME.to_string());
+                }
+                if r.lightbulb.enabled {
+                    active_groups.push(LIGHTBULB_NAME.to_string());
+                }
+                Ok(ConfigReloadResult { ok: true, active_groups, ..Default::default() })
+            }
+        })
+        .on_event_handle(move |ev: EventParams| {
+            let (rt, cfg) = (rt_ev.clone(), cfg_ev.clone());
+            async move {
+                let mut g = rt.lock().await;
+                let r = g.get_or_insert_with(|| TapePluginRuntime::from_config(cfg, "agent"));
+                r.handle_event(&ev.kind, ev.turn, ev.payload, ev.state, ev.state_meta.as_ref(), true)
+                    .await
+            }
+        })
+        .on_event_observe(move |ev: EventParams| {
+            let (rt, cfg) = (rt_obs.clone(), cfg_obs.clone());
+            async move {
+                let mut g = rt.lock().await;
+                let r = g.get_or_insert_with(|| TapePluginRuntime::from_config(cfg, "agent"));
+                let _ = r
+                    .handle_event(
+                        &ev.kind,
+                        ev.turn,
+                        ev.payload,
+                        ev.state,
+                        ev.state_meta.as_ref(),
+                        false,
+                    )
+                    .await?;
+                Ok(())
+            }
+        })
+        .rpc_method(METHOD_TAPE_LATEST_SEQ, move |p: TapeLatestSeqParams| {
+            let (rt, cfg) = (rt1.clone(), cfg1.clone());
+            async move { handle_latest_seq_rpc(&rt, &cfg, p).await }
+        })
+        .rpc_method(METHOD_TAPE_SINCE_SEQ, move |p: TapeSinceSeqParams| {
+            let (rt, cfg) = (rt2.clone(), cfg2.clone());
+            async move { handle_since_seq_rpc(&rt, &cfg, p).await }
+        })
+        .rpc_method(METHOD_TAPE_SKILL_USAGE, move |p: TapeSkillUsageParams| {
+            let (rt, cfg) = (rt3.clone(), cfg3.clone());
+            async move { handle_skill_usage_rpc(&rt, &cfg, p).await }
+        })
+        .rpc_method(METHOD_TAPE_DIAGNOSE_FRICTION, move |p: FrictionDiagnosisInput| {
+            let (rt, cfg) = (rt4.clone(), cfg4.clone());
+            async move { handle_diagnose_friction_rpc(&rt, &cfg, p).await }
+        })
+        .rpc_method(METHOD_TAPE_REWIND, move |p: TapeRewindParams| {
+            let rt = rt5.clone();
+            async move { handle_rewind_rpc(&rt, p).await }
+        })
+        .rpc_method(METHOD_TAPE_BRANCH_SUMMARY, move |p: TapeBranchSummaryParams| {
+            let (rt, cfg) = (rt6.clone(), cfg6.clone());
+            async move { handle_branch_summary_rpc(&rt, &cfg, p).await }
+        })
+}
+
+pub async fn run_plugin_io<R, W>(reader: R, writer: W, cfg: TapeEnvConfig) -> Result<(), String>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let runtime: Arc<AsyncMutex<Option<TapePluginRuntime>>> = Arc::default();
+    let res = build_tape_plugin(Arc::clone(&runtime), cfg).serve_io(reader, writer).await;
+    if let Some(mut r) = runtime.lock().await.take() {
+        r.shutdown().await;
+    }
+    res
+}
+
+pub async fn run_stdio_plugin() -> Result<(), String> {
+    let cfg = TapeEnvConfig::from_env();
+    run_plugin_io(tokio::io::stdin(), tokio::io::stdout(), cfg).await
+}
+
+async fn resolve_query_db(
+    runtime: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+    cfg: &TapeEnvConfig,
+    store_path: Option<&str>,
+) -> Result<Option<TraceDb>, RpcError> {
+    if let Some(sp) = store_path.and_then(non_empty) {
+        let p = traces_db_path_for_store(std::path::Path::new(sp));
+        if !p.exists() {
+            return Ok(None);
+        }
+        return TraceDb::open(p).map(Some).map_err(|e| RpcError::new(RpcErrorCode::InternalError, e));
+    }
+    let g = runtime.lock().await;
+    if let Some(traj) = g.as_ref().and_then(|r| r.trajectory.as_ref()) {
+        return Ok(Some(traj.db().clone()));
+    }
+    if let Some(sp) = cfg.store_path.as_deref() {
+        let p = traces_db_path_for_store(sp);
+        if p.exists() {
+            return TraceDb::open(p)
+                .map(Some)
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e));
+        }
+    }
+    Ok(None)
+}
+
+async fn resolve_readonly_db(
+    runtime: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+    cfg: &TapeEnvConfig,
+    store_path: Option<&str>,
+) -> Result<Option<TraceDb>, RpcError> {
+    if let Some(sp) = store_path.and_then(non_empty) {
+        let raw = std::path::Path::new(sp);
+        let p = if raw.file_name().is_some_and(|n| n == "traces.db") {
+            raw.to_path_buf()
+        } else {
+            traces_db_path_for_store(raw)
+        };
+        return TraceDb::open_readonly(p).map_err(|e| RpcError::new(RpcErrorCode::InternalError, e));
+    }
+    let g = runtime.lock().await;
+    if let Some(traj) = g.as_ref().and_then(|r| r.trajectory.as_ref()) {
+        return Ok(Some(traj.db().clone()));
+    }
+    if let Some(sp) = cfg.store_path.as_deref() {
+        let p = traces_db_path_for_store(sp);
+        return TraceDb::open_readonly(p).map_err(|e| RpcError::new(RpcErrorCode::InternalError, e));
+    }
+    Ok(None)
+}

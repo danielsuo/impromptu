@@ -1,0 +1,38 @@
+[package]
+name = "impromptu_turn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-turn"
+path = "src/bin/turn.rs"
+
+[[test]]
+name = "turn_test"
+path = "tests/turn_test.rs"
+
+[[test]]
+name = "turn_plugin_test"
+path = "tests/turn_plugin_test.rs"
+
+[[test]]
+name = "mid_turn_preview_test"
+path = "tests/mid_turn_preview_test.rs"
+
+[dependencies]
+impromptu_core.workspace = true
+impromptu_host.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+impromptu_services.workspace = true
+tempfile.workspace = true
+toml.workspace = true

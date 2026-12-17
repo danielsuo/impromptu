@@ -1,0 +1,46 @@
+name = "net"
+version = "0.1.0"
+rpc_version = 1
+description = "Inbound HTTP (/events) and Unix socket event network + decoupled SafeNet SSRF/host policy over core::rpc."
+cmd = ["impromptu-net"]
+handshake = true
+handshake_timeout_ms = 5000
+emit_schemes = ["http", "https", "ws", "wss"]
+emits = ["external", "net.request.before"]
+lifecycle_emits = ["external", "net.request.before"]
+
+[[groups]]
+name = "net"
+kind = "capability"
+scope = "agent"
+default_enabled = true
+emit_schemes = ["http", "https", "ws", "wss"]
+emits = ["external", "net.request.before"]
+lifecycle_emits = ["external", "net.request.before"]
+
+[[groups]]
+name = "safe_net"
+kind = "policy"
+scope = "agent"
+default_enabled = true
+requires = ["net"]
+on = ["tool.call", "net.request.before"]
+
+[[callbacks]]
+pattern = "tool.call"
+mode = "blocking"
+priority = -50
+
+[[callbacks]]
+pattern = "net.request.before"
+mode = "blocking"
+priority = -50
+
+[[sources]]
+name = "listener"
+description = "Inbound HTTP (/events) and Unix socket event ingress."
+
+[capabilities]
+allow = ["events.blocking", "events.emit"]
+emit_allow = ["external", "net.request.before"]
+

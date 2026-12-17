@@ -1,0 +1,403 @@
+//! Keyboard shortcut schema, chord canonicalization, and `[ui.shortcuts]` loader.
+
+use crate::settings::load_ui_settings;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShortcutsConfig {
+    pub toggle_omni: String,
+    pub toggle_feedback: String,
+    pub toggle_aux: String,
+    pub focus_tmux_cmd: String,
+    pub refresh: String,
+    pub open_settings: String,
+    pub next_window: String,
+    pub prev_window: String,
+    pub dismiss: String,
+    /// User-defined custom keybindings: `<command_id_or_tmux_cmd> = "<chord>"`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub custom: BTreeMap<String, String>,
+}
+
+impl Default for ShortcutsConfig {
+    fn default() -> Self {
+        Self {
+            toggle_omni: "Mod+Shift+p".into(),
+            toggle_feedback: "Mod+Shift+f".into(),
+            toggle_aux: "Mod+Shift+a".into(),
+            focus_tmux_cmd: "Mod+;".into(),
+            refresh: "Mod+Shift+r".into(),
+            open_settings: "Mod+,".into(),
+            next_window: "Mod+]".into(),
+            prev_window: "Mod+[".into(),
+            dismiss: "Escape".into(),
+            custom: BTreeMap::new(),
+        }
+    }
+}
+
+pub(crate) const SHORTCUT_SCHEMA_KEYS: &[(&str, &str, &str)] = &[
+    ("toggle_omni", "Mod+Shift+p", "Toggle Command Palette"),
+    ("toggle_feedback", "Mod+Shift+f", "Toggle Send Feedback modal"),
+    ("toggle_aux", "Mod+Shift+a", "Toggle Aux Artifacts Pane"),
+    ("focus_tmux_cmd", "Mod+;", "Focus tmux command input"),
+    ("refresh", "Mod+Shift+r", "Hard-refresh workspace"),
+    ("open_settings", "Mod+,", "Toggle Settings window"),
+    ("next_window", "Mod+]", "Select next window"),
+    ("prev_window", "Mod+[", "Select previous window"),
+    ("dismiss", "Escape", "Dismiss palette, popup, or Settings"),
+];
+
+fn split_chord_parts(raw: &str) -> Result<(Vec<&str>, &str), String> {
+    if raw == "+" {
+        return Ok((Vec::new(), "+"));
+    }
+    if let Some(prefix) = raw.strip_suffix("++") {
+        if prefix.is_empty() {
+            return Err("missing modifier before '+'".into());
+        }
+        let mods: Vec<&str> = prefix.split('+').collect();
+        if mods.iter().any(|p| p.trim().is_empty()) {
+            return Err("empty modifier token".into());
+        }
+        return Ok((mods, "+"));
+    }
+    let parts: Vec<&str> = raw.split('+').collect();
+    if parts.iter().any(|p| p.trim().is_empty()) {
+        return Err("empty token in shortcut chord".into());
+    }
+    let (key, mods) = parts
+        .split_last()
+        .ok_or_else(|| "empty shortcut".to_string())?;
+    Ok((mods.to_vec(), *key))
+}
+
+fn canonical_named_key(raw: &str) -> Option<&'static str> {
+    match raw.to_ascii_lowercase().as_str() {
+        "escape" | "esc" => Some("Escape"),
+        "enter" | "return" => Some("Enter"),
+        "tab" => Some("Tab"),
+        "space" | "spacebar" => Some("Space"),
+        "backspace" => Some("Backspace"),
+        "delete" | "del" => Some("Delete"),
+        "arrowup" | "up" => Some("ArrowUp"),
+        "arrowdown" | "down" => Some("ArrowDown"),
+        "arrowleft" | "left" => Some("ArrowLeft"),
+        "arrowright" | "right" => Some("ArrowRight"),
+        "home" => Some("Home"),
+        "end" => Some("End"),
+        "pageup" => Some("PageUp"),
+        "pagedown" => Some("PageDown"),
+        "f1" => Some("F1"),
+        "f2" => Some("F2"),
+        "f3" => Some("F3"),
+        "f4" => Some("F4"),
+        "f5" => Some("F5"),
+        "f6" => Some("F6"),
+        "f7" => Some("F7"),
+        "f8" => Some("F8"),
+        "f9" => Some("F9"),
+        "f10" => Some("F10"),
+        "f11" => Some("F11"),
+        "f12" => Some("F12"),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_shortcut_chord(action: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let (mods_raw, key_raw) = split_chord_parts(trimmed)
+        .map_err(|e| format!("invalid shortcut '{raw}' for {action}: {e}"))?;
+    let (mut has_mod, mut has_ctrl, mut has_alt, mut has_shift, mut has_meta) =
+        (false, false, false, false, false);
+    for m in mods_raw {
+        let slot = match m.trim().to_ascii_lowercase().as_str() {
+            "mod" => &mut has_mod,
+            "ctrl" | "control" => &mut has_ctrl,
+            "alt" | "opt" | "option" => &mut has_alt,
+            "shift" => &mut has_shift,
+            "meta" | "cmd" | "command" => &mut has_meta,
+            other => {
+                return Err(format!(
+                    "invalid modifier '{other}' in shortcut '{raw}' for {action}"
+                ))
+            }
+        };
+        if *slot {
+            return Err(format!(
+                "duplicate modifier '{m}' in shortcut '{raw}' for {action}"
+            ));
+        }
+        *slot = true;
+    }
+
+    let key_trimmed = key_raw.trim();
+    let key_norm = if let Some(named) = canonical_named_key(key_trimmed) {
+        named.to_string()
+    } else {
+        let mut chars = key_trimmed.chars();
+        let Some(ch) = chars.next() else {
+            return Err(format!("missing key in shortcut '{raw}' for {action}"));
+        };
+        if chars.next().is_some() || !ch.is_ascii_graphic() {
+            return Err(format!(
+                "invalid key '{key_trimmed}' in shortcut '{raw}' for {action}"
+            ));
+        }
+        ch.to_ascii_lowercase().to_string()
+    };
+
+    let mut out = Vec::with_capacity(6);
+    if has_mod {
+        out.push("Mod");
+    }
+    if has_ctrl {
+        out.push("Ctrl");
+    }
+    if has_alt {
+        out.push("Alt");
+    }
+    if has_shift {
+        out.push("Shift");
+    }
+    if has_meta {
+        out.push("Meta");
+    }
+    out.push(&key_norm);
+    Ok(out.join("+"))
+}
+
+pub fn validate_shortcuts(cfg: &ShortcutsConfig) -> Result<ShortcutsConfig, String> {
+    let mut custom = BTreeMap::new();
+    for (target, raw_chord) in &cfg.custom {
+        let key = target.trim();
+        if key.is_empty() {
+            return Err("ui.shortcuts.custom key must not be empty".into());
+        }
+        let canon = validate_shortcut_chord(&format!("custom.{key}"), raw_chord)?;
+        custom.insert(key.to_string(), canon);
+    }
+    let out = ShortcutsConfig {
+        toggle_omni: validate_shortcut_chord("toggle_omni", &cfg.toggle_omni)?,
+        toggle_feedback: validate_shortcut_chord("toggle_feedback", &cfg.toggle_feedback)?,
+        toggle_aux: validate_shortcut_chord("toggle_aux", &cfg.toggle_aux)?,
+        focus_tmux_cmd: validate_shortcut_chord("focus_tmux_cmd", &cfg.focus_tmux_cmd)?,
+        refresh: validate_shortcut_chord("refresh", &cfg.refresh)?,
+        open_settings: validate_shortcut_chord("open_settings", &cfg.open_settings)?,
+        next_window: validate_shortcut_chord("next_window", &cfg.next_window)?,
+        prev_window: validate_shortcut_chord("prev_window", &cfg.prev_window)?,
+        dismiss: validate_shortcut_chord("dismiss", &cfg.dismiss)?,
+        custom,
+    };
+    validate_shortcut_collisions(&out, &BTreeMap::new())?;
+    Ok(out)
+}
+
+/// Validates that no two distinct built-in shortcuts, `[ui.shortcuts.custom]` entries,
+/// or `[ui.commands.<id>].shortcut` chords collide.
+/// Note: `[ui.shortcuts.custom.<id>]` overrides `[ui.commands.<id>].shortcut` for the same `<id>`.
+pub(crate) fn validate_shortcut_collisions(
+    shortcuts: &ShortcutsConfig,
+    command_shortcuts: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    let mut seen: HashMap<&str, String> = HashMap::new();
+    let builtins = [
+        ("toggle_omni", shortcuts.toggle_omni.as_str()),
+        ("toggle_feedback", shortcuts.toggle_feedback.as_str()),
+        ("toggle_aux", shortcuts.toggle_aux.as_str()),
+        ("focus_tmux_cmd", shortcuts.focus_tmux_cmd.as_str()),
+        ("refresh", shortcuts.refresh.as_str()),
+        ("open_settings", shortcuts.open_settings.as_str()),
+        ("next_window", shortcuts.next_window.as_str()),
+        ("prev_window", shortcuts.prev_window.as_str()),
+        ("dismiss", shortcuts.dismiss.as_str()),
+    ];
+    for (action, chord) in builtins {
+        if chord.is_empty() {
+            continue;
+        }
+        if let Some(prev) = seen.insert(chord, action.to_string()) {
+            return Err(format!(
+                "duplicate shortcut '{chord}' assigned to '{prev}' and '{action}'"
+            ));
+        }
+    }
+    for (target, chord) in &shortcuts.custom {
+        if chord.is_empty() {
+            continue;
+        }
+        let label = format!("custom.{target}");
+        if let Some(prev) = seen.insert(chord.as_str(), label.clone()) {
+            return Err(format!(
+                "duplicate shortcut '{chord}' assigned to '{prev}' and '{label}'"
+            ));
+        }
+    }
+    for (cmd_id, chord) in command_shortcuts {
+        if chord.is_empty() || shortcuts.custom.contains_key(cmd_id) {
+            continue;
+        }
+        let label = format!("commands.{cmd_id}");
+        if let Some(prev) = seen.insert(chord.as_str(), label.clone()) {
+            return Err(format!(
+                "duplicate shortcut '{chord}' assigned to '{prev}' and '{label}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn load_ui_shortcuts(cfg_p: Option<&Path>) -> Result<ShortcutsConfig, String> {
+    Ok(load_ui_settings(cfg_p)?.shortcuts)
+}
+
+pub(crate) fn merge_shortcut_defaults(ui_obj: &mut Map<String, Value>) {
+    let Ok(sc_def) = serde_json::to_value(ShortcutsConfig::default()) else {
+        return;
+    };
+    let Some(sc_def_obj) = sc_def.as_object() else {
+        return;
+    };
+    let entry = ui_obj
+        .entry("shortcuts".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !entry.is_object() {
+        *entry = Value::Object(Map::new());
+    }
+    let Some(sc_obj) = entry.as_object_mut() else {
+        return;
+    };
+    for (k, v) in sc_def_obj {
+        if !sc_obj.contains_key(k) || sc_obj[k].is_null() {
+            sc_obj.insert(k.clone(), v.clone());
+        }
+    }
+    if let Ok(parsed) = serde_json::from_value::<ShortcutsConfig>(Value::Object(sc_obj.clone())) {
+        if let Ok(canon) = validate_shortcuts(&parsed) {
+            if let Ok(Value::Object(canon_obj)) = serde_json::to_value(canon) {
+                *sc_obj = canon_obj;
+            }
+        }
+    }
+}
+
+pub(crate) fn validate_shortcuts_value(sc_val: &Value) -> Result<(), String> {
+    if sc_val.is_null() {
+        return Ok(());
+    }
+    let sc_obj = sc_val
+        .as_object()
+        .ok_or_else(|| "[ui.shortcuts] must be an object/table".to_string())?;
+    for (k, v) in sc_obj {
+        if k == "custom" {
+            if v.is_null() {
+                continue;
+            }
+            let custom_obj = v
+                .as_object()
+                .ok_or_else(|| "[ui.shortcuts.custom] must be an object/table".to_string())?;
+            for (ck, cv) in custom_obj {
+                if ck.trim().is_empty() {
+                    return Err("ui.shortcuts.custom key must not be empty".into());
+                }
+                if !cv.is_string() {
+                    return Err(format!("ui.shortcuts.custom.{ck} must be a string"));
+                }
+            }
+            continue;
+        }
+        if !v.is_string() {
+            return Err(format!("ui.shortcuts.{k} must be a string"));
+        }
+    }
+    let sc: ShortcutsConfig = serde_json::from_value(sc_val.clone())
+        .map_err(|e| format!("invalid [ui.shortcuts]: {e}"))?;
+    let _ = validate_shortcuts(&sc)?;
+    Ok(())
+}
+
+pub(crate) fn shortcuts_schema_fields() -> Vec<Value> {
+    SHORTCUT_SCHEMA_KEYS
+        .iter()
+        .map(|(key, default_val, desc)| {
+            json!({
+                "key": key,
+                "type": "string",
+                "default": default_val,
+                "description": desc,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_defaults_and_partial_toml_override() {
+        let defaults = ShortcutsConfig::default();
+        assert_eq!(defaults.toggle_omni, "Mod+Shift+p");
+        assert_eq!(defaults.toggle_feedback, "Mod+Shift+f");
+        assert!(validate_shortcuts(&defaults).is_ok());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_p = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_p,
+            "[ui.shortcuts]\ntoggle_omni = \"Ctrl+Shift+P\"\nopen_settings = \"\"\n",
+        )
+        .unwrap();
+
+        let loaded = load_ui_shortcuts(Some(&cfg_p)).unwrap();
+        assert_eq!(loaded.toggle_omni, "Ctrl+Shift+p");
+        assert_eq!(loaded.toggle_feedback, "Mod+Shift+f");
+        assert_eq!(loaded.open_settings, "");
+        assert_eq!(loaded.focus_tmux_cmd, "Mod+;");
+        assert_eq!(loaded.refresh, "Mod+Shift+r");
+        assert_eq!(loaded.dismiss, "Escape");
+    }
+
+    #[test]
+    fn shortcuts_rejects_invalid_and_duplicate_chords() {
+        assert!(validate_shortcut_chord("toggle_omni", "Bogus+k").is_err());
+        assert!(validate_shortcut_chord("toggle_omni", "Mod+").is_err());
+        assert!(validate_shortcut_chord("toggle_omni", "Mod+Ctrl+Ctrl+k").is_err());
+        assert_eq!(
+            validate_shortcut_chord("zoom", "Mod++").unwrap(),
+            "Mod++"
+        );
+
+        let dup = ShortcutsConfig {
+            open_settings: "mod+shift+P".into(),
+            ..ShortcutsConfig::default()
+        };
+        assert!(validate_shortcuts(&dup).unwrap_err().contains("duplicate"));
+
+        let dup_fb = ShortcutsConfig {
+            toggle_feedback: "mod+shift+P".into(),
+            ..ShortcutsConfig::default()
+        };
+        assert!(validate_shortcuts(&dup_fb).unwrap_err().contains("duplicate"));
+    }
+
+    #[test]
+    fn merge_defaults_and_validate_json_object() {
+        let mut ui = Map::new();
+        merge_shortcut_defaults(&mut ui);
+        let sc = ui["shortcuts"].as_object().unwrap();
+        assert_eq!(sc.len(), SHORTCUT_SCHEMA_KEYS.len());
+        assert_eq!(sc["toggle_feedback"], json!("Mod+Shift+f"));
+        assert_eq!(sc["toggle_aux"], json!("Mod+Shift+a"));
+        assert_eq!(sc["open_settings"], json!("Mod+,"));
+        assert!(validate_shortcuts_value(&ui["shortcuts"]).is_ok());
+        assert!(validate_shortcuts_value(&json!({"toggle_omni": 42})).is_err());
+    }
+}

@@ -1,0 +1,337 @@
+name = "knowledge"
+version = "0.1.0"
+rpc_version = 1
+description = "Versioned Store-backed knowledge artifacts (kn-XXXXXX), hybrid fuzzy search, KV-safe startup memory hydration, and post-compaction K4 KB refresh."
+cmd = ["impromptu-knowledge"]
+handshake = true
+handshake_timeout_ms = 5000
+consumes = ["turn.start", "compaction.done"]
+
+[[callbacks]]
+pattern = "turn.start"
+mode = "blocking"
+state = "own"
+timeout_ms = 10000
+on_timeout = "fail_open"
+
+[[callbacks]]
+pattern = "compaction.done"
+mode = "blocking"
+state = "own"
+timeout_ms = 10000
+on_timeout = "fail_open"
+
+[[groups]]
+name = "knowledge"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+tools = [
+    "knowledge_create",
+    "knowledge_update",
+    "knowledge_read",
+    "knowledge_search",
+]
+on = ["turn.start", "compaction.done"]
+state_reads = ["knowledge.startup_memory", "knowledge.injected_decisions"]
+state_writes = ["knowledge.startup_memory", "knowledge.injected_decisions"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties.default_author]
+type = ["string", "null"]
+description = "Default author attributed to knowledge artifacts when omitted."
+
+[groups.config_schema.properties.inject_shared_decisions]
+type = "boolean"
+default = true
+description = "Hydrate active kind:decision + scope:shared items on Turn 1 and emit Turn 2+ user-message deltas."
+
+[groups.config_schema.properties.max_decisions_injected]
+type = "integer"
+minimum = 0
+maximum = 15
+default = 15
+description = "Maximum shared decisions injected per startup snapshot or Turn 2+ delta."
+
+[groups.config_schema.properties.provenance_mode]
+oneOf = [
+    { type = "string", enum = ["single_user", "multi_user"] },
+    { type = "null" },
+]
+description = "Trusted instruction-provenance mode (falls back to [plugins.rbac.tenancy] when unset)."
+
+[groups.config_schema.properties.owners]
+type = "array"
+default = []
+description = "Trusted human owner principals (human:<id> or <id>) authorized for directives and visibility:owner_only items."
+
+[groups.config_schema.properties.owners.items]
+type = "string"
+
+[groups.config_schema.properties.role]
+type = ["string", "null"]
+description = "Trusted fallback agent role for K4 Knowledge Base role budgets when HelloParams.host.role is unset."
+
+[groups.config_schema.properties.agent_tags]
+type = "array"
+default = []
+description = "Trusted agent specialty tags for K4 Knowledge Base tag matching."
+
+[groups.config_schema.properties.agent_tags.items]
+type = "string"
+
+[capabilities]
+allow = ["tools", "events.blocking"]
+allow_in_subagent = true
+
+[[tools]]
+name = "knowledge_create"
+description = "Create a versioned knowledge artifact in Store (header artifact + v1 artifact_version) and return an aux://<id> reference."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["title"]
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[tools.parameters.properties.kind]
+type = ["string", "null"]
+enum = ["doc", "report", "plot", "dataset", "snapshot", "decision", "runbook", "note", "artifact"]
+
+[tools.parameters.properties.format]
+type = ["string", "null"]
+enum = ["markdown", "plot-json", "html", "json", "text"]
+
+[tools.parameters.properties.title]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.summary]
+type = ["string", "null"]
+
+[tools.parameters.properties.body]
+description = "Markdown, plot-json, HTML, JSON, or text content (mutually exclusive with body_from_blob)."
+
+[tools.parameters.properties.body_from_blob]
+type = ["string", "null"]
+
+[tools.parameters.properties.blob_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.scope]
+type = ["string", "null"]
+
+[tools.parameters.properties.tags]
+type = "array"
+default = []
+
+[tools.parameters.properties.tags.items]
+type = "string"
+
+[tools.parameters.properties.links]
+type = ["object", "null"]
+additionalProperties = false
+
+[tools.parameters.properties.links.properties.threads]
+type = "array"
+default = []
+
+[tools.parameters.properties.links.properties.threads.items]
+type = "string"
+
+[tools.parameters.properties.links.properties.tasks]
+type = "array"
+default = []
+
+[tools.parameters.properties.links.properties.tasks.items]
+type = "string"
+
+[tools.parameters.properties.links.properties.cls]
+type = "array"
+default = []
+
+[tools.parameters.properties.links.properties.cls.items]
+type = "string"
+
+[tools.parameters.properties.links.properties.blobs]
+type = "array"
+default = []
+
+[tools.parameters.properties.links.properties.blobs.items]
+type = "string"
+
+[tools.parameters.properties.links.properties.goals]
+type = "array"
+default = []
+
+[tools.parameters.properties.links.properties.goals.items]
+type = "string"
+
+[tools.parameters.properties.author]
+type = ["string", "null"]
+
+[tools.parameters.properties.user_facing]
+type = ["boolean", "null"]
+
+[[tools]]
+name = "knowledge_update"
+description = "Atomically update a knowledge artifact with CAS (expected_version) and record a new artifact_version revision (last 20 retained)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+
+[tools.parameters.properties.id]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.expected_version]
+type = ["integer", "null"]
+minimum = 1
+
+[tools.parameters.properties.kind]
+type = ["string", "null"]
+enum = ["doc", "report", "plot", "dataset", "snapshot", "decision", "runbook", "note", "artifact"]
+
+[tools.parameters.properties.format]
+type = ["string", "null"]
+enum = ["markdown", "plot-json", "html", "json", "text"]
+
+[tools.parameters.properties.title]
+type = ["string", "null"]
+
+[tools.parameters.properties.summary]
+type = ["string", "null"]
+
+[tools.parameters.properties.body]
+description = "Replacement content (mutually exclusive with body_from_blob)."
+
+[tools.parameters.properties.body_from_blob]
+type = ["string", "null"]
+
+[tools.parameters.properties.blob_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.scope]
+type = ["string", "null"]
+
+[tools.parameters.properties.tags]
+type = ["array", "null"]
+
+[tools.parameters.properties.tags.items]
+type = "string"
+
+[tools.parameters.properties.links]
+type = ["object", "null"]
+additionalProperties = false
+
+[tools.parameters.properties.links.properties.threads]
+type = "array"
+default = []
+
+[tools.parameters.properties.links.properties.threads.items]
+type = "string"
+
+[tools.parameters.properties.links.properties.tasks]
+type = "array"
+default = []
+
+[tools.parameters.properties.links.properties.tasks.items]
+type = "string"
+
+[tools.parameters.properties.links.properties.cls]
+type = "array"
+default = []
+
+[tools.parameters.properties.links.properties.cls.items]
+type = "string"
+
+[tools.parameters.properties.links.properties.blobs]
+type = "array"
+default = []
+
+[tools.parameters.properties.links.properties.blobs.items]
+type = "string"
+
+[tools.parameters.properties.links.properties.goals]
+type = "array"
+default = []
+
+[tools.parameters.properties.links.properties.goals.items]
+type = "string"
+
+[tools.parameters.properties.author]
+type = ["string", "null"]
+
+[tools.parameters.properties.user_facing]
+type = ["boolean", "null"]
+
+[[tools]]
+name = "knowledge_read"
+description = "Read a knowledge artifact header and character-sliced body (latest or specific retained version)."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+
+[tools.parameters.properties.id]
+type = "string"
+minLength = 1
+
+[tools.parameters.properties.version]
+type = ["integer", "null"]
+minimum = 1
+
+[tools.parameters.properties.offset_chars]
+type = ["integer", "null"]
+minimum = 0
+
+[tools.parameters.properties.max_chars]
+type = ["integer", "null"]
+minimum = 1
+
+[[tools]]
+name = "knowledge_search"
+description = "Hybrid fuzzy search (BM25 + char trigrams + Damerau-Levenshtein + exact substring) and structured filtering over Store knowledge artifacts."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.query]
+type = ["string", "null"]
+
+[tools.parameters.properties.kind]
+type = ["string", "null"]
+
+[tools.parameters.properties.tag]
+type = ["string", "null"]
+
+[tools.parameters.properties.scope]
+type = ["string", "null"]
+
+[tools.parameters.properties.author]
+type = ["string", "null"]
+
+[tools.parameters.properties.since]
+description = "Optional minimum updated timestamp (epoch ms integer or UTC/RFC3339 timestamp string)."
+
+[tools.parameters.properties.limit]
+type = ["integer", "null"]
+minimum = 1
+maximum = 200
+
+[tools.parameters.properties.offset]
+type = ["integer", "null"]
+minimum = 0

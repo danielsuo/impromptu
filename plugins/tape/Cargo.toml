@@ -1,0 +1,41 @@
+[package]
+name = "impromptu_tape"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-tape"
+path = "src/bin/tape.rs"
+
+[[test]]
+name = "tape_test"
+path = "tests/tape_test.rs"
+
+[[test]]
+name = "rpc_contract_test"
+path = "tests/rpc_contract_test.rs"
+
+[dependencies]
+chrono.workspace = true
+impromptu_core.workspace = true
+impromptu_host.workspace = true
+impromptu_store = { workspace = true, features = ["sqlite"] }
+rusqlite.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+walkdir.workspace = true
+
+[dev-dependencies]
+agent_test_common.workspace = true
+impromptu_turn.workspace = true
+schemars.workspace = true
+tempfile.workspace = true

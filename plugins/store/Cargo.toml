@@ -1,0 +1,76 @@
+[package]
+name = "impromptu_store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[features]
+default = []
+sqlite = ["dep:rusqlite", "dep:clap"]
+
+[[bin]]
+name = "store_cli"
+path = "src/bin/store.rs"
+required-features = ["sqlite"]
+
+[[bin]]
+name = "impromptu-store"
+path = "src/bin/impromptu_store.rs"
+required-features = ["sqlite"]
+
+[[test]]
+name = "store_proto_test"
+path = "tests/store_proto_test.rs"
+
+[[test]]
+name = "store_test"
+path = "tests/store_test.rs"
+required-features = ["sqlite"]
+
+[[test]]
+name = "store_db_test"
+path = "tests/store_db_test.rs"
+required-features = ["sqlite"]
+
+[[test]]
+name = "backend_parity_test"
+path = "tests/backend_parity_test.rs"
+required-features = ["sqlite"]
+
+[[test]]
+name = "store_cli_test"
+path = "tests/cli_test.rs"
+required-features = ["sqlite"]
+
+[[test]]
+name = "rpc_store_test"
+path = "tests/rpc_store_test.rs"
+required-features = ["sqlite"]
+
+[[test]]
+name = "scratch_test"
+path = "tests/scratch_test.rs"
+required-features = ["sqlite"]
+
+[dependencies]
+base64.workspace = true
+clap = { workspace = true, optional = true }
+hex.workspace = true
+impromptu_core.workspace = true
+impromptu_host.workspace = true
+rusqlite = { workspace = true, optional = true }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+nix.workspace = true

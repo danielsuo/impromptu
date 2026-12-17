@@ -1,0 +1,131 @@
+name = "rbac"
+version = "0.1.0"
+rpc_version = 1
+scope = "store"
+cmd = ["impromptu-rbac"]
+handshake = true
+handshake_timeout_ms = 5000
+description = "Store-scope multi-tenant RBAC policy and agent-scope audited Access-on-Demand elevation capability tools."
+consumes = ["store.commit.before"]
+requires = ["store"]
+
+[[callbacks]]
+pattern = "store.commit.before"
+mode = "blocking"
+priority = -90
+state = "full"
+
+[state_keys]
+read = ["node:*"]
+
+[capabilities]
+allow = ["events.blocking", "tools"]
+
+[[groups]]
+name = "rbac"
+scope = "store"
+kind = "policy"
+default_enabled = true
+requires = ["store"]
+on = ["store.commit.before"]
+state_reads = ["node:*"]
+
+[[groups]]
+name = "elevations"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "Audited, time-boxed Access-on-Demand elevation tools, single-use <=30m delegation, and cron.tick expiry sweep."
+requires = ["store://"]
+on = ["cron.tick"]
+tools = [
+    "elevation_request",
+    "elevation_drop",
+    "elevation_list",
+]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+enabled = { type = "boolean", default = true, description = "Enable Access-on-Demand elevation tools and cron.tick expiry sweep." }
+lead_roles = { type = "array", items = { type = "string" }, default = ["lead"], description = "Trusted role names authorized for self_serve_groups and bounded one-shot delegation." }
+self_serve_groups = { type = "array", items = { type = "string" }, default = [], description = "Owner-configured power groups activating immediately for lead_roles." }
+default_ttl_ms = { type = "integer", minimum = 1, maximum = 14400000, default = 1800000, description = "Default elevation TTL in ms (hard ceiling 4h = 14400000)." }
+default_one_shot_ttl_ms = { type = "integer", minimum = 1, maximum = 1800000, default = 600000, description = "Default one-shot delegation TTL in ms (hard ceiling 30m = 1800000)." }
+
+[[tools]]
+name = "elevation_request"
+description = "Request a time-boxed, message-cited Access-on-Demand elevation (self-serve for configured lead groups, pending human-owner approval otherwise) or grant a single-use <=30m (target_agent, target_host, action) delegation."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["reason"]
+
+[tools.parameters.properties.power_group]
+type = ["string", "null"]
+description = "Target power group (required for standard requests; defaults to 'ops_deploy' for one-shot delegations)."
+
+[tools.parameters.properties.scopes]
+type = "array"
+items = { type = "string" }
+default = []
+description = "Optional tool or scope names narrowing the power group."
+
+[tools.parameters.properties.reason]
+type = "string"
+description = "Concise justification matching the cited request message."
+
+[tools.parameters.properties.request_message_id]
+type = ["string", "null"]
+description = "Store message node ID citing the request (required on standard elevations; optional on one-shot delegations)."
+
+[tools.parameters.properties.ttl_ms]
+type = ["integer", "null"]
+description = "Requested duration in ms (1..=14400000 for standard elevations; 1..=1800000 for one-shot delegations)."
+
+[tools.parameters.properties.target_agent]
+type = ["string", "null"]
+description = "Optional target agent principal receiving a single-use delegation (must be paired with target_host and action)."
+
+[tools.parameters.properties.target_host]
+type = ["string", "null"]
+description = "Target host identifier for a single-use delegation (required with target_agent)."
+
+[tools.parameters.properties.action]
+type = ["string", "null"]
+description = "Authorized single-use action name (required with target_agent)."
+
+[[tools]]
+name = "elevation_drop"
+description = "Drop an active or pending Access-on-Demand elevation early and record an audit event."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["elevation_id"]
+
+[tools.parameters.properties.elevation_id]
+type = "string"
+description = "Elevation ID (e.g. 'el-1') to drop."
+
+[tools.parameters.properties.reason]
+type = ["string", "null"]
+description = "Optional reason for dropping the elevation early."
+
+[[tools]]
+name = "elevation_list"
+description = "List Access-on-Demand elevations from Store, optionally filtered by status ('pending', 'active', 'dropped', 'expired')."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.status]
+type = ["string", "null"]
+description = "Optional status filter ('pending', 'active', 'dropped', 'expired')."

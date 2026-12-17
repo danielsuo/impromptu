@@ -1,0 +1,124 @@
+# Impromptu Verifiers (`verifiers/`)
+
+Portable, deterministic verification stages for the Impromptu open-source
+workspace.
+
+## Discovery with `verify` (`skills/verify/SKILL.md`)
+
+When running `verify` inside this repository, `verify` searches upwards from
+the working directory for a local `./verifiers/` directory containing
+`compile.sh`. Because this directory provides `verifiers/compile.sh`, `verify`
+discovers `./verifiers/` out-of-the-box with no external configuration:
+
+```bash
+verify path            # resolves to <repo>/verifiers
+verify doctor          # Stage 0: architecture, boundary, & hygiene checks
+verify compile         # Stage 1: cargo clippy + frontend TypeScript check
+verify test            # Stage 2: cargo test + CLI contract & pre-push audit
+verify mutants         # Stage 3: strict boundary assertions + mutation testing
+verify final           # uninterrupted Stage 0 -> Stage 3 sweep
+```
+
+You can also invoke each script directly from the repository root or any
+subdirectory via `bash verifiers/<stage>.sh`.
+
+## Verification Stages
+
+1. **Stage 0 — `verifiers/doctor.sh` (`--strict`, `--verbose|-v`, `--root <DIR>`)**:
+   - Verifies required tools (`cargo`, `python3`) and non-empty stage scripts.
+   - Enforces `core/` purity (`core/src/` zero plugin imports; `core/Cargo.toml`
+     dependency allowlist), `plugins/store/` domain neutrality, and `plugins/*`
+     cross-plugin isolation (only leaf helper `store` may be shared across
+     non-app plugins).
+   - Enforces `ui/tmux/` minimality (`<= 1,500` Rust LOC in `ui/tmux/src/`,
+     `<= 450` LOC in `ui/tmux/assets/index.html`, standalone `Cargo.toml`, zero
+     domain leakage, private `TmuxEngine.state`, and `EventQueue` invariants).
+   - Enforces protected-directory edit gating (`core/`, `ui/tmux/`, `imp/` —
+     unlock with `IMPROMPTU_OWNER_APPROVED_CORE=1`) and per-directory
+     `README.md` sync when running inside a Git checkout.
+   - Enforces TypeScript-only frontend rules, `@imp/*` SDK isolation, supply
+     chain / CSP invariants, `developing-impromptu-ui` feature-map sync, and
+     fail-closed headless Chrome CDP coverage & skip guards (`#10a-#10h`:
+     `frontend-esm`, `frontend-dag`, `shell-generic`,
+     `token-and-primitive-purity`, `api-and-door-parity`, `feature-map-sync`,
+     `bundle-and-supply-chain`, `ui-cdp-coverage-and-guard`, plus `<select>` CSS
+     invariants).
+   - Enforces harness decoupling, performance, door coverage, and skill-path
+     freshness (`#11a-#11i`: `boundary-imp-no-ui`, `boundary-provider-neutral`,
+     `boundary-env-channel`, `plugin-manifest-sync` incl. `"plugins/*"` glob &
+     `rpc_version = 1`, `perf-callback-state-view` banning hot-path
+     `state = "full"` / `include_state = true`, `boundary-store-domain`,
+     `security-door-class` incl. networked package-install ban,
+     `docs-skill-paths`, and `ui-skills-inventory-sync`). Validated end-to-end
+     by the 3-agent zero-collision litmus test
+     (`imp/tests/parallel_litmus_test.rs`).
+   - Enforces zero `Mock*`/`MOCK_` in production `src/`, zero
+     `#[allow(dead_code)]` or `#[allow(clippy::...)]` in production `src/`,
+     zero `Authorization:` / `Bearer` secrets in subprocess `argv`, zero
+     duplicate `#[test]` names across files, zero `unimplemented!()`/`todo!()`
+     placeholders in production `src/`, thin `imp/src/bin/imp.rs` (`<= 30` LOC)
+     and `Agent = core + plugins` caps (files and functions are scoped cleanly
+     by domain/responsibility for parallel work with zero arbitrary LOC caps).
+
+2. **Stage 1 — `verifiers/compile.sh`**:
+   - Runs `cargo clippy --workspace --all-targets -- -D warnings`.
+   - Runs `./ui/scripts/build_frontend.sh --check` when `tsc` (or `TSC_BIN`) is
+     available (set `REQUIRE_TSC=1` to fail if `tsc` is missing).
+
+3. **Stage 2 — `verifiers/test.sh`** (`TARGET | --fast | --changed-file <path> |
+   --ui | --full-ui | --include-quarantined | --require-cdp`):
+   - Isolates `XDG_STATE_HOME` to a temporary directory cleaned up on exit.
+   - With `--fast` (inner loop), runs only affected crate/UI tests (resolved
+     from `TARGET` or changed files via `--changed-file` / `IMP_CHANGED_FILES`
+     / `git`, falling back to `doctor.sh --strict` for docs/skills-only diffs or
+     workspace non-CDP tests when no diff metadata is available), skipping
+     unrelated crates, workspace bin rebuilds, CLI smoke loops, and
+     `pre_push_audit.sh`.
+   - With `[TARGET]` (crate name, crate subdirectory, `.rs` source/test file
+     path resolved to its owning `Cargo.toml` package, or test filter), runs
+     scoped `cargo test -p <pkg>` for fast inner loops (`IMP_REQUIRE_CDP=1` is
+     enforced automatically when targeting `ui/tests/*_test.rs` CDP targets or
+     `ui`/`impromptu_ui` without `--fast`).
+   - With `--ui`, exports `IMP_REQUIRE_CDP=1` and runs affected feature
+     headless Chrome CDP suites plus `full_ui_cdp_sweep_test` (or escalates to
+     `--full-ui` for major UI/shared-SDK/layout changes).
+   - With `--full-ui`, exports `IMP_REQUIRE_CDP=1` and runs all active
+     `impromptu_ui` headless Chrome CDP test targets across every UI surface
+     (zero skipped/mocked browser passes allowed; pass `--include-quarantined`
+     to include `KNOWN_BROKEN_CDP_QUARANTINE` targets once fixed).
+   - With no arguments, builds workspace bins plus `impromptu-store`
+     (`--features sqlite`) so tests never fall back to a stale `$PATH` binary,
+     runs `cargo test --workspace` (skipping the 19 headless Chrome CDP suites
+     when `UI_CLASS == "none"` unless `--ui`, `--full-ui`, or `--require-cdp`
+     / `IMP_REQUIRE_CDP=1` is passed, and auto-enforcing `IMP_REQUIRE_CDP=1`
+     with `--ui` or `--full-ui` when UI changes are detected), validates
+     `imp --help`, `--verbose`/`-v` flag parsing, and `imp plugin schema`, and
+     runs `./verifiers/pre_push_audit.sh --skip-tests` when present.
+
+4. **Stage 3 — `verifiers/mutants.sh`**:
+   - Re-runs `verifiers/doctor.sh --strict` and `cargo test --workspace` to
+     verify boundary and behavioral assertions.
+   - When `cargo-mutants` is installed (or `REQUIRE_CARGO_MUTANTS=1`), runs
+     `cargo mutants` (`--in-diff` when uncommitted Git changes exist, or
+     workspace/passed target args).
+
+## Environment Overrides
+
+- `CARGO_TARGET_DIR`: Override Cargo build output directory. When unset and
+  Cargo's `build.target-dir` points outside the workspace root (e.g. a shared
+  global cache in `~/.cargo/config.toml`), `verifiers/{compile,test,mutants}.sh`
+  (via `_cargo_env.sh`) automatically scope `CARGO_TARGET_DIR` to
+  `<target-dir>/ws-<sha256_12(ROOT)>` to prevent cross-checkout fingerprint
+  collisions.
+- `CARGO_OFFLINE=1`: Pass `--offline` to all `cargo` invocations.
+- `TSC_BIN` / `NODE_BIN`: Override the TypeScript compiler used by
+  `ui/scripts/build_frontend.sh --check`.
+- `REQUIRE_TSC=1`: Fail in `compile.sh` if no `tsc` binary is available.
+- `IMPROMPTU_OWNER_APPROVED_CORE=1`: Unlock the protected-directory gate in
+  `doctor.sh` after owner approval.
+- `IMP_REQUIRE_CDP=1` / `IMP_CHROME_BIN` / `IMP_CHANGED_FILES`: Fail closed in
+  `ui/tests/` if headless Chrome or `python3` `websockets` is missing or a
+  browser test skips (`exit 77`); override the Chrome binary path; or pass a
+  changed-file list to `verifiers/test.sh` for UI/refactor classification.
+- `RUN_CARGO_MUTANTS=0` / `REQUIRE_CARGO_MUTANTS=1`: Control `cargo-mutants`
+  execution in `mutants.sh`.

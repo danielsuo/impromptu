@@ -1,0 +1,73 @@
+[package]
+name = "impromptu_services"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-rbac"
+path = "src/bin/impromptu_rbac.rs"
+
+[[test]]
+name = "plugin_host_test"
+path = "tests/plugin_host_test.rs"
+
+[[test]]
+name = "tool_access_test"
+path = "tests/tool_access_test.rs"
+
+[[test]]
+name = "input_bridge_test"
+path = "tests/input_bridge_test.rs"
+
+[[test]]
+name = "wait_race_test"
+path = "tests/wait_race_test.rs"
+
+[[test]]
+name = "rbac_elevations_test"
+path = "tests/rbac_elevations_test.rs"
+
+[[test]]
+name = "auto_update_test"
+path = "tests/auto_update_test.rs"
+
+[[test]]
+name = "elevations_test"
+path = "tests/elevations_test.rs"
+
+[[test]]
+name = "contract_graph_test"
+path = "tests/contract_graph_test.rs"
+
+[[test]]
+name = "inspect_test"
+path = "tests/inspect_test.rs"
+
+[[test]]
+name = "input_policy_test"
+path = "tests/input_policy_test.rs"
+
+[dependencies]
+base64.workspace = true
+hex.workspace = true
+impromptu_core.workspace = true
+impromptu_host.workspace = true
+impromptu_store.workspace = true
+nix.workspace = true
+notify.workspace = true
+reqwest.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tempfile.workspace = true

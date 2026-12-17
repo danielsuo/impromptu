@@ -1,0 +1,25 @@
+[package]
+name = "impromptu_tmux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "tmux-ui"
+path = "src/bin/tmux_ui.rs"
+
+[[test]]
+name = "tmux_test"
+path = "tests/tmux_test.rs"
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true }
+shlex = { workspace = true }
+tokio.workspace = true
+tokio-stream.workspace = true

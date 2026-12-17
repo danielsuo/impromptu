@@ -1,0 +1,182 @@
+---
+name: ui-interactions
+description: >-
+  Stateful web UI interaction mechanics: latched Pull-to-Refresh (idle -> armed
+  -> refreshing with wheel-inertia cooldown), 0ms optimistic action/dismiss and
+  in-place toast morphing, keyboard & IMP_COMMANDS palette ergonomics, URL and
+  Store state persistence, drag/scroll-anchor/focus retention, and inline error
+  honesty. Don't use for motion timing/curves/springs/GPU rules (ui-animations),
+  table/chart/form/detail-pane archetypes (ui-widgets), .tmux/[[widgets]]
+  plumbing (create-layout), overall aesthetic/a11y briefs (web-ui-design), or
+  static CSS craft (ui-craft).
+tags:
+  - ui-interactions
+  - pull-to-refresh
+  - optimistic-ui
+  - keyboard
+  - command-palette
+  - url-state
+  - focus
+---
+
+# UI Interactions: Stateful Input, Feedback & Retention Mechanics
+
+Interaction state machines and ergonomics that make live operational UIs feel
+instant, predictable, and non-lossy.
+
+## MECE Boundary
+
+-   **Use `ui-interactions`** (this skill): **Behavioral state machines and
+    input/state plumbing**—how gestures latch, when optimistic updates commit or
+    recover, how keyboard/command-palette actions dispatch, how URL/scroll/focus
+    state survives updates, and how untracked/error states report honestly.
+-   **Don't use `ui-interactions` for**:
+    -   Motion durations, easing curves, springs, `@starting-style`, GPU
+        compositor rules, or `prefers-reduced-motion` -> **`ui-animations`**.
+    -   Table reconciliation, multi-segment SVG charts, `<select>`/`tree` DOM,
+        or split detail panes -> **`ui-widgets`**.
+    -   `.tmux` windows, `W[kind]`, OOP `[[widgets]]`, `/widget_frame`,
+        `pane.select`, or `<=768px` tab collapse -> **`create-layout`**.
+    -   Overall aesthetic brief, UI copy, semantic HTML, ARIA/a11y floor,
+        `Intl.*` -> **`web-ui-design`**.
+    -   Static `4px` rhythm, typography, OKLCH palettes, radii, static icons ->
+        **`ui-craft`**.
+
+--------------------------------------------------------------------------------
+
+## 1. Latched Pull-to-Refresh (PTR)
+
+Reuse the shared Pull-to-Refresh component documented in
+`ui/components/README.md` (consolidating feed and list panes onto one state
+machine—never duplicate custom PTR listeners per widget):
+
+```text
+idle ──(at top + intentional pull >= visibleMin)──> pulling
+pulling ──(pullPx >= triggerPx)──> armed ("Release to refresh")
+pulling ──(cancel / scroll down / blur)──> idle
+armed ──(release)──> refreshing (latched; ignores re-pulls)
+refreshing ──(settled + minDisplayMs elapsed)──> cooldown (~150ms) ──> idle
+```
+
+-   **Latch against trackpad wheel inertia**: Require an at-top grace window
+    (`~180ms`) before wheel-up deltas accumulate pull distance, and latch on
+    momentum tail (`WHEEL_INERTIA_IDLE_MS`) so scrolling fast to the top never
+    fires an accidental refresh.
+-   **Minimum display & safety timeout**: Hold the `Refreshing` state for at
+    least `~280ms` (`MIN_REFRESH_DISPLAY_MS`) so the status doesn't flash, guard
+    the async callback with a safety timeout (`~12s`), and cancel pending pulls
+    on `window.blur` or `document.visibilitychange === 'hidden'`.
+-   **Zero DOM thrash**: Diff-guard `<svg>` spinner updates across SSE
+    re-renders and reserve top clearance (`padding-top: 40px` while active) so
+    the PTR pill never overlaps history status chips.
+
+--------------------------------------------------------------------------------
+
+## 2. `0ms` Optimistic Actions, Dismiss & Non-Lossy Recovery
+
+-   **Instant modal/action dismiss (`0ms`)**: On high-confidence user actions
+    (e.g. `Send Feedback`, post reply, quick status toggle), close the modal or
+    append an optimistic row (`is-optimistic`) synchronously at `0ms` rather
+    than blocking the UI behind a spinner.
+-   **In-place toast morphing**: Show an immediate status toast
+    (`role="status"`, `aria-live="polite"`, e.g. `"Sending feedback…"`), then
+    morph the same toast in-place (`--ok` green on success, `--bad` red on
+    error) when the network request settles—never stack duplicate toasts for one
+    action.
+-   **Non-lossy failure recovery**: Never discard user-entered drafts or
+    attachments on failure. Re-open or keep drafts intact with an `<imp-banner>`
+    error and an explicit fallback action (retry or download bundle).
+
+--------------------------------------------------------------------------------
+
+## 3. Keyboard & Command Palette Ergonomics
+
+-   **Register into `window.IMP_COMMANDS`**
+    (`ui/assets/command_palette/README.md`): Expose repeatable navigation and
+    pane actions via `registerCommand` / `registerProvider` (`/`, `>`, `@`, `#`,
+    `:`) so power users can jump or split without hunting menus.
+-   **Roving `tabindex` & modal focus contracts**:
+    -   Tab bars (`<imp-tabs>`) support `ArrowLeft` / `ArrowRight` / `Home` /
+        `End` wraparound with `tabindex="0"` on the active tab and `-1` on
+        siblings.
+    -   Menus and autocomplete popups (`<imp-menu>`, comboboxes) support
+        `ArrowUp` / `ArrowDown` / `Home` / `End` / `Enter` / `Escape`.
+    -   Dialogs (`<imp-popup>`) mark background siblings `inert`, trap `Tab` /
+        `Shift+Tab`, and restore focus to the invoking trigger on close.
+-   **Coarse-pointer hint hygiene**: Suppress desktop keyboard-shortcut badges
+    (`.w-shortcut-kbd`) under `@media (max-width: 768px), (pointer: coarse)` so
+    touch screens stay clean.
+
+--------------------------------------------------------------------------------
+
+## 4. URL, Store & Local State Persistence
+
+-   **Shareable view state in URL params**: Sync active filters, grouping, sort
+    order, active tab, and selected entity ID to URL query parameters
+    (`history.replaceState`) so reloads and shared links reconstruct the exact
+    view.
+-   **Ephemeral UI state in `localStorage` keyed by store**: Persist tree
+    open/close sets, theme choice (`imp_theme`), and dock preferences per store
+    key (`imp:<widget>:<storeKey>`), hydrating once on store switch rather than
+    re-reading `localStorage` every render.
+-   **Preserve selection across SSE ticks**: Never reset `selectedId`, open
+    drawers, or active filters when background `store_changed` events arrive.
+
+--------------------------------------------------------------------------------
+
+## 5. Drag, Scroll-Anchor & Focus Retention
+
+-   **Zero snap-back drag drops & FLIP settle**: During pointer drag
+    (`setPointerCapture`), mutate `transform` directly; for free-positioned
+    triggers (FAB) commit final coordinates synchronously with
+    `transition: none` *before* removing `.dragging`; for slotted reorders/swaps
+    (`pane_drag.ts`, pane collapse/expand, gutter double-tap equalize) wrap the
+    DOM commit in `IMP_COMPONENTS.motion.animateFlip` so elements spring-settle
+    smoothly into their new slots without teleporting.
+-   **Continuous horizontal tab/pane swipe (`attachSwipePager`)**: On mobile
+    1-pane views, track horizontal touch/pointer drags 1:1 via `translate3d`
+    while driving `.pane-switcher-tabs` `attachSlidingIndicator.setProgress()`
+    in lockstep, apply exponential rubber-band resistance at first/last edges,
+    honor `<= 20px` OS back-edge exclusion and inner horizontal-scroller yield
+    (tables/code/tab bars), and commit on distance (`>= 22%` / `56px`) or flick
+    velocity (`>= 0.35 px/ms`) with directional spring handoff. Keep pane-tab
+    swiping (`#stage .pane-stage-body` on multi-pane windows), Channel mobile
+    right-swipe back (`channel-feed` / `thread`), and top-level window swiping
+    (`.w-win-mobile-label` or single-pane windows) cleanly partitioned with zero
+    gesture conflict.
+-   **Alive action-icon feedback (`animateIconAction`)**: Trigger `gear-spin`
+    while Settings activates, `bug-scurry` across header/pane/FAB bug buttons
+    while Feedback opens & captures screenshots (`minDurationMs: 420`),
+    `refresh-spin` on Refresh triggers, `icon-swap` on Theme toggle & collapse
+    chevrons, and pointer-only `nudge` on Back/Search clicks (keyboard `Mod+K`
+    remains `0ms`).
+-   **Bottom-anchored feed scroll retention**: For chat/channel feeds, disable
+    browser anchor guesswork (`overflow-anchor: none`), track `stuckToBottom`
+    within `~28px`, surface a `Jump to bottom` button with unseen count when
+    scrolled up, and compensate `scrollTop` against an explicit DOM item anchor
+    when prepending older pages (`scrollHeight` delta).
+-   **Non-overlapping hit targets**: Keep row triggers (`::after`) at base layer
+    and trailing pills/buttons/selects at `z-index: 1; pointer-events: auto` so
+    tapping secondary controls never triggers row navigation. Preserve text
+    selection (`window.getSelection()?.toString()`) before treating a post tap
+    as thread drill-down.
+
+--------------------------------------------------------------------------------
+
+## 6. Inline Error & Untracked State Honesty
+
+-   **Never mask missing data as `0`**: Display explicit status strings
+    (`— (untracked)`, `— (shared pool)`, `— (no telemetry)`) and disable
+    unavailable filter controls with an explanatory `title` rather than showing
+    misleading empty zeroes.
+-   **Actionable inline states**: Render `<imp-state-card>` (`role="alert"` on
+    `error`, `role="status"` on `empty` / `loading`) with a direct recovery CTA
+    (`Retry`, `Clear search`, `Reset filters`, `Open Agent Manager`).
+-   **Top-right action consistency**: Keep top-right header action icons aligned
+    to uniform `1.75px`-stroke 24×24 SVG proportions and `>= 40–44px` mobile
+    touch targets without stray floating duplicates.
+-   **Reuse canonical interaction primitives**: Prefer `<imp-composer>`
+    (`createComposer`), `<imp-feed>` (`createFeed`), `<imp-filter-bar>`
+    (`createFilterBar`), `<imp-confirm-gate>` (`createConfirmGate`), and
+    `attachPullToRefresh` from `@imp/components` / `@imp/motion` before
+    authoring widget-local keyboard, filter, or scroll handlers.

@@ -1,0 +1,67 @@
+{
+  "v": 1,
+  "id": "activity-pulse",
+  "title": "Activity Pulse",
+  "layout": "stack",
+  "sources": {
+    "events": {
+      "read": {
+        "EventsSince": {
+          "since_seq": 0,
+          "limit": 100
+        }
+      },
+      "sort": {
+        "path": "$row.seq",
+        "dir": "asc"
+      }
+    }
+  },
+  "capabilities": [
+    "store.read:events"
+  ],
+  "atoms": [
+    {
+      "kind": "text",
+      "id": "banner",
+      "variant": "banner",
+      "title": "Live Store Telemetry",
+      "template": "Streaming recent Store event sequence activity with zero LLM overhead.",
+      "tone": "info"
+    },
+    {
+      "kind": "metric_chip",
+      "id": "event_count",
+      "label": "Events captured",
+      "source": "events",
+      "agg": "count",
+      "unit": "events",
+      "explain": "Count of Store events returned in the active rolling window",
+      "tone": "accent",
+      "empty_label": "0 events"
+    },
+    {
+      "kind": "sparkline",
+      "id": "seq_trend",
+      "label": "Event sequence progression",
+      "source": "events",
+      "value_path": "$row.seq",
+      "unit": "seq",
+      "explain": "Monotonic Store event sequence number per recent commit",
+      "tone": "ok",
+      "fill": true,
+      "show_min_max": true,
+      "empty_label": "— (no events recorded yet)"
+    },
+    {
+      "kind": "list",
+      "id": "event_list",
+      "source": "events",
+      "row_key": "$row.seq",
+      "primary": "$row.kind",
+      "secondary": "$row.target",
+      "badge": "$row.actor",
+      "empty_label": "No Store events recorded yet"
+    }
+  ]
+}

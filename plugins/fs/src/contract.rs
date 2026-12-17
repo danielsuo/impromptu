@@ -1,0 +1,158 @@
+//! Typed `core::rpc` contract, [`MethodSpec`] catalog, tool/event/table constants, and
+//! `JsonSchema`-derived parameter/result payloads for `impromptu_fs` (`plugins/fs/`).
+//!
+//! Honors `verifiers/doctor.sh` (`PluginBuilder` single-path runtime; no `src/rpc.rs` file in
+//! non-store OSS plugins).
+
+pub use crate::fs::EditMode;
+pub use crate::watcher::{FsChangeBatch, WatchEntry};
+pub use impromptu_host::plugin::{
+    ConfigReloadParams, ConfigReloadResult, EmitMsg, EventHandleResult, EventParams, HelloParams,
+    HelloReply, ShutdownParams, StateGetParams, StateGetResult, StoreTableDeleteParams,
+    StoreTablePutParams, ToolCallParams, ToolCallResult, ToolsListParams, ToolsListResult,
+    CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD, METHOD_EVENT_EMIT, METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_STATE_GET, METHOD_STORE_TABLE_DELETE,
+    METHOD_STORE_TABLE_PUT, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+};
+pub use impromptu_host::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Contract major version matching `plugins/fs/plugin.toml` (`rpc_version = 1`).
+pub const RPC_VERSION: u32 = CORE_PLUGIN_RPC_VERSION;
+
+pub const PLUGIN_NAME: &str = "fs";
+pub const PLUGIN_VERSION: &str = "0.1.0";
+
+/// Tool names exposed on `tools/list` and `plugins/fs/plugin.toml`.
+pub const TOOL_READ_FILE: &str = "read_file";
+pub const TOOL_EDIT_FILE: &str = "edit_file";
+pub const TOOL_GLOB: &str = "glob";
+pub const TOOL_GREP: &str = "grep";
+pub const TOOL_FS_WATCH: &str = "fs_watch";
+pub const TOOL_FS_UNWATCH: &str = "fs_unwatch";
+pub const TOOL_FS_LIST_WATCHES: &str = "fs_list_watches";
+
+/// Event emitted on file modifications and Store table synced by `FsWatcherManager`.
+pub const EVENT_FS_CHANGED: &str = "fs.changed";
+pub const TABLE_WATCHED_PATHS: &str = "watched_paths";
+
+// Typed arguments for `read_file` (`DoorClass::Read`).
+#[derive(Debug, Clone, Deserialize, Serialize, impromptu_host::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadArgs {
+    #[schemars(length(min = 1))]
+    pub file_path: String,
+    #[schemars(range(min = 1))]
+    pub offset: Option<u64>,
+    #[schemars(range(min = 1))]
+    pub limit: Option<u64>,
+}
+
+// Typed arguments for `edit_file` (`DoorClass::TwoWay`).
+#[derive(Debug, Clone, Deserialize, Serialize, impromptu_host::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EditArgs {
+    #[schemars(length(min = 1))]
+    pub file_path: String,
+    pub mode: Option<EditMode>,
+    pub old_string: Option<String>,
+    pub new_string: String,
+    #[serde(default)]
+    pub replace_all: bool,
+}
+
+// Typed arguments for `glob` (`DoorClass::Read`).
+#[derive(Debug, Clone, Deserialize, Serialize, impromptu_host::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GlobArgs {
+    #[schemars(length(min = 1))]
+    pub pattern: String,
+    pub path: Option<String>,
+    #[schemars(range(min = 1))]
+    pub limit: Option<usize>,
+}
+
+// Typed arguments for `grep` (`DoorClass::Read`).
+#[derive(Debug, Clone, Deserialize, Serialize, impromptu_host::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GrepArgs {
+    #[schemars(length(min = 1))]
+    pub pattern: String,
+    pub path: Option<String>,
+    pub glob: Option<String>,
+    #[serde(default)]
+    pub case_insensitive: bool,
+    #[schemars(range(min = 1))]
+    pub limit: Option<usize>,
+}
+
+// Typed arguments for `fs_watch` (`DoorClass::TwoWay`).
+#[derive(Debug, Clone, Deserialize, Serialize, impromptu_host::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WatchArgs {
+    #[schemars(length(min = 1))]
+    pub path: String,
+    pub recursive: Option<bool>,
+    pub label: Option<String>,
+}
+
+/// Typed result payload for `fs_watch`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, impromptu_host::JsonSchema)]
+pub struct WatchResult {
+    pub ok: bool,
+    pub watch: WatchEntry,
+}
+
+// Typed arguments for `fs_unwatch` (`DoorClass::TwoWay`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, impromptu_host::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnwatchArgs {
+    pub path: Option<String>,
+    pub watch_id: Option<String>,
+}
+
+/// Typed result payload for `fs_unwatch`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, impromptu_host::JsonSchema)]
+pub struct UnwatchResult {
+    pub ok: bool,
+    pub removed: bool,
+    pub watch: Option<WatchEntry>,
+}
+
+// Typed arguments for `fs_list_watches` (`DoorClass::Read`).
+#[derive(Debug, Clone, Default, Deserialize, Serialize, impromptu_host::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ListWatchesArgs {}
+
+/// Typed result payload for `fs_list_watches`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, impromptu_host::JsonSchema)]
+pub struct ListWatchesResult {
+    pub count: usize,
+    pub watches: Vec<WatchEntry>,
+}
+
+/// Returns ONLY the true `core::rpc` NDJSON [`MethodSpec`]s served by `impromptu-fs`, derived
+/// directly from [`crate::plugin_builder`] so it matches live `HelloReply.methods` and
+/// `rpc/methods` 1:1.
+pub fn fs_plugin_methods() -> Vec<MethodSpec> {
+    crate::plugin_builder(None)
+        .method_specs()
+        .expect("static fs PluginBuilder MethodSpecs must register cleanly")
+}
+
+/// Alias for [`fs_plugin_methods`].
+pub fn methods() -> Vec<MethodSpec> {
+    fs_plugin_methods()
+}
+
+/// Returns the host-directed `core::rpc` [`MethodSpec`]s invoked by `impromptu-fs`
+/// (`event/emit`, `state/get`, `store/table_put`, `store/table_delete`).
+pub fn fs_host_methods() -> Vec<MethodSpec> {
+    vec![
+        MethodSpec::notify::<EmitMsg>(METHOD_EVENT_EMIT),
+        MethodSpec::rpc::<StateGetParams, StateGetResult>(METHOD_STATE_GET),
+        MethodSpec::rpc::<StoreTablePutParams, Value>(METHOD_STORE_TABLE_PUT),
+        MethodSpec::rpc::<StoreTableDeleteParams, Value>(METHOD_STORE_TABLE_DELETE),
+    ]
+}

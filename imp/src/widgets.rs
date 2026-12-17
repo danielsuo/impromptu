@@ -1,0 +1,429 @@
+//! [`UiBackend`] dispatch helpers, headless `[ui].enabled` probing, and detached `imp ui` spawning.
+
+use crate::EngineOpts;
+use impromptu_core::Context;
+use impromptu_host::config::{
+    config_path, is_child_agent_process, resolve_config_path, try_load_config_section,
+};
+use impromptu_host::process::ChildProcessGroup;
+use impromptu_host::ContextTurnExt;
+use impromptu_store::{
+    canonical_store_path_str, ensure_store_daemon, is_memory_target, is_remote_store_target,
+    resolve_shared_store_socket_path, resolve_store_db_path, resolve_ui_discovery_path,
+};
+use impromptu_swarm::DEFAULT_STALE_AFTER_SECS;
+use serde::Deserialize;
+use std::fs::TryLockError;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+pub struct UiCliArgs {
+    #[arg(long, hide = true)]
+    pub watch_exe: Option<PathBuf>,
+    #[arg(long, hide = true)]
+    pub reexec_args_json: Option<String>,
+    #[command(subcommand)]
+    pub command: Option<crate::cli::UiCommand>,
+    #[arg(long, default_value = "127.0.0.1", help = "Bind address")]
+    pub bind: String,
+    #[arg(long, default_value_t = 7700, help = "TCP port")]
+    pub port: u16,
+    #[arg(long, help = "Allow binding to a non-loopback address")]
+    pub allow_remote: bool,
+    #[arg(
+        long = "no-auth",
+        conflicts_with = "auth_token",
+        help = "Allow --allow-remote or non-loopback bind without an auth token (trusted networks only)"
+    )]
+    pub no_auth: bool,
+    #[arg(
+        long,
+        help = "Auth token required with --allow-remote or non-loopback bind (or IMP_UI_TOKEN / IMP_UI_AUTH_TOKEN / [ui].auth_token)"
+    )]
+    pub auth_token: Option<String>,
+    #[arg(long, default_value_t = DEFAULT_STALE_AFTER_SECS, help = "Stale timeout (secs)")]
+    pub stale_secs: u64,
+    #[arg(
+        long,
+        conflicts_with = "no_hot_reload",
+        help = "Force-enable hot reload for binary updates and frontend .ts/.tsx/assets (default: on)"
+    )]
+    pub hot_reload: bool,
+    #[arg(
+        long = "no-hot-reload",
+        conflicts_with = "hot_reload",
+        help = "Disable hot reload for binary updates and frontend .ts/.tsx/assets"
+    )]
+    pub no_hot_reload: bool,
+}
+
+impl Default for UiCliArgs {
+    fn default() -> Self {
+        Self {
+            watch_exe: None,
+            reexec_args_json: None,
+            command: None,
+            bind: "127.0.0.1".into(),
+            port: 7700,
+            allow_remote: false,
+            no_auth: false,
+            auth_token: None,
+            stale_secs: DEFAULT_STALE_AFTER_SECS,
+            hot_reload: false,
+            no_hot_reload: false,
+        }
+    }
+}
+
+/// Options forwarded from agent CLI flags into [`UiBackend::wire`].
+#[derive(Debug, Clone, Default)]
+pub struct UiWireOpts<'a> {
+    pub ui: bool,
+    pub ui_port: Option<u16>,
+    pub store: Option<&'a Path>,
+    pub store_socket: Option<&'a Path>,
+    pub builtin_plugin_roots: &'a [PathBuf],
+}
+
+/// Opaque handle to a running background UI server wired into `Agent`.
+#[async_trait::async_trait]
+pub trait UiHandle: Send + Sync {
+    async fn shutdown(self: Box<Self>);
+}
+
+/// Inversion trait allowing `impromptu` to wire a web UI without knowing HTTP server details.
+#[async_trait::async_trait]
+pub trait UiBackend: Send + Sync {
+    fn as_any(&self) -> &dyn std::any::Any;
+
+    async fn run_subcommand(
+        &self,
+        store: Option<&Path>,
+        cfg: Option<&Path>,
+        has_br: bool,
+        args: UiCliArgs,
+    ) -> Result<(), String>;
+
+    async fn wire(
+        &self,
+        opts: UiWireOpts<'_>,
+        resolved_store: Option<&Path>,
+        idle: bool,
+        ctx: &mut Context,
+    ) -> Result<(bool, Option<Box<dyn UiHandle>>), String>;
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct UiEnabledOnly {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct UiPeerDescriptor {
+    pid: u32,
+    url: String,
+    port: u16,
+    store_path: String,
+}
+
+fn normalize_probe_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("http://0.0.0.0") {
+        return format!("http://127.0.0.1{rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://[::]") {
+        return format!("http://[::1]{rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://0.0.0.0") {
+        return format!("https://127.0.0.1{rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://[::]") {
+        return format!("https://[::1]{rest}");
+    }
+    trimmed.to_string()
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let stat_p = format!("/proc/{pid}/stat");
+        match std::fs::read_to_string(stat_p) {
+            Ok(raw) => raw
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .is_none_or(|st| st != "Z"),
+            Err(_) => false,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        pid > 0
+    }
+}
+
+async fn ui_peer_matches_and_healthy(
+    desc: &UiPeerDescriptor,
+    canonical_store: &str,
+    requested_port: Option<u16>,
+) -> bool {
+    let desc_canonical = canonical_store_path_str(Path::new(&desc.store_path));
+    if !pid_is_alive(desc.pid) || desc_canonical != canonical_store {
+        return false;
+    }
+    if let Some(p) = requested_port.filter(|&p| p != 0) {
+        if desc.port != p {
+            return false;
+        }
+    }
+    let health_url = format!("{}/healthz", normalize_probe_url(&desc.url));
+    crate::event_router::probe_http_ok(&health_url, Duration::from_millis(500)).await
+}
+
+/// Read only `[ui].enabled` dynamically without pulling UI configuration structs into `core`.
+pub(crate) fn is_ui_enabled(cfg: Option<&Path>) -> Result<bool, String> {
+    let Some(p) = resolve_config_path(cfg) else {
+        return Ok(false);
+    };
+    if !p.exists() {
+        return Ok(false);
+    }
+    Ok(try_load_config_section::<UiEnabledOnly>(&p, "ui")?.enabled)
+}
+
+fn push_common_ui_args(cmd: &mut Command, store: Option<&Path>, cfg: Option<&Path>) {
+    if let Some(s) = store {
+        cmd.arg("--store").arg(s);
+    }
+    if let Some(c) = cfg {
+        cmd.arg("--config").arg(c);
+    }
+}
+
+pub(crate) async fn run_subcommand(
+    store: Option<&Path>,
+    cfg: Option<&Path>,
+    has_br: bool,
+    args: UiCliArgs,
+    ui: Option<&dyn UiBackend>,
+) -> Result<(), String> {
+    if let Some(ref cmd) = args.command {
+        return crate::cli::ui::run_ui_command(cmd, cfg, crate::cli::OutputFormat::Text);
+    }
+    if let Some(backend) = ui {
+        return backend.run_subcommand(store, cfg, has_br, args).await;
+    }
+    Err("UI backend is not attached; attach a UiBackend via Agent::with_ui(...)".to_string())
+}
+
+pub(crate) struct WireUiTarget<'a> {
+    pub resolved_store: Option<&'a Path>,
+    pub store_socket: Option<&'a Path>,
+    pub builtin_plugin_roots: &'a [PathBuf],
+}
+
+fn resolve_ui_store_and_socket(
+    store_arg: Option<&Path>,
+    store_socket: Option<&Path>,
+    cfg_p: Option<&Path>,
+) -> Result<(PathBuf, String, Option<PathBuf>), String> {
+    let resolved_store = store_arg
+        .map(|p| {
+            let raw = p.to_string_lossy();
+            if is_memory_target(&raw) || is_remote_store_target(&raw) {
+                p.to_path_buf()
+            } else {
+                resolve_store_db_path(Some(raw.as_ref()))
+            }
+        })
+        .unwrap_or_else(|| resolve_store_db_path(None));
+    let store_raw = resolved_store.to_string_lossy().into_owned();
+    if is_memory_target(&store_raw) {
+        return Err(
+            "detached --ui requires a SQLite or remote --store target (cannot share an in-memory store across processes)"
+                .into(),
+        );
+    }
+    let canonical_store = canonical_store_path_str(&resolved_store);
+    let sqlite_store = !is_remote_store_target(&store_raw);
+    let socket = store_socket.map(Path::to_path_buf).or_else(|| {
+        sqlite_store.then(|| resolve_shared_store_socket_path(&resolved_store)).and_then(|sock| {
+            ensure_store_daemon(None, cfg_p, &sock).ok().map(|e| e.socket_path)
+        })
+    });
+    Ok((resolved_store, canonical_store, socket))
+}
+
+async fn acquire_ui_discovery_lock(disc_path: &Path) -> Result<std::fs::File, String> {
+    let lock_path = PathBuf::from(format!("{}.lock", disc_path.to_string_lossy()));
+    if let Some(parent) = lock_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create UI discovery parent {}: {e}", parent.display()))?;
+    }
+    let lock_file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .open(&lock_path)
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+        }
+    }
+    .map_err(|e| format!("open UI lock {}: {e}", lock_path.display()))?;
+    let lock_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match lock_file.try_lock() {
+            Ok(()) => return Ok(lock_file),
+            Err(TryLockError::WouldBlock) if Instant::now() < lock_deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err(format!("timed out waiting for UI lock {}", lock_path.display()));
+            }
+            Err(TryLockError::Error(e)) => {
+                return Err(format!("lock UI {}: {e}", lock_path.display()));
+            }
+        }
+    }
+}
+
+async fn spawn_and_wait_ui_peer(
+    bin: &Path,
+    resolved_store: &Path,
+    canonical_store: &str,
+    cfg_p: Option<&Path>,
+    store_socket: Option<&Path>,
+    disc_path: &Path,
+    ui_port: Option<u16>,
+) -> Result<(), String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("ui");
+    push_common_ui_args(&mut cmd, Some(resolved_store), cfg_p);
+    if let Some(p) = ui_port {
+        cmd.args(["--port", &p.to_string()]);
+    }
+    if let Some(sock) = store_socket {
+        cmd.env(impromptu_store::STORE_SOCKET_ENV, sock);
+    }
+    cmd.env("IMP_DIE_WITH_PARENT", "1");
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut group = ChildProcessGroup::spawn(cmd, true)
+        .map_err(|e| format!("failed to spawn shared {}: {e}", bin.display()))?;
+    let spawned_pid = group.id();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Some(desc) = std::fs::read_to_string(disc_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<UiPeerDescriptor>(&s).ok())
+        {
+            if desc.pid == spawned_pid
+                && ui_peer_matches_and_healthy(&desc, canonical_store, ui_port).await
+            {
+                if let Err(e) = std::thread::Builder::new()
+                    .name("ui-daemon-reap".into())
+                    .spawn(move || {
+                        let _ = group.wait();
+                        group.disarm();
+                    })
+                {
+                    let _ = std::fs::remove_file(disc_path);
+                    return Err(format!("spawn ui-daemon-reap thread: {e}"));
+                }
+                return Ok(());
+            }
+        }
+        if matches!(group.try_wait(), Ok(Some(_))) {
+            group.disarm();
+            return Err(format!("shared {} exited before becoming ready", bin.display()));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    group.signal_term();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    if matches!(group.try_wait(), Ok(None)) {
+        group.kill_group();
+    }
+    let _ = group.wait();
+    group.disarm();
+    let _ = std::fs::remove_file(disc_path);
+    Err(format!("timed out waiting for shared {} readiness", bin.display()))
+}
+
+pub(crate) async fn wire_ui(
+    preset: Option<&dyn UiBackend>,
+    detached: bool,
+    opts: &EngineOpts,
+    target: WireUiTarget<'_>,
+    idle: bool,
+    ctx: &mut Context,
+) -> Result<(bool, Option<Box<dyn UiHandle>>), String> {
+    if is_child_agent_process(&ctx.trusted()) && opts.ui_port.is_none() {
+        return Ok((false, None));
+    }
+    let cfg_p = config_path(&ctx.trusted());
+    let cfg_enabled = is_ui_enabled(cfg_p.as_deref())?;
+    let effective_ui = opts.ui || cfg_enabled;
+    if !detached {
+        if let Some(backend) = preset {
+            let wire_opts = UiWireOpts {
+                ui: effective_ui,
+                ui_port: opts.ui_port,
+                store: opts.store.as_deref(),
+                store_socket: target.store_socket,
+                builtin_plugin_roots: target.builtin_plugin_roots,
+            };
+            return backend.wire(wire_opts, target.resolved_store, idle, ctx).await;
+        }
+    }
+    if !(effective_ui || opts.ui_port.is_some()) {
+        return Ok((false, None));
+    }
+    if !detached {
+        return Err("UI backend is not attached; attach a UiBackend via Agent::with_ui(...)".into());
+    }
+    let bin = std::env::current_exe()
+        .map_err(|e| format!("failed to resolve current executable for detached `imp ui`: {e}"))?;
+    let (resolved_store, canonical_store, store_socket) = resolve_ui_store_and_socket(
+        target.resolved_store.or(opts.store.as_deref()),
+        target.store_socket,
+        cfg_p.as_deref(),
+    )?;
+    let disc_path = resolve_ui_discovery_path(&resolved_store);
+    let _lock_file = acquire_ui_discovery_lock(&disc_path).await?;
+    if let Some(desc) = std::fs::read_to_string(&disc_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<UiPeerDescriptor>(&s).ok())
+    {
+        if ui_peer_matches_and_healthy(&desc, &canonical_store, opts.ui_port).await {
+            return Ok((false, None));
+        }
+    }
+    let _ = std::fs::remove_file(&disc_path);
+    spawn_and_wait_ui_peer(
+        &bin,
+        &resolved_store,
+        &canonical_store,
+        cfg_p.as_deref(),
+        store_socket.as_deref(),
+        &disc_path,
+        opts.ui_port,
+    )
+    .await?;
+    Ok((false, None))
+}

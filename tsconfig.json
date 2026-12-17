@@ -1,0 +1,23 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "paths": {
+      "@imp/*": ["./ui/sdk/*"]
+    },
+    "noEmit": true
+  },
+  "include": [
+    "ui/types/**/*.d.ts",
+    "ui/assets/**/*.ts",
+    "ui/components/**/*.ts",
+    "ui/core/**/*.ts",
+    "ui/sdk/**/*.ts",
+    "ui/widgets/**/*.ts",
+    "plugins/*/assets/**/*.ts"
+  ],
+  "exclude": [
+    "ui/assets/sw.ts",
+    "**/dist/**"
+  ]
+}

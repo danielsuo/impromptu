@@ -1,0 +1,110 @@
+name = "mcp"
+version = "0.1.0"
+rpc_version = 1
+description = "Stateless OSS-pure MCP stdio and Streamable-HTTP client plugin."
+cmd = ["impromptu-mcp"]
+handshake = true
+handshake_timeout_ms = 10000
+emits = [
+  "mcp.tools_changed",
+  "mcp.resources_changed",
+  "mcp.prompts_changed",
+  "mcp.resource_updated",
+  "mcp.notification",
+]
+lifecycle_emits = [
+  "mcp.tools_changed",
+  "mcp.resources_changed",
+  "mcp.prompts_changed",
+  "mcp.resource_updated",
+  "mcp.notification",
+]
+
+[capabilities]
+allow = ["tools", "events.emit"]
+emit_allow = [
+  "mcp.tools_changed",
+  "mcp.resources_changed",
+  "mcp.prompts_changed",
+  "mcp.resource_updated",
+  "mcp.notification",
+]
+allow_in_subagent = true
+
+[[tools]]
+name = "mcp_servers"
+description = "List configured MCP servers, connection status, discovered tools, and redacted errors."
+door = "read"
+
+[tools.parameters]
+type = "object"
+properties = {}
+
+[[tools]]
+name = "mcp_refresh"
+description = "Reconnect and refresh tools/list from one or all configured MCP servers."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+properties = { server = { type = "string", description = "Optional MCP server name; omit to refresh all enabled servers." } }
+
+[[tools]]
+name = "mcp_list_resources"
+description = "List resources exposed by a connected MCP server."
+door = "read"
+
+[tools.parameters]
+type = "object"
+required = ["server"]
+properties = { server = { type = "string", minLength = 1, description = "Configured MCP server name." }, cursor = { type = "string", description = "Optional pagination cursor." } }
+
+[[tools]]
+name = "mcp_read_resource"
+description = "Read a resource URI from a connected MCP server with automatic output-size guards."
+door = "read"
+
+[tools.parameters]
+type = "object"
+required = ["server", "uri"]
+properties = { server = { type = "string", minLength = 1, description = "Configured MCP server name." }, uri = { type = "string", minLength = 1, description = "MCP resource URI to read." } }
+
+[[tools]]
+name = "mcp_subscribe"
+description = "Subscribe to resource update notifications (resources/subscribe) for a URI on a connected MCP server."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+required = ["server", "uri"]
+properties = { server = { type = "string", minLength = 1, description = "Configured MCP server name." }, uri = { type = "string", minLength = 1, description = "MCP resource URI to subscribe to." } }
+
+[[tools]]
+name = "mcp_unsubscribe"
+description = "Unsubscribe from resource update notifications (resources/unsubscribe) for a URI on a connected MCP server."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+required = ["server", "uri"]
+properties = { server = { type = "string", minLength = 1, description = "Configured MCP server name." }, uri = { type = "string", minLength = 1, description = "MCP resource URI to unsubscribe from." } }
+
+[[tools]]
+name = "mcp_list_prompts"
+description = "List prompts exposed by a connected MCP server."
+door = "read"
+
+[tools.parameters]
+type = "object"
+required = ["server"]
+properties = { server = { type = "string", minLength = 1, description = "Configured MCP server name." }, cursor = { type = "string", description = "Optional pagination cursor." } }
+
+[[tools]]
+name = "mcp_get_prompt"
+description = "Fetch and render a named prompt from a connected MCP server."
+door = "read"
+
+[tools.parameters]
+type = "object"
+required = ["server", "name"]
+properties = { server = { type = "string", minLength = 1, description = "Configured MCP server name." }, name = { type = "string", minLength = 1, description = "Prompt name on the MCP server." }, arguments = { type = "object", description = "Optional prompt arguments map." } }

@@ -1,0 +1,1932 @@
+//! Out-of-process `core::rpc` client implementing [`StoreBackend`] over [`RpcPeer`].
+//!
+//! All [`RpcPeer`] I/O and `store/watch` streaming run on a dedicated `store-rpc-driver` thread
+//! so synchronous [`StoreBackend`] calls never panic or deadlock on `current_thread` Tokio
+//! runtimes.
+
+use crate::backend::{
+    validate_sibling_filename, CommitError, CommitOp, CommitResult, Handle, Precondition,
+    StoreBackend, StoreEvent, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult,
+};
+use crate::daemon::active_shared_socket_for_db;
+pub use crate::daemon::{
+    canonical_store_path_str, ensure_store_daemon, is_noop_target, open_store_path,
+    open_store_target, resolve_shared_store_lock_path, resolve_shared_store_pid_path,
+    resolve_shared_store_socket_path, resolve_ui_discovery_path, SharedStoreServer,
+    StorePeerEndpoint,
+};
+use crate::orm::{TableSchema, TableSpec};
+use crate::policy::{
+    generate_store_secret, mint_store_auth_token, read_admin_token_env,
+    read_admin_token_file, socket_admin_token_path, STORE_ADMIN_TOKEN_ENV, STORE_AUTH_TOKEN_ENV,
+};
+use crate::pubsub::{PublishHub, StoreSubscription};
+use crate::rpc::{
+    rpc_error_to_commit, StoreCloseParams, StoreCloseResult, StoreCommitParams,
+    StoreDropTableParams, StoreDropTableResult, StoreEnsureTableParams, StoreFileActionParams,
+    StoreOpenParams, StoreOpenResult, StoreOpenSiblingParams, StoreOpenSiblingResult,
+    StoreReadParams, StoreSimulateScratchParams, StoreTryReadTableParams, StoreTryReadTableResult,
+    StoreWatchEnded, StoreWatchParams, METHOD_STORE_CLOSE, METHOD_STORE_COMMIT,
+    METHOD_STORE_DROP_TABLE, METHOD_STORE_ENSURE_TABLE, METHOD_STORE_FILE_ACTION,
+    METHOD_STORE_OPEN, METHOD_STORE_OPEN_SIBLING, METHOD_STORE_READ, METHOD_STORE_SIMULATE_SCRATCH,
+    METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH, RPC_VERSION,
+};
+use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
+use crate::store::{Store, StoreOpener, StoreTarget};
+use crate::adapter::{
+    parse_store_uri_scheme, CoreStoreSection, StoreBackendKind, STORE_BACKEND_ENV_SCOPE,
+};
+use impromptu_host::config::{opt_trimmed, resolve_path};
+use impromptu_host::plugin::{
+    load_plugins_from_config, lookup_builtin_for_spec, lookup_builtin_plugin, policy_for_plugin,
+    resolve_bare_plugin_exe, BuiltinEntry, HelloParams, HelloReply, InprocLaunch, PluginSpec,
+    StoreOkResult, INPROC_DUPLEX_BUFFER_BYTES, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+};
+use impromptu_host::process::ChildProcessGroup;
+use impromptu_host::rpc::{RpcError, RpcPeer, RpcRegistry};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex, Weak};
+use std::time::Duration;
+use tokio::io::BufReader;
+use tokio::sync::{mpsc, RwLock};
+use tokio_util::sync::CancellationToken;
+
+pub const STORE_SOCKET_ENV: &str = "IMP_STORE_SOCKET";
+const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Alias for [`RpcStoreBackend`] emphasizing its role as the zero-backend wire client.
+pub type RpcStoreClient = RpcStoreBackend;
+
+enum DriverCmd {
+    Open {
+        params: StoreOpenParams,
+        hub: Arc<PublishHub>,
+        reply: std_mpsc::SyncSender<Result<(StoreOpenResult, CancellationToken), String>>,
+    },
+    OpenSibling {
+        store_id: String,
+        filename: String,
+        hub: Arc<PublishHub>,
+        reply: std_mpsc::SyncSender<Result<Option<(StoreOpenResult, CancellationToken)>, String>>,
+    },
+    Close {
+        store_id: String,
+        reply: std_mpsc::SyncSender<Result<(), String>>,
+    },
+    EnsureTable {
+        params: StoreEnsureTableParams,
+        reply: std_mpsc::SyncSender<Result<(), String>>,
+    },
+    Read {
+        params: StoreReadParams,
+        reply: std_mpsc::SyncSender<Result<StoreReadResult, String>>,
+    },
+    TryReadTable {
+        params: StoreTryReadTableParams,
+        reply: std_mpsc::SyncSender<Result<Option<StoreReadResult>, String>>,
+    },
+    Commit {
+        params: StoreCommitParams,
+        reply: std_mpsc::SyncSender<Result<CommitResult, CommitError>>,
+    },
+    SimulateScratch {
+        store_id: Option<String>,
+        known_tables: Vec<TableSpec>,
+        req: ScratchCommitRequest,
+        reply: std_mpsc::SyncSender<Result<ScratchCommitResponse, String>>,
+    },
+    FileAction {
+        params: StoreFileActionParams,
+        reply: std_mpsc::SyncSender<Result<StoreFileResult, String>>,
+    },
+    DropTable {
+        params: StoreDropTableParams,
+        reply: std_mpsc::SyncSender<Result<bool, String>>,
+    },
+    Shutdown,
+}
+
+struct DriverHandle {
+    tx: mpsc::UnboundedSender<DriverCmd>,
+    shutting_down: AtomicBool,
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl DriverHandle {
+    fn shutdown(&self) {
+        if !self.shutting_down.swap(true, Ordering::AcqRel) {
+            let _ = self.tx.send(DriverCmd::Shutdown);
+        }
+        if let Ok(mut guard) = self.join.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for DriverHandle {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// [`StoreBackend`] client talking to an out-of-process `store` `plugin.toml` server over
+/// `core::rpc`.
+pub struct RpcStoreBackend {
+    driver: Arc<DriverHandle>,
+    store_id: String,
+    backend_name: String,
+    path: Option<PathBuf>,
+    hub: Arc<PublishHub>,
+    watch_cancel: CancellationToken,
+    siblings: Mutex<HashMap<String, Arc<RpcStoreBackend>>>,
+}
+
+type PeerAuthEnv = (Vec<(String, String)>, Option<String>);
+
+impl RpcStoreBackend {
+    fn resolve_peer_auth_env(env: &[(&str, &str)]) -> Result<PeerAuthEnv, String> {
+        // Resolve authentication without ever placing secrets on argv:
+        // 1. Scoped `IMP_STORE_AUTH_TOKEN` from env (worker capability token).
+        // 2. Explicit `IMP_STORE_ADMIN_TOKEN` from `env` slice or process env.
+        // 3. Freshly generated per-peer 32-byte admin secret passed via `IMP_STORE_ADMIN_TOKEN`.
+        let scoped_tok = env
+            .iter()
+            .find(|(k, _)| *k == STORE_AUTH_TOKEN_ENV)
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var(STORE_AUTH_TOKEN_ENV)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let explicit_admin = env
+            .iter()
+            .find(|(k, _)| *k == STORE_ADMIN_TOKEN_ENV)
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| read_admin_token_env().map(hex::encode));
+        let (hello_token, injected_admin) = match (scoped_tok, explicit_admin) {
+            (Some(tok), admin) => (Some(tok), admin),
+            (None, Some(admin)) => (Some(admin.clone()), Some(admin)),
+            (None, None) => {
+                let fresh = hex::encode(generate_store_secret()?);
+                (Some(fresh.clone()), Some(fresh))
+            }
+        };
+        let mut owned_env: Vec<(String, String)> = env
+            .iter()
+            .filter(|(k, _)| *k != STORE_AUTH_TOKEN_ENV)
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        if let Some(admin) = injected_admin {
+            if !owned_env.iter().any(|(k, _)| k == STORE_ADMIN_TOKEN_ENV) {
+                owned_env.push((STORE_ADMIN_TOKEN_ENV.to_string(), admin));
+            }
+        }
+        Ok((owned_env, hello_token))
+    }
+
+    /// Spawns an out-of-process `store` plugin binary over stdio NDJSON (`ChildProcessGroup` via
+    /// `process_wrap`), performs `rpc/methods` + `plugin/hello` + `store/open`, and starts
+    /// `store/watch` streaming into [`PublishHub`].
+    pub fn connect_stdio(
+        program: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        open: StoreOpenParams,
+    ) -> Result<Self, String> {
+        let (owned_env, hello_token) = Self::resolve_peer_auth_env(env)?;
+        Self::connect_stdio_inner(program, args, owned_env, hello_token, open)
+    }
+
+    /// Spawns an out-of-process `store` plugin binary with an explicit `HelloParams.auth_token`
+    /// (or `None` to connect without presenting a token).
+    pub fn connect_stdio_with_token(
+        program: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        auth_token: Option<String>,
+        open: StoreOpenParams,
+    ) -> Result<Self, String> {
+        let owned_env: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        Self::connect_stdio_inner(program, args, owned_env, auth_token, open)
+    }
+
+    fn connect_stdio_inner(
+        program: &Path,
+        args: &[&str],
+        env: Vec<(String, String)>,
+        auth_token: Option<String>,
+        open: StoreOpenParams,
+    ) -> Result<Self, String> {
+        let program = program.to_path_buf();
+        let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let auth_fn: AuthTokenFn = Arc::new(move || auth_token.clone());
+        let driver = spawn_driver(
+            move |rt| {
+                let _guard = rt.enter();
+                let mut cmd = Command::new(&program);
+                cmd.args(&args)
+                    .env("IMP_DIE_WITH_PARENT", "1")
+                    .env_remove(STORE_AUTH_TOKEN_ENV)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::inherit());
+                for (k, v) in &env {
+                    cmd.env(k, v);
+                }
+                let mut group = ChildProcessGroup::spawn(cmd, true)
+                    .map_err(|e| format!("spawn store plugin '{}': {e}", program.display()))?;
+                let (stdin, stdout, _stderr) = group
+                    .take_tokio_pipes()
+                    .map_err(|e| format!("take store plugin pipes: {e}"))?;
+                let stdin = stdin.ok_or_else(|| "missing store plugin stdin".to_string())?;
+                let stdout = stdout.ok_or_else(|| "missing store plugin stdout".to_string())?;
+                let peer = RpcPeer::spawn(BufReader::new(stdout), stdin, RpcRegistry::new());
+                Ok((peer, Some(group)))
+            },
+            auth_fn,
+        )?;
+        Self::open_on_driver(driver, open)
+    }
+
+    /// Connects to a running `impromptu-store --listen <socket_path>` server over a Unix domain
+    /// socket with zero child process spawn, presenting `IMP_STORE_AUTH_TOKEN`,
+    /// `IMP_STORE_ADMIN_TOKEN`, or the `0600 <socket_path>.token` sidecar in `plugin/hello`, and
+    /// auto-reconnects if the peer daemon restarts.
+    #[cfg(unix)]
+    pub fn connect_unix(socket_path: &Path, open: StoreOpenParams) -> Result<Self, String> {
+        let tok_sock = socket_path.to_path_buf();
+        let auth_fn: AuthTokenFn = Arc::new(move || resolve_unix_client_auth_token(&tok_sock));
+        Self::connect_unix_with_resolver(socket_path, auth_fn, open)
+    }
+
+    /// Connects to a running Unix-socket store server with an explicit `HelloParams.auth_token`
+    /// (`None` connects unauthenticated without consulting env or `<socket_path>.token`).
+    #[cfg(unix)]
+    pub fn connect_unix_with_token(
+        socket_path: &Path,
+        auth_token: Option<String>,
+        open: StoreOpenParams,
+    ) -> Result<Self, String> {
+        let auth_fn: AuthTokenFn = Arc::new(move || auth_token.clone());
+        Self::connect_unix_with_resolver(socket_path, auth_fn, open)
+    }
+
+    #[cfg(unix)]
+    fn connect_unix_with_resolver(
+        socket_path: &Path,
+        auth_fn: AuthTokenFn,
+        open: StoreOpenParams,
+    ) -> Result<Self, String> {
+        let sock = socket_path.to_path_buf();
+        let make_peer: ReconnectFn = Arc::new(move || {
+            let s = sock.clone();
+            Box::pin(async move {
+                let stream = tokio::net::UnixStream::connect(&s)
+                    .await
+                    .map_err(|e| format!("connect store socket '{}': {e}", s.display()))?;
+                let (r, w) = tokio::io::split(stream);
+                Ok((
+                    RpcPeer::spawn(BufReader::new(r), w, RpcRegistry::new()),
+                    None,
+                ))
+            })
+        });
+        let init_fn = Arc::clone(&make_peer);
+        let driver = spawn_driver_async(move || init_fn(), Some(make_peer), auth_fn)?;
+        Self::open_on_driver(driver, open)
+    }
+
+    #[cfg(not(unix))]
+    pub fn connect_unix(_socket_path: &Path, _open: StoreOpenParams) -> Result<Self, String> {
+        Err("unix socket store client is only supported on unix platforms".into())
+    }
+
+    #[cfg(not(unix))]
+    pub fn connect_unix_with_token(
+        _socket_path: &Path,
+        _auth_token: Option<String>,
+        _open: StoreOpenParams,
+    ) -> Result<Self, String> {
+        Err("unix socket store client is only supported on unix platforms".into())
+    }
+
+    /// Connects in-process over a `tokio::io::duplex` pair to a caller-built [`RpcRegistry`].
+    pub fn connect_in_process_registry<F>(
+        build_registry: F,
+        open: StoreOpenParams,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce(CancellationToken) -> Result<RpcRegistry, String> + Send + 'static,
+    {
+        Self::connect_in_process_registry_with_token(build_registry, None, open)
+    }
+
+    /// Connects in-process over a `tokio::io::duplex` pair presenting `auth_token` in
+    /// `HelloParams.auth_token`.
+    pub fn connect_in_process_registry_with_token<F>(
+        build_registry: F,
+        auth_token: Option<String>,
+        open: StoreOpenParams,
+    ) -> Result<Self, String>
+    where
+        F: FnOnce(CancellationToken) -> Result<RpcRegistry, String> + Send + 'static,
+    {
+        let auth_fn: AuthTokenFn = Arc::new(move || auth_token.clone());
+        let driver = spawn_driver(
+            move |_rt| {
+                let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+                let (client_r, client_w) = tokio::io::split(client_io);
+                let (server_r, server_w) = tokio::io::split(server_io);
+                let shutdown = CancellationToken::new();
+                let reg = build_registry(shutdown.clone())?;
+                tokio::spawn(async move {
+                    let _ = RpcPeer::serve(BufReader::new(server_r), server_w, reg, Some(shutdown)).await;
+                });
+                Ok((
+                    RpcPeer::spawn(BufReader::new(client_r), client_w, RpcRegistry::new()),
+                    None,
+                ))
+            },
+            auth_fn,
+        )?;
+        Self::open_on_driver(driver, open)
+    }
+
+    /// Connects in-process over a `tokio::io::duplex` pair to a registered [`BuiltinEntry`]
+    /// store-backend factory, forwarding `env` (including a per-peer `IMP_STORE_ADMIN_TOKEN`
+    /// when none is configured) via `InprocLaunch.spec.env` without mutating process `std::env`.
+    pub fn connect_in_process_factory(
+        entry: BuiltinEntry,
+        mut spec: PluginSpec,
+        env: &[(&str, &str)],
+        open: StoreOpenParams,
+    ) -> Result<Self, String> {
+        let (owned_env, hello_token) = Self::resolve_peer_auth_env(env)?;
+        for (k, v) in owned_env {
+            spec.env.insert(k, v);
+        }
+        if spec.host.config_path.is_none() {
+            if let Some(cp) = spec
+                .env
+                .get("IMP_CONFIG_PATH")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                spec.host.config_path = Some(PathBuf::from(cp));
+            }
+        }
+        let auth_fn: AuthTokenFn = Arc::new(move || hello_token.clone());
+        let pname = entry.name.clone();
+        let factory = entry.factory;
+        let driver = spawn_driver(
+            move |_rt| {
+                let (client_io, server_io) = tokio::io::duplex(INPROC_DUPLEX_BUFFER_BYTES);
+                let (client_r, client_w) = tokio::io::split(client_io);
+                let (server_r, server_w) = tokio::io::split(server_io);
+                let launch = InprocLaunch {
+                    spec,
+                    agent_id: "store-client".to_string(),
+                };
+                tokio::spawn(async move {
+                    if let Err(e) = factory(launch, server_r, server_w).await {
+                        eprintln!("[plugin:{pname}] {e}");
+                    }
+                });
+                Ok((
+                    RpcPeer::spawn(BufReader::new(client_r), client_w, RpcRegistry::new()),
+                    None,
+                ))
+            },
+            auth_fn,
+        )?;
+        Self::open_on_driver(driver, open)
+    }
+
+    /// Opens an additional `store_id` on the same underlying store plugin process (e.g. for
+    /// multi-store UI mounts).
+    pub fn open_another(&self, open: StoreOpenParams) -> Result<Self, String> {
+        Self::open_on_driver(self.driver.clone(), open)
+    }
+
+    pub fn store_id(&self) -> &str {
+        &self.store_id
+    }
+
+    pub fn backend_name(&self) -> &str {
+        &self.backend_name
+    }
+
+    fn open_on_driver(driver: Arc<DriverHandle>, params: StoreOpenParams) -> Result<Self, String> {
+        let hub = Arc::new(PublishHub::default());
+        let (reply, rx) = std_mpsc::sync_channel(1);
+        driver
+            .tx
+            .send(DriverCmd::Open {
+                params,
+                hub: hub.clone(),
+                reply,
+            })
+            .map_err(|_| "store rpc driver closed".to_string())?;
+        let (opened, watch_cancel) = rx
+            .recv()
+            .map_err(|_| "store rpc driver dropped open reply".to_string())??;
+        Ok(Self {
+            driver,
+            store_id: opened.store_id,
+            backend_name: opened.backend,
+            path: opened.path.map(PathBuf::from),
+            hub,
+            watch_cancel,
+            siblings: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn roundtrip<T>(
+        &self,
+        build: impl FnOnce(std_mpsc::SyncSender<Result<T, String>>) -> DriverCmd,
+    ) -> Result<T, String> {
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        self.driver
+            .tx
+            .send(build(tx))
+            .map_err(|_| "store rpc driver closed".to_string())?;
+        rx.recv()
+            .map_err(|_| "store rpc driver dropped reply".to_string())?
+    }
+}
+
+/// [`StoreOpener`] that spawns and multiplexes out-of-process `store` (`impromptu-store`) and
+/// external store plugins (`[store].backend`) via `core::rpc` (`open_another`).
+#[derive(Debug, Default)]
+pub struct RpcStoreOpener {
+    cfg: CoreStoreSection,
+    cfg_path: Option<PathBuf>,
+    store_bin: Option<PathBuf>,
+    store_socket: Option<PathBuf>,
+    store_plugin_roots: Vec<PathBuf>,
+    plugin_bins: BTreeMap<String, PathBuf>,
+    drivers: Mutex<BTreeMap<String, Weak<DriverHandle>>>,
+}
+
+impl RpcStoreOpener {
+    pub fn from_core_config(cfg: CoreStoreSection) -> Self {
+        Self {
+            cfg,
+            ..Default::default()
+        }
+    }
+
+    pub fn from_config_path(cfg_path: Option<&Path>) -> Result<Self, String> {
+        let cfg = CoreStoreSection::load_from_path(cfg_path)?;
+        Ok(Self {
+            cfg,
+            cfg_path: cfg_path.map(Path::to_path_buf),
+            ..Default::default()
+        })
+    }
+
+    pub fn with_config_path(mut self, cfg_path: Option<&Path>) -> Self {
+        self.cfg_path = cfg_path.map(Path::to_path_buf);
+        self
+    }
+
+    pub fn with_store_bin(mut self, bin: impl Into<PathBuf>) -> Self {
+        self.store_bin = Some(bin.into());
+        self
+    }
+
+    pub fn with_store_socket(mut self, socket_path: impl Into<PathBuf>) -> Self {
+        self.store_socket = Some(socket_path.into());
+        self
+    }
+
+    pub fn with_store_plugin_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.store_plugin_roots = roots;
+        self
+    }
+
+    pub fn with_optional_store_socket(mut self, socket_path: Option<&Path>) -> Self {
+        self.store_socket = socket_path.map(Path::to_path_buf);
+        self
+    }
+
+    fn effective_store_socket(&self) -> Option<PathBuf> {
+        self.store_socket.clone().or_else(|| {
+            std::env::var(STORE_SOCKET_ENV)
+                .ok()
+                .and_then(|v| opt_trimmed(Some(&v)))
+                .map(PathBuf::from)
+        })
+    }
+
+    pub fn with_plugin_bin(mut self, plugin: impl Into<String>, bin: impl Into<PathBuf>) -> Self {
+        let key = plugin.into().trim().to_ascii_lowercase();
+        let short = key
+            .strip_suffix("_store")
+            .or_else(|| key.strip_suffix("-store"))
+            .unwrap_or(&key)
+            .to_string();
+        let path = bin.into();
+        self.plugin_bins.insert(short.clone(), path.clone());
+        self.plugin_bins.insert(key, path);
+        self
+    }
+
+    fn explicit_or_env_bin(&self, kind: &StoreBackendKind) -> Option<PathBuf> {
+        let pname = kind.plugin_name()?;
+        let short = pname
+            .strip_suffix("_store")
+            .or_else(|| pname.strip_suffix("-store"))
+            .unwrap_or(pname);
+        let explicit = match kind {
+            StoreBackendKind::Sqlite => self.store_bin.as_deref(),
+            StoreBackendKind::Plugin(_) => self
+                .plugin_bins
+                .get(pname)
+                .or_else(|| self.plugin_bins.get(short))
+                .map(PathBuf::as_path),
+            StoreBackendKind::Memory => None,
+        };
+        if let Some(p) = explicit {
+            return Some(p.to_path_buf());
+        }
+        let mut env_keys = Vec::new();
+        match kind {
+            StoreBackendKind::Sqlite => env_keys.push("IMP_STORE_BIN".to_string()),
+            StoreBackendKind::Plugin(_) => {
+                let up = short.to_ascii_uppercase().replace('-', "_");
+                env_keys.push(format!("IMP_{up}_STORE_BIN"));
+                env_keys.push(format!("IMP_{up}_BIN"));
+            }
+            StoreBackendKind::Memory => {}
+        }
+        for key in &env_keys {
+            if let Some(p) = std::env::var(key)
+                .ok()
+                .and_then(|v| opt_trimmed(Some(&v)))
+                .and_then(|v| resolve_path(&v))
+            {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn config_policy_cmd_override(&self, kind: &StoreBackendKind) -> Option<Vec<String>> {
+        let cp = self.cfg_path.as_deref().filter(|p| p.exists())?;
+        let pname = kind.plugin_name()?;
+        let short = pname
+            .strip_suffix("_store")
+            .or_else(|| pname.strip_suffix("-store"))
+            .unwrap_or(pname);
+        let full = format!("{short}_store");
+        for cand in [pname, short, full.as_str()] {
+            if let Ok(pol) = policy_for_plugin(Some(cp), cand) {
+                if let Some(cmd) = pol.cmd {
+                    let v = cmd.into_vec();
+                    if !v.is_empty() {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn config_plugin_spec(&self, kind: &StoreBackendKind) -> Option<PluginSpec> {
+        let cp = self.cfg_path.as_deref().filter(|p| p.exists())?;
+        let pname = kind.plugin_name()?;
+        let short = pname
+            .strip_suffix("_store")
+            .or_else(|| pname.strip_suffix("-store"))
+            .unwrap_or(pname);
+        let specs = load_plugins_from_config(Some(cp)).ok()?;
+        let is_sqlite = matches!(kind, StoreBackendKind::Sqlite);
+        specs
+            .iter()
+            .find(|s| {
+                !s.cmd.is_empty()
+                    && (s.name == pname || s.name == short || s.name == format!("{short}_store"))
+            })
+            .or_else(|| {
+                is_sqlite.then(|| {
+                    specs
+                        .iter()
+                        .find(|s| !s.cmd.is_empty() && s.contracts.contains_key("store"))
+                })?
+            })
+            .cloned()
+    }
+
+    /// Returns `true` when the caller, environment, or config explicitly overrides `kind` to a
+    /// non-default external command.
+    pub(crate) fn has_explicit_plugin_cmd(&self, kind: &StoreBackendKind) -> bool {
+        if self.explicit_or_env_bin(kind).is_some()
+            || self.config_policy_cmd_override(kind).is_some()
+        {
+            return true;
+        }
+        if let Some(spec) = self.config_plugin_spec(kind) {
+            if spec.cmd_overridden {
+                return true;
+            }
+            if let Some(bin_name) = kind.binary_name() {
+                let prog = spec.cmd.first().map(String::as_str).unwrap_or("");
+                if prog != bin_name || spec.cmd.len() > 1 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Resolves a registered in-process [`BuiltinEntry`] for `kind` unless overridden to an
+    /// external binary via builder, env, or config.
+    pub(crate) fn resolve_inproc_builtin(
+        &self,
+        kind: &StoreBackendKind,
+    ) -> Option<(BuiltinEntry, PluginSpec)> {
+        let pname = kind.plugin_name()?;
+        let bin_name = kind.binary_name()?;
+        if self.explicit_or_env_bin(kind).is_some()
+            || self.config_policy_cmd_override(kind).is_some()
+        {
+            return None;
+        }
+        if let Some(spec) = self.config_plugin_spec(kind) {
+            let entry = lookup_builtin_for_spec(&spec)?;
+            return Some((entry, spec));
+        }
+        let short = pname
+            .strip_suffix("_store")
+            .or_else(|| pname.strip_suffix("-store"))
+            .unwrap_or(pname);
+        let entry = lookup_builtin_plugin(pname)
+            .or_else(|| lookup_builtin_plugin(short))
+            .or_else(|| lookup_builtin_plugin(&format!("{short}_store")))?;
+        let spec = PluginSpec {
+            name: entry.name.clone(),
+            cmd: vec![bin_name],
+            ..Default::default()
+        };
+        Some((entry, spec))
+    }
+
+    pub(crate) fn resolve_plugin_cmd(&self, kind: &StoreBackendKind) -> Option<(PathBuf, Vec<String>)> {
+        let bin_name = kind.binary_name()?;
+        if let Some(p) = self.explicit_or_env_bin(kind) {
+            return Some((p, Vec::new()));
+        }
+        if let Some(override_cmd) = self.config_policy_cmd_override(kind) {
+            let prog = &override_cmd[0];
+            let args = override_cmd[1..].to_vec();
+            let resolved = if Path::new(prog).is_absolute()
+                || prog.contains('/')
+                || prog.contains('\\')
+            {
+                PathBuf::from(prog)
+            } else {
+                resolve_bare_plugin_exe(prog).unwrap_or_else(|| PathBuf::from(prog))
+            };
+            return Some((resolved, args));
+        }
+        if let Some(spec) = self.config_plugin_spec(kind) {
+            let prog = &spec.cmd[0];
+            let args = spec.cmd[1..].to_vec();
+            let resolved = if Path::new(prog).is_absolute() {
+                PathBuf::from(prog)
+            } else if prog.contains('/') || prog.contains('\\') {
+                spec.root_dir.join(prog)
+            } else if let Some(found) = resolve_bare_plugin_exe(prog) {
+                found
+            } else {
+                PathBuf::from(prog)
+            };
+            return Some((resolved, args));
+        }
+        let cargo_key = format!("CARGO_BIN_EXE_{bin_name}");
+        if let Some(p) = std::env::var_os(&cargo_key)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+        {
+            return Some((p, Vec::new()));
+        }
+        Some((
+            resolve_bare_plugin_exe(&bin_name).unwrap_or_else(|| PathBuf::from(&bin_name)),
+            Vec::new(),
+        ))
+    }
+
+    pub fn open_with_params(
+        &self,
+        target: &StoreTarget,
+        scope: Option<&str>,
+        poll_ms: Option<u64>,
+    ) -> Result<Store, String> {
+        let (kind, open_params) = match target {
+            StoreTarget::Memory => (
+                StoreBackendKind::Sqlite,
+                StoreOpenParams {
+                    target: "memory".into(),
+                    ..Default::default()
+                },
+            ),
+            StoreTarget::Sqlite(p) if is_noop_target(&p.to_string_lossy()) => {
+                return Ok(Store::noop());
+            }
+            StoreTarget::Sqlite(p) => (
+                StoreBackendKind::Sqlite,
+                StoreOpenParams {
+                    target: p.to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+            ),
+            StoreTarget::Uri(u) => {
+                let (scheme, _) = parse_store_uri_scheme(u)
+                    .ok_or_else(|| format!("unsupported store URI target '{u}'"))?;
+                let scheme_low = scheme.to_ascii_lowercase();
+                if scheme_low == "memory" {
+                    (
+                        StoreBackendKind::Sqlite,
+                        StoreOpenParams {
+                            target: "memory".into(),
+                            ..Default::default()
+                        },
+                    )
+                } else if scheme_low == "noop" {
+                    return Ok(Store::noop());
+                } else {
+                    let kind = match self.cfg.resolve_backend() {
+                        Ok(StoreBackendKind::Plugin(pname)) => {
+                            let p_scheme = pname
+                                .strip_suffix("_store")
+                                .or_else(|| pname.strip_suffix("-store"))
+                                .unwrap_or(&pname)
+                                .to_ascii_lowercase();
+                            if p_scheme == scheme_low {
+                                StoreBackendKind::Plugin(pname)
+                            } else {
+                                StoreBackendKind::Plugin(scheme_low)
+                            }
+                        }
+                        _ => StoreBackendKind::Plugin(scheme_low),
+                    };
+                    let sec = self.cfg.plugin_section(scheme);
+                    let eff_scope = scope
+                        .and_then(|s| opt_trimmed(Some(s)))
+                        .or_else(|| sec.as_ref().and_then(|s| opt_trimmed(s.scope.as_deref())))
+                        .or_else(|| {
+                            let up = scheme.to_ascii_uppercase().replace('-', "_");
+                            std::env::var(format!("IMP_{up}_SCOPE"))
+                                .ok()
+                                .and_then(|v| opt_trimmed(Some(&v)))
+                        })
+                        .or_else(|| {
+                            std::env::var(STORE_BACKEND_ENV_SCOPE)
+                                .ok()
+                                .and_then(|v| opt_trimmed(Some(&v)))
+                        });
+                    let eff_poll = poll_ms.or_else(|| sec.as_ref().and_then(|s| s.poll_ms));
+                    (
+                        kind,
+                        StoreOpenParams {
+                            target: u.clone(),
+                            scope: eff_scope,
+                            poll_ms: eff_poll,
+                            ..Default::default()
+                        },
+                    )
+                }
+            }
+        };
+        let shared_sock = matches!(kind, StoreBackendKind::Sqlite)
+            .then(|| {
+                self.effective_store_socket().or_else(|| match target {
+                    StoreTarget::Sqlite(p) => active_shared_socket_for_db(p),
+                    _ => None,
+                })
+            })
+            .flatten();
+        let key = match &shared_sock {
+            Some(sock) => format!("unix:{}", sock.display()),
+            None => kind.plugin_name().unwrap_or("store").to_string(),
+        };
+        let mut guard = self
+            .drivers
+            .lock()
+            .map_err(|_| "store opener mutex poisoned".to_string())?;
+        if let Some(driver) = guard.get(&key).and_then(Weak::upgrade) {
+            let be = RpcStoreBackend::open_on_driver(driver, open_params)?;
+            return Ok(Store::from_backend(Arc::new(be)));
+        }
+        let be = match shared_sock {
+            Some(sock) => RpcStoreBackend::connect_unix(&sock, open_params)?,
+            None => {
+                let mut child_env: Vec<(String, String)> = Vec::new();
+                if let Some(cp) = self.cfg_path.as_deref().filter(|p| p.is_file()) {
+                    child_env.push((
+                        "IMP_CONFIG_PATH".to_string(),
+                        cp.to_string_lossy().into_owned(),
+                    ));
+                }
+                if !self.store_plugin_roots.is_empty() {
+                    if let Ok(joined) = std::env::join_paths(&self.store_plugin_roots) {
+                        child_env.push((
+                            "IMP_STORE_PLUGIN_ROOTS".to_string(),
+                            joined.to_string_lossy().into_owned(),
+                        ));
+                    }
+                }
+                let env_refs: Vec<(&str, &str)> = child_env
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                if let Some((entry, spec)) = self.resolve_inproc_builtin(&kind) {
+                    RpcStoreBackend::connect_in_process_factory(entry, spec, &env_refs, open_params)?
+                } else {
+                    let (program, args) = self.resolve_plugin_cmd(&kind).ok_or_else(|| {
+                        format!("no binary configured for store backend '{}'", kind.as_str())
+                    })?;
+                    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                    RpcStoreBackend::connect_stdio(&program, &arg_refs, &env_refs, open_params)?
+                }
+            }
+        };
+        guard.insert(key, Arc::downgrade(&be.driver));
+        Ok(Store::from_backend(Arc::new(be)))
+    }
+
+    /// Executes an empty `*scratch*` simulation over `store/simulate_scratch` (`store_id: None`).
+    pub fn simulate_scratch_empty(
+        &self,
+        known_tables: &[TableSpec],
+        req: &ScratchCommitRequest,
+    ) -> Result<ScratchCommitResponse, String> {
+        let store = self.open(&StoreTarget::Memory)?;
+        store.simulate_scratch_empty(known_tables, req)
+    }
+}
+
+impl StoreOpener for RpcStoreOpener {
+    fn open(&self, target: &StoreTarget) -> Result<Store, String> {
+        self.open_with_params(target, None, None)
+    }
+}
+
+impl Drop for RpcStoreBackend {
+    fn drop(&mut self) {
+        self.watch_cancel.cancel();
+        if Arc::strong_count(&self.driver) > 1 && !self.driver.shutting_down.load(Ordering::Acquire)
+        {
+            let (reply, rx) = std_mpsc::sync_channel(1);
+            if self
+                .driver
+                .tx
+                .send(DriverCmd::Close {
+                    store_id: self.store_id.clone(),
+                    reply,
+                })
+                .is_ok()
+            {
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
+    }
+}
+
+impl StoreBackend for RpcStoreBackend {
+    fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+        self.ensure_table_spec(&TableSpec::from(schema))
+    }
+
+    fn ensure_table_spec(&self, spec: &TableSpec) -> Result<(), String> {
+        spec.validate()?;
+        let params = StoreEnsureTableParams {
+            store_id: self.store_id.clone(),
+            spec: spec.clone(),
+        };
+        self.roundtrip(|reply| DriverCmd::EnsureTable { params, reply })
+    }
+
+    fn isolate_edge_kind(&self, kind: &str) {
+        self.hub.isolate_edge_kind(kind);
+    }
+
+    fn isolated_edge_kinds(&self) -> Vec<String> {
+        self.hub.isolated_edge_kinds()
+    }
+
+    fn commit(
+        &self,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+    ) -> Result<CommitResult, CommitError> {
+        let params = StoreCommitParams {
+            store_id: self.store_id.clone(),
+            preconditions: preconditions.to_vec(),
+            ops: ops.to_vec(),
+            caller: None,
+            delegated_tags: Vec::new(),
+            isolated_edge_kinds: self.hub.isolated_edge_kinds(),
+        };
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        self.driver
+            .tx
+            .send(DriverCmd::Commit { params, reply: tx })
+            .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
+        rx.recv()
+            .map_err(|_| CommitError::Backend("store rpc driver dropped reply".into()))?
+    }
+
+    fn commit_as_caller(
+        &self,
+        caller: &str,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+        delegated_tags: &[String],
+    ) -> Result<CommitResult, CommitError> {
+        let params = StoreCommitParams {
+            store_id: self.store_id.clone(),
+            preconditions: preconditions.to_vec(),
+            ops: ops.to_vec(),
+            caller: Some(caller.to_string()),
+            delegated_tags: delegated_tags.to_vec(),
+            isolated_edge_kinds: self.hub.isolated_edge_kinds(),
+        };
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        self.driver
+            .tx
+            .send(DriverCmd::Commit { params, reply: tx })
+            .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
+        rx.recv()
+            .map_err(|_| CommitError::Backend("store rpc driver dropped reply".into()))?
+    }
+
+    fn is_remote_rpc(&self) -> bool {
+        true
+    }
+
+    fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+        let params = StoreReadParams {
+            store_id: self.store_id.clone(),
+            req,
+        };
+        self.roundtrip(|reply| DriverCmd::Read { params, reply })
+    }
+
+    fn try_read_table_spec(
+        &self,
+        spec: &TableSpec,
+        req: StoreRead,
+    ) -> Result<Option<StoreReadResult>, String> {
+        spec.validate()?;
+        let params = StoreTryReadTableParams {
+            store_id: self.store_id.clone(),
+            spec: spec.clone(),
+            req,
+        };
+        self.roundtrip(|reply| DriverCmd::TryReadTable { params, reply })
+    }
+
+    fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+        self.hub.subscribe(handles, false)
+    }
+
+    fn subscribe_all(&self) -> StoreSubscription {
+        self.hub.subscribe(&[], true)
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn simulate_scratch(
+        &self,
+        known_tables: &[TableSpec],
+        req: &ScratchCommitRequest,
+    ) -> Result<ScratchCommitResponse, String> {
+        let store_id = Some(self.store_id.clone());
+        let known_tables = known_tables.to_vec();
+        let req = req.clone();
+        self.roundtrip(|reply| DriverCmd::SimulateScratch {
+            store_id,
+            known_tables,
+            req,
+            reply,
+        })
+    }
+
+    fn simulate_scratch_empty(
+        &self,
+        known_tables: &[TableSpec],
+        req: &ScratchCommitRequest,
+    ) -> Result<ScratchCommitResponse, String> {
+        let known_tables = known_tables.to_vec();
+        let req = req.clone();
+        self.roundtrip(|reply| DriverCmd::SimulateScratch {
+            store_id: None,
+            known_tables,
+            req,
+            reply,
+        })
+    }
+
+    fn file_action(&self, path: &str, action: StoreFileAction) -> Result<StoreFileResult, String> {
+        let rel = crate::backend::validate_store_relative_path(path)?;
+        let params = StoreFileActionParams {
+            store_id: self.store_id.clone(),
+            path: rel,
+            action,
+        };
+        self.roundtrip(|reply| DriverCmd::FileAction { params, reply })
+    }
+
+    fn open_sibling(&self, filename: &str) -> Result<Option<Arc<dyn StoreBackend>>, String> {
+        let primary_base =
+            self.path.as_deref().and_then(|p| p.file_name()).and_then(|s| s.to_str());
+        let clean = validate_sibling_filename(filename, primary_base)?;
+        {
+            let guard = self
+                .siblings
+                .lock()
+                .map_err(|_| "rpc store siblings lock poisoned".to_string())?;
+            if let Some(cached) = guard.get(&clean) {
+                return Ok(Some(Arc::clone(cached) as Arc<dyn StoreBackend>));
+            }
+            if guard.len() >= crate::backend::MAX_SIBLING_STORES {
+                return Err(format!(
+                    "sibling store limit ({}) exceeded; cannot open '{clean}'",
+                    crate::backend::MAX_SIBLING_STORES
+                ));
+            }
+        }
+        let hub = Arc::new(PublishHub::default());
+        let fname = clean.clone();
+        let hub_w = Arc::clone(&hub);
+        let opened = self.roundtrip(|reply| DriverCmd::OpenSibling {
+            store_id: self.store_id.clone(),
+            filename: fname,
+            hub: hub_w,
+            reply,
+        })?;
+        let Some((res, watch_cancel)) = opened else {
+            return Ok(None);
+        };
+        let sib = Arc::new(Self {
+            driver: Arc::clone(&self.driver),
+            store_id: res.store_id,
+            backend_name: res.backend,
+            path: res.path.map(PathBuf::from),
+            hub,
+            watch_cancel,
+            siblings: Mutex::new(HashMap::new()),
+        });
+        let mut guard = self
+            .siblings
+            .lock()
+            .map_err(|_| "rpc store siblings lock poisoned".to_string())?;
+        if let Some(existing) = guard.get(&clean) {
+            return Ok(Some(Arc::clone(existing) as Arc<dyn StoreBackend>));
+        }
+        if guard.len() >= crate::backend::MAX_SIBLING_STORES {
+            return Err(format!(
+                "sibling store limit ({}) exceeded; cannot open '{clean}'",
+                crate::backend::MAX_SIBLING_STORES
+            ));
+        }
+        let entry = guard.entry(clean).or_insert(sib);
+        Ok(Some(Arc::clone(entry) as Arc<dyn StoreBackend>))
+    }
+
+    fn drop_table(&self, table: &str) -> Result<bool, String> {
+        let clean = crate::backend::validate_droppable_table(table)?;
+        let params = StoreDropTableParams {
+            store_id: self.store_id.clone(),
+            table: clean,
+        };
+        self.roundtrip(|reply| DriverCmd::DropTable { params, reply })
+    }
+}
+
+type DriverInitFuture =
+    Pin<Box<dyn Future<Output = Result<(RpcPeer, Option<ChildProcessGroup>), String>> + Send>>;
+
+type ReconnectFn = Arc<dyn Fn() -> DriverInitFuture + Send + Sync>;
+type AuthTokenFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// Resolves the `HelloParams.auth_token` for a Unix-socket client connection:
+/// `IMP_STORE_AUTH_TOKEN` (scoped principal) -> `IMP_STORE_ADMIN_TOKEN` -> `0600 <socket>.token`.
+pub fn resolve_unix_client_auth_token(socket_path: &Path) -> Option<String> {
+    if let Ok(tok) = std::env::var(STORE_AUTH_TOKEN_ENV) {
+        let t = tok.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Some(sec) = read_admin_token_env() {
+        return Some(hex::encode(sec));
+    }
+    read_admin_token_file(&socket_admin_token_path(socket_path)).map(hex::encode)
+}
+
+/// Mints a principal-scoped `IMP_STORE_AUTH_TOKEN` (`"<principal>.<hex_hmac>"`) for a spawned
+/// child actor connecting to `socket_path`, using `IMP_STORE_ADMIN_TOKEN` or `0600 <socket>.token`.
+/// Returns `None` if the current process does not hold the admin secret (e.g. already a scoped
+/// worker).
+pub fn mint_principal_token_for_socket(
+    socket_path: Option<&Path>,
+    scope: Option<&str>,
+    principal: &str,
+) -> Option<String> {
+    let secret = read_admin_token_env().or_else(|| {
+        socket_path.and_then(|s| read_admin_token_file(&socket_admin_token_path(s)))
+    })?;
+    let eff_scope = scope.map(str::to_string).or_else(|| {
+        std::env::var(crate::rpc_server::STORE_AUTH_SCOPE_ENV)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    mint_store_auth_token(&secret, eff_scope.as_deref(), principal).ok()
+}
+
+fn spawn_driver<F>(init: F, auth_fn: AuthTokenFn) -> Result<Arc<DriverHandle>, String>
+where
+    F: FnOnce(&tokio::runtime::Handle) -> Result<(RpcPeer, Option<ChildProcessGroup>), String>
+        + Send
+        + 'static,
+{
+    spawn_driver_async(
+        move || {
+            let res = init(&tokio::runtime::Handle::current());
+            Box::pin(async move { res })
+        },
+        None,
+        auth_fn,
+    )
+}
+
+fn spawn_driver_async<F>(
+    init: F,
+    reconnect: Option<ReconnectFn>,
+    auth_fn: AuthTokenFn,
+) -> Result<Arc<DriverHandle>, String>
+where
+    F: FnOnce() -> DriverInitFuture + Send + 'static,
+{
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), String>>(1);
+    let join = std::thread::Builder::new()
+        .name("store-rpc-driver".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("build store rpc runtime: {e}")));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let (peer, group) = match init().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                if let Err(e) = handshake_peer(&peer, (auth_fn)()).await {
+                    let _ = ready_tx.send(Err(e));
+                    drop(peer);
+                    drop(group);
+                    return;
+                }
+                let _ = ready_tx.send(Ok(()));
+                driver_loop(peer, group, reconnect, auth_fn, rx).await;
+            });
+        })
+        .map_err(|e| format!("spawn store rpc driver thread: {e}"))?;
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(Arc::new(DriverHandle {
+            tx,
+            shutting_down: AtomicBool::new(false),
+            join: Mutex::new(Some(join)),
+        })),
+        Ok(Err(e)) => {
+            let _ = join.join();
+            Err(e)
+        }
+        Err(_) => {
+            let _ = join.join();
+            Err("store rpc driver exited before handshake".into())
+        }
+    }
+}
+
+async fn handshake_peer(peer: &RpcPeer, auth_token: Option<String>) -> Result<(), String> {
+    peer.discover_remote(DEFAULT_HANDSHAKE_TIMEOUT)
+        .await
+        .map_err(|e| format!("store plugin rpc/methods failed: {e}"))?;
+    let hello: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: RPC_VERSION,
+                agent_id: "impromptu-store-client".into(),
+                auth_token,
+                ..Default::default()
+            },
+            Some(DEFAULT_HANDSHAKE_TIMEOUT),
+            None,
+        )
+        .await
+        .map_err(|e| format!("store plugin hello failed: {e}"))?;
+    if hello.rpc_version != RPC_VERSION {
+        return Err(format!(
+            "store plugin rpc_version mismatch: got {}, expected {RPC_VERSION}",
+            hello.rpc_version
+        ));
+    }
+    if !hello.methods.is_empty() {
+        let advertised: HashSet<&str> = hello.methods.iter().map(|m| m.method.as_str()).collect();
+        for req in [
+            METHOD_STORE_OPEN,
+            METHOD_STORE_READ,
+            METHOD_STORE_COMMIT,
+            METHOD_STORE_WATCH,
+        ] {
+            if !advertised.contains(req) {
+                return Err(format!(
+                    "store plugin '{}' missing required method '{req}' in HelloReply.methods",
+                    hello.name.as_deref().unwrap_or("unknown")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn call_store<In: Serialize, Out: DeserializeOwned>(
+    peer: &RpcPeer,
+    method: &str,
+    params: &In,
+) -> Result<Out, RpcError> {
+    peer.call_typed(method, params, Some(DEFAULT_RPC_TIMEOUT), None)
+        .await
+}
+
+struct TrackedStore {
+    params: StoreOpenParams,
+    sibling_of: Option<(String, String)>,
+    remote_store_id: String,
+    hub: Arc<PublishHub>,
+    last_seq: Arc<AtomicU64>,
+    watch_cancel: CancellationToken,
+    table_specs: Vec<TableSpec>,
+}
+
+struct DriverConn {
+    peer: RwLock<(u64, RpcPeer)>,
+    stores: tokio::sync::Mutex<HashMap<String, TrackedStore>>,
+    reconnect_lock: tokio::sync::Mutex<()>,
+    reconnect: Option<ReconnectFn>,
+    auth_fn: AuthTokenFn,
+    stop: CancellationToken,
+}
+
+struct WatchTaskArgs {
+    peer: RpcPeer,
+    remote_store_id: String,
+    since_seq: Option<u64>,
+    poll_ms: Option<u64>,
+    hub: Arc<PublishHub>,
+    last_seq: Arc<AtomicU64>,
+    cancel: CancellationToken,
+    reconnectable: bool,
+}
+
+fn spawn_watch_task(args: WatchTaskArgs) {
+    let WatchTaskArgs {
+        peer,
+        remote_store_id,
+        since_seq,
+        poll_ms,
+        hub,
+        last_seq,
+        cancel,
+        reconnectable,
+    } = args;
+    tokio::spawn(async move {
+        let wp = StoreWatchParams {
+            store_id: remote_store_id,
+            handles: None,
+            since_seq,
+            poll_ms,
+        };
+        let hub_ev = Arc::clone(&hub);
+        let last_seq_ev = Arc::clone(&last_seq);
+        let _ = peer
+            .stream_typed::<StoreWatchParams, StoreEvent, StoreWatchEnded, _>(
+                METHOD_STORE_WATCH,
+                &wp,
+                None,
+                Some(cancel.clone()),
+                move |ev| {
+                    last_seq_ev.fetch_max(ev.seq, Ordering::AcqRel);
+                    hub_ev.notify_events(ev.seq, &[ev]);
+                    Ok(())
+                },
+            )
+            .await;
+        if !reconnectable {
+            hub.close();
+        }
+    });
+}
+
+async fn open_with_watch(
+    peer: &RpcPeer,
+    params: StoreOpenParams,
+    hub: Arc<PublishHub>,
+    last_seq: Arc<AtomicU64>,
+    reconnectable: bool,
+) -> Result<(StoreOpenResult, CancellationToken), String> {
+    let poll_ms = params.poll_ms;
+    let opened: StoreOpenResult = call_store(peer, METHOD_STORE_OPEN, &params)
+        .await
+        .map_err(|e| e.message)?;
+    for k in &opened.isolated_edge_kinds {
+        hub.isolate_edge_kind(k);
+    }
+    last_seq.fetch_max(opened.head_seq, Ordering::AcqRel);
+    let cancel = CancellationToken::new();
+    spawn_watch_task(WatchTaskArgs {
+        peer: peer.clone(),
+        remote_store_id: opened.store_id.clone(),
+        since_seq: Some(opened.head_seq),
+        poll_ms,
+        hub,
+        last_seq,
+        cancel: cancel.clone(),
+        reconnectable,
+    });
+    // Let the current_thread driver poll the spawned watch task so `store/watch` hits the wire
+    // before the `HeadSeq` barrier.
+    tokio::task::yield_now().await;
+    // Ensure the server-side stream registration runs before open returns.
+    let _: StoreReadResult = call_store(
+        peer,
+        METHOD_STORE_READ,
+        &StoreReadParams {
+            store_id: opened.store_id.clone(),
+            req: StoreRead::HeadSeq,
+        },
+    )
+    .await
+    .map_err(|e| e.message)?;
+    Ok((opened, cancel))
+}
+
+impl DriverConn {
+    async fn snapshot_peer(&self) -> (u64, RpcPeer) {
+        let g = self.peer.read().await;
+        (g.0, g.1.clone())
+    }
+
+    async fn resolve_remote_store_id(&self, logical_id: &str) -> String {
+        let g = self.stores.lock().await;
+        g.get(logical_id)
+            .map(|s| s.remote_store_id.clone())
+            .unwrap_or_else(|| logical_id.to_string())
+    }
+
+    async fn reconnect_from(&self, seen_epoch: u64) -> Result<(), String> {
+        let Some(ref reconnect_fn) = self.reconnect else {
+            return Err("store peer disconnected".into());
+        };
+        let _guard = self.reconnect_lock.lock().await;
+        if self.stop.is_cancelled() {
+            return Err("store driver shutting down".into());
+        }
+        {
+            let cur = self.peer.read().await;
+            if cur.0 != seen_epoch && !cur.1.is_closed() {
+                return Ok(());
+            }
+        }
+        let mut last_err = String::from("store reconnect failed");
+        for attempt in 0..10u32 {
+            if self.stop.is_cancelled() {
+                return Err("store driver shutting down".into());
+            }
+            match reconnect_fn().await {
+                Ok((new_peer, _)) => match handshake_peer(&new_peer, (self.auth_fn)()).await {
+                    Ok(()) => {
+                        let mut stores = self.stores.lock().await;
+                        let mut reopen_ok = true;
+                        // Reopen primary stores first, then sibling stores (which reference primary remote IDs).
+                        let mut ordered_keys: Vec<String> = stores.keys().cloned().collect();
+                        ordered_keys.sort_by_key(|k| {
+                            if stores.get(k).and_then(|t| t.sibling_of.as_ref()).is_some() { 1 } else { 0 }
+                        });
+                        for k in ordered_keys {
+                            let Some(mut tracked) = stores.remove(&k) else { continue; };
+                            tracked.watch_cancel.cancel();
+                            let reopen_res: Result<Option<StoreOpenResult>, RpcError> =
+                                if let Some((ref primary_lid, ref fname)) = tracked.sibling_of {
+                                    let primary_rid = stores
+                                        .get(primary_lid)
+                                        .map(|p| p.remote_store_id.clone())
+                                        .unwrap_or_else(|| primary_lid.clone());
+                                    call_store::<_, StoreOpenSiblingResult>(
+                                        &new_peer,
+                                        METHOD_STORE_OPEN_SIBLING,
+                                        &StoreOpenSiblingParams {
+                                            store_id: primary_rid,
+                                            filename: fname.clone(),
+                                        },
+                                    )
+                                    .await
+                                    .map(|r| r.opened)
+                                } else {
+                                    call_store::<_, StoreOpenResult>(
+                                        &new_peer,
+                                        METHOD_STORE_OPEN,
+                                        &tracked.params,
+                                    )
+                                    .await
+                                    .map(Some)
+                                };
+                            match reopen_res {
+                                Ok(Some(reopened)) => {
+                                    for kind in &reopened.isolated_edge_kinds {
+                                        tracked.hub.isolate_edge_kind(kind);
+                                    }
+                                    tracked.remote_store_id = reopened.store_id.clone();
+                                    for spec in &tracked.table_specs {
+                                        let _ = call_store::<_, StoreOkResult>(
+                                            &new_peer,
+                                            METHOD_STORE_ENSURE_TABLE,
+                                            &StoreEnsureTableParams {
+                                                store_id: tracked.remote_store_id.clone(),
+                                                spec: spec.clone(),
+                                            },
+                                        )
+                                        .await;
+                                    }
+                                    let new_cancel = CancellationToken::new();
+                                    let since = Some(tracked.last_seq.load(Ordering::Acquire));
+                                    spawn_watch_task(WatchTaskArgs {
+                                        peer: new_peer.clone(),
+                                        remote_store_id: tracked.remote_store_id.clone(),
+                                        since_seq: since,
+                                        poll_ms: tracked.params.poll_ms,
+                                        hub: Arc::clone(&tracked.hub),
+                                        last_seq: Arc::clone(&tracked.last_seq),
+                                        cancel: new_cancel.clone(),
+                                        reconnectable: true,
+                                    });
+                                    tracked.watch_cancel = new_cancel;
+                                    stores.insert(k, tracked);
+                                }
+                                Ok(None) => {
+                                    stores.insert(k, tracked);
+                                }
+                                Err(e) => {
+                                    stores.insert(k, tracked);
+                                    last_err = e.message;
+                                    reopen_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if reopen_ok {
+                            let mut w = self.peer.write().await;
+                            w.0 = w.0.saturating_add(1);
+                            w.1 = new_peer;
+                            return Ok(());
+                        }
+                    }
+                    Err(e) => last_err = e,
+                },
+                Err(e) => last_err = e,
+            }
+            let delay_ms = 30 + u64::from(attempt) * 10;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        Err(last_err)
+    }
+}
+
+async fn call_store_with_reconnect<P, R>(
+    conn: &DriverConn,
+    logical_store_id: &str,
+    method: &str,
+    build_params: impl Fn(&str) -> P,
+) -> Result<R, RpcError>
+where
+    P: serde::Serialize + Send + Sync,
+    R: serde::de::DeserializeOwned + Send,
+{
+    let (epoch, peer) = conn.snapshot_peer().await;
+    let remote_id = conn.resolve_remote_store_id(logical_store_id).await;
+    let res = call_store(&peer, method, &build_params(&remote_id)).await;
+    match res {
+        Ok(v) => Ok(v),
+        Err(e) if (peer.is_closed() || conn.snapshot_peer().await.1.is_closed()) && conn.reconnect.is_some() => {
+            if conn.reconnect_from(epoch).await.is_ok() {
+                let (_, new_peer) = conn.snapshot_peer().await;
+                let new_remote_id = conn.resolve_remote_store_id(logical_store_id).await;
+                call_store(&new_peer, method, &build_params(&new_remote_id)).await
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn call_peer_with_reconnect<P, R>(
+    conn: &DriverConn,
+    method: &str,
+    params: &P,
+) -> Result<R, RpcError>
+where
+    P: serde::Serialize + Send + Sync,
+    R: serde::de::DeserializeOwned + Send,
+{
+    let (epoch, peer) = conn.snapshot_peer().await;
+    match call_store(&peer, method, params).await {
+        Ok(v) => Ok(v),
+        Err(e)
+            if (peer.is_closed() || conn.snapshot_peer().await.1.is_closed())
+                && conn.reconnect.is_some() =>
+        {
+            if conn.reconnect_from(epoch).await.is_ok() {
+                let (_, new_peer) = conn.snapshot_peer().await;
+                call_store(&new_peer, method, params).await
+            } else {
+                Err(e)
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn driver_loop(
+    peer: RpcPeer,
+    mut group: Option<ChildProcessGroup>,
+    reconnect: Option<ReconnectFn>,
+    auth_fn: AuthTokenFn,
+    mut rx: mpsc::UnboundedReceiver<DriverCmd>,
+) {
+    let reconnectable = reconnect.is_some();
+    let stop = CancellationToken::new();
+    let conn = Arc::new(DriverConn {
+        peer: RwLock::new((0, peer)),
+        stores: tokio::sync::Mutex::new(HashMap::new()),
+        reconnect_lock: tokio::sync::Mutex::new(()),
+        reconnect,
+        auth_fn,
+        stop: stop.clone(),
+    });
+    loop {
+        let (cur_epoch, cur_peer) = conn.snapshot_peer().await;
+        tokio::select! {
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { break; };
+                match cmd {
+                    DriverCmd::Open { params, hub, reply } => {
+                        let c = Arc::clone(&conn);
+                        let p = cur_peer.clone();
+                        let last_seq = Arc::new(AtomicU64::new(0));
+                        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+                        let hub_w = Arc::clone(&hub);
+                        let last_seq_w = Arc::clone(&last_seq);
+                        let params_w = params.clone();
+                        tokio::spawn(async move {
+                            let res = open_with_watch(&p, params_w, hub_w, last_seq_w, reconnectable).await;
+                            let _ = res_tx.send(res);
+                        });
+                        if let Ok(res) = res_rx.await {
+                            if let Ok((ref opened, ref tok)) = res {
+                                let mut stores = c.stores.lock().await;
+                                stores.insert(
+                                    opened.store_id.clone(),
+                                    TrackedStore {
+                                        params,
+                                        sibling_of: None,
+                                        remote_store_id: opened.store_id.clone(),
+                                        hub,
+                                        last_seq,
+                                        watch_cancel: tok.clone(),
+                                        table_specs: Vec::new(),
+                                    },
+                                );
+                            }
+                            let _ = reply.send(res);
+                        }
+                    }
+                    DriverCmd::OpenSibling { store_id, filename, hub, reply } => {
+                        let c = Arc::clone(&conn);
+                        let last_seq = Arc::new(AtomicU64::new(0));
+                        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+                        let hub_w = Arc::clone(&hub);
+                        let last_seq_w = Arc::clone(&last_seq);
+                        let primary_lid = store_id.clone();
+                        let fname = filename.clone();
+                        tokio::spawn(async move {
+                            let open_res: Result<StoreOpenSiblingResult, RpcError> =
+                                call_store_with_reconnect(
+                                    &c,
+                                    &primary_lid,
+                                    METHOD_STORE_OPEN_SIBLING,
+                                    |rid| StoreOpenSiblingParams {
+                                        store_id: rid.to_string(),
+                                        filename: fname.clone(),
+                                    },
+                                )
+                                .await;
+                            let out = match open_res {
+                                Ok(StoreOpenSiblingResult { opened: Some(opened) }) => {
+                                    for k in &opened.isolated_edge_kinds {
+                                        hub_w.isolate_edge_kind(k);
+                                    }
+                                    last_seq_w.fetch_max(opened.head_seq, Ordering::AcqRel);
+                                    let cancel = CancellationToken::new();
+                                    let (_, peer) = c.snapshot_peer().await;
+                                    spawn_watch_task(WatchTaskArgs {
+                                        peer,
+                                        remote_store_id: opened.store_id.clone(),
+                                        since_seq: Some(opened.head_seq),
+                                        poll_ms: None,
+                                        hub: hub_w,
+                                        last_seq: last_seq_w,
+                                        cancel: cancel.clone(),
+                                        reconnectable,
+                                    });
+                                    Ok(Some((opened, cancel)))
+                                }
+                                Ok(StoreOpenSiblingResult { opened: None }) => Ok(None),
+                                Err(e) => Err(e.message),
+                            };
+                            let _ = res_tx.send(out);
+                        });
+                        if let Ok(res) = res_rx.await {
+                            if let Ok(Some((ref opened, ref tok))) = res {
+                                let mut stores = conn.stores.lock().await;
+                                stores.insert(
+                                    opened.store_id.clone(),
+                                    TrackedStore {
+                                        params: StoreOpenParams::default(),
+                                        sibling_of: Some((store_id, filename)),
+                                        remote_store_id: opened.store_id.clone(),
+                                        hub,
+                                        last_seq,
+                                        watch_cancel: tok.clone(),
+                                        table_specs: Vec::new(),
+                                    },
+                                );
+                            }
+                            let _ = reply.send(res);
+                        }
+                    }
+                    DriverCmd::Close { store_id, reply } => {
+                        let remote_id = {
+                            let mut stores = conn.stores.lock().await;
+                            if let Some(tracked) = stores.remove(&store_id) {
+                                tracked.watch_cancel.cancel();
+                                tracked.hub.close();
+                                tracked.remote_store_id
+                            } else {
+                                store_id
+                            }
+                        };
+                        let p = cur_peer.clone();
+                        tokio::spawn(async move {
+                            let res: Result<StoreCloseResult, RpcError> =
+                                call_store(&p, METHOD_STORE_CLOSE, &StoreCloseParams { store_id: remote_id }).await;
+                            let _ = reply.send(res.map(|_| ()).map_err(|e| e.message));
+                        });
+                    }
+                    DriverCmd::EnsureTable { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        tokio::spawn(async move {
+                            let logical_id = params.store_id.clone();
+                            let spec = params.spec.clone();
+                            let res: Result<StoreOkResult, RpcError> =
+                                call_store_with_reconnect(&c, &logical_id, METHOD_STORE_ENSURE_TABLE, |rid| {
+                                    StoreEnsureTableParams {
+                                        store_id: rid.to_string(),
+                                        spec: spec.clone(),
+                                    }
+                                })
+                                .await;
+                            if res.is_ok() {
+                                let mut stores = c.stores.lock().await;
+                                if let Some(tracked) = stores.get_mut(&logical_id) {
+                                    if !tracked.table_specs.iter().any(|s| s.name == spec.name) {
+                                        tracked.table_specs.push(spec);
+                                    }
+                                }
+                            }
+                            let _ = reply.send(res.map(|_| ()).map_err(|e| e.message));
+                        });
+                    }
+                    DriverCmd::Read { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        tokio::spawn(async move {
+                            let logical_id = params.store_id.clone();
+                            let req = params.req.clone();
+                            let res: Result<StoreReadResult, RpcError> =
+                                call_store_with_reconnect(&c, &logical_id, METHOD_STORE_READ, |rid| {
+                                    StoreReadParams {
+                                        store_id: rid.to_string(),
+                                        req: req.clone(),
+                                    }
+                                })
+                                .await;
+                            let _ = reply.send(res.map_err(|e| e.message));
+                        });
+                    }
+                    DriverCmd::TryReadTable { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        tokio::spawn(async move {
+                            let logical_id = params.store_id.clone();
+                            let spec = params.spec.clone();
+                            let req = params.req.clone();
+                            let res: Result<StoreTryReadTableResult, RpcError> =
+                                call_store_with_reconnect(&c, &logical_id, METHOD_STORE_TRY_READ_TABLE, |rid| {
+                                    StoreTryReadTableParams {
+                                        store_id: rid.to_string(),
+                                        spec: spec.clone(),
+                                        req: req.clone(),
+                                    }
+                                })
+                                .await;
+                            let _ = reply.send(res.map(|r| r.result).map_err(|e| e.message));
+                        });
+                    }
+                    DriverCmd::Commit { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        tokio::spawn(async move {
+                            let logical_id = params.store_id.clone();
+                            let preconditions = params.preconditions.clone();
+                            let ops = params.ops.clone();
+                            let caller = params.caller.clone();
+                            let delegated_tags = params.delegated_tags.clone();
+                            let res: Result<CommitResult, RpcError> =
+                                call_store_with_reconnect(&c, &logical_id, METHOD_STORE_COMMIT, |rid| {
+                                    StoreCommitParams {
+                                        store_id: rid.to_string(),
+                                        preconditions: preconditions.clone(),
+                                        ops: ops.clone(),
+                                        caller: caller.clone(),
+                                        delegated_tags: delegated_tags.clone(),
+                                        isolated_edge_kinds: params.isolated_edge_kinds.clone(),
+                                    }
+                                })
+                                .await;
+                            if let Ok(ref committed) = res {
+                                let stores = c.stores.lock().await;
+                                if let Some(tracked) = stores.get(&logical_id) {
+                                    tracked.last_seq.fetch_max(committed.head_seq, Ordering::AcqRel);
+                                }
+                            }
+                            let _ = reply.send(res.map_err(rpc_error_to_commit));
+                        });
+                    }
+                    DriverCmd::SimulateScratch { store_id, known_tables, req, reply } => {
+                        let c = Arc::clone(&conn);
+                        tokio::spawn(async move {
+                            let res: Result<ScratchCommitResponse, RpcError> = match store_id {
+                                Some(ref logical_id) => {
+                                    call_store_with_reconnect(
+                                        &c,
+                                        logical_id,
+                                        METHOD_STORE_SIMULATE_SCRATCH,
+                                        |rid| StoreSimulateScratchParams {
+                                            store_id: Some(rid.to_string()),
+                                            known_tables: known_tables.clone(),
+                                            req: req.clone(),
+                                        },
+                                    )
+                                    .await
+                                }
+                                None => {
+                                    call_peer_with_reconnect(
+                                        &c,
+                                        METHOD_STORE_SIMULATE_SCRATCH,
+                                        &StoreSimulateScratchParams {
+                                            store_id: None,
+                                            known_tables,
+                                            req,
+                                        },
+                                    )
+                                    .await
+                                }
+                            };
+                            let _ = reply.send(res.map_err(|e| e.message));
+                        });
+                    }
+                    DriverCmd::FileAction { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        let lid = params.store_id.clone();
+                        tokio::spawn(async move {
+                            let res: Result<StoreFileResult, RpcError> = call_store_with_reconnect(
+                                &c,
+                                &lid,
+                                METHOD_STORE_FILE_ACTION,
+                                |rid| StoreFileActionParams {
+                                    store_id: rid.to_string(),
+                                    path: params.path.clone(),
+                                    action: params.action.clone(),
+                                },
+                            )
+                            .await;
+                            let _ = reply.send(res.map_err(|e| e.message));
+                        });
+                    }
+                    DriverCmd::DropTable { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        let lid = params.store_id.clone();
+                        let table_name = params.table.clone();
+                        tokio::spawn(async move {
+                            let res: Result<StoreDropTableResult, RpcError> =
+                                call_store_with_reconnect(
+                                    &c,
+                                    &lid,
+                                    METHOD_STORE_DROP_TABLE,
+                                    |rid| StoreDropTableParams {
+                                        store_id: rid.to_string(),
+                                        table: table_name.clone(),
+                                    },
+                                )
+                                .await;
+                            if res.is_ok() {
+                                let mut stores = c.stores.lock().await;
+                                if let Some(tracked) = stores.get_mut(&lid) {
+                                    tracked.table_specs.retain(|s| s.name != table_name);
+                                }
+                            }
+                            let _ = reply.send(res.map(|r| r.dropped).map_err(|e| e.message));
+                        });
+                    }
+                    DriverCmd::Shutdown => break,
+                }
+            }
+            _ = cur_peer.wait_closed(), if reconnectable => {
+                if conn.reconnect_from(cur_epoch).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    stop.cancel();
+    {
+        let mut stores = conn.stores.lock().await;
+        for (_, tracked) in stores.drain() {
+            tracked.watch_cancel.cancel();
+            tracked.hub.close();
+        }
+    }
+    let (_, peer) = conn.snapshot_peer().await;
+    let _ = peer
+        .notify(METHOD_PLUGIN_SHUTDOWN, serde_json::json!({}))
+        .await;
+    peer.close();
+    peer.wait_closed().await;
+    drop(peer);
+    if let Some(mut g) = group.take() {
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                if matches!(g.try_wait(), Ok(Some(_))) {
+                    g.disarm();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await;
+        drop(g);
+    }
+}

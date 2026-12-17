@@ -1,0 +1,164 @@
+---
+name: hacking-impromptu
+description: >-
+  Inspect, customize, and extend a running Impromptu workspace live without
+  breaking kernel boundaries—tying together `imp inspect` (*scratch* dry-runs,
+  hooks, tools, schemas, trace), Command Palette (`Cmd+Shift+P`) LLM hacking,
+  declarative extensions (SKILL.md, tools/*.toml, windows, ViewSpec /
+  ui_construct), sandboxed /widget_frame widgets, and OOP plugin.toml bundles.
+tags:
+  - impromptu
+  - hacking
+  - inspect
+  - plugins
+  - widgets
+  - workflows
+---
+
+# Hacking & Extending Impromptu
+
+Use this skill when a user (from chat, CLI, or Command Palette `Cmd+Shift+P` /
+`Ctrl+Shift+P`) asks to inspect, customize, debug, or extend Impromptu (`imp`)
+—adding tools, skills, automated workflows, OOP plugins, Store views, or custom
+UI panes/windows.
+
+For full external host boundary specs, read `docs/APP_HOST_CONTRACT.md`. For
+crate DAG rules and protected-path locks, read `ARCHITECTURE.md` and
+`skills/developing-impromptu/SKILL.md`.
+
+--------------------------------------------------------------------------------
+
+## 1. Inspect First (Side-Effect-Free Ground Truth)
+
+Never guess which plugins, tools, hooks, config layers, or Store tables are
+active. Inspect live state with zero side effects before writing anything:
+
+```bash
+# Discover active plugins, capabilities, hooks in priority order, and tools/RPCs
+imp inspect plugins
+imp inspect hooks turn.start
+imp inspect tools --schema
+imp inspect methods --schema
+imp inspect config
+imp inspect tables
+imp inspect trace --limit 40
+
+# Dry-run RPCs, tools, and Store commits against an isolated *scratch* fork
+imp inspect rpc store/read '{"Node":{"id":"node-1"}}' --simulate-read
+imp inspect tool shell '{"command":"echo ok"}'
+imp inspect commit --ops '[{"PutNode":{"owner":"user","body":{"text":"test"}}}]'
+```
+
+-   Use `--json` for machine-readable output and `--live` to spawn enabled
+    out-of-process plugins in an isolated sandbox for live `tools/list` +
+    `rpc/methods` inspection.
+-   In the web UI, open **Inspector** (`GET /api/inspect`,
+    `POST /api/inspect/dry-run`, `POST /api/inspect/scratch`) or press
+    `Cmd+Shift+P` / `Ctrl+Shift+P` (`C-h`) for deterministic commands and
+    UI-context-seeded LLM requests (`ui/widgets/palette/llm_fallback.ts`).
+
+--------------------------------------------------------------------------------
+
+## 2. Choose the Lightest Extension Seam
+
+Always pick the lowest-ceremony seam that satisfies the goal—prefer
+declarative zero-Rust extensions before adding Rust crates:
+
+<!-- disableFinding(LINE_OVER_80) -->
+
+<!-- mdformat off(reason: standard GFM table rendering) -->
+
+| Need | Extension Seam | Where It Lives / Registers |
+|---|---|---|
+| Reusable prompt checklist / procedure | `SKILL.md` | `[skills].paths` or `skills/` inside a plugin (`plugins/skills/`) |
+| Scriptable CLI / HTTP tool | `ToolConfig` TOML (`[[tools]]`) | `[tools].paths` or `[[tools]]` in `plugin.toml` |
+| Scheduled background trigger | `[[cron]]` | `config.toml` (`plugins/cron/`) |
+| Multi-step gated workflow / DAG | External script calling `imp spawn` / `impromptu::spawn` | Outside `impromptu/` wrapped in a thin `SKILL.md` (`docs/WORKFLOWS.md`) |
+| Live Store dashboard / feed / board | `ui_construct` + Tier-2 declarative `ViewSpec` | `POST /api/ui/construct` + `~/.config/impromptu/ui/widgets/` (`ui/skills/ui-construct/SKILL.md`) |
+| Custom window / split layout | `.tmux` / `.json` window or `POST /api/windows` | `[windows].paths` or `~/.config/impromptu/ui/layouts/` (`ui/skills/create-layout/SKILL.md`) |
+| Custom interactive pane (zero UI rebuild) | Tier-3 `[[widgets]]` (`mode = "iframe"` `/widget_frame` or `mode = "module"`) | `[panes].paths`, `~/.config/impromptu/ui/{widgets,components}/`, or `plugin.toml` (`window.IMP_WIDGET` / `@imp/*`) |
+| Stateful daemon / custom model / custom Store table | OOP `plugin.toml` (`cmd` + `core::rpc` v1) | `[plugins].paths` / `[plugins].roots` (`plugins/README.md`) |
+
+<!-- mdformat on -->
+
+<!-- enableFinding(LINE_OVER_80) -->
+
+--------------------------------------------------------------------------------
+
+## 3. Common Hacking Recipes
+
+### A. Build a Live Dashboard or View Right Now (`ui_construct` + `ViewSpec`)
+
+1.  Read `ui/skills/ui-construct/SKILL.md` and call `ui_construct` across all
+    four calm stages (`shell -> skeleton -> controls -> live`) so the browser
+    updates live in a split blueprint pane via server->UI SSE (and survives
+    refresh via `Store` `ui_construction` hydration).
+2.  **Store-first ingress:** Persist external/connector data into `Store` first
+    (`Nodes` or plugin `[[tables]]`), and drive views from `read` + `subscribe`
+    (never ephemeral polling loops that wipe DOM).
+3.  In `stage: "live"`, supply a zero-JS Tier-2 `view_spec`
+    (`ui/core/view_spec.ts`) composed strictly from the closed 12-atom set
+    (`feed`, `list`, `table`, `board`, `kv`, `sparkline`, `chart`, `filter_bar`,
+    `metric_chip`, `text`, `button`, `confirm_gate` — use `kind: "feed"` for
+    `<imp-feed>` streams) with explicit `DoorClass` (`two-way` vs `one-way`)
+    and `capabilities` (tainted turns clamp automatically to `store.read*`).
+    Validated live views save atomically to
+    `~/.config/impromptu/ui/widgets/<id>.view.json` and can be promoted to a
+    Workspace Window via **Save Window** (`POST /api/windows`).
+
+### B. Add a Custom Pane or OOP Plugin Widget (`plugin.toml` + `/widget_frame`)
+
+1.  Scaffold a standalone plugin directory with `imp plugin init <name>` (or
+    declare `[[widgets]]` inside an existing `plugin.toml`).
+2.  For `mode = "iframe"` (`/widget_frame`), build static HTML/TS assets using
+    `tokens.css` variables (no fixed hex colors) and `window.IMP_WIDGET`:
+    -   Subscribe to live allowlisted table snapshots via `onUpdate(fn)` and
+        read cached rows with `table(name)`.
+    -   Use `store(action, params)` for allowlisted Store reads/commits,
+        `action(cmd, payload)` to invoke plugin `widget_action` handlers,
+        `confirmOneWay(req)` for irreversible operations, and
+        `emit('pane.select', ...)` to sync companion panes.
+    -   Declare `tables = [...]` explicitly in `[[widgets]]` (unlisted tables
+        fail closed with `403`).
+3.  For `mode = "module"`, author strict TypeScript under
+    `plugins/*/assets/*.ts` using `@imp/{components,motion,store,doors}`
+    (`ui/sdk/`), compile via `./ui/scripts/build_frontend.sh`, and never commit
+    plain `.js` sources outside `dist/`.
+
+### C. Register, Validate & Share an External Plugin
+
+```bash
+# Point config.toml [plugins].paths (or [plugins].roots) at your plugin, or run:
+imp plugin add ./path/to/my-plugin
+imp plugin test my-plugin
+imp plugin check ./path/to/my-plugin --live
+imp plugin compat ./path/to/my-plugin --live
+```
+
+-   Never modify `core/`, `ui/tmux/`, or `imp/` unless you have explicit owner
+    approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`); prefer external `plugin.toml`
+    or `plugins/<name>/` modules (`ARCHITECTURE.md`).
+-   Never declare reserved core Store tables (`nodes`, `edges`, `events`,
+    `agents`, `windows`, `models`, `blobs`, etc.) inside a plugin's
+    `[[tables]]`; use `table_access` + `[plugins.<name>]` grants instead.
+
+--------------------------------------------------------------------------------
+
+## 4. Verification Before Finishing
+
+Scale checks to what you touched (see `skills/verify/SKILL.md` and
+`skills/developing-impromptu/SKILL.md`):
+
+```bash
+# Always after docs, skills, or plugin manifests:
+./verifiers/doctor.sh --strict
+./verifiers/pre_push_audit.sh --skip-tests --allow-monorepo-layout
+
+# After any .ts/.tsx UI edit:
+./ui/scripts/build_frontend.sh
+./verifiers/test.sh --ui
+
+# After Rust or plugin code changes:
+./verifiers/compile.sh
+./verifiers/test.sh <target>
+```

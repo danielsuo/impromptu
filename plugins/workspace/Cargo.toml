@@ -1,0 +1,26 @@
+[package]
+name = "impromptu_workspace"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "impromptu-workspace"
+path = "src/bin/impromptu_workspace.rs"
+
+[dependencies]
+impromptu_core.workspace = true
+impromptu_host.workspace = true
+async-trait.workspace = true
+hex.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+toml.workspace = true

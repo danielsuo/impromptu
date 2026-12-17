@@ -1,0 +1,1044 @@
+//! `ReviewGate` (Store scope): owner/creator/implementer self-approval veto, approval quorum and
+//! outstanding `requests_changes` gate on `status:approved`/`status:done`, automatic reviewer
+//! assignment (`none` / `fixed` / `pool` / `round_robin`) on `status:in_review` entry, and
+//! automatic `status:in_review -> status:approved` / `status:in_progress` transitions.
+
+use crate::actors::{canonical_actor_id, TAG_ACTOR, TAG_OFFLINE};
+use crate::store_util::{
+    has_tag, parse_after_event, parse_before_commit, project_batch_nodes, read_edges, read_node,
+    read_nodes, read_state_typed, status_of, ProjectedNode,
+};
+use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
+use impromptu_store::{
+    CommitOp, Handle, Node, Precondition, StoreAfterCommit, StoreEvent, StoreEventKind,
+    EVENT_STORE_COMMIT_AFTER, EVENT_STORE_COMMIT_BEFORE, STORE_PRINCIPAL,
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const REVIEW_GATE_NAME: &str = "review_gate";
+pub const EVENT_TASK_APPROVED: &str = "task.approved";
+pub const EVENT_REVIEW_CHANGES_REQUESTED: &str = "review.changes_requested";
+pub const STATE_REVIEW_RR_CURSOR: &str = "swarm.review.rr_cursor";
+pub const DEFAULT_REVIEWER_ROLE_TAG: &str = "role:reviewer";
+
+pub const EDGE_APPROVES: &str = "approves";
+pub const EDGE_REQUESTS_CHANGES: &str = "requests_changes";
+pub const EDGE_REVIEW_BY: &str = "review_by";
+pub const EDGE_WORKING_ON: &str = "working_on";
+pub const EDGE_ASSIGNED_TO: &str = "assigned_to";
+
+const STATUS_IN_REVIEW_NAME: &str = "in_review";
+const STATUS_IN_REVIEW_TAG: &str = "status:in_review";
+const STATUS_APPROVED_NAME: &str = "approved";
+const STATUS_IN_PROGRESS_NAME: &str = "in_progress";
+const STATUS_DONE_NAME: &str = "done";
+const REVIEWER_DISCOVERY_LIMIT: usize = 500;
+
+fn default_true() -> bool {
+    true
+}
+
+/// Reviewer auto-assignment policy mode for [`ReviewGate`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMode {
+    /// Do not auto-assign reviewers (default; backwards-compatible).
+    #[default]
+    None,
+    /// Assign every eligible actor listed in `reviewers`.
+    Fixed,
+    /// Assign the least-loaded eligible reviewer(s) by active `status:in_review` task count,
+    /// breaking ties deterministically by canonical actor ID.
+    Pool,
+    /// Rotate across eligible reviewers using the persisted [`STATE_REVIEW_RR_CURSOR`] state key.
+    RoundRobin,
+}
+
+/// Persisted cursor state for [`ReviewMode::RoundRobin`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundRobinCursor {
+    pub next: u64,
+}
+
+/// Store-scoped review quorum, reviewer assignment & self-approve veto rule
+/// (`name() == "review_gate"`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ReviewGate {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub default_required_approvals: usize,
+    #[serde(default = "default_true")]
+    pub block_self_approve: bool,
+    #[serde(default)]
+    pub mode: ReviewMode,
+    #[serde(default)]
+    pub reviewers: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawReviewGate {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    default_required_approvals: usize,
+    #[serde(default = "default_true")]
+    block_self_approve: bool,
+    #[serde(default)]
+    mode: ReviewMode,
+    #[serde(default)]
+    reviewers: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for ReviewGate {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawReviewGate::deserialize(deserializer)?;
+        let cfg = Self {
+            enabled: raw.enabled,
+            default_required_approvals: raw.default_required_approvals,
+            block_self_approve: raw.block_self_approve,
+            mode: raw.mode,
+            reviewers: raw.reviewers,
+        };
+        cfg.validate().map_err(serde::de::Error::custom)?;
+        Ok(cfg)
+    }
+}
+
+impl Default for ReviewGate {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            default_required_approvals: 0,
+            block_self_approve: true,
+            mode: ReviewMode::None,
+            reviewers: Vec::new(),
+        }
+    }
+}
+
+impl ReviewGate {
+    pub fn with_required_approvals(required: usize) -> Self {
+        Self { default_required_approvals: required, ..Self::default() }
+    }
+
+    /// Validates configuration strictly, failing closed on malformed reviewer actor IDs or
+    /// `mode = "fixed"` with an empty `reviewers` list.
+    pub fn validate(&self) -> Result<(), String> {
+        let normalized = self.normalized_reviewers()?;
+        if self.mode == ReviewMode::Fixed && normalized.is_empty() {
+            return Err(
+                "review_gate mode 'fixed' requires at least one reviewer in 'reviewers'".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn normalized_reviewers(&self) -> Result<Vec<String>, String> {
+        let mut out = Vec::with_capacity(self.reviewers.len());
+        for raw in &self.reviewers {
+            let stripped = raw.trim().trim_start_matches('@').trim();
+            if stripped.is_empty() {
+                return Err(format!("invalid review_gate reviewer '{raw}': must not be empty"));
+            }
+            let cid = canonical_actor_id(stripped)
+                .map_err(|e| format!("invalid review_gate reviewer '{raw}': {e}"))?;
+            if !matches!(Handle::parse(&cid), Ok(Handle::Agent(_) | Handle::Human(_))) {
+                return Err(format!(
+                    "invalid review_gate reviewer '{raw}': expected an agent or human actor ID"
+                ));
+            }
+            if !out.contains(&cid) {
+                out.push(cid);
+            }
+        }
+        Ok(out)
+    }
+
+    fn effective_required(&self, body: &Value, reviewer_count: usize) -> usize {
+        match explicit_required_approvals(body) {
+            Some(n) => n,
+            None => reviewer_count.max(self.default_required_approvals),
+        }
+    }
+}
+
+impl Plugin for ReviewGate {
+    fn name(&self) -> &str {
+        REVIEW_GATE_NAME
+    }
+
+    fn register(&self, ctx: &mut Context) -> Result<(), String> {
+        self.validate()?;
+        if !self.enabled {
+            return Ok(());
+        }
+        let cfg = self.clone();
+        ctx.func(impromptu_host::annotate_contract(
+            Func::on(
+                REVIEW_GATE_NAME,
+                [EVENT_STORE_COMMIT_BEFORE, EVENT_STORE_COMMIT_AFTER],
+                move |inp: Input, state: Option<StateFn>| {
+                    let cfg = cfg.clone();
+                    async move {
+                        let Some(sf) = state else {
+                            return Ok(Output::default());
+                        };
+                        match inp.event.kind.as_str() {
+                            EVENT_STORE_COMMIT_BEFORE => {
+                                cfg.on_before(&inp.event.payload, &sf).await
+                            }
+                            EVENT_STORE_COMMIT_AFTER => cfg.on_after(&inp.event.payload, &sf).await,
+                            _ => Ok(Output::default()),
+                        }
+                    }
+                },
+            ),
+            "Veto self-approval and unapproved status:approved/status:done transitions; assign reviewers and advance status:in_review on quorum or changes.",
+            &[EVENT_TASK_APPROVED, EVENT_REVIEW_CHANGES_REQUESTED],
+            &["node:*", "nodes?*", "edges?*", STATE_REVIEW_RR_CURSOR],
+            &[STATE_REVIEW_RR_CURSOR],
+            &["store"],
+        ));
+        Ok(())
+    }
+}
+
+impl ReviewGate {
+    async fn on_before(&self, payload: &Value, sf: &StateFn) -> Result<Output, String> {
+        let (caller, ops) = parse_before_commit(payload)?;
+        let projected = project_batch_nodes(&ops, sf).await?;
+
+        // 0. Prevent verdict forgery: only the reviewer (`caller == src`) or authoritative `"store"`
+        //    may create or retract an `approves` / `requests_changes` edge on a reviewable task.
+        //    Also reject a single batch leaving both verdicts recorded for the same reviewer/task.
+        let mut batch_verdicts: BTreeMap<(String, String), (bool, bool)> = BTreeMap::new();
+        let norm_caller = (caller != STORE_PRINCIPAL).then(|| norm_actor(&caller));
+        for op in &ops {
+            let (src, task_id, kind, is_put) = match op {
+                CommitOp::PutEdge { src, dst: Handle::Node(tid), kind: Some(k), .. } => {
+                    (src.trim(), tid.trim(), k.trim(), true)
+                }
+                CommitOp::DeleteEdge { src, dst: Handle::Node(tid), kind: Some(k), .. } => {
+                    (src.trim(), tid.trim(), k.trim(), false)
+                }
+                _ => continue,
+            };
+            if !matches!(kind, EDGE_APPROVES | EDGE_REQUESTS_CHANGES) {
+                continue;
+            }
+            let norm_src = norm_actor(src);
+            if let Some(ref nc) = norm_caller {
+                if let Some(meta) = resolve_task_meta(task_id, &projected, sf).await? {
+                    if is_reviewable_task(&meta.tags) && &norm_src != nc {
+                        let action = if is_put { "record" } else { "remove" };
+                        return Err(format!(
+                            "review verdict forgery forbidden on '{task_id}': caller '{caller}' cannot {action} '{kind}' for '{src}'"
+                        ));
+                    }
+                }
+            }
+            let slot = batch_verdicts.entry((norm_src, task_id.to_string())).or_default();
+            if kind == EDGE_APPROVES {
+                slot.0 = is_put;
+            } else {
+                slot.1 = is_put;
+            }
+        }
+        for ((actor, task_id), (put_approve, put_changes)) in batch_verdicts {
+            if put_approve && put_changes {
+                if let Some(meta) = resolve_task_meta(&task_id, &projected, sf).await? {
+                    if is_reviewable_task(&meta.tags) {
+                        return Err(format!(
+                            "conflicting review verdicts on '{task_id}': '{actor}' cannot record both '{EDGE_APPROVES}' and '{EDGE_REQUESTS_CHANGES}' in one commit"
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 1. Veto self-approval by task owner, creator, or any actor holding `working_on` /
+        //    `assigned_to` (including pre-batch `body.owner`/`created_by`/`creator` so a caller
+        //    cannot strip authorship and self-approve atomically).
+        if self.block_self_approve {
+            for op in &ops {
+                if let CommitOp::PutEdge { src, dst: Handle::Node(raw_task_id), kind, .. } = op {
+                    if kind.as_deref().map(str::trim) != Some(EDGE_APPROVES) {
+                        continue;
+                    }
+                    let task_id = raw_task_id.trim();
+                    let src_trimmed = src.trim();
+                    let Some(meta) = resolve_task_meta(task_id, &projected, sf).await? else {
+                        continue;
+                    };
+                    if !is_reviewable_task(&meta.tags) {
+                        continue;
+                    }
+                    let approver = norm_actor(src_trimmed);
+                    if meta.owners().contains(&approver) {
+                        return Err(format!(
+                            "self-approval forbidden on '{task_id}': '{src_trimmed}' is the task owner"
+                        ));
+                    }
+                    if meta.creators().contains(&approver) {
+                        return Err(format!(
+                            "self-approval forbidden on '{task_id}': '{src_trimmed}' is the task creator"
+                        ));
+                    }
+                    let impls = collect_implementers(task_id, &ops, sf).await?;
+                    if impls.contains(&approver) {
+                        return Err(format!(
+                            "self-approval forbidden on '{task_id}': '{src_trimmed}' is an implementer (working_on/assigned_to)"
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Allow authoritative `"store"` transitions after review tally passes.
+        if caller == STORE_PRINCIPAL {
+            return Ok(Output::default());
+        }
+
+        // 2. Veto conflicting multi-status tags and transitions into `status:approved` or
+        //    `status:done` when approvals < required or any `requests_changes` edge remains.
+        for (task_id, proj) in &projected {
+            if proj.deleted || !is_reviewable_task(&proj.tags) {
+                continue;
+            }
+            proj.validate_single_status()?;
+            let next_sts = proj.statuses();
+            let prev_sts = proj.prev_statuses();
+            let Some(gated_status) = [STATUS_DONE_NAME, STATUS_APPROVED_NAME]
+                .into_iter()
+                .find(|s| next_sts.contains(*s) && !prev_sts.contains(*s))
+            else {
+                continue;
+            };
+            let meta = TaskMeta {
+                tags: proj.tags.clone(),
+                owner: proj.owner.clone(),
+                body: proj.body.clone(),
+                prev_body: proj.existed.then(|| proj.prev_body.clone()),
+            };
+            // Guard against same-batch `required_approvals` or `review_by` strip: honor the higher
+            // of pre- and post-batch effective requirements when entering a gated status as a
+            // non-human caller.
+            let mut tally = self.compute_tally(task_id, &meta, &ops, sf).await?;
+            if proj.existed && !caller.trim().starts_with("human:") && caller.trim() != "human" {
+                let prev_req = self.effective_required(&proj.prev_body, tally.prev_reviewer_count);
+                tally.required = tally.required.max(prev_req);
+            }
+            if !tally.changes_by.is_empty() {
+                let who: Vec<&str> = tally.changes_by.iter().map(String::as_str).collect();
+                return Err(format!(
+                    "cannot move '{task_id}' to status:{gated_status}: outstanding requests_changes from [{}]",
+                    who.join(", ")
+                ));
+            }
+            if tally.required > 0 && tally.approvers.len() < tally.required {
+                return Err(format!(
+                    "cannot move '{task_id}' to status:{gated_status}: {}/{} required approvals",
+                    tally.approvers.len(),
+                    tally.required
+                ));
+            }
+        }
+        Ok(Output::default())
+    }
+
+    async fn on_after(&self, payload: &Value, sf: &StateFn) -> Result<Output, String> {
+        let Some(ev) = parse_after_event(payload) else {
+            return Ok(Output::default());
+        };
+        match StoreEventKind::parse(&ev.kind) {
+            Some(StoreEventKind::NodePut) => self.on_after_task_in_review(&ev, false, sf).await,
+            Some(StoreEventKind::NodeTagsAdded) => {
+                self.on_after_task_in_review(&ev, true, sf).await
+            }
+            Some(StoreEventKind::EdgePut) => self.on_after_verdict_edge(&ev, true, sf).await,
+            Some(StoreEventKind::EdgeDeleted) => self.on_after_verdict_edge(&ev, false, sf).await,
+            _ if ev.kind == EVENT_TASK_APPROVED && ev.actor != STORE_PRINCIPAL => {
+                // `workflow::task_review` flips `in_review -> approved` and persists
+                // `task.approved` atomically in one commit; forward it onto the in-memory event
+                // bus (matching `on_ok_emit` below) once verified the task is `status:approved`.
+                let task_id = ev.target.strip_prefix("node:").unwrap_or(&ev.target);
+                let Some(task) = read_node(sf, task_id).await? else {
+                    return Ok(Output::default());
+                };
+                if task.deleted
+                    || status_of(&task.tags, &task.body).as_deref() != Some(STATUS_APPROVED_NAME)
+                {
+                    return Ok(Output::default());
+                }
+                let mut ev_payload = ev.payload.clone();
+                if let Some(obj) = ev_payload.as_object_mut() {
+                    obj.entry("source_seq").or_insert_with(|| json!(ev.seq));
+                }
+                Ok(Output::default().with_emit(Event::new(EVENT_TASK_APPROVED, ev_payload)))
+            }
+            _ => Ok(Output::default()),
+        }
+    }
+
+    async fn on_after_task_in_review(
+        &self,
+        ev: &StoreEvent,
+        require_added_tag: bool,
+        sf: &StateFn,
+    ) -> Result<Output, String> {
+        if self.mode == ReviewMode::None || ev.actor == STORE_PRINCIPAL {
+            return Ok(Output::default());
+        }
+        if require_added_tag {
+            let added_in_review = ev
+                .payload
+                .get("tags")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|t| t.trim().eq_ignore_ascii_case(STATUS_IN_REVIEW_TAG));
+            if !added_in_review {
+                return Ok(Output::default());
+            }
+        }
+        let task_id = ev.target.trim();
+        if task_id.is_empty() {
+            return Ok(Output::default());
+        }
+        let Some(task) = read_node(sf, task_id).await? else {
+            return Ok(Output::default());
+        };
+        if task.deleted
+            || !is_reviewable_task(&task.tags)
+            || status_of(&task.tags, &task.body).as_deref() != Some(STATUS_IN_REVIEW_NAME)
+        {
+            return Ok(Output::default());
+        }
+        // Preserve any existing reviewer assignment (explicit or from an earlier review round).
+        if !read_task_reviewers(&task.id, sf).await?.is_empty() {
+            return Ok(Output::default());
+        }
+        let explicit_req = explicit_required_approvals(&task.body);
+        if explicit_req == Some(0) {
+            return Ok(Output::default());
+        }
+        let desired = explicit_req.unwrap_or(self.default_required_approvals).max(1);
+
+        let candidates = self.resolve_candidates(sf).await?;
+        if candidates.is_empty() {
+            return Ok(Output::default());
+        }
+        let meta = TaskMeta::from_node(&task);
+        let mut excluded = meta.owners();
+        excluded.extend(meta.creators());
+        excluded.extend(collect_implementers(&task.id, &[], sf).await?);
+
+        let (picked, next_cursor) = match self.mode {
+            ReviewMode::None => return Ok(Output::default()),
+            ReviewMode::Fixed => {
+                let list: Vec<String> =
+                    candidates.into_iter().filter(|c| !excluded.contains(c)).collect();
+                (list, None)
+            }
+            ReviewMode::Pool => {
+                let eligible: Vec<String> =
+                    candidates.into_iter().filter(|c| !excluded.contains(c)).collect();
+                if eligible.is_empty() {
+                    return Ok(Output::default());
+                }
+                let loads = if eligible.len() > desired {
+                    count_in_review_loads(&eligible, &task.id, sf).await?
+                } else {
+                    BTreeMap::new()
+                };
+                (select_least_loaded(&eligible, &loads, desired), None)
+            }
+            ReviewMode::RoundRobin => {
+                if candidates.iter().all(|c| excluded.contains(c)) {
+                    return Ok(Output::default());
+                }
+                let cur: RoundRobinCursor =
+                    read_state_typed(sf, STATE_REVIEW_RR_CURSOR).await?.unwrap_or_default();
+                select_round_robin(&candidates, &excluded, cur.next, desired)
+            }
+        };
+        if picked.is_empty() {
+            return Ok(Output::default());
+        }
+
+        let mut preconditions =
+            vec![Precondition::NodeVersion { id: task.id.clone(), expected: task.version }];
+        let mut ops = Vec::with_capacity(picked.len());
+        for rev in picked {
+            let dst = Handle::parse(&rev)?;
+            preconditions.push(Precondition::EdgeExists {
+                src: task.id.clone(),
+                dst: dst.clone(),
+                kind: Some(EDGE_REVIEW_BY.into()),
+                exists: false,
+            });
+            ops.push(CommitOp::PutEdge {
+                src: task.id.clone(),
+                dst,
+                kind: Some(EDGE_REVIEW_BY.into()),
+                actor: STORE_PRINCIPAL.into(),
+            });
+        }
+        let mut out = Output::default();
+        if let Some(next) = next_cursor {
+            out = out.with_state_put(STATE_REVIEW_RR_CURSOR, json!(RoundRobinCursor { next }));
+        }
+        Ok(out.with_emit(
+            StoreAfterCommit { preconditions, ops, on_ok_emit: Vec::new() }.into_event(),
+        ))
+    }
+
+    async fn resolve_candidates(&self, sf: &StateFn) -> Result<Vec<String>, String> {
+        let configured = self.normalized_reviewers()?;
+        if !configured.is_empty() {
+            if self.mode == ReviewMode::Fixed {
+                return Ok(configured);
+            }
+            let mut out = Vec::with_capacity(configured.len());
+            for cid in configured {
+                let offline = read_node(sf, &cid)
+                    .await?
+                    .is_some_and(|n| n.deleted || has_tag(&n.tags, TAG_OFFLINE));
+                if !offline {
+                    out.push(cid);
+                }
+            }
+            return Ok(out);
+        }
+        let nodes = read_nodes(
+            sf,
+            &format!(
+                "nodes?tags={TAG_ACTOR},{DEFAULT_REVIEWER_ROLE_TAG}&exclude_tags={TAG_OFFLINE}&limit={REVIEWER_DISCOVERY_LIMIT}"
+            ),
+        )
+        .await?;
+        let mut set = BTreeSet::new();
+        for n in nodes {
+            if n.deleted || !has_tag(&n.tags, TAG_ACTOR) || has_tag(&n.tags, TAG_OFFLINE) {
+                continue;
+            }
+            if let Ok(cid) = canonical_actor_id(&n.id) {
+                set.insert(cid);
+            }
+        }
+        Ok(set.into_iter().collect())
+    }
+
+    async fn on_after_verdict_edge(
+        &self,
+        ev: &StoreEvent,
+        is_edge_put: bool,
+        sf: &StateFn,
+    ) -> Result<Output, String> {
+        let kind = ev.payload.get("kind").and_then(Value::as_str).unwrap_or("");
+        if !matches!(kind, EDGE_APPROVES | EDGE_REQUESTS_CHANGES) {
+            return Ok(Output::default());
+        }
+        let reviewer = ev.payload.get("src").and_then(Value::as_str).unwrap_or("").to_string();
+        let raw_dst = ev.payload.get("dst").and_then(Value::as_str).unwrap_or("");
+        let task_id = raw_dst.strip_prefix("node:").unwrap_or(raw_dst).to_string();
+        if task_id.is_empty() {
+            return Ok(Output::default());
+        }
+        let Some(task) = read_node(sf, &task_id).await? else {
+            return Ok(Output::default());
+        };
+        if task.deleted || !is_reviewable_task(&task.tags) {
+            return Ok(Output::default());
+        }
+        let cur_status = status_of(&task.tags, &task.body);
+
+        // `requests_changes` edge added -> clear same reviewer's prior `approves` and move
+        // `status:in_review` (or `status:approved`) back to `status:in_progress`.
+        if is_edge_put && kind == EDGE_REQUESTS_CHANGES {
+            let mut ops =
+                retract_opposite_verdict_ops(&task_id, &reviewer, EDGE_APPROVES, sf).await?;
+            if matches!(cur_status.as_deref(), Some(STATUS_IN_REVIEW_NAME | STATUS_APPROVED_NAME)) {
+                append_status_flip_ops(&mut ops, &task, STATUS_IN_PROGRESS_NAME);
+            }
+            let ev_payload = json!({
+                "task_id": task.id,
+                "reviewer": reviewer,
+                "owner": task.owner,
+                "source_seq": ev.seq,
+            });
+            ops.push(CommitOp::EmitEvent {
+                kind: EVENT_REVIEW_CHANGES_REQUESTED.into(),
+                target: task.id.clone(),
+                payload: ev_payload.clone(),
+                actor: STORE_PRINCIPAL.into(),
+            });
+            return Ok(Output::default().with_emit(
+                StoreAfterCommit {
+                    preconditions: vec![Precondition::NodeVersion {
+                        id: task.id,
+                        expected: task.version,
+                    }],
+                    ops,
+                    on_ok_emit: vec![Event::new(EVENT_REVIEW_CHANGES_REQUESTED, ev_payload)],
+                }
+                .into_event(),
+            ));
+        }
+
+        // Symmetrically clear any earlier `requests_changes` from the same reviewer on `approves`
+        // so a single reviewer holds one verdict (other reviewers' `requests_changes` stay intact).
+        let mut ops = if is_edge_put && kind == EDGE_APPROVES {
+            retract_opposite_verdict_ops(&task_id, &reviewer, EDGE_REQUESTS_CHANGES, sf).await?
+        } else {
+            Vec::new()
+        };
+        let mut on_ok_emit = Vec::new();
+
+        // `approves` added or `requests_changes` cleared while `status:in_review` -> check quorum.
+        if cur_status.as_deref() == Some(STATUS_IN_REVIEW_NAME) {
+            let meta = TaskMeta::from_node(&task);
+            let tally = self.compute_tally(&task.id, &meta, &ops, sf).await?;
+            let needed = tally.required.max(1);
+            if tally.changes_by.is_empty() && tally.approvers.len() >= needed {
+                append_status_flip_ops(&mut ops, &task, STATUS_APPROVED_NAME);
+                let approvers: Vec<String> = tally.approvers.into_iter().collect();
+                let ev_payload = json!({
+                    "task_id": task.id,
+                    "owner": task.owner,
+                    "approvers": approvers,
+                    "required_approvals": needed,
+                    "source_seq": ev.seq,
+                });
+                ops.push(CommitOp::EmitEvent {
+                    kind: EVENT_TASK_APPROVED.into(),
+                    target: task.id.clone(),
+                    payload: ev_payload.clone(),
+                    actor: STORE_PRINCIPAL.into(),
+                });
+                on_ok_emit.push(Event::new(EVENT_TASK_APPROVED, ev_payload));
+            }
+        }
+        if ops.is_empty() {
+            return Ok(Output::default());
+        }
+        Ok(Output::default().with_emit(
+            StoreAfterCommit {
+                preconditions: vec![Precondition::NodeVersion {
+                    id: task.id,
+                    expected: task.version,
+                }],
+                ops,
+                on_ok_emit,
+            }
+            .into_event(),
+        ))
+    }
+
+    async fn compute_tally(
+        &self,
+        task_id: &str,
+        meta: &TaskMeta,
+        ops: &[CommitOp],
+        sf: &StateFn,
+    ) -> Result<ReviewTally, String> {
+        let mut approvers: BTreeSet<String> =
+            read_edges(sf, &format!("edges?dst=node:{task_id}&kind={EDGE_APPROVES}"))
+                .await?
+                .into_iter()
+                .map(|e| norm_actor(&e.src))
+                .collect();
+        let mut changes_by: BTreeSet<String> =
+            read_edges(sf, &format!("edges?dst=node:{task_id}&kind={EDGE_REQUESTS_CHANGES}"))
+                .await?
+                .into_iter()
+                .map(|e| norm_actor(&e.src))
+                .collect();
+        let mut reviewers = read_task_reviewers(task_id, sf).await?;
+        let prev_reviewer_count = reviewers.len();
+
+        for op in ops {
+            match op {
+                CommitOp::PutEdge { src, dst: Handle::Node(d), kind, .. }
+                    if d.trim() == task_id =>
+                {
+                    match kind.as_deref().map(str::trim) {
+                        Some(EDGE_APPROVES) => {
+                            approvers.insert(norm_actor(src));
+                        }
+                        Some(EDGE_REQUESTS_CHANGES) => {
+                            changes_by.insert(norm_actor(src));
+                        }
+                        Some(EDGE_REVIEW_BY) => {
+                            reviewers.insert(norm_actor(src));
+                        }
+                        _ => {}
+                    }
+                }
+                CommitOp::PutEdge { src, dst, kind, .. }
+                    if src.trim() == task_id
+                        && kind.as_deref().map(str::trim) == Some(EDGE_REVIEW_BY) =>
+                {
+                    reviewers.insert(norm_actor(&dst.as_str()));
+                }
+                CommitOp::DeleteEdge { src, dst: Handle::Node(d), kind, .. }
+                    if d.trim() == task_id =>
+                {
+                    match kind.as_deref().map(str::trim) {
+                        Some(EDGE_APPROVES) => {
+                            approvers.remove(&norm_actor(src));
+                        }
+                        Some(EDGE_REQUESTS_CHANGES) => {
+                            changes_by.remove(&norm_actor(src));
+                        }
+                        Some(EDGE_REVIEW_BY) => {
+                            reviewers.remove(&norm_actor(src));
+                        }
+                        _ => {}
+                    }
+                }
+                CommitOp::DeleteEdge { src, dst, kind, .. }
+                    if src.trim() == task_id
+                        && kind.as_deref().map(str::trim) == Some(EDGE_REVIEW_BY) =>
+                {
+                    reviewers.remove(&norm_actor(&dst.as_str()));
+                }
+                _ => {}
+            }
+        }
+
+        if self.block_self_approve {
+            for actor in meta.owners().into_iter().chain(meta.creators()) {
+                approvers.remove(&actor);
+            }
+            for imp in collect_implementers(task_id, ops, sf).await? {
+                approvers.remove(&imp);
+            }
+        }
+        for c in &changes_by {
+            approvers.remove(c);
+        }
+
+        let required = self.effective_required(&meta.body, reviewers.len());
+        Ok(ReviewTally { required, prev_reviewer_count, approvers, changes_by })
+    }
+}
+
+struct ReviewTally {
+    required: usize,
+    prev_reviewer_count: usize,
+    approvers: BTreeSet<String>,
+    changes_by: BTreeSet<String>,
+}
+
+struct TaskMeta {
+    tags: Vec<String>,
+    owner: String,
+    body: Value,
+    prev_body: Option<Value>,
+}
+
+impl TaskMeta {
+    fn from_node(node: &Node) -> Self {
+        Self {
+            tags: node.tags.clone(),
+            owner: node.owner.clone(),
+            body: node.body.clone(),
+            prev_body: None,
+        }
+    }
+
+    fn owners(&self) -> BTreeSet<String> {
+        let mut set = BTreeSet::new();
+        insert_actor_if_present(&mut set, &self.owner);
+        for body in std::iter::once(&self.body).chain(self.prev_body.iter()) {
+            if let Some(raw) = body.get("owner").and_then(Value::as_str) {
+                insert_actor_if_present(&mut set, raw);
+            }
+        }
+        set
+    }
+
+    fn creators(&self) -> BTreeSet<String> {
+        let mut set = BTreeSet::new();
+        for body in std::iter::once(&self.body).chain(self.prev_body.iter()) {
+            for key in ["created_by", "creator"] {
+                if let Some(raw) = body.get(key).and_then(Value::as_str) {
+                    insert_actor_if_present(&mut set, raw);
+                }
+            }
+        }
+        set
+    }
+}
+
+fn insert_actor_if_present(set: &mut BTreeSet<String>, raw: &str) {
+    let t = raw.trim();
+    if !t.is_empty() && t != STORE_PRINCIPAL {
+        set.insert(norm_actor(t));
+    }
+}
+
+fn explicit_required_approvals(body: &Value) -> Option<usize> {
+    body.get("required_approvals").and_then(Value::as_u64).map(|n| n as usize)
+}
+
+fn is_reviewable_task(tags: &[String]) -> bool {
+    has_tag(tags, "task")
+}
+
+fn norm_actor(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with("human:") || t.starts_with("agent:") {
+        t.to_string()
+    } else {
+        canonical_actor_id(t).unwrap_or_else(|_| t.to_string())
+    }
+}
+
+async fn resolve_task_meta(
+    task_id: &str,
+    projected: &BTreeMap<String, ProjectedNode>,
+    sf: &StateFn,
+) -> Result<Option<TaskMeta>, String> {
+    if let Some(p) = projected.get(task_id) {
+        if p.deleted {
+            return Ok(None);
+        }
+        return Ok(Some(TaskMeta {
+            tags: p.tags.clone(),
+            owner: p.owner.clone(),
+            body: p.body.clone(),
+            prev_body: p.existed.then(|| p.prev_body.clone()),
+        }));
+    }
+    Ok(read_node(sf, task_id).await?.filter(|n| !n.deleted).map(|n| TaskMeta::from_node(&n)))
+}
+
+async fn read_task_reviewers(task_id: &str, sf: &StateFn) -> Result<BTreeSet<String>, String> {
+    let mut reviewers: BTreeSet<String> =
+        read_edges(sf, &format!("edges?dst=node:{task_id}&kind={EDGE_REVIEW_BY}"))
+            .await?
+            .into_iter()
+            .map(|e| norm_actor(&e.src))
+            .collect();
+    // Also support `task --(review_by)--> agent:<r>` edge direction.
+    for e in read_edges(sf, &format!("edges?src={task_id}&kind={EDGE_REVIEW_BY}")).await? {
+        reviewers.insert(norm_actor(&e.dst));
+    }
+    Ok(reviewers)
+}
+
+async fn retract_opposite_verdict_ops(
+    task_id: &str,
+    reviewer: &str,
+    opposite_kind: &str,
+    sf: &StateFn,
+) -> Result<Vec<CommitOp>, String> {
+    let norm_rev = norm_actor(reviewer);
+    let mut ops = Vec::new();
+    for e in read_edges(sf, &format!("edges?dst=node:{task_id}&kind={opposite_kind}")).await? {
+        if norm_actor(&e.src) == norm_rev {
+            ops.push(CommitOp::DeleteEdge {
+                src: e.src,
+                dst: Handle::Node(task_id.to_string()),
+                kind: Some(opposite_kind.into()),
+                actor: STORE_PRINCIPAL.into(),
+            });
+        }
+    }
+    Ok(ops)
+}
+
+async fn count_in_review_loads(
+    candidates: &[String],
+    exclude_task_id: &str,
+    sf: &StateFn,
+) -> Result<BTreeMap<String, usize>, String> {
+    let mut loads = BTreeMap::new();
+    let mut in_review_cache: BTreeMap<String, bool> = BTreeMap::new();
+    for cand in candidates {
+        // Uncapped indexed edge lookup (both directions) so `nodes?` 100/500 caps and body-only
+        // `status: "in_review"` tasks never skew reviewer load.
+        let mut task_ids = BTreeSet::new();
+        for e in read_edges(sf, &format!("edges?dst={cand}&kind={EDGE_REVIEW_BY}")).await? {
+            let tid = e.src.trim();
+            if !tid.is_empty() && tid != exclude_task_id {
+                task_ids.insert(tid.to_string());
+            }
+        }
+        for e in read_edges(sf, &format!("edges?src={cand}&kind={EDGE_REVIEW_BY}")).await? {
+            if let Ok(Handle::Node(tid)) = Handle::parse(&e.dst) {
+                if tid != exclude_task_id {
+                    task_ids.insert(tid);
+                }
+            }
+        }
+        let mut count = 0usize;
+        for tid in task_ids {
+            let active = match in_review_cache.get(&tid) {
+                Some(&cached) => cached,
+                None => {
+                    let is_active = read_node(sf, &tid).await?.is_some_and(|n| {
+                        !n.deleted
+                            && is_reviewable_task(&n.tags)
+                            && status_of(&n.tags, &n.body).as_deref() == Some(STATUS_IN_REVIEW_NAME)
+                    });
+                    in_review_cache.insert(tid, is_active);
+                    is_active
+                }
+            };
+            if active {
+                count += 1;
+            }
+        }
+        loads.insert(cand.clone(), count);
+    }
+    Ok(loads)
+}
+
+/// Selects up to `desired` least-loaded eligible reviewers, breaking ties deterministically by
+/// lowercase canonical actor ID then exact canonical actor ID.
+fn select_least_loaded(
+    eligible: &[String],
+    loads: &BTreeMap<String, usize>,
+    desired: usize,
+) -> Vec<String> {
+    let mut ranked = eligible.to_vec();
+    ranked.sort_by(|a, b| {
+        let la = loads.get(a).copied().unwrap_or(0);
+        let lb = loads.get(b).copied().unwrap_or(0);
+        la.cmp(&lb)
+            .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+            .then_with(|| a.cmp(b))
+    });
+    ranked.truncate(desired);
+    ranked
+}
+
+/// Scans `candidates` starting at `cursor % candidates.len()`, skipping `excluded`, and returns
+/// up to `desired` reviewers together with the next cursor index (one past the last picked slot).
+fn select_round_robin(
+    candidates: &[String],
+    excluded: &BTreeSet<String>,
+    cursor: u64,
+    desired: usize,
+) -> (Vec<String>, Option<u64>) {
+    if candidates.is_empty() || desired == 0 {
+        return (Vec::new(), None);
+    }
+    let len = candidates.len();
+    let start = (cursor % len as u64) as usize;
+    let mut picked = Vec::with_capacity(desired.min(len));
+    let mut last_idx = None;
+    for offset in 0..len {
+        let idx = (start + offset) % len;
+        let cand = &candidates[idx];
+        if excluded.contains(cand) {
+            continue;
+        }
+        picked.push(cand.clone());
+        last_idx = Some(idx);
+        if picked.len() == desired {
+            break;
+        }
+    }
+    let next = last_idx.map(|idx| ((idx + 1) % len) as u64);
+    (picked, next)
+}
+
+async fn collect_implementers(
+    task_id: &str,
+    ops: &[CommitOp],
+    sf: &StateFn,
+) -> Result<BTreeSet<String>, String> {
+    let mut set = BTreeSet::new();
+    for kind in [EDGE_WORKING_ON, EDGE_ASSIGNED_TO] {
+        for e in read_edges(sf, &format!("edges?dst=node:{task_id}&kind={kind}")).await? {
+            set.insert(norm_actor(&e.src));
+        }
+        for e in read_edges(sf, &format!("edges?src={task_id}&kind={kind}")).await? {
+            set.insert(norm_actor(&e.dst.to_string()));
+        }
+    }
+    for op in ops {
+        match op {
+            CommitOp::PutEdge { src, dst: Handle::Node(d), kind, .. }
+                if d.trim() == task_id
+                    && matches!(
+                        kind.as_deref().map(str::trim),
+                        Some(EDGE_WORKING_ON | EDGE_ASSIGNED_TO)
+                    ) =>
+            {
+                set.insert(norm_actor(src));
+            }
+            CommitOp::PutEdge { src, dst, kind, .. }
+                if src.trim() == task_id
+                    && matches!(
+                        kind.as_deref().map(str::trim),
+                        Some(EDGE_WORKING_ON | EDGE_ASSIGNED_TO)
+                    ) =>
+            {
+                set.insert(norm_actor(&dst.as_str()));
+            }
+            // Intentionally keep pre-batch implementers even if `DeleteEdge` appears in the same
+            // batch so an implementer cannot drop `working_on` and self-approve atomically.
+            _ => {}
+        }
+    }
+    Ok(set)
+}
+
+fn append_status_flip_ops(ops: &mut Vec<CommitOp>, task: &Node, next_status: &str) {
+    let next_tag = format!("status:{next_status}");
+    let remove: Vec<String> = task
+        .tags
+        .iter()
+        .filter(|t| t.starts_with("status:") && *t != &next_tag)
+        .cloned()
+        .collect();
+    if task.body.get("status").is_some() {
+        let mut new_tags: Vec<String> = task
+            .tags
+            .iter()
+            .filter(|t| !t.starts_with("status:"))
+            .cloned()
+            .collect();
+        new_tags.push(next_tag);
+        let mut body = task.body.clone();
+        body["status"] = Value::String(next_status.to_string());
+        ops.push(CommitOp::PutNode {
+            id: Some(task.id.clone()),
+            tags: new_tags,
+            owner: task.owner.clone(),
+            body,
+        });
+    } else {
+        if !remove.is_empty() {
+            ops.push(CommitOp::RemoveTags {
+                id: task.id.clone(),
+                tags: remove,
+                actor: STORE_PRINCIPAL.into(),
+            });
+        }
+        if !has_tag(&task.tags, &next_tag) {
+            let tag_actor = if task.owner.starts_with("agent:") {
+                task.owner.clone()
+            } else {
+                STORE_PRINCIPAL.to_string()
+            };
+            ops.push(CommitOp::AddTags {
+                id: task.id.clone(),
+                tags: vec![next_tag],
+                actor: tag_actor,
+            });
+        }
+    }
+}

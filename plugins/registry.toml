@@ -1,0 +1,23 @@
+# Impromptu External Plugin Registry (`imp plugin registry` / `imp plugin compat`)
+#
+# Open-source registry manifest for external `plugin.toml` repositories.
+# Register entries with:
+#   imp plugin registry add --name my-plugin --source github:owner/my-plugin
+# Sweep registered plugins against core::rpc v1 contracts with:
+#   imp plugin compat --registry plugins/registry.toml --json
+#
+# Example entry:
+# [[plugins]]
+# name = "my-plugin"
+# source = "github:owner/my-plugin"
+# subdir = "plugin"
+# ref = "main"
+# rpc_version = 1
+# maintainers = ["owner"]
+# issue_target = "github:owner/my-plugin"
+# description = "Example external Impromptu plugin."
+# [plugins.contracts]
+# tools = 1
+
+schema_version = 1
+plugins = []

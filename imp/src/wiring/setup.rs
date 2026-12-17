@@ -1,0 +1,226 @@
+use super::oop::{
+    build_plugin_bootstrap_and_hello, prepare_oop_plugins, register_oop_models, ModelWiringHook,
+    OopPluginWireOpts, PluginHelloOpts,
+};
+use super::store_swarm::{
+    register_for_run, wire_net_client, OopWireState, DEFAULT_AGENT_SYSTEM_PROMPT,
+};
+use super::{
+    attach_oop_store, resolve_get_input, store_wiring_opts, wire_store_agent_context,
+    wire_tool_access,
+};
+use crate::{is_headless, AgentCli, EngineCommand, EventRouter, DEFAULT_COMMAND_TIMEOUT_SECS};
+use impromptu_core::Context;
+use impromptu_host::config as ic;
+use impromptu_host::plugin::PluginSpec;
+use impromptu_host::{ContextTurnExt};
+use impromptu_services::services::AgentServices;
+use impromptu_services::GetInput;
+use impromptu_swarm::StoreWireResult;
+use impromptu_turn::{Turn, TurnRetry};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+static NEXT_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) type PluginHook = Box<dyn FnOnce(&mut Context) + Send>;
+
+pub(crate) struct PluginSetupHooks<'a> {
+    pub(crate) bin: &'a str,
+    pub(crate) plugin_env: &'a BTreeMap<String, BTreeMap<String, String>>,
+    pub(crate) extra_plugins: Vec<PluginSpec>,
+    pub(crate) model_wiring: Option<ModelWiringHook>,
+    pub(crate) reg_plugins: Vec<PluginHook>,
+    pub(crate) remote_transport: Option<Arc<dyn impromptu_swarm::RemoteTransport>>,
+}
+
+pub(crate) struct AgentContextInitOpts<'a> {
+    pub(crate) cli: &'a AgentCli,
+    pub(crate) cmd: &'a EngineCommand,
+    pub(crate) cfg: Option<&'a Path>,
+    pub(crate) bin: &'a str,
+    pub(crate) services: &'a AgentServices,
+    pub(crate) fallback_principal: Option<&'a str>,
+    pub(crate) headless_ui_daemon: bool,
+    pub(crate) init_plugin_state: BTreeMap<String, Value>,
+    pub(crate) input_handler: Option<impromptu_services::InputHandler>,
+    pub(crate) event_router: &'a Arc<EventRouter>,
+}
+
+pub(crate) struct BootstrapBuildOpts<'a> {
+    pub(crate) cli: &'a AgentCli,
+    pub(crate) cmd: &'a EngineCommand,
+    pub(crate) cfg: Option<&'a Path>,
+    pub(crate) w: &'a StoreWireResult,
+    pub(crate) dir: &'a Path,
+    pub(crate) sess: &'a str,
+    pub(crate) bin: &'a str,
+    pub(crate) headless: bool,
+    pub(crate) cmd_timeout: u64,
+}
+
+pub(crate) struct PluginModelWireOpts<'a> {
+    pub(crate) cli: &'a AgentCli,
+    pub(crate) cmd: &'a EngineCommand,
+    pub(crate) cfg: Option<&'a Path>,
+    pub(crate) services: &'a AgentServices,
+    pub(crate) w: &'a StoreWireResult,
+    pub(crate) get_input: &'a GetInput,
+    pub(crate) bootstrap_opts: PluginHelloOpts<'a>,
+    pub(crate) headless: bool,
+    pub(crate) hooks: PluginSetupHooks<'a>,
+}
+
+pub(crate) fn init_agent_context(
+    opts: AgentContextInitOpts<'_>,
+) -> Result<(Context, StoreWireResult, GetInput, String, u64), String> {
+    let AgentContextInitOpts {
+        cli,
+        cmd,
+        cfg,
+        bin,
+        services,
+        fallback_principal,
+        headless_ui_daemon,
+        init_plugin_state,
+        input_handler,
+        event_router,
+    } = opts;
+    let o = &cli.opts;
+    let is_ka = matches!(cmd, EngineCommand::Run { keep_alive: true, .. });
+    let cli_bearer = match cmd {
+        EngineCommand::Emit { bearer_token, .. } => bearer_token.as_deref(),
+        _ => None,
+    };
+    let mut ctx = Context::default();
+    impromptu_host::process::arm_parent_death_signal(&ctx.cancel);
+    impromptu_host::install_host_hooks(&mut ctx);
+    ctx.set_system_prompt(DEFAULT_AGENT_SYSTEM_PROMPT);
+    services.apply_diagnostics(bin, &mut ctx);
+    let cmd_timeout = o.timeout.unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS).max(1);
+    ctx.set_trusted(ic::TRUSTED_TIMEOUT_SECS, cmd_timeout);
+    cfg.map(|p| ctx.set_trusted(ic::TRUSTED_CONFIG_PATH, p.to_string_lossy().as_ref()));
+    if matches!(cmd, EngineCommand::Emit { stdio: false, .. }) {
+        ctx.set_trusted("operator_cli_emit", "true");
+    }
+    wire_net_client(&mut ctx, cfg, cli_bearer, event_router)?;
+    for (k, v) in init_plugin_state {
+        ctx.plugin_state_insert(k, v);
+    }
+    if cli.model.is_some() || cli.context_tokens.is_some() {
+        let v = json!({ "model": cli.model, "context_tokens": cli.context_tokens });
+        if ctx.plugin_state_get("model_hint").is_none() {
+            ctx.plugin_state_insert("model_hint", v);
+        }
+    }
+    let mut sw_opts = store_wiring_opts(cli, cfg, fallback_principal, is_ka, headless_ui_daemon);
+    // `init_services_for_cli_with_builtins_and_daemon` already ran shared-store daemon startup
+    // inside `AgentServices::init`; prevent `wire_store_agent_lifecycle` from retrying if
+    // best-effort `auto_shared_store` returned `None`.
+    sw_opts.host_shared_store = false;
+    sw_opts.auto_shared_store = false;
+    if sw_opts.store_socket.is_none() {
+        sw_opts.store_socket = services.store_socket.as_deref();
+    }
+    let w = wire_store_agent_context(
+        &mut ctx,
+        cfg,
+        cli.model.as_deref(),
+        cli.role.as_deref(),
+        o.principal.as_deref(),
+        sw_opts,
+    )?;
+    let seq = NEXT_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let sess = format!("{bin}-{}-{seq}", std::process::id());
+    let headless = is_headless(cmd, o.output_format);
+    let role_tool_policy = impromptu_services::load_role_tool_policy_from_path(cfg, cli.role.as_deref())?;
+    let base_tool_policy = impromptu_services::ToolPolicy::from_role_and_env(
+        cli.role.as_deref(),
+        role_tool_policy.as_ref(),
+        false,
+    )
+    .apply_config_path(cfg)?;
+    ctx.install(&base_tool_policy)?;
+    let imp_headless = matches!(
+        std::env::var("IMP_HEADLESS").as_deref().map(str::trim),
+        Ok("1" | "true" | "TRUE")
+    );
+    let get_input = resolve_get_input(&ctx, &w, input_handler, headless, imp_headless);
+    get_input.register(&mut ctx);
+    Ok((ctx, w, get_input, sess, cmd_timeout))
+}
+
+pub(crate) fn build_bootstrap_opts<'a>(opts: BootstrapBuildOpts<'a>) -> PluginHelloOpts<'a> {
+    let BootstrapBuildOpts { cli, cmd, cfg, w, dir, sess, bin, headless, cmd_timeout } = opts;
+    PluginHelloOpts {
+        bin_name: bin,
+        cfg_path: cfg,
+        store_path: w.resolved_store_path.as_deref(),
+        store_socket: w.store_socket.as_deref(),
+        state_dir_path: dir,
+        session: sess,
+        headless,
+        record_tape: !matches!(cmd, EngineCommand::Serve { .. } | EngineCommand::Emit { .. }),
+        verbose: cli.opts.verbose,
+        output_format: cli.opts.output_format,
+        cmd_timeout,
+    }
+}
+
+pub(crate) async fn wire_plugins_and_models(
+    ctx: &mut Context,
+    opts: PluginModelWireOpts<'_>,
+) -> Result<(OopWireState, Option<impromptu_swarm::ErrorRelay>), String> {
+    let PluginModelWireOpts {
+        cli,
+        cmd,
+        cfg,
+        services,
+        w,
+        get_input,
+        bootstrap_opts,
+        headless,
+        hooks,
+    } = opts;
+    let bootstrap = build_plugin_bootstrap_and_hello(ctx, cli, bootstrap_opts);
+    let has_custom_model_wiring = hooks.model_wiring.is_some();
+    let oop_wire = prepare_oop_plugins(
+        ctx,
+        services,
+        cmd,
+        bootstrap,
+        OopPluginWireOpts {
+            bin: hooks.bin,
+            plugin_env: hooks.plugin_env,
+            extra_plugins: hooks.extra_plugins,
+            has_custom_model_wiring,
+        },
+    )
+    .await?;
+    attach_oop_store(&oop_wire, w)?;
+    let is_ka = matches!(cmd, EngineCommand::Run { keep_alive: true, .. });
+    let reg = !matches!(cmd, EngineCommand::Emit { .. });
+    let err_relay = register_for_run(ctx, cli, cfg, w, is_ka, reg, hooks.remote_transport)?;
+    Turn::from_config_path(cfg)?.register(ctx);
+    if let Some(retry) = TurnRetry::from_config_path_for_role(cfg, cli.role.as_deref())? {
+        retry.register(ctx);
+    }
+    hooks.reg_plugins.into_iter().for_each(|r| r(ctx));
+    wire_tool_access(ctx, w, get_input)?;
+    if let Some(hook) = hooks.model_wiring {
+        hook(
+            ctx,
+            &oop_wire.models,
+            &services.config.root,
+            w.resolved_model.as_deref(),
+            w.store.as_ref(),
+            !headless,
+        );
+    } else {
+        register_oop_models(ctx, &oop_wire, services, w, headless).await;
+    }
+    Ok((oop_wire, err_relay))
+}

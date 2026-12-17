@@ -1,0 +1,51 @@
+name = "gemini"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["impromptu-gemini"]
+handshake = true
+handshake_timeout_ms = 5000
+emits = ["catalog.delta", "gemini.discovered", "gemini.usage"]
+
+[[groups]]
+name = "gemini"
+kind = "capability"
+scope = "agent"
+default_enabled = true
+tools = ["gemini_discover"]
+on = ["store.event", "models.refresh"]
+emits = ["catalog.delta", "gemini.discovered", "gemini.usage"]
+
+[[models]]
+name = "gemini"
+schemes = ["gemini"]
+
+[[callbacks]]
+pattern = "store.event"
+mode = "observe"
+state = "none"
+
+[[callbacks]]
+pattern = "models.refresh"
+mode = "observe"
+state = "none"
+
+[capabilities]
+allow = ["models", "tools", "events.observe", "events.emit"]
+emit_allow = ["catalog.delta", "gemini.discovered", "gemini.usage"]
+allow_in_subagent = true
+
+[[tools]]
+name = "gemini_discover"
+description = "List generative models on the Gemini Developer API."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "GeminiDiscoverArgs"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.write_store]
+type = ["boolean", "null"]
+description = "When true (default), persist discovered models into Store."

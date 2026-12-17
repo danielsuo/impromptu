@@ -1,0 +1,31 @@
+[package]
+name = "impromptu_eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "eval"
+path = "src/bin/eval.rs"
+
+[[test]]
+name = "eval_test"
+path = "tests/eval_test.rs"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+hex.workspace = true
+impromptu_compaction.workspace = true
+impromptu_core.workspace = true
+impromptu_host.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+shlex.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+toml.workspace = true

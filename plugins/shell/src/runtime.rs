@@ -1,0 +1,735 @@
+//! Out-of-process `impromptu-shell` NDJSON runtime and `PluginSpec` builder.
+
+use crate::contract::{
+    ShellPluginConfig, EVENT_STEP_START, EVENT_TOOL_CALL, EVENT_TOOL_DONE, EVENT_TURN_DONE,
+    EVENT_TURN_START, PLUGIN_NAME, PLUGIN_VERSION, SHELL_CONSUMED_EVENTS, SHELL_PLUGIN_TOML,
+    SHELL_TOOL_NAMES, SHELL_TOOL_TIMEOUT_MS, TOOL_RUN_SHELL_COMMAND,
+};
+use crate::{
+    exec_tool_in, load_dropin_tools, pump_lines, LoopBreaker, LoopBreakerState, SafeShell,
+    SandboxConfig, Shell, SourceSpec, ToolConfig, ToolsCfg, LOOP_BREAKER_NAME, SAFE_SHELL_NAME,
+    STATE_SHELL_LOOP_BREAKER,
+};
+use impromptu_host::config::{parse_toml_str, resolve_config_path, try_load_config};
+use impromptu_host::plugin::{
+    apply_host_config_and_groups, find_builtin_plugin_bin, find_builtin_plugin_dir,
+    find_builtin_plugin_dir_in, plugin_spec_from_manifest, policy_for_plugin, tool_decl_from_func,
+    CallbackDecl, CallbackMode, ConfigReloadResult, EmitMsg, EventHandleResult, EventParams,
+    GroupConfigEntry, PluginBuilder, PluginManifest, PluginPeerSlot, PluginSpec, StateView,
+    ToolDecl,
+};
+use impromptu_host::process::ChildProcessGroup;
+use impromptu_host::rpc::{RpcError, RpcErrorCode};
+use impromptu_core::{lock_or_recover, Func};
+use impromptu_host::{TurnState as State, StatePatch, ToolCall};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+fn env_bool_in(env: &BTreeMap<String, String>, key: &str, default: bool) -> bool {
+    impromptu_host::plugin::env_or_process(env, key)
+        .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE"))
+        .unwrap_or(default)
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    env_bool_in(&BTreeMap::new(), key, default)
+}
+
+/// Locates the `impromptu-shell` executable from env, Cargo test bin env, or `core::plugin` resolver.
+pub fn find_shell_bin() -> Option<PathBuf> {
+    find_builtin_plugin_bin(
+        "IMP_SHELL_BIN",
+        Some("CARGO_BIN_EXE_impromptu-shell"),
+        "impromptu-shell",
+    )
+}
+
+/// Locates the `plugins/shell/` manifest directory when available on disk.
+pub fn find_shell_plugin_dir() -> Option<PathBuf> {
+    find_builtin_plugin_dir(PLUGIN_NAME)
+}
+
+/// Locates the `plugins/shell/` manifest directory using explicit `manifest_dir` and `cwd` hints.
+pub fn find_shell_plugin_dir_in(
+    manifest_dir: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    find_builtin_plugin_dir_in(PLUGIN_NAME, manifest_dir, cwd)
+}
+
+/// Builds a `PluginSpec` for the built-in `impromptu-shell` OOP plugin if enabled and resolvable.
+pub fn builtin_plugin_spec(
+    shell_tools: &Shell,
+    loop_breaker: &LoopBreaker,
+    cfg_path: Option<&Path>,
+    bashrc: Option<&Path>,
+) -> Option<PluginSpec> {
+    let mut plugin_policy = policy_for_plugin(cfg_path, PLUGIN_NAME).ok()?;
+    if plugin_policy.enabled == Some(false) {
+        return None;
+    }
+    let has_env_bin = std::env::var_os("IMP_SHELL_BIN").is_some_and(|v| !v.is_empty());
+    let use_inproc = plugin_policy.cmd.is_none()
+        && !has_env_bin
+        && impromptu_host::plugin::has_builtin_plugin(PLUGIN_NAME);
+    let bin = if plugin_policy.cmd.is_some() || use_inproc {
+        None
+    } else {
+        Some(find_shell_bin()?)
+    };
+    let manifest: PluginManifest = parse_toml_str(SHELL_PLUGIN_TOML).ok()?;
+    if plugin_policy.allow.is_none() {
+        plugin_policy.allow = Some(
+            ["tools", "events.blocking", "events.emit"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        );
+    }
+    if plugin_policy.emit_allow.is_none() {
+        let mut emits = manifest.emits.clone();
+        if let Some(cp) = cfg_path {
+            if let Ok(cfg) = try_load_config::<Value>(cp) {
+                if cfg
+                    .get("sources")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    emits.push("*".into());
+                }
+            }
+        }
+        plugin_policy.emit_allow = Some(emits);
+    }
+    let root_dir = find_shell_plugin_dir().unwrap_or_default();
+    let mut spec =
+        plugin_spec_from_manifest(PLUGIN_NAME, manifest, root_dir, &plugin_policy).ok()?;
+    let mut host_info = spec.host.clone();
+    host_info.config_path = cfg_path.map(Path::to_path_buf);
+    apply_host_config_and_groups(
+        std::slice::from_mut(&mut spec),
+        &host_info,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    );
+    if !spec.has_any_enabled_group() {
+        return None;
+    }
+    if let Some(bin) = bin {
+        spec.cmd = vec![bin.display().to_string()];
+    }
+    spec.cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    spec.allow_in_subagent = true;
+    for (k, v) in shell_tools.to_env() {
+        spec.env.insert(k, v);
+    }
+    for (k, v) in loop_breaker.to_env() {
+        spec.env.insert(k, v);
+    }
+    for var in &shell_tools.env_passthrough {
+        if let Ok(val) = std::env::var(var) {
+            spec.env.insert(var.clone(), val);
+        }
+    }
+    if let Some(cp) = cfg_path {
+        spec.env
+            .insert("IMP_CONFIG_PATH".into(), cp.display().to_string());
+    }
+    if let Some(rc) = bashrc {
+        spec.env
+            .insert("IMP_BASHRC".into(), rc.display().to_string());
+    }
+    Some(spec)
+}
+
+pub struct ShellRuntime {
+    pub shell_base: Shell,
+    pub(crate) inline_tools: Vec<ToolConfig>,
+    pub(crate) dropin_tools: Vec<ToolConfig>,
+    pub shell_enabled: bool,
+    pub safe_shell: Option<SafeShell>,
+    pub loop_breaker_enabled: bool,
+    pub tools: BTreeMap<String, Func>,
+    pub dynamic_decls: Vec<ToolDecl>,
+    pub(crate) sources: Vec<SourceSpec>,
+    pub allow_bg: bool,
+    pub loop_breaker: LoopBreaker,
+    pub lb_base: LoopBreaker,
+    pub lb_state: LoopBreakerState,
+    pub config_error: Option<String>,
+    pub is_subagent: bool,
+}
+
+fn resolve_safe_shell(
+    shell: &Shell,
+    groups: &BTreeMap<String, GroupConfigEntry>,
+) -> Result<Option<SafeShell>, String> {
+    let enabled = groups.get(SAFE_SHELL_NAME).is_none_or(|g| g.enabled);
+    if !enabled {
+        return Ok(None);
+    }
+    let cfg = groups
+        .get(SAFE_SHELL_NAME)
+        .map(|g| &g.config)
+        .filter(|v| !v.is_null());
+    SafeShell::from_shell_and_config(shell, cfg).map(Some)
+}
+
+fn resolve_loop_breaker(
+    base: &LoopBreaker,
+    groups: &BTreeMap<String, GroupConfigEntry>,
+) -> Result<(bool, LoopBreaker), String> {
+    let enabled = groups.get(LOOP_BREAKER_NAME).is_none_or(|g| g.enabled);
+    let mut lb = base.clone();
+    if enabled {
+        if let Some(cfg) = groups
+            .get(LOOP_BREAKER_NAME)
+            .map(|g| &g.config)
+            .filter(|v| !v.is_null())
+        {
+            lb.apply_config_value(cfg)?;
+        }
+    }
+    Ok((enabled, lb))
+}
+
+fn build_shell_tools(
+    shell_tools: &Shell,
+    inline_tools: &[ToolConfig],
+    dropin_tools: &[ToolConfig],
+    safe_shell: Option<&SafeShell>,
+) -> (BTreeMap<String, Func>, Vec<ToolDecl>) {
+    // Apply `ShellSandbox` (`wrap_command_in_sandbox`) iff `safe_shell` is enabled.
+    let active_sandbox: SandboxConfig = safe_shell
+        .map(|s| s.sandbox.clone())
+        .unwrap_or_default();
+    let mut tools = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    for f in shell_tools.tools_with_policy(safe_shell.cloned()) {
+        seen.insert(f.name.clone());
+        tools.insert(f.name.clone(), f);
+    }
+    let mut dynamic_decls = Vec::new();
+    for (tc, pass) in inline_tools
+        .iter()
+        .cloned()
+        .map(|tc| (tc, None))
+        .chain(
+            dropin_tools
+                .iter()
+                .cloned()
+                .map(|tc| (tc, Some(shell_tools.env_passthrough.clone()))),
+        )
+    {
+        if seen.insert(tc.name.clone()) {
+            let func = exec_tool_in(tc, pass, active_sandbox.clone());
+            if impromptu_host::FuncToolExt::is_tool(&func) {
+                dynamic_decls.push(tool_decl_from_func(&func, None));
+            }
+            tools.insert(func.name.clone(), func);
+        }
+    }
+    if env_bool("IMP_SHELL_REGISTER_BUILTINS", false) {
+        for name in SHELL_TOOL_NAMES {
+            if let Some(func) = tools.get(*name) {
+                if impromptu_host::FuncToolExt::is_tool(func) {
+                    dynamic_decls.push(tool_decl_from_func(func, None));
+                }
+            }
+        }
+    }
+    (tools, dynamic_decls)
+}
+
+impl ShellRuntime {
+    pub fn from_hello(
+        hello: &impromptu_host::plugin::HelloParams,
+        cfg_path: Option<&Path>,
+    ) -> Result<Self, String> {
+        Self::from_hello_with_opts(hello, cfg_path, &BTreeMap::new(), true)
+    }
+
+    fn from_hello_with_opts(
+        hello: &impromptu_host::plugin::HelloParams,
+        cfg_path: Option<&Path>,
+        env: &BTreeMap<String, String>,
+        allow_chdir: bool,
+    ) -> Result<Self, String> {
+        let shell_cfg_val = hello
+            .group_configs
+            .get(PLUGIN_NAME)
+            .map(|g| &g.config)
+            .filter(|v| !v.is_null() && v.as_object().is_some_and(|o| !o.is_empty()))
+            .unwrap_or(&hello.config);
+        let cfg = ShellPluginConfig::from_plugin_value(shell_cfg_val)?;
+        if allow_chdir {
+            if let Some(cwd) = hello.host.cwd.as_deref() {
+                let _ = std::env::set_current_dir(cwd);
+            }
+        }
+        if let Some(rc) = cfg.bashrc.as_deref() {
+            crate::init_bash_env(PathBuf::from(rc));
+        }
+        if let Some(secs) = cfg.timeout_secs {
+            crate::init_default_timeout_secs(secs);
+        }
+        let is_subagent = hello.host.is_subagent || env_bool_in(env, "IMP_SHELL_SUBAGENT", false);
+        let eff_cfg = cfg_path.or(hello.host.config_path.as_deref());
+        let mut rt = Self::from_env_map_config_and_groups(
+            eff_cfg,
+            is_subagent,
+            &hello.group_configs,
+            env,
+        )?;
+        if let Some(allow_bg) = cfg.allow_bg {
+            rt.allow_bg = allow_bg;
+        }
+        Ok(rt)
+    }
+
+    pub fn from_env_and_config(cfg_path: Option<&Path>, is_subagent: bool) -> Self {
+        Self::from_env_config_and_groups(cfg_path, is_subagent, &BTreeMap::new())
+            .expect("default shell group configuration must parse")
+    }
+
+    pub fn from_env_config_and_groups(
+        cfg_path: Option<&Path>,
+        is_subagent: bool,
+        groups: &BTreeMap<String, GroupConfigEntry>,
+    ) -> Result<Self, String> {
+        Self::from_env_map_config_and_groups(cfg_path, is_subagent, groups, &BTreeMap::new())
+    }
+
+    fn from_env_map_config_and_groups(
+        cfg_path: Option<&Path>,
+        is_subagent: bool,
+        groups: &BTreeMap<String, GroupConfigEntry>,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        use impromptu_host::plugin::env_or_process;
+        if let Some(rc) = env_or_process(env, "IMP_BASHRC") {
+            let p = PathBuf::from(rc.trim());
+            if !p.as_os_str().is_empty() {
+                crate::init_bash_env(p);
+            }
+        }
+        let mut shell_tools = Shell::from_env_map(env);
+        let resolved_cfg = cfg_path
+            .map(Path::to_path_buf)
+            .or_else(|| {
+                env_or_process(env, "IMP_CONFIG_PATH")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| resolve_config_path(None))
+            .filter(|p| p.exists());
+        let loaded = resolved_cfg.as_deref().map(|p| {
+            let cfg = try_load_config::<ToolsCfg>(p)?;
+            let parts = cfg.into_parts();
+            let dropin = load_dropin_tools(&parts.dropin_paths, p.parent())?;
+            Ok::<_, String>((parts, dropin))
+        });
+        let (inline_tools, dropin_tools, sources, config_error) = match loaded {
+            Some(Ok((parts, dropin))) => {
+                shell_tools.env_passthrough.extend(parts.env_passthrough);
+                if parts.workspace_jail {
+                    shell_tools.workspace_jail = true;
+                }
+                if let Some(sb) = parts.sandbox {
+                    shell_tools.sandbox = sb;
+                }
+                (parts.inline_tools, dropin, parts.sources, None)
+            }
+            Some(Err(e)) => (Vec::new(), Vec::new(), Vec::new(), Some(e)),
+            None => (Vec::new(), Vec::new(), Vec::new(), None),
+        };
+        let shell_enabled = groups.get(PLUGIN_NAME).is_none_or(|g| g.enabled);
+        let safe_shell = resolve_safe_shell(&shell_tools, groups)?;
+        let lb_base = LoopBreaker::from_env_map(env);
+        let (loop_breaker_enabled, loop_breaker) = resolve_loop_breaker(&lb_base, groups)?;
+        let (tools, dynamic_decls) =
+            build_shell_tools(&shell_tools, &inline_tools, &dropin_tools, safe_shell.as_ref());
+        Ok(Self {
+            shell_base: shell_tools,
+            inline_tools,
+            dropin_tools,
+            shell_enabled,
+            safe_shell,
+            loop_breaker_enabled,
+            tools,
+            dynamic_decls,
+            sources,
+            allow_bg: env_bool_in(env, "IMP_SHELL_ALLOW_BG", true),
+            loop_breaker,
+            lb_base,
+            lb_state: LoopBreakerState::default(),
+            config_error,
+            is_subagent,
+        })
+    }
+
+    pub fn apply_reload(
+        &mut self,
+        groups: &BTreeMap<String, GroupConfigEntry>,
+    ) -> Result<Vec<String>, String> {
+        let shell_enabled = groups.get(PLUGIN_NAME).is_none_or(|g| g.enabled);
+        let safe_shell = resolve_safe_shell(&self.shell_base, groups)?;
+        let (lb_enabled, lb) = resolve_loop_breaker(&self.lb_base, groups)?;
+        let (tools, dynamic_decls) = build_shell_tools(
+            &self.shell_base,
+            &self.inline_tools,
+            &self.dropin_tools,
+            safe_shell.as_ref(),
+        );
+        self.shell_enabled = shell_enabled;
+        self.safe_shell = safe_shell;
+        if !lb_enabled {
+            self.lb_state = LoopBreakerState::default();
+        }
+        self.loop_breaker_enabled = lb_enabled;
+        self.loop_breaker = lb;
+        self.tools = tools;
+        self.dynamic_decls = dynamic_decls;
+        Ok(self.active_groups())
+    }
+
+    pub fn active_groups(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.shell_enabled {
+            out.push(PLUGIN_NAME.into());
+        }
+        if self.safe_shell.is_some() {
+            out.push(SAFE_SHELL_NAME.into());
+        }
+        if self.loop_breaker_enabled {
+            out.push(LOOP_BREAKER_NAME.into());
+        }
+        out
+    }
+
+    fn lb_result(&self, emit: Vec<EmitMsg>) -> EventHandleResult {
+        let mut patch = StatePatch::default();
+        let mut state_patch = BTreeMap::new();
+        if let Ok(v) = serde_json::to_value(&self.lb_state) {
+            patch
+                .plugin_state_patch
+                .insert(PLUGIN_NAME.into(), json!({"loop_breaker": v.clone()}));
+            state_patch.insert(STATE_SHELL_LOOP_BREAKER.into(), Some(v));
+        }
+        EventHandleResult {
+            patch: Some(patch),
+            state_patch,
+            emit,
+            ..Default::default()
+        }
+    }
+
+    pub fn handle_callback(
+        &mut self,
+        kind: &str,
+        payload: &Value,
+        state: Option<&Value>,
+    ) -> Result<EventHandleResult, RpcError> {
+        self.handle_callback_with_trusted(kind, payload, state, &BTreeMap::new())
+    }
+
+    pub fn handle_callback_with_trusted(
+        &mut self,
+        kind: &str,
+        payload: &Value,
+        state: Option<&Value>,
+        trusted: &BTreeMap<String, Value>,
+    ) -> Result<EventHandleResult, RpcError> {
+        let bad = |msg: String| RpcError::new(RpcErrorCode::InvalidParams, msg);
+        let parsed_state = state
+            .and_then(|v| serde_json::from_value::<State>(v.clone()).ok())
+            .unwrap_or_default();
+        match kind {
+            EVENT_TURN_START => {
+                if let Some(e) = &self.config_error {
+                    return Err(bad(e.clone()));
+                }
+                if !self.loop_breaker_enabled {
+                    return Ok(EventHandleResult::default());
+                }
+                self.lb_state.on_turn_start();
+                Ok(self.lb_result(Vec::new()))
+            }
+            EVENT_STEP_START => {
+                if self.loop_breaker_enabled {
+                    if let Err(e) = self.lb_state.on_step_start() {
+                        return Err(bad(e));
+                    }
+                }
+                Ok(EventHandleResult::default())
+            }
+            EVENT_TOOL_CALL => {
+                let tc_val = payload.get("call").unwrap_or(payload);
+                let tc = serde_json::from_value::<ToolCall>(tc_val.clone())
+                    .map_err(|e| bad(format!("invalid tool.call payload: {e}")))?;
+                if let Some(ref policy) = self.safe_shell {
+                    let ws_cwd = trusted
+                        .get("workspace_cwd")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(Path::new);
+                    crate::safe_shell_for_workspace(policy, ws_cwd)
+                        .check_tool_call(&tc)
+                        .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?;
+                }
+                if !self.loop_breaker_enabled {
+                    return Ok(EventHandleResult::default());
+                }
+                self.lb_state.on_tool_call(&self.loop_breaker, &tc);
+                Ok(self.lb_result(Vec::new()))
+            }
+            EVENT_TOOL_DONE => {
+                if !self.loop_breaker_enabled {
+                    return Ok(EventHandleResult::default());
+                }
+                let st_opt = state.map(|_| &parsed_state);
+                let emit = self
+                    .lb_state
+                    .on_tool_done(&self.loop_breaker, payload, st_opt)
+                    .into_iter()
+                    .collect();
+                Ok(self.lb_result(emit))
+            }
+            EVENT_TURN_DONE => {
+                if !self.loop_breaker_enabled {
+                    return Ok(EventHandleResult::default());
+                }
+                self.lb_state.on_turn_done();
+                Ok(self.lb_result(Vec::new()))
+            }
+            _ => Ok(EventHandleResult::default()),
+        }
+    }
+}
+
+fn spawn_cfg_source(idx: usize, s: &SourceSpec, slot: &PluginPeerSlot) {
+    let Some(cmd) = s.stream.clone() else { return };
+    let name = s.name.clone().unwrap_or_else(|| format!("source_{idx}"));
+    let kind = if s.kind.is_empty() {
+        "external".into()
+    } else {
+        s.kind.clone()
+    };
+    let slot = slot.clone();
+    tokio::spawn(async move {
+        let mut c = Command::new("bash");
+        c.args(["-c", &cmd])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let Ok(mut group) = ChildProcessGroup::spawn(c, true) else {
+            return;
+        };
+        let Ok((_, Some(out), _)) = group.take_tokio_pipes() else {
+            return;
+        };
+        pump_lines(out, slot.stop.cancelled(), |t| {
+            let (ev_kind, payload, priority) = match serde_json::from_str::<Value>(t) {
+                Ok(v) if v.is_object() => {
+                    let p = v["priority"].as_i64().unwrap_or(0) as i32;
+                    let k = v["kind"].as_str().unwrap_or(&kind).to_owned();
+                    (k, v.get("payload").cloned().unwrap_or(v), p)
+                }
+                _ => (kind.clone(), json!({"source": name, "text": t}), 0),
+            };
+            slot.try_emit(EmitMsg {
+                kind: ev_kind,
+                payload,
+                parts: Vec::new(),
+                priority,
+                ..Default::default()
+            });
+            true
+        })
+        .await;
+        group.kill_group();
+        let _ = group.wait();
+    });
+}
+
+/// Builds the dual-transport [`PluginBuilder`] for `shell`.
+pub fn plugin_builder(cfg_path: Option<&Path>) -> PluginBuilder {
+    plugin_builder_with_opts(cfg_path, BTreeMap::new(), true)
+}
+
+fn plugin_builder_with_opts(
+    cfg_path: Option<&Path>,
+    env: BTreeMap<String, String>,
+    allow_chdir: bool,
+) -> PluginBuilder {
+    let cfg_owned = cfg_path.map(Path::to_path_buf);
+    let rt_slot: Arc<Mutex<Option<ShellRuntime>>> = Arc::default();
+    let (rt_h, rt_tc, rt_ev, rt_rel) = (
+        rt_slot.clone(),
+        rt_slot.clone(),
+        rt_slot.clone(),
+        rt_slot,
+    );
+    let cb = |pattern: &str| CallbackDecl {
+        pattern: pattern.to_string(),
+        mode: CallbackMode::Blocking,
+        priority: 20,
+        state: StateView::None,
+        ..CallbackDecl::default()
+    };
+    let mut builder = PluginBuilder::new(PLUGIN_NAME)
+        .version(PLUGIN_VERSION)
+        .callbacks(SHELL_CONSUMED_EVENTS.iter().copied().map(cb))
+        .config_schema(json!({
+            "section": PLUGIN_NAME,
+            "title": "Shell Plugin",
+            "fields": [
+                { "key": "timeout_secs", "type": "integer", "label": "Default command timeout (s)" },
+                { "key": "bashrc", "type": "path", "label": "Bashrc init file" }
+            ]
+        }));
+    let mut static_decls = Vec::new();
+    for f in Shell::default().tools() {
+        let timeout_ms = (f.name == TOOL_RUN_SHELL_COMMAND).then_some(SHELL_TOOL_TIMEOUT_MS);
+        let d = tool_decl_from_func(&f, timeout_ms);
+        static_decls.push(d.clone());
+        builder = builder.tool_decl(d);
+    }
+    builder
+        .on_hello(move |hello, reply, slot_h| {
+            let mut initialized = ShellRuntime::from_hello_with_opts(
+                &hello,
+                cfg_owned.as_deref(),
+                &env,
+                allow_chdir,
+            )
+            .map_err(|message| RpcError::new(RpcErrorCode::InvalidParams, message))?;
+            let is_subagent = initialized.is_subagent;
+            if initialized.loop_breaker.agent_id.is_none() {
+                let aid = hello.agent_id.trim();
+                if !aid.is_empty() && aid != "agent" {
+                    initialized.lb_base.agent_id = Some(aid.to_string());
+                    initialized.loop_breaker.agent_id = Some(aid.to_string());
+                }
+            }
+            if !initialized.shell_enabled {
+                reply.tools.clear();
+                reply.has_background_source = false;
+            } else {
+                for d in &initialized.dynamic_decls {
+                    if !reply.tools.iter().any(|t| t.name == d.name) {
+                        reply.tools.push(d.clone());
+                    }
+                }
+                let has_bg =
+                    !is_subagent && initialized.allow_bg && !initialized.sources.is_empty();
+                reply.has_background_source = has_bg;
+                if has_bg {
+                    let sources = initialized.sources.clone();
+                    let slot = slot_h.clone();
+                    tokio::spawn(async move {
+                        if slot.wait().await.is_some() {
+                            for (idx, s) in sources.iter().enumerate() {
+                                spawn_cfg_source(idx, s, &slot);
+                            }
+                        }
+                    });
+                }
+            }
+            *lock_or_recover(&rt_h) = Some(initialized);
+            Ok(())
+        })
+        .on_config_reload(move |params| {
+            let rt_rel = rt_rel.clone();
+            let static_decls = static_decls.clone();
+            async move {
+                let mut g = lock_or_recover(&rt_rel);
+                let r = g.as_mut().ok_or_else(|| {
+                    RpcError::new(
+                        RpcErrorCode::InvalidRequest,
+                        "shell plugin config/reload received before hello",
+                    )
+                })?;
+                let active_groups = r
+                    .apply_reload(&params.group_configs)
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+                let tools = if r.shell_enabled {
+                    let mut out = static_decls;
+                    for d in &r.dynamic_decls {
+                        if !out.iter().any(|t| t.name == d.name) {
+                            out.push(d.clone());
+                        }
+                    }
+                    out
+                } else {
+                    Vec::new()
+                };
+                Ok(ConfigReloadResult {
+                    ok: true,
+                    active_groups,
+                    tools,
+                    events: Vec::new(),
+                })
+            }
+        })
+        .dynamic_tool_resolver(move |name| {
+            lock_or_recover(&rt_tc)
+                .as_ref()
+                .filter(|r| r.shell_enabled)
+                .and_then(|r| r.tools.get(name).cloned())
+        })
+        .on_event_handle_with_trusted(move |ev: EventParams, trusted| {
+            let rt_ev = rt_ev.clone();
+            async move {
+                let mut g = lock_or_recover(&rt_ev);
+                let r = g.as_mut().ok_or_else(|| {
+                    RpcError::new(
+                        RpcErrorCode::InvalidRequest,
+                        "shell plugin callback received before hello",
+                    )
+                })?;
+                r.handle_callback_with_trusted(&ev.kind, &ev.payload, ev.state.as_ref(), &trusted)
+            }
+        })
+}
+
+/// Runs the `impromptu-shell` `core::rpc` plugin server on process stdio.
+pub async fn run_stdio_plugin(cfg_path: Option<&Path>) -> Result<(), String> {
+    plugin_builder(cfg_path).serve_stdio().await
+}
+
+/// Runs the `impromptu-shell` `core::rpc` plugin server over arbitrary async I/O streams.
+pub async fn run_stdio_plugin_with_io<R, W>(
+    cfg_path: Option<&Path>,
+    reader: R,
+    writer: W,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    plugin_builder(cfg_path).serve_io(reader, writer).await
+}
+
+/// Runs the `shell` plugin in-process over `(reader, writer)` using per-instance `env` without
+/// mutating the host process environment or working directory.
+pub async fn run_plugin_io_with_env<R, W>(
+    cfg_path: Option<&Path>,
+    env: BTreeMap<String, String>,
+    reader: R,
+    writer: W,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    plugin_builder_with_opts(cfg_path, env, false)
+        .serve_io(reader, writer)
+        .await
+}

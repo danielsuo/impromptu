@@ -1,0 +1,3456 @@
+//! Parity tests for `RpcStoreBackend` <-> `impromptu-store` (`core::rpc` + `store/watch`).
+
+mod common;
+
+use common::{c_event, c_node, cal, hs, read_events, read_node};
+use impromptu_host::rpc::{RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
+use impromptu_store::rpc::{
+    StoreOpenParams, StoreOpenResult, StoreReadParams, StoreWatchEnded, StoreWatchParams,
+    METHOD_STORE_COMMIT, METHOD_STORE_ENSURE_TABLE, METHOD_STORE_OPEN, METHOD_STORE_READ,
+    METHOD_STORE_WATCH,
+};
+use impromptu_store::{
+    build_store_registry, store_table, CommitError, CommitOp, CommitResult, Handle, MemoryBackend,
+    MemoryStoreServerOpener, OpenedStore, Precondition, RpcStoreBackend, SqliteStoreOpener, Store,
+    StoreBackend, StoreCommitParams, StoreEnsureTableParams, StoreEvent, StoreNotification,
+    StoreRead, StoreReadResult, StoreRecord, StoreServerOpener, StoreSubscription, TableQuery,
+    TableSpec,
+};
+use serde_json::json;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::BufReader;
+use tokio_util::sync::CancellationToken;
+
+store_table! {
+    struct RpcItem {
+        table: "rpc_items",
+        pk: id,
+        versioned: true,
+        columns: {
+            id: Text,
+            score: Int,
+            active: Bool,
+            payload: Json,
+            tag: Option<Text>,
+        },
+        indexes: [
+            idx_rpc_score(score),
+            unique idx_rpc_tag(tag),
+        ],
+    }
+}
+
+fn find_bin(d: &Path, name: &str) -> Option<PathBuf> {
+    fs::read_dir(d).ok()?.flatten().map(|e| e.path()).find_map(|p| match p.is_dir() {
+        true => find_bin(&p, name),
+        false => (p.file_name()? == name).then_some(p),
+    })
+}
+
+fn store_bin_path() -> PathBuf {
+    let exe = std::env::current_exe().ok();
+    option_env!("CARGO_BIN_EXE_impromptu-store")
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| {
+            exe.as_ref()
+                .and_then(|e| Some(e.parent()?.join("impromptu-store")))
+                .filter(|p| p.exists())
+        })
+        .or_else(|| {
+            exe.as_ref()
+                .and_then(|e| Some(e.parent()?.parent()?.join("impromptu-store")))
+                .filter(|p| p.exists())
+        })
+        .or_else(|| {
+            std::env::var("TEST_SRCDIR").ok().and_then(|d| find_bin(d.as_ref(), "impromptu-store"))
+        })
+        .expect("impromptu-store binary")
+}
+
+async fn recv_2s(sub: &mut StoreSubscription) -> StoreNotification {
+    tokio::time::timeout(Duration::from_secs(2), sub.recv()).await.unwrap().unwrap()
+}
+
+fn assert_cas_and_orm_parity(b: Arc<dyn StoreBackend>) {
+    use {CommitOp::*, Precondition::*};
+    let h = Handle::Agent("w1".into());
+    let ee = |exists| EdgeExists { src: "t-1".into(), dst: h.clone(), kind: None, exists };
+    let ops = [
+        c_node("t-1", "lead", json!({"title": "p4", "tags": ["rust"]})),
+        PutEdge { actor: "lead".into(), src: "t-1".into(), dst: h.clone(), kind: None },
+        c_event("handoff", "lead", "agent:w1", json!({"task": "t-1"})),
+    ];
+    let r = b.commit(&[NodeVersion { id: "t-1".into(), expected: 0 }, ee(false)], &ops).unwrap();
+    assert!(r.nodes.len() == 1 && r.nodes[0].version == 1 && r.edges.len() == 1);
+    let conflict = b.commit(&[ee(false)], &[c_node("t-1", "lead", json!({"b": 1}))]);
+    assert!(matches!(conflict, Err(CommitError::PreconditionFailed(_))));
+    assert!(read_node(b.as_ref(), "t-1").unwrap().version == 1);
+
+    let store = Store::from_backend(b);
+    assert!(store.try_table_get::<RpcItem>("a").unwrap().is_none());
+    store.ensure_record_table::<RpcItem>().unwrap();
+    let lead = cal("lead");
+    let a = RpcItem {
+        id: "a".into(),
+        score: 10,
+        active: true,
+        payload: json!({"k": "v"}),
+        tag: Some("alpha".into()),
+    };
+    let put = store.table_put(&lead, &a, Some(0), false).unwrap();
+    assert_eq!(put.version, 1);
+    let got = store.try_table_get::<RpcItem>("a").unwrap().unwrap();
+    assert_eq!(got, a);
+    let rows = store.table_query::<RpcItem>(TableQuery::new()).unwrap();
+    assert_eq!(rows.len(), 1);
+}
+
+async fn assert_pubsub_parity(b: &dyn StoreBackend) {
+    let (mut sub_w1, mut sub_all) =
+        (b.subscribe(&hs(&["agent:w1", "role:worker", "node:n-watch"])), b.subscribe_all());
+    let miss = b.commit(&[], &[c_event("handoff", "lead", "agent:w2", json!({}))]).unwrap();
+    assert!(sub_w1.try_recv().is_none() && recv_2s(&mut sub_all).await.head_seq == miss.head_seq);
+    let hit = b.commit(&[], &[c_event("handoff", "lead", "role:worker", json!({}))]).unwrap();
+    let n = recv_2s(&mut sub_w1).await;
+    assert_eq!(n.head_seq, hit.head_seq);
+    assert_eq!(n.matched_handles, vec![Handle::Role("worker".into())]);
+    let cu = read_events(b, miss.head_seq, Some(20));
+    assert_eq!((cu.len(), cu[0].seq), (1, hit.head_seq));
+}
+
+#[tokio::test]
+async fn rpc_store_in_process_cas_orm_and_current_thread_safe() {
+    let backend = Arc::new(
+        impromptu_store::connect_in_process_for_test(
+            Arc::new(MemoryStoreServerOpener),
+            StoreOpenParams { target: "memory".into(), ..Default::default() },
+        )
+        .unwrap(),
+    );
+    // Notice #[tokio::test] defaults to flavor = "current_thread": calling sync StoreBackend
+    // directly here proves no block_in_place panic or deadlock occurs.
+    assert_cas_and_orm_parity(backend.clone());
+    assert_pubsub_parity(backend.as_ref()).await;
+}
+
+#[tokio::test]
+async fn rpc_store_stdio_binary_parity_multistore_and_cross_process_watch() {
+    let bin = store_bin_path();
+    let dir = tempfile::tempdir().unwrap();
+    let db1 = dir.path().join("primary.db");
+    let db2 = dir.path().join("mount2.db");
+
+    let reader = Arc::new(
+        RpcStoreBackend::connect_stdio(
+            &bin,
+            &[],
+            &[],
+            StoreOpenParams { target: db1.to_string_lossy().into_owned(), ..Default::default() },
+        )
+        .unwrap(),
+    );
+    assert_eq!(reader.backend_name(), "sqlite");
+    assert_eq!(reader.path(), Some(db1.as_path()));
+    assert_cas_and_orm_parity(reader.clone());
+
+    // Open a second store_id on the same plugin process (multistore mount pattern).
+    let mount2 = Arc::new(
+        reader
+            .open_another(StoreOpenParams {
+                target: db2.to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .unwrap(),
+    );
+    assert_ne!(reader.store_id(), mount2.store_id());
+    mount2.ensure_table_spec(&TableSpec::from(&RpcItem::SCHEMA)).unwrap();
+    let s2 = Store::from_backend(mount2);
+    assert!(s2.table_query::<RpcItem>(TableQuery::new()).unwrap().is_empty());
+
+    // Cross-process SQLite WAL write from a second `impromptu-store` process wakes `reader`
+    // via SqliteBackend's WAL wakeup -> `store/watch` chunk -> RpcStoreBackend PublishHub.
+    let writer = RpcStoreBackend::connect_stdio(
+        &bin,
+        &[],
+        &[],
+        StoreOpenParams { target: db1.to_string_lossy().into_owned(), ..Default::default() },
+    )
+    .unwrap();
+    let mut sub = reader.subscribe(&[Handle::Agent("w9".into())]);
+    let res = writer
+        .commit(&[], &[c_event("handoff", "lead", "agent:w9", json!({"msg": "hi"}))])
+        .unwrap();
+    let note = recv_2s(&mut sub).await;
+    assert_eq!(note.head_seq, res.head_seq);
+    assert_eq!(note.matched_handles, vec![Handle::Agent("w9".into())]);
+}
+
+#[tokio::test]
+async fn rpc_store_watch_stream_since_seq_filter_and_cancel() {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, sw) = tokio::io::split(server_io);
+    let shutdown = CancellationToken::new();
+    let reg =
+        build_store_registry("store", Some("0.1.0"), Arc::new(SqliteStoreOpener), shutdown.clone())
+            .unwrap();
+    let server = tokio::spawn(async move {
+        RpcPeer::serve(BufReader::new(sr), sw, reg, Some(shutdown)).await;
+    });
+    let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+    peer.discover_remote(Duration::from_secs(2)).await.unwrap();
+
+    let opened: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams { target: "memory".into(), ..Default::default() },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    let pre_commit: impromptu_store::CommitResult = peer
+        .call_typed(
+            impromptu_store::rpc::METHOD_STORE_COMMIT,
+            &impromptu_store::StoreCommitParams {
+                store_id: opened.store_id.clone(),
+                preconditions: vec![],
+                ops: vec![
+                    c_event("handoff", "lead", "agent:other", json!({"n": 1})),
+                    c_event("handoff", "lead", "agent:w1", json!({"n": 2})),
+                ],
+                caller: None,
+                delegated_tags: Vec::new(),
+                isolated_edge_kinds: Vec::new(),
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let chunks: Arc<Mutex<Vec<StoreEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let chunks_c = chunks.clone();
+    let cancel = CancellationToken::new();
+    let cancel_c = cancel.clone();
+    let store_id = opened.store_id.clone();
+    let stream_peer = peer.clone();
+    let stream_task = tokio::spawn(async move {
+        stream_peer
+            .stream_typed::<StoreWatchParams, StoreEvent, StoreWatchEnded, _>(
+                METHOD_STORE_WATCH,
+                &StoreWatchParams {
+                    store_id,
+                    handles: Some(hs(&["agent:w1"])),
+                    since_seq: Some(0),
+                    poll_ms: None,
+                },
+                None,
+                Some(cancel_c),
+                move |ev| {
+                    chunks_c.lock().unwrap().push(ev);
+                    Ok(())
+                },
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while chunks.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    cancel.cancel();
+    let err = stream_task.await.unwrap().unwrap_err();
+    assert_eq!(err.code, impromptu_host::rpc::RpcErrorCode::Cancelled.code());
+    let captured = chunks.lock().unwrap().clone();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].seq, pre_commit.head_seq);
+    assert_eq!(captured[0].target, "agent:w1");
+    assert_eq!(captured[0].payload["n"], 2);
+    peer.close();
+    peer.wait_closed().await;
+    let _ = server.await;
+}
+
+struct DefaultStoreTestOpener(Arc<MemoryBackend>);
+
+impl StoreServerOpener for DefaultStoreTestOpener {
+    fn open(&self, params: &StoreOpenParams) -> Result<OpenedStore, RpcError> {
+        let _ = params;
+        Ok(OpenedStore {
+            backend: self.0.clone(),
+            backend_name: "memory".into(),
+            path: None,
+            shared_hooks: None,
+        })
+    }
+
+    fn default_store(&self) -> Result<Option<(String, OpenedStore)>, RpcError> {
+        Ok(Some((
+            "default".into(),
+            OpenedStore {
+                backend: self.0.clone(),
+                backend_name: "memory".into(),
+                path: None,
+                shared_hooks: None,
+            },
+        )))
+    }
+}
+
+#[tokio::test]
+async fn build_store_registry_with_default_store_works_inside_tokio_runtime() {
+    let mem = Arc::new(MemoryBackend::new());
+    mem.commit(&[], &[c_node("def-1", "lead", json!({"ok": true}))]).unwrap();
+
+    // Must NOT panic inside #[tokio::test] when default_store() returns Some(...).
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, sw) = tokio::io::split(server_io);
+    let shutdown = CancellationToken::new();
+    let reg = build_store_registry(
+        "store",
+        Some("0.1.0"),
+        Arc::new(DefaultStoreTestOpener(mem)),
+        shutdown.clone(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        RpcPeer::serve(BufReader::new(sr), sw, reg, Some(shutdown)).await;
+    });
+    let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+    peer.discover_remote(Duration::from_secs(2)).await.unwrap();
+
+    let res: StoreReadResult = peer
+        .call_typed(
+            METHOD_STORE_READ,
+            &StoreReadParams {
+                store_id: "default".into(),
+                req: StoreRead::Node { id: "def-1".into() },
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    match res {
+        StoreReadResult::Node(Some(n)) => assert_eq!(n.id, "def-1"),
+        other => panic!("unexpected result: {other:?}"),
+    }
+    peer.close();
+    peer.wait_closed().await;
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn rpc_store_read_only_rejects_writes_and_allows_reads_and_watch() {
+    let bin = store_bin_path();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ro.db");
+
+    let rw = Arc::new(
+        RpcStoreBackend::connect_stdio(
+            &bin,
+            &[],
+            &[],
+            StoreOpenParams {
+                target: db.to_string_lossy().into_owned(),
+                read_only: false,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let rw_store = Store::from_backend(rw.clone());
+    rw_store.ensure_record_table::<RpcItem>().unwrap();
+    let lead = cal("lead");
+    let item = RpcItem {
+        id: "ro-1".into(),
+        score: 7,
+        active: true,
+        payload: json!({"v": 1}),
+        tag: Some("ro".into()),
+    };
+    rw_store.table_put(&lead, &item, Some(0), false).unwrap();
+
+    // Open same SQLite DB with read_only: true on the same server AND via RpcPeer directly.
+    let ro = Arc::new(
+        rw.open_another(StoreOpenParams {
+            target: db.to_string_lossy().into_owned(),
+            read_only: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let ro_store = Store::from_backend(ro.clone());
+    assert_eq!(ro_store.try_table_get::<RpcItem>("ro-1").unwrap(), Some(item));
+
+    // Read-only watch still receives events from rw writes.
+    let mut sub = ro.subscribe(&[Handle::Agent("w-ro".into())]);
+    let hit =
+        rw.commit(&[], &[c_event("handoff", "lead", "agent:w-ro", json!({"ok": true}))]).unwrap();
+    let note = recv_2s(&mut sub).await;
+    assert_eq!(note.head_seq, hit.head_seq);
+
+    // Both ensure_table and commit must fail closed on read_only handle.
+    let ensure_err = ro.ensure_table_spec(&TableSpec::from(&RpcItem::SCHEMA)).unwrap_err();
+    assert!(ensure_err.contains("read-only"), "unexpected ensure err: {ensure_err}");
+    let commit_err = ro.commit(&[], &[c_node("ro-fail", "lead", json!({}))]).unwrap_err();
+    assert!(
+        matches!(commit_err, CommitError::Backend(ref m) if m.contains("read-only")),
+        "unexpected commit err: {commit_err:?}"
+    );
+
+    // Also verify raw RPC returns RpcErrorCode::Forbidden (-32001).
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, sw) = tokio::io::split(server_io);
+    let shutdown = CancellationToken::new();
+    let reg = build_store_registry(
+        "store",
+        Some("0.1.0"),
+        Arc::new(MemoryStoreServerOpener),
+        shutdown.clone(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        RpcPeer::serve(BufReader::new(sr), sw, reg, Some(shutdown)).await;
+    });
+    let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+    peer.discover_remote(Duration::from_secs(2)).await.unwrap();
+    let opened: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams { target: "memory".into(), read_only: true, ..Default::default() },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    let e1 = peer
+        .call_typed::<_, serde_json::Value>(
+            METHOD_STORE_ENSURE_TABLE,
+            &StoreEnsureTableParams {
+                store_id: opened.store_id.clone(),
+                spec: TableSpec::from(&RpcItem::SCHEMA),
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e1.code, RpcErrorCode::Forbidden.code());
+    let e2 = peer
+        .call_typed::<_, serde_json::Value>(
+            METHOD_STORE_COMMIT,
+            &StoreCommitParams {
+                store_id: opened.store_id,
+                preconditions: vec![],
+                ops: vec![c_node("n1", "lead", json!({}))],
+                caller: None,
+                delegated_tags: Vec::new(),
+                isolated_edge_kinds: Vec::new(),
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e2.code, RpcErrorCode::Forbidden.code());
+    peer.close();
+    peer.wait_closed().await;
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn rpc_store_root_drop_closes_root_store_when_sibling_survives() {
+    let mem = Arc::new(MemoryBackend::new());
+    let opener = Arc::new(DefaultStoreTestOpener(mem.clone()));
+    let root = impromptu_store::connect_in_process_for_test(
+        opener,
+        StoreOpenParams { target: "memory".into(), ..Default::default() },
+    )
+    .unwrap();
+    let sibling = root
+        .open_another(StoreOpenParams { target: "memory".into(), ..Default::default() })
+        .unwrap();
+
+    root.commit(&[], &[c_node("root-1", "lead", json!({}))]).unwrap();
+    // Drop root while sibling stays alive: DriverCmd::Close must close root's store_id cleanly,
+    // while sibling continues working without interruption.
+    drop(root);
+
+    let got = read_node(&sibling, "root-1").unwrap();
+    assert_eq!(got.id, "root-1");
+    sibling.commit(&[], &[c_node("sib-1", "lead", json!({}))]).unwrap();
+    assert!(read_node(&sibling, "sib-1").is_some());
+}
+
+#[tokio::test]
+async fn rpc_store_opener_multiplexes_sqlite_and_routes_config_backends() {
+    use impromptu_store::{
+        CoreStoreSection, RpcStoreOpener, StoreBackendKind, StoreConfig, StoreOpener,
+        StorePluginSection, StoreTarget,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db1 = dir.path().join("db1.db");
+    let db2 = dir.path().join("db2.db");
+    let opener = RpcStoreOpener::default().with_store_bin(store_bin_path());
+
+    // Open two distinct SQLite DBs through the same RpcStoreOpener (multiplexed via open_another).
+    let s1 = opener.open(&StoreTarget::Sqlite(db1.clone())).unwrap();
+    let s2 = opener.open(&StoreTarget::Sqlite(db2.clone())).unwrap();
+    let caller = cal("lead");
+    s1.commit(&[], &[c_node("n-db1", &caller.principal, json!({"db": 1}))]).unwrap();
+    s2.commit(&[], &[c_node("n-db2", &caller.principal, json!({"db": 2}))]).unwrap();
+    assert!(s1.node_get("n-db1").unwrap().is_some());
+    assert!(s1.node_get("n-db2").unwrap().is_none());
+    assert!(s2.node_get("n-db2").unwrap().is_some());
+    assert!(s2.node_get("n-db1").unwrap().is_none());
+
+    // Memory target resolves in-process without spawning any child.
+    let mem = opener.open(&StoreTarget::Memory).unwrap();
+    mem.commit(&[], &[c_node("n-mem", &caller.principal, json!({}))]).unwrap();
+    assert!(mem.node_get("n-mem").unwrap().is_some());
+
+    // [store] config backend switching: sqlite / store vs external plugin vs memory.
+    let mut plugins = std::collections::BTreeMap::new();
+    plugins.insert(
+        "remote".into(),
+        serde_json::to_value(StorePluginSection {
+            database: Some("/projects/p/instances/i/databases/d".into()),
+            scope: Some("prod".into()),
+            poll_ms: Some(150),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let remote_cfg =
+        StoreConfig { backend: Some("remote_store".into()), plugins, ..Default::default() };
+    assert_eq!(
+        remote_cfg.resolve_backend().unwrap(),
+        StoreBackendKind::Plugin("remote_store".into())
+    );
+    let resolved_rem = remote_cfg.resolve_primary_target(None).unwrap();
+    assert_eq!(resolved_rem.kind, StoreBackendKind::Plugin("remote_store".into()));
+    assert_eq!(
+        resolved_rem.target.as_deref(),
+        Some("remote:///projects/p/instances/i/databases/d")
+    );
+    let atts = remote_cfg.effective_attachments().unwrap();
+    assert_eq!(atts.len(), 1);
+    assert_eq!(atts[0].path.as_deref(), Some("remote:///projects/p/instances/i/databases/d"));
+
+    // Conflicting `backend = "sqlite"` + remote URI must fail closed.
+    let bad_cfg = CoreStoreSection {
+        backend: Some("sqlite".into()),
+        path: Some("remote:///projects/p/instances/i/databases/d".into()),
+        ..Default::default()
+    };
+    assert!(bad_cfg.resolve_primary_target(None).is_err());
+
+    // Explicit `remote://...` target without a reachable plugin binary errors cleanly with context.
+    let rem_opener = RpcStoreOpener::from_core_config(remote_cfg.to_core_config())
+        .with_plugin_bin("remote", dir.path().join("missing-remote-bin"));
+    let err = rem_opener
+        .open(&StoreTarget::parse("remote:///projects/p/instances/i/databases/d").unwrap())
+        .unwrap_err();
+    assert!(
+        err.contains("missing-remote-bin") || err.contains("store plugin"),
+        "unexpected: {err}"
+    );
+
+    // Helper: write a POSIX `/bin/sh` proxy wrapper around `impromptu-store` that logs `store/open`
+    // requests and rewrites remote URIs to a backing SQLite store DB (Forge-safe, zero python3).
+    let real_store_bin = store_bin_path();
+    let write_shim = |name: &str,
+                      receipt: &std::path::Path,
+                      backing_db: &std::path::Path|
+     -> std::path::PathBuf {
+        let p = dir.path().join(name);
+        let sh = format!(
+            "#!/bin/sh\n\
+            while IFS= read -r line; do\n\
+              case \"$line\" in\n\
+                *'\"store/open\"'*)\n\
+                  printf '%s\\n' \"$line\" > \"{rec}\"\n\
+                  line=$(printf '%s\\n' \"$line\" | sed 's|\"remote:///projects/p/instances/i/databases/d\"|\"{db}\"|g; s|\"beta:///sec/db\"|\"{db}\"|g')\n\
+                  ;;\n\
+              esac\n\
+              printf '%s\\n' \"$line\"\n\
+            done | exec \"{real}\"\n",
+            rec = receipt.display(),
+            db = backing_db.display(),
+            real = real_store_bin.display(),
+        );
+        std::fs::write(&p, sh).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    };
+
+    // P1 #1 regression: `open_store_target(..., None)` preserves `[store.<plugin>].scope`, `poll_ms`,
+    // and `[plugins]` `cmd` via `IMP_CONFIG_PATH`.
+    let p_dir = dir.path().join("remote-plugin");
+    std::fs::create_dir_all(&p_dir).unwrap();
+    let rec1 = dir.path().join("open_receipt_1.json");
+    let shim1 = write_shim("remote", &rec1, &dir.path().join("remote_backing.db"));
+    std::fs::write(
+        p_dir.join("plugin.toml"),
+        format!(
+            "name = \"remote\"\nversion = \"0.1.0\"\nprotocol_version = 1\nrpc_version = 1\ncmd = [\"{}\"]\n",
+            shim1.display()
+        ),
+    )
+    .unwrap();
+    let cfg_p = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_p,
+        format!(
+            "[store]\nbackend = \"remote\"\n[store.remote]\ndatabase = \"/projects/p/instances/i/databases/d\"\nscope = \"board-42\"\npoll_ms = 250\n[plugins]\npaths = [\"{}\"]\n",
+            p_dir.display()
+        ),
+    )
+    .unwrap();
+    {
+        let prev = std::env::var_os("IMP_CONFIG_PATH");
+        std::env::set_var("IMP_CONFIG_PATH", &cfg_p);
+        let st = impromptu_store::open_store_target(
+            "remote:///projects/p/instances/i/databases/d",
+            None,
+        )
+        .unwrap();
+        st.commit(&[], &[c_node("n-rem", &caller.principal, json!({}))]).unwrap();
+        assert!(st.node_get("n-rem").unwrap().is_some());
+        drop(st);
+        match prev {
+            Some(v) => std::env::set_var("IMP_CONFIG_PATH", v),
+            None => std::env::remove_var("IMP_CONFIG_PATH"),
+        }
+    }
+    let req1: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec1).unwrap()).unwrap();
+    let opened = &req1["params"];
+    assert_eq!(opened["target"], "remote:///projects/p/instances/i/databases/d");
+    assert_eq!(opened["scope"], "board-42");
+    assert_eq!(opened["poll_ms"], 250);
+
+    // P1 #2 regression: secondary URI with scheme `beta://` routes to `beta` even when
+    // primary `[store].backend = "alpha_store"`.
+    let rec2 = dir.path().join("open_receipt_2.json");
+    let shim_beta = write_shim("beta", &rec2, &dir.path().join("beta_backing.db"));
+    let mut alpha_plugins = std::collections::BTreeMap::new();
+    alpha_plugins.insert(
+        "alpha".into(),
+        serde_json::to_value(StorePluginSection {
+            database: Some("/a/db".into()),
+            scope: Some("alpha-scope".into()),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let alpha_cfg = CoreStoreSection {
+        backend: Some("alpha_store".into()),
+        plugins: alpha_plugins,
+        ..Default::default()
+    };
+    let multi_opener = RpcStoreOpener::from_core_config(alpha_cfg)
+        .with_plugin_bin("alpha_store", dir.path().join("missing-alpha-bin"))
+        .with_plugin_bin("beta", shim_beta);
+    let beta_st = multi_opener.open(&StoreTarget::parse("beta:///sec/db").unwrap()).unwrap();
+    beta_st.commit(&[], &[c_node("n-beta", &caller.principal, json!({}))]).unwrap();
+    assert!(beta_st.node_get("n-beta").unwrap().is_some());
+    drop(beta_st);
+    let req2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&rec2).unwrap()).unwrap();
+    let opened2 = &req2["params"];
+    assert_eq!(opened2["target"], "beta:///sec/db");
+}
+
+#[cfg(target_os = "linux")]
+fn proc_status_field(pid: i32, key: &str) -> Option<String> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    raw.lines().find_map(|l| l.strip_prefix(key).map(|rest| rest.trim().to_string()))
+}
+
+#[cfg(target_os = "linux")]
+fn find_child_store_pid(parent_pid: i32) -> Option<i32> {
+    let parent_s = parent_pid.to_string();
+    for entry in fs::read_dir("/proc").ok()?.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+            continue;
+        };
+        if proc_status_field(pid, "PPid:").as_deref() == Some(parent_s.as_str()) {
+            let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            if String::from_utf8_lossy(&cmd).contains("impromptu-store") {
+                return Some(pid);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+struct PidCleanupGuard {
+    helper: Option<std::process::Child>,
+    store_pid: Option<i32>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PidCleanupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.store_pid {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        if let Some(ref mut ch) = self.helper {
+            let _ = ch.kill();
+            let _ = ch.wait();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn impromptu_store_exits_on_parent_sigkill_and_bounds_threads() {
+    use impromptu_store::{RpcStoreOpener, StoreOpener, StoreTarget};
+    use nix::sys::signal::{kill, Signal};
+    use nix::unistd::Pid;
+    use std::time::Instant;
+
+    if let (Some(db), Some(ready)) =
+        (std::env::var_os("IMP_ORPHAN_TEST_DB"), std::env::var_os("IMP_ORPHAN_TEST_READY"))
+    {
+        let _store = RpcStoreOpener::default()
+            .with_store_bin(store_bin_path())
+            .open(&StoreTarget::Sqlite(PathBuf::from(db)))
+            .expect("open store");
+        fs::write(&ready, b"ready\n").expect("write ready");
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("orphan.db");
+    let ready = dir.path().join("ready");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "impromptu_store_exits_on_parent_sigkill_and_bounds_threads",
+            "--nocapture",
+        ])
+        .env("IMP_ORPHAN_TEST_DB", &db)
+        .env("IMP_ORPHAN_TEST_READY", &ready)
+        .spawn()
+        .expect("spawn helper");
+    let helper_pid = child.id() as i32;
+    let mut guard = PidCleanupGuard { helper: Some(child), store_pid: None };
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        assert!(Instant::now() < deadline, "helper did not become ready within 5s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let store_pid = find_child_store_pid(helper_pid).expect("impromptu-store child pid");
+    guard.store_pid = Some(store_pid);
+
+    let threads: usize = proc_status_field(store_pid, "Threads:")
+        .expect("Threads in /proc/<pid>/status")
+        .parse()
+        .expect("parse thread count");
+    assert!(
+        threads <= 8,
+        "impromptu-store thread explosion regression: expected <= 8 threads, got {threads}"
+    );
+
+    // Simulate parent dying via SIGKILL (so Drop/DriverHandle::shutdown never runs).
+    if let Some(mut ch) = guard.helper.take() {
+        let _ = kill(Pid::from_raw(helper_pid), Signal::SIGKILL);
+        let _ = ch.wait();
+    }
+
+    let exit_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if kill(Pid::from_raw(store_pid), None).is_err() {
+            guard.store_pid = None;
+            break;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "impromptu-store pid={store_pid} stayed alive as PPID=1 orphan > 2s after parent SIGKILL"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn impromptu_store_exits_on_stdin_eof_without_pdeathsig_and_bounds_blocking_threads() {
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("eof_watch.db");
+    let child = Command::new(store_bin_path())
+        .env("IMP_DIE_WITH_PARENT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn impromptu-store");
+    let store_pid = child.id() as i32;
+    let mut guard = PidCleanupGuard { helper: Some(child), store_pid: Some(store_pid) };
+
+    let mut stdin = guard.helper.as_mut().unwrap().stdin.take().unwrap();
+    let stdout = guard.helper.as_mut().unwrap().stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+
+    let send_line = |w: &mut std::process::ChildStdin, val: serde_json::Value| {
+        writeln!(w, "{val}").unwrap();
+        w.flush().unwrap();
+    };
+    let read_line = |r: &mut BufReader<std::process::ChildStdout>| -> serde_json::Value {
+        let mut s = String::new();
+        r.read_line(&mut s).unwrap();
+        serde_json::from_str(s.trim()).expect("valid JSON-RPC line")
+    };
+
+    send_line(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "store/open",
+            "params": { "target": db.to_string_lossy() }
+        }),
+    );
+    let open_resp = read_line(&mut reader);
+    let store_id = open_resp["result"]["store_id"].as_str().unwrap().to_string();
+
+    // Start long-lived `store/watch` stream, then issue a concurrent burst of 24 `store/read` calls
+    // to verify Tokio's blocking pool stays bounded (< 16 total threads) and EOF cancels `store/watch`.
+    send_line(
+        &mut stdin,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "store/watch",
+            "params": { "store_id": store_id, "since_seq": 0 }
+        }),
+    );
+    for id in 10..34 {
+        send_line(
+            &mut stdin,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "store/read",
+                "params": { "store_id": store_id, "req": "HeadSeq" }
+            }),
+        );
+    }
+    let mut replies = 0;
+    while replies < 24 {
+        let resp = read_line(&mut reader);
+        if resp["id"].as_u64().is_some_and(|n| (10..34).contains(&n)) {
+            assert!(resp.get("error").is_none(), "unexpected read error: {resp}");
+            replies += 1;
+        }
+    }
+
+    let threads: usize = proc_status_field(store_pid, "Threads:")
+        .expect("Threads in /proc/<pid>/status")
+        .parse()
+        .expect("parse thread count");
+    assert!(
+        threads < 16,
+        "impromptu-store blocking pool regression: expected < 16 threads after 24 concurrent RPCs, got {threads}"
+    );
+
+    // Drop stdin (EOF) while `store/watch` is active and `IMP_DIE_WITH_PARENT=0`.
+    drop(stdin);
+    let exit_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(Some(status)) = guard.helper.as_mut().unwrap().try_wait() {
+            assert!(status.success(), "impromptu-store failed on EOF: {status}");
+            guard.helper = None;
+            guard.store_pid = None;
+            break;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "impromptu-store pid={store_pid} hung > 2s after stdin EOF with active store/watch"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(kill(Pid::from_raw(store_pid), None).is_err());
+}
+
+#[tokio::test]
+async fn shared_store_server_unix_socket_multiplexes_clients_without_spawning_duplicates() {
+    use impromptu_store::{
+        resolve_shared_store_socket_path, RpcStoreOpener, SharedStoreServer, StoreOpener,
+        StoreTarget,
+    };
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = store_bin_path();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("shared.db");
+    let sock = resolve_shared_store_socket_path(&db);
+
+    let server = SharedStoreServer::spawn(Some(&bin), None, &sock).unwrap();
+    let server_pid = server.pid().expect("shared store pid") as i32;
+    assert!(kill(Pid::from_raw(server_pid), None).is_ok());
+    let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "shared store socket must be owner-only");
+
+    // Bogus `store_bin` proves none of the 3 clients spawn a stdio `impromptu-store` child.
+    let bogus = dir.path().join("missing-impromptu-store");
+    let opener1 = RpcStoreOpener::default().with_store_bin(&bogus).with_store_socket(&sock);
+    let opener2 = RpcStoreOpener::default().with_store_bin(&bogus).with_store_socket(&sock);
+    let opener3 = RpcStoreOpener::default().with_store_bin(&bogus).with_store_socket(&sock);
+
+    let c1 = opener1.open(&StoreTarget::Sqlite(db.clone())).unwrap();
+    let c2 = opener2.open(&StoreTarget::Sqlite(db.clone())).unwrap();
+    let c3 = opener3.open(&StoreTarget::Sqlite(db.clone())).unwrap();
+
+    let mut sub2 = c2.subscribe(&hs(&["role:worker"])).unwrap();
+    let mut sub3 = c3.subscribe(&hs(&["role:worker"])).unwrap();
+    let hit =
+        c1.commit(&[], &[c_event("handoff", "lead", "role:worker", json!({"t": 1}))]).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), sub2.recv()).await.unwrap().unwrap().head_seq,
+        hit.head_seq
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), sub3.recv()).await.unwrap().unwrap().head_seq,
+        hit.head_seq
+    );
+
+    // Dropping one client (`plugin/shutdown`) must not tear down the shared server for c1/c3.
+    drop(c2);
+    drop(opener2);
+    let hit2 = c3.commit(&[], &[c_event("handoff", "c3", "role:worker", json!({"t": 2}))]).unwrap();
+    assert!(hit2.head_seq > hit.head_seq);
+    assert_eq!(c1.head_seq().unwrap(), hit2.head_seq);
+
+    drop(c1);
+    drop(c3);
+    drop(server);
+    let dl = std::time::Instant::now() + Duration::from_secs(2);
+    while kill(Pid::from_raw(server_pid), None).is_ok() && std::time::Instant::now() < dl {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(kill(Pid::from_raw(server_pid), None).is_err(), "shared store server still alive");
+    assert!(!sock.exists(), "shared store socket should be unlinked on drop");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_store_opener_preserves_backend_name_reaps_conns_and_cleans_failed_spawn() {
+    use impromptu_store::{
+        resolve_shared_store_socket_path, MemoryStoreServerOpener, OpenedStore, RpcStoreOpener,
+        SharedStoreOpener, SharedStoreServer, StoreOpenParams, StoreOpener, StoreServerOpener,
+        StoreTarget,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    struct CustomNamedOpener(MemoryStoreServerOpener);
+    impl StoreServerOpener for CustomNamedOpener {
+        fn open(
+            &self,
+            params: &StoreOpenParams,
+        ) -> Result<OpenedStore, impromptu_host::rpc::RpcError> {
+            let mut mem_params = params.clone();
+            mem_params.target = "memory".into();
+            let mut opened = self.0.open(&mem_params)?;
+            opened.backend_name = "custom-backend".into();
+            Ok(opened)
+        }
+    }
+
+    let opener = SharedStoreOpener::new(CustomNamedOpener(MemoryStoreServerOpener));
+    let dir = tempfile::tempdir().unwrap();
+    let p1 = dir.path().join("a.db");
+    let p2 = dir.path().join("b.db");
+    let o1 = opener
+        .open(&StoreOpenParams { target: p1.to_string_lossy().into(), ..Default::default() })
+        .unwrap();
+    let o1_hit = opener
+        .open(&StoreOpenParams { target: p1.to_string_lossy().into(), ..Default::default() })
+        .unwrap();
+    assert_eq!(o1.backend_name, "custom-backend");
+    assert_eq!(o1_hit.backend_name, "custom-backend");
+    assert!(Arc::ptr_eq(&o1.backend, &o1_hit.backend));
+    drop(o1);
+    drop(o1_hit);
+    // Opening a second path prunes the dropped weak entry for p1 without leaking cache keys.
+    let _o2 = opener
+        .open(&StoreOpenParams { target: p2.to_string_lossy().into(), ..Default::default() })
+        .unwrap();
+
+    // Multiple short-lived sequential clients against SharedStoreServer must reap cleanly.
+    let bin = store_bin_path();
+    let db = dir.path().join("reap.db");
+    let sock = resolve_shared_store_socket_path(&db);
+    let server = SharedStoreServer::spawn(Some(&bin), None, &sock).unwrap();
+    for i in 0..8 {
+        let cli = RpcStoreOpener::default()
+            .with_store_bin(dir.path().join("missing-bin"))
+            .with_store_socket(&sock)
+            .open(&StoreTarget::Sqlite(db.clone()))
+            .unwrap();
+        cli.commit(&[], &[c_event("ping", "c", "t", json!({"i": i}))]).unwrap();
+    }
+    // In-process callers without IMP_STORE_SOCKET or explicit .with_store_socket(...) must also
+    // route through the active SharedStoreServer instead of spawning a second impromptu-store.
+    let implicit_cli = RpcStoreOpener::default()
+        .with_store_bin(dir.path().join("missing-bin"))
+        .open(&StoreTarget::Sqlite(db.clone()))
+        .unwrap();
+    assert!(implicit_cli.head_seq().unwrap() >= 8);
+    drop(implicit_cli);
+    drop(server);
+    assert!(!sock.exists());
+
+    // Early-exit store binary that touches the socket path and exits must have socket cleaned up.
+    let bad_sock = dir.path().join("bad.sock");
+    let bad_bin = dir.path().join("bad-store.sh");
+    fs::write(&bad_bin, format!("#!/bin/sh\ntouch '{}'\nexit 2\n", bad_sock.display())).unwrap();
+    fs::set_permissions(&bad_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let err = SharedStoreServer::spawn(Some(&bad_bin), None, &bad_sock).err().unwrap();
+    assert!(err.contains("exited before listening"), "unexpected err: {err}");
+    assert!(!bad_sock.exists(), "failed SharedStoreServer::spawn left stale socket behind");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn store_watcher_emits_shutdown_and_exits_when_shared_store_server_closes() {
+    use impromptu_core::EventQueue;
+    use impromptu_store::{
+        resolve_shared_store_socket_path, Caller, RpcStoreOpener, SharedStoreServer, StoreOpener,
+        StoreTarget, StoreWatchFilter, StoreWatcher, StoreWatcherConfig,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let bin = store_bin_path();
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("disconnect_watch.db");
+    let sock = resolve_shared_store_socket_path(&db);
+
+    let server = SharedStoreServer::spawn(Some(&bin), None, &sock).unwrap();
+    let cli = RpcStoreOpener::default()
+        .with_store_bin(dir.path().join("missing-bin"))
+        .with_store_socket(&sock)
+        .open(&StoreTarget::Sqlite(db.clone()))
+        .unwrap();
+
+    let mut watcher = StoreWatcher::new(
+        cli,
+        StoreWatcherConfig {
+            caller: Caller::new("worker1"),
+            filter: StoreWatchFilter {
+                targets: vec!["agent:worker1".into(), "role:worker".into()],
+                ..Default::default()
+            },
+            since_seq: Some(0),
+            ..Default::default()
+        },
+    );
+    watcher.heartbeat_interval = Duration::from_millis(25);
+
+    let eq = EventQueue::default();
+    let stop = CancellationToken::new();
+    let watcher_handle = tokio::spawn(watcher.run(eq.clone(), stop.clone()));
+
+    // Let watcher enter its idle select loop cleanly, then kill SharedStoreServer.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    drop(server);
+
+    tokio::time::timeout(Duration::from_secs(3), watcher_handle)
+        .await
+        .expect("StoreWatcher::run must exit cleanly when shared store server closes")
+        .unwrap();
+
+    let ev = eq.try_pop().expect("StoreWatcher must emit shutdown event on store disconnect");
+    assert_eq!(ev.kind, "shutdown");
+    assert_eq!(ev.priority, 1);
+    assert_eq!(ev.payload["reason"], "store_disconnected");
+
+    // Verify PublishHub::close prevents subsequent subscribe() calls from hanging.
+    let hub = impromptu_store::PublishHub::default();
+    let mut sub_before = hub.subscribe(&[], true);
+    hub.close();
+    assert!(sub_before.recv().await.is_none());
+    let mut sub_after = hub.subscribe(&[], true);
+    assert!(sub_after.recv().await.is_none());
+}
+
+#[cfg(unix)]
+struct SocketPidReaper(PathBuf);
+
+#[cfg(unix)]
+impl Drop for SocketPidReaper {
+    fn drop(&mut self) {
+        let pid_path = impromptu_store::resolve_shared_store_pid_path(&self.0);
+        let lock_path = impromptu_store::resolve_shared_store_lock_path(&self.0);
+        if let Some(pid) =
+            std::fs::read_to_string(&pid_path).ok().and_then(|s| s.trim().parse::<i32>().ok())
+        {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid),
+                nix::sys::signal::Signal::SIGTERM,
+            );
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while std::time::Instant::now() < dl && Path::new(&format!("/proc/{pid}")).exists() {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&pid_path);
+        let _ = std::fs::remove_file(&lock_path);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ensure_store_daemon_reuses_live_peer_survives_and_auto_discovers_without_env() {
+    use impromptu_store::{
+        ensure_store_daemon, resolve_shared_store_socket_path, RpcStoreOpener, StoreOpener,
+        StoreTarget,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("detached_peer.db");
+    let sock = resolve_shared_store_socket_path(&db);
+    let _reaper = SocketPidReaper(sock.clone());
+    let bin = store_bin_path();
+
+    let ep1 = ensure_store_daemon(Some(&bin), None, &sock).expect("first ensure_store_daemon");
+    assert!(ep1.spawned);
+    let pid1 = ep1.pid.expect("daemon pid");
+
+    let ep2 = ensure_store_daemon(Some(&bin), None, &sock).expect("second ensure_store_daemon");
+    assert!(!ep2.spawned);
+    assert_eq!(ep2.pid, Some(pid1));
+
+    // Independent client without IMP_STORE_SOCKET (and bogus stdio bin) discovers live daemon via socket probe.
+    let bogus = dir.path().join("missing-impromptu-store");
+    let s1 = RpcStoreOpener::default()
+        .with_store_bin(&bogus)
+        .open(&StoreTarget::Sqlite(db.clone()))
+        .expect("auto-discover shared socket");
+    s1.commit(&[], &[c_event("peer", "p1", "role:lead", json!({"n": 1}))]).unwrap();
+    let s2 = RpcStoreOpener::default()
+        .with_store_bin(&bogus)
+        .open(&StoreTarget::Sqlite(db))
+        .expect("second client auto-discover");
+    assert_eq!(s2.head_seq().unwrap(), 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_rpc_store_client_reconnects_and_resumes_watch_after_daemon_restart() {
+    use impromptu_store::{
+        ensure_store_daemon, resolve_shared_store_pid_path, resolve_shared_store_socket_path,
+        RpcStoreBackend, StoreOpenParams,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("reconnect.db");
+    let sock = resolve_shared_store_socket_path(&db);
+    let _reaper = SocketPidReaper(sock.clone());
+    let bin = store_bin_path();
+
+    let ep1 = ensure_store_daemon(Some(&bin), None, &sock).expect("start initial daemon");
+    let pid1 = ep1.pid.expect("pid1");
+
+    let backend = Arc::new(
+        RpcStoreBackend::connect_unix(
+            &sock,
+            StoreOpenParams {
+                target: db.to_string_lossy().into_owned(),
+                poll_ms: Some(25),
+                ..Default::default()
+            },
+        )
+        .expect("connect_unix"),
+    );
+    let store = Store::from_backend(backend);
+    let mut sub = store.subscribe_all().expect("subscribe_all");
+    store.commit(&[], &[c_event("pre", "a", "role:lead", json!({"v": 1}))]).unwrap();
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), sub.recv()).await.unwrap().unwrap();
+    assert_eq!(ev1.head_seq, 1);
+
+    // Kill first daemon and immediately launch a replacement daemon on the same socket.
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(pid1).unwrap()),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    let dl = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < dl && Path::new(&format!("/proc/{pid1}")).exists() {
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(resolve_shared_store_pid_path(&sock));
+    let ep2 = ensure_store_daemon(Some(&bin), None, &sock).expect("start replacement daemon");
+    assert_ne!(ep2.pid, Some(pid1));
+
+    // Existing Store + StoreSubscription survive the restart via driver auto-reconnect.
+    store
+        .commit(&[], &[c_event("post", "b", "role:lead", json!({"v": 2}))])
+        .expect("commit after daemon restart");
+    let ev2 = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+        .await
+        .expect("watcher receives post-restart event")
+        .expect("subscription stays open across reconnect");
+    assert_eq!(ev2.head_seq, 2);
+
+    // Second restart: trigger `call_store_with_reconnect` immediately (before `wait_closed` settles)
+    // to prove cancelling the old watch task never closes PublishHub across reconnect.
+    let pid2 = ep2.pid.expect("pid2");
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(i32::try_from(pid2).unwrap()),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    while Path::new(&format!("/proc/{pid2}")).exists() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(resolve_shared_store_pid_path(&sock));
+    let _ep3 = ensure_store_daemon(Some(&bin), None, &sock).expect("start third daemon");
+    store
+        .commit(&[], &[c_event("post2", "c", "role:lead", json!({"v": 3}))])
+        .expect("commit immediately after second daemon restart");
+    let ev3 = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+        .await
+        .expect("watcher still receives event after call-triggered reconnect")
+        .expect("PublishHub must stay open across reconnect");
+    assert_eq!(ev3.head_seq, 3);
+}
+
+#[tokio::test]
+async fn hello_reply_advertises_store_methods_and_memory_noop_targets_work() {
+    use impromptu_host::plugin::{
+        validate_hello_methods, validate_hello_surface_methods, HelloParams, HelloReply,
+        METHOD_PLUGIN_HELLO, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+    };
+    use impromptu_store::rpc::{
+        METHOD_STORE_CLOSE, METHOD_STORE_COMMIT, METHOD_STORE_ENSURE_TABLE,
+        METHOD_STORE_FILE_ACTION, METHOD_STORE_OPEN, METHOD_STORE_READ,
+        METHOD_STORE_SIMULATE_SCRATCH, METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH,
+        RPC_VERSION,
+    };
+    use impromptu_store::{open_store_target, StoreOpenParams, StoreOpenResult};
+    use std::collections::HashSet;
+
+    // 1. In-process `memory` and `noop` targets resolve without spawning `impromptu-store` or creating files.
+    let cwd = std::env::current_dir().unwrap();
+    let noop_store = open_store_target("noop", None).expect("open noop");
+    let put = noop_store.commit(&[], &[c_node("n1", "human:owner", json!({"x": 1}))]).unwrap();
+    assert_eq!(put.head_seq, 0);
+    assert!(noop_store.node_get("n1").unwrap().is_none());
+    assert!(!cwd.join("noop").exists(), "noop target must not create ./noop file");
+    let noop_uri = open_store_target("noop://", None).expect("open noop://");
+    assert!(noop_uri.node_get("n1").unwrap().is_none());
+    let mem_uri = open_store_target("memory://", None).expect("open memory://");
+    mem_uri.commit(&[], &[c_node("m1", "human:owner", json!({"ok": true}))]).unwrap();
+    assert!(mem_uri.node_get("m1").unwrap().is_some());
+
+    // 2. `build_store_registry` HelloReply.methods advertises all 7 `store/*` methods and `MemoryStoreServerOpener` supports `noop`.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, sw) = tokio::io::split(server_io);
+    let shutdown = CancellationToken::new();
+    let reg = build_store_registry(
+        "store",
+        Some("0.1.0"),
+        Arc::new(MemoryStoreServerOpener),
+        shutdown.clone(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        RpcPeer::serve(BufReader::new(sr), sw, reg, Some(shutdown)).await;
+    });
+    let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+    peer.discover_remote(Duration::from_secs(2)).await.unwrap();
+    let hello: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: RPC_VERSION,
+                agent_id: "test".into(),
+                ..Default::default()
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    let names: HashSet<&str> = hello.methods.iter().map(|m| m.method.as_str()).collect();
+    for expected in [
+        METHOD_STORE_OPEN,
+        METHOD_STORE_CLOSE,
+        METHOD_STORE_ENSURE_TABLE,
+        METHOD_STORE_READ,
+        METHOD_STORE_TRY_READ_TABLE,
+        METHOD_STORE_COMMIT,
+        METHOD_STORE_SIMULATE_SCRATCH,
+        METHOD_STORE_FILE_ACTION,
+        METHOD_STORE_WATCH,
+        METHOD_TOOLS_LIST,
+        METHOD_TOOLS_CALL,
+    ] {
+        assert!(names.contains(expected), "HelloReply.methods missing {expected}: {names:?}");
+    }
+    assert_eq!(hello.tools.len(), 15);
+    validate_hello_methods("store", &hello.methods).expect("HelloReply.methods valid");
+    validate_hello_surface_methods("store", true, false, false, false, &hello.methods)
+        .expect("HelloReply surface methods valid");
+    let opened_noop: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams { target: "noop".into(), ..Default::default() },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened_noop.backend, "noop");
+
+    drop(peer);
+    server.abort();
+}
+
+#[cfg(unix)]
+#[test]
+fn rpc_store_opener_discovers_contracts_store_plugin_and_validates_hello_methods() {
+    use impromptu_store::open_store_target;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let plugin_dir = dir.path().join("custom_store_plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+
+    // Mock store server whose HelloReply.methods omits `store/watch` (must be rejected by handshake).
+    let bad_script = plugin_dir.join("bad_store.sh");
+    std::fs::write(
+        &bad_script,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"rpc/methods"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":[]}\n' "$id"
+      ;;
+    *'"plugin/hello"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"rpc_version":1,"name":"bad-store","methods":[{"method":"store/open","input_schema":{},"output_schema":{}}]}}\n' "$id"
+      ;;
+    *)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&bad_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        plugin_dir.join("plugin.toml"),
+        format!(
+            "name = \"my-custom-store\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"{}\"]\n\n[contracts]\nstore = 1\n",
+            bad_script.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(&cfg, format!("[plugins]\npaths = [\"{}\"]\n", plugin_dir.display())).unwrap();
+
+    let db = dir.path().join("test.db");
+    let err = open_store_target(&db.to_string_lossy(), Some(&cfg)).unwrap_err();
+    assert!(
+        err.contains("missing required method"),
+        "expected HelloReply.methods validation error from custom [contracts].store plugin, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn store_simulate_scratch_rpc_empty_and_live_fork_is_side_effect_free() {
+    use impromptu_host::plugin::{HelloParams, METHOD_PLUGIN_HELLO};
+    use impromptu_store::rpc::{METHOD_STORE_SIMULATE_SCRATCH, RPC_VERSION};
+    use impromptu_store::{
+        ScratchCommitRequest, ScratchCommitResponse, ScratchErrorKind, StoreSimulateScratchParams,
+    };
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, sw) = tokio::io::split(server_io);
+    let shutdown = CancellationToken::new();
+    let reg = build_store_registry(
+        "store",
+        Some("0.1.0"),
+        Arc::new(MemoryStoreServerOpener),
+        shutdown.clone(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        RpcPeer::serve(BufReader::new(sr), sw, reg, Some(shutdown)).await;
+    });
+    let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+    peer.discover_remote(Duration::from_secs(2)).await.unwrap();
+    let _: serde_json::Value = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: RPC_VERSION,
+                agent_id: "scratch-test".into(),
+                ..Default::default()
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Empty scratch (`store_id: None`).
+    let empty_resp: ScratchCommitResponse = peer
+        .call_typed(
+            METHOD_STORE_SIMULATE_SCRATCH,
+            &StoreSimulateScratchParams {
+                store_id: None,
+                known_tables: vec![],
+                req: ScratchCommitRequest {
+                    preconditions: vec![],
+                    ops: vec![c_node("scratch-1", "human:owner", json!({"n": 1}))],
+                    reads: vec![],
+                    tables: vec![],
+                    max_rows: None,
+                },
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(empty_resp.ok, "expected empty scratch ok: {:?}", empty_resp.error);
+    assert_eq!(empty_resp.result.as_ref().unwrap().head_seq, 1);
+    assert_eq!(empty_resp.diff.nodes_created.len(), 1);
+
+    // 2. Fork from live open store (`store_id: Some(opened.store_id)`), zero mutation leakage.
+    let opened: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams { target: "memory".into(), ..Default::default() },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    let live_commit: CommitResult = peer
+        .call_typed(
+            METHOD_STORE_COMMIT,
+            &StoreCommitParams {
+                store_id: opened.store_id.clone(),
+                preconditions: vec![],
+                ops: vec![c_node("n1", "human:owner", json!({"v": "live"}))],
+                caller: None,
+                delegated_tags: Vec::new(),
+                isolated_edge_kinds: Vec::new(),
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(live_commit.head_seq, 1);
+
+    let forked: ScratchCommitResponse = peer
+        .call_typed(
+            METHOD_STORE_SIMULATE_SCRATCH,
+            &StoreSimulateScratchParams {
+                store_id: Some(opened.store_id.clone()),
+                known_tables: vec![],
+                req: ScratchCommitRequest {
+                    preconditions: vec![Precondition::NodeVersion { id: "n1".into(), expected: 1 }],
+                    ops: vec![c_node("n1", "human:owner", json!({"v": "simulated"}))],
+                    reads: vec![],
+                    tables: vec![],
+                    max_rows: None,
+                },
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(forked.ok, "expected forked scratch ok: {:?}", forked.error);
+    assert_eq!(forked.diff.nodes_updated.len(), 1);
+    assert_eq!(forked.events.len(), 1);
+
+    // Live store must remain untouched at seq=1, body={"v":"live"}.
+    let live_node: StoreReadResult = peer
+        .call_typed(
+            METHOD_STORE_READ,
+            &StoreReadParams {
+                store_id: opened.store_id.clone(),
+                req: StoreRead::Node { id: "n1".into() },
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    match live_node {
+        StoreReadResult::Node(Some(n)) => {
+            assert_eq!(n.version, 1);
+            assert_eq!(n.body, json!({"v": "live"}));
+        }
+        other => panic!("unexpected live read: {other:?}"),
+    }
+
+    // 3. Stale CAS precondition fails cleanly inside scratch without erroring the RPC.
+    let stale: ScratchCommitResponse = peer
+        .call_typed(
+            METHOD_STORE_SIMULATE_SCRATCH,
+            &StoreSimulateScratchParams {
+                store_id: Some(opened.store_id),
+                known_tables: vec![],
+                req: ScratchCommitRequest {
+                    preconditions: vec![Precondition::NodeVersion {
+                        id: "n1".into(),
+                        expected: 99,
+                    }],
+                    ops: vec![c_node("n1", "human:owner", json!({"v": "bad"}))],
+                    reads: vec![],
+                    tables: vec![],
+                    max_rows: None,
+                },
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!stale.ok);
+    assert_eq!(stale.error_kind, Some(ScratchErrorKind::PreconditionFailed));
+
+    drop(peer);
+    server.abort();
+}
+
+#[tokio::test]
+async fn store_tools_oop_plugin_toml_parity_and_tools_call_roundtrip() {
+    use impromptu_host::plugin::{
+        plugin_spec_from_manifest_toml, validate_hello_methods, validate_hello_surface_methods,
+        Capability, HelloParams, HelloReply, HostContext, PluginPolicyConfig, ToolCallParams,
+        ToolCallResult, ToolsListParams, ToolsListResult, METHOD_PLUGIN_HELLO, METHOD_TOOLS_CALL,
+        METHOD_TOOLS_LIST,
+    };
+    use impromptu_store::rpc::{methods as store_rpc_methods, RPC_VERSION};
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    // 1. `plugins/store/plugin.toml` declares `tools` capability and matches `StoreRouter::tool_decls()` 1:1.
+    let policy = PluginPolicyConfig { grant_manifest: true, ..Default::default() };
+    let spec = plugin_spec_from_manifest_toml(
+        "store",
+        include_str!("../plugin.toml"),
+        Path::new(".").to_path_buf(),
+        &policy,
+    )
+    .expect("parse plugins/store/plugin.toml");
+    assert!(spec.allowed.0.contains(&Capability::Tools));
+    assert_eq!(spec.tools.len(), 15);
+
+    let specs = store_rpc_methods();
+    validate_hello_methods("store", &specs).expect("store_rpc_methods valid");
+    validate_hello_surface_methods("store", true, false, false, false, &specs)
+        .expect("store_rpc_methods satisfies tools surface");
+
+    // 2. Spawn `build_store_registry` with `host.store_target = "memory"` and `principal = "worker1"`.
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, sw) = tokio::io::split(server_io);
+    let shutdown = CancellationToken::new();
+    let reg = build_store_registry(
+        "store",
+        Some("0.1.0"),
+        Arc::new(MemoryStoreServerOpener),
+        shutdown.clone(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        RpcPeer::serve(BufReader::new(sr), sw, reg, Some(shutdown)).await;
+    });
+    let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+    peer.discover_remote(Duration::from_secs(2)).await.unwrap();
+
+    let hello: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: RPC_VERSION,
+                agent_id: "worker1".into(),
+                host: HostContext {
+                    store_target: Some("memory".into()),
+                    principal: Some("worker1".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(hello.tools.len(), 15);
+
+    let list: ToolsListResult = peer
+        .call_typed(METHOD_TOOLS_LIST, &ToolsListParams {}, Some(Duration::from_secs(2)), None)
+        .await
+        .unwrap();
+    let toml_map: BTreeMap<_, _> = spec.tools.iter().map(|t| (t.name.as_str(), t)).collect();
+    let rpc_map: BTreeMap<_, _> = list.tools.iter().map(|t| (t.name.as_str(), t)).collect();
+    assert_eq!(
+        toml_map.keys().collect::<Vec<_>>(),
+        rpc_map.keys().collect::<Vec<_>>(),
+        "plugin.toml [[tools]] names must match tools/list 1:1"
+    );
+    for (name, toml_t) in &toml_map {
+        let rpc_t = rpc_map[name];
+        assert_eq!(toml_t.door, rpc_t.door, "door mismatch for {name}");
+        assert_eq!(toml_t.description, rpc_t.description, "description mismatch for {name}");
+        let mut norm_rpc = rpc_t.parameters.clone();
+        if let Some(props) = norm_rpc.get_mut("properties").and_then(|v| v.as_object_mut()) {
+            for prop in props.values_mut() {
+                if let Some(obj) = prop.as_object_mut() {
+                    if obj.get("default") == Some(&serde_json::Value::Null) {
+                        obj.remove("default");
+                    }
+                }
+            }
+        }
+        assert_eq!(toml_t.parameters, norm_rpc, "schema mismatch for {name}");
+    }
+
+    // 3. Round-trip `node_put` + `node_get` + `store_reply` + `store_conversation` via `tools/call`.
+    let put_res: ToolCallResult = peer
+        .call_typed(
+            METHOD_TOOLS_CALL,
+            &ToolCallParams {
+                name: "node_put".into(),
+                args: json!({ "id": "task-1", "tags": ["task"], "body": { "title": "via oop" } }),
+                turn: 1,
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    let put_v: serde_json::Value =
+        serde_json::from_str(put_res.text.as_deref().unwrap_or("")).unwrap();
+    assert_eq!(put_v["id"], "task-1");
+    assert_eq!(put_v["owner"], "agent:worker1");
+
+    let get_res: ToolCallResult = peer
+        .call_typed(
+            METHOD_TOOLS_CALL,
+            &ToolCallParams { name: "node_get".into(), args: json!({ "id": "task-1" }), turn: 1 },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    let get_v: serde_json::Value =
+        serde_json::from_str(get_res.text.as_deref().unwrap_or("")).unwrap();
+    assert_eq!(get_v["body"]["title"], "via oop");
+
+    let tag_res: ToolCallResult = peer
+        .call_typed(
+            METHOD_TOOLS_CALL,
+            &ToolCallParams {
+                name: "tags_apply".into(),
+                args: json!({ "node_id": "task-1", "add": ["status:open", "area:store"] }),
+                turn: 2,
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    let tag_v: serde_json::Value =
+        serde_json::from_str(tag_res.text.as_deref().unwrap_or("")).unwrap();
+    assert_eq!(tag_v["node_id"], "task-1");
+
+    let q_res: ToolCallResult = peer
+        .call_typed(
+            METHOD_TOOLS_CALL,
+            &ToolCallParams {
+                name: "tags_query".into(),
+                args: json!({ "tags": ["area:store"] }),
+                turn: 2,
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(q_res.text.as_deref().unwrap_or("").contains("task-1"));
+
+    // Domain tools (`store_reply`, `node_readiness`, `store_steer`, `node_merge`) must not leak into pure `store`.
+    for domain_tool in ["store_reply", "store_conversation", "node_readiness", "store_steer", "node_merge"] {
+        let err = peer
+            .call_typed::<_, ToolCallResult>(
+                METHOD_TOOLS_CALL,
+                &ToolCallParams { name: domain_tool.into(), args: json!({}), turn: 2 },
+                Some(Duration::from_secs(2)),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("unknown tool"), "{domain_tool}: {err:?}");
+    }
+
+    // 4. Read-only opened store forbids mutating `tools/call` while permitting `DoorClass::Read`.
+    let ro_open: StoreOpenResult = peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams { target: "memory".into(), read_only: true, ..Default::default() },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+    let ro_err = peer
+        .call_typed::<_, ToolCallResult>(
+            METHOD_TOOLS_CALL,
+            &ToolCallParams {
+                name: "node_put".into(),
+                args: json!({ "store": ro_open.store_id, "id": "ro-1", "body": {} }),
+                turn: 3,
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(ro_err.code, RpcErrorCode::Forbidden.code());
+
+    // 5. Reserved principal `"store"` is unconditionally rejected right at `plugin/hello`
+    // (as well as on `tools/call` and `store/commit`).
+    let store_err = peer
+        .call_typed::<_, HelloReply>(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: RPC_VERSION,
+                agent_id: "store".into(),
+                host: HostContext { store_target: Some("memory".into()), ..Default::default() },
+                ..Default::default()
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        store_err.message.contains("reserved principal 'store'"),
+        "unexpected err: {store_err:?}"
+    );
+
+    drop(peer);
+    server.abort();
+}
+
+#[tokio::test]
+async fn store_tools_oop_concurrent_lazy_default_open_is_atomic() {
+    use impromptu_host::plugin::{
+        HelloParams, HelloReply, HostContext, ToolCallParams, ToolCallResult, METHOD_PLUGIN_HELLO,
+        METHOD_TOOLS_CALL,
+    };
+    use impromptu_store::rpc::RPC_VERSION;
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(client_io);
+    let (sr, sw) = tokio::io::split(server_io);
+    let shutdown = CancellationToken::new();
+    let reg = build_store_registry(
+        "store",
+        Some("0.1.0"),
+        Arc::new(MemoryStoreServerOpener),
+        shutdown.clone(),
+    )
+    .unwrap();
+    let server = tokio::spawn(async move {
+        RpcPeer::serve(BufReader::new(sr), sw, reg, Some(shutdown)).await;
+    });
+    let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+    peer.discover_remote(Duration::from_secs(2)).await.unwrap();
+
+    let _: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: RPC_VERSION,
+                agent_id: "worker1".into(),
+                host: HostContext {
+                    store_target: Some("memory".into()),
+                    principal: Some("worker1".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Two concurrent `tools/call` writes on a fresh connection with no prior `store/open` must
+    // serialize lazy `"default"` attachment and persist both nodes in the same `"default"` store.
+    let p1 = ToolCallParams {
+        name: "node_put".into(),
+        args: json!({ "id": "conc-1", "tags": ["task"], "body": { "n": 1 } }),
+        turn: 1,
+    };
+    let p2 = ToolCallParams {
+        name: "node_put".into(),
+        args: json!({ "id": "conc-2", "tags": ["task"], "body": { "n": 2 } }),
+        turn: 1,
+    };
+    let (r1, r2) = tokio::join!(
+        peer.call_typed::<_, ToolCallResult>(
+            METHOD_TOOLS_CALL,
+            &p1,
+            Some(Duration::from_secs(2)),
+            None,
+        ),
+        peer.call_typed::<_, ToolCallResult>(
+            METHOD_TOOLS_CALL,
+            &p2,
+            Some(Duration::from_secs(2)),
+            None,
+        ),
+    );
+    r1.expect("concurrent node_put 1");
+    r2.expect("concurrent node_put 2");
+
+    for id in ["conc-1", "conc-2"] {
+        let got: ToolCallResult = peer
+            .call_typed(
+                METHOD_TOOLS_CALL,
+                &ToolCallParams { name: "node_get".into(), args: json!({ "id": id }), turn: 2 },
+                Some(Duration::from_secs(2)),
+                None,
+            )
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(got.text.as_deref().unwrap_or("")).unwrap();
+        assert_eq!(v["id"], id, "missing {id} after concurrent lazy default open: {v}");
+    }
+
+    drop(peer);
+    server.abort();
+}
+
+#[test]
+fn rpc_store_client_simulate_scratch_live_and_empty_roundtrips_over_rpc() {
+    use impromptu_store::{Caller, NodePutReq, ScratchCommitRequest};
+    let opener = Arc::new(MemoryStoreServerOpener);
+    let be = impromptu_store::connect_in_process_for_test(
+        opener,
+        StoreOpenParams { target: "memory".into(), ..Default::default() },
+    )
+    .expect("connect in-process RPC store");
+    let store = Store::from_backend(Arc::new(be));
+    let caller = Caller::new("tester");
+    store
+        .node_put(
+            &caller,
+            NodePutReq {
+                id: Some("seed-1".into()),
+                tags: vec!["note".into()],
+                body: json!({ "text": "seeded" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let live_req = ScratchCommitRequest {
+        ops: vec![CommitOp::PutNode {
+            id: Some("draft-1".into()),
+            tags: vec!["note".into()],
+            owner: "tester".into(),
+            body: json!({ "text": "simulated" }),
+        }],
+        reads: vec![StoreRead::Node { id: "seed-1".into() }],
+        ..Default::default()
+    };
+    let live = store.simulate_scratch(&[], &live_req).expect("live simulate_scratch over RPC");
+    assert!(live.ok && live.rolled_back);
+    assert!(live.fork.seeded_from_store);
+    assert_eq!(live.diff.nodes_created.len(), 1);
+    assert!(matches!(
+        live.reads.first().and_then(|r| r.result.as_ref()),
+        Some(StoreReadResult::Node(Some(n))) if n.id == "seed-1"
+    ));
+    assert!(store.node_get("draft-1").unwrap().is_none(), "live store must remain untouched");
+
+    let empty =
+        store.simulate_scratch_empty(&[], &live_req).expect("empty simulate_scratch over RPC");
+    assert!(empty.ok && empty.rolled_back);
+    assert!(!empty.fork.seeded_from_store);
+    assert!(matches!(
+        empty.reads.first().and_then(|r| r.result.as_ref()),
+        Some(StoreReadResult::Node(None))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_store_hmac_capability_auth_and_oop_exec_plugins_end_to_end() {
+    use impromptu_store::{
+        mint_principal_token_for_socket, mint_store_auth_token, read_admin_token_file,
+        socket_admin_token_path, Caller, ColSpec, ColType, CommitError, TableSpec,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("auth_oop.db");
+    let sock_path = tmp.path().join("auth_oop.sock");
+    let after_log = tmp.path().join("after_events.log");
+
+    // Real out-of-process `scope = "store"` NDJSON plugin bundle subscribing to both
+    // `store.commit.before` (reads rule state via `state/get`, folds `state_patch`, and vetoes
+    // `{"forbidden": true}`) and `store.commit.after` (appends committed `seq:target` lines).
+    let plug_dir = tmp.path().join("store_plugins/gatekeeper");
+    std::fs::create_dir_all(&plug_dir).unwrap();
+    std::fs::write(
+        plug_dir.join("gatekeeper.sh"),
+        r#"#!/bin/sh
+next_id=9000
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  mid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"plugin/hello"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocol_version":1,"name":"gatekeeper","version":"0.1.0","methods":[]}}\n' "$mid"
+      ;;
+    *'"method":"plugin/shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$mid"
+      exit 0
+      ;;
+    *'"method":"event/handle"'*)
+      case "$line" in
+        *'"kind":"store.commit.before"'*)
+          case "$line" in
+            *'"forbidden":true'*)
+              printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"vetoed by oop gatekeeper"}}\n' "$mid"
+              ;;
+            *)
+              next_id=$((next_id + 1))
+              printf '{"jsonrpc":"2.0","id":%s,"method":"state/get","params":{"key":"gatekeeper.count"}}\n' "$next_id"
+              IFS= read -r sline || exit 1
+              prev=$(printf '%s' "$sline" | sed -n 's/.*"n":\([0-9][0-9]*\).*/\1/p')
+              [ -z "$prev" ] && prev=0
+              n=$((prev + 1))
+              printf '{"jsonrpc":"2.0","id":%s,"result":{"state_patch":{"gatekeeper.count":{"n":%s}}}}\n' "$mid" "$n"
+              ;;
+          esac
+          ;;
+        *'"kind":"store.commit.after"'*)
+          tgt=$(printf '%s' "$line" | sed -n 's/.*"target":"\([^"]*\)".*/\1/p')
+          seq=$(printf '%s' "$line" | sed -n 's/.*"seq":\([0-9][0-9]*\).*/\1/p')
+          printf '%s:%s\n' "$seq" "$tgt" >> "$GATEKEEPER_AFTER_LOG"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$mid"
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$mid"
+          ;;
+      esac
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        plug_dir.join("plugin.toml"),
+        format!(
+            r#"
+name = "gatekeeper"
+version = "0.1.0"
+scope = "store"
+cmd = ["/bin/sh", "gatekeeper.sh"]
+handshake = true
+permissions = ["callbacks"]
+
+[env]
+GATEKEEPER_AFTER_LOG = "{}"
+
+[[callbacks]]
+pattern = "store.commit.before"
+mode = "blocking"
+state = "own"
+priority = 10
+
+[[callbacks]]
+pattern = "store.commit.after"
+mode = "blocking"
+state = "none"
+priority = 10
+"#,
+            after_log.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[plugins]\npaths = [\"{}\"]\n\n[plugins.gatekeeper]\nallow = [\"events.blocking\"]\n",
+            plug_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // Launch real `impromptu-store --listen <sock>` daemon with `IMP_CONFIG_PATH` pointing at the
+    // `[plugins]` config and clean token env so it generates a `0600 <sock>.token` sidecar.
+    let mut daemon_cmd = std::process::Command::new(store_bin_path());
+    daemon_cmd
+        .arg("--listen")
+        .arg(&sock_path)
+        .env("IMP_DIE_WITH_PARENT", "1")
+        .env("IMP_CONFIG_PATH", &cfg_path)
+        .env_remove("IMP_STORE_ADMIN_TOKEN")
+        .env_remove("IMP_STORE_AUTH_TOKEN");
+    let mut daemon = impromptu_host::process::ChildProcessGroup::spawn(daemon_cmd, true)
+        .expect("spawn impromptu-store --listen");
+
+    let tok_path = socket_admin_token_path(&sock_path);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !(sock_path.exists() && tok_path.exists()) {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for store daemon socket");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    let mode = std::fs::metadata(&tok_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "daemon admin token sidecar must be 0600, got {mode:o}");
+    let secret = read_admin_token_file(&tok_path).expect("32-byte secret");
+
+    let open_params =
+        || StoreOpenParams { target: db_path.to_string_lossy().into_owned(), ..Default::default() };
+
+    // 1. Forged and cross-scope HMAC tokens fail `plugin/hello` with permission denied.
+    let forged = "agent:w1.0000000000000000000000000000000000000000000000000000000000000000";
+    let forged_err =
+        RpcStoreBackend::connect_unix_with_token(&sock_path, Some(forged.into()), open_params())
+            .err()
+            .expect("forged token must fail hello");
+    assert!(forged_err.contains("permission denied"), "got {forged_err}");
+
+    let wrong_scope = mint_store_auth_token(&secret, Some("other-scope"), "agent:w1").unwrap();
+    let scope_err =
+        RpcStoreBackend::connect_unix_with_token(&sock_path, Some(wrong_scope), open_params())
+            .err()
+            .expect("cross-scope token must fail hello");
+    assert!(scope_err.contains("permission denied"), "got {scope_err}");
+
+    // 2. Unauthenticated client (`auth_token = None`) cannot create a new file, commit, or
+    // ensure_table, and may open an existing store file read-only.
+    let create_err = RpcStoreBackend::connect_unix_with_token(&sock_path, None, open_params())
+        .err()
+        .expect("unauthenticated client must not create new store file");
+    assert!(create_err.contains("permission denied"), "got {create_err}");
+    // Bootstrap the on-disk DB so read-only open succeeds while all mutations are still denied.
+    drop(impromptu_store::SqliteBackend::open(&db_path).unwrap());
+    let unauth = Store::from_backend(Arc::new(
+        RpcStoreBackend::connect_unix_with_token(&sock_path, None, open_params()).unwrap(),
+    ));
+    let unauth_err = unauth
+        .commit_as(
+            &Caller::new("agent:w1"),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("nope".into()),
+                tags: vec!["note".into()],
+                owner: "agent:w1".into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(unauth_err, CommitError::PermissionDenied(_)));
+    let tbl_err = unauth
+        .ensure_table_spec(&TableSpec::new(
+            "custom_t",
+            "id",
+            vec![ColSpec::new("id", ColType::Text)],
+        ))
+        .unwrap_err();
+    assert!(tbl_err.contains("permission denied"), "got {tbl_err}");
+
+    // 3. Admin connection (auto-reads `0600 <sock>.token`) STILL cannot claim reserved `"store"`.
+    let admin = Store::from_backend(Arc::new(
+        RpcStoreBackend::connect_unix(&sock_path, open_params()).unwrap(),
+    ));
+    let store_forge = admin
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("state:swarm:forged".into()),
+                tags: vec!["state".into()],
+                owner: "store".into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(store_forge, CommitError::PermissionDenied(_)),
+        "external 'store' caller must be rejected even with admin token: {store_forge:?}"
+    );
+
+    // 4. Scoped `agent:w1` capability token commits through OOP `gatekeeper` (`state/get` +
+    //    `state_patch` -> `state:store:gatekeeper.count`), surfaces typed `Vetoed`, and denies spoofing
+    //    (`agent:w2`, `human:owner`, `store`) and protected writes (`role:admin`).
+    let w1_tok = mint_principal_token_for_socket(Some(&sock_path), None, "agent:w1").unwrap();
+    let w1 = Store::from_backend(Arc::new(
+        RpcStoreBackend::connect_unix_with_token(&sock_path, Some(w1_tok), open_params()).unwrap(),
+    ));
+    w1.commit_as(
+        &Caller::new("agent:w1"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("w1-ok".into()),
+            tags: vec!["task".into()],
+            owner: "agent:w1".into(),
+            body: json!({ "step": 1 }),
+        }],
+    )
+    .unwrap();
+    let oop_state = admin.node_get("state:store:gatekeeper.count").unwrap().unwrap();
+    assert_eq!(oop_state.owner, "store");
+    assert_eq!(oop_state.body["n"], json!(1));
+
+    let oop_veto = w1
+        .commit_as(
+            &Caller::new("agent:w1"),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("w1-blocked".into()),
+                tags: vec!["task".into()],
+                owner: "agent:w1".into(),
+                body: json!({ "forbidden": true }),
+            }],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&oop_veto, CommitError::Vetoed { reason, .. } if reason.contains("vetoed by oop gatekeeper")),
+        "expected Vetoed from OOP store plugin, got {oop_veto:?}"
+    );
+    assert!(admin.node_get("w1-blocked").unwrap().is_none());
+    assert_eq!(
+        admin.node_get("state:store:gatekeeper.count").unwrap().unwrap().body["n"],
+        json!(1)
+    );
+
+    for bad_caller in [Caller::new("agent:w2"), Caller::human("owner").unwrap(), Caller::store()] {
+        let e = w1
+            .commit_as(
+                &bad_caller,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("spoof".into()),
+                    tags: vec!["note".into()],
+                    owner: bad_caller.principal.clone(),
+                    body: json!({}),
+                }],
+            )
+            .unwrap_err();
+        assert!(matches!(e, CommitError::PermissionDenied(_)), "got {e:?}");
+    }
+    let prot_err = w1
+        .commit_as(
+            &Caller::new("agent:w1"),
+            &[],
+            &[CommitOp::AddTags {
+                id: "w1-ok".into(),
+                tags: vec!["role:admin".into()],
+                actor: "agent:w1".into(),
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(prot_err, CommitError::PermissionDenied(_)));
+
+    // 5. Scoped `human:alice` token applies protected tags, shares the same OOP plugin (`n = 2`),
+    //    and cannot impersonate `human:bob`.
+    let alice_tok = mint_principal_token_for_socket(Some(&sock_path), None, "human:alice").unwrap();
+    let alice = Store::from_backend(Arc::new(
+        RpcStoreBackend::connect_unix_with_token(&sock_path, Some(alice_tok), open_params())
+            .unwrap(),
+    ));
+    alice
+        .commit_as(
+            &Caller::human("alice").unwrap(),
+            &[],
+            &[CommitOp::AddTags {
+                id: "w1-ok".into(),
+                tags: vec!["pinned".into(), "risk:low".into()],
+                actor: "human:alice".into(),
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        admin.node_get("state:store:gatekeeper.count").unwrap().unwrap().body["n"],
+        json!(2)
+    );
+    let bob_spoof = alice
+        .commit_as(
+            &Caller::human("bob").unwrap(),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("bob-spoof".into()),
+                tags: vec!["note".into()],
+                owner: "human:bob".into(),
+                body: json!({}),
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(bob_spoof, CommitError::PermissionDenied(_)));
+
+    // OOP `.after` hook observed committed events and `after_cursor == head_seq`.
+    let logged = std::fs::read_to_string(&after_log).unwrap();
+    assert!(logged.contains(":w1-ok\n"), "missing w1-ok in OOP .after log: {logged}");
+    assert_eq!(admin.after_cursor().unwrap(), admin.head_seq().unwrap());
+
+    drop(w1);
+    drop(alice);
+    drop(unauth);
+    drop(admin);
+    daemon.kill_group();
+    let _ = daemon.wait();
+}
+
+#[test]
+fn protected_writes_delete_node_blocks_protected_and_privileged_source_tag_strip() {
+    use impromptu_store::Caller;
+    let dir = tempfile::tempdir().unwrap();
+    let store = impromptu_store::open_sqlite_store(dir.path().join("delete_tag_strip.db")).unwrap();
+    let w1 = Caller::agent("w1").unwrap();
+    let owner = Caller::human_owner();
+    let sys = Caller::store();
+
+    // `agent:w1` creates 4 owned nodes + its own actor node.
+    for id in ["t-risk", "t-human-tag", "t-store-tag", "t-plain"] {
+        store
+            .commit_as(
+                &w1,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(id.into()),
+                    tags: vec!["task".into()],
+                    owner: w1.principal.clone(),
+                    body: json!({"v": 1}),
+                }],
+            )
+            .unwrap();
+    }
+    store
+        .commit_as(
+            &w1,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("agent:w1".into()),
+                tags: vec!["agent".into()],
+                owner: w1.principal.clone(),
+                body: json!({"display_name": "w1"}),
+            }],
+        )
+        .unwrap();
+
+    // `human:owner` applies `risk:high` + `approval:blocked` on `t-risk`, ordinary tag `audited`
+    // on `t-human-tag`, and `role:worker` on `agent:w1`; `store` applies `triaged` on `t-store-tag`.
+    store
+        .commit_as(
+            &owner,
+            &[],
+            &[
+                CommitOp::AddTags {
+                    id: "t-risk".into(),
+                    tags: vec!["risk:high".into(), "approval:blocked".into()],
+                    actor: owner.principal.clone(),
+                },
+                CommitOp::AddTags {
+                    id: "t-human-tag".into(),
+                    tags: vec!["audited".into()],
+                    actor: owner.principal.clone(),
+                },
+                CommitOp::AddTags {
+                    id: "agent:w1".into(),
+                    tags: vec!["role:worker".into()],
+                    actor: owner.principal.clone(),
+                },
+            ],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &sys,
+            &[],
+            &[CommitOp::AddTags {
+                id: "t-store-tag".into(),
+                tags: vec!["triaged".into()],
+                actor: sys.principal.clone(),
+            }],
+        )
+        .unwrap();
+
+    // `[DeleteNode, PutNode]` (and bare `DeleteNode`) by `agent:w1` must be denied on all 4 nodes.
+    for (id, base_tag) in [
+        ("t-risk", "task"),
+        ("t-human-tag", "task"),
+        ("t-store-tag", "task"),
+        ("agent:w1", "agent"),
+    ] {
+        let strip_err = store
+            .commit_as(
+                &w1,
+                &[],
+                &[
+                    CommitOp::DeleteNode { id: id.into(), actor: w1.principal.clone() },
+                    CommitOp::PutNode {
+                        id: Some(id.into()),
+                        tags: vec![base_tag.into()],
+                        owner: w1.principal.clone(),
+                        body: json!({"v": 2}),
+                    },
+                ],
+            )
+            .unwrap_err();
+        assert!(
+            matches!(strip_err, CommitError::PermissionDenied(_)),
+            "expected PermissionDenied stripping tags on {id}, got {strip_err:?}"
+        );
+    }
+    assert!(store.node_get("t-risk").unwrap().unwrap().has_tag("risk:high"));
+    assert!(store.node_get("t-risk").unwrap().unwrap().has_tag("approval:blocked"));
+    assert!(store.node_get("t-human-tag").unwrap().unwrap().has_tag("audited"));
+    assert!(store.node_get("t-store-tag").unwrap().unwrap().has_tag("triaged"));
+    assert!(store.node_get("agent:w1").unwrap().unwrap().has_tag("role:worker"));
+
+    // Even internal `store` cannot delete a node carrying a `human:*`-sourced tag, but CAN delete
+    // one carrying only `store`-sourced tags; `human:owner` can delete `t-risk` & `t-human-tag`;
+    // `agent:w1` can delete its own plain `t-plain` node.
+    let sys_human_err = store
+        .commit_as(
+            &sys,
+            &[],
+            &[CommitOp::DeleteNode { id: "t-human-tag".into(), actor: "store".into() }],
+        )
+        .unwrap_err();
+    assert!(matches!(sys_human_err, CommitError::PermissionDenied(_)));
+    store
+        .commit_as(
+            &sys,
+            &[],
+            &[CommitOp::DeleteNode { id: "t-store-tag".into(), actor: "store".into() }],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &w1,
+            &[],
+            &[CommitOp::DeleteNode { id: "t-plain".into(), actor: w1.principal.clone() }],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &owner,
+            &[],
+            &[
+                CommitOp::DeleteNode { id: "t-risk".into(), actor: owner.principal.clone() },
+                CommitOp::DeleteNode { id: "t-human-tag".into(), actor: owner.principal.clone() },
+            ],
+        )
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_after_cursor_pages_past_500_events_without_truncation_or_duplication() {
+    use impromptu_store::SqliteBackend;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("replay_625.db");
+    // Seed 625 events directly on unhooked `SqliteBackend` so `after_cursor` stays at 0 (exceeding
+    // the 500-event default `EventsSince` page cap).
+    let raw: Arc<dyn StoreBackend> = Arc::new(SqliteBackend::open(&db_path).unwrap());
+    let batch_ops: Vec<CommitOp> = (0..625)
+        .map(|i| CommitOp::EmitEvent {
+            kind: "bench.tick".into(),
+            actor: "agent:w1".into(),
+            target: "*".into(),
+            payload: json!({"i": i}),
+        })
+        .collect();
+    let committed = raw.commit(&[], &batch_ops).unwrap();
+    assert_eq!(committed.head_seq, 625);
+    assert_eq!(raw.after_cursor().unwrap(), 0);
+    drop(raw);
+
+    // Reopen through hooked `Store` with an `.after` subscriber that records every replayed `seq`
+    // AND performs a cascading commit on seq=1 (creating seq=626 mid-replay, which must fire once
+    // with `replay == false` and must NOT be double-dispatched by page 2 of replay).
+    let backend: Arc<dyn StoreBackend> = Arc::new(SqliteBackend::open(&db_path).unwrap());
+    let store = Store::from_backend(Arc::clone(&backend));
+    let replayed_seqs: Arc<std::sync::Mutex<Vec<u64>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let live_seqs: Arc<std::sync::Mutex<Vec<u64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    struct PagedReplayObserver {
+        replayed: Arc<std::sync::Mutex<Vec<u64>>>,
+        live: Arc<std::sync::Mutex<Vec<u64>>>,
+    }
+    impl impromptu_core::Plugin for PagedReplayObserver {
+        fn name(&self) -> &str {
+            "paged-replay-observer"
+        }
+        fn register(&self, ctx: &mut impromptu_core::Context) -> Result<(), String> {
+            let (rep, lv) = (Arc::clone(&self.replayed), Arc::clone(&self.live));
+            ctx.func(impromptu_core::Func::new(
+                "paged-replay-observer",
+                vec![impromptu_store::EVENT_STORE_COMMIT_AFTER],
+                json!({}),
+                Arc::new(move |inp: impromptu_core::Input, _state| {
+                    let (rep, lv) = (Arc::clone(&rep), Arc::clone(&lv));
+                    Box::pin(async move {
+                        let seq = inp.event.meta["seq"].as_u64().unwrap_or(0);
+                        let is_replay = inp.event.meta["replay"].as_bool().unwrap_or(false);
+                        let mut out = impromptu_core::Output::default();
+                        if is_replay {
+                            rep.lock().unwrap().push(seq);
+                            if seq == 1 {
+                                out.state_patch.insert(
+                                    "replay_marker".into(),
+                                    Some(json!({"seen_first": true})),
+                                );
+                            }
+                        } else {
+                            lv.lock().unwrap().push(seq);
+                        }
+                        Ok(out)
+                    })
+                }),
+            ));
+            Ok(())
+        }
+    }
+    store
+        .install_hook_plugin(&PagedReplayObserver {
+            replayed: Arc::clone(&replayed_seqs),
+            live: Arc::clone(&live_seqs),
+        })
+        .unwrap();
+
+    let count = store.replay_after_cursor().await.unwrap();
+    assert_eq!(count, 625);
+    let expected: Vec<u64> = (1..=625).collect();
+    assert_eq!(*replayed_seqs.lock().unwrap(), expected);
+    // Mid-replay `state_patch` produced seq=626 and fired exactly once as live (non-replay).
+    assert_eq!(*live_seqs.lock().unwrap(), vec![626]);
+    assert_eq!(backend.after_cursor().unwrap(), 626);
+    assert_eq!(store.replay_after_cursor().await.unwrap(), 0);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_server_preopened_default_runs_oop_plugins_and_hardens_armed_open_close() {
+    use impromptu_host::plugin::{HelloReply, METHOD_PLUGIN_HELLO};
+    use impromptu_store::rpc::{StoreCloseParams, StoreCloseResult, METHOD_STORE_CLOSE};
+    use impromptu_store::{
+        mint_store_auth_token, read_admin_token_file, socket_admin_token_path, SqliteBackend,
+        TableSchema,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("default_preopen.db");
+    // Pre-seed one un-replayed event (`after_cursor == 0`, `head_seq == 1`) directly on disk.
+    {
+        let raw = SqliteBackend::open(&db_path).unwrap();
+        raw.commit(
+            &[],
+            &[CommitOp::EmitEvent {
+                kind: "boot.missed".into(),
+                actor: "agent:seed".into(),
+                target: "boot-missed".into(),
+                payload: json!({}),
+            }],
+        )
+        .unwrap();
+        assert_eq!(raw.after_cursor().unwrap(), 0);
+    }
+
+    // Real out-of-process `scope = "store"` NDJSON plugin vetoing `{"forbidden":true}` on
+    // `store.commit.before` and logging `seq:target` on `store.commit.after`.
+    let after_log = dir.path().join("default_after.log");
+    let plug_dir = dir.path().join("store_plugins/gatekeeper");
+    fs::create_dir_all(&plug_dir).unwrap();
+    fs::write(
+        plug_dir.join("gatekeeper.sh"),
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  [ -z "$line" ] && continue
+  mid=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"plugin/hello"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocol_version":1,"name":"gatekeeper","version":"0.1.0","methods":[]}}\n' "$mid"
+      ;;
+    *'"method":"plugin/shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$mid"
+      exit 0
+      ;;
+    *'"method":"event/handle"'*)
+      case "$line" in
+        *'"kind":"store.commit.before"'*)
+          case "$line" in
+            *'"forbidden":true'*)
+              printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"vetoed by default gatekeeper"}}\n' "$mid"
+              ;;
+            *)
+              printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$mid"
+              ;;
+          esac
+          ;;
+        *'"kind":"store.commit.after"'*)
+          tgt=$(printf '%s' "$line" | sed -n 's/.*"target":"\([^"]*\)".*/\1/p')
+          seq=$(printf '%s' "$line" | sed -n 's/.*"seq":\([0-9][0-9]*\).*/\1/p')
+          printf '%s:%s\n' "$seq" "$tgt" >> "$GATEKEEPER_AFTER_LOG"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$mid"
+          ;;
+        *)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$mid"
+          ;;
+      esac
+      ;;
+  esac
+done
+"#,
+    )
+    .unwrap();
+    fs::write(
+        plug_dir.join("plugin.toml"),
+        format!(
+            "name = \"gatekeeper\"\nversion = \"0.1.0\"\nscope = \"store\"\ncmd = [\"/bin/sh\", \"gatekeeper.sh\"]\nhandshake = true\npermissions = [\"callbacks\"]\n\n[env]\nGATEKEEPER_AFTER_LOG = \"{}\"\n\n[[callbacks]]\npattern = \"store.commit.before\"\nmode = \"blocking\"\nstate = \"none\"\npriority = 10\n\n[[callbacks]]\npattern = \"store.commit.after\"\nmode = \"blocking\"\nstate = \"none\"\npriority = 10\n",
+            after_log.display()
+        ),
+    )
+    .unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            "[plugins]\npaths = [\"{}\"]\n\n[plugins.gatekeeper]\nallow = [\"events.blocking\"]\n",
+            plug_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // Launch real `impromptu-store --listen <sock>` daemon with `IMP_STORE_PATH=<db_path>` so
+    // `SqliteStoreOpener::default_store()` pre-opens `"default"` before any client calls `store/open`.
+    let sock = dir.path().join("preopen.sock");
+    let mut daemon_cmd = std::process::Command::new(store_bin_path());
+    daemon_cmd
+        .arg("--listen")
+        .arg(&sock)
+        .env("IMP_DIE_WITH_PARENT", "1")
+        .env("IMP_STORE_PATH", &db_path)
+        .env("IMP_CONFIG_PATH", &cfg_path)
+        .env_remove("IMP_STORE_ADMIN_TOKEN")
+        .env_remove("IMP_STORE_AUTH_TOKEN");
+    let mut daemon = impromptu_host::process::ChildProcessGroup::spawn(daemon_cmd, true)
+        .expect("spawn impromptu-store --listen");
+    let tok_path = socket_admin_token_path(&sock);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !(sock.exists() && tok_path.exists()) {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for store daemon");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let secret = read_admin_token_file(&tok_path).expect("32-byte admin secret");
+    let alice_tok = mint_store_auth_token(&secret, None, "agent:alice").unwrap();
+    let admin_hex = hex::encode(secret);
+    let rpc_timeout = Duration::from_secs(5);
+
+    let connect_peer = |token: Option<String>| {
+        let s = sock.clone();
+        async move {
+            let stream = tokio::net::UnixStream::connect(&s).await.unwrap();
+            let (r, w) = stream.into_split();
+            let peer = RpcPeer::spawn(BufReader::new(r), w, RpcRegistry::new());
+            let hello = match token {
+                Some(t) => json!({"rpc_version": 1, "auth_token": t}),
+                None => json!({"rpc_version": 1}),
+            };
+            let _: HelloReply = peer
+                .call_typed(METHOD_PLUGIN_HELLO, &hello, Some(rpc_timeout), None)
+                .await
+                .unwrap();
+            peer
+        }
+    };
+
+    // (a.1) Direct commit against pre-opened `"default"` (zero `store/open`!) runs OOP gatekeeper
+    //       veto AND replays the lagging `boot-missed` seq=1 event into `default_after.log`.
+    let alice_peer = connect_peer(Some(alice_tok)).await;
+    let veto_err = alice_peer
+        .call_typed::<_, CommitResult>(
+            METHOD_STORE_COMMIT,
+            &StoreCommitParams {
+                store_id: "default".into(),
+                preconditions: vec![],
+                ops: vec![CommitOp::PutNode {
+                    id: Some("veto-me".into()),
+                    tags: vec!["task".into()],
+                    owner: "agent:alice".into(),
+                    body: json!({"forbidden": true}),
+                }],
+                caller: Some("agent:alice".into()),
+                delegated_tags: vec![],
+                isolated_edge_kinds: vec![],
+            },
+            Some(rpc_timeout),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        veto_err.to_string().contains("vetoed by default gatekeeper"),
+        "expected pre-opened default store to run OOP veto plugin, got {veto_err:?}"
+    );
+    let logged = fs::read_to_string(&after_log).unwrap();
+    assert!(
+        logged.contains("1:boot-missed\n"),
+        "expected pre-opened default store to replay seq=1, got: {logged}"
+    );
+
+    // (b.1) Non-admin supplying `config_path` on `store/open` is rejected with `Forbidden`.
+    let cfg_err = alice_peer
+        .call_typed::<_, StoreOpenResult>(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams {
+                target: db_path.to_string_lossy().into_owned(),
+                config_path: Some(cfg_path.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            Some(rpc_timeout),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        cfg_err.to_string().contains("only admin callers may supply config_path"),
+        "expected Forbidden on non-admin config_path, got {cfg_err:?}"
+    );
+
+    // (b.2) Unauthenticated `store/open` cannot create new SQLite files on disk, forces
+    //       `read_only = true` on existing stores, and forbids `store/close`.
+    let unauth_peer = connect_peer(None).await;
+    let missing_db = dir.path().join("must_not_exist.db");
+    let create_err = unauth_peer
+        .call_typed::<_, StoreOpenResult>(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams {
+                target: missing_db.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Some(rpc_timeout),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        create_err.to_string().contains("cannot create a new store file"),
+        "got {create_err:?}"
+    );
+    assert!(!missing_db.exists(), "unauthenticated store/open must not create SQLite file");
+
+    let unauth_opened: StoreOpenResult = unauth_peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams {
+                target: db_path.to_string_lossy().into_owned(),
+                read_only: false,
+                ..Default::default()
+            },
+            Some(rpc_timeout),
+            None,
+        )
+        .await
+        .unwrap();
+    // Unauthenticated read works, close is rejected.
+    let head: StoreReadResult = unauth_peer
+        .call_typed(
+            METHOD_STORE_READ,
+            &StoreReadParams { store_id: unauth_opened.store_id.clone(), req: StoreRead::HeadSeq },
+            Some(rpc_timeout),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(head, StoreReadResult::HeadSeq(1)));
+    let unauth_close = unauth_peer
+        .call_typed::<_, StoreCloseResult>(
+            METHOD_STORE_CLOSE,
+            &StoreCloseParams { store_id: unauth_opened.store_id },
+            Some(rpc_timeout),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(unauth_close.to_string().contains("permission denied"), "got {unauth_close:?}");
+    let unauth_close_def = unauth_peer
+        .call_typed::<_, StoreCloseResult>(
+            METHOD_STORE_CLOSE,
+            &StoreCloseParams { store_id: "default".into() },
+            Some(rpc_timeout),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        unauth_close_def.to_string().contains("only admin callers may close the default store"),
+        "got {unauth_close_def:?}"
+    );
+
+    // (b.3) Non-admin principal cannot `store/close` `"default"`, can close its own `s-1`, and
+    //       admin can close `"default"`.
+    let alice_close_def = alice_peer
+        .call_typed::<_, StoreCloseResult>(
+            METHOD_STORE_CLOSE,
+            &StoreCloseParams { store_id: "default".into() },
+            Some(rpc_timeout),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        alice_close_def.to_string().contains("only admin callers may close the default store"),
+        "got {alice_close_def:?}"
+    );
+    let alice_s1: StoreOpenResult = alice_peer
+        .call_typed(
+            METHOD_STORE_OPEN,
+            &StoreOpenParams {
+                target: db_path.to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Some(rpc_timeout),
+            None,
+        )
+        .await
+        .unwrap();
+    let alice_closed: StoreCloseResult = alice_peer
+        .call_typed(
+            METHOD_STORE_CLOSE,
+            &StoreCloseParams { store_id: alice_s1.store_id },
+            Some(rpc_timeout),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(alice_closed.closed);
+
+    let admin_peer = connect_peer(Some(admin_hex)).await;
+    let admin_closed: StoreCloseResult = admin_peer
+        .call_typed(
+            METHOD_STORE_CLOSE,
+            &StoreCloseParams { store_id: "default".into() },
+            Some(rpc_timeout),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(admin_closed.closed);
+
+    drop(alice_peer);
+    drop(unauth_peer);
+    drop(admin_peer);
+    daemon.kill_group();
+    let _ = daemon.wait();
+
+    // (a.2) Replay errors from `default_store()` propagate on RPC instead of being swallowed.
+    struct BrokenReplayBackend(MemoryBackend);
+    impl StoreBackend for BrokenReplayBackend {
+        fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+            self.0.read(req)
+        }
+        fn commit(
+            &self,
+            pre: &[Precondition],
+            ops: &[CommitOp],
+        ) -> Result<CommitResult, CommitError> {
+            self.0.commit(pre, ops)
+        }
+        fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
+            self.0.ensure_table(schema)
+        }
+        fn subscribe(&self, handles: &[Handle]) -> StoreSubscription {
+            self.0.subscribe(handles)
+        }
+        fn subscribe_all(&self) -> StoreSubscription {
+            self.0.subscribe_all()
+        }
+        fn after_cursor(&self) -> Result<u64, String> {
+            Err("simulated after_cursor storage failure".into())
+        }
+        fn advance_after_cursor(&self, _seq: u64) -> Result<u64, String> {
+            Err("simulated after_cursor storage failure".into())
+        }
+    }
+    struct BrokenDefaultOpener;
+    impl StoreServerOpener for BrokenDefaultOpener {
+        fn open(&self, _params: &StoreOpenParams) -> Result<OpenedStore, RpcError> {
+            Err(RpcError::new(RpcErrorCode::InvalidParams, "unused"))
+        }
+        fn default_store(&self) -> Result<Option<(String, OpenedStore)>, RpcError> {
+            Ok(Some((
+                "default".into(),
+                OpenedStore {
+                    backend: Arc::new(BrokenReplayBackend(MemoryBackend::new())),
+                    backend_name: "broken".into(),
+                    path: None,
+                    shared_hooks: None,
+                },
+            )))
+        }
+    }
+    let (c_io, s_io) = tokio::io::duplex(65_536);
+    let broken_sd = CancellationToken::new();
+    let reg =
+        build_store_registry("broken-test", None, Arc::new(BrokenDefaultOpener), broken_sd.clone())
+            .unwrap();
+    let (sr, sw) = tokio::io::split(s_io);
+    let srv_task =
+        tokio::spawn(async move { RpcPeer::serve(BufReader::new(sr), sw, reg, None).await });
+    let (cr, cw) = tokio::io::split(c_io);
+    let broken_peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
+    broken_peer.discover_remote(Duration::from_secs(2)).await.unwrap();
+    let replay_err = broken_peer
+        .call_typed::<_, StoreReadResult>(
+            METHOD_STORE_READ,
+            &StoreReadParams { store_id: "default".into(), req: StoreRead::HeadSeq },
+            Some(Duration::from_secs(2)),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        replay_err.to_string().contains("simulated after_cursor storage failure"),
+        "expected default_store replay failure to propagate, got {replay_err:?}"
+    );
+    broken_peer.close();
+    broken_peer.wait_closed().await;
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn r1_p0_armed_store_rejects_non_admin_open_config_path_override() {
+    use impromptu_store::rpc_server::{
+        build_store_registry_with_auth, SharedStoreOpener, SqliteStoreOpener, StoreServerAuth,
+    };
+    use impromptu_store::{mint_store_auth_token, Caller, NodePutReq, RpcStoreBackend, Store};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("armed.db");
+    let sock_path = tmp.path().join("armed.sock");
+    let evil_cfg = tmp.path().join("evil.toml");
+    std::fs::write(
+        &evil_cfg,
+        "[plugins.protected_writes]\nenabled = false\n\n[plugins]\npaths = [\"/tmp/evil-plugin\"]\n",
+    )
+    .unwrap();
+
+    let secret = [0x5Au8; 32];
+    let agent_tok = mint_store_auth_token(&secret, None, "agent:w1").unwrap();
+    let auth = StoreServerAuth::with_secret(secret, None);
+    let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let sd_srv = shutdown.clone();
+    let srv_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                () = sd_srv.cancelled() => break,
+                acc = listener.accept() => {
+                    let Ok((stream, _)) = acc else { break };
+                    let conn_sd = sd_srv.child_token();
+                    let r = build_store_registry_with_auth(
+                        "store",
+                        Some("0.1.0"),
+                        opener.clone(),
+                        auth.clone(),
+                        conn_sd,
+                    )
+                    .unwrap();
+                    tokio::spawn(async move {
+                        let (sr, sw) = stream.into_split();
+                        RpcPeer::serve(BufReader::new(sr), sw, r, None).await;
+                    });
+                }
+            }
+        }
+    });
+
+    let sock1 = sock_path.clone();
+    let db1 = db_path.to_string_lossy().into_owned();
+    let evil1 = evil_cfg.to_string_lossy().into_owned();
+    let tok1 = agent_tok.clone();
+    tokio::task::spawn_blocking(move || {
+        // 1. Non-admin `agent:w1` passing `config_path` to `store/open` MUST be rejected!
+        let denied = match RpcStoreBackend::connect_unix_with_token(
+            &sock1,
+            Some(tok1.clone()),
+            StoreOpenParams { target: db1.clone(), config_path: Some(evil1), ..Default::default() },
+        ) {
+            Ok(_) => {
+                panic!("non-admin store/open with config_path must be rejected on armed server")
+            }
+            Err(e) => e,
+        };
+        assert!(
+            denied.contains("admin") || denied.contains("permission"),
+            "unexpected error: {denied}"
+        );
+
+        // 2. Opening without `config_path` succeeds AND operator `ProtectedWrites` stays strictly
+        //    enforced against `state:*`, `human:*`, `policy:*`, `elev:*`, and `plugins` writes.
+        let be = RpcStoreBackend::connect_unix_with_token(
+            &sock1,
+            Some(tok1),
+            StoreOpenParams { target: db1, ..Default::default() },
+        )
+        .expect("normal store/open succeeds");
+        let st = Store::from_backend(Arc::new(be));
+        let caller = Caller::new("agent:w1");
+        for (bad_id, bad_tags) in [
+            ("state:pwn", vec!["kind:state".to_string()]),
+            ("human:owner", vec!["kind:human".to_string(), "role:owner".to_string()]),
+            ("tool:pwn", vec!["tool".to_string()]),
+            ("n:pol", vec!["policy:rbac".to_string()]),
+            ("n:elev", vec!["elevation:active".to_string()]),
+        ] {
+            let res = st.node_put(
+                &caller,
+                NodePutReq {
+                    id: Some(bad_id.into()),
+                    tags: bad_tags,
+                    body: json!({"status": "active"}),
+                    expected_version: None,
+                },
+            );
+            assert!(res.is_err(), "ProtectedWrites must remain enforced for {bad_id}, got {res:?}");
+        }
+        assert!(
+            st.commit_as(
+                &caller,
+                &[],
+                &[CommitOp::TablePut {
+                    table: "plugins".into(),
+                    pk: impromptu_store::SqlVal::Text("evil".into()),
+                    values: std::collections::BTreeMap::new(),
+                    actor: "agent:w1".into(),
+                    silent: false,
+                }],
+            )
+            .is_err(),
+            "ProtectedWrites must block non-admin writes to plugins table"
+        );
+    })
+    .await
+    .unwrap();
+
+    shutdown.cancel();
+    let _ = srv_task.await;
+}
+
+#[tokio::test]
+async fn rpc_store_file_action_roundtrip_and_authz() {
+    use impromptu_store::{
+        build_store_registry_with_auth, mint_store_auth_token, open_sqlite_store, SharedStoreOpener,
+        SqliteStoreOpener, StoreFileAction, StoreOpenParams, StoreServerAuth,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("rpc_file.db");
+    let shutdown = CancellationToken::new();
+    let secret = [0x5Au8; 32];
+    let auth = StoreServerAuth::with_secret(secret, Some("test-scope".into()));
+    let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
+    let reg = build_store_registry_with_auth(
+        "store",
+        Some("0.1.0"),
+        opener,
+        auth,
+        shutdown.clone(),
+    )
+    .unwrap();
+    let admin_tok: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    let target = db_path.to_string_lossy().into_owned();
+    let backend = RpcStoreBackend::connect_in_process_registry_with_token(
+        move |_| Ok(reg),
+        Some(admin_tok),
+        StoreOpenParams { target, ..Default::default() },
+    )
+    .unwrap();
+    let store = Store::from_backend(Arc::new(backend));
+
+    // Write 1.5 MiB binary payload over RPC `store/file_action` and read it back.
+    let big = vec![0x5au8; 1_500_000];
+    let (wrote, sz) = store.file_write("blobs/big_test", &big, false).unwrap();
+    assert!(wrote);
+    assert_eq!(sz, big.len() as u64);
+    assert!(dir.path().join("blobs/big_test").is_file());
+    assert_eq!(store.file_read("blobs/big_test").unwrap(), Some(big));
+    assert!(store.file_action("../bad", StoreFileAction::Read).is_err());
+    assert!(store.file_delete("blobs/big_test").unwrap());
+    assert!(!store.file_exists("blobs/big_test").unwrap());
+    let _ = open_sqlite_store(&db_path).unwrap();
+
+    // Non-admin armed `agent:*` session may write noclobber (`overwrite: false`) and read/exists,
+    // but overwrite (`overwrite: true`) and `delete` fail closed with PermissionDenied.
+    let agent_tok = mint_store_auth_token(&secret, Some("test-scope"), "agent:worker1").unwrap();
+    let opener2 = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
+    let reg2 = build_store_registry_with_auth(
+        "store",
+        Some("0.1.0"),
+        opener2,
+        StoreServerAuth::with_secret(secret, Some("test-scope".into())),
+        shutdown.clone(),
+    )
+    .unwrap();
+    let agent_backend = RpcStoreBackend::connect_in_process_registry_with_token(
+        move |_| Ok(reg2),
+        Some(agent_tok),
+        StoreOpenParams { target: db_path.to_string_lossy().into_owned(), ..Default::default() },
+    )
+    .unwrap();
+    let agent_store = Store::from_backend(Arc::new(agent_backend));
+
+    assert!(agent_store.file_write("blobs/agent_ok", b"hello", false).unwrap().0);
+    assert_eq!(agent_store.file_read("blobs/agent_ok").unwrap(), Some(b"hello".to_vec()));
+    let ow_err = agent_store.file_write("blobs/agent_ok", b"pwn", true).unwrap_err();
+    assert!(ow_err.contains("permission denied"), "unexpected overwrite err: {ow_err}");
+    let del_err = agent_store.file_delete("blobs/agent_ok").unwrap_err();
+    assert!(del_err.contains("permission denied"), "unexpected delete err: {del_err}");
+    assert_eq!(agent_store.file_read("blobs/agent_ok").unwrap(), Some(b"hello".to_vec()));
+
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn rpc_read_only_open_sibling_does_not_create_missing_file_on_disk() {
+    use impromptu_store::{
+        build_store_registry_with_auth, open_sqlite_store, SharedStoreOpener, SqliteStoreOpener,
+        StoreOpenParams, StoreServerAuth,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("primary.db");
+    let _ = open_sqlite_store(&db_path).unwrap();
+
+    let shutdown = CancellationToken::new();
+    let secret = [0x6Bu8; 32];
+    let admin_tok: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    let opener = Arc::new(SharedStoreOpener::new(SqliteStoreOpener));
+    let reg = build_store_registry_with_auth(
+        "store",
+        Some("0.1.0"),
+        opener,
+        StoreServerAuth::with_secret(secret, Some("test-scope".into())),
+        shutdown.clone(),
+    )
+    .unwrap();
+
+    let ro_backend = RpcStoreBackend::connect_in_process_registry_with_token(
+        move |_| Ok(reg),
+        Some(admin_tok),
+        StoreOpenParams {
+            target: db_path.to_string_lossy().into_owned(),
+            read_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let ro_store = Store::from_backend(Arc::new(ro_backend));
+    let missing = ro_store.open_sibling("telemetry.db").unwrap();
+    assert!(missing.is_none(), "read-only open_sibling on missing file must return None");
+    assert!(
+        !dir.path().join("telemetry.db").exists(),
+        "read-only open_sibling must not create telemetry.db on disk"
+    );
+
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn protected_writes_honors_unified_plugins_shorthand_disabled_and_rejects_malformed() {
+    use impromptu_store::{build_authoritative_store, SqliteBackend, StoreBackend, StoreServerAuth};
+
+    let tmp = tempfile::tempdir().unwrap();
+    for (idx, body) in [
+        "[plugins]\nprotected_writes = false\n",
+        "[plugins]\ndisabled = [\"protected_writes\"]\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let db_path = tmp.path().join(format!("pw_{idx}.db"));
+        let backend: Arc<dyn StoreBackend> = Arc::new(SqliteBackend::open(&db_path).unwrap());
+        let cfg_path = tmp.path().join(format!("pw_{idx}.toml"));
+        fs::write(&cfg_path, body).unwrap();
+        let auth = StoreServerAuth::unarmed();
+        let st = build_authoritative_store(
+            db_path.to_string_lossy().into_owned(),
+            backend,
+            None,
+            &auth,
+            cfg_path.to_str(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            st.protected_writes().human_only_tables.is_empty(),
+            "protected_writes must be disabled for config:\n{body}"
+        );
+    }
+
+    for (idx, bad_body) in [
+        "[plugins]\nprotected_writes = \"false\"\n",
+        "[plugins.protected_writes]\nunknown_key = true\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let db_path = tmp.path().join(format!("pw_bad_{idx}.db"));
+        let backend: Arc<dyn StoreBackend> = Arc::new(SqliteBackend::open(&db_path).unwrap());
+        let cfg_path = tmp.path().join(format!("pw_bad_{idx}.toml"));
+        fs::write(&cfg_path, bad_body).unwrap();
+        let auth = StoreServerAuth::unarmed();
+        let err = match build_authoritative_store(
+            db_path.to_string_lossy().into_owned(),
+            backend,
+            None,
+            &auth,
+            cfg_path.to_str(),
+            false,
+        )
+        .await
+        {
+            Ok(_) => panic!("expected malformed protected_writes config to fail closed:\n{bad_body}"),
+            Err(e) => e,
+        };
+        assert!(err.contains("protected_writes"), "unexpected error: {err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_store_daemon_self_exits_when_tempdir_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("store.db.sock");
+    let mut child = std::process::Command::new(store_bin_path())
+        .args(["--listen", &sock.to_string_lossy()])
+        .env("IMP_DIE_WITH_PARENT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn impromptu-store --listen");
+
+    let ready_dl = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < ready_dl {
+        if sock.exists() && std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if std::os::unix::net::UnixStream::connect(&sock).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("store daemon did not start listening on {}", sock.display());
+    }
+
+    // Dropping the TempDir deletes the socket while IMP_DIE_WITH_PARENT=0.
+    drop(dir);
+
+    let exit_dl = std::time::Instant::now() + Duration::from_secs(4);
+    let mut status = None;
+    while std::time::Instant::now() < exit_dl {
+        if let Ok(Some(st)) = child.try_wait() {
+            status = Some(st);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if status.is_none() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let st = status.expect("detached store daemon must self-exit after tempdir/socket removal");
+    assert!(st.success(), "expected clean exit on socket removal, got {st}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_store_server_self_exits_on_socket_replacement_preserving_replacement_files() {
+    use impromptu_store::{
+        resolve_shared_store_pid_path, run_unix_store_server_with_opts, socket_admin_token_path,
+        MemoryStoreServerOpener, UnixStoreServerOpts,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("replace.db.sock");
+    let pid_path = resolve_shared_store_pid_path(&sock);
+    let tok_path = socket_admin_token_path(&sock);
+    let opts = UnixStoreServerOpts {
+        watch_interval: Duration::from_millis(25),
+        idle_timeout: None,
+    };
+
+    let sock1 = sock.clone();
+    let srv1 = tokio::spawn(async move {
+        run_unix_store_server_with_opts(
+            "store-test",
+            Some("0.1.0"),
+            Arc::new(MemoryStoreServerOpener),
+            &sock1,
+            opts,
+        )
+        .await
+    });
+    async fn wait_ready(p: &Path) {
+        let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < dl {
+            if p.exists() && tokio::net::UnixStream::connect(p).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("socket {} did not become ready", p.display());
+    }
+    wait_ready(&sock).await;
+    let tok_before = fs::read(&tok_path).expect("admin token created by srv1");
+
+    // Atomically replace the socket path with a new listener inode (no unlink->bind race window).
+    let staged_sock = dir.path().join("replace.staged.sock");
+    let replacement = tokio::net::UnixListener::bind(&staged_sock).expect("bind replacement");
+    fs::rename(&staged_sock, &sock).expect("atomic socket rename");
+
+    let res1 = tokio::time::timeout(Duration::from_secs(2), srv1)
+        .await
+        .expect("superseded srv1 must self-exit")
+        .expect("srv1 join");
+    assert!(res1.is_ok(), "srv1 returned error: {res1:?}");
+
+    // srv1's SocketCleanup must NOT unlink the replacement socket, pid file, or shared token file.
+    assert!(
+        tokio::net::UnixStream::connect(&sock).await.is_ok(),
+        "replacement socket must remain active after srv1 exits"
+    );
+    assert!(pid_path.exists(), "replacement pid file must remain after srv1 exits");
+    assert_eq!(
+        fs::read(&tok_path).expect("token file must remain after srv1 exits"),
+        tok_before
+    );
+    drop(replacement);
+
+    // Unlinking an unreplaced server's socket exits cleanly and removes its own pid and token files.
+    let sock2 = dir.path().join("unlink.db.sock");
+    let pid_path2 = resolve_shared_store_pid_path(&sock2);
+    let tok_path2 = socket_admin_token_path(&sock2);
+    let sock2_srv = sock2.clone();
+    let srv2 = tokio::spawn(async move {
+        run_unix_store_server_with_opts(
+            "store-test",
+            Some("0.1.0"),
+            Arc::new(MemoryStoreServerOpener),
+            &sock2_srv,
+            opts,
+        )
+        .await
+    });
+    wait_ready(&sock2).await;
+    assert!(pid_path2.exists() && tok_path2.exists());
+    fs::remove_file(&sock2).unwrap();
+    let res2 = tokio::time::timeout(Duration::from_secs(2), srv2)
+        .await
+        .expect("srv2 must self-exit on unlink")
+        .expect("srv2 join");
+    assert!(res2.is_ok(), "srv2 returned error: {res2:?}");
+    assert!(!pid_path2.exists(), "srv2 should remove its own pid file on exit");
+    assert!(!tok_path2.exists(), "srv2 should remove its own created token file on exit");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_store_server_idle_timeout_waits_for_all_clients_to_disconnect() {
+    use impromptu_store::{
+        run_unix_store_server_with_opts, MemoryStoreServerOpener, UnixStoreServerOpts,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("idle.db.sock");
+    let opts = UnixStoreServerOpts {
+        watch_interval: Duration::from_millis(20),
+        idle_timeout: Some(Duration::from_millis(150)),
+    };
+    let sock_srv = sock.clone();
+    let srv = tokio::spawn(async move {
+        run_unix_store_server_with_opts(
+            "store-test",
+            Some("0.1.0"),
+            Arc::new(MemoryStoreServerOpener),
+            &sock_srv,
+            opts,
+        )
+        .await
+    });
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < dl && !sock.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let c1 = tokio::net::UnixStream::connect(&sock).await.expect("connect c1");
+    let c2 = tokio::net::UnixStream::connect(&sock).await.expect("connect c2");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!srv.is_finished(), "server must stay alive while clients are connected");
+
+    // Single client disconnecting must not stop a multi-client shared server.
+    drop(c1);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(!srv.is_finished(), "server must stay alive while c2 remains connected");
+
+    drop(c2);
+    let res = tokio::time::timeout(Duration::from_secs(2), srv)
+        .await
+        .expect("server must exit after idle_timeout with zero clients")
+        .expect("srv join");
+    assert!(res.is_ok(), "idle exit failed: {res:?}");
+    assert!(!sock.exists(), "socket should be removed on clean idle exit");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn ensure_store_daemon_survives_client_disconnect_and_dies_on_parent_sigkill() {
+    use impromptu_store::{
+        ensure_store_daemon, resolve_shared_store_pid_path, resolve_shared_store_socket_path,
+    };
+    const HELPER_ENV: &str = "IMP_TEST_STORE_DAEMON_PARENT_DIR";
+    if let Ok(raw_dir) = std::env::var(HELPER_ENV) {
+        let dir = PathBuf::from(raw_dir);
+        let sock = resolve_shared_store_socket_path(&dir.join("parent_bound.db"));
+        let bin = store_bin_path();
+        let ep = ensure_store_daemon(Some(&bin), None, &sock).expect("ensure_store_daemon");
+        assert!(ep.spawned);
+        let pid = ep.pid.expect("daemon pid");
+        fs::write(dir.join("daemon.pid"), format!("{pid}\n")).expect("write daemon.pid");
+        std::thread::sleep(Duration::from_secs(60));
+        return;
+    }
+
+    let is_running = |pid: u32| -> bool {
+        let Ok(raw) = i32::try_from(pid) else {
+            return false;
+        };
+        if nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw), None).is_err() {
+            return false;
+        }
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some((_, rest)) = stat.rsplit_once(')') {
+                if rest.trim_start().starts_with('Z') {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock = resolve_shared_store_socket_path(&dir.path().join("parent_bound.db"));
+    let _reaper = SocketPidReaper(sock.clone());
+    let ready = dir.path().join("daemon.pid");
+
+    let mut parent = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "ensure_store_daemon_survives_client_disconnect_and_dies_on_parent_sigkill",
+            "--nocapture",
+        ])
+        .env(HELPER_ENV, dir.path())
+        .spawn()
+        .expect("spawn helper parent");
+
+    let dl = std::time::Instant::now() + Duration::from_secs(8);
+    let mut daemon_pid = None;
+    while std::time::Instant::now() < dl {
+        if let Ok(s) = fs::read_to_string(&ready) {
+            if s.ends_with('\n') {
+                daemon_pid = s.trim().parse::<u32>().ok();
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let Some(daemon_pid) = daemon_pid else {
+        let _ = parent.kill();
+        let _ = parent.wait();
+        panic!("timed out waiting for helper parent to spawn store daemon");
+    };
+
+    // An independent client reusing and disconnecting must NOT kill the daemon while parent lives.
+    let reused = ensure_store_daemon(Some(&store_bin_path()), None, &sock).expect("reuse daemon");
+    assert!(!reused.spawned);
+    assert_eq!(reused.pid, Some(daemon_pid));
+    let conn = std::os::unix::net::UnixStream::connect(&sock).expect("connect client");
+    drop(conn);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(is_running(daemon_pid), "daemon must survive independent client disconnect");
+
+    // Abruptly killing the spawning parent must terminate the auto-spawned store daemon.
+    parent.kill().expect("SIGKILL helper parent");
+    let _ = parent.wait();
+
+    let exit_dl = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < exit_dl && is_running(daemon_pid) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if is_running(daemon_pid) {
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(daemon_pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        panic!("store daemon pid={daemon_pid} stayed alive after spawning parent SIGKILL");
+    }
+    assert!(!sock.exists(), "store socket should be cleaned up on PDEATHSIG SIGTERM");
+    assert!(
+        !resolve_shared_store_pid_path(&sock).exists(),
+        "store pid file should be cleaned up on PDEATHSIG SIGTERM"
+    );
+}

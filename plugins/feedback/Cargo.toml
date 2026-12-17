@@ -1,0 +1,35 @@
+[package]
+name = "impromptu_feedback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-feedback"
+path = "src/bin/impromptu_feedback.rs"
+
+[[test]]
+name = "feedback_test"
+path = "tests/feedback_test.rs"
+
+[[test]]
+name = "rpc_contract_test"
+path = "tests/rpc_contract_test.rs"
+
+[dependencies]
+base64.workspace = true
+impromptu_core.workspace = true
+impromptu_host.workspace = true
+impromptu_store.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+impromptu_swarm = { workspace = true, features = ["store"] }
+tempfile.workspace = true

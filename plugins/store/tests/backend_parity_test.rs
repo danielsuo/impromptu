@@ -1,0 +1,651 @@
+mod common;
+
+use common::{c_event, c_node, cal, commit1, hs, node_req, read_events, read_node};
+use impromptu_store::{
+    Caller, CommitError, CommitOp, Handle, MemoryBackend, MemoryStoreOpener, NodeQuery,
+    Precondition, Store, StoreAdapter, StoreBackend, StoreConfig, StoreNotification, StoreOpener,
+    StoreRead, StoreReadResult, StoreSubscription, StoreTarget,
+};
+#[cfg(feature = "sqlite")]
+use impromptu_store::{DefaultStoreOpener, SqliteBackend};
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+
+async fn recv_2s(sub: &mut StoreSubscription) -> StoreNotification {
+    tokio::time::timeout(Duration::from_secs(2), sub.recv()).await.unwrap().unwrap()
+}
+
+fn run_cas_and_precondition_parity(b: &dyn StoreBackend) {
+    use {CommitOp::*, Precondition::*};
+    let h = Handle::Agent("w1".into());
+    let ee = |exists| EdgeExists { src: "t-1".into(), dst: h.clone(), kind: None, exists };
+    let ops = [
+        c_node("t-1", "lead", json!({"title": "p4", "tags": ["rust"]})),
+        PutEdge { actor: "lead".into(), src: "t-1".into(), dst: h.clone(), kind: None },
+        c_event("handoff", "lead", "agent:w1", json!({"task": "t-1", "tags": ["rust"]})),
+    ];
+    let r = b.commit(&[NodeVersion { id: "t-1".into(), expected: 0 }, ee(false)], &ops).unwrap();
+    assert!(r.nodes.len() == 1 && r.nodes[0].version == 1 && r.edges.len() == 1 && r.head_seq >= 3);
+    let r0 = b.commit(&[ee(false)], &[c_node("t-1", "w1", json!({"b": 1}))]);
+    assert!(matches!(r0, Err(CommitError::PreconditionFailed(_))));
+    let node = read_node(b, "t-1").unwrap();
+    assert!(node.version == 1 && node.body["title"] == "p4");
+    let pre = [ee(true), NodeVersion { id: "t-1".into(), expected: 1 }];
+    let ops2 = [
+        DeleteEdge { actor: "w1".into(), src: "t-1".into(), dst: h.clone(), kind: None },
+        c_node("t-1", "w1", json!({"title": "p4", "done": true})),
+    ];
+    let rel = b.commit(&pre, &ops2).unwrap();
+    assert!(rel.nodes[0].version == 2 && rel.nodes[0].owner == "lead");
+    let del = [DeleteNode { id: "t-1".into(), actor: "lead".into() }];
+    let r1 = b.commit(&[ee(true)], &del);
+    assert!(matches!(r1, Err(CommitError::PreconditionFailed(_))) && read_node(b, "t-1").is_some());
+    b.commit(&[ee(false)], &del).unwrap();
+    assert!(read_node(b, "t-1").is_none());
+}
+
+async fn run_push_pubsub_parity(b: &dyn StoreBackend) {
+    let (mut sub_w1, mut sub_all) =
+        (b.subscribe(&hs(&["agent:w1", "role:worker", "node:n-watch"])), b.subscribe_all());
+    let miss = b.commit(&[], &[c_event("handoff", "lead", "agent:w2", json!({}))]).unwrap();
+    assert!(sub_w1.try_recv().is_none() && recv_2s(&mut sub_all).await.head_seq == miss.head_seq);
+    let mut seqs = Vec::new();
+    for (op, exp) in [
+        (
+            c_node("n-watch", "lead", json!({"title": "Watched"})),
+            Some(Handle::Node("n-watch".into())),
+        ),
+        (c_event("handoff", "lead", "role:worker", json!({})), Some(Handle::Role("worker".into()))),
+        (c_event("shutdown", "lead", "*", json!({})), None),
+    ] {
+        let hit = b.commit(&[], &[op]).unwrap();
+        let n = recv_2s(&mut sub_w1).await;
+        assert!(n.head_seq == hit.head_seq && exp.is_none_or(|h| n.matched_handles == vec![h]));
+        seqs.push(hit.head_seq);
+    }
+    let cu = read_events(b, miss.head_seq, Some(50));
+    assert_eq!((cu.len(), cu[0].seq, cu[2].seq), (3, seqs[0], seqs[2]));
+    assert!(cu[0].payload.get("body").is_none());
+    assert_eq!(cu[0].payload.get("tags"), Some(&json!([])));
+    assert!(cu[0].payload.get("kind").is_none());
+}
+
+#[test] // allow_core_test
+fn handle_codec_round_trip_and_classification() {
+    let cases = [
+        ("human:owner", Handle::Human("owner".into()), true),
+        ("human:dana", Handle::Human("dana".into()), true),
+        ("agent:w1", Handle::Agent("w1".into()), true),
+        ("role:worker", Handle::Role("worker".into()), true),
+        ("node:n-1", Handle::Node("n-1".into()), false),
+    ];
+    for (raw, expected, actor) in cases {
+        let p = Handle::parse(raw).unwrap();
+        assert_eq!((&p, p.as_str().as_str(), p.is_actor()), (&expected, raw, actor));
+    }
+    assert!(
+        Handle::parse("unprefixed").is_err()
+            && Handle::parse("human").is_err()
+            && Handle::parse("human:").is_err()
+            && Handle::parse("agent:").is_err()
+            && Handle::parse("tag:rust").is_err()
+    );
+}
+
+#[test] // allow_core_test
+fn backend_cas_and_precondition_parity() {
+    run_cas_and_precondition_parity(&MemoryBackend::new());
+    #[cfg(feature = "sqlite")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        run_cas_and_precondition_parity(&SqliteBackend::open_in_memory().unwrap());
+        run_cas_and_precondition_parity(&SqliteBackend::open(dir.path().join("cas.db")).unwrap());
+    }
+}
+
+#[tokio::test] // allow_core_test
+async fn backend_push_pubsub_parity() {
+    run_push_pubsub_parity(&MemoryBackend::new()).await;
+    #[cfg(feature = "sqlite")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        run_push_pubsub_parity(&SqliteBackend::open_in_memory().unwrap()).await;
+        run_push_pubsub_parity(&SqliteBackend::open(dir.path().join("pubsub.db")).unwrap()).await;
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test] // allow_core_test
+async fn sqlite_cross_connection_wal_wakeup_delivers_push_notification() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("wal_pubsub.db");
+    let (reader, writer) = (SqliteBackend::open(&db).unwrap(), SqliteBackend::open(&db).unwrap());
+    let mut sub = reader.subscribe(&[Handle::Agent("w9".into())]);
+    let c =
+        writer.commit(&[], &[c_event("handoff", "lead", "agent:w9", json!({"msg": "x"}))]).unwrap();
+    let n = recv_2s(&mut sub).await;
+    assert_eq!((n.head_seq, n.matched_handles), (c.head_seq, vec![Handle::Agent("w9".into())]));
+    let evs = read_events(&reader, 0, Some(10));
+    assert_eq!((evs.len(), &evs[0].payload["msg"]), (1, &json!("x")));
+}
+
+#[test] // allow_core_test
+fn store_open_in_memory_file_and_from_backend_facade_parity() {
+    let alice = cal("alice");
+    #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))]
+    let mut stores = vec![impromptu_store::in_memory_store(), Store::from_backend(Arc::new(MemoryBackend::new()))];
+    #[cfg(feature = "sqlite")]
+    let _dir = {
+        let dir = tempfile::tempdir().unwrap();
+        stores.push(impromptu_store::open_sqlite_in_memory().unwrap());
+        stores.push(impromptu_store::open_sqlite_store(dir.path().join("facade.db")).unwrap());
+        stores.push(Store::from_backend(Arc::new(SqliteBackend::open_in_memory().unwrap())));
+        dir
+    };
+    for s in stores {
+        let req = node_req(Some("n-1"), json!({"s": 1}), Some(0));
+        assert!(s.node_put(&alice, req).unwrap().version == 1);
+        let q = (
+            s.node_query(NodeQuery::default()).unwrap().len(),
+            s.events_since(0, None).unwrap().len(),
+        );
+        assert_eq!(q, (1, 1));
+        assert!(s.node_delete(&alice, "n-1", Some(1)).unwrap());
+        assert!(s.node_get("n-1").unwrap().is_none());
+    }
+}
+
+#[tokio::test] // allow_core_test
+async fn event_handle_matching_covers_human_agent_role_node_and_wildcard() {
+    async fn check(backend: Arc<dyn StoreBackend>, k: &str) {
+        let mut sub_g = backend.subscribe(&hs(&["agent:w1", "role:worker", "node:n-gpu"]));
+        let mut sub_c = backend.subscribe(&hs(&["node:n-cpu"]));
+        let tc =
+            commit1(&*backend, c_event(k, "agent:lead", "node:n-gpu", json!({"model": "m-gpu"})));
+        let n = recv_2s(&mut sub_g).await;
+        assert!(sub_c.try_recv().is_none() && n.head_seq == tc.head_seq);
+        assert_eq!(n.matched_handles, vec![Handle::Node("n-gpu".into())]);
+        let (store, human) = (Store::from_backend(Arc::clone(&backend)), Caller::new("human:owner"));
+        for (tgt, m) in [("agent:w1", "m-w1"), ("role:worker", "m-role"), ("*", "m-all")] {
+            store.emit_event(&human, k, tgt, Some(json!({"model": m}))).unwrap();
+        }
+        let tgts: Vec<_> =
+            store.events_since(0, None).unwrap().into_iter().map(|e| e.target).collect();
+        assert_eq!(tgts, ["node:n-gpu", "agent:w1", "role:worker", "*"]);
+        commit1(
+            &*backend,
+            CommitOp::PutNode {
+                id: Some("custom-parity".into()),
+                tags: vec!["task".into()],
+                owner: "human".into(),
+                body: json!({"v": 1}),
+            },
+        );
+        let StoreReadResult::Nodes(got) = backend
+            .read(StoreRead::Nodes { owner: None, tags: vec!["task".into()], limit: None, any_tags: Vec::new(), exclude_tags: Vec::new() })
+            .unwrap()
+        else {
+            panic!("expected Nodes");
+        };
+        assert_eq!(got.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), vec!["custom-parity"]);
+    }
+    check(Arc::new(MemoryBackend::new()), "handoff").await;
+    #[cfg(feature = "sqlite")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        check(Arc::new(SqliteBackend::open_in_memory().unwrap()), "handoff").await;
+        check(Arc::new(SqliteBackend::open(dir.path().join("handles.db")).unwrap()), "handoff")
+            .await;
+    }
+}
+
+impromptu_store::store_table! {
+    struct ParityItem {
+        table: "parity_items",
+        pk: id,
+        versioned: true,
+        columns: {
+            id: Text,
+            score: Int,
+            active: Bool,
+            payload: Json,
+            tag: Option<Text>,
+        },
+        indexes: [
+            idx_parity_score(score),
+            unique idx_parity_tag(tag),
+        ],
+    }
+}
+
+#[tokio::test] // allow_core_test
+async fn orm_table_commit_cas_and_pubsub_parity() {
+    use impromptu_store::{Filter, OrderBy, StoreRecord, TableQuery};
+    #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))]
+    let mut backends: Vec<Arc<dyn StoreBackend>> = vec![Arc::new(MemoryBackend::new())];
+    #[cfg(feature = "sqlite")]
+    let _dir = {
+        let dir = tempfile::tempdir().unwrap();
+        backends.push(Arc::new(SqliteBackend::open_in_memory().unwrap()));
+        backends.push(Arc::new(SqliteBackend::open(dir.path().join("orm.db")).unwrap()));
+        dir
+    };
+    for backend in backends {
+        let store = Store::from_backend(Arc::clone(&backend));
+        let lead = cal("lead");
+        store.ensure_record_table::<ParityItem>().unwrap();
+        let mut sub_all = store.subscribe_all().unwrap();
+        let item1 = ParityItem {
+            id: "i1".into(),
+            score: 10,
+            active: true,
+            payload: json!({"k": "v1"}),
+            tag: Some("alpha".into()),
+        };
+        let v1 = store.table_put(&lead, &item1, Some(0), false).unwrap();
+        assert_eq!(v1.version, 1);
+        let note = recv_2s(&mut sub_all).await;
+        assert_eq!(note.head_seq, 1);
+
+        // Silent patch updates fields & version without emitting events.
+        let mut patch = std::collections::BTreeMap::new();
+        patch.insert("score".into(), 42i64.into());
+        patch.insert("active".into(), false.into());
+        let v2 = store.table_patch::<ParityItem>(&lead, "i1", patch, Some(1), true).unwrap();
+        assert_eq!((v2.version, v2.record.score, v2.record.active), (2, 42, false));
+        assert!(sub_all.try_recv().is_none(), "silent patch must not wake pubsub");
+        assert_eq!(store.head_seq().unwrap(), 1);
+
+        // Stale TableVersion CAS fails without mutating state.
+        let err = store.table_put(&lead, &item1, Some(1), false).unwrap_err();
+        assert!(err.contains("CAS conflict"), "{err}");
+
+        // Atomic multi-table commit: TablePut + PutNode.
+        let item2 = ParityItem {
+            id: "i2".into(),
+            score: 99,
+            active: true,
+            payload: json!({"k": "v2"}),
+            tag: None,
+        };
+        let multi = store
+            .commit(
+                &[Precondition::TableVersion {
+                    table: ParityItem::SCHEMA.name.into(),
+                    pk: "i1".into(),
+                    expected: 2,
+                }],
+                &[
+                    CommitOp::TablePut {
+                        table: ParityItem::SCHEMA.name.into(),
+                        pk: item2.primary_key_val(),
+                        values: item2.to_columns().unwrap(),
+                        actor: "lead".into(),
+                        silent: false,
+                    },
+                    CommitOp::PutNode {
+                        id: Some("n-linked".into()),
+                        tags: vec!["task".into()],
+                        owner: "lead".into(),
+                        body: json!({"item": "i2"}),
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!((multi.table_rows.len(), multi.nodes.len(), multi.events.len()), (1, 1, 2));
+
+        let rows = store
+            .table_query::<ParityItem>(
+                TableQuery::new()
+                    .filter(Filter::gte("score", 10i64))
+                    .filter(Filter::is_null("tag"))
+                    .order_by(OrderBy::desc("score")),
+            )
+            .unwrap();
+        assert_eq!(rows, vec![item2]);
+        let vrows = store
+            .table_query_versioned::<ParityItem>(TableQuery::new().order_by(OrderBy::asc("id")))
+            .unwrap();
+        assert_eq!(vrows.len(), 2);
+
+        assert!(store.table_delete::<ParityItem>(&lead, "i1", Some(2), true).unwrap());
+        assert!(!store.table_delete::<ParityItem>(&lead, "i1", None, true).unwrap());
+        assert!(store.table_get::<ParityItem>("i1").unwrap().is_none());
+    }
+}
+
+#[test]
+fn try_table_backend_parity_tolerates_unregistered_tables() {
+    #[cfg_attr(not(feature = "sqlite"), allow(unused_mut))]
+    let mut backends: Vec<Arc<dyn StoreBackend>> = vec![Arc::new(MemoryBackend::new())];
+    #[cfg(feature = "sqlite")]
+    let _dir = {
+        let dir = tempfile::tempdir().unwrap();
+        backends.push(Arc::new(SqliteBackend::open_in_memory().unwrap()));
+        backends.push(Arc::new(SqliteBackend::open(dir.path().join("try_par.db")).unwrap()));
+        dir
+    };
+    for backend in backends {
+        let store = Store::from_backend(backend);
+        assert!(store.try_table_get::<ParityItem>("missing").unwrap().is_none());
+        assert!(store
+            .try_table_query::<ParityItem>(impromptu_store::TableQuery::new())
+            .unwrap()
+            .is_empty());
+
+        let item = ParityItem {
+            id: "p1".into(),
+            score: 5,
+            active: true,
+            payload: json!({"ok": true}),
+            tag: None,
+        };
+        store.table_put(&cal("lead"), &item, Some(0), true).unwrap();
+        assert_eq!(store.try_table_get::<ParityItem>("p1").unwrap(), Some(item.clone()));
+        assert_eq!(
+            store
+                .try_table_filter::<ParityItem>(impromptu_store::Filter::eq("active", true))
+                .unwrap(),
+            vec![item]
+        );
+    }
+}
+
+#[test]
+fn memory_backend_unique_constraint_atomic_rollback_and_schema_drift() {
+    use impromptu_store::{ColSpec, ColType, StoreRecord, TableSpec};
+
+    let b = MemoryBackend::new();
+    let store = Store::from_backend(Arc::new(b.clone()));
+    store.ensure_record_table::<ParityItem>().unwrap();
+    let lead = cal("lead");
+
+    let a = ParityItem {
+        id: "a".into(),
+        score: 1,
+        active: true,
+        payload: json!({}),
+        tag: Some("uniq".into()),
+    };
+    let b_row = ParityItem {
+        id: "b".into(),
+        score: 2,
+        active: true,
+        payload: json!({}),
+        tag: Some("uniq".into()),
+    };
+    store.table_put(&lead, &a, Some(0), false).unwrap();
+
+    // Unique violation mid-batch rolls back earlier PutNode in the same commit!
+    let res = store.commit(
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("rolled-back-node".into()),
+                tags: vec!["task".into()],
+                owner: "lead".into(),
+                body: json!({"x": 1}),
+            },
+            CommitOp::TablePut {
+                table: "parity_items".into(),
+                pk: b_row.primary_key_val(),
+                values: b_row.to_columns().unwrap(),
+                actor: "lead".into(),
+                silent: false,
+            },
+        ],
+    );
+    assert!(res.is_err());
+    assert!(store.node_get("rolled-back-node").unwrap().is_none());
+    assert_eq!(store.head_seq().unwrap(), 1);
+
+    // NULL values in unique columns do not collide.
+    let n1 = ParityItem { id: "n1".into(), tag: None, ..a.clone() };
+    let n2 = ParityItem { id: "n2".into(), tag: None, ..b_row };
+    store.table_put(&lead, &n1, Some(0), true).unwrap();
+    store.table_put(&lead, &n2, Some(0), true).unwrap();
+
+    // Additive column migration succeeds; type drift fails loudly.
+    let mut extended = TableSpec::from(&ParityItem::SCHEMA);
+    extended.columns.push(ColSpec::nullable("extra", ColType::Text));
+    b.ensure_table_spec(&extended).unwrap();
+    let mut drifted = extended.clone();
+    drifted.columns[1].ty = ColType::Text;
+    assert!(b.ensure_table_spec(&drifted).unwrap_err().contains("schema drift"));
+
+    // Re-registering narrower base schema retains previously added column `extra` (additive parity).
+    b.ensure_table_spec(&TableSpec::from(&ParityItem::SCHEMA)).unwrap();
+    let mut vals_with_extra = ParityItem {
+        id: "with_extra".into(),
+        score: 7,
+        active: true,
+        payload: json!({}),
+        tag: None,
+    }
+    .to_columns()
+    .unwrap();
+    vals_with_extra.insert("extra".into(), impromptu_store::SqlVal::Text("kept".into()));
+    store
+        .commit(
+            &[],
+            &[CommitOp::TablePut {
+                table: "parity_items".into(),
+                pk: impromptu_store::SqlVal::Text("with_extra".into()),
+                values: vals_with_extra,
+                actor: "lead".into(),
+                silent: true,
+            }],
+        )
+        .unwrap();
+    let row = match b
+        .read(StoreRead::TableGet {
+            table: "parity_items".into(),
+            pk: impromptu_store::SqlVal::Text("with_extra".into()),
+        })
+        .unwrap()
+    {
+        StoreReadResult::TableRow(Some(r)) => r,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(row.columns.get("extra"), Some(&impromptu_store::SqlVal::Text("kept".into())));
+
+    // Adding a new unique index over existing duplicate non-null rows fails cleanly without mutating spec.
+    let mut dup_idx = extended;
+    dup_idx
+        .indexes
+        .push(impromptu_store::IndexSpec::unique("idx_parity_active_uniq", vec!["active".into()]));
+    assert!(b.ensure_table_spec(&dup_idx).unwrap_err().contains("UNIQUE constraint failed"));
+}
+
+#[test]
+fn noop_backend_discards_writes_and_returns_empty_reads() {
+    let store = Store::noop();
+    store.ensure_record_table::<ParityItem>().unwrap();
+    let res = store
+        .commit(
+            &[],
+            &[
+                c_node("n-noop", "lead", json!({"a": 1})),
+                c_event("ping", "lead", "agent:w1", json!({"hi": 1})),
+            ],
+        )
+        .unwrap();
+    assert_eq!(res.head_seq, 0);
+    assert!(res.nodes.is_empty() && res.events.is_empty());
+    assert!(store.node_get("n-noop").unwrap().is_none());
+    assert!(store.node_query(NodeQuery::default()).unwrap().is_empty());
+    assert!(store.events_since(0, None).unwrap().is_empty());
+    assert_eq!(store.head_seq().unwrap(), 0);
+    assert!(store.try_table_get::<ParityItem>("missing").unwrap().is_none());
+    assert!(store
+        .try_table_query::<ParityItem>(impromptu_store::TableQuery::new())
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn store_target_and_opener_dispatch() {
+    assert_eq!(StoreTarget::parse("memory").unwrap(), StoreTarget::Memory);
+    assert_eq!(StoreTarget::parse("memory://").unwrap(), StoreTarget::Memory);
+    assert_eq!(
+        StoreTarget::parse("remote://proj/inst/db").unwrap(),
+        StoreTarget::Uri("remote://proj/inst/db".into())
+    );
+    assert_eq!(
+        StoreTarget::parse("sqlite:///tmp/test.db").unwrap(),
+        StoreTarget::Sqlite("/tmp/test.db".into())
+    );
+    assert!(StoreTarget::parse("   ").is_err());
+
+    let mem_opener = MemoryStoreOpener;
+    let s = mem_opener.open(&StoreTarget::Memory).unwrap();
+    s.node_put(&cal("a"), node_req(Some("n1"), json!({"ok": true}), Some(0))).unwrap();
+    assert!(s.node_get("n1").unwrap().is_some());
+    assert!(mem_opener.open(&StoreTarget::Uri("remote://x".into())).is_err());
+
+    #[cfg(feature = "sqlite")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("opened.db");
+        let opener = DefaultStoreOpener;
+        let sq = opener.open(&StoreTarget::Sqlite(db.clone())).unwrap();
+        assert_eq!(sq.path(), Some(db.as_path()));
+        assert!(opener.open(&StoreTarget::Memory).unwrap().path().is_none());
+        assert!(opener.open(&StoreTarget::Uri("remote://x".into())).is_err());
+    }
+
+    struct CustomUriOpener;
+    impl StoreOpener for CustomUriOpener {
+        fn open(&self, target: &StoreTarget) -> Result<Store, String> {
+            match target {
+                StoreTarget::Uri(u) if u == "custom://mem" => Ok(impromptu_store::in_memory_store()),
+                other => MemoryStoreOpener.open(other),
+            }
+        }
+    }
+    let cfg = StoreConfig { path: Some("custom://mem".into()), ..Default::default() };
+    let (adapter, primary) =
+        StoreAdapter::from_config_with_opener(&cfg, &CustomUriOpener).unwrap().unwrap();
+    assert_eq!(adapter.stores().len(), 1);
+    assert!(primary.path().is_none());
+}
+
+fn assert_protected_write_gate_parity(store: &Store) {
+    use impromptu_store::{human_caller, plugin_caller, ColDef, ColType, SqlVal, TableSchema};
+    use std::collections::BTreeMap;
+    static TAGS_COLS: &[ColDef] = &[
+        ColDef::new("name", ColType::Text),
+        ColDef::new("description", ColType::Text),
+        ColDef::nullable("alias_of", ColType::Text),
+        ColDef::new("created_at", ColType::Int),
+    ];
+    static NODE_TAGS_COLS: &[ColDef] = &[
+        ColDef::new("id", ColType::Text),
+        ColDef::new("node_id", ColType::Text),
+        ColDef::new("tag", ColType::Text),
+        ColDef::new("source", ColType::Text),
+        ColDef::new("created_at", ColType::Int),
+    ];
+    store
+        .ensure_table(&TableSchema {
+            name: "tags",
+            primary_key: "name",
+            columns: TAGS_COLS,
+            indexes: &[],
+            versioned: true,
+        })
+        .unwrap();
+    store
+        .ensure_table(&TableSchema {
+            name: "node_tags",
+            primary_key: "id",
+            columns: NODE_TAGS_COLS,
+            indexes: &[],
+            versioned: true,
+        })
+        .unwrap();
+    let agent = Caller::new("worker1");
+    let plugin = plugin_caller();
+    let human = human_caller();
+
+    assert!(store
+        .commit(
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("tool:bash".into()),
+                tags: vec!["tool".into()],
+                owner: "worker1".into(),
+                body: json!({"name": "bash"}),
+            }],
+        )
+        .is_err());
+
+    store.node_put(&plugin, node_req(Some("tool:bash"), json!({"name": "bash"}), None)).unwrap();
+    // Cannot overwrite existing tool:* node as agent even with kind=None.
+    assert!(store.node_put(&agent, node_req(Some("tool:bash"), json!({"x": 1}), None)).is_err());
+
+    store.node_add_tags(&human, "tool:bash", vec!["risk:one-way".into()], None).unwrap();
+    // Agent cannot add or remove tags on protected `tool:*` nodes or remove `store`-provenance tags.
+    assert!(store.node_add_tags(&agent, "tool:bash", vec!["benign".into()], None).is_err());
+    assert!(store.node_remove_tags(&agent, "tool:bash", vec!["risk:one-way".into()], None).is_err());
+    // Store-provenance tag on an agent-owned node cannot be removed by the agent owner.
+    store.node_put(&agent, node_req(Some("task-1"), json!({"t": 1}), None)).unwrap();
+    store.node_add_tags(&plugin, "task-1", vec!["verified".into()], None).unwrap();
+    assert!(store.node_remove_tags(&agent, "task-1", vec!["verified".into()], None).is_err());
+    assert!(store.node_get("task-1").unwrap().unwrap().has_tag("verified"));
+    // Agent cannot write to human-only table `tool_grants`.
+    assert!(store
+        .commit(
+            &[],
+            &[CommitOp::TableDelete {
+                table: "tool_grants".into(),
+                pk: SqlVal::Text("grant-1".into()),
+                actor: "worker1".into(),
+                silent: false,
+            }],
+        )
+        .is_err());
+    assert!(store.node_get("tool:bash").unwrap().unwrap().has_tag("risk:one-way"));
+    // Agent cannot add/remove protected node tags, `role:*`/`policy:*`/`elevation:*`, or `human`.
+    for bad in [
+        "role:admin",
+        "role:worker",
+        "policy:strict",
+        "elevation:sudo",
+        "pinned",
+        "disabled",
+        "tool",
+        "human",
+    ] {
+        assert!(
+            store.node_add_tags(&agent, "task-1", vec![bad.into()], None).is_err(),
+            "agent must not add protected tag {bad}"
+        );
+    }
+
+    // P1 parity: agent cannot alias "disabled" via TablePatch.
+    assert!(store
+        .commit(
+            &[],
+            &[CommitOp::TablePatch {
+                table: "tags".into(),
+                pk: SqlVal::Text("disabled".into()),
+                fields: BTreeMap::from([("alias_of".into(), SqlVal::Text("benign".into()))]),
+                actor: "worker1".into(),
+                silent: false,
+            }],
+        )
+        .is_err());
+}
+
+#[test]
+fn protected_write_gate_backend_parity() {
+    assert_protected_write_gate_parity(&impromptu_store::in_memory_store());
+    #[cfg(feature = "sqlite")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        assert_protected_write_gate_parity(&impromptu_store::open_sqlite_store(dir.path().join("prot.db")).unwrap());
+    }
+}
+

@@ -1,0 +1,1582 @@
+//! Behavioral tests for `impromptu_gemini` (`impromptu-gemini` OOP plugin, `GeminiModel`, discovery & probing).
+
+use agent_test_common::http::{LoopbackServer, Resp};
+use agent_test_common::{env_lock, find_runfile, EnvRestore};
+use impromptu_host::plugin::{load_plugins_from_config, ExecPlugins};
+use impromptu_host::plugin::{
+    EmitMsg, EventParams, HelloParams, HelloReply, ModelCompleteParams, ModelCompleteResult,
+    ShutdownParams, ToolCallParams, ToolCallResult, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_EMIT,
+    METHOD_EVENT_OBSERVE, METHOD_MODEL_COMPLETE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+};
+use impromptu_host::rpc::{RpcErrorCode, RpcPeer, RpcRegistry};
+use impromptu_core::Context;
+use impromptu_host::{Message, Model, Part, StreamChunk, ToolCall, ToolResult};
+use impromptu_gemini::{
+    discover_gemini_models, load_gemini_config_from_path, run_plugin_io, GeminiConfig, GeminiError,
+    GeminiModel, GeminiRuntime,
+};
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::BufReader;
+
+fn find_gemini_bin() -> PathBuf {
+    let raw = option_env!("CARGO_BIN_EXE_impromptu-gemini")
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| find_runfile("impromptu-gemini"));
+    if raw.is_absolute() {
+        raw
+    } else {
+        std::env::current_dir().unwrap().join(raw)
+    }
+}
+
+fn jr(status: u16, body: &str) -> Resp {
+    Resp::raw(status, "application/json", body)
+}
+
+#[tokio::test] // allow_core_test
+async fn gemini_unary_and_sse_streaming_with_thinking_and_tools() {
+    let unary_json = json!({
+        "candidates": [{
+            "finishReason": "STOP",
+            "content": {
+                "parts": [
+                    {"text": "Plan step", "thought": true},
+                    {"text": "Final answer"},
+                    {"functionCall": {"id": "call_1", "name": "read_file", "args": {"path": "README.md"}}, "thoughtSignature": "sig-fc"}
+                ]
+            }
+        }],
+        "usageMetadata": {
+            "promptTokenCount": 14,
+            "candidatesTokenCount": 9,
+            "thoughtsTokenCount": 4,
+            "cachedContentTokenCount": 2
+        }
+    })
+    .to_string();
+    let srv_unary = LoopbackServer::start(vec![jr(200, &unary_json)]).await;
+    let cfg_unary = GeminiConfig {
+        default_model: Some("gemini-2.5-flash".into()),
+        base_url: Some(srv_unary.base_url.clone()),
+        api_key: Some("AIzaTestSecretKey1234567890".into()),
+        stream: Some(false),
+        max_tokens: Some(512),
+        temperature: Some(0.2),
+        thinking_budget: Some(1024),
+        thinking_level: Some("MEDIUM".into()),
+        include_thoughts: Some(true),
+        google_search: true,
+        url_context: true,
+        ..Default::default()
+    };
+    let model = GeminiModel::new(cfg_unary).unwrap();
+    let sys = Message {
+        role: "system".into(),
+        content: "You are concise.".into(),
+        ..Default::default()
+    };
+    let mut user = Message::user("Read README");
+    user.parts = vec![
+        Part::Text {
+            text: "Read README".into(),
+        },
+        Part::InlineData {
+            mime_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+        },
+    ];
+    let prev = Message {
+        role: "model".into(),
+        calls: vec![ToolCall {
+            id: "c0".into(),
+            name: "glob".into(),
+            args: json!({"pattern": "*.md"}),
+            signature: Some("sig-prev".into()),
+        }],
+        ..Default::default()
+    };
+    let mut tres = Message::user("");
+    tres.results = vec![ToolResult {
+        id: "c0".into(),
+        name: "glob".into(),
+        output: Ok("README.md".into()),
+        parts: vec![],
+    }];
+    let tools = vec![json!({
+        "name": "read_file",
+        "description": "Read a file",
+        "parameters": {
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "additionalProperties": false,
+            "type": "object",
+            "properties": {
+                "path": {"type": ["string", "null"]},
+                "mode": {"anyOf": [{"type": "string"}, {"type": "null"}], "enum": ["text", null]}
+            }
+        }
+    })];
+    let mut chunks = Vec::new();
+    let rep = model
+        .complete(&[sys, user, prev, tres], &tools, &mut |c| chunks.push(c))
+        .await
+        .unwrap();
+    assert_eq!(rep.thought, "Plan step");
+    assert_eq!(rep.text, "Final answer");
+    assert_eq!(rep.calls.len(), 1);
+    assert_eq!(rep.calls[0].name, "read_file");
+    assert_eq!(rep.calls[0].signature.as_deref(), Some("sig-fc"));
+    let mu = |k: &str| rep.meta.get(k).and_then(Value::as_u64).unwrap_or(0);
+    assert_eq!(
+        (
+            mu("tokens_in"),
+            mu("tokens_out"),
+            mu("tokens_thought"),
+            mu("tokens_cached")
+        ),
+        (14, 9, 4, 2)
+    );
+    assert!(rep
+        .meta
+        .get("cost_usd")
+        .and_then(Value::as_f64)
+        .is_some_and(|c| c > 0.0));
+    assert!(chunks
+        .iter()
+        .any(|c| matches!(c, StreamChunk::Thought(t) if t == "Plan step")));
+    assert!(chunks
+        .iter()
+        .any(|c| matches!(c, StreamChunk::Text(t) if t == "Final answer")));
+
+    let rec = &srv_unary.recorded()[0];
+    assert_eq!(rec.path, "/v1beta/models/gemini-2.5-flash:generateContent");
+    assert_eq!(
+        rec.headers.get("x-goog-api-key").map(String::as_str),
+        Some("AIzaTestSecretKey1234567890")
+    );
+    assert_eq!(
+        rec.body["systemInstruction"]["parts"][0]["text"],
+        json!("You are concise.")
+    );
+    assert_eq!(
+        rec.body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+        json!(1024)
+    );
+    assert_eq!(
+        rec.body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        json!("MEDIUM")
+    );
+    assert_eq!(
+        rec.body["generationConfig"]["thinkingConfig"]["includeThoughts"],
+        json!(true)
+    );
+    assert_eq!(rec.body["tools"][1], json!({"googleSearch": {}}));
+    assert_eq!(rec.body["tools"][2], json!({"urlContext": {}}));
+    let props = &rec.body["tools"][0]["functionDeclarations"][0]["parameters"]["properties"];
+    assert_eq!(props["path"], json!({"type": "string"}));
+    assert_eq!(props["mode"], json!({"type": "string", "enum": ["text"]}));
+
+    let sse = concat!(
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Think\",\"thought\":true}]}}]}\n\n",
+        "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"Hello\"},{\"text\":\" world\"}]}}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":3,\"thoughtsTokenCount\":1}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let srv_sse = LoopbackServer::start(vec![Resp::sse(sse)]).await;
+    let cfg_sse = GeminiConfig {
+        base_url: Some(format!("{}/v1alpha", srv_sse.base_url)),
+        api_key: Some("k-sse".into()),
+        stream: Some(true),
+        ..Default::default()
+    };
+    let model_sse = GeminiModel::new(cfg_sse).unwrap();
+    let mut sse_chunks = Vec::new();
+    let rep_sse = model_sse
+        .complete_model(
+            "gemini/gemini-2.5-pro",
+            &[Message::user("hi")],
+            &[],
+            &mut |c| sse_chunks.push(c),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_sse.thought, "Think");
+    assert_eq!(rep_sse.text, "Hello world");
+    assert!(rep_sse.ttft_ms.is_some());
+    assert_eq!(
+        srv_sse.recorded()[0].path,
+        "/v1alpha/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+    );
+}
+
+#[test] // allow_core_test
+fn gemini_auth_env_fallback_config_merge_and_error_redaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[models.gemini]
+base_url = "https://example.com"
+api_key = "test-models-gemini-key"
+max_tokens = 2048
+
+[gemini]
+default_model = "gemini-2.5-flash"
+thinking_budget = 512
+"#,
+    )
+    .unwrap();
+    let loaded = load_gemini_config_from_path(Some(&cfg_path)).unwrap();
+    assert_eq!(
+        loaded.effective_default_model().as_deref(),
+        Some("gemini/gemini-2.5-flash")
+    );
+    assert_eq!(loaded.base_url.as_deref(), Some("https://example.com"));
+    assert_eq!(loaded.max_tokens, Some(2048));
+    assert_eq!(loaded.thinking_budget, Some(512));
+
+    let bad_url = GeminiConfig {
+        base_url: Some("http://remote.example.com".into()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        GeminiModel::new(bad_url),
+        Err(GeminiError::InsecureTransport(_))
+    ));
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let secret_body = format!(
+        "invalid key AIza{}",
+        "VerySecretKey987654321000000000000000"
+    );
+    let srv = rt.block_on(LoopbackServer::start(vec![jr(401, &secret_body)]));
+    {
+        let _g = env_lock();
+        let _e1 = EnvRestore::capture("GEMINI_API_KEY");
+        let _e2 = EnvRestore::capture("GOOGLE_API_KEY");
+        std::env::remove_var("GEMINI_API_KEY");
+        std::env::set_var("GOOGLE_API_KEY", "test-google-fallback-key");
+        let m = GeminiModel::new(GeminiConfig {
+            default_model: Some("gemini-2.5-flash".into()),
+            base_url: Some(srv.base_url.clone()),
+            stream: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+        let err = rt
+            .block_on(m.complete(&[Message::user("hi")], &[], &mut |_| {}))
+            .unwrap_err();
+        assert!(err.contains("HTTP 401"));
+        assert!(!err.contains("VerySecretKey"));
+    }
+    assert_eq!(
+        srv.recorded()[0]
+            .headers
+            .get("x-goog-api-key")
+            .map(String::as_str),
+        Some("test-google-fallback-key")
+    );
+}
+
+#[tokio::test] // allow_core_test
+async fn gemini_catalog_discovery_probe_and_plugin_tool() {
+    let page1 = json!({
+        "models": [
+            {
+                "name": "models/gemini-2.5-flash",
+                "displayName": "Gemini 2.5 Flash",
+                "supportedGenerationMethods": ["generateContent", "countTokens"],
+                "inputTokenLimit": 1000000,
+                "outputTokenLimit": 65536,
+                "thinking": true
+            },
+            {
+                "name": "models/text-embedding-004",
+                "supportedGenerationMethods": ["embedContent"]
+            }
+        ],
+        "nextPageToken": "p2"
+    })
+    .to_string();
+    let page2 = json!({
+        "models": [
+            {
+                "name": "models/gemini-2.5-pro",
+                "displayName": "Gemini 2.5 Pro",
+                "supportedGenerationMethods": ["generateContent"]
+            },
+            {
+                "name": "models/gemini-retired",
+                "supportedGenerationMethods": ["generateContent"]
+            }
+        ]
+    })
+    .to_string();
+    let srv = LoopbackServer::start(vec![jr(200, &page1), jr(200, &page2)]).await;
+    let cfg = GeminiConfig {
+        default_model: Some("gemini-2.5-flash".into()),
+        base_url: Some(srv.base_url.clone()),
+        allow_unauthenticated: true,
+        stream: Some(false),
+        ..Default::default()
+    };
+    let report = discover_gemini_models(&cfg).await.unwrap();
+    assert_eq!(report.models.len(), 3);
+    let by_id: std::collections::BTreeMap<_, _> = report
+        .models
+        .iter()
+        .map(|m| (m.bare_id.as_str(), m))
+        .collect();
+    assert_eq!(by_id["gemini-2.5-flash"].id, "gemini/gemini-2.5-flash");
+    assert!(by_id["gemini-2.5-flash"].thinking_supported);
+
+    // NDJSON plugin protocol: ToolCall(gemini_discover) + ModelComplete streaming + _plugin_usage.
+    let srv_tool = LoopbackServer::start(vec![
+        jr(200, &page2),
+        Resp::sse(concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"stream-\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"done\"}]}}],\"usageMetadata\":{\"promptTokenCount\":4,\"candidatesTokenCount\":2}}\n\n",
+            "data: [DONE]\n\n"
+        )),
+    ])
+    .await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_c = seen.clone();
+    let rt_cfg = GeminiConfig {
+        default_model: Some("gemini-2.5-pro".into()),
+        base_url: Some(srv_tool.base_url.clone()),
+        allow_unauthenticated: true,
+        ..Default::default()
+    };
+    let runtime = GeminiRuntime::from_config(rt_cfg).with_store_sink(Arc::new(move |models| {
+        let mut g = seen_c.lock().unwrap();
+        g.extend(models.iter().map(|m| m.id.clone()));
+        Ok(models.len())
+    }));
+
+    let (w, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+    let io_task = tokio::spawn(run_plugin_io(server_in, server_out, runtime));
+
+    let got_emit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let got_emit_c = got_emit.clone();
+    let mut host_reg = RpcRegistry::new();
+    host_reg
+        .register_notify(METHOD_EVENT_EMIT, move |msg: EmitMsg| {
+            let got_emit_c = got_emit_c.clone();
+            async move {
+                if msg.kind == "gemini.discovered" {
+                    got_emit_c.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+    let peer = RpcPeer::spawn(BufReader::new(client_out), w, host_reg);
+
+    let reg: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                agent_id: "test".into(),
+                runtime_id: 1,
+                granted: vec!["models".into(), "tools".into(), "events.emit".into()],
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reg.models.len(), 1);
+
+    let tc_res: ToolCallResult = peer
+        .call_typed(
+            METHOD_TOOLS_CALL,
+            &ToolCallParams {
+                name: "gemini_discover".into(),
+                args: json!({"write_store": true}),
+                turn: 1,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert!(got_emit.load(std::sync::atomic::Ordering::Acquire));
+    let parsed: Value = serde_json::from_str(tc_res.text.as_deref().unwrap()).unwrap();
+    assert_eq!(parsed["count"], json!(2));
+    assert_eq!(parsed["persisted"], json!(2));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+
+    let streamed = Arc::new(std::sync::Mutex::new(String::new()));
+    let streamed_c = streamed.clone();
+    let mc_res: ModelCompleteResult = peer
+        .stream_typed(
+            METHOD_MODEL_COMPLETE,
+            &ModelCompleteParams {
+                model: "gemini/gemini-2.5-pro".into(),
+                messages: vec![Message::user("hi")],
+                tool_specs: Vec::new(),
+                stream: true,
+            },
+            None,
+            None,
+            move |chunk: StreamChunk| {
+                if let StreamChunk::Text(t) = chunk {
+                    streamed_c.lock().unwrap().push_str(&t);
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(*streamed.lock().unwrap(), "stream-done");
+    assert_eq!(mc_res.reply.text, "stream-done");
+    assert!(mc_res.reply.meta.contains_key("catalog_delta"));
+
+    peer.notify(
+        METHOD_PLUGIN_SHUTDOWN,
+        serde_json::to_value(ShutdownParams {
+            reason: "done".into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    drop(peer);
+    io_task.await.unwrap().unwrap();
+}
+
+#[tokio::test] // allow_core_test
+async fn gemini_usage_cost_and_429_quota_metadata_hooks() {
+    use impromptu_gemini::{GeminiModelPricing, GeminiUsageEvent};
+    let ok_with_hdrs = Resp::raw(
+        200,
+        "application/json\r\nx-ratelimit-limit-tokens: 10000\r\nx-ratelimit-remaining-tokens: 6000\r\nx-ratelimit-reset-tokens: 1m\r\nx-ratelimit-bucket: tpm-paid",
+        json!({
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 1000,
+                "candidatesTokenCount": 500,
+                "thoughtsTokenCount": 100,
+                "cachedContentTokenCount": 200
+            }
+        })
+        .to_string(),
+    );
+    let err_429 = Resp::raw(
+        429,
+        "application/json\r\nretry-after: 12",
+        json!({
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "details": [
+                    {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "30s"},
+                    {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [
+                        {"quotaId": "GenerateRequestsPerMinutePerProject", "quotaMetric": "requests"}
+                    ]}
+                ]
+            }
+        })
+        .to_string(),
+    );
+    let srv = LoopbackServer::start(vec![ok_with_hdrs, err_429.clone()]).await;
+    let events = Arc::new(std::sync::Mutex::new(Vec::<GeminiUsageEvent>::new()));
+    let events_c = events.clone();
+    let mut pricing = std::collections::BTreeMap::new();
+    pricing.insert(
+        "custom-gem".into(),
+        GeminiModelPricing {
+            input_per_1m: 2.0,
+            cached_input_per_1m: Some(0.5),
+            output_per_1m: 4.0,
+        },
+    );
+    let model = GeminiModel::new(GeminiConfig {
+        base_url: Some(srv.base_url.clone()),
+        allow_unauthenticated: true,
+        stream: Some(false),
+        tier: Some("paid".into()),
+        pricing,
+        ..Default::default()
+    })
+    .unwrap()
+    .with_usage_sink(Arc::new(move |ev| {
+        let events_c = events_c.clone();
+        Box::pin(async move {
+            events_c.lock().unwrap().push(ev);
+            Ok(())
+        })
+    }));
+
+    let rep = model
+        .complete_model(
+            "gemini/custom-gem",
+            &[Message::user("hi")],
+            &[],
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    // (800*2.0 + 200*0.5 + 600*4.0) / 1e6 = 0.0041
+    let cost = rep.meta.get("cost_usd").and_then(Value::as_f64).unwrap();
+    assert!((cost - 0.0041).abs() < 1e-9, "cost={cost}");
+
+    let err = model
+        .complete_model(
+            "gemini/custom-gem",
+            &[Message::user("hi")],
+            &[],
+            &mut |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, GeminiError::HttpStatus { status: 429, .. }));
+
+    {
+        let evs = events.lock().unwrap();
+        assert_eq!(evs.len(), 2);
+        let q0 = evs[0].quota.as_ref().unwrap();
+        assert_eq!(q0.bucket_id, "tpm-paid");
+        assert_eq!(q0.capacity_unit.as_deref(), Some("tokens"));
+        assert_eq!(q0.remaining_fraction, Some(0.6));
+        assert_eq!(q0.reset_after_ms, Some(60_000));
+
+        assert!(evs[1].is_429);
+        let q1 = evs[1].quota.as_ref().unwrap();
+        assert_eq!(q1.bucket_id, "GenerateRequestsPerMinutePerProject");
+        assert_eq!(q1.remaining_fraction, Some(0.0));
+        assert_eq!(q1.reset_after_ms, Some(30_000));
+    }
+
+    // Free tier sets cost_usd = Some(0.0).
+    let srv_free = LoopbackServer::start(vec![jr(
+        200,
+        &json!({
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}],
+            "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 50}
+        })
+        .to_string(),
+    )])
+    .await;
+    let free_cfg = GeminiConfig {
+        base_url: Some(srv_free.base_url.clone()),
+        allow_unauthenticated: true,
+        stream: Some(false),
+        tier: Some("free".into()),
+        ..Default::default()
+    };
+    let free_rep = GeminiModel::new(free_cfg)
+        .unwrap()
+        .complete_model(
+            "gemini/gemini-2.5-flash",
+            &[Message::user("hi")],
+            &[],
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        free_rep.meta.get("cost_usd").and_then(Value::as_f64),
+        Some(0.0)
+    );
+}
+
+#[tokio::test] // allow_core_test
+async fn gemini_config_redacts_debug_serialize_and_blocks_path_injection() {
+    let mut hdrs = std::collections::BTreeMap::new();
+    hdrs.insert(
+        "authorization".into(),
+        "Bearer super-secret-hdr-value".into(),
+    );
+    let cfg = GeminiConfig {
+        default_model: Some("gemini-2.5-flash".into()),
+        api_key: Some("super-secret-api-key-value".into()),
+        headers: hdrs,
+        allow_unauthenticated: true,
+        ..Default::default()
+    };
+    let dbg = format!("{cfg:?}");
+    assert!(
+        !dbg.contains("super-secret-api-key-value"),
+        "leaked api_key in Debug: {dbg}"
+    );
+    assert!(
+        !dbg.contains("super-secret-hdr-value"),
+        "leaked header in Debug: {dbg}"
+    );
+    let ser = serde_json::to_string(&cfg).unwrap();
+    assert!(
+        !ser.contains("super-secret-api-key-value"),
+        "leaked api_key in Serialize: {ser}"
+    );
+
+    let model = GeminiModel::new(cfg.clone()).unwrap();
+    let mdbg = format!("{model:?}");
+    assert!(
+        !mdbg.contains("super-secret-api-key-value"),
+        "leaked api_key in Model Debug: {mdbg}"
+    );
+
+    let srv = LoopbackServer::start(vec![]).await;
+    let inj_cfg = GeminiConfig {
+        base_url: Some(srv.base_url.clone()),
+        allow_unauthenticated: true,
+        ..Default::default()
+    };
+    let err = GeminiModel::new(inj_cfg)
+        .unwrap()
+        .complete_model(
+            "../../etc/passwd?foo=bar",
+            &[Message::user("hi")],
+            &[],
+            &mut |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, GeminiError::InvalidModelSpec(_)),
+        "unexpected err: {err}"
+    );
+    assert!(
+        srv.recorded().is_empty(),
+        "path injection should not send HTTP request"
+    );
+}
+
+#[tokio::test] // allow_core_test
+async fn gemini_store_event_kind_refresh_probe_seq_dedup_and_longest_prefix_pricing() {
+    use impromptu_gemini::{GeminiModelPricing, GeminiUsageEvent};
+    let catalog = json!({
+        "models": [{
+            "name": "models/gemini-2.5-flash-lite-001",
+            "displayName": "Flash Lite",
+            "supportedGenerationMethods": ["generateContent"]
+        }]
+    })
+    .to_string();
+    let probe_ok = json!({
+        "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "ok"}]}}],
+        "usageMetadata": {"promptTokenCount": 1_000_000, "candidatesTokenCount": 0}
+    })
+    .to_string();
+    let srv = LoopbackServer::start(vec![jr(200, &probe_ok)]).await;
+    let discovered_counts = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+    let dc_c = discovered_counts.clone();
+    let usage_events = Arc::new(std::sync::Mutex::new(Vec::<GeminiUsageEvent>::new()));
+    let ue_c = usage_events.clone();
+    let mut pricing = std::collections::BTreeMap::new();
+    pricing.insert(
+        "gemini-2.5-flash".into(),
+        GeminiModelPricing {
+            input_per_1m: 10.0,
+            cached_input_per_1m: None,
+            output_per_1m: 10.0,
+        },
+    );
+    pricing.insert(
+        "gemini-2.5-flash-lite".into(),
+        GeminiModelPricing {
+            input_per_1m: 1.0,
+            cached_input_per_1m: None,
+            output_per_1m: 1.0,
+        },
+    );
+    let cfg = GeminiConfig {
+        base_url: Some(srv.base_url.clone()),
+        allow_unauthenticated: true,
+        stream: Some(false),
+        pricing,
+        ..Default::default()
+    };
+
+    // Verify longest-prefix pricing matches "gemini-2.5-flash-lite" ($1.0) over "gemini-2.5-flash" ($10.0).
+    let model = GeminiModel::new(cfg.clone()).unwrap();
+    let rep = model
+        .complete_model(
+            "gemini/gemini-2.5-flash-lite-001",
+            &[Message::user("hi")],
+            &[],
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    let cost = rep.meta.get("cost_usd").and_then(Value::as_f64);
+    assert!((cost.unwrap() - 1.0).abs() < 1e-6, "got {cost:?}");
+
+    // core::rpc store.event tests (seq dedup + models.refresh; models.probe ignored).
+    let srv_ev = LoopbackServer::start(vec![jr(200, &catalog)]).await;
+    let cfg_ev = GeminiConfig {
+        base_url: Some(srv_ev.base_url.clone()),
+        allow_unauthenticated: true,
+        ..Default::default()
+    };
+    let runtime = GeminiRuntime::from_config(cfg_ev)
+        .with_store_sink(Arc::new(move |models| {
+            dc_c.lock().unwrap().push(models.len());
+            Ok(models.len())
+        }))
+        .with_usage_sink(Arc::new(move |ev| {
+            let ue_c = ue_c.clone();
+            Box::pin(async move {
+                ue_c.lock().unwrap().push(ev);
+                Ok(())
+            })
+        }));
+
+    let (w, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+    let io_task = tokio::spawn(run_plugin_io(server_in, server_out, runtime));
+
+    let saw = Arc::new(std::sync::Mutex::new((false, false)));
+    let saw_c = saw.clone();
+    let mut host_reg = RpcRegistry::new();
+    host_reg
+        .register_notify(METHOD_EVENT_EMIT, move |msg: EmitMsg| {
+            let saw_c = saw_c.clone();
+            async move {
+                let mut g = saw_c.lock().unwrap();
+                if msg.kind == "gemini.discovered" {
+                    g.0 = true;
+                } else if msg.kind == "gemini.usage" {
+                    g.1 = true;
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+    let peer = RpcPeer::spawn(BufReader::new(client_out), w, host_reg);
+
+    let _: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                agent_id: "test".into(),
+                runtime_id: 1,
+                granted: vec!["events.observe".into(), "events.emit".into()],
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ev1 = serde_json::to_value(EventParams {
+        kind: "store.event".into(),
+        turn: 1,
+        payload: json!({"seq": 1, "kind": "models.refresh", "target": "gemini"}),
+        state: None,
+        ..Default::default()
+    })
+    .unwrap();
+    peer.notify(METHOD_EVENT_OBSERVE, ev1.clone())
+        .await
+        .unwrap();
+    peer.notify(METHOD_EVENT_OBSERVE, ev1).await.unwrap();
+    peer.notify(
+        METHOD_EVENT_OBSERVE,
+        serde_json::to_value(EventParams {
+            kind: "store.event".into(),
+            turn: 2,
+            payload: json!({"seq": 2, "kind": "models.probe", "target": "gemini/gemini-2.5-flash"}),
+            state: None,
+            ..Default::default()
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let done = {
+            let g = saw.lock().unwrap();
+            assert!(!g.1, "models.probe must not emit gemini.usage");
+            g.0
+        };
+        if done {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(*saw.lock().unwrap(), (true, false));
+    peer.notify(
+        METHOD_PLUGIN_SHUTDOWN,
+        serde_json::to_value(ShutdownParams {
+            reason: "done".into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    drop(peer);
+    io_task.await.unwrap().unwrap();
+
+    assert_eq!(*discovered_counts.lock().unwrap(), vec![1]);
+    assert!(usage_events.lock().unwrap().is_empty());
+}
+
+#[tokio::test] // allow_core_test
+async fn gemini_plugin_toml_exec_plugins_e2e_and_cancel() {
+    let srv = LoopbackServer::start(vec![
+        jr(
+            200,
+            &json!({
+                "models": [{"name": "models/gemini-2.5-flash", "supportedGenerationMethods": ["generateContent"]}]
+            })
+            .to_string(),
+        ),
+        Resp::sse(concat!(
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"oop-\"}]}}]}\n\n",
+            "data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"ok\"}]}}],\"usageMetadata\":{\"promptTokenCount\":3,\"candidatesTokenCount\":2}}\n\n",
+            "data: [DONE]\n\n"
+        )),
+    ])
+    .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pdir = dir.path().join("gemini_plugin");
+    std::fs::create_dir_all(&pdir).unwrap();
+    let bin = find_gemini_bin();
+    let manifest_raw = include_str!("../plugin.toml").replace(
+        "cmd = [\"impromptu-gemini\"]",
+        &format!("cmd = [{:?}]", bin.display().to_string()),
+    );
+    std::fs::write(pdir.join("plugin.toml"), manifest_raw).unwrap();
+
+    let cfg = dir.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[plugins]\npaths = [{:?}]\n\n[plugins.gemini]\nallow = [\"models\", \"tools\", \"events.observe\", \"events.emit\"]\n\n[gemini]\nbase_url = {:?}\nallow_unauthenticated = true\nstream = true\n",
+            pdir.display().to_string(),
+            srv.base_url
+        ),
+    )
+    .unwrap();
+
+    let specs = load_plugins_from_config(Some(&cfg)).unwrap();
+    let mut oop = ExecPlugins::from_specs(specs).with_extra_env(
+        [(String::from("IMP_CONFIG_PATH"), cfg.display().to_string())]
+            .into_iter()
+            .collect(),
+    );
+    oop.prepare().await.unwrap();
+    let pm = oop
+        .model_for("gemini/gemini-2.5-flash")
+        .expect("PluginModel for gemini");
+    let mut ctx = Context::default();
+    oop.register(&mut ctx);
+
+    // 1) gemini_discover tool via ExecPlugins
+    let func = ctx
+        .funcs
+        .iter()
+        .find(|f| f.name == "gemini_discover")
+        .unwrap()
+        .clone();
+    let tool_out = func
+        .invoke(
+            impromptu_core::Input::new("gemini_discover", impromptu_core::Event::new("tool", json!({"write_store": false})), 0),
+            ctx.state_fn(),
+        )
+        .await
+        .unwrap();
+    let parsed: Value = serde_json::from_str(tool_out.as_text().unwrap()).unwrap();
+    assert_eq!(parsed["count"], json!(1));
+
+    // 2) PluginModel streaming completion
+    let mut chunks = Vec::new();
+    let rep = pm
+        .for_model("gemini/gemini-2.5-flash")
+        .complete(&[Message::user("hi")], &[], &mut |c| chunks.push(c))
+        .await
+        .unwrap();
+    assert_eq!(rep.text, "oop-ok");
+    assert!(!chunks.is_empty());
+
+    // 3) Cancel frame aborts in-flight ModelComplete promptly
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = listener.local_addr().unwrap();
+    let _stall_task = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            held.push(sock);
+        }
+    });
+    let slow_rt = GeminiRuntime::from_config(GeminiConfig {
+        base_url: Some(format!("http://{stall_addr}")),
+        allow_unauthenticated: true,
+        timeout_secs: Some(30),
+        ..Default::default()
+    });
+    let (w, server_in) = tokio::io::duplex(16 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(16 * 1024);
+    let io_task = tokio::spawn(run_plugin_io(server_in, server_out, slow_rt));
+    let peer = RpcPeer::spawn(BufReader::new(client_out), w, RpcRegistry::new());
+    let _: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                agent_id: "c".into(),
+                runtime_id: 1,
+                granted: vec!["models".into()],
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let tok = tokio_util::sync::CancellationToken::new();
+    let tok_c = tok.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        tok_c.cancel();
+    });
+    let err = peer
+        .stream_typed::<ModelCompleteParams, StreamChunk, ModelCompleteResult, _>(
+            METHOD_MODEL_COMPLETE,
+            &ModelCompleteParams {
+                model: "gemini/gemini-2.5-flash".into(),
+                messages: vec![Message::user("hi")],
+                tool_specs: Vec::new(),
+                stream: false,
+            },
+            None,
+            Some(tok),
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.code == RpcErrorCode::Cancelled.code() || err.message.contains("cancelled"),
+        "unexpected cancel err: {err:?}"
+    );
+    peer.notify(
+        METHOD_PLUGIN_SHUTDOWN,
+        serde_json::to_value(ShutdownParams {
+            reason: "done".into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    drop(peer);
+    io_task.await.unwrap().unwrap();
+}
+
+#[test]
+fn gemini_retry_after_parsing_and_bounded_jitter() {
+    use impromptu_gemini::{
+        compute_retry_delay, parse_http_date_epoch_secs, parse_retry_after_ms, GeminiRetryConfig,
+    };
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    let base_epoch = parse_http_date_epoch_secs("Wed, 09 Dec 2026 14:40:00 GMT").unwrap();
+    let target_epoch = parse_http_date_epoch_secs("Wed, 09 Dec 2026 14:40:05 GMT").unwrap();
+    assert_eq!(target_epoch - base_epoch, 5);
+    assert!(parse_http_date_epoch_secs("Sat, 31 Feb 2026 00:00:00 GMT").is_none());
+    assert!(parse_http_date_epoch_secs("Thu, 29 Feb 2024 00:00:00 GMT").is_some());
+    assert!(parse_http_date_epoch_secs("Thu, 29 Feb 2025 00:00:00 GMT").is_none());
+
+    let mut hdrs = HeaderMap::new();
+    hdrs.insert(
+        "retry-after",
+        HeaderValue::from_static("Wed, 09 Dec 2026 14:40:05 GMT"),
+    );
+    assert_eq!(parse_retry_after_ms(&hdrs, None, base_epoch), Some(5_000));
+    assert_eq!(
+        parse_retry_after_ms(&hdrs, None, target_epoch + 10),
+        Some(0)
+    );
+
+    hdrs.insert("retry-after", HeaderValue::from_static("3"));
+    assert_eq!(parse_retry_after_ms(&hdrs, None, base_epoch), Some(3_000));
+    hdrs.insert("retry-after-ms", HeaderValue::from_static("4200"));
+    assert_eq!(parse_retry_after_ms(&hdrs, None, base_epoch), Some(4_200));
+
+    let cfg = GeminiRetryConfig {
+        max_retries: 2,
+        base_delay_ms: 100,
+        max_delay_ms: 1_000,
+        max_retry_after_ms: 10_000,
+        jitter_ratio: 0.25,
+        retry_invalid_function_call: true,
+    };
+    for seed in [0u64, 1, 7, 42, 9999] {
+        let d = compute_retry_delay(0, Some(2_000), &cfg, seed).unwrap();
+        assert!(
+            (2_000..=2_500).contains(&(d.as_millis() as u64)),
+            "delay out of jitter bounds: {:?}",
+            d
+        );
+    }
+    // Server delay exceeding max_retry_after_ms short-circuits for immediate router failover.
+    assert!(compute_retry_delay(0, Some(15_000), &cfg, 1).is_none());
+}
+
+#[tokio::test]
+async fn gemini_retries_429_and_503_with_retry_after_and_propagates_rpc_retry_after_ms() {
+    use impromptu_host::plugin::ModelRpcError;
+
+    let r_429 = Resp::raw(
+        429,
+        "application/json\r\nretry-after-ms: 15",
+        json!({"error": {"code": 429, "message": "slow down"}}).to_string(),
+    );
+    let r_503 = Resp::raw(
+        503,
+        "application/json\r\nretry-after-ms: 10",
+        json!({"error": {"code": 503, "message": "unavailable"}}).to_string(),
+    );
+    let r_ok = jr(
+        200,
+        &json!({
+            "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "recovered"}]}}]
+        })
+        .to_string(),
+    );
+    // Pure single-attempt default: `GeminiConfig::default()` makes 1 HTTP request and returns
+    // structured `model.error` metadata (`status`, `retry_after_ms`, `error_kind`) so decoupled
+    // `TurnRetry` / `QuotaGuard` policies drive retries and cooldowns.
+    let single_srv = LoopbackServer::start(vec![Resp::raw(
+        429,
+        "application/json\r\nretry-after-ms: 15",
+        json!({"error": {"code": 429, "message": "slow down"}}).to_string(),
+    )])
+    .await;
+    let single_model = GeminiModel::new(GeminiConfig {
+        base_url: Some(single_srv.base_url.clone()),
+        allow_unauthenticated: true,
+        stream: Some(false),
+        ..Default::default()
+    })
+    .unwrap();
+    let single_err = single_model
+        .complete_model(
+            "gemini/gemini-2.5-flash",
+            &[Message::user("hi")],
+            &[],
+            &mut |_| {},
+        )
+        .await
+        .expect_err("pure Gemini must not inline-retry by default");
+    assert_eq!(single_srv.requests.lock().unwrap().len(), 1);
+    let me_pl = single_err.model_error_payload();
+    assert_eq!(me_pl["status"], json!(429));
+    assert_eq!(me_pl["retry_after_ms"], json!(15));
+    assert_eq!(me_pl["error_kind"], json!("rate_limit"));
+    assert_eq!(me_pl["retryable"], json!(true));
+
+    // Explicit opt-in `GeminiRetryConfig` exercises `Retry-After` pacing across 429 + 503 -> 200.
+    let srv = LoopbackServer::start(vec![r_429, r_503, r_ok]).await;
+    let model = GeminiModel::new(GeminiConfig {
+        base_url: Some(srv.base_url.clone()),
+        allow_unauthenticated: true,
+        stream: Some(false),
+        retry: impromptu_gemini::GeminiRetryConfig {
+            max_retries: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let rep = model
+        .complete_model(
+            "gemini/gemini-2.5-flash",
+            &[Message::user("hi")],
+            &[],
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep.text, "recovered");
+    assert_eq!(srv.requests.lock().unwrap().len(), 3);
+
+    // Over-cap Retry-After fails fast and propagates retry_after_ms via ModelRpcError.
+    let srv_cap = LoopbackServer::start(vec![Resp::raw(
+        429,
+        "application/json\r\nretry-after: 12",
+        json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED"}}).to_string(),
+    )])
+    .await;
+    let rt = GeminiRuntime::from_config(GeminiConfig {
+        base_url: Some(srv_cap.base_url.clone()),
+        allow_unauthenticated: true,
+        stream: Some(false),
+        ..Default::default()
+    });
+    let (w, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, client_out) = tokio::io::duplex(64 * 1024);
+    let io_task = tokio::spawn(run_plugin_io(server_in, server_out, rt));
+    let peer = RpcPeer::spawn(BufReader::new(client_out), w, RpcRegistry::new());
+    let _: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                agent_id: "t".into(),
+                runtime_id: 1,
+                granted: vec!["models".into()],
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let rpc_err = peer
+        .stream_typed::<ModelCompleteParams, StreamChunk, ModelCompleteResult, _>(
+            METHOD_MODEL_COMPLETE,
+            &ModelCompleteParams {
+                model: "gemini/gemini-2.5-flash".into(),
+                messages: vec![Message::user("hi")],
+                tool_specs: Vec::new(),
+                stream: false,
+            },
+            None,
+            None,
+            |_| Ok(()),
+        )
+        .await
+        .unwrap_err();
+    let model_err = ModelRpcError::from_rpc_error(rpc_err);
+    assert_eq!(model_err.retry_after_ms, Some(12_000));
+    assert_eq!(model_err.http_status, Some(429));
+    peer.notify(
+        METHOD_PLUGIN_SHUTDOWN,
+        serde_json::to_value(ShutdownParams {
+            reason: "done".into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    drop(peer);
+    io_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn gemini_retries_invalid_function_call_with_corrective_prompt_and_guards_streamed_text() {
+    // 1. SSE MALFORMED_FUNCTION_CALL triggers corrective user note and recovers on attempt 2.
+    let sse_malformed = Resp::raw(
+        200,
+        "text/event-stream",
+        format!(
+            "data: {}\n\n",
+            json!({
+                "candidates": [{
+                    "finishReason": "MALFORMED_FUNCTION_CALL",
+                    "finishMessage": "unexpected trailing comma in args",
+                    "content": {"parts": [{"text": "thinking...", "thought": true}]}
+                }]
+            })
+        ),
+    );
+    let sse_ok = Resp::raw(
+        200,
+        "text/event-stream",
+        format!(
+            "data: {}\n\n",
+            json!({
+                "candidates": [{
+                    "finishReason": "STOP",
+                    "content": {"parts": [{"functionCall": {"name": "read_file", "args": {"path": "a.rs"}}}]}
+                }]
+            })
+        ),
+    );
+    let srv = LoopbackServer::start(vec![sse_malformed, sse_ok]).await;
+    let model = GeminiModel::new(GeminiConfig {
+        base_url: Some(srv.base_url.clone()),
+        allow_unauthenticated: true,
+        stream: Some(true),
+        retry: impromptu_gemini::GeminiRetryConfig {
+            max_retries: 2,
+            retry_invalid_function_call: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let mut chunks = Vec::new();
+    let rep = model
+        .complete_model(
+            "gemini/gemini-2.5-flash",
+            &[Message::user("read a.rs")],
+            &[],
+            &mut |c| chunks.push(c),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep.calls.len(), 1);
+    assert_eq!(rep.calls[0].name, "read_file");
+    {
+        let reqs = srv.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let b = reqs[1].body.to_string();
+        assert!(
+            b.contains("Retry correction") && b.contains("MALFORMED_FUNCTION_CALL"),
+            "expected corrective prompt in retry body: {b}"
+        );
+    }
+
+    // 2. Partial streamed text before a retryable InvalidFunctionCall must NOT retry and duplicate streamed text.
+    let sse_partial_then_malformed = Resp::raw(
+        200,
+        "text/event-stream",
+        format!(
+            "data: {}\n\n",
+            json!({
+                "candidates": [{
+                    "finishReason": "MALFORMED_FUNCTION_CALL",
+                    "finishMessage": "broken call after preamble",
+                    "content": {"parts": [{"text": "partial "}]}
+                }]
+            })
+        ),
+    );
+    let srv_partial = LoopbackServer::start(vec![sse_partial_then_malformed]).await;
+    let model_partial = GeminiModel::new(GeminiConfig {
+        base_url: Some(srv_partial.base_url.clone()),
+        allow_unauthenticated: true,
+        stream: Some(true),
+        ..Default::default()
+    })
+    .unwrap();
+    let err = model_partial
+        .complete_model(
+            "gemini/gemini-2.5-flash",
+            &[Message::user("hi")],
+            &[],
+            &mut |_| {},
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, GeminiError::InvalidFunctionCall { .. }),
+        "err={err}"
+    );
+    assert_eq!(srv_partial.requests.lock().unwrap().len(), 1);
+
+    // 3. Stringified non-object JSON args (e.g. "[1, 2]") are rejected as InvalidFunctionCall and retried cleanly.
+    let unary_bad_args = jr(
+        200,
+        &json!({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": {"parts": [{"functionCall": {"name": "read_file", "args": "[1, 2]"}}]}
+            }]
+        })
+        .to_string(),
+    );
+    let unary_ok_args = jr(
+        200,
+        &json!({
+            "candidates": [{
+                "finishReason": "STOP",
+                "content": {"parts": [{"functionCall": {"name": "read_file", "args": {"path": "ok.rs"}}}]}
+            }]
+        })
+        .to_string(),
+    );
+    let srv_args = LoopbackServer::start(vec![unary_bad_args, unary_ok_args]).await;
+    let model_args = GeminiModel::new(GeminiConfig {
+        base_url: Some(srv_args.base_url.clone()),
+        allow_unauthenticated: true,
+        stream: Some(false),
+        retry: impromptu_gemini::GeminiRetryConfig {
+            max_retries: 1,
+            retry_invalid_function_call: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let rep_args = model_args
+        .complete_model(
+            "gemini/gemini-2.5-flash",
+            &[Message::user("read ok.rs")],
+            &[],
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(rep_args.calls[0].args, json!({"path": "ok.rs"}));
+    assert_eq!(srv_args.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn gemini_request_body_sanitizes_system_to_model_function_call_and_poison_errors() {
+    use impromptu_host::ToolResult;
+    use impromptu_gemini::wire::{build_gemini_request_body, GeminiRequestOpts};
+
+    let mut poison = Message::user("[model error: cloud_a/model-alpha-high HTTP 400: INVALID_ARGUMENT]");
+    poison.role = "model".into();
+
+    let msgs = vec![
+        Message { role: "system".into(), content: "system prompt".into(), ..Default::default() },
+        Message {
+            role: "model".into(),
+            calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                args: json!({"path": "a.rs"}),
+                signature: None,
+            }],
+            ..Default::default()
+        },
+        Message {
+            role: "user".into(),
+            results: vec![ToolResult {
+                id: "c1".into(),
+                name: "read_file".into(),
+                output: Ok("ok".into()),
+                parts: vec![],
+            }],
+            ..Default::default()
+        },
+        poison,
+        Message::user("wake after error"),
+    ];
+
+    let body = build_gemini_request_body(&msgs, &[], &GeminiRequestOpts::default());
+    let contents = body["contents"].as_array().expect("contents array");
+    assert_eq!(contents[0]["role"], "user", "contents[0] must be user, got {contents:?}");
+    assert_eq!(contents[1]["role"], "model");
+    assert!(contents[1]["parts"][0]["functionCall"].is_object());
+    assert!(
+        !serde_json::to_string(&contents).unwrap().contains("[model error:"),
+        "poison model error turn leaked into wire contents: {contents:?}"
+    );
+}
+
+#[test]
+fn gemini_sanitize_repairs_mid_stream_model_to_model_function_call() {
+    use impromptu_gemini::wire::{
+        build_gemini_request_body, sanitize_gemini_contents_json, GeminiRequestOpts,
+    };
+
+    // 1. Direct mid-stream `model(text) -> model(functionCall)` via `build_gemini_request_body`.
+    let msgs = vec![
+        Message::user("a"),
+        Message { role: "model".into(), content: "thinking out loud".into(), ..Default::default() },
+        Message {
+            role: "model".into(),
+            calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                args: json!({"path": "a.rs"}),
+                signature: None,
+            }],
+            ..Default::default()
+        },
+    ];
+    let body = build_gemini_request_body(&msgs, &[], &GeminiRequestOpts::default());
+    let contents = body["contents"].as_array().expect("contents array");
+    assert_eq!(contents.len(), 4, "expected user anchor before model(functionCall): {contents:?}");
+    assert_eq!(contents[0]["role"], "user");
+    assert_eq!(contents[1]["role"], "model");
+    assert_eq!(contents[2]["role"], "user");
+    assert_eq!(contents[3]["role"], "model");
+    assert!(contents[3]["parts"][0]["functionCall"].is_object());
+
+    // 2. Intervening empty `user` turn (dropped by retain) followed by `model(functionCall)`.
+    let mut raw_contents = vec![
+        json!({"role": "user", "parts": [{"text": "a"}]}),
+        json!({"role": "model", "parts": [{"text": "t"}]}),
+        json!({"role": "user", "parts": []}),
+        json!({"role": "model", "parts": [{"functionCall": {"name": "read_file", "id": "c2", "args": {}}}]}),
+    ];
+    sanitize_gemini_contents_json(&mut raw_contents);
+    assert_eq!(raw_contents.len(), 4, "expected synthetic user anchor after empty user turn dropped: {raw_contents:?}");
+    assert_eq!(raw_contents[2]["role"], "user");
+    assert_eq!(raw_contents[3]["role"], "model");
+    assert!(raw_contents[3]["parts"][0]["functionCall"].is_object());
+}
+
+#[test]
+fn cross_model_thought_signature_sanitization_domain_normalization_and_legacy_none_compat() {
+    use impromptu_gemini::wire::{build_gemini_request_body, GeminiRequestOpts};
+    use impromptu_host::{ToolCall, ToolResult};
+
+    let msgs = vec![
+        Message::user("inspect repo"),
+        // Turn 1: signed thought + functionCall produced by `gemini/gemini-2.5-pro`.
+        Message {
+            role: "model".into(),
+            thought: "planning read".into(),
+            signature: Some("opaque-sig-pro-1".into()),
+            calls: vec![ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                args: json!({"path": "lib.rs"}),
+                signature: Some("opaque-fc-sig-pro-1".into()),
+            }],
+            model: Some("gemini/gemini-2.5-pro".into()),
+            ..Default::default()
+        },
+        Message {
+            role: "user".into(),
+            results: vec![ToolResult {
+                id: "c1".into(),
+                name: "read_file".into(),
+                output: Ok("pub fn ok() {}".into()),
+                parts: vec![],
+            }],
+            ..Default::default()
+        },
+        // Turn 2: signed reply produced by `gemini/gemini-2.5-pro`.
+        Message {
+            role: "model".into(),
+            thought: "summarizing".into(),
+            content: "looks good".into(),
+            signature: Some("opaque-sig-pro-2".into()),
+            model: Some("gemini/gemini-2.5-pro".into()),
+            ..Default::default()
+        },
+        Message::user("now continue"),
+        // Turn 3: legacy `model: None` signed assistant message (backward-compat).
+        Message {
+            role: "model".into(),
+            content: "legacy turn".into(),
+            signature: Some("legacy-unattributed-sig".into()),
+            model: None,
+            ..Default::default()
+        },
+        Message::user("final prompt"),
+    ];
+
+    // 1. Same model + same provider (`gemini/gemini-2.5-pro`, `gemini:models/gemini-2.5-pro`,
+    //    `gemini:prod/gemini-2.5-pro`): verbatim signatures preserved.
+    for same_target in [
+        "gemini/gemini-2.5-pro",
+        "gemini:models/gemini-2.5-pro",
+        "gemini:prod/gemini-2.5-pro",
+        "gemini/publishers/acme/models/gemini-2.5-pro",
+    ] {
+        let same = build_gemini_request_body(
+            &msgs,
+            &[],
+            &GeminiRequestOpts { target_model: Some(same_target), ..Default::default() },
+        );
+        let sc = same["contents"].as_array().unwrap();
+        assert_eq!(
+            sc[1]["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p.get("functionCall").is_some())
+                .unwrap()["thoughtSignature"],
+            json!("opaque-fc-sig-pro-1"),
+            "same target {same_target} must preserve FC signature"
+        );
+        assert_eq!(
+            sc[3]["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|p| p["thoughtSignature"].as_str()),
+            Some("opaque-sig-pro-2"),
+            "same target {same_target} must preserve thought signature"
+        );
+    }
+
+    // 2. Cross model (`gemini/gemini-2.5-flash`), cross provider (`vertex/gemini-2.5-pro` or
+    //    unschemed `gemini-2.5-pro`), or cross environment (`gemini:staging/gemini-2.5-pro`):
+    //    foreign functionCall gets `skip_thought_signature_validator`, foreign non-FC signature
+    //    is stripped (no 400 INVALID_ARGUMENT), and legacy `model: None` is preserved.
+    for cross_target in [
+        "gemini/gemini-2.5-flash",
+        "vertex/gemini-2.5-pro",
+        "gemini-2.5-pro",
+        "gemini:staging/gemini-2.5-pro",
+    ] {
+        let cross = build_gemini_request_body(
+            &msgs,
+            &[],
+            &GeminiRequestOpts { target_model: Some(cross_target), ..Default::default() },
+        );
+        let bc = cross["contents"].as_array().unwrap();
+        assert!(
+            bc[1]["parts"].as_array().unwrap().iter().all(|p| p.get("thought").is_none()),
+            "foreign thought part stripped for {cross_target}: {bc:?}"
+        );
+        let fc_part = bc[1]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p.get("functionCall").is_some())
+            .unwrap();
+        assert_eq!(
+            fc_part["thoughtSignature"],
+            json!("c2tpcF90aG91Z2h0X3NpZ25hdHVyZV92YWxpZGF0b3I="),
+            "foreign FC gets skip sentinel for {cross_target}"
+        );
+        assert!(
+            bc[3]["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p.get("thoughtSignature").is_none()),
+            "foreign non-FC signature stripped for {cross_target}: {bc:?}"
+        );
+        assert_eq!(
+            bc[5]["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|p| p["thoughtSignature"].as_str()),
+            Some("legacy-unattributed-sig"),
+            "legacy model=None turn stays backward-compatible for {cross_target}"
+        );
+    }
+
+    // 3. Canonical provider model ID & `GeminiModel::model_id()` strip duplicate provider and
+    //    REST resource prefixes without introducing `gemini/gemini/...`.
+    use impromptu_gemini::{canonical_provider_model_id, models_share_signature_domain};
+    use impromptu_host::Model;
+    for raw in [
+        "gemini-2.5-pro",
+        "models/gemini-2.5-pro",
+        "gemini/gemini-2.5-pro",
+        "gemini:gemini-2.5-pro",
+        "gemini/models/gemini-2.5-pro",
+        "gemini/publishers/acme/models/gemini-2.5-pro",
+    ] {
+        let gm = GeminiModel::new(GeminiConfig {
+            default_model: Some(raw.into()),
+            api_key: Some("test-key".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(gm.model_id().as_deref(), Some("gemini/gemini-2.5-pro"), "raw={raw}");
+    }
+    assert_eq!(
+        canonical_provider_model_id("acme", None, "acme:prod/models/alpha-1").as_deref(),
+        Some("acme/alpha-1")
+    );
+    assert_eq!(
+        canonical_provider_model_id("acme", None, "acme:staging/models/alpha-1").as_deref(),
+        Some("acme:staging/alpha-1")
+    );
+    assert!(models_share_signature_domain("acme:prod/alpha-1", "acme/alpha-1"));
+    assert!(models_share_signature_domain("acme/acme:alpha-1", "acme/models/alpha-1"));
+    assert!(models_share_signature_domain("acme:staging/alpha-1", "acme/alpha-1@staging"));
+    assert!(!models_share_signature_domain("acme:staging/alpha-1", "acme/alpha-1"));
+    assert!(!models_share_signature_domain("acme:staging/alpha-1", "acme:prod/alpha-1"));
+    assert!(!models_share_signature_domain("acme:staging/alpha-1", "acme:canary/alpha-1"));
+    assert!(!models_share_signature_domain("vertex/gemini-2.5-pro", "gemini-2.5-pro"));
+    assert!(!models_share_signature_domain("vertex/gemini-2.5-pro", "gemini/gemini-2.5-pro"));
+}

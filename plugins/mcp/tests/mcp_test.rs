@@ -1,0 +1,574 @@
+//! Hermetic integration tests for `impromptu_mcp` (`plugins/mcp/`).
+
+mod reconnect_test;
+use axum::body::Body;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::routing::post;
+use axum::{Json, Router};
+use impromptu_host::plugin::{
+    parse_plugin_manifest_str, Capability, DoorClass, EmitMsg, HelloParams, HelloReply,
+    PluginPolicyConfig, ShutdownParams, ToolCallParams, ToolCallResult, ToolsListParams,
+    ToolsListResult, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_EMIT, METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+};
+use impromptu_services::check_plugin_contracts_with_producers;
+use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+use impromptu_mcp::config::{
+    compute_backoff_delay_ms, validate_http_url, validate_resource_uri, McpConfig,
+    McpReconnectConfig, McpServerConfig,
+};
+use impromptu_mcp::guard::{format_tool_result, truncate_utf8};
+use impromptu_mcp::manager::door_for_tool;
+use impromptu_mcp::protocol::{
+    McpCallToolResult, McpContentBlock, McpToolAnnotations, McpToolInfo,
+};
+use impromptu_mcp::transport::read_bounded_line;
+use impromptu_mcp::{build_mcp_plugin, McpManager, MCP_PLUGIN_TOML};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub(crate) fn write_executable(path: &Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn mcp_plugin_toml_passes_manifest_and_contract_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (spec, _) = parse_plugin_manifest_str(
+        "mcp",
+        dir.path(),
+        MCP_PLUGIN_TOML,
+        Some(&PluginPolicyConfig {
+            grant_manifest: true,
+            ..Default::default()
+        }),
+    )
+    .expect("mcp plugin.toml must parse cleanly");
+    assert!(spec.allowed.allows(Capability::Tools));
+    assert!(spec.allowed.allows(Capability::EventsEmit));
+    assert!(spec.emit_allow.iter().all(|p| p != "*"));
+    let report = check_plugin_contracts_with_producers(&[spec], &[]).unwrap();
+    assert!(report.errors.is_empty(), "errors={:?}", report.errors);
+    assert!(report.warnings.is_empty(), "warnings={:?}", report.warnings);
+}
+
+#[test]
+fn config_enforces_tls_loopback_guard_and_validates_names() {
+    assert!(validate_http_url("ok_https", "https://mcp.example.com/mcp", false).is_ok());
+    assert!(validate_http_url("ok_loopback", "http://127.0.0.1:8080/mcp", false).is_ok());
+    assert!(validate_http_url("ok_ipv6_loopback", "http://[::1]:8080/mcp", false).is_ok());
+    assert!(validate_http_url("ok_localhost", "http://localhost:3000/mcp", false).is_ok());
+    let err = validate_http_url("bad_http", "http://mcp.example.com/mcp", false).unwrap_err();
+    assert!(err.contains("allow_insecure_http"), "err={err}");
+    assert!(validate_http_url("override_http", "http://mcp.example.com/mcp", true).is_ok());
+
+    for bad in ["bad server!", "a.b"] {
+        let bad_name = McpConfig::from_plugin_value(&json!({
+            "servers": {
+                bad: { "url": "https://mcp.example.com/mcp" }
+            }
+        }))
+        .unwrap_err();
+        assert!(
+            bad_name.contains("invalid MCP server name"),
+            "err={bad_name}"
+        );
+    }
+}
+
+#[test]
+fn door_for_tool_fails_closed_on_destructive_hint() {
+    let srv_read = McpServerConfig {
+        default_door: Some(DoorClass::Read),
+        ..Default::default()
+    };
+    let destructive = McpToolInfo {
+        name: "drop_all".into(),
+        description: None,
+        input_schema: None,
+        annotations: Some(McpToolAnnotations {
+            read_only_hint: Some(true),
+            destructive_hint: Some(true),
+        }),
+    };
+    assert_eq!(door_for_tool(&srv_read, &destructive), DoorClass::OneWay);
+
+    let read_only = McpToolInfo {
+        name: "list_all".into(),
+        description: None,
+        input_schema: None,
+        annotations: Some(McpToolAnnotations {
+            read_only_hint: Some(true),
+            destructive_hint: Some(false),
+        }),
+    };
+    assert_eq!(
+        door_for_tool(&McpServerConfig::default(), &read_only),
+        DoorClass::Read
+    );
+    assert_eq!(
+        door_for_tool(
+            &McpServerConfig::default(),
+            &McpToolInfo {
+                name: "mutate".into(),
+                description: None,
+                input_schema: None,
+                annotations: None,
+            }
+        ),
+        DoorClass::TwoWay
+    );
+}
+
+#[tokio::test]
+async fn stdio_line_reader_rejects_oversized_frame_without_oom() {
+    let payload = "x".repeat(512);
+    let mut reader = tokio::io::BufReader::new(std::io::Cursor::new(payload.as_bytes()));
+    let err = read_bounded_line(&mut reader, 128).await.unwrap_err();
+    assert!(err.contains("exceeded 128 byte limit"), "err={err}");
+
+    let mut ok_reader = tokio::io::BufReader::new(std::io::Cursor::new(b"{\"ok\":true}\n"));
+    let line = read_bounded_line(&mut ok_reader, 128)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(line, "{\"ok\":true}\n");
+}
+
+#[tokio::test]
+async fn http_transport_rejects_redirects_with_policy_none() {
+    let app = Router::new().route(
+        "/mcp",
+        post(|| async {
+            Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, "http://example.com/steal")
+                .body(Body::empty())
+                .unwrap()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mgr = McpManager::new().unwrap();
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "redir".to_string(),
+        McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            ..Default::default()
+        },
+    );
+    mgr.connect_all(McpConfig {
+        servers,
+        ..Default::default()
+    })
+    .await;
+    let snaps = mgr.snapshots().await;
+    assert_eq!(snaps.len(), 1);
+    assert!(!snaps[0].connected);
+    assert!(
+        snaps[0].error.as_deref().unwrap_or("").contains("HTTP 302"),
+        "expected HTTP 302 rejection without following redirect: {:?}",
+        snaps[0].error
+    );
+    mgr.shutdown().await;
+    srv_handle.abort();
+}
+
+#[test]
+fn guard_truncates_multibyte_utf8_and_redacts_error_secrets() {
+    let input = "🦀".repeat(200);
+    let (out, truncated) = truncate_utf8(&input, 260);
+    assert!(truncated);
+    assert!(out.len() <= 260, "len={} > 260", out.len());
+    assert!(out.contains("[mcp output truncated:"), "out={out}");
+
+    let err_res = McpCallToolResult {
+        content: vec![McpContentBlock {
+            kind: "text".into(),
+            text: Some("boom: Authorization: Bearer supersecret_token_12345".into()),
+            mime_type: None,
+            uri: None,
+            data: None,
+            resource: None,
+            extra: BTreeMap::new(),
+        }],
+        structured_content: None,
+        is_error: true,
+    };
+    let err = format_tool_result(&err_res, 4096).unwrap_err();
+    assert!(
+        !err.contains("supersecret_token_12345"),
+        "secret leaked in {err}"
+    );
+    assert!(err.contains("[REDACTED]"), "expected redaction in {err}");
+}
+
+#[tokio::test]
+async fn stdio_mcp_end_to_end_via_plugin_builder_serve_io() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv_sh = dir.path().join("fake_mcp.sh");
+    write_executable(
+        &srv_sh,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"fake-stdio","version":"1.0"}}}\n' "$id"
+      ;;
+    *'"method":"notifications/initialized"'*)
+      printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"reason":"ready"}}\n'
+      ;;
+    *'"method":"tools/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}}},"annotations":{"readOnlyHint":true}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      pad="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"stdio-reply:%s%s"}]}}\n' "$id" "$pad" "$pad"
+      ;;
+    *'"method":"resources/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resources":[{"uri":"mem://note","name":"note","mimeType":"text/plain"}]}}\n' "$id"
+      ;;
+    *'"method":"resources/read"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"contents":[{"uri":"mem://note","mimeType":"text/plain","text":"resource-body"}]}}\n' "$id"
+      ;;
+    *'"method":"prompts/list"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"prompts":[{"name":"greet","description":"Greet user"}]}}\n' "$id"
+      ;;
+    *'"method":"prompts/get"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"description":"Greeting","messages":[{"role":"user","content":{"type":"text","text":"hello from prompt"}}]}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    );
+
+    let (client_r, srv_w) = tokio::io::duplex(64 * 1024);
+    let (srv_r, client_w) = tokio::io::duplex(64 * 1024);
+
+    let mgr = McpManager::new().unwrap();
+    let mgr_task = Arc::clone(&mgr);
+    let plugin_task =
+        tokio::spawn(async move { build_mcp_plugin(mgr_task).serve_io(srv_r, srv_w).await });
+
+    let saw_tools_changed = Arc::new(AtomicBool::new(false));
+    let saw_c = Arc::clone(&saw_tools_changed);
+    let mut host_reg = RpcRegistry::new();
+    host_reg
+        .register_notify(METHOD_EVENT_EMIT, move |ev: EmitMsg| {
+            let saw = Arc::clone(&saw_c);
+            async move {
+                if ev.kind == "mcp.tools_changed" {
+                    saw.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+        })
+        .unwrap();
+    let peer = RpcPeer::spawn(tokio::io::BufReader::new(client_r), client_w, host_reg);
+
+    let hello: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                config: json!({
+                    "max_output_bytes": 256,
+                    "servers": {
+                        "local": { "command": [srv_sh.to_string_lossy()] }
+                    }
+                }),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(hello.methods.iter().any(|m| m.method == METHOD_TOOLS_LIST));
+    assert!(hello.methods.iter().any(|m| m.method == METHOD_TOOLS_CALL));
+    let echo_decl = hello
+        .tools
+        .iter()
+        .find(|t| t.name == "mcp.local.echo")
+        .expect("expected dynamic mcp.local.echo tool in HelloReply.tools");
+    assert_eq!(
+        echo_decl.door,
+        Some(impromptu_host::plugin::DoorClass::Read)
+    );
+
+    let listed: ToolsListResult = peer
+        .call_typed(METHOD_TOOLS_LIST, &ToolsListParams {}, None, None)
+        .await
+        .unwrap();
+    assert!(listed.tools.iter().any(|t| t.name == "mcp.local.echo"));
+
+    let call_out: ToolCallResult = peer
+        .call_typed(
+            METHOD_TOOLS_CALL,
+            &ToolCallParams {
+                name: "mcp.local.echo".into(),
+                args: json!({ "msg": "hi" }),
+                turn: 1,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let call_text = call_out.text.as_deref().unwrap_or("");
+    assert!(call_text.contains("stdio-reply:"));
+    assert!(
+        call_text.contains("[mcp output truncated:"),
+        "expected output-size guard: {call_text}"
+    );
+    assert!(call_text.len() <= 256, "len={} > 256", call_text.len());
+
+    let srvs: ToolCallResult = peer
+        .call_typed(
+            METHOD_TOOLS_CALL,
+            &ToolCallParams {
+                name: "mcp_servers".into(),
+                args: json!({}),
+                turn: 1,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(srvs
+        .text
+        .as_deref()
+        .unwrap_or("")
+        .contains("\"connected\": true"));
+
+    let res_read: ToolCallResult = peer
+        .call_typed(
+            METHOD_TOOLS_CALL,
+            &ToolCallParams {
+                name: "mcp_read_resource".into(),
+                args: json!({ "server": "local", "uri": "mem://note" }),
+                turn: 1,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_read.text.as_deref(), Some("resource-body"));
+
+    let prompt_get: ToolCallResult = peer
+        .call_typed(
+            METHOD_TOOLS_CALL,
+            &ToolCallParams {
+                name: "mcp_get_prompt".into(),
+                args: json!({ "server": "local", "name": "greet" }),
+                turn: 1,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(prompt_get
+        .text
+        .as_deref()
+        .unwrap_or("")
+        .contains("hello from prompt"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !saw_tools_changed.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        saw_tools_changed.load(Ordering::Acquire),
+        "expected mcp.tools_changed notification"
+    );
+
+    let _ = peer
+        .notify(
+            METHOD_PLUGIN_SHUTDOWN,
+            serde_json::to_value(ShutdownParams {
+                reason: "test".into(),
+            })
+            .unwrap(),
+        )
+        .await;
+    drop(peer);
+    let _ = tokio::time::timeout(Duration::from_secs(3), plugin_task).await;
+    mgr.shutdown().await;
+}
+
+#[tokio::test]
+async fn streamable_http_json_and_sse_with_pagination_and_session_id() {
+    let saw_session = Arc::new(AtomicBool::new(false));
+    let saw_sess_c = Arc::clone(&saw_session);
+    let app = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+            let saw_sess = Arc::clone(&saw_sess_c);
+            async move {
+                let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+                let id = body.get("id").and_then(Value::as_u64);
+                if method == "initialize" {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("mcp-session-id", "sess-42")
+                        .body(Body::from(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2024-11-05",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "http-mcp", "version": "1.0" }
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
+                }
+                if headers.get("mcp-session-id").and_then(|v| v.to_str().ok()) == Some("sess-42") {
+                    saw_sess.store(true, Ordering::Release);
+                }
+                if method == "notifications/initialized" {
+                    return Response::builder()
+                        .status(StatusCode::ACCEPTED)
+                        .body(Body::empty())
+                        .unwrap();
+                }
+                if method == "tools/list" {
+                    let cursor = body.pointer("/params/cursor").and_then(Value::as_str);
+                    let res = if cursor.is_none() {
+                        json!({
+                            "tools": [{ "name": "ping", "description": "Page 1" }],
+                            "nextCursor": "p2"
+                        })
+                    } else {
+                        json!({
+                            "tools": [{ "name": "sse_echo", "description": "Page 2 SSE" }]
+                        })
+                    };
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({ "jsonrpc": "2.0", "id": id, "result": res }).to_string(),
+                        ))
+                        .unwrap();
+                }
+                if method == "tools/call" {
+                    let name = body
+                        .pointer("/params/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if name == "sse_echo" {
+                        let sse = format!(
+                            "event: message\ndata: {}\n\nevent: message\ndata: {}\n\n",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/resources/updated",
+                                "params": { "uri": "mem://sse" }
+                            }),
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "content": [{ "type": "text", "text": "from-sse" }] }
+                            })
+                        );
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap();
+                    }
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "content": [{ "type": "text", "text": "pong" }] }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(Body::empty())
+                    .unwrap()
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let mgr = McpManager::new().unwrap();
+    let mut rx = mgr.take_notification_rx().unwrap();
+    let mut servers = BTreeMap::new();
+    servers.insert(
+        "web".to_string(),
+        McpServerConfig {
+            url: Some(format!("http://{addr}/mcp")),
+            ..Default::default()
+        },
+    );
+    mgr.connect_all(McpConfig {
+        servers,
+        ..Default::default()
+    })
+    .await;
+
+    let decls = mgr.tool_decls().await;
+    assert_eq!(decls.len(), 2, "expected paginated tools: {decls:?}");
+    assert_eq!(
+        mgr.call_tool("mcp.web.ping", json!({})).await.unwrap(),
+        "pong"
+    );
+    assert_eq!(
+        mgr.call_tool("mcp.web.sse_echo", json!({})).await.unwrap(),
+        "from-sse"
+    );
+    assert!(
+        saw_session.load(Ordering::Acquire),
+        "expected Mcp-Session-Id propagation"
+    );
+    let note = rx
+        .try_recv()
+        .expect("expected SSE intermediate notification");
+    assert_eq!(note.server, "web");
+    assert_eq!(note.method, "notifications/resources/updated");
+
+    mgr.shutdown().await;
+    srv_handle.abort();
+}
+

@@ -1,0 +1,141 @@
+name = "tape"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["impromptu-tape"]
+handshake = true
+handshake_timeout_ms = 5000
+consumes = [
+  "app.start",
+  "turn.start",
+  "step.start",
+  "model.thought",
+  "model.chunk",
+  "step.done",
+  "tool.call",
+  "tool.done",
+  "turn.done",
+  "turn.error",
+  "app.shutdown",
+  "trace.*",
+]
+
+[[callbacks]]
+pattern = "app.start"
+mode = "blocking"
+state = "own"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "turn.start"
+mode = "blocking"
+state = "delta"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "step.start"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "model.thought"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "model.chunk"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "step.done"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "tool.call"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "tool.done"
+mode = "async"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "trace.*"
+mode = "async"
+state = "delta"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "turn.done"
+mode = "blocking"
+state = "delta"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "turn.error"
+mode = "blocking"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+[[callbacks]]
+pattern = "app.shutdown"
+mode = "blocking"
+state = "none"
+delivery = "reliable"
+priority = 2147483646
+
+
+[capabilities]
+allow = ["events.blocking", "events.async", "events.observe", "events.emit"]
+emit_allow = ["trace.idea_proposed"]
+allow_in_subagent = true
+
+[[groups]]
+name = "tape"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+on = [
+  "app.start",
+  "turn.start",
+  "step.start",
+  "model.thought",
+  "model.chunk",
+  "step.done",
+  "tool.call",
+  "tool.done",
+  "turn.done",
+  "app.shutdown",
+  "trace.*",
+]
+state_reads = ["tape"]
+state_writes = ["tape"]
+
+[[groups]]
+name = "lightbulb"
+scope = "agent"
+kind = "policy"
+default_enabled = true
+on = ["turn.done", "tool.done", "turn.error"]
+emits = ["trace.idea_proposed"]
+state_reads = ["lightbulb.signals"]
+state_writes = ["lightbulb.signals"]

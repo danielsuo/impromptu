@@ -1,0 +1,160 @@
+# Impromptu Plugins Guide (`plugins/*`)
+
+Guide for extending Impromptu (`imp`) across `core/src/`, in-process
+`plugins/<name>/` crates (`register(&mut Context)`), and out-of-process
+`plugin.toml` directories (`core::plugin`).
+
+> **Sync Rule (Enforced by `doctor.sh`)**: Whenever a workspace/CL diff
+> modifies any file under `plugins/`, `plugins/README.md` must also be updated.
+> Keep this file `<= 80` columns and strictly open-source pure.
+
+## 1. How to Extend Impromptu
+
+-   **Core harness (`core/src/`)**: Owns the 4 primitives (`Model`, `Func`,
+    `Source`, `EventQueue`), `Event`, `State`, `Context::run`, `core::config`
+    (TOML/JSON5/JSONC section & asset helpers, secret redaction),
+    `core::process` (PGID tracking, `PR_SET_PDEATHSIG` + signal shutdown),
+    `core::emit` (`EmitRouter`, `SchemeRouter`), and `core::plugin`
+    (`ExecPlugins`, `PluginHost`, `core::rpc`). Zero domain plugins or UI live
+    in `core/`.
+-   **In-process engine seams (`plugins/<name>/`)**: One offering = one
+    `register(self, ctx: &mut Context)`. Each crate lives in its own
+    `{src/, tests/, README.md}` directory with zero cross-plugin imports and
+    reads its own `config.toml` section via
+    `impromptu_core::config::try_load_config_section`.
+-   **External `plugin.toml` plugins (`core::plugin`)**: Drop a plugin
+    directory anywhere on disk, point to it in `config.toml` under
+    `[plugins].paths`, and declare static assets (`skills`, `widgets`,
+    `commands`, `objects`, `layouts`, `tables`) plus an optional `cmd` process
+    (`tools`, `events` / `callbacks`, `emit`) in `plugin.toml`. `core::plugin`
+    owns manifest/wire (`imp plugin schema`), discovery + supervision
+    (`ExecPlugins`, `PluginHost`), `plugins/services/` owns
+    `StorePluginBridge` & `AgentServices`, `plugins/models/` owns `models` &
+    `quota` tables, `plugins/swarm/` owns `Spawn` + Store-scoped coordination
+    plugins, `imp/` owns `imp/recipes/store_swarm.toml`, and `ui/` wires
+    `PluginHost` to `Settings -> Plugins` + `/api/plugins*` +
+    `/widgets/plugins/*`.
+
+## 2. In-Process `register(&mut Context)` Guide
+
+-   **Tools (`ctx.tool(Func::tool*)`)**: Model-callable JSON Schema tools.
+-   **Callbacks (`ctx.on(name, events, f)`)**: Deterministic hooks ordered by
+    `.with_priority(...)` and recorded in `Tape`.
+-   **Event sources (`ctx.source(|ctx, q, stop| ...)`)**: Background tasks
+    pushing `Event`s onto `EventQueue`.
+-   **Scheme routing (`NetEvents` / `core::emit`)**: `EmitRouter`
+    (`core/src/emit.rs`) and `NetEvents` (`plugins/net/src/lib.rs`) bind
+    `unix://` and `http(s)://` outbound `Func` transport routes.
+-   **Bundled skills (`BundledSkills`)**: Inject inline or on-disk `SKILL.md`
+    entries via `impromptu_skills::BundledSkills`.
+-   **Store tables (`plugins/store/src/orm.rs`)**: Typed Store tables using
+    `TableSchema` / `store_table!`.
+-   **Conversation vs. Tape boundary (`plugins/store/`, `ui/`)**: Internal
+    `model.thought`, `model.chunk`, and `tool.*` deltas stay in `Tape` /
+    `TraceDb` (`plugins/tape/src/trace_db.rs`, queried by `ui/` over
+    `impromptu-tape` `core::rpc`); user-facing replies go through `Store`
+    `message` nodes (`reply_in_store` / `query_conversation`).
+-   **UI widgets (`ui/components/`, `ui/assets/`)**: Register
+    `window.TMUX_WIDGETS[kind]` over `window.IMP.ui()`.
+
+## 3. Out-of-Process (OOP) `plugin.toml` Contract
+
+-   **Discovery**: `[plugins].paths` / `[plugins].roots` and `[plugins.*]`
+    `allow` / `tables_allow` ACLs (`host/src/plugin/`).
+-   **External Registry & CI Compat**: `plugins/registry.toml` registers
+    external `plugin.toml` sources (`imp plugin registry {add,remove,list,
+    validate}`); `imp plugin compat` checks manifests and `MethodSpec`s against
+    `core::rpc` v1 and emits dry-run patches / issue payloads.
+-   **Modalities**: `blocking` (awaited `Result`), `async` (background +
+    `emit`), and `observe` (fire-and-forget bounded `try_send`).
+-   **Invocation**: Persistent NDJSON child (default) or one-shot `cmd`.
+
+## 4. Current Plugin Catalog (`plugins/*`)
+
+-   **`codemode`** (`plugins/codemode/`): Opt-in (`default_enabled = false`)
+    `plugin.toml` + `CodeMode` (`impromptu-codemode`, `inproc` + `oop`,
+    `tools.invoke`) exposing `tool_search` (`read`) and bounded `boa_engine`
+    JavaScript `tool_execute` (`two_way`) with only `search(...)` and
+    `call(tool_name, args)` bindings routed through `invoke_tool_checked`.
+-   **`compaction`** (`plugins/compaction/`): Non-native `plugin.toml`
+    `CompactionRuntime` (`impromptu-compaction` NDJSON plugin: `step.start` /
+    `step.done` proactive compaction, `model.error` retry + `StatePatch`).
+-   **`cron`** (`plugins/cron/`): Non-native `plugin.toml` `Cron` scheduler
+    (`impromptu-cron` NDJSON binary) loading `[[cron]]` via `IMP_CONFIG_PATH`.
+-   **`feedback`** (`plugins/feedback/`): Non-native `plugin.toml` + `Feedback`
+    / `FeedbackFlywheel` (`impromptu-feedback`, `inproc` + `oop`) owning UI
+    feedback persistence (`feedback` nodes, `UiBlob` validation,
+    `FeedbackStatus`), idempotent `P0` flywheel task promotion (`promotes` /
+    `addresses`), `done -> resolved` back-sync, and `feedback_{submit,list,
+    promote,resolve}` tools.
+-   **`fs`** (`plugins/fs/`): Non-native `plugin.toml` (`impromptu-fs`)
+    providing `Fs` (`read_file`, `edit_file`, `glob`, `grep`), pluggable
+    `ReadOperations`, `would_refuse`, head+tail spillover, `notify` file watcher
+    (`fs_watch`, `fs_unwatch`, `fs_list_watches`), `fs.changed` hot-reload
+    events, and `watched_paths` `Store` table sync.
+-   **`gemini`** (`plugins/gemini/`): Non-native `plugin.toml` +
+    `impromptu-gemini` (`GeminiRuntime`, `GeminiModel`, `discover_gemini_models`
+    `GET /v1beta/models`).
+-   **`knowledge`** (`plugins/knowledge/`): Non-native `plugin.toml` +
+    `Knowledge` (`impromptu-knowledge`, `inproc` + `oop`) providing
+    Store-backed versioned artifacts (`artifact` + `artifact_version` nodes,
+    `<= 20` revisions, CAS updates, `StoreBlob` reads), hybrid fuzzy search
+    (BM25 + Damerau-Levenshtein + character trigrams, `<= 160`-char snippets),
+    and `turn.start` shared-decision prompt injection.
+-   **`mcp`** (`plugins/mcp/`): Stateless OSS-pure MCP client plugin
+    (`impromptu-mcp`, `plugin.toml`) connecting `stdio` and Streamable-HTTP
+    servers with output-size guards, namespaced `mcp.<server>.<tool>` tools,
+    resources/prompts tools, and `mcp.*` server notification events.
+-   **`models`** (`plugins/models/`): Single OSS owner of `Model`,
+    `ModelBackend`, `ModelRouter`, `Models`, `EchoModel`, `models` /
+    `quota_buckets` / `quota_samples` ORM tables, `wire_oop_model_plugins`,
+    `wire_oss_models`, and the unified `CatalogDelta` applier.
+-   **`net`** (`plugins/net/`): Non-native `impromptu-net` (`plugin.toml`,
+    `src/bin/net.rs`) inbound `/events` source + `NetEvents` (`wire_client`,
+    `EventRouter`).
+-   **`skills`** (`plugins/skills/`): Non-native `impromptu-skills`
+    (`plugin.toml`) + `Skills` discovery (`SKILL.md` / `[skills].paths`),
+    `BundledSkills`, `SkillsSyncState`, `allowed_tools`, `Store` sync
+    (`sync_plugin_skills`), and UI widget (`plugins/skills/src/widget.rs`,
+    `window.IMP_SKILLS_PATHS`).
+-   **`store`** (`plugins/store/`): Unified tag-native coordination graph &
+    `core::Plugin` (`default = []` zero-`rusqlite`/zero-`clap` client +
+    `MemoryBackend`; opt-in `sqlite` feature enabling SQLite WAL
+    `SqliteBackend`, `impromptu-store`, and `store_cli`), symmetric `Human` /
+    `Agent` `Actor` nodes (`src/actors.rs`), first-class `Node.tags` +
+    `AddTags`/`RemoveTags` + structural node/tag merge (`src/tags.rs`),
+    `store.commit.before` / `store.commit.after` hook pipeline + `StateFn`
+    adapter + `StoreMeta.after_cursor` (`src/hooks.rs`), `ProtectedWrites` +
+    HMAC capability-token OOP auth (`src/policy.rs`, `src/rpc_server.rs`),
+    `*scratch*` snapshot simulation, `StoreAdapter` / `StoreRouter` /
+    `StoreWatcher`, and Store widgets (`src/widgets.rs`).
+-   **`swarm`** (`plugins/swarm/`): Store-free `Spawn` + `SpawnLimits`
+    (`default = []`; `agent_spawn`/`agent_send`/`agent_stop`/`agent_list`,
+    `InProc`/`Process`/`Remote`, `spawn.*` lifecycle) plus opt-in `store`
+    feature (`ActorBridge`, `TaskDag`, `ReviewGate`, `WakeRouter`, `PathLocks`,
+    `PoolCaps`, `AttentionCap`, `Swarm`, and OOP `impromptu-swarm` binary).
+-   **`tape`** (`plugins/tape/`): Non-native `plugin.toml` (`impromptu-tape`
+    with `turn.start` `StatePatch` restore + `trace/*` `core::rpc` handlers),
+    `TraceDb`, `trajectory` widget (`assets/widget.js`), `prune_tapes`,
+    `trace`, and `replay`.
+-   **`telemetry`** (`plugins/telemetry/`): Non-native `plugin.toml`
+    (`impromptu-telemetry`) running secret-redacted `Console`, `JsonlOutput`,
+    `Telemetry` writer (`Tracing` consolidated into `Telemetry` and `Tape`
+    `trace`; `stats()` in `plugins/telemetry/src/lib.rs`).
+-   **`turn`** (`plugins/turn/`): Turn state machine (`Turn`,
+    `TurnConfig`, `run_turn_loop`, `run_single_turn_prompt`) and non-native
+    `plugin.toml` (`impromptu-turn`) running `turn.start`, `steer`, and
+    `turn.done` callbacks over `core::kernel` and `core::rpc`.
+-   **`shell`** (`plugins/shell/`): Non-native `plugin.toml` (`impromptu-shell`)
+    providing `Shell` (`run_shell_command`), `BashOperations`,
+    `would_refuse`, `LoopBreaker`, declarative `[[tools]]` / `[[sources]]`,
+    `shell_guard`, and `HeadTail` `shell_output` (`ToolPolicy` and `get_input`
+    live in `core/`).
+-   **`workspace`** (`plugins/workspace/`): Standalone, non-prescriptive
+    `plugin.toml` (`impromptu-workspace`) and `Workspace` plugin exposing
+    `workspace_{create,list,diff,sync,merge,gc}` over a pluggable
+    `WorkspaceBackend` trait (`GitWorktree` and `TempDir`), refusing dirty or
+    unmerged deletion unless `force: true`.
+
+Keep Sections 1-4 synced with `core/src/` and `plugins/<name>/`, and keep this
+file strictly `<= 80` columns and open-source pure.

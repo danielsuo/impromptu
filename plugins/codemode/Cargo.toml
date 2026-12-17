@@ -1,0 +1,35 @@
+[package]
+name = "impromptu_codemode"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Opt-in sandboxed JavaScript Code Mode plugin (tool_search + tool_execute)"
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-codemode"
+path = "src/bin/codemode.rs"
+
+[[test]]
+name = "codemode_test"
+path = "tests/codemode_test.rs"
+
+[[test]]
+name = "rpc_contract_test"
+path = "tests/rpc_contract_test.rs"
+
+[dependencies]
+boa_engine.workspace = true
+impromptu_core.workspace = true
+impromptu_host.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+impromptu_services.workspace = true
+tempfile.workspace = true

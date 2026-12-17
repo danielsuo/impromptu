@@ -1,0 +1,169 @@
+name = "workspace"
+version = "0.1.0"
+rpc_version = 1
+description = "Standalone, non-prescriptive workspace lifecycle tools (create/fork, list, diff, sync, merge, gc) over GitWorktree and TempDir backends."
+cmd = ["impromptu-workspace"]
+handshake = true
+handshake_timeout_ms = 5000
+
+[[groups]]
+name = "workspace"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+tools = [
+    "workspace_create",
+    "workspace_list",
+    "workspace_diff",
+    "workspace_sync",
+    "workspace_merge",
+    "workspace_gc",
+]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+
+[groups.config_schema.properties]
+root_dir = { type = "string", description = "Sidecar root holding workspace directories and registry records." }
+command_timeout_ms = { type = "integer", minimum = 100, default = 60000, description = "Per-command subprocess timeout in milliseconds." }
+max_copy_bytes = { type = "integer", minimum = 0, default = 268435456, description = "Maximum cumulative bytes copied when forking working-tree files." }
+
+[capabilities]
+allow = ["tools"]
+allow_in_subagent = true
+
+[[tools]]
+name = "workspace_create"
+description = "Create or fork an isolated workspace directory using the requested or auto-detected backend."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.backend]
+type = ["string", "null"]
+
+[tools.parameters.properties.name]
+type = ["string", "null"]
+
+[tools.parameters.properties.source_cwd]
+type = ["string", "null"]
+
+[tools.parameters.properties.base_rev]
+type = ["string", "null"]
+
+[tools.parameters.properties.branch]
+type = ["string", "null"]
+
+[tools.parameters.properties.fork]
+type = "boolean"
+default = false
+
+[[tools]]
+name = "workspace_list"
+description = "List managed workspaces and their live dirty/revision status."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.backend]
+type = ["string", "null"]
+
+[tools.parameters.properties.source_cwd]
+type = ["string", "null"]
+
+[[tools]]
+name = "workspace_diff"
+description = "Inspect changed files and bounded unified diff for a managed workspace."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[tools.parameters.properties.base_rev]
+type = ["string", "null"]
+
+[tools.parameters.properties.paths]
+type = "array"
+default = []
+
+[tools.parameters.properties.paths.items]
+type = "string"
+
+[tools.parameters.properties.stat_only]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.max_bytes]
+type = "integer"
+minimum = 0
+default = 262144
+
+[[tools]]
+name = "workspace_sync"
+description = "Sync or rebase a workspace onto a target or upstream revision (aborting cleanly on conflict)."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[tools.parameters.properties.onto]
+type = ["string", "null"]
+
+[[tools]]
+name = "workspace_merge"
+description = "Integrate changes from a workspace into a target branch or directory without deleting the workspace."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["id"]
+
+[tools.parameters.properties.id]
+type = "string"
+
+[tools.parameters.properties.into]
+type = ["string", "null"]
+
+[tools.parameters.properties.strategy]
+type = "string"
+enum = ["fast_forward", "rebase", "squash", "three_way"]
+default = "fast_forward"
+
+[tools.parameters.properties.message]
+type = ["string", "null"]
+
+[[tools]]
+name = "workspace_gc"
+description = "Delete a managed workspace or prune clean workspaces; refuses dirty or unmerged workspaces unless force is true."
+door = "one_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.id]
+type = ["string", "null"]
+
+[tools.parameters.properties.prune_clean]
+type = "boolean"
+default = false
+
+[tools.parameters.properties.force]
+type = "boolean"
+default = false

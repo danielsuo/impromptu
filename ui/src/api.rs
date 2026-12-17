@@ -1,0 +1,1548 @@
+//! JSON HTTP endpoint handlers over [`impromptu_store::Store`] for `store-ui`.
+
+use crate::api_artifacts::{
+    handle_delete_artifact, handle_get_artifact, handle_get_artifacts, handle_patch_artifact,
+    handle_post_artifact,
+};
+use crate::api_blobs::{handle_get_blob, handle_post_blob, MAX_BLOB_BODY_LIMIT};
+use crate::api_friction::{
+    handle_get_friction, handle_post_friction_crystallize, handle_post_friction_dismiss,
+};
+use crate::api_inbox::{handle_get_inbox, handle_post_inbox_respond};
+use crate::api_onboarding::{handle_get_onboarding, handle_post_onboarding};
+use crate::api_presence::{
+    handle_get_presence, handle_post_presence, lookup_send_dedupe, record_send_dedupe,
+    reply_payload_hash, validate_dedupe_key,
+};
+use crate::api_threads::{
+    handle_get_thread_branches, handle_get_thread_lineage, handle_post_thread_fork,
+};
+use crate::api_config::{handle_get_config, handle_get_config_schema, handle_post_config};
+use crate::api_inspect::{
+    handle_get_inspect, handle_post_inspect_dry_run, handle_post_inspect_scratch,
+};
+use crate::api_feed::handle_get_feed;
+use crate::api_observatory::{
+    collect_quota_history_bytes_swr, get_or_refresh_observatory_snapshot_swr,
+    OwnedQuotaHistoryParams, UsageGroupBy,
+};
+use crate::api_ops::{
+    handle_delete_plugin, handle_get_plugin_graph, handle_get_plugin_graph_check,
+    handle_get_plugin_widget, handle_get_plugin_widget_tables, handle_get_plugins,
+    handle_patch_plugin_group_config, handle_post_plugin_graph_check,
+    handle_post_plugin_group_toggle, handle_post_plugin_restart, handle_post_plugin_toggle,
+    handle_post_plugin_widget_action, handle_post_plugin_widget_store, handle_post_plugins,
+    handle_post_restart, handle_post_tmux_layout, handle_post_update_check, handle_post_upgrade,
+};
+use crate::api_skills::{
+    handle_delete_agent_skills, handle_delete_skill_path, handle_get_skill_content,
+    handle_get_skill_paths, handle_post_agent_skills, handle_post_skill_path_toggle,
+    handle_post_skill_paths, require_agent,
+};
+use crate::api_tags::{
+    handle_get_tags, handle_get_tags_similar, handle_post_tags, handle_post_tags_apply,
+    handle_post_tags_merge,
+};
+use crate::api_windows::{
+    handle_delete_window_by_id, handle_delete_windows, handle_get_windows, handle_post_windows,
+    handle_post_windows_activate,
+};
+use crate::auth::{handle_get_auth_status, handle_post_auth_login, handle_post_auth_logout};
+use crate::load_ui_models;
+use crate::multistore::{
+    extract_and_strip_store_id, extract_store_id_param, handle_get_state, handle_get_stores,
+    handle_post_store, resolve_target_store, MountedStore,
+};
+use crate::auth::resolve_http_caller;
+use crate::server::{blocking, json_ok, parse_req_json, parse_u64, req_str, ApiErr, AppState};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::{body::Bytes, response::Response, routing::*, Router};
+use impromptu_store::{backend::next_node_id, epoch_now_ms as now_epoch_ms, *};
+use impromptu_swarm::{
+    actor_delete, actor_get, actor_patch_spec, actor_to_ui_json, agent_list, reply_in_store,
+    steer_in_store, strip_actor_prefix, Actor, ConversationMessage, ReplyReq, SteerReq,
+    EVENT_KIND_STEER,
+};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+#[derive(Deserialize)]
+struct CommitReq {
+    #[serde(default)]
+    preconditions: Vec<Precondition>,
+    ops: Vec<CommitOp>,
+}
+#[derive(Deserialize)]
+struct NodeReq {
+    id: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    body: Value,
+    expected_version: Option<u64>,
+    #[serde(default)]
+    edges: Vec<String>,
+}
+#[derive(Deserialize)]
+struct EdgeReq {
+    src: String,
+    dst: String,
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+pub(crate) async fn run_json_for_store<T: Serialize + Send + 'static>(
+    s: &AppState,
+    store_id: Option<&str>,
+    f: impl FnOnce(&crate::ServerConfig, MountedStore) -> Result<(StatusCode, T), ApiErr>
+        + Send
+        + 'static,
+) -> Result<Response, ApiErr> {
+    let target = resolve_target_store(s, store_id)?;
+    let cfg = s.cfg.clone();
+    let (st, v) = blocking(move || f(&cfg, target)).await?;
+    Ok(json_ok(st, v))
+}
+
+type PostApiFn<R, T> = fn(R, MountedStore) -> Result<(StatusCode, T), ApiErr>;
+
+fn post_api<R: DeserializeOwned + Send + 'static, T: Serialize + Send + 'static>(
+    label: &'static str,
+    f: PostApiFn<R, T>,
+) -> MethodRouter<AppState> {
+    post(
+        move |State(s): State<AppState>, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
+            let mut val: Value = parse_req_json(&b, label)?;
+            let sid = extract_and_strip_store_id(&q, &mut val)?;
+            let req: R = serde_json::from_value(val)
+                .map_err(|e| ApiErr::bad(format!("invalid {label} JSON: {e}")))?;
+            run_json_for_store(&s, sid.as_deref(), move |_, m| f(req, m)).await
+        },
+    )
+}
+
+pub(crate) fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/api/auth/status", get(handle_get_auth_status))
+        .route("/api/auth/login", post(handle_post_auth_login))
+        .route("/api/auth/logout", post(handle_post_auth_logout))
+        .route("/api/state", get(handle_get_state))
+        .route(
+            "/api/config",
+            get(handle_get_config).post(handle_post_config_cached).put(handle_post_config_cached),
+        )
+        .route("/api/config/schema", get(handle_get_config_schema))
+        .route("/api/inspect", get(handle_get_inspect))
+        .route("/api/inspect/dry-run", post(handle_post_inspect_dry_run))
+        .route("/api/inspect/scratch", post(handle_post_inspect_scratch))
+        .route("/api/stores", get(handle_get_stores))
+        .route("/api/windows", get(handle_get_windows).post(handle_post_windows).delete(handle_delete_windows))
+        .route("/api/windows/activate", post(handle_post_windows_activate))
+        .route("/api/windows/{id}", delete(handle_delete_window_by_id))
+        .route("/api/tmux/layout", post(handle_post_tmux_layout))
+        .route("/api/themes", get(handle_get_themes))
+        .route("/themes/oop/{plugin}/{file}", get(handle_get_plugin_theme))
+        .route("/widgets/plugins/{plugin}/{file}", get(handle_get_plugin_widget))
+        .route(
+            "/api/plugins/widgets/{plugin}/{kind}/tables",
+            get(handle_get_plugin_widget_tables),
+        )
+        .route(
+            "/api/plugins/widgets/{plugin}/{kind}/store",
+            post(handle_post_plugin_widget_store),
+        )
+        .route(
+            "/api/plugins/widgets/{plugin}/{kind}/action",
+            post(handle_post_plugin_widget_action),
+        )
+        .route("/api/update/check", post(handle_post_update_check))
+        .route("/api/upgrade", post(handle_post_upgrade))
+        .route("/api/restart", post(handle_post_restart))
+        .route("/api/models", get(handle_get_models))
+        .route("/api/models/refresh", post(handle_post_models_refresh))
+        .route("/api/quota/history", get(handle_get_quota_history))
+        .route("/api/usage/history", get(handle_get_quota_history))
+        .route("/api/commit", post(handle_post_commit))
+        .route("/api/read", post_api::<StoreRead, _>("read", |r, m| Ok((StatusCode::OK, m.store.read(r)?))))
+        .route("/api/feed", get(handle_get_feed))
+        .route("/api/reply", post(handle_post_reply_route))
+        .route("/api/steer", post(handle_post_steer_route))
+        .route("/api/event", post(handle_post_event))
+        .route("/api/ui/construct", post(handle_post_ui_construct))
+        .route("/api/edge", post(handle_edge).delete(handle_edge))
+        .route("/api/skill_content", get(handle_get_skill_content))
+        .route(
+            "/api/skills/paths",
+            get(handle_get_skill_paths)
+                .post(handle_post_skill_paths_cached)
+                .delete(handle_delete_skill_path_cached),
+        )
+        .route("/api/skills/paths/toggle", post(handle_post_skill_path_toggle_cached))
+        .route("/api/skills/reload", post(handle_post_skills_reload))
+        .route("/api/plugins", get(handle_get_plugins).post(handle_post_plugins_cached))
+        .route("/api/plugin_graph", get(handle_get_plugin_graph))
+        .route(
+            "/api/plugin_graph/check",
+            get(handle_get_plugin_graph_check).post(handle_post_plugin_graph_check),
+        )
+        .route(
+            "/api/plugins/groups/{group}/toggle",
+            post(handle_post_plugin_group_toggle_cached),
+        )
+        .route(
+            "/api/plugins/groups/{group}/config",
+            axum::routing::patch(handle_patch_plugin_group_config_cached),
+        )
+        .route("/api/plugins/{name}/toggle", post(handle_post_plugin_toggle_cached))
+        .route("/api/plugins/{name}/restart", post(handle_post_plugin_restart_cached))
+        .route("/api/plugins/{name}", delete(handle_delete_plugin_cached))
+        .route("/api/tags", get(handle_get_tags).post(handle_post_tags))
+        .route("/api/tags/apply", post(handle_post_tags_apply))
+        .route("/api/tags/merge", post(handle_post_tags_merge))
+        .route("/api/tags/similar", get(handle_get_tags_similar))
+        .route(
+            "/api/blobs",
+            post(handle_post_blob).layer(DefaultBodyLimit::max(MAX_BLOB_BODY_LIMIT)),
+        )
+        .route("/api/blobs/{id}", get(handle_get_blob))
+        .route(
+            "/api/artifacts",
+            get(handle_get_artifacts).post(handle_post_artifact),
+        )
+        .route(
+            "/api/artifacts/{id}",
+            get(handle_get_artifact)
+                .patch(handle_patch_artifact)
+                .post(handle_patch_artifact)
+                .delete(handle_delete_artifact),
+        )
+        .route("/api/inbox", get(handle_get_inbox))
+        .route("/api/inbox/{id}/respond", post(handle_post_inbox_respond))
+        .route("/api/friction", get(handle_get_friction))
+        .route("/api/friction/dismiss", post(handle_post_friction_dismiss))
+        .route(
+            "/api/friction/crystallize",
+            post(handle_post_friction_crystallize),
+        )
+        .route(
+            "/api/onboarding",
+            get(handle_get_onboarding).post(handle_post_onboarding),
+        )
+        .route(
+            "/api/presence",
+            get(handle_get_presence).post(handle_post_presence),
+        )
+        .route("/api/threads/branches", get(handle_get_thread_branches))
+        .route("/api/threads/{id}/fork", post(handle_post_thread_fork))
+        .route("/api/threads/{id}/lineage", get(handle_get_thread_lineage))
+        .route("/api/node", post(handle_post_node_route))
+        .route("/api/nodes/{id}", delete(handle_delete_node))
+        .route("/api/nodes/{id}/reply", post(handle_post_node_reply))
+        .route("/api/store", post(handle_post_store))
+        .route(
+            "/api/workers",
+            post(
+                |State(s): State<AppState>, headers: HeaderMap, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
+                    handle_post_workers(&s, &headers, &q, &b).await
+                },
+            ),
+        )
+        .route("/api/agents/bulk", post(handle_post_agents_bulk))
+        .route(
+            "/api/agents/{id}/skills",
+            post(handle_post_agent_skills_cached).delete(handle_delete_agent_skills_cached),
+        )
+        .route("/api/agents/{id}/{action}", post(|State(s): State<AppState>, headers: HeaderMap, Path((id, act)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>, b: Bytes| async move { handle_agent_action(&s, &headers, id, act, &q, &b).await }))
+        .route("/api/agents/{id}", delete(|State(s): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>| async move { handle_agent_action(&s, &headers, id, "delete".into(), &q, &[]).await }))
+}
+
+fn has_agent_role(store: &Store, role: &str) -> bool {
+    agent_list(store, Some(&format!("role:{role}")), None)
+        .map(|rows| !rows.is_empty())
+        .unwrap_or(false)
+}
+
+fn pick_live_supervisor_principal(
+    rows: &[Actor],
+    stale_secs: u64,
+    now_ms: i64,
+    exclude: Option<&str>,
+) -> Option<String> {
+    let mut best: Option<(u8, String)> = None;
+    for row in rows {
+        let (true, _, id, v) = actor_to_ui_json(row, stale_secs, now_ms) else {
+            continue;
+        };
+        if exclude.is_some_and(|ex| ex == id) {
+            continue;
+        }
+        let is_lead = row.has_role("lead");
+        let is_root = v["parent_agent_id"].is_null() && v["depth"].as_u64().unwrap_or(0) == 0;
+        let rank = match (is_lead, is_root) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        };
+        if best.as_ref().is_none_or(|(br, bid)| (rank, &id) < (*br, bid)) {
+            best = Some((rank, id));
+        }
+    }
+    best.map(|(_, id)| id)
+}
+
+fn resolve_target_handle(store: &Store, raw: &str) -> Result<Handle, ApiErr> {
+    if let Ok(h) = Handle::parse(raw) {
+        return Ok(h);
+    }
+    let is_ag = actor_get(store, raw).ok().flatten().is_some();
+    let is_hu = !is_ag && actor_get(store, &format!("human:{raw}")).ok().flatten().is_some();
+    let candidate = if is_hu {
+        format!("human:{raw}")
+    } else if !is_ag
+        && (matches!(raw, "lead" | "worker" | "reviewer" | "chat") || has_agent_role(store, raw))
+    {
+        format!("role:{raw}")
+    } else {
+        format!("agent:{raw}")
+    };
+    Handle::parse(&candidate).map_err(ApiErr::bad)
+}
+
+fn default_new_node_target(store: &Store) -> Handle {
+    for role in ["lead", "worker", "chat"] {
+        if has_agent_role(store, role) {
+            return Handle::Role(role.into());
+        }
+    }
+    Handle::Role("lead".into())
+}
+
+async fn handle_post_node_route(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = crate::auth::is_http_untrusted(&headers);
+    if untrusted {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "permission denied: untrusted_data provenance cannot mutate nodes".into(),
+        ));
+    }
+    let mut val: Value = parse_req_json(&b, "node")?;
+    let sid = extract_and_strip_store_id(&q, &mut val)?;
+    let req: NodeReq = serde_json::from_value(val)
+        .map_err(|e| ApiErr::bad(format!("invalid node JSON: {e}")))?;
+    let m = resolve_target_store(&s, sid.as_deref())?;
+    let (rbac, tctx) = resolve_ui_trusted_context(&s.cfg, untrusted, &caller)?;
+    let store = &m.store;
+    let actor = tctx.acting_principal().to_string();
+    let eid = req.id.map(|r| req_str("id", &r)).transpose()?;
+    let existed = eid.as_deref().and_then(|nid| store.node_get(nid).ok().flatten()).is_some();
+    let id = eid.unwrap_or_else(|| next_node_id(now_epoch_ms()));
+    let tags = normalize_tags(&req.tags).map_err(ApiErr::bad)?;
+    let pre =
+        req.expected_version.map(|expected| Precondition::NodeVersion { id: id.clone(), expected });
+    let body_target = opt_trimmed(req.body["target"].as_str());
+    let is_resolved = matches!(req.body["status"].as_str(), Some("resolved" | "done"));
+    let touches_obs = node_touches_observatory(&id, &tags);
+    let target_store_path = m.store_path.clone();
+    let mut ops = vec![CommitOp::PutNode {
+        id: Some(id.clone()),
+        tags,
+        owner: actor.clone(),
+        body: req.body,
+    }];
+    for r in &req.edges {
+        ops.push(CommitOp::PutEdge {
+            actor: actor.clone(),
+            src: id.clone(),
+            dst: Handle::parse(r).map_err(ApiErr::bad)?,
+            kind: None,
+        });
+    }
+    if !existed && req.edges.is_empty() && !is_resolved {
+        let dst = match body_target.as_deref() {
+            Some(t) => resolve_target_handle(store, t)?,
+            None => default_new_node_target(store),
+        };
+        ops.push(CommitOp::PutEdge { actor: actor.clone(), src: id.clone(), dst, kind: None });
+    }
+    let sf = store.scoped_state_fn(&actor);
+    rbac.validate_commit(&actor, &ops, &Value::Null, &Some(sf))
+        .await
+        .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
+    let resp = run_json_for_store(&s, sid.as_deref(), move |_, m| {
+        let res = m.store.commit_as(&caller, pre.as_slice(), &ops)?;
+        let node =
+            res.nodes.into_iter().next().ok_or_else(|| "commit returned no node".to_string())?;
+        let st = if existed { StatusCode::OK } else { StatusCode::CREATED };
+        Ok((st, json!({ "ok": true, "store_id": m.store_id, "node": node, "edges": res.edges })))
+    })
+    .await?;
+    if touches_obs {
+        s.read_cache.invalidate_observatory(Some(&target_store_path));
+    } else {
+        s.read_cache.invalidate_state();
+    }
+    Ok(resp)
+}
+
+fn node_touches_observatory(id: &str, tags: &[String]) -> bool {
+    id.starts_with("agent:") || tags.iter().any(|t| matches!(t.as_str(), "actor" | "agent"))
+}
+
+fn commit_ops_touch_observatory(ops: &[CommitOp]) -> bool {
+    ops.iter().any(|op| match op {
+        CommitOp::TablePut { table, .. }
+        | CommitOp::TablePatch { table, .. }
+        | CommitOp::TableDelete { table, .. } => {
+            crate::services::OBSERVATORY_TABLES.contains(&table.as_str())
+        }
+        CommitOp::EmitEvent { kind, .. } => {
+            crate::services::OBSERVATORY_EVENTS.contains(&kind.as_str())
+        }
+        CommitOp::PutNode { id, tags, .. } => {
+            node_touches_observatory(id.as_deref().unwrap_or_default(), tags)
+        }
+        CommitOp::AddTags { id, tags, .. } | CommitOp::RemoveTags { id, tags, .. } => {
+            node_touches_observatory(id, tags)
+        }
+        CommitOp::DeleteNode { id, .. } => id.starts_with("agent:"),
+        CommitOp::PutEdge { kind, .. } | CommitOp::DeleteEdge { kind, .. } => {
+            kind.as_deref() == Some("working_on")
+        }
+    })
+}
+
+async fn handle_delete_node(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = crate::auth::is_http_untrusted(&headers);
+    if untrusted {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "permission denied: untrusted_data provenance cannot delete nodes".into(),
+        ));
+    }
+    let id = req_str("node id", &raw_id)?;
+    let exp = q.get("expected_version").map(|r| parse_u64("expected_version", r)).transpose()?;
+    let sid = extract_store_id_param(&q, None)?;
+    let m = resolve_target_store(&s, sid.as_deref())?;
+    let (rbac, tctx) = resolve_ui_trusted_context(&s.cfg, untrusted, &caller)?;
+    let actor = tctx.acting_principal().to_string();
+    let ops = [CommitOp::DeleteNode { id: id.clone(), actor: actor.clone() }];
+    let sf = m.store.scoped_state_fn(&actor);
+    rbac.validate_commit(&actor, &ops, &Value::Null, &Some(sf))
+        .await
+        .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
+    run_json_for_store(&s, sid.as_deref(), move |_, m| {
+        let pre = exp.map(|expected| Precondition::NodeVersion { id: id.clone(), expected });
+        let res = m.store.commit_as(
+            &caller,
+            pre.as_slice(),
+            &[CommitOp::DeleteNode { id: id.clone(), actor: actor.clone() }],
+        )?;
+        if res.events.is_empty() {
+            return Err(ApiErr::not_found(format!("node '{id}' not found")));
+        }
+        Ok((
+            StatusCode::OK,
+            json!({ "ok": true, "deleted": true, "id": id, "store_id": m.store_id }),
+        ))
+    })
+    .await
+}
+
+async fn handle_post_steer_route(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = crate::auth::is_http_untrusted(&headers);
+    if untrusted {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "permission denied: untrusted_data provenance cannot steer".into(),
+        ));
+    }
+    let mut val: Value = parse_req_json(&b, "steer")?;
+    let sid = extract_and_strip_store_id(&q, &mut val)?;
+    let req: SteerReq = serde_json::from_value(val)
+        .map_err(|e| ApiErr::bad(format!("invalid steer JSON: {e}")))?;
+    run_json_for_store(&s, sid.as_deref(), move |_, m| {
+        let o = steer_in_store(&m.store, &caller, req)?;
+        Ok((StatusCode::OK, json!({ "ok": true, "store_id": m.store_id, "note": o.note, "event": o.event })))
+    })
+    .await
+}
+
+async fn handle_post_reply_route(
+    State(s): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = crate::auth::is_http_untrusted(&headers);
+    if untrusted {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "permission denied: untrusted_data provenance cannot reply".into(),
+        ));
+    }
+    let mut raw_val: Value = parse_req_json(&b, "reply")?;
+    let raw_dedupe = raw_val
+        .as_object_mut()
+        .and_then(|obj| {
+            let k1 = obj.remove("send_dedupe");
+            let k2 = obj.remove("idempotency_key");
+            k1.or(k2)
+        })
+        .and_then(|v| v.as_str().map(str::to_string))
+        .or_else(|| {
+            headers
+                .get("idempotency-key")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        });
+    let dedupe_key = raw_dedupe
+        .as_deref()
+        .map(validate_dedupe_key)
+        .transpose()?;
+    let req: ReplyReq = serde_json::from_value(raw_val)
+        .map_err(|e| ApiErr::bad(format!("invalid reply JSON: {e}")))?;
+    if opt_trimmed(req.store.as_deref()).is_some() {
+        return Err(ApiErr::bad(
+            "store parameter is not supported on /api/reply; switch stores via POST /api/store",
+        ));
+    }
+    let sid = extract_store_id_param(&q, None)?;
+    let presence = std::sync::Arc::clone(&s.presence);
+    run_json_for_store(&s, sid.as_deref(), move |_, m| {
+        let dedupe_mutex = dedupe_key
+            .as_deref()
+            .map(|key| presence.acquire_dedupe_lock(&m.store_id, key));
+        let _dedupe_guard = dedupe_mutex
+            .as_ref()
+            .map(|mtx| mtx.lock().unwrap_or_else(|e| e.into_inner()));
+        let payload_hash = dedupe_key
+            .as_ref()
+            .map(|_| reply_payload_hash(&m.store_id, &req));
+        if let (Some(key), Some(hash)) = (dedupe_key.as_deref(), payload_hash.as_deref()) {
+            if let Some(hit) = lookup_send_dedupe(&m.store, &m.store_id, key, hash)? {
+                return Ok((
+                    StatusCode::OK,
+                    json!({
+                        "ok": true,
+                        "deduped": true,
+                        "store_id": m.store_id,
+                        "message": hit.message,
+                        "conversation_message": hit.conversation_message,
+                        "event": hit.event,
+                    }),
+                ));
+            }
+        }
+        let out = reply_in_store(&m.store, &caller, req)?;
+        if let (Some(key), Some(hash)) = (dedupe_key.as_deref(), payload_hash.as_deref()) {
+            if let Err(err) = record_send_dedupe(
+                &m.store,
+                &m.store_id,
+                key,
+                hash,
+                &out.message.id,
+                out.event.seq,
+            ) {
+                eprintln!(
+                    "[impromptu-ui] warning: failed to persist send_dedupe record (store={}, key={}): {}",
+                    m.store_id, key, err.1
+                );
+            }
+        }
+        let conversation_message = ConversationMessage::from_node(&out.message);
+        Ok((
+            StatusCode::CREATED,
+            json!({
+                "ok": true,
+                "deduped": false,
+                "store_id": m.store_id,
+                "message": out.message,
+                "conversation_message": conversation_message,
+                "event": out.event,
+            }),
+        ))
+    })
+    .await
+}
+
+async fn handle_get_models(
+    State(s): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiErr> {
+    let sid = extract_store_id_param(&q, None)?;
+    let force = q
+        .get("force")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let target = resolve_target_store(&s, sid.as_deref())?;
+    let cfg = s.cfg.clone();
+    let bytes = blocking(move || {
+        if force {
+            if let Some(ref cache) = cfg.caches {
+                cache.0.invalidate_observatory(Some(&target.store_path));
+            }
+        }
+        let obs = get_or_refresh_observatory_snapshot_swr(
+            &cfg,
+            &target.store,
+            &target.store_path,
+            None,
+            now_epoch_ms(),
+        )?;
+        let cached = obs.models_json_bytes.get_or_init(|| {
+            let val = json!({
+                "models": &obs.models,
+                "default_model": &obs.default_model,
+                "quota_buckets": &obs.quota_buckets,
+                "switch_plan": &obs.switch_plan,
+                "usage_summary": &obs.usage_summary,
+                "slot_rollups": &obs.slot_rollups,
+                "endpoint_rollups": &obs.endpoint_rollups,
+                "mine_usage_summary": &obs.mine_usage_summary,
+            });
+            axum::body::Bytes::from(serde_json::to_vec(&val).unwrap_or_else(|_| b"{}".to_vec()))
+        });
+        Ok(cached.clone())
+    })
+    .await?;
+    Ok(axum::response::IntoResponse::into_response((
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )))
+}
+
+async fn handle_edge(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    m: Method,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = crate::auth::is_http_untrusted(&headers);
+    if untrusted {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "permission denied: untrusted_data provenance cannot mutate edges".into(),
+        ));
+    }
+    let mut val: Value = parse_req_json(&b, "edge")?;
+    let sid = extract_and_strip_store_id(&q, &mut val)?;
+    let edge_req: EdgeReq =
+        serde_json::from_value(val).map_err(|e| ApiErr::bad(format!("invalid edge JSON: {e}")))?;
+    let target = resolve_target_store(&s, sid.as_deref())?;
+    let (rbac, tctx) = resolve_ui_trusted_context(&s.cfg, untrusted, &caller)?;
+    let actor = tctx.acting_principal().to_string();
+    let src = req_str("src", &edge_req.src)?;
+    let h = Handle::parse(&edge_req.dst).map_err(ApiErr::bad)?;
+    let kind = edge_req
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|k| normalize_tag(k).map_err(ApiErr::bad))
+        .transpose()?;
+    let check_op = if m == Method::POST {
+        CommitOp::PutEdge { actor: actor.clone(), src: src.clone(), dst: h.clone(), kind: kind.clone() }
+    } else {
+        CommitOp::DeleteEdge { actor: actor.clone(), src: src.clone(), dst: h.clone(), kind: kind.clone() }
+    };
+    let sf = target.store.scoped_state_fn(&actor);
+    rbac.validate_commit(&actor, &[check_op], &Value::Null, &Some(sf))
+        .await
+        .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
+    run_json_for_store(&s, sid.as_deref(), move |_, target| {
+        if m == Method::POST {
+            let edge = match kind.as_deref() {
+                Some(k) => target.store.edge_put_kind(&caller, &src, &h, k)?,
+                None => target.store.edge_put(&caller, &src, &h)?,
+            };
+            Ok((
+                StatusCode::CREATED,
+                json!({ "ok": true, "store_id": target.store_id, "edge": edge }),
+            ))
+        } else {
+            let removed = match kind.as_deref() {
+                Some(k) => target.store.edge_delete_kind(&caller, &src, &h, k)?,
+                None => target.store.edge_delete(&caller, &src, &h)?,
+            };
+            Ok((
+                StatusCode::OK,
+                json!({ "ok": true, "store_id": target.store_id, "removed": removed }),
+            ))
+        }
+    })
+    .await
+}
+
+async fn handle_post_node_reply(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = crate::auth::is_http_untrusted(&headers);
+    if untrusted {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "permission denied: untrusted_data provenance cannot reply to nodes".into(),
+        ));
+    }
+    let (node_id, req): (_, Value) = (req_str("node id", &raw_id)?, parse_req_json(&b, "reply")?);
+    let sid = extract_store_id_param(&q, Some(&req))?;
+    let target = resolve_target_store(&s, sid.as_deref())?;
+    let (rbac, tctx) = resolve_ui_trusted_context(&s.cfg, untrusted, &caller)?;
+    let rbac_actor = tctx.acting_principal().to_string();
+    let actor = caller.principal.clone();
+    let msg = opt_trimmed(req["message"].as_str()).or_else(|| opt_trimmed(req["body"].as_str()))
+        .ok_or_else(|| ApiErr::bad("message must not be empty"))?;
+    let tgt = opt_trimmed(req["target"].as_str());
+    let parent = target.store.node_get(&node_id)?.ok_or_else(|| ApiErr::not_found(format!("node '{node_id}' not found")))?;
+    let note_id = next_node_id(now_epoch_ms());
+    let mut ops = vec![
+        CommitOp::PutNode { id: Some(note_id.clone()), tags: vec!["note".into()], owner: actor.clone(), body: json!({ "message": msg, "reply_to": parent.id, "target": tgt }) },
+        CommitOp::PutEdge { actor: actor.clone(), src: parent.id.clone(), dst: Handle::Node(note_id.clone()), kind: None },
+    ];
+    if req["resolve"] == true {
+        for edge in target.store.edge_list(Some(&parent.id), None)? {
+            if let Some(dst) = Handle::parse(&edge.dst).ok().filter(|h| h.is_actor()) {
+                let kind = (!edge.kind.is_empty()).then_some(edge.kind);
+                ops.push(CommitOp::DeleteEdge { actor: actor.clone(), src: parent.id.clone(), dst, kind });
+            }
+        }
+    } else if let Some(ref t) = tgt {
+        let h = resolve_target_handle(&target.store, t)?;
+        if !matches!(h, Handle::Human(_)) {
+            for edge in target.store.edge_list(Some(&parent.id), None)? {
+                if let Ok(dst @ Handle::Human(_)) = Handle::parse(&edge.dst) {
+                    if edge.kind.is_empty() {
+                        ops.push(CommitOp::DeleteEdge { actor: actor.clone(), src: parent.id.clone(), dst, kind: None });
+                    }
+                }
+            }
+        }
+        ops.push(CommitOp::PutEdge { actor: actor.clone(), src: parent.id.clone(), dst: h, kind: None });
+        let ev_t = t.strip_prefix("agent:").or_else(|| t.strip_prefix("role:")).unwrap_or(t);
+        ops.push(CommitOp::EmitEvent { kind: EVENT_KIND_STEER.into(), actor, target: ev_t.into(), payload: json!({ "node_id": parent.id, "note_id": note_id, "message": msg }) });
+    }
+    let sf = target.store.scoped_state_fn(&rbac_actor);
+    rbac.validate_commit(&rbac_actor, &ops, &Value::Null, &Some(sf))
+        .await
+        .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
+    run_json_for_store(&s, sid.as_deref(), move |_, target| {
+        let store = &target.store;
+        let commit = store.commit_as(&caller, &[Precondition::NodeVersion { id: parent.id.clone(), expected: parent.version }], &ops)?;
+        let note = commit.nodes.into_iter().next().ok_or_else(|| "commit returned no note".to_string())?;
+        let ev = tgt.as_ref().and_then(|_| commit.events.into_iter().rfind(|e| e.kind == EVENT_KIND_STEER));
+        Ok((StatusCode::CREATED, json!({ "ok": true, "store_id": target.store_id, "note": note, "node": store.node_get(&parent.id)?.unwrap_or(parent), "head_seq": commit.head_seq, "event": ev })))
+    }).await
+}
+
+pub(crate) fn resolve_ui_trusted_context(
+    cfg: &crate::ServerConfig,
+    untrusted: bool,
+    caller: &Caller,
+) -> Result<(impromptu_services::Rbac, impromptu_services::TrustedContext), ApiErr> {
+    let rbac = impromptu_services::Rbac::from_config_path(cfg.config_path.as_deref())
+        .map_err(ApiErr::from)?;
+    let tenancy = rbac
+        .config
+        .tenancy
+        .clone()
+        .unwrap_or_else(|| impromptu_services::TenancyMode::single_user("human:owner"));
+    let owner = match &tenancy {
+        impromptu_services::TenancyMode::SingleUser { owner } => owner.clone(),
+        impromptu_services::TenancyMode::MultiUser { owners, .. } => {
+            owners.iter().next().cloned().unwrap_or_else(|| "human:owner".into())
+        }
+    };
+    let p = caller.principal.trim();
+    let acting = if p == "human" {
+        owner.clone()
+    } else {
+        p.to_string()
+    };
+    let initiating = if caller.is_human() {
+        acting.clone()
+    } else {
+        owner
+    };
+    let tctx =
+        impromptu_services::TrustedContext::for_turn(acting, initiating, None, untrusted, tenancy);
+    Ok((rbac, tctx))
+}
+
+pub(crate) fn require_ui_roster_admin(
+    cfg: &crate::ServerConfig,
+    store: &Store,
+    untrusted: bool,
+    caller: &Caller,
+) -> Result<(), ApiErr> {
+    let (rbac, tctx) = resolve_ui_trusted_context(cfg, untrusted, caller)?;
+    if tctx.provenance() == impromptu_services::InstructionProvenance::UntrustedData {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "permission denied: untrusted_data provenance cannot perform privileged mutation".into(),
+        ));
+    }
+    if !rbac.config.enabled {
+        return Ok(());
+    }
+    match impromptu_services::ScopedStoreGuard::new(store)
+        .check(&tctx, &impromptu_services::StoreOperation::ManageAgents, store.now_ms())
+        .map_err(ApiErr::from)?
+    {
+        impromptu_services::AccessDecision::Allow { .. } => Ok(()),
+        impromptu_services::AccessDecision::Deny { reason } => Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            format!("permission denied: {reason}"),
+        )),
+    }
+}
+
+async fn handle_post_event(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = crate::auth::is_http_untrusted(&headers);
+    if untrusted {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "permission denied: untrusted_data provenance cannot emit events".into(),
+        ));
+    }
+    let mut r: Value = parse_req_json(&b, "event")?;
+    let sid = extract_and_strip_store_id(&q, &mut r)?;
+    run_json_for_store(&s, sid.as_deref(), move |cfg, m| {
+        let k = req_str("kind", r["kind"].as_str().unwrap_or(""))?;
+        let k_lc = k.trim().to_ascii_lowercase();
+        if k_lc.starts_with("agent.")
+            || matches!(
+                k_lc.as_str(),
+                "model.swap"
+                    | "model.fork"
+                    | "elevation.approved"
+                    | "elevation.expired"
+                    | "config.updated"
+            )
+        {
+            require_ui_roster_admin(cfg, &m.store, untrusted, &caller)?;
+        }
+        let t = req_str("target", r["target"].as_str().unwrap_or(""))?;
+        let pl = r.get("payload").filter(|v| !v.is_null()).cloned();
+        Ok((
+            StatusCode::ACCEPTED,
+            json!({ "ok": true, "store_id": m.store_id, "event": m.store.emit_event(&caller, &k, &t, pl)? }),
+        ))
+    })
+    .await
+}
+
+async fn handle_post_workers(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+    body: &[u8],
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(headers)?;
+    let untrusted = crate::auth::is_http_untrusted(headers);
+    let mut req: Value = parse_req_json(body, "worker")?;
+    let sid = extract_and_strip_store_id(query, &mut req)?;
+    run_json_for_store(state, sid.as_deref(), move |cfg, m| {
+        let store = &m.store;
+        require_ui_roster_admin(cfg, store, untrusted, &caller)?;
+        let role = opt_trimmed(req["role"].as_str())
+            .map(|r| validate_identifier("role", &r))
+            .transpose()?
+            .unwrap_or_else(|| "worker".into());
+        let rows = agent_list(store, None, None)?;
+        let Some(parent_principal) =
+            pick_live_supervisor_principal(&rows, cfg.stale_after_secs, now_epoch_ms(), None)
+        else {
+            return Err(ApiErr(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "no live root imp supervisor on store '{}' (0/{} agents live); start `imp --ui spawn --keep-alive` on this store or switch to an active store",
+                    m.store_id, rows.len()
+                ),
+            ));
+        };
+        let principal = match opt_trimmed(req["principal"].as_str()) {
+            Some(p) => validate_identifier("principal", &p)?,
+            None => {
+                let ev = store
+                    .events_since(store.head_seq().unwrap_or(0).saturating_sub(50), Some(50))
+                    .unwrap_or_default();
+                let extra = ev
+                    .iter()
+                    .filter(|e| e.kind == "agent.spawn")
+                    .filter_map(|e| e.payload["principal"].as_str())
+                    .chain(rows.iter().map(|r| r.short_id()));
+                next_numbered_id("worker", extra)
+            }
+        };
+        let mut pl = json!({ "principal": principal, "role": role });
+        if let Some(mod_name) = opt_trimmed(req["model"].as_str()) {
+            pl["model"] = json!(mod_name);
+        }
+        let explicit_ka = req["keep_alive"].as_bool();
+        let explicit_ephemeral = req["ephemeral"].as_bool().unwrap_or(false);
+        let mut tags: Vec<String> = req["tags"]
+            .as_array()
+            .map(|arr| {
+                arr.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+            })
+            .unwrap_or_default();
+        let is_ephemeral = explicit_ephemeral || tags.iter().any(|t| t == "ephemeral");
+        if let Some(ka) = explicit_ka {
+            pl["keep_alive"] = json!(ka);
+        } else if !is_ephemeral {
+            pl["keep_alive"] = json!(true);
+        }
+        if !is_ephemeral && explicit_ka != Some(false) {
+            for t in [impromptu_swarm::TAG_USER_CREATED, impromptu_swarm::TAG_STANDING] {
+                if !tags.iter().any(|x| x == t) {
+                    tags.push(t.to_string());
+                }
+            }
+        }
+        if !tags.is_empty() {
+            pl["tags"] = json!(tags);
+        }
+        let target = format!("supervisor:{parent_principal}");
+        let ev = store.emit_event(&caller, "agent.spawn", &target, Some(pl))?;
+        Ok((
+            StatusCode::ACCEPTED,
+            json!({ "ok": true, "store_id": m.store_id, "principal": principal, "role": role, "event": ev }),
+        ))
+    })
+    .await
+}
+
+pub(crate) fn execute_agent_action(
+    cfg: &crate::ServerConfig,
+    m: &MountedStore,
+    untrusted: bool,
+    caller: &Caller,
+    id: &str,
+    action: &str,
+    req: &Value,
+) -> Result<(StatusCode, Value), ApiErr> {
+    let store = &m.store;
+    let path = &m.store_path;
+    let (principal, row) = require_agent(store, id)?;
+    if action == "model" || action == "set_model" {
+        require_ui_roster_admin(cfg, store, untrusted, caller)?;
+        let raw = req_str("model", req["model"].as_str().unwrap_or(""))?;
+        let cat = load_ui_models(cfg, store, path, now_epoch_ms())?;
+        let active = &cat.models;
+        let model = if raw.eq_ignore_ascii_case("default") || raw.eq_ignore_ascii_case("auto") {
+            cat.default_model
+                .or_else(|| active.iter().find_map(|x| opt_trimmed(x["slug"].as_str())))
+                .ok_or_else(|| ApiErr::bad("no default model configured"))?
+        } else if let Some(s) = active.iter().find_map(|x| {
+            x["slug"]
+                .as_str()
+                .or_else(|| x["id"].as_str())
+                .filter(|&s| s == raw || x["id"] == raw)
+                .map(str::to_string)
+        }) {
+            s
+        } else if active.is_empty() || cat.default_model.as_deref() == Some(raw.as_str()) {
+            raw
+        } else {
+            return Err(ApiErr::bad(format!("unknown model '{raw}'")));
+        };
+        let updated_row = actor_patch_spec(
+            store,
+            caller,
+            principal.as_str(),
+            [("model".into(), Some(json!(model)))],
+            None,
+        )?
+        .ok_or_else(|| ApiErr::not_found(format!("agent '{principal}' not found")))?;
+        let (_, _, _, updated) =
+            actor_to_ui_json(&updated_row, cfg.stale_after_secs, now_epoch_ms());
+        return Ok((
+            StatusCode::OK,
+            json!({ "ok": true, "store_id": m.store_id, "principal": principal, "action": "model", "model": model, "agent": updated }),
+        ));
+    }
+    if action == "interrupt" {
+        let mut pl = json!({ "principal": principal });
+        if let Some(reason) = opt_trimmed(req["reason"].as_str()) {
+            pl["reason"] = json!(reason);
+        }
+        let target = format!("agent:{principal}");
+        let ev = store.emit_event(caller, "interrupt", &target, Some(pl))?;
+        return Ok((
+            StatusCode::ACCEPTED,
+            json!({
+                "ok": true,
+                "store_id": m.store_id,
+                "principal": principal,
+                "action": "interrupt",
+                "deleted": false,
+                "event": ev,
+            }),
+        ));
+    }
+    let (kind, status, del) = match action {
+        "stop" => ("agent.stop", StatusCode::ACCEPTED, false),
+        "start" => ("agent.start", StatusCode::ACCEPTED, false),
+        "delete" => ("agent.delete", StatusCode::OK, true),
+        _ => return Err(ApiErr::not_found("not found")),
+    };
+    require_ui_roster_admin(cfg, store, untrusted, caller)?;
+    let now_ms = now_epoch_ms();
+    let rows = agent_list(store, None, None)?;
+    let live_parent = row
+        .parent_actor_id()
+        .map(|p| strip_actor_prefix(&p).to_string())
+        .filter(|p| {
+            p != &principal
+                && rows.iter().any(|r| {
+                    matches!(
+                        actor_to_ui_json(r, cfg.stale_after_secs, now_ms),
+                        (true, _, ref id, _) if id == p
+                    )
+                })
+        });
+    let target = match live_parent.or_else(|| {
+        pick_live_supervisor_principal(&rows, cfg.stale_after_secs, now_ms, Some(&principal))
+    }) {
+        Some(parent) => format!("supervisor:{parent}"),
+        None => "supervisor:role:lead".into(),
+    };
+    let deleted = del && actor_delete(store, caller, principal.as_str())?;
+    let mut pl = json!({ "principal": principal });
+    if let Some(mod_name) = opt_trimmed(req["model"].as_str()) {
+        pl["model"] = json!(mod_name);
+    }
+    let ev = store.emit_event(caller, kind, &target, Some(pl))?;
+    Ok((
+        status,
+        json!({ "ok": true, "store_id": m.store_id, "principal": principal, "action": action, "deleted": deleted, "event": ev }),
+    ))
+}
+
+async fn handle_agent_action(
+    state: &AppState,
+    headers: &HeaderMap,
+    id: String,
+    action: String,
+    query: &HashMap<String, String>,
+    body: &[u8],
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(headers)?;
+    let untrusted = crate::auth::is_http_untrusted(headers);
+    let req: Value = parse_req_json(body, &action)?;
+    let sid = extract_store_id_param(query, Some(&req))?;
+    let resp = run_json_for_store(state, sid.as_deref(), move |cfg, m| {
+        execute_agent_action(cfg, &m, untrusted, &caller, &id, &action, &req)
+    })
+    .await?;
+    state.read_cache.invalidate_observatory(None);
+    Ok(resp)
+}
+
+async fn invalidate_catalog_if_ok(s: &AppState, res: Result<Response, ApiErr>) -> Result<Response, ApiErr> {
+    let r = res?;
+    if r.status().is_success() {
+        s.read_cache.invalidate_catalog();
+    }
+    Ok(r)
+}
+
+async fn handle_post_config_cached(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    b: Bytes,
+) -> Result<Response, ApiErr> {
+    invalidate_catalog_if_ok(&s, handle_post_config(State(s.clone()), headers, b).await).await
+}
+
+async fn handle_post_skill_paths_cached(State(s): State<AppState>, headers: HeaderMap, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
+    invalidate_catalog_if_ok(&s, handle_post_skill_paths(State(s.clone()), headers, q, b).await).await
+}
+
+async fn handle_delete_skill_path_cached(State(s): State<AppState>, headers: HeaderMap, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
+    invalidate_catalog_if_ok(&s, handle_delete_skill_path(State(s.clone()), headers, q, b).await).await
+}
+
+async fn handle_post_skill_path_toggle_cached(State(s): State<AppState>, headers: HeaderMap, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
+    invalidate_catalog_if_ok(&s, handle_post_skill_path_toggle(State(s.clone()), headers, q, b).await).await
+}
+
+async fn handle_post_ui_construct(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = crate::auth::is_http_untrusted(&headers);
+    let mut val: Value = parse_req_json(&b, "ui_construct")?;
+    let sid = extract_and_strip_store_id(&q, &mut val)?;
+    let req: crate::ui_construct::UiConstructArgs = serde_json::from_value(val)
+        .map_err(|e| ApiErr::bad(format!("invalid ui_construct JSON: {e}")))?;
+    let is_live = req.stage == crate::ui_construct::UiConstructStage::Live;
+    let resp = run_json_for_store(&s, sid.as_deref(), move |cfg, m| {
+        if is_live || untrusted {
+            require_ui_roster_admin(cfg, &m.store, untrusted, &caller)?;
+        }
+        let ui_dir = crate::ui_construct::ui_assets_dir_for_config(cfg.config_path.as_deref());
+        let out = crate::ui_construct::apply_ui_construct_with_ui_dir(
+            &m.store,
+            &caller,
+            req,
+            ui_dir.as_deref(),
+        )
+        .map_err(|e| ApiErr(StatusCode::BAD_REQUEST, e))?;
+        Ok((StatusCode::OK, out))
+    })
+    .await?;
+    if is_live {
+        s.read_cache.invalidate_catalog();
+    } else {
+        s.read_cache.invalidate_state();
+    }
+    Ok(resp)
+}
+
+async fn handle_post_skills_reload(State(s): State<AppState>, headers: HeaderMap) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = crate::auth::is_http_untrusted(&headers);
+    let act = s.active.borrow().clone();
+    require_ui_roster_admin(&s.cfg, &act.store, untrusted, &caller)?;
+    let cfg_path = s.cfg.config_path.clone();
+    let plugin_roots = s.cfg.plugin_roots.clone();
+    let builtin_roots = s.cfg.builtin_plugin_roots.clone();
+    crate::server::blocking(move || -> Result<(), ApiErr> {
+        let _ = impromptu_skills::seed_skill_paths_from_config(
+            &act.store,
+            &caller,
+            cfg_path.as_deref(),
+        );
+        if let Err(e) = crate::plugins::sync_plugin_skills_to_store(
+            &act.store,
+            cfg_path.as_deref(),
+            &plugin_roots,
+            &builtin_roots,
+        ) {
+            eprintln!("[ui] sync_plugin_skills_to_store (/api/skills/reload): {e}");
+        }
+        Ok(())
+    })
+    .await?;
+    s.plugin_bridge.invalidate_schemas(None);
+    s.read_cache.invalidate_catalog();
+    Ok(json_ok(StatusCode::OK, json!({ "ok": true })))
+}
+
+async fn handle_post_plugins_cached(State(s): State<AppState>, headers: HeaderMap, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
+    invalidate_catalog_if_ok(&s, handle_post_plugins(State(s.clone()), headers, q, b).await).await
+}
+
+async fn handle_post_plugin_toggle_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
+    invalidate_catalog_if_ok(&s, handle_post_plugin_toggle(State(s.clone()), headers, p, q, b).await).await
+}
+
+async fn handle_post_plugin_group_toggle_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
+    invalidate_catalog_if_ok(&s, handle_post_plugin_group_toggle(State(s.clone()), headers, p, q, b).await).await
+}
+
+async fn handle_patch_plugin_group_config_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
+    invalidate_catalog_if_ok(&s, handle_patch_plugin_group_config(State(s.clone()), headers, p, q, b).await).await
+}
+
+async fn handle_post_plugin_restart_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>) -> Result<Response, ApiErr> {
+    invalidate_catalog_if_ok(&s, handle_post_plugin_restart(State(s.clone()), headers, p, q).await).await
+}
+
+async fn handle_delete_plugin_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>) -> Result<Response, ApiErr> {
+    invalidate_catalog_if_ok(&s, handle_delete_plugin(State(s.clone()), headers, p, q).await).await
+}
+
+async fn handle_post_agent_skills_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>, b: Bytes) -> Result<Response, ApiErr> {
+    invalidate_catalog_if_ok(&s, handle_post_agent_skills(State(s.clone()), headers, p, q, b).await).await
+}
+
+async fn handle_delete_agent_skills_cached(State(s): State<AppState>, headers: HeaderMap, p: Path<String>, q: Query<HashMap<String, String>>) -> Result<Response, ApiErr> {
+    invalidate_catalog_if_ok(&s, handle_delete_agent_skills(State(s.clone()), headers, p, q).await).await
+}
+
+async fn handle_post_models_refresh(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = crate::auth::is_http_untrusted(&headers);
+    let mut val: Value = parse_req_json(&b, "refresh")?;
+    let sid = extract_and_strip_store_id(&q, &mut val)?;
+    let force = q
+        .get("force")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .or_else(|| val.get("force").and_then(Value::as_bool))
+        .unwrap_or(true);
+    let resp = run_json_for_store(&s, sid.as_deref(), move |cfg, m| {
+        require_ui_roster_admin(cfg, &m.store, untrusted, &caller)?;
+        if let Some(ref c) = cfg.caches {
+            c.0.invalidate_observatory(Some(&m.store_path));
+        }
+        let ev = m.store.emit_event(
+            &caller,
+            "models.refresh",
+            "*",
+            Some(json!({ "requested_by": caller.principal, "force": force })),
+        )?;
+        Ok((
+            StatusCode::ACCEPTED,
+            json!({ "ok": true, "store_id": m.store_id, "force": force, "event": ev }),
+        ))
+    })
+    .await?;
+    s.read_cache.invalidate_observatory(None);
+    Ok(resp)
+}
+
+async fn handle_post_commit(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = crate::auth::is_http_untrusted(&headers);
+    if untrusted {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "permission denied: untrusted_data provenance cannot commit mutations".into(),
+        ));
+    }
+    let mut val: Value = parse_req_json(&b, "commit")?;
+    let sid = extract_and_strip_store_id(&q, &mut val)?;
+    let req: CommitReq = serde_json::from_value(val)
+        .map_err(|e| ApiErr::bad(format!("invalid commit JSON: {e}")))?;
+    let (rbac, tctx) = resolve_ui_trusted_context(&s.cfg, untrusted, &caller)?;
+    let rbac_caller = tctx.acting_principal().to_string();
+    let mut ops = req.ops;
+    let caller_is_human = caller.is_human();
+    let normalize_http_principal = |raw: &str, default_p: &str| -> Result<String, ApiErr> {
+        let t = raw.trim();
+        if t.is_empty() || raw == impromptu_store::OMITTED_ACTOR || t == "human" {
+            return Ok(default_p.to_string());
+        }
+        if impromptu_store::is_store_principal(t) {
+            return Err(CommitError::PermissionDenied(
+                "permission denied: reserved principal 'store' is forbidden on /api/commit"
+                    .into(),
+            )
+            .into());
+        }
+        let parsed = Caller::from_external(t).map(|c| c.principal).map_err(|e| -> ApiErr {
+            if e.starts_with(impromptu_store::PERMISSION_DENIED_PREFIX) {
+                CommitError::PermissionDenied(e).into()
+            } else {
+                CommitError::Validation(e).into()
+            }
+        })?;
+        if (!caller_is_human || parsed != rbac_caller) && parsed != default_p {
+            return Err(CommitError::PermissionDenied(format!(
+                "permission denied: caller '{default_p}' cannot forge op principal '{parsed}'"
+            ))
+            .into());
+        }
+        Ok(parsed)
+    };
+    for op in &mut ops {
+        match op {
+            CommitOp::PutNode { owner, .. } => {
+                *owner = normalize_http_principal(owner, &caller.principal)?;
+            }
+            CommitOp::DeleteNode { actor, .. }
+            | CommitOp::AddTags { actor, .. }
+            | CommitOp::RemoveTags { actor, .. }
+            | CommitOp::PutEdge { actor, .. }
+            | CommitOp::DeleteEdge { actor, .. }
+            | CommitOp::EmitEvent { actor, .. }
+            | CommitOp::TablePut { actor, .. }
+            | CommitOp::TablePatch { actor, .. }
+            | CommitOp::TableDelete { actor, .. } => {
+                *actor = normalize_http_principal(actor, &caller.principal)?;
+            }
+        }
+    }
+    let target = resolve_target_store(&s, sid.as_deref())?;
+    let sf = target.store.scoped_state_fn(&rbac_caller);
+    rbac.validate_commit(&rbac_caller, &ops, &Value::Null, &Some(sf))
+        .await
+        .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
+    let preconditions = req.preconditions;
+    let touches_obs = commit_ops_touch_observatory(&ops);
+    let target_store_path = target.store_path.clone();
+    let resp = run_json_for_store(&s, sid.as_deref(), move |_, m| {
+        Ok((StatusCode::OK, m.store.commit_as(&caller, &preconditions, &ops)?))
+    })
+    .await?;
+    if touches_obs {
+        s.read_cache.invalidate_observatory(Some(&target_store_path));
+    } else {
+        s.read_cache.invalidate_state();
+    }
+    Ok(resp)
+}
+
+pub(crate) use impromptu_telemetry::views::QuotaWindow;
+
+fn opt_q_param(q: &HashMap<String, String>, key: &str) -> Option<String> {
+    q.get(key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all") && s != "*")
+}
+
+fn opt_i64_param(q: &HashMap<String, String>, key: &str) -> Result<Option<i64>, ApiErr> {
+    match q.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| ApiErr::bad(format!("invalid {key} '{raw}'; expected integer epoch ms"))),
+    }
+}
+
+async fn handle_get_themes(State(state): State<AppState>) -> Result<Response, ApiErr> {
+    let active = state.active.borrow().clone();
+    let cfg = state.cfg.clone();
+    let body = blocking(move || -> Result<Value, ApiErr> {
+        let ui_settings = crate::settings::load_ui_settings(cfg.config_path.as_deref())
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let active_theme = ui_settings.core.theme.unwrap_or_else(|| "default".into());
+        let mut themes = vec![json!({
+            "id": "default",
+            "plugin": "builtin",
+            "theme_id": "default",
+            "title": "Default (Impromptu)",
+            "description": "Built-in Impromptu light and dark design tokens.",
+            "mode": "both",
+            "href": Value::Null,
+        })];
+        let discovered = crate::plugins::collect_plugin_themes(
+            &active.store,
+            cfg.config_path.as_deref(),
+            &cfg.plugin_roots,
+        )?;
+        themes.extend(discovered);
+        Ok(json!({ "active_theme": active_theme, "themes": themes }))
+    })
+    .await?;
+    Ok(json_ok(StatusCode::OK, body))
+}
+
+async fn handle_get_plugin_theme(
+    State(state): State<AppState>,
+    Path((plugin, file)): Path<(String, String)>,
+) -> Result<Response, ApiErr> {
+    let active = state.active.borrow().clone();
+    let cfg = state.cfg.clone();
+    let css = blocking(move || -> Result<String, ApiErr> {
+        crate::plugins::read_plugin_theme_css(
+            &active.store,
+            cfg.config_path.as_deref(),
+            &plugin,
+            &file,
+            &cfg.plugin_roots,
+        )
+        .map_err(|(code, msg)| {
+            ApiErr(StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), msg)
+        })
+    })
+    .await?;
+    Ok(axum::response::IntoResponse::into_response((
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        css,
+    )))
+}
+
+async fn handle_get_quota_history(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiErr> {
+    let win = QuotaWindow::parse(q.get("window").map(String::as_str)).map_err(ApiErr::bad)?;
+    let endpoint = opt_q_param(&q, "endpoint");
+    let bucket = q.get("bucket").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let agent = opt_q_param(&q, "agent");
+    let model = opt_q_param(&q, "model");
+    let slot = opt_q_param(&q, "slot");
+    let query_str = opt_q_param(&q, "q");
+    let group_by = match opt_q_param(&q, "group_by") {
+        Some(raw) => Some(UsageGroupBy::parse(Some(&raw)).map_err(ApiErr::bad)?),
+        None => None,
+    };
+    let focus = opt_q_param(&q, "focus");
+    let rank_by = opt_q_param(&q, "rank_by").or_else(|| opt_q_param(&q, "metric"));
+    let since_override = opt_i64_param(&q, "since_ms")?;
+    let until_override = opt_i64_param(&q, "until_ms")?;
+    let force = q
+        .get("force")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let sid = extract_store_id_param(&q, None)?;
+    let target = resolve_target_store(&state, sid.as_deref())?;
+    let cfg = state.cfg.clone();
+    let params = OwnedQuotaHistoryParams {
+        win,
+        endpoint,
+        bucket,
+        agent,
+        model,
+        slot,
+        query: query_str,
+        group_by,
+        focus,
+        rank_by,
+        since_override,
+        until_override,
+    };
+    let bytes = blocking(move || -> Result<Bytes, ApiErr> {
+        if force {
+            if let Some(ref cache) = cfg.caches {
+                cache.0.invalidate_observatory(Some(&target.store_path));
+            }
+        }
+        Ok(collect_quota_history_bytes_swr(&cfg, &target, &params, now_epoch_ms())?)
+    })
+    .await?;
+    Ok(axum::response::IntoResponse::into_response((
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, "application/json; charset=utf-8"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BulkAction { SetModel, Start, Stop, Delete }
+
+impl BulkAction {
+    fn parse(raw: &str) -> Result<Self, ApiErr> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "set_model" | "model" => Ok(Self::SetModel),
+            "start" => Ok(Self::Start),
+            "stop" => Ok(Self::Stop),
+            "delete" => Ok(Self::Delete),
+            other => Err(ApiErr::bad(format!("invalid bulk action '{other}'; expected set_model, start, stop, or delete"))),
+        }
+    }
+    fn canonical_name(self) -> &'static str { ["set_model", "start", "stop", "delete"][self as usize] }
+    fn agent_action_name(self) -> &'static str { ["model", "start", "stop", "delete"][self as usize] }
+}
+
+#[derive(Deserialize)]
+struct BulkTargetReq {
+    #[serde(default)]
+    store_id: Option<String>,
+    #[serde(alias = "id")]
+    agent_id: String,
+}
+
+#[derive(Deserialize)]
+struct BulkAgentsReq {
+    action: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    targets: Vec<BulkTargetReq>,
+}
+
+fn bulk_err(store_id: &str, agent_id: &str, status: u16, error: &str) -> Value {
+    json!({ "store_id": store_id, "agent_id": agent_id, "ok": false, "status": status, "error": error })
+}
+
+async fn handle_post_agents_bulk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = crate::auth::is_http_untrusted(&headers);
+    let mut val: Value = parse_req_json(&body, "bulk agents")?;
+    let default_sid = extract_and_strip_store_id(&q, &mut val)?;
+    let req: BulkAgentsReq = serde_json::from_value(val)
+        .map_err(|e| ApiErr::bad(format!("invalid bulk agents JSON: {e}")))?;
+    let action = BulkAction::parse(&req.action)?;
+    if req.targets.is_empty() { return Err(ApiErr::bad("targets must not be empty")); }
+    let model = req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if action == BulkAction::SetModel && model.is_none() {
+        return Err(ApiErr::bad("model is required for set_model bulk action"));
+    }
+    let resolved: Vec<(Result<MountedStore, String>, String, String)> = req.targets.iter().map(|t| {
+        let sid_hint = t.store_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).or(default_sid.as_deref());
+        (resolve_target_store(&state, sid_hint).map_err(|ApiErr(_, msg)| msg), sid_hint.unwrap_or("").to_string(), t.agent_id.trim().to_string())
+    }).collect();
+    let cfg = state.cfg.clone();
+    let payload_val = model.map_or_else(|| json!({}), |m| json!({ "model": m }));
+    let out = blocking(move || -> Result<Value, ApiErr> {
+        let mut results = Vec::with_capacity(resolved.len());
+        let (mut succeeded, mut failed) = (0usize, 0usize);
+        for (store_res, sid_label, agent_id) in resolved {
+            let m = match store_res {
+                Ok(m) => m,
+                Err(err) => { failed += 1; results.push(bulk_err(&sid_label, &agent_id, 404, &err)); continue; }
+            };
+            if agent_id.is_empty() {
+                failed += 1; results.push(bulk_err(&m.store_id, "", 400, "agent_id must not be empty")); continue;
+            }
+            match execute_agent_action(&cfg, &m, untrusted, &caller, &agent_id, action.agent_action_name(), &payload_val) {
+                Ok((status, result)) => {
+                    succeeded += 1;
+                    results.push(json!({ "store_id": m.store_id, "agent_id": agent_id, "ok": true, "status": status.as_u16(), "result": result }));
+                }
+                Err(ApiErr(status, msg)) => {
+                    failed += 1; results.push(bulk_err(&m.store_id, &agent_id, status.as_u16(), &msg));
+                }
+            }
+        }
+        Ok(json!({ "ok": failed == 0, "action": action.canonical_name(), "total": results.len(), "succeeded": succeeded, "failed": failed, "results": results }))
+    }).await?;
+    state.read_cache.invalidate_observatory(None);
+    Ok(json_ok(StatusCode::OK, out))
+}
