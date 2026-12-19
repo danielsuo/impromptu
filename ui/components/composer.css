@@ -1,0 +1,363 @@
+/* <imp-composer> — Calm multi-line authoring control with chips & Top-Layer combobox (ui/SPEC.md §7.3 #64). */
+@layer components {
+  @scope (imp-composer) {
+    :scope {
+      display: block;
+      min-inline-size: 0;
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    .imp-composer-box {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-2);
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-lg);
+      background-color: var(--imp-surface-1);
+    }
+
+    .imp-composer-box:focus-within {
+      border-color: var(--imp-accent);
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 1px;
+    }
+
+    :scope[data-drop-active] .imp-composer-box {
+      border-style: dashed;
+      border-color: var(--imp-accent);
+      background-color: var(--imp-accent-soft);
+    }
+
+    :scope[disabled] .imp-composer-box {
+      opacity: 0.48;
+      cursor: not-allowed;
+    }
+
+    .imp-composer-target[hidden],
+    .imp-composer-icon-btn[hidden],
+    .imp-composer-chips[hidden],
+    .imp-composer-notice[hidden],
+    .imp-composer-popup[hidden] {
+      display: none;
+    }
+
+    .imp-composer-target {
+      display: inline-flex;
+      align-items: center;
+      align-self: flex-start;
+      gap: var(--imp-space-1);
+      max-inline-size: 100%;
+      padding-block: var(--imp-space-0h);
+      padding-inline-start: var(--imp-space-2);
+      padding-inline-end: var(--imp-space-1);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+    }
+
+    .imp-composer-target-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .imp-composer-input {
+      display: block;
+      inline-size: 100%;
+      min-inline-size: 0;
+      min-block-size: calc(var(--imp-fs-base) * var(--imp-lh-prose) * 2);
+      max-block-size: 12.5rem;
+      margin: 0;
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-0h);
+      border: 0;
+      background: transparent;
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-base);
+      line-height: var(--imp-lh-prose);
+      resize: none;
+      overflow-y: hidden;
+      outline: none;
+    }
+
+    .imp-composer-input::placeholder {
+      color: var(--imp-fg-muted);
+      opacity: 1;
+    }
+
+    .imp-composer-input:disabled {
+      cursor: not-allowed;
+    }
+
+    .imp-composer-chips {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-2);
+    }
+
+    .imp-composer-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      max-inline-size: 100%;
+      min-block-size: var(--imp-control-xs);
+      padding-block: var(--imp-space-0h);
+      padding-inline-start: var(--imp-space-2);
+      padding-inline-end: var(--imp-space-1);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-md);
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-control);
+    }
+
+    .imp-composer-chip-name {
+      max-inline-size: 14rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: var(--imp-fw-medium);
+    }
+
+    .imp-composer-chip-size {
+      flex: none;
+      color: var(--imp-fg-muted);
+      font-variant-numeric: tabular-nums lining-nums;
+      white-space: nowrap;
+    }
+
+    .imp-composer-notice {
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+      border-radius: var(--imp-radius-sm);
+      background-color: var(--imp-danger-soft);
+      color: var(--imp-on-danger-soft);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-prose);
+    }
+
+    .imp-composer-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--imp-space-2);
+    }
+
+    .imp-composer-icon-btn,
+    .imp-composer-chip-rm,
+    .imp-composer-send {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+      padding: 0;
+      border: var(--imp-border-width) solid transparent;
+      border-radius: var(--imp-radius-full);
+      background: transparent;
+      color: var(--imp-fg-muted);
+      cursor: pointer;
+      touch-action: manipulation;
+      transition-property: transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-composer-chip-rm {
+      inline-size: var(--imp-control-xs);
+      block-size: var(--imp-control-xs);
+    }
+
+    .imp-composer-icon-btn,
+    .imp-composer-send {
+      inline-size: var(--imp-control-sm);
+      block-size: var(--imp-control-sm);
+    }
+
+    .imp-composer-target .imp-composer-icon-btn {
+      inline-size: var(--imp-control-xs);
+      block-size: var(--imp-control-xs);
+    }
+
+    .imp-composer-send {
+      border-color: var(--imp-border-strong);
+      background-color: var(--imp-surface-2);
+    }
+
+    .imp-composer-send[data-ready] {
+      border-color: var(--imp-accent);
+      background-color: var(--imp-accent);
+      color: var(--imp-accent-fg);
+    }
+
+    .imp-composer-send:disabled,
+    .imp-composer-icon-btn:disabled {
+      cursor: not-allowed;
+      opacity: 0.48;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-composer-icon-btn:hover:not(:disabled),
+      .imp-composer-chip-rm:hover {
+        background-color: var(--imp-surface-3);
+        color: var(--imp-fg);
+      }
+
+      .imp-composer-send[data-ready]:hover:not(:disabled) {
+        background-color: var(--imp-accent-hover);
+        border-color: var(--imp-accent-hover);
+      }
+    }
+
+    .imp-composer-icon-btn[data-pressed],
+    .imp-composer-send[data-pressed] {
+      transform: scale(var(--imp-scale-press));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-composer-icon-btn:focus-visible,
+    .imp-composer-chip-rm:focus-visible,
+    .imp-composer-send:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    /* Top-Layer anchored @ / / suggestion combobox popup. */
+    .imp-composer-popup {
+      position: fixed;
+      inset: auto;
+      margin: 0;
+      padding: var(--imp-space-1);
+      max-block-size: min(16rem, 45dvh);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-lg);
+      background-color: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      box-shadow: var(--imp-shadow-2);
+      z-index: var(--imp-z-float);
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-composer-popup[data-state='closed'],
+    .imp-composer-popup[data-state='exiting'] {
+      opacity: 0;
+      transform: scale(var(--imp-scale-overlay-enter));
+      pointer-events: none;
+      transition-duration: var(--imp-duration-exit);
+      transition-timing-function: var(--imp-ease-exit);
+    }
+
+    .imp-composer-opt {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--imp-space-2);
+      min-block-size: var(--imp-control-sm);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      border-radius: var(--imp-radius-md);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-control);
+      cursor: pointer;
+    }
+
+    .imp-composer-opt[data-active] {
+      background-color: var(--imp-accent-soft);
+      color: var(--imp-on-accent-soft);
+    }
+
+    .imp-composer-opt-label {
+      font-weight: var(--imp-fw-medium);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .imp-composer-opt-desc {
+      flex: 0 1 auto;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .imp-composer-opt[data-active] .imp-composer-opt-desc {
+      color: var(--imp-on-accent-soft);
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-composer-icon-btn,
+      .imp-composer-chip-rm,
+      .imp-composer-send,
+      .imp-composer-target .imp-composer-icon-btn {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+
+      .imp-composer-opt {
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope :is(.imp-composer-box, .imp-composer-icon-btn, .imp-composer-chip-rm, .imp-composer-send, .imp-composer-popup) {
+        transition-duration: 0ms;
+        transform: none;
+      }
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope :is(.imp-composer-box, .imp-composer-icon-btn, .imp-composer-chip-rm, .imp-composer-send, .imp-composer-popup) {
+      transition-duration: 0ms;
+      transform: none;
+    }
+
+    @media (forced-colors: active) {
+      .imp-composer-box,
+      .imp-composer-popup,
+      .imp-composer-chip,
+      .imp-composer-target {
+        background-color: Canvas;
+        color: CanvasText;
+        border-color: ButtonBorder;
+      }
+
+      .imp-composer-send[data-ready],
+      .imp-composer-opt[data-active] {
+        background-color: Highlight;
+        color: HighlightText;
+        border-color: Highlight;
+      }
+
+      .imp-composer-opt[data-active] .imp-composer-opt-desc {
+        color: HighlightText;
+      }
+
+      .imp-composer-box:focus-within,
+      .imp-composer-icon-btn:focus-visible,
+      .imp-composer-chip-rm:focus-visible,
+      .imp-composer-send:focus-visible {
+        outline: 2px solid Highlight;
+      }
+    }
+  }
+}

@@ -6,7 +6,7 @@ description: >-
   in-place toast morphing, keyboard & IMP_COMMANDS palette ergonomics, URL and
   Store state persistence, drag/scroll-anchor/focus retention, and inline error
   honesty. Don't use for motion timing/curves/springs/GPU rules (ui-animations),
-  table/chart/form/detail-pane archetypes (ui-widgets), .tmux/[[widgets]]
+  table/chart/form/detail-pane archetypes (ui-widgets), .layout.json/[[widgets]]
   plumbing (create-layout), overall aesthetic/a11y briefs (web-ui-design), or
   static CSS craft (ui-craft).
 tags:
@@ -35,8 +35,8 @@ instant, predictable, and non-lossy.
         compositor rules, or `prefers-reduced-motion` -> **`ui-animations`**.
     -   Table reconciliation, multi-segment SVG charts, `<select>`/`tree` DOM,
         or split detail panes -> **`ui-widgets`**.
-    -   `.tmux` windows, `W[kind]`, OOP `[[widgets]]`, `/widget_frame`,
-        `pane.select`, or `<=768px` tab collapse -> **`create-layout`**.
+    -   `.layout.json` layouts, Workbench panes, OOP `[[widgets]]`, `/widget_frame`,
+        cross-pane selection sync, or `<=768px` tab collapse -> **`create-layout`**.
     -   Overall aesthetic brief, UI copy, semantic HTML, ARIA/a11y floor,
         `Intl.*` -> **`web-ui-design`**.
     -   Static `4px` rhythm, typography, OKLCH palettes, radii, static icons ->
@@ -91,9 +91,8 @@ refreshing ──(settled + minDisplayMs elapsed)──> cooldown (~150ms) ─�
 
 ## 3. Keyboard & Command Palette Ergonomics
 
--   **Register into `window.IMP_COMMANDS`**
-    (`ui/assets/command_palette/README.md`): Expose repeatable navigation and
-    pane actions via `registerCommand` / `registerProvider` (`/`, `>`, `@`, `#`,
+-   **Register into `ui/core/dispatch.ts`** (`ui/core/key.ts`, `plugins/workbench/ui/omnibox.ts`):
+    Expose repeatable navigation and pane actions via `CommandSpec` (`/`, `>`, `@`, `#`,
     `:`) so power users can jump or split without hunting menus.
 -   **Roving `tabindex` & modal focus contracts**:
     -   Tab bars (`<imp-tabs>`) support `ArrowLeft` / `ArrowRight` / `Home` /
@@ -128,11 +127,10 @@ refreshing ──(settled + minDisplayMs elapsed)──> cooldown (~150ms) ─�
 
 -   **Zero snap-back drag drops & FLIP settle**: During pointer drag
     (`setPointerCapture`), mutate `transform` directly; for free-positioned
-    triggers (FAB) commit final coordinates synchronously with
+    triggers commit final coordinates synchronously with
     `transition: none` *before* removing `.dragging`; for slotted reorders/swaps
-    (`pane_drag.ts`, pane collapse/expand, gutter double-tap equalize) wrap the
-    DOM commit in `IMP_COMPONENTS.motion.animateFlip` so elements spring-settle
-    smoothly into their new slots without teleporting.
+    wrap the DOM commit in `ui/core/motion.ts` (`glide` / `spring`) so elements
+    spring-settle smoothly into their new slots without teleporting.
 -   **Continuous horizontal tab/pane swipe (`attachSwipePager`)**: On mobile
     1-pane views, track horizontal touch/pointer drags 1:1 via `translate3d`
     while driving `.pane-switcher-tabs` `attachSlidingIndicator.setProgress()`
@@ -176,7 +174,7 @@ refreshing ──(settled + minDisplayMs elapsed)──> cooldown (~150ms) ─�
     to uniform `1.75px`-stroke 24×24 SVG proportions and `>= 40–44px` mobile
     touch targets without stray floating duplicates.
 -   **Reuse canonical interaction primitives**: Prefer `<imp-composer>`
-    (`createComposer`), `<imp-feed>` (`createFeed`), `<imp-filter-bar>`
-    (`createFilterBar`), `<imp-confirm-gate>` (`createConfirmGate`), and
-    `attachPullToRefresh` from `@imp/components` / `@imp/motion` before
+    (`composer.ts`), `<imp-feed>` (`feed.ts`), `<imp-omnibox>` (`omnibox.ts`),
+    `<imp-confirm-gate>` (`confirm_gate.ts`), and
+    `<imp-scroll>` (`scroll.ts`) from `@imp/components` before
     authoring widget-local keyboard, filter, or scroll handlers.

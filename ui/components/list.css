@@ -1,0 +1,139 @@
+/* Cohort-S Component #83: <imp-list> — Fenwick-virtualized 1D Light-DOM list (ui/SPEC.md §§5.1, 7.3 #83). */
+@layer components {
+  @scope (imp-list) {
+    :scope {
+      position: relative;
+      display: block;
+      box-sizing: border-box;
+      inline-size: 100%;
+      max-inline-size: 100%;
+      min-inline-size: 0;
+      min-block-size: var(--imp-control-md);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-1);
+      border-style: solid;
+      border-width: var(--imp-border-width);
+      border-color: var(--imp-border);
+      border-radius: var(--imp-radius-md);
+      background-color: var(--imp-surface-1);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      touch-action: pan-y;
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope > [data-part='spacer-before'],
+    :scope > [data-part='spacer-after'] {
+      display: block;
+      inline-size: 100%;
+      block-size: 0;
+      pointer-events: none;
+    }
+
+    :scope > [data-list-managed] {
+      box-sizing: border-box;
+      inline-size: 100%;
+      max-inline-size: 100%;
+    }
+
+    :scope > [data-list-managed]:not(imp-row) {
+      display: flex;
+      align-items: center;
+      min-block-size: var(--imp-control-md);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      border-radius: var(--imp-radius-sm);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-control);
+      cursor: pointer;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope:not([disabled]) > [data-list-managed]:not(imp-row):not([aria-disabled='true']):not([data-selected]):hover {
+        background-color: var(--imp-state-hover);
+      }
+    }
+
+    :scope > [data-list-managed]:not(imp-row)[data-selected] {
+      background-color: var(--imp-state-selected);
+    }
+
+    :scope > [data-list-managed]:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: -2px;
+    }
+
+    :scope:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    :scope > :where([data-slot='empty'], [slot='empty']) {
+      display: none;
+      padding-block: var(--imp-space-4);
+      padding-inline: var(--imp-space-3);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-control);
+      text-align: center;
+    }
+
+    :scope[data-empty] > :where([data-slot='empty'], [slot='empty']) {
+      display: block;
+    }
+
+    :scope[loading] {
+      cursor: progress;
+    }
+
+    :scope[disabled] {
+      opacity: 0.46;
+      cursor: not-allowed;
+    }
+
+    @media (any-pointer: coarse) {
+      :scope {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+      :scope > [data-list-managed] {
+        min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :scope > [data-list-managed]:not(imp-row) {
+        transition-duration: var(--imp-duration-instant);
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        forced-color-adjust: none;
+        background-color: Canvas;
+        color: CanvasText;
+        border-color: ButtonBorder;
+      }
+      :scope > [data-list-managed]:not(imp-row)[data-selected] {
+        background-color: Highlight;
+        color: HighlightText;
+      }
+      :scope:focus-visible,
+      :scope > [data-list-managed]:focus-visible {
+        outline: 2px solid Highlight;
+      }
+      :scope[disabled] {
+        opacity: 1;
+        color: GrayText;
+        border-color: GrayText;
+      }
+    }
+  }
+}

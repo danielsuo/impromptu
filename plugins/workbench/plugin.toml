@@ -1,0 +1,171 @@
+name = "workbench"
+version = "0.1.0"
+rpc_version = 1
+description = "Minimal v2 Workbench shell: icon-only eyes-top/hands-bottom chrome, Omni/Thread Omnibox, silent secret-masked Feedback, and rolled-up sparse Settings."
+cmd = ["impromptu-workbench"]
+handshake = true
+handshake_timeout_ms = 5000
+
+[capabilities]
+allow = []
+allow_in_subagent = false
+
+[[groups]]
+name = "workbench"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "Default MVP Workbench shell layout, chrome slots, Omnibox, Feedback dialog, and Settings view."
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.workbench"
+"x-category" = "appearance"
+"x-title" = "Workbench"
+"x-description" = "Default MVP Workbench view, Feedback screenshot default, and Omnibox draft retention."
+"x-order" = 15
+
+[groups.config_schema.properties.default_view]
+type = "string"
+enum = ["chat", "quota", "agents", "settings"]
+default = "chat"
+title = "Default view"
+description = "Initial Workbench view opened when no explicit ?view= URL parameter is set."
+"x-reload" = "hot"
+
+[groups.config_schema.properties.feedback_include_screenshot]
+type = "boolean"
+default = true
+title = "Capture viewport in Feedback"
+description = "Enable silent secret-masked viewport capture by default when opening Send Feedback."
+"x-reload" = "hot"
+
+[groups.config_schema.properties.draft_limit]
+type = "integer"
+minimum = 1
+maximum = 64
+default = 64
+title = "Saved Omnibox draft targets"
+description = "Maximum number of non-empty per-target Omnibox drafts persisted locally."
+"x-reload" = "hot"
+"x-advanced" = true
+
+[[layouts]]
+name = "default"
+path = "ui/layouts/default.layout.json"
+title = "Default layout"
+description = "Reset Chat split ratio, dock order, and floating state."
+
+[ui]
+entry = "ui/dist/index.js"
+layout = "ui/layouts/default.layout.json"
+styles = [
+  "ui/shell.css",
+  "ui/topbar.css",
+  "ui/bottombar.css",
+  "ui/omnibox.css",
+  "ui/feedback.css",
+  "ui/settings.css",
+]
+widgets = [
+  "workbench.topbar",
+  "workbench.rail",
+  "workbench.bottombar",
+  "workbench.omnibox",
+  "workbench.feedback",
+  "workbench.settings",
+]
+
+[ui.omnibox]
+enabled = true
+
+[[ui.layouts]]
+id = "chat"
+title = "Chat"
+description = "Open chronological Omni-Chat stream."
+command = "workbench.view.chat"
+icon = "message-circle"
+requires_plugin = "swarm"
+
+[[ui.layouts]]
+id = "quota"
+title = "Quota"
+description = "Open model & provider Quota view."
+command = "workbench.view.quota"
+icon = "gauge"
+requires_plugin = "models"
+
+[[ui.layouts]]
+id = "slots"
+title = "Quota: Slots"
+description = "Open shared-slot capacity & utilization view."
+command = "workbench.view.quota"
+args = { tab = "slots" }
+icon = "gauge"
+requires_plugin = "models"
+
+[[ui.layouts]]
+id = "models"
+title = "Quota: Models"
+description = "Open per-model catalog & endpoints view."
+command = "workbench.view.quota"
+args = { tab = "models" }
+icon = "gauge"
+requires_plugin = "models"
+
+[[ui.layouts]]
+id = "guardrails"
+title = "Guardrails"
+description = "Open shared-slot Guardrails, policy bounds & telemetry."
+command = "workbench.view.quota"
+args = { tab = "guardrails" }
+icon = "shield-alert"
+requires_plugin = "models"
+
+[[ui.layouts]]
+id = "agents"
+title = "Agents"
+description = "Open live Agents roster & mood status."
+command = "workbench.view.agents"
+icon = "cat"
+requires_plugin = "swarm"
+
+[[ui.layouts]]
+id = "settings"
+title = "Settings"
+description = "Open rolled-up core & plugin Settings."
+command = "workbench.view.settings"
+icon = "settings"
+
+[[ui.chrome]]
+id = "back"
+region = "bottom-nav"
+order = 10
+icon = "arrow-left"
+aria_label = "Back"
+command = "workbench.nav.back"
+
+[[ui.chrome]]
+id = "chat"
+region = "bottom-nav"
+order = 20
+icon = "message-circle"
+aria_label = "Chat"
+view = "chat"
+
+[[ui.chrome]]
+id = "feedback"
+region = "bottom-actions"
+order = 90
+icon = "message-square-warning"
+aria_label = "Send feedback"
+command = "workbench.feedback.open"
+
+[[ui.chrome]]
+id = "settings"
+region = "bottom-actions"
+order = 100
+icon = "settings"
+aria_label = "Settings"
+view = "settings"

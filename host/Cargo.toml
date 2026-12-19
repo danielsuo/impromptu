@@ -30,6 +30,10 @@ path = "tests/turn_and_tools_test.rs"
 name = "emit_host_test"
 path = "tests/emit_host_test.rs"
 
+[[test]]
+name = "settings_patch_test"
+path = "tests/settings_patch_test.rs"
+
 [dependencies]
 impromptu_core.workspace = true
 async-trait.workspace = true
@@ -40,10 +44,12 @@ process-wrap.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 shellexpand.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
+toml_edit.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

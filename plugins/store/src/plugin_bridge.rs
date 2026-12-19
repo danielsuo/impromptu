@@ -52,10 +52,8 @@ pub fn table_decl_to_spec(decl: &TableDecl) -> Result<TableSpec, String> {
 /// never shadows built-in graph/event storage tables) into a validated [`TableSpec`].
 pub fn system_table_decl_to_spec(decl: &TableDecl) -> Result<TableSpec, String> {
     validate_sql_ident("table", &decl.name)?;
-    if matches!(
-        decl.name.to_ascii_lowercase().as_str(),
-        "nodes" | "edges" | "events" | "node_tags" | "store_meta"
-    ) || decl.name.to_ascii_lowercase().starts_with("sqlite_")
+    if crate::orm::is_builtin_store_table(&decl.name)
+        || decl.name.eq_ignore_ascii_case("node_tags")
     {
         return Err(format!("cannot define built-in store table '{}'", decl.name));
     }

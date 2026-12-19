@@ -1,0 +1,205 @@
+/* V0 Component #13: <imp-switch> — Light-DOM role="switch" w/ RTL mirror & drag thumb (ui/SPEC.md §§2.5, 7.3 #13). */
+@layer components {
+  @scope (imp-switch) {
+    :scope {
+      --_sw-w: 36px;
+      --_sw-h: 20px;
+      --_sw-pad: 2px;
+      --_sw-dir: 1;
+      --_sw-thumb: calc(var(--_sw-h) - 2 * var(--_sw-pad) - 2 * var(--imp-border-width));
+      --_sw-travel: calc(var(--_sw-w) - 2 * var(--_sw-pad) - 2 * var(--imp-border-width) - var(--_sw-thumb));
+
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      vertical-align: middle;
+      box-sizing: border-box;
+      min-block-size: var(--imp-control-xs);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-base);
+      font-weight: var(--imp-fw-regular);
+      line-height: var(--imp-lh-row);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    :scope[size='sm'] {
+      --_sw-w: 28px;
+      --_sw-h: 16px;
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-control);
+    }
+
+    :scope:dir(rtl) {
+      --_sw-dir: -1;
+    }
+
+    [data-part='control'] {
+      --_sw-bg: var(--imp-surface-3);
+      --_sw-bd: var(--imp-border-strong);
+
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-start;
+      flex: 0 0 auto;
+      box-sizing: border-box;
+      inline-size: var(--_sw-w);
+      block-size: var(--_sw-h);
+      min-inline-size: var(--_sw-w);
+      min-block-size: var(--_sw-h);
+      padding-block: var(--_sw-pad);
+      padding-inline: var(--_sw-pad);
+      border-style: solid;
+      border-width: var(--imp-border-width);
+      border-color: var(--_sw-bd);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--_sw-bg);
+      contain: layout style;
+      cursor: inherit;
+      touch-action: pan-y;
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    /* Compositor-only accent fill crossfade (0 main-thread background-color repaints). */
+    [data-part='control']::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      background-color: var(--_sw-on-bg, var(--imp-accent));
+      opacity: 0;
+      pointer-events: none;
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    [data-part='thumb'] {
+      position: relative;
+      z-index: 1;
+      display: block;
+      flex: 0 0 auto;
+      box-sizing: border-box;
+      inline-size: var(--_sw-thumb);
+      block-size: var(--_sw-thumb);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--imp-fg);
+      box-shadow: var(--imp-shadow-1);
+      transform: translate3d(0, 0, 0);
+      pointer-events: none;
+      transition-property: transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-spring);
+    }
+
+    :scope[checked] [data-part='control'] {
+      --_sw-bd: var(--imp-accent);
+    }
+
+    :scope[checked] [data-part='control']::before {
+      opacity: 1;
+    }
+
+    :scope[checked] [data-part='thumb'] {
+      background-color: var(--imp-accent-fg);
+      transform: translate3d(calc(var(--_sw-dir) * var(--_sw-travel)), 0, 0);
+    }
+
+    :scope[data-dragging] [data-part='thumb'] {
+      transform: translate3d(calc(var(--_sw-dir) * var(--_sw-drag, 0px)), 0, 0);
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope:not([disabled]):hover [data-part='control'] {
+        --_sw-bg: var(--imp-surface-4);
+      }
+      :scope[checked]:not([disabled]):hover [data-part='control'] {
+        --_sw-on-bg: var(--imp-accent-hover);
+        --_sw-bd: var(--imp-accent-hover);
+      }
+    }
+
+    [data-part='control']:active {
+      transform: none;
+    }
+
+    [data-part='control']:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    :scope[invalid] [data-part='control'],
+    [data-part='control'][aria-invalid='true'] {
+      --_sw-bd: var(--imp-danger);
+    }
+
+    :scope[disabled] {
+      opacity: 0.46;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    :scope[disabled] [data-part='control'] {
+      opacity: 1;
+    }
+
+    @media (any-pointer: coarse) {
+      :scope {
+        min-block-size: var(--imp-touch-min);
+        min-inline-size: var(--imp-touch-min);
+      }
+      [data-part='control']::after {
+        content: '';
+        position: absolute;
+        inset-block-start: calc((100% - var(--imp-touch-min)) / 2);
+        inset-inline-start: calc((100% - var(--imp-touch-min)) / 2);
+        inline-size: max(100%, var(--imp-touch-min));
+        block-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (forced-colors: active) {
+      [data-part='control']::before {
+        content: none;
+      }
+      [data-part='control'] {
+        forced-color-adjust: none;
+        background-color: ButtonFace;
+        border-color: ButtonBorder;
+        box-shadow: none !important;
+      }
+      [data-part='thumb'] {
+        background-color: ButtonText;
+        box-shadow: none !important;
+      }
+      :scope[checked] [data-part='control'] {
+        background-color: Highlight;
+        border-color: Highlight;
+      }
+      :scope[checked] [data-part='thumb'] {
+        background-color: HighlightText;
+      }
+      [data-part='control']:focus-visible {
+        outline: 2px solid Highlight !important;
+        outline-offset: 2px;
+      }
+      :scope[disabled] {
+        opacity: 1;
+        color: GrayText;
+      }
+      :scope[disabled] [data-part='control'] {
+        background-color: ButtonFace;
+        border-color: GrayText;
+      }
+      :scope[disabled] [data-part='thumb'] {
+        background-color: GrayText;
+      }
+    }
+  }
+}

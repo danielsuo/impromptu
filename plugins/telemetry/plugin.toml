@@ -6,6 +6,26 @@ handshake = true
 handshake_timeout_ms = 5000
 consumes = ["app.*", "turn.*", "step.*", "tool.*", "model.*"]
 
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "telemetry"
+"x-category" = "plugins"
+"x-title" = "Telemetry"
+"x-description" = "Structured telemetry trace output, console mirroring, and verbosity."
+
+[config_schema.properties]
+enabled = { type = ["boolean", "null"], title = "Enable telemetry recording", description = "Record structured turn, step, model, and tool telemetry.", "x-reload" = "restart" }
+path = { type = ["string", "null"], minLength = 1, title = "Telemetry path", description = "Optional telemetry database or log output path override.", "x-reload" = "restart" }
+console = { type = ["boolean", "null"], title = "Console output", description = "Mirror runtime telemetry events to the console.", "x-reload" = "restart" }
+console_prefix = { type = ["string", "null"], minLength = 1, title = "Console prefix", description = "Optional prefix prepended to console telemetry lines.", "x-reload" = "restart" }
+verbose = { type = ["boolean", "null"], title = "Verbose telemetry", description = "Emit detailed per-step and per-tool telemetry fields.", "x-reload" = "restart" }
+jsonl = { type = ["boolean", "null"], title = "JSONL stream", description = "Format telemetry output as newline-delimited JSON records.", "x-reload" = "restart" }
+trace_id = { type = ["string", "null"], minLength = 1, title = "Trace ID", description = "Optional correlation trace ID attached to telemetry records.", "x-reload" = "restart", "x-advanced" = true }
+default_path = { type = ["string", "null"], minLength = 1, title = "Fallback telemetry path", description = "Fallback output path used when path is unset.", "x-reload" = "restart", "x-advanced" = true }
+default_console = { type = ["boolean", "null"], title = "Fallback console output", description = "Fallback console mirroring setting when console is unset.", "x-reload" = "restart", "x-advanced" = true }
+default_prefix = { type = ["string", "null"], minLength = 1, title = "Fallback console prefix", description = "Fallback console prefix when console_prefix is unset.", "x-reload" = "restart", "x-advanced" = true }
+
 [[callbacks]]
 pattern = "app.shutdown"
 mode = "blocking"

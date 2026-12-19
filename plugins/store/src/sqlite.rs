@@ -1,15 +1,21 @@
 //! SQLite WAL [`StoreBackend`], schema initialization, and transactional commit execution.
 
 use crate::backend::{
-    build_event, build_node, cas_conflict,
-    edge_event_payload, epoch_now_ms, id_event_payload, next_node_id, node_put_event_payload,
-    node_tags_delta_payload as node_tags_event_payload,
+    apply_json_merge_patch, build_event_with_op_id, build_node, cas_conflict,
+    compute_commit_request_hash, decode_commit_outcome, edge_event_payload,
+    encode_bounded_commit_outcome, encode_bounded_op_outcome, epoch_now_ms, generate_store_uid,
+    has_create_if_absent_node_pre, id_event_payload, is_valid_store_uid, next_node_id,
+    node_put_event_payload, node_tags_delta_payload as node_tags_event_payload,
     normalize_filter_tags as normalize_tag_filter, normalize_tag, normalize_tags, opt_trimmed,
-    table_event_payload, table_event_target, validate_commit_inputs, validate_droppable_table,
-    validate_edge_kind, validate_id, validate_sibling_filename, ClockFn, CommitError, CommitOp,
-    CommitResult, Edge, Handle, Node, NodeTagEntry, Precondition, StoreBackend, StoreEvent,
-    StoreEventKind, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, TagCount,
-    DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR,
+    resolve_op_status, table_event_payload, table_event_target, validate_boot_id,
+    validate_client_op_id, validate_commit_inputs, validate_edge_kind, validate_id,
+    validate_noncore_table, validate_request_hash, validate_sibling_filename,
+    validate_snapshot_reads,
+    ClockFn, CommitError, CommitMeta, CommitOp, CommitResult, Edge, Handle, Node, NodeTagEntry,
+    OpCompletion, OpDedupeLimits, OpReserveResult, OpStatusKind, OpStatusRecord, Precondition,
+    StoreBackend, StoreEvent, StoreEventKind, StoreFileAction, StoreFileResult, StoreRead,
+    StoreReadResult, StoreSnapshot, StoreSyncMeta, TagCount, DEFAULT_HUMAN_PRINCIPAL,
+    OMITTED_ACTOR, OP_DEDUPE_PRUNE_BATCH,
 };
 use crate::orm::{validate_sql_ident, DeletedRowRef, TableSchema, TableSpec};
 use crate::pubsub::{notify_events, PublishHub, StoreSubscription};
@@ -50,9 +56,13 @@ CREATE TABLE IF NOT EXISTS node_tag_index (tag TEXT NOT NULL, node_id TEXT NOT N
 CREATE INDEX IF NOT EXISTS idx_node_tag_index_node ON node_tag_index(node_id);
 CREATE INDEX IF NOT EXISTS idx_node_tag_index_feed ON node_tag_index(tag, created_at DESC, node_id DESC);
 CREATE TABLE IF NOT EXISTS edges (src TEXT NOT NULL, dst TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, PRIMARY KEY (src, dst, kind));
-CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, actor TEXT NOT NULL, target TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS events (seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, actor TEXT NOT NULL, target TEXT NOT NULL, payload TEXT NOT NULL, created_at INTEGER NOT NULL, client_op_id TEXT);
 CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 INSERT OR IGNORE INTO store_meta (key, value) VALUES ('after_cursor', '0');
+INSERT OR IGNORE INTO store_meta (key, value) VALUES ('events_floor_seq', '0');
+INSERT OR IGNORE INTO store_meta (key, value) VALUES ('schema_version', '1');
+CREATE TABLE IF NOT EXISTS op_dedupe (caller TEXT NOT NULL, client_op_id TEXT NOT NULL, request_hash TEXT NOT NULL, status TEXT NOT NULL, seq INTEGER, outcome_json TEXT, error TEXT, boot_id TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (caller, client_op_id));
+CREATE INDEX IF NOT EXISTS idx_op_dedupe_created_at ON op_dedupe(created_at ASC, caller ASC, client_op_id ASC);
 DROP INDEX IF EXISTS idx_events_target_seq;
 DROP INDEX IF EXISTS idx_events_kind_seq;";
 const NODE_COLS: &str = "id,tags,owner,body,version,updated_at,deleted";
@@ -85,7 +95,15 @@ fn row_to_edge(r: &Row<'_>) -> rusqlite::Result<Edge> {
     Ok(Edge { src: r.get(0)?, dst: r.get(1)?, kind: r.get(2)?, created_at: r.get(3)? })
 }
 fn row_to_event(r: &Row<'_>) -> rusqlite::Result<StoreEvent> {
-    sq_row(build_event((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+    sq_row(build_event_with_op_id((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+        r.get(6)?,
+    )))
 }
 fn push_eq(sql: &mut String, args: &mut Vec<Sv>, col: &str, v: Option<&str>) {
     if let Some(v) = v.map(str::trim).filter(|s| !s.is_empty()) {
@@ -112,11 +130,87 @@ pub(crate) fn query_events_since(
     since: u64,
     limit: usize,
 ) -> Result<Vec<StoreEvent>, String> {
-    query_rows(c, "SELECT seq,kind,actor,target,payload,created_at FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2", vec![Sv::Integer(since as i64), Sv::Integer(limit as i64)], "events_since", row_to_event)
+    query_rows(
+        c,
+        "SELECT seq,kind,actor,target,payload,created_at,client_op_id FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+        vec![Sv::Integer(since.min(i64::MAX as u64) as i64), Sv::Integer(limit as i64)],
+        "events_since",
+        row_to_event,
+    )
+}
+fn read_meta_u64_conn(c: &Connection, key: &'static str, default: u64) -> Result<u64, String> {
+    let raw: Option<String> = c
+        .query_row("SELECT value FROM store_meta WHERE key = ?1", params![key], |r| r.get(0))
+        .optional()
+        .map_err(sq(key))?;
+    Ok(raw.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(default))
+}
+fn read_schema_version_conn(c: &Connection) -> Result<u64, String> {
+    read_meta_u64_conn(c, "schema_version", 1)
+}
+fn advance_meta_u64_conn(c: &Connection, key: &'static str, target: u64) -> Result<u64, String> {
+    let clamped = target.min(i64::MAX as u64) as i64;
+    c.execute(
+        "INSERT INTO store_meta (key, value) VALUES (?1, CAST(?2 AS TEXT)) \
+         ON CONFLICT(key) DO UPDATE SET value = CAST(MAX(CAST(store_meta.value AS INTEGER), ?2) AS TEXT)",
+        params![key, clamped],
+    )
+    .map_err(sq(key))?;
+    read_meta_u64_conn(c, key, 0)
+}
+pub(crate) fn bump_schema_version_conn(c: &Connection) -> Result<u64, String> {
+    let next = read_schema_version_conn(c)?.saturating_add(1);
+    advance_meta_u64_conn(c, "schema_version", next)
+}
+fn parse_meta_u64(raw: Option<String>, default: u64) -> u64 {
+    raw.and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&v| v >= 0)
+        .map(|v| v as u64)
+        .unwrap_or(default)
 }
 fn query_head_seq(c: &Connection) -> Result<u64, String> {
-    c.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| u64_col(r, 0))
-        .map_err(sq("head_seq"))
+    // Evaluate `MAX(events.seq)` and `events_floor_seq` in a single SQL statement so SQLite takes
+    // one atomic WAL read snapshot even outside an explicit transaction (preventing a concurrent
+    // prune from observing `floor = 0` alongside post-prune `MAX(seq) = 0`).
+    let (max_ev, floor_raw): (u64, Option<String>) = c
+        .query_row(
+            "SELECT \
+                 COALESCE((SELECT MAX(seq) FROM events), 0), \
+                 (SELECT value FROM store_meta WHERE key = 'events_floor_seq')",
+            [],
+            |r| Ok((u64_col(r, 0)?, r.get(1)?)),
+        )
+        .map_err(sq("head_seq"))?;
+    Ok(max_ev.max(parse_meta_u64(floor_raw, 0)))
+}
+fn read_sync_meta_conn(c: &Connection) -> Result<StoreSyncMeta, String> {
+    // Single-statement read so `(store_uid, schema_version, events_floor_seq, head_seq)` always
+    // come from one consistent WAL read mark.
+    let (uid_raw, schema_raw, floor_raw, max_ev): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        u64,
+    ) = c
+        .query_row(
+            "SELECT \
+                 (SELECT value FROM store_meta WHERE key = 'store_uid'), \
+                 (SELECT value FROM store_meta WHERE key = 'schema_version'), \
+                 (SELECT value FROM store_meta WHERE key = 'events_floor_seq'), \
+                 COALESCE((SELECT MAX(seq) FROM events), 0)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, u64_col(r, 3)?)),
+        )
+        .map_err(sq("sync_meta"))?;
+    let store_uid = uid_raw.map(|s| s.trim().to_string()).unwrap_or_default();
+    let schema_version = parse_meta_u64(schema_raw, 1).max(1);
+    let events_floor_seq = parse_meta_u64(floor_raw, 0);
+    Ok(StoreSyncMeta {
+        store_uid,
+        schema_version,
+        head_seq: max_ev.max(events_floor_seq),
+        events_floor_seq,
+    })
 }
 fn is_sqlite_lock_err(e: &rusqlite::Error) -> bool {
     matches!(
@@ -630,6 +724,195 @@ fn migrate_v3_tags_and_actors(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+/// Idempotent transactional migration upgrading existing v3 SQLite stores with:
+/// - `events.client_op_id TEXT` for `client_op_id` SSE/event replay echo
+/// - `store_meta['store_uid']` (immutable 128-bit lowercase hex minted once on first open),
+///   `store_meta['events_floor_seq']` (`'0'`), and `store_meta['schema_version']` (`'1'`)
+/// - caller-scoped `op_dedupe` table (`PRIMARY KEY (caller, client_op_id)`) + retention index
+fn migrate_v4_sync_and_dedupe(conn: &mut Connection, candidate_uid: &str) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let event_cols = table_columns(&tx, "events")?;
+    if !event_cols.iter().any(|c| c == "client_op_id") {
+        tx.execute_batch("ALTER TABLE events ADD COLUMN client_op_id TEXT;")?;
+    }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT OR IGNORE INTO store_meta (key, value) VALUES ('after_cursor', '0');
+         INSERT OR IGNORE INTO store_meta (key, value) VALUES ('events_floor_seq', '0');
+         INSERT OR IGNORE INTO store_meta (key, value) VALUES ('schema_version', '1');
+         CREATE TABLE IF NOT EXISTS op_dedupe (
+             caller TEXT NOT NULL,
+             client_op_id TEXT NOT NULL,
+             request_hash TEXT NOT NULL,
+             status TEXT NOT NULL,
+             seq INTEGER,
+             outcome_json TEXT,
+             error TEXT,
+             boot_id TEXT NOT NULL DEFAULT '',
+             created_at INTEGER NOT NULL,
+             updated_at INTEGER NOT NULL,
+             PRIMARY KEY (caller, client_op_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_op_dedupe_created_at
+             ON op_dedupe(created_at ASC, caller ASC, client_op_id ASC);",
+    )?;
+    let existing_uid: Option<String> = tx
+        .query_row("SELECT value FROM store_meta WHERE key = 'store_uid'", [], |r| r.get(0))
+        .optional()?;
+    if !existing_uid.as_deref().is_some_and(|u| is_valid_store_uid(u.trim())) {
+        tx.execute(
+            "INSERT INTO store_meta (key, value) VALUES ('store_uid', ?1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![candidate_uid],
+        )?;
+    }
+    tx.commit()
+}
+
+struct DedupeRow {
+    request_hash: String,
+    status: OpStatusKind,
+    seq: Option<u64>,
+    outcome_json: Option<String>,
+    error: Option<String>,
+    boot_id: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl DedupeRow {
+    fn into_status_record(self, client_op_id: &str, current_boot_id: &str) -> OpStatusRecord {
+        let status = resolve_op_status(self.status, &self.boot_id, current_boot_id);
+        let outcome = self.outcome_json.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok());
+        OpStatusRecord {
+            client_op_id: client_op_id.to_string(),
+            status,
+            seq: self.seq,
+            outcome,
+            error: self.error,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+fn load_op_dedupe_row(
+    c: &Connection,
+    caller: &str,
+    client_op_id: &str,
+) -> Result<Option<DedupeRow>, String> {
+    c.query_row(
+        "SELECT request_hash, status, seq, outcome_json, error, boot_id, created_at, updated_at \
+         FROM op_dedupe WHERE caller = ?1 AND client_op_id = ?2",
+        params![caller, client_op_id],
+        |r| {
+            let status_raw: String = r.get(1)?;
+            let status = sq_row(OpStatusKind::parse_stored(&status_raw))?;
+            let seq = r.get::<_, Option<i64>>(2)?.map(|v| v.max(0) as u64);
+            Ok(DedupeRow {
+                request_hash: r.get(0)?,
+                status,
+                seq,
+                outcome_json: r.get(3)?,
+                error: r.get(4)?,
+                boot_id: r.get(5)?,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(sq("load op_dedupe"))
+}
+
+fn eval_existing_commit_dedupe(
+    row: DedupeRow,
+    client_op_id: &str,
+    request_hash: &str,
+) -> Result<CommitResult, CommitError> {
+    if !row.boot_id.is_empty() {
+        return Err(CommitError::IdempotencyConflict(format!(
+            "client_op_id '{client_op_id}' was already reserved as a two-phase operation"
+        )));
+    }
+    if row.request_hash != request_hash {
+        return Err(CommitError::IdempotencyConflict(format!(
+            "client_op_id '{client_op_id}' was already used with a different request payload"
+        )));
+    }
+    match row.status {
+        OpStatusKind::Committed => {
+            let seq = row.seq.unwrap_or(0);
+            let raw = row.outcome_json.as_deref().unwrap_or("{}");
+            Ok(decode_commit_outcome(raw, seq, client_op_id))
+        }
+        OpStatusKind::Pending => Err(CommitError::IdempotencyConflict(format!(
+            "client_op_id '{client_op_id}' is currently pending"
+        ))),
+        OpStatusKind::Rejected => Err(CommitError::IdempotencyConflict(format!(
+            "client_op_id '{client_op_id}' was already rejected: {}",
+            row.error.as_deref().unwrap_or("rejected")
+        ))),
+        OpStatusKind::Unknown => Err(CommitError::IdempotencyConflict(format!(
+            "client_op_id '{client_op_id}' has unknown outcome from a prior server boot"
+        ))),
+    }
+}
+
+/// Bounded opportunistic GC of `op_dedupe` before inserting one new row: removes up to
+/// [`OP_DEDUPE_PRUNE_BATCH`] expired rows (`created_at <= now - ttl_ms`) and trims the oldest rows
+/// when `COUNT(*) >= max_rows` (preferring terminal rows before `pending` reservations).
+fn prune_op_dedupe_before_insert_tx(
+    tx: &Transaction<'_>,
+    now: i64,
+    limits: OpDedupeLimits,
+) -> Result<(), CommitError> {
+    if limits.ttl_ms >= 0 {
+        let cutoff = now.saturating_sub(limits.ttl_ms);
+        tx.execute(
+            "DELETE FROM op_dedupe WHERE rowid IN ( \
+                 SELECT rowid FROM op_dedupe \
+                 WHERE created_at <= ?1 \
+                 ORDER BY created_at ASC, caller ASC, client_op_id ASC \
+                 LIMIT ?2 \
+             )",
+            params![cutoff, OP_DEDUPE_PRUNE_BATCH as i64],
+        )
+        .map_err(csq("prune op_dedupe ttl"))?;
+    }
+    let max_rows = limits.max_rows.max(1);
+    let count: usize = tx
+        .query_row("SELECT COUNT(*) FROM op_dedupe", [], |r| u64_col(r, 0))
+        .map_err(csq("count op_dedupe"))? as usize;
+    if count >= max_rows {
+        let need = count + 1 - max_rows;
+        let deleted = tx
+            .execute(
+                "DELETE FROM op_dedupe WHERE rowid IN ( \
+                     SELECT rowid FROM op_dedupe \
+                     WHERE status != 'pending' \
+                     ORDER BY created_at ASC, caller ASC, client_op_id ASC \
+                     LIMIT ?1 \
+                 )",
+                params![need as i64],
+            )
+            .map_err(csq("prune op_dedupe cap terminal"))?;
+        let rem = need.saturating_sub(deleted);
+        if rem > 0 {
+            tx.execute(
+                "DELETE FROM op_dedupe WHERE rowid IN ( \
+                     SELECT rowid FROM op_dedupe \
+                     ORDER BY created_at ASC, caller ASC, client_op_id ASC \
+                     LIMIT ?1 \
+                 )",
+                params![rem as i64],
+            )
+            .map_err(csq("prune op_dedupe cap fallback"))?;
+        }
+    }
+    Ok(())
+}
+
 struct WalWatcherGuard {
     shutdown: Arc<AtomicBool>,
     once: Once,
@@ -671,6 +954,7 @@ pub struct SqliteBackend {
     tables: Arc<RwLock<HashMap<String, TableSpec>>>,
     mem_files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     siblings: Arc<Mutex<HashMap<String, Arc<SqliteBackend>>>>,
+    dedupe_limits: Arc<RwLock<OpDedupeLimits>>,
 }
 impl SqliteBackend {
     pub fn open(p: impl AsRef<Path>) -> Result<Self, String> {
@@ -683,8 +967,23 @@ impl SqliteBackend {
         self.clock = clock;
         self
     }
+    pub fn with_dedupe_limits(self, limits: OpDedupeLimits) -> Self {
+        self.set_dedupe_limits(limits);
+        self
+    }
+    pub fn set_dedupe_limits(&self, limits: OpDedupeLimits) {
+        *rw_write(&self.dedupe_limits) = limits;
+    }
+    pub fn op_dedupe_len(&self) -> Result<usize, String> {
+        self.with_conn(|c| {
+            c.query_row("SELECT COUNT(*) FROM op_dedupe", [], |r| u64_col(r, 0))
+                .map(|n| n as usize)
+                .map_err(sq("op_dedupe_len"))
+        })
+    }
     fn init(path: Option<&Path>) -> Result<Self, String> {
         let clock: ClockFn = Arc::new(epoch_now_ms);
+        let candidate_uid = generate_store_uid()?;
         ensure_sqlite_parent_dir(path)?;
         let mut conn =
             path.map_or_else(Connection::open_in_memory, Connection::open).map_err(sq("open"))?;
@@ -694,6 +993,8 @@ impl SqliteBackend {
             .map_err(sq("edges.kind migration"))?;
         retry_if(|| migrate_v3_tags_and_actors(&mut conn), is_sqlite_lock_err)
             .map_err(sq("v3 tags/actors migration"))?;
+        retry_if(|| migrate_v4_sync_and_dedupe(&mut conn, &candidate_uid), is_sqlite_lock_err)
+            .map_err(sq("v4 sync/dedupe migration"))?;
         let head = query_head_seq(&conn)?;
         Ok(Self {
             wal_watcher: Arc::new(WalWatcherGuard::default()),
@@ -705,22 +1006,197 @@ impl SqliteBackend {
             tables: Arc::new(RwLock::new(HashMap::new())),
             mem_files: Arc::new(Mutex::new(HashMap::new())),
             siblings: Arc::new(Mutex::new(HashMap::new())),
+            dedupe_limits: Arc::new(RwLock::new(OpDedupeLimits::default())),
         })
     }
-    fn table_spec(&self, table: &str) -> Result<TableSpec, String> {
+    fn table_spec_on_conn(&self, c: &Connection, table: &str) -> Result<TableSpec, String> {
+        validate_noncore_table(table)?;
         if let Some(spec) = rw_read(&self.tables).get(table).cloned() {
             return Ok(spec);
         }
-        self.with_conn(|c| {
-            if let Some(spec) = rw_read(&self.tables).get(table).cloned() {
-                return Ok(spec);
+        if let Some(spec) = sqlite_introspect_table(c, table)? {
+            let mut g = rw_write(&self.tables);
+            return Ok(g.entry(table.to_owned()).or_insert(spec).clone());
+        }
+        Err(format!("table '{table}' is not registered; call ensure_table first"))
+    }
+    /// Atomically deletes all `events` with `seq <= min(through_seq, head_seq)` and monotonically
+    /// advances `store_meta['events_floor_seq']` in the same `BEGIN IMMEDIATE` transaction.
+    pub fn prune_events_before_or_at(&self, through_seq: u64) -> Result<u64, String> {
+        retry_if(
+            || {
+                let mut conn = lock_or_recover(&self.conn);
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(sq("prune_events tx"))?;
+                let head = query_head_seq(&tx)?;
+                let target_floor = through_seq.min(head);
+                let deleted = tx
+                    .execute(
+                        "DELETE FROM events WHERE seq <= ?1",
+                        params![target_floor.min(i64::MAX as u64) as i64],
+                    )
+                    .map_err(sq("prune_events delete"))? as u64;
+                if target_floor > 0 {
+                    advance_meta_u64_conn(&tx, "events_floor_seq", target_floor)?;
+                }
+                tx.commit().map_err(sq("prune_events commit"))?;
+                Ok::<_, String>(deleted)
+            },
+            |e: &String| is_sqlite_busy(e),
+        )
+    }
+    fn read_single_conn(&self, c: &Connection, req: StoreRead) -> Result<StoreReadResult, String> {
+        use StoreReadResult as R;
+        match req {
+            StoreRead::Node { id } => {
+                let id = validate_id("node id", &id)?;
+                let q = format!("SELECT {NODE_COLS} FROM nodes WHERE id=?1 AND deleted=0");
+                c.query_row(&q, params![id], row_to_node).optional().map_err(sq("node")).map(R::Node)
             }
-            if let Some(spec) = sqlite_introspect_table(c, table)? {
-                let mut g = rw_write(&self.tables);
-                return Ok(g.entry(table.to_owned()).or_insert(spec).clone());
+            StoreRead::Nodes { owner, tags, any_tags, exclude_tags, limit } => {
+                let req_tags = normalize_tag_filter(&tags)?;
+                let any_tags = normalize_tag_filter(&any_tags)?;
+                let excl_tags = normalize_tag_filter(&exclude_tags)?;
+                let mut s =
+                    "SELECT n.id,n.tags,n.owner,n.body,n.version,n.updated_at,n.deleted FROM nodes n WHERE n.deleted=0"
+                        .to_string();
+                let mut a: Vec<Sv> = Vec::new();
+                push_eq(&mut s, &mut a, "n.owner", owner.as_deref());
+                for t in &req_tags {
+                    a.push(Sv::Text(t.clone()));
+                    s.push_str(&format!(
+                        " AND EXISTS (SELECT 1 FROM node_tag_index nti WHERE nti.tag = ?{} AND nti.node_id = n.id)",
+                        a.len()
+                    ));
+                }
+                if !any_tags.is_empty() {
+                    let mut ph = String::new();
+                    for (i, t) in any_tags.iter().enumerate() {
+                        if i > 0 {
+                            ph.push(',');
+                        }
+                        a.push(Sv::Text(t.clone()));
+                        ph.push_str(&format!("?{}", a.len()));
+                    }
+                    s.push_str(&format!(
+                        " AND EXISTS (SELECT 1 FROM node_tag_index nti WHERE nti.node_id = n.id AND nti.tag IN ({ph}))"
+                    ));
+                }
+                for t in &excl_tags {
+                    a.push(Sv::Text(t.clone()));
+                    s.push_str(&format!(
+                        " AND NOT EXISTS (SELECT 1 FROM node_tag_index nti WHERE nti.tag = ?{} AND nti.node_id = n.id)",
+                        a.len()
+                    ));
+                }
+                a.push(Sv::Integer(limit.unwrap_or(100).clamp(1, 500) as i64));
+                s.push_str(&format!(" ORDER BY n.updated_at DESC, n.id ASC LIMIT ?{}", a.len()));
+                query_rows(c, &s, a, "nodes", row_to_node).map(R::Nodes)
             }
-            Err(format!("table '{table}' is not registered; call ensure_table first"))
-        })
+            StoreRead::TagCounts { prefix } => {
+                let pfx = opt_trimmed(prefix.as_deref()).map(|s| s.to_ascii_lowercase());
+                let (sql, args) = match &pfx {
+                    Some(p) => (
+                        "SELECT tag, COUNT(*) AS cnt, MIN(created_at) FROM node_tag_index WHERE substr(tag, 1, ?2) = ?1 GROUP BY tag ORDER BY cnt DESC, tag ASC",
+                        vec![Sv::Text(p.clone()), Sv::Integer(p.chars().count() as i64)],
+                    ),
+                    None => (
+                        "SELECT tag, COUNT(*) AS cnt, MIN(created_at) FROM node_tag_index GROUP BY tag ORDER BY cnt DESC, tag ASC",
+                        vec![],
+                    ),
+                };
+                query_rows(c, sql, args, "tag_counts", |r| {
+                    let cnt: i64 = r.get(1)?;
+                    let created_at: i64 = r.get(2)?;
+                    Ok(TagCount { tag: r.get(0)?, count: cnt.max(0) as usize, created_at })
+                })
+                .map(R::TagCounts)
+            }
+            StoreRead::NodeTagEntries { id, tag, before_ts, before_id, limit } => {
+                let tag_norm = opt_trimmed(tag.as_deref()).map(|s| s.to_ascii_lowercase());
+                let bid_norm = opt_trimmed(before_id.as_deref());
+                let lim = limit.unwrap_or(200).clamp(1, 5000);
+                let map_entry = |r: &Row<'_>| {
+                    Ok(NodeTagEntry {
+                        tag: r.get(0)?,
+                        node_id: r.get(1)?,
+                        source: r.get(2)?,
+                        created_at: r.get(3)?,
+                    })
+                };
+                let run_slice =
+                    |eq_ts: Option<(i64, &str)>, lt_ts: Option<i64>, take: usize| -> Result<Vec<NodeTagEntry>, String> {
+                        let mut s =
+                            "SELECT tag, node_id, source, created_at FROM node_tag_index WHERE 1=1"
+                                .to_string();
+                        let mut a: Vec<Sv> = Vec::new();
+                        push_eq(&mut s, &mut a, "node_id", id.as_deref());
+                        push_eq(&mut s, &mut a, "tag", tag_norm.as_deref());
+                        if let Some((ts, bid)) = eq_ts {
+                            a.push(Sv::Integer(ts));
+                            let ts_i = a.len();
+                            a.push(Sv::Text(bid.to_string()));
+                            let bid_i = a.len();
+                            s.push_str(&format!(" AND created_at = ?{ts_i} AND node_id < ?{bid_i}"));
+                        } else if let Some(ts) = lt_ts {
+                            a.push(Sv::Integer(ts));
+                            s.push_str(&format!(" AND created_at < ?{}", a.len()));
+                        }
+                        a.push(Sv::Integer(take as i64));
+                        s.push_str(&format!(
+                            " ORDER BY created_at DESC, node_id DESC, tag ASC LIMIT ?{}",
+                            a.len()
+                        ));
+                        query_rows(c, &s, a, "node_tag_entries", map_entry)
+                    };
+                let rows = match (before_ts, bid_norm.as_deref()) {
+                    (Some(ts), Some(bid)) => {
+                        let mut rows = run_slice(Some((ts, bid)), None, lim)?;
+                        if rows.len() < lim {
+                            let rem = lim - rows.len();
+                            rows.extend(run_slice(None, Some(ts), rem)?);
+                        }
+                        rows
+                    }
+                    (Some(ts), None) => run_slice(None, Some(ts), lim)?,
+                    (None, _) => run_slice(None, None, lim)?,
+                };
+                Ok(R::NodeTagEntries(rows))
+            }
+            StoreRead::Edges { src, dst, kind } => {
+                let kind_filter =
+                    kind.as_deref().map(|k| validate_edge_kind(Some(k))).transpose()?;
+                let (mut s, mut a) =
+                    ("SELECT src,dst,kind,created_at FROM edges WHERE 1=1".into(), vec![]);
+                push_eq(&mut s, &mut a, "src", src.as_deref());
+                push_eq(&mut s, &mut a, "dst", dst.as_deref());
+                if let Some(ref k) = kind_filter {
+                    a.push(Sv::Text(k.clone()));
+                    s.push_str(&format!(" AND kind = ?{}", a.len()));
+                }
+                s.push_str(" ORDER BY created_at ASC, src ASC, dst ASC, kind ASC");
+                query_rows(c, &s, a, "edges", row_to_edge).map(R::Edges)
+            }
+            StoreRead::EventsSince { since_seq, limit } => {
+                let lim = limit.unwrap_or(500).clamp(1, 5000);
+                query_events_since(c, since_seq, lim).map(R::Events)
+            }
+            StoreRead::HeadSeq => query_head_seq(c).map(R::HeadSeq),
+            StoreRead::AfterCursor => read_after_cursor_conn(c).map(R::AfterCursor),
+            StoreRead::SyncMeta => read_sync_meta_conn(c).map(R::SyncMeta),
+            StoreRead::Snapshot { .. } => {
+                Err("nested StoreRead::Snapshot is not allowed".into())
+            }
+            StoreRead::TableGet { table, pk } => {
+                let spec = self.table_spec_on_conn(c, &table)?;
+                orm_table_get(c, &spec, pk).map(R::TableRow)
+            }
+            StoreRead::TableQuery { table, query } => {
+                let spec = self.table_spec_on_conn(c, &table)?;
+                orm_table_query(c, &spec, &query).map(R::TableRows)
+            }
+        }
     }
     fn tables_snapshot(&self) -> HashMap<String, TableSpec> {
         rw_read(&self.tables).clone()
@@ -754,10 +1230,10 @@ fn resolve_existing_noncore_table_spec<'a>(
     table: &str,
     introspected: &'a mut Option<TableSpec>,
 ) -> Result<&'a TableSpec, CommitError> {
+    validate_noncore_table(table).map_err(CommitError::Validation)?;
     if let Some(spec) = tables.get(table) {
         return Ok(spec);
     }
-    validate_droppable_table(table).map_err(CommitError::Validation)?;
     let spec = sqlite_introspect_table(tx, table)
         .map_err(CommitError::Validation)?
         .ok_or_else(|| {
@@ -813,13 +1289,25 @@ fn check_pre(
         Precondition::TableVersion { table, pk, expected } => {
             let mut introspected = None;
             let spec = resolve_existing_noncore_table_spec(tx, tables, table, &mut introspected)?;
+            let pk = spec.validate_pk(pk.clone()).map_err(CommitError::Validation)?;
+            let sv = sql_val_to_sv(&pk).map_err(CommitError::Validation)?;
             if !spec.versioned {
+                if *expected == 0 {
+                    let sql =
+                        format!("SELECT 1 FROM {} WHERE {} = ?1", spec.name, spec.primary_key);
+                    let exists = tx
+                        .query_row(&sql, params![sv], |_| Ok(()))
+                        .optional()
+                        .map_err(csq("table exists"))?
+                        .is_some();
+                    return (!exists).then_some(()).ok_or_else(|| {
+                        Pf(cas_conflict(table, &pk.display_key(), 0, 1))
+                    });
+                }
                 return Err(CommitError::Validation(format!(
                     "table '{table}' is not versioned"
                 )));
             }
-            let pk = spec.validate_pk(pk.clone()).map_err(CommitError::Validation)?;
-            let sv = sql_val_to_sv(&pk).map_err(CommitError::Validation)?;
             let sql = format!("SELECT version FROM {} WHERE {} = ?1", spec.name, spec.primary_key);
             let cur = tx
                 .query_row(&sql, params![sv], |r| u64_col(r, 0))
@@ -832,36 +1320,53 @@ fn check_pre(
         }
     }
 }
+pub(crate) struct EventStamp<'a> {
+    pub kind: &'a str,
+    pub actor: &'a str,
+    pub target: &'a str,
+    pub payload: &'a Value,
+    pub now: i64,
+    pub client_op_id: Option<&'a str>,
+}
 pub(crate) fn push_ev(
     tx: &Transaction<'_>,
     r: &mut CommitResult,
-    k: &str,
-    a: &str,
-    t: &str,
-    p: &Value,
-    now: i64,
+    ev: EventStamp<'_>,
 ) -> Result<(), CommitError> {
-    let enc = serde_json::to_string(p).map_err(|e| CommitError::Backend(e.to_string()))?;
-    let sql = "INSERT INTO events (kind,actor,target,payload,created_at) VALUES (?1,?2,?3,?4,?5)";
-    tx.execute(sql, params![k, a, t, &enc, now]).map_err(csq("insert event"))?;
+    let enc = serde_json::to_string(ev.payload).map_err(|e| CommitError::Backend(e.to_string()))?;
+    let sql = "INSERT INTO events (kind,actor,target,payload,created_at,client_op_id) VALUES (?1,?2,?3,?4,?5,?6)";
+    tx.execute(sql, params![ev.kind, ev.actor, ev.target, &enc, ev.now, ev.client_op_id])
+        .map_err(csq("insert event"))?;
     let seq = tx.last_insert_rowid().max(0) as u64;
     r.events.push(StoreEvent {
         seq,
-        kind: k.into(),
-        actor: a.into(),
-        target: t.into(),
-        payload: p.clone(),
-        created_at: now,
+        kind: ev.kind.into(),
+        actor: ev.actor.into(),
+        target: ev.target.into(),
+        payload: ev.payload.clone(),
+        created_at: ev.now,
+        client_op_id: ev.client_op_id.map(str::to_owned),
     });
     Ok(())
+}
+struct ApplyCtx<'a> {
+    pre: &'a [Precondition],
+    now: i64,
+    tables: &'a HashMap<String, TableSpec>,
+    client_op_id: Option<&'a str>,
 }
 fn apply_op(
     tx: &Transaction<'_>,
     op: &CommitOp,
-    now: i64,
-    tables: &HashMap<String, TableSpec>,
+    ctx: &ApplyCtx<'_>,
     r: &mut CommitResult,
 ) -> Result<(), CommitError> {
+    let now = ctx.now;
+    let tables = ctx.tables;
+    let client_op_id = ctx.client_op_id;
+    let stamp = |kind, actor, target, payload, r: &mut CommitResult| {
+        push_ev(tx, r, EventStamp { kind, actor, target, payload, now, client_op_id })
+    };
     use StoreEventKind::*;
     match op {
         CommitOp::PutNode { id, tags, owner, body } => {
@@ -901,15 +1406,80 @@ fn apply_op(
             };
             sync_node_tag_index_tx(tx, &n.id, &n.tags, event_actor, now)
                 .map_err(csq("sync node_tag_index"))?;
-            push_ev(
-                tx,
-                r,
-                NodePut.as_str(),
-                event_actor,
-                &n.id,
-                &node_put_event_payload(&n.id, &n.tags, &n.owner, n.version, &n.body),
-                now,
-            )?;
+            let pl = node_put_event_payload(&n.id, &n.tags, &n.owner, n.version, &n.body);
+            stamp(NodePut.as_str(), event_actor, &n.id, &pl, r)?;
+            r.nodes.push(n);
+        }
+        CommitOp::PatchNode { id, patch, actor } => {
+            let id = id.trim();
+            let raw_actor = actor.trim();
+            let existing = tx
+                .query_row(
+                    &format!("SELECT {NODE_COLS} FROM nodes WHERE id=?1"),
+                    params![id],
+                    row_to_node,
+                )
+                .optional()
+                .map_err(csq("get node for patch"))?;
+            let n = match existing {
+                Some(mut cur) if !cur.deleted => {
+                    apply_json_merge_patch(&mut cur.body, patch)
+                        .map_err(CommitError::Validation)?;
+                    let enc = enc_val(&cur.body, "node body")?;
+                    let next_ver = cur.version + 1;
+                    tx.execute(
+                        "UPDATE nodes SET body=?1, version=?2, updated_at=?3 WHERE id=?4 AND deleted=0",
+                        params![&enc, next_ver as i64, now, id],
+                    )
+                    .map_err(csq("patch node"))?;
+                    cur.version = next_ver;
+                    cur.updated_at = now;
+                    cur
+                }
+                prev => {
+                    if !has_create_if_absent_node_pre(ctx.pre, id) {
+                        return Err(CommitError::PreconditionFailed(format!(
+                            "node '{id}' does not exist"
+                        )));
+                    }
+                    let mut body = serde_json::json!({});
+                    apply_json_merge_patch(&mut body, patch).map_err(CommitError::Validation)?;
+                    let enc = enc_val(&body, "node body")?;
+                    let insert_owner = if raw_actor.is_empty() || raw_actor == OMITTED_ACTOR {
+                        DEFAULT_HUMAN_PRINCIPAL
+                    } else {
+                        raw_actor
+                    };
+                    let next_ver = prev.as_ref().map_or(1, |d| d.version + 1);
+                    tx.execute(
+                        "INSERT INTO nodes (id,tags,owner,body,version,updated_at,deleted) \
+                         VALUES (?1,'[]',?2,?3,?4,?5,0) \
+                         ON CONFLICT(id) DO UPDATE SET \
+                           tags='[]', owner=excluded.owner, body=excluded.body, \
+                           version=excluded.version, updated_at=excluded.updated_at, deleted=0",
+                        params![id, insert_owner, &enc, next_ver as i64, now],
+                    )
+                    .map_err(csq("patch create node"))?;
+                    sync_node_tag_index_tx(tx, id, &[], insert_owner, now)
+                        .map_err(csq("sync node_tag_index"))?;
+                    Node {
+                        id: id.to_owned(),
+                        tags: Vec::new(),
+                        owner: insert_owner.to_owned(),
+                        body,
+                        version: next_ver,
+                        updated_at: now,
+                        deleted: false,
+                    }
+                }
+            };
+            let event_actor = if raw_actor.is_empty() || raw_actor == OMITTED_ACTOR {
+                n.owner.as_str()
+            } else {
+                raw_actor
+            };
+            let pl = node_put_event_payload(&n.id, &n.tags, &n.owner, n.version, &n.body);
+            stamp(NodePut.as_str(), event_actor, &n.id, &pl, r)?;
             r.nodes.push(n);
         }
         CommitOp::DeleteNode { id, actor } => {
@@ -924,15 +1494,8 @@ fn apply_op(
             {
                 tx.execute("DELETE FROM node_tag_index WHERE node_id=?1", params![id])
                     .map_err(csq("del node_tag_index"))?;
-                push_ev(
-                    tx,
-                    r,
-                    NodeDeleted.as_str(),
-                    actor.trim(),
-                    id,
-                    &id_event_payload(id, None),
-                    now,
-                )?;
+                let pl = id_event_payload(id, None);
+                stamp(NodeDeleted.as_str(), actor.trim(), id, &pl, r)?;
             }
         }
         CommitOp::AddTags { id, tags, actor } => {
@@ -979,15 +1542,8 @@ fn apply_op(
                     }
                 }
                 let node = Node { tags: merged, version: next_ver, updated_at: now, ..cur };
-                push_ev(
-                    tx,
-                    r,
-                    NodeTagsAdded.as_str(),
-                    actor,
-                    &node.id,
-                    &node_tags_event_payload(&node.id, &added, &node.tags, node.version),
-                    now,
-                )?;
+                let pl = node_tags_event_payload(&node.id, &added, &node.tags, node.version);
+                stamp(NodeTagsAdded.as_str(), actor, &node.id, &pl, r)?;
                 r.nodes.push(node);
             }
         }
@@ -1034,15 +1590,8 @@ fn apply_op(
                     }
                 }
                 let node = Node { tags: kept, version: next_ver, updated_at: now, ..cur };
-                push_ev(
-                    tx,
-                    r,
-                    NodeTagsRemoved.as_str(),
-                    actor,
-                    &node.id,
-                    &node_tags_event_payload(&node.id, &removed, &node.tags, node.version),
-                    now,
-                )?;
+                let pl = node_tags_event_payload(&node.id, &removed, &node.tags, node.version);
+                stamp(NodeTagsRemoved.as_str(), actor, &node.id, &pl, r)?;
                 r.nodes.push(node);
             }
         }
@@ -1061,15 +1610,8 @@ fn apply_op(
                     row_to_edge,
                 )
                 .map_err(csq("get edge"))?;
-            push_ev(
-                tx,
-                r,
-                EdgePut.as_str(),
-                actor.trim(),
-                &d,
-                &edge_event_payload(&e.src, &e.dst, &e.kind),
-                now,
-            )?;
+            let pl = edge_event_payload(&e.src, &e.dst, &e.kind);
+            stamp(EdgePut.as_str(), actor.trim(), &d, &pl, r)?;
             r.edges.push(e);
         }
         CommitOp::DeleteEdge { actor, src, dst, kind } => {
@@ -1083,29 +1625,24 @@ fn apply_op(
                 .map_err(csq("del edge"))?
                 > 0
             {
-                push_ev(
-                    tx,
-                    r,
-                    EdgeDeleted.as_str(),
-                    actor.trim(),
-                    &d,
-                    &edge_event_payload(s, &d, &k),
-                    now,
-                )?;
+                let pl = edge_event_payload(s, &d, &k);
+                stamp(EdgeDeleted.as_str(), actor.trim(), &d, &pl, r)?;
             }
         }
-        CommitOp::EmitEvent { kind, actor, target, payload } => push_ev(tx, r, kind, actor, target, payload, now)?,
+        CommitOp::EmitEvent { kind, actor, target, payload } => {
+            stamp(kind, actor, target, payload, r)?;
+        }
         CommitOp::TablePut { table, pk, values, actor, silent } => {
             let spec = tables.get(table).ok_or_else(|| {
                 CommitError::Validation(format!("table '{table}' is not registered; call ensure_table first"))
             })?;
-            apply_table_put(tx, spec, pk, values, (actor, *silent, now), r)?;
+            apply_table_put(tx, spec, pk, values, (actor, *silent, now, client_op_id), r)?;
         }
         CommitOp::TablePatch { table, pk, fields, actor, silent } => {
             let spec = tables.get(table).ok_or_else(|| {
                 CommitError::Validation(format!("table '{table}' is not registered; call ensure_table first"))
             })?;
-            apply_table_patch(tx, spec, pk, fields, (actor, *silent, now), r)?;
+            apply_table_patch(tx, spec, pk, fields, (actor, *silent, now, client_op_id), r)?;
         }
         CommitOp::TableDelete { table, pk, actor, silent } => {
             let mut introspected = None;
@@ -1117,7 +1654,8 @@ fn apply_op(
                 r.deleted_rows.push(DeletedRowRef { table: spec.name.clone(), pk: pk.clone() });
                 if !silent {
                     let pl = table_event_payload(&spec.name, &pk, None, None);
-                    push_ev(tx, r, TableDeleted.as_str(), actor.trim(), &table_event_target(&spec.name, &pk), &pl, now)?;
+                    let target = table_event_target(&spec.name, &pk);
+                    stamp(TableDeleted.as_str(), actor.trim(), &target, &pl, r)?;
                 }
             }
         }
@@ -1146,8 +1684,31 @@ impl StoreBackend for SqliteBackend {
         Ok(())
     }
     fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
+        self.commit_with_meta(DEFAULT_HUMAN_PRINCIPAL, pre, ops, &CommitMeta::default())
+    }
+    fn commit_with_meta(
+        &self,
+        caller: &str,
+        pre: &[Precondition],
+        ops: &[CommitOp],
+        meta: &CommitMeta,
+    ) -> Result<CommitResult, CommitError> {
+        let dedupe_key = match meta.client_op_id.as_deref() {
+            Some(raw_id) => {
+                let caller_clean =
+                    validate_id("caller", caller).map_err(CommitError::Validation)?;
+                let op_id = validate_client_op_id(raw_id).map_err(CommitError::Validation)?;
+                let req_hash = match meta.request_hash.as_deref() {
+                    Some(h) => validate_request_hash(h).map_err(CommitError::Validation)?,
+                    None => compute_commit_request_hash(pre, ops, None),
+                };
+                Some((caller_clean.to_owned(), op_id, req_hash))
+            }
+            None => None,
+        };
         validate_commit_inputs(pre, ops)?;
         let tables = self.tables_snapshot();
+        let limits = *rw_read(&self.dedupe_limits);
         let now = (self.clock)();
         let res = retry_if(
             || {
@@ -1155,189 +1716,297 @@ impl StoreBackend for SqliteBackend {
                 let tx = conn
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(csq("tx"))?;
+                if let Some((ref c_id, ref op_id, ref req_hash)) = dedupe_key {
+                    if let Some(existing) =
+                        load_op_dedupe_row(&tx, c_id, op_id).map_err(CommitError::Backend)?
+                    {
+                        return eval_existing_commit_dedupe(existing, op_id, req_hash);
+                    }
+                }
                 for p in pre {
                     check_pre(&tx, p, &tables)?;
                 }
+                let ctx = ApplyCtx {
+                    pre,
+                    now,
+                    tables: &tables,
+                    client_op_id: dedupe_key.as_ref().map(|(_, op_id, _)| op_id.as_str()),
+                };
                 let mut r = CommitResult::default();
                 for op in ops {
-                    apply_op(&tx, op, now, &tables, &mut r)?;
+                    apply_op(&tx, op, &ctx, &mut r)?;
                 }
                 r.head_seq =
                     r.events.last().map_or_else(|| query_head_seq(&tx).unwrap_or(0), |e| e.seq);
+                if let Some((ref c_id, ref op_id, ref req_hash)) = dedupe_key {
+                    r.client_op_id = Some(op_id.clone());
+                    prune_op_dedupe_before_insert_tx(&tx, now, limits)?;
+                    let outcome_json = encode_bounded_commit_outcome(&r);
+                    tx.execute(
+                        "INSERT INTO op_dedupe \
+                         (caller, client_op_id, request_hash, status, seq, outcome_json, error, boot_id, created_at, updated_at) \
+                         VALUES (?1, ?2, ?3, 'committed', ?4, ?5, NULL, '', ?6, ?6)",
+                        params![
+                            c_id,
+                            op_id,
+                            req_hash,
+                            r.head_seq.min(i64::MAX as u64) as i64,
+                            &outcome_json,
+                            now,
+                        ],
+                    )
+                    .map_err(csq("insert op_dedupe"))?;
+                }
                 tx.commit().map_err(csq("commit"))?;
                 Ok(r)
             },
             |e| matches!(e, CommitError::Backend(m) if is_sqlite_busy(m)),
         )?;
-        if !res.events.is_empty() {
+        if !res.deduped && !res.events.is_empty() {
             self.last_notified_seq.fetch_max(res.head_seq, Ordering::AcqRel);
             notify_events(&self.hub, res.head_seq, &res.events);
         }
         Ok(res)
     }
-    fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
-        use StoreReadResult as R;
-        match req {
-            StoreRead::Node { id } => {
-                let (id, q) = (validate_id("node id", &id)?, format!("SELECT {NODE_COLS} FROM nodes WHERE id=?1 AND deleted=0"));
-                self.with_conn(|c| c.query_row(&q, params![id], row_to_node).optional().map_err(sq("node"))).map(R::Node)
+    fn lookup_commit_dedupe(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        request_hash: &str,
+    ) -> Result<Option<CommitResult>, CommitError> {
+        let caller = validate_id("caller", caller).map_err(CommitError::Validation)?;
+        let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
+        let req_hash = validate_request_hash(request_hash).map_err(CommitError::Validation)?;
+        let row = self
+            .with_conn(|c| load_op_dedupe_row(c, caller, &op_id))
+            .map_err(CommitError::Backend)?;
+        row.map(|r| eval_existing_commit_dedupe(r, &op_id, &req_hash)).transpose()
+    }
+    fn reserve_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+        request_hash: &str,
+    ) -> Result<OpReserveResult, CommitError> {
+        let caller = validate_id("caller", caller).map_err(CommitError::Validation)?;
+        let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
+        let boot_id = validate_boot_id(boot_id).map_err(CommitError::Validation)?;
+        let req_hash = validate_request_hash(request_hash).map_err(CommitError::Validation)?;
+        let limits = *rw_read(&self.dedupe_limits);
+        let now = (self.clock)();
+        retry_if(
+            || {
+                let mut conn = lock_or_recover(&self.conn);
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(csq("reserve_op tx"))?;
+                if let Some(mut existing) =
+                    load_op_dedupe_row(&tx, caller, &op_id).map_err(CommitError::Backend)?
+                {
+                    if existing.boot_id.is_empty() {
+                        return Err(CommitError::IdempotencyConflict(format!(
+                            "client_op_id '{op_id}' was already used for a store commit"
+                        )));
+                    }
+                    if existing.request_hash != req_hash {
+                        return Err(CommitError::IdempotencyConflict(format!(
+                            "client_op_id '{op_id}' was already used with a different request payload"
+                        )));
+                    }
+                    let resolved = resolve_op_status(existing.status, &existing.boot_id, &boot_id);
+                    if existing.status == OpStatusKind::Pending && resolved == OpStatusKind::Unknown
+                    {
+                        tx.execute(
+                            "UPDATE op_dedupe SET status = 'unknown', updated_at = ?3 \
+                             WHERE caller = ?1 AND client_op_id = ?2",
+                            params![caller, &op_id, now],
+                        )
+                        .map_err(csq("seal stale pending op"))?;
+                        existing.status = OpStatusKind::Unknown;
+                        existing.updated_at = now;
+                        tx.commit().map_err(csq("seal stale pending op commit"))?;
+                    }
+                    return Ok(OpReserveResult::Existing {
+                        record: existing.into_status_record(&op_id, &boot_id),
+                    });
+                }
+                prune_op_dedupe_before_insert_tx(&tx, now, limits)?;
+                tx.execute(
+                    "INSERT INTO op_dedupe \
+                     (caller, client_op_id, request_hash, status, seq, outcome_json, error, boot_id, created_at, updated_at) \
+                     VALUES (?1, ?2, ?3, 'pending', NULL, NULL, NULL, ?4, ?5, ?5)",
+                    params![caller, &op_id, &req_hash, &boot_id, now],
+                )
+                .map_err(csq("insert pending op"))?;
+                tx.commit().map_err(csq("reserve_op commit"))?;
+                Ok(OpReserveResult::Reserved)
+            },
+            |e| matches!(e, CommitError::Backend(m) if is_sqlite_busy(m)),
+        )
+    }
+    fn complete_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+        completion: OpCompletion,
+    ) -> Result<OpStatusRecord, CommitError> {
+        let caller = validate_id("caller", caller).map_err(CommitError::Validation)?;
+        let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
+        let boot_id = validate_boot_id(boot_id).map_err(CommitError::Validation)?;
+        let now = (self.clock)();
+        let (status, seq_opt, outcome_str, err_opt) = match completion {
+            OpCompletion::Committed { seq, outcome } => {
+                (OpStatusKind::Committed, seq, Some(encode_bounded_op_outcome(&outcome)), None)
             }
-            StoreRead::Nodes { owner, tags, any_tags, exclude_tags, limit } => {
-                let req_tags = normalize_tag_filter(&tags)?;
-                let any_tags = normalize_tag_filter(&any_tags)?;
-                let excl_tags = normalize_tag_filter(&exclude_tags)?;
-                self.with_conn(|c| {
-                    let mut s =
-                        "SELECT n.id,n.tags,n.owner,n.body,n.version,n.updated_at,n.deleted FROM nodes n WHERE n.deleted=0"
-                            .to_string();
-                    let mut a: Vec<Sv> = Vec::new();
-                    push_eq(&mut s, &mut a, "n.owner", owner.as_deref());
-                    for t in &req_tags {
-                        a.push(Sv::Text(t.clone()));
-                        s.push_str(&format!(
-                            " AND EXISTS (SELECT 1 FROM node_tag_index nti WHERE nti.tag = ?{} AND nti.node_id = n.id)",
-                            a.len()
-                        ));
-                    }
-                    if !any_tags.is_empty() {
-                        let mut ph = String::new();
-                        for (i, t) in any_tags.iter().enumerate() {
-                            if i > 0 {
-                                ph.push(',');
-                            }
-                            a.push(Sv::Text(t.clone()));
-                            ph.push_str(&format!("?{}", a.len()));
-                        }
-                        s.push_str(&format!(
-                            " AND EXISTS (SELECT 1 FROM node_tag_index nti WHERE nti.node_id = n.id AND nti.tag IN ({ph}))"
-                        ));
-                    }
-                    for t in &excl_tags {
-                        a.push(Sv::Text(t.clone()));
-                        s.push_str(&format!(
-                            " AND NOT EXISTS (SELECT 1 FROM node_tag_index nti WHERE nti.tag = ?{} AND nti.node_id = n.id)",
-                            a.len()
-                        ));
-                    }
-                    a.push(Sv::Integer(limit.unwrap_or(100).clamp(1, 500) as i64));
-                    s.push_str(&format!(" ORDER BY n.updated_at DESC, n.id ASC LIMIT ?{}", a.len()));
-                    query_rows(c, &s, a, "nodes", row_to_node)
+            OpCompletion::Rejected { error, outcome } => {
+                let bounded_err: String = error.chars().take(2048).collect();
+                (
+                    OpStatusKind::Rejected,
+                    None,
+                    outcome.as_ref().map(encode_bounded_op_outcome),
+                    Some(bounded_err),
+                )
+            }
+        };
+        retry_if(
+            || {
+                let mut conn = lock_or_recover(&self.conn);
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(csq("complete_op tx"))?;
+                let existing = load_op_dedupe_row(&tx, caller, &op_id)
+                    .map_err(CommitError::Backend)?
+                    .ok_or_else(|| {
+                        CommitError::PreconditionFailed(format!(
+                            "operation '{op_id}' is not reserved"
+                        ))
+                    })?;
+                if existing.status != OpStatusKind::Pending || existing.boot_id != boot_id {
+                    return Err(CommitError::IdempotencyConflict(format!(
+                        "operation '{op_id}' cannot be finalized (status={}, boot mismatch={})",
+                        existing.status.as_str(),
+                        existing.boot_id != boot_id
+                    )));
+                }
+                let seq_sql = seq_opt.map(|s| s.min(i64::MAX as u64) as i64);
+                tx.execute(
+                    "UPDATE op_dedupe \
+                     SET status = ?3, seq = ?4, outcome_json = ?5, error = ?6, updated_at = ?7 \
+                     WHERE caller = ?1 AND client_op_id = ?2",
+                    params![
+                        caller,
+                        &op_id,
+                        status.as_str(),
+                        seq_sql,
+                        outcome_str.as_deref(),
+                        err_opt.as_deref(),
+                        now,
+                    ],
+                )
+                .map_err(csq("complete_op update"))?;
+                tx.commit().map_err(csq("complete_op commit"))?;
+                let outcome =
+                    outcome_str.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok());
+                Ok(OpStatusRecord {
+                    client_op_id: op_id.clone(),
+                    status,
+                    seq: seq_opt,
+                    outcome,
+                    error: err_opt.clone(),
+                    created_at: existing.created_at,
+                    updated_at: now,
                 })
-                .map(R::Nodes)
-            }
-            StoreRead::TagCounts { prefix } => {
-                let pfx = opt_trimmed(prefix.as_deref()).map(|s| s.to_ascii_lowercase());
-                self.with_conn(|c| {
-                    let (sql, args) = match &pfx {
-                        Some(p) => (
-                            "SELECT tag, COUNT(*) AS cnt, MIN(created_at) FROM node_tag_index WHERE substr(tag, 1, ?2) = ?1 GROUP BY tag ORDER BY cnt DESC, tag ASC",
-                            vec![Sv::Text(p.clone()), Sv::Integer(p.chars().count() as i64)],
-                        ),
-                        None => (
-                            "SELECT tag, COUNT(*) AS cnt, MIN(created_at) FROM node_tag_index GROUP BY tag ORDER BY cnt DESC, tag ASC",
-                            vec![],
-                        ),
-                    };
-                    query_rows(c, sql, args, "tag_counts", |r| {
-                        let cnt: i64 = r.get(1)?;
-                        let created_at: i64 = r.get(2)?;
-                        Ok(TagCount {
-                            tag: r.get(0)?,
-                            count: cnt.max(0) as usize,
-                            created_at,
-                        })
-                    })
-                })
-                .map(R::TagCounts)
-            }
-            StoreRead::NodeTagEntries { id, tag, before_ts, before_id, limit } => {
-                let tag_norm = opt_trimmed(tag.as_deref()).map(|s| s.to_ascii_lowercase());
-                let bid_norm = opt_trimmed(before_id.as_deref());
-                let lim = limit.unwrap_or(200).clamp(1, 5000);
-                let map_entry = |r: &Row<'_>| {
-                    Ok(NodeTagEntry {
-                        tag: r.get(0)?,
-                        node_id: r.get(1)?,
-                        source: r.get(2)?,
-                        created_at: r.get(3)?,
-                    })
+            },
+            |e| matches!(e, CommitError::Backend(m) if is_sqlite_busy(m)),
+        )
+    }
+    fn fail_op_unknown(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, CommitError> {
+        let caller = validate_id("caller", caller).map_err(CommitError::Validation)?;
+        let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
+        let boot_id = validate_boot_id(boot_id).map_err(CommitError::Validation)?;
+        let now = (self.clock)();
+        retry_if(
+            || {
+                let mut conn = lock_or_recover(&self.conn);
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(csq("fail_op_unknown tx"))?;
+                let Some(mut existing) =
+                    load_op_dedupe_row(&tx, caller, &op_id).map_err(CommitError::Backend)?
+                else {
+                    return Ok(None);
                 };
-                self.with_conn(|c| {
-                    let run_slice = |eq_ts: Option<(i64, &str)>,
-                                     lt_ts: Option<i64>,
-                                     take: usize|
-                     -> Result<Vec<NodeTagEntry>, String> {
-                        let mut s =
-                            "SELECT tag, node_id, source, created_at FROM node_tag_index WHERE 1=1"
-                                .to_string();
-                        let mut a: Vec<Sv> = Vec::new();
-                        push_eq(&mut s, &mut a, "node_id", id.as_deref());
-                        push_eq(&mut s, &mut a, "tag", tag_norm.as_deref());
-                        if let Some((ts, bid)) = eq_ts {
-                            a.push(Sv::Integer(ts));
-                            let ts_i = a.len();
-                            a.push(Sv::Text(bid.to_string()));
-                            let bid_i = a.len();
-                            s.push_str(&format!(
-                                " AND created_at = ?{ts_i} AND node_id < ?{bid_i}"
-                            ));
-                        } else if let Some(ts) = lt_ts {
-                            a.push(Sv::Integer(ts));
-                            s.push_str(&format!(" AND created_at < ?{}", a.len()));
+                if existing.status != OpStatusKind::Pending || existing.boot_id != boot_id {
+                    return Ok(None);
+                }
+                tx.execute(
+                    "UPDATE op_dedupe SET status = 'unknown', updated_at = ?3 \
+                     WHERE caller = ?1 AND client_op_id = ?2",
+                    params![caller, &op_id, now],
+                )
+                .map_err(csq("fail_op_unknown update"))?;
+                tx.commit().map_err(csq("fail_op_unknown commit"))?;
+                existing.status = OpStatusKind::Unknown;
+                existing.updated_at = now;
+                Ok(Some(existing.into_status_record(&op_id, &boot_id)))
+            },
+            |e| matches!(e, CommitError::Backend(m) if is_sqlite_busy(m)),
+        )
+    }
+    fn op_status(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        current_boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, String> {
+        let caller = validate_id("caller", caller)?;
+        let op_id = validate_client_op_id(client_op_id)?;
+        if !current_boot_id.is_empty() {
+            validate_boot_id(current_boot_id)?;
+        }
+        self.with_conn(|c| {
+            Ok(load_op_dedupe_row(c, caller, &op_id)?
+                .map(|row| row.into_status_record(&op_id, current_boot_id)))
+        })
+    }
+    fn prune_events_through(&self, through_seq: u64) -> Result<u64, String> {
+        self.prune_events_before_or_at(through_seq)
+    }
+    fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
+        match req {
+            StoreRead::Snapshot { reads } => {
+                validate_snapshot_reads(&reads)?;
+                retry_if(
+                    || {
+                        let mut conn = lock_or_recover(&self.conn);
+                        let tx = conn
+                            .transaction_with_behavior(TransactionBehavior::Deferred)
+                            .map_err(sq("snapshot read tx"))?;
+                        // First SELECT pins the repeatable-read WAL snapshot for all reads below.
+                        let meta = read_sync_meta_conn(&tx)?;
+                        let mut results = Vec::with_capacity(reads.len());
+                        for sub in &reads {
+                            results.push(self.read_single_conn(&tx, sub.clone())?);
                         }
-                        a.push(Sv::Integer(take as i64));
-                        s.push_str(&format!(
-                            " ORDER BY created_at DESC, node_id DESC, tag ASC LIMIT ?{}",
-                            a.len()
-                        ));
-                        query_rows(c, &s, a, "node_tag_entries", map_entry)
-                    };
-                    match (before_ts, bid_norm.as_deref()) {
-                        (Some(ts), Some(bid)) => {
-                            let mut rows = run_slice(Some((ts, bid)), None, lim)?;
-                            if rows.len() < lim {
-                                let rem = lim - rows.len();
-                                rows.extend(run_slice(None, Some(ts), rem)?);
-                            }
-                            Ok(rows)
-                        }
-                        (Some(ts), None) => run_slice(None, Some(ts), lim),
-                        (None, _) => run_slice(None, None, lim),
-                    }
-                })
-                .map(R::NodeTagEntries)
+                        Ok::<_, String>(StoreReadResult::Snapshot(StoreSnapshot {
+                            store_uid: meta.store_uid,
+                            schema_version: meta.schema_version,
+                            seq: meta.head_seq,
+                            events_floor_seq: meta.events_floor_seq,
+                            results,
+                        }))
+                    },
+                    |e: &String| is_sqlite_busy(e),
+                )
             }
-            StoreRead::Edges { src, dst, kind } => {
-                let kind_filter =
-                    kind.as_deref().map(|k| validate_edge_kind(Some(k))).transpose()?;
-                self.with_conn(|c| {
-                    let (mut s, mut a) =
-                        ("SELECT src,dst,kind,created_at FROM edges WHERE 1=1".into(), vec![]);
-                    push_eq(&mut s, &mut a, "src", src.as_deref());
-                    push_eq(&mut s, &mut a, "dst", dst.as_deref());
-                    if let Some(ref k) = kind_filter {
-                        a.push(Sv::Text(k.clone()));
-                        s.push_str(&format!(" AND kind = ?{}", a.len()));
-                    }
-                    s.push_str(" ORDER BY created_at ASC, src ASC, dst ASC, kind ASC");
-                    query_rows(c, &s, a, "edges", row_to_edge)
-                })
-                .map(R::Edges)
-            }
-            StoreRead::EventsSince { since_seq, limit } => {
-                let lim = limit.unwrap_or(500).clamp(1, 5000);
-                self.with_conn(|c| query_events_since(c, since_seq, lim)).map(R::Events)
-            }
-            StoreRead::HeadSeq => self.with_conn(query_head_seq).map(R::HeadSeq),
-            StoreRead::AfterCursor => self.after_cursor().map(R::AfterCursor),
-            StoreRead::TableGet { table, pk } => {
-                let spec = self.table_spec(&table)?;
-                self.with_conn(|c| orm_table_get(c, &spec, pk.clone())).map(R::TableRow)
-            }
-            StoreRead::TableQuery { table, query } => {
-                let spec = self.table_spec(&table)?;
-                self.with_conn(|c| orm_table_query(c, &spec, &query)).map(R::TableRows)
-            }
+            single => self.with_conn(|c| self.read_single_conn(c, single.clone())),
         }
     }
     fn try_read_table_spec(
@@ -1541,12 +2210,17 @@ impl StoreBackend for SqliteBackend {
         let clean = crate::backend::validate_droppable_table(table)?;
         let existed = retry_if(
             || {
-                let conn = lock_or_recover(&self.conn);
-                let had = sqlite_introspect_table(&conn, &clean)?.is_some();
+                let mut conn = lock_or_recover(&self.conn);
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(sq("drop_table tx"))?;
+                let had = sqlite_introspect_table(&tx, &clean)?.is_some();
                 if had {
-                    conn.execute_batch(&format!("DROP TABLE IF EXISTS \"{clean}\""))
+                    tx.execute_batch(&format!("DROP TABLE IF EXISTS \"{clean}\""))
                         .map_err(sq("drop_table"))?;
+                    bump_schema_version_conn(&tx)?;
                 }
+                tx.commit().map_err(sq("drop_table commit"))?;
                 rw_write(&self.tables).remove(&clean);
                 Ok::<_, String>(had)
             },
@@ -1814,10 +2488,7 @@ fn validate_compact_options(opts: &CompactOptions) -> Result<ValidatedCompactOpt
     let mut drop_empty_tables = Vec::with_capacity(opts.drop_empty_tables.len());
     for raw in &opts.drop_empty_tables {
         let tbl = validate_sql_ident("drop empty table", raw.trim())?;
-        if matches!(
-            tbl,
-            "nodes" | "node_tag_index" | "edges" | "events" | "store_meta" | "sqlite_sequence"
-        ) {
+        if crate::orm::is_builtin_store_table(tbl) {
             return Err(format!("cannot drop core store table '{tbl}'"));
         }
         if seen_tbls.insert(tbl.to_string()) {
@@ -2089,20 +2760,40 @@ fn compact_apply_tx(
         let (where_sql, mut ev_args) =
             build_event_filter_sql(opts.event_kind.as_deref(), opts.target_prefix.as_deref(), 1);
         let keep = opts.keep_latest_per_target.unwrap_or(0);
-        if keep > 0 {
+        let (max_deleted_seq, deleted) = if keep > 0 {
             ev_args.push(Sv::Integer(i64::try_from(keep).unwrap_or(i64::MAX)));
             let keep_idx = ev_args.len();
+            let max_sql = format!(
+                "WITH ranked AS (\
+                    SELECT seq, ROW_NUMBER() OVER (PARTITION BY kind, target ORDER BY seq DESC) AS rn \
+                    FROM events WHERE {where_sql}\
+                 ) SELECT COALESCE(MAX(seq), 0) FROM ranked WHERE rn > ?{keep_idx}"
+            );
+            let max_del =
+                count_query_u64(&tx, &max_sql, ev_args.clone(), "max deleted event seq ranked")?;
             let del_sql = format!(
                 "WITH ranked AS (\
                     SELECT seq, ROW_NUMBER() OVER (PARTITION BY kind, target ORDER BY seq DESC) AS rn \
                     FROM events WHERE {where_sql}\
                  ) DELETE FROM events WHERE seq IN (SELECT seq FROM ranked WHERE rn > ?{keep_idx})"
             );
-            tx.execute(&del_sql, params_from_iter(ev_args)).map_err(sq("prune events ranked"))? as u64
+            let del = tx
+                .execute(&del_sql, params_from_iter(ev_args))
+                .map_err(sq("prune events ranked"))? as u64;
+            (max_del, del)
         } else {
+            let max_sql = format!("SELECT COALESCE(MAX(seq), 0) FROM events WHERE {where_sql}");
+            let max_del =
+                count_query_u64(&tx, &max_sql, ev_args.clone(), "max deleted event seq")?;
             let del_sql = format!("DELETE FROM events WHERE {where_sql}");
-            tx.execute(&del_sql, params_from_iter(ev_args)).map_err(sq("prune events"))? as u64
+            let del =
+                tx.execute(&del_sql, params_from_iter(ev_args)).map_err(sq("prune events"))? as u64;
+            (max_del, del)
+        };
+        if max_deleted_seq > 0 {
+            advance_meta_u64_conn(&tx, "events_floor_seq", max_deleted_seq)?;
         }
+        deleted
     } else {
         0
     };
@@ -2130,6 +2821,9 @@ fn compact_apply_tx(
                 .map_err(sq("drop empty table"))?;
             tables_dropped.push(tbl.clone());
         }
+    }
+    if !tables_dropped.is_empty() {
+        bump_schema_version_conn(&tx)?;
     }
 
     let nodes_after = count_query_u64(&tx, "SELECT COUNT(*) FROM nodes", vec![], "nodes_after")?;

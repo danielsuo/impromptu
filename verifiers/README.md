@@ -30,19 +30,16 @@ subdirectory via `bash verifiers/<stage>.sh`.
      dependency allowlist), `plugins/store/` domain neutrality, and `plugins/*`
      cross-plugin isolation (only leaf helper `store` may be shared across
      non-app plugins).
-   - Enforces `ui/tmux/` minimality (`<= 1,500` Rust LOC in `ui/tmux/src/`,
-     `<= 450` LOC in `ui/tmux/assets/index.html`, standalone `Cargo.toml`, zero
-     domain leakage, private `TmuxEngine.state`, and `EventQueue` invariants).
-   - Enforces protected-directory edit gating (`core/`, `ui/tmux/`, `imp/` —
-     unlock with `IMPROMPTU_OWNER_APPROVED_CORE=1`) and per-directory
-     `README.md` sync when running inside a Git checkout.
-   - Enforces TypeScript-only frontend rules, `@imp/*` SDK isolation, supply
-     chain / CSP invariants, `developing-impromptu-ui` feature-map sync, and
-     fail-closed headless Chrome CDP coverage & skip guards (`#10a-#10h`:
-     `frontend-esm`, `frontend-dag`, `shell-generic`,
-     `token-and-primitive-purity`, `api-and-door-parity`, `feature-map-sync`,
-     `bundle-and-supply-chain`, `ui-cdp-coverage-and-guard`, plus `<select>` CSS
-     invariants).
+   - Enforces protected-directory edit gating (`core/`, `imp/` — unlock with
+     `IMPROMPTU_OWNER_APPROVED_CORE=1`) and per-directory `README.md` sync when
+     running inside a Git checkout.
+   - Enforces TypeScript-only frontend rules (`ui/` + `plugins/*/ui/`),
+     `@imp/{theme,core,components}` isolation, supply chain / CSP invariants,
+     `developing-impromptu-ui` feature-map sync, and fail-closed headless
+     Chrome CDP coverage & skip guards (`#10a-#10h`: `frontend-esm`,
+     `frontend-dag`, `shell-generic`, `token-and-primitive-purity`,
+     `api-and-door-parity`, `feature-map-sync`, `bundle-and-supply-chain`,
+     `ui-cdp-coverage-and-guard`, plus `<select>` CSS invariants).
    - Enforces harness decoupling, performance, door coverage, and skill-path
      freshness (`#11a-#11i`: `boundary-imp-no-ui`, `boundary-provider-neutral`,
      `boundary-env-channel`, `plugin-manifest-sync` incl. `"plugins/*"` glob &
@@ -80,7 +77,7 @@ subdirectory via `bash verifiers/<stage>.sh`.
      enforced automatically when targeting `ui/tests/*_test.rs` CDP targets or
      `ui`/`impromptu_ui` without `--fast`).
    - With `--ui`, exports `IMP_REQUIRE_CDP=1` and runs affected feature
-     headless Chrome CDP suites plus `full_ui_cdp_sweep_test` (or escalates to
+     headless Chrome CDP suites plus `ui_cdp_core_test` (or escalates to
      `--full-ui` for major UI/shared-SDK/layout changes).
    - With `--full-ui`, exports `IMP_REQUIRE_CDP=1` and runs all active
      `impromptu_ui` headless Chrome CDP test targets across every UI surface
@@ -88,7 +85,7 @@ subdirectory via `bash verifiers/<stage>.sh`.
      to include `KNOWN_BROKEN_CDP_QUARANTINE` targets once fixed).
    - With no arguments, builds workspace bins plus `impromptu-store`
      (`--features sqlite`) so tests never fall back to a stale `$PATH` binary,
-     runs `cargo test --workspace` (skipping the 19 headless Chrome CDP suites
+     runs `cargo test --workspace` (skipping the headless Chrome CDP suites
      when `UI_CLASS == "none"` unless `--ui`, `--full-ui`, or `--require-cdp`
      / `IMP_REQUIRE_CDP=1` is passed, and auto-enforcing `IMP_REQUIRE_CDP=1`
      with `--ui` or `--full-ui` when UI changes are detected), validates

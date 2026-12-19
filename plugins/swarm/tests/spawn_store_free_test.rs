@@ -2958,3 +2958,27 @@ async fn rpc_fs_plugin_rebinds_safe_fs_jail_for_provisioned_workspace_cwd() {
     reloader.shutdown_all().await;
 }
 
+#[test]
+fn swarm_embedded_ui_assets_include_plugin_toml_omnibox_manifest() {
+    let (_, raw) = impromptu_swarm::embedded_ui_assets()
+        .iter()
+        .find(|(k, _)| *k == "plugin.toml")
+        .expect("plugins/swarm must embed plugin.toml for standalone imp binaries");
+    let text = std::str::from_utf8(raw).expect("plugin.toml utf8");
+    let parsed: Value =
+        impromptu_host::config::parse_toml_str(text).expect("parse embedded swarm plugin.toml");
+    assert_eq!(parsed["ui"]["omnibox"]["enabled"], json!(true));
+    assert!(
+        parsed["ui"]["omnibox"]["node_tags"]
+            .as_array()
+            .is_some_and(|xs| xs.len() >= 4),
+        "swarm plugin.toml must declare curated node_tags"
+    );
+    assert!(
+        parsed["ui"]["omnibox"]["exclude_tags"]
+            .as_array()
+            .is_some_and(|xs| !xs.is_empty()),
+        "swarm plugin.toml must declare exclude_tags"
+    );
+}
+

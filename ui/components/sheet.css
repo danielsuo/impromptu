@@ -1,0 +1,230 @@
+/* <imp-sheet> — Bottom/side detent sheet w/ velocity spring, safe-area/VK clamp & 0 PTR conflict (ui/SPEC.md §§2.5, 3.1, 7.3 #99). */
+@layer components {
+  .imp-sheet-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: var(--imp-z-sheet);
+    background-color: var(--imp-scrim);
+    opacity: var(--_sheet-scrim, 1);
+  }
+
+  @scope (imp-sheet) {
+    :scope {
+      position: fixed;
+      z-index: var(--imp-z-sheet);
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-2);
+      padding-block-start: var(--imp-space-2);
+      padding-block-end: calc(var(--imp-space-4) + var(--imp-inset-bottom));
+      padding-inline: var(--imp-space-4);
+      background-color: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      border: var(--imp-border-width) solid var(--imp-border);
+      box-shadow: var(--imp-shadow-3);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      contain: layout style;
+      touch-action: pan-y;
+      transform: translate3d(var(--_sheet-x, 0px), var(--_sheet-y, 0px), 0);
+    }
+
+    :scope:not([side]),
+    :scope[side='bottom'] {
+      inset-inline: var(--_sheet-is, 0px) var(--_sheet-ie, 0px);
+      inset-block-end: var(--_sheet-bottom, 0px);
+      block-size: var(--_sheet-extent, 50dvb);
+      max-block-size: calc(100dvb - var(--_sheet-top, 0px) - var(--_sheet-bottom, 0px));
+      padding-block-end: var(--imp-space-4);
+      border-start-start-radius: var(--imp-radius-xl);
+      border-start-end-radius: var(--imp-radius-xl);
+      border-block-end-width: 0;
+      /* Bleed overlay surface continuously behind Android/iOS bottom gesture chin only when
+         anchored directly to the chin (gated to 0px above docked bottombar or virtual keyboard). */
+      box-shadow: 0 var(--_sheet-bleed-b, 0px) 0 0 var(--imp-surface-overlay), var(--imp-shadow-3);
+    }
+
+    :scope[side='top'] {
+      inset-inline: var(--_sheet-is, 0px) var(--_sheet-ie, 0px);
+      inset-block-start: var(--_sheet-top, 0px);
+      block-size: var(--_sheet-extent, 50dvb);
+      max-block-size: calc(100dvb - var(--_sheet-top, 0px) - var(--_sheet-bottom, 0px));
+      padding-block-start: var(--imp-space-3);
+      padding-block-end: var(--imp-space-2);
+      border-end-start-radius: var(--imp-radius-xl);
+      border-end-end-radius: var(--imp-radius-xl);
+      border-block-start-width: 0;
+      box-shadow: 0 calc(-1 * var(--_sheet-bleed-t, 0px)) 0 0 var(--imp-surface-overlay), var(--imp-shadow-3);
+    }
+
+    :scope[side='start'] {
+      inset-block: var(--_sheet-top, 0px) var(--_sheet-bottom, 0px);
+      inset-inline-start: var(--_sheet-is, 0px);
+      inline-size: var(--_sheet-extent, 22rem);
+      max-inline-size: calc(100vi - var(--_sheet-is, 0px) - var(--_sheet-ie, 0px));
+      border-start-end-radius: var(--imp-radius-xl);
+      border-end-end-radius: var(--imp-radius-xl);
+      border-inline-start-width: 0;
+    }
+
+    :scope[side='end'] {
+      inset-block: var(--_sheet-top, 0px) var(--_sheet-bottom, 0px);
+      inset-inline-end: var(--_sheet-ie, 0px);
+      inline-size: var(--_sheet-extent, 22rem);
+      max-inline-size: calc(100vi - var(--_sheet-is, 0px) - var(--_sheet-ie, 0px));
+      border-start-start-radius: var(--imp-radius-xl);
+      border-end-start-radius: var(--imp-radius-xl);
+      border-inline-end-width: 0;
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope[data-state='exiting'] {
+      pointer-events: none;
+    }
+
+    .imp-sheet-handle {
+      order: -3;
+      align-self: center;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-inline-size: var(--imp-space-12);
+      min-block-size: var(--imp-control-xs);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      border: 0;
+      border-radius: var(--imp-radius-full);
+      background-color: transparent;
+      cursor: grab;
+      touch-action: none;
+      -webkit-touch-callout: none;
+    }
+
+    .imp-sheet-handle:active {
+      cursor: grabbing;
+    }
+
+    .imp-sheet-handle:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    .imp-sheet-pill {
+      display: block;
+      inline-size: var(--imp-space-10);
+      block-size: var(--imp-space-1);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--imp-border-strong);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-sheet-handle:hover .imp-sheet-pill {
+        background-color: var(--imp-fg-muted);
+      }
+    }
+
+    .imp-sheet-head {
+      order: -2;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--imp-space-3);
+    }
+
+    .imp-sheet-title {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      font-size: var(--imp-fs-md);
+      font-weight: var(--imp-fw-semibold);
+      line-height: var(--imp-lh-heading);
+      text-wrap: balance;
+    }
+
+    .imp-sheet-close {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-inline-size: var(--imp-control-sm);
+      min-block-size: var(--imp-control-sm);
+      padding-block: 0;
+      padding-inline: var(--imp-space-1);
+      border: var(--imp-border-width) solid transparent;
+      border-radius: var(--imp-radius-sm);
+      background-color: transparent;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-lg);
+      line-height: 1;
+      cursor: pointer;
+      touch-action: manipulation;
+      transition-property: transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-sheet-close[hidden] {
+      display: none;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-sheet-close:hover {
+        background-color: var(--imp-state-hover);
+        color: var(--imp-fg);
+      }
+    }
+
+    .imp-sheet-close[data-pressed] {
+      background-color: var(--imp-state-press);
+      transform: scale(var(--imp-scale-press));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-sheet-close:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    :scope > [data-slot='header'] {
+      order: -1;
+    }
+
+    :scope > [data-slot='actions'],
+    :scope > [data-slot='footer'] {
+      order: 2;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: var(--imp-space-2);
+      margin-block-start: auto;
+      padding-block-start: var(--imp-space-2);
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-sheet-handle,
+      .imp-sheet-close {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :scope {
+        transition-property: opacity;
+        transition-duration: var(--imp-duration-fade);
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        border-color: CanvasText;
+      }
+
+      .imp-sheet-pill {
+        background-color: ButtonText;
+      }
+    }
+  }
+}

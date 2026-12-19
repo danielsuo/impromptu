@@ -8,6 +8,26 @@ consumes = ["step.start", "step.done", "model.error"]
 emits = ["compaction.done", "compaction.limit_reached"]
 lifecycle_emits = ["compaction.done", "compaction.limit_reached"]
 
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.compaction"
+"x-category" = "plugins"
+"x-title" = "Compaction"
+"x-description" = "Context window compaction thresholds, strategy, and checkpoint behavior."
+
+[config_schema.properties]
+model = { type = ["string", "null"], minLength = 1, title = "Compaction model", description = "Optional model identifier used for compaction summarization.", "x-reload" = "hot" }
+threshold_tokens = { type = ["integer", "null"], minimum = 1, title = "Threshold tokens", description = "Token count at which automatic context compaction triggers.", "x-reload" = "hot" }
+role_thresholds = { type = "object", additionalProperties = { type = "integer", minimum = 1 }, default = {}, title = "Per-role thresholds", description = "Per-role compaction token threshold overrides keyed by role name.", "x-reload" = "hot" }
+compaction_limit = { type = ["integer", "null"], minimum = 1, title = "Compaction limit", description = "Optional maximum number of compactions permitted per session.", "x-reload" = "hot" }
+strategy = { type = "string", enum = ["cache_preserving", "structured_checkpoint", "observational_memory", "token_budget_eviction"], default = "cache_preserving", title = "Compaction strategy", description = "Algorithm used to compact conversation history when threshold_tokens is exceeded.", "x-reload" = "hot" }
+local_history_path = { type = ["string", "null"], minLength = 1, title = "Local history path", description = "Optional local directory for archived pre-compaction segments.", "x-reload" = "hot", "x-advanced" = true }
+write_segments = { type = "boolean", default = false, title = "Write history segments", description = "Persist pre-compaction transcript segments to disk.", "x-reload" = "hot", "x-advanced" = true }
+directive_tools = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Directive tools", description = "Tool names whose outputs are preserved as durable directives across compaction.", "x-reload" = "hot", "x-advanced" = true }
+directive_skip_substrings = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Directive skip substrings", description = "Substrings excluded when extracting preserved directives.", "x-reload" = "hot", "x-advanced" = true }
+spawn_depth = { type = "integer", minimum = 0, default = 0, title = "Spawn depth", description = "Nesting depth for subagent compaction budgeting.", "x-reload" = "hot", "x-advanced" = true }
+
 [[callbacks]]
 pattern = "step.start"
 mode = "blocking"

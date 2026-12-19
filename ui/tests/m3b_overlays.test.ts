@@ -1,0 +1,268 @@
+/**
+ * Deterministic unit, DAG-purity, CSS-cascade, `#10g` size-budget, asset-manifest,
+ * and gallery-fixture verification suite for all 8 M3b `@imp/components` overlays:
+ * `select`, `menu`, `popover`, `tooltip`, `dialog`, `sheet`, `drawer`, `toast`
+ * (paired with live headless Chrome CDP suite `ui/tests/m3b_overlays_cdp.test.ts`).
+ */
+
+import assert from 'node:assert/strict';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { gzipSync } from 'node:zlib';
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const UI_DIR = resolve(TEST_DIR, '..');
+const COMP_DIR = resolve(UI_DIR, 'components');
+const COMP_DIST = resolve(COMP_DIR, 'dist');
+const CORE_DIST = resolve(UI_DIR, 'core', 'dist');
+const FIXTURE_DIR = resolve(UI_DIR, 'gallery', 'fixtures');
+const THEME_DIR = resolve(UI_DIR, 'theme');
+const MANIFEST_PATH = resolve(UI_DIR, 'dist', 'asset_manifest.json');
+
+const OVERLAYS = ['select', 'menu', 'popover', 'tooltip', 'dialog', 'sheet', 'drawer', 'toast'] as const;
+const INTERACTIVE = ['select', 'menu', 'popover', 'dialog', 'sheet', 'drawer', 'toast'] as const;
+const EXEMPLARS = new Set(['select', 'menu', 'popover', 'tooltip', 'dialog', 'sheet', 'toast']);
+const MAX_TOTAL_LOC = 1650;
+const MAX_GZIP_BYTES = 10 * 1024;
+
+registerHooks({
+  resolve(spec, ctx, next) {
+    if (ctx.parentURL?.includes('/ui/components/dist/') && spec.startsWith('../core/') && spec.endsWith('.js')) {
+      return next(pathToFileURL(resolve(CORE_DIST, spec.slice('../core/'.length))).href, ctx);
+    }
+    if (ctx.parentURL?.includes('/ui/components/dist/') && spec.startsWith('../sdk/') && spec.endsWith('.js')) {
+      return next(pathToFileURL(resolve(UI_DIR, 'sdk', 'dist', spec.slice('../sdk/'.length))).href, ctx);
+    }
+    if (ctx.parentURL?.includes('/ui/gallery/fixtures/') && spec.startsWith('../../components/')) {
+      const sub = spec.slice('../../components/'.length).replace(/(?:\.js)?$/, '.js');
+      return next(pathToFileURL(resolve(COMP_DIST, sub)).href, ctx);
+    }
+    if (ctx.parentURL?.includes('/ui/gallery/fixtures/') && spec.startsWith('../../core/')) {
+      const sub = spec.slice('../../core/'.length).replace(/(?:\.js)?$/, '.js');
+      return next(pathToFileURL(resolve(CORE_DIST, sub)).href, ctx);
+    }
+    return next(spec, ctx);
+  },
+});
+
+function minifyForBudget(js: string): string {
+  return js
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function collectDefinedThemeTokens(): Set<string> {
+  const files = [
+    ...readdirSync(THEME_DIR).filter((f) => f.endsWith('.css')).map((f) => resolve(THEME_DIR, f)),
+    ...readdirSync(resolve(THEME_DIR, 'themes')).filter((f) => f.endsWith('.css')).map((f) => resolve(THEME_DIR, 'themes', f)),
+  ];
+  const defined = new Set<string>();
+  for (const file of files) {
+    for (const match of readFileSync(file, 'utf8').matchAll(/(--imp-[a-z0-9-]+)\s*:/g)) {
+      if (match[1]) defined.add(match[1]);
+    }
+  }
+  // Safe-area / virtual-keyboard / floating-geometry tokens populated by `@imp/core` (`floating.ts` / `layout.ts`).
+  for (const runtimeToken of [
+    '--imp-inset-top', '--imp-inset-right', '--imp-inset-bottom', '--imp-inset-left', '--imp-inset-kb',
+    '--imp-transform-origin',
+  ]) {
+    defined.add(runtimeToken);
+  }
+  return defined;
+}
+
+describe('M3b structural, DAG, LOC, and forbidden-API invariants', () => {
+  it('keeps all 8 overlay .ts modules <= 1,650 combined LOC and strictly pure', () => {
+    assert.equal(existsSync(resolve(COMP_DIR, 'alert-dialog.ts')), false, 'alert-dialog.ts stays out of M3b');
+    assert.equal(existsSync(resolve(COMP_DIR, 'alert-dialog.css')), false, 'alert-dialog.css stays out of M3b');
+    let totalLoc = 0;
+    for (const name of OVERLAYS) {
+      const src = readFileSync(resolve(COMP_DIR, `${name}.ts`), 'utf8');
+      totalLoc += src.replace(/\n$/, '').split('\n').length;
+
+      // DAG: may import only `../core/*` (and `popover` inside `menu` is disallowed — zero sibling imports needed).
+      const imports = [...src.matchAll(/^\s*import\s+(?:type\s+)?(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/gm)].map((m) => m[1] ?? '');
+      assert.ok(imports.length > 0, `${name}.ts imports headless @imp/core primitives`);
+      for (const spec of imports) {
+        assert.match(spec, /^\.\.\/core\/[a-z0-9_-]+(?:\.js)?$/, `${name}.ts forbidden import: ${spec}`);
+      }
+
+      // Zero Shadow DOM, raw HTML injection, eval, `any`, `@ts-*`, `--sd-*`, legacy globals, network I/O, or domain terms.
+      for (const [label, pattern] of [
+        ['attachShadow', /\battachShadow\b/],
+        ['innerHTML/outerHTML/insertAdjacentHTML', /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/],
+        ['eval/new Function', /\beval\s*\(|\bnew\s+Function\b/],
+        ['any escape', /(?::\s*any\b|\bas\s+any\b|<any>)/],
+        ['@ts- suppression', /@ts-(?:ignore|expect-error|nocheck)/],
+        ['--sd- legacy token', /--sd-/],
+        ['legacy IMP_/TMUX_ global', /\b(?:__IMP_|IMP_[A-Z]|TMUX_)/],
+        ['network/storage I/O', /\b(?:fetch|XMLHttpRequest|WebSocket|EventSource|localStorage|sessionStorage|indexedDB)\b/],
+        ['domain vocabulary', /\b(?:impromptu|swarm|thread_id|task_id|agent_id|session_id|tmux|kanban|plugin)\b/i],
+      ] as const) {
+        assert.doesNotMatch(src, pattern, `${name}.ts contains forbidden ${label}`);
+      }
+
+      // Explicit lifecycle + moveBefore() safety + AbortController teardown + SSR-safe define guard.
+      assert.match(src, /\bconnectedCallback\s*\(/, `${name}.ts defines connectedCallback`);
+      assert.match(src, /\bconnectedMoveCallback\s*\(/, `${name}.ts defines connectedMoveCallback`);
+      assert.match(src, /\bdisconnectedCallback\s*\(/, `${name}.ts defines disconnectedCallback`);
+      assert.match(src, /\bnew\s+AbortController\s*\(/, `${name}.ts scopes listeners via AbortController`);
+      assert.match(
+        src,
+        new RegExp(`typeof customElements !== 'undefined' && !customElements\\.get\\('imp-${name}'\\)`),
+        `${name}.ts guards customElements.define('imp-${name}')`,
+      );
+    }
+    assert.ok(totalLoc <= MAX_TOTAL_LOC, `combined overlay LOC ${totalLoc} exceeds ${MAX_TOTAL_LOC}`);
+
+    for (const name of INTERACTIVE) {
+      const src = readFileSync(resolve(COMP_DIR, `${name}.ts`), 'utf8');
+      assert.match(src, /\battachDrivable\s*\(/, `${name}.ts wires attachDrivable()`);
+    }
+  });
+
+  it('keeps all 8 overlay .css sheets in @layer components with @scope, logical properties, and 100% resolved tokens', () => {
+    const definedTokens = collectDefinedThemeTokens();
+    for (const name of OVERLAYS) {
+      const css = readFileSync(resolve(COMP_DIR, `${name}.css`), 'utf8');
+      const stripped = css.replace(/\/\*[\s\S]*?\*\//g, '');
+
+      assert.match(stripped, /^\s*@layer\s+components\s*\{/, `${name}.css wraps rules in @layer components`);
+      assert.match(stripped, new RegExp(`@scope\\s*\\(\\s*imp-${name}\\s*\\)`), `${name}.css uses @scope (imp-${name})`);
+      assert.match(stripped, /prefers-reduced-motion\s*:\s*reduce/, `${name}.css handles prefers-reduced-motion: reduce`);
+      assert.match(stripped, /forced-colors\s*:\s*active/, `${name}.css handles forced-colors: active`);
+      if (name !== 'tooltip' && name !== 'popover') {
+        assert.match(stripped, /--imp-touch-min/, `${name}.css enforces >= 44px coarse hit target via --imp-touch-min`);
+      }
+
+      // Zero raw color literals, zero `--sd-*`, zero `transition: all`, zero magic z-index, zero physical layout props.
+      assert.doesNotMatch(stripped, /#[0-9a-fA-F]{3,8}\b/, `${name}.css has raw hex color`);
+      assert.doesNotMatch(stripped, /\b(?:rgb|rgba|hsl|hsla|oklch|oklab|hwb|lab|lch)\s*\(/i, `${name}.css has raw color fn`);
+      assert.doesNotMatch(stripped, /--sd-/, `${name}.css uses legacy --sd- var`);
+      assert.doesNotMatch(stripped, /transition\s*:\s*all\b/, `${name}.css uses transition: all`);
+      assert.doesNotMatch(stripped, /\bz-index\s*:\s*\d{2,}/, `${name}.css uses magic z-index`);
+      assert.doesNotMatch(
+        stripped,
+        /(?:^|[;{\s])(?:margin|padding|border)-(?:left|right|top|bottom)\s*:/m,
+        `${name}.css uses physical box property`,
+      );
+      assert.doesNotMatch(
+        stripped,
+        /(?:^|[;{\s])text-align\s*:\s*(?:left|right)\b/m,
+        `${name}.css uses physical text-align`,
+      );
+
+      // Every referenced `var(--imp-*)` token exists in `ui/theme/` (or the runtime inset/origin contract).
+      for (const match of stripped.matchAll(/var\(\s*(--imp-[a-z0-9-]+)/g)) {
+        const token = match[1] ?? '';
+        assert.ok(definedTokens.has(token), `${name}.css references undefined token ${token}`);
+      }
+    }
+  });
+
+  it('meets #10g <= 10 KiB minified+gzipped per overlay and packs all 16 assets in asset_manifest.json (0 gallery leak)', () => {
+    const manifest = JSON.parse(readFileSync(MANIFEST_PATH, 'utf8')) as {
+      assets: Record<string, { sha16: string; bytes: number; mime: string }>;
+    };
+    for (const key of Object.keys(manifest.assets)) {
+      assert.equal(key.startsWith('ui/gallery/'), false, `dev-only gallery asset leaked into manifest: ${key}`);
+    }
+    for (const name of OVERLAYS) {
+      const distJs = readFileSync(resolve(COMP_DIST, `${name}.js`), 'utf8');
+      const gzBytes = gzipSync(Buffer.from(minifyForBudget(distJs), 'utf8'), { level: 9 }).byteLength;
+      assert.ok(gzBytes <= MAX_GZIP_BYTES, `${name}.js minified+gz ${gzBytes}B exceeds ${MAX_GZIP_BYTES}B (#10g)`);
+
+      const jsEntry = manifest.assets[`ui/components/${name}.js`];
+      const cssEntry = manifest.assets[`ui/components/${name}.css`];
+      assert.ok(jsEntry && jsEntry.bytes > 0 && jsEntry.sha16.length === 16, `manifest packs ui/components/${name}.js`);
+      assert.ok(cssEntry && cssEntry.bytes > 0 && cssEntry.sha16.length === 16, `manifest packs ui/components/${name}.css`);
+    }
+  });
+});
+
+describe('M3b SSR-safe module evaluation, pure contracts, and gallery fixtures', () => {
+  it('imports all 8 compiled overlay modules in bare Node without DOM/window side effects and verifies pure helpers', async () => {
+    // Provide inert HTMLElement superclass solely so ES `class extends HTMLElement` evaluates in Node;
+    // keep `window`, `document`, and `customElements` undefined to prove zero module-scope DOM access.
+    const g = globalThis as Record<string, unknown>;
+    const hadHtml = 'HTMLElement' in g;
+    if (!hadHtml) g['HTMLElement'] = class {};
+    try {
+      assert.equal(typeof g['document'], 'undefined');
+      assert.equal(typeof g['customElements'], 'undefined');
+
+      const [selectMod, menuMod, popoverMod, tooltipMod, dialogMod, sheetMod, drawerMod, toastMod] = await Promise.all([
+        import('../components/dist/select.js'),
+        import('../components/dist/menu.js'),
+        import('../components/dist/popover.js'),
+        import('../components/dist/tooltip.js'),
+        import('../components/dist/dialog.js'),
+        import('../components/dist/sheet.js'),
+        import('../components/dist/drawer.js'),
+        import('../components/dist/toast.js'),
+      ]);
+
+      assert.equal(typeof selectMod.ImpSelect, 'function');
+      assert.equal(typeof menuMod.ImpMenu, 'function');
+      assert.equal(typeof popoverMod.ImpPopover, 'function');
+      assert.equal(popoverMod.WHICH_KEY_DELAY_MS, 220);
+      assert.equal(typeof tooltipMod.ImpTooltip, 'function');
+      assert.equal(tooltipMod.TOOLTIP_COLD_DELAY_MS, 400);
+      assert.equal(typeof tooltipMod.resetTooltipHandoff, 'function');
+      assert.equal(typeof dialogMod.ImpDialog, 'function');
+      assert.equal(typeof sheetMod.ImpSheet, 'function');
+      assert.equal(typeof drawerMod.ImpDrawer, 'function');
+      assert.equal(typeof toastMod.ImpToast, 'function');
+      assert.equal(typeof toastMod.toast, 'function');
+      assert.equal(toastMod.showToast, toastMod.toast);
+      assert.equal(typeof toastMod.clearToasts, 'function');
+      assert.equal(toastMod.DEFAULT_TOAST_DURATION_MS, 6000);
+      assert.equal(toastMod.MAX_VISIBLE_TOASTS, 3);
+
+      // Edge Case #4 — `clampToastDuration` handles NaN, -Infinity, +Infinity, <=0, tiny, huge, and string inputs.
+      const { clampToastDuration, DEFAULT_TOAST_DURATION_MS, MIN_TOAST_DURATION_MS, MAX_TOAST_DURATION_MS } = toastMod;
+      assert.equal(clampToastDuration(Number.NaN), DEFAULT_TOAST_DURATION_MS);
+      assert.equal(clampToastDuration(Number.NEGATIVE_INFINITY), DEFAULT_TOAST_DURATION_MS);
+      assert.equal(clampToastDuration(-1), DEFAULT_TOAST_DURATION_MS);
+      assert.equal(clampToastDuration(-5000), DEFAULT_TOAST_DURATION_MS);
+      assert.equal(clampToastDuration(undefined), DEFAULT_TOAST_DURATION_MS);
+      assert.equal(clampToastDuration(null), DEFAULT_TOAST_DURATION_MS);
+      assert.equal(clampToastDuration(''), DEFAULT_TOAST_DURATION_MS);
+      assert.equal(clampToastDuration('not-a-number'), DEFAULT_TOAST_DURATION_MS);
+      assert.equal(clampToastDuration(0), 0, '0 = sticky persistent toast');
+      assert.equal(clampToastDuration('0'), 0, '"0" = sticky persistent toast');
+      assert.equal(clampToastDuration(Number.POSITIVE_INFINITY), 0, '+Infinity = sticky persistent toast');
+      assert.equal(clampToastDuration(1), MIN_TOAST_DURATION_MS, 'tiny positive clamped to minimum visible floor');
+      assert.equal(clampToastDuration(25), MIN_TOAST_DURATION_MS);
+      assert.equal(clampToastDuration(1250.4), 1250);
+      assert.equal(clampToastDuration('2400'), 2400);
+      assert.equal(clampToastDuration(999_999), MAX_TOAST_DURATION_MS, 'runaway duration clamped to safe ceiling');
+
+      // All 8 dev-only gallery fixtures export canonical metadata + mount() factory and respect cohort tagging.
+      for (const name of OVERLAYS) {
+        const fixPath = resolve(FIXTURE_DIR, `${name}.fixture.ts`);
+        const fixSrc = readFileSync(fixPath, 'utf8');
+        assert.doesNotMatch(fixSrc, /\b(?:innerHTML|attachShadow|eval)\b|(?::\s*any\b|\bas\s+any\b)/);
+        const mod = (await import(pathToFileURL(fixPath).href)) as Record<string, unknown>;
+        const fixture = (mod['default'] ?? mod[`${name}Fixture`]) as {
+          tag: string;
+          cohort: string;
+          states: readonly string[];
+          render: (host: HTMLElement) => unknown;
+        };
+        assert.equal(fixture.tag, `imp-${name}`);
+        assert.equal(fixture.cohort, EXEMPLARS.has(name) ? 'E' : 'V0');
+        assert.ok(Array.isArray(fixture.states) && fixture.states.length >= 3, `${name}.fixture.ts covers rich states`);
+        assert.equal(typeof fixture.render, 'function');
+      }
+    } finally {
+      if (!hadHtml) delete g['HTMLElement'];
+    }
+  });
+});

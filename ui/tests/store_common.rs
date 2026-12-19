@@ -6,9 +6,9 @@ mod common_base;
 #[allow(dead_code, unused_imports)]
 pub(crate) mod common {
     pub use super::common_base::{
-        cdp_chrome_bin, cdp_node_has_websocket, cdp_python_bin, open_store, require_cdp_enabled,
-        require_chrome_or_skip, run_cdp_python_script, run_cdp_python_script_exclusive,
-        run_cdp_python_script_opt, upsert_agent,
+        cdp_chrome_bin, cdp_node_bin, cdp_node_has_websocket, cdp_python_bin, open_store,
+        require_cdp_enabled, require_chrome_or_skip, run_cdp_python_script,
+        run_cdp_python_script_exclusive, run_cdp_python_script_opt, upsert_agent,
         with_builtin_tape_plugin, with_tape_plugin,
     };
     pub use agent_test_common::http::{raw_http, HttpReply};
@@ -198,7 +198,11 @@ pub(crate) mod common {
 
         pub async fn ready(addr: SocketAddr) -> Option<Self> {
             let mut c = Self::connect(addr, "/api/events").await.ok()?;
-            c.read_until(2, |b| b.contains("event: ready") && b.contains("\n\n")).await.then_some(c)
+            c.read_until(2, |b| {
+                b.split_once("event: ready").is_some_and(|(_, rest)| rest.contains("\n\n"))
+            })
+            .await
+            .then_some(c)
         }
 
         pub async fn until(

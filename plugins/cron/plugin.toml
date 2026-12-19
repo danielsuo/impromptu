@@ -8,6 +8,14 @@ consumes = ["cron.signal"]
 emit_schemes = ["cron"]
 lifecycle_emits = ["cron.tick", "cron._fire", "cron.signal"]
 
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.cron"
+"x-category" = "plugins"
+"x-title" = "Cron"
+"x-description" = "Scheduled interval and cron-expression trigger plugin."
+
 [[callbacks]]
 pattern = "turn.start"
 mode = "blocking"

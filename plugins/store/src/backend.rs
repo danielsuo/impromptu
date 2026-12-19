@@ -12,6 +12,7 @@ use base64::Engine as _;
 use schemars::JsonSchema;
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -30,6 +31,17 @@ pub const DEFAULT_HUMAN_PRINCIPAL: &str = "human:owner";
 pub const DEFAULT_AGENT_PRINCIPAL: &str = "agent:default";
 pub const STORE_PRINCIPAL: &str = "store";
 pub const MAX_TAG_LEN: usize = 128;
+pub const MAX_CLIENT_OP_ID_LEN: usize = 128;
+pub const OP_DEDUPE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1_000;
+pub const OP_DEDUPE_MAX_ROWS: usize = 50_000;
+pub const OP_DEDUPE_PRUNE_BATCH: usize = 256;
+pub const OP_DEDUPE_MAX_OUTCOME_BYTES: usize = 64 * 1024;
+pub const MAX_SNAPSHOT_READS: usize = 64;
+const MAX_MERGE_PATCH_DEPTH: usize = 32;
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -536,6 +548,8 @@ pub struct StoreEvent {
     pub target: String,
     pub payload: Value,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_op_id: Option<String>,
 }
 
 /// Canonical graph target handle (`"human:<id>" | "agent:<id>" | "role:<r>" | "node:<id>"`).
@@ -670,6 +684,15 @@ pub enum CommitOp {
         owner: String,
         body: Value,
     },
+    /// Partial RFC 7396 JSON Merge Patch on a node's object `body`: sets/merges non-`null` keys,
+    /// deletes explicit `null` keys, preserves untouched sibling fields and existing `tags`/`owner`,
+    /// and creates the node when paired with `Precondition::NodeVersion { id, expected: 0 }`.
+    PatchNode {
+        id: String,
+        patch: Value,
+        #[serde(default = "om")]
+        actor: String,
+    },
     DeleteNode {
         id: String,
         #[serde(default = "om")]
@@ -783,6 +806,125 @@ impl CommitOp {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct CommitMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_op_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_hash: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub delegated_tags: Vec<String>,
+}
+
+impl CommitMeta {
+    pub fn with_client_op_id(id: impl Into<String>) -> Self {
+        Self {
+            client_op_id: Some(id.into()),
+            ..Default::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpDedupeLimits {
+    pub ttl_ms: i64,
+    pub max_rows: usize,
+}
+
+impl Default for OpDedupeLimits {
+    fn default() -> Self {
+        Self {
+            ttl_ms: OP_DEDUPE_TTL_MS,
+            max_rows: OP_DEDUPE_MAX_ROWS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreSyncMeta {
+    pub store_uid: String,
+    pub schema_version: u64,
+    pub head_seq: u64,
+    pub events_floor_seq: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreSnapshot {
+    pub store_uid: String,
+    pub schema_version: u64,
+    pub seq: u64,
+    pub events_floor_seq: u64,
+    pub results: Vec<StoreReadResult>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OpStatusKind {
+    Pending,
+    Committed,
+    Rejected,
+    Unknown,
+}
+
+impl OpStatusKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Committed => "committed",
+            Self::Rejected => "rejected",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse_stored(raw: &str) -> Result<Self, String> {
+        match raw {
+            "pending" => Ok(Self::Pending),
+            "committed" => Ok(Self::Committed),
+            "rejected" => Ok(Self::Rejected),
+            "unknown" => Ok(Self::Unknown),
+            other => Err(format!("invalid op_dedupe status '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OpStatusRecord {
+    pub client_op_id: String,
+    pub status: OpStatusKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", tag = "state")]
+pub enum OpReserveResult {
+    Reserved,
+    Existing { record: OpStatusRecord },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", tag = "status")]
+pub enum OpCompletion {
+    Committed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        #[serde(default)]
+        outcome: Value,
+    },
+    Rejected {
+        error: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<Value>,
+    },
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct CommitResult {
     pub nodes: Vec<Node>,
@@ -793,11 +935,18 @@ pub struct CommitResult {
     pub deleted_rows: Vec<DeletedRowRef>,
     pub events: Vec<StoreEvent>,
     pub head_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_op_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deduped: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub outcome_truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum CommitError {
     PreconditionFailed(String),
+    IdempotencyConflict(String),
     PermissionDenied(String),
     Vetoed { func: String, reason: String },
     DepthExceeded { depth: u32, max: u32 },
@@ -809,6 +958,7 @@ impl fmt::Display for CommitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PreconditionFailed(m)
+            | Self::IdempotencyConflict(m)
             | Self::PermissionDenied(m)
             | Self::Validation(m)
             | Self::Backend(m) => f.write_str(m),
@@ -873,6 +1023,10 @@ pub enum StoreRead {
     },
     HeadSeq,
     AfterCursor,
+    SyncMeta,
+    Snapshot {
+        reads: Vec<StoreRead>,
+    },
     TableGet {
         table: String,
         pk: SqlVal,
@@ -893,12 +1047,291 @@ pub enum StoreReadResult {
     Events(Vec<StoreEvent>),
     HeadSeq(u64),
     AfterCursor(u64),
+    SyncMeta(StoreSyncMeta),
+    Snapshot(StoreSnapshot),
     TableRow(Option<RowData>),
     TableRows(Vec<RowData>),
 }
 
 pub fn cas_conflict(kind: &str, id: &str, expected: u64, got: u64) -> String {
     format!("CAS conflict on {kind} '{id}': expected version {expected}, got {got}")
+}
+
+/// Validates a `client_op_id`: `1..=128` ASCII bytes from `[A-Za-z0-9._:-]` (covers UUIDv4/v7,
+/// ULID, and compact tokens with zero whitespace or path/control ambiguity).
+pub fn validate_client_op_id(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > MAX_CLIENT_OP_ID_LEN {
+        return Err(format!(
+            "invalid client_op_id: length must be 1..={MAX_CLIENT_OP_ID_LEN} bytes (got {})",
+            raw.len()
+        ));
+    }
+    if matches!(raw, "." | "..") {
+        return Err("invalid client_op_id: '.' and '..' are reserved path segments".into());
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(
+            "invalid client_op_id: only ASCII [A-Za-z0-9._:-] characters are allowed".into(),
+        );
+    }
+    Ok(raw.to_string())
+}
+
+pub fn validate_boot_id(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > MAX_CLIENT_OP_ID_LEN || t != raw {
+        return Err(format!(
+            "invalid boot_id: length must be 1..={MAX_CLIENT_OP_ID_LEN} non-whitespace ASCII bytes"
+        ));
+    }
+    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("invalid boot_id: must contain only printable non-whitespace ASCII".into());
+    }
+    Ok(raw.to_string())
+}
+
+pub fn validate_request_hash(raw: &str) -> Result<String, String> {
+    if raw.len() != 64 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid request_hash: expected 64-character hex SHA-256".into());
+    }
+    Ok(raw.to_ascii_lowercase())
+}
+
+/// Generates an immutable 128-bit lowercase hex `store_uid` (`32` hex chars) from OS CSPRNG.
+pub fn generate_store_uid() -> Result<String, String> {
+    let bytes = crate::policy::generate_store_secret()?;
+    Ok(hex::encode(&bytes[..16]))
+}
+
+pub fn is_valid_store_uid(raw: &str) -> bool {
+    raw.len() == 32 && raw.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn write_canonical_json(val: &Value, hasher: &mut Sha256) {
+    match val {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            hasher.update(b"{");
+            for (idx, k) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                if let Ok(enc_k) = serde_json::to_string(k) {
+                    hasher.update(enc_k.as_bytes());
+                }
+                hasher.update(b":");
+                write_canonical_json(&map[k], hasher);
+            }
+            hasher.update(b"}");
+        }
+        Value::Array(items) => {
+            hasher.update(b"[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    hasher.update(b",");
+                }
+                write_canonical_json(item, hasher);
+            }
+            hasher.update(b"]");
+        }
+        other => {
+            if let Ok(enc) = serde_json::to_string(other) {
+                hasher.update(enc.as_bytes());
+            }
+        }
+    }
+}
+
+pub fn sha256_hex_json(val: &Value) -> String {
+    let mut hasher = Sha256::new();
+    write_canonical_json(val, &mut hasher);
+    hex::encode(hasher.finalize())
+}
+
+pub fn compute_commit_request_hash(
+    preconditions: &[Precondition],
+    ops: &[CommitOp],
+    extra_hash: Option<&str>,
+) -> String {
+    let canonical = match extra_hash {
+        Some(extra) => json!({ "preconditions": preconditions, "ops": ops, "extra": extra }),
+        None => json!({ "preconditions": preconditions, "ops": ops }),
+    };
+    sha256_hex_json(&canonical)
+}
+
+pub fn encode_bounded_commit_outcome(res: &CommitResult) -> String {
+    let mut clean = res.clone();
+    clean.deduped = false;
+    clean.outcome_truncated = false;
+    if let Ok(full) = serde_json::to_string(&clean) {
+        if full.len() <= OP_DEDUPE_MAX_OUTCOME_BYTES {
+            return full;
+        }
+    }
+    let compact = CommitResult {
+        nodes: clean
+            .nodes
+            .into_iter()
+            .map(|mut n| {
+                n.body = json!({});
+                n
+            })
+            .collect(),
+        edges: clean.edges,
+        table_rows: Vec::new(),
+        deleted_rows: clean.deleted_rows,
+        events: clean
+            .events
+            .into_iter()
+            .map(|mut e| {
+                e.payload = json!({});
+                e
+            })
+            .collect(),
+        head_seq: clean.head_seq,
+        client_op_id: clean.client_op_id,
+        deduped: false,
+        outcome_truncated: true,
+    };
+    if let Ok(s) = serde_json::to_string(&compact) {
+        if s.len() <= OP_DEDUPE_MAX_OUTCOME_BYTES {
+            return s;
+        }
+    }
+    json!({
+        "nodes": [],
+        "edges": [],
+        "table_rows": [],
+        "deleted_rows": [],
+        "events": [],
+        "head_seq": res.head_seq,
+        "client_op_id": res.client_op_id,
+        "outcome_truncated": true,
+    })
+    .to_string()
+}
+
+pub fn decode_commit_outcome(raw: &str, seq: u64, client_op_id: &str) -> CommitResult {
+    let mut res: CommitResult = serde_json::from_str(raw).unwrap_or_else(|_| CommitResult {
+        head_seq: seq,
+        client_op_id: Some(client_op_id.to_string()),
+        ..Default::default()
+    });
+    if res.head_seq == 0 && seq > 0 {
+        res.head_seq = seq;
+    }
+    res.client_op_id = Some(client_op_id.to_string());
+    res.deduped = true;
+    res
+}
+
+pub fn encode_bounded_op_outcome(val: &Value) -> String {
+    if let Ok(s) = serde_json::to_string(val) {
+        if s.len() <= OP_DEDUPE_MAX_OUTCOME_BYTES {
+            return s;
+        }
+    }
+    json!({ "truncated": true }).to_string()
+}
+
+/// Resolves a stored `op_dedupe` status against `current_boot_id`: an unfinalized `pending`
+/// reservation owned by a non-empty `stored_boot_id != current_boot_id` deterministically
+/// resolves to [`OpStatusKind::Unknown`] so crashed `at-most-once` operations are never retried.
+pub fn resolve_op_status(
+    stored: OpStatusKind,
+    stored_boot_id: &str,
+    current_boot_id: &str,
+) -> OpStatusKind {
+    if stored == OpStatusKind::Pending
+        && !stored_boot_id.is_empty()
+        && !current_boot_id.is_empty()
+        && stored_boot_id != current_boot_id
+    {
+        OpStatusKind::Unknown
+    } else {
+        stored
+    }
+}
+
+fn validate_merge_patch_depth(val: &Value, depth: usize) -> Result<(), String> {
+    if depth > MAX_MERGE_PATCH_DEPTH {
+        return Err(format!(
+            "patch_node exceeds maximum nesting depth of {MAX_MERGE_PATCH_DEPTH}"
+        ));
+    }
+    if let Value::Object(map) = val {
+        for v in map.values() {
+            validate_merge_patch_depth(v, depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
+fn merge_patch_inner(
+    target: &mut serde_json::Map<String, Value>,
+    patch: &serde_json::Map<String, Value>,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > MAX_MERGE_PATCH_DEPTH {
+        return Err(format!(
+            "patch_node exceeds maximum nesting depth of {MAX_MERGE_PATCH_DEPTH}"
+        ));
+    }
+    for (k, v) in patch {
+        if v.is_null() {
+            target.remove(k);
+        } else if let Value::Object(sub_patch) = v {
+            match target.get_mut(k) {
+                Some(Value::Object(sub_target)) => {
+                    merge_patch_inner(sub_target, sub_patch, depth + 1)?;
+                }
+                _ => {
+                    let mut fresh = serde_json::Map::new();
+                    merge_patch_inner(&mut fresh, sub_patch, depth + 1)?;
+                    target.insert(k.clone(), Value::Object(fresh));
+                }
+            }
+        } else {
+            target.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Applies an RFC 7396 JSON Merge Patch object onto a JSON object `target`, deleting explicit
+/// `null` keys, recursively merging nested JSON objects, and preserving untouched sibling fields.
+pub fn apply_json_merge_patch(target: &mut Value, patch: &Value) -> Result<(), String> {
+    let Some(patch_map) = patch.as_object() else {
+        return Err("patch_node requires a JSON object patch".into());
+    };
+    let Some(target_map) = target.as_object_mut() else {
+        return Err("patch_node target body must be a JSON object".into());
+    };
+    merge_patch_inner(target_map, patch_map, 0)
+}
+
+pub fn has_create_if_absent_node_pre(pre: &[Precondition], id: &str) -> bool {
+    let target = id.trim();
+    pre.iter()
+        .any(|p| matches!(p, Precondition::NodeVersion { id: pid, expected: 0 } if pid.trim() == target))
+}
+
+pub fn validate_snapshot_reads(reads: &[StoreRead]) -> Result<(), String> {
+    if reads.len() > MAX_SNAPSHOT_READS {
+        return Err(format!(
+            "snapshot read count {} exceeds maximum {MAX_SNAPSHOT_READS}",
+            reads.len()
+        ));
+    }
+    if reads.iter().any(|r| matches!(r, StoreRead::Snapshot { .. })) {
+        return Err("nested StoreRead::Snapshot is not allowed".into());
+    }
+    Ok(())
 }
 
 pub fn node_put_event_payload(
@@ -1027,6 +1460,18 @@ pub fn validate_commit_inputs(pre: &[Precondition], ops: &[CommitOp]) -> Result<
                     vid("owner", owner)?;
                 }
             }
+            CommitOp::PatchNode { id, patch, actor } => {
+                vid("id", id)?;
+                if !patch.is_object() {
+                    return Err(CommitError::Validation(format!(
+                        "patch_node on '{id}' requires a JSON object patch"
+                    )));
+                }
+                validate_merge_patch_depth(patch, 0).map_err(CommitError::Validation)?;
+                if actor != OMITTED_ACTOR {
+                    vid("actor", actor)?;
+                }
+            }
             CommitOp::DeleteNode { id, actor } => {
                 vid("id", id)?;
                 vid("actor", actor)?;
@@ -1117,6 +1562,11 @@ pub fn stamp_ops_for_caller(caller: &str, ops: &[CommitOp]) -> Vec<CommitOp> {
                     owner.clone()
                 },
                 body: body.clone(),
+            },
+            CommitOp::PatchNode { id, patch, actor } => CommitOp::PatchNode {
+                id: id.clone(),
+                patch: patch.clone(),
+                actor: f(actor),
             },
             CommitOp::DeleteNode { id, actor } => {
                 CommitOp::DeleteNode { id: id.clone(), actor: f(actor) }
@@ -1218,6 +1668,20 @@ pub fn build_node(
 pub fn build_event(
     (seq, kind, actor, target, p, created_at): (i64, String, String, String, String, i64),
 ) -> Result<StoreEvent, String> {
+    build_event_with_op_id((seq, kind, actor, target, p, created_at, None))
+}
+
+pub fn build_event_with_op_id(
+    (seq, kind, actor, target, p, created_at, client_op_id): (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<String>,
+    ),
+) -> Result<StoreEvent, String> {
     Ok(StoreEvent {
         seq: seq.max(0) as u64,
         kind,
@@ -1225,6 +1689,7 @@ pub fn build_event(
         target,
         payload: dec(&p, "event payload")?,
         created_at,
+        client_op_id: client_op_id.filter(|s| !s.is_empty()),
     })
 }
 
@@ -1239,16 +1704,89 @@ pub trait StoreBackend: Send + Sync {
         preconditions: &[Precondition],
         ops: &[CommitOp],
     ) -> Result<CommitResult, CommitError>;
+    /// Caller- and metadata-aware commit entrypoint (atomic `(caller, client_op_id)` deduplication
+    /// + `StoreEvent.client_op_id` echo + RPC caller/delegated-tag forwarding).
+    fn commit_with_meta(
+        &self,
+        caller: &str,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+        meta: &CommitMeta,
+    ) -> Result<CommitResult, CommitError> {
+        if let Some(ref raw_id) = meta.client_op_id {
+            validate_client_op_id(raw_id).map_err(CommitError::Validation)?;
+            return Err(CommitError::Backend(
+                "client_op_id deduplication is not supported by this backend".into(),
+            ));
+        }
+        self.commit_as_caller(caller, preconditions, ops, &meta.delegated_tags)
+    }
     /// Caller-aware commit entrypoint used by remote RPC backends to forward the caller principal
     /// (and optional host-verified initial non-privileged `role:*` tags) over `store/commit`.
     fn commit_as_caller(
         &self,
-        _caller: &str,
+        caller: &str,
         preconditions: &[Precondition],
         ops: &[CommitOp],
-        _delegated_tags: &[String],
+        delegated_tags: &[String],
     ) -> Result<CommitResult, CommitError> {
+        let _ = (caller, delegated_tags);
         self.commit(preconditions, ops)
+    }
+    /// Read-only fast-path check for an existing `(caller, client_op_id)` commit entry prior to
+    /// running `store.commit.before` hooks; always re-checked atomically in `commit_with_meta`.
+    fn lookup_commit_dedupe(
+        &self,
+        _caller: &str,
+        _client_op_id: &str,
+        _request_hash: &str,
+    ) -> Result<Option<CommitResult>, CommitError> {
+        Ok(None)
+    }
+    /// Phase 1 of a 2-phase `boot_id`-leased operation (`at-most-once` `one-way` action).
+    fn reserve_op(
+        &self,
+        _caller: &str,
+        _client_op_id: &str,
+        _boot_id: &str,
+        _request_hash: &str,
+    ) -> Result<OpReserveResult, CommitError> {
+        Err(CommitError::Backend("op reservation is not supported by this backend".into()))
+    }
+    /// Phase 2 of a 2-phase `boot_id`-leased operation (`pending -> committed | rejected`).
+    fn complete_op(
+        &self,
+        _caller: &str,
+        _client_op_id: &str,
+        _boot_id: &str,
+        _completion: OpCompletion,
+    ) -> Result<OpStatusRecord, CommitError> {
+        Err(CommitError::Backend("op completion is not supported by this backend".into()))
+    }
+    /// Marks a same-boot `pending` reservation `unknown` when execution terminated with an
+    /// indeterminate outcome (e.g. panic or mid-flight upstream abort).
+    fn fail_op_unknown(
+        &self,
+        _caller: &str,
+        _client_op_id: &str,
+        _boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, CommitError> {
+        Err(CommitError::Backend("op status update is not supported by this backend".into()))
+    }
+    /// Queries caller-scoped status of `client_op_id`, resolving prior-boot `pending` rows to
+    /// [`OpStatusKind::Unknown`].
+    fn op_status(
+        &self,
+        _caller: &str,
+        _client_op_id: &str,
+        _current_boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, String> {
+        Err("op status lookup is not supported by this backend".into())
+    }
+    /// Atomically prunes `events` with `seq <= min(through_seq, head_seq)` and monotonically
+    /// advances `events_floor_seq` in the same transaction. Returns number of deleted events.
+    fn prune_events_through(&self, _through_seq: u64) -> Result<u64, String> {
+        Err("prune_events_through is not supported by this backend".into())
     }
     fn read(&self, req: StoreRead) -> Result<StoreReadResult, String>;
     /// Read from `schema.name` only if the table already exists or is registered,
@@ -1348,14 +1886,19 @@ pub trait StoreBackend: Send + Sync {
 }
 
 /// Validates that `table` is a legal SQL identifier and not a built-in core store table.
+pub fn validate_noncore_table(raw: &str) -> Result<String, String> {
+    let clean = validate_sql_ident("table", raw)?.to_string();
+    if crate::orm::is_builtin_store_table(&clean) {
+        return Err(format!("table '{clean}' is a reserved built-in store table"));
+    }
+    Ok(clean)
+}
+
+/// Validates that `table` is a legal SQL identifier and not a built-in core store table before
+/// dropping it.
 pub fn validate_droppable_table(raw: &str) -> Result<String, String> {
     let clean = validate_sql_ident("table", raw)?.to_string();
-    let low = clean.to_ascii_lowercase();
-    if matches!(
-        low.as_str(),
-        "nodes" | "node_tag_index" | "store_meta" | "edges" | "events"
-    ) || low.starts_with("sqlite_")
-    {
+    if crate::orm::is_builtin_store_table(&clean) {
         return Err(format!("cannot drop built-in store table '{clean}'"));
     }
     Ok(clean)

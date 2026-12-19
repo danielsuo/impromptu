@@ -1,7 +1,8 @@
 //! Widget plugin bundle scaffolding (`imp ui init-widget`).
 
-use impromptu_host::config::write_file_atomic;
+use impromptu_host::config::{default_config_path, write_file_atomic};
 use impromptu_host::plugin::{is_reserved_core_table, is_valid_plugin_ident, validate_plugin_name};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 
 fn title_from_ident(ident: &str) -> String {
@@ -210,32 +211,106 @@ fn render_widget_html(name: &str, title: &str, table: Option<&str>) -> Result<St
     ))
 }
 
+pub(super) fn default_user_ui_dir() -> PathBuf {
+    default_config_path()
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("ui")
+}
+
+fn render_v2_widget_json(name: &str, title: &str, mode: &str, table: Option<&str>) -> Result<String, String> {
+    let kind = format!("user.{}", name.to_ascii_lowercase());
+    let caps = match table {
+        Some(tbl) => json!({ "capabilities": ["ui.read", "state.read"], "reads": [format!("local.{name}"), format!("remote.{tbl}")] }),
+        None => json!({ "capabilities": ["ui.read", "state.read"], "reads": [format!("local.{name}")] }),
+    };
+    let doc = if mode == "spec" {
+        json!({
+            "schemaVersion": 1,
+            "kind": kind,
+            "title": title,
+            "trust": "sandboxed",
+            "mode": "spec",
+            "capabilities": caps,
+            "spec": {
+                "schemaVersion": 1,
+                "id": kind,
+                "title": title,
+                "root": { "id": name, "tag": "imp-card", "props": { "title": title }, "children": [] }
+            }
+        })
+    } else {
+        json!({
+            "schemaVersion": 1,
+            "kind": kind,
+            "title": title,
+            "trust": "sandboxed",
+            "mode": "frame",
+            "entry": "assets/widget.html",
+            "capabilities": caps
+        })
+    };
+    serde_json::to_string_pretty(&doc).map(|s| format!("{s}\n")).map_err(|e| e.to_string())
+}
+
 pub(super) fn cmd_init_widget(
     raw_name: &str,
     dir: Option<&Path>,
     raw_table: Option<&str>,
+    raw_mode: Option<&str>,
+    force: bool,
 ) -> Result<(), String> {
+    if raw_name.contains('/') || raw_name.contains('\\') || raw_name.contains("..")
+        || super::drive::is_proto_key(raw_name.trim())
+    {
+        return Err(format!("[E_INVALID_NAME] invalid widget name '{raw_name}'"));
+    }
     let name = validate_plugin_name(raw_name)?;
+    if !name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        return Err(format!("[E_INVALID_NAME] widget name '{name}' must start with an ASCII letter"));
+    }
+    let mode = match raw_mode.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("frame") {
+        "frame" | "iframe" => "frame",
+        "spec" => "spec",
+        other => return Err(format!("[E_INVALID_ARGS] unsupported --mode '{other}' (expected 'frame' or 'spec')")),
+    };
     let table = parse_widget_table_name(raw_table)?;
-    let root = dir.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(&name));
+    let root = dir.map(Path::to_path_buf).unwrap_or_else(|| default_user_ui_dir().join("widgets").join(&name));
+    if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink())
+        || std::fs::symlink_metadata(root.join("assets")).is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return Err(format!("[E_PATH_TRAVERSAL] refusing symlink target directory: {}", root.display()));
+    }
+    let widget_json_path = root.join("widget.json");
     let manifest_path = root.join("plugin.toml");
     let html_path = root.join("assets").join("widget.html");
-    if manifest_path.exists() {
-        return Err(format!("plugin manifest already exists: {}", manifest_path.display()));
+    if !force {
+        for p in [&widget_json_path, &manifest_path, &html_path] {
+            if std::fs::symlink_metadata(p).is_ok() {
+                return Err(format!(
+                    "[E_ALREADY_EXISTS] widget file already exists (pass --force to overwrite): {}",
+                    p.display()
+                ));
+            }
+        }
     }
-    if html_path.exists() {
-        return Err(format!("widget entrypoint already exists: {}", html_path.display()));
-    }
-    std::fs::create_dir_all(root.join("assets"))
-        .map_err(|e| format!("failed to create widget directory {}: {e}", root.display()))?;
-
     let title = title_from_ident(&name);
-    let manifest = render_widget_manifest(&name, &title, table.as_deref());
-    let html = render_widget_html(&name, &title, table.as_deref())?;
-
-    write_file_atomic(&manifest_path, manifest.as_bytes())?;
-    write_file_atomic(&html_path, html.as_bytes())?;
-    println!("Initialized widget plugin '{name}' in {}", root.display());
-    println!("Next: imp ui check {} && imp plugin check {}", root.display(), root.display());
+    let widget_json = render_v2_widget_json(&name, &title, mode, table.as_deref())?;
+    if mode == "spec" {
+        std::fs::create_dir_all(&root)
+            .map_err(|e| format!("failed to create widget directory {}: {e}", root.display()))?;
+        write_file_atomic(&widget_json_path, widget_json.as_bytes())?;
+    } else {
+        std::fs::create_dir_all(root.join("assets"))
+            .map_err(|e| format!("failed to create widget directory {}: {e}", root.display()))?;
+        let manifest = render_widget_manifest(&name, &title, table.as_deref());
+        let html = render_widget_html(&name, &title, table.as_deref())?;
+        write_file_atomic(&widget_json_path, widget_json.as_bytes())?;
+        write_file_atomic(&manifest_path, manifest.as_bytes())?;
+        write_file_atomic(&html_path, html.as_bytes())?;
+    }
+    println!("Initialized sandboxed widget '{name}' ({mode}) in {}", root.display());
+    println!("Next: imp ui check {}", root.display());
     Ok(())
 }

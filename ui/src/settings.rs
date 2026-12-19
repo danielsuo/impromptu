@@ -32,7 +32,15 @@ pub struct UiConfig {
     pub poll_ms: Option<u64>,
     pub developer_mode: Option<bool>,
     pub theme: Option<String>,
+    pub color_scheme: Option<String>,
+    pub density: Option<String>,
+    pub contrast: Option<String>,
 }
+
+pub const BUILTIN_UI_THEME_IDS: &[&str] = &["default", "warm-paper", "terminal"];
+pub const UI_COLOR_SCHEME_VALUES: &[&str] = &["system", "light", "dark"];
+pub const UI_DENSITY_VALUES: &[&str] = &["compact", "default", "comfortable"];
+pub const UI_CONTRAST_VALUES: &[&str] = &["system", "normal", "more"];
 
 impl UiConfig {
     pub fn load_from_path(cfg: Option<&Path>) -> Result<Self, String> {
@@ -336,6 +344,18 @@ pub(crate) fn validate_ui_settings_value(ui: &Value) -> Result<(), String> {
     }
     if let Some(theme) = ui_obj.get("theme") {
         validate_non_empty_opt_string(theme, "ui.theme")?;
+    }
+    for (k, allowed) in [
+        ("color_scheme", UI_COLOR_SCHEME_VALUES),
+        ("density", UI_DENSITY_VALUES),
+        ("contrast", UI_CONTRAST_VALUES),
+    ] {
+        if let Some(v) = ui_obj.get(k).filter(|v| !v.is_null()) {
+            let ok = v.as_str().is_some_and(|s| allowed.contains(&s));
+            if !ok {
+                return Err(format!("ui.{k} must be one of {}", allowed.join(", ")));
+            }
+        }
     }
     if ui_obj.get("allow_unauthenticated").and_then(Value::as_bool) == Some(true)
         && ui_obj.get("auth_token").is_some_and(|v| !v.is_null())

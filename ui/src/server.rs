@@ -3,16 +3,17 @@
 use crate::auth::{auth_middleware, authority_host, csrf_origin_middleware};
 use crate::hot_reload::{read_binary_stamp, spawn_frontend_watcher, wait_for_binary_update};
 use crate::multistore::{mount_configured_stores, MountedStore};
+use crate::services::{UiCachesHook, UiReadCache};
 use crate::sse::{
     handle_get_agent_trajectory, handle_get_events, handle_widget_frame, spawn_trace_tailer,
 };
-use crate::services::{rw_read, rw_write, BundleCacheEntry, UiCachesHook, UiReadCache};
+use crate::trace_rpc::TraceEntry;
 use crate::{
-    api, api_skills, read_asset, tmux_ui,
+    api, api_skills, read_asset,
     upgrade::{ApplyOutcome, PipelineUpdateChecker, UpdateStatus, UpstreamUpdateChecker},
     AgentServices, AgentServicesInitOpts, ServerConfig,
 };
-use axum::extract::{DefaultBodyLimit, OriginalUri, Path as AxumPath, State};
+use axum::extract::{DefaultBodyLimit, OriginalUri, State};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{uri::Authority, HeaderMap, Method, StatusCode};
 use axum::middleware;
@@ -22,8 +23,6 @@ use impromptu_host::config::{is_loopback_host, opt_trimmed, strip_brackets};
 use impromptu_store::{
     epoch_now_ms as now_epoch_ms, validate_non_empty, CommitError, Store, StoreError,
 };
-use crate::trace_rpc::TraceEntry;
-use impromptu_tmux::{web::tmux_router, TmuxEngine};
 use serde_json::json;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -51,8 +50,6 @@ pub(crate) struct AppState {
     pub(crate) frontend_gen: watch::Sender<u64>,
     pub(crate) boot_id: String,
     pub(crate) stop: CancellationToken,
-    pub(crate) engine: Arc<StdMutex<impromptu_tmux::TmuxEngine>>,
-    pub(crate) tmux_persister: crate::tmux_ui::TmuxStatePersister,
     pub(crate) dev_rebuild: Arc<crate::upgrade::DevRebuildState>,
     pub(crate) update_status: watch::Sender<UpdateStatus>,
     pub(crate) upgrade_logs: Arc<StdMutex<std::collections::VecDeque<String>>>,
@@ -62,13 +59,18 @@ pub(crate) struct AppState {
     pub(crate) trace_ready: watch::Sender<u64>,
     pub(crate) check_lock: Arc<Mutex<()>>,
     pub(crate) upgrade_lock: Arc<Mutex<()>>,
+    pub(crate) models_refresh_lock: Arc<Mutex<()>>,
     pub(crate) effective_checker: Option<Arc<dyn UpstreamUpdateChecker>>,
     pub(crate) restart_target: Arc<StdMutex<Option<PathBuf>>>,
     pub(crate) plugin_host: Arc<impromptu_host::plugin::PluginHost>,
     pub(crate) plugin_bridge: Arc<crate::plugins::UiPluginBridge>,
     pub(crate) presence: Arc<crate::api_presence::PresenceRegistry>,
+    pub(crate) frames: Arc<crate::frame::FrameRegistry>,
+    pub(crate) ui_drive: Arc<crate::api_ui_drive::UiDriveHub>,
     pub(crate) store_opener: Arc<impromptu_store::RpcStoreOpener>,
     pub(crate) read_cache: Arc<UiReadCache>,
+    pub(crate) settings_state: Arc<crate::api_settings::SettingsRuntimeState>,
+    pub(crate) transcribe: Arc<impromptu_speech2text::Speech2TextService>,
 }
 
 pub(crate) struct ApiErr(pub(crate) StatusCode, pub(crate) String);
@@ -102,7 +104,9 @@ impl From<String> for ApiErr {
 impl From<CommitError> for ApiErr {
     fn from(e: CommitError) -> Self {
         let s = match &e {
-            CommitError::PreconditionFailed(_) => StatusCode::CONFLICT,
+            CommitError::PreconditionFailed(_) | CommitError::IdempotencyConflict(_) => {
+                StatusCode::CONFLICT
+            }
             CommitError::Validation(_) => StatusCode::BAD_REQUEST,
             CommitError::PermissionDenied(_) | CommitError::Vetoed { .. } => StatusCode::FORBIDDEN,
             CommitError::DepthExceeded { .. } => StatusCode::LOOP_DETECTED,
@@ -121,15 +125,20 @@ pub(crate) fn json_ok(s: StatusCode, v: impl serde::Serialize) -> Response {
     (s, [(header::CACHE_CONTROL, "no-store")], Json(v)).into_response()
 }
 pub(crate) fn parse_u64(label: &str, raw: &str) -> Result<u64, ApiErr> {
-    raw.parse().map_err(|_| ApiErr::bad(format!("invalid {label} '{raw}'")))
+    raw.parse()
+        .map_err(|_| ApiErr::bad(format!("invalid {label} '{raw}'")))
 }
 pub(crate) fn req_str(field: &str, raw: &str) -> Result<String, ApiErr> {
-    validate_non_empty(field, raw).map(str::to_string).map_err(ApiErr::bad)
+    validate_non_empty(field, raw)
+        .map(str::to_string)
+        .map_err(ApiErr::bad)
 }
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, ApiErr> + Send + 'static,
 ) -> Result<T, ApiErr> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| format!("worker: {e}"))?
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("worker: {e}"))?
 }
 pub(crate) fn parse_req_json<T: serde::de::DeserializeOwned>(
     b: &[u8],
@@ -144,7 +153,7 @@ pub(crate) fn hdr<'a>(hdrs: &'a HeaderMap, name: &str) -> Option<&'a str> {
 
 pub struct ServerHandle {
     addr: SocketAddr,
-    engine: Arc<StdMutex<TmuxEngine>>,
+    ui_drive: Arc<crate::api_ui_drive::UiDriveHub>,
     stop: CancellationToken,
     restart_target: Arc<StdMutex<Option<PathBuf>>>,
     task: Option<JoinHandle<()>>,
@@ -153,8 +162,36 @@ impl ServerHandle {
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
-    pub fn engine(&self) -> Arc<StdMutex<TmuxEngine>> {
-        Arc::clone(&self.engine)
+    pub fn mint_turn_token(
+        &self,
+        spec: crate::api_ui_drive::TurnTokenSpec,
+    ) -> Result<String, String> {
+        self.ui_drive.mint_turn_token(spec)
+    }
+    pub fn register_turn_token(
+        &self,
+        token: &str,
+        spec: crate::api_ui_drive::TurnTokenSpec,
+    ) -> Result<(), String> {
+        self.ui_drive.register_turn_token(token, spec)
+    }
+    pub fn revoke_turn_token(&self, token: &str) -> bool {
+        self.ui_drive.revoke_turn_token(token)
+    }
+    pub fn mark_turn_tainted(&self, turn_id: &str) -> bool {
+        self.ui_drive.mark_turn_tainted(turn_id)
+    }
+    pub fn is_turn_tainted(&self, turn_id: &str) -> bool {
+        self.ui_drive.is_turn_tainted(turn_id)
+    }
+    pub fn set_surface_tainted(&self, tab_id: &str, tainted: bool) -> bool {
+        self.ui_drive.set_surface_tainted(tab_id, tainted)
+    }
+    pub fn pending_ui_drive_calls(&self) -> usize {
+        self.ui_drive.pending_count()
+    }
+    pub fn live_ui_tabs(&self) -> Vec<crate::api_ui_drive::UiTabInfo> {
+        self.ui_drive.list_live_tabs()
     }
     pub(crate) fn take_restart_target(&self) -> Option<PathBuf> {
         self.restart_target.lock().ok().and_then(|mut g| g.take())
@@ -198,7 +235,9 @@ fn validate_bind_and_auth(cfg: &mut ServerConfig) -> Result<String, String> {
     let bind_host = authority_host(&bind_addr).unwrap_or_else(|| t.clone());
     let non_loopback = !is_loopback_host(&bind_host);
     if !cfg.allow_remote && non_loopback {
-        return Err(format!("refusing non-loopback bind '{t}' without --allow-remote"));
+        return Err(format!(
+            "refusing non-loopback bind '{t}' without --allow-remote"
+        ));
     }
     cfg.auth_token = opt_trimmed(cfg.auth_token.take().as_deref());
     if let Some(ref tok) = cfg.auth_token {
@@ -290,7 +329,10 @@ fn spawn_update_poller(ctx: UpdatePollerCtx) {
             if ctx.auto_apply && next.available && next.can_apply {
                 if ctx.defer_when_busy {
                     let state_url = format!("http://127.0.0.1:{}/api/state", ctx.port);
-                    if let Ok(busy) = impromptu_services::auto_update::probe_busy_live_agents(&state_url, None).await {
+                    if let Ok(busy) =
+                        impromptu_services::auto_update::probe_busy_live_agents(&state_url, None)
+                            .await
+                    {
                         if !busy.is_empty() {
                             continue;
                         }
@@ -357,7 +399,10 @@ fn spawn_ui_plugin_host(
     let mut extra_env = std::collections::BTreeMap::new();
     // Bound to the initial active store at server startup; dynamic multi-store
     // IMP_STORE_PATH rebinding on POST /api/store is deferred to a follow-up.
-    extra_env.insert("IMP_STORE_PATH".into(), act.store_path.to_string_lossy().to_string());
+    extra_env.insert(
+        "IMP_STORE_PATH".into(),
+        act.store_path.to_string_lossy().to_string(),
+    );
     if let Some(ref sock) = cfg.store_socket {
         extra_env.insert(
             impromptu_store::STORE_SOCKET_ENV.into(),
@@ -367,6 +412,9 @@ fn spawn_ui_plugin_host(
     if let Some(ref cp) = cfg.config_path {
         extra_env.insert("IMP_CONFIG_PATH".into(), cp.to_string_lossy().to_string());
     }
+    let user_overlay_path = crate::api_settings::resolve_settings_paths(cfg)
+        .user_path
+        .filter(|up| cfg.config_path.as_ref() != Some(up));
     if cfg.hot_reload {
         extra_env.insert("IMP_FS_HOT_RELOAD".into(), "1".into());
         let mut watch_paths = Vec::new();
@@ -375,6 +423,9 @@ fn spawn_ui_plugin_host(
         }
         if let Some(ref cp) = cfg.config_path {
             watch_paths.push(cp.to_string_lossy().into_owned());
+        }
+        if let Some(ref up) = user_overlay_path {
+            watch_paths.push(up.to_string_lossy().into_owned());
         }
         for root in &cfg.plugin_roots {
             if root.exists() {
@@ -388,6 +439,7 @@ fn spawn_ui_plugin_host(
     let host_cfg = impromptu_host::plugin::PluginHostConfig {
         agent_id: "ui-plugin-host".into(),
         cfg_path: cfg.config_path.clone(),
+        user_cfg_path: user_overlay_path,
         lock_path: impromptu_services::plugin_bridge::plugin_host_lock_path(&act.store),
         extra_env,
         plugin_configs: std::collections::BTreeMap::from([(
@@ -458,7 +510,11 @@ fn spawn_ui_plugin_host(
             let _ = h.await;
         }
     });
-    Ok(UiPluginHostHandle { host, bridge, task: host_loop_task })
+    Ok(UiPluginHostHandle {
+        host,
+        bridge,
+        task: host_loop_task,
+    })
 }
 
 fn spawn_trace_and_usage_workers(
@@ -501,6 +557,8 @@ pub(crate) fn seed_store_skills_and_blobs(
         &impromptu_store::human_caller(),
     )
     .map_err(|e| eprintln!("warning: legacy blob migration skipped: {e}"));
+    let _ = impromptu_swarm::consolidate_main_channel(store)
+        .map_err(|e| eprintln!("warning: main channel consolidation skipped: {e}"));
     api_skills::seed_bundled_ui_skills(store)?;
     Ok(())
 }
@@ -508,8 +566,10 @@ pub(crate) fn seed_store_skills_and_blobs(
 fn init_store_and_skills(
     cfg: &mut ServerConfig,
 ) -> Result<(Store, PathBuf, Arc<impromptu_store::RpcStoreOpener>), String> {
-    if let Some((store, primary_path, opener)) =
-        cfg.preopened.as_ref().and_then(|h| h.take_for(&cfg.store_path))
+    if let Some((store, primary_path, opener)) = cfg
+        .preopened
+        .as_ref()
+        .and_then(|h| h.take_for(&cfg.store_path))
     {
         return Ok((store, primary_path, opener));
     }
@@ -528,10 +588,14 @@ fn init_store_and_skills(
     let store_opener = services
         .store_opener
         .unwrap_or_else(|| Arc::new(impromptu_store::RpcStoreOpener::default()));
-    let store = services.store.ok_or_else(|| "AgentServices::init returned no store".to_string())?;
+    let store = services
+        .store
+        .ok_or_else(|| "AgentServices::init returned no store".to_string())?;
     seed_store_skills_and_blobs(&store, cfg.config_path.as_deref())?;
     cfg.diagnostics = AgentServices::merge_diagnostics(&cfg.diagnostics, services.diagnostics);
-    let primary_path = services.store_path.unwrap_or_else(|| cfg.store_path.clone());
+    let primary_path = services
+        .store_path
+        .unwrap_or_else(|| cfg.store_path.clone());
     Ok((store, primary_path, store_opener))
 }
 
@@ -540,8 +604,12 @@ pub async fn start_server_with(
     stop: CancellationToken,
 ) -> Result<ServerHandle, String> {
     let bind_addr = validate_bind_and_auth(&mut cfg)?;
-    let ln = TcpListener::bind(&bind_addr).await.map_err(|e| format!("bind {bind_addr}: {e}"))?;
-    let addr = ln.local_addr().map_err(|e| format!("local_addr failed: {e}"))?;
+    let ln = TcpListener::bind(&bind_addr)
+        .await
+        .map_err(|e| format!("bind {bind_addr}: {e}"))?;
+    let addr = ln
+        .local_addr()
+        .map_err(|e| format!("local_addr failed: {e}"))?;
     if (cfg.allow_remote || !addr.ip().is_loopback())
         && cfg.auth_token.is_none()
         && cfg.allow_unauthenticated
@@ -570,7 +638,6 @@ pub async fn start_server_with(
             dir.clone(),
             iv,
             frontend_gen.clone(),
-            cfg.extra_widgets.clone(),
             Arc::clone(&fs_wake),
             stop.clone(),
         );
@@ -580,32 +647,15 @@ pub async fn start_server_with(
     } else {
         cfg.dev.validate()?;
     }
-    let (tmux_persister, tmux_persist_rx) = tmux_ui::TmuxStatePersister::new();
-    let engine = Arc::new(StdMutex::new(tmux_ui::build_impromptu_engine_with_store(
-        active.subscribe(),
-        Some(tmux_persister.clone()),
-    )));
-    let tmux_persist_task = tmux_ui::spawn_tmux_state_persister(
-        tmux_persist_rx,
-        tmux_persister.clone(),
-        active.subscribe(),
-        Arc::clone(&engine),
-        stop.clone(),
-    );
     let dev_rebuild = Arc::new(crate::upgrade::DevRebuildState::default());
-    let (tmux_stop_tx, tmux_stop_rx) = watch::channel(false);
-    let stop_bridge = stop.clone();
-    tokio::spawn(async move {
-        stop_bridge.cancelled().await;
-        let _ = tmux_stop_tx.send(true);
-    });
     let seq = BOOT_SEQ.fetch_add(1, Ordering::Relaxed);
     let boot_id = format!("{}-{}-{seq}", std::process::id(), now_epoch_ms());
-    let (update_status, update_status_rx) = watch::channel(crate::upgrade::normalize_update_status(
-        cfg.allow_remote,
-        cfg.upgrade.allow_remote,
-        UpdateStatus::default(),
-    ));
+    let (update_status, update_status_rx) =
+        watch::channel(crate::upgrade::normalize_update_status(
+            cfg.allow_remote,
+            cfg.upgrade.allow_remote,
+            UpdateStatus::default(),
+        ));
     let upgrade_logs = Arc::new(StdMutex::new(std::collections::VecDeque::with_capacity(64)));
     let (upgrade_events, _) = broadcast::channel(64);
     let (trace_events, _) = broadcast::channel(1024);
@@ -646,6 +696,17 @@ pub async fn start_server_with(
         });
     }
 
+    let ui_drive = Arc::new(crate::api_ui_drive::UiDriveHub::default());
+    let settings_state = crate::api_settings::init_settings_runtime_state(&cfg, &plugin_host);
+    let transcribe_backend: Arc<dyn impromptu_speech2text::TranscribeBackend> = cfg
+        .transcribe_backend
+        .as_ref()
+        .map(|h| Arc::clone(&h.0))
+        .unwrap_or_else(|| Arc::new(impromptu_speech2text::OssTranscribeBackend));
+    let transcribe = Arc::new(impromptu_speech2text::Speech2TextService::from_config_path(
+        cfg.config_path.as_deref(),
+        transcribe_backend,
+    ));
     let state = AppState {
         active,
         mounted,
@@ -654,8 +715,6 @@ pub async fn start_server_with(
         frontend_gen,
         boot_id,
         stop: stop.clone(),
-        engine: Arc::clone(&engine),
-        tmux_persister,
         dev_rebuild,
         update_status,
         upgrade_logs,
@@ -665,13 +724,18 @@ pub async fn start_server_with(
         trace_ready,
         check_lock,
         upgrade_lock,
+        models_refresh_lock: Arc::new(Mutex::new(())),
         effective_checker,
         restart_target: Arc::clone(&restart_target),
         plugin_host: Arc::clone(&plugin_host),
         plugin_bridge: Arc::clone(&plugin_bridge),
         presence: Arc::new(crate::api_presence::PresenceRegistry::default()),
+        frames: Arc::new(crate::frame::FrameRegistry::default()),
+        ui_drive: Arc::clone(&ui_drive),
         store_opener,
         read_cache,
+        settings_state,
+        transcribe,
     };
     let warm_state = state.clone();
     let warm_stop = stop.clone();
@@ -685,24 +749,45 @@ pub async fn start_server_with(
         .route("/healthz", get(handle_healthz))
         .route("/readyz", get(handle_readyz))
         .route("/api/events", get(handle_get_events))
-        .route("/api/dev/rebuild/status", get(crate::upgrade::handle_get_dev_rebuild_status))
-        .route("/api/dev/rebuild", axum::routing::post(crate::upgrade::handle_post_dev_rebuild))
-        .route("/api/dev/rebuild/stream", get(crate::upgrade::handle_get_dev_rebuild_stream))
-        .route("/api/agents/{id}/trajectory", get(handle_get_agent_trajectory))
-        .route("/components", get(handle_components_gallery))
-        .route("/components.js", get(handle_components_js))
-        .route("/components/{name}", get(handle_component_module_js))
-        .route("/sdk/{name}", get(handle_sdk_module))
-        .route("/core/{name}", get(handle_core_module_js))
-        .route("/core/{module}/{name}", get(handle_core_submodule_js))
-        .route("/sse_mux_worker.js", get(handle_sse_mux_worker_js))
-        .route("/presets/{name}", get(handle_view_preset))
-        .route("/widgets/{widget}/{name}", get(handle_widget_module_js))
-        .route("/widgets.js", get(handle_widgets_js))
+        .route(
+            "/api/dev/rebuild/status",
+            get(crate::upgrade::handle_get_dev_rebuild_status),
+        )
+        .route(
+            "/api/dev/rebuild",
+            axum::routing::post(crate::upgrade::handle_post_dev_rebuild),
+        )
+        .route(
+            "/api/dev/rebuild/stream",
+            get(crate::upgrade::handle_get_dev_rebuild_stream),
+        )
+        .route(
+            "/api/agents/{id}/trajectory",
+            get(handle_get_agent_trajectory),
+        )
         .route("/widget_frame", get(handle_widget_frame))
+        .route("/guardrails", get(handle_guardrails_redirect))
+        .route("/__gallery", get(crate::asset_pack::handle_dev_gallery))
+        .route(
+            "/__gallery/{*rest}",
+            get(crate::asset_pack::handle_dev_gallery_asset),
+        )
+        .route("/llms.txt", get(handle_llms_txt))
+        .route("/custom-elements.json", get(handle_custom_elements_json))
+        .route(
+            "/api/mvp/plugins",
+            get(crate::asset_pack::handle_mvp_plugins),
+        )
+        .route(
+            "/plugin-assets",
+            get(crate::asset_pack::handle_immutable_plugin_asset),
+        )
+        .route(
+            "/plugin-assets/{*rest}",
+            get(crate::asset_pack::handle_immutable_plugin_asset),
+        )
         .fallback(handle_static_asset)
         .with_state(state.clone())
-        .nest("/tmux", tmux_router(Arc::clone(&engine), tmux_stop_rx))
         .layer(DefaultBodyLimit::max(1024 * 1024))
         .merge(
             axum::Router::new()
@@ -718,17 +803,66 @@ pub async fn start_server_with(
                 .with_state(state.clone())
                 .layer(DefaultBodyLimit::max(12 * 1024 * 1024)),
         )
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
-        .layer(middleware::from_fn_with_state(state, csrf_origin_middleware));
+        .merge(
+            axum::Router::new()
+                .route(
+                    "/api/transcribe",
+                    axum::routing::post(crate::api::handle_post_transcribe),
+                )
+                .with_state(state.clone())
+                .layer(DefaultBodyLimit::max(
+                    impromptu_speech2text::MAX_AUDIO_BYTES + 1024,
+                )),
+        )
+        .merge(crate::api_ui_drive::routes(state.clone()))
+        .merge(crate::frame::auth_routes(state.clone()))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .merge(crate::frame::cap_routes(state.clone()))
+        .merge(
+            axum::Router::new()
+                .route(
+                    "/assets",
+                    get(crate::asset_pack::handle_immutable_ui_asset)
+                        .options(crate::asset_pack::handle_immutable_ui_asset),
+                )
+                .route(
+                    "/assets/{*rest}",
+                    get(crate::asset_pack::handle_immutable_ui_asset)
+                        .options(crate::asset_pack::handle_immutable_ui_asset),
+                )
+                .with_state(state.clone()),
+        )
+        .layer(middleware::from_fn_with_state(
+            state,
+            csrf_origin_middleware,
+        ))
+        .layer(middleware::from_fn(
+            crate::asset_pack::gzip_response_middleware,
+        ))
+        .layer(middleware::from_fn(
+            crate::asset_pack::security_headers_middleware,
+        ));
     let sc = stop.clone();
     let task = tokio::spawn(async move {
         let _keep_upd_rx = update_status_rx;
-        drop(axum::serve(ln, app).with_graceful_shutdown(sc.cancelled_owned()).await);
-        let _ = tmux_persist_task.await;
+        drop(
+            axum::serve(ln, app)
+                .with_graceful_shutdown(sc.cancelled_owned())
+                .await,
+        );
         let _ = host_loop_task.await;
         plugin_host.shutdown().await;
     });
-    Ok(ServerHandle { addr, engine, stop, restart_target, task: Some(task) })
+    Ok(ServerHandle {
+        addr,
+        ui_drive,
+        stop,
+        restart_target,
+        task: Some(task),
+    })
 }
 
 pub async fn serve_with_hot_reload(
@@ -754,7 +888,9 @@ pub async fn serve_with_hot_reload(
     }
     impl Drop for UiDiscoveryGuard {
         fn drop(&mut self) {
-            let Some(ref p) = self.path else { return; };
+            let Some(ref p) = self.path else {
+                return;
+            };
             let cur_pid = std::fs::read_to_string(p)
                 .ok()
                 .and_then(|s| serde_json::from_str::<crate::UiPeerDescriptor>(&s).ok())
@@ -765,8 +901,7 @@ pub async fn serve_with_hot_reload(
         }
     }
     let store_raw = store_path.to_string_lossy();
-    let is_mem = store_path.as_os_str().is_empty()
-        || impromptu_store::is_memory_target(&store_raw);
+    let is_mem = store_path.as_os_str().is_empty() || impromptu_store::is_memory_target(&store_raw);
     let connect_addr = if addr.ip().is_unspecified() {
         let ip = if addr.is_ipv6() {
             std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
@@ -815,7 +950,10 @@ pub async fn serve_with_hot_reload(
     } else {
         None
     };
-    let discovery_guard = UiDiscoveryGuard { path: disc_path, pid: own_pid };
+    let discovery_guard = UiDiscoveryGuard {
+        path: disc_path,
+        pid: own_pid,
+    };
     println!("store-ui listening on http://{addr}");
     let stop = handle.stop.clone();
     impromptu_host::process::arm_parent_death_signal(&stop);
@@ -860,7 +998,10 @@ pub async fn serve_with_hot_reload(
     #[cfg(unix)]
     if let Some(bin) = updated {
         use std::os::unix::process::CommandExt;
-        eprintln!("store-ui detected updated binary at {}; restarting...", bin.display());
+        eprintln!(
+            "store-ui detected updated binary at {}; restarting...",
+            bin.display()
+        );
         let mut cmd = std::process::Command::new(&bin);
         if let Some(args) = reexec_args {
             cmd.args(args);
@@ -874,7 +1015,6 @@ pub async fn serve_with_hot_reload(
 }
 
 async fn warm_read_caches(state: &AppState) {
-    let cur_gen = *state.frontend_gen.borrow();
     let cfg = state.cfg.clone();
     let act = state.active.borrow().clone();
     let cache = Arc::clone(&state.read_cache);
@@ -884,8 +1024,7 @@ async fn warm_read_caches(state: &AppState) {
     let cache_obs = Arc::clone(&cache);
     let obs_fut = blocking(move || {
         let now = now_epoch_ms();
-        let bg_store =
-            cache_obs.background_store(&cfg_obs, &act_obs.store, &act_obs.store_path);
+        let bg_store = cache_obs.background_store(&cfg_obs, &act_obs.store, &act_obs.store_path);
         if crate::api_observatory::get_or_refresh_observatory_snapshot(
             &cfg_obs,
             &bg_store,
@@ -916,41 +1055,15 @@ async fn warm_read_caches(state: &AppState) {
         Ok(())
     });
 
-    let cfg_cat = cfg.clone();
+    let cfg_cat = cfg;
     let act_cat = act.clone();
     let cat_fut = blocking(move || {
-        let _ = crate::services::get_or_refresh_catalog(&cfg_cat, &act_cat.store, &act_cat.store_path);
+        let _ =
+            crate::services::get_or_refresh_catalog(&cfg_cat, &act_cat.store, &act_cat.store_path);
         Ok(())
     });
 
-    let cfg_bun = cfg;
-    let act_bun = act.clone();
-    let cache_bun = Arc::clone(&cache);
-    let bundles_fut = blocking(move || {
-        let _ = get_or_build_js_bundle(&cache_bun.components_js, cur_gen, || {
-            tmux_ui::combined_components_js(cfg_bun.frontend_dir.as_deref())
-        });
-        let disabled = crate::plugins::disabled_plugin_names_or_warn(
-            &act_bun.store,
-            cfg_bun.config_path.as_deref(),
-        );
-        let disabled_key: Vec<String> = disabled.iter().cloned().collect();
-        let _ = get_or_build_widgets_js_bundle(
-            &cache_bun.widgets_js,
-            cur_gen,
-            &disabled_key,
-            || {
-                tmux_ui::combined_widgets_js_filtered(
-                    cfg_bun.frontend_dir.as_deref(),
-                    &cfg_bun.extra_widgets,
-                    &disabled,
-                )
-            },
-        );
-        Ok(())
-    });
-
-    let _ = tokio::join!(obs_fut, cat_fut, bundles_fut);
+    let _ = tokio::join!(obs_fut, cat_fut);
     cache.mark_prewarmed(&act.store_path);
 }
 
@@ -959,8 +1072,11 @@ fn compute_bundle_etag(body: &[u8]) -> String {
     format!("\"{}\"", hex::encode(&Sha256::digest(body)[..12]))
 }
 
-fn if_none_match_hit(headers: &HeaderMap, etag: &str) -> bool {
-    let Some(raw) = headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) else {
+pub(crate) fn if_none_match_hit(headers: &HeaderMap, etag: &str) -> bool {
+    let Some(raw) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
         return false;
     };
     let want = etag.trim();
@@ -970,257 +1086,116 @@ fn if_none_match_hit(headers: &HeaderMap, etag: &str) -> bool {
     })
 }
 
-fn get_or_build_js_bundle(
-    slot: &std::sync::RwLock<Option<BundleCacheEntry>>,
-    cur_gen: u64,
-    build: impl FnOnce() -> String,
-) -> BundleCacheEntry {
-    if let Some(entry) = rw_read(slot).as_ref().filter(|e| e.frontend_gen == cur_gen).cloned() {
-        return entry;
+const EMBEDDED_LLMS_TXT: &str = include_str!("../dist/llms.txt");
+const EMBEDDED_CUSTOM_ELEMENTS_JSON: &str = include_str!("../dist/custom-elements.json");
+const MAX_UI_DOC_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Loads a generated `ui/dist/<file_name>` doc from `frontend_dir` using `asset_pack`'s confined
+/// non-symlink traversal. Falls back to `embedded` only when no on-disk file exists; fails closed on
+/// symlinked, oversized, unreadable, or non-UTF-8 overrides.
+fn load_ui_dist_doc(
+    frontend_dir: Option<&std::path::Path>,
+    file_name: &str,
+    embedded: &'static str,
+) -> Result<std::borrow::Cow<'static, str>, String> {
+    if let Some(dir) = frontend_dir {
+        let segs = ["dist", file_name];
+        for root in crate::asset_pack::ui_roots_for_frontend_dir(dir) {
+            match crate::asset_pack::read_confined_file_checked(&root, &segs, MAX_UI_DOC_BYTES) {
+                Ok(None) => continue,
+                Ok(Some(bytes)) => {
+                    let text = String::from_utf8(bytes)
+                        .map_err(|e| format!("dist/{file_name} is not valid UTF-8: {e}"))?;
+                    return Ok(std::borrow::Cow::Owned(text));
+                }
+                Err(reason) => return Err(format!("invalid dist/{file_name}: {reason}")),
+            }
+        }
     }
-    let body = axum::body::Bytes::from(build().into_bytes());
-    let etag = compute_bundle_etag(&body);
-    let entry = BundleCacheEntry { frontend_gen: cur_gen, body, etag };
-    *rw_write(slot) = Some(entry.clone());
-    entry
+    Ok(std::borrow::Cow::Borrowed(embedded))
 }
 
-fn get_or_build_widgets_js_bundle(
-    slot: &std::sync::RwLock<Option<(Vec<String>, BundleCacheEntry)>>,
-    cur_gen: u64,
-    disabled_key: &[String],
-    build: impl FnOnce() -> String,
-) -> BundleCacheEntry {
-    if let Some((_, entry)) = rw_read(slot)
-        .as_ref()
-        .filter(|(k, e)| e.frontend_gen == cur_gen && k.as_slice() == disabled_key)
-        .cloned()
-    {
-        return entry;
-    }
-    let body = axum::body::Bytes::from(build().into_bytes());
-    let etag = compute_bundle_etag(&body);
-    let entry = BundleCacheEntry { frontend_gen: cur_gen, body, etag };
-    *rw_write(slot) = Some((disabled_key.to_vec(), entry.clone()));
-    entry
-}
-
-fn js_bundle_response(headers: &HeaderMap, entry: BundleCacheEntry) -> Response {
-    js_bundle_response_cc(headers, entry, "no-cache")
-}
-
-fn js_bundle_response_cc(
+fn ui_dist_doc_response(
     headers: &HeaderMap,
-    entry: BundleCacheEntry,
-    cache_control: &'static str,
+    content_type: &'static str,
+    loaded: Result<std::borrow::Cow<'static, str>, String>,
 ) -> Response {
-    let etag_hdr = HeaderValue::from_str(&entry.etag).unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
-    let cc_hdr = HeaderValue::from_static(cache_control);
-    if if_none_match_hit(headers, &entry.etag) {
+    let body = match loaded {
+        Ok(body) => body,
+        Err(err) => {
+            eprintln!("[impromptu-ui] generated doc error: {err}");
+            return (
+                StatusCode::FORBIDDEN,
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/plain; charset=utf-8"),
+                    ),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                    (
+                        header::X_CONTENT_TYPE_OPTIONS,
+                        HeaderValue::from_static("nosniff"),
+                    ),
+                ],
+                "invalid generated doc override",
+            )
+                .into_response();
+        }
+    };
+    let etag = compute_bundle_etag(body.as_bytes());
+    let etag_hdr =
+        HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"0\""));
+    let cc_hdr = HeaderValue::from_static("no-cache");
+    if if_none_match_hit(headers, &etag) {
         return (
             StatusCode::NOT_MODIFIED,
-            [(header::CACHE_CONTROL, cc_hdr), (header::ETAG, etag_hdr)],
+            [
+                (header::CACHE_CONTROL, cc_hdr),
+                (header::ETAG, etag_hdr),
+                (
+                    header::X_CONTENT_TYPE_OPTIONS,
+                    HeaderValue::from_static("nosniff"),
+                ),
+            ],
             Body::empty(),
         )
             .into_response();
     }
+    let bytes = match body {
+        std::borrow::Cow::Borrowed(s) => Body::from(s),
+        std::borrow::Cow::Owned(s) => Body::from(s),
+    };
     (
         StatusCode::OK,
         [
-            (header::CONTENT_TYPE, HeaderValue::from_static("application/javascript; charset=utf-8")),
+            (header::CONTENT_TYPE, HeaderValue::from_static(content_type)),
             (header::CACHE_CONTROL, cc_hdr),
             (header::ETAG, etag_hdr),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
         ],
-        entry.body,
+        bytes,
     )
         .into_response()
 }
 
-async fn handle_components_gallery() -> Response {
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        tmux_ui::components_gallery_html(),
-    )
-        .into_response()
+async fn handle_llms_txt(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let body = load_ui_dist_doc(s.cfg.frontend_dir.as_deref(), "llms.txt", EMBEDDED_LLMS_TXT);
+    ui_dist_doc_response(&headers, "text/plain; charset=utf-8", body)
 }
 
-async fn handle_components_js(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let cur_gen = *s.frontend_gen.borrow();
-    let entry = get_or_build_js_bundle(&s.read_cache.components_js, cur_gen, || {
-        tmux_ui::combined_components_js(s.cfg.frontend_dir.as_deref())
-    });
-    js_bundle_response(&headers, entry)
+async fn handle_custom_elements_json(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let body = load_ui_dist_doc(
+        s.cfg.frontend_dir.as_deref(),
+        "custom-elements.json",
+        EMBEDDED_CUSTOM_ELEMENTS_JSON,
+    );
+    ui_dist_doc_response(&headers, "application/json", body)
 }
 
-fn esm_js_response(
-    s: &AppState,
-    headers: &HeaderMap,
-    cache_key: &str,
-    not_found_msg: impl FnOnce() -> String,
-    build: impl FnOnce() -> Option<String>,
-) -> Result<Response, ApiErr> {
-    let cur_gen = *s.frontend_gen.borrow();
-    let cc = if s.cfg.hot_reload { "no-cache" } else { "private, max-age=60" };
-    if let Some(entry) = rw_read(&s.read_cache.esm_modules)
-        .get(cache_key)
-        .filter(|e| e.frontend_gen == cur_gen)
-        .cloned()
-    {
-        return Ok(js_bundle_response_cc(headers, entry, cc));
-    }
-    let body_str = build().ok_or_else(|| ApiErr::not_found(not_found_msg()))?;
-    let body = axum::body::Bytes::from(body_str.into_bytes());
-    let etag = compute_bundle_etag(&body);
-    let entry = BundleCacheEntry { frontend_gen: cur_gen, body, etag };
-    rw_write(&s.read_cache.esm_modules).insert(cache_key.to_string(), entry.clone());
-    Ok(js_bundle_response_cc(headers, entry, cc))
-}
-
-async fn handle_component_module_js(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    AxumPath(name): AxumPath<String>,
-) -> Result<Response, ApiErr> {
-    esm_js_response(
-        &s,
-        &headers,
-        &format!("comp:{name}"),
-        || format!("unknown component module: {name}"),
-        || tmux_ui::component_module_js(s.cfg.frontend_dir.as_deref(), &name),
-    )
-}
-
-async fn handle_sdk_module(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    AxumPath(name): AxumPath<String>,
-) -> Result<Response, ApiErr> {
-    if name == "tokens.css" {
-        let (ct, cc, body) =
-            read_asset(s.cfg.frontend_dir.as_deref(), "/tokens.css", &s.cfg.extra_widgets)
-                .ok_or_else(|| ApiErr::not_found("tokens.css not found"))?;
-        return Ok((
-            [(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, cc)],
-            Body::from(body.into_owned()),
-        )
-            .into_response());
-    }
-    esm_js_response(
-        &s,
-        &headers,
-        &format!("sdk:{name}"),
-        || format!("unknown sdk module: {name}"),
-        || tmux_ui::sdk_module_js(s.cfg.frontend_dir.as_deref(), &name),
-    )
-}
-
-async fn handle_core_module_js(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    AxumPath(name): AxumPath<String>,
-) -> Result<Response, ApiErr> {
-    esm_js_response(
-        &s,
-        &headers,
-        &format!("core:{name}"),
-        || format!("unknown core module: {name}"),
-        || tmux_ui::core_module_js(s.cfg.frontend_dir.as_deref(), &name),
-    )
-}
-
-async fn handle_core_submodule_js(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    AxumPath((module, name)): AxumPath<(String, String)>,
-) -> Result<Response, ApiErr> {
-    esm_js_response(
-        &s,
-        &headers,
-        &format!("core:{module}/{name}"),
-        || format!("unknown core module: {module}/{name}"),
-        || tmux_ui::core_submodule_js(s.cfg.frontend_dir.as_deref(), &module, &name),
-    )
-}
-
-async fn handle_sse_mux_worker_js(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiErr> {
-    esm_js_response(
-        &s,
-        &headers,
-        "core:sse_mux/worker.js",
-        || "missing sse_mux worker.js".into(),
-        || tmux_ui::core_submodule_js(s.cfg.frontend_dir.as_deref(), "sse_mux", "worker.js"),
-    )
-}
-
-async fn handle_view_preset(
-    AxumPath(name): AxumPath<String>,
-) -> Result<Response, ApiErr> {
-    let raw = crate::surface_verify::builtin_view_preset(&name)
-        .ok_or_else(|| ApiErr::not_found(format!("unknown view preset: {name}")))?;
-    crate::surface_verify::verify_view_spec_json(raw, false)
-        .map_err(|diags| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, format!("invalid builtin preset {name}: {diags:?}")))?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/json; charset=utf-8"),
-            (header::CACHE_CONTROL, "no-store"),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-        ],
-        raw,
-    )
-        .into_response())
-}
-
-async fn handle_widget_module_js(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-    AxumPath((widget, name)): AxumPath<(String, String)>,
-) -> Result<Response, ApiErr> {
-    esm_js_response(
-        &s,
-        &headers,
-        &format!("widget:{widget}/{name}"),
-        || format!("unknown widget module: {widget}/{name}"),
-        || tmux_ui::widget_module_js(s.cfg.frontend_dir.as_deref(), &widget, &name),
-    )
-}
-
-async fn handle_widgets_js(
-    State(s): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiErr> {
-    let cur_gen = *s.frontend_gen.borrow();
-    let act = s.active.borrow().clone();
-    let cfg = s.cfg.clone();
-    let cache = Arc::clone(&s.read_cache);
-    let entry = blocking(move || {
-        let disabled =
-            crate::plugins::disabled_plugin_names_or_warn(&act.store, cfg.config_path.as_deref());
-        let disabled_key: Vec<String> = disabled.iter().cloned().collect();
-        Ok(get_or_build_widgets_js_bundle(
-            &cache.widgets_js,
-            cur_gen,
-            &disabled_key,
-            || {
-                tmux_ui::combined_widgets_js_filtered(
-                    cfg.frontend_dir.as_deref(),
-                    &cfg.extra_widgets,
-                    &disabled,
-                )
-            },
-        ))
-    })
-    .await?;
-    Ok(js_bundle_response(&headers, entry))
-}
-
-const SW_VERSION_PLACEHOLDER: &str = "__IMP_UI_VERSION__";
+pub(crate) const SW_VERSION_PLACEHOLDER: &str = "__IMP_UI_VERSION__";
 const READYZ_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
 fn cached_ui_version(s: &AppState) -> String {
@@ -1230,11 +1205,7 @@ fn cached_ui_version(s: &AppState) -> String {
             return ver.clone();
         }
     }
-    let ver = crate::hot_reload::compute_ui_version(
-        s.cfg.frontend_dir.as_deref(),
-        None,
-        &s.cfg.extra_widgets,
-    );
+    let ver = crate::hot_reload::compute_ui_version(s.cfg.frontend_dir.as_deref());
     *crate::services::rw_write(&s.read_cache.ui_version) = Some((gen, ver.clone()));
     ver
 }
@@ -1266,7 +1237,11 @@ fn probe_json_response(
 /// Unauthenticated O(1) process liveness probe (`GET /healthz`).
 async fn handle_healthz(State(s): State<AppState>) -> Response {
     let ok = !s.stop.is_cancelled();
-    let status = if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    let status = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
     let ui_version = cached_ui_version(&s);
     probe_json_response(status, ok, ok, &s.boot_id, &ui_version)
 }
@@ -1287,47 +1262,390 @@ async fn probe_store_ready(store: Store) -> bool {
 async fn handle_readyz(State(s): State<AppState>) -> Response {
     let alive = !s.stop.is_cancelled();
     let store = s.active.borrow().store.clone();
-    let store_ok = if alive { probe_store_ready(store).await } else { false };
+    let store_ok = if alive {
+        probe_store_ready(store).await
+    } else {
+        false
+    };
     let ok = alive && store_ok;
-    let status = if ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    let status = if ok {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
     let ui_version = cached_ui_version(&s);
     probe_json_response(status, ok, store_ok, &s.boot_id, &ui_version)
+}
+
+fn build_guardrails_redirect_location(query: Option<&str>) -> String {
+    let mut loc = String::from("/?view=guardrails");
+    let Some(q) = query else {
+        return loc;
+    };
+    let is_safe_query_byte = |b: u8| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'%'
+                    | b'!'
+                    | b'$'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+                    | b'?'
+            )
+    };
+    for pair in q.split('&') {
+        if pair.is_empty() || !pair.bytes().all(is_safe_query_byte) {
+            continue;
+        }
+        let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
+        if key == "view" || key == "token" || (key == "layout" && val == "mvp") {
+            continue;
+        }
+        loc.push('&');
+        loc.push_str(pair);
+    }
+    loc
+}
+
+/// Canonical `GET | HEAD /guardrails` -> `303 See Other` `/?view=guardrails` (preserving extra
+/// non-`layout=mvp` deep-link parameters such as `window` and `focus`).
+async fn handle_guardrails_redirect(OriginalUri(uri): OriginalUri) -> Result<Response, ApiErr> {
+    let location = build_guardrails_redirect_location(uri.query());
+    let loc_hdr = HeaderValue::from_str(&location).map_err(|_| {
+        ApiErr(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid redirect location".into(),
+        )
+    })?;
+    Ok((
+        StatusCode::SEE_OTHER,
+        [
+            (header::LOCATION, loc_hdr),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+    )
+        .into_response())
+}
+
+/// Canonical sRGB `--imp-surface-1` hex for `(theme, dark, more_contrast)`
+/// matching `ui/theme/theme.ts` `THEME_BOOTSTRAP_SCRIPT`.
+pub(crate) fn surface1_hex(theme: &str, dark: bool, more_contrast: bool) -> &'static str {
+    if more_contrast {
+        return if dark { "#050607" } else { "#ffffff" };
+    }
+    match (theme, dark) {
+        ("warm-paper", true) => "#17130f",
+        ("warm-paper", false) => "#f7f3ed",
+        ("terminal", true) => "#0c1110",
+        ("terminal", false) => "#f2f5f4",
+        (_, true) => "#101012",
+        (_, false) => "#fbfbfa",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ResolvedServerUiTheme {
+    pub theme: &'static str,
+    pub scheme_pref: &'static str,
+    pub effective_scheme: &'static str,
+    pub contrast_pref: &'static str,
+    pub effective_contrast: &'static str,
+    pub color_scheme_meta: &'static str,
+    pub surface1_hex: &'static str,
+    pub manifest_href: String,
+}
+
+fn normalize_builtin_theme(raw: &str) -> &'static str {
+    match raw.trim() {
+        "warm-paper" => "warm-paper",
+        "terminal" => "terminal",
+        _ => "default",
+    }
+}
+
+fn normalize_scheme_pref(raw: &str) -> &'static str {
+    match raw.trim() {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "system",
+    }
+}
+
+fn normalize_contrast_pref(raw: &str) -> &'static str {
+    match raw.trim() {
+        "normal" => "normal",
+        "more" => "more",
+        _ => "system",
+    }
+}
+
+fn parse_imp_theme_cookie(
+    headers: Option<&HeaderMap>,
+) -> Option<(&'static str, &'static str, &'static str, Option<bool>)> {
+    let headers = headers?;
+    for hv in headers.get_all(header::COOKIE) {
+        let Ok(raw) = hv.to_str() else { continue };
+        for pair in raw.split(';') {
+            let Some((k, v)) = pair.trim().split_once('=') else {
+                continue;
+            };
+            if k.trim() != "imp_theme" {
+                continue;
+            }
+            let parts: Vec<&str> = v.trim().split('.').collect();
+            if parts.len() != 3 && parts.len() != 4 {
+                continue;
+            }
+            let theme = match parts[0] {
+                "default" => "default",
+                "warm-paper" => "warm-paper",
+                "terminal" => "terminal",
+                _ => continue,
+            };
+            let scheme = match parts[1] {
+                "light" => "light",
+                "dark" => "dark",
+                "system" => "system",
+                _ => continue,
+            };
+            let contrast = match parts[2] {
+                "normal" => "normal",
+                "more" => "more",
+                "system" => "system",
+                _ => continue,
+            };
+            let eff_dark = match parts.get(3).copied() {
+                None => None,
+                Some("d") => Some(true),
+                Some("l") => Some(false),
+                Some(_) => continue,
+            };
+            return Some((theme, scheme, contrast, eff_dark));
+        }
+    }
+    None
+}
+
+/// Resolves the canonical SSR + PWA manifest theme state from (in descending priority):
+/// explicit query overrides (`?theme=&scheme=&contrast=`), sanitized `imp_theme` browser
+/// cookie (persisted across runtime switches), and `[ui]` config in `config.toml`.
+pub(crate) fn resolve_server_ui_theme(
+    cfg_path: Option<&std::path::Path>,
+    headers: Option<&HeaderMap>,
+    query: Option<&str>,
+) -> ResolvedServerUiTheme {
+    let ui = crate::settings::load_ui_config(cfg_path).ok();
+    let mut theme = ui
+        .as_ref()
+        .and_then(|c| c.theme.as_deref())
+        .map(normalize_builtin_theme)
+        .unwrap_or("default");
+    let mut scheme_pref = ui
+        .as_ref()
+        .and_then(|c| c.color_scheme.as_deref())
+        .map(normalize_scheme_pref)
+        .unwrap_or("system");
+    let mut contrast_pref = ui
+        .as_ref()
+        .and_then(|c| c.contrast.as_deref())
+        .map(normalize_contrast_pref)
+        .unwrap_or("system");
+    let mut cookie_eff_dark: Option<bool> = None;
+
+    if let Some((ct, cs, cc, ce)) = parse_imp_theme_cookie(headers) {
+        theme = ct;
+        scheme_pref = cs;
+        contrast_pref = cc;
+        cookie_eff_dark = ce;
+    }
+
+    if let Some(q) = query {
+        for pair in q.split('&') {
+            let Some((k, v)) = pair.split_once('=') else {
+                continue;
+            };
+            match k {
+                "theme" if !v.trim().is_empty() => theme = normalize_builtin_theme(v),
+                "scheme" if !v.trim().is_empty() => scheme_pref = normalize_scheme_pref(v),
+                "contrast" if !v.trim().is_empty() => contrast_pref = normalize_contrast_pref(v),
+                _ => {}
+            }
+        }
+    }
+
+    let ch_dark = headers
+        .and_then(|h| h.get("sec-ch-prefers-color-scheme"))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            let clean = s.trim().trim_matches('"');
+            if clean.eq_ignore_ascii_case("dark") {
+                Some(true)
+            } else if clean.eq_ignore_ascii_case("light") {
+                Some(false)
+            } else {
+                None
+            }
+        });
+
+    let effective_dark = match scheme_pref {
+        "dark" => true,
+        "light" => false,
+        _ => ch_dark.or(cookie_eff_dark).unwrap_or(false),
+    };
+    let effective_scheme = if effective_dark { "dark" } else { "light" };
+    let more_contrast = contrast_pref == "more";
+    let effective_contrast = if more_contrast { "more" } else { "normal" };
+    let color_scheme_meta = match scheme_pref {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "light dark",
+    };
+    let hex = surface1_hex(theme, effective_dark, more_contrast);
+    let manifest_href = if theme == "default"
+        && scheme_pref == "system"
+        && !effective_dark
+        && !more_contrast
+    {
+        "/manifest.webmanifest".to_string()
+    } else {
+        format!(
+                "/manifest.webmanifest?theme={theme}&scheme={effective_scheme}&contrast={effective_contrast}"
+            )
+    };
+
+    ResolvedServerUiTheme {
+        theme,
+        scheme_pref,
+        effective_scheme,
+        contrast_pref,
+        effective_contrast,
+        color_scheme_meta,
+        surface1_hex: hex,
+        manifest_href,
+    }
+}
+
+fn render_themed_manifest(
+    raw: &[u8],
+    cfg_path: Option<&std::path::Path>,
+    headers: Option<&HeaderMap>,
+    query: Option<&str>,
+) -> Vec<u8> {
+    let resolved = resolve_server_ui_theme(cfg_path, headers, query);
+    if resolved.theme == "default"
+        && resolved.effective_scheme == "light"
+        && resolved.effective_contrast == "normal"
+    {
+        return raw.to_vec();
+    }
+    let hex = resolved.surface1_hex;
+    let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(raw) else {
+        return raw.to_vec();
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert(
+            "background_color".into(),
+            serde_json::Value::String(hex.into()),
+        );
+        obj.insert("theme_color".into(), serde_json::Value::String(hex.into()));
+        if let Ok(out) = serde_json::to_vec_pretty(&val) {
+            return out;
+        }
+    }
+    raw.to_vec()
 }
 
 async fn handle_static_asset(
     State(s): State<AppState>,
     m: Method,
+    headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
 ) -> Result<Response, ApiErr> {
-    let (ct, cc, body) = if matches!(uri.path(), "/" | "/index.html") {
-        let ver = cached_ui_version(&s);
-        crate::hot_reload::read_index_asset(s.cfg.frontend_dir.as_deref(), &ver)
+    if matches!(uri.path(), "/" | "/index.html") {
+        return crate::asset_pack::handle_shell(State(s), m, headers).await;
+    }
+    let (ct, cc, body) = if uri.path() == "/sw.js" {
+        let sw = crate::asset_pack::read_service_worker(s.cfg.frontend_dir.as_deref())
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        (
+            sw.content_type,
+            sw.cache_control,
+            std::borrow::Cow::Owned(sw.body),
+        )
     } else {
-        read_asset(s.cfg.frontend_dir.as_deref(), uri.path(), &s.cfg.extra_widgets)
+        read_asset(s.cfg.frontend_dir.as_deref(), uri.path())
             .ok_or_else(|| ApiErr::not_found("not found"))?
     };
     if !matches!(m, Method::GET | Method::HEAD) {
-        return Err(ApiErr(StatusCode::METHOD_NOT_ALLOWED, "method not allowed".into()));
+        return Err(ApiErr(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed".into(),
+        ));
     }
-    let payload = if uri.path() == "/sw.js" {
-        let ver = cached_ui_version(&s);
-        match std::str::from_utf8(body.as_ref()) {
-            Ok(text) if text.contains(SW_VERSION_PLACEHOLDER) => {
-                text.replace(SW_VERSION_PLACEHOLDER, &ver).into_bytes()
-            }
-            _ => body.into_owned(),
-        }
+    let is_manifest = matches!(uri.path(), "/manifest.webmanifest" | "/manifest.json");
+    let payload = if is_manifest {
+        render_themed_manifest(
+            body.as_ref(),
+            s.cfg.config_path.as_deref(),
+            Some(&headers),
+            uri.query(),
+        )
     } else {
         body.into_owned()
+    };
+    let etag = (cc != "no-store").then(|| compute_bundle_etag(&payload));
+    if let Some(ref tag) = etag {
+        if if_none_match_hit(&headers, tag) {
+            let mut resp =
+                (StatusCode::NOT_MODIFIED, [(header::CACHE_CONTROL, cc)]).into_response();
+            if let Ok(v) = HeaderValue::from_str(tag) {
+                resp.headers_mut().insert(header::ETAG, v);
+            }
+            if uri.path() == "/sw.js" {
+                resp.headers_mut()
+                    .insert("service-worker-allowed", HeaderValue::from_static("/"));
+            }
+            return Ok(resp);
+        }
+    }
+    let resp_body = if m == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(payload)
     };
     let mut resp = (
         StatusCode::OK,
         [(header::CONTENT_TYPE, ct), (header::CACHE_CONTROL, cc)],
-        Body::from(payload),
+        resp_body,
     )
         .into_response();
+    if let Some(tag) = etag {
+        if let Ok(v) = HeaderValue::from_str(&tag) {
+            resp.headers_mut().insert(header::ETAG, v);
+        }
+    }
+    if is_manifest {
+        resp.headers_mut().insert(
+            header::VARY,
+            HeaderValue::from_static("Cookie, Sec-CH-Prefers-Color-Scheme"),
+        );
+    }
     if uri.path() == "/sw.js" {
-        resp.headers_mut().insert("service-worker-allowed", HeaderValue::from_static("/"));
+        resp.headers_mut()
+            .insert("service-worker-allowed", HeaderValue::from_static("/"));
     }
     Ok(resp)
 }
@@ -1392,7 +1710,9 @@ mod probe_tests {
         );
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(
-            resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
             Some("no-store")
         );
         let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
@@ -1405,5 +1725,192 @@ mod probe_tests {
 
         fail.store(false, Ordering::SeqCst);
         assert!(probe_store_ready(store).await);
+    }
+
+    #[tokio::test]
+    async fn generated_doc_handler_supports_embedded_etag_304_and_frontend_dir_override() {
+        let respond = |dir: Option<&std::path::Path>,
+                       rel: &str,
+                       ct: &'static str,
+                       fb: &'static str,
+                       h: &HeaderMap| {
+            ui_dist_doc_response(h, ct, load_ui_dist_doc(dir, rel, fb))
+        };
+        let embedded = respond(
+            None,
+            "llms.txt",
+            "text/plain; charset=utf-8",
+            EMBEDDED_LLMS_TXT,
+            &HeaderMap::new(),
+        );
+        assert_eq!(embedded.status(), StatusCode::OK);
+        assert_eq!(
+            embedded
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            embedded
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            embedded
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let etag = embedded
+            .headers()
+            .get(header::ETAG)
+            .cloned()
+            .expect("etag header");
+        let bytes = axum::body::to_bytes(embedded.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(bytes.as_ref(), EMBEDDED_LLMS_TXT.as_bytes());
+
+        // Conditional If-None-Match short-circuits to 304 Not Modified with zero body bytes.
+        let mut cond = HeaderMap::new();
+        cond.insert(header::IF_NONE_MATCH, etag.clone());
+        let not_mod = respond(
+            None,
+            "llms.txt",
+            "text/plain; charset=utf-8",
+            EMBEDDED_LLMS_TXT,
+            &cond,
+        );
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(not_mod.headers().get(header::ETAG), Some(&etag));
+        assert!(axum::body::to_bytes(not_mod.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Embedded CEM parses cleanly as Custom Elements Manifest 2.1.0 with >= 48 v2 components.
+        let cem_resp = respond(
+            None,
+            "custom-elements.json",
+            "application/json",
+            EMBEDDED_CUSTOM_ELEMENTS_JSON,
+            &HeaderMap::new(),
+        );
+        assert_eq!(cem_resp.status(), StatusCode::OK);
+        assert_eq!(
+            cem_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        let cem_bytes = axum::body::to_bytes(cem_resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let cem: serde_json::Value = serde_json::from_slice(&cem_bytes).expect("valid CEM JSON");
+        assert_eq!(cem["schemaVersion"].as_str(), Some("2.1.0"));
+        assert!(cem["modules"].as_array().map_or(0, Vec::len) >= 48);
+
+        // When frontend_dir/dist/<file> exists (dev live-rebuild), serves the fresh file + new ETag.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let dist = dir.path().join("dist");
+        std::fs::create_dir_all(&dist).expect("mkdir dist");
+        std::fs::write(dist.join("llms.txt"), b"# Dev Override\n").expect("write override");
+        let over = respond(
+            Some(dir.path()),
+            "llms.txt",
+            "text/plain; charset=utf-8",
+            EMBEDDED_LLMS_TXT,
+            &cond,
+        );
+        assert_eq!(over.status(), StatusCode::OK);
+        assert_ne!(over.headers().get(header::ETAG), Some(&etag));
+        let over_bytes = axum::body::to_bytes(over.into_body(), 1024).await.unwrap();
+        assert_eq!(over_bytes.as_ref(), b"# Dev Override\n");
+
+        // Non-UTF-8 override fails closed (403 nosniff) instead of silently serving stale embedded bytes.
+        std::fs::write(dist.join("llms.txt"), [0xff_u8, 0xfe_u8]).expect("write invalid utf8");
+        let bad_utf8 = respond(
+            Some(dir.path()),
+            "llms.txt",
+            "text/plain; charset=utf-8",
+            EMBEDDED_LLMS_TXT,
+            &HeaderMap::new(),
+        );
+        assert_eq!(bad_utf8.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            bad_utf8
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // Symlinked leaf file and symlinked dist/ directory both fail closed with 403.
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("outside.txt");
+            std::fs::write(&outside, b"# Secret\n").expect("write outside");
+            std::fs::remove_file(dist.join("llms.txt")).expect("rm llms.txt");
+            std::os::unix::fs::symlink(&outside, dist.join("llms.txt")).expect("symlink leaf");
+            let sym_leaf = respond(
+                Some(dir.path()),
+                "llms.txt",
+                "text/plain; charset=utf-8",
+                EMBEDDED_LLMS_TXT,
+                &HeaderMap::new(),
+            );
+            assert_eq!(sym_leaf.status(), StatusCode::FORBIDDEN);
+
+            let sym_root = tempfile::TempDir::new().expect("tempdir 2");
+            let real_dist = sym_root.path().join("real_dist");
+            std::fs::create_dir_all(&real_dist).expect("mkdir real_dist");
+            std::fs::write(real_dist.join("llms.txt"), b"# Via Symlink Dir\n")
+                .expect("write real_dist");
+            std::os::unix::fs::symlink(&real_dist, sym_root.path().join("dist"))
+                .expect("symlink dist");
+            let sym_dir = respond(
+                Some(sym_root.path()),
+                "llms.txt",
+                "text/plain; charset=utf-8",
+                EMBEDDED_LLMS_TXT,
+                &HeaderMap::new(),
+            );
+            assert_eq!(sym_dir.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[test]
+    fn guardrails_redirect_targets_canonical_root_without_layout_mvp() {
+        assert_eq!(
+            build_guardrails_redirect_location(None),
+            "/?view=guardrails"
+        );
+        assert_eq!(
+            build_guardrails_redirect_location(Some("")),
+            "/?view=guardrails"
+        );
+        assert_eq!(
+            build_guardrails_redirect_location(Some("layout=mvp")),
+            "/?view=guardrails"
+        );
+        assert_eq!(
+            build_guardrails_redirect_location(Some("window=5m&focus=slot%3Aalpha")),
+            "/?view=guardrails&window=5m&focus=slot%3Aalpha"
+        );
+        assert_eq!(
+            build_guardrails_redirect_location(Some(
+                "layout=mvp&view=chat&token=stale&window=5m&focus=slot%3Aalpha"
+            )),
+            "/?view=guardrails&window=5m&focus=slot%3Aalpha"
+        );
+        assert_eq!(
+            build_guardrails_redirect_location(Some("bad\r\nhdr=1&window=5m")),
+            "/?view=guardrails&window=5m"
+        );
     }
 }

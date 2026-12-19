@@ -201,6 +201,24 @@ pub struct TableSchema {
     pub versioned: bool,
 }
 
+/// Returns `true` when `name` (ASCII case-insensitive) names a built-in core store table
+/// (`nodes`, `node_tag_index`, `edges`, `events`, `store_meta`, `op_dedupe`, `_orm_tables`, or
+/// `sqlite_*`) that may never be registered, read, mutated, or dropped via [`TableSchema`],
+/// [`TableSpec`], or generic table operations.
+pub fn is_builtin_store_table(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "nodes"
+            | "node_tag_index"
+            | "store_meta"
+            | "edges"
+            | "events"
+            | "op_dedupe"
+            | "_orm_tables"
+    ) || low.starts_with("sqlite_")
+}
+
 fn validate_schema_parts<'a>(
     name: &str,
     primary_key: &str,
@@ -209,6 +227,9 @@ fn validate_schema_parts<'a>(
     idxs: impl Iterator<Item = (&'a str, Vec<&'a str>)>,
 ) -> Result<(), String> {
     validate_sql_ident("table", name)?;
+    if is_builtin_store_table(name) {
+        return Err(format!("table '{name}' is a reserved built-in store table"));
+    }
     validate_sql_ident("primary_key", primary_key)?;
     let col_list: Vec<_> = cols.collect();
     if col_list.is_empty() {

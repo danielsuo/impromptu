@@ -1,0 +1,744 @@
+/* <imp-omnibox> — Quiet active-hand bottom prompt & Top-Layer virtualized combobox (ui/SPEC.md §§2.5, 7.2.4, 7.3 #96). */
+@layer components {
+  @scope (imp-omnibox) {
+    :scope {
+      display: block;
+      position: relative;
+      min-inline-size: 0;
+      inline-size: 100%;
+      max-inline-size: var(--imp-measure);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+    }
+
+    /* Standalone omnibox owns safe-area/VK bottom pad; inside a shell bottombar slot
+       [data-slot='bottombar'] already applies --imp-inset-bottom & --imp-inset-kb once. */
+    :scope:not([data-slot='bottombar'], [data-slot='bottombar'] *) {
+      padding-block-end: max(var(--imp-inset-bottom, 0px), var(--imp-inset-kb, 0px));
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope[mode='modal'] {
+      display: contents;
+    }
+
+    .imp-omnibox-frame {
+      min-inline-size: 0;
+      inline-size: 100%;
+    }
+
+    :scope[mode='modal'] .imp-omnibox-frame {
+      position: fixed;
+      inset-block-start: min(14dvh, calc(var(--imp-space-16) + var(--imp-reserve-top, 0px)));
+      inset-inline-start: 0;
+      inset-inline-end: 0;
+      margin-inline: auto;
+      inline-size: min(36rem, calc(100vi - 2 * var(--imp-space-4)));
+      padding: 0;
+      border: 0;
+      background: transparent;
+      overflow: visible;
+    }
+
+    :scope[mode='modal'] .imp-omnibox-frame[hidden] {
+      display: none;
+    }
+
+    .imp-omnibox-bar {
+      --imp-radius-outer: var(--imp-radius-lg);
+      --imp-radius-pad: var(--imp-space-1);
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: center;
+      column-gap: var(--imp-space-1);
+      row-gap: var(--imp-space-0h);
+      min-inline-size: 0;
+      min-block-size: var(--imp-control-lg);
+      padding-block: var(--imp-space-1);
+      padding-inline-start: var(--imp-space-3);
+      padding-inline-end: var(--imp-space-1);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-lg);
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+      box-shadow: var(--imp-shadow-1);
+    }
+
+    :scope[mode='modal'] .imp-omnibox-bar {
+      background-color: var(--imp-surface-overlay);
+      box-shadow: var(--imp-shadow-3);
+    }
+
+    .imp-omnibox-bar:focus-within {
+      border-color: var(--imp-accent);
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    /* Quiet clearable context-target micro-pill on its own compact row so input never wraps awkwardly. */
+    .imp-omnibox-target {
+      grid-column: 1 / -1;
+      justify-self: start;
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      max-inline-size: 100%;
+      padding-block: var(--imp-space-0h);
+      padding-inline-start: var(--imp-space-2);
+      padding-inline-end: var(--imp-space-1);
+      border: 0;
+      border-radius: var(--imp-radius-full);
+      background-color: var(--imp-surface-3);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: 1.25;
+    }
+
+    .imp-omnibox-target[hidden] {
+      display: none;
+    }
+
+    .imp-omnibox-target-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .imp-omnibox-target-clear {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+      inline-size: 1.125rem;
+      block-size: 1.125rem;
+      padding: 0;
+      border: 0;
+      border-radius: var(--imp-radius-full);
+      background: transparent;
+      color: inherit;
+      cursor: pointer;
+      touch-action: manipulation;
+      transition-property: transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-omnibox-target-clear::after {
+      content: '';
+      position: absolute;
+      inset: -0.5rem;
+    }
+
+    .imp-omnibox-target-clear[hidden] {
+      display: none;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-omnibox-target-clear:hover {
+        background-color: var(--imp-state-hover);
+      }
+    }
+
+    .imp-omnibox-target-clear[data-pressed] {
+      transform: scale(var(--imp-scale-press));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-omnibox-target-clear:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    .imp-omnibox-input {
+      grid-column: 1;
+      align-self: center;
+      position: relative;
+      inline-size: 100%;
+      min-inline-size: 0;
+      min-block-size: var(--imp-lh-row);
+      max-block-size: 10.5rem;
+      padding-block: var(--imp-space-1);
+      padding-inline: 0;
+      border: 0;
+      background: transparent;
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-base);
+      font-weight: var(--imp-fw-regular);
+      line-height: var(--imp-lh-prose);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      overflow-y: hidden;
+      outline: none;
+    }
+
+    .imp-omnibox-input[data-empty]::before {
+      content: attr(data-placeholder);
+      color: var(--imp-fg-muted);
+      pointer-events: none;
+      user-select: none;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-inline-size: 100%;
+      display: block;
+    }
+
+    .imp-omnibox-input > p,
+    .imp-omnibox-input > h1,
+    .imp-omnibox-input > h2,
+    .imp-omnibox-input > h3,
+    .imp-omnibox-input > blockquote,
+    .imp-omnibox-input > ul,
+    .imp-omnibox-input > ol,
+    .imp-omnibox-input > pre {
+      margin-block: 0;
+      margin-inline: 0;
+    }
+
+    .imp-omnibox-input > p + p,
+    .imp-omnibox-input > :not(p) + *,
+    .imp-omnibox-input > * + :not(p) {
+      margin-block-start: var(--imp-space-0h);
+    }
+
+    .imp-omnibox-input strong {
+      font-weight: var(--imp-fw-semibold);
+    }
+
+    .imp-omnibox-input em {
+      font-style: italic;
+    }
+
+    .imp-omnibox-input s {
+      text-decoration: line-through;
+      color: var(--imp-fg-muted);
+    }
+
+    .imp-omnibox-input :not(pre) > code {
+      font-family: var(--imp-font-mono);
+      font-size: 0.9em;
+      padding-block: 0.05em;
+      padding-inline: var(--imp-space-1);
+      border-radius: var(--imp-radius-xs);
+      background-color: var(--imp-surface-3);
+      color: var(--imp-fg);
+    }
+
+    .imp-omnibox-input a[data-href] {
+      color: var(--imp-accent);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+      cursor: text;
+    }
+
+    .imp-omnibox-input > h1 {
+      font-size: var(--imp-fs-lg);
+      font-weight: var(--imp-fw-semibold);
+      line-height: 1.3;
+    }
+
+    .imp-omnibox-input > h2 {
+      font-size: var(--imp-fs-md);
+      font-weight: var(--imp-fw-semibold);
+      line-height: 1.35;
+    }
+
+    .imp-omnibox-input > h3 {
+      font-size: var(--imp-fs-base);
+      font-weight: var(--imp-fw-semibold);
+      line-height: 1.35;
+    }
+
+    .imp-omnibox-input > blockquote {
+      padding-inline-start: var(--imp-space-2);
+      border-inline-start: 2px solid var(--imp-accent);
+      color: var(--imp-fg-muted);
+    }
+
+    .imp-omnibox-input > ul,
+    .imp-omnibox-input > ol {
+      padding-inline-start: var(--imp-space-4);
+    }
+
+    .imp-omnibox-input > ul {
+      list-style: disc;
+    }
+
+    .imp-omnibox-input > ol {
+      list-style: decimal;
+    }
+
+    .imp-omnibox-input > pre {
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+      border: var(--imp-border-width) solid var(--imp-border-subtle);
+      border-radius: var(--imp-radius-sm);
+      background-color: var(--imp-surface-3);
+      font-family: var(--imp-font-mono);
+      font-size: var(--imp-fs-sm);
+      line-height: 1.4;
+      overflow-x: auto;
+    }
+
+    .imp-omnibox-input > pre > code {
+      font-family: inherit;
+      background: transparent;
+      padding: 0;
+    }
+
+    .imp-omnibox-actions {
+      grid-column: 2;
+      align-self: end;
+      display: inline-flex;
+      flex-direction: row;
+      align-items: center;
+      flex-wrap: nowrap;
+      gap: var(--imp-space-1);
+      flex: none;
+    }
+
+    .imp-omnibox-send {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+      inline-size: var(--imp-control-sm);
+      block-size: var(--imp-control-sm);
+      padding: 0;
+      border: 0;
+      border-radius: var(--imp-radius-concentric);
+      background-color: transparent;
+      color: var(--imp-fg-muted);
+      cursor: pointer;
+      touch-action: manipulation;
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-omnibox-send[data-ready] {
+      border-color: var(--imp-accent);
+      background-color: var(--imp-accent);
+      color: var(--imp-accent-fg);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-omnibox-send[data-ready]:not(:disabled):hover {
+        background-color: var(--imp-accent-hover);
+        border-color: var(--imp-accent-hover);
+      }
+    }
+
+    .imp-omnibox-send[data-pressed]:not(:disabled) {
+      transform: scale(var(--imp-scale-press));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-omnibox-send:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    .imp-omnibox-send:disabled {
+      opacity: 0.46;
+      cursor: not-allowed;
+    }
+
+    .imp-omnibox-send[aria-busy='true'] {
+      opacity: 1;
+    }
+
+    .imp-omnibox-send[aria-busy='true'] > imp-icon {
+      opacity: 0;
+    }
+
+    .imp-omnibox-spinner {
+      position: absolute;
+      inline-size: var(--imp-icon-sm);
+      block-size: var(--imp-icon-sm);
+      border: 2px solid var(--imp-border);
+      border-block-start-color: var(--imp-accent);
+      border-radius: var(--imp-radius-full);
+      opacity: 0;
+      pointer-events: none;
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-delay: var(--imp-delay-loading);
+    }
+
+    .imp-omnibox-send[aria-busy='true'] > .imp-omnibox-spinner {
+      opacity: 1;
+      animation: imp-omnibox-spin 720ms linear infinite;
+    }
+
+    /* Top-Layer anchored virtualized combobox surface. */
+    .imp-omnibox-popup {
+      --imp-radius-outer: var(--imp-radius-lg);
+      --imp-radius-pad: var(--imp-space-1);
+      position: fixed;
+      inset: auto;
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      min-inline-size: min(16rem, calc(100vi - 2 * var(--imp-space-4)));
+      padding: var(--imp-space-1);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-lg);
+      background-color: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      box-shadow: var(--imp-shadow-2);
+      overflow: hidden;
+      transform-origin: var(--imp-transform-origin);
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-omnibox-popup[hidden] {
+      display: none;
+    }
+
+    .imp-omnibox-popup[data-state='closed'],
+    .imp-omnibox-popup[data-state='exiting'] {
+      opacity: 0;
+      transform: scale(var(--imp-scale-overlay-enter));
+      pointer-events: none;
+      transition-duration: var(--imp-duration-exit);
+      transition-timing-function: var(--imp-ease-exit);
+    }
+
+    .imp-omnibox-popup[data-state='entering'],
+    .imp-omnibox-popup[data-state='open'] {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    .imp-omnibox-filters {
+      display: flex;
+      flex: none;
+      align-items: center;
+      gap: var(--imp-space-1);
+      padding-block-end: var(--imp-space-1);
+      margin-block-end: var(--imp-space-1);
+      border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+
+    .imp-omnibox-filters[hidden] {
+      display: none;
+    }
+
+    .imp-omnibox-filter-chip {
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-2);
+      border: 0;
+      border-radius: var(--imp-radius-full);
+      background-color: transparent;
+      color: var(--imp-fg-muted);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: 1.4;
+      cursor: pointer;
+      touch-action: manipulation;
+      white-space: nowrap;
+    }
+
+    .imp-omnibox-filter-chip[hidden] {
+      display: none;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-omnibox-filter-chip:hover {
+        background-color: var(--imp-state-hover);
+        color: var(--imp-fg);
+      }
+    }
+
+    .imp-omnibox-filter-chip:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    .imp-omnibox-filter-chip[data-active] {
+      background-color: var(--imp-accent-soft);
+      color: var(--imp-on-accent-soft);
+    }
+
+    .imp-omnibox-list {
+      flex: 1 1 auto;
+      min-block-size: 0;
+      max-block-size: min(22rem, 54dvh);
+      overflow-y: auto;
+      overflow-x: hidden;
+      overscroll-behavior: contain;
+      scrollbar-gutter: stable;
+    }
+
+    .imp-omnibox-list[hidden] {
+      display: none;
+    }
+
+    .imp-omnibox-spacer {
+      inline-size: 100%;
+      pointer-events: none;
+    }
+
+    .imp-omnibox-group-hdr {
+      padding-block: var(--imp-space-1) var(--imp-space-0h);
+      padding-inline: var(--imp-space-2);
+      margin-block-start: var(--imp-space-1);
+      border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-semibold);
+      letter-spacing: 0.04em;
+      line-height: 1.2;
+      text-transform: uppercase;
+      user-select: none;
+    }
+
+    .imp-omnibox-group-hdr[data-first] {
+      margin-block-start: 0;
+      border-block-start: 0;
+      padding-block-start: var(--imp-space-0h);
+    }
+
+    .imp-omnibox-option {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-block-size: var(--imp-touch-min);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+      border-radius: var(--imp-radius-concentric);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-control);
+      cursor: pointer;
+      user-select: none;
+      touch-action: manipulation;
+    }
+
+    .imp-omnibox-option[data-active],
+    .imp-omnibox-option[aria-selected='true'] {
+      background-color: var(--imp-state-selected);
+      outline: var(--imp-border-width) solid var(--imp-border-subtle);
+      outline-offset: calc(-1 * var(--imp-border-width));
+    }
+
+    .imp-omnibox-option[aria-disabled='true'] {
+      opacity: 0.46;
+      cursor: not-allowed;
+    }
+
+    .imp-omnibox-option-icon {
+      flex: none;
+      color: var(--imp-fg-muted);
+    }
+
+    .imp-omnibox-option-icon-spacer {
+      flex: none;
+      inline-size: var(--imp-icon-sm);
+      block-size: var(--imp-icon-sm);
+    }
+
+    .imp-omnibox-option-main {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      flex: 1 1 auto;
+      gap: 1px;
+      min-inline-size: 0;
+      overflow: hidden;
+    }
+
+    .imp-omnibox-option-label {
+      max-inline-size: 100%;
+      color: var(--imp-fg);
+      font-weight: var(--imp-fw-medium);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .imp-omnibox-option-desc {
+      min-inline-size: 0;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      line-height: 1.25;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .imp-omnibox-option-trail {
+      display: inline-flex;
+      align-items: center;
+      flex: none;
+      gap: var(--imp-space-1);
+    }
+
+    .imp-omnibox-mark {
+      background-color: var(--imp-accent-soft);
+      color: var(--imp-on-accent-soft);
+      font-weight: var(--imp-fw-semibold);
+      text-decoration: underline;
+      text-decoration-color: var(--imp-accent);
+      text-underline-offset: 2px;
+      border-radius: var(--imp-radius-xs);
+    }
+
+    .imp-omnibox-cat {
+      flex: none;
+      padding-block: 1px;
+      padding-inline: var(--imp-space-1);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--imp-surface-3);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      line-height: 1.3;
+      white-space: nowrap;
+    }
+
+    .imp-omnibox-empty {
+      padding-block: var(--imp-space-3);
+      padding-inline: var(--imp-space-3);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-sm);
+      text-align: center;
+      text-wrap: balance;
+    }
+
+    .imp-omnibox-empty[hidden] {
+      display: none;
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-omnibox-bar {
+        --imp-radius-pad: var(--imp-space-0h);
+        padding-block: var(--imp-space-0h);
+        padding-inline-end: var(--imp-space-0h);
+      }
+
+      .imp-omnibox-actions {
+        gap: var(--imp-space-1);
+      }
+
+      .imp-omnibox-target-clear {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+
+      .imp-omnibox-filter-chip {
+        min-block-size: var(--imp-touch-min);
+      }
+
+      .imp-omnibox-send {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+
+      .imp-omnibox-option {
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope :is(.imp-omnibox-bar, .imp-omnibox-target-clear, .imp-omnibox-send, .imp-omnibox-popup, .imp-omnibox-spinner) {
+        transition-duration: 0ms;
+        transform: none;
+      }
+
+      :root:not([data-motion='full']) :scope .imp-omnibox-send[aria-busy='true'] > .imp-omnibox-spinner {
+        animation: none;
+      }
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope :is(.imp-omnibox-bar, .imp-omnibox-target-clear, .imp-omnibox-send, .imp-omnibox-popup, .imp-omnibox-spinner) {
+      transition-duration: 0ms;
+      transform: none;
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope .imp-omnibox-send[aria-busy='true'] > .imp-omnibox-spinner {
+      animation: none;
+    }
+
+    @media (forced-colors: active) {
+      .imp-omnibox-bar,
+      .imp-omnibox-popup {
+        background-color: Canvas;
+        color: CanvasText;
+        border-color: ButtonBorder;
+      }
+
+      .imp-omnibox-bar:focus-within,
+      .imp-omnibox-target-clear:focus-visible,
+      .imp-omnibox-filter-chip:focus-visible,
+      .imp-omnibox-send:focus-visible {
+        outline: 2px solid Highlight;
+      }
+
+      .imp-omnibox-filter-chip {
+        background-color: ButtonFace;
+        color: ButtonText;
+        border: var(--imp-border-width) solid ButtonBorder;
+      }
+
+      .imp-omnibox-filter-chip[data-active],
+      .imp-omnibox-mark {
+        background-color: Highlight;
+        color: HighlightText;
+      }
+
+      .imp-omnibox-send,
+      .imp-omnibox-target {
+        background-color: ButtonFace;
+        color: ButtonText;
+        border-color: ButtonBorder;
+      }
+
+      .imp-omnibox-send[data-ready] {
+        background-color: Highlight;
+        color: HighlightText;
+        border-color: Highlight;
+      }
+
+      .imp-omnibox-send:disabled,
+      .imp-omnibox-option[aria-disabled='true'] {
+        color: GrayText;
+        border-color: GrayText;
+      }
+
+      .imp-omnibox-option[data-active],
+      .imp-omnibox-option[aria-selected='true'] {
+        background-color: Highlight;
+        color: HighlightText;
+        outline-color: HighlightText;
+      }
+
+      .imp-omnibox-option[data-active] .imp-omnibox-option-label,
+      .imp-omnibox-option[data-active] .imp-omnibox-option-desc,
+      .imp-omnibox-option[data-active] .imp-omnibox-option-icon {
+        color: HighlightText;
+      }
+    }
+  }
+
+  @keyframes imp-omnibox-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+}

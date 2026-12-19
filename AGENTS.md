@@ -37,13 +37,13 @@ deterministic verification.
 ## 3. Decoupling, Protected Roots & OSS Purity
 - **Zero cross-plugin or cross-widget imports**: `plugins/*` never import
   sibling plugins — they share only `impromptu_core`, `impromptu_host`, and
-  zero-SQLite `impromptu_store`. 1P UI widgets (`ui/widgets/*`,
-  `plugins/*/assets/`) compose `@imp/*` (`ui/sdk/`) + `ui/core/` and never
-  import sibling `ui/widgets/*`, read `window.__IMP_*`, or hand-author `.js`.
+  zero-SQLite `impromptu_store`. 1P plugin UIs (`plugins/*/ui/`) compose
+  `@imp/{theme,core,components}` (`ui/{theme,core,components}/`) and never
+  import sibling `plugins/*/ui/`, read `window.__IMP_*`, or hand-author `.js`.
 - **Abstraction Integrity Gate**: Whenever a feature does not fit the 6 kernel
   primitives, 3 `Store` graph primitives, or plugin boundaries cleanly, stop and
   raise concrete rework-vs-abstraction options before coding.
-- **Protected roots** (`core/`, `host/`, `ui/tmux/`, `imp/`): Never edit without
+- **Protected roots** (`core/`, `host/`, `imp/`): Never edit without
   explicit owner sign-off (`IMPROMPTU_OWNER_APPROVED_CORE=1`).
 - **OSS-first / downstream adapter split**: Define generic traits, config
   seams, and RPC contracts in OSS crates first; place environment- or

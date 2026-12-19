@@ -1,6 +1,5 @@
 //! Unified `--hot-reload` discovery, `.ts`/`.tsx`/asset watching, and binary replacement monitor.
 
-use crate::tmux_ui;
 use impromptu_host::config::{resolve_path, try_load_config};
 use impromptu_host::plugin::load_spec_from_path;
 pub(crate) use impromptu_services::auto_update::{read_binary_stamp, wait_for_binary_update};
@@ -26,22 +25,10 @@ const TS_BUILD_TIMEOUT: Duration = Duration::from_secs(60);
 
 const ASSETS: &[(&str, &str, &str, &[u8])] = &[
     (
-        "/tokens.css",
-        "tokens.css",
-        "text/css; charset=utf-8",
-        include_bytes!("../assets/tokens.css"),
-    ),
-    (
         "/manifest.webmanifest",
         "manifest.webmanifest",
         "application/manifest+json; charset=utf-8",
-        include_bytes!("../assets/manifest.webmanifest"),
-    ),
-    (
-        "/sw.js",
-        "sw.js",
-        "application/javascript; charset=utf-8",
-        include_bytes!("../assets/dist/sw.js"),
+        include_bytes!("../static/manifest.webmanifest"),
     ),
     (
         "/icon.svg",
@@ -83,9 +70,7 @@ const ASSETS: &[(&str, &str, &str, &[u8])] = &[
 
 fn read_fe(fe: Option<&Path>, file: &str, fb: &'static [u8]) -> Cow<'static, [u8]> {
     let cands: &[&str] = match file {
-        "tokens.css" => &["tokens.css", "assets/tokens.css"],
-        "sw.js" => &["sw.js", "dist/sw.js", "assets/dist/sw.js"],
-        "manifest.webmanifest" => &["manifest.webmanifest", "assets/manifest.webmanifest"],
+        "manifest.webmanifest" => &["manifest.webmanifest", "static/manifest.webmanifest"],
         _ => &[file],
     };
     if let Some(dir) = fe {
@@ -100,14 +85,14 @@ fn read_fe(fe: Option<&Path>, file: &str, fb: &'static [u8]) -> Cow<'static, [u8
     Cow::Borrowed(fb)
 }
 
-fn scan_css_files_into(dir: &Path, h: &mut DefaultHasher) {
+fn scan_ext_files_into(dir: &Path, ext: &str, h: &mut DefaultHasher) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let mut paths: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.is_file() && p.extension() == Some(OsStr::new("css")))
+        .filter(|p| p.is_file() && p.extension() == Some(OsStr::new(ext)))
         .collect();
     paths.sort();
     for p in paths {
@@ -118,109 +103,38 @@ fn scan_css_files_into(dir: &Path, h: &mut DefaultHasher) {
     }
 }
 
-pub(crate) fn compute_ui_version(
-    fe: Option<&Path>,
-    idx: Option<&[u8]>,
-    extra_widgets: &[&'static str],
-) -> String {
+pub(crate) fn compute_ui_version(fe: Option<&Path>) -> String {
     let mut h = DefaultHasher::new();
-    match idx {
-        Some(b) => b.hash(&mut h),
-        None => tmux_ui::read_index_html_bytes(fe).as_ref().hash(&mut h),
+    match crate::asset_pack::load_asset_manifest(fe) {
+        Ok(m) => m.asset_manifest_hash.hash(&mut h),
+        Err(err) => err.hash(&mut h),
     }
     for &(_, file, _, fb) in ASSETS.iter().filter(|a| !a.1.is_empty()) {
         read_fe(fe, file, fb).as_ref().hash(&mut h);
     }
     if let Some(dir) = fe {
-        scan_css_files_into(dir, &mut h);
-    }
-    tmux_ui::combined_components_js(fe).hash(&mut h);
-    for m in ["components.js", "motion.js", "store.js", "doors.js"] {
-        if let Some(s) = tmux_ui::sdk_module_js(fe, m) {
-            s.hash(&mut h);
+        for root in crate::asset_pack::ui_roots_for_frontend_dir(dir) {
+            scan_ext_files_into(&root.join("theme"), "css", &mut h);
+            scan_ext_files_into(&root.join("theme/dist"), "js", &mut h);
+            scan_ext_files_into(&root.join("components"), "css", &mut h);
+            scan_ext_files_into(&root.join("components/dist"), "js", &mut h);
+            scan_ext_files_into(&root.join("core/dist"), "js", &mut h);
+            scan_ext_files_into(&root.join("dist"), "css", &mut h);
+            scan_ext_files_into(&root.join("dist"), "js", &mut h);
+            scan_ext_files_into(&root.join("dist"), "json", &mut h);
         }
     }
-    for &(name, _) in tmux_ui::CORE_MODULES {
-        if let Some(s) = tmux_ui::core_module_js(fe, name) {
-            s.hash(&mut h);
-        }
-    }
-    for &(module, name, _) in tmux_ui::CORE_SUBMODULES {
-        if let Some(s) = tmux_ui::core_submodule_js(fe, module, name) {
-            s.hash(&mut h);
-        }
-    }
-    for &(widget, name, _) in tmux_ui::WIDGET_MODULES {
-        if let Some(s) = tmux_ui::widget_module_js(fe, widget, name) {
-            s.hash(&mut h);
-        }
-    }
-    for &(name, fb) in tmux_ui::EMBEDDED_LAYOUTS {
-        hash_fe_or_embedded(fe, "layouts", name, fb, &mut h);
-    }
-    for &(name, fb) in crate::surface_verify::BUILTIN_VIEW_PRESETS {
-        hash_fe_or_embedded(fe, "presets", name, fb, &mut h);
-    }
-    tmux_ui::combined_widgets_js(fe, extra_widgets).hash(&mut h);
     format!("{:016x}", h.finish())
-}
-
-fn hash_fe_or_embedded(
-    fe: Option<&Path>,
-    subdir: &str,
-    name: &str,
-    fb: &str,
-    h: &mut DefaultHasher,
-) {
-    if let Some(dir) = fe {
-        for cand in [dir.join(subdir).join(name), dir.join("..").join(subdir).join(name)] {
-            if let Ok(bytes) = std::fs::read(&cand) {
-                if !bytes.is_empty() {
-                    bytes.hash(h);
-                    return;
-                }
-            }
-        }
-    }
-    fb.as_bytes().hash(h);
-}
-
-fn inject_ui_version(raw: Cow<'static, [u8]>, ver: &str) -> Cow<'static, [u8]> {
-    if let Some(s) = std::str::from_utf8(&raw)
-        .ok()
-        .filter(|s| s.contains("</head>"))
-    {
-        let meta = format!("<meta name=\"store-ui-version\" content=\"{ver}\">\n</head>");
-        return Cow::Owned(s.replacen("</head>", &meta, 1).into_bytes());
-    }
-    raw
-}
-
-/// Read `/` or `/index.html` and stamp a precomputed `store-ui-version` meta tag
-/// so `GET /` does not synchronously re-hash every frontend asset on each request.
-pub(crate) fn read_index_asset(
-    fe: Option<&Path>,
-    ver: &str,
-) -> (&'static str, &'static str, Cow<'static, [u8]>) {
-    let raw = tmux_ui::read_index_html_bytes(fe);
-    ("text/html; charset=utf-8", "no-store", inject_ui_version(raw, ver))
 }
 
 pub(crate) fn read_asset(
     fe: Option<&Path>,
     path: &str,
-    extra_widgets: &[&'static str],
 ) -> Option<(&'static str, &'static str, Cow<'static, [u8]>)> {
     let key = match path {
-        "/" => "/index.html",
         "/manifest.json" => "/manifest.webmanifest",
         p => p,
     };
-    if key == "/index.html" {
-        let raw = tmux_ui::read_index_html_bytes(fe);
-        let ver = compute_ui_version(fe, Some(&raw), extra_widgets);
-        return Some(("text/html; charset=utf-8", "no-store", inject_ui_version(raw, &ver)));
-    }
     let &(_, file, ct, fb) = ASSETS.iter().find(|a| a.0 == key)?;
     if file.is_empty() {
         return Some((ct, "public, max-age=3600", Cow::Borrowed(fb)));
@@ -228,36 +142,27 @@ pub(crate) fn read_asset(
     Some((ct, "no-store", read_fe(fe, file, fb)))
 }
 
-fn is_frontend_assets_dir(dir: &Path) -> bool {
+fn is_frontend_ui_dir(dir: &Path) -> bool {
     dir.is_dir()
-        && (dir.join("runtime.ts").is_file()
-            || dir.join("index.html").is_file()
-            || dir.join("dist/runtime.js").is_file())
+        && (dir.join("dist/asset_manifest.json").is_file()
+            || dir.join("theme/tokens.css").is_file()
+            || dir.join("core/index.ts").is_file())
 }
 
 pub(crate) fn discover_frontend_dir_from(start: &Path) -> Option<PathBuf> {
     let user = std::env::var("USER").ok().filter(|u| !u.trim().is_empty());
     for anc in start.ancestors() {
-        let ui_assets = anc.join("ui/assets");
-        if is_frontend_assets_dir(&ui_assets) {
-            return Some(ui_assets);
+        let ui_dir = anc.join("ui");
+        if is_frontend_ui_dir(&ui_dir) {
+            return Some(ui_dir);
         }
-        if anc.file_name() == Some(OsStr::new("ui")) {
-            let assets = anc.join("assets");
-            if is_frontend_assets_dir(&assets) {
-                return Some(assets);
-            }
-        }
-        if anc.file_name() == Some(OsStr::new("assets")) && anc.join("runtime.ts").is_file() {
+        if anc.file_name() == Some(OsStr::new("ui")) && is_frontend_ui_dir(anc) {
             return Some(anc.to_path_buf());
         }
         if let Some(ref u) = user {
-            let ws_assets = anc
-                .join("experimental/users")
-                .join(u)
-                .join("impromptu/ui/assets");
-            if is_frontend_assets_dir(&ws_assets) {
-                return Some(ws_assets);
+            let ws_ui = anc.join("experimental/users").join(u).join("impromptu/ui");
+            if is_frontend_ui_dir(&ws_ui) {
+                return Some(ws_ui);
             }
         }
     }
@@ -326,17 +231,15 @@ fn collect_ts_files(dir: &Path, depth: usize, out: &mut BTreeMap<PathBuf, FileSt
 fn scan_ts_sources(dir: &Path) -> BTreeMap<PathBuf, FileStamp> {
     let mut out = BTreeMap::new();
     collect_ts_files(dir, 3, &mut out);
-    if dir.file_name() == Some(OsStr::new("assets")) {
-        if let Some(ui_dir) = dir.parent() {
-            collect_ts_files(&ui_dir.join("components"), 3, &mut out);
-            collect_ts_files(&ui_dir.join("core"), 3, &mut out);
-            collect_ts_files(&ui_dir.join("sdk"), 3, &mut out);
-            collect_ts_files(&ui_dir.join("widgets"), 3, &mut out);
-            if let Some(repo_dir) = ui_dir.parent() {
-                if let Ok(plugins) = std::fs::read_dir(repo_dir.join("plugins")) {
-                    for entry in plugins.filter_map(Result::ok) {
-                        collect_ts_files(&entry.path().join("assets"), 3, &mut out);
-                    }
+    if dir.file_name() == Some(OsStr::new("ui")) {
+        collect_ts_files(&dir.join("theme"), 3, &mut out);
+        collect_ts_files(&dir.join("components"), 3, &mut out);
+        collect_ts_files(&dir.join("core"), 3, &mut out);
+        collect_ts_files(&dir.join("gallery"), 3, &mut out);
+        if let Some(repo_dir) = dir.parent() {
+            if let Ok(plugins) = std::fs::read_dir(repo_dir.join("plugins")) {
+                for entry in plugins.filter_map(Result::ok) {
+                    collect_ts_files(&entry.path().join("ui"), 3, &mut out);
                 }
             }
         }
@@ -478,13 +381,12 @@ pub(crate) fn spawn_frontend_watcher(
     dir: PathBuf,
     iv: Duration,
     tx: watch::Sender<u64>,
-    extra_widgets: Vec<&'static str>,
     fs_wake: Arc<Notify>,
     stop: CancellationToken,
 ) {
     let poll = iv.clamp(Duration::from_millis(10), Duration::from_millis(75));
     tokio::spawn(async move {
-        let mut last = compute_ui_version(Some(&dir), None, &extra_widgets);
+        let mut last = compute_ui_version(Some(&dir));
         let mut last_ts = scan_ts_sources(&dir);
         let mut pending_compile_at: Option<Instant> = None;
         let mut compile_in_flight = false;
@@ -541,10 +443,8 @@ pub(crate) fn spawn_frontend_watcher(
                     }
                 }
 
-                let empty = std::fs::metadata(dir.join("index.html"))
-                    .is_ok_and(|m| m.is_file() && m.len() == 0);
-                let next = compute_ui_version(Some(&dir), None, &extra_widgets);
-                if !empty && next != last {
+                let next = compute_ui_version(Some(&dir));
+                if next != last {
                     last = next;
                     tx.send_modify(|g| *g = g.saturating_add(1));
                 }
@@ -659,26 +559,28 @@ mod tests {
     #[test]
     fn discover_frontend_dir_walks_ancestors() {
         let dir = tempfile::tempdir().unwrap();
-        let assets = dir.path().join("ui/assets");
+        let ui = dir.path().join("ui");
+        let core = ui.join("core");
         let nested = dir.path().join("ui/src/nested");
-        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&core).unwrap();
         std::fs::create_dir_all(&nested).unwrap();
-        std::fs::write(assets.join("runtime.ts"), "export {};\n").unwrap();
+        std::fs::write(core.join("index.ts"), "export {};\n").unwrap();
 
-        assert_eq!(discover_frontend_dir_from(&nested), Some(assets.clone()));
-        assert_eq!(discover_frontend_dir_from(dir.path()), Some(assets.clone()));
+        assert_eq!(discover_frontend_dir_from(&nested), Some(ui.clone()));
+        assert_eq!(discover_frontend_dir_from(dir.path()), Some(ui.clone()));
 
         let empty = tempfile::tempdir().unwrap();
         assert_eq!(discover_frontend_dir_from(empty.path()), None);
     }
 
     #[test]
-    fn read_fe_resolves_dist_sw_js() {
+    fn read_fe_resolves_static_manifest_webmanifest() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(dir.path().join("dist")).unwrap();
-        std::fs::write(dir.path().join("dist/sw.js"), "/* sw-disk */\n").unwrap();
-        let (_, _, body) = read_asset(Some(dir.path()), "/sw.js", &[]).unwrap();
-        assert_eq!(body.as_ref(), b"/* sw-disk */\n");
+        std::fs::create_dir_all(dir.path().join("static")).unwrap();
+        std::fs::write(dir.path().join("static/manifest.webmanifest"), "{\"name\":\"disk\"}\n")
+            .unwrap();
+        let (_, _, body) = read_asset(Some(dir.path()), "/manifest.webmanifest").unwrap();
+        assert_eq!(body.as_ref(), b"{\"name\":\"disk\"}\n");
     }
 
     #[tokio::test] // allow_core_test
@@ -709,17 +611,18 @@ mod tests {
     #[tokio::test] // allow_core_test
     async fn ts_change_triggers_build_frontend_and_sse_reload() {
         let dir = tempfile::tempdir().unwrap();
-        let scripts = dir.path().join("ui/scripts");
-        let assets = dir.path().join("ui/assets");
-        let dist = assets.join("dist");
+        let ui = dir.path().join("ui");
+        let scripts = ui.join("scripts");
+        let core = ui.join("core");
+        let dist = core.join("dist");
         std::fs::create_dir_all(&scripts).unwrap();
         std::fs::create_dir_all(&dist).unwrap();
-        std::fs::write(assets.join("runtime.ts"), "/* ts-v1 */\n").unwrap();
-        std::fs::write(dist.join("runtime.js"), "/* js-v1 */\n").unwrap();
+        std::fs::write(core.join("index.ts"), "/* ts-v1 */\n").unwrap();
+        std::fs::write(dist.join("index.js"), "/* js-v1 */\n").unwrap();
         let build_script = scripts.join("build_frontend.sh");
         std::fs::write(
             &build_script,
-            "#!/usr/bin/env bash\ncp \"$2/ui/assets/runtime.ts\" \"$2/ui/assets/dist/runtime.js\"\n",
+            "#!/usr/bin/env bash\ncp \"$2/ui/core/index.ts\" \"$2/ui/core/dist/index.js\"\n",
         )
         .unwrap();
         #[cfg(unix)]
@@ -732,24 +635,22 @@ mod tests {
         let (tx, mut rx) = watch::channel(0u64);
         let stop = CancellationToken::new();
         spawn_frontend_watcher(
-            assets.clone(),
+            ui.clone(),
             Duration::from_millis(15),
             tx,
-            Vec::new(),
             Arc::new(Notify::new()),
             stop.clone(),
         );
         tokio::time::sleep(Duration::from_millis(40)).await;
-        std::fs::write(assets.join("runtime.ts"), "/* ts-v2 */\n").unwrap();
+        std::fs::write(core.join("index.ts"), "/* ts-v2 */\n").unwrap();
 
         let changed = tokio::time::timeout(Duration::from_secs(3), rx.changed()).await;
         assert!(changed.is_ok(), "expected ts edit to trigger build and reload");
         assert_eq!(*rx.borrow(), 1);
         assert_eq!(
-            std::fs::read_to_string(dist.join("runtime.js")).unwrap(),
+            std::fs::read_to_string(dist.join("index.js")).unwrap(),
             "/* ts-v2 */\n"
         );
-        assert!(tmux_ui::combined_widgets_js(Some(&assets), &[]).contains("/* ts-v2 */"));
         stop.cancel();
     }
 
@@ -832,29 +733,26 @@ mod tests {
     }
 
     #[test]
-    fn compute_ui_version_tracks_css_core_sdk_components_widgets_layouts_and_presets() {
+    fn compute_ui_version_tracks_theme_core_components_dist_and_manifest() {
         let dir = tempfile::tempdir().unwrap();
         let ui = dir.path().join("ui");
-        let assets = ui.join("assets");
-        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&ui).unwrap();
 
         let cases: &[(&str, &str)] = &[
-            ("assets/tokens.css", ":root { --imp-test-token: 1px; }\n"),
-            ("core/dist/store_client.js", "export const v = 1;\n"),
-            ("core/sse_mux/dist/worker.js", "export const w = 1;\n"),
-            ("sdk/dist/components.js", "export const s = 1;\n"),
+            ("theme/tokens.css", ":root { --imp-test-token: 1px; }\n"),
+            ("theme/dist/theme.js", "export const t = 1;\n"),
+            ("core/dist/index.js", "export const c = 1;\n"),
             ("components/dist/button.js", "export const b = 1;\n"),
-            ("widgets/aux/dist/index.js", "export const a = 1;\n"),
-            ("layouts/default.tmux", "new-session -s demo\n"),
-            ("presets/tasks_board.view.json", "{\"title\":\"tasks-v2\"}\n"),
+            ("dist/boot.js", "export const boot = 1;\n"),
+            ("static/manifest.webmanifest", "{\"name\":\"Impromptu\"}\n"),
         ];
 
-        let mut prev = compute_ui_version(Some(&assets), None, &[]);
+        let mut prev = compute_ui_version(Some(&ui));
         for (rel, body) in cases {
             let p = ui.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, body).unwrap();
-            let next = compute_ui_version(Some(&assets), None, &[]);
+            let next = compute_ui_version(Some(&ui));
             assert_ne!(next, prev, "compute_ui_version must change when {rel} updates");
             prev = next;
         }

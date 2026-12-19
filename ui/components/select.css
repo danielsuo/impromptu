@@ -1,0 +1,303 @@
+/* <imp-select> — Zero-jitter form-compatible Top-Layer select (ui/SPEC.md §§2.5, 7.3 #15). */
+@layer components {
+  @scope (imp-select) {
+    :scope {
+      display: inline-flex;
+      vertical-align: middle;
+      max-inline-size: 100%;
+    }
+
+    .imp-select-trigger {
+      position: relative;
+      display: inline-grid;
+      grid-template-columns: minmax(0, 1fr) var(--imp-icon-md);
+      align-items: center;
+      gap: var(--imp-space-2);
+      inline-size: 100%;
+      min-block-size: var(--imp-control-md);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-md);
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-base);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-row);
+      text-align: start;
+      cursor: pointer;
+      user-select: none;
+      touch-action: manipulation;
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    :scope[size='sm'] .imp-select-trigger {
+      min-block-size: var(--imp-control-sm);
+      padding-inline: var(--imp-space-2);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-control);
+    }
+
+    :scope[size='lg'] .imp-select-trigger {
+      min-block-size: var(--imp-control-lg);
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-4);
+    }
+
+    .imp-select-trigger[data-placeholder] {
+      color: var(--imp-fg-subtle);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-select-trigger:not(:disabled):hover {
+        background-color: light-dark(
+          color-mix(in oklab, var(--imp-fg) 5%, var(--imp-surface-2)),
+          color-mix(in oklab, var(--imp-fg) 8%, var(--imp-surface-2))
+        );
+      }
+    }
+
+    .imp-select-trigger[data-pressed]:not(:disabled) {
+      transform: scale(var(--imp-scale-press-wide));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-select-trigger:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    .imp-select-trigger[aria-invalid='true'] {
+      border-color: var(--imp-danger);
+    }
+
+    .imp-select-trigger:disabled {
+      opacity: 0.46;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    /* Zero-jitter inline-size reservation: stacks current value + invisible max-option sizer. */
+    .imp-select-stack {
+      display: grid;
+      min-inline-size: 0;
+    }
+
+    .imp-select-value {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .imp-select-sizer {
+      display: grid;
+      block-size: 0;
+      overflow: hidden;
+      visibility: hidden;
+      pointer-events: none;
+      white-space: nowrap;
+    }
+
+    .imp-select-chevron {
+      inline-size: var(--imp-icon-md);
+      block-size: var(--imp-icon-md);
+      color: var(--imp-fg-muted);
+      transition-property: transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    :scope[open] .imp-select-chevron {
+      transform: rotate(180deg);
+    }
+
+    /* Zero-shift overlaid spinner while loading ([aria-busy="true"]), delayed 120ms per SPEC §2.5. */
+    .imp-select-spinner {
+      position: absolute;
+      inset-inline-end: var(--imp-space-3);
+      inline-size: var(--imp-icon-sm);
+      block-size: var(--imp-icon-sm);
+      border: 2px solid var(--imp-border);
+      border-block-start-color: var(--imp-accent);
+      border-radius: 50%;
+      opacity: 0;
+      pointer-events: none;
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-delay: var(--imp-delay-loading);
+    }
+
+    .imp-select-trigger[aria-busy='true'] .imp-select-spinner {
+      opacity: 1;
+    }
+
+    .imp-select-trigger[aria-busy='true'] .imp-select-chevron {
+      opacity: 0;
+    }
+
+    .imp-select-popup {
+      position: fixed;
+      inset: auto;
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-0h);
+      min-inline-size: 9rem;
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-1);
+      background-color: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-lg);
+      box-shadow: var(--imp-shadow-2);
+      overflow-y: auto;
+      overflow-x: hidden;
+      overscroll-behavior: contain;
+      transform-origin: var(--imp-transform-origin);
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-select-popup[hidden] {
+      display: none;
+    }
+
+    .imp-select-popup[data-state='closed'],
+    .imp-select-popup[data-state='exiting'] {
+      opacity: 0;
+      transform: scale(var(--imp-scale-overlay-enter));
+      pointer-events: none;
+      transition-duration: var(--imp-duration-exit);
+      transition-timing-function: var(--imp-ease-exit);
+    }
+
+    .imp-select-popup[data-state='entering'],
+    .imp-select-popup[data-state='open'] {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    .imp-select-option[aria-selected='true'] > .imp-select-check::before {
+      content: '✓';
+    }
+
+    .imp-select-group {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-0h);
+    }
+
+    .imp-select-group + .imp-select-group {
+      margin-block-start: var(--imp-space-1);
+      padding-block-start: var(--imp-space-1);
+      border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+    }
+
+    .imp-select-group-label {
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-semibold);
+      letter-spacing: var(--imp-track-caps);
+      text-transform: uppercase;
+    }
+
+    .imp-select-option {
+      display: grid;
+      grid-template-columns: var(--imp-space-4) minmax(0, 1fr);
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-block-size: var(--imp-control-sm);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+      border-radius: var(--imp-radius-sm);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-sm);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      cursor: pointer;
+      user-select: none;
+      touch-action: manipulation;
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-select-option[aria-selected='true'] {
+      background-color: var(--imp-state-selected);
+    }
+
+    .imp-select-option:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: -2px;
+      background-color: var(--imp-state-hover);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-select-option:not([aria-disabled='true']):hover {
+        background-color: var(--imp-state-hover);
+      }
+    }
+
+    .imp-select-option[data-pressed]:not([aria-disabled='true']) {
+      background-color: var(--imp-state-press);
+    }
+
+    .imp-select-option[aria-disabled='true'] {
+      opacity: 0.46;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    .imp-select-check {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--imp-accent-text);
+      font-size: var(--imp-fs-xs);
+    }
+
+    .imp-select-opt-label {
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .imp-select-empty {
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-sm);
+      text-align: center;
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-select-trigger,
+      .imp-select-option {
+        min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+        min-inline-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope :is(.imp-select-trigger, .imp-select-popup, .imp-select-chevron) { transform: none !important; transition-property: opacity; transition-duration: var(--imp-duration-fade); }
+    }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope :is(.imp-select-trigger, .imp-select-popup, .imp-select-chevron) { transform: none !important; transition-property: opacity; transition-duration: var(--imp-duration-fade); }
+
+    @media (forced-colors: active) {
+      .imp-select-popup {
+        border-color: CanvasText;
+      }
+
+      .imp-select-option[aria-selected='true'] {
+        outline: 1px solid Highlight;
+      }
+    }
+  }
+}

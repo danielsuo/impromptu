@@ -18,6 +18,23 @@ emit_schemes = ["http", "https", "ws", "wss"]
 emits = ["external", "net.request.before"]
 lifecycle_emits = ["external", "net.request.before"]
 
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-title" = "Network Events"
+"x-description" = "Inbound HTTP/Unix event listener and outbound webhook settings."
+
+[groups.config_schema.properties]
+unix_listen = { type = ["string", "null"], minLength = 1, title = "Unix socket path", description = "Optional Unix domain socket path for inbound event delivery.", "x-reload" = "restart" }
+http_listen = { type = ["string", "null"], minLength = 1, title = "HTTP listen address", description = "Optional host:port bind address for inbound /events HTTP webhook.", "x-reload" = "restart", "x-door" = "one-way" }
+bearer_token = { type = "string", minLength = 1, title = "Inbound bearer token", description = "Bearer token required on inbound HTTP /events requests.", "x-secret" = true, "x-reload" = "restart", "x-door" = "one-way" }
+outbound_bearer_token = { type = "string", minLength = 1, title = "Outbound bearer token", description = "Bearer token attached to outbound HTTP/WS event deliveries.", "x-secret" = true, "x-reload" = "hot", "x-door" = "one-way" }
+emit_tool = { type = "boolean", default = false, title = "Expose emit tool", description = "Expose the outbound network emit tool to the model.", "x-reload" = "hot" }
+timeout_secs = { type = ["integer", "null"], minimum = 1, maximum = 3600, title = "Request timeout (s)", description = "Outbound network delivery timeout in seconds.", "x-reload" = "hot" }
+stall_threshold_ms = { type = ["integer", "null"], minimum = 1, title = "Stall threshold (ms)", description = "Watchdog threshold in milliseconds before an inbound source is flagged stalled.", "x-reload" = "hot", "x-advanced" = true }
+reconcile_interval_ms = { type = ["integer", "null"], minimum = 1, title = "Reconcile interval (ms)", description = "Interval in milliseconds between source watchdog reconciliation checks.", "x-reload" = "hot", "x-advanced" = true }
+fallback_cache_cap = { type = ["integer", "null"], minimum = 1, title = "Fallback cache capacity", description = "Maximum buffered events retained in the fallback replay cache.", "x-reload" = "hot", "x-advanced" = true }
+
 [[groups]]
 name = "safe_net"
 kind = "policy"
@@ -25,6 +42,18 @@ scope = "agent"
 default_enabled = true
 requires = ["net"]
 on = ["tool.call", "net.request.before"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-title" = "Safe Network"
+"x-description" = "SSRF private-CIDR, cloud-metadata, and outbound host allow/deny policy."
+
+[groups.config_schema.properties]
+deny_private_cidrs = { type = "boolean", default = true, title = "Deny private CIDRs", description = "Block loopback, RFC1918, CGNAT, link-local, and ULA IP ranges.", "x-reload" = "hot", "x-door" = "one-way" }
+deny_metadata = { type = "boolean", default = true, title = "Deny cloud metadata", description = "Block cloud instance metadata endpoints such as 169.254.169.254.", "x-reload" = "hot", "x-door" = "one-way" }
+allow_hosts = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed hosts", description = "Explicitly permitted outbound hosts or wildcard domains (*.example.com).", "x-reload" = "hot", "x-door" = "one-way" }
+deny_hosts = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Denied hosts", description = "Unconditionally blocked outbound hosts or wildcard domains (wins over allow_hosts).", "x-reload" = "hot" }
 
 [[callbacks]]
 pattern = "tool.call"

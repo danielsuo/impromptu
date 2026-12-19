@@ -231,39 +231,61 @@ impl OopModelRouter {
         self.fallback_plugin.as_deref().is_some_and(|fb| fb == plugin_name)
     }
 
+    fn decl_provider<'a>(pname: &'a str, decl: &'a ModelDecl) -> &'a str {
+        let dn = decl.name.trim();
+        if dn.is_empty() {
+            pname
+        } else {
+            dn
+        }
+    }
+
+    /// Returns `true` only for a fallback bundle's primary catch-all entry (e.g.
+    /// `("models", ModelDecl { name: "models" })`), never for a concrete sibling provider group
+    /// hosted inside the same bundle (e.g. `("models", ModelDecl { name: "gemini" })`).
+    fn is_fallback_entry(&self, plugin_name: &str, decl: &ModelDecl) -> bool {
+        let dname = decl.name.trim();
+        self.is_fallback(plugin_name) && (dname.is_empty() || dname == plugin_name)
+    }
+
     pub fn pick(&self, spec: Option<&str>) -> Option<(&str, PluginModel)> {
         let target = spec.map(str::trim).filter(|s| !s.is_empty());
         if let Some(t) = target {
-            if let Some((pname, _, pm)) = self
+            if let Some((pname, decl, pm)) = self
                 .entries
                 .iter()
-                .filter(|(n, _, _)| !self.is_fallback(n))
+                .filter(|(n, decl, _)| !self.is_fallback_entry(n, decl))
                 .find(|(_, decl, _)| model_decl_matches(decl, t))
             {
-                return Some((pname.as_str(), pm.for_model(t)));
+                return Some((Self::decl_provider(pname, decl), pm.for_model(t)));
             }
-            if let Some((pname, _, pm)) = self
+            if let Some((pname, decl, pm)) = self
                 .entries
                 .iter()
-                .find(|(n, decl, _)| self.is_fallback(n) && model_decl_matches(decl, t))
+                .find(|(n, decl, _)| self.is_fallback_entry(n, decl) && model_decl_matches(decl, t))
             {
-                return Some((pname.as_str(), pm.for_model(t)));
+                return Some((Self::decl_provider(pname, decl), pm.for_model(t)));
             }
-            if let Some((pname, _, pm)) = self.entries.iter().find(|(n, _, _)| self.is_fallback(n))
+            if let Some((pname, decl, pm)) = self
+                .entries
+                .iter()
+                .find(|(n, decl, _)| self.is_fallback_entry(n, decl))
+                .or_else(|| self.entries.iter().find(|(n, _, _)| self.is_fallback(n)))
             {
-                return Some((pname.as_str(), pm.for_model(t)));
+                return Some((Self::decl_provider(pname, decl), pm.for_model(t)));
             }
         }
         self.entries
             .iter()
-            .find(|(n, _, _)| self.is_fallback(n))
+            .find(|(n, decl, _)| self.is_fallback_entry(n, decl))
+            .or_else(|| self.entries.iter().find(|(n, _, _)| self.is_fallback(n)))
             .or_else(|| self.entries.first())
-            .map(|(pname, _, pm)| {
+            .map(|(pname, decl, pm)| {
                 let chosen = match target {
                     Some(t) => pm.for_model(t),
                     None => pm.for_model(""),
                 };
-                (pname.as_str(), chosen)
+                (Self::decl_provider(pname, decl), chosen)
             })
     }
 
@@ -568,5 +590,45 @@ mod tests {
         parent_slot.set(Some("parent-model-2".into()));
         assert_eq!(parent_ctx.model().unwrap().model_id().as_deref(), Some("parent-model-2"));
         assert_eq!(child_model.model_id().as_deref(), Some("child-model"));
+    }
+
+    #[tokio::test] // allow_core_test
+    async fn pick_does_not_demote_sibling_provider_in_fallback_bundle() {
+        let fb_models = dummy_plugin_model("models", &["*"]);
+        let (_, _, gemini_pm) = dummy_plugin_model("gemini", &["gemini"]);
+        let bundled_gemini = (
+            "models".to_string(),
+            ModelDecl {
+                name: "gemini".into(),
+                schemes: vec!["gemini".into()],
+                ..Default::default()
+            },
+            gemini_pm,
+        );
+        let (_, mut gw_decl, gw_pm) = dummy_plugin_model("gateway", &["gateway"]);
+        gw_decl.models = vec!["gemini-*".into()];
+        let gw = ("gateway".to_string(), gw_decl, gw_pm);
+
+        let router = OopModelRouter {
+            default_model: None,
+            active_model: None,
+            entries: vec![fb_models, bundled_gemini, gw],
+            fallback_plugin: Some("models".into()),
+            delta_peer: None,
+            delta_event: None,
+            strip_meta_keys: Vec::new(),
+        };
+
+        // Explicit `gemini:` / `gemini/` MUST route to the bundled `gemini` group in Pass 1 and
+        // never be hijacked by a later non-fallback plugin whose `models` glob matches the bare id.
+        assert_eq!(router.pick(Some("gemini:gemini-2.5-flash")).unwrap().0, "gemini");
+        assert_eq!(router.pick(Some("gemini/gemini-2.5-flash")).unwrap().0, "gemini");
+        assert_eq!(router.pick(Some("GEMINI:gemini-2.5-flash")).unwrap().0, "gemini");
+        // Explicit `gateway:` and bare `gemini-*` still route to `gateway`, while `models` remains
+        // the catch-all fallback for unmatched and default requests.
+        assert_eq!(router.pick(Some("gateway:gemini-2.5-flash")).unwrap().0, "gateway");
+        assert_eq!(router.pick(Some("gemini-2.5-flash")).unwrap().0, "gateway");
+        assert_eq!(router.pick(Some("echo")).unwrap().0, "models");
+        assert_eq!(router.pick(None).unwrap().0, "models");
     }
 }

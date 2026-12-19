@@ -1,0 +1,1085 @@
+/**
+ * Real headless Chrome CDP end-to-end verification suite for all 6 M2a modules:
+ * `ui/core/{idb,sw}.ts` and `ui/core/transports/{sse_worker,store,frame,memory}.ts`.
+ *
+ * Fail-closed when `IMP_REQUIRE_CDP=1` (exits 77 only when Chrome is absent and
+ * `IMP_REQUIRE_CDP` is not `1`). Exercises real IndexedDB (`<= 12 ms` p95 `boot_snapshot`,
+ * non-destructive schema bump, `<= 100 ms` cross-tab `purgeAll()`, `5s`-bounded `navigator.locks`
+ * multi-tab handoff + Safari no-locks fallback), real `StoreTransport` via both multi-tab
+ * `SharedWorker` (1 upstream `/api/events` stream, `tabId` routing, abrupt tab close, monotonic
+ * cursors) and Safari direct-`EventSource` fallback against a live `127.0.0.1:0` HTTP/SSE server
+ * matching `ui/SPEC.md` §4.3-§4.4, real sandboxed `<iframe sandbox="allow-scripts">` private
+ * `MessageChannel` `FrameTransport` (size/rate/spoof rejection, 0 uncaught errors), and real
+ * root-scoped Service Worker (`ui/core/sw.ts`) atomic `ui_version` precache, zero split-brain,
+ * `0`-RTT offline navigation, `/api/*` denylist, and `<= 100 ms` acked `PURGE_AUTH`, with zero
+ * leaked temp dirs, sockets, or processes.
+ */
+
+import assert from 'node:assert/strict';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { type IncomingMessage, type ServerResponse, createServer } from 'node:http';
+import { type AddressInfo, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const CORE_DIST = resolve(TEST_DIR, '..', 'core', 'dist');
+const TR_DIST = resolve(TEST_DIR, '..', 'core', 'transports', 'dist');
+const CORE_FILES = new Set(['idb.js', 'sw.js']);
+const TR_FILES = new Set(['sse_worker.js', 'store.js', 'frame.js', 'memory.js']);
+
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+function findChromeBinary(): string | null {
+  for (const c of [
+    process.env['CHROME_BIN'],
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ]) {
+    if (c && existsSync(c)) return c;
+  }
+  return null;
+}
+
+interface SseConn { readonly url: string; readonly res: ServerResponse; closed: boolean; }
+
+interface TestServer {
+  readonly baseUrl: string;
+  storeUid: string;
+  schemaVersion: number;
+  headSeq: number;
+  floorSeq: number;
+  bootId: string;
+  uiVersion: string;
+  requireAuth: boolean;
+  readonly sseConns: SseConn[];
+  readonly sseUrls: string[];
+  readonly assetHits: Map<string, number>;
+  readonly nodes: Map<string, { id: string; tags: string[]; owner: string; body: Record<string, unknown>; version: number; updated_at: number }>;
+  readonly rows: Map<number, { columns: Record<string, unknown>; version: number }>;
+  readonly ops: Map<string, { hash: string; status: 'pending' | 'committed' | 'rejected' | 'unknown'; bootId: string; seq?: number; outcome?: unknown; error?: string; result?: unknown }>;
+  sendSse(event: string, data: unknown, id?: number): void;
+  dropSse(): void;
+  resetState(): void;
+  close(): Promise<void>;
+}
+
+async function readBody(req: IncomingMessage): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function rfc7396(base: Record<string, unknown>, patch: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...base };
+  for (const [k, v] of Object.entries(patch)) {
+    if (v === null) delete out[k];
+    else if (v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k])) {
+      out[k] = rfc7396(out[k] as Record<string, unknown>, v as Record<string, unknown>);
+    } else out[k] = v;
+  }
+  return out;
+}
+
+async function startTestServer(): Promise<TestServer> {
+  const sockets = new Set<Socket>();
+  const state = {
+    storeUid: 'a1b2c3d4e5f60718a1b2c3d4e5f60718',
+    schemaVersion: 1,
+    headSeq: 0,
+    floorSeq: 0,
+    bootId: 'boot-1',
+    uiVersion: '1111111111111111',
+    requireAuth: false,
+    sseConns: [] as SseConn[],
+    sseUrls: [] as string[],
+    assetHits: new Map<string, number>(),
+    nodes: new Map<string, { id: string; tags: string[]; owner: string; body: Record<string, unknown>; version: number; updated_at: number }>(),
+    rows: new Map<number, { columns: Record<string, unknown>; version: number }>(),
+    ops: new Map<string, { hash: string; status: 'pending' | 'committed' | 'rejected' | 'unknown'; bootId: string; seq?: number; outcome?: unknown; error?: string; result?: unknown }>(),
+  };
+
+  const writeSse = (res: ServerResponse, event: string, data: unknown, id?: number): void => {
+    if (res.writableEnded || res.destroyed) return;
+    res.write(`${id !== undefined ? `id: ${id}\n` : ''}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  const json = (res: ServerResponse, status: number, body: unknown, extra: Record<string, string> = {}): void => {
+    res.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-imp-store-uid': state.storeUid,
+      'x-imp-store-schema-version': String(state.schemaVersion),
+      'x-imp-store-seq': String(state.headSeq),
+      'x-imp-store-floor-seq': String(state.floorSeq),
+      ...extra,
+    });
+    res.end(JSON.stringify(body));
+  };
+
+  const evalRead = (q: unknown): unknown => {
+    if (q === 'SyncMeta') {
+      return { SyncMeta: { store_uid: state.storeUid, schema_version: state.schemaVersion, head_seq: state.headSeq, events_floor_seq: state.floorSeq } };
+    }
+    if (!q || typeof q !== 'object') return null;
+    const o = q as Record<string, Record<string, unknown>>;
+    if (o['Node']) return { Node: state.nodes.get(String(o['Node']['id'])) ?? null };
+    if (o['Nodes']) return { Nodes: [...state.nodes.values()] };
+    if (o['TagCounts']) {
+      const counts = new Map<string, number>();
+      for (const n of state.nodes.values()) for (const t of n.tags) counts.set(t, (counts.get(t) ?? 0) + 1);
+      return { TagCounts: [...counts].map(([tag, count]) => ({ tag, count })) };
+    }
+    if (o['TableGet']) {
+      const pk = o['TableGet']['pk'] as Record<string, unknown>;
+      if (!pk || typeof pk['Int'] !== 'number') return 'ERR_INT';
+      return { TableRow: state.rows.get(pk['Int']) ?? null };
+    }
+    if (o['TableQuery']) return { TableRows: [...state.rows.values()] };
+    if (o['Snapshot']) {
+      const reads = o['Snapshot']['reads'] as unknown[];
+      return {
+        Snapshot: {
+          store_uid: state.storeUid, schema_version: state.schemaVersion,
+          seq: state.headSeq, events_floor_seq: state.floorSeq,
+          results: reads.map(evalRead),
+        },
+      };
+    }
+    return {};
+  };
+
+  const server = createServer(async (req, res) => {
+    const u = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const p = u.pathname;
+
+    if (p === '/' || p === '/tab' || p === '/sw-app' || p.startsWith('/sw-app/')) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache' });
+      res.end(`<!doctype html><meta charset="utf-8"><title>M2a CDP ${state.uiVersion}</title><body data-ver="${state.uiVersion}">shell:${state.uiVersion}</body>`);
+      return;
+    }
+    if (p === '/sw.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache', 'service-worker-allowed': '/' });
+      res.end(readFileSync(join(CORE_DIST, 'sw.js')));
+      return;
+    }
+    if (p.startsWith('/core/transports/')) {
+      const name = p.slice('/core/transports/'.length);
+      if (TR_FILES.has(name)) {
+        res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' });
+        res.end(readFileSync(join(TR_DIST, name)));
+        return;
+      }
+    }
+    if (p.startsWith('/core/')) {
+      const name = p.slice('/core/'.length);
+      if (CORE_FILES.has(name)) {
+        res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': '*' });
+        res.end(readFileSync(join(CORE_DIST, name)));
+        return;
+      }
+    }
+    if (p.startsWith('/assets/')) {
+      state.assetHits.set(p, (state.assetHits.get(p) ?? 0) + 1);
+      if (p.endsWith('/missing.js')) { res.writeHead(404); res.end('missing'); return; }
+      const sha = p.split('/')[2] ?? '';
+      res.writeHead(200, {
+        'content-type': 'text/javascript; charset=utf-8',
+        'cache-control': 'public, max-age=31536000, immutable',
+        'access-control-allow-origin': '*',
+        'x-content-type-options': 'nosniff',
+      });
+      res.end(`export const version = ${JSON.stringify(sha)}; export const path = ${JSON.stringify(p)};\n`);
+      return;
+    }
+    if (p === '/api/secret') {
+      state.assetHits.set(p, (state.assetHits.get(p) ?? 0) + 1);
+      // Intentionally cacheable headers to verify SW denylist NEVER caches /api/*.
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'public, max-age=3600' });
+      res.end(JSON.stringify({ secret: state.assetHits.get(p) }));
+      return;
+    }
+    if (p === '/api/auth/status') {
+      // Exact ui/src/auth.rs:254-267 public 200 OK JSON shape.
+      json(res, 200, { auth_required: true, authenticated: !state.requireAuth });
+      return;
+    }
+    if (state.requireAuth && p.startsWith('/api/')) {
+      json(res, 401, { ok: false, error: 'auth required' });
+      return;
+    }
+    if (p === '/api/events') {
+      state.sseUrls.push(u.pathname + u.search);
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+      const conn: SseConn = { url: u.pathname + u.search, res, closed: false };
+      state.sseConns.push(conn);
+      res.on('close', () => { conn.closed = true; });
+      const storeMeta = { store_id: 'default', store_uid: state.storeUid, schema_version: state.schemaVersion, head_seq: state.headSeq, events_floor_seq: state.floorSeq };
+      writeSse(res, 'hello', { ...storeMeta, max_gap: 1000, boot_id: state.bootId, ui_version: state.uiVersion, stores: [storeMeta] });
+
+      // Parse `cursors=<sid>.<uid>.<seq>[@<sv>]` vector and emit resync if mismatched.
+      const rawCur = u.searchParams.get('cursors');
+      if (rawCur) {
+        const [sid, uid, seqAt] = rawCur.split('.');
+        const [seqRaw, svRaw] = (seqAt ?? '0').split('@');
+        const reqSeq = Number(seqRaw ?? 0);
+        const reqSv = svRaw !== undefined ? Number(svRaw) : undefined;
+        const reason = uid && uid !== state.storeUid ? 'store_changed'
+          : reqSv !== undefined && reqSv !== state.schemaVersion ? 'schema_changed'
+          : reqSeq > state.headSeq ? 'cursor_ahead'
+          : reqSeq < state.floorSeq ? 'gap_exceeded' : null;
+        if (sid === 'default' && reason) {
+          writeSse(res, 'resync', { ...storeMeta, requested_since: reqSeq, max_gap: 1000, reason }, state.headSeq);
+        }
+      }
+      return;
+    }
+    if (p === '/api/read' && req.method === 'POST') {
+      const q: unknown = JSON.parse(await readBody(req));
+      const out = evalRead(q);
+      if (out === 'ERR_INT') { json(res, 400, { error: 'expected Int pk' }); return; }
+      json(res, 200, out);
+      return;
+    }
+    if (p === '/api/commit' && req.method === 'POST') {
+      const body = JSON.parse(await readBody(req)) as { client_op_id?: string; preconditions: Record<string, Record<string, unknown>>[]; ops: Record<string, Record<string, unknown>>[] };
+      const opId = body.client_op_id ?? '';
+      const hash = JSON.stringify([body.preconditions, body.ops]);
+      const prev = opId ? state.ops.get(opId) : undefined;
+      if (prev) {
+        if (prev.hash !== hash) { json(res, 409, { ok: false, code: 'E_IDEMPOTENCY_MISMATCH', error: 'payload mismatch' }); return; }
+        if (prev.status === 'committed' && prev.result) { json(res, 200, { ...(prev.result as Record<string, unknown>), deduped: true }); return; }
+        if (prev.status === 'pending') { json(res, 202, { ok: false, status: 'pending' }); return; }
+      }
+      for (const pre of body.preconditions) {
+        const nv = pre['NodeVersion'];
+        if (nv) {
+          const cur = state.nodes.get(String(nv['id'])) ?? null;
+          if ((cur?.version ?? 0) !== Number(nv['expected'])) {
+            json(res, 409, { ok: false, code: 'E_CAS_CONFLICT', error: 'version mismatch', seq: state.headSeq, store_uid: state.storeUid, server_version: cur?.version ?? 0, server_record: cur });
+            return;
+          }
+        }
+      }
+      const outNodes: unknown[] = [];
+      const outRows: unknown[] = [];
+      const pendingEvents: { kind: string; target: string; payload: unknown }[] = [];
+      for (const op of body.ops) {
+        if (op['PutNode'] || op['PatchNode']) {
+          const put = op['PutNode'];
+          const pat = op['PatchNode'];
+          const id = String((put ?? pat)!['id'] ?? `n-${state.headSeq + 1}`);
+          const cur = state.nodes.get(id);
+          const next = {
+            id,
+            tags: put && Array.isArray(put['tags']) ? (put['tags'] as string[]) : (cur?.tags ?? ['note']),
+            owner: 'human:alice',
+            body: put ? (put['body'] as Record<string, unknown>) : rfc7396(cur?.body ?? {}, pat!['patch'] as Record<string, unknown>),
+            version: (cur?.version ?? 0) + 1,
+            updated_at: Date.now(),
+          };
+          state.nodes.set(id, next);
+          outNodes.push(next);
+          // Match plugins/store::node_put_event_payload (omits full body -> exercises client hydration!).
+          pendingEvents.push({ kind: 'node.put', target: `node:${id}`, payload: { id, tags: next.tags, owner: next.owner, version: next.version } });
+        } else if (op['TablePut']) {
+          const tp = op['TablePut'];
+          const pk = Number((tp['pk'] as Record<string, unknown>)['Int']);
+          const row = { columns: tp['values'] as Record<string, unknown>, version: (state.rows.get(pk)?.version ?? 0) + 1 };
+          state.rows.set(pk, row);
+          outRows.push({ table: String(tp['table']), row });
+          // Match plugins/store::table_event_payload (stringified display_key pk!).
+          pendingEvents.push({ kind: 'table.put', target: `${String(tp['table'])}:${pk}`, payload: { table: String(tp['table']), pk: String(pk), version: row.version } });
+        }
+      }
+      const seq = ++state.headSeq;
+      const result = { head_seq: seq, client_op_id: opId || undefined, nodes: outNodes, edges: [], table_rows: outRows, deleted_rows: [], events: [] };
+      if (opId) state.ops.set(opId, { hash, status: 'committed', bootId: state.bootId, seq, result });
+      for (const ev of pendingEvents) {
+        for (const c of state.sseConns) {
+          if (!c.closed) {
+            writeSse(c.res, 'store_event', { store_id: 'default', seq, kind: ev.kind, actor: 'human:alice', target: ev.target, payload: ev.payload, created_at: Date.now(), ...(opId ? { client_op_id: opId } : {}) }, seq);
+          }
+        }
+      }
+      json(res, 200, result);
+      return;
+    }
+    if (p.startsWith('/api/ops/') && req.method === 'GET') {
+      const id = decodeURIComponent(p.slice('/api/ops/'.length));
+      const rec = state.ops.get(id);
+      if (!rec) { json(res, 404, { ok: false, code: 'E_OP_NOT_FOUND', client_op_id: id, error: 'not found' }); return; }
+      if (rec.status === 'pending' && rec.bootId !== state.bootId) { rec.status = 'unknown'; rec.error = 'process restarted before completion'; }
+      json(res, 200, {
+        ok: true, store_id: 'default', boot_id: state.bootId, client_op_id: id, status: rec.status,
+        created_at: 1, updated_at: 2,
+        ...(rec.seq !== undefined ? { seq: rec.seq } : {}),
+        ...(rec.outcome !== undefined ? { outcome: rec.outcome } : {}),
+        ...(rec.error ? { error: rec.error } : {}),
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end('not found');
+  });
+
+  server.on('connection', (sock) => {
+    sockets.add(sock);
+    sock.on('close', () => sockets.delete(sock));
+  });
+  await new Promise<void>((ok) => server.listen(0, '127.0.0.1', ok));
+  const port = (server.address() as AddressInfo).port;
+
+  return Object.assign(state, {
+    baseUrl: `http://127.0.0.1:${port}`,
+    sendSse(event: string, data: unknown, id?: number) {
+      for (const c of state.sseConns) if (!c.closed) writeSse(c.res, event, data, id);
+    },
+    dropSse() {
+      for (const c of state.sseConns) if (!c.closed) { c.closed = true; c.res.end(); }
+    },
+    resetState() {
+      state.requireAuth = false;
+      state.sseUrls.length = 0;
+      state.assetHits.clear();
+      state.nodes.clear();
+      state.rows.clear();
+      state.ops.clear();
+      state.storeUid = 'a1b2c3d4e5f60718a1b2c3d4e5f60718';
+      state.schemaVersion = 1;
+      state.headSeq = 0;
+      state.floorSeq = 0;
+      state.bootId = 'boot-1';
+      state.uiVersion = '1111111111111111';
+    },
+    async close() {
+      for (const c of state.sseConns) { c.closed = true; try { c.res.end(); } catch { /* ignore */ } }
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((ok) => server.close(() => ok()));
+    },
+  });
+}
+
+class CdpClient {
+  private readonly ws: WebSocket;
+  private nextId = 1;
+  private readonly pending = new Map<number, { ok: (v: Record<string, unknown>) => void; no: (e: Error) => void }>();
+  readonly pageErrors = new Map<string, string[]>();
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data)) as { id?: number; result?: Record<string, unknown>; error?: { message: string }; method?: string; sessionId?: string; params?: Record<string, unknown> };
+      if (msg.id !== undefined) {
+        const p = this.pending.get(msg.id);
+        if (p) { this.pending.delete(msg.id); msg.error ? p.no(new Error(msg.error.message)) : p.ok(msg.result ?? {}); }
+      } else if (msg.method === 'Runtime.exceptionThrown' && msg.sessionId) {
+        const list = this.pageErrors.get(msg.sessionId) ?? [];
+        list.push(JSON.stringify(msg.params?.['exceptionDetails'] ?? msg.params));
+        this.pageErrors.set(msg.sessionId, list);
+      }
+    });
+  }
+
+  static async connect(wsUrl: string): Promise<CdpClient> {
+    const ws = new WebSocket(wsUrl);
+    await new Promise<void>((ok, no) => {
+      ws.addEventListener('open', () => ok(), { once: true });
+      ws.addEventListener('error', () => no(new Error('CDP WebSocket failed')), { once: true });
+    });
+    return new CdpClient(ws);
+  }
+
+  send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<Record<string, unknown>> {
+    const id = this.nextId++;
+    return new Promise((ok, no) => {
+      const t = setTimeout(() => { if (this.pending.delete(id)) no(new Error(`CDP timeout: ${method}`)); }, 20_000);
+      this.pending.set(id, { ok: (v) => { clearTimeout(t); ok(v); }, no: (e) => { clearTimeout(t); no(e); } });
+      this.ws.send(JSON.stringify(sessionId ? { id, method, params, sessionId } : { id, method, params }));
+    });
+  }
+
+  async openTab(url: string): Promise<{ targetId: string; sessionId: string }> {
+    const { targetId } = (await this.send('Target.createTarget', { url: 'about:blank' })) as { targetId: string };
+    const { sessionId } = (await this.send('Target.attachToTarget', { targetId, flatten: true })) as { sessionId: string };
+    this.pageErrors.set(sessionId, []);
+    await this.send('Page.enable', {}, sessionId);
+    await this.send('Runtime.enable', {}, sessionId);
+    await this.send('Page.navigate', { url }, sessionId);
+    for (let i = 0; i < 100; i++) {
+      const ok = await this.eval<boolean>(sessionId, `location.href !== 'about:blank' && document.readyState === 'complete'`).catch(() => false);
+      if (ok) break;
+      await sleep(20);
+    }
+    return { targetId, sessionId };
+  }
+
+  async closeTab(targetId: string): Promise<void> {
+    await this.send('Target.closeTarget', { targetId }).catch(() => {});
+  }
+
+  async eval<T>(sessionId: string, expression: string): Promise<T> {
+    const res = (await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId)) as {
+      result?: { value?: T };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    };
+    if (res.exceptionDetails) {
+      throw new Error(res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? 'Runtime.evaluate failed');
+    }
+    return res.result?.value as T;
+  }
+
+  close(): void {
+    for (const p of this.pending.values()) p.no(new Error('CDP closed'));
+    this.pending.clear();
+    try { this.ws.close(); } catch { /* ignore */ }
+  }
+}
+
+async function launchChrome(chromeBin: string, userDataDir: string): Promise<{ proc: ChildProcess; wsUrl: string }> {
+  const proc = spawn(chromeBin, [
+    '--headless=new',
+    '--no-sandbox',
+    '--disable-gpu',
+    '--disable-dev-shm-usage',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--remote-debugging-port=0',
+    `--user-data-dir=${userDataDir}`,
+    'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+
+  const wsUrl = await new Promise<string>((ok, no) => {
+    let buf = '';
+    const t = setTimeout(() => no(new Error(`Chrome startup timeout: ${buf}`)), 20_000);
+    proc.stderr!.on('data', (chunk: Buffer) => {
+      buf += chunk.toString('utf8');
+      const m = buf.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) { clearTimeout(t); ok(m[1]!); }
+    });
+    proc.once('exit', (code) => { clearTimeout(t); no(new Error(`Chrome exited (${code}): ${buf}`)); });
+  });
+  return { proc, wsUrl };
+}
+
+const chromeBin = findChromeBinary();
+if (!chromeBin) {
+  if (process.env['IMP_REQUIRE_CDP'] === '1') {
+    throw new Error('IMP_REQUIRE_CDP=1 but no Chrome/Chromium binary was found');
+  }
+  process.stderr.write('SKIP m2a_sync_cdp.test.ts: Chrome binary not found\n');
+  process.exit(77);
+}
+
+describe('M2a live headless Chrome CDP suite', () => {
+  let srv!: TestServer;
+  let userDataDir = '';
+  let proc: ChildProcess | null = null;
+  let cdp: CdpClient | null = null;
+
+  before(async () => {
+    srv = await startTestServer();
+    const tmpRoot = process.env['SWARM_TMP_ROOT'] || tmpdir();
+    mkdirSync(tmpRoot, { recursive: true });
+    userDataDir = mkdtempSync(join(tmpRoot, 'imp-m2a-cdp-'));
+    const launched = await launchChrome(chromeBin, userDataDir);
+    proc = launched.proc;
+    cdp = await CdpClient.connect(launched.wsUrl);
+  });
+
+  after(async () => {
+    if (cdp) {
+      await cdp.send('Browser.close').catch(() => {});
+      cdp.close();
+    }
+    if (proc && proc.exitCode === null) {
+      const exited = new Promise<void>((r) => proc!.once('exit', () => r()));
+      const killer = setTimeout(() => { try { proc?.kill('SIGKILL'); } catch { /* ignore */ } }, 1_500);
+      await exited;
+      clearTimeout(killer);
+    }
+    await srv?.close();
+    if (userDataDir) {
+      for (let i = 0; i < 6; i++) {
+        rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 40 });
+        await sleep(30);
+        try { rmSync(userDataDir, { recursive: true, force: true }); break; } catch { /* retry */ }
+      }
+    }
+  });
+
+  it('idb.ts: real IndexedDB persistence, <= 12 ms p95 boot_snapshot, schema-bump outbox survival, <= 100 ms cross-tab purgeAll, and 5s Web Locks handoff', async () => {
+    const tabA = await cdp!.openTab(`${srv.baseUrl}/tab`);
+    const tabB = await cdp!.openTab(`${srv.baseUrl}/tab`);
+    try {
+      const idbRes = await cdp!.eval<{
+        p95Ms: number;
+        fromSnap: boolean;
+        nodeCount: number;
+        colCount: number;
+        otherIsolated: boolean;
+        bumpedOutbox: number;
+        bumpedNodes: number;
+        bumpedLocal: string;
+        lockTimedOut: boolean;
+        fallbackOrder: string[];
+      }>(tabA.sessionId, `(async () => {
+        const IDB = await import('/core/idb.js');
+        const st = IDB.createIdbStorage({ principalHash: 'sha256:alice', storeId: 'default', schemaVersion: 1 });
+        const other = IDB.createIdbStorage({ principalHash: 'sha256:bob', storeId: 'default', schemaVersion: 1 });
+        const meta = { storeId: 'default', storeUid: 'uid-1', schemaVersion: 1, lastSeq: 50, lastTxSeq: 50, updatedAt: Date.now() };
+        const pad = 'm'.repeat(900);
+        const nodes = Array.from({ length: 120 }, (_, i) => ({ id: 'n-' + i, tags: ['msg'], owner: 'human:alice', body: { text: pad, i }, version: 1, updated_at: 1000 + i }));
+        const rows = [{ table: 'prefs', pk: 'p1', fields: { id: 'p1', v: 42 }, version: 1 }];
+        const outbox = [{
+          clientOpId: 'op-persist-1', storeId: 'default', door: 'two-way', dependsOn: [],
+          preconditions: [{ NodeVersion: { id: 'n-0', expected: 1 } }],
+          ops: [{ PatchNode: { id: 'n-0', patch: { text: 'offline-edit' } } }],
+          baseSnapshot: { 'node:n-0': { text: pad } }, status: 'queued', attempts: 0, createdAt: Date.now(),
+        }];
+        await st.saveCheckpoint({ meta, nodes, rows, edges: [] });
+        await st.saveOutbox(outbox);
+        await st.saveLocal('draft', 'keep-me');
+        await st.saveBootSnapshot({ viewId: 'omni', meta, nodes, rows, edges: [] });
+        const colCount = (await st.readCollection('table:prefs')).length;
+        const otherDump = await other.load('omni');
+        other.close();
+        st.close();
+
+        // Measure 15 single-read boot_snapshot hydrates (~120 KiB) -> p95 <= 12 ms!
+        const reader = IDB.createIdbStorage({ principalHash: 'sha256:alice', storeId: 'default', schemaVersion: 1 });
+        await reader.loadBootSnapshot('omni'); // warm open connection
+        const samples = [];
+        for (let i = 0; i < 15; i++) {
+          const t0 = performance.now();
+          const s = await reader.loadBootSnapshot('omni');
+          samples.push(performance.now() - t0);
+          if (!s || s.nodes.length !== 120) throw new Error('bad snapshot');
+        }
+        samples.sort((a, b) => a - b);
+        const p95Ms = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.95))];
+        const full = await reader.load('omni');
+        reader.close();
+
+        // Schema bump v1 -> v2 preserves outbox + local while clearing stale records & boot_snapshot.
+        const v2 = IDB.createIdbStorage({ principalHash: 'sha256:alice', storeId: 'default', schemaVersion: 2 });
+        const bumped = await v2.load('omni');
+        await v2.saveLocal('tabA', 'alive');
+        window.__stA = v2;
+
+        // Real navigator.locks bounded timeout + Safari no-locks fallback.
+        const lk = IDB.createLeaderLock();
+        if (!lk.usesWebLocks || IDB.DEFAULT_LEADER_TIMEOUT_MS !== 5000) throw new Error('expected Web Locks + 5000ms');
+        let rel;
+        const held = lk.withLock('test-to', 5000, () => new Promise((r) => { rel = r; }));
+        await new Promise((r) => setTimeout(r, 15));
+        const attempt = await lk.tryLock('test-to', 40, async () => 'nope');
+        rel();
+        await held;
+
+        const fb = IDB.createLeaderLock({ locks: null });
+        const fallbackOrder = [];
+        await Promise.all([
+          fb.withLock('fb', 500, async () => { fallbackOrder.push('1a'); await new Promise((r) => setTimeout(r, 20)); fallbackOrder.push('1b'); }),
+          (async () => { await new Promise((r) => setTimeout(r, 5)); await fb.withLock('fb', 500, async () => { fallbackOrder.push('2a'); fallbackOrder.push('2b'); }); })(),
+        ]);
+
+        return {
+          p95Ms,
+          fromSnap: !!full.fromBootSnapshot,
+          nodeCount: full.nodes.length,
+          colCount,
+          otherIsolated: otherDump.nodes.length === 0 && otherDump.outbox.length === 0,
+          bumpedOutbox: bumped.outbox.length,
+          bumpedNodes: bumped.nodes.length,
+          bumpedLocal: String(bumped.localPersisted.draft),
+          lockTimedOut: attempt.acquired === false,
+          fallbackOrder,
+        };
+      })()`);
+
+      assert.ok(idbRes.p95Ms <= 12, `boot_snapshot hydrate p95=${idbRes.p95Ms.toFixed(2)} ms > 12 ms`);
+      assert.equal(idbRes.fromSnap, true);
+      assert.equal(idbRes.nodeCount, 120);
+      assert.equal(idbRes.colCount, 1);
+      assert.equal(idbRes.otherIsolated, true);
+      assert.equal(idbRes.bumpedOutbox, 1);
+      assert.equal(idbRes.bumpedNodes, 0);
+      assert.equal(idbRes.bumpedLocal, 'keep-me');
+      assert.equal(idbRes.lockTimedOut, true);
+      assert.deepEqual(idbRes.fallbackOrder, ['1a', '1b', '2a', '2b']);
+
+      // Multi-tab real Web Locks handoff when Tab B holds lock and closes abruptly!
+      const tabCrash = await cdp!.openTab(`${srv.baseUrl}/tab`);
+      await cdp!.eval(tabCrash.sessionId, `(async () => {
+        const IDB = await import('/core/idb.js');
+        const lk = IDB.createLeaderLock();
+        window.__hold = lk.withLock('multi-tab-leader', 5000, () => new Promise(() => {}));
+        await new Promise((r) => setTimeout(r, 25));
+      })()`);
+      const handoffPromise = cdp!.eval<number>(tabA.sessionId, `(async () => {
+        const IDB = await import('/core/idb.js');
+        const t0 = performance.now();
+        return IDB.createLeaderLock().withLock('multi-tab-leader', 5000, async () => performance.now() - t0);
+      })()`);
+      await sleep(30);
+      await cdp!.closeTab(tabCrash.targetId);
+      const handoffMs = await handoffPromise;
+      assert.ok(handoffMs < 2_000, `leader handoff took ${handoffMs.toFixed(1)} ms`);
+
+      // Cross-tab purgeAll() <= 100 ms: Tab B holds open DB + purge listener; Tab A calls purgeAll().
+      await cdp!.eval(tabB.sessionId, `(async () => {
+        const IDB = await import('/core/idb.js');
+        window.__tabBPurged = false;
+        window.__stB = IDB.createIdbStorage({ principalHash: 'sha256:alice', storeId: 'default', schemaVersion: 2, onPurge: () => { window.__tabBPurged = true; } });
+        await window.__stB.load();
+        sessionStorage.setItem('tok', 'secret');
+        localStorage.setItem('imp-ui-v1:test', 'wipe');
+        localStorage.setItem('unrelated', 'keep');
+      })()`);
+
+      const purgeCheck = await cdp!.eval<{ purgeMs: number; remainingDbs: string[]; unrelated: string | null; impKey: string | null }>(tabA.sessionId, `(async () => {
+        const IDB = await import('/core/idb.js');
+        sessionStorage.setItem('tok', 'secret');
+        const t0 = performance.now();
+        await IDB.purgeAll();
+        const purgeMs = performance.now() - t0;
+        const dbs = (await indexedDB.databases()).map((d) => d.name || '').filter((n) => n.startsWith('imp-ui-v1:'));
+        window.__stA.close();
+        return { purgeMs, remainingDbs: dbs, unrelated: localStorage.getItem('unrelated'), impKey: localStorage.getItem('imp-ui-v1:test') };
+      })()`);
+      await sleep(30);
+      const tabBPurged = await cdp!.eval<boolean>(tabB.sessionId, `window.__stB.close(), window.__tabBPurged`);
+
+      assert.ok(purgeCheck.purgeMs <= 100, `purgeAll took ${purgeCheck.purgeMs.toFixed(2)} ms > 100 ms`);
+      assert.deepEqual(purgeCheck.remainingDbs, []);
+      assert.equal(purgeCheck.impKey, null);
+      assert.equal(purgeCheck.unrelated, 'keep');
+      assert.equal(tabBPurged, true);
+      assert.deepEqual(cdp!.pageErrors.get(tabA.sessionId), []);
+      assert.deepEqual(cdp!.pageErrors.get(tabB.sessionId), []);
+    } finally {
+      await cdp!.closeTab(tabA.targetId);
+      await cdp!.closeTab(tabB.targetId);
+    }
+  });
+
+  it('store.ts + sse_worker.ts: real SharedWorker 2-tab single-SSE mux, abrupt close, Safari EventSource fallback, 409/resync/probeOp/reconnect/401 wipe', async () => {
+    srv.resetState();
+    const tab1 = await cdp!.openTab(`${srv.baseUrl}/tab`);
+    const tab2 = await cdp!.openTab(`${srv.baseUrl}/tab`);
+    let tabSafari: { targetId: string; sessionId: string } | null = null;
+    try {
+      const bootScript = (tabId: string) => `(async () => {
+        const { createStoreTransport } = await import('/core/transports/store.js');
+        const { createIdbStorage, purgeAll } = await import('/core/idb.js');
+        window.__evs = [];
+        window.__drives = [];
+        window.__authWiped = 0;
+        window.__ac = new AbortController();
+        window.__st = createIdbStorage({ principalHash: 'p1', storeId: 'default', schemaVersion: 1 });
+        await window.__st.saveLocal('session', 'active');
+        window.__tr = createStoreTransport({
+          tabId: ${JSON.stringify(tabId)},
+          silentWindowMs: 500,
+          baseDelayMs: 60,
+          maxDelayMs: 200,
+          onDriveRequest: (p) => window.__drives.push(p),
+          onAuthRequired: () => { window.__authWiped++; void purgeAll(); },
+        });
+        window.__tr.connect({ storeId: 'default', storeUid: null, sinceSeq: 0, schemaVersion: 1 }, (e) => window.__evs.push(e), window.__ac.signal);
+        for (let i = 0; i < 60 && !window.__evs.some((e) => e.kind === 'hello'); i++) await new Promise((r) => setTimeout(r, 25));
+        return { mode: window.__tr.mode, uiVersion: window.__tr.uiVersion, hello: window.__evs.find((e) => e.kind === 'hello') };
+      })()`;
+
+      const [b1, b2] = await Promise.all([
+        cdp!.eval<{ mode: string; uiVersion: string; hello: { storeUid: string; headSeq: number; eventsFloorSeq: number } }>(tab1.sessionId, bootScript('tab-one')),
+        cdp!.eval<{ mode: string; uiVersion: string; hello: { storeUid: string; headSeq: number; eventsFloorSeq: number } }>(tab2.sessionId, bootScript('tab-two')),
+      ]);
+      assert.equal(b1.mode, 'shared-worker');
+      assert.equal(b2.mode, 'shared-worker');
+      assert.equal(b1.hello.storeUid, srv.storeUid);
+      assert.equal(b2.hello.storeUid, srv.storeUid);
+      assert.equal(b1.uiVersion, '1111111111111111');
+      // Strictly ONE upstream /api/events SSE stream shared by both tabs!
+      assert.equal(srv.sseConns.filter((c) => !c.closed).length, 1, `sseConns=${srv.sseConns.length} urls=${JSON.stringify(srv.sseUrls)} b1=${JSON.stringify(b1)}`);
+      assert.equal(srv.sseUrls.length, 1);
+
+      // tabId-routed ui_drive_req only hits tab-two.
+      srv.sendSse('ui_drive_req', { tab_id: 'tab-two', action: 'inspect' });
+      await sleep(40);
+      assert.equal(await cdp!.eval<number>(tab1.sessionId, `window.__drives.length`), 0);
+      assert.equal(await cdp!.eval<number>(tab2.sessionId, `window.__drives.length`), 1);
+
+      // Commit PutNode + PatchNode + TablePut + op_dedupe + 409 E_CAS_CONFLICT + 409 E_IDEMPOTENCY_MISMATCH + Snapshot read.
+      const txRes = await cdp!.eval<{
+        c1Seq: number; c2Seq: number; c3Seq: number; dedup: boolean;
+        casCode: string; casVer: number; idemCode: string; snapSeq: number; patchedBody: Record<string, unknown>;
+      }>(tab1.sessionId, `(async () => {
+        const sig = window.__ac.signal;
+        const c1 = await window.__tr.commit({ storeId: 'default', clientOpId: 'op-1', preconditions: [{ NodeVersion: { id: 'n1', expected: 0 } }], ops: [{ PutNode: { id: 'n1', tags: ['chat'], body: { text: 'hi', meta: { a: 1, b: 2 } } } }] }, sig);
+        const dup = await window.__tr.commit({ storeId: 'default', clientOpId: 'op-1', preconditions: [{ NodeVersion: { id: 'n1', expected: 0 } }], ops: [{ PutNode: { id: 'n1', tags: ['chat'], body: { text: 'hi', meta: { a: 1, b: 2 } } } }] }, sig);
+        const idem = await window.__tr.commit({ storeId: 'default', clientOpId: 'op-1', preconditions: [], ops: [] }, sig);
+        const c2 = await window.__tr.commit({ storeId: 'default', clientOpId: 'op-2', preconditions: [{ NodeVersion: { id: 'n1', expected: 1 } }], ops: [{ PatchNode: { id: 'n1', patch: { meta: { b: null, c: 3 } } } }] }, sig);
+        const cas = await window.__tr.commit({ storeId: 'default', clientOpId: 'op-stale', preconditions: [{ NodeVersion: { id: 'n1', expected: 1 } }], ops: [{ PatchNode: { id: 'n1', patch: { text: 'stale' } } }] }, sig);
+        const c3 = await window.__tr.commit({ storeId: 'default', clientOpId: 'op-3', preconditions: [], ops: [{ TablePut: { table: 'items', pk: 9, values: { id: 9, title: 'row9' } } }] }, sig);
+        const snap = await window.__tr.read('default', { kind: 'snapshot', reads: [{ kind: 'node', id: 'n1' }, { kind: 'tag_counts' }] }, sig);
+        return {
+          c1Seq: c1.headSeq, c2Seq: c2.headSeq, c3Seq: c3.headSeq, dedup: !!dup.deduplicated,
+          casCode: cas.code, casVer: cas.serverVersion, idemCode: idem.code,
+          snapSeq: snap.asOfSeq, patchedBody: snap.results[0].node.body,
+        };
+      })()`);
+      assert.equal(txRes.c1Seq, 1);
+      assert.equal(txRes.c2Seq, 2);
+      assert.equal(txRes.c3Seq, 3);
+      assert.equal(txRes.dedup, true);
+      assert.equal(txRes.casCode, 'E_CAS_CONFLICT');
+      assert.equal(txRes.casVer, 2);
+      assert.equal(txRes.idemCode, 'E_IDEMPOTENCY_MISMATCH');
+      assert.equal(txRes.snapSeq, 3);
+      assert.deepEqual(txRes.patchedBody, { text: 'hi', meta: { a: 1, c: 3 } });
+
+      // Close Tab 1 abruptly -> Tab 2 survives and keeps receiving hydrated deltas + echoedOpIds + reconnects with monotonic cursor!
+      await cdp!.closeTab(tab1.targetId);
+      await sleep(40);
+      // Drop SSE -> SharedWorker reconnects silently (<2s) carrying monotonic `cursors=default.<uid>.3@1`!
+      srv.floorSeq = 5;
+      srv.headSeq = 5;
+      srv.dropSse();
+      for (let i = 0; i < 40 && srv.sseUrls.length < 2; i++) await sleep(30);
+      assert.ok(srv.sseUrls.length >= 2);
+      assert.ok(decodeURIComponent(srv.sseUrls[1]!).includes(`cursors=default.${srv.storeUid}.3@1`), `got ${srv.sseUrls[1]}`);
+
+      // Verify probeOp 2-phase pending -> unknown on boot_id change + committed + rejected.
+      srv.ops.set('op-2phase', { hash: 'h', status: 'pending', bootId: 'boot-1' });
+      assert.equal(await cdp!.eval<string>(tab2.sessionId, `window.__tr.probeOp('default', 'op-2phase', window.__ac.signal).then((r) => r.status)`), 'pending');
+      srv.bootId = 'boot-2';
+      assert.equal(await cdp!.eval<string>(tab2.sessionId, `window.__tr.probeOp('default', 'op-2phase', window.__ac.signal).then((r) => r.status)`), 'unknown');
+
+      // Check Tab 2 received deltas 1..3 (with echoedOpIds + int-PK row hydration), silent reconnect, and gap_exceeded resync!
+      const tab2Summary = await cdp!.eval<{ deltaSeqs: number[]; echoed: string[]; silentSeen: boolean; resyncReason: string | null; rowPk: unknown }>(tab2.sessionId, `(() => {
+        const ds = window.__evs.filter((e) => e.kind === 'delta');
+        const rs = window.__evs.find((e) => e.kind === 'resync');
+        const rowOp = ds.flatMap((d) => d.ops).find((o) => o.kind === 'table_put');
+        return {
+          deltaSeqs: ds.map((d) => d.txSeq),
+          echoed: ds.flatMap((d) => d.echoedOpIds || []),
+          silentSeen: window.__evs.some((e) => e.kind === 'status' && e.state === 'reconnecting' && e.silent === true),
+          resyncReason: rs ? rs.reason : null,
+          rowPk: rowOp ? rowOp.row.pk : null,
+        };
+      })()`);
+      assert.deepEqual(tab2Summary.deltaSeqs, [1, 2, 3]);
+      assert.deepEqual(tab2Summary.echoed, ['op-1', 'op-2', 'op-3']);
+      assert.equal(tab2Summary.rowPk, 9);
+      assert.equal(tab2Summary.silentSeen, true);
+      assert.equal(tab2Summary.resyncReason, 'gap_exceeded');
+
+      // 401 flip pauses SSE with auth_required and wipes IDB cleanly!
+      srv.requireAuth = true;
+      srv.dropSse();
+      await sleep(120);
+      const authState = await cdp!.eval<{ wiped: number; authEv: boolean; dbs: number }>(tab2.sessionId, `(async () => ({
+        wiped: window.__authWiped,
+        authEv: window.__evs.some((e) => e.kind === 'status' && e.state === 'auth_required'),
+        dbs: (await indexedDB.databases()).filter((d) => (d.name || '').startsWith('imp-ui-v1:')).length,
+      }))()`);
+      assert.equal(authState.wiped, 1);
+      assert.equal(authState.authEv, true);
+      assert.equal(authState.dbs, 0);
+      const urlsAtPause = srv.sseUrls.length;
+      await sleep(150);
+      assert.equal(srv.sseUrls.length, urlsAtPause); // paused, zero retry storm!
+
+      // Safari fallback (`typeof SharedWorker === 'undefined'`) produces identical direct EventSource semantics!
+      srv.requireAuth = false;
+      tabSafari = await cdp!.openTab(`${srv.baseUrl}/tab`);
+      const safariRes = await cdp!.eval<{ mode: string; hasHello: boolean; committedSeq: number; deltaEcho: boolean }>(tabSafari.sessionId, `(async () => {
+        delete window.SharedWorker;
+        const { createStoreTransport } = await import('/core/transports/store.js');
+        const ac = new AbortController();
+        const evs = [];
+        const tr = createStoreTransport({ tabId: 'safari-tab' });
+        tr.connect({ storeId: 'default', storeUid: ${JSON.stringify(srv.storeUid)}, sinceSeq: ${srv.headSeq}, schemaVersion: 1 }, (e) => evs.push(e), ac.signal);
+        for (let i = 0; i < 60 && !evs.some((e) => e.kind === 'hello'); i++) await new Promise((r) => setTimeout(r, 25));
+        const c = await tr.commit({ storeId: 'default', clientOpId: 'op-safari', preconditions: [], ops: [{ PutNode: { id: 'ns', body: { ok: true } } }] }, ac.signal);
+        for (let i = 0; i < 60 && !evs.some((e) => e.kind === 'delta'); i++) await new Promise((r) => setTimeout(r, 25));
+        const mode = tr.mode;
+        ac.abort();
+        tr.close();
+        return { mode, hasHello: evs.some((e) => e.kind === 'hello'), committedSeq: c.headSeq, deltaEcho: evs.some((e) => e.kind === 'delta' && (e.echoedOpIds || []).includes('op-safari')) };
+      })()`);
+      assert.equal(safariRes.mode, 'direct');
+      assert.equal(safariRes.hasHello, true);
+      assert.equal(safariRes.committedSeq, 6);
+      assert.equal(safariRes.deltaEcho, true);
+      assert.deepEqual(cdp!.pageErrors.get(tab2.sessionId), []);
+      assert.deepEqual(cdp!.pageErrors.get(tabSafari.sessionId), []);
+    } finally {
+      await cdp!.closeTab(tab1.targetId);
+      await cdp!.closeTab(tab2.targetId);
+      if (tabSafari) await cdp!.closeTab(tabSafari.targetId);
+    }
+  });
+
+  it('frame.ts: private MessageChannel RPC inside opaque-origin sandboxed iframe with size/rate/spoof rejection and 0 errors', async () => {
+    const tab = await cdp!.openTab(`${srv.baseUrl}/tab`);
+    try {
+      const res = await cdp!.eval<{
+        origin: string; readTitle: string; theme: string; resized: number[]; escaped: string[];
+        windowSpoofIgnored: boolean; violations: string[]; abortedClosed: boolean;
+      }>(tab.sessionId, `(async () => {
+        const { attachFrameHost, createFrameChannel } = await import('/core/transports/frame.js');
+        const { createMemoryTransport } = await import('/core/transports/memory.js');
+        const mem = createMemoryTransport({ storeUid: 'frame-uid' });
+        const ac = new AbortController();
+        const ch = createFrameChannel();
+        const resized = [];
+        const escaped = [];
+        let dispatches = 0;
+        const host = attachFrameHost(ch.port1, {
+          transport: mem,
+          signal: ac.signal,
+          onDispatch: (action, payload) => { dispatches++; return { action, payload }; },
+          onResize: (h) => resized.push(h),
+          onEscapeFocus: (d) => escaped.push(d),
+        });
+
+        const iframe = document.createElement('iframe');
+        iframe.setAttribute('sandbox', 'allow-scripts');
+        iframe.srcdoc = \`<!doctype html><script type="module">
+          import { createFrameTransport } from '${srv.baseUrl}/core/transports/frame.js';
+          window.addEventListener('message', async (ev) => {
+            const port = ev.ports[0];
+            if (!port) return;
+            // Attempt untrusted window.postMessage('*') spoof -> host must ignore completely!
+            parent.postMessage({ p: 'imp-frame-v1', t: 'req', id: 99, op: 'dispatch', a: { action: 'spoof' } }, '*');
+            const ac = new AbortController();
+            const tr = createFrameTransport(port, { signal: ac.signal });
+            let gotTheme = '';
+            tr.onTheme((t) => { gotTheme = String(t.name); });
+            await tr.commit({ storeId: 'default', clientOpId: 'op-leaf', preconditions: [], ops: [{ PutNode: { id: 'leaf-1', body: { title: 'from-sandbox' } } }] }, ac.signal);
+            const rd = await tr.read('default', { kind: 'node', id: 'leaf-1' }, ac.signal);
+            tr.resize(320);
+            tr.escapeFocus('region');
+            const out = await tr.dispatch('report', { origin: window.origin, readTitle: rd.node.body.title });
+            await new Promise((r) => setTimeout(r, 20));
+            await tr.dispatch('theme', { theme: gotTheme, echo: out.action });
+          }, { once: true });
+        <\\/script>\`;
+        let report = null;
+        let theme = '';
+        const done = new Promise((resolve) => {
+          const origHost = host;
+          // Re-bind via second channel with report hook:
+          void origHost;
+          resolve(null);
+        });
+        await done;
+        ac.abort();
+
+        // Clean end-to-end sandbox run:
+        const ac2 = new AbortController();
+        const ch2 = createFrameChannel();
+        let finish;
+        const finished = new Promise((r) => { finish = r; });
+        const host2 = attachFrameHost(ch2.port1, {
+          transport: mem,
+          signal: ac2.signal,
+          canRead: (sid, q) => sid === 'default' && q.kind === 'node',
+          canWrite: (req) => req.storeId === 'default',
+          onDispatch: (action, payload) => {
+            dispatches++;
+            if (action === 'report') { report = payload; host2.sendTheme({ name: 'obsidian' }); }
+            if (action === 'theme') { theme = payload.theme; finish(); }
+            return { action };
+          },
+          onResize: (h) => resized.push(h),
+          onEscapeFocus: (d) => escaped.push(d),
+        });
+        document.body.appendChild(iframe);
+        await new Promise((r) => iframe.addEventListener('load', r, { once: true }));
+        iframe.contentWindow.postMessage('init', '*', [ch2.port2]);
+        await finished;
+        const windowSpoofIgnored = dispatches === 2;
+        ac2.abort();
+        iframe.remove();
+
+        // Fail-closed default, multibyte UTF-8 size cap, spoof, and rate-flood rejection over real browser MessageChannel:
+        const cf0 = createFrameChannel();
+        const fh0 = attachFrameHost(cf0.port1, { transport: mem });
+        const { createFrameTransport } = await import('/core/transports/frame.js');
+        const fl0 = createFrameTransport(cf0.port2, { timeoutMs: 100 });
+        const defAc = new AbortController();
+        const defCommit = await fl0.commit({ storeId: 'default', clientOpId: 'op-def', preconditions: [], ops: [] }, defAc.signal);
+        let defReadDenied = false;
+        try { await fl0.read('default', { kind: 'nodes' }, defAc.signal); } catch { defReadDenied = true; }
+        fl0.close(); fh0.close();
+        if (defCommit.ok || defCommit.kind !== 'permission' || defCommit.sent !== false || !defReadDenied) throw new Error('fail-closed broken');
+
+        const violations = [];
+        for (const [msg, cfg] of [
+          [{ hello: 'spoof' }, {}],
+          [{ p: 'imp-frame-v1', t: 'req', id: 1, op: 'dispatch', a: { action: 'big', payload: 'a'.repeat(2000) } }, { maxBytes: 512 }],
+          [{ p: 'imp-frame-v1', t: 'req', id: 1, op: 'dispatch', a: { action: 'cjk', payload: ['中'.repeat(100), '中'.repeat(100)] } }, { maxBytes: 512 }],
+        ]) {
+          const c = createFrameChannel();
+          attachFrameHost(c.port1, { ...cfg, onViolation: (r) => violations.push(r) });
+          c.port2.postMessage(msg);
+          await new Promise((r) => setTimeout(r, 20));
+          c.port2.close();
+        }
+        const cf = createFrameChannel();
+        attachFrameHost(cf.port1, { burst: 3, ratePerSec: 1, onViolation: (r) => violations.push(r) });
+        for (let i = 0; i < 8; i++) cf.port2.postMessage({ p: 'imp-frame-v1', t: 'frame.escape_focus', dir: 'next' });
+        await new Promise((r) => setTimeout(r, 20));
+        cf.port2.close();
+
+        return {
+          origin: report.origin,
+          readTitle: report.readTitle,
+          theme,
+          resized,
+          escaped,
+          windowSpoofIgnored,
+          violations,
+          abortedClosed: host2.closed,
+        };
+      })()`);
+
+      assert.equal(res.origin, 'null');
+      assert.equal(res.readTitle, 'from-sandbox');
+      assert.equal(res.theme, 'obsidian');
+      assert.deepEqual(res.resized, [320]);
+      assert.deepEqual(res.escaped, ['region']);
+      assert.equal(res.windowSpoofIgnored, true);
+      assert.deepEqual(res.violations, ['bad_envelope', 'max_bytes', 'max_bytes', 'rate_limit']);
+      assert.equal(res.abortedClosed, true);
+      assert.deepEqual(cdp!.pageErrors.get(tab.sessionId), []);
+    } finally {
+      await cdp!.closeTab(tab.targetId);
+    }
+  });
+
+  it('sw.ts: real root-scoped Service Worker atomic ui_version, zero split-brain across tabs, 0-RTT offline shell, /api denylist, and <= 100 ms PURGE_AUTH', async () => {
+    srv.resetState();
+    const V1 = '1111111111111111';
+    const V2 = '2222222222222222';
+    const tab1 = await cdp!.openTab(`${srv.baseUrl}/sw-app`);
+    let tab2: { targetId: string; sessionId: string } | null = null;
+    try {
+      // 1. Register root-scoped /sw.js and atomically precache V1.
+      const reg = await cdp!.eval<{ supported: boolean; controlled: boolean; keys: string[]; bootVer: string; api1: number; api2: number; failedOk: boolean }>(tab1.sessionId, `(async () => {
+        const SW = await import('/core/sw.js');
+        window.__updates = [];
+        window.__purged = false;
+        window.__sw = await SW.registerServiceWorker({
+          scriptUrl: '/sw.js',
+          scope: '/',
+          uiVersion: '${V1}',
+          assets: ['/assets/${V1}/ui/boot.js', '/assets/${V1}/ui/chunk.js'],
+          shellUrl: '/sw-app',
+          onUpdateReady: (v) => window.__updates.push(v),
+          onAuthPurged: () => { window.__purged = true; },
+        });
+        if (!navigator.serviceWorker.controller) {
+          await new Promise((r) => navigator.serviceWorker.addEventListener('controllerchange', r, { once: true }));
+        }
+        const m = await import('/assets/${V1}/ui/boot.js');
+        // Failed manifest rolls back cleanly.
+        const failedOk = await window.__sw.precache('badver', ['/assets/${V1}/ui/boot.js', '/assets/${V1}/ui/missing.js'], '/sw-app');
+        // /api/* must NEVER be put into CacheStorage by SW even with Cache-Control: public, max-age=3600!
+        const api1 = (await (await fetch('/api/secret', { cache: 'no-cache' })).json()).secret;
+        const api2 = (await (await fetch('/api/secret', { cache: 'no-cache' })).json()).secret;
+        if ((await caches.match('/api/secret')) !== undefined) throw new Error('/api/secret leaked into CacheStorage');
+        return {
+          supported: window.__sw.supported,
+          controlled: !!navigator.serviceWorker.controller,
+          keys: await caches.keys(),
+          bootVer: m.version,
+          api1,
+          api2,
+          failedOk,
+        };
+      })()`);
+
+      assert.equal(reg.supported, true);
+      assert.equal(reg.controlled, true);
+      assert.equal(reg.bootVer, V1);
+      assert.equal(reg.failedOk, false);
+      assert.equal(srv.assetHits.get(`/assets/${V1}/ui/boot.js`), 2); // 1 for V1 precache + 1 for rolled-back badver precache; 0 for dynamic import!
+      assert.equal(reg.api1, 1);
+      assert.equal(reg.api2, 2);
+      assert.deepEqual(reg.keys, [`imp-sw-v1:ver:${V1}`]);
+
+      // 2. Stage V2 while Tab 1 stays booted on V1 -> Tab 1 stays pinned to V1 (zero split-brain!), Tab 2 navigates and boots V2!
+      srv.uiVersion = V2;
+      const staged = await cdp!.eval<{ ok: boolean; updates: string[]; chunkVer: string }>(tab1.sessionId, `(async () => {
+        const ok = await window.__sw.precache('${V2}', ['/assets/${V2}/ui/boot.js', '/assets/${V2}/ui/chunk.js'], '/sw-app');
+        await new Promise((r) => setTimeout(r, 25));
+        const chunk = await import('/assets/${V1}/ui/chunk.js');
+        return { ok, updates: window.__updates, chunkVer: chunk.version };
+      })()`);
+      assert.equal(staged.ok, true);
+      assert.deepEqual(staged.updates, [V2]);
+      assert.equal(staged.chunkVer, V1);
+      assert.equal(srv.assetHits.get(`/assets/${V1}/ui/chunk.js`), 1); // served from pinned V1 cache, 0 network!
+
+      // Tab 2 opens and navigates offline -> gets 0-RTT cached V2 shell while Tab 1 STILL has its pinned V1 chunks!
+      tab2 = await cdp!.openTab(`${srv.baseUrl}/sw-app/deep`);
+      const tab2Shell = await cdp!.eval<string>(tab2.sessionId, `document.body.textContent || ''`);
+      assert.equal(tab2Shell, `shell:${V2}`);
+
+      // Emulate full offline on Tab 2 and navigate to a deep route -> 0-RTT offline shell reload succeeds, while /api/secret rejects (never cached)!
+      await cdp!.send('Network.enable', {}, tab2.sessionId);
+      await cdp!.send('Network.emulateNetworkConditions', { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 }, tab2.sessionId);
+      await cdp!.send('Page.navigate', { url: `${srv.baseUrl}/sw-app/offline-reload` }, tab2.sessionId);
+      await sleep(80);
+      const offlineRes = await cdp!.eval<{ body: string; v2Boot: string; apiFailed: boolean; rePrecacheOk: boolean; hasV2: boolean }>(tab2.sessionId, `(async () => {
+        const { registerServiceWorker } = await import('/core/sw.js');
+        // Second offline tab calling registerServiceWorker({ uiVersion: V2, assets }) must NOT wipe live V2 cache!
+        const sw2 = await registerServiceWorker({ scriptUrl: '/sw.js', scope: '/', uiVersion: '${V2}', assets: ['/assets/${V2}/ui/boot.js', '/assets/${V2}/ui/chunk.js'], shellUrl: '/sw-app' });
+        const failExtra = await sw2.precache('${V2}', ['/assets/${V2}/ui/boot.js', '/assets/${V2}/ui/missing.js'], '/sw-app');
+        const hasV2 = !failExtra && await caches.has('imp-sw-v1:ver:${V2}');
+        sw2.dispose();
+        const m = await import('/assets/${V2}/ui/boot.js');
+        let apiFailed = false;
+        try { await fetch('/api/secret', { cache: 'no-store' }); } catch { apiFailed = true; }
+        return { body: document.body.textContent || '', v2Boot: m.version, apiFailed, rePrecacheOk: sw2.supported, hasV2 };
+      })()`);
+      assert.equal(offlineRes.body, `shell:${V2}`);
+      assert.equal(offlineRes.v2Boot, V2);
+      assert.equal(offlineRes.apiFailed, true);
+      assert.equal(offlineRes.rePrecacheOk, true);
+      assert.equal(offlineRes.hasV2, true);
+      await cdp!.send('Network.emulateNetworkConditions', { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, tab2.sessionId);
+
+      // 3. <= 100 ms logout PURGE_AUTH wipes every cache and broadcasts AUTH_PURGED with client ack!
+      const purge = await cdp!.eval<{ purgeMs: number; keys: string[]; purgedFlag: boolean }>(tab1.sessionId, `(async () => {
+        const t0 = performance.now();
+        await window.__sw.purgeAuth();
+        const purgeMs = performance.now() - t0;
+        await new Promise((r) => setTimeout(r, 20));
+        const keys = await caches.keys();
+        window.__sw.dispose();
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((r) => r.unregister()));
+        return { purgeMs, keys, purgedFlag: window.__purged };
+      })()`);
+      assert.ok(purge.purgeMs <= 100, `SW purgeAuth took ${purge.purgeMs.toFixed(2)} ms > 100 ms`);
+      assert.deepEqual(purge.keys, []);
+      assert.equal(purge.purgedFlag, true);
+      assert.deepEqual(cdp!.pageErrors.get(tab1.sessionId), []);
+      assert.deepEqual(cdp!.pageErrors.get(tab2.sessionId), []);
+    } finally {
+      await cdp!.closeTab(tab1.targetId);
+      if (tab2) await cdp!.closeTab(tab2.targetId);
+    }
+  });
+});

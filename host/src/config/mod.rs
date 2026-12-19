@@ -2,8 +2,10 @@
 
 pub mod assets;
 pub mod guard;
+pub mod patch;
 pub mod redact;
 mod resolve;
+pub mod settings;
 pub mod watch;
 
 pub use crate::rpc::validate_json_schema;
@@ -11,8 +13,26 @@ pub use assets::{
     asset_allowed, asset_matches_patterns, canonical_root_check, discover_assets_from_paths,
     has_ext_ci, is_manifest_doc, resolve_asset_path, DiscoveredAsset,
 };
+pub use patch::{
+    is_bundle_default_config_path, is_user_config_writable, parse_user_config_toml,
+    patch_user_config_toml, read_user_config_raw, redact_user_config_toml, resolve_symlink_target,
+    sha256_hex, PatchOptions, RawUserConfigFile, SettingDiagnostic, SettingsErrorCode,
+    SettingsPatchError, SettingsPatchOp, SettingsPatchOutcome, SettingsPatchRequest,
+    EMPTY_CONFIG_SHA256, MAX_SECRET_VALUE_BYTES, MAX_SETTINGS_PATCH_OPS, MAX_USER_CONFIG_BYTES,
+};
+pub use redact::{is_sensitive_key_name, redact_json, redact_json_with_extra_keys, redact_secrets};
 pub use resolve::{fold_lex_path, resolve_path};
-pub use redact::{redact_json, redact_json_with_extra_keys, redact_secrets};
+pub use settings::{
+    build_config_provenance, build_settings_snapshot, canonical_value_eq, format_setting_segment,
+    insert_segments, is_secret_setting_key, join_setting_path, lookup_segments,
+    scrub_nested_secrets, split_setting_path, BootSettingsSnapshot, CliSettingsOverrides,
+    ConfigProvenance,
+    ProvenanceLayerKind, ReloadMode, ResolvedFieldProvenance, ResolvedSettingTarget, SecretSource,
+    SecretState, SettingControlKind, SettingDoor, SettingFieldSpec, SettingFieldView, SettingOwner,
+    SettingOwnerKind, SettingSource, SettingsCatalog, SettingsCategory, SettingsFileView,
+    SettingsLayerInput, SettingsSectionSpec, SettingsSectionView, SettingsSnapshot,
+    SnapshotBuildParams,
+};
 pub use watch::{
     combine_stat_keys, file_stat_key, ConfigWatch, FileStatKey, WatchEvent, DEFAULT_WATCH_DEBOUNCE,
 };
@@ -384,8 +404,17 @@ pub fn set_plugin_group_config(
     Ok(effective)
 }
 
-/// Writes `content` to `path` atomically via a unique sibling temp file and rename.
+/// Writes `content` to `path` atomically via a unique sibling temp file, `sync_all`, and rename.
 pub fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
+    write_file_atomic_mode(path, content, false)
+}
+
+pub(crate) fn write_file_atomic_mode(
+    path: &Path,
+    content: &[u8],
+    force_0600: bool,
+) -> Result<(), String> {
+    use std::io::Write as _;
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create dir {}: {e}", parent.display()))?;
@@ -393,12 +422,43 @@ pub fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), String> {
     let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    std::fs::write(&tmp, content).map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
     #[cfg(unix)]
-    if !path.exists() {
+    let target_mode: u32 = {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        if force_0600 {
+            0o600
+        } else {
+            std::fs::metadata(path)
+                .ok()
+                .map(|m| m.permissions().mode() & 0o777)
+                .unwrap_or(0o600)
+        }
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = opts
+        .open(&tmp)
+        .map_err(|e| format!("failed to create {}: {e}", tmp.display()))?;
+    if let Err(e) = (|| -> std::io::Result<()> {
+        file.write_all(content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(target_mode))?;
+        }
+        file.sync_all()?;
+        Ok(())
+    })() {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("failed to write {}: {e}", tmp.display()));
+    }
+    drop(file);
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("failed to replace {}: {e}", path.display()));

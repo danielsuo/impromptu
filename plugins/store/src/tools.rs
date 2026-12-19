@@ -322,7 +322,8 @@ fn run_commit(s: Store, c: Caller, a: CommitArgs) -> Result<CommitResult, String
                 serde_json::from_value(v).map_err(|e| format!("invalid commit op: {e}"))?;
             match &mut op {
                 CommitOp::PutNode { owner, .. } => claim(owner, caller, "owner")?,
-                CommitOp::DeleteNode { actor, .. }
+                CommitOp::PatchNode { actor, .. }
+                | CommitOp::DeleteNode { actor, .. }
                 | CommitOp::AddTags { actor, .. }
                 | CommitOp::RemoveTags { actor, .. }
                 | CommitOp::PutEdge { actor, .. }

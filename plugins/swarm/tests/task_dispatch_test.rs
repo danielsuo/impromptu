@@ -4650,3 +4650,154 @@ async fn task_dispatcher_auto_reaps_done_cancelled_superseded_blocked_and_legacy
 
     sh.shutdown_all().await;
 }
+
+#[tokio::test]
+async fn supervisor_restart_recovery_retires_and_deletes_ephemeral_worker_with_task_edges() {
+    use impromptu_swarm::{
+        actor_get, actor_upsert_host_spawn, mark_actor_offline, ActorUpsertReq,
+    };
+    use impromptu_swarm::task_dispatch::{TAG_STATUS_IN_PROGRESS, TAG_TASK};
+
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+    let sh = spawn.handle();
+
+    // Seed an `in_progress` task with an `assigned_to` + `mentions` edge pointing at `w-task-6243-a1`
+    // (the exact condition that previously left `actor_active_node_ids` non-empty and stranded
+    // `w-task-6243-a1` as a ghost actor after supervisor restart recovery).
+    store
+        .commit_as(
+            &Caller::new("w-task-6243-a1"),
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("task-6243-edge".into()),
+                    tags: vec![TAG_TASK.into(), TAG_STATUS_IN_PROGRESS.into()],
+                    owner: "agent:w-task-6243-a1".into(),
+                    body: json!({
+                        "title": "Interrupted task with edges",
+                        "status": "in_progress",
+                        "auto_dispatched": true,
+                        "dispatched_worker": "w-task-6243-a1",
+                        "scope": ["plugins/swarm/src/actors.rs"],
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:w-task-6243-a1".into(),
+                    src: "task-6243-edge".into(),
+                    dst: Handle::Agent("w-task-6243-a1".into()),
+                    kind: Some("assigned_to".into()),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:w-task-6243-a1".into(),
+                    src: "task-6243-edge".into(),
+                    dst: Handle::Agent("w-task-6243-a1".into()),
+                    kind: Some("mentions".into()),
+                },
+            ],
+        )
+        .unwrap();
+    actor_upsert_host_spawn(
+        &store,
+        &Caller::new("w-task-6243-a1"),
+        ActorUpsertReq {
+            id: Some("w-task-6243-a1".into()),
+            tags: vec!["ephemeral".into(), "ephemeral_for:task-6243-edge".into()],
+            meta: Some(json!({
+                "ephemeral": true,
+                "ephemeral_for": "task-6243-edge",
+                "parent_agent_id": "agent:lead",
+            })),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    mark_actor_offline(&store, "w-task-6243-a1");
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 2,
+        max_consecutive_failures: 1,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), sh.clone(), cfg.clone()).unwrap();
+    let rep = dispatcher.run_once().await.unwrap();
+
+    // Task was recovered cleanly without tripping circuit (and immediately re-dispatched under a
+    // new worker), AND `w-task-6243-a1` was retired/deleted despite the historical `assigned_to` /
+    // `mentions` edges pointing to `agent:w-task-6243-a1`.
+    assert!(rep.failed.is_empty(), "restart recovery must not count failure: {rep:?}");
+    assert!(rep.circuit_opened.is_empty(), "restart recovery must not trip circuit: {rep:?}");
+    assert_eq!(rep.dispatched.len(), 1, "recovered task must re-dispatch cleanly: {rep:?}");
+    assert_ne!(rep.dispatched[0].worker_id, "w-task-6243-a1");
+    let recovered = store.node_get("task-6243-edge").unwrap().unwrap();
+    assert_ne!(
+        recovered.body.get("dispatched_worker").and_then(Value::as_str),
+        Some("w-task-6243-a1")
+    );
+    assert!(
+        actor_get(&store, "w-task-6243-a1").unwrap().is_none(),
+        "interrupted ephemeral worker must not linger as a ghost after restart recovery"
+    );
+
+    // Also verify that if `w-shared-a1` owns an `in_review` task alongside an interrupted
+    // `in_progress` task (`task-shared-edge`), recovery marks `w-shared-a1` retired (`delete=false`)
+    // instead of deleting its Actor node while `in_review` still references it.
+    store
+        .commit_as(
+            &Caller::new("w-shared-a1"),
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("task-shared-rev".into()),
+                    tags: vec![TAG_TASK.into(), "status:in_review".into()],
+                    owner: "agent:w-shared-a1".into(),
+                    body: json!({
+                        "title": "Still in review",
+                        "status": "in_review",
+                        "auto_dispatched": true,
+                        "dispatched_worker": "w-shared-a1",
+                    }),
+                },
+                CommitOp::PutNode {
+                    id: Some("task-shared-edge".into()),
+                    tags: vec![TAG_TASK.into(), TAG_STATUS_IN_PROGRESS.into()],
+                    owner: "agent:w-shared-a1".into(),
+                    body: json!({
+                        "title": "Interrupted second task",
+                        "status": "in_progress",
+                        "auto_dispatched": true,
+                        "dispatched_worker": "agent:w-shared-a1",
+                        "scope": ["plugins/swarm/src/task_dispatch.rs"],
+                    }),
+                },
+            ],
+        )
+        .unwrap();
+    actor_upsert_host_spawn(
+        &store,
+        &Caller::new("w-shared-a1"),
+        ActorUpsertReq {
+            id: Some("w-shared-a1".into()),
+            tags: vec!["ephemeral".into()],
+            meta: Some(json!({ "ephemeral": true, "parent_agent_id": "agent:lead" })),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    mark_actor_offline(&store, "w-shared-a1");
+    let dispatcher2 = TaskDispatcher::new(store.clone(), sh.clone(), cfg).unwrap();
+    let _rep2 = dispatcher2.run_once().await.unwrap();
+    let shared_task = store.node_get("task-shared-edge").unwrap().unwrap();
+    assert_eq!(shared_task.body.get("status").and_then(Value::as_str), Some("todo"));
+    let shared_actor = actor_get(&store, "w-shared-a1").unwrap().unwrap();
+    assert!(impromptu_swarm::is_retired_actor(&shared_actor));
+    assert!(!impromptu_swarm::is_roster_visible_actor(&shared_actor, 120, store.now_ms()));
+
+    sh.shutdown_all().await;
+}

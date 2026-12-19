@@ -29,7 +29,7 @@ tooling.
 ## Use Cases
 
 -   **Molds to your workflow without forking**: Drop in `SKILL.md` guides,
-    declarative tools, `.tmux` layouts, themes, or `plugin.toml` folders with
+    declarative tools, `.layout.json` layouts, themes, or `plugin.toml` folders with
     custom event sources and sandboxed `/widget_frame` widgets, then toggle or
     reload them live from `Settings -> Plugins & Skills` without restarting
     running agents.
@@ -39,7 +39,7 @@ tooling.
     rate limits or endpoint failures.
 -   **Durable multi-agent coordination**: Coordinate workers, reviewers, and
     channel leads over a shared `Store` with separated user `Conversation` vs.
-    debug `Tape` streams, workspace locks, and live tmux-style views (`ui/`).
+    debug `Tape` streams, workspace locks, and live Workbench views (`ui/`).
 -   **Side-effect-free inspection & reproducible evals**: Inspect active
     plugins, hooks, schemas, config provenance, and dry-run RPC/tool/commit
     calls safely (`imp inspect`), replay recorded `Tape` trajectories, and
@@ -93,8 +93,8 @@ Impromptu exposes a three-layer architecture:
 -   `imp/` (`impromptu` + `imp`): Runnable OSS runtime and thin CLI (`run`,
     `emit`, `serve`, `repl`, `ui`, `plugin`, `inspect`, `upgrade`).
 -   `ui/` (`impromptu_ui`): Loopback-first HTTP+SSE Store and agent inspector
-    (`imp ui` / `--ui`), `/widget_frame`, and TypeScript widgets (`ui/tmux/`
-    hosts the domain-free `impromptu_tmux` layout kernel).
+    (`imp ui` / `--ui`), `/widget_frame`, `@imp/{theme,core,components}` ESM SDK,
+    and Workbench shell.
 -   `eval/` (`impromptu_eval` + `eval`): Isolated `tasks × candidates × trials`
     sparse-grid evaluation runner.
 -   `verifiers/`: Verification stages (`doctor.sh`, `compile.sh`,
@@ -103,7 +103,7 @@ Impromptu exposes a three-layer architecture:
 
 See `ARCHITECTURE.md` for the layered crate DAG and "Touch X -> Update Y" sync
 matrix; `core/README.md`, `host/README.md`, `plugins/README.md`,
-`imp/README.md`, `ui/README.md`, `ui/tmux/README.md`, `eval/README.md`, and
+`imp/README.md`, `ui/README.md`, `eval/README.md`, and
 `verifiers/README.md` for per-crate guides; `docs/WORKFLOWS.md` for workflow
 composition; `docs/APP_HOST_CONTRACT.md` for external hosts;
 `docs/CODE_STYLE.md` and `docs/CONCENTRIC_TRUST_RINGS.md` for invariants; and

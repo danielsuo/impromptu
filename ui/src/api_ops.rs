@@ -9,18 +9,42 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use impromptu_host::config::redact_secrets;
 use impromptu_host::plugin::is_valid_plugin_ident;
 use impromptu_host::plugin::{validate_and_load_plugin_path, PluginRunState};
 use impromptu_services::plugin_bridge::{
     ensure_plugin_tables, list_plugins, remove_plugin, set_plugin_enabled, upsert_plugin_spec,
 };
 use impromptu_services::{PreflightVerdict, ToolAccessPolicy, ToolAccessRuntime};
-use impromptu_store::{epoch_now_ms as now_epoch_ms, human_caller, CommitOp};
+use impromptu_store::{
+    epoch_now_ms as now_epoch_ms, human_caller, sha256_hex_json, validate_client_op_id, Caller,
+    CommitError, CommitOp, OpCompletion, OpReserveResult, OpStatusKind, OpStatusRecord, Store,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+fn refresh_transcribe_config(state: &AppState, cfg_path: Option<&std::path::Path>, force_disable: bool) {
+    let mut next = match impromptu_speech2text::Speech2TextConfig::load_from_path(cfg_path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "[ui] speech2text config reload (failing closed): {}",
+                redact_secrets(&err)
+            );
+            impromptu_speech2text::Speech2TextConfig {
+                enabled: false,
+                ..Default::default()
+            }
+        }
+    };
+    if force_disable {
+        next.enabled = false;
+    }
+    state.transcribe.update_config(next);
+}
 
 pub(crate) async fn handle_get_plugin_widget(
     State(state): State<AppState>,
@@ -195,12 +219,160 @@ struct WidgetActionReq {
     cmd: String,
     #[serde(default)]
     payload: Value,
+    #[serde(default)]
+    client_op_id: Option<String>,
+}
+
+/// Drop guard that seals an in-flight same-boot 2-phase `one-way` reservation to `unknown` if the
+/// executing future is cancelled or unwinds before `complete_op` runs.
+struct InflightOpGuard {
+    armed: bool,
+    store: Store,
+    caller: Caller,
+    client_op_id: String,
+    boot_id: String,
+}
+
+impl InflightOpGuard {
+    fn arm(store: Store, caller: Caller, client_op_id: String, boot_id: String) -> Self {
+        Self { armed: true, store, caller, client_op_id, boot_id }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for InflightOpGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let store = self.store.clone();
+        let caller = self.caller.clone();
+        let op_id = std::mem::take(&mut self.client_op_id);
+        let boot_id = std::mem::take(&mut self.boot_id);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = store.fail_op_unknown(&caller, &op_id, &boot_id);
+            });
+        } else {
+            let _ = store.fail_op_unknown(&caller, &op_id, &boot_id);
+        }
+    }
+}
+
+fn existing_reserved_op_response(rec: OpStatusRecord) -> Response {
+    match rec.status {
+        OpStatusKind::Committed => {
+            let mut body = match rec.outcome {
+                Some(Value::Object(map)) => Value::Object(map),
+                Some(other) => json!({ "ok": true, "outcome": other }),
+                None => json!({ "ok": true }),
+            };
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("client_op_id".into(), json!(rec.client_op_id));
+                obj.insert("deduped".into(), json!(true));
+                if let Some(seq) = rec.seq {
+                    obj.insert("seq".into(), json!(seq));
+                }
+            }
+            json_ok(StatusCode::OK, body)
+        }
+        OpStatusKind::Pending => json_ok(
+            StatusCode::ACCEPTED,
+            json!({
+                "ok": true,
+                "status": "pending",
+                "client_op_id": rec.client_op_id,
+                "deduped": true,
+            }),
+        ),
+        OpStatusKind::Rejected => {
+            let err = rec.error.unwrap_or_else(|| "operation was rejected".into());
+            let mut body = match rec.outcome {
+                Some(Value::Object(map)) => Value::Object(map),
+                _ => json!({ "ok": false, "error": err }),
+            };
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("ok".into(), json!(false));
+                obj.entry("error".to_string()).or_insert_with(|| json!(err));
+                obj.insert("status".into(), json!("rejected"));
+                obj.insert("client_op_id".into(), json!(rec.client_op_id));
+                obj.insert("deduped".into(), json!(true));
+            }
+            json_ok(StatusCode::BAD_REQUEST, body)
+        }
+        OpStatusKind::Unknown => json_ok(
+            StatusCode::CONFLICT,
+            json!({
+                "ok": false,
+                "code": "E_OP_UNKNOWN",
+                "status": "unknown",
+                "client_op_id": rec.client_op_id,
+                "error": "operation outcome is unknown after disconnect or server restart; inspect state before retrying with a new client_op_id",
+            }),
+        ),
+    }
+}
+
+/// Caller-scoped lookup of a committed `Store` mutation or 2-phase `boot_id`-leased operation
+/// (`pending | committed | rejected | unknown`).
+pub(crate) async fn handle_get_op_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_op_id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let op_id = validate_client_op_id(&raw_op_id).map_err(ApiErr::bad)?;
+    let sid = extract_store_id_param(&q, None)?;
+    let target = resolve_target_store(&state, sid.as_deref())?;
+    let boot_id = state.boot_id.clone();
+    let store_id = target.store_id.clone();
+    let rec = blocking(move || {
+        target.store.op_status(&caller, &op_id, &boot_id).map_err(ApiErr::from)
+    })
+    .await?;
+    let Some(rec) = rec else {
+        return Ok(json_ok(
+            StatusCode::NOT_FOUND,
+            json!({
+                "ok": false,
+                "code": "E_OP_NOT_FOUND",
+                "client_op_id": raw_op_id,
+                "error": format!("operation '{raw_op_id}' not found"),
+            }),
+        ));
+    };
+    let mut payload = json!({
+        "ok": true,
+        "store_id": store_id,
+        "boot_id": state.boot_id,
+        "client_op_id": rec.client_op_id,
+        "status": rec.status,
+        "created_at": rec.created_at,
+        "updated_at": rec.updated_at,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(seq) = rec.seq {
+            obj.insert("seq".into(), json!(seq));
+        }
+        if let Some(outcome) = rec.outcome {
+            obj.insert("outcome".into(), outcome);
+        }
+        if let Some(err) = rec.error {
+            obj.insert("error".into(), json!(err));
+        }
+    }
+    Ok(json_ok(StatusCode::OK, payload))
 }
 
 pub(crate) async fn handle_post_plugin_widget_action(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((plugin, kind)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, ApiErr> {
     if !impromptu_host::plugin::is_valid_plugin_ident(&plugin)
@@ -210,7 +382,22 @@ pub(crate) async fn handle_post_plugin_widget_action(
     }
     let http_caller = resolve_http_caller(&headers)?;
     let untrusted = is_http_untrusted(&headers);
-    let req: WidgetActionReq = parse_req_json(&body, "widget action")?;
+    let mut raw_val: Value = parse_req_json(&body, "widget action")?;
+    let sid = crate::multistore::extract_and_strip_store_id(&q, &mut raw_val)?;
+    let req: WidgetActionReq = serde_json::from_value(raw_val)
+        .map_err(|e| ApiErr::bad(format!("invalid widget action JSON: {e}")))?;
+    let client_op_id = req
+        .client_op_id
+        .as_deref()
+        .map(validate_client_op_id)
+        .transpose()
+        .map_err(ApiErr::bad)?;
+    if untrusted && client_op_id.is_some() {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "permission denied: untrusted_data provenance cannot reserve widget actions".into(),
+        ));
+    }
     let action = if !req.action.trim().is_empty() {
         req.action.trim().to_string()
     } else if !req.cmd.trim().is_empty() {
@@ -219,8 +406,11 @@ pub(crate) async fn handle_post_plugin_widget_action(
         return Err(ApiErr::bad("missing widget action"));
     };
     let payload = if req.payload.is_null() { json!({}) } else { req.payload };
-    let policy_store = state.active.borrow().store.clone();
-    let ensure_store = policy_store.clone();
+    let target_store = resolve_target_store(&state, sid.as_deref())?.store;
+    // Pin `tool_grants` authorization to the primary active store since `state.plugin_host` is
+    // host-global (a secondary store must not grant itself permissions on host-wide plugins).
+    let auth_store = state.active.borrow().store.clone();
+    let ensure_store = auth_store.clone();
     blocking(move || {
         impromptu_services::tool_access::ensure_tool_grant_table(&ensure_store)
             .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, format!("tool_grants init failed: {e}")))
@@ -229,7 +419,7 @@ pub(crate) async fn handle_post_plugin_widget_action(
     let (_, tctx) = crate::api::resolve_ui_trusted_context(&state.cfg, untrusted, &http_caller)?;
     let policy = ToolAccessPolicy::new(
         impromptu_services::ToolPolicy::default(),
-        ToolAccessRuntime::with_store(policy_store, http_caller.principal)
+        ToolAccessRuntime::with_store(auth_store, http_caller.principal.clone())
             .with_trusted_context(tctx),
     );
     let call = impromptu_host::ToolCall {
@@ -247,29 +437,100 @@ pub(crate) async fn handle_post_plugin_widget_action(
         }
     }
 
-    let res: impromptu_host::plugin::WidgetActionResult = state
+    let mut op_guard: Option<InflightOpGuard> = None;
+    if let Some(ref op_id) = client_op_id {
+        let req_hash = sha256_hex_json(&json!({
+            "op": "widget_action",
+            "plugin": &plugin,
+            "kind": &kind,
+            "action": &action,
+            "payload": &payload,
+        }));
+        let rs = target_store.clone();
+        let rc = http_caller.clone();
+        let rid = op_id.clone();
+        let rboot = state.boot_id.clone();
+        let reserve_res = blocking(move || Ok(rs.reserve_op(&rc, &rid, &rboot, &req_hash))).await?;
+        match reserve_res {
+            Ok(OpReserveResult::Reserved) => {
+                op_guard = Some(InflightOpGuard::arm(
+                    target_store.clone(),
+                    http_caller.clone(),
+                    op_id.clone(),
+                    state.boot_id.clone(),
+                ));
+            }
+            Ok(OpReserveResult::Existing { record }) => {
+                return Ok(existing_reserved_op_response(record));
+            }
+            Err(CommitError::IdempotencyConflict(msg)) => {
+                return Ok(json_ok(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "ok": false,
+                        "code": "E_IDEMPOTENCY_MISMATCH",
+                        "error": msg,
+                    }),
+                ));
+            }
+            Err(other) => return Err(other.into()),
+        }
+    }
+
+    let res: impromptu_host::plugin::WidgetActionResult = match state
         .plugin_host
         .dispatch_widget_action(&plugin, &kind, &action, payload)
         .await
-        .map_err(|e| {
+    {
+        Ok(res) => res,
+        Err(e) => {
             use impromptu_host::plugin::WidgetActionError as E;
-            let code = match &e {
-                E::Forbidden(_) => StatusCode::FORBIDDEN,
-                E::NotFound(_) => StatusCode::NOT_FOUND,
-                E::BadRequest(_) => StatusCode::BAD_REQUEST,
-                E::Upstream(_) => StatusCode::BAD_GATEWAY,
+            let err_msg = e.to_string();
+            let (code, indeterminate) = match &e {
+                E::Forbidden(_) => (StatusCode::FORBIDDEN, false),
+                E::NotFound(_) => (StatusCode::NOT_FOUND, false),
+                E::BadRequest(_) => (StatusCode::BAD_REQUEST, false),
+                E::Upstream(_) => (StatusCode::BAD_GATEWAY, true),
             };
-            ApiErr(code, e.to_string())
-        })?;
+            if let (Some(ref mut guard), Some(ref op_id)) = (&mut op_guard, &client_op_id) {
+                let fs = target_store.clone();
+                let fc = http_caller.clone();
+                let fid = op_id.clone();
+                let fboot = state.boot_id.clone();
+                let fmsg = err_msg.clone();
+                let finalized = blocking(move || {
+                    let ok = if indeterminate {
+                        fs.fail_op_unknown(&fc, &fid, &fboot).is_ok()
+                    } else {
+                        fs.complete_op(
+                            &fc,
+                            &fid,
+                            &fboot,
+                            OpCompletion::Rejected { error: fmsg, outcome: None },
+                        )
+                        .is_ok()
+                    };
+                    Ok(ok)
+                })
+                .await
+                .unwrap_or(false);
+                if finalized {
+                    guard.disarm();
+                }
+            }
+            return Err(ApiErr(code, err_msg));
+        }
+    };
 
+    let mut committed_seq: Option<u64> = None;
     if !res.emit.is_empty() {
-        let store = state.active.borrow().store.clone();
-        let caller = if plugin.trim().is_empty() {
+        let store = target_store.clone();
+        let emit_caller = if plugin.trim().is_empty() {
             human_caller()
         } else {
-            impromptu_store::Caller::new(format!("plugin.{plugin}"))
+            Caller::new(format!("plugin.{plugin}"))
         };
-        let actor = caller.principal.clone();
+        let actor = emit_caller.principal.clone();
         let ops: Vec<CommitOp> = res
             .emit
             .iter()
@@ -280,84 +541,53 @@ pub(crate) async fn handle_post_plugin_widget_action(
                 payload: ev.payload.clone(),
             })
             .collect();
-        tokio::task::spawn_blocking(move || store.commit_as(&caller, &[], &ops))
+        let c = tokio::task::spawn_blocking(move || store.commit_as(&emit_caller, &[], &ops))
             .await
             .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, format!("emit commit: {e}")))?
             .map_err(ApiErr::from)?;
+        committed_seq = Some(c.head_seq);
+    }
+
+    let mut resp_body = json!({
+        "ok": res.ok,
+        "state": res.state,
+        "emit": res.emit,
+        "error": res.error,
+    });
+    if let (Some(ref mut guard), Some(ref op_id)) = (&mut op_guard, &client_op_id) {
+        let fs = target_store.clone();
+        let fc = http_caller;
+        let fid = op_id.clone();
+        let fboot = state.boot_id.clone();
+        let ok = res.ok;
+        let err_str = res.error.clone().unwrap_or_else(|| "widget action failed".into());
+        let outcome_for_store = resp_body.clone();
+        let final_seq = blocking(move || {
+            let seq = match committed_seq {
+                Some(s) => Some(s),
+                None if ok => fs.head_seq().ok(),
+                None => None,
+            };
+            let completion = if ok {
+                OpCompletion::Committed { seq, outcome: outcome_for_store }
+            } else {
+                OpCompletion::Rejected { error: err_str, outcome: Some(outcome_for_store) }
+            };
+            fs.complete_op(&fc, &fid, &fboot, completion)?;
+            Ok(seq)
+        })
+        .await?;
+        guard.disarm();
+        if let Some(obj) = resp_body.as_object_mut() {
+            obj.insert("client_op_id".into(), json!(op_id));
+            if let Some(seq) = final_seq {
+                obj.insert("seq".into(), json!(seq));
+            }
+        }
     }
 
     let status = if res.ok { StatusCode::OK } else { StatusCode::BAD_REQUEST };
-    Ok(json_ok(
-        status,
-        json!({
-            "ok": res.ok,
-            "state": res.state,
-            "emit": res.emit,
-            "error": res.error,
-        }),
-    ))
-}
-
-#[derive(Deserialize)]
-struct TmuxLayoutReq {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    plugin: String,
-    #[serde(default)]
-    name: String,
-}
-
-pub(crate) async fn handle_post_tmux_layout(
-    State(state): State<AppState>,
-    body: Bytes,
-) -> Result<Response, ApiErr> {
-    let req: TmuxLayoutReq = parse_req_json(&body, "tmux layout")?;
-    let layout_id = if !req.id.trim().is_empty() {
-        req.id.trim().to_string()
-    } else if !req.plugin.trim().is_empty() && !req.name.trim().is_empty() {
-        format!("{}:{}", req.plugin.trim(), req.name.trim())
-    } else {
-        return Err(ApiErr::bad("missing layout id"));
-    };
-
-    let next_eng = if let Some(script) = crate::tmux_ui::preset_layout_script(&layout_id) {
-        crate::tmux_ui::build_impromptu_engine_from_script_with_store(
-            &script,
-            Some(state.active.subscribe()),
-        )
-        .map_err(ApiErr::bad)?
-    } else {
-        let active = state.active.borrow().clone();
-        let cfg_path = state.cfg.config_path.clone();
-        let roots = state.cfg.plugin_roots.clone();
-        let lid = layout_id.clone();
-        let src = tokio::task::spawn_blocking(move || {
-            crate::plugins::read_plugin_window_source(
-                &active.store,
-                cfg_path.as_deref(),
-                &lid,
-                &roots,
-            )
-        })
-        .await
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, format!("layout worker: {e}")))?
-        .map_err(|(code, msg)| {
-            ApiErr(StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), msg)
-        })?;
-        crate::api_windows::engine_from_window_source(
-            src,
-            &layout_id,
-            Some(state.active.subscribe()),
-        )?
-    };
-
-    let payload = {
-        let mut eng = impromptu_core::lock_or_recover(&state.engine);
-        *eng = next_eng;
-        json!({ "ok": true, "id": layout_id, "state": eng.state(), "events": eng.history() })
-    };
-    Ok(json_ok(StatusCode::OK, payload))
+    Ok(json_ok(status, resp_body))
 }
 
 pub(crate) fn clear_upgrade_logs(buf: &std::sync::Mutex<std::collections::VecDeque<String>>) {
@@ -868,6 +1098,7 @@ pub(crate) async fn handle_post_plugin_toggle(
     let is_active = target.store_id == state.active.borrow().store_id;
     let name_q = name.clone();
     let cfg_p = state.cfg.config_path.clone();
+    let cfg_p_after = cfg_p.clone();
     let plugin_roots = state.cfg.plugin_roots.clone();
     let builtin_roots = state.cfg.builtin_plugin_roots.clone();
     let row = blocking(move || {
@@ -913,6 +1144,9 @@ pub(crate) async fn handle_post_plugin_toggle(
     .await?;
     state.plugin_bridge.invalidate_schemas(Some(&name));
     state.read_cache.invalidate_catalog();
+    if is_active && name == impromptu_speech2text::PLUGIN_NAME {
+        refresh_transcribe_config(&state, cfg_p_after.as_deref(), !row.enabled);
+    }
     let mut plugin_json = serde_json::to_value(&row).unwrap_or(Value::Null);
     if is_active {
         poke_and_settle_plugin_host(&state, &name, row.enabled, false).await;
@@ -1686,6 +1920,11 @@ pub(crate) async fn handle_post_plugin_group_toggle(
         if let (Some(hooks), Some(cp)) = (target_store_after.hooks(), cfg_after.as_deref()) {
             let _ = hooks.reload_oop_configs(cp).await;
         }
+        if is_active {
+            if let Some(cp) = cfg_after.as_deref() {
+                refresh_transcribe_config(&state, Some(cp), false);
+            }
+        }
         state.plugin_bridge.invalidate_schemas(None);
         state.read_cache.invalidate_catalog();
         if is_active {
@@ -1782,6 +2021,9 @@ pub(crate) async fn handle_patch_plugin_group_config(
 
     if let Some(hooks) = target_store_after.hooks() {
         let _ = hooks.reload_oop_configs(&cfg_after).await;
+    }
+    if is_active {
+        refresh_transcribe_config(&state, Some(&cfg_after), false);
     }
     state.plugin_bridge.invalidate_schemas(None);
     state.read_cache.invalidate_catalog();

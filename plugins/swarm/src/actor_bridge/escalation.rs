@@ -367,7 +367,7 @@ fn surface_conversational_turn_error(
             thread_id: None,
             node_id: Some(root_id),
             to: vec![DEFAULT_HUMAN_PRINCIPAL.into()],
-            store: None,
+            ..Default::default()
         },
     )
     .is_ok()

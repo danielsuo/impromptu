@@ -4,7 +4,7 @@
 use super::{ActorBridge, WakeStamp};
 use crate::actors::{
     actor_delete, actor_get, actor_patch_meta, agent_list, canonical_actor_id,
-    eval_actor_liveness, strip_agent_prefix, Actor, TAG_USER_CREATED,
+    eval_actor_liveness, strip_agent_prefix, Actor,
 };
 use crate::edges::EDGE_KIND_CLAIMS;
 use crate::path_locks::{LockIndex, STATE_LOCKS_INDEX};
@@ -550,6 +550,9 @@ impl ActorBridge {
         if !is_ephemeral_agent(&actor) {
             return;
         }
+        if !delete_retired && crate::actors::is_retired_actor(&actor) {
+            return;
+        }
         let bound = ephemeral_for_tasks(&actor);
         let closed = is_closed_card || !bound.is_empty();
         if !bound.is_empty() && !all_done {
@@ -710,6 +713,7 @@ impl ActorBridge {
         }
 
         let st_d = self.cfg.store.clone();
+        let extra_d = self.cfg.extra_stores.clone();
         let bare_d = bare.clone();
         let cid_d = canonical.clone();
         let self_caller = Caller::new(&self_p);
@@ -730,6 +734,24 @@ impl ActorBridge {
             };
             if delete_retired {
                 let _ = actor_delete(&st_d, &Caller::new(&bare_d), &bare_d);
+                for ex in &extra_d {
+                    let _ = actor_delete(ex, &Caller::new(&bare_d), &bare_d);
+                }
+            } else {
+                let _ = crate::actors::mark_actor_retired_as(
+                    &st_d,
+                    Some(&Caller::new(&bare_d)),
+                    &bare_d,
+                    Some(stop_reason),
+                );
+                for ex in &extra_d {
+                    let _ = crate::actors::mark_actor_retired_as(
+                        ex,
+                        Some(&Caller::new(&bare_d)),
+                        &bare_d,
+                        Some(stop_reason),
+                    );
+                }
             }
             let mut ev_payload = json!({
                 "principal": bare_d,
@@ -1075,26 +1097,10 @@ fn collect_agent_tags(row: &Actor) -> Vec<String> {
     tags
 }
 
-/// Returns `true` only if the agent carries an `ephemeral` / `ephemeral_for:*` marker and is
-/// NOT marked `standing`, `service`, or `user_created`.
+/// Returns `true` when `row` is an ephemeral worker (`ephemeral`, `ephemeral_for:*`, or legacy
+/// `w-<task_id>-a<N>` principal) and NOT protected as a standing/service/role/user-created agent.
 pub fn is_ephemeral_agent(row: &Actor) -> bool {
-    let tags = collect_agent_tags(row);
-    let is_protected = tags.iter().any(|t| {
-        let low = t.to_ascii_lowercase();
-        low == "standing"
-            || low == "service"
-            || low == "role:standing"
-            || low == "role:service"
-            || low == TAG_USER_CREATED
-    });
-    if is_protected {
-        return false;
-    }
-    row.meta.get("ephemeral").and_then(Value::as_bool) == Some(true)
-        || tags.iter().any(|t| {
-            let low = t.to_ascii_lowercase();
-            low == "ephemeral" || low.starts_with("ephemeral_for:")
-        })
+    crate::actors::is_ephemeral_actor(row)
 }
 
 /// Extracts deduplicated task IDs from `ephemeral_for:<task>` tags/handles on `row`
@@ -1122,9 +1128,10 @@ pub fn ephemeral_for_tasks(row: &Actor) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Returns `true` when `row` is marked `meta.paged_out == true`.
+/// Returns `true` when `row` is intentionally paged out (`meta.paged_out`, `status=paged_out`, or
+/// `paged_out` tag).
 pub fn is_paged_out_actor(row: &Actor) -> bool {
-    row.meta.get(META_PAGED_OUT).and_then(Value::as_bool) == Some(true)
+    crate::actors::is_paged_out_actor(row)
 }
 
 fn actor_last_turn_ms(row: &Actor) -> Option<i64> {
@@ -1493,12 +1500,13 @@ pub(crate) fn is_bound_task_retirable(
     if !worker_offline || worker_paged_out {
         return false;
     }
-    let dispatched_other = node
+    let dispatched = node
         .body
         .get("dispatched_worker")
         .and_then(Value::as_str)
         .map(strip_agent_prefix)
-        .is_some_and(|dw| !dw.is_empty() && dw != worker_bare);
+        .filter(|dw| !dw.is_empty());
+    let dispatched_other = dispatched.is_some_and(|dw| dw != worker_bare);
     let is_todo = statuses.len() == 1 && statuses.contains("todo");
     let is_blocked = statuses.len() == 1 && statuses.contains("blocked");
     dispatched_other || is_todo || is_blocked
@@ -1508,6 +1516,8 @@ pub(crate) fn is_infra_node(node: &Node) -> bool {
     node.has_tag(TAG_ACTOR)
         || node.has_tag(TAG_STATE)
         || node.has_tag(TAG_LOCK)
+        || node.has_tag("post")
+        || node.has_tag("message")
         || node.id.starts_with("state:")
 }
 
@@ -1662,7 +1672,7 @@ impl SwarmCapacityWatchdog {
             }
         };
 
-        if ephemeral {
+        if ephemeral && (self.cfg.delete_retired_ephemeral || !crate::actors::is_retired_actor(row)) {
             let bound_tasks = ephemeral_for_tasks(row);
             let worker_paged_out = is_paged_out_actor(row);
             let already_offline = row.offline && !worker_paged_out;

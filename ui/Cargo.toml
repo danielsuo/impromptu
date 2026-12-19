@@ -40,44 +40,16 @@ name = "models_widget_test"
 path = "tests/models_widget_test.rs"
 
 [[test]]
-name = "model_detail_widget_test"
-path = "tests/model_detail_widget_test.rs"
-
-[[test]]
 name = "models_reconciliation_cdp_test"
 path = "tests/models_reconciliation_cdp_test.rs"
-
-[[test]]
-name = "agent_manager_test"
-path = "tests/agent_manager_test.rs"
-
-[[test]]
-name = "components_wave1c_test"
-path = "tests/components_wave1c_test.rs"
-
-[[test]]
-name = "wave1b_ui_test"
-path = "tests/wave1b_ui_test.rs"
-
-[[test]]
-name = "pet_widget_test"
-path = "tests/pet_widget_test.rs"
-
-[[test]]
-name = "motion_library_test"
-path = "tests/motion_library_test.rs"
 
 [[test]]
 name = "construction_mode_test"
 path = "tests/construction_mode_test.rs"
 
 [[test]]
-name = "settings_widget_test"
-path = "tests/settings_widget_test.rs"
-
-[[test]]
-name = "sdk_esm_test"
-path = "tests/sdk_esm_test.rs"
+name = "settings_api_test"
+path = "tests/settings_api_test.rs"
 
 [[test]]
 name = "aux_artifacts_test"
@@ -100,10 +72,6 @@ name = "theme_plugins_test"
 path = "tests/theme_plugins_test.rs"
 
 [[test]]
-name = "floating_chrome_back_test"
-path = "tests/floating_chrome_back_test.rs"
-
-[[test]]
 name = "sse_mux_presence_test"
 path = "tests/sse_mux_presence_test.rs"
 
@@ -120,16 +88,8 @@ name = "view_spec_and_widget_frame_test"
 path = "tests/view_spec_and_widget_frame_test.rs"
 
 [[test]]
-name = "workspace_p3e_p4_test"
-path = "tests/workspace_p3e_p4_test.rs"
-
-[[test]]
 name = "usage_quota_test"
 path = "tests/usage_quota_test.rs"
-
-[[test]]
-name = "full_ui_cdp_sweep_test"
-path = "tests/full_ui_cdp_sweep_test.rs"
 
 [[test]]
 name = "inspector_test"
@@ -139,18 +99,11 @@ path = "tests/inspector_test.rs"
 name = "plugin_disable_modularity_test"
 path = "tests/plugin_disable_modularity_test.rs"
 
-[[test]]
-name = "sse_idle_dom_churn_cdp_test"
-path = "tests/sse_idle_dom_churn_cdp_test.rs"
-
-[[test]]
-name = "component_gallery_test"
-path = "tests/component_gallery_test.rs"
-
 [dependencies]
 axum.workspace = true
 base64.workspace = true
 clap.workspace = true
+flate2.workspace = true
 hex.workspace = true
 impromptu_core.workspace = true
 impromptu_feedback.workspace = true
@@ -158,10 +111,10 @@ impromptu_host.workspace = true
 impromptu_models.workspace = true
 impromptu_services.workspace = true
 impromptu_skills.workspace = true
+impromptu_speech2text.workspace = true
 impromptu_store.workspace = true
 impromptu_swarm = { workspace = true, features = ["store"] }
 impromptu_telemetry.workspace = true
-impromptu_tmux = { path = "tmux" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -175,3 +128,7 @@ agent_test_common.workspace = true
 impromptu_cron.workspace = true
 impromptu_tape.workspace = true
 impromptu_turn.workspace = true
+impromptu_workbench.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(split_store_sqlite)'] }

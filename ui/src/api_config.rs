@@ -45,7 +45,6 @@ fn build_sources_and_summary(
     mounted: &[MountedStore],
     config_path: Option<&Path>,
     exists: bool,
-    tmux_summary: Value,
 ) -> (Vec<Value>, Value) {
     let mut sources = Vec::new();
     sources.push(json!({
@@ -126,34 +125,8 @@ fn build_sources_and_summary(
         "plugin_layouts_count": plugin_layouts.len(),
         "oop_widgets_count": plugin_widgets.len(),
         "oop_layouts_count": plugin_layouts.len(),
-        "tmux": tmux_summary,
     });
     (sources, summary)
-}
-
-fn tmux_layout_summary(state: &AppState) -> Value {
-    let Ok(eng) = state.engine.lock() else {
-        return Value::Null;
-    };
-    let st = eng.state();
-    let active_sess = st
-        .sessions
-        .iter()
-        .find(|s| Some(&s.id) == st.active_session.as_ref());
-    let windows: Vec<Value> = active_sess
-        .map(|s| {
-            s.windows
-                .iter()
-                .map(|w| json!({ "id": w.id, "name": w.name }))
-                .collect()
-        })
-        .unwrap_or_default();
-    json!({
-        "session": active_sess.map(|s| s.name.clone()),
-        "active_window": active_sess.and_then(|s| s.active_window.clone()),
-        "windows": windows,
-        "floating_count": st.floating.len(),
-    })
 }
 
 pub(crate) async fn handle_get_config_schema(State(s): State<AppState>) -> Response {
@@ -170,7 +143,6 @@ pub(crate) async fn handle_get_config(State(s): State<AppState>) -> Result<Respo
     let cfg = s.cfg.clone();
     let act = s.active.borrow().clone();
     let mounted = s.mounted.borrow().clone();
-    let tmux_summary = tmux_layout_summary(&s);
     let plugin_schemas = s.plugin_host.config_schemas();
     let payload = blocking(move || -> Result<Value, ApiErr> {
         let target: Option<PathBuf> = cfg.config_path.clone();
@@ -187,7 +159,7 @@ pub(crate) async fn handle_get_config(State(s): State<AppState>) -> Result<Respo
         let toml =
             render_config_toml(&combined).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         let (sources, runtime_summary) =
-            build_sources_and_summary(&cfg, &act, &mounted, target.as_deref(), exists, tmux_summary);
+            build_sources_and_summary(&cfg, &act, &mounted, target.as_deref(), exists);
         let (_, live_diags) = crate::AgentServices::collect_catalog_diagnostics(
             None,
             Some(&act.store_path),

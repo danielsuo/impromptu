@@ -1,90 +1,39 @@
-/** Status indicator dot custom element (`<imp-dot>`). */
-export class ImpStatusDot extends HTMLElement {
-  static get observedAttributes(): string[] {
-    return ['state'];
-  }
+// <imp-badge> — Strictly non-interactive status/count pill with tabular-nums & non-color shape dot (ui/SPEC.md §7.3 #31).
 
-  connectedCallback(): void {
-    this.sync();
-  }
+export type BadgeTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'danger' | 'info';
+export type BadgeVariant = 'soft' | 'solid' | 'outline' | 'dot';
+export type BadgeSize = 'sm' | 'md' | 'lg';
 
-  attributeChangedCallback(): void {
-    this.sync();
-  }
+const TONES = new Set<string>(['neutral', 'accent', 'ok', 'warn', 'danger', 'info']);
+const VARIANTS = new Set<string>(['soft', 'solid', 'outline', 'dot']);
+const SIZES = new Set<string>(['sm', 'md', 'lg']);
 
-  sync(): void {
-    const st = (this.getAttribute('state') || 'idle').trim();
-    const prev = this.dataset.impDotState;
-    if (prev && prev !== st) this.classList.remove(prev);
-    if (!this.classList.contains('imp-dot')) this.classList.add('imp-dot');
-    if (st) {
-      if (!this.classList.contains(st)) this.classList.add(st);
-      if (prev !== st) this.dataset.impDotState = st;
-    }
-    if (this.getAttribute('aria-hidden') !== 'true') {
-      this.setAttribute('aria-hidden', 'true');
-    }
-  }
-}
-
-/** Pill/state badge custom element (`<imp-badge>`). */
 export class ImpBadge extends HTMLElement {
-  static get observedAttributes(): string[] {
-    return ['variant', 'state'];
-  }
+  static readonly observedAttributes = ['tone', 'variant', 'size', 'dot'] as const;
+
+  get tone(): BadgeTone { const v = this.getAttribute('tone'); return v && TONES.has(v) ? (v as BadgeTone) : 'neutral'; }
+  set tone(v: BadgeTone) { this.setAttribute('tone', TONES.has(v) ? v : 'neutral'); }
+  get variant(): BadgeVariant { const v = this.getAttribute('variant'); return v && VARIANTS.has(v) ? (v as BadgeVariant) : 'soft'; }
+  set variant(v: BadgeVariant) { this.setAttribute('variant', VARIANTS.has(v) ? v : 'soft'); }
+  get size(): BadgeSize { const v = this.getAttribute('size'); return v && SIZES.has(v) ? (v as BadgeSize) : 'md'; }
+  set size(v: BadgeSize) { this.setAttribute('size', SIZES.has(v) ? v : 'md'); }
+  get dot(): boolean { return this.hasAttribute('dot') || this.variant === 'dot'; }
+  set dot(v: boolean) { this.toggleAttribute('dot', Boolean(v)); }
 
   connectedCallback(): void {
-    this.sync();
+    for (const k of ['tone', 'variant', 'size', 'dot'] as const) {
+      if (Object.prototype.hasOwnProperty.call(this, k)) { const r = this as unknown as Record<string, unknown>, v = r[k]; delete r[k]; r[k] = v; }
+    }
+    this._sync();
   }
+  connectedMoveCallback(): void { /* moveBefore() safe */ }
+  disconnectedCallback(): void { /* pure DOM leaf */ }
+  attributeChangedCallback(_n: string, o: string | null, v: string | null): void { if (o !== v && this.isConnected) this._sync(); }
 
-  attributeChangedCallback(): void {
-    this.sync();
-  }
-
-  sync(): void {
-    const variant = this.getAttribute('variant') || 'pill';
-    const state = (this.getAttribute('state') || '').trim();
-    const prev = this.dataset.impBadgeState;
-    const isState = variant === 'state';
-    if (prev && prev !== state) this.classList.remove(prev);
-    if (!this.classList.contains('imp-badge')) this.classList.add('imp-badge');
-    if (this.classList.contains('imp-state-pill') !== isState) {
-      this.classList.toggle('imp-state-pill', isState);
-    }
-    if (this.classList.contains('imp-pill') === isState) {
-      this.classList.toggle('imp-pill', !isState);
-    }
-    if (state) {
-      if (!this.classList.contains(state)) this.classList.add(state);
-      if (prev !== state) this.dataset.impBadgeState = state;
-    } else if (prev !== undefined) {
-      delete this.dataset.impBadgeState;
-    }
-  }
+  private _sync(): void { this.dataset['tone'] = this.tone; this.dataset['variant'] = this.variant; }
 }
 
-/**
- * Create a status indicator dot element.
- * @param {string} state Status state name.
- * @return {!HTMLElement} Status dot element.
- */
-export function createStatusDot(state: string): ImpStatusDot {
-  const el = document.createElement('imp-dot') as ImpStatusDot;
-  el.setAttribute('state', state || 'idle');
-  return el;
+export function defineBadge(): void {
+  if (typeof customElements !== 'undefined' && !customElements.get('imp-badge')) customElements.define('imp-badge', ImpBadge);
 }
-
-/**
- * Create a status or metadata badge pill element.
- * @param {*} text Badge label text.
- * @param {!Object=} opts Optional badge display options.
- * @return {!HTMLElement} Badge element.
- */
-export function createBadge(text: unknown, opts: BadgeOptions = {}): ImpBadge {
-  const el = document.createElement('imp-badge') as ImpBadge;
-  if (opts.variant) el.setAttribute('variant', opts.variant);
-  if (opts.state) el.setAttribute('state', opts.state);
-  if (opts.title) el.title = opts.title;
-  el.textContent = text == null ? '' : String(text);
-  return el;
-}
+defineBadge();

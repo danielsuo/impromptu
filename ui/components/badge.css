@@ -1,0 +1,161 @@
+/* <imp-badge> — Quiet non-color-alone status/count pill w/ tabular-nums & shaped status dot (ui/SPEC.md §§2.2, 7.3 #31). */
+@layer components {
+  @scope (imp-badge) {
+    :scope {
+      --_bg: var(--imp-surface-3);
+      --_fg: var(--imp-fg);
+      --_bd: var(--imp-border-subtle);
+      --_dot: var(--imp-fg-muted);
+      --_solid-bg: var(--imp-fg);
+      --_solid-fg: var(--imp-surface-2);
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-2);
+      border: var(--imp-border-width) solid var(--_bd);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--_bg);
+      color: var(--_fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      font-variant-numeric: tabular-nums lining-nums;
+      white-space: nowrap;
+      vertical-align: middle;
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope[size='sm'] {
+      padding-block: 0;
+      padding-inline: var(--imp-space-1);
+      font-size: var(--imp-fs-2xs);
+    }
+
+    :scope[size='lg'] {
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      font-size: var(--imp-fs-sm);
+    }
+
+    :scope[data-tone='accent'] {
+      --_bg: var(--imp-accent-soft);
+      --_fg: var(--imp-on-accent-soft);
+      --_dot: var(--imp-accent);
+      --_solid-bg: var(--imp-accent);
+      --_solid-fg: var(--imp-accent-fg);
+    }
+
+    :scope[data-tone='ok'] {
+      --_bg: var(--imp-ok-soft);
+      --_fg: var(--imp-on-ok-soft);
+      --_dot: var(--imp-ok);
+      --_solid-bg: var(--imp-ok);
+      --_solid-fg: var(--imp-ok-fg);
+    }
+
+    :scope[data-tone='warn'] {
+      --_bg: var(--imp-warn-soft);
+      --_fg: var(--imp-on-warn-soft);
+      --_dot: var(--imp-warn);
+      --_solid-bg: var(--imp-warn);
+      --_solid-fg: var(--imp-warn-fg);
+    }
+
+    :scope[data-tone='danger'] {
+      --_bg: var(--imp-danger-soft);
+      --_fg: var(--imp-on-danger-soft);
+      --_dot: var(--imp-danger);
+      --_solid-bg: var(--imp-danger);
+      --_solid-fg: var(--imp-danger-fg);
+    }
+
+    :scope[data-tone='info'] {
+      --_bg: var(--imp-info-soft);
+      --_fg: var(--imp-on-info-soft);
+      --_dot: var(--imp-info);
+      --_solid-bg: var(--imp-info);
+      --_solid-fg: var(--imp-info-fg);
+    }
+
+    :scope[data-variant='solid'] {
+      background-color: var(--_solid-bg);
+      color: var(--_solid-fg);
+      border-color: transparent;
+      --_dot: var(--_solid-fg);
+    }
+
+    :scope[data-variant='outline'] {
+      background-color: transparent;
+      border-color: var(--imp-border-strong);
+    }
+
+    :scope[data-variant='dot'] {
+      background-color: transparent;
+      border-color: transparent;
+      color: var(--imp-fg);
+      padding-inline: var(--imp-space-1);
+    }
+
+    /* Non-color shape encoding per tone via ::before (immune to textContent updates):
+       circle (ok/accent), diamond (warn), square (danger), hollow ring (info/neutral). */
+    :scope:is([dot], [data-variant='dot'])::before {
+      content: '';
+      flex: 0 0 auto;
+      inline-size: 0.45rem;
+      block-size: 0.45rem;
+      border-radius: var(--imp-radius-full);
+      background-color: var(--_dot);
+    }
+
+    :scope:is([data-tone='neutral'], [data-tone='info']):is([dot], [data-variant='dot'])::before {
+      background-color: transparent;
+      border: 1.5px solid var(--_dot);
+    }
+
+    :scope[data-tone='warn']:is([dot], [data-variant='dot'])::before {
+      border-radius: 1px;
+      transform: rotate(45deg) scale(0.88);
+    }
+
+    :scope[data-tone='danger']:is([dot], [data-variant='dot'])::before {
+      border-radius: 1px;
+    }
+
+    :scope[data-tone='warn']:not([data-variant='dot']) {
+      border-style: dashed;
+      border-color: var(--_dot);
+    }
+
+    :scope[data-tone='danger']:not([data-variant='dot']):not([data-variant='solid']) {
+      border-color: var(--_dot);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :scope {
+        transition: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        border-color: CanvasText;
+        background-color: Canvas;
+        color: CanvasText;
+      }
+
+      :scope:is([dot], [data-variant='dot'])::before {
+        background-color: CanvasText;
+        border-color: CanvasText;
+      }
+
+      :scope:is([data-tone='neutral'], [data-tone='info']):is([dot], [data-variant='dot'])::before {
+        background-color: Canvas;
+      }
+    }
+  }
+}

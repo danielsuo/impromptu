@@ -505,6 +505,67 @@ impl ProtectedWrites {
                         }
                     }
                 }
+                CommitOp::PatchNode { id, patch, actor } => {
+                    if actor != OMITTED_ACTOR {
+                        check_op_actor(caller, actor, is_store)?;
+                    }
+                    let nid = id.trim();
+                    self.check_state_namespace(nid, caller)?;
+                    if (nid.starts_with("human:") || nid.starts_with("agent:"))
+                        && !is_privileged
+                        && nid != caller
+                    {
+                        return Err(deny(format!(
+                            "caller '{caller}' cannot modify actor node '{nid}'"
+                        )));
+                    }
+                    let create_only_cas =
+                        crate::backend::has_create_if_absent_node_pre(preconditions, nid);
+                    let existing = if let Some(staged) = staged_nodes.get(nid) {
+                        staged.clone()
+                    } else if create_only_cas {
+                        None
+                    } else {
+                        lookup_active_node(nid, &staged_nodes, state).await?
+                    };
+                    match existing {
+                        None => {
+                            if self.is_protected_node_id(nid) && !is_privileged {
+                                return Err(deny(format!(
+                                    "caller '{caller}' cannot modify protected node '{nid}'"
+                                )));
+                            }
+                            if create_only_cas {
+                                let mut body = serde_json::json!({});
+                                crate::backend::apply_json_merge_patch(&mut body, patch)
+                                    .map_err(CommitError::Validation)?;
+                                staged_nodes.insert(
+                                    nid.to_string(),
+                                    Some(Node {
+                                        id: nid.to_string(),
+                                        tags: Vec::new(),
+                                        owner: caller.to_string(),
+                                        body,
+                                        version: 1,
+                                        updated_at: 0,
+                                        deleted: false,
+                                    }),
+                                );
+                            }
+                        }
+                        Some(mut cur) => {
+                            if self.is_protected_node(Some(nid), &cur.tags) && !is_privileged {
+                                return Err(deny(format!(
+                                    "caller '{caller}' cannot modify protected node '{nid}'"
+                                )));
+                            }
+                            crate::backend::apply_json_merge_patch(&mut cur.body, patch)
+                                .map_err(CommitError::Validation)?;
+                            cur.version += 1;
+                            staged_nodes.insert(nid.to_string(), Some(cur));
+                        }
+                    }
+                }
                 CommitOp::DeleteNode { id, actor } => {
                     check_op_actor(caller, actor, is_store)?;
                     let nid = id.trim();
@@ -545,7 +606,9 @@ impl ProtectedWrites {
                             && !ops[op_idx + 1..].iter().any(|next| {
                                 matches!(
                                     next,
-                                    CommitOp::PutNode { id: Some(pid), .. } if pid.trim() == nid
+                                    CommitOp::PutNode { id: Some(pid), .. }
+                                        | CommitOp::PatchNode { id: pid, .. }
+                                        if pid.trim() == nid
                                 )
                             });
                         if !is_privileged {

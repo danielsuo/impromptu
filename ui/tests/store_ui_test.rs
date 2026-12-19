@@ -824,3 +824,176 @@ async fn ui_construct_routes_uri_and_memory_store_targets_without_sqlite_fallbac
         "unregistered URI must never create a stray SQLite file on disk"
     );
 }
+
+#[tokio::test]
+async fn ui_roster_hides_retired_ephemeral_workers_and_preserves_standing_paged_out_and_history() {
+    use impromptu_store::Caller;
+    use impromptu_swarm::{actor_upsert_host_spawn, ActorUpsertReq};
+
+    let u = Ui::start_cfg("roster_ephemeral.db", |mut c| {
+        c.stale_after_secs = 120;
+        c.poll_ms = 20;
+        c
+    })
+    .await;
+
+    // 1. Standing agents WITHOUT explicit `standing` tag (matching live :7700 rows: `@chat` and
+    //    `@reviewer` with `keep_alive: false`, `@lead` omitting `keep_alive`, plus untagged
+    //    standing worker names `worker`, `worker1`, `worker1000`, `writer`, `watchdog`).
+    upsert_agent(&u.store, "lead", "lead", None, Some(json!({"model": "m-pro"})), None);
+    for (sid, srole) in [
+        ("chat", "chat"),
+        ("reviewer", "reviewer"),
+        ("worker", "worker"),
+        ("worker1", "worker"),
+        ("worker1000", "worker"),
+        ("writer", "worker"),
+        ("watchdog", "worker"),
+    ] {
+        actor_upsert_host_spawn(
+            &u.store,
+            &Caller::new(sid),
+            ActorUpsertReq {
+                id: Some(sid.into()),
+                spec: Some(json!({"keep_alive": false, "role": srole})),
+                meta: Some(json!({"model": "m-pro"})),
+                ..Default::default()
+            },
+            &[format!("role:{srole}")],
+        )
+        .unwrap();
+        assert!(!impromptu_swarm::mark_actor_retired_as(&u.store, None, sid, Some("nope")).unwrap());
+        impromptu_swarm::mark_actor_offline(&u.store, sid);
+    }
+
+    // 2. Live ephemeral `w-node-live-a1` + paged-out ephemeral `w-paged` + retired ephemeral `w-node-ret-a1`
+    //    (which also owns historical task + post nodes that MUST remain intact)
+    //    + all 5 :7700 legacy offline `@w-node-17974*-a*` ghosts (both tagged and untagged).
+    actor_upsert_host_spawn(
+        &u.store,
+        &Caller::new("w-node-live-a1"),
+        ActorUpsertReq {
+            id: Some("w-node-live-a1".into()),
+            tags: vec!["ephemeral".into()],
+            working_on: Some("task-live".into()),
+            meta: Some(json!({"ephemeral": true, "active_turn": true, "model": "m-pro"})),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    actor_upsert_host_spawn(
+        &u.store,
+        &Caller::new("w-paged"),
+        ActorUpsertReq {
+            id: Some("w-paged".into()),
+            tags: vec!["ephemeral".into(), "paged_out".into()],
+            meta: Some(json!({"ephemeral": true, "paged_out": true, "model": "m-pro"})),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    impromptu_swarm::mark_actor_offline(&u.store, "w-paged");
+
+    actor_upsert_host_spawn(
+        &u.store,
+        &Caller::new("w-node-ret-a1"),
+        ActorUpsertReq {
+            id: Some("w-node-ret-a1".into()),
+            tags: vec!["ephemeral".into()],
+            meta: Some(json!({"ephemeral": true, "model": "m-pro"})),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    for (ghost_id, with_tags) in [
+        ("w-node-1797443188468-10-a4", true),
+        ("w-node-1797447565616-21-a3", true),
+        ("w-node-1797447565678-23-a3", true),
+        ("w-node-1797454664504-6-a1", true),
+        ("w-node-1797462665130-2-a1", false),
+    ] {
+        actor_upsert_host_spawn(
+            &u.store,
+            &Caller::new(ghost_id),
+            ActorUpsertReq {
+                id: Some(ghost_id.into()),
+                tags: if with_tags {
+                    vec!["ephemeral".into(), format!("ephemeral_for:{ghost_id}")]
+                } else {
+                    vec![]
+                },
+                spec: Some(json!({"keep_alive": false})),
+                meta: Some(json!({"model": "m-pro"})),
+                ..Default::default()
+            },
+            &["role:worker".into()],
+        )
+        .unwrap();
+        impromptu_swarm::mark_actor_offline(&u.store, ghost_id);
+    }
+    put_node(
+        &u.store,
+        "w-node-ret-a1",
+        "task-6240",
+        json!({"title": "Completed historical task", "status": "done", "dispatched_worker": "w-node-ret-a1"}),
+    );
+    u.store
+        .node_put(
+            &Caller::new("w-node-ret-a1"),
+            impromptu_store::NodePutReq {
+                id: Some("post-6240".into()),
+                tags: vec!["post".into()],
+                body: json!({"channel": "general", "author": "w-node-ret-a1", "text": "Finished task-6240"}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    impromptu_swarm::mark_actor_retired_as(&u.store, None, "w-node-ret-a1", Some("turn_finished"))
+        .unwrap();
+
+    let state = u.req("GET", "/api/state", None, 200).await;
+    let mut ids: Vec<String> = state["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["id"].as_str().map(str::to_string))
+        .collect();
+    ids.sort();
+    assert_eq!(
+        ids,
+        vec![
+            "chat",
+            "lead",
+            "reviewer",
+            "w-node-live-a1",
+            "w-paged",
+            "watchdog",
+            "worker",
+            "worker1",
+            "worker1000",
+            "writer"
+        ],
+        "retired/offline ephemeral workers must be excluded from /api/state agents: {ids:?}"
+    );
+    assert_eq!(
+        state["live_agents"].as_u64(),
+        Some(2),
+        "only live lead + live ephemeral w-node-live-a1 should count in live_agents: {state:?}"
+    );
+    assert!(
+        state["nodes"].as_array().unwrap().iter().any(|n| n["id"] == "task-6240"),
+        "historical task attribution must stay intact"
+    );
+    assert!(
+        state["nodes"].as_array().unwrap().iter().any(|n| n["id"] == "post-6240"),
+        "historical post attribution must stay intact"
+    );
+    // Observatory snapshot path (`/api/models`) stays healthy with filtered roster.
+    let models = u.req("GET", "/api/models", None, 200).await;
+    assert!(models["models"].is_array());
+
+    u.end().await;
+}

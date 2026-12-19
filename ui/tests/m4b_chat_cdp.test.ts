@@ -1,0 +1,2200 @@
+/**
+ * Live headless Chrome CDP verification suite for all 4 Phase 2 M4-B components:
+ * `<imp-omnibox>`, `<imp-feed>`, `<imp-message>`, and `<imp-composer>` + their 4 gallery fixtures.
+ *
+ * Covers every AC and all 5 Must-Handle Edge Cases:
+ *  1. <imp-omnibox> 0ms Mod+Shift+p & Mod+k Mod+k focus, modal & dock modes, /th word-boundary +
+ *     frecency ranking above substring, live chordsFor <imp-kbd>, one-way <imp-badge>, expose.omnibox
+ *     filtering, async-provider no-jump + AbortSignal cancel, single-layer Escape inside <imp-dialog>
+ *     and with non-empty draft, per-target draft persistence across A->B->A & reload, @/# insertion,
+ *     and drivable commands (omnibox.set_value/submit/run_command/clear + undo).
+ *  2. IME composition safety (isComposing: true, keyCode: 229, compositionstart/end) & Shift+Enter
+ *     auto-grow with internal scroll clamp + loading=true double-submit lock + failed-submit preserve
+ *     across both <imp-omnibox> and <imp-composer> (incl. Mod+Enter mode).
+ *  3. <imp-feed> 10,000 variable-height messages (40px-260px incl. markdown/code): < 80 mounted DOM
+ *     items at #0, #5,000, and #9,999, 30-step scroll p95 <= 16.6ms, 30 streaming deltas pinned
+ *     <= 2px, scroll-back immediate unpin with 0px jump on 20 appends + unread pill jump/reset,
+ *     spacer-first onLoadOlder 50-item prepend <= 1px viewport anchor drift (top, mid, near-tail),
+ *     unread divider, onRefresh, j/k/Arrow roving focus, and drivable feed.scroll_to/jump_latest/load_older.
+ *  4. <imp-message> 0px (< 0.5px) hover & focus-within action bar shift, 0-reparent slots, tabular-nums
+ *     <time datetime>, <imp-avatar> fallback, pending/failed retry + tainted badge, replyCount reply
+ *     event, hostile markdown 0 script execution; <imp-composer> file picker + paste + drag-drop with
+ *     maxBytes/accept rejection, removable chips + adjacent-chip/textarea focus handoff, @// combobox,
+ *     and stale expectEpoch -> E_STALE_TARGET.
+ *  5. Real 3-theme (default, warm-paper, terminal — all 6 distinct --imp-bg verified) x light/dark
+ *     computed WCAG 2.2 AA (>= 4.5:1 text, >= 3:1 UI/focus) & data-contrast="more" AAA (>= 7:1),
+ *     Accessibility.getFullAXTree roles, forced-colors: active, prefers-reduced-motion & data-motion=reduce,
+ *     dir="rtl", >= 44x44px coarse targets (390px mobile + 1440px desktop), all 4 gallery fixtures,
+ *     and 30x mount/unmount with 0 leaked listeners, ResizeObservers, rAFs, or timers.
+ */
+
+import assert from 'node:assert/strict';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { type Server, createServer } from 'node:http';
+import { stripTypeScriptTypes } from 'node:module';
+import { type AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, extname, join, resolve } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const UI_DIR = resolve(TEST_DIR, '..');
+const ROOT_DIR = resolve(UI_DIR, '..');
+const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
+
+const SHEETS = [
+  'icon', 'avatar', 'badge', 'kbd', 'code_block', 'markdown', 'scroll', 'dialog',
+  'omnibox', 'feed', 'message', 'composer',
+] as const;
+
+function findChrome(): string | null {
+  for (const p of [
+    process.env['IMP_CHROME_BIN'], process.env['CHROME_BIN'],
+    '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser',
+  ]) if (p && existsSync(p)) return p;
+  return null;
+}
+
+const MIME: Readonly<Record<string, string>> = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.ts': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+};
+
+const INDEX_HTML = `<!doctype html>
+<html lang="en" data-theme="default">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M4-B Omni-Chat &amp; Omnibox CDP</title>
+<link rel="stylesheet" href="/ui/theme/index.css">
+${SHEETS.map((n) => `<link rel="stylesheet" href="/ui/components/${n}.css">`).join('\n')}
+<style>
+  html, body { inline-size: 100%; block-size: 100%; margin: 0; padding: 0; background: var(--imp-bg); color: var(--imp-fg); }
+  #stage { position: relative; inline-size: 100%; min-block-size: 100%; padding: 20px; box-sizing: border-box; }
+</style>
+<script>
+(() => {
+  window.__xss = 0;
+  // Track global window/document listeners, live ResizeObserver targets, pending rAFs, and timers.
+  const origAdd = EventTarget.prototype.addEventListener;
+  const origRem = EventTarget.prototype.removeEventListener;
+  const live = new Map();
+  EventTarget.prototype.addEventListener = function(type, fn, opts) {
+    if (fn && (this === window || this === document)) {
+      let arr = live.get(this); if (!arr) { arr = []; live.set(this, arr); }
+      const cap = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
+      if (!arr.some((e) => e.t === type && e.fn === fn && e.cap === cap)) {
+        const entry = { t: type, fn, cap };
+        arr.push(entry);
+        const sig = opts && typeof opts === 'object' ? opts.signal : null;
+        if (sig) {
+          if (sig.aborted) arr.pop();
+          else sig.addEventListener('abort', () => { const i = arr.indexOf(entry); if (i >= 0) arr.splice(i, 1); }, { once: true });
+        }
+      }
+    }
+    return origAdd.call(this, type, fn, opts);
+  };
+  EventTarget.prototype.removeEventListener = function(type, fn, opts) {
+    const arr = live.get(this);
+    if (arr && fn) {
+      const cap = typeof opts === 'boolean' ? opts : Boolean(opts && opts.capture);
+      const i = arr.findIndex((e) => e.t === type && e.fn === fn && e.cap === cap);
+      if (i >= 0) arr.splice(i, 1);
+    }
+    return origRem.call(this, type, fn, opts);
+  };
+  const OrigRO = window.ResizeObserver;
+  const roTargets = new Map();
+  window.ResizeObserver = class TrackedRO extends OrigRO {
+    constructor(cb) { super(cb); roTargets.set(this, new Set()); }
+    observe(t, o) { roTargets.get(this)?.add(t); return super.observe(t, o); }
+    unobserve(t) { roTargets.get(this)?.delete(t); return super.unobserve(t); }
+    disconnect() { roTargets.get(this)?.clear(); return super.disconnect(); }
+  };
+  const rafs = new Set(), timers = new Set();
+  const oRaf = window.requestAnimationFrame.bind(window), oCaf = window.cancelAnimationFrame.bind(window);
+  window.requestAnimationFrame = (cb) => { const id = oRaf((t) => { rafs.delete(id); cb(t); }); rafs.add(id); return id; };
+  window.cancelAnimationFrame = (id) => { rafs.delete(id); oCaf(id); };
+  const oSt = window.setTimeout.bind(window), oCt = window.clearTimeout.bind(window);
+  window.setTimeout = (cb, ms, ...a) => { const id = oSt((...x) => { timers.delete(id); cb(...x); }, ms, ...a); timers.add(id); return id; };
+  window.clearTimeout = (id) => { timers.delete(id); oCt(id); };
+  const oSi = window.setInterval.bind(window), oCi = window.clearInterval.bind(window);
+  window.setInterval = (cb, ms, ...a) => { const id = oSi(cb, ms, ...a); timers.add(id); return id; };
+  window.clearInterval = (id) => { timers.delete(id); oCi(id); };
+  window.__leakSnapshot = () => {
+    let ro = 0;
+    for (const s of roTargets.values()) ro += s.size;
+    return {
+      listeners: (live.get(window)?.length ?? 0) + (live.get(document)?.length ?? 0),
+      roTargets: ro,
+      rafs: rafs.size,
+      timers: timers.size,
+    };
+  };
+})();
+</script>
+</head>
+<body><main id="stage"></main></body>
+</html>`;
+
+function transpileTs(filePath: string): string {
+  const js = stripTypeScriptTypes(readFileSync(filePath, 'utf8'), { mode: 'strip' });
+  return js.replace(/(from\s+['"]|import\s+['"]|import\s*\(\s*['"])(\.\.?\/[^'"]+?)(['"])/g, (_m, pre: string, spec: string, post: string) =>
+    /\.[a-z]+$/i.test(spec) ? `${pre}${spec}${post}` : `${pre}${spec}.ts${post}`);
+}
+
+class CdpClient {
+  private readonly _ws: WebSocket;
+  private _id = 0;
+  private readonly _pending = new Map<number, { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }>();
+
+  private constructor(ws: WebSocket) {
+    this._ws = ws;
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data)) as { id?: number; result?: Record<string, unknown>; error?: { message: string } };
+      if (!msg.id) return;
+      const p = this._pending.get(msg.id);
+      if (!p) return;
+      this._pending.delete(msg.id);
+      if (msg.error) p.reject(new Error(msg.error.message)); else p.resolve(msg.result ?? {});
+    });
+  }
+
+  static async connect(url: string): Promise<CdpClient> {
+    const ws = new WebSocket(url);
+    await new Promise<void>((res, rej) => {
+      ws.addEventListener('open', () => res(), { once: true });
+      ws.addEventListener('error', () => rej(new Error(`CDP connect failed: ${url}`)), { once: true });
+    });
+    return new CdpClient(ws);
+  }
+
+  send(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    const id = ++this._id;
+    return new Promise((resolve, reject) => {
+      this._pending.set(id, { resolve, reject });
+      this._ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async eval<T>(expression: string): Promise<T> {
+    const res = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    const exc = res['exceptionDetails'] as { text?: string; exception?: { description?: string } } | undefined;
+    if (exc) throw new Error(exc.exception?.description ?? exc.text ?? 'Runtime.evaluate exception');
+    const remote = res['result'] as { value?: T } | undefined;
+    return remote?.value as T;
+  }
+
+  close(): void { try { this._ws.close(); } catch { /* ignore */ } }
+}
+
+const chromePath = findChrome();
+if (!chromePath && REQUIRE_CDP) throw new Error('IMP_REQUIRE_CDP=1 but no Chrome/Chromium binary found');
+
+describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () => {
+  let server: Server | null = null;
+  let chrome: ChildProcess | null = null;
+  let cdp: CdpClient | null = null;
+  let userDataDir: string | null = null;
+  let baseUrl = '';
+
+  before(async () => {
+    server = createServer((req, res) => {
+      const urlPath = (req.url ?? '/').split('?')[0] ?? '/';
+      if (urlPath === '/' || urlPath === '/index.html') {
+        res.writeHead(200, { 'content-type': MIME['.html'] }); res.end(INDEX_HTML); return;
+      }
+      if (urlPath === '/favicon.ico') { res.writeHead(204); res.end(); return; }
+      const full = resolve(ROOT_DIR, `.${urlPath}`);
+      const tsAlt = full.endsWith('.js') ? `${full.slice(0, -3)}.ts` : `${full}.ts`;
+      const candidate = existsSync(full) ? full : existsSync(tsAlt) ? tsAlt : null;
+      if (!candidate || !candidate.startsWith(UI_DIR)) { res.writeHead(404); res.end('not found'); return; }
+      const ext = extname(candidate);
+      const body = ext === '.ts' ? transpileTs(candidate) : readFileSync(candidate);
+      res.writeHead(200, { 'content-type': MIME[ext] ?? 'application/octet-stream', 'cache-control': 'no-store' });
+      res.end(body);
+    });
+    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', () => r()));
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    const tmpRoot = process.env['SWARM_TMP_ROOT'] || tmpdir();
+    mkdirSync(tmpRoot, { recursive: true });
+    userDataDir = mkdtempSync(join(tmpRoot, 'imp-m4b-cdp-'));
+
+    chrome = spawn(chromePath!, [
+      '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+      '--no-first-run', '--no-default-browser-check', '--disable-extensions',
+      '--remote-debugging-port=0', `--user-data-dir=${userDataDir}`, 'about:blank',
+    ], { stdio: ['ignore', 'ignore', 'pipe'] });
+
+    const browserWs = await new Promise<string>((res, rej) => {
+      let buf = '';
+      const timer = setTimeout(() => rej(new Error(`Chrome CDP startup timeout: ${buf}`)), 15_000);
+      chrome!.stderr!.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(buf);
+        if (m) { clearTimeout(timer); res(m[1]!); }
+      });
+      chrome!.once('exit', (code) => { clearTimeout(timer); rej(new Error(`Chrome exited ${code}: ${buf}`)); });
+    });
+
+    const jsonBase = browserWs.replace(/^ws:/, 'http:').replace(/\/devtools\/.*$/, '');
+    const targets = await (await fetch(`${jsonBase}/json/list`)).json() as { type: string; webSocketDebuggerUrl: string }[];
+    const page = targets.find((t) => t.type === 'page');
+    assert.ok(page, 'missing Chrome page target');
+    cdp = await CdpClient.connect(page.webSocketDebuggerUrl);
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.send('Page.navigate', { url: `${baseUrl}/` });
+    await cdp.eval(`new Promise((r) => document.readyState === 'complete' ? r(true) : window.addEventListener('load', () => r(true), { once: true }))`);
+    await cdp.eval(`(async () => {
+      window.__mods = {
+        omnibox: await import('/ui/components/omnibox.ts'),
+        feed: await import('/ui/components/feed.ts'),
+        message: await import('/ui/components/message.ts'),
+        composer: await import('/ui/components/composer.ts'),
+        dialog: await import('/ui/components/dialog.ts'),
+        dispatch: await import('/ui/core/dispatch.ts'),
+        drivable: await import('/ui/core/drivable.ts'),
+        key: await import('/ui/core/key.ts'),
+        doors: await import('/ui/core/doors.ts'),
+      };
+      return true;
+    })()`);
+  });
+
+  after(async () => {
+    cdp?.close(); cdp = null;
+    if (chrome && chrome.exitCode === null) {
+      chrome.kill('SIGKILL');
+      await new Promise<void>((r) => chrome!.once('exit', () => r()));
+    }
+    chrome = null;
+    if (server) await new Promise<void>((r) => server!.close(() => r()));
+    server = null;
+    if (userDataDir) { rmSync(userDataDir, { recursive: true, force: true }); userDataDir = null; }
+  });
+
+  it('Edge 1: <imp-omnibox> 0ms focus, /th ranking + live chords + one-way badge, async no-jump + abort, single-layer Escape in <imp-dialog>, per-target drafts & drivable', async () => {
+    const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const { bindOmniboxHost, clearOmniboxPersistence, recordOmniboxFrecency } = window.__mods.omnibox;
+      const { createDispatcher } = window.__mods.dispatch;
+      const { enumerateDrivables } = window.__mods.drivable;
+      clearOmniboxPersistence();
+
+      const ac = new AbortController();
+      const disp = createDispatcher({ signal: ac.signal });
+      let ranTheme = 0, ranHidden = 0, ranReset = 0;
+      disp.registerCommand(null, {
+        id: 'view.toggle_theme', title: 'Toggle Theme', description: 'Switch scheme', category: 'View',
+        door: 'two-way', capabilities: ['ui.navigate'], run: () => { ranTheme++; return 'toggled'; },
+      }, ac.signal);
+      disp.registerCommand(null, {
+        id: 'view.toggle_threads', title: 'Toggle Threads', description: 'Show thread list', category: 'View',
+        door: 'two-way', capabilities: ['ui.navigate'], run: () => 'threads',
+      }, ac.signal);
+      disp.registerCommand(null, {
+        id: 'diag.gather', title: 'Gather Logs', description: 'Substring match only', category: 'Debug',
+        door: 'read', capabilities: ['ui.read'], run: () => 'logs',
+      }, ac.signal);
+      disp.registerCommand(null, {
+        id: 'session.reset_th', title: 'Threshold Reset', description: 'Irreversible reset', category: 'Safety',
+        door: 'one-way', capabilities: ['ui.navigate'],
+        confirm: () => ({ title: 'Reset threshold?', body: 'Cannot be undone.', confirmLabel: 'Reset', tone: 'danger' }),
+        run: () => { ranReset++; return 'reset'; },
+      }, ac.signal);
+      disp.registerCommand(null, {
+        id: 'internal.throat', title: 'Throat Hidden', description: 'Must not appear',
+        door: 'read', capabilities: ['ui.read'], expose: { omnibox: false }, run: () => { ranHidden++; return 'no'; },
+      }, ac.signal);
+
+      // Remapped live chordsFor + standard Mod+k Mod+k chord.
+      let remappedChord = 'Alt+Shift+t';
+      const fakeKeys = {
+        chordsFor: (id) => id === 'view.toggle_theme' ? [remappedChord] : id === 'omnibox.focus' ? ['Mod+Shift+p', 'Mod+k Mod+k'] : [],
+      };
+      bindOmniboxHost({ dispatcher: disp, keyEngine: fakeKeys, signal: ac.signal });
+      recordOmniboxFrecency('cmd:view.toggle_theme');
+      recordOmniboxFrecency('cmd:view.toggle_theme');
+
+      const omni = document.createElement('imp-omnibox');
+      stage.appendChild(omni);
+      const inp = omni.inputElement;
+      const rootPlaceholder = inp.placeholder;
+      const rootPillHidden = omni.querySelector('[data-part="target"]').hidden;
+
+      // 0ms synchronous focus on Mod+Shift+p (same tick, zero rAF).
+      document.body.focus();
+      const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+      const modInit = isMac ? { metaKey: true } : { ctrlKey: true };
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', shiftKey: true, bubbles: true, cancelable: true, ...modInit }));
+      const sameTickFocus = document.activeElement === inp;
+
+      // 0ms synchronous focus on Mod+k Mod+k in standard chord mode.
+      inp.blur();
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true, cancelable: true, ...modInit }));
+      const afterFirstK = document.activeElement === inp;
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true, cancelable: true, ...modInit }));
+      const afterSecondK = document.activeElement === inp;
+
+      // Async provider: assert AbortSignal cancel on superseded query AND cursor-stable no-jump.
+      const signals = [];
+      let resolveSlow = null;
+      omni.providers = [
+        {
+          id: 'async-search',
+          triggers: ['/', '>'],
+          query: ({ query, signal }) => {
+            signals.push({ query, signal });
+            return new Promise((r) => { resolveSlow = r; });
+          },
+        },
+        {
+          id: 'mentions',
+          triggers: ['@', '#'],
+          query: ({ trigger }) => trigger === '@'
+            ? [{ id: 'm-mira', label: 'mira', description: 'Collaborator' }]
+            : [{ id: 'h-spec', label: 'spec', description: 'Doc' }],
+        },
+      ];
+
+      const typeIn = (val) => { inp.value = val; inp.setSelectionRange(val.length, val.length); inp.dispatchEvent(new Event('input', { bubbles: true })); };
+      typeIn('/t');
+      typeIn('/th');
+      const firstAborted = signals[0]?.signal.aborted === true;
+      const secondLive = signals[1]?.signal.aborted === false;
+
+      const optionsBefore = Array.from(omni.querySelectorAll('[data-part="option"]')).map((el) => ({
+        id: el.dataset.itemId,
+        label: el.querySelector('.imp-omnibox-option-label')?.textContent,
+        chord: el.querySelector('imp-kbd')?.getAttribute('chord') ?? null,
+        oneWay: Boolean(el.querySelector('[data-part="one-way"]')),
+      }));
+      const popupTopLayer = omni.querySelector('[data-part="popup"]').matches(':popover-open');
+
+      // Arrow down to index #1, then resolve slow async provider with massive scoreBoost: active #1 MUST NOT JUMP!
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      const activeBeforeId = omni.querySelector('[data-part="option"][data-active]')?.dataset.itemId;
+      const activeDescBefore = inp.getAttribute('aria-activedescendant');
+      resolveSlow([
+        { id: 'async-top', label: 'th', description: 'Exact async match', scoreBoost: 9000 },
+        { id: 'async-two', label: 'Theme Async', description: 'Prefix async match', scoreBoost: 5000 },
+      ]);
+      await Promise.resolve();
+      await Promise.resolve();
+      const optionsAfter = Array.from(omni.querySelectorAll('[data-part="option"]')).map((el) => el.dataset.itemId);
+      const activeAfterId = omni.querySelector('[data-part="option"][data-active]')?.dataset.itemId;
+      const activeAfterIdx = optionsAfter.indexOf(activeAfterId);
+      const activeDescAfter = inp.getAttribute('aria-activedescendant');
+
+      // Live remapped chord updates immediately on next query.
+      remappedChord = 'Ctrl+Alt+m';
+      typeIn('/toggle theme');
+      const updatedChord = omni.querySelector('[data-part="option"] imp-kbd')?.getAttribute('chord');
+
+      // Press Enter to invoke Toggle Theme command.
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await Promise.resolve();
+
+      // @ mention inline insertion.
+      typeIn('hello @mi');
+      const mentionOpen = omni.popupOpen;
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await Promise.resolve();
+      const afterMention = omni.value;
+
+      // Per-target draft persistence across A -> B -> A AND across unmount/reload!
+      omni.value = '';
+      omni.target = { id: 'thread-a', label: 'Thread A', clearable: true };
+      const pillShown = !omni.querySelector('[data-part="target"]').hidden;
+      typeIn('unsent reply on A');
+      omni.target = { id: 'thread-b', label: 'Thread B', clearable: true };
+      const bInitial = omni.value;
+      typeIn('unsent reply on B');
+      omni.target = { id: 'thread-a', label: 'Thread A', clearable: true };
+      const aRestored = omni.value;
+      omni.target = { id: 'thread-b', label: 'Thread B', clearable: true };
+      const bRestored = omni.value;
+
+      // Simulate reload: remove element, mount a brand-new <imp-omnibox> with target A.
+      omni.remove();
+      const omni2 = document.createElement('imp-omnibox');
+      omni2.target = { id: 'thread-a', label: 'Thread A', clearable: true };
+      stage.appendChild(omni2);
+      const aAfterReload = omni2.value;
+
+      // Submit to target A clears A draft without touching B draft.
+      const submits = [];
+      omni2.addEventListener('imp-action', (e) => { if (e.detail.id === 'submit') submits.push(e.detail); });
+      omni2.inputElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      const aClearedAfterSend = omni2.value;
+      omni2.target = { id: 'thread-b', label: 'Thread B' };
+      const bUntouched = omni2.value;
+      // Clear target pill returns to root target.
+      omni2.querySelector('[data-part="target-clear"]').click();
+      const backAtRoot = omni2.target === null && omni2.querySelector('[data-part="target"]').hidden;
+
+      // Single-layer Escape inside an open <imp-dialog>: Escape #1 closes popup only (keeps draft & dialog open);
+      // Escape #2 clears draft (keeps dialog open); Escape #3 closes dialog!
+      omni2.remove();
+      const dlg = document.createElement('imp-dialog');
+      dlg.label = 'Nested dialog';
+      const inner = document.createElement('imp-omnibox');
+      inner.id = 'dlg-omni';
+      dlg.appendChild(inner);
+      stage.appendChild(dlg);
+      dlg.show();
+      inner.focus();
+      const di = inner.inputElement;
+      di.value = '/th'; di.setSelectionRange(3, 3); di.dispatchEvent(new Event('input', { bubbles: true }));
+      const esc0 = { dlg: dlg.open, pop: inner.popupOpen, val: inner.value };
+      di.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      const esc1 = { dlg: dlg.open, pop: inner.popupOpen, val: inner.value };
+      di.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      const esc2 = { dlg: dlg.open, pop: inner.popupOpen, val: inner.value };
+      di.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      const esc3 = { dlg: dlg.open };
+      dlg.remove();
+
+      // Modal mode + attachDrivable commands (set_value + undo, submit, run_command, clear).
+      const modal = document.createElement('imp-omnibox');
+      modal.id = 'modal-omni';
+      modal.mode = 'modal';
+      stage.appendChild(modal);
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', shiftKey: true, bubbles: true, cancelable: true, ...modInit }));
+      const modalOpened0ms = modal.hasAttribute('open') && document.activeElement === modal.inputElement;
+      const modalSubmits = [];
+      modal.addEventListener('imp-action', (e) => { if (e.detail.id === 'submit') modalSubmits.push(e.detail.value); });
+      const { defaultDispatcher } = window.__mods.dispatch;
+      const agentOpts = { target: modal, source: 'webmcp', manifest: { capabilities: ['ui.select', 'ui.navigate'] } };
+      const r1 = await defaultDispatcher.dispatch('omnibox.set_value', { value: 'agent hello' }, agentOpts);
+      const r2 = await defaultDispatcher.dispatch('omnibox.submit', {}, agentOpts);
+      const r3 = await defaultDispatcher.dispatch('omnibox.run_command', { id: 'view.toggle_theme' }, agentOpts);
+      await defaultDispatcher.dispatch('omnibox.set_value', { value: 'scratch' }, agentOpts);
+      const r4 = await defaultDispatcher.dispatch('omnibox.clear', {}, { ...agentOpts, source: 'keyboard' });
+      const clearedVal = modal.value;
+      await defaultDispatcher.undoStack.undo();
+      const undoneClear = modal.value;
+      const drvKind = enumerateDrivables().find((n) => n.kind === 'omnibox')?.kind;
+
+      modal.remove();
+      clearOmniboxPersistence();
+      ac.abort();
+      return {
+        rootPlaceholder, rootPillHidden, sameTickFocus, afterFirstK, afterSecondK,
+        firstAborted, secondLive, popupTopLayer, optionsBefore, optionsAfter,
+        activeBeforeId, activeAfterId, activeAfterIdx, activeDescBefore, activeDescAfter,
+        updatedChord, ranTheme, ranHidden, ranReset, mentionOpen, afterMention,
+        pillShown, bInitial, aRestored, bRestored, aAfterReload, submits, aClearedAfterSend, bUntouched, backAtRoot,
+        esc0, esc1, esc2, esc3, modalOpened0ms, modalSubmits,
+        drivableOk: [r1.ok, r2.ok, r3.ok, r4.ok], clearedVal, undoneClear, drvKind,
+      };
+    })()`);
+
+    assert.equal(res['rootPlaceholder'], 'Message · / commands · @ mention · # items · : jump');
+    assert.equal((res['rootPlaceholder'] as string).includes('>'), false, 'zero > terminal prompt in placeholder');
+    assert.equal(res['rootPillHidden'], true);
+    assert.equal(res['sameTickFocus'], true, 'Mod+Shift+p must focus in 0ms same tick');
+    assert.equal(res['afterFirstK'], false);
+    assert.equal(res['afterSecondK'], true, 'Mod+k Mod+k must focus in 0ms same tick');
+    assert.equal(res['firstAborted'], true, 'superseded query must abort prior AbortSignal');
+    assert.equal(res['secondLive'], true);
+    assert.equal(res['popupTopLayer'], true);
+
+    const beforeOpts = res['optionsBefore'] as { id: string; chord: string | null; oneWay: boolean }[];
+    const ids = beforeOpts.map((o) => o.id);
+    assert.equal(ids.includes('cmd:internal.throat'), false, 'expose.omnibox=false must be excluded');
+    // Word-boundary + frecency Toggle Theme & prefix Threshold Reset rank strictly above substring Gather Logs.
+    assert.ok(ids.indexOf('cmd:view.toggle_theme') < ids.indexOf('cmd:view.toggle_threads'));
+    assert.ok(ids.indexOf('cmd:view.toggle_threads') < ids.indexOf('cmd:diag.gather'));
+    assert.equal(beforeOpts.find((o) => o.id === 'cmd:view.toggle_theme')?.chord, 'Alt+Shift+t');
+    assert.equal(beforeOpts.find((o) => o.id === 'cmd:session.reset_th')?.oneWay, true);
+
+    // Async no-jump: index #1 stays identical, late items sit strictly at index >= 2!
+    assert.equal(res['activeAfterId'], res['activeBeforeId']);
+    assert.equal(res['activeAfterIdx'], 1);
+    assert.equal(res['activeDescAfter'], res['activeDescBefore']);
+    const afterIds = res['optionsAfter'] as string[];
+    assert.ok(afterIds.indexOf('async-top') >= 2 && afterIds.indexOf('async-two') >= 2);
+
+    assert.equal(res['updatedChord'], 'Ctrl+Alt+m');
+    assert.equal(res['ranTheme'], 2);
+    assert.equal(res['ranHidden'], 0);
+    assert.equal(res['mentionOpen'], true);
+    assert.equal(res['afterMention'], 'hello @mira ');
+    assert.equal(res['pillShown'], true);
+    assert.equal(res['bInitial'], '');
+    assert.equal(res['aRestored'], 'unsent reply on A');
+    assert.equal(res['bRestored'], 'unsent reply on B');
+    assert.equal(res['aAfterReload'], 'unsent reply on A');
+    assert.equal((res['submits'] as { value: string; itemKey: string }[]).length, 1);
+    assert.equal((res['submits'] as { value: string; itemKey: string }[])[0]?.itemKey, 'thread-a');
+    assert.equal(res['aClearedAfterSend'], '');
+    assert.equal(res['bUntouched'], 'unsent reply on B');
+    assert.equal(res['backAtRoot'], true);
+
+    assert.deepEqual(res['esc0'], { dlg: true, pop: true, val: '/th' });
+    assert.deepEqual(res['esc1'], { dlg: true, pop: false, val: '/th' });
+    assert.deepEqual(res['esc2'], { dlg: true, pop: false, val: '' });
+    assert.deepEqual(res['esc3'], { dlg: false });
+
+    assert.equal(res['modalOpened0ms'], true);
+    assert.deepEqual(res['modalSubmits'], ['agent hello']);
+    assert.deepEqual(res['drivableOk'], [true, true, true, true]);
+    assert.equal(res['clearedVal'], '');
+    assert.equal(res['undoneClear'], 'scratch');
+    assert.equal(res['drvKind'], 'omnibox');
+  });
+
+  it('Edge 2: IME composition safety, Shift+Enter auto-grow clamp & loading lock across <imp-omnibox> and <imp-composer>', async () => {
+    const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      window.__mods.omnibox.clearOmniboxPersistence();
+
+      const checkControl = (tag) => {
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'display:flex;flex-direction:column;gap:8px;inline-size:420px;';
+        const sib = Object.assign(document.createElement('div'), { textContent: 'Above sibling' });
+        sib.style.blockSize = '32px';
+        const el = document.createElement(tag);
+        wrap.append(sib, el);
+        stage.appendChild(wrap);
+        const ta = el.inputElement;
+        let submits = 0;
+        let failNext = false;
+        el.addEventListener('imp-action', (e) => {
+          if (e.detail.id === 'submit') { submits++; if (failNext) e.preventDefault(); }
+        });
+
+        ta.value = '日本語'; ta.dispatchEvent(new Event('input', { bubbles: true }));
+        // 1. isComposing: true Enter & Escape
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }));
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
+        // 2. keyCode: 229 Enter & Escape
+        const k229 = (key) => {
+          const ev = new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true });
+          Object.defineProperty(ev, 'keyCode', { value: 229 });
+          ta.dispatchEvent(ev);
+        };
+        k229('Enter'); k229('Escape');
+        // 3. compositionstart .. compositionend session
+        ta.dispatchEvent(new CompositionEvent('compositionstart'));
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        ta.dispatchEvent(new CompositionEvent('compositionend'));
+        const imeSubmits = submits;
+        const imePreserved = el.value === '日本語';
+
+        // Shift+Enter newline + auto-grow up to max height, then internal scroll with 0 sibling overlap.
+        const h1 = ta.getBoundingClientRect().height;
+        const shiftEv = new KeyboardEvent('keydown', { key: 'Enter', shiftKey: true, bubbles: true, cancelable: true });
+        ta.dispatchEvent(shiftEv);
+        const shiftAllowed = (!shiftEv.defaultPrevented || el.value.includes('\\n')) && submits === 0;
+        ta.value = Array.from({ length: 16 }, (_, i) => 'Line ' + (i + 1)).join('\\n');
+        ta.dispatchEvent(new Event('input', { bubbles: true }));
+        const hMax = ta.getBoundingClientRect().height;
+        const internalScroll = getComputedStyle(ta).overflowY === 'auto' && ta.scrollHeight > ta.clientHeight;
+        const noOverlap = el.getBoundingClientRect().top >= sib.getBoundingClientRect().bottom - 0.5;
+
+        // loading=true double-submit lock (repeat Enter + button click -> 0 submits).
+        el.loading = true;
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        (el.querySelector('[data-part="send"]') || el.querySelector('[data-part="submit"]')).click();
+        const loadingSubmits = submits;
+        const loadingPreserved = el.value.startsWith('Line 1');
+
+        // Failed submit (preventDefault) preserves input; clean submit sends once and clears.
+        el.loading = false;
+        failNext = true;
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        const failedPreserved = submits === 1 && el.value.startsWith('Line 1');
+        failNext = false;
+        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        const sentClean = submits === 2 && el.value === '';
+
+        const enterHint = ta.getAttribute('enterkeyhint');
+        wrap.remove();
+        window.__mods.omnibox.clearOmniboxPersistence();
+        return { imeSubmits, imePreserved, shiftAllowed, grew: hMax > h1 + 20, hMax, internalScroll, noOverlap, loadingSubmits, loadingPreserved, failedPreserved, sentClean, enterHint };
+      };
+
+      // Also verify Mod+Enter submit mode on <imp-composer>.
+      const mc = document.createElement('imp-composer');
+      mc.submitKey = 'mod-enter';
+      stage.appendChild(mc);
+      let modSent = 0;
+      mc.addEventListener('imp-action', (e) => { if (e.detail.id === 'submit') modSent++; });
+      mc.value = 'multi-line';
+      mc.inputElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      const bareNoSend = modSent === 0;
+      mc.inputElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+      const modDidSend = modSent === 1 && mc.value === '';
+      mc.remove();
+
+      return { omnibox: checkControl('imp-omnibox'), composer: checkControl('imp-composer'), bareNoSend, modDidSend };
+    })()`);
+
+    for (const key of ['omnibox', 'composer'] as const) {
+      const r = res[key] as Record<string, unknown>;
+      assert.equal(r['imeSubmits'], 0, `${key}: IME must fire 0 submits`);
+      assert.equal(r['imePreserved'], true, `${key}: IME must preserve text`);
+      assert.equal(r['shiftAllowed'], true, `${key}: Shift+Enter must allow newline`);
+      assert.equal(r['grew'], true, `${key}: must auto-grow`);
+      assert.equal(r['internalScroll'], true, `${key}: must clamp and scroll internally`);
+      assert.equal(r['noOverlap'], true, `${key}: must not overlap sibling chrome`);
+      assert.equal(r['loadingSubmits'], 0, `${key}: loading=true must block duplicate submits`);
+      assert.equal(r['loadingPreserved'], true);
+      assert.equal(r['failedPreserved'], true, `${key}: failed submit must preserve input`);
+      assert.equal(r['sentClean'], true);
+      assert.equal(r['enterHint'], 'send');
+    }
+    assert.equal(res['bareNoSend'], true);
+    assert.equal(res['modDidSend'], true);
+  });
+
+  it('Edge 2b: <imp-omnibox> placeholder shows real triggers on wide widths, truncates cleanly on narrow widths, and hides on first char / block markdown', async () => {
+    const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d');
+      const widths = [320, 390, 443, 851, 1440];
+      const byWidth = {};
+      for (const w of widths) {
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'inline-size:' + w + 'px;padding-inline:12px;box-sizing:border-box;';
+        const el = document.createElement('imp-omnibox');
+        wrap.appendChild(el);
+        stage.appendChild(wrap);
+        await raf2();
+        const bar = el.querySelector('[data-part="bar"]');
+        const inp = el.querySelector('[data-part="input"]');
+        const barH = bar.getBoundingClientRect().height;
+        const inpW = inp.getBoundingClientRect().width;
+        const ps = getComputedStyle(inp, '::before');
+        const is = getComputedStyle(inp);
+        ctx.font = is.fontWeight + ' ' + is.fontSize + ' ' + is.fontFamily;
+        const textW = ctx.measureText(inp.placeholder).width;
+        byWidth[w] = {
+          barH, inpW, textW, placeholder: inp.placeholder,
+          whiteSpace: ps.whiteSpace, overflow: ps.overflow, textOverflow: ps.textOverflow,
+          maxInlineSize: ps.maxInlineSize, inputWhiteSpace: is.whiteSpace,
+          emptyAttr: inp.hasAttribute('data-empty'),
+        };
+        wrap.remove();
+      }
+
+      const el = document.createElement('imp-omnibox');
+      stage.appendChild(el);
+      await raf2();
+      const inp = el.querySelector('[data-part="input"]');
+      const emptyBefore = inp.hasAttribute('data-empty');
+      el.value = 'a';
+      await raf2();
+      const emptyOnChar = inp.hasAttribute('data-empty');
+      el.value = '> quote';
+      await raf2();
+      const emptyOnQuote = inp.hasAttribute('data-empty');
+      el.value = '- item';
+      await raf2();
+      const emptyOnBullet = inp.hasAttribute('data-empty');
+      el.value = '\`\`\`js\\nconst x = 1;\\n\`\`\`';
+      await raf2();
+      const emptyOnCode = inp.hasAttribute('data-empty');
+      el.value = '';
+      await raf2();
+      const emptyRestored = inp.hasAttribute('data-empty');
+      el.remove();
+      return { byWidth, emptyBefore, emptyOnChar, emptyOnQuote, emptyOnBullet, emptyOnCode, emptyRestored };
+    })()`);
+
+    const byWidth = res['byWidth'] as Record<string, Record<string, unknown>>;
+    for (const w of [320, 390, 443, 851, 1440]) {
+      const m = byWidth[String(w)]!;
+      const ph = String(m['placeholder']);
+      assert.ok((m['barH'] as number) <= 52, `${w}px: resting omnibox height must stay <= 52px, got ${m['barH']}`);
+      assert.equal(m['whiteSpace'], 'nowrap', `${w}px: placeholder ::before must stay nowrap`);
+      assert.equal(m['overflow'], 'hidden', `${w}px: placeholder ::before must clip overflow`);
+      assert.equal(m['textOverflow'], 'ellipsis', `${w}px: placeholder ::before must ellipsis-truncate`);
+      assert.equal(m['inputWhiteSpace'], 'pre-wrap', `${w}px: typed editor content must keep pre-wrap`);
+      assert.equal(m['emptyAttr'], true, `${w}px: empty resting input must carry data-empty`);
+      for (const sym of ['/', '@', '#', ':']) assert.ok(ph.includes(sym), `${w}px: placeholder missing ${sym}`);
+      assert.equal(ph.includes('>'), false, `${w}px: zero > prompt in placeholder`);
+    }
+    assert.ok((byWidth['320']!['textW'] as number) > (byWidth['320']!['inpW'] as number), '320px narrow input must truncate placeholder cleanly');
+    assert.ok((byWidth['851']!['textW'] as number) <= (byWidth['851']!['inpW'] as number), `851px must fit full placeholder (textW=${byWidth['851']!['textW']} > inpW=${byWidth['851']!['inpW']})`);
+    assert.ok((byWidth['1440']!['textW'] as number) <= (byWidth['1440']!['inpW'] as number), '1440px must fit full placeholder');
+    assert.equal(res['emptyBefore'], true);
+    assert.equal(res['emptyOnChar'], false, 'placeholder must hide on first character');
+    assert.equal(res['emptyOnQuote'], false, 'placeholder must hide on blockquote markdown');
+    assert.equal(res['emptyOnBullet'], false, 'placeholder must hide on bullet markdown');
+    assert.equal(res['emptyOnCode'], false, 'placeholder must hide on fenced code markdown');
+    assert.equal(res['emptyRestored'], true, 'placeholder must reappear when cleared');
+  });
+
+  it('Edge 3: <imp-feed> 10k variable-height virtualization (< 80 DOM, p95 <= 16.6ms), 30-delta stream pin, 0px unpin append & <= 1px history prepend', async () => {
+    const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const raf = () => new Promise((r) => requestAnimationFrame(() => r()));
+      const heights = [44, 68, 96, 140, 192, 256, 58, 118];
+      const baseTs = Date.UTC(2026, 5, 1, 12, 0, 0);
+
+      const makeItem = (i) => ({
+        id: 'm-' + i,
+        h: heights[((i % heights.length) + heights.length) % heights.length],
+        author: i % 2 === 0 ? 'Mira' : 'Assistant',
+        ts: baseTs + i * 1000,
+        code: i % 7 === 0,
+        text: 'Message #' + i,
+      });
+
+      const feed = document.createElement('imp-feed');
+      feed.style.cssText = 'inline-size:680px;block-size:460px;';
+      feed.renderItem = (it) => {
+        if (it.markdown) {
+          const msg = document.createElement('imp-message');
+          msg.author = it.author; msg.timestamp = it.ts; msg.status = it.status ?? 'sent';
+          msg.body = it.markdown;
+          return msg;
+        }
+        const row = document.createElement('article');
+        row.style.cssText = 'box-sizing:border-box;block-size:' + it.h + 'px;padding:8px 12px;border-block-end:1px solid var(--imp-border);';
+        row.textContent = it.text;
+        return row;
+      };
+      let items = Array.from({ length: 10_000 }, (_, i) => makeItem(i));
+      items[9_998] = { ...items[9_998], markdown: 'Summary with code:\\n\\n\`\`\`ts\\nconst ok = 1;\\n\`\`\`' };
+      feed.unreadAfterKey = 'm-9997';
+      stage.appendChild(feed);
+      feed.items = items;
+      await raf();
+
+      const sc = feed.scrollerElement;
+      const log = feed.querySelector('[data-part="log"]');
+      const logRole = log.getAttribute('role'), logLive = log.getAttribute('aria-live');
+      const dividerPresent = Boolean(feed.querySelector('[data-part="unread-divider"]'));
+      const mountedBottom = feed.querySelectorAll('[data-part="item"]').length;
+      const hasLast = Boolean(feed.querySelector('[data-key="m-9999"]'));
+      const initDistBottom = Math.abs(sc.scrollHeight - sc.clientHeight - sc.scrollTop);
+
+      // Middle (#5,000) & top (#0) DOM count < 80.
+      feed.scrollToItem('m-5000', { align: 'start' });
+      await raf();
+      const mountedMid = feed.querySelectorAll('[data-part="item"]').length;
+      const hasMid = Boolean(feed.querySelector('[data-key="m-5000"]'));
+
+      feed.scrollToItem('m-0', { align: 'start' });
+      await raf();
+      const mountedTop = feed.querySelectorAll('[data-part="item"]').length;
+      const hasTop = Boolean(feed.querySelector('[data-key="m-0"]'));
+
+      // 30-step variable-height scroll p95 <= 16.6 ms.
+      const stepTimes = [];
+      const maxScroll = Math.max(1, sc.scrollHeight - sc.clientHeight);
+      for (let s = 1; s <= 30; s++) {
+        const target = Math.round((maxScroll * s) / 31);
+        const t0 = performance.now();
+        sc.scrollTop = target;
+        sc.dispatchEvent(new Event('scroll'));
+        void feed.mountedCount;
+        stepTimes.push(performance.now() - t0);
+      }
+      stepTimes.sort((a, b) => a - b);
+      const p95Ms = stepTimes[Math.min(stepTimes.length - 1, Math.floor(stepTimes.length * 0.95))];
+
+      // Streaming 30 token deltas while pinned keeps bottom flush (<= 2px).
+      feed.jumpToLatest();
+      feed.streaming = true;
+      const busyDuringStream = log.getAttribute('aria-busy');
+      let streamBody = 'Streaming line 0';
+      let maxStreamGap = 0;
+      for (let d = 1; d <= 30; d++) {
+        streamBody += (d % 3 === 0 ? '\\n\\nParagraph ' + d + ': ' : ' ') + 'token_' + d + '_steady';
+        feed.updateItem('m-9999', { ...items[9_999], status: 'streaming', markdown: streamBody });
+        const gap = Math.abs(sc.scrollHeight - sc.clientHeight - sc.scrollTop);
+        if (gap > maxStreamGap) maxStreamGap = gap;
+      }
+      feed.streaming = false;
+      const busyAfterStream = log.getAttribute('aria-busy');
+
+      // Scroll upward -> immediate unpin; 20 new messages cause 0px scroll jump & increment unread pill.
+      feed.scrollToItem('m-5000', { align: 'start' });
+      await raf();
+      const topBeforeAppend = sc.scrollTop;
+      const extra = Array.from({ length: 20 }, (_, k) => makeItem(10_000 + k));
+      items = [...feed.items, ...extra];
+      feed.items = items;
+      await raf();
+      const appendJumpPx = Math.abs(sc.scrollTop - topBeforeAppend);
+      const unreadAfterAppend = feed.unreadCount.value;
+      const jumpBtn = feed.querySelector('.imp-feed-jump');
+      const pillVisible = !jumpBtn.hidden && jumpBtn.textContent.includes('20');
+      jumpBtn.click();
+      await raf();
+      const afterJumpDist = Math.abs(sc.scrollHeight - sc.clientHeight - sc.scrollTop);
+      const afterJumpUnread = feed.unreadCount.value;
+      const afterJumpPinned = feed.pinned.value;
+
+      // Spacer-first onLoadOlder: prepend 50 variable-height older messages at TOP (#0) AND near TAIL (#9,990) with <= 1px drift!
+      let oldest = 0;
+      feed.onLoadOlder = async () => {
+        await Promise.resolve();
+        const batch = Array.from({ length: 50 }, (_, k) => makeItem(oldest - 50 + k));
+        oldest -= 50;
+        feed.items = [...batch, ...feed.items];
+      };
+      feed.scrollToItem('m-0', { align: 'start' });
+      await raf();
+      const scTop0 = sc.getBoundingClientRect().top;
+      const beforeTopRel = feed.querySelector('[data-key="m-0"]').getBoundingClientRect().top - scTop0;
+      await feed.loadOlder();
+      await raf();
+      const afterTopRel = feed.querySelector('[data-key="m-0"]').getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      const prependTopDriftPx = Math.abs(afterTopRel - beforeTopRel);
+
+      // Near-tail prepend check too!
+      feed.scrollToItem('m-10010', { align: 'start' });
+      await raf();
+      const beforeTailRel = feed.querySelector('[data-key="m-10010"]').getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      await feed.loadOlder();
+      await raf();
+      const afterTailRel = feed.querySelector('[data-key="m-10010"]').getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      const prependTailDriftPx = Math.abs(afterTailRel - beforeTailRel);
+
+      // j/k keyboard roving + attachDrivable feed.scroll_to / jump_latest.
+      feed.scrollToItem('m-100', { align: 'start', focus: true });
+      feed.dispatchEvent(new KeyboardEvent('keydown', { key: 'j', bubbles: true, cancelable: true }));
+      const afterJKey = document.activeElement?.getAttribute('data-key');
+      feed.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true, cancelable: true }));
+      const afterKKey = document.activeElement?.getAttribute('data-key');
+
+      const { defaultDispatcher } = window.__mods.dispatch;
+      const dr = await defaultDispatcher.dispatch(
+        'feed.scroll_to', { itemKey: 'm-250', align: 'start', focus: true },
+        { target: feed, source: 'webmcp', manifest: { capabilities: ['ui.navigate'] } },
+      );
+      const drvFocused = document.activeElement?.getAttribute('data-key');
+
+      feed.remove();
+      return {
+        logRole, logLive, dividerPresent, mountedBottom, mountedMid, mountedTop,
+        hasLast, hasMid, hasTop, initDistBottom, p95Ms,
+        busyDuringStream, busyAfterStream, maxStreamGap,
+        appendJumpPx, unreadAfterAppend, pillVisible, afterJumpDist, afterJumpUnread, afterJumpPinned,
+        prependTopDriftPx, prependTailDriftPx, totalAfterPrepends: items.length + 100,
+        afterJKey, afterKKey, drOk: dr.ok, drvFocused,
+      };
+    })()`);
+
+    assert.equal(res['logRole'], 'log');
+    assert.equal(res['logLive'], 'polite');
+    assert.equal(res['dividerPresent'], true);
+    assert.ok((res['mountedBottom'] as number) < 80, `bottom mounted ${res['mountedBottom']} >= 80`);
+    assert.ok((res['mountedMid'] as number) < 80, `mid mounted ${res['mountedMid']} >= 80`);
+    assert.ok((res['mountedTop'] as number) < 80, `top mounted ${res['mountedTop']} >= 80`);
+    assert.equal(res['hasLast'], true);
+    assert.equal(res['hasMid'], true);
+    assert.equal(res['hasTop'], true);
+    assert.ok((res['initDistBottom'] as number) <= 2, `initDistBottom=${res['initDistBottom']}`);
+    assert.ok((res['p95Ms'] as number) <= 16.6, `30-step scroll p95 ${res['p95Ms']}ms > 16.6ms`);
+    assert.equal(res['busyDuringStream'], 'true');
+    assert.equal(res['busyAfterStream'], 'false');
+    assert.ok((res['maxStreamGap'] as number) <= 2, `maxStreamGap=${res['maxStreamGap']}px > 2px`);
+    assert.equal(res['appendJumpPx'], 0, `expected 0px scroll jump while unpinned, got ${res['appendJumpPx']}`);
+    assert.equal(res['unreadAfterAppend'], 20);
+    assert.equal(res['pillVisible'], true);
+    assert.ok((res['afterJumpDist'] as number) <= 2);
+    assert.equal(res['afterJumpUnread'], 0);
+    assert.equal(res['afterJumpPinned'], true);
+    assert.ok((res['prependTopDriftPx'] as number) <= 1, `top prepend drift ${res['prependTopDriftPx']}px > 1px`);
+    assert.ok((res['prependTailDriftPx'] as number) <= 1, `tail prepend drift ${res['prependTailDriftPx']}px > 1px`);
+    assert.equal(res['afterJKey'], 'm-101');
+    assert.equal(res['afterKKey'], 'm-100');
+    assert.equal(res['drOk'], true);
+    assert.equal(res['drvFocused'], 'm-250');
+  });
+
+  it('Edge 4: <imp-message> 0px hover/focus shift, 0-reparent slots, failed/tainted/XSS safety & <imp-composer> attachments/focus-handoff/E_STALE_TARGET', async () => {
+    const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const humanPane = document.createElement('div');
+      humanPane.dataset.paneId = 'human-pane';
+      stage.appendChild(humanPane);
+      window.__xss = 0;
+      window.__mods.omnibox.clearOmniboxPersistence();
+
+      const msg = document.createElement('imp-message');
+      msg.author = 'Mira Chen';
+      msg.timestamp = Date.UTC(2026, 5, 1, 16, 24, 0);
+      msg.replyCount = 4;
+      msg.body = 'Hello **world** <script>window.__xss++<\\/script> [bad](javascript:window.__xss++) ![x](x" onerror="window.__xss++)';
+      const actBtn = Object.assign(document.createElement('button'), { type: 'button', textContent: 'Copy' });
+      actBtn.dataset.slot = 'actions';
+      const attEl = Object.assign(document.createElement('span'), { textContent: 'report.pdf' });
+      attEl.dataset.slot = 'attachments';
+      msg.append(actBtn, attEl);
+      const below = Object.assign(document.createElement('div'), { textContent: 'Neighbor message' });
+      humanPane.append(msg, below);
+
+      // 0-reparent: slotted children remain direct children of <imp-message> (or verify exact height stability on focus/hover).
+      const directSlotted = actBtn.parentElement === msg && attEl.parentElement === msg;
+      const hRest = msg.getBoundingClientRect().height;
+      const nRest = below.getBoundingClientRect().top;
+      actBtn.focus();
+      const hFocus = msg.getBoundingClientRect().height;
+      const nFocus = below.getBoundingClientRect().top;
+      const barVisibleOnFocus = Number(getComputedStyle(actBtn).opacity) > 0.9;
+      actBtn.blur();
+
+      const timeEl = msg.querySelector('time');
+      const hasIso = timeEl?.getAttribute('datetime') === '2026-06-01T16:24:00.000Z';
+      const tabularTime = getComputedStyle(timeEl).fontVariantNumeric.includes('tabular-nums');
+      const hasAvatar = Boolean(msg.querySelector('imp-avatar'));
+      const noScript = msg.querySelectorAll('script').length === 0;
+      const noJsHref = !Array.from(msg.querySelectorAll('a')).some((a) => (a.getAttribute('href') || '').startsWith('javascript:'));
+
+      // Failed + tainted + pending + reply & retry actions.
+      const actions = [];
+      msg.addEventListener('imp-action', (e) => actions.push(e.detail.id));
+      msg.querySelector('[data-part="reply"]').click();
+      msg.status = 'failed';
+      msg.tainted = true;
+      msg.pending = true;
+      const failedBadge = msg.querySelector('[data-part="failed-badge"]')?.textContent ?? '';
+      const failedIcon = Boolean(msg.querySelector('[data-part="failed-badge"] imp-icon svg'));
+      const pendingBadge = msg.querySelector('[data-part="pending-badge"]')?.textContent ?? '';
+      const taintedBadge = msg.querySelector('[data-part="tainted-badge"]')?.textContent ?? '';
+      const taintedIcon = Boolean(msg.querySelector('[data-part="tainted-badge"] imp-icon svg'));
+      const retryBtn = msg.querySelector('[data-part="retry"]');
+      const retryVisible = Boolean(retryBtn && !retryBtn.hidden);
+      retryBtn.click();
+
+      // <imp-composer>: @ and / combobox, paste + drop attachments with maxBytes/accept, focus handoff, E_STALE_TARGET.
+      const comp = document.createElement('imp-composer');
+      comp.accept = 'image/*,.txt';
+      comp.maxBytes = 1024;
+      comp.mentions = [
+        { id: 'mira', label: 'mira', description: 'Lead', trigger: '@' },
+        { id: 'note', label: 'note', description: 'Template', trigger: '/', insertText: '/note' },
+      ];
+      humanPane.appendChild(comp);
+      const rejects = [];
+      comp.addEventListener('imp-action', (e) => { if (e.detail.id === 'attachment-reject') rejects.push(e.detail.reason); });
+
+      // @ combobox in composer
+      const cta = comp.inputElement;
+      cta.focus();
+      cta.value = 'cc @mi'; cta.setSelectionRange(6, 6); cta.dispatchEvent(new Event('input', { bubbles: true }));
+      const compPopOpen = comp.querySelector('[data-part="popup"]').matches(':popover-open');
+      cta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      const compMentionVal = comp.value;
+
+      // Clipboard paste: 1 valid png, 1 oversized png (>1024B), 1 disallowed .exe
+      const makePaste = (files) => {
+        const dt = new DataTransfer();
+        for (const f of files) dt.items.add(f);
+        const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true });
+        Object.defineProperty(ev, 'clipboardData', { value: dt });
+        cta.dispatchEvent(ev);
+      };
+      makePaste([
+        new File([new Uint8Array(200)], 'shot.png', { type: 'image/png' }),
+        new File([new Uint8Array(2048)], 'huge.png', { type: 'image/png' }),
+        new File([new Uint8Array(50)], 'bad.exe', { type: 'application/x-msdownload' }),
+      ]);
+      const noticeText = comp.querySelector('[data-part="notice"]').textContent;
+
+      // Drag-and-drop: 1 valid .txt
+      const dtDrop = new DataTransfer();
+      dtDrop.items.add(new File(['hello world'], 'notes.txt', { type: 'text/plain' }));
+      const dropEv = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dtDrop });
+      comp.querySelector('[data-part="box"]').dispatchEvent(dropEv);
+      const chipCount = comp.attachments.length;
+
+      // Remove first chip -> focus moves to remaining adjacent chip remove button; remove last chip -> focus returns to textarea!
+      const rmBtns = comp.querySelectorAll('button[data-part="chip-remove"]');
+      rmBtns[0].click();
+      const focusOnAdjacentChip = document.activeElement?.getAttribute('data-part') === 'chip-remove';
+      comp.querySelector('button[data-part="chip-remove"]').click();
+      const focusBackOnTextarea = document.activeElement === cta && comp.attachments.length === 0;
+
+      // Scope composer in its own pane so prior clicks on stage don't trigger human-active deferral.
+      const agentPane = document.createElement('div');
+      agentPane.dataset.paneId = 'composer-agent-pane';
+      const agentComp = document.createElement('imp-composer');
+      agentComp.id = 'agent-comp';
+      agentPane.appendChild(agentComp);
+      stage.appendChild(agentPane);
+      const { enumerateDrivables, actOnDrivable } = window.__mods.drivable;
+      const caller = { source: 'webmcp', manifest: { capabilities: ['ui.select', 'ui.read'] } };
+      const snap1 = enumerateDrivables({ paneId: 'composer-agent-pane' }).find((n) => n.kind === 'composer');
+      agentComp.value = 'mutated since snapshot';
+      const staleRes = await actOnDrivable(
+        { ref: snap1.ref, command: 'composer.set_value', args: { value: 'clobber' }, expectEpoch: snap1.stateEpoch }, caller,
+      );
+      const snap2 = enumerateDrivables({ paneId: 'composer-agent-pane' }).find((n) => n.kind === 'composer');
+      const freshRes = await actOnDrivable(
+        { ref: snap2.ref, command: 'composer.set_value', args: { value: 'fresh update' }, expectEpoch: snap2.stateEpoch }, caller,
+      );
+
+      return {
+        xss: window.__xss, directSlotted,
+        focusHeightShift: Math.abs(hFocus - hRest), neighborShift: Math.abs(nFocus - nRest), barVisibleOnFocus,
+        hasIso, tabularTime, hasAvatar, noScript, noJsHref,
+        failedBadge, failedIcon, taintedBadge, taintedIcon, retryVisible, actions,
+        compPopOpen, compMentionVal, rejects, hasNotice: noticeText.length > 0, chipCount,
+        focusOnAdjacentChip, focusBackOnTextarea,
+        staleOk: staleRes.ok, staleCode: staleRes.code, freshOk: freshRes.ok, freshCode: freshRes.code, freshVal: agentComp.value,
+      };
+    })()`);
+
+    // Real pointer hover check via CDP Input.dispatchMouseEvent!
+    const hoverShift = await (async () => {
+      const before = await cdp!.eval<{ x: number; y: number; h: number; n: number }>(`(() => {
+        const m = document.querySelector('imp-message'), r = m.getBoundingClientRect();
+        return { x: Math.round(r.left + 40), y: Math.round(r.top + 16), h: r.height, n: m.nextElementSibling.getBoundingClientRect().top };
+      })()`);
+      await cdp!.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: before.x, y: before.y });
+      const after = await cdp!.eval<{ h: number; n: number }>(`(() => {
+        const m = document.querySelector('imp-message');
+        return { h: m.getBoundingClientRect().height, n: m.nextElementSibling.getBoundingClientRect().top };
+      })()`);
+      await cdp!.eval(`document.getElementById('stage').replaceChildren()`);
+      return { dh: Math.abs(after.h - before.h), dn: Math.abs(after.n - before.n) };
+    })();
+
+    assert.equal(res['xss'], 0);
+    assert.equal(res['directSlotted'], true);
+    assert.ok((res['focusHeightShift'] as number) < 0.5, `focus shift ${res['focusHeightShift']}px`);
+    assert.ok((res['neighborShift'] as number) < 0.5, `neighbor shift ${res['neighborShift']}px`);
+    assert.ok(hoverShift.dh < 0.5 && hoverShift.dn < 0.5, `hover shift dh=${hoverShift.dh}, dn=${hoverShift.dn}`);
+    assert.equal(res['barVisibleOnFocus'], true);
+    assert.equal(res['hasIso'], true);
+    assert.equal(res['tabularTime'], true);
+    assert.equal(res['hasAvatar'], true);
+    assert.equal(res['noScript'], true);
+    assert.equal(res['noJsHref'], true);
+    assert.match(String(res['failedBadge']), /Failed/i);
+    assert.equal(res['failedIcon'], true);
+    assert.match(String(res['taintedBadge']), /Tainted|Untrusted/i);
+    assert.equal(res['taintedIcon'], true);
+    assert.equal(res['retryVisible'], true);
+    assert.deepEqual(res['actions'], ['reply', 'retry']);
+    assert.equal(res['compPopOpen'], true);
+    assert.equal(res['compMentionVal'], 'cc @mira ');
+    assert.deepEqual(res['rejects'], ['size', 'type']);
+    assert.equal(res['hasNotice'], true);
+    assert.equal(res['chipCount'], 2);
+    assert.equal(res['focusOnAdjacentChip'], true);
+    assert.equal(res['focusBackOnTextarea'], true);
+    assert.equal(res['staleOk'], false);
+    assert.equal(res['staleCode'], 'E_STALE_TARGET');
+    assert.equal(res['freshOk'], true, `freshRes code=${res['freshCode']}`);
+    assert.equal(res['freshVal'], 'fresh update');
+  });
+
+  it('Edge 5: 3-theme x light/dark WCAG AA/AAA, AXTree, RTL, forced-colors, reduced-motion, coarse >= 44px, fixtures & 30x zero-leak teardown', async () => {
+    // Mount representative live instances of all 4 components (including open popup, unread pill, failed+tainted+reply, composer chip+notice).
+    await cdp!.eval(`(() => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      window.__mods.omnibox.clearOmniboxPersistence();
+      const omni = document.createElement('imp-omnibox');
+      omni.id = 'a11y-omni';
+      omni.target = { id: 't1', label: 'Replying to Mira', clearable: true };
+      omni.providers = [{ id: 'p', query: () => [
+        { id: 'c1', label: 'Toggle Theme', description: 'Switch light and dark', chords: ['Mod+k t'] },
+        { id: 'c2', label: 'Reset State', description: 'Needs confirm', door: 'one-way' },
+      ] }];
+      const feed = document.createElement('imp-feed');
+      feed.style.cssText = 'inline-size:640px;block-size:240px;';
+      feed.items = Array.from({ length: 30 }, (_, i) => ({
+        id: 'f-' + i, author: 'Mira', timestamp: Date.UTC(2026, 5, 1, 12, i), body: 'Feed message #' + i,
+      }));
+      feed.unreadAfterKey = 'f-28';
+      const msg = document.createElement('imp-message');
+      msg.author = 'Assistant'; msg.timestamp = Date.UTC(2026, 5, 1, 13, 0);
+      msg.status = 'failed'; msg.tainted = true; msg.replyCount = 2; msg.body = 'Status check complete.';
+      const comp = document.createElement('imp-composer');
+      comp.id = 'a11y-comp';
+      comp.target = { id: 'r1', label: 'Thread #1', clearable: true };
+      comp.maxBytes = 10;
+      comp.attachments = [{ id: 'a1', name: 'spec.md', size: 1280, type: 'text/markdown' }];
+      comp.value = 'Ready to ship';
+      stage.append(feed, msg, omni, comp);
+      comp.addFiles([new File(['0123456789abcdef'], 'big.txt', { type: 'text/plain' })]);
+      // Trigger unread pill on feed
+      feed.scrollToItem('f-5', { align: 'start' });
+      feed.items = [...feed.items, { id: 'f-30', author: 'Mira', timestamp: Date.UTC(2026, 5, 1, 12, 30), body: 'Newest' }];
+      // Open omnibox popup
+      omni.inputElement.value = '/'; omni.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+
+    // Verify Accessibility.getFullAXTree exposes combobox, listbox, option, log, article!
+    const axRes = await cdp!.send('Accessibility.getFullAXTree');
+    const axRoles = new Set(((axRes['nodes'] as { role?: { value?: string } }[]) ?? []).map((n) => n.role?.value));
+    for (const role of ['combobox', 'listbox', 'option', 'log', 'article', 'button']) {
+      assert.ok(axRoles.has(role), `AXTree missing role="${role}"`);
+    }
+
+    // Real 3 themes x 2 schemes x AA & AAA (12 cells) computed contrast check!
+    const bgs = new Set<string>();
+    for (const theme of ['default', 'warm-paper', 'terminal'] as const) {
+      for (const scheme of ['light', 'dark'] as const) {
+        await cdp!.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }] });
+        for (const contrast of ['normal', 'more'] as const) {
+          const cell = await cdp!.eval<{ bg: string; failures: string[] }>(`(() => {
+            const root = document.documentElement;
+            root.dataset.theme = '${theme}';
+            root.style.colorScheme = '${scheme}';
+            if ('${contrast}' === 'more') root.dataset.contrast = 'more'; else delete root.dataset.contrast;
+            for (const a of document.getAnimations()) try { a.finish(); } catch { /* infinite */ }
+
+            const cvs = document.createElement('canvas'); cvs.width = cvs.height = 1;
+            const ctx = cvs.getContext('2d', { willReadFrequently: true });
+            const parse = (c) => {
+              if (!c || c === 'transparent') return [0, 0, 0, 0];
+              ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1);
+              const d = ctx.getImageData(0, 0, 1, 1).data;
+              return [d[0], d[1], d[2], d[3] / 255];
+            };
+            const blend = (fg, bg) => {
+              const a = fg[3] + bg[3] * (1 - fg[3]);
+              if (a <= 0) return [0, 0, 0, 0];
+              return [
+                (fg[0] * fg[3] + bg[0] * bg[3] * (1 - fg[3])) / a,
+                (fg[1] * fg[3] + bg[1] * bg[3] * (1 - fg[3])) / a,
+                (fg[2] * fg[3] + bg[2] * bg[3] * (1 - fg[3])) / a,
+                a,
+              ];
+            };
+            const effBg = (el) => {
+              const chain = [];
+              for (let n = el; n && n.nodeType === 1; n = n.parentElement) chain.push(parse(getComputedStyle(n).backgroundColor));
+              chain.push(parse(getComputedStyle(document.body).backgroundColor));
+              let acc = [0, 0, 0, 1];
+              for (let i = chain.length - 1; i >= 0; i--) acc = blend(chain[i], acc);
+              return acc;
+            };
+            const lum = (rgb) => {
+              const ch = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4; };
+              return 0.2126 * ch(rgb[0]) + 0.7152 * ch(rgb[1]) + 0.0722 * ch(rgb[2]);
+            };
+            const ratio = (a, b) => { const l1 = lum(a), l2 = lum(b); return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05); };
+
+            const minText = '${contrast}' === 'more' ? 7.0 : 4.5;
+            const textSelectors = [
+              ['omnibox-input', 'imp-omnibox [data-part="input"]'],
+              ['omnibox-target', 'imp-omnibox [data-part="target-label"]'],
+              ['omnibox-opt-active', 'imp-omnibox [data-part="option"][data-active] .imp-omnibox-option-label'],
+              ['omnibox-opt-desc', 'imp-omnibox [data-part="option"][data-active] .imp-omnibox-option-desc'],
+              ['omnibox-opt-idle', 'imp-omnibox [data-part="option"]:not([data-active]) .imp-omnibox-option-label'],
+              ['feed-jump', 'imp-feed .imp-feed-jump'],
+              ['msg-author', 'imp-message [data-part="author"]'],
+              ['msg-time', 'imp-message [data-part="time"]'],
+              ['msg-reply', 'imp-message [data-part="reply"]'],
+              ['msg-retry', 'imp-message [data-part="retry"]'],
+              ['comp-input', 'imp-composer [data-part="input"]'],
+              ['comp-chip-name', 'imp-composer .imp-composer-chip-name'],
+              ['comp-chip-size', 'imp-composer .imp-composer-chip-size'],
+              ['comp-notice', 'imp-composer [data-part="notice"]'],
+            ];
+            const failures = [];
+            for (const [name, sel] of textSelectors) {
+              const el = document.querySelector(sel);
+              if (!el) { failures.push(name + ':missing'); continue; }
+              const bg = effBg(el), fg = blend(parse(getComputedStyle(el).color), bg);
+              const r = ratio(fg, bg);
+              if (r + 0.02 < minText) failures.push(name + ':' + r.toFixed(2) + '<' + minText);
+            }
+            // Non-text UI border & focus-ring contrast >= 3:1
+            const bar = document.querySelector('imp-omnibox [data-part="bar"]');
+            const barR = ratio(parse(getComputedStyle(bar).borderTopColor), effBg(bar.parentElement));
+            if (barR + 0.02 < 3.0) failures.push('omnibox-border:' + barR.toFixed(2));
+            const sendBtn = document.querySelector('imp-composer [data-part="submit"]');
+            const sendR = ratio(parse(getComputedStyle(sendBtn).color), effBg(sendBtn));
+            if (sendR + 0.02 < 4.5) failures.push('composer-send-fg:' + sendR.toFixed(2) + '(ready=' + sendBtn.hasAttribute('data-ready') + ',fg=' + getComputedStyle(sendBtn).color + ',bg=' + getComputedStyle(sendBtn).backgroundColor + ')');
+            const probe = document.createElement('span');
+            probe.style.cssText = 'color:var(--imp-focus-ring);position:fixed;';
+            document.body.appendChild(probe);
+            const ringCol = parse(getComputedStyle(probe).color);
+            probe.remove();
+            const pageBg = effBg(document.body);
+            const ringR = ratio(ringCol, pageBg);
+            if (ringR + 0.02 < 3.0) failures.push('focus-ring:' + ringR.toFixed(2));
+
+            return { bg: pageBg.slice(0, 3).map((x) => Math.round(x)).join(','), failures };
+          })()`);
+          if (contrast === 'normal') bgs.add(cell.bg);
+          assert.deepEqual(cell.failures, [], `${theme}/${scheme}/${contrast}: ${cell.failures.join(', ')}`);
+        }
+      }
+    }
+    assert.equal(bgs.size, 6, `expected 6 distinct real theme x scheme --imp-bg values, got ${bgs.size}: ${[...bgs].join(' | ')}`);
+
+    // RTL flip + reduced-motion (media & data-motion=reduce) + forced-colors: active + coarse >= 44x44px at 390px mobile!
+    await cdp!.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+    const rmMedia = await cdp!.eval<{ noAnim: boolean; noTrans: boolean }>(`(() => {
+      document.documentElement.dataset.theme = 'default';
+      delete document.documentElement.dataset.contrast;
+      const m = document.querySelector('imp-message'); m.status = 'streaming';
+      const dot = m.querySelector('[data-part="stream-dot"]');
+      const pop = document.querySelector('imp-omnibox [data-part="popup"]');
+      return {
+        noAnim: !dot || getComputedStyle(dot).animationName === 'none' || getComputedStyle(dot).animationDuration === '0s',
+        noTrans: getComputedStyle(pop).transitionDuration === '0s',
+      };
+    })()`);
+    assert.equal(rmMedia.noAnim, true);
+    assert.equal(rmMedia.noTrans, true);
+
+    await cdp!.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
+    const fcOk = await cdp!.eval<boolean>(`(() => {
+      const bar = document.querySelector('imp-omnibox [data-part="bar"]');
+      return getComputedStyle(bar).borderTopStyle === 'solid' && parseFloat(getComputedStyle(bar).borderTopWidth) >= 1;
+    })()`);
+    assert.equal(fcOk, true);
+
+    await cdp!.send('Emulation.setEmulatedMedia', { features: [] });
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    const mobileRes = await cdp!.eval<{ small: string[]; rtlOk: boolean; dataReduceOk: boolean }>(`(() => {
+      const root = document.documentElement;
+      root.dataset.motion = 'reduce';
+      const dataReduceOk = getComputedStyle(document.querySelector('imp-composer [data-part="submit"]')).transitionDuration === '0s';
+      const msg = document.querySelector('#stage > imp-message'); msg.status = 'failed';
+      const targets = [
+        ['omni-send', 'imp-omnibox [data-part="send"]'],
+        ['omni-clear', 'imp-omnibox [data-part="target-clear"]'],
+        ['feed-jump', 'imp-feed .imp-feed-jump'],
+        ['msg-reply', '#stage > imp-message [data-part="reply"]'],
+        ['msg-retry', '#stage > imp-message [data-part="retry"]'],
+        ['comp-attach', 'imp-composer [data-part="attach"]'],
+        ['comp-send', 'imp-composer [data-part="submit"]'],
+        ['comp-chip-rm', 'imp-composer [data-part="chip-remove"]'],
+      ];
+      const small = [];
+      for (const [name, sel] of targets) {
+        const r = document.querySelector(sel).getBoundingClientRect();
+        if (r.width + 0.1 < 44 || r.height + 0.1 < 44) small.push(name + ':' + r.width.toFixed(1) + 'x' + r.height.toFixed(1));
+      }
+      root.dir = 'rtl';
+      const bar = document.querySelector('imp-omnibox [data-part="bar"]').getBoundingClientRect();
+      const send = document.querySelector('imp-omnibox [data-part="send"]').getBoundingClientRect();
+      const rtlOk = send.left - bar.left < bar.right - send.right;
+      root.dir = 'ltr';
+      delete root.dataset.motion;
+      return { small, rtlOk, dataReduceOk };
+    })()`);
+    assert.deepEqual(mobileRes.small, [], `coarse targets < 44x44px: ${mobileRes.small.join(', ')}`);
+    assert.equal(mobileRes.rtlOk, true, 'RTL must mirror omnibox inline start/end');
+    assert.equal(mobileRes.dataReduceOk, true);
+
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp!.send('Emulation.setEmulatedMedia', { features: [] });
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+
+    // All 4 dev gallery fixtures render cleanly + 30x mount/unmount with 0 leaks!
+    const leakRes = await cdp!.eval<{ fixtureCount: number; shadowCount: number; delta: Record<string, number> }>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      window.__mods.omnibox.clearOmniboxPersistence();
+      const fixtures = await Promise.all([
+        import('/ui/gallery/fixtures/omnibox.fixture.ts'),
+        import('/ui/gallery/fixtures/feed.fixture.ts'),
+        import('/ui/gallery/fixtures/message.fixture.ts'),
+        import('/ui/gallery/fixtures/composer.fixture.ts'),
+      ]);
+      let fixtureCount = 0, shadowCount = 0;
+      for (const mod of fixtures) {
+        for (const sc of mod.default.scenarios) {
+          const el = sc.render(stage);
+          fixtureCount++;
+          for (const n of [el, ...el.querySelectorAll('*')]) if (n.shadowRoot) shadowCount++;
+          stage.replaceChildren();
+        }
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      const base = window.__leakSnapshot();
+      for (let i = 0; i < 30; i++) {
+        const omni = document.createElement('imp-omnibox');
+        omni.providers = [{ id: 'p', query: () => [{ id: 'x', label: 'Run' }] }];
+        const feed = document.createElement('imp-feed');
+        feed.style.blockSize = '160px';
+        feed.items = [{ id: '1', author: 'A', timestamp: 1_700_000_000_000, body: 'Hi' }];
+        const msg = document.createElement('imp-message');
+        msg.author = 'B'; msg.timestamp = 1_700_000_000_000; msg.status = 'failed'; msg.tainted = true; msg.replyCount = 1; msg.body = '**ok**';
+        const comp = document.createElement('imp-composer');
+        comp.mentions = [{ id: 'm', label: 'mira', trigger: '@' }];
+        stage.append(omni, feed, msg, comp);
+        omni.inputElement.value = '/r'; omni.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
+        comp.inputElement.value = '@m'; comp.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
+        stage.replaceChildren();
+      }
+      await new Promise((r) => setTimeout(r, 20));
+      window.__mods.omnibox.clearOmniboxPersistence();
+      const end = window.__leakSnapshot();
+      return {
+        fixtureCount, shadowCount,
+        delta: {
+          listeners: end.listeners - base.listeners,
+          roTargets: end.roTargets - base.roTargets,
+          rafs: end.rafs - base.rafs,
+          timers: end.timers - base.timers,
+        },
+      };
+    })()`);
+
+    assert.ok(leakRes.fixtureCount >= 10);
+    assert.equal(leakRes.shadowCount, 0);
+    assert.deepEqual(leakRes.delta, { listeners: 0, roTargets: 0, rafs: 0, timers: 0 });
+  });
+
+  it('R1 regressions: modal non-inert popup click+AX, run_command safety/args/frecency, reconnect, composer /sum, feed interior keys/resize & pre-upgrade drafts', async () => {
+    // 1. P1.1: Modal <imp-omnibox> popup is NOT inert, exposes listbox/option in AXTree, and fires real pointer clicks.
+    const modalSetup = await cdp.eval<{
+      inert: boolean; popupOpen: boolean; cx: number; cy: number;
+    }>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const { createDispatcher } = window.__mods.dispatch;
+      const { bindOmniboxHost, clearOmniboxPersistence } = window.__mods.omnibox;
+      clearOmniboxPersistence();
+      const disp = createDispatcher();
+      const mac = new AbortController();
+      window.__r1ModalHits = 0;
+      disp.registerCommand(null, {
+        id: 'view.theme_modal', title: 'Toggle Theme', description: 'Flip light and dark',
+        door: 'two-way', capabilities: ['ui.select'],
+        run: () => { window.__r1ModalHits++; return 'ok'; },
+      }, mac.signal);
+      window.__r1ModalUnbind = () => { mac.abort(); unbindM(); };
+      const unbindM = bindOmniboxHost({ dispatcher: disp });
+      const modal = document.createElement('imp-omnibox');
+      modal.mode = 'modal';
+      stage.appendChild(modal);
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', code: 'KeyP', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      modal.inputElement.value = '/th';
+      modal.inputElement.setSelectionRange(3, 3);
+      modal.inputElement.dispatchEvent(new Event('input', { bubbles: true }));
+      const popup = modal.querySelector('[data-part="popup"]');
+      const opt = modal.querySelector('[data-part="option"]');
+      const r = opt.getBoundingClientRect();
+      return { inert: Boolean(popup.inert), popupOpen: modal.popupOpen, cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
+    })()`);
+    assert.equal(modalSetup.inert, false);
+    assert.equal(modalSetup.popupOpen, true);
+
+    await cdp.send('Accessibility.enable');
+    const axModal = await cdp.send<{ nodes: Array<{ ignored?: boolean; role?: { value?: string } }> }>('Accessibility.getFullAXTree');
+    const axRoles = new Set(axModal.nodes.filter((n) => !n.ignored).map((n) => n.role?.value));
+    assert.ok(axRoles.has('listbox') && axRoles.has('option'), `modal popup missing from AXTree: ${[...axRoles].join(',')}`);
+
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: modalSetup.cx, y: modalSetup.cy, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: modalSetup.cx, y: modalSetup.cy, button: 'left', clickCount: 1 });
+    const modalAfter = await cdp.eval<{ hits: number; open: boolean }>(`(async () => {
+      await new Promise((r) => setTimeout(r, 15));
+      const modal = document.querySelector('imp-omnibox');
+      const out = { hits: window.__r1ModalHits, open: modal.hasAttribute('open') };
+      window.__r1ModalUnbind();
+      return out;
+    })()`);
+    assert.equal(modalAfter.hits, 1);
+    assert.equal(modalAfter.open, false);
+
+    // 2. P1.3, P1.4, P1.5, P1.6, P1.7, P2.1–P2.6, P3: comprehensive in-browser behavioral verification.
+    const r1 = await cdp.eval<{
+      oneWayBlocked: boolean; oneWayRan: number; oneWayActions: number; oneWayFrec: number;
+      disabledBlocked: boolean; disabledRan: number;
+      forwardedArg: unknown; forwardedOk: boolean; forwardedFrec: number;
+      deniedOk: boolean; deniedFrec: number;
+      declinedOk: boolean; declinedFrec: number;
+      beforeRows: number; afterRows: number; uniqueIds: boolean;
+      modalMentionFocus: boolean;
+      compAfterPick: string; compPopupAfterPick: boolean; compSubmits: number; compMentionOpen: boolean;
+      compShiftKeptIdx: boolean; compModEnterSubmits: number;
+      feedSrv2Scroll: boolean; feedSrv2Update: boolean; feedTmp1Scroll: boolean; feedSrv2DomKey: string;
+      feedNanScroll: boolean; feedActionKey: string; feedPinEvents: number; feedScrollerPinned: boolean;
+      feedGrownMounted: number; feedGrownFirstTop: number;
+      msgPendingPaths: number; msgClearedHidden: boolean; msgClearedText: string; msgHugeTsHidden: boolean;
+      preOmniRoot: string; preCompRoot: string;
+    }>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const { createDispatcher, defaultDispatcher } = window.__mods.dispatch;
+      const { bindOmniboxHost, clearOmniboxPersistence, getOmniboxFrecency, saveTargetDraft } = window.__mods.omnibox;
+      clearOmniboxPersistence();
+
+      // P1.3: omnibox.run_command safety, disabled guard, arg forwarding & post-dispatch frecency.
+      let oneWayRan = 0, oneWayActions = 0, disabledRan = 0, forwardedArg = null;
+      const regAc = new AbortController();
+      const disp = createDispatcher({ confirm: async () => false, confirmOneWay: async () => false });
+      disp.registerCommand(null, {
+        id: 'test.disabled_cmd', title: 'Disabled Cmd', description: 'Should stay blocked when hit disabled',
+        door: 'two-way', capabilities: ['ui.select'], expose: { omnibox: false }, run: () => { disabledRan++; return true; },
+      }, regAc.signal);
+      disp.registerCommand(null, {
+        id: 'test.with_args', title: 'Args Cmd', description: 'Accepts payload',
+        door: 'two-way', capabilities: ['ui.select'],
+        argsSchema: { type: 'object', properties: { x: { type: 'number' } }, additionalProperties: false },
+        run: (a) => { forwardedArg = a?.x ?? null; return true; },
+      }, regAc.signal);
+      disp.registerCommand(null, {
+        id: 'test.secret', title: 'Secret Cmd', description: 'Requires state.admin',
+        door: 'two-way', capabilities: ['state.admin'], run: () => true,
+      }, regAc.signal);
+      disp.registerCommand(null, {
+        id: 'test.oneway_cmd', title: 'OneWay Cmd', description: 'Declined by confirm gate',
+        door: 'one-way', capabilities: ['ui.select'],
+        confirm: () => ({ title: 'Delete?', body: 'Irreversible', confirmLabel: 'Delete' }),
+        run: () => true,
+      }, regAc.signal);
+      const unbindH = bindOmniboxHost({ dispatcher: disp, now: () => 1_700_000_000_000 });
+      const unbind = () => { regAc.abort(); unbindH(); };
+      const omni = document.createElement('imp-omnibox');
+      omni.providers = [
+        {
+          id: 'r1p', triggers: ['/'],
+          query: () => [
+            { id: 'prov.nuke', label: 'Nuke Local', door: 'one-way', onSelect: () => { oneWayRan++; } },
+            { id: 'prov.dis', label: 'Disabled Hit', commandId: 'test.disabled_cmd', disabled: true },
+          ],
+        },
+        { id: 'r1m', triggers: ['@'], query: () => [{ id: 'u.mira', label: 'mira' }] },
+      ];
+      omni.addEventListener('imp-action', (e) => { if (e.detail?.id === 'command') oneWayActions++; });
+      stage.appendChild(omni);
+      const setOmni = (v) => { omni.inputElement.value = v; omni.inputElement.setSelectionRange(v.length, v.length); omni.inputElement.dispatchEvent(new Event('input', { bubbles: true })); };
+      const narrow = { principal: 'agent', capabilities: ['ui.select'], tainted: true };
+      const cleanNarrow = { principal: 'agent', capabilities: ['ui.select'], tainted: false };
+
+      setOmni('/');
+      const r1wTaint = await defaultDispatcher.dispatch('omnibox.run_command', { id: 'prov.nuke' }, { source: 'agent', target: omni, manifest: narrow });
+      setOmni('/');
+      const r1wClean = await defaultDispatcher.dispatch('omnibox.run_command', { id: 'prov.nuke' }, { source: 'agent', target: omni, manifest: cleanNarrow });
+      const r1w = { ok: !r1wTaint.ok && r1wClean.ok, value: r1wClean.value };
+      setOmni('/');
+      const rDis = await defaultDispatcher.dispatch('omnibox.run_command', { id: 'test.disabled_cmd' }, { source: 'agent', target: omni, manifest: cleanNarrow });
+      setOmni('/');
+      const rArg = await defaultDispatcher.dispatch('omnibox.run_command', { id: 'test.with_args', args: { x: 42 } }, { source: 'agent', target: omni, manifest: cleanNarrow });
+      setOmni('/');
+      const rDen = await defaultDispatcher.dispatch('omnibox.run_command', { id: 'test.secret' }, { source: 'agent', target: omni, manifest: cleanNarrow });
+      setOmni('/');
+      const rDec = await defaultDispatcher.dispatch('omnibox.run_command', { id: 'test.oneway_cmd' }, { source: 'agent', target: omni, manifest: cleanNarrow });
+      const oneWayFrec = getOmniboxFrecency('prov.nuke', 1_700_000_000_000);
+      const forwardedFrec = getOmniboxFrecency('cmd:test.with_args', 1_700_000_000_000);
+      const deniedFrec = getOmniboxFrecency('cmd:test.secret', 1_700_000_000_000);
+      const declinedFrec = getOmniboxFrecency('cmd:test.oneway_cmd', 1_700_000_000_000);
+
+      // P1.4: disconnect/reconnect must not orphan duplicate option rows.
+      setOmni('/');
+      const beforeRows = omni.querySelectorAll('[data-part="option"]').length;
+      omni.remove();
+      stage.appendChild(omni);
+      setOmni('/');
+      const opts = [...omni.querySelectorAll('[data-part="option"]')];
+      const afterRows = opts.length;
+      const uniqueIds = new Set(opts.map((o) => o.id)).size === opts.length;
+
+      // P3: modal '@' insertion restores focus to input.
+      omni.mode = 'modal';
+      omni.target = { id: 't', label: 'Thread' };
+      omni.openAndFocus();
+      setOmni('hi @mi');
+      omni.inputElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      const modalMentionFocus = document.activeElement === omni.inputElement;
+      omni.closeModal();
+      unbind();
+      stage.replaceChildren();
+
+      // P1.5 + P2.5: <imp-composer> leading '/sum' pick closes popup, second Enter submits, '/summarize @mi' opens '@', and modifiers pass through.
+      clearOmniboxPersistence();
+      const comp = document.createElement('imp-composer');
+      comp.mentions = [
+        { id: 'sum', label: 'summarize', description: 'Summarize thread', trigger: '/' },
+        { id: 'mira', label: 'mira', description: 'Reviewer', trigger: '@' },
+        { id: 'max', label: 'max', description: 'Author', trigger: '@' },
+      ];
+      let compSubmitCount = 0;
+      comp.addEventListener('imp-action', (e) => { if (e.detail?.id === 'submit') compSubmitCount++; });
+      stage.appendChild(comp);
+      const setComp = (v) => { comp.inputElement.value = v; comp.inputElement.setSelectionRange(v.length, v.length); comp.inputElement.dispatchEvent(new Event('input', { bubbles: true })); };
+      setComp('/sum');
+      comp.inputElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      const compAfterPick = comp.value;
+      const compPopupAfterPick = !comp.querySelector('[data-part="popup"]').hidden;
+      setComp('/summarize @mi');
+      const compMentionOpen = !comp.querySelector('[data-part="popup"]').hidden;
+      setComp('/summarize ');
+      comp.inputElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      const compSubmits = compSubmitCount;
+
+      comp.submitKey = 'mod-enter';
+      let compModEnterSubmits = 0;
+      comp.addEventListener('imp-action', (e) => { if (e.detail?.id === 'submit') compModEnterSubmits++; });
+      setComp('hello @m');
+      const firstActive = comp.querySelector('[data-part="option"][data-active]')?.id;
+      comp.inputElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', shiftKey: true, bubbles: true, cancelable: true }));
+      const compShiftKeptIdx = comp.querySelector('[data-part="option"][data-active]')?.id === firstActive;
+      comp.inputElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+      stage.replaceChildren();
+
+      // P1.6 + P2.3 + P2.4 + P2.6 + P3: <imp-feed> interior key replacement, defaultRender itemKey, NaN guard, pin sync & pinned viewport growth.
+      const feed = document.createElement('imp-feed');
+      feed.style.blockSize = '240px';
+      const a = { id: 'a', author: 'A', timestamp: 1_700_000_000_000, body: 'first' };
+      const c = { id: 'c', author: 'C', timestamp: 1_700_000_002_000, body: 'third', status: 'failed', replyCount: 2 };
+      feed.items = [a, { id: 'tmp-1', author: 'B', timestamp: 1_700_000_001_000, body: 'pending' }, c];
+      stage.appendChild(feed);
+      feed.items = [a, { id: 'srv-2', author: 'B', timestamp: 1_700_000_001_000, body: 'committed' }, c];
+      const feedSrv2Scroll = feed.scrollToItem('srv-2');
+      const feedSrv2Update = feed.updateItem('srv-2', { id: 'srv-2', author: 'B', timestamp: 1_700_000_001_000, body: 'edited' });
+      const feedTmp1Scroll = feed.scrollToItem('tmp-1');
+      const feedSrv2DomKey = feed.querySelector('[data-part="item"][data-index="1"]')?.dataset.key ?? '';
+      const feedNanScroll = feed.scrollToItem(Number.NaN);
+      let feedActionKey = '';
+      feed.addEventListener('imp-action', (e) => { if (e.detail?.id === 'retry') feedActionKey = e.detail.itemKey ?? ''; });
+      feed.querySelector('imp-message[data-key="c"] [data-part="retry"]').click();
+
+      // Grow pinned feed from 120px -> 560px and verify top is filled and jumpToLatest emits single imp-pin-change.
+      feed.style.blockSize = '120px';
+      feed.items = Array.from({ length: 40 }, (_, i) => ({ id: 'g-' + i, author: 'U', timestamp: 1_700_000_000_000, body: 'Row ' + i }));
+      feed.jumpToLatest();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      feed.style.blockSize = '560px';
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const feedGrownMounted = feed.mountedCount;
+      const scTop = feed.scrollerElement.getBoundingClientRect().top;
+      const itemTops = [...feed.querySelectorAll('[data-part="item"]')].map((el) => el.getBoundingClientRect().top - scTop);
+      const feedGrownFirstTop = Math.min(...itemTops);
+      let feedPinEvents = 0;
+      feed.addEventListener('imp-pin-change', () => { feedPinEvents++; });
+      feed.scrollToItem(0);
+      feed.jumpToLatest();
+      const feedScrollerPinned = feed.scrollerElement.pin === 'bottom' && feed.scrollerElement.hasAttribute('data-at-bottom');
+      stage.replaceChildren();
+
+      // P1.7 + P2.1 + P2.6: <imp-message> pending icon paths, Date -> '' clear, out-of-range finite timestamp.
+      const msg = document.createElement('imp-message');
+      msg.author = 'Mira'; msg.pending = true; msg.timestamp = new Date(1_700_000_000_000); msg.body = 'Hi';
+      stage.appendChild(msg);
+      const msgPendingPaths = msg.querySelector('[data-part="pending-badge"] svg')?.querySelectorAll('path').length ?? 0;
+      msg.timestamp = '';
+      const timeEl = msg.querySelector('[data-part="time"]');
+      const msgClearedHidden = timeEl.hidden;
+      const msgClearedText = timeEl.textContent;
+      msg.timestamp = 1e16;
+      const msgHugeTsHidden = timeEl.hidden;
+      stage.replaceChildren();
+
+      // P2.2: pre-upgrade target on both <imp-omnibox> and <imp-composer> preserves persisted root draft.
+      clearOmniboxPersistence();
+      saveTargetDraft('imp.omnibox.drafts.v2', 'default:', 'saved omni root');
+      saveTargetDraft('imp.composer.drafts.v2', 'default:', 'saved comp root');
+      const preO = document.createElement('imp-omnibox');
+      Object.defineProperty(preO, 'target', { value: { id: 'th-1', label: 'Thread 1' }, configurable: true, enumerable: true, writable: true });
+      const preC = document.createElement('imp-composer');
+      Object.defineProperty(preC, 'target', { value: { id: 'th-1', label: 'Thread 1' }, configurable: true, enumerable: true, writable: true });
+      stage.append(preO, preC);
+      preO.target = null;
+      preC.target = null;
+      const preOmniRoot = preO.value, preCompRoot = preC.value;
+      clearOmniboxPersistence();
+      stage.replaceChildren();
+
+      return {
+        oneWayBlocked: r1w.ok && r1w.value === false, oneWayRan, oneWayActions, oneWayFrec,
+        disabledBlocked: rDis.ok && rDis.value === false, disabledRan,
+        forwardedArg, forwardedOk: rArg.ok && rArg.value === true, forwardedFrec,
+        deniedOk: !(rDen.ok && rDen.value === false), deniedFrec,
+        declinedOk: !(rDec.ok && rDec.value === false), declinedFrec,
+        beforeRows, afterRows, uniqueIds, modalMentionFocus,
+        compAfterPick, compPopupAfterPick, compSubmits, compMentionOpen, compShiftKeptIdx, compModEnterSubmits,
+        feedSrv2Scroll, feedSrv2Update, feedTmp1Scroll, feedSrv2DomKey, feedNanScroll, feedActionKey,
+        feedPinEvents, feedScrollerPinned, feedGrownMounted, feedGrownFirstTop,
+        msgPendingPaths, msgClearedHidden, msgClearedText, msgHugeTsHidden, preOmniRoot, preCompRoot,
+      };
+    })()`);
+
+    assert.equal(r1.oneWayBlocked, true);
+    assert.equal(r1.oneWayRan, 0);
+    assert.equal(r1.oneWayActions, 0);
+    assert.equal(r1.oneWayFrec, 0);
+    assert.equal(r1.disabledBlocked, true);
+    assert.equal(r1.disabledRan, 0);
+    assert.equal(r1.forwardedOk, true);
+    assert.equal(r1.forwardedArg, 42);
+    assert.ok(r1.forwardedFrec > 0);
+    assert.equal(r1.deniedOk, false);
+    assert.equal(r1.deniedFrec, 0);
+    assert.equal(r1.declinedOk, false);
+    assert.equal(r1.declinedFrec, 0);
+    assert.equal(r1.afterRows, r1.beforeRows);
+    assert.equal(r1.uniqueIds, true);
+    assert.equal(r1.modalMentionFocus, true);
+    assert.equal(r1.compAfterPick, '/summarize ');
+    assert.equal(r1.compPopupAfterPick, false);
+    assert.equal(r1.compMentionOpen, true);
+    assert.equal(r1.compSubmits, 1);
+    assert.equal(r1.compShiftKeptIdx, true);
+    assert.equal(r1.compModEnterSubmits, 1);
+    assert.equal(r1.feedSrv2Scroll, true);
+    assert.equal(r1.feedSrv2Update, true);
+    assert.equal(r1.feedTmp1Scroll, false);
+    assert.equal(r1.feedSrv2DomKey, 'srv-2');
+    assert.equal(r1.feedNanScroll, false);
+    assert.equal(r1.feedActionKey, 'c');
+    assert.equal(r1.feedPinEvents, 2);
+    assert.equal(r1.feedScrollerPinned, true);
+    assert.ok(r1.feedGrownMounted >= 8, `expected >= 8 items after viewport grow, got ${r1.feedGrownMounted}`);
+    assert.ok(r1.feedGrownFirstTop <= 4, `expected top filled (<= 4px), got ${r1.feedGrownFirstTop}`);
+    assert.ok(r1.msgPendingPaths >= 1);
+    assert.equal(r1.msgClearedHidden, true);
+    assert.equal(r1.msgClearedText, '');
+    assert.equal(r1.msgHugeTsHidden, true);
+    assert.equal(r1.preOmniRoot, 'saved omni root');
+    assert.equal(r1.preCompRoot, 'saved comp root');
+  });
+
+  it('task-6264/task-6290: single-line resting omnibox (<= 52px), zero Aa/palette, fixed two-button [Mic] [Send], live markdown auto-format, Backspace unformat, XSS-safe paste & IME guard', async () => {
+    const typeChars = async (txt: string): Promise<void> => {
+      for (const ch of txt) {
+        await cdp.send('Input.insertText', { text: ch });
+      }
+    };
+    const pressKey = async (key: string, code: string, modifiers = 0): Promise<void> => {
+      const windowsVirtualKeyCode = key === 'Backspace' ? 8 : key === 'Enter' ? 13 : key === 'Escape' ? 27 : 0;
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, modifiers, windowsVirtualKeyCode });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, modifiers, windowsVirtualKeyCode });
+    };
+
+    const setup = await cdp.eval<Record<string, unknown>>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      window.__mods.omnibox.clearOmniboxPersistence();
+      const omni = document.createElement('imp-omnibox');
+      omni.providers = [
+        { id: 'cmds', triggers: ['/', '>'], query: () => [{ id: 'cmd:demo', label: 'Demo Command', category: 'Commands' }] },
+        { id: 'mentions', triggers: ['@'], query: () => [{ id: 'm:mira', label: 'mira', description: 'Agent' }] },
+      ];
+      stage.appendChild(omni);
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+      const bar = omni.querySelector('[data-part="bar"]');
+      const inp = omni.inputElement;
+      const sendBtn = omni.querySelector('[data-part="send"]');
+      const actions = omni.querySelector('[data-part="actions"]');
+
+      const hasFmtToggle = Boolean(omni.querySelector('[data-part="fmt-toggle"]'));
+      const hasFmtBar = Boolean(omni.querySelector('[data-part="fmt-bar"]'));
+      const placeholderHasGt = inp.placeholder.includes('>');
+      const restingBarH = bar.getBoundingClientRect().height;
+      const sendVisibleWithoutMic = getComputedStyle(sendBtn).display !== 'none' && sendBtn.disabled === true;
+
+      const mic = document.createElement('button');
+      mic.type = 'button';
+      mic.setAttribute('data-part', 'mic');
+      mic.setAttribute('aria-label', 'Dictate');
+      mic.textContent = 'M';
+      actions.insertBefore(mic, sendBtn);
+      await new Promise((r) => requestAnimationFrame(r));
+
+      const m0 = mic.getBoundingClientRect();
+      const s0 = sendBtn.getBoundingClientRect();
+      const emptyMicVisible = getComputedStyle(mic).display !== 'none';
+      const emptySendVisibleDisabled = getComputedStyle(sendBtn).display !== 'none' && sendBtn.disabled === true;
+      const micLeftOfSend = m0.right <= s0.left + 0.5;
+
+      window.__t6264 = { omni, inp, mic, sendBtn, m0Left: m0.left, s0Left: s0.left, submits: [] };
+      omni.addEventListener('imp-action', (e) => { if (e.detail.id === 'submit') window.__t6264.submits.push(e.detail.value); });
+      inp.focus();
+      return { hasFmtToggle, hasFmtBar, placeholderHasGt, restingBarH, sendVisibleWithoutMic, emptyMicVisible, emptySendVisibleDisabled, micLeftOfSend };
+    })()`);
+
+    assert.equal(setup['hasFmtToggle'], false, 'zero Aa button');
+    assert.equal(setup['hasFmtBar'], false, 'zero formatting palette');
+    assert.equal(setup['placeholderHasGt'], false, 'placeholder must not contain >');
+    assert.ok((setup['restingBarH'] as number) <= 52, `resting omnibox bar must be <= 52px, got ${setup['restingBarH']}`);
+    assert.equal(setup['sendVisibleWithoutMic'], true, 'fallback to disabled Send when no mic mounted');
+    assert.equal(setup['emptyMicVisible'], true, 'empty shows Mic in fixed left slot');
+    assert.equal(setup['emptySendVisibleDisabled'], true, 'empty keeps Send visible and disabled in fixed right slot');
+    assert.equal(setup['micLeftOfSend'], true, 'Mic stays strictly left of Send');
+
+    await typeChars('**bold** after');
+    const afterBold = await cdp.eval<Record<string, unknown>>(`(() => {
+      const { omni, inp, mic, sendBtn, m0Left, s0Left } = window.__t6264;
+      const strong = inp.querySelector('strong');
+      const m1 = mic.getBoundingClientRect();
+      const s1 = sendBtn.getBoundingClientRect();
+      return {
+        strongText: strong?.textContent ?? null,
+        val: inp.value,
+        micVisible: getComputedStyle(mic).display !== 'none',
+        sendVisible: getComputedStyle(sendBtn).display !== 'none' && !sendBtn.disabled,
+        micShiftX: Math.abs(m1.left - m0Left),
+        sendShiftX: Math.abs(s1.left - s0Left),
+        hasText: omni.hasAttribute('data-has-text'),
+      };
+    })()`);
+    assert.equal(afterBold['strongText'], 'bold', '**bold** must render <strong>bold</strong>');
+    assert.equal(afterBold['val'], '**bold** after', 'typing after <strong> must exit span cleanly');
+    assert.equal(afterBold['micVisible'], true, 'non-empty must keep Mic visible');
+    assert.equal(afterBold['sendVisible'], true, 'non-empty must enable Send');
+    assert.ok((afterBold['micShiftX'] as number) < 0.5, `Mic X must not shift, got ${afterBold['micShiftX']}px`);
+    assert.ok((afterBold['sendShiftX'] as number) < 0.5, `Send X must not shift, got ${afterBold['sendShiftX']}px`);
+
+    await typeChars(' @mi');
+    assert.equal(await cdp.eval<boolean>(`window.__t6264.omni.popupOpen`), true, '@mention must trigger after formatted <strong> span');
+
+    await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
+    const clearedSwap = await cdp.eval<Record<string, unknown>>(`(() => {
+      const { mic, sendBtn, m0Left, s0Left } = window.__t6264;
+      const m2 = mic.getBoundingClientRect();
+      const s2 = sendBtn.getBoundingClientRect();
+      return {
+        micVisible: getComputedStyle(mic).display !== 'none',
+        sendDisabled: getComputedStyle(sendBtn).display !== 'none' && sendBtn.disabled === true,
+        micShiftX: Math.abs(m2.left - m0Left),
+        sendShiftX: Math.abs(s2.left - s0Left),
+      };
+    })()`);
+    assert.equal(clearedSwap['micVisible'], true, 'clearing back to empty must keep Mic visible');
+    assert.equal(clearedSwap['sendDisabled'], true, 'clearing back to empty must disable Send without hiding it');
+    assert.ok((clearedSwap['micShiftX'] as number) < 0.5, `Mic X must stay 0px after clear, got ${clearedSwap['micShiftX']}px`);
+    assert.ok((clearedSwap['sendShiftX'] as number) < 0.5, `Send X must stay 0px after clear, got ${clearedSwap['sendShiftX']}px`);
+
+    // Immediate Backspace after **hi** -> literal '**hi*', after `x` -> literal '`x'.
+    await typeChars('**hi**');
+    assert.equal(await cdp.eval<string | null>(`window.__t6264.inp.querySelector('strong')?.textContent ?? null`), 'hi');
+    await pressKey('Backspace', 'Backspace');
+    const afterBoldRevert = await cdp.eval<{ val: string; strongCount: number }>(`({ val: window.__t6264.inp.value, strongCount: window.__t6264.inp.querySelectorAll('strong').length })`);
+    assert.equal(afterBoldRevert.val, '**hi*');
+    assert.equal(afterBoldRevert.strongCount, 0);
+
+    await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
+    await typeChars('`x`');
+    assert.equal(await cdp.eval<string | null>(`window.__t6264.inp.querySelector('code')?.textContent ?? null`), 'x');
+    await pressKey('Backspace', 'Backspace');
+    const afterCodeRevert = await cdp.eval<{ val: string; codeCount: number }>(`({ val: window.__t6264.inp.value, codeCount: window.__t6264.inp.querySelectorAll('code').length })`);
+    assert.equal(afterCodeRevert.val, '`x');
+    assert.equal(afterCodeRevert.codeCount, 0);
+
+    // Already-formatted inline boundary Backspace unwraps span preserving all characters.
+    await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
+    await typeChars('**hi** a');
+    await pressKey('Backspace', 'Backspace');
+    await pressKey('Backspace', 'Backspace');
+    await pressKey('Backspace', 'Backspace');
+    const afterUnwrap = await cdp.eval<{ val: string; strongCount: number }>(`({ val: window.__t6264.inp.value, strongCount: window.__t6264.inp.querySelectorAll('strong').length })`);
+    assert.equal(afterUnwrap.val, 'hi');
+    assert.equal(afterUnwrap.strongCount, 0);
+    await pressKey('Backspace', 'Backspace');
+    assert.equal(await cdp.eval<string>(`window.__t6264.inp.value`), 'h');
+
+    // Remaining inline triggers + snake_case preservation + safe URL enforcement + canonical Markdown submit.
+    await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
+    await typeChars('__b__ *i* _w_ snake_case_names ~~s~~ `c` [doc](https://example.com) [bad](javascript:alert(1))');
+    const inlineCheck = await cdp.eval<Record<string, unknown>>(`(() => {
+      const { inp } = window.__t6264;
+      return {
+        strongs: [...inp.querySelectorAll('strong')].map((e) => e.textContent),
+        ems: [...inp.querySelectorAll('em')].map((e) => e.textContent),
+        strikes: [...inp.querySelectorAll('s')].map((e) => e.textContent),
+        codes: [...inp.querySelectorAll('code')].map((e) => e.textContent),
+        links: [...inp.querySelectorAll('a')].map((e) => ({ t: e.textContent, dh: e.getAttribute('data-href'), href: e.getAttribute('href') })),
+        val: inp.value,
+      };
+    })()`);
+    assert.deepEqual(inlineCheck['strongs'], ['b']);
+    assert.deepEqual(inlineCheck['ems'], ['i', 'w']);
+    assert.deepEqual(inlineCheck['strikes'], ['s']);
+    assert.deepEqual(inlineCheck['codes'], ['c']);
+    assert.deepEqual(inlineCheck['links'], [{ t: 'doc', dh: 'https://example.com', href: null }]);
+    assert.equal(inlineCheck['val'], '**b** *i* *w* snake_case_names ~~s~~ `c` [doc](https://example.com) [bad](javascript:alert(1))');
+    await pressKey('Enter', 'Enter');
+    const submittedMd = await cdp.eval<string[]>(`window.__t6264.submits`);
+    assert.equal(submittedMd[0], '**b** *i* *w* snake_case_names ~~s~~ `c` [doc](https://example.com) [bad](javascript:alert(1))');
+
+    // Block auto-triggers (- , 1. , ## , > blockquote vs >command, ```ts + Enter fenced code) + Backspace block unwrap.
+    await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
+    await typeChars('- bullet');
+    assert.equal(await cdp.eval<string | null>(`window.__t6264.inp.querySelector('ul > li')?.textContent ?? null`), 'bullet');
+    assert.equal(await cdp.eval<string>(`window.__t6264.inp.value`), '- bullet');
+    await cdp.eval(`(() => {
+      const li = window.__t6264.inp.querySelector('li');
+      const r = document.createRange(); r.setStart(li.firstChild, 0); r.collapse(true);
+      const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+    })()`);
+    await pressKey('Backspace', 'Backspace');
+    const afterLiUnwrap = await cdp.eval<{ val: string; ulCount: number }>(`({ val: window.__t6264.inp.value, ulCount: window.__t6264.inp.querySelectorAll('ul').length })`);
+    assert.equal(afterLiUnwrap.val, 'bullet');
+    assert.equal(afterLiUnwrap.ulCount, 0);
+
+    await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
+    await typeChars('1. first');
+    assert.equal(await cdp.eval<string | null>(`window.__t6264.inp.querySelector('ol > li')?.textContent ?? null`), 'first');
+
+    await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
+    await typeChars('## Heading');
+    assert.equal(await cdp.eval<string | null>(`window.__t6264.inp.querySelector('h2')?.textContent ?? null`), 'Heading');
+
+    await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
+    await typeChars('>de');
+    assert.equal(await cdp.eval<boolean>(`window.__t6264.omni.popupOpen`), true, '>de must open > command palette');
+    await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
+    await typeChars('> quoted');
+    const bqCheck = await cdp.eval<{ text: string | null; val: string; pop: boolean }>(`({ text: window.__t6264.inp.querySelector('blockquote')?.textContent ?? null, val: window.__t6264.inp.value, pop: window.__t6264.omni.popupOpen })`);
+    assert.equal(bqCheck.text, 'quoted');
+    assert.equal(bqCheck.val, '> quoted');
+    assert.equal(bqCheck.pop, false);
+
+    await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
+    const submitsBeforeFence = await cdp.eval<number>(`window.__t6264.submits.length`);
+    await typeChars('```ts');
+    await pressKey('Enter', 'Enter');
+    await typeChars('const **x** = 1;');
+    await pressKey('Enter', 'Enter', 8);
+    await typeChars('return x;');
+    const fenceCheck = await cdp.eval<Record<string, unknown>>(`(() => {
+      const { inp, submits } = window.__t6264;
+      return { submitsLen: submits.length, lang: inp.querySelector('pre')?.getAttribute('data-lang'), strongInsidePre: inp.querySelectorAll('pre strong').length, val: inp.value };
+    })()`);
+    assert.equal(fenceCheck['submitsLen'], submitsBeforeFence);
+    assert.equal(fenceCheck['lang'], 'ts');
+    assert.equal(fenceCheck['strongInsidePre'], 0);
+    assert.equal(fenceCheck['val'], '```ts\nconst **x** = 1;\nreturn x;\n```');
+
+    const securityAndShortcuts = await cdp.eval<Record<string, unknown>>(`(() => {
+      const { omni, inp } = window.__t6264;
+      omni.value = '';
+      inp.focus();
+      const dt = new DataTransfer();
+      dt.setData('text/html', '<img src=x onerror="window.__xssHit=1"><b>evil</b>');
+      dt.setData('text/plain', 'plain only');
+      inp.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      const pasteVal = inp.value;
+      const pasteHasImg = Boolean(inp.querySelector('img, b, script'));
+
+      // XSS-safe drop + beforeinput(insertFromDrop) cancel + recursive sanitizeDomInPlace.
+      const dropDt = new DataTransfer();
+      dropDt.setData('text/html', '<strong onclick="window.__xssHit=2"><img src=x onerror="window.__xssHit=3">dropped</strong>');
+      dropDt.setData('text/plain', ' dropped');
+      const dropEv = new DragEvent('drop', { dataTransfer: dropDt, bubbles: true, cancelable: true });
+      inp.dispatchEvent(dropEv);
+      const dropDefaultPrevented = dropEv.defaultPrevented;
+      const dropVal = inp.value;
+      const dropHasHtml = Boolean(inp.querySelector('img, strong, [onclick], [onerror]'));
+      const biEv = new InputEvent('beforeinput', { inputType: 'insertFromDrop', bubbles: true, cancelable: true });
+      inp.dispatchEvent(biEv);
+      const beforeInputDropPrevented = biEv.defaultPrevented;
+
+      // Hostile nested DOM mutation inside <strong>, <ul>, and <pre><code> -> input triggers sanitizeDomInPlace.
+      const badP = document.createElement('p');
+      const badStrong = document.createElement('strong');
+      badStrong.setAttribute('onclick', 'window.__xssHit=4');
+      badStrong.setAttribute('data-evil', '1');
+      const badImg = document.createElement('img');
+      badImg.setAttribute('src', 'x');
+      badImg.setAttribute('onerror', 'window.__xssHit=5');
+      badStrong.append(badImg, document.createTextNode('clean'));
+      badP.append(badStrong);
+      const badUl = document.createElement('ul');
+      const badSpan = document.createElement('span');
+      badSpan.setAttribute('onclick', 'window.__xssHit=6');
+      badSpan.textContent = 'item';
+      badUl.append(badSpan);
+      const badPre = document.createElement('pre');
+      badPre.setAttribute('onclick', 'window.__xssHit=7');
+      const badCode = document.createElement('code');
+      const badInner = document.createElement('b');
+      badInner.textContent = 'raw';
+      badCode.append(badInner);
+      badPre.append(badCode);
+      inp.replaceChildren(badP, badUl, badPre);
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      const sanitizedClean =
+        !inp.querySelector('img, span, b, [onclick], [onerror], [data-evil]')
+        && inp.querySelector('strong')?.textContent === 'clean'
+        && inp.querySelector('ul > li')?.textContent === 'item'
+        && inp.querySelector('pre > code')?.textContent === 'raw';
+
+      const xssHit = Boolean(window.__xssHit);
+      omni.value = 'plain only';
+      inp.focus();
+
+      const isMac = /mac/i.test(navigator.platform || navigator.userAgent);
+      const fireMod = (key, shiftKey = false) => inp.dispatchEvent(new KeyboardEvent('keydown', {
+        key, shiftKey, metaKey: isMac, ctrlKey: !isMac, bubbles: true, cancelable: true,
+      }));
+      inp.setSelectionRange(0, 5);
+      fireMod('b');
+      const modBold = inp.value;
+      fireMod('z');
+      const modUndo = inp.value;
+
+      inp.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      inp.setSelectionRange(0, 5);
+      fireMod('b');
+      const imeVal = inp.value;
+      inp.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+
+      document.getElementById('stage').replaceChildren();
+      delete window.__t6264;
+      return {
+        pasteVal, pasteHasImg, dropDefaultPrevented, dropVal, dropHasHtml,
+        beforeInputDropPrevented, sanitizedClean, xssHit, modBold, modUndo, imeVal,
+      };
+    })()`);
+    assert.equal(securityAndShortcuts['pasteVal'], 'plain only');
+    assert.equal(securityAndShortcuts['pasteHasImg'], false);
+    assert.equal(securityAndShortcuts['dropDefaultPrevented'], true);
+    assert.equal(securityAndShortcuts['dropVal'], 'plain only dropped');
+    assert.equal(securityAndShortcuts['dropHasHtml'], false);
+    assert.equal(securityAndShortcuts['beforeInputDropPrevented'], true);
+    assert.equal(securityAndShortcuts['sanitizedClean'], true);
+    assert.equal(securityAndShortcuts['xssHit'], false);
+    assert.equal(securityAndShortcuts['modBold'], '**plain** only');
+    assert.equal(securityAndShortcuts['modUndo'], 'plain only');
+    assert.equal(securityAndShortcuts['imeVal'], 'plain only');
+  });
+
+  it('task-6274: <imp-feed> 120Hz spring rubber-band overscroll (touch, wheel top+bottom, short feed, momentum, reversal, reduced motion, 0px settle)', async (t) => {
+    if (!cdp) return t.skip('Chrome unavailable');
+    const r = await cdp.eval<Record<string, unknown>>(`(async () => {
+      const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+      const parseY = (tf) => {
+        if (!tf || tf === 'none') return 0;
+        const m3 = tf.match(/matrix3d\\(([^)]+)\\)/);
+        if (m3) return Number(m3[1].split(',')[13]) || 0;
+        const m2 = tf.match(/matrix\\(([^)]+)\\)/);
+        if (m2) return Number(m2[1].split(',')[5]) || 0;
+        const mt = tf.match(/translate3d\\([^,]+,\\s*([^,]+?)px/);
+        return mt ? (Number(mt[1]) || 0) : 0;
+      };
+      const mkTouch = (el, id, x, y) => new Touch({ identifier: id, target: el, clientX: x, clientY: y });
+      const fireTouch = (el, type, ts) => el.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true, touches: ts, targetTouches: ts, changedTouches: ts }));
+      const sampleDuring = async (el, ms) => {
+        const vals = [];
+        const end = performance.now() + ms;
+        while (performance.now() < end) {
+          vals.push(Math.round(parseY(getComputedStyle(el).transform) * 100) / 100);
+          await new Promise((res) => requestAnimationFrame(() => res(null)));
+        }
+        return vals;
+      };
+
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const feed = document.createElement('imp-feed');
+      feed.style.cssText = 'display:flex;width:440px;height:400px;';
+      feed.items = Array.from({ length: 24 }, (_, i) => ({ id: 'm-' + i, author: 'a', body: 'Message line ' + i + ' with enough content for scrolling' }));
+      stage.appendChild(feed);
+      await sleep(120);
+
+      const sc = feed.querySelector('imp-scroll');
+      const clip = feed.querySelector('.imp-feed-clip');
+      const bounce = feed.querySelector('.imp-feed-bounce');
+      const log = feed.querySelector('.imp-feed-log');
+      if (!sc || !clip || !bounce || !log) throw new Error('missing bounce DOM');
+
+      const clipOverflow = getComputedStyle(clip).overflowY;
+      const scScrollHBefore = sc.scrollHeight;
+      const maxS = sc.scrollHeight - sc.clientHeight;
+      const restingGap = Math.round((sc.getBoundingClientRect().bottom - log.getBoundingClientRect().bottom + sc.scrollTop) * 100) / 100;
+
+      // 1. Touch pull past bottom + smooth spring-back (zero instant snap, exact 0px settle).
+      sc.scrollTop = maxS;
+      await sleep(30);
+      fireTouch(sc, 'touchstart', [mkTouch(sc, 1, 200, 300)]);
+      fireTouch(sc, 'touchmove', [mkTouch(sc, 1, 200, 220)]);
+      const botPull1 = parseY(getComputedStyle(bounce).transform);
+      fireTouch(sc, 'touchmove', [mkTouch(sc, 1, 200, 80)]);
+      const botPull2 = parseY(getComputedStyle(bounce).transform);
+      const botScTf = sc.style.transform;
+      const botWcActive = bounce.style.willChange;
+      const botScrollHDelta = Math.abs(sc.scrollHeight - scScrollHBefore);
+      fireTouch(sc, 'touchend', []);
+      const botSpringSamples = await sampleDuring(bounce, 420);
+      const botSettledTf = bounce.style.transform;
+      const botSettledWc = bounce.style.willChange;
+      const botSettledAttr = sc.getAttribute('data-overscroll');
+
+      // 2. Touch pull past top + spring-back.
+      sc.scrollTop = 0;
+      await sleep(30);
+      fireTouch(sc, 'touchstart', [mkTouch(sc, 2, 200, 80)]);
+      fireTouch(sc, 'touchmove', [mkTouch(sc, 2, 200, 260)]);
+      const topPull = parseY(getComputedStyle(bounce).transform);
+      fireTouch(sc, 'touchend', []);
+      const topSpringSamples = await sampleDuring(bounce, 420);
+      const topSettledTf = bounce.style.transform;
+      const topSettledWc = bounce.style.willChange;
+
+      // 3. Wheel overscroll at BOTH top & bottom (px & line deltaMode) + opposite reversal.
+      sc.scrollTop = maxS;
+      sc.dispatchEvent(new WheelEvent('wheel', { deltaY: 40, deltaMode: 0, bubbles: true }));
+      sc.dispatchEvent(new WheelEvent('wheel', { deltaY: 40, deltaMode: 0, bubbles: true }));
+      const wheelBotY = parseY(getComputedStyle(bounce).transform);
+      // Reverse immediately with upward wheel.
+      sc.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, deltaMode: 0, bubbles: true }));
+      await sleep(420);
+      const wheelBotSettled = bounce.style.transform;
+
+      sc.scrollTop = 0;
+      sc.dispatchEvent(new WheelEvent('wheel', { deltaY: -3, deltaMode: 1, bubbles: true }));
+      const wheelTopLineY = parseY(getComputedStyle(bounce).transform);
+      await sleep(500);
+      const wheelTopSettled = bounce.style.transform;
+
+      // 4. Mid-feed scrolling produces exact 0px overscroll transform.
+      sc.scrollTop = Math.round(maxS / 2);
+      sc.dispatchEvent(new WheelEvent('wheel', { deltaY: 60, deltaMode: 0, bubbles: true }));
+      const midFeedY = parseY(getComputedStyle(bounce).transform);
+      const midFeedWc = bounce.style.willChange;
+
+      // 5. Passive momentum arrival at top edge after user fling triggers soft spring bounce and settles to 0px.
+      sc.scrollTop = 120;
+      sc.dispatchEvent(new Event('scroll'));
+      fireTouch(sc, 'touchend', []);
+      await sleep(16);
+      sc.scrollTop = 0;
+      sc.dispatchEvent(new Event('scroll'));
+      const momSamples = await sampleDuring(bounce, 420);
+      const momPeak = Math.max(...momSamples);
+      const momSettledTf = bounce.style.transform;
+
+      // 6. Reduced motion (data-motion='reduce' and 'reduced') produces exact 0px bounce.
+      const checkReduced = (mode) => {
+        document.documentElement.setAttribute('data-motion', mode);
+        sc.scrollTop = 0;
+        fireTouch(sc, 'touchstart', [mkTouch(sc, 3, 200, 80)]);
+        fireTouch(sc, 'touchmove', [mkTouch(sc, 3, 200, 260)]);
+        const ty = parseY(getComputedStyle(bounce).transform);
+        fireTouch(sc, 'touchend', []);
+        sc.dispatchEvent(new WheelEvent('wheel', { deltaY: -60, deltaMode: 0, bubbles: true }));
+        const wy = parseY(getComputedStyle(bounce).transform);
+        return { ty, wy };
+      };
+      const red1 = checkReduced('reduce');
+      const red2 = checkReduced('reduced');
+      document.documentElement.removeAttribute('data-motion');
+
+      // 7. Short feed still rubber-bands and settles to 0px.
+      const shortFeed = document.createElement('imp-feed');
+      shortFeed.style.cssText = 'display:flex;width:440px;height:400px;';
+      shortFeed.items = [{ id: 's-1', author: 'a', body: 'One short message' }];
+      stage.appendChild(shortFeed);
+      await sleep(80);
+      const ssc = shortFeed.querySelector('imp-scroll');
+      const sb = shortFeed.querySelector('.imp-feed-bounce');
+      ssc.dispatchEvent(new WheelEvent('wheel', { deltaY: -50, deltaMode: 0, bubbles: true }));
+      const shortTopY = parseY(getComputedStyle(sb).transform);
+      await sleep(460);
+      const shortSettledTf = sb.style.transform;
+
+      // 8. Pinned streaming appends & programmatic jumpToLatest() / scrollToBottom() produce 0px bounce and cancel active bounce.
+      const streamMaxS = sc.scrollHeight - sc.clientHeight;
+      sc.scrollTop = streamMaxS;
+      await sleep(30);
+      fireTouch(sc, 'touchend', []); // Simulate recent user gesture to verify double-guard.
+      let streamMaxAbsY = 0;
+      const baseItems = [...feed.items];
+      for (let k = 0; k < 4; k++) {
+        baseItems.push({ id: 'stream-' + k, author: 'a', body: 'Streamed reply chunk ' + k + ' with extra height line 1 and line 2 to grow scrollHeight.' });
+        feed.items = [...baseItems];
+        await sleep(45);
+        streamMaxAbsY = Math.max(streamMaxAbsY, Math.abs(parseY(getComputedStyle(bounce).transform)));
+      }
+      const streamTf = bounce.style.transform;
+
+      // Scroll ~200px above bottom, start a bounce offset, then verify jumpToLatest() cancels & produces 0px.
+      const jumpStartMax = sc.scrollHeight - sc.clientHeight;
+      sc.scrollTop = Math.max(0, jumpStartMax - 200);
+      sc.dispatchEvent(new Event('scroll'));
+      await sleep(20);
+      fireTouch(sc, 'touchstart', [mkTouch(sc, 4, 200, 300)]);
+      fireTouch(sc, 'touchmove', [mkTouch(sc, 4, 200, 180)]);
+      fireTouch(sc, 'touchend', []);
+      sc.scrollTop = jumpStartMax;
+      sc.dispatchEvent(new WheelEvent('wheel', { deltaY: 60, deltaMode: 0, bubbles: true }));
+      const preJumpAbsY = Math.abs(parseY(getComputedStyle(bounce).transform));
+      sc.scrollTop = Math.max(0, jumpStartMax - 200);
+      feed.jumpToLatest();
+      const jumpAfterSamples = await sampleDuring(bounce, 250);
+      const jumpMaxAbsY = Math.max(...jumpAfterSamples.map(Math.abs));
+      const jumpSettledTf = bounce.style.transform;
+
+      // Same check for direct sc.scrollToBottom() from ~200px above bottom after a user touchend.
+      const scBotMax = sc.scrollHeight - sc.clientHeight;
+      sc.scrollTop = Math.max(0, scBotMax - 200);
+      sc.dispatchEvent(new Event('scroll'));
+      fireTouch(sc, 'touchend', []);
+      await sleep(16);
+      sc.scrollToBottom();
+      const scBotSamples = await sampleDuring(bounce, 250);
+      const scBotMaxAbsY = Math.max(...scBotSamples.map(Math.abs));
+      const scBotSettledTf = bounce.style.transform;
+
+      stage.replaceChildren();
+      return {
+        clipOverflow, botPull1, botPull2, botScTf, botWcActive, botScrollHDelta,
+        botSpringNonZero: botSpringSamples.filter((v) => v < -0.5).length,
+        botSettledTf, botSettledWc, botSettledAttr,
+        topPull, topSpringNonZero: topSpringSamples.filter((v) => v > 0.5).length,
+        topSettledTf, topSettledWc,
+        wheelBotY, wheelBotSettled, wheelTopLineY, wheelTopSettled,
+        midFeedY, midFeedWc, momPeak, momSettledTf,
+        red1, red2, shortTopY, shortSettledTf, restingGap,
+        streamMaxAbsY, streamTf, preJumpAbsY, jumpMaxAbsY, jumpSettledTf, scBotMaxAbsY, scBotSettledTf,
+      };
+    })()`);
+
+    assert.equal(r['clipOverflow'], 'clip');
+    assert.ok((r['botPull1'] as number) < -5, 'bottom pull step 1 moves up');
+    assert.ok((r['botPull2'] as number) < (r['botPull1'] as number) && (r['botPull2'] as number) >= -72, 'monotonically damped <= 72px');
+    assert.equal(r['botScTf'], '', '<imp-scroll> itself must stay locked');
+    assert.equal(r['botWcActive'], 'transform', 'will-change promoted during bounce');
+    assert.equal(r['botScrollHDelta'], 0, 'scrollHeight invariant during bounce');
+    assert.ok((r['botSpringNonZero'] as number) >= 2, 'smooth non-zero spring frames on bottom release');
+    assert.equal(r['botSettledTf'], '');
+    assert.equal(r['botSettledWc'], '');
+    assert.equal(r['botSettledAttr'], null);
+    assert.ok((r['topPull'] as number) > 5 && (r['topPull'] as number) <= 72);
+    assert.ok((r['topSpringNonZero'] as number) >= 2, 'smooth non-zero spring frames on top release');
+    assert.equal(r['topSettledTf'], '');
+    assert.equal(r['topSettledWc'], '');
+    assert.ok((r['wheelBotY'] as number) < -5 && (r['wheelBotY'] as number) >= -72, 'bottom wheel overscroll works');
+    assert.equal(r['wheelBotSettled'], '');
+    assert.ok((r['wheelTopLineY'] as number) > 5 && (r['wheelTopLineY'] as number) <= 72, 'line-mode wheel overscroll works');
+    assert.equal(r['wheelTopSettled'], '');
+    assert.equal(r['midFeedY'], 0);
+    assert.equal(r['midFeedWc'], '');
+    assert.ok((r['momPeak'] as number) > 1 && (r['momPeak'] as number) <= 72, 'momentum boundary arrival bounces cleanly');
+    assert.equal(r['momSettledTf'], '');
+    assert.deepEqual(r['red1'], { ty: 0, wy: 0 });
+    assert.deepEqual(r['red2'], { ty: 0, wy: 0 });
+    assert.ok((r['shortTopY'] as number) > 5 && (r['shortTopY'] as number) <= 72);
+    assert.equal(r['shortSettledTf'], '');
+    assert.equal(r['streamMaxAbsY'], 0, 'pinned streaming appends must produce 0px bounce');
+    assert.equal(r['streamTf'], '');
+    assert.ok((r['preJumpAbsY'] as number) > 5, 'active bounce present before jumpToLatest');
+    assert.equal(r['jumpMaxAbsY'], 0, 'jumpToLatest must cancel active bounce & produce 0px bounce');
+    assert.equal(r['jumpSettledTf'], '');
+    assert.equal(r['scBotMaxAbsY'], 0, 'scrollToBottom from ~200px above must produce 0px bounce');
+    assert.equal(r['scBotSettledTf'], '');
+  });
+});

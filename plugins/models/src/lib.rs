@@ -1,15 +1,25 @@
-//! OSS Store catalog/quota ORM (`models`, `quota`, `catalog`), branch-local cache-sticky
-//! virtual-model router (`router`, `virtual_model`), in-turn tool-less `advisor` consultation tool
-//! (`advisor`), and OOP `[models]` plugin server (`oop_bin`).
+//! Consolidated OSS model providers (`models` + `gemini`), normalized Store catalog/quota ORM
+//! (`models`, `quota`, `catalog`), branch-local cache-sticky virtual-model router (`router`,
+//! `virtual_model`), in-turn tool-less `advisor` consultation tool (`advisor`), decoupled
+//! `QuotaGuard` policy (`policy`), and OOP `impromptu-models` server (`oop_bin`).
 
 pub mod advisor;
 pub mod catalog;
+pub mod gemini;
 pub mod models;
 pub mod oop_bin;
 pub mod policy;
 pub mod quota;
 pub mod router;
 pub mod virtual_model;
+
+pub use gemini::{
+    discover_gemini_models, gemini_config_schema, gemini_discover_tool_decl, gemini_model_decl,
+    load_gemini_config_from_path, load_gemini_config_from_root, validate_gemini_config,
+    DiscoveredGeminiModel, Gemini, GeminiConfig, GeminiDiscoverArgs, GeminiDiscoveryReport,
+    GeminiError, GeminiGroupConfig, GeminiModel, GeminiModelPricing, GeminiQuotaHint,
+    GeminiRetryConfig, GeminiRuntime, GeminiUsage, GeminiUsageEvent, GEMINI_NAME,
+};
 
 pub use advisor::{
     advisor_parameters_schema, advisor_tool_decl, build_advisor_messages,
@@ -23,8 +33,9 @@ pub use advisor::{
 pub use policy::{
     clear_shared_quota_mark, deterministic_quota_jitter_ms, model_swap_event,
     parse_model_slash_command, parse_store_state_node_key, persist_active_model_meta,
-    quota_cleared_event, quota_cleared_key, quota_mark_key, read_shared_quota_marks,
-    write_shared_quota_mark, ModelCandidates, Models, QuotaBudget, QuotaDecision, QuotaGuard,
+    quota_cleared_event, quota_cleared_key, quota_mark_key, read_normalized_store_buckets,
+    read_shared_quota_marks, write_shared_quota_mark, ModelCandidates, Models, QuotaBudget,
+    QuotaDecision, QuotaGuard,
     QuotaMark, DEFAULT_MAX_QUOTA_COOLDOWN_MS, DEFAULT_MAX_RETRY_AFTER_MS,
     DEFAULT_QUOTA_COOLDOWN_MS, DEFAULT_QUOTA_WAKE_EVENTS, DEFAULT_QUOTA_WAKE_JITTER_MS,
     DEFAULT_WARN_AT_RATIO, EVENT_MODEL_SWAP, EVENT_QUOTA_CLEARED, EVENT_TRACE_QUOTA_COOLDOWN,
@@ -49,8 +60,10 @@ pub use virtual_model::{
 };
 
 pub use catalog::{
-    apply_catalog_delta, apply_catalog_delta_value, apply_discovery_payload, record_completion_err,
-    record_completion_ok, CatalogApplyStats, USAGE_META_KEY,
+    apply_catalog_delta, apply_catalog_delta_value, apply_discovery_payload, emit_quota_updated,
+    record_completion_err, record_completion_ok, CatalogApplyStats, MODELS_REFRESH_EVENT,
+    QUOTA_EVENT_TARGET, QUOTA_REFRESH_FAILED_EVENT, QUOTA_REFRESH_STARTED_EVENT,
+    QUOTA_UPDATED_EVENT, USAGE_META_KEY,
 };
 pub use models::{
     active_models_snapshot, effective_model_health, ensure_model_tables,
@@ -58,16 +71,49 @@ pub use models::{
     model_to_ui_json, pick_default_model, record_model_status, status_means_unavailable,
     upsert_models_for_provider, EffectiveModelHealth, Model,
 };
-pub use oop_bin::{build_models_plugin, run_models_plugin_stdio};
+pub use oop_bin::{
+    build_models_plugin, build_models_plugin_with_gemini, run_models_plugin_io,
+    run_models_plugin_io_with_gemini, run_models_plugin_stdio,
+};
 pub use quota::{
     append_quota_sample, compute_burn_pct_per_hr_1h, ensure_quota_tables, list_quota_buckets,
     migrate_legacy_quota_from_primary, prune_quota_samples, query_quota_history, telemetry_store,
-    upsert_quota_bucket, BucketBurnState, ModelEndpoint, ModelMeta, ModelProbe, QuotaBucket,
-    QuotaSample, MAX_QUOTA_QUERY_LIMIT, MAX_QUOTA_SAMPLES_PER_BUCKET, QUOTA_BURN_WINDOW_LABEL,
-    QUOTA_BURN_WINDOW_MS, QUOTA_SAMPLE_RETENTION_MS,
+    upsert_quota_bucket, BucketBurnState, GuardrailDim, GuardrailHealth, GuardrailSeriesPoint,
+    ModelEndpoint, ModelMeta, ModelProbe, QuotaBucket, QuotaBucketMeta, QuotaDialSignal,
+    QuotaGuardrail, QuotaGuardrailDims, QuotaMetric5m, QuotaPoolKind, QuotaRegime, QuotaSample,
+    QuotaSharingScope, QuotaSourceLink, SlotWindowKey, SlotWindowSummary,
+    COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS, MAX_QUOTA_QUERY_LIMIT,
+    MAX_QUOTA_SAMPLES_PER_BUCKET, QUOTA_BUCKET_META_KEYS, QUOTA_BURN_WINDOW_LABEL,
+    QUOTA_BURN_WINDOW_MS, QUOTA_DIAL_DEFAULT_MODE, QUOTA_SAMPLE_RETENTION_MS,
+    TRAILING_5M_WINDOW_MS,
 };
 pub mod store {
     pub use crate::models::*;
     pub use crate::quota::*;
     pub use impromptu_store::*;
+}
+
+/// Canonical manifest name of the `models` plugin bundle.
+pub const PLUGIN_NAME: &str = "models";
+
+/// Compile-time embedded v2 UI assets (`rel_path`, `bytes`) served from
+/// `/plugin-assets/models/<sha16>/*` when running a standalone `imp` binary without an
+/// on-disk `plugins/models/` tree.
+pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
+    ("plugin.toml", include_bytes!("../plugin.toml")),
+    ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
+    ("ui/dist/quota.js", include_bytes!("../ui/dist/quota.js")),
+    ("ui/dist/quota_drawer.js", include_bytes!("../ui/dist/quota_drawer.js")),
+    ("ui/dist/quota_guardrails.js", include_bytes!("../ui/dist/quota_guardrails.js")),
+    ("ui/dist/quota_model.js", include_bytes!("../ui/dist/quota_model.js")),
+    ("ui/dist/quota_pill.js", include_bytes!("../ui/dist/quota_pill.js")),
+    ("ui/dist/quota_query.js", include_bytes!("../ui/dist/quota_query.js")),
+    ("ui/dist/quota_schema.js", include_bytes!("../ui/dist/quota_schema.js")),
+    ("ui/dist/quota_slots.js", include_bytes!("../ui/dist/quota_slots.js")),
+    ("ui/quota.css", include_bytes!("../ui/quota.css")),
+];
+
+/// Returns compile-time embedded v2 UI assets for `plugins/models`.
+pub const fn embedded_ui_assets() -> &'static [(&'static str, &'static [u8])] {
+    EMBEDDED_UI_ASSETS
 }

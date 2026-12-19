@@ -116,6 +116,42 @@ pub(crate) fn init_agent_context(
             ctx.plugin_state_insert("model_hint", v);
         }
     }
+    {
+        let mut cli_ov = ic::CliSettingsOverrides::default();
+        if let Some(ref m) = cli.model {
+            cli_ov.push("models.default", json!(m), "--model");
+        }
+        if let Some(t) = o.timeout {
+            cli_ov.push("plugins.shell.timeout_secs", json!(t), "--timeout");
+        }
+        if let Some(ref s) = o.skills {
+            cli_ov.push("skills.skills_cli", json!(s.display().to_string()), "--skills");
+        }
+        if let Some(ref b) = o.bashrc {
+            cli_ov.push("plugins.shell.bashrc", json!(b.display().to_string()), "--bashrc");
+        }
+        if let Some(ref p) = o.principal {
+            cli_ov.push("store.principal", json!(p), "--principal");
+        }
+        if let Some(ref r) = cli.role {
+            cli_ov.push("store.role", json!(r), "--role");
+        }
+        if let Some(ref sp) = o.store {
+            cli_ov.push("store.path", json!(sp.display().to_string()), "--store");
+        }
+        if let Some(port) = o.ui_port {
+            cli_ov.push("ui.port", json!(port), "--ui-port");
+        }
+        if o.ui {
+            cli_ov.push("ui.enabled", json!(true), "--ui");
+        }
+        if o.verbose {
+            cli_ov.push("telemetry.verbose", json!(true), "--verbose");
+        }
+        if !cli_ov.is_empty() {
+            ctx.extensions.insert(cli_ov);
+        }
+    }
     let mut sw_opts = store_wiring_opts(cli, cfg, fallback_principal, is_ka, headless_ui_daemon);
     // `init_services_for_cli_with_builtins_and_daemon` already ran shared-store daemon startup
     // inside `AgentServices::init`; prevent `wire_store_agent_lifecycle` from retrying if

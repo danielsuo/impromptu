@@ -1,8 +1,8 @@
 # Widget Reference: Multi-Segment SVG Charts
 
-Impromptu renders crisp, zero-dependency inline `<svg>` charts via Layer-2
-`ui/components/timeseries_chart.ts` (`<imp-timeseries-chart>`,
-`createTimeseriesChart`) rather than heavy canvas
+Impromptu renders crisp, zero-dependency inline `<svg>` charts via Layer-3
+`ui/components/plot.ts` (`<imp-plot>`) and `ui/components/sparkline.ts`
+(`<imp-sparkline>`) backed by `ui/core/plot_math.ts` rather than heavy canvas
 bundles. Every SVG chart must handle sparse timestamps, quota resets, narrow
 panes, and empty windows honestly.
 

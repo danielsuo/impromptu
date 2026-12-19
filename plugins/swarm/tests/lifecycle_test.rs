@@ -2661,7 +2661,7 @@ async fn conversation_reply_boundary_and_multi_store_tools() {
                 "role:reviewer".into(),
                 "agent:lead".into(),
             ],
-            store: None,
+            ..Default::default()
         },
     )
     .unwrap();

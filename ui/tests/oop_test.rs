@@ -339,42 +339,12 @@ async fn oop_widgets_and_oop_layouts_confinement_and_routes() {
     assert_eq!(u.http("GET", "/widgets/plugins/ops/ops-card.js", &auth, None).await.status, 200);
     assert_eq!(u.http("GET", "/widgets/plugins/ops/ops-frame.json", &auth, None).await.status, 200);
 
-    // Runtime JS exposes plugin dynamic loader, layout switcher, and widget opener.
-    let wjs = u.http("GET", "/widgets.js", &auth, None).await;
-    let bar_hdr = u.http("GET", "/widgets/bar/header_actions.js", &auth, None).await;
-    assert_eq!(bar_hdr.status, 200);
-    assert!(
-        wjs.body().contains("syncPluginWidgetsAndLayouts")
-            && wjs.body().contains("/widgets/bar/index.js")
-            && bar_hdr.body().contains("impPluginLayoutSelect")
-            && bar_hdr.body().contains("impPluginWidgetSelect")
-            && wjs.body().contains("/api/tmux/layout")
-            && wjs.body().contains("TMUX_APPLY_SNAPSHOT")
-    );
-
-    // Apply confined OOP layout, verify TmuxEngine state updates, reject bad/escaping layouts without breaking engine, then reset to default.
-    let sw = u.http("POST", "/api/tmux/layout", &auth, Some(r#"{"id":"ops:ops"}"#)).await;
-    assert_eq!(sw.status, 200);
-    let sw_json: Value = serde_json::from_slice(&sw.bytes).unwrap();
-    assert_eq!(sw_json["state"]["sessions"][0]["name"], json!("ops"));
-
+    // Retired legacy /api/tmux/layout and /tmux/api/state routes return 404.
     assert_eq!(
-        u.http("POST", "/api/tmux/layout", &auth, Some(r#"{"id":"ops:escape"}"#)).await.status,
-        403
+        u.http("POST", "/api/tmux/layout", &auth, Some(r#"{"id":"ops:ops"}"#)).await.status,
+        404
     );
-    assert_eq!(
-        u.http("POST", "/api/tmux/layout", &auth, Some(r#"{"id":"ops:bad"}"#)).await.status,
-        400
-    );
-    let tmux_after_bad = u.http("GET", "/tmux/api/state", &auth, None).await;
-    assert_eq!(tmux_after_bad.status, 200);
-    let t_json: Value = serde_json::from_slice(&tmux_after_bad.bytes).unwrap();
-    assert_eq!(t_json["state"]["sessions"][0]["name"], json!("ops"));
-
-    let rst = u.http("POST", "/api/tmux/layout", &auth, Some(r#"{"id":"default"}"#)).await;
-    assert_eq!(rst.status, 200);
-    let rst_json: Value = serde_json::from_slice(&rst.bytes).unwrap();
-    assert_eq!(rst_json["state"]["sessions"][0]["name"], json!("impromptu"));
+    assert_eq!(u.http("GET", "/tmux/api/state", &auth, None).await.status, 404);
 
     u.end().await;
 }
@@ -537,7 +507,7 @@ enabled = false
             && wf.body().contains("widget.store_rpc")
             && wf.body().contains("imp-tokens-css")
             && wf.body().contains("widget.theme")
-            && wf.body().contains("--accent-fg")
+            && wf.body().contains("--imp-accent")
     );
 
     // 3b. Direct widget Store RPC (`POST /api/plugins/widgets/{plugin}/{kind}/store`) enforces permissions.
@@ -654,215 +624,6 @@ enabled = false
     assert!(rows.iter().any(|r| r["id"] == "k1" && r["label"] == "clicked"));
     assert!(rows.iter().any(|r| r["id"] == "k0" && r["label"] == "direct"));
 
-    // Layout activation works directly from disk too.
-    let sw = u.http("POST", "/api/tmux/layout", &auth, Some(r#"{"id":"board:board"}"#)).await;
-    assert_eq!(sw.status, 200);
-
-    // 5. Real Chrome CDP check (runs when Chrome + websockets are available on host).
-    if require_chrome_or_skip("oop_widgets_and_oop_layouts_confinement_and_routes") {
-        std::fs::write(
-            plug_dir.join("layouts/board.tmux"),
-            "new-session -n board\nset-pane -t p1 -k board-panel -T \"Board Panel\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            plug_dir.join("assets/board.html"),
-            r#"<div id="out">loading</div><button id="bump-btn" type="button">Bump</button>
-<script>
-const out = document.getElementById('out');
-const render = () => {
-  const ag = window.IMP_WIDGET.table('agents').map(r => r.id).join(',');
-  const bi = window.IMP_WIDGET.table('board_items').map(r => r.id + ':' + r.label).join(',');
-  out.textContent = 'ag=' + ag + ';bi=' + bi;
-};
-window.IMP_WIDGET.onUpdate(render);
-document.getElementById('bump-btn').addEventListener('click', () => {
-  window.IMP_WIDGET.action('bump', { from: 'cdp' });
-});
-</script>"#,
-        )
-        .unwrap();
-        let _ = u.http("POST", "/api/tmux/layout", &auth, Some(r#"{"id":"board:board"}"#)).await;
-        let py = r#"
-import asyncio, json, subprocess, sys, tempfile, urllib.request, websockets
-base_url, tok = sys.argv[1], sys.argv[2]
-with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as prof:
-    p = subprocess.Popen(
-        ["/usr/bin/google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
-         "--remote-debugging-port=0", f"--user-data-dir={prof}", "--window-size=1280,800",
-         f"{base_url}/?token={tok}"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
-    ws_url = None
-    try:
-        for line in p.stdout:
-            if "DevTools listening on " in line:
-                ws_url = line.strip().split("DevTools listening on ", 1)[1]
-                break
-        assert ws_url, "Chrome did not emit DevTools WS URL"
-        targets = json.loads(urllib.request.urlopen(ws_url.replace("ws://", "http://").split("/devtools/")[0] + "/json/list").read())
-        page_ws = next(t["webSocketDebuggerUrl"] for t in targets if t.get("type") == "page")
-        async def run():
-            async with websockets.connect(page_ws, max_size=8_000_000) as ws:
-                mid = 0
-                contexts = {}
-                attached_sessions = []
-                async def call(method, params=None, session_id=None):
-                    nonlocal mid
-                    mid += 1
-                    cid = mid
-                    req = {"id": cid, "method": method, "params": params or {}}
-                    if session_id:
-                        req["sessionId"] = session_id
-                    await ws.send(json.dumps(req))
-                    while True:
-                        msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
-                        if msg.get("method") == "Runtime.executionContextCreated":
-                            ctx = msg["params"]["context"]
-                            aux = ctx.get("auxData") or {}
-                            if aux.get("isDefault") and aux.get("frameId"):
-                                contexts[(msg.get("sessionId"), aux["frameId"])] = ctx["id"]
-                        elif msg.get("method") == "Target.attachedToTarget":
-                            attached_sessions.append((msg["params"]["sessionId"], msg["params"]["targetInfo"]))
-                        if msg.get("id") == cid:
-                            assert "error" not in msg, msg
-                            return msg["result"]
-                await call("Runtime.enable")
-                await call("Page.enable")
-                await call("Target.setDiscoverTargets", {"discover": True})
-                await call("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True})
-                for _ in range(40):
-                    await asyncio.sleep(0.15)
-                    res = await call("Runtime.evaluate", {"expression": """(() => {
-                        const f = document.querySelector('iframe.imp-sandbox-frame');
-                        return f ? f.outerHTML : null;
-                    })()""", "returnByValue": True})
-                    if res["result"].get("value"):
-                        break
-                else:
-                    raise AssertionError("sandbox iframe never mounted")
-                wf_session = None
-                for _ in range(30):
-                    targets = await call("Target.getTargets")
-                    wf_tid = next(
-                        (t["targetId"] for t in targets.get("targetInfos", [])
-                         if "/widget_frame" in t.get("url", "")),
-                        None,
-                    )
-                    if wf_tid:
-                        for sid, tinfo in attached_sessions:
-                            if tinfo.get("targetId") == wf_tid:
-                                wf_session = sid
-                                break
-                    if wf_session:
-                        break
-                    await asyncio.sleep(0.15)
-                assert wf_session, f"no /widget_frame target; attached={attached_sessions} targets={targets}"
-                await call("Runtime.enable", session_id=wf_session)
-                last_txt = None
-                for _ in range(30):
-                    r = await call("Runtime.evaluate", {
-                        "expression": "document.getElementById('out') ? document.getElementById('out').textContent : ''",
-                        "returnByValue": True,
-                    }, session_id=wf_session)
-                    last_txt = r["result"].get("value", "")
-                    if "ag=ag-1" in last_txt and "k1:clicked" in last_txt:
-                        break
-                    await asyncio.sleep(0.15)
-                else:
-                    raise AssertionError(f"widget_frame did not render Store rows; last_txt={last_txt!r}")
-                wr = await call("Runtime.evaluate", {
-                    "expression": "window.IMP_WIDGET.store('put', { table: 'board_items', row: { id: 'k2', label: 'cdp' } })",
-                    "awaitPromise": True,
-                    "returnByValue": True,
-                }, session_id=wf_session)
-                assert wr["result"]["value"]["ok"] is True, wr
-                # Verify `@imp/store` widgetAction works end-to-end inside /widget_frame (via IMP_WIDGET.action)
-                # and rejects empty action names.
-                wf_wa = await call("Runtime.evaluate", {
-                    "expression": """(async () => {
-                        const mod = await import('@imp/store');
-                        const res = await mod.widgetAction('bump', { from: 'sdk-sandbox' });
-                        let emptyErr = '';
-                        try { await mod.widgetAction('   '); } catch (e) { emptyErr = String(e.message || e); }
-                        return { res, emptyErr };
-                    })()""",
-                    "awaitPromise": True,
-                    "returnByValue": True,
-                }, session_id=wf_session)
-                wf_wa_val = wf_wa["result"]["value"]
-                assert wf_wa_val["res"]["ok"] is True, wf_wa_val
-                assert wf_wa_val["res"]["door"] == "two-way", wf_wa_val
-                assert wf_wa_val["res"]["data"]["state"]["ran"] is True, wf_wa_val
-                assert "non-empty action name" in wf_wa_val["emptyErr"], wf_wa_val
-
-                # Verify 1P shell `@imp/store` widgetAction posts to /api/plugins/widgets/{plugin}/{kind}/action
-                # and validates target segments at the SDK boundary.
-                fp_wa = await call("Runtime.evaluate", {
-                    "expression": """(async () => {
-                        const mod = await import('@imp/store');
-                        const res = await mod.widgetAction('bump', { from: 'sdk-1p' }, { target: { plugin: 'board', kind: 'board-panel' } });
-                        let missingErr = '';
-                        try { await mod.widgetAction('bump', {}); } catch (e) { missingErr = String(e.message || e); }
-                        let travErr = '';
-                        try { await mod.widgetAction('bump', {}, { target: { plugin: '../evil', kind: 'board-panel' } }); } catch (e) { travErr = String(e.message || e); }
-                        return { res, missingErr, travErr };
-                    })()""",
-                    "awaitPromise": True,
-                    "returnByValue": True,
-                })
-                fp_wa_val = fp_wa["result"]["value"]
-                assert fp_wa_val["res"]["ok"] is True, fp_wa_val
-                assert fp_wa_val["res"]["door"] == "two-way", fp_wa_val
-                assert fp_wa_val["res"]["data"]["state"]["ran"] is True, fp_wa_val
-                assert "valid plugin identifier" in fp_wa_val["missingErr"], fp_wa_val
-                assert "valid plugin identifier" in fp_wa_val["travErr"], fp_wa_val
-                for _ in range(30):
-                    r = await call("Runtime.evaluate", {
-                        "expression": "document.getElementById('out').textContent",
-                        "returnByValue": True,
-                    }, session_id=wf_session)
-                    last_txt = r["result"].get("value", "")
-                    if "k2:cdp" in last_txt:
-                        break
-                    await asyncio.sleep(0.15)
-                else:
-                    raise AssertionError(f"widget_frame did not update via widget.store after put; last_txt={last_txt!r}")
-
-                # Verify /widget_frame embeds tokens.css and synchronizes live theme via widget.theme postMessage.
-                for target_theme in ("dark", "light"):
-                    await call("Runtime.evaluate", {
-                        "expression": f"window.IMP.setTheme('{target_theme}')",
-                        "returnByValue": True,
-                    })
-                    wf_theme = None
-                    for _ in range(30):
-                        r = await call("Runtime.evaluate", {
-                            "expression": "({ attr: document.documentElement.getAttribute('data-theme'), hasStyle: !!document.getElementById('imp-tokens-css'), accentFg: getComputedStyle(document.documentElement).getPropertyValue('--accent-fg').trim() })",
-                            "returnByValue": True,
-                        }, session_id=wf_session)
-                        wf_theme = r["result"].get("value")
-                        if wf_theme and wf_theme.get("attr") == target_theme and wf_theme.get("hasStyle") and wf_theme.get("accentFg"):
-                            break
-                        await asyncio.sleep(0.1)
-                    else:
-                        raise AssertionError(f"widget_frame failed theme sync to {target_theme}: {wf_theme}")
-        asyncio.run(run())
-    finally:
-        p.terminate()
-        p.wait(timeout=5)
-"#;
-        let base_url = format!("http://{}", u.addr);
-        if let Some(out) = run_cdp_python_script(py, &[&base_url, tok]).await {
-            assert!(
-                out.status.success(),
-                "Chrome CDP OOP widget check failed:\nstdout={}\nstderr={}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-    }
-
     u.end().await;
 }
 
@@ -963,40 +724,18 @@ async fn standalone_panes_and_windows_configured_roots_only_and_symlink_escape_4
     assert_eq!(u.http("GET", "/widgets/plugins/local/skip_me.js", &[], None).await.status, 404);
     assert_eq!(u.http("GET", "/widgets/plugins/local/escape.js", &[], None).await.status, 403);
 
-    // GET /api/windows lists standalone local: windows with parsed panes; symlink escape blocked (403).
-    let wins = u.req("GET", "/api/windows", None, 200).await;
-    let json_win = wins["windows"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["id"] == "local:ops_json")
-        .expect("local:ops_json present");
-    assert_eq!(json_win["source"], "local");
-    assert_eq!(json_win["title"], "JSON Workspace");
-    assert_eq!(json_win["panes"].as_array().unwrap().len(), 2);
-
-    // Activate standalone .json window via POST /api/windows/activate and .tmux via POST /api/tmux/layout.
-    let act_json = u
-        .req("POST", "/api/windows/activate", Some(r#"{"id":"local:ops_json"}"#), 200)
-        .await;
-    assert_eq!(act_json["state"]["sessions"][0]["windows"][0]["name"], "JSON Workspace");
-    assert_eq!(act_json["state"]["floating"].as_array().unwrap().len(), 1);
-
-    let act_tmux = u
-        .req("POST", "/api/tmux/layout", Some(r#"{"id":"local:ops_tmux"}"#), 200)
-        .await;
-    assert_eq!(act_tmux["state"]["sessions"][0]["name"], "local-tmux");
-
+    // Retired legacy /api/windows and /api/tmux/layout routes return 404.
+    assert_eq!(u.http("GET", "/api/windows", &[], None).await.status, 404);
     assert_eq!(
         u.http(
             "POST",
-            "/api/windows/activate",
+            "/api/tmux/layout",
             &[("content-type", "application/json")],
-            Some(r#"{"id":"local:escape_win"}"#),
+            Some(r#"{"id":"local:ops_tmux"}"#),
         )
         .await
         .status,
-        403
+        404
     );
 
     u.end().await;

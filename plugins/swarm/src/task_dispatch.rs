@@ -2484,11 +2484,42 @@ impl TaskDispatcher {
             }
         }
 
-        if let Ok(Some(actor)) = crate::actors::actor_get(&self.store, worker_id) {
-            if crate::is_ephemeral_agent(&actor)
-                && crate::actors::actor_active_node_ids(&self.store, worker_id).is_empty()
-            {
-                let _ = crate::actors::actor_delete(&self.store, &Caller::new(worker_id), worker_id);
+        let worker_bare = strip_agent_prefix(worker_id);
+        if let Ok(Some(actor)) = crate::actors::actor_get(&self.store, worker_bare) {
+            if crate::is_ephemeral_agent(&actor) && !is_paged_out_actor(&actor) {
+                let _ = crate::actors::mark_actor_retired_as(
+                    &self.store,
+                    Some(&Caller::new(worker_bare)),
+                    worker_bare,
+                    Some("supervisor_restart_recovery"),
+                );
+                let has_other_active_task = match self.store.node_query(NodeQuery {
+                    tags: vec![TAG_TASK.into()],
+                    ..Default::default()
+                }) {
+                    Ok(nodes) => nodes.iter().any(|n| {
+                        !n.deleted
+                            && n.id != task_id
+                            && matches!(
+                                status_of(&n.tags, &n.body).as_deref(),
+                                Some("in_progress" | "in_review" | "approved")
+                            )
+                            && (strip_agent_prefix(&n.owner) == worker_bare
+                                || n.body
+                                    .get("dispatched_worker")
+                                    .and_then(Value::as_str)
+                                    .map(strip_agent_prefix)
+                                    == Some(worker_bare))
+                    }),
+                    Err(_) => true,
+                };
+                if !has_other_active_task {
+                    let _ = crate::actors::actor_delete(
+                        &self.store,
+                        &Caller::new(worker_bare),
+                        worker_bare,
+                    );
+                }
             }
         }
         Ok(())
@@ -3152,6 +3183,8 @@ impl TaskDispatcher {
                 "sandbox_tier": "dev",
                 "task_id": task.id,
                 "file_scopes": item.scopes,
+                "ephemeral": true,
+                "lifecycle": "ephemeral",
             });
             if reused_ws_path.is_some() {
                 if let Some(ref ws_id) = prior_ws_id {

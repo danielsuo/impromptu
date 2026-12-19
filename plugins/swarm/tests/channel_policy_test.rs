@@ -61,10 +61,8 @@ fn write_oop_plugin_dir(root: &Path) -> PathBuf {
     let bin = swarm_bin();
     let plug_dir = root.join("swarm");
     std::fs::create_dir_all(&plug_dir).unwrap();
-    let rewritten = raw_plugin_toml().replace(
-        "cmd = [\"impromptu-swarm\"]",
-        &format!("cmd = [\"{}\"]", bin.display()),
-    );
+    let rewritten = raw_plugin_toml()
+        .replace("cmd = [\"impromptu-swarm\"]", &format!("cmd = [\"{}\"]", bin.display()));
     assert!(rewritten.contains(&bin.display().to_string()));
     std::fs::write(plug_dir.join("plugin.toml"), rewritten).unwrap();
     plug_dir
@@ -237,8 +235,7 @@ async fn human_channel_vetoes_task_create_and_retag_across_direct_and_workflow_p
         "channel:general",
     );
     assert_vetoed_by_channel_policy(
-        put_node(&st, &lead, Some("t-intake"), &["task", "channel:intake"], json!({}))
-            .unwrap_err(),
+        put_node(&st, &lead, Some("t-intake"), &["task", "channel:intake"], json!({})).unwrap_err(),
         "channel:intake",
     );
 
@@ -285,7 +282,9 @@ async fn human_channel_vetoes_task_create_and_retag_across_direct_and_workflow_p
         .unwrap_err();
     assert_vetoed_by_channel_policy(promote_err, "cannot create task 'msg-gen'");
 
-    // S0.1 `task_create` (explicit channel and inherited from thread_id) is vetoed.
+    // S0.1 `task_create` (which canonicalizes to `channel:main`, explicit and inherited from
+    // `thread_id`) is vetoed when `channel:main` is tagged `channel-kind:human`.
+    put_channel(&st, &owner, "main", TAG_CHANNEL_KIND_HUMAN);
     let tc_err = task_create(
         &st,
         &lead,
@@ -296,7 +295,7 @@ async fn human_channel_vetoes_task_create_and_retag_across_direct_and_workflow_p
         },
     )
     .unwrap_err();
-    assert_vetoed_by_channel_policy(tc_err, "channel:general");
+    assert_vetoed_by_channel_policy(tc_err, "channel:main");
     let tc_thread_err = task_create(
         &st,
         &lead,
@@ -307,9 +306,10 @@ async fn human_channel_vetoes_task_create_and_retag_across_direct_and_workflow_p
         },
     )
     .unwrap_err();
-    assert_vetoed_by_channel_policy(tc_thread_err, "channel:general");
+    assert_vetoed_by_channel_policy(tc_thread_err, "channel:main");
 
-    // `channel-kind:agent` and implicit (unannotated) channels allow tasks.
+    // Flip `channel:main` to `channel-kind:agent` and verify `task_create` lands on `channel:main`.
+    put_channel(&st, &owner, "main", TAG_CHANNEL_KIND_AGENT);
     let created = task_create(
         &st,
         &lead,
@@ -321,7 +321,7 @@ async fn human_channel_vetoes_task_create_and_retag_across_direct_and_workflow_p
         },
     )
     .unwrap();
-    assert!(created.task.has_tag("channel:work"));
+    assert!(created.task.has_tag("channel:main"));
     task_create(
         &st,
         &lead,
@@ -334,7 +334,7 @@ async fn human_channel_vetoes_task_create_and_retag_across_direct_and_workflow_p
     )
     .unwrap();
 
-    // Re-tagging / moving an existing task onto a human channel is vetoed (AddTags & task_update).
+    // Re-tagging / moving an existing task onto a human channel is vetoed (AddTags & direct PutNode).
     let retag_err = st
         .commit_as(
             &lead,
@@ -347,18 +347,20 @@ async fn human_channel_vetoes_task_create_and_retag_across_direct_and_workflow_p
         )
         .unwrap_err();
     assert_vetoed_by_channel_policy(retag_err, "cannot move task 't-work'");
-    let move_err = task_update(
-        &st,
-        &lead,
-        TaskUpdateReq {
-            task_id: "t-work".into(),
-            channel: Some("general".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap_err();
+    let move_err = st
+        .commit_as(
+            &lead,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("t-work".into()),
+                tags: vec!["task".into(), "status:todo".into(), "channel:general".into()],
+                owner: lead.principal.clone(),
+                body: json!({"title": "moved", "channel": "general"}),
+            }],
+        )
+        .unwrap_err();
     assert_vetoed_by_channel_policy(move_err, "cannot move task 't-work'");
-    assert!(st.node_get("t-work").unwrap().unwrap().has_tag("channel:work"));
+    assert!(st.node_get("t-work").unwrap().unwrap().has_tag("channel:main"));
 
     // Non-owner agents cannot downgrade or delete a `channel-kind:human` channel (even one they
     // created themselves, standalone or in the same batch as a task); human board owner can.
@@ -428,7 +430,7 @@ async fn legacy_task_on_human_channel_can_be_closed_or_moved_off_but_not_moved_b
         },
     )
     .unwrap();
-    // Moving off `channel:general` onto `channel:work` works; moving back is vetoed.
+    // Moving off `channel:general` onto `channel:main` works; moving back via direct `AddTags` is vetoed.
     task_update(
         &st,
         &lead,
@@ -439,16 +441,18 @@ async fn legacy_task_on_human_channel_can_be_closed_or_moved_off_but_not_moved_b
         },
     )
     .unwrap();
-    let back_err = task_update(
-        &st,
-        &lead,
-        TaskUpdateReq {
-            task_id: "t-legacy".into(),
-            channel: Some("general".into()),
-            ..Default::default()
-        },
-    )
-    .unwrap_err();
+    assert!(st.node_get("t-legacy").unwrap().unwrap().has_tag("channel:main"));
+    let back_err = st
+        .commit_as(
+            &lead,
+            &[],
+            &[CommitOp::AddTags {
+                id: "t-legacy".into(),
+                tags: vec!["channel:general".into()],
+                actor: lead.principal.clone(),
+            }],
+        )
+        .unwrap_err();
     assert_vetoed_by_channel_policy(back_err, "cannot move task 't-legacy'");
 }
 
@@ -483,18 +487,13 @@ async fn channel_scoped_leads_ownership_primary_lead_and_human_owner_scope() {
     bind_lead(&st, &alice, "human:alice", "x");
     bind_lead(&st, &Caller::store(), "human:bob", "x");
 
-    // `lead-x` can create, staff, update, and delete tasks in `channel:x`.
-    task_create(
+    // `lead-x` can create, staff, update, and delete tasks in `channel:x` (direct PutNode + task_update).
+    put_node(
         &st,
         &lead_x,
-        TaskCreateReq {
-            id: Some("tx-1".into()),
-            title: "in x".into(),
-            channel: Some("x".into()),
-            owner: Some("agent:w1".into()),
-            reviewers: vec!["agent:r1".into()],
-            ..Default::default()
-        },
+        Some("tx-1"),
+        &["task", "status:todo", "channel:x"],
+        json!({"title": "in x"}),
     )
     .unwrap();
     task_update(
@@ -502,6 +501,8 @@ async fn channel_scoped_leads_ownership_primary_lead_and_human_owner_scope() {
         &lead_x,
         TaskUpdateReq {
             task_id: "tx-1".into(),
+            owner: Some("agent:w1".into()),
+            reviewers: Some(vec!["agent:r1".into()]),
             model: Some("fast-model".into()),
             ..Default::default()
         },
@@ -509,56 +510,52 @@ async fn channel_scoped_leads_ownership_primary_lead_and_human_owner_scope() {
     .unwrap();
 
     // `lead-y` creates tasks in `channel:y`.
-    task_create(
+    put_node(
         &st,
         &lead_y,
-        TaskCreateReq {
-            id: Some("ty-1".into()),
-            title: "in y".into(),
-            channel: Some("y".into()),
-            ..Default::default()
-        },
+        Some("ty-1"),
+        &["task", "status:todo", "channel:y"],
+        json!({"title": "in y"}),
     )
     .unwrap();
-    task_create(
+    put_node(
         &st,
         &lead_y,
-        TaskCreateReq {
-            id: Some("ty-rev".into()),
-            title: "review in y".into(),
-            channel: Some("y".into()),
-            status: Some(TaskStatus::InReview),
-            reviewers: vec!["agent:lead-x".into()],
-            required_approvals: Some(1),
-            ..Default::default()
-        },
+        Some("ty-rev"),
+        &["task", "status:in_review", "channel:y"],
+        json!({"title": "review in y", "required_approvals": 1}),
     )
     .unwrap();
+    st.edge_put_kind(&lead_y, "ty-rev", &Handle::Agent("lead-x".into()), EDGE_KIND_REVIEW_BY)
+        .unwrap();
 
-    // `lead-x` is vetoed creating in `channel:y` (owned by `lead-y`) and unowned `channel:z`.
-    let err = task_create(
+    // `lead-x` is vetoed creating in `channel:y` (owned by `lead-y`) and unowned `channel:z` / `channel:main`.
+    let err = put_node(
         &st,
         &lead_x,
-        TaskCreateReq {
-            title: "cross y".into(),
-            channel: Some("y".into()),
-            ..Default::default()
-        },
+        Some("tx-cross-y"),
+        &["task", "status:todo", "channel:y"],
+        json!({"title": "cross y"}),
     )
     .unwrap_err();
     assert_vetoed_by_channel_policy(err, "owned by: [agent:lead-y]");
 
-    let err_z = task_create(
+    let err_z = put_node(
         &st,
         &lead_x,
-        TaskCreateReq {
-            title: "cross z".into(),
-            channel: Some("z".into()),
-            ..Default::default()
-        },
+        Some("tx-cross-z"),
+        &["task", "status:todo", "channel:z"],
+        json!({"title": "cross z"}),
     )
     .unwrap_err();
     assert_vetoed_by_channel_policy(err_z, "unowned");
+    let err_main = task_create(
+        &st,
+        &lead_x,
+        TaskCreateReq { title: "cross main".into(), ..Default::default() },
+    )
+    .unwrap_err();
+    assert_vetoed_by_channel_policy(err_main, "unowned");
 
     // Multi-channel tag and body.channel mismatch cannot bypass `leads` scope.
     assert_vetoed_by_channel_policy(
@@ -567,20 +564,18 @@ async fn channel_scoped_leads_ownership_primary_lead_and_human_owner_scope() {
         "channel:y",
     );
     assert_vetoed_by_channel_policy(
-        put_node(
-            &st,
-            &lead_x,
-            Some("txy2"),
-            &["task", "channel:x"],
-            json!({"channel": "y"}),
-        )
-        .unwrap_err(),
+        put_node(&st, &lead_x, Some("txy2"), &["task", "channel:x"], json!({"channel": "y"}))
+            .unwrap_err(),
         "channel:y",
     );
 
     // `lead-x` is vetoed staffing, updating, pushing, pulling, clearing channel, or deleting in `y`.
     for req in [
-        TaskUpdateReq { task_id: "ty-1".into(), owner: Some("agent:w1".into()), ..Default::default() },
+        TaskUpdateReq {
+            task_id: "ty-1".into(),
+            owner: Some("agent:w1".into()),
+            ..Default::default()
+        },
         TaskUpdateReq {
             task_id: "ty-1".into(),
             reviewers: Some(vec!["agent:r1".into()]),
@@ -593,13 +588,29 @@ async fn channel_scoped_leads_ownership_primary_lead_and_human_owner_scope() {
             status: Some(TaskStatus::Blocked),
             ..Default::default()
         },
-        TaskUpdateReq { task_id: "tx-1".into(), channel: Some("y".into()), ..Default::default() },
-        TaskUpdateReq { task_id: "ty-1".into(), channel: Some("x".into()), ..Default::default() },
-        TaskUpdateReq { task_id: "ty-1".into(), channel: Some("".into()), ..Default::default() },
     ] {
         let err = task_update(&st, &lead_x, req).unwrap_err();
         assert_vetoed_by_channel_policy(err, "channel:y");
     }
+    for req in [
+        TaskUpdateReq { task_id: "ty-1".into(), channel: Some("x".into()), ..Default::default() },
+        TaskUpdateReq { task_id: "ty-1".into(), channel: Some("".into()), ..Default::default() },
+    ] {
+        let err = task_update(&st, &lead_x, req).unwrap_err();
+        assert_vetoed_by_channel_policy(err, "cannot move task 'ty-1'");
+    }
+    let err_move_y = st
+        .commit_as(
+            &lead_x,
+            &[],
+            &[CommitOp::AddTags {
+                id: "tx-1".into(),
+                tags: vec!["channel:y".into()],
+                actor: lead_x.principal.clone(),
+            }],
+        )
+        .unwrap_err();
+    assert_vetoed_by_channel_policy(err_move_y, "channel:y");
 
     // Standalone `assigned_to` and `review_by` edges (both directions, put & delete) are vetoed.
     // Reverse edges use `src = agent:lead-x` so they pass `ProtectedWrites` (`src == caller`) and
@@ -682,17 +693,15 @@ async fn channel_scoped_leads_ownership_primary_lead_and_human_owner_scope() {
         .commit_as(
             &lead_x,
             &[],
-            &[CommitOp::DeleteNode {
-                id: "ty-owned-by-x".into(),
-                actor: lead_x.principal.clone(),
-            }],
+            &[CommitOp::DeleteNode { id: "ty-owned-by-x".into(), actor: lead_x.principal.clone() }],
         )
         .unwrap_err();
     assert_vetoed_by_channel_policy(del_task_err, "cannot delete task 'ty-owned-by-x'");
 
     // `lead-x` can still post messages and submit a `task_review` in `channel:y` (and `ReviewGate`
     // transitions `ty-rev` to `status:approved` as `store` with zero after-errors).
-    put_node(&st, &lead_x, Some("my-1"), &["message", "channel:y"], json!({"text": "fyi"})).unwrap();
+    put_node(&st, &lead_x, Some("my-1"), &["message", "channel:y"], json!({"text": "fyi"}))
+        .unwrap();
     task_review(
         &st,
         &lead_x,
@@ -707,34 +716,27 @@ async fn channel_scoped_leads_ownership_primary_lead_and_human_owner_scope() {
     assert!(st.node_get("ty-rev").unwrap().unwrap().has_tag("status:approved"));
     assert!(st.hooks().unwrap().after_errors().is_empty());
 
-    // Multi-channel lead: once bound to `x2` too, `lead-x` can move tasks between `x` and `x2`.
+    // Multi-channel lead: once bound to `x2` too, `lead-x` can move tasks between `x` and `x2` (via PutNode/AddTags).
     bind_lead(&st, &Caller::store(), "agent:lead-x", "x2");
-    task_update(
+    put_node(
         &st,
         &lead_x,
-        TaskUpdateReq { task_id: "tx-1".into(), channel: Some("x2".into()), ..Default::default() },
+        Some("tx-1"),
+        &["task", "status:todo", "channel:x2"],
+        json!({"title": "in x2"}),
     )
     .unwrap();
 
-    // Unbound non-primary `role:lead` is vetoed on owned `channel:y` but allowed on unowned `z`.
+    // Unbound non-primary `role:lead` is vetoed on owned `channel:y` but allowed on unowned `z` and `main`.
     assert_vetoed_by_channel_policy(
-        task_create(
-            &st,
-            &lead_unbound,
-            TaskCreateReq { title: "no".into(), channel: Some("y".into()), ..Default::default() },
-        )
-        .unwrap_err(),
+        put_node(&st, &lead_unbound, Some("t-no-y"), &["task", "channel:y"], json!({}))
+            .unwrap_err(),
         "owned by: [agent:lead-y]",
     );
     task_create(
         &st,
         &lead_unbound,
-        TaskCreateReq {
-            id: Some("tz-1".into()),
-            title: "ok in z".into(),
-            channel: Some("z".into()),
-            ..Default::default()
-        },
+        TaskCreateReq { id: Some("tz-1".into()), title: "ok in main".into(), ..Default::default() },
     )
     .unwrap();
 
@@ -751,53 +753,44 @@ async fn channel_scoped_leads_ownership_primary_lead_and_human_owner_scope() {
     )
     .unwrap();
 
-    // Primary `agent:lead` retains board-wide scope when unbound AND when bound only to `general`.
+    // Primary `agent:lead` retains board-wide scope when unbound AND when bound only to `main`.
     task_create(
         &st,
         &primary,
         TaskCreateReq {
             id: Some("ty-p1".into()),
             title: "unbound primary".into(),
-            channel: Some("y".into()),
             owner: Some("agent:w1".into()),
             ..Default::default()
         },
     )
     .unwrap();
-    bind_lead(&st, &primary, "agent:lead", "general");
-    task_create(
+    bind_lead(&st, &primary, "agent:lead", "main");
+    put_node(
         &st,
         &primary,
-        TaskCreateReq {
-            id: Some("ty-p2".into()),
-            title: "general-bound primary".into(),
-            channel: Some("y".into()),
-            ..Default::default()
-        },
+        Some("ty-p2"),
+        &["task", "status:todo", "channel:y"],
+        json!({"title": "main-bound primary"}),
     )
     .unwrap();
     // Binding `agent:lead` to a feature channel narrows it to its bound channels.
     bind_lead(&st, &primary, "agent:lead", "x");
-    task_create(
+    put_node(
         &st,
         &primary,
-        TaskCreateReq {
-            id: Some("tx-p3".into()),
-            title: "scoped primary in x".into(),
-            channel: Some("x".into()),
-            ..Default::default()
-        },
+        Some("tx-p3"),
+        &["task", "status:todo", "channel:x"],
+        json!({"title": "scoped primary in x"}),
     )
     .unwrap();
     assert_vetoed_by_channel_policy(
-        task_create(
+        put_node(
             &st,
             &primary,
-            TaskCreateReq {
-                title: "scoped primary in y".into(),
-                channel: Some("y".into()),
-                ..Default::default()
-            },
+            Some("ty-p3-no"),
+            &["task", "status:todo", "channel:y"],
+            json!({"title": "scoped primary in y"}),
         )
         .unwrap_err(),
         "channel:y",
@@ -1079,10 +1072,7 @@ async fn typed_errors_fail_closed_config_custom_primary_and_manifest_contract() 
     ));
     for (tags, body) in [
         (vec![TAG_CHANNEL.into(), "channel-kind:bogus".into()], json!({})),
-        (
-            vec![TAG_CHANNEL.into(), TAG_CHANNEL_KIND_AGENT.into()],
-            json!({"channel_kind": "human"}),
-        ),
+        (vec![TAG_CHANNEL.into(), TAG_CHANNEL_KIND_AGENT.into()], json!({"channel_kind": "human"})),
         (vec![TAG_CHANNEL.into()], json!({"channel_kind": 7})),
     ] {
         assert!(matches!(
@@ -1269,33 +1259,26 @@ async fn oop_impromptu_swarm_startup_disable_and_live_config_reload_toggle() {
     put_channel(&st, &owner, "general", TAG_CHANNEL_KIND_HUMAN);
     put_channel(&st, &owner, "x", TAG_CHANNEL_KIND_AGENT);
     put_channel(&st, &owner, "y", TAG_CHANNEL_KIND_AGENT);
-    bind_lead(&st, &agent("lead"), "agent:lead", "general");
+    bind_lead(&st, &agent("lead"), "agent:lead", "main");
     bind_lead(&st, &agent("lead-x"), "agent:lead-x", "x");
     bind_lead(&st, &agent("lead-y"), "agent:lead-y", "y");
 
     // Disabled at startup: unopinionated `Store` and `task_*` writes succeed, while `review_gate`
     // stays active.
-    task_create(
+    put_node(
         &st,
         &lead_x,
-        TaskCreateReq {
-            id: Some("t-off-gen".into()),
-            title: "allowed while off".into(),
-            channel: Some("general".into()),
-            required_approvals: Some(1),
-            ..Default::default()
-        },
+        Some("t-off-gen"),
+        &["task", "status:todo", "channel:general"],
+        json!({"title": "allowed while off", "required_approvals": 1}),
     )
     .unwrap();
-    task_create(
+    put_node(
         &st,
         &lead_x,
-        TaskCreateReq {
-            id: Some("t-off-y".into()),
-            title: "cross-channel while off".into(),
-            channel: Some("y".into()),
-            ..Default::default()
-        },
+        Some("t-off-y"),
+        &["task", "status:todo", "channel:y"],
+        json!({"title": "cross-channel while off"}),
     )
     .unwrap();
     assert!(st
@@ -1312,27 +1295,23 @@ async fn oop_impromptu_swarm_startup_disable_and_live_config_reload_toggle() {
     assert_eq!(hooks.reload_oop_configs(&cfg_path).await.unwrap(), 1);
 
     assert_vetoed_contains(
-        task_create(
+        put_node(
             &st,
             &primary,
-            TaskCreateReq {
-                title: "vetoed on general".into(),
-                channel: Some("general".into()),
-                ..Default::default()
-            },
+            Some("t-veto-gen"),
+            &["task", "status:todo", "channel:general"],
+            json!({"title": "vetoed on general"}),
         )
         .unwrap_err(),
         "channel-kind:human",
     );
     assert_vetoed_contains(
-        task_create(
+        put_node(
             &st,
             &lead_x,
-            TaskCreateReq {
-                title: "vetoed on y".into(),
-                channel: Some("y".into()),
-                ..Default::default()
-            },
+            Some("t-veto-y"),
+            &["task", "status:todo", "channel:y"],
+            json!({"title": "vetoed on y"}),
         )
         .unwrap_err(),
         "owned by: [agent:lead-y]",
@@ -1350,16 +1329,13 @@ async fn oop_impromptu_swarm_startup_disable_and_live_config_reload_toggle() {
         .unwrap_err(),
         "cannot staff task 't-off-y'",
     );
-    // Allowed paths over OOP: `lead-x` in `x`, `primary` (bound only to `general`) in `y`.
-    task_create(
+    // Allowed paths over OOP: `lead-x` in `x`, `primary` (bound only to `main`) via `task_create` on `main`.
+    put_node(
         &st,
         &lead_x,
-        TaskCreateReq {
-            id: Some("t-on-x".into()),
-            title: "ok in x".into(),
-            channel: Some("x".into()),
-            ..Default::default()
-        },
+        Some("t-on-x"),
+        &["task", "status:todo", "channel:x"],
+        json!({"title": "ok in x"}),
     )
     .unwrap();
     task_create(
@@ -1367,8 +1343,7 @@ async fn oop_impromptu_swarm_startup_disable_and_live_config_reload_toggle() {
         &primary,
         TaskCreateReq {
             id: Some("t-on-y".into()),
-            title: "primary ok in y".into(),
-            channel: Some("y".into()),
+            title: "primary ok on main".into(),
             ..Default::default()
         },
     )
@@ -1456,16 +1431,12 @@ async fn scoped_lead_unscoped_tasks_canonical_channel_ids_and_non_lead_self_bind
 
     put_channel(&st, &owner, "general", TAG_CHANNEL_KIND_HUMAN);
     put_channel(&st, &owner, "x", TAG_CHANNEL_KIND_AGENT);
-    bind_lead(&st, &primary, "agent:lead", "general");
     bind_lead(&st, &lead_x, "agent:lead-x", "x");
 
-    // 1. Unscoped tasks: BoardWide (owner, primary lead), UnboundLead, NonLead, and store succeed.
-    for (caller, id) in [
-        (&owner, "tu-owner"),
-        (&primary, "tu-primary"),
-        (&lead_2, "tu-unbound"),
-        (&w1, "tu-worker"),
-    ] {
+    // 1. Unscoped & main-channel tasks: BoardWide (owner, primary lead), UnboundLead, NonLead, and store succeed.
+    put_node(&st, &owner, Some("tu-owner"), &["task", "status:todo"], json!({"title": "tu-owner"}))
+        .unwrap();
+    for (caller, id) in [(&primary, "tu-primary"), (&lead_2, "tu-unbound"), (&w1, "tu-worker")] {
         task_create(
             &st,
             caller,
@@ -1496,7 +1467,7 @@ async fn scoped_lead_unscoped_tasks_canonical_channel_ids_and_non_lead_self_bind
     .unwrap();
     st.edge_put_kind(&w1, "tu-owner", &Handle::Agent("r1".into()), EDGE_KIND_REVIEW_BY).unwrap();
 
-    // ScopedLead (`lead-x`) cannot create unscoped tasks (via `task_create` or direct `PutNode`).
+    // ScopedLead (`lead-x`) cannot create main-channel or unscoped tasks.
     let esc_create = task_create(
         &st,
         &lead_x,
@@ -1508,20 +1479,17 @@ async fn scoped_lead_unscoped_tasks_canonical_channel_ids_and_non_lead_self_bind
         },
     )
     .unwrap_err();
-    assert_vetoed_by_channel_policy(esc_create, "in 'unscoped'");
+    assert_vetoed_by_channel_policy(esc_create, "in 'channel:main'");
     let esc_put = put_node(&st, &lead_x, Some("tu-raw"), &["task"], json!({})).unwrap_err();
     assert_vetoed_by_channel_policy(esc_put, "in 'unscoped'");
 
-    // ScopedLead cannot clear `channel:x` off its own task via `task_update` or `RemoveTags`.
-    task_create(
+    // ScopedLead cannot clear or move `channel:x` off its own task via `task_update` or `RemoveTags`.
+    put_node(
         &st,
         &lead_x,
-        TaskCreateReq {
-            id: Some("tx-1".into()),
-            title: "in x".into(),
-            channel: Some("x".into()),
-            ..Default::default()
-        },
+        Some("tx-1"),
+        &["task", "status:todo", "channel:x"],
+        json!({"title": "in x"}),
     )
     .unwrap();
     let clear_err = task_update(
@@ -1530,7 +1498,7 @@ async fn scoped_lead_unscoped_tasks_canonical_channel_ids_and_non_lead_self_bind
         TaskUpdateReq { task_id: "tx-1".into(), channel: Some("".into()), ..Default::default() },
     )
     .unwrap_err();
-    assert_vetoed_by_channel_policy(clear_err, "in 'unscoped'");
+    assert_vetoed_by_channel_policy(clear_err, "cannot move task 'tx-1'");
     put_node(&st, &lead_x, Some("tx-tag-only"), &["task", "channel:x"], json!({})).unwrap();
     let strip_err = st
         .commit_as(
@@ -1567,7 +1535,19 @@ async fn scoped_lead_unscoped_tasks_canonical_channel_ids_and_non_lead_self_bind
         },
     )
     .unwrap_err();
-    assert_vetoed_by_channel_policy(pull_err, "in 'unscoped'");
+    assert_vetoed_by_channel_policy(pull_err, "cannot move task 'tu-owner'");
+    let pull_tag_err = st
+        .commit_as(
+            &lead_x,
+            &[],
+            &[CommitOp::AddTags {
+                id: "tu-owner".into(),
+                tags: vec!["channel:x".into()],
+                actor: lead_x.principal.clone(),
+            }],
+        )
+        .unwrap_err();
+    assert_vetoed_by_channel_policy(pull_tag_err, "in 'unscoped'");
     for (src, dst, kind) in [
         ("tu-owner", Handle::Agent("w1".into()), EDGE_KIND_ASSIGNED_TO),
         ("agent:lead-x", Handle::Node("tu-owner".into()), EDGE_KIND_ASSIGNED_TO),

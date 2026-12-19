@@ -1,0 +1,289 @@
+/* Flagship Exemplar #1: <imp-button> — zero-shift 9-state Light-DOM button (ui/SPEC.md §§2.5, 7.1, 7.3 #1). */
+@layer components {
+  @scope (imp-button) {
+    :scope {
+      --_btn-bg: var(--imp-surface-2);
+      --_btn-fg: var(--imp-fg);
+      --_btn-bd: var(--imp-border-strong);
+      --_btn-hover: light-dark(
+        color-mix(in oklab, var(--imp-fg) 5%, var(--_btn-bg)),
+        color-mix(in oklab, var(--imp-fg) 8%, var(--_btn-bg))
+      );
+      --_btn-press: light-dark(
+        color-mix(in oklab, var(--imp-fg) 9%, var(--_btn-bg)),
+        color-mix(in oklab, var(--imp-fg) 13%, var(--_btn-bg))
+      );
+      --_btn-h: var(--imp-control-md);
+      --_btn-icon: var(--imp-icon-md);
+      --_btn-shadow: var(--imp-shadow-1);
+
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--imp-space-2);
+      vertical-align: middle;
+      box-sizing: border-box;
+      min-block-size: var(--_btn-h);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      border-style: solid;
+      border-width: var(--imp-border-width);
+      border-color: var(--_btn-bd);
+      border-radius: var(--imp-radius-md);
+      background-color: var(--_btn-bg);
+      color: var(--_btn-fg);
+      box-shadow: var(--_btn-shadow);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-base);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-row);
+      white-space: nowrap;
+      text-decoration: none;
+      cursor: pointer;
+      user-select: none;
+      touch-action: manipulation;
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-spring);
+    }
+
+    /* 0-reparent data-slot placement */
+    :scope > [data-slot='leading'] { order: -1; }
+    :scope > [data-slot='trailing'] { order: 1; }
+    :scope > :where([data-slot='leading'], [data-slot='trailing']) {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+    }
+
+    /* Size scale */
+    :scope[size='sm'] {
+      --_btn-h: var(--imp-control-sm);
+      --_btn-icon: var(--imp-icon-sm);
+      gap: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+      border-radius: var(--imp-radius-sm);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-control);
+    }
+
+    :scope[size='lg'] {
+      --_btn-h: var(--imp-control-lg);
+      --_btn-icon: var(--imp-icon-lg);
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-4);
+      font-weight: var(--imp-fw-semibold);
+    }
+
+    :scope[icon-only] {
+      inline-size: var(--_btn-h);
+      min-inline-size: var(--_btn-h);
+      padding-inline: var(--imp-space-0);
+    }
+
+    /* Semantic tone bindings for secondary / soft */
+    :scope[tone='accent'] { --_btn-bg: var(--imp-accent-soft); --_btn-fg: var(--imp-on-accent-soft); }
+    :scope[tone='ok'] { --_btn-bg: var(--imp-ok-soft); --_btn-fg: var(--imp-on-ok-soft); }
+    :scope[tone='warn'] { --_btn-bg: var(--imp-warn-soft); --_btn-fg: var(--imp-on-warn-soft); }
+    :scope[tone='danger'] { --_btn-bg: var(--imp-danger-soft); --_btn-fg: var(--imp-on-danger-soft); }
+    :scope[tone='info'] { --_btn-bg: var(--imp-info-soft); --_btn-fg: var(--imp-on-info-soft); }
+
+    /* Variants */
+    :scope[variant='primary'] {
+      --_btn-bg: var(--imp-accent);
+      --_btn-fg: var(--imp-accent-fg);
+      --_btn-bd: var(--imp-accent);
+      --_btn-hover: var(--imp-accent-hover);
+      --_btn-press: color-mix(in oklab, var(--_btn-bg) 82%, var(--imp-fg));
+    }
+    :scope[variant='primary'][tone='ok'] { --_btn-bg: var(--imp-ok); --_btn-fg: var(--imp-ok-fg); --_btn-bd: var(--imp-ok); --_btn-hover: color-mix(in oklab, var(--imp-ok) 88%, var(--imp-fg)); }
+    :scope[variant='primary'][tone='warn'] { --_btn-bg: var(--imp-warn); --_btn-fg: var(--imp-warn-fg); --_btn-bd: var(--imp-warn); --_btn-hover: color-mix(in oklab, var(--imp-warn) 88%, var(--imp-fg)); }
+    :scope[variant='primary'][tone='danger'] { --_btn-bg: var(--imp-danger); --_btn-fg: var(--imp-danger-fg); --_btn-bd: var(--imp-danger); --_btn-hover: color-mix(in oklab, var(--imp-danger) 88%, var(--imp-fg)); }
+    :scope[variant='primary'][tone='info'] { --_btn-bg: var(--imp-info); --_btn-fg: var(--imp-info-fg); --_btn-bd: var(--imp-info); --_btn-hover: color-mix(in oklab, var(--imp-info) 88%, var(--imp-fg)); }
+
+    :scope[variant='danger'] {
+      --_btn-bg: var(--imp-danger);
+      --_btn-fg: var(--imp-danger-fg);
+      --_btn-bd: var(--imp-danger);
+      --_btn-hover: color-mix(in oklab, var(--imp-danger) 88%, var(--imp-fg));
+      --_btn-press: color-mix(in oklab, var(--imp-danger) 82%, var(--imp-fg));
+    }
+
+    :scope[variant='outline'] {
+      --_btn-bg: transparent;
+      --_btn-bd: var(--imp-border-strong);
+      --_btn-hover: var(--imp-state-hover);
+      --_btn-press: var(--imp-state-press);
+      --_btn-shadow: none;
+    }
+
+    :scope[variant='ghost'] {
+      --_btn-bg: transparent;
+      --_btn-bd: transparent;
+      --_btn-hover: var(--imp-state-hover);
+      --_btn-press: var(--imp-state-press);
+      --_btn-shadow: none;
+    }
+
+    /* Selected / Invalid / Hover / Press / Focus / Loading / Copied / Disabled */
+    :scope[aria-pressed='true']:not([variant='primary']):not([variant='danger']) {
+      --_btn-bg: var(--imp-state-selected);
+      --_btn-bd: var(--imp-accent);
+    }
+
+    :scope[aria-invalid='true'] {
+      --_btn-bd: var(--imp-danger);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope:not([disabled]):not([loading]):hover {
+        background-color: var(--_btn-hover);
+      }
+    }
+
+    :scope:not([disabled]):not([loading]):where(:active, [data-pressed]) {
+      background-color: var(--_btn-press);
+    }
+
+    :scope[data-pressed]:not([disabled]):not([loading]) {
+      transform: scale(var(--imp-scale-press));
+    }
+
+    :scope:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    :scope :where(svg[data-imp-icon]) {
+      inline-size: var(--_btn-icon);
+      block-size: var(--_btn-icon);
+      flex: 0 0 auto;
+    }
+
+    /* Centered spinner + copy-checkmark overlay preserving 0px width/height */
+    [data-part='overlay'] {
+      position: absolute;
+      inset-block: var(--imp-space-0);
+      inset-inline: var(--imp-space-0);
+      display: grid;
+      place-items: center;
+      color: var(--_btn-fg);
+      opacity: 0;
+      pointer-events: none;
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    [data-part='spinner'],
+    [data-part='check'] {
+      grid-area: 1 / 1;
+      opacity: 0;
+    }
+
+    :scope[data-copied]:not([loading]) {
+      color: transparent;
+    }
+
+    :scope[data-copied]:not([loading]) > :not([data-part='overlay']) {
+      visibility: hidden;
+    }
+
+    :scope:where([loading], [data-copied]) > [data-part='overlay'] {
+      opacity: 1;
+    }
+
+    :scope[loading] {
+      opacity: 1;
+      cursor: progress;
+      pointer-events: auto;
+    }
+
+    :scope[loading][data-loading-shown] {
+      color: transparent;
+    }
+
+    :scope[loading][data-loading-shown] > :not([data-part='overlay']) {
+      visibility: hidden;
+    }
+
+    :scope[loading][data-loading-shown] [data-part='spinner'] {
+      animation: imp-button-spin 720ms linear infinite,
+        imp-button-reveal var(--imp-duration-fade) var(--imp-ease-standard) forwards;
+    }
+
+    :scope[data-copied]:not([loading]) [data-part='check'] {
+      opacity: 1;
+    }
+
+    :scope[disabled] {
+      opacity: 0.46;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope[loading] { color: transparent; }
+      :root:not([data-motion='full']) :scope[loading] > :not([data-part='overlay']) { visibility: hidden; }
+      :root:not([data-motion='full']) :scope[loading] [data-part='spinner'] { animation: none; opacity: 1; }
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope[loading] { color: transparent; }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope[loading] > :not([data-part='overlay']) { visibility: hidden; }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope[loading] [data-part='spinner'] { animation: none; opacity: 1; }
+
+    @media (any-pointer: coarse) {
+      :scope {
+        min-block-size: max(var(--_btn-h), var(--imp-touch-min));
+        min-inline-size: var(--imp-touch-min);
+      }
+      :scope[icon-only] {
+        inline-size: max(var(--_btn-h), var(--imp-touch-min));
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        forced-color-adjust: none;
+        background-color: ButtonFace;
+        color: ButtonText;
+        border-color: ButtonBorder;
+        box-shadow: none !important;
+      }
+      :scope:where([variant='primary'], [variant='danger'], [aria-pressed='true']) {
+        background-color: Highlight;
+        color: HighlightText;
+        border-color: Highlight;
+      }
+      :scope:where([loading], [data-copied]) {
+        color: transparent;
+      }
+      :scope [data-part='overlay'] {
+        color: ButtonText;
+      }
+      :scope:where([variant='primary'], [variant='danger'], [aria-pressed='true']) [data-part='overlay'] {
+        color: HighlightText;
+      }
+      :scope[disabled] {
+        opacity: 1;
+        background-color: ButtonFace;
+        color: GrayText;
+        border-color: GrayText;
+      }
+      :scope:focus-visible {
+        outline: 2px solid Highlight !important;
+        outline-offset: 2px;
+      }
+    }
+  }
+
+  @keyframes imp-button-spin {
+    to { transform: rotate(360deg); }
+  }
+
+  @keyframes imp-button-reveal {
+    to { opacity: 1; }
+  }
+}

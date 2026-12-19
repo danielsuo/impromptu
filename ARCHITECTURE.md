@@ -45,8 +45,6 @@ Layer 0  [core (Context, Event, Func, Source, emit, Plugin)]  [ui/tmux]
     layout kernel (`Session -> Window -> SplitNode -> Pane`), priority
     `EventQueue`, verb-only `TmuxEngine`, and thin web shell.
 - **Layer 1 (`core`)**
-  - `plugins/gemini/` (`impromptu_gemini`): Out-of-process `impromptu-gemini`
-    plugin (`plugin.toml`).
   - `plugins/tape/` (`impromptu_tape`): Append-only JSONL trajectory `Tape`,
     `TraceDb` SQLite retention, deterministic replay (`--rerun-plugin`), and
     `impromptu-tape` `core::rpc` handlers (`trace/*`).

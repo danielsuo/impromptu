@@ -1,0 +1,185 @@
+/* <imp-chip> — Interactive filter/tag chip with 0px 9-state shift & >= 44px coarse targets (ui/SPEC.md §§2.5, 7.3 #32). */
+@layer components {
+  @scope (imp-chip) {
+    :scope {
+      --_bg: var(--imp-surface-2);
+      --_fg: var(--imp-fg);
+      --_bd: var(--imp-border-strong);
+      --_sel-bg: var(--imp-state-selected);
+      --_sel-fg: var(--imp-on-accent-soft);
+      --_sel-bd: var(--imp-accent);
+      display: inline-flex;
+      align-items: center;
+      border: var(--imp-border-width) solid var(--_bd);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--_bg);
+      color: var(--_fg);
+      vertical-align: middle;
+      transition-property: transform, opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-spring);
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope[data-tone='ok'] {
+      --_sel-bg: var(--imp-ok-soft);
+      --_sel-fg: var(--imp-on-ok-soft);
+      --_sel-bd: var(--imp-ok);
+    }
+
+    :scope[data-tone='warn'] {
+      --_sel-bg: var(--imp-warn-soft);
+      --_sel-fg: var(--imp-on-warn-soft);
+      --_sel-bd: var(--imp-warn);
+    }
+
+    :scope[data-tone='danger'] {
+      --_sel-bg: var(--imp-danger-soft);
+      --_sel-fg: var(--imp-on-danger-soft);
+      --_sel-bd: var(--imp-danger);
+    }
+
+    :scope[data-tone='info'] {
+      --_sel-bg: var(--imp-info-soft);
+      --_sel-fg: var(--imp-on-info-soft);
+      --_sel-bd: var(--imp-info);
+    }
+
+    :scope[selected] {
+      background-color: var(--_sel-bg);
+      color: var(--_sel-fg);
+      border-color: var(--_sel-bd);
+    }
+
+    :scope[invalid] {
+      border-color: var(--imp-danger);
+    }
+
+    :scope[disabled] {
+      opacity: 0.46;
+    }
+
+    .imp-chip-btn,
+    .imp-chip-remove {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--imp-space-1);
+      border: 0;
+      border-radius: var(--imp-radius-full);
+      background-color: transparent;
+      color: inherit;
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      cursor: pointer;
+      touch-action: manipulation;
+      white-space: nowrap;
+      transition-property: transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-chip-btn {
+      min-block-size: var(--imp-control-xs);
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-3);
+    }
+
+    :scope[removable] .imp-chip-btn {
+      padding-inline-end: var(--imp-space-1);
+    }
+
+    :scope[size='sm'] .imp-chip-btn {
+      padding-inline: var(--imp-space-2);
+      font-size: var(--imp-fs-2xs);
+    }
+
+    :scope[size='lg'] .imp-chip-btn {
+      min-block-size: var(--imp-control-sm);
+      padding-inline: var(--imp-space-4);
+      font-size: var(--imp-fs-sm);
+    }
+
+    .imp-chip-remove {
+      min-inline-size: var(--imp-control-xs);
+      min-block-size: var(--imp-control-xs);
+      padding-block: 0;
+      padding-inline: var(--imp-space-1);
+      color: var(--imp-fg-muted);
+    }
+
+    :scope[selected] .imp-chip-remove {
+      color: inherit;
+    }
+
+    .imp-chip-remove[hidden] {
+      display: none;
+    }
+
+    .imp-chip-btn:disabled,
+    .imp-chip-remove:disabled,
+    :scope[loading] .imp-chip-btn {
+      cursor: not-allowed;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-chip-btn:hover:not(:disabled):not([aria-disabled='true']),
+      .imp-chip-remove:hover:not(:disabled) {
+        background-color: var(--imp-state-hover);
+      }
+    }
+
+    .imp-chip-btn[data-pressed],
+    .imp-chip-remove[data-pressed] {
+      background-color: var(--imp-state-press);
+      transform: scale(var(--imp-scale-press));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-chip-btn:focus-visible,
+    .imp-chip-remove:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-chip-btn {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+
+      .imp-chip-remove {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :scope,
+      .imp-chip-btn,
+      .imp-chip-remove {
+        transform: none !important;
+        transition: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        border-color: ButtonText;
+        background-color: ButtonFace;
+        color: ButtonText;
+      }
+
+      :scope[selected] {
+        border-color: Highlight;
+        outline: 2px solid Highlight;
+        outline-offset: -2px;
+      }
+    }
+  }
+}

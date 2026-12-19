@@ -17,13 +17,16 @@ use crate::policy::{
 use crate::pubsub::event_matches_handles_isolated;
 use crate::rpc::{
     commit_error_to_rpc, StoreCloseParams, StoreCloseResult, StoreCommitParams,
-    StoreDropTableParams, StoreDropTableResult, StoreEnsureTableParams, StoreFileActionParams,
+    StoreCompleteOpParams, StoreDropTableParams, StoreDropTableResult, StoreEnsureTableParams,
+    StoreFailOpUnknownParams, StoreFileActionParams, StoreOpStatusParams, StoreOpStatusResult,
     StoreOpenParams, StoreOpenResult, StoreOpenSiblingParams, StoreOpenSiblingResult,
-    StoreReadParams, StoreSimulateScratchParams, StoreTryReadTableParams, StoreTryReadTableResult,
-    StoreWatchEnded, StoreWatchParams, METHOD_STORE_CLOSE, METHOD_STORE_COMMIT,
-    METHOD_STORE_DROP_TABLE, METHOD_STORE_ENSURE_TABLE, METHOD_STORE_FILE_ACTION,
-    METHOD_STORE_OPEN, METHOD_STORE_OPEN_SIBLING, METHOD_STORE_READ, METHOD_STORE_SIMULATE_SCRATCH,
-    METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH,
+    StorePruneEventsParams, StorePruneEventsResult, StoreReadParams, StoreReserveOpParams,
+    StoreSimulateScratchParams, StoreTryReadTableParams, StoreTryReadTableResult, StoreWatchEnded,
+    StoreWatchParams, METHOD_STORE_CLOSE, METHOD_STORE_COMMIT, METHOD_STORE_COMPLETE_OP,
+    METHOD_STORE_DROP_TABLE, METHOD_STORE_ENSURE_TABLE, METHOD_STORE_FAIL_OP_UNKNOWN,
+    METHOD_STORE_FILE_ACTION, METHOD_STORE_OPEN, METHOD_STORE_OPEN_SIBLING, METHOD_STORE_OP_STATUS,
+    METHOD_STORE_PRUNE_EVENTS, METHOD_STORE_READ, METHOD_STORE_RESERVE_OP,
+    METHOD_STORE_SIMULATE_SCRATCH, METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH,
 };
 use crate::scratch::simulate_scratch_commit;
 #[cfg(feature = "sqlite")]
@@ -377,7 +380,8 @@ fn ops_claim_reserved_store(ops: &[CommitOp]) -> bool {
     ops.iter().any(|op| {
         let raw = match op {
             CommitOp::PutNode { owner, .. } => owner.as_str(),
-            CommitOp::DeleteNode { actor, .. }
+            CommitOp::PatchNode { actor, .. }
+            | CommitOp::DeleteNode { actor, .. }
             | CommitOp::AddTags { actor, .. }
             | CommitOp::RemoveTags { actor, .. }
             | CommitOp::PutEdge { actor, .. }
@@ -396,7 +400,8 @@ fn infer_ops_actor(ops: &[CommitOp]) -> Option<String> {
     for op in ops {
         let raw = match op {
             CommitOp::PutNode { owner, .. } => owner.as_str(),
-            CommitOp::DeleteNode { actor, .. }
+            CommitOp::PatchNode { actor, .. }
+            | CommitOp::DeleteNode { actor, .. }
             | CommitOp::AddTags { actor, .. }
             | CommitOp::RemoveTags { actor, .. }
             | CommitOp::PutEdge { actor, .. }
@@ -1508,9 +1513,105 @@ fn register_rw_methods(
                 }
             }
             store
-                .commit_async_with_delegated_tags(&caller, &p.preconditions, &p.ops, allowed_roles)
+                .commit_async_with_meta(
+                    &caller,
+                    &p.preconditions,
+                    &p.ops,
+                    crate::backend::CommitMeta {
+                        client_op_id: p.client_op_id,
+                        request_hash: p.request_hash.filter(|_| s.is_admin_or_unarmed()),
+                        delegated_tags: allowed_roles,
+                    },
+                )
                 .await
                 .map_err(commit_error_to_rpc)
+        }
+    })?;
+
+    let (t_res_op, s_res_op) = (table.clone(), session.clone());
+    reg.register_rpc(METHOD_STORE_RESERVE_OP, move |p: StoreReserveOpParams| {
+        let (t, s) = (t_res_op.clone(), s_res_op.clone());
+        async move {
+            let (caller, _) =
+                s.authorize_commit(Some(&p.caller), &[], &[]).map_err(commit_error_to_rpc)?;
+            let b = t.get_writable(&p.store_id).await?;
+            run_blocking(move || {
+                b.reserve_op(&caller.principal, &p.client_op_id, &p.boot_id, &p.request_hash)
+                    .map_err(commit_error_to_rpc)
+            })
+            .await
+        }
+    })?;
+
+    let (t_cmp_op, s_cmp_op) = (table.clone(), session.clone());
+    reg.register_rpc(METHOD_STORE_COMPLETE_OP, move |p: StoreCompleteOpParams| {
+        let (t, s) = (t_cmp_op.clone(), s_cmp_op.clone());
+        async move {
+            let (caller, _) =
+                s.authorize_commit(Some(&p.caller), &[], &[]).map_err(commit_error_to_rpc)?;
+            let b = t.get_writable(&p.store_id).await?;
+            run_blocking(move || {
+                b.complete_op(&caller.principal, &p.client_op_id, &p.boot_id, p.completion)
+                    .map_err(commit_error_to_rpc)
+            })
+            .await
+        }
+    })?;
+
+    let (t_unk_op, s_unk_op) = (table.clone(), session.clone());
+    reg.register_rpc(METHOD_STORE_FAIL_OP_UNKNOWN, move |p: StoreFailOpUnknownParams| {
+        let (t, s) = (t_unk_op.clone(), s_unk_op.clone());
+        async move {
+            let (caller, _) =
+                s.authorize_commit(Some(&p.caller), &[], &[]).map_err(commit_error_to_rpc)?;
+            let b = t.get_writable(&p.store_id).await?;
+            run_blocking(move || {
+                b.fail_op_unknown(&caller.principal, &p.client_op_id, &p.boot_id)
+                    .map(|record| StoreOpStatusResult { record, commit: None })
+                    .map_err(commit_error_to_rpc)
+            })
+            .await
+        }
+    })?;
+
+    let (t_stat_op, s_stat_op) = (table.clone(), session.clone());
+    reg.register_rpc(METHOD_STORE_OP_STATUS, move |p: StoreOpStatusParams| {
+        let (t, s) = (t_stat_op.clone(), s_stat_op.clone());
+        async move {
+            let (caller, _) =
+                s.authorize_commit(Some(&p.caller), &[], &[]).map_err(commit_error_to_rpc)?;
+            let b = t.get(&p.store_id).await?;
+            run_blocking(move || match p.expected_request_hash {
+                Some(req_hash) => b
+                    .lookup_commit_dedupe(&caller.principal, &p.client_op_id, &req_hash)
+                    .map(|commit| StoreOpStatusResult { record: None, commit })
+                    .map_err(commit_error_to_rpc),
+                None => b
+                    .op_status(&caller.principal, &p.client_op_id, &p.current_boot_id)
+                    .map(|record| StoreOpStatusResult { record, commit: None })
+                    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e)),
+            })
+            .await
+        }
+    })?;
+
+    let (t_prune, s_prune) = (table.clone(), session.clone());
+    reg.register_rpc(METHOD_STORE_PRUNE_EVENTS, move |p: StorePruneEventsParams| {
+        let (t, s) = (t_prune.clone(), s_prune.clone());
+        async move {
+            if !s.is_admin_or_unarmed() {
+                return Err(RpcError::new(
+                    RpcErrorCode::Forbidden,
+                    "permission denied: prune_events requires admin or unarmed session",
+                ));
+            }
+            let b = t.get_writable(&p.store_id).await?;
+            run_blocking(move || {
+                b.prune_events_through(p.through_seq)
+                    .map(|deleted| StorePruneEventsResult { deleted })
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e))
+            })
+            .await
         }
     })?;
 

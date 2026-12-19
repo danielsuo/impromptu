@@ -18,6 +18,7 @@ use crate::api_threads::{
     handle_get_thread_branches, handle_get_thread_lineage, handle_post_thread_fork,
 };
 use crate::api_config::{handle_get_config, handle_get_config_schema, handle_post_config};
+use crate::api_settings::{handle_get_settings, handle_get_settings_raw, handle_patch_settings};
 use crate::api_inspect::{
     handle_get_inspect, handle_post_inspect_dry_run, handle_post_inspect_scratch,
 };
@@ -27,12 +28,12 @@ use crate::api_observatory::{
     OwnedQuotaHistoryParams, UsageGroupBy,
 };
 use crate::api_ops::{
-    handle_delete_plugin, handle_get_plugin_graph, handle_get_plugin_graph_check,
-    handle_get_plugin_widget, handle_get_plugin_widget_tables, handle_get_plugins,
-    handle_patch_plugin_group_config, handle_post_plugin_graph_check,
+    handle_delete_plugin, handle_get_op_status, handle_get_plugin_graph,
+    handle_get_plugin_graph_check, handle_get_plugin_widget, handle_get_plugin_widget_tables,
+    handle_get_plugins, handle_patch_plugin_group_config, handle_post_plugin_graph_check,
     handle_post_plugin_group_toggle, handle_post_plugin_restart, handle_post_plugin_toggle,
     handle_post_plugin_widget_action, handle_post_plugin_widget_store, handle_post_plugins,
-    handle_post_restart, handle_post_tmux_layout, handle_post_update_check, handle_post_upgrade,
+    handle_post_restart, handle_post_update_check, handle_post_upgrade,
 };
 use crate::api_skills::{
     handle_delete_agent_skills, handle_delete_skill_path, handle_get_skill_content,
@@ -42,10 +43,6 @@ use crate::api_skills::{
 use crate::api_tags::{
     handle_get_tags, handle_get_tags_similar, handle_post_tags, handle_post_tags_apply,
     handle_post_tags_merge,
-};
-use crate::api_windows::{
-    handle_delete_window_by_id, handle_delete_windows, handle_get_windows, handle_post_windows,
-    handle_post_windows_activate,
 };
 use crate::auth::{handle_get_auth_status, handle_post_auth_login, handle_post_auth_logout};
 use crate::load_ui_models;
@@ -64,7 +61,7 @@ use impromptu_swarm::{
     steer_in_store, strip_actor_prefix, Actor, ConversationMessage, ReplyReq, SteerReq,
     EVENT_KIND_STEER,
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -73,6 +70,8 @@ struct CommitReq {
     #[serde(default)]
     preconditions: Vec<Precondition>,
     ops: Vec<CommitOp>,
+    #[serde(default)]
+    client_op_id: Option<String>,
 }
 #[derive(Deserialize)]
 struct NodeReq {
@@ -105,25 +104,296 @@ pub(crate) async fn run_json_for_store<T: Serialize + Send + 'static>(
     Ok(json_ok(st, v))
 }
 
-type PostApiFn<R, T> = fn(R, MountedStore) -> Result<(StatusCode, T), ApiErr>;
+fn stamp_sync_meta_headers(resp: &mut Response, meta: &StoreSyncMeta) {
+    use axum::http::{HeaderName, HeaderValue};
+    let headers = resp.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(&meta.store_uid) {
+        headers.insert(HeaderName::from_static("x-imp-store-uid"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&meta.schema_version.to_string()) {
+        headers.insert(HeaderName::from_static("x-imp-store-schema-version"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&meta.head_seq.to_string()) {
+        headers.insert(HeaderName::from_static("x-imp-store-seq"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&meta.events_floor_seq.to_string()) {
+        headers.insert(HeaderName::from_static("x-imp-store-floor-seq"), v);
+    }
+}
 
-fn post_api<R: DeserializeOwned + Send + 'static, T: Serialize + Send + 'static>(
-    label: &'static str,
-    f: PostApiFn<R, T>,
-) -> MethodRouter<AppState> {
-    post(
-        move |State(s): State<AppState>, Query(q): Query<HashMap<String, String>>, b: Bytes| async move {
-            let mut val: Value = parse_req_json(&b, label)?;
-            let sid = extract_and_strip_store_id(&q, &mut val)?;
-            let req: R = serde_json::from_value(val)
-                .map_err(|e| ApiErr::bad(format!("invalid {label} JSON: {e}")))?;
-            run_json_for_store(&s, sid.as_deref(), move |_, m| f(req, m)).await
-        },
+fn is_telemetry_sibling_table(table: &str) -> bool {
+    matches!(table, "quota_buckets" | "quota_samples" | "usage")
+}
+
+fn is_lazy_builtin_table(table: &str) -> bool {
+    matches!(
+        table,
+        "models"
+            | "catalog"
+            | "quota_buckets"
+            | "quota_samples"
+            | "usage"
+            | "agents"
+            | "config"
+            | "plugins"
+            | "skills"
+            | "role_skills"
+            | "agent_skills"
+            | "tool_grants"
     )
+}
+
+fn is_unregistered_table_err(err: &str, table: &str) -> bool {
+    err == format!("table '{table}' is not registered; call ensure_table first")
+}
+
+fn empty_table_read_result(req: &StoreRead) -> StoreReadResult {
+    match req {
+        StoreRead::TableGet { .. } => StoreReadResult::TableRow(None),
+        _ => StoreReadResult::TableRows(Vec::new()),
+    }
+}
+
+fn open_existing_telemetry_sibling(store: &impromptu_store::Store) -> Option<impromptu_store::Store> {
+    let store_path = store.path()?;
+    if store_path.file_name().and_then(|n| n.to_str())
+        == Some(impromptu_telemetry::TELEMETRY_DB_FILENAME)
+    {
+        return None;
+    }
+    let tel_path = store_path.with_file_name(impromptu_telemetry::TELEMETRY_DB_FILENAME);
+    if !tel_path.is_file() {
+        return None;
+    }
+    impromptu_telemetry::telemetry_store(store).ok()
+}
+
+fn is_empty_table_result(body: &StoreReadResult) -> bool {
+    matches!(
+        body,
+        StoreReadResult::TableRow(None) | StoreReadResult::TableRows(_)
+    ) && !matches!(body, StoreReadResult::TableRows(rows) if !rows.is_empty())
+}
+
+fn read_from_telemetry_sibling(
+    store: &impromptu_store::Store,
+    tbl: &str,
+    req: &StoreRead,
+) -> Result<Option<StoreReadResult>, String> {
+    if !is_telemetry_sibling_table(tbl) {
+        return Ok(None);
+    }
+    let Some(tel) = open_existing_telemetry_sibling(store) else {
+        return Ok(None);
+    };
+    match tel.read_snapshot(vec![req.clone()]) {
+        Ok(mut tsnap) => Ok(tsnap.results.pop().filter(|b| !is_empty_table_result(b))),
+        Err(terr) if is_unregistered_table_err(&terr, tbl) => Ok(None),
+        Err(terr) => Err(terr),
+    }
+}
+
+fn execute_read_with_telemetry_fallback(
+    store: &impromptu_store::Store,
+    req: StoreRead,
+) -> Result<(StoreSyncMeta, StoreReadResult), String> {
+    match &req {
+        StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. } => {
+            let tbl = table.clone();
+            match store.read_snapshot(vec![req.clone()]) {
+                Ok(mut snap) => {
+                    let meta = StoreSyncMeta {
+                        store_uid: snap.store_uid,
+                        schema_version: snap.schema_version,
+                        head_seq: snap.seq,
+                        events_floor_seq: snap.events_floor_seq,
+                    };
+                    let body = snap
+                        .results
+                        .pop()
+                        .ok_or_else(|| "snapshot returned empty results".to_string())?;
+                    if is_empty_table_result(&body) {
+                        if let Some(tel_body) = read_from_telemetry_sibling(store, &tbl, &req)? {
+                            return Ok((meta, tel_body));
+                        }
+                    }
+                    Ok((meta, body))
+                }
+                Err(err) if is_unregistered_table_err(&err, &tbl) => {
+                    let base = store.read_snapshot(Vec::new())?;
+                    let meta = StoreSyncMeta {
+                        store_uid: base.store_uid,
+                        schema_version: base.schema_version,
+                        head_seq: base.seq,
+                        events_floor_seq: base.events_floor_seq,
+                    };
+                    if let Some(tel_body) = read_from_telemetry_sibling(store, &tbl, &req)? {
+                        return Ok((meta, tel_body));
+                    }
+                    if is_lazy_builtin_table(&tbl) {
+                        Ok((meta, empty_table_read_result(&req)))
+                    } else {
+                        Err(err)
+                    }
+                }
+                Err(err) => Err(err),
+            }
+        }
+        _ => {
+            let mut snap = store.read_snapshot(vec![req])?;
+            let meta = StoreSyncMeta {
+                store_uid: snap.store_uid,
+                schema_version: snap.schema_version,
+                head_seq: snap.seq,
+                events_floor_seq: snap.events_floor_seq,
+            };
+            let body = snap
+                .results
+                .pop()
+                .ok_or_else(|| "snapshot returned empty results".to_string())?;
+            Ok((meta, body))
+        }
+    }
+}
+
+fn execute_snapshot_with_telemetry_fallback(
+    store: &impromptu_store::Store,
+    reads: Vec<StoreRead>,
+) -> Result<(StoreSyncMeta, StoreReadResult), String> {
+    match store.read_snapshot(reads.clone()) {
+        Ok(mut snap) => {
+            for (rd, res) in reads.iter().zip(snap.results.iter_mut()) {
+                if let StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. } = rd {
+                    if is_telemetry_sibling_table(table) && is_empty_table_result(res) {
+                        if let Some(tel_body) = read_from_telemetry_sibling(store, table, rd)? {
+                            *res = tel_body;
+                        }
+                    }
+                }
+            }
+            let meta = StoreSyncMeta {
+                store_uid: snap.store_uid.clone(),
+                schema_version: snap.schema_version,
+                head_seq: snap.seq,
+                events_floor_seq: snap.events_floor_seq,
+            };
+            Ok((meta, StoreReadResult::Snapshot(snap)))
+        }
+        Err(first_err) => {
+            let has_lazy_tbl = reads.iter().any(|r| match r {
+                StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. } => {
+                    is_lazy_builtin_table(table) && is_unregistered_table_err(&first_err, table)
+                }
+                _ => false,
+            });
+            if !has_lazy_tbl {
+                return Err(first_err);
+            }
+            let tel = open_existing_telemetry_sibling(store);
+            let mut results = Vec::with_capacity(reads.len());
+            let mut primary_indices = Vec::new();
+            let mut primary_reads = Vec::new();
+            for (idx, rd) in reads.into_iter().enumerate() {
+                let maybe_lazy = match &rd {
+                    StoreRead::TableGet { table, .. } | StoreRead::TableQuery { table, .. }
+                        if is_lazy_builtin_table(table) =>
+                    {
+                        Some(table.clone())
+                    }
+                    _ => None,
+                };
+                if let Some(tbl) = maybe_lazy {
+                    match store.read_snapshot(vec![rd.clone()]) {
+                        Ok(_) => {
+                            primary_indices.push(idx);
+                            primary_reads.push(rd);
+                            results.push(None);
+                        }
+                        Err(e) if is_unregistered_table_err(&e, &tbl) => {
+                            let mut resolved = None;
+                            if is_telemetry_sibling_table(&tbl) {
+                                if let Some(ref ts) = tel {
+                                    match ts.read_snapshot(vec![rd.clone()]) {
+                                        Ok(mut tsnap) => resolved = tsnap.results.pop(),
+                                        Err(te) if is_unregistered_table_err(&te, &tbl) => {}
+                                        Err(te) => return Err(te),
+                                    }
+                                }
+                            }
+                            results.push(Some(resolved.unwrap_or_else(|| empty_table_read_result(&rd))));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    primary_indices.push(idx);
+                    primary_reads.push(rd);
+                    results.push(None);
+                }
+            }
+            let mut snap = store.read_snapshot(primary_reads.clone())?;
+            for ((idx, rd), mut res) in primary_indices
+                .into_iter()
+                .zip(primary_reads.into_iter())
+                .zip(snap.results.into_iter())
+            {
+                if let StoreRead::TableGet { ref table, .. } | StoreRead::TableQuery { ref table, .. } = rd {
+                    if is_telemetry_sibling_table(table) && is_empty_table_result(&res) {
+                        if let Some(ref ts) = tel {
+                            match ts.read_snapshot(vec![rd.clone()]) {
+                                Ok(mut tsnap) => {
+                                    if let Some(tel_body) = tsnap.results.pop() {
+                                        res = tel_body;
+                                    }
+                                }
+                                Err(te) if is_unregistered_table_err(&te, table) => {}
+                                Err(te) => return Err(te),
+                            }
+                        }
+                    }
+                }
+                results[idx] = Some(res);
+            }
+            snap.results = results
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| "snapshot returned incomplete results".to_string())?;
+            let meta = StoreSyncMeta {
+                store_uid: snap.store_uid.clone(),
+                schema_version: snap.schema_version,
+                head_seq: snap.seq,
+                events_floor_seq: snap.events_floor_seq,
+            };
+            Ok((meta, StoreReadResult::Snapshot(snap)))
+        }
+    }
+}
+
+async fn handle_post_read(
+    State(s): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+    b: Bytes,
+) -> Result<Response, ApiErr> {
+    let mut val: Value = parse_req_json(&b, "read")?;
+    let sid = extract_and_strip_store_id(&q, &mut val)?;
+    let req: StoreRead =
+        serde_json::from_value(val).map_err(|e| ApiErr::bad(format!("invalid read JSON: {e}")))?;
+    let target = resolve_target_store(&s, sid.as_deref())?;
+    let (meta, result) = blocking(move || match req {
+        StoreRead::Snapshot { reads } => {
+            validate_snapshot_reads(&reads).map_err(ApiErr::bad)?;
+            Ok(execute_snapshot_with_telemetry_fallback(&target.store, reads)?)
+        }
+        single => Ok(execute_read_with_telemetry_fallback(&target.store, single)?),
+    })
+    .await?;
+    let mut resp = json_ok(StatusCode::OK, result);
+    stamp_sync_meta_headers(&mut resp, &meta);
+    Ok(resp)
 }
 
 pub(crate) fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/version", get(crate::asset_pack::handle_get_version))
         .route("/api/auth/status", get(handle_get_auth_status))
         .route("/api/auth/login", post(handle_post_auth_login))
         .route("/api/auth/logout", post(handle_post_auth_logout))
@@ -133,14 +403,12 @@ pub(crate) fn routes() -> Router<AppState> {
             get(handle_get_config).post(handle_post_config_cached).put(handle_post_config_cached),
         )
         .route("/api/config/schema", get(handle_get_config_schema))
+        .route("/api/settings", get(handle_get_settings).patch(handle_patch_settings))
+        .route("/api/settings/raw", get(handle_get_settings_raw))
         .route("/api/inspect", get(handle_get_inspect))
         .route("/api/inspect/dry-run", post(handle_post_inspect_dry_run))
         .route("/api/inspect/scratch", post(handle_post_inspect_scratch))
         .route("/api/stores", get(handle_get_stores))
-        .route("/api/windows", get(handle_get_windows).post(handle_post_windows).delete(handle_delete_windows))
-        .route("/api/windows/activate", post(handle_post_windows_activate))
-        .route("/api/windows/{id}", delete(handle_delete_window_by_id))
-        .route("/api/tmux/layout", post(handle_post_tmux_layout))
         .route("/api/themes", get(handle_get_themes))
         .route("/themes/oop/{plugin}/{file}", get(handle_get_plugin_theme))
         .route("/widgets/plugins/{plugin}/{file}", get(handle_get_plugin_widget))
@@ -161,10 +429,12 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/restart", post(handle_post_restart))
         .route("/api/models", get(handle_get_models))
         .route("/api/models/refresh", post(handle_post_models_refresh))
+        .route("/api/transcribe/status", get(handle_get_transcribe_status))
         .route("/api/quota/history", get(handle_get_quota_history))
         .route("/api/usage/history", get(handle_get_quota_history))
         .route("/api/commit", post(handle_post_commit))
-        .route("/api/read", post_api::<StoreRead, _>("read", |r, m| Ok((StatusCode::OK, m.store.read(r)?))))
+        .route("/api/read", post(handle_post_read))
+        .route("/api/ops/{client_op_id}", get(handle_get_op_status))
         .route("/api/feed", get(handle_get_feed))
         .route("/api/reply", post(handle_post_reply_route))
         .route("/api/steer", post(handle_post_steer_route))
@@ -412,7 +682,9 @@ fn commit_ops_touch_observatory(ops: &[CommitOp]) -> bool {
         CommitOp::AddTags { id, tags, .. } | CommitOp::RemoveTags { id, tags, .. } => {
             node_touches_observatory(id, tags)
         }
-        CommitOp::DeleteNode { id, .. } => id.starts_with("agent:"),
+        CommitOp::PatchNode { id, .. } | CommitOp::DeleteNode { id, .. } => {
+            id.starts_with("agent:")
+        }
         CommitOp::PutEdge { kind, .. } | CommitOp::DeleteEdge { kind, .. } => {
             kind.as_deref() == Some("working_on")
         }
@@ -1216,25 +1488,135 @@ async fn handle_post_models_refresh(
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .or_else(|| val.get("force").and_then(Value::as_bool))
         .unwrap_or(true);
-    let resp = run_json_for_store(&s, sid.as_deref(), move |cfg, m| {
-        require_ui_roster_admin(cfg, &m.store, untrusted, &caller)?;
+    let primary_path = s.active.borrow().store_path.clone();
+    let requested_by = caller.principal.clone();
+    let target = resolve_target_store(&s, sid.as_deref())?;
+    let is_primary = target.store_path == primary_path;
+    let cfg = s.cfg.clone();
+    let (status, body) = blocking(move || {
+        require_ui_roster_admin(&cfg, &target.store, untrusted, &caller)?;
         if let Some(ref c) = cfg.caches {
-            c.0.invalidate_observatory(Some(&m.store_path));
+            c.0.invalidate_observatory(Some(&target.store_path));
         }
-        let ev = m.store.emit_event(
+        let ev = target.store.emit_event(
             &caller,
-            "models.refresh",
+            impromptu_models::MODELS_REFRESH_EVENT,
             "*",
             Some(json!({ "requested_by": caller.principal, "force": force })),
         )?;
         Ok((
             StatusCode::ACCEPTED,
-            json!({ "ok": true, "store_id": m.store_id, "force": force, "event": ev }),
+            json!({ "ok": true, "store_id": target.store_id, "force": force, "event": ev }),
         ))
     })
     .await?;
+    let dispatch_seq = is_primary
+        .then(|| body.get("event").and_then(|e| e.get("seq")).and_then(Value::as_u64))
+        .flatten();
+    if let Some(seq) = dispatch_seq {
+        if let Ok(guard) = s.models_refresh_lock.clone().try_lock_owned() {
+            let host = std::sync::Arc::clone(&s.plugin_host);
+            let cache = std::sync::Arc::clone(&s.read_cache);
+            let stop = s.stop.clone();
+            let ev_payload = json!({
+                "seq": seq,
+                "request_seq": seq,
+                "kind": impromptu_models::MODELS_REFRESH_EVENT,
+                "target": "*",
+                "requested_by": requested_by,
+                "force": force,
+            });
+            tokio::spawn(async move {
+                let _guard = guard;
+                let delivered = host
+                    .broadcast_event(impromptu_models::MODELS_REFRESH_EVENT, ev_payload, Some(&stop))
+                    .await;
+                if delivered > 0 {
+                    cache.invalidate_observatory(None);
+                }
+            });
+        }
+    }
     s.read_cache.invalidate_observatory(None);
-    Ok(resp)
+    Ok(json_ok(status, body))
+}
+
+fn build_cas_conflict_body(
+    store: &Store,
+    preconditions: &[Precondition],
+    ops: &[CommitOp],
+    error: String,
+) -> Value {
+    let mut reads = Vec::new();
+    let mut expected_versions: Vec<Option<u64>> = Vec::new();
+    for pre in preconditions {
+        if reads.len() >= MAX_SNAPSHOT_READS {
+            break;
+        }
+        match pre {
+            Precondition::NodeVersion { id, expected } => {
+                reads.push(StoreRead::Node { id: id.clone() });
+                expected_versions.push(Some(*expected));
+            }
+            Precondition::TableVersion { table, pk, expected } => {
+                reads.push(StoreRead::TableGet { table: table.clone(), pk: pk.clone() });
+                expected_versions.push(Some(*expected));
+            }
+            Precondition::EdgeExists { .. } => {}
+        }
+    }
+    if reads.is_empty() {
+        for op in ops {
+            if let CommitOp::PatchNode { id, .. } = op {
+                reads.push(StoreRead::Node { id: id.clone() });
+                expected_versions.push(None);
+                break;
+            }
+        }
+    }
+    let Ok(snap) = store.read_snapshot(reads) else {
+        return json!({
+            "ok": false,
+            "code": "E_CAS_CONFLICT",
+            "error": error,
+        });
+    };
+    let mut server_version: Option<u64> = None;
+    let mut server_record = Value::Null;
+    for (res, exp) in snap.results.into_iter().zip(expected_versions) {
+        let (actual_ver, rec_val) = match res {
+            StoreReadResult::Node(Some(node)) => {
+                let ver = Some(node.version);
+                (ver, serde_json::to_value(node).unwrap_or(Value::Null))
+            }
+            StoreReadResult::Node(None) => (Some(0), Value::Null),
+            StoreReadResult::TableRow(Some(row)) => {
+                let ver = row.version;
+                (ver, serde_json::to_value(row).unwrap_or(Value::Null))
+            }
+            StoreReadResult::TableRow(None) => (Some(0), Value::Null),
+            _ => continue,
+        };
+        let mismatched = match (exp, actual_ver) {
+            (Some(e), Some(a)) => a != e,
+            (Some(0), None) => !rec_val.is_null(),
+            _ => true,
+        };
+        if mismatched {
+            server_version = actual_ver;
+            server_record = rec_val;
+            break;
+        }
+    }
+    json!({
+        "ok": false,
+        "code": "E_CAS_CONFLICT",
+        "error": error,
+        "seq": snap.seq,
+        "store_uid": snap.store_uid,
+        "server_version": server_version,
+        "server_record": server_record,
+    })
 }
 
 async fn handle_post_commit(
@@ -1255,6 +1637,12 @@ async fn handle_post_commit(
     let sid = extract_and_strip_store_id(&q, &mut val)?;
     let req: CommitReq = serde_json::from_value(val)
         .map_err(|e| ApiErr::bad(format!("invalid commit JSON: {e}")))?;
+    let client_op_id = req
+        .client_op_id
+        .as_deref()
+        .map(validate_client_op_id)
+        .transpose()
+        .map_err(ApiErr::bad)?;
     let (rbac, tctx) = resolve_ui_trusted_context(&s.cfg, untrusted, &caller)?;
     let rbac_caller = tctx.acting_principal().to_string();
     let mut ops = req.ops;
@@ -1291,7 +1679,8 @@ async fn handle_post_commit(
             CommitOp::PutNode { owner, .. } => {
                 *owner = normalize_http_principal(owner, &caller.principal)?;
             }
-            CommitOp::DeleteNode { actor, .. }
+            CommitOp::PatchNode { actor, .. }
+            | CommitOp::DeleteNode { actor, .. }
             | CommitOp::AddTags { actor, .. }
             | CommitOp::RemoveTags { actor, .. }
             | CommitOp::PutEdge { actor, .. }
@@ -1305,21 +1694,68 @@ async fn handle_post_commit(
         }
     }
     let target = resolve_target_store(&s, sid.as_deref())?;
+    let preconditions = req.preconditions;
+    if let Some(ref op_id) = client_op_id {
+        let ls = target.store.clone();
+        let lc = caller.clone();
+        let lid = op_id.clone();
+        let lpre = preconditions.clone();
+        let lops = ops.clone();
+        match blocking(move || Ok(ls.lookup_commit_dedupe(&lc, &lid, &lpre, &lops))).await? {
+            Ok(Some(cached)) => {
+                let body = serde_json::to_value(cached)
+                    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                return Ok(json_ok(StatusCode::OK, body));
+            }
+            Ok(None) => {}
+            Err(CommitError::IdempotencyConflict(msg)) => {
+                return Ok(json_ok(
+                    StatusCode::CONFLICT,
+                    json!({
+                        "ok": false,
+                        "code": "E_IDEMPOTENCY_MISMATCH",
+                        "error": msg,
+                    }),
+                ));
+            }
+            Err(other) => return Err(other.into()),
+        }
+    }
     let sf = target.store.scoped_state_fn(&rbac_caller);
     rbac.validate_commit(&rbac_caller, &ops, &Value::Null, &Some(sf))
         .await
         .map_err(|e| ApiErr(StatusCode::FORBIDDEN, e))?;
-    let preconditions = req.preconditions;
     let touches_obs = commit_ops_touch_observatory(&ops);
     let target_store_path = target.store_path.clone();
+    let meta = CommitMeta { client_op_id, ..Default::default() };
     let resp = run_json_for_store(&s, sid.as_deref(), move |_, m| {
-        Ok((StatusCode::OK, m.store.commit_as(&caller, &preconditions, &ops)?))
+        match m.store.commit_with_meta(&caller, &preconditions, &ops, meta) {
+            Ok(res) => {
+                let body = serde_json::to_value(res).map_err(|e| e.to_string())?;
+                Ok((StatusCode::OK, body))
+            }
+            Err(CommitError::IdempotencyConflict(msg)) => Ok((
+                StatusCode::CONFLICT,
+                json!({
+                    "ok": false,
+                    "code": "E_IDEMPOTENCY_MISMATCH",
+                    "error": msg,
+                }),
+            )),
+            Err(CommitError::PreconditionFailed(msg)) => Ok((
+                StatusCode::CONFLICT,
+                build_cas_conflict_body(&m.store, &preconditions, &ops, msg),
+            )),
+            Err(other) => Err(other.into()),
+        }
     })
     .await?;
-    if touches_obs {
-        s.read_cache.invalidate_observatory(Some(&target_store_path));
-    } else {
-        s.read_cache.invalidate_state();
+    if resp.status().is_success() {
+        if touches_obs {
+            s.read_cache.invalidate_observatory(Some(&target_store_path));
+        } else {
+            s.read_cache.invalidate_state();
+        }
     }
     Ok(resp)
 }
@@ -1545,4 +1981,147 @@ async fn handle_post_agents_bulk(
     }).await?;
     state.read_cache.invalidate_observatory(None);
     Ok(json_ok(StatusCode::OK, out))
+}
+
+pub(crate) async fn handle_get_transcribe_status(State(state): State<AppState>) -> Response {
+    let status = state.transcribe.status().await;
+    json_ok(StatusCode::OK, status)
+}
+
+pub(crate) async fn handle_post_transcribe(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiErr> {
+    let _caller = crate::auth::resolve_http_caller(&headers)?;
+    if crate::auth::is_http_untrusted(&headers) {
+        return Err(ApiErr(
+            StatusCode::FORBIDDEN,
+            "untrusted_data provenance cannot transcribe audio".into(),
+        ));
+    }
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok());
+    let resp = state
+        .transcribe
+        .transcribe(content_type, body.to_vec())
+        .await
+        .map_err(|err| match err {
+            impromptu_speech2text::TranscribeError::Disabled => {
+                ApiErr(StatusCode::SERVICE_UNAVAILABLE, err.to_string())
+            }
+            impromptu_speech2text::TranscribeError::NotConfigured(msg) => {
+                ApiErr(StatusCode::SERVICE_UNAVAILABLE, msg)
+            }
+            impromptu_speech2text::TranscribeError::BadRequest(msg) => {
+                ApiErr(StatusCode::BAD_REQUEST, msg)
+            }
+            impromptu_speech2text::TranscribeError::PayloadTooLarge(msg) => {
+                ApiErr(StatusCode::PAYLOAD_TOO_LARGE, msg)
+            }
+            impromptu_speech2text::TranscribeError::UnsupportedMediaType(msg) => {
+                ApiErr(StatusCode::UNSUPPORTED_MEDIA_TYPE, msg)
+            }
+            impromptu_speech2text::TranscribeError::RateLimited(msg) => {
+                ApiErr(StatusCode::TOO_MANY_REQUESTS, msg)
+            }
+            impromptu_speech2text::TranscribeError::Upstream(msg) => {
+                ApiErr(StatusCode::BAD_GATEWAY, msg)
+            }
+        })?;
+    Ok(json_ok(StatusCode::OK, resp))
+}
+
+#[cfg(test)]
+mod telemetry_fallback_tests {
+    use super::*;
+    use impromptu_store::{ColDef, ColType, CommitOp, SqlVal, TableQuery, TableSchema};
+    use std::collections::BTreeMap;
+
+    const QUOTA_BUCKETS_SCHEMA: TableSchema = TableSchema {
+        name: "quota_buckets",
+        primary_key: "bucket_key",
+        columns: &[
+            ColDef { name: "bucket_key", ty: ColType::Text, nullable: false },
+            ColDef { name: "remaining_fraction", ty: ColType::Real, nullable: true },
+        ],
+        indexes: &[],
+        versioned: false,
+    };
+
+    #[test]
+    fn snapshot_err_branch_falls_back_for_registered_empty_telemetry_table() {
+        let tmp = tempfile::Builder::new()
+            .prefix("imp-tel-snap-")
+            .tempdir_in(
+                std::env::var_os("TEST_TMPDIR")
+                    .or_else(|| std::env::var_os("TMPDIR"))
+                    .unwrap_or_else(|| "/tmp".into()),
+            )
+            .expect("tempdir");
+        // Primary `store.db` has `quota_buckets` registered (0 rows) and `models` unregistered.
+        let primary = impromptu_store::open_store_path(tmp.path().join("store.db"))
+            .expect("open store.db");
+        primary
+            .ensure_table(&QUOTA_BUCKETS_SCHEMA)
+            .expect("ensure empty quota_buckets on store.db");
+
+        // Sibling `telemetry.db` holds the real `quota_buckets` row.
+        let tel = impromptu_store::open_store_path(
+            tmp.path().join(impromptu_telemetry::TELEMETRY_DB_FILENAME),
+        )
+        .expect("open telemetry.db");
+        tel.ensure_table(&QUOTA_BUCKETS_SCHEMA)
+            .expect("ensure quota_buckets on telemetry.db");
+        let values = BTreeMap::from([
+            ("bucket_key".to_string(), SqlVal::Text("anthropic:api:opus".to_string())),
+            ("remaining_fraction".to_string(), SqlVal::Real(0.74)),
+        ]);
+        tel.commit(
+            &[],
+            &[CommitOp::TablePut {
+                table: "quota_buckets".to_string(),
+                pk: SqlVal::Text("anthropic:api:opus".to_string()),
+                values,
+                actor: "test".to_string(),
+                silent: true,
+            }],
+        )
+        .expect("insert quota row in telemetry.db");
+
+        // Mixed Snapshot hits the `Err` branch (because `models` is unregistered) and must still
+        // fall back to `telemetry.db` for the registered-but-empty `quota_buckets` read.
+        let reads = vec![
+            StoreRead::TableQuery {
+                table: "models".to_string(),
+                query: TableQuery::default(),
+            },
+            StoreRead::TableQuery {
+                table: "quota_buckets".to_string(),
+                query: TableQuery::default(),
+            },
+        ];
+        let (_meta, res) =
+            execute_snapshot_with_telemetry_fallback(&primary, reads).expect("mixed snapshot ok");
+        let StoreReadResult::Snapshot(snap) = res else {
+            panic!("expected Snapshot result");
+        };
+        assert_eq!(snap.results.len(), 2);
+        assert!(matches!(&snap.results[0], StoreReadResult::TableRows(r) if r.is_empty()));
+        match &snap.results[1] {
+            StoreReadResult::TableRows(rows) => {
+                assert_eq!(rows.len(), 1, "expected telemetry.db fallback row");
+                assert_eq!(
+                    rows[0].columns.get("bucket_key"),
+                    Some(&SqlVal::Text("anthropic:api:opus".to_string()))
+                );
+                assert_eq!(
+                    rows[0].columns.get("remaining_fraction"),
+                    Some(&SqlVal::Real(0.74))
+                );
+            }
+            other => panic!("expected TableRows for quota_buckets, got {other:?}"),
+        }
+    }
 }

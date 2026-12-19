@@ -12,16 +12,33 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct CheckDiagnostic {
+    pub code: String,
+    pub path: String,
+    pub message: String,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub(super) struct CheckReport {
     pub ok: bool,
     pub target: String,
     pub kind: String,
     pub widgets_checked: usize,
+    pub layouts_checked: usize,
     pub uses_theme_vars: bool,
     pub uses_imp_widget: bool,
+    pub diagnostics: Vec<CheckDiagnostic>,
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
+}
+
+impl CheckReport {
+    pub(super) fn fail(&mut self, code: &str, path: &str, message: impl Into<String>) {
+        let message = message.into();
+        self.errors.push(format!("[{code}] {path}: {message}"));
+        self.diagnostics.push(CheckDiagnostic { code: code.into(), path: path.into(), message });
+    }
 }
 
 fn strip_js_comments(src: &str) -> String {
@@ -337,7 +354,7 @@ fn check_widget_html(html: &str, label: &str, errors: &mut Vec<String>) -> (bool
     (uses_theme_vars, uses_imp_widget)
 }
 
-fn check_regular_file_under_limit(path: &Path) -> Result<(), String> {
+pub(super) fn check_regular_file_under_limit(path: &Path) -> Result<(), String> {
     let meta = std::fs::metadata(path)
         .map_err(|e| format!("cannot stat widget entry '{}': {e}", path.display()))?;
     if !meta.is_file() {
@@ -493,7 +510,7 @@ fn validate_widget_assets(
 
 fn check_plugin_bundle(target_path: &Path, cfg: Option<&Path>, report: &mut CheckReport) {
     let root_dir = if target_path.is_file() {
-        target_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf()
+        super::v2::parent_or_dot(target_path).to_path_buf()
     } else {
         target_path.to_path_buf()
     };
@@ -502,11 +519,35 @@ fn check_plugin_bundle(target_path: &Path, cfg: Option<&Path>, report: &mut Chec
         report.errors.push(format!("missing plugin.toml in {}", root_dir.display()));
         return;
     }
+    let Ok(raw_toml) = std::fs::read_to_string(&manifest_path) else {
+        return report.fail("E_NOT_FOUND", &manifest_path.display().to_string(), "cannot read plugin.toml");
+    };
+    if let Ok(tv) = toml::from_str::<toml::Value>(&raw_toml) {
+        let check_trust = |tbl: &toml::map::Map<String, toml::Value>, rep: &mut CheckReport| {
+            if let Some(tr) = tbl.get("trust") {
+                if tr.as_str() != Some("sandboxed") {
+                    rep.fail("E_TRUST_DENIED", &manifest_path.display().to_string(),
+                        format!("trust {tr} forbidden; user/plugin widgets must be 'sandboxed'"));
+                }
+            }
+        };
+        if let Some(top) = tv.as_table() {
+            check_trust(top, report);
+            if let Some(ws) = top.get("widgets").and_then(toml::Value::as_array) {
+                for w in ws.iter().filter_map(toml::Value::as_table) { check_trust(w, report); }
+            }
+        }
+    }
     let manifest: PluginManifest = match try_load_config(&manifest_path) {
         Ok(m) => m,
         Err(e) => return report.errors.push(e),
     };
-    let spec = match validate_and_load_plugin_path(&root_dir.to_string_lossy(), cfg) {
+    let load_dir = if root_dir == Path::new(".") {
+        std::fs::canonicalize(&root_dir).unwrap_or_else(|_| root_dir.clone())
+    } else {
+        root_dir.clone()
+    };
+    let spec = match validate_and_load_plugin_path(&load_dir.to_string_lossy(), cfg) {
         Ok(s) => s,
         Err(e) => return report.errors.push(e),
     };
@@ -565,15 +606,106 @@ fn check_plugin_bundle(target_path: &Path, cfg: Option<&Path>, report: &mut Chec
     }
 }
 
-pub(super) fn cmd_check(path: &Path, cfg: Option<&Path>, as_json: bool) -> Result<(), String> {
+pub(super) fn check_widget_asset_file(path: &Path, report: &mut CheckReport) {
+    let ext = path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        "html" | "htm" => match std::fs::read_to_string(path) {
+            Ok(html) => {
+                let (theme_ok, sdk_ok) = check_widget_html(&html, &path.display().to_string(), &mut report.errors);
+                report.uses_theme_vars |= theme_ok;
+                report.uses_imp_widget |= sdk_ok;
+            }
+            Err(e) => report.fail("E_NOT_FOUND", &path.display().to_string(), format!("failed to read HTML: {e}")),
+        },
+        "js" | "mjs" => match std::fs::read_to_string(path) {
+            Ok(js) => check_js_csp_safety(&js, &path.display().to_string(), &mut report.errors),
+            Err(e) => report.fail("E_NOT_FOUND", &path.display().to_string(), format!("failed to read JS: {e}")),
+        },
+        _ => report.fail("E_INVALID_MANIFEST", &path.display().to_string(), format!("unsupported frame entry extension '.{ext}'")),
+    }
+}
+
+fn is_layout_json(p: &Path) -> bool {
+    p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n.ends_with(".layout.json"))
+}
+fn is_widget_json(p: &Path) -> bool {
+    p.file_name().and_then(|s| s.to_str()).is_some_and(|n| n == "widget.json" || n.ends_with(".widget.json"))
+}
+
+fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir).ok().into_iter().flatten()
+        .filter_map(|e| e.ok().map(|x| x.path())).collect();
+    v.sort();
+    v
+}
+
+fn check_directory(dir: &Path, cfg: Option<&Path>, strict: bool, report: &mut CheckReport) {
+    let is_sym = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    let has_entry = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    let (pt, wj) = (dir.join("plugin.toml"), dir.join("widget.json"));
+    if is_sym(&pt) {
+        return report.fail("E_PATH_TRAVERSAL", &pt.display().to_string(), "refusing symlinked plugin.toml");
+    }
+    if pt.is_file() {
+        report.kind = "plugin".into();
+        check_plugin_bundle(dir, cfg, report);
+        if has_entry(&wj) { super::v2::check_widget_manifest_file(&wj, false, report); }
+        return;
+    }
+    if has_entry(&wj) {
+        report.kind = "widget_manifest".into();
+        super::v2::check_widget_manifest_file(&wj, true, report);
+        return;
+    }
+    report.kind = "ui_dir".into();
+    let mut found = false;
+    for p in sorted_entries(dir) {
+        if is_layout_json(&p) { found = true; report.layouts_checked += 1; super::v2::check_layout_file(&p, strict, report); }
+        else if is_widget_json(&p) { found = true; super::v2::check_widget_manifest_file(&p, true, report); }
+    }
+    for sub in ["layouts", "widgets"] {
+        let sd = dir.join(sub);
+        if is_sym(&sd) {
+            found = true;
+            report.fail("E_PATH_TRAVERSAL", &sd.display().to_string(), "refusing symlinked UI subdirectory");
+            continue;
+        }
+        if !sd.is_dir() { continue; }
+        for p in sorted_entries(&sd) {
+            if is_layout_json(&p) { found = true; report.layouts_checked += 1; super::v2::check_layout_file(&p, strict, report); }
+            else if is_widget_json(&p) { found = true; super::v2::check_widget_manifest_file(&p, true, report); }
+            else if is_sym(&p) { found = true; report.fail("E_PATH_TRAVERSAL", &p.display().to_string(), "refusing symlinked widget entry"); }
+            else if p.is_dir() && (has_entry(&p.join("widget.json")) || has_entry(&p.join("plugin.toml"))) {
+                found = true;
+                check_directory(&p, cfg, strict, report);
+                report.kind = "ui_dir".into();
+            }
+        }
+    }
+    if !found {
+        report.fail("E_INVALID_MANIFEST", &dir.display().to_string(),
+            "missing plugin.toml, widget.json, or *.layout.json in directory");
+    }
+}
+
+pub(super) fn cmd_check(path: &Path, cfg: Option<&Path>, strict: bool, as_json: bool) -> Result<(), String> {
     let mut report = CheckReport { target: path.display().to_string(), ..Default::default() };
 
     if !path.exists() {
         report.kind = "missing".into();
-        report.errors.push(format!("target does not exist: {}", path.display()));
-    } else if path.is_dir() || path.file_name().and_then(|s| s.to_str()) == Some("plugin.toml") {
+        report.fail("E_NOT_FOUND", &path.display().to_string(), format!("target does not exist: {}", path.display()));
+    } else if path.is_dir() {
+        check_directory(path, cfg, strict, &mut report);
+    } else if path.file_name().and_then(|s| s.to_str()) == Some("plugin.toml") {
         report.kind = "plugin".into();
         check_plugin_bundle(path, cfg, &mut report);
+    } else if is_layout_json(path) {
+        report.kind = "layout".into();
+        report.layouts_checked = 1;
+        super::v2::check_layout_file(path, strict, &mut report);
+    } else if is_widget_json(path) {
+        report.kind = "widget_manifest".into();
+        super::v2::check_widget_manifest_file(path, true, &mut report);
     } else {
         let ext = path.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
         match ext.as_str() {
@@ -603,21 +735,24 @@ pub(super) fn cmd_check(path: &Path, cfg: Option<&Path>, as_json: bool) -> Resul
             }
             _ => {
                 report.kind = "unknown".into();
-                report.errors.push(format!(
-                    "unsupported check target '{}' (expected plugin dir, plugin.toml, .html, .htm, .js, or .mjs)",
+                report.fail("E_BAD_REQUEST", &path.display().to_string(), format!(
+                    "unsupported check target '{}' (expected *.layout.json, widget.json, plugin dir, plugin.toml, .html, .htm, .js, or .mjs)",
                     path.display()
                 ));
             }
         }
     }
 
+    if strict && !report.warnings.is_empty() {
+        for w in report.warnings.clone() { report.fail("E_STRICT_WARNING", &report.target.clone(), w); }
+    }
     report.ok = report.errors.is_empty();
     if as_json {
         println!("{}", serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?);
     } else if report.ok {
         println!(
-            "✓ {} ({}, {} widget(s)) — CSP, path confinement, theme tokens, and IMP_WIDGET OK",
-            report.target, report.kind, report.widgets_checked
+            "✓ {} ({}, {} widget(s), {} layout(s)) — static UI check OK",
+            report.target, report.kind, report.widgets_checked, report.layouts_checked
         );
     } else {
         eprintln!("✗ {} ({})", report.target, report.kind);

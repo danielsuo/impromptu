@@ -4,8 +4,77 @@ rpc_version = 1
 cmd = ["impromptu-models"]
 handshake = true
 handshake_timeout_ms = 5000
-description = "OSS [models] exec/echo completion provider, branch-local virtual-model router, in-turn advisor tool, Store CatalogDelta applier, and decoupled QuotaGuard policy."
-emits = ["trace.quota_cooldown", "trace.quota_warning"]
+description = "Consolidated OSS model providers (models + gemini), branch-local virtual-model router, advisor tool, normalized Store quota/catalog applier, and decoupled QuotaGuard policy."
+emits = ["catalog.delta", "gemini.discovered", "gemini.usage", "trace.quota_cooldown", "trace.quota_warning"]
+
+[config_schema]
+type = "object"
+additionalProperties = true
+"x-section" = "models"
+"x-category" = "models"
+"x-title" = "Models"
+"x-description" = "Default completion model, fallback order, and routing defaults."
+"x-order" = 10
+
+[config_schema.properties]
+default = { type = ["string", "null"], minLength = 1, title = "Default model", description = "Default provider:model identifier used when no explicit model override is active.", "x-reload" = "hot" }
+fallbacks = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Fallback models", description = "Ordered fallback model identifiers tried when the primary model fails or cools down.", "x-reload" = "hot" }
+cmd = { type = ["string", "null"], minLength = 1, title = "External model command", description = "Optional shell command invoked by the exec model adapter.", "x-reload" = "hot", "x-door" = "one-way" }
+timeout_secs = { type = ["integer", "null"], minimum = 1, maximum = 3600, title = "Request timeout (s)", description = "Per-request model completion timeout in seconds.", "x-reload" = "hot" }
+stream = { type = ["boolean", "null"], title = "Stream responses", description = "Stream incremental model tokens and thoughts when supported by the provider.", "x-reload" = "hot" }
+quota_dial = { type = ["string", "null"], minLength = 1, title = "Quota dial source", description = "Topbar quota dial signal source (unset = active default model's plugin signal if wired, else max cap proximity across active metered pools; 'default' = built-in max cap proximity; or a model plugin dial source ID).", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "models.policy"
+"x-category" = "models"
+"x-title" = "Provider Policy"
+"x-description" = "Provider allowlist, blocklist, and transport policy."
+"x-order" = 20
+
+[config_schema."x-sections".properties]
+allowed_providers = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed providers", description = "When non-empty, restricts model routing to listed provider schemes.", "x-reload" = "hot" }
+blocked_providers = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Blocked providers", description = "Provider schemes excluded from model routing.", "x-reload" = "hot" }
+require_https = { type = "boolean", default = false, title = "Require HTTPS", description = "Require HTTPS for all non-loopback model provider endpoints.", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "models.retry"
+"x-category" = "models"
+"x-title" = "Retry & Failover"
+"x-description" = "Transient retry budget and cross-provider failover triggers."
+"x-order" = 30
+
+[config_schema."x-sections".properties]
+max_retries_per_target = { type = "integer", minimum = 0, maximum = 16, default = 0, title = "Max retries per target", description = "Transient retries attempted per provider target before failing over.", "x-reload" = "hot" }
+retry_backoff_ms = { type = "integer", minimum = 0, maximum = 60000, default = 50, title = "Retry backoff (ms)", description = "Initial retry backoff delay in milliseconds.", "x-reload" = "hot" }
+failover_on_429 = { type = "boolean", default = true, title = "Fail over on 429", description = "Fail over to the next candidate on HTTP 429 rate-limit responses.", "x-reload" = "hot" }
+failover_on_5xx = { type = "boolean", default = true, title = "Fail over on 5xx", description = "Fail over to the next candidate on HTTP 5xx server errors.", "x-reload" = "hot" }
+failover_on_4xx = { type = "boolean", default = false, title = "Fail over on 4xx", description = "Fail over to the next candidate on non-429 HTTP 4xx errors.", "x-reload" = "hot" }
+failover_on_transport_error = { type = "boolean", default = true, title = "Fail over on transport error", description = "Fail over to the next candidate on network or connection errors.", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+"x-section" = "models.entries"
+"x-category" = "models"
+"x-title" = "Model Entries"
+"x-description" = "Per-model endpoint, credential, and timeout overrides keyed by model ID."
+"x-order" = 40
+"x-reload" = "hot"
+
+[config_schema."x-sections".additionalProperties]
+type = "object"
+additionalProperties = true
+
+[config_schema."x-sections".additionalProperties.properties]
+base_url = { type = "string", minLength = 1, title = "Endpoint URL", "x-reload" = "hot" }
+api_key = { type = "string", minLength = 1, title = "API key", "x-secret" = true, "x-reload" = "hot" }
+api_key_env = { type = "string", minLength = 1, title = "API key env var", "x-reload" = "hot" }
+timeout_secs = { type = "integer", minimum = 1, maximum = 3600, title = "Request timeout (s)", "x-reload" = "hot" }
+max_tokens = { type = "integer", minimum = 1, title = "Max output tokens", "x-reload" = "hot" }
+stream = { type = "boolean", title = "Stream responses", "x-reload" = "hot" }
 
 [[groups]]
 name = "models"
@@ -16,6 +85,59 @@ on = ["catalog.delta", "models.refresh", "model.swap", "model.fork", "model.call
 lifecycle_emits = ["models.refresh", "catalog.delta", "model.swap", "model.fork"]
 state_reads = ["model_hint", "models.active", "models.branch", "models.virtual.*", "tape"]
 state_writes = ["model_hint", "models.active", "models.branch", "models.virtual.*"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = true
+"x-category" = "models"
+"x-title" = "Models Runtime"
+"x-description" = "Per-agent models group default and custom exec command overrides."
+"x-order" = 15
+
+[groups.config_schema.properties]
+default = { type = ["string", "null"], minLength = 1, title = "Group default model", description = "Default model identifier override for the models group (e.g. echo or gemini:gemini-2.5-flash).", "x-reload" = "hot" }
+exec_cmd = { type = ["string", "null"], minLength = 1, title = "Exec completion command", description = "Optional shell command backing custom exec completions (use [models].cmd for legacy root config).", "x-reload" = "hot", "x-door" = "one-way" }
+timeout_secs = { type = ["integer", "null"], minimum = 1, maximum = 3600, title = "Exec timeout (s)", description = "Exec completion timeout in seconds (defaults to 120 when unset).", "x-reload" = "hot" }
+
+[[groups]]
+name = "gemini"
+kind = "capability"
+scope = "agent"
+default_enabled = true
+tools = ["gemini_discover"]
+on = ["models.refresh", "store.event"]
+emits = ["catalog.delta", "gemini.discovered", "gemini.usage"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "gemini"
+"x-category" = "models"
+"x-title" = "Gemini"
+"x-description" = "Gemini API credentials, endpoint, and generation defaults."
+"x-order" = 45
+
+[groups.config_schema.properties]
+default_model = { type = ["string", "null"], minLength = 1, title = "Default Gemini model", description = "Default Gemini model slug used when a bare gemini: model identifier is requested.", "x-reload" = "restart" }
+model = { type = ["string", "null"], minLength = 1, title = "Model override", description = "Optional Gemini model slug alias when default_model is unset.", "x-reload" = "restart", "x-advanced" = true }
+base_url = { type = ["string", "null"], minLength = 1, title = "Base URL", description = "Optional Gemini API base URL override (HTTPS required for non-loopback hosts).", "x-reload" = "restart" }
+api_version = { type = ["string", "null"], minLength = 1, title = "API version", description = "Optional Gemini REST API version override (for example v1beta).", "x-reload" = "restart", "x-advanced" = true }
+api_key = { type = "string", minLength = 1, title = "API key", description = "Gemini API key credential (prefer GEMINI_API_KEY in environment when possible).", "x-secret" = true, "x-reload" = "restart", "x-door" = "one-way", "x-env" = ["GEMINI_API_KEY", "GOOGLE_API_KEY"] }
+api_key_env = { type = ["string", "null"], minLength = 1, title = "API key env var", description = "Environment variable name read for the Gemini API key (defaults to GEMINI_API_KEY).", "x-reload" = "restart" }
+allow_unauthenticated = { type = "boolean", default = false, title = "Allow unauthenticated loopback", description = "Allow unauthenticated requests to local loopback Gemini proxies.", "x-reload" = "restart", "x-door" = "one-way" }
+headers = { type = "object", additionalProperties = { type = "string", "x-secret" = true }, default = {}, title = "Extra HTTP headers", description = "Additional HTTP headers attached to outgoing Gemini API requests.", "x-reload" = "restart", "x-door" = "one-way", "x-advanced" = true }
+timeout_secs = { type = ["integer", "null"], minimum = 1, maximum = 3600, title = "Request timeout (s)", description = "Per-request Gemini HTTP timeout in seconds.", "x-reload" = "restart" }
+stream = { type = ["boolean", "null"], title = "Stream responses", description = "Stream Gemini responses over SSE when true.", "x-reload" = "restart" }
+max_tokens = { type = ["integer", "null"], minimum = 1, title = "Max output tokens", description = "Maximum output tokens per Gemini completion.", "x-reload" = "restart" }
+temperature = { type = ["number", "null"], minimum = 0.0, maximum = 2.0, title = "Temperature", description = "Sampling temperature override (0.0 to 2.0).", "x-reload" = "restart" }
+thinking_budget = { type = ["integer", "null"], minimum = -1, maximum = 1000000, title = "Thinking budget", description = "Optional Gemini thinking token budget (-1 for dynamic, 0 to disable).", "x-reload" = "restart" }
+thinking_level = { type = ["string", "null"], minLength = 1, title = "Thinking level", description = "Optional Gemini thinking effort level (for example minimal, low, medium, high).", "x-reload" = "restart" }
+include_thoughts = { type = ["boolean", "null"], title = "Include thoughts", description = "Return thought summaries from Gemini thinking models.", "x-reload" = "restart" }
+google_search = { type = ["boolean", "null"], title = "Google Search grounding", description = "Enable Gemini built-in Google Search grounding tool.", "x-reload" = "restart" }
+url_context = { type = ["boolean", "null"], title = "URL context tool", description = "Enable Gemini built-in URL context retrieval tool.", "x-reload" = "restart" }
+tier = { type = ["string", "null"], minLength = 1, title = "Billing tier", description = "Optional Gemini pricing/quota tier label.", "x-reload" = "restart", "x-advanced" = true }
+pricing = { type = "object", additionalProperties = { type = "object", additionalProperties = false, properties = { input_per_1m = { type = "number", minimum = 0.0 }, cached_input_per_1m = { type = ["number", "null"], minimum = 0.0 }, output_per_1m = { type = "number", minimum = 0.0 } } }, default = {}, title = "Model pricing overrides", description = "Per-model USD per 1M token pricing overrides keyed by bare model prefix.", "x-reload" = "restart", "x-advanced" = true }
+retry = { type = ["object", "null"], title = "Retry policy", description = "Optional Gemini HTTP retry and exponential backoff configuration.", "x-reload" = "restart", "x-advanced" = true }
 
 [[groups]]
 name = "quota_guard"
@@ -28,9 +150,46 @@ lifecycle_emits = ["quota.cleared"]
 state_reads = ["quota.mark.*", "quota.cleared.*", "quota.budget", "model_hint"]
 state_writes = ["quota.mark.*", "quota.cleared.*", "quota.budget", "model_hint"]
 
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-category" = "models"
+"x-title" = "Quota Guard"
+"x-description" = "Decoupled 429/503 cooldown, candidate failover, exhausted-quota turn parking, and token budget policy."
+"x-order" = 50
+
+[groups.config_schema.properties]
+default_cooldown_ms = { type = "integer", minimum = 0, default = 30000, title = "Default cooldown (ms)", description = "Default cooldown duration applied when a 429 response carries no Retry-After delay.", "x-reload" = "hot" }
+max_cooldown_ms = { type = "integer", minimum = 0, default = 300000, title = "Max cooldown (ms)", description = "Upper bound on per-model cooldown duration in milliseconds.", "x-reload" = "hot" }
+max_retry_after_ms = { type = "integer", minimum = 0, default = 10000, title = "Max inline Retry-After (ms)", description = "Maximum Retry-After delay waited inline before failing over or parking.", "x-reload" = "hot" }
+wake_jitter_ms = { type = "integer", minimum = 0, default = 250, title = "Wake jitter (ms)", description = "Random jitter added to scheduled quota.cleared wakeups.", "x-reload" = "hot" }
+park_on_exhausted = { type = "boolean", default = true, title = "Park on exhausted quota", description = "Park the active turn cleanly when all candidate models are in cooldown.", "x-reload" = "hot" }
+candidates = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Failover candidates", description = "Ordered failover candidate model identifiers evaluated by QuotaGuard.", "x-reload" = "hot" }
+max_total_tokens = { type = ["integer", "null"], minimum = 1, title = "Max total tokens", description = "Optional cumulative token budget cap per session.", "x-reload" = "hot" }
+warn_at_ratio = { type = "number", minimum = 0.0, maximum = 1.0, default = 0.8, title = "Budget warning ratio", description = "Fraction of max_total_tokens at which trace.quota_warning fires.", "x-reload" = "hot" }
+agent_id = { type = ["string", "null"], minLength = 1, title = "Agent ID override", description = "Optional actor identifier recorded on shared Store quota marks.", "x-reload" = "hot", "x-advanced" = true }
+
 [[models]]
 name = "models"
 schemes = ["echo"]
+
+[[models]]
+name = "gemini"
+schemes = ["gemini"]
+
+[[tools]]
+name = "gemini_discover"
+description = "List generative models on the Gemini Developer API."
+door = "read"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+title = "GeminiDiscoverArgs"
+
+[tools.parameters.properties.write_store]
+type = ["boolean", "null"]
+description = "When true (default), persist discovered models into Store."
 
 [[callbacks]]
 pattern = "catalog.delta"
@@ -110,10 +269,76 @@ write = ["quota.mark.*", "quota.cleared.*", "quota.budget", "model_hint", "model
 
 [capabilities]
 allow = ["models", "tools", "events.blocking", "events.observe", "events.emit", "tables"]
-emit_allow = ["trace.quota_cooldown", "trace.quota_warning", "quota.cleared", "model.swap", "model.fork"]
+emit_allow = ["catalog.delta", "gemini.discovered", "gemini.usage", "trace.quota_cooldown", "trace.quota_warning", "quota.cleared", "model.swap", "model.fork"]
 read_tables = ["models", "quota_buckets", "quota_samples"]
 write_tables = ["models", "quota_buckets", "quota_samples"]
 allow_in_subagent = true
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/quota.css"]
+widgets = [
+  "models.quota_pill",
+  "models.quota",
+]
+providers = ["models.omnibox.models"]
+route = "?view=quota"
+
+[ui.omnibox]
+enabled = true
+
+[ui.capabilities]
+capabilities = [
+  "ui.read",
+  "ui.navigate",
+  "state.read:models",
+  "state.read:quota_buckets",
+  "state.read:quota_samples",
+  "state.read:usage",
+  "state.read:agents",
+  "state.read:config",
+  "plugin.action:models",
+]
+reads = ["models", "quota_buckets", "quota_samples", "usage", "agents", "config"]
+
+[[ui.chrome]]
+id = "quota"
+region = "bottom-nav"
+order = 10
+icon = "gauge"
+aria_label = "Quota"
+widget = "models.quota_pill"
+view = "quota"
+
+[[ui.commands]]
+id = "models.quota.open"
+title = "Quota"
+description = "Inspect model & slot quota pools, guardrails, 429s & freshness."
+door = "read"
+target = "?view=quota"
+aliases = ["quota", "/quota"]
+
+[[ui.commands]]
+id = "models.guardrails.open"
+title = "Guardrails"
+description = "Inspect shared-slot guardrails, policy bounds, ceilings & multi-metric telemetry."
+door = "read"
+target = "?view=quota&tab=guardrails"
+aliases = ["guardrails", "/guardrails"]
+
+[[ui.commands]]
+id = "models.refresh"
+title = "Refresh quota"
+description = "Refresh model catalog and quota telemetry."
+door = "two-way"
+aliases = ["refresh", "/quota refresh"]
+
+[[ui.commands]]
+id = "models.set_default"
+title = "Set default model"
+description = "Update the active default completion model (models.default)."
+door = "two-way"
+aliases = ["model", "/model"]
 
 [[commands]]
 id = "models.switch"

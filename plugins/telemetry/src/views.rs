@@ -692,6 +692,8 @@ struct UsageAggMaps {
     per_model: BTreeMap<String, UsageAccum>,
     per_endpoint: BTreeMap<String, UsageAccum>,
     per_bucket: BTreeMap<String, UsageAccum>,
+    per_bucket_1h: BTreeMap<String, UsageAccum>,
+    tokens_1h: u64,
     per_slot: BTreeMap<String, UsageAccum>,
     per_slot_meta: BTreeMap<String, SlotBreakdownAcc>,
     active_agents_now: BTreeSet<String>,
@@ -836,6 +838,7 @@ fn accumulate_usage_maps(
     store_working: &HashMap<String, bool>,
 ) -> UsageAggMaps {
     let active_since_ms = end_ms.saturating_sub(ACTIVE_AGENT_WINDOW_MS);
+    let recent_1h_since_ms = end_ms.saturating_sub(RECENT_AGENT_1H_WINDOW_MS);
     let recent_24h_since_ms = end_ms.saturating_sub(DEFAULT_USAGE_WINDOW_MS);
     let ts_upper = end_ms.saturating_add(60_000);
     let mut agg = UsageAggMaps {
@@ -847,6 +850,8 @@ fn accumulate_usage_maps(
         per_model: BTreeMap::new(),
         per_endpoint: BTreeMap::new(),
         per_bucket: BTreeMap::new(),
+        per_bucket_1h: BTreeMap::new(),
+        tokens_1h: 0,
         per_slot: BTreeMap::new(),
         per_slot_meta: BTreeMap::new(),
         active_agents_now: BTreeSet::new(),
@@ -868,7 +873,13 @@ fn accumulate_usage_maps(
         agg.per_source.entry(src.clone()).or_default().add_record(r, m);
         agg.per_model.entry(m.to_string()).or_default().add_record(r, m);
         agg.per_endpoint.entry(ep).or_default().add_record(r, m);
-        agg.per_bucket.entry(bk).or_default().add_record(r, m);
+        agg.per_bucket.entry(bk.clone()).or_default().add_record(r, m);
+        if r.ts_ms >= recent_1h_since_ms && r.ts_ms <= ts_upper {
+            let b1 = agg.per_bucket_1h.entry(bk).or_default();
+            let before = b1.total_tokens();
+            b1.add_record(r, m);
+            agg.tokens_1h = agg.tokens_1h.saturating_add(b1.total_tokens().saturating_sub(before));
+        }
         agg.per_slot.entry(slot.clone()).or_default().add_record(r, m);
 
         let in_24h = r.ts_ms >= recent_24h_since_ms && r.ts_ms <= ts_upper;
@@ -935,8 +946,14 @@ fn assemble_usage_summary(
     store_agents: StoreAgentStats,
 ) -> Value {
     let active_window_covered = since_ms <= end_ms.saturating_sub(ACTIVE_AGENT_WINDOW_MS);
+    let covers_1h = since_ms <= end_ms.saturating_sub(RECENT_AGENT_1H_WINDOW_MS);
     let covers_24h = since_ms <= end_ms.saturating_sub(DEFAULT_USAGE_WINDOW_MS);
     let has_records = agg.has_records;
+    let tokens_1h = agg.tokens_1h;
+    let per_bucket_1h_map: BTreeMap<String, Value> = std::mem::take(&mut agg.per_bucket_1h)
+        .into_iter()
+        .map(|(k, acc)| (k, acc.into_metrics_value(60.0, tokens_1h)))
+        .collect();
     let tokens_24h = agg.tokens_24h;
     let per_source_24h_map: BTreeMap<String, Value> = std::mem::take(&mut agg.per_source_24h)
         .into_iter()
@@ -1003,6 +1020,7 @@ fn assemble_usage_summary(
         obj.insert("now_ms".into(), json!(end_ms));
         obj.insert("effective_window_mins".into(), json!(round2(eff_mins)));
         obj.insert("active_window_covered".into(), json!(active_window_covered));
+        obj.insert("covers_1h".into(), json!(covers_1h));
         obj.insert("covers_24h".into(), json!(covers_24h));
         obj.insert("has_records".into(), json!(has_records));
         obj.insert(
@@ -1021,6 +1039,7 @@ fn assemble_usage_summary(
         obj.insert("per_model".into(), json!(to_map(agg.per_model)));
         obj.insert("per_endpoint".into(), json!(to_map(agg.per_endpoint)));
         obj.insert("per_bucket".into(), json!(to_map(agg.per_bucket)));
+        obj.insert("per_bucket_1h".into(), json!(per_bucket_1h_map));
         obj.insert("per_slot".into(), json!(per_slot_map));
     }
     summary

@@ -1,0 +1,3770 @@
+// Deterministic behavioral unit tests for plugins/models/ui quota projection, risk/hysteresis, 429 honesty,
+// shared-slot guardrails, URL/JSON sanitization, filtering, conditional plot series, omnibox ranking & controller.
+
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { register } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+// Map @imp/{core,components,theme} and relative SDK imports to compiled dist/*.js in bare Node.
+const REPO_FILE_URL = new URL('../../../../', import.meta.url).href;
+register(
+  `data:text/javascript,${encodeURIComponent(`
+const ROOT = ${JSON.stringify(REPO_FILE_URL)};
+export async function resolve(specifier, context, nextResolve) {
+  if (specifier === '@imp/theme') {
+    return nextResolve(new URL('ui/theme/dist/index.js', ROOT).href, context);
+  }
+  const m = /^@imp\\/(core|components|theme)\\/(.+)$/.exec(specifier);
+  if (m) {
+    const sub = m[2].endsWith('.js') ? m[2] : m[2] + '.js';
+    const seg = sub.includes('/')
+      ? 'ui/' + m[1] + '/' + sub.replace(/\\/([^/]+\\.js)$/, '/dist/$1')
+      : 'ui/' + m[1] + '/dist/' + sub;
+    return nextResolve(new URL(seg, ROOT).href, context);
+  }
+  try {
+    return await nextResolve(specifier, context);
+  } catch (err) {
+    if (context.parentURL && specifier.startsWith('.') && specifier.endsWith('.js') && !specifier.includes('/dist/')) {
+      const logicalBase = context.parentURL.replace(/\\/dist\\/([^/]+)$/, '/$1');
+      const target = new URL(specifier, logicalBase);
+      const mapped = target.pathname
+        .replace(/\\/ui\\/(core|components|theme)\\/([^/]+\\.js)$/, '/ui/$1/dist/$2')
+        .replace(/\\/ui\\/core\\/((?!dist\\b)[^/]+)\\/([^/]+\\.js)$/, '/ui/core/$1/dist/$2');
+      if (mapped !== target.pathname) {
+        target.pathname = mapped;
+        return nextResolve(target.href, context);
+      }
+    }
+    throw err;
+  }
+}
+`)}`,
+  import.meta.url,
+);
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const UI_DIR = resolve(TEST_DIR, '..');
+const PLUGIN_DIR = resolve(UI_DIR, '..');
+const REPO_ROOT = resolve(PLUGIN_DIR, '../..');
+
+// Verify pure model & query modules import in bare Node with zero DOM globals (no HTMLElement/document/window).
+assert.equal(typeof globalThis.HTMLElement, 'undefined');
+const {
+  COARSE_QUOTA_STALE_AFTER_MS,
+  DEFAULT_QUOTA_STALE_AFTER_MS,
+  MODELS_OMNIBOX_PROVIDER_ID,
+  RESET_PASSED_LABEL,
+  UNTRACKED_429_HINT,
+  cleanPercent,
+  cleanUnitFraction,
+  computeBurnPctPerHr1h,
+  evaluateQuotaRisk,
+  evaluateSlotMetrics,
+  parseJsonRecord,
+  sanitizeHttpUrl,
+  sanitizeSourceLinks,
+  summarizeGuardrailEnforcement,
+} = await import('../dist/quota_model.js');
+const {
+  collectGuardrailTransitions,
+  computeSlotScopeKpis,
+} = await import('../dist/quota_guardrails.js');
+const {
+  buildQuotaPlotSpec,
+  createModelsOmniboxProvider,
+  filterQuotaBuckets,
+  rankOmniboxModels,
+  sortSharedSlotBuckets,
+} = await import('../dist/quota_query.js');
+
+// Load index.js (which also exports DOM custom elements inheriting HTMLElement) with minimal class stub.
+(globalThis as Record<string, unknown>).HTMLElement = class {};
+const {
+  MODELS_QUOTA_PILL_ID,
+  MODELS_QUOTA_PILL_MANIFEST,
+  MODELS_QUOTA_VIEW_ID,
+  MODELS_QUOTA_VIEW_MANIFEST,
+  createModelsQuotaController,
+  formatQuotaRoute,
+  parseQuotaParams,
+  parseQuotaRoute,
+  registerModelsWidgets,
+} = await import('../dist/index.js');
+const { createWidgetRegistry, validateWidgetManifest } = await import('../../../../ui/core/dist/widgets.js');
+const { signal } = await import('../../../../ui/core/dist/reactive.js');
+
+const NOW = 1_800_000_000_000;
+const MIN = 60_000;
+const HR = 3_600_000;
+
+function makeGuardrail(overrides = {}) {
+  return {
+    slotId: 'slot-alpha',
+    updatedMs: NOW - 2 * MIN,
+    requireOverload: true,
+    endpointOverloaded: false,
+    volumeFloorMet: true,
+    wouldTrigger: false,
+    dims: {
+      qps: { mine: 0.4, pool: 20, minFloor: 0.5, shareFraction: 0.1, effectiveCeiling: 2.0, proximity: 0.2 },
+      input_tps: { mine: 8000, pool: 100000, minFloor: 2000, shareFraction: 0.1, effectiveCeiling: 10000, proximity: 0.8 },
+      output_tps: { mine: 600, pool: 40000, minFloor: 500, shareFraction: 0.1, effectiveCeiling: 4000, proximity: 0.15 },
+    },
+    sourceLinks: [{ label: 'Telemetry console', url: 'https://metrics.example.org/slots/alpha' }],
+    ...overrides,
+  };
+}
+
+describe('Edge case 1: all 5 regimes, numeric clamping, sparse/missing fields & scope detection', () => {
+  it('clamps fractions/percents and rejects NaN, Infinity, and non-numbers', () => {
+    assert.equal(cleanUnitFraction(-0.25), 0);
+    assert.equal(cleanUnitFraction(0), 0);
+    assert.equal(cleanUnitFraction(0.42), 0.42);
+    assert.equal(cleanUnitFraction(1.75), 1);
+    assert.equal(cleanUnitFraction(Number.NaN), null);
+    assert.equal(cleanUnitFraction(Number.POSITIVE_INFINITY), null);
+    assert.equal(cleanUnitFraction(Number.NEGATIVE_INFINITY), null);
+    assert.equal(cleanUnitFraction('0.5'), null);
+    assert.equal(cleanUnitFraction(null), null);
+
+    assert.equal(cleanPercent(-5), 0);
+    assert.equal(cleanPercent(140), 100);
+    assert.equal(cleanPercent(Number.NaN), null);
+  });
+
+  it('classifies windowed_pool, shared_guardrail, rate_ceiling, unmetered, and unknown without fake 0%', () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'alpha:pro',
+            display_name: 'Alpha Pro',
+            provider: 'alpha',
+            sharing_scope: 'shared_user',
+            remaining_fraction: 0.64,
+            capacity: 1000,
+            capacity_unit: 'requests',
+            reset_time_ms: NOW + 3 * HR,
+            updated_ms: NOW - 2 * MIN,
+          },
+          {
+            bucket_key: 'slot:alpha',
+            display_name: 'Shared Slot Alpha',
+            provider: 'beta',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - 2 * MIN,
+            meta: JSON.stringify({ regime: 'shared_guardrail', poolKind: 'slot', guardrail: makeGuardrail({
+              dims: {
+                qps: { mine: 0.2, pool: 20, minFloor: 0.5, shareFraction: 0.1, effectiveCeiling: 2.0, proximity: 0.1 },
+                input_tps: { mine: 3000, pool: 100000, minFloor: 2000, shareFraction: 0.1, effectiveCeiling: 10000, proximity: 0.3 },
+                output_tps: { mine: 400, pool: 40000, minFloor: 500, shareFraction: 0.1, effectiveCeiling: 4000, proximity: 0.1 },
+              },
+            }) }),
+          },
+          {
+            bucket_key: 'gamma:rpm',
+            display_name: 'Gamma Standard',
+            provider: 'gamma',
+            window: '1m',
+            capacity_unit: 'rpm',
+            updated_ms: NOW - MIN,
+            meta: JSON.stringify({ rpmLimit: 1000, tpmLimit: 2000000, utilizationPct15m: 35 }),
+          },
+          {
+            bucket_key: 'local:unlimited',
+            display_name: 'Local Unlimited',
+            provider: 'local',
+            no_limit: true,
+            remaining_fraction: 0.0,
+            reset_time_ms: NOW + HR,
+            burn_pct_per_hr: 50,
+            updated_ms: NOW - MIN,
+          },
+          {
+            bucket_key: 'delta:mystery',
+            display_name: 'Delta Unreported',
+            provider: 'delta',
+            remaining_fraction: null,
+            reset_time_ms: null,
+            capacity: null,
+            updated_ms: NOW - MIN,
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+
+    const byKey = new Map(snap.visibleBuckets.map((b) => [b.bucketKey, b]));
+    assert.equal(byKey.get('alpha:pro').regime, 'windowed_pool');
+    assert.equal(byKey.get('alpha:pro').remainingPct, 64);
+    assert.equal(byKey.get('alpha:pro').health, 'ok');
+
+    assert.equal(byKey.get('slot:alpha').regime, 'shared_guardrail');
+    assert.equal(byKey.get('slot:alpha').poolKind, 'slot');
+    assert.equal(byKey.get('slot:alpha').scopeCategory, 'shared-slot');
+    assert.equal(byKey.get('slot:alpha').health, 'ok');
+
+    assert.equal(byKey.get('gamma:rpm').regime, 'rate_ceiling');
+    assert.equal(byKey.get('gamma:rpm').health, 'ok');
+    assert.match(byKey.get('gamma:rpm').remainingText, /65% headroom/);
+
+    const unm = byKey.get('local:unlimited');
+    assert.equal(unm.regime, 'unmetered');
+    assert.equal(unm.health, 'unmetered');
+    assert.equal(unm.remainingFraction, null);
+    assert.equal(unm.resetTimeMs, null);
+    assert.equal(unm.burnPctPerHr, null);
+    assert.equal(unm.remainingText, 'Unmetered');
+    assert.equal(unm.topbarEligible, false);
+
+    const unk = byKey.get('delta:mystery');
+    assert.equal(unk.regime, 'unknown');
+    assert.equal(unk.remainingFraction, null);
+    assert.equal(unk.remainingText, '—');
+    assert.equal(unk.resetText, '—');
+    assert.equal(unk.errors429Text, '—');
+    assert.equal(unk.topbarEligible, false);
+
+    // Mixed scopes expose all 3 scope filters; topbar stays quiet 'ok' with zero glyph.
+    assert.deepEqual(snap.scopes.availableFilters, ['all', 'per-user', 'shared-slot']);
+    assert.equal(snap.pill.severity, 'ok');
+    assert.equal(snap.pill.marker, 'none');
+    assert.equal(snap.pill.glyph, undefined);
+    assert.equal(snap.kpi.constrainedCount, 0);
+    assert.equal(snap.kpi.lowestRemainingPct, 64);
+    assert.equal(snap.kpi.verified429Count1h, null);
+  });
+
+  it('hides scope filter tabs when only a single scope category is present', () => {
+    const single = evaluateQuotaRisk(
+      { buckets: [{ bucket_key: 'a:one', provider: 'a', remaining_fraction: 0.9, updated_ms: NOW - MIN }] },
+      { nowMs: NOW },
+    );
+    assert.deepEqual(single.scopes.availableFilters, []);
+  });
+});
+
+describe('Edge case 2: reset boundary rollover (reset_time_ms <= now_ms)', () => {
+  it('marks pre-reset exhausted sample as stale/awaiting refresh instead of 0% exhausted', () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'alpha:expired',
+            display_name: 'Alpha Expired',
+            provider: 'alpha',
+            remaining_fraction: 0.0,
+            reset_time_ms: NOW - 30_000,
+            updated_ms: NOW - 2 * MIN,
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    const b = snap.visibleBuckets[0];
+    assert.equal(b.windowExpired, true);
+    assert.equal(b.health, 'stale');
+    assert.equal(b.severity, 'stale');
+    assert.equal(b.remainingFraction, null);
+    assert.equal(b.remainingPct, null);
+    assert.equal(b.resetInMs, null);
+    assert.equal(b.remainingText, RESET_PASSED_LABEL);
+    assert.equal(b.resetText, 'Reset passed');
+    assert.equal(snap.pill.severity, 'stale');
+    assert.equal(snap.pill.marker, 'ring');
+    assert.equal(snap.kpi.constrainedCount, 0);
+    assert.equal(snap.kpi.lowestRemainingPct, null);
+    assert.equal(snap.kpi.lowestDetail, RESET_PASSED_LABEL);
+  });
+});
+
+describe('Edge case 3: freshness SLAs (default 15m, coarse 45m) & stale escalation gating', () => {
+  it('enforces default 15m and per-bucket 45m staleAfterMs boundaries accurately', () => {
+    assert.equal(DEFAULT_QUOTA_STALE_AFTER_MS, 900_000);
+    assert.equal(COARSE_QUOTA_STALE_AFTER_MS, 2_700_000);
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'a:exact',
+            display_name: 'Exact 15m',
+            provider: 'a',
+            remaining_fraction: 0.8,
+            updated_ms: NOW - DEFAULT_QUOTA_STALE_AFTER_MS,
+          },
+          {
+            bucket_key: 'a:over',
+            display_name: 'Over 15m',
+            provider: 'a',
+            remaining_fraction: 0.8,
+            updated_ms: NOW - DEFAULT_QUOTA_STALE_AFTER_MS - 1,
+          },
+          {
+            bucket_key: 'b:coarse-fresh',
+            display_name: 'Coarse 30m',
+            provider: 'b',
+            remaining_fraction: 0.7,
+            updated_ms: NOW - 30 * MIN,
+            meta: { staleAfterMs: COARSE_QUOTA_STALE_AFTER_MS },
+          },
+          {
+            bucket_key: 'b:coarse-stale',
+            display_name: 'Coarse 50m',
+            provider: 'b',
+            remaining_fraction: 0.7,
+            updated_ms: NOW - 50 * MIN,
+            meta: { staleAfterMs: COARSE_QUOTA_STALE_AFTER_MS },
+          },
+        ],
+        models: [
+          { id: 'a:m1', provider: 'a', bucket_id: 'a:exact', is_default: true },
+          { id: 'a:m2', provider: 'a', bucket_id: 'a:over', meta: { in_config: true } },
+          { id: 'b:m3', provider: 'b', bucket_id: 'b:coarse-fresh', meta: { in_config: true } },
+          { id: 'b:m4', provider: 'b', bucket_id: 'b:coarse-stale', meta: { in_config: true } },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    const byKey = new Map(snap.visibleBuckets.map((b) => [b.bucketKey, b]));
+    assert.equal(byKey.get('a:exact').isStale, false);
+    assert.equal(byKey.get('a:over').isStale, true);
+    assert.equal(byKey.get('a:over').health, 'stale');
+    assert.equal(byKey.get('b:coarse-fresh').isStale, false);
+    assert.equal(byKey.get('b:coarse-stale').isStale, true);
+
+    assert.equal(snap.kpi.freshPools, 2);
+    assert.equal(snap.kpi.stalePools, 2);
+    assert.equal(snap.kpi.freshnessCompleteness, 'stale');
+    assert.equal(snap.kpi.freshnessValue, '2 / 4');
+    // Default pool is fresh & ok, so non-default stale pool does not cry wolf in topbar.
+    assert.equal(snap.pill.severity, 'ok');
+    assert.equal(snap.pill.hasStale, true);
+  });
+
+  it('suppresses burn-only escalation when stale, while keeping hard <=10% danger', () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'a:stale-burn',
+            provider: 'a',
+            remaining_fraction: 0.45,
+            burn_pct_per_hr: 20,
+            reset_time_ms: NOW + 3 * HR,
+            updated_ms: NOW - 25 * MIN,
+          },
+          {
+            bucket_key: 'a:stale-low',
+            provider: 'a',
+            remaining_fraction: 0.06,
+            reset_time_ms: NOW + 3 * HR,
+            updated_ms: NOW - 25 * MIN,
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    const byKey = new Map(snap.visibleBuckets.map((b) => [b.bucketKey, b]));
+    assert.equal(byKey.get('a:stale-burn').health, 'stale');
+    assert.equal(byKey.get('a:stale-low').health, 'danger');
+    assert.equal(snap.pill.severity, 'danger');
+    assert.equal(snap.pill.marker, 'dot');
+  });
+});
+
+describe('Edge case 4: 1h burn-rate gating & pre-reset discard', () => {
+  it('suppresses burn rate with <2 samples, <10m span, <1% drop, and drops pre-reset samples', () => {
+    assert.equal(computeBurnPctPerHr1h([], NOW), null);
+    assert.equal(computeBurnPctPerHr1h([{ bucket_key: 'k', ts_ms: NOW - 15 * MIN, remaining_fraction: 0.8 }], NOW), null);
+    // Only 5m span (< 10m minimum)
+    assert.equal(
+      computeBurnPctPerHr1h(
+        [
+          { bucket_key: 'k', ts_ms: NOW - 5 * MIN, remaining_fraction: 0.8 },
+          { bucket_key: 'k', ts_ms: NOW, remaining_fraction: 0.7 },
+        ],
+        NOW,
+      ),
+      null,
+    );
+    // Only 0.5% drop (< 1% minimum)
+    assert.equal(
+      computeBurnPctPerHr1h(
+        [
+          { bucket_key: 'k', ts_ms: NOW - 30 * MIN, remaining_fraction: 0.8 },
+          { bucket_key: 'k', ts_ms: NOW, remaining_fraction: 0.795 },
+        ],
+        NOW,
+      ),
+      null,
+    );
+    // Valid 30m 10% drop -> 20%/h
+    assert.equal(
+      computeBurnPctPerHr1h(
+        [
+          { bucket_key: 'k', ts_ms: NOW - 30 * MIN, remaining_fraction: 0.8 },
+          { bucket_key: 'k', ts_ms: NOW, remaining_fraction: 0.7 },
+        ],
+        NOW,
+      ),
+      20,
+    );
+    // Reset jump mid-hour discards pre-reset drop (0.1 -> 1.0 -> 0.94 over 30m = 12%/h)
+    assert.equal(
+      computeBurnPctPerHr1h(
+        [
+          { bucket_key: 'k', ts_ms: NOW - 50 * MIN, remaining_fraction: 0.1 },
+          { bucket_key: 'k', ts_ms: NOW - 30 * MIN, remaining_fraction: 1.0 },
+          { bucket_key: 'k', ts_ms: NOW, remaining_fraction: 0.94 },
+        ],
+        NOW,
+      ),
+      12,
+    );
+  });
+
+  it('escalates windowed_pool to warn/danger on verified depletion before reset', () => {
+    const warnSnap = evaluateQuotaRisk(
+      {
+        buckets: [
+          { bucket_key: 'a:burn', provider: 'a', remaining_fraction: 0.4, reset_time_ms: NOW + 3 * HR, updated_ms: NOW - MIN },
+        ],
+        samples: [
+          { bucket_key: 'a:burn', ts_ms: NOW - 30 * MIN, remaining_fraction: 0.5 },
+          { bucket_key: 'a:burn', ts_ms: NOW - MIN, remaining_fraction: 0.4 },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(warnSnap.visibleBuckets[0].health, 'warn');
+    assert.equal(warnSnap.pill.marker, 'triangle');
+
+    const dangerSnap = evaluateQuotaRisk(
+      {
+        buckets: [
+          { bucket_key: 'a:fast', provider: 'a', remaining_fraction: 0.15, reset_time_ms: NOW + 4 * HR, updated_ms: NOW - MIN },
+        ],
+        samples: [
+          { bucket_key: 'a:fast', ts_ms: NOW - 30 * MIN, remaining_fraction: 0.3 },
+          { bucket_key: 'a:fast', ts_ms: NOW - MIN, remaining_fraction: 0.15 },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(dangerSnap.visibleBuckets[0].health, 'danger');
+    assert.equal(dangerSnap.pill.marker, 'dot');
+  });
+});
+
+describe('Edge case 5: anti-flicker hysteresis across updates & immediate reset clearing', () => {
+  it('holds danger until >=12% and warn until >=28%, and clears immediately on new reset window', () => {
+    const reset1 = NOW + 2 * HR;
+    const mk = (frac, reset = reset1, prev) =>
+      evaluateQuotaRisk(
+        { buckets: [{ bucket_key: 'a:osc', provider: 'a', remaining_fraction: frac, reset_time_ms: reset, updated_ms: NOW }] },
+        { nowMs: NOW, previous: prev },
+      );
+
+    const s1 = mk(0.095);
+    assert.equal(s1.pill.severity, 'danger');
+    // 10.8% (< 12%) stays danger
+    const s2 = mk(0.108, reset1, s1.hysteresis);
+    assert.equal(s2.pill.severity, 'danger');
+    // 14% (>= 12%, < 28%) steps to warn
+    const s3 = mk(0.14, reset1, s2.hysteresis);
+    assert.equal(s3.pill.severity, 'warn');
+    // 26.5% (> 25% entry, < 28% exit) stays warn
+    const s4 = mk(0.265, reset1, s3.hysteresis);
+    assert.equal(s4.pill.severity, 'warn');
+    // 28.5% (>= 28%) clears to ok
+    const s5 = mk(0.285, reset1, s4.hysteresis);
+    assert.equal(s5.pill.severity, 'ok');
+
+    // Reset boundary jump clears hysteresis immediately even at 26.5%
+    const sWarn = mk(0.22);
+    assert.equal(sWarn.pill.severity, 'warn');
+    const sAfterReset = mk(0.265, reset1 + 5 * HR, sWarn.hysteresis);
+    assert.equal(sAfterReset.pill.severity, 'ok');
+  });
+});
+
+describe('Edge case 6: verified user-quota 429s vs untracked sources vs capacity 429s', () => {
+  it('never fabricates 0 for untracked sources and never conflates capacity429Pct1h into user 429s', () => {
+    const untracked = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'a:untracked',
+            provider: 'a',
+            remaining_fraction: 0.75,
+            updated_ms: NOW - MIN,
+            meta: { errors429Tracked: false, capacity429Pct1h: 18.4 },
+          },
+          {
+            bucket_key: 'b:omitted',
+            provider: 'b',
+            remaining_fraction: 0.85,
+            updated_ms: NOW - MIN,
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(untracked.kpi.verified429Count1h, null);
+    assert.equal(untracked.kpi.errors429Completeness, 'unknown');
+    assert.equal(untracked.kpi.capacity429Pools, 1);
+    assert.equal(untracked.visibleBuckets[0].errors429Text, '—');
+    assert.match(untracked.visibleBuckets[0].capacity429Text, /Capacity 429: 18\.4%/);
+    assert.equal(untracked.pill.severity, 'ok');
+    assert.ok(UNTRACKED_429_HINT.includes('not tracked'));
+
+    // Partial tracking (1 tracked with 4 user-quota 429s / 8.0%, 1 untracked)
+    const partial = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'a:tracked',
+            provider: 'a',
+            remaining_fraction: 0.8,
+            updated_ms: NOW - MIN,
+            meta: { errors429Tracked: true, userQuota429Count1h: 4, userQuota429Pct1h: 8.0 },
+          },
+          {
+            bucket_key: 'b:untracked',
+            provider: 'b',
+            remaining_fraction: 0.9,
+            updated_ms: NOW - MIN,
+            meta: { errors429Tracked: false },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(partial.kpi.verified429Count1h, 4);
+    assert.equal(partial.kpi.errors429Completeness, 'partial');
+    assert.equal(partial.visibleBuckets[0].health, 'danger');
+    assert.equal(partial.visibleBuckets[0].errors429Text, '4 (8.0%)');
+    assert.equal(partial.visibleBuckets[1].errors429Text, '—');
+  });
+});
+
+describe('Edge case 7: shared-slot guardrails, floor protection & idle pool overload', () => {
+  it('distinguishes tripped, approaching, floor-protected, and 0%-yours pool overload', () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:tripped',
+            display_name: 'Slot Tripped',
+            provider: 'beta',
+            updated_ms: NOW - MIN,
+            meta: { guardrail: makeGuardrail({ slotId: 'slot-tripped', wouldTrigger: true, endpointOverloaded: true, clampHours: 2 }) },
+          },
+          {
+            bucket_key: 'slot:approaching',
+            display_name: 'Slot Approaching',
+            provider: 'beta',
+            updated_ms: NOW - MIN,
+            meta: { guardrail: makeGuardrail({ slotId: 'slot-approaching' }) },
+          },
+          {
+            bucket_key: 'slot:floor',
+            display_name: 'Slot Floor Protected',
+            provider: 'beta',
+            updated_ms: NOW - MIN,
+            meta: {
+              guardrail: makeGuardrail({
+                slotId: 'slot-floor',
+                dims: {
+                  // User is 100% of tiny pool (mine=0.2, pool=0.2), protected by minFloor=1.0 -> ceiling=1.0, prox=0.2
+                  qps: { mine: 0.2, pool: 0.2, minFloor: 1.0, shareFraction: 0.1, effectiveCeiling: 1.0, proximity: 0.2 },
+                  input_tps: { mine: 500, pool: 500, minFloor: 5000, shareFraction: 0.1, effectiveCeiling: 5000, proximity: 0.1 },
+                  output_tps: { mine: 100, pool: 100, minFloor: 1000, shareFraction: 0.1, effectiveCeiling: 1000, proximity: 0.1 },
+                },
+              }),
+            },
+          },
+          {
+            bucket_key: 'slot:idle-overload',
+            display_name: 'Slot Idle Overload',
+            provider: 'beta',
+            updated_ms: NOW - MIN,
+            meta: {
+              guardrail: makeGuardrail({
+                slotId: 'slot-idle',
+                endpointOverloaded: true,
+                wouldTrigger: false,
+                dims: {
+                  qps: { mine: 0, pool: 80, minFloor: 0.5, shareFraction: 0.1, effectiveCeiling: 8, proximity: 0 },
+                  input_tps: { mine: 0, pool: 500000, minFloor: 2000, shareFraction: 0.1, effectiveCeiling: 50000, proximity: 0 },
+                  output_tps: { mine: 0, pool: 100000, minFloor: 500, shareFraction: 0.1, effectiveCeiling: 10000, proximity: 0 },
+                },
+              }),
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+
+    const byKey = new Map(snap.visibleBuckets.map((b) => [b.bucketKey, b]));
+    assert.equal(byKey.get('slot:tripped').health, 'blocked');
+    assert.equal(snap.visibleBuckets[0].bucketKey, 'slot:tripped');
+    assert.equal(snap.pill.health, 'blocked');
+    assert.equal(snap.pill.marker, 'blocked');
+
+    assert.equal(byKey.get('slot:approaching').health, 'warn');
+    assert.equal(byKey.get('slot:approaching').dominantDim, 'input_tps');
+
+    assert.equal(byKey.get('slot:floor').health, 'ok');
+    assert.equal(byKey.get('slot:floor').floorProtected, true);
+    assert.match(byKey.get('slot:floor').remainingText, /floor/);
+
+    const idle = byKey.get('slot:idle-overload');
+    assert.equal(idle.health, 'ok');
+    assert.equal(idle.poolOverloadIdle, true);
+    assert.equal(idle.guardrailText, 'Pool errors (0% yours)');
+    assert.equal(idle.topbarEligible, false);
+
+    // Idle overloaded slot alone never lights up the topbar pill.
+    const idleOnly = evaluateQuotaRisk(
+      { buckets: [{ bucket_key: 'slot:idle-overload', provider: 'beta', updated_ms: NOW - MIN, meta: { guardrail: idle.guardrail } }] },
+      { nowMs: NOW },
+    );
+    assert.equal(idleOnly.pill.severity, 'ok');
+    assert.equal(idleOnly.pill.marker, 'none');
+  });
+});
+
+describe('Edge case 8: hidden pools, disabled providers & circuit-open fallback suppression', () => {
+  it('excludes hidden and disabled/idle pools from topbar and suppresses unpinned circuitOpen with healthy sibling fallback', () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'a:hidden-zero',
+            display_name: 'Hidden Exhausted',
+            provider: 'a',
+            remaining_fraction: 0.0,
+            updated_ms: NOW - MIN,
+            meta: { hidden: true },
+          },
+          {
+            bucket_key: 'disabled:zero',
+            display_name: 'Disabled Exhausted',
+            provider: 'disabled-prov',
+            remaining_fraction: 0.0,
+            updated_ms: NOW - MIN,
+          },
+          {
+            bucket_key: 'a:unused-zero',
+            display_name: 'Unused Exhausted',
+            provider: 'a',
+            remaining_fraction: 0.0,
+            updated_ms: NOW - MIN,
+          },
+          {
+            bucket_key: 'a:circuit-sec',
+            display_name: 'Secondary Circuit Open',
+            provider: 'a',
+            rollup_group: 'tier-pro',
+            remaining_fraction: 0.5,
+            updated_ms: NOW - MIN,
+            meta: { circuitOpenUntilMs: NOW + 10 * MIN },
+          },
+          {
+            bucket_key: 'a:fallback-ok',
+            display_name: 'Healthy Fallback',
+            provider: 'a',
+            rollup_group: 'tier-pro',
+            remaining_fraction: 0.9,
+            updated_ms: NOW - MIN,
+          },
+        ],
+        models: [
+          { id: 'a:sec', provider: 'a', bucket_id: 'a:circuit-sec', meta: { in_config: true } },
+          { id: 'a:fb', provider: 'a', bucket_id: 'a:fallback-ok' },
+          { id: 'a:unused', provider: 'a', bucket_id: 'a:unused-zero' },
+          { id: 'a:hid', provider: 'a', bucket_id: 'a:hidden-zero', is_default: true },
+        ],
+        routing: {
+          defaultModel: 'a:fb',
+          fallbacks: ['a:fb'],
+          disabledProviders: ['disabled-prov'],
+        },
+      },
+      { nowMs: NOW },
+    );
+
+    assert.equal(snap.hiddenCount, 1);
+    assert.equal(snap.visibleBuckets.some((b) => b.bucketKey === 'a:hidden-zero'), false);
+    assert.equal(filterQuotaBuckets(snap, { includeHidden: true }).some((r) => r.bucket.bucketKey === 'a:hidden-zero'), true);
+    assert.equal(rankOmniboxModels(snap).some((r) => r.model.id === 'a:hid'), false);
+
+    // Topbar stays quiet because hidden, disabled, unused, and fallback-covered circuitOpen are all suppressed!
+    assert.equal(snap.pill.severity, 'ok');
+    assert.equal(snap.pill.marker, 'none');
+  });
+});
+
+describe('Edge case 9: URL scheme & JSON prototype-pollution sanitization', () => {
+  it('allows strictly http(s):// without credentials or control chars, and strips prototype keys', () => {
+    assert.equal(sanitizeHttpUrl('https://console.example.com/quota?tab=1'), 'https://console.example.com/quota?tab=1');
+    assert.equal(sanitizeHttpUrl('http://localhost:8080/health'), 'http://localhost:8080/health');
+    for (const bad of [
+      'javascript:alert(1)',
+      'JAVASCRIPT:alert(1)',
+      '  javascript:void(0)',
+      'data:text/html,<script>alert(1)</script>',
+      'vbscript:msgbox(1)',
+      'file:///etc/passwd',
+      'blob:https://example.com/abc',
+      '//evil.example.com/phish',
+      '/relative/path',
+      'https://user:secret@example.com/x',
+      'https://example.com/\nfoo',
+      'https://',
+      '',
+      null,
+      42,
+    ]) {
+      assert.equal(sanitizeHttpUrl(bad), null, `expected null for ${String(bad)}`);
+    }
+
+    const links = sanitizeSourceLinks([
+      { label: 'Good', url: 'https://status.example.com/a' },
+      { label: 'Dup', url: 'https://status.example.com/a' },
+      { label: 'XSS', url: 'javascript:alert(1)' },
+      { label: '', url: 'https://status.example.com/b' },
+    ]);
+    assert.deepEqual(links, [{ label: 'Good', url: 'https://status.example.com/a' }]);
+
+    const rec = parseJsonRecord('{"regime":"windowed_pool","__proto__":{"polluted":true},"constructor":1,"prototype":2}');
+    assert.equal(rec.regime, 'windowed_pool');
+    assert.equal(Object.hasOwn(rec, '__proto__'), false);
+    assert.equal(Object.hasOwn(rec, 'constructor'), false);
+    assert.equal(Object.hasOwn(rec, 'prototype'), false);
+    assert.equal(({}).polluted, undefined);
+    assert.deepEqual(parseJsonRecord('{broken json'), {});
+  });
+});
+
+describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash routing & controller', () => {
+  const mixedSnap = evaluateQuotaRisk(
+    {
+      buckets: [
+        { bucket_key: 'p:healthy', display_name: 'Healthy Pool', provider: 'alpha', remaining_fraction: 0.88, updated_ms: NOW - MIN },
+        { bucket_key: 'p:low', display_name: 'Low Pool', provider: 'alpha', remaining_fraction: 0.18, reset_time_ms: NOW + 2 * HR, updated_ms: NOW - MIN },
+        { bucket_key: 'p:zero', display_name: 'Zero Pool', provider: 'beta', remaining_fraction: 0.0, reset_time_ms: NOW + HR, updated_ms: NOW - MIN },
+        { bucket_key: 'slot:blocked', display_name: 'Blocked Slot', provider: 'gamma', updated_ms: NOW - MIN, meta: { guardrail: makeGuardrail({ slotId: 'slot-b', wouldTrigger: true }) } },
+      ],
+      models: [
+        { id: 'gamma:blocked-m', display_name: 'Gamma Blocked', provider: 'gamma', bucket_id: 'slot:blocked' },
+        { id: 'beta:zero-m', display_name: 'Beta Zero', provider: 'beta', bucket_id: 'p:zero' },
+        { id: 'alpha:low-m', display_name: 'Alpha Low', provider: 'alpha', bucket_id: 'p:low' },
+        { id: 'alpha:healthy-m', display_name: 'Alpha Healthy', provider: 'alpha', bucket_id: 'p:healthy' },
+        { id: 'alpha:cooldown-m', display_name: 'Alpha Cooldown', provider: 'alpha', bucket_id: 'p:healthy', cooldown_until: NOW + 5 * MIN },
+        { id: 'beta:dead-m', display_name: 'Beta Dead', provider: 'beta', status: 'unavailable', available: false },
+      ],
+      routing: { defaultModel: 'alpha:healthy-m' },
+    },
+    { nowMs: NOW },
+  );
+
+  it('orders omnibox models strictly healthy > low > exhausted > blocked > unavailable', () => {
+    const ranked = rankOmniboxModels(mixedSnap, '/model');
+    assert.deepEqual(
+      ranked.map((r) => r.model.id),
+      [
+        'alpha:healthy-m',
+        'alpha:low-m',
+        'beta:zero-m',
+        'alpha:cooldown-m',
+        'gamma:blocked-m',
+        'beta:dead-m',
+      ],
+    );
+    assert.match(ranked[0].badge, /Default · 88% left/);
+    assert.match(ranked[1].badge, /Low · 18% left/);
+    assert.match(ranked[2].badge, /Exhausted · 0%/);
+    assert.match(ranked[3].badge, /Blocked · cooldown/);
+    assert.match(ranked[4].badge, /Blocked · guardrail tripped/);
+    assert.equal(ranked[5].item.disabled, true);
+
+    const provider = createModelsOmniboxProvider(() => mixedSnap);
+    assert.equal(provider.id, MODELS_OMNIBOX_PROVIDER_ID);
+    const ac = new AbortController();
+    const slashItems = provider.query({ trigger: '/', query: '', signal: ac.signal });
+    assert.ok(slashItems.some((i) => i.label === '/quota'));
+    assert.ok(slashItems.some((i) => i.label === '/refresh'));
+    assert.ok(slashItems.some((i) => i.label === '/model alpha:healthy-m'));
+
+    const modelOnly = provider.query({ trigger: '/', query: 'model alpha', signal: ac.signal });
+    assert.ok(modelOnly.every((i) => i.label.startsWith('/model alpha:')));
+
+    const paletteAll = provider.query({ trigger: '>', query: '', signal: ac.signal });
+    assert.ok(paletteAll.some((i) => i.id === 'models.cmd:guardrails'));
+    assert.ok(paletteAll.some((i) => i.id === 'models.cmd:quota'));
+    assert.ok(paletteAll.some((i) => i.id.startsWith('models.bucket:')));
+  });
+
+  it('filters buckets by pool:, provider:, status:, regime:, model:, and omits plot when series are empty', () => {
+    assert.equal(filterQuotaBuckets(mixedSnap, { query: 'pool:slot' }).length, 1);
+    assert.equal(filterQuotaBuckets(mixedSnap, { query: 'provider:alpha status:low' })[0].bucket.bucketKey, 'p:low');
+    assert.equal(filterQuotaBuckets(mixedSnap, { query: 'status:blocked' })[0].bucket.bucketKey, 'slot:blocked');
+    const modelHit = filterQuotaBuckets(mixedSnap, { query: 'alpha:healthy-m' });
+    assert.equal(modelHit.length, 1);
+    assert.deepEqual(modelHit[0].matchedModelIds, ['alpha:healthy-m']);
+
+    // Zero samples & zero series24h -> null plot (no fabricated points!)
+    assert.equal(buildQuotaPlotSpec(mixedSnap, mixedSnap.visibleBuckets), null);
+
+    // Real samples -> valid line plot with warn/danger threshold rules
+    const withSamples = evaluateQuotaRisk(
+      {
+        buckets: [{ bucket_key: 'p:healthy', display_name: 'Healthy Pool', provider: 'alpha', remaining_fraction: 0.7, updated_ms: NOW }],
+        samples: [
+          { bucket_key: 'p:healthy', ts_ms: NOW - 2 * HR, remaining_fraction: 0.9 },
+          { bucket_key: 'p:healthy', ts_ms: NOW - HR, remaining_fraction: 0.8 },
+          { bucket_key: 'p:healthy', ts_ms: NOW, remaining_fraction: 0.7 },
+        ],
+      },
+      { nowMs: NOW, window: '6h' },
+    );
+    const spec = buildQuotaPlotSpec(withSamples, withSamples.visibleBuckets);
+    assert.ok(spec);
+    assert.equal(spec.metric, 'remaining');
+    assert.equal(spec.pointCount, 3);
+  });
+
+  it('parses and formats canonical ?view=quota routes and WidgetContext params cleanly', () => {
+    assert.equal(parseQuotaRoute('?view=chat'), null);
+    assert.equal(parseQuotaRoute('#/chat'), null);
+    assert.deepEqual(parseQuotaRoute('?view=quota'), {});
+    assert.deepEqual(
+      parseQuotaRoute('?view=quota&tab=slots&window=6h&focus=slot%3Aalpha&model=beta%3Afast&q=pool%3Aslot'),
+      {
+        scope: 'shared-slot',
+        window: '6h',
+        pool: 'slot:alpha',
+        model: 'beta:fast',
+        query: 'pool:slot',
+      },
+    );
+    assert.deepEqual(
+      parseQuotaParams({ view: 'quota', q: 'gemini-2.5-pro', status: 'low', window: '1h' }),
+      {
+        window: '1h',
+        query: 'gemini-2.5-pro status:low',
+      },
+    );
+    assert.equal(formatQuotaRoute({ scope: 'all', window: '24h' }), '?view=quota');
+    assert.equal(
+      formatQuotaRoute({ scope: 'shared-slot', window: '1h', pool: 'slot:a', query: 'gemini' }),
+      '?view=quota&tab=slots&window=1h&q=gemini&focus=slot%3Aa',
+    );
+  });
+
+  it('registers exact models.quota_pill, models.quota & models.omnibox.models IDs on ui/core/widgets', () => {
+    assert.equal(MODELS_QUOTA_PILL_ID, 'models.quota_pill');
+    assert.equal(MODELS_QUOTA_VIEW_ID, 'models.quota');
+    assert.equal(MODELS_OMNIBOX_PROVIDER_ID, 'models.omnibox.models');
+
+    assert.equal(validateWidgetManifest(MODELS_QUOTA_PILL_MANIFEST, 'first-party').ok, true);
+    assert.equal(validateWidgetManifest(MODELS_QUOTA_VIEW_MANIFEST, 'first-party').ok, true);
+    // Module-mode first-party manifests are rejected for untrusted sandboxed callers.
+    assert.equal(validateWidgetManifest(MODELS_QUOTA_VIEW_MANIFEST, 'sandboxed').ok, false);
+
+    const dummyState = {
+      mutate: async () => ({}),
+      local: (_s: string, _k: string, fb: unknown) => signal(fb),
+    };
+    const dummyTheme = signal({
+      id: 'default',
+      scheme: 'light' as const,
+      contrast: 'normal' as const,
+      density: 1,
+      textScale: 1,
+      motionScale: 1,
+      reducedMotion: false,
+      forcedColors: false,
+    });
+    const ac = new AbortController();
+    const reg = createWidgetRegistry({ state: dummyState, theme: dummyTheme, allowFirstParty: true });
+    registerModelsWidgets(reg, { signal: ac.signal });
+
+    assert.equal(reg.has('models.quota_pill'), true);
+    assert.equal(reg.has('models.quota'), true);
+    assert.equal(reg.get('models.quota_pill')?.slot, 'bottom-nav');
+    assert.equal(reg.get('models.quota_pill')?.order, 10);
+    assert.equal(reg.get('models.quota')?.slot, 'main');
+    assert.equal(reg.get('models.quota')?.order, 20);
+
+    ac.abort();
+    assert.equal(reg.has('models.quota_pill'), false);
+    assert.equal(reg.has('models.quota'), false);
+  });
+
+  it('coordinates controller reload, refresh, reversible default switch & transient error recovery', async () => {
+    let defaultModel = 'alpha:one';
+    let refreshCalls = 0;
+    let failNext = false;
+    const seenWindows: string[] = [];
+
+    const transport = {
+      load: async (win: string) => {
+        seenWindows.push(win);
+        if (failNext) throw new Error('Store unavailable');
+        return {
+          routing: { defaultModel, fallbacks: ['alpha:two'] },
+          models: [
+            { id: 'alpha:one', provider: 'alpha', bucket_id: 'alpha:pool' },
+            { id: 'alpha:two', provider: 'alpha', bucket_id: 'alpha:pool' },
+          ],
+          buckets: [
+            {
+              bucket_key: 'alpha:pool',
+              display_name: 'Alpha Pool',
+              provider: 'alpha',
+              remaining_fraction: 0.2,
+              updated_ms: NOW,
+            },
+          ],
+          samples: [
+            { bucket_key: 'alpha:pool', ts_ms: NOW - HR, remaining_fraction: 0.4 },
+            { bucket_key: 'alpha:pool', ts_ms: NOW - 5 * MIN, remaining_fraction: 0.2 },
+          ],
+        };
+      },
+      refresh: async () => {
+        refreshCalls += 1;
+      },
+      setDefaultModel: async (next: string) => {
+        defaultModel = next;
+      },
+    };
+
+    const ctl = createModelsQuotaController({ transport, now: () => NOW, notify: false });
+    const s1 = await ctl.reload();
+    assert.equal(s1.pill.severity, 'warn');
+    assert.equal(s1.defaultModel, 'alpha:one');
+
+    await ctl.refresh();
+    assert.equal(refreshCalls, 1);
+
+    await ctl.setDefaultModel('alpha:two');
+    assert.equal(ctl.snapshot.value.defaultModel, 'alpha:two');
+
+    failNext = true;
+    await ctl.reload('1h');
+    assert.match(ctl.error.value, /Store unavailable/);
+    assert.deepEqual(seenWindows.at(-1), '1h');
+    // Prior loaded snapshot remains intact on transient error.
+    assert.equal(ctl.snapshot.value.visibleBuckets.length, 1);
+    ctl.dispose();
+  });
+
+  it('enforces shared-guardrail hysteresis, 15m rate-ceiling throttling & pinned circuit-open escalation', () => {
+    const mkSlot = (prox: number, wouldTrigger: boolean) => ({
+      buckets: [
+        {
+          bucket_key: 'slot:s1',
+          display_name: 'Slot 1',
+          provider: 'alpha',
+          updated_ms: NOW - MIN,
+          meta: {
+            guardrail: {
+              slotId: 's1',
+              updatedMs: NOW - MIN,
+              requireOverload: false,
+              endpointOverloaded: false,
+              volumeFloorMet: true,
+              wouldTrigger,
+              dims: {
+                qps: { mine: prox, pool: 10, minFloor: 1, shareFraction: 0.1, effectiveCeiling: 1, proximity: prox },
+                input_tps: { mine: 0.2, pool: 10, minFloor: 1, shareFraction: 0.1, effectiveCeiling: 1, proximity: 0.2 },
+                output_tps: { mine: 0.2, pool: 10, minFloor: 1, shareFraction: 0.1, effectiveCeiling: 1, proximity: 0.2 },
+              },
+            },
+          },
+        },
+      ],
+    });
+    const d1 = evaluateQuotaRisk(mkSlot(1.05, true), { nowMs: NOW });
+    assert.equal(d1.pill.severity, 'danger');
+    // Still >= 0.95 -> stays danger by hysteresis even after wouldTrigger drops.
+    const d2 = evaluateQuotaRisk(mkSlot(0.96, false), { nowMs: NOW + MIN, previous: d1.hysteresis });
+    assert.equal(d2.pill.severity, 'danger');
+    // Drops to 0.78 (< 0.95 but >= 0.75) -> steps to warn, stays warn until < 0.75.
+    const d3 = evaluateQuotaRisk(mkSlot(0.78, false), { nowMs: NOW + 2 * MIN, previous: d2.hysteresis });
+    assert.equal(d3.pill.severity, 'warn');
+    const d4 = evaluateQuotaRisk(mkSlot(0.74, false), { nowMs: NOW + 3 * MIN, previous: d3.hysteresis });
+    assert.equal(d4.pill.severity, 'ok');
+
+    // Rate-ceiling 15m throttle escalation: >= 5 req, >= 10% throttle, >= 3 429s -> danger.
+    const rc = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'alpha:rpm',
+            display_name: 'Alpha RPM',
+            provider: 'alpha',
+            updated_ms: NOW - MIN,
+            meta: { rpmLimit: 60, errors429Tracked: true },
+          },
+        ],
+        usage: [{ bucket_key: 'alpha:rpm', ts_ms: NOW - 5 * MIN, requests: 20, errors_429: 3 }],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(rc.visibleBuckets[0].regime, 'rate_ceiling');
+    assert.equal(rc.pill.severity, 'danger');
+    assert.equal(rc.visibleBuckets[0].userQuota429Count1h, 3);
+    assert.equal(rc.visibleBuckets[0].userQuota429Pct1h, 15);
+  });
+
+  it('verifies plugin.toml [ui] + existing [config_schema] secret/order contract and strict DAG/CSS/TS hygiene', () => {
+    const toml = readFileSync(join(PLUGIN_DIR, 'plugin.toml'), 'utf8');
+    assert.match(toml, /entry\s*=\s*"ui\/dist\/index\.js"/);
+    assert.match(toml, /styles\s*=\s*\["ui\/quota\.css"\]/);
+    assert.match(toml, /"models\.quota_pill"/);
+    assert.match(toml, /"models\.quota"/);
+    assert.match(toml, /providers\s*=\s*\["models\.omnibox\.models"\]/);
+    assert.match(toml, /route\s*=\s*"\?view=quota"/);
+    assert.match(toml, /widget\s*=\s*"models\.quota_pill"/);
+    // No legacy dotted [[widgets]] and no invalid [[commands]] kinds (P1-5).
+    assert.doesNotMatch(toml, /^\[\[widgets\]\]/m);
+    assert.doesNotMatch(toml, /^kind\s*=\s*"(?:navigate|action)"/m);
+    // All 3 groups + models sections carry ordered schema labels + secret masking on api_key.
+    for (const group of ['name = "models"', 'name = "gemini"', 'name = "quota_guard"']) {
+      assert.ok(toml.includes(group), `missing group ${group}`);
+    }
+    for (const sec of ['"x-section" = "models"', '"x-section" = "models.policy"', '"x-section" = "models.retry"', '"x-section" = "models.entries"', '"x-section" = "gemini"', '"x-title" = "Quota Guard"']) {
+      assert.ok(toml.includes(sec), `missing config_schema section ${sec}`);
+    }
+    const apiKeyLines = toml.split('\n').filter((l) => /^api_key\s*=/.test(l.trim()));
+    assert.ok(apiKeyLines.length >= 2, 'expected api_key entries in models.entries and gemini');
+    for (const l of apiKeyLines) {
+      assert.match(l, /"x-secret"\s*=\s*true/, `api_key missing x-secret: ${l}`);
+    }
+
+    // Strict DAG + forbidden runtime APIs across all plugins/models/ui/*.ts
+    const tsFiles = readdirSync(UI_DIR).filter((f) => f.endsWith('.ts'));
+    assert.ok(tsFiles.length >= 4);
+    for (const f of tsFiles) {
+      const raw = readFileSync(join(UI_DIR, f), 'utf8');
+      const code = raw.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+      assert.doesNotMatch(code, /from\s+['"][^'"]*plugins\//, `${f} has cross-plugin import`);
+      assert.doesNotMatch(
+        code,
+        /\b(fetch|EventSource|WebSocket|localStorage|sessionStorage|innerHTML|outerHTML|insertAdjacentHTML|eval|attachShadow)\b|document\.write|new\s+Function|__IMP|@ts-(ignore|expect-error|nocheck)|:\s*any\b|<any>|as\s+any\b/,
+        `${f} uses forbidden API/type`,
+      );
+    }
+
+    // CSS purity: @layer widgets, @scope, 100% defined ui/theme tokens, 0 raw colors, 0 physical props, 0 !important.
+    const css = readFileSync(join(UI_DIR, 'quota.css'), 'utf8');
+    assert.match(css, /@layer\s+widgets\b/);
+    assert.match(css, /@scope\s*\(imp-models-quota-pill\)/);
+    assert.match(css, /@scope\s*\(imp-models-quota-view\)/);
+    assert.match(css, /@scope\s*\(imp-models-quota-drawer\)/);
+    assert.doesNotMatch(css, /!important|#[0-9a-fA-F]{3,8}\b|\b(?:rgb|rgba|hsl|hsla|oklch|oklab)\s*\(/);
+    const themeDefs =
+      readFileSync(join(REPO_ROOT, 'ui/theme/tokens.css'), 'utf8') +
+      '\n' +
+      readFileSync(join(REPO_ROOT, 'ui/theme/scales.css'), 'utf8');
+    const defined = new Set([...themeDefs.matchAll(/(--imp-[a-z0-9-]+)\s*:/g)].map((m) => m[1]));
+    const used = new Set([...css.matchAll(/var\((--imp-[a-z0-9-]+)/g)].map((m) => m[1]));
+    const undef = [...used].filter((t) => !defined.has(t));
+    assert.deepEqual(undef, []);
+  });
+});
+
+describe('R2 regressions: bucket_id isolation & join, omnibox execution contract, ceiling & edge polish', () => {
+  const mkDim = (mine: number, pool: number, minFloor: number, shareFraction: number) => ({
+    mine,
+    pool,
+    minFloor,
+    shareFraction,
+  });
+  it('P1-1(a): isolates multi-env & multi-provider buckets sharing bucket_id when meta.bucket_key is explicit', () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'alpha:prod:pro',
+            bucket_id: 'pro',
+            display_name: 'Alpha Prod Pro',
+            provider: 'alpha',
+            remaining_fraction: 0.84,
+            reset_time_ms: NOW + 4 * HR,
+            updated_ms: NOW - MIN,
+          },
+          {
+            bucket_key: 'alpha:staging:pro',
+            bucket_id: 'pro',
+            display_name: 'Alpha Staging Pro',
+            provider: 'alpha',
+            remaining_fraction: 0.0,
+            reset_time_ms: NOW + 4 * HR,
+            updated_ms: NOW - MIN,
+          },
+          {
+            bucket_key: 'beta:api:pro',
+            bucket_id: 'pro',
+            display_name: 'Beta Pro',
+            provider: 'beta',
+            remaining_fraction: 0.02,
+            reset_time_ms: NOW + 4 * HR,
+            updated_ms: NOW - MIN,
+          },
+        ],
+        models: [
+          {
+            id: 'alpha:pro-live',
+            display_name: 'Alpha Pro Live',
+            provider: 'alpha',
+            bucket_id: 'pro',
+            available: true,
+            status: 'live',
+            meta: { bucket_key: 'alpha:prod:pro', in_config: true },
+          },
+        ],
+        agents: [{ id: 'worker-1', model: 'alpha:pro-live', status: 'working' }],
+        routing: { defaultModel: 'alpha:pro-live' },
+      },
+      { nowMs: NOW },
+    );
+
+    const byKey = new Map(snap.buckets.map((b) => [b.bucketKey, b]));
+    const prod = byKey.get('alpha:prod:pro')!;
+    const staging = byKey.get('alpha:staging:pro')!;
+    const beta = byKey.get('beta:api:pro')!;
+
+    assert.deepEqual(prod.models.map((m) => m.id), ['alpha:pro-live']);
+    assert.equal(prod.isDefaultOrFallback, true);
+    assert.equal(prod.activeAgentsCount, 1);
+
+    // Zero cross-contamination onto unused sibling env or sibling provider sharing bucket_id = "pro".
+    assert.equal(staging.models.length, 0);
+    assert.equal(staging.isDefaultOrFallback, false);
+    assert.equal(staging.activeAgentsCount, 0);
+    assert.equal(staging.topbarEligible, false);
+    assert.equal(beta.models.length, 0);
+    assert.equal(beta.topbarEligible, false);
+    assert.equal(snap.pill.health, 'ok');
+  });
+
+  it('P1-1(b/c): joins bucket_id-only models by provider+bucket_id and picks worse health when paired with a blocked slot', () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'gemini:api:pro',
+            bucket_id: 'pro',
+            display_name: 'Gemini Pro',
+            provider: 'gemini',
+            remaining_fraction: 0.16,
+            reset_time_ms: NOW + 2 * HR,
+            updated_ms: NOW - MIN,
+          },
+          {
+            bucket_key: 'other:api:pro',
+            bucket_id: 'pro',
+            display_name: 'Other Pro',
+            provider: 'other',
+            remaining_fraction: 0.95,
+            reset_time_ms: NOW + 2 * HR,
+            updated_ms: NOW - MIN,
+          },
+          {
+            bucket_key: 'router:healthy-pool',
+            bucket_id: 'tier1',
+            display_name: 'Router Tier 1',
+            provider: 'router',
+            remaining_fraction: 0.9,
+            reset_time_ms: NOW + 2 * HR,
+            updated_ms: NOW - MIN,
+          },
+          {
+            bucket_key: 'router:slot:s1',
+            bucket_id: 's1',
+            display_name: 'Shared Slot 1',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - MIN,
+            meta: {
+              poolKind: 'slot',
+              guardrail: {
+                slotId: 's1',
+                wouldTrigger: true,
+                dims: {
+                  qps: mkDim(12, 100, 10, 0.1),
+                  input_tps: mkDim(100, 10_000, 1000, 0.1),
+                  output_tps: mkDim(50, 5000, 500, 0.1),
+                },
+              },
+            },
+          },
+        ],
+        models: [
+          {
+            id: 'gemini:gemini-2.5-pro',
+            display_name: 'Gemini 2.5 Pro',
+            provider: 'gemini',
+            bucket_id: 'pro',
+            available: true,
+            status: 'live',
+            meta: { in_config: true },
+          },
+          {
+            id: 'router:slot-bound',
+            display_name: 'Router Slot Bound',
+            provider: 'router',
+            bucket_id: 'tier1',
+            available: true,
+            status: 'live',
+            meta: { bucket_key: 'router:healthy-pool', slot_id: 's1', in_config: true },
+          },
+        ],
+        routing: { defaultModel: 'gemini:gemini-2.5-pro', fallbackModels: ['router:slot-bound'] },
+      },
+      { nowMs: NOW },
+    );
+
+    const byKey = new Map(snap.buckets.map((b) => [b.bucketKey, b]));
+    assert.deepEqual(byKey.get('gemini:api:pro')!.models.map((m) => m.id), ['gemini:gemini-2.5-pro']);
+    assert.equal(byKey.get('other:api:pro')!.models.length, 0);
+    assert.equal(snap.pill.health, 'blocked');
+
+    const ranked = rankOmniboxModels(snap);
+    const geminiRanked = ranked.find((r) => r.model.id === 'gemini:gemini-2.5-pro')!;
+    const slotRanked = ranked.find((r) => r.model.id === 'router:slot-bound')!;
+    assert.equal(geminiRanked.bucket?.bucketKey, 'gemini:api:pro');
+    assert.equal(geminiRanked.health, 'warn');
+    // Blocked shared slot wins over healthy per-user bucket, ranking below warn model.
+    assert.equal(slotRanked.bucket?.bucketKey, 'router:slot:s1');
+    assert.equal(slotRanked.health, 'blocked');
+    assert.ok(ranked.indexOf(geminiRanked) < ranked.indexOf(slotRanked));
+  });
+
+  it('P1-2: omnibox omits commandId when onSelect callbacks are supplied, emits {model} when standalone, and clamps readOnly', async () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'gemini:pro',
+            bucket_id: 'pro',
+            display_name: 'Gemini Pro',
+            provider: 'gemini',
+            remaining_fraction: 0.72,
+            updated_ms: NOW - MIN,
+          },
+        ],
+        models: [
+          {
+            id: 'gemini:gemini-2.5-pro',
+            display_name: 'Gemini 2.5 Pro',
+            provider: 'gemini',
+            bucket_id: 'pro',
+            available: true,
+            status: 'live',
+            meta: { in_config: true },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    const ac = new AbortController();
+    const selected: string[] = [];
+    let opened = 0;
+    let refreshed = 0;
+    let ro = false;
+    const bound = createModelsOmniboxProvider(() => snap, {
+      isReadOnly: () => ro,
+      onSelectModel: (id) => {
+        selected.push(id);
+      },
+      onOpenQuota: () => {
+        opened += 1;
+      },
+      onRefresh: () => {
+        refreshed += 1;
+      },
+    });
+    const items = await bound.query({ trigger: '/', query: '', fullValue: '/', cursor: 1, signal: ac.signal });
+    const modelItem = items.find((it) => it.id === 'models.use:gemini:gemini-2.5-pro')!;
+    const quotaItem = items.find((it) => it.id === 'models.cmd:quota')!;
+    const refreshItem = items.find((it) => it.id === 'models.cmd:refresh')!;
+    assert.equal(modelItem.commandId, undefined);
+    assert.equal(quotaItem.commandId, undefined);
+    assert.equal(refreshItem.commandId, undefined);
+    await modelItem.onSelect!();
+    await quotaItem.onSelect!();
+    await refreshItem.onSelect!();
+    assert.deepEqual(selected, ['gemini:gemini-2.5-pro']);
+    assert.equal(opened, 1);
+    assert.equal(refreshed, 1);
+
+    // Read-only / tainted mode disables model mutations while keeping /quota navigation active.
+    ro = true;
+    const roItems = await bound.query({ trigger: '/', query: '', fullValue: '/', cursor: 1, signal: ac.signal });
+    const roModel = roItems.find((it) => it.id === 'models.use:gemini:gemini-2.5-pro')!;
+    assert.equal(roModel.disabled, true);
+    assert.equal(roModel.onSelect, undefined);
+    assert.equal(roModel.commandId, undefined);
+    assert.equal(roItems.find((it) => it.id === 'models.cmd:quota')!.disabled, undefined);
+
+    // Standalone (no callbacks) emits canonical commandId + { model }.
+    const standalone = createModelsOmniboxProvider(() => snap);
+    const sItems = await standalone.query({ trigger: '/', query: '', fullValue: '/', cursor: 1, signal: ac.signal });
+    const sModel = sItems.find((it) => it.id === 'models.use:gemini:gemini-2.5-pro')!;
+    assert.equal(sModel.commandId, 'models.set_default');
+    assert.deepEqual(sModel.args, { model: 'gemini:gemini-2.5-pro' });
+  });
+
+  it('P1-5 + P2-3 + P2-5 + P3-1: ceiling parity, windowExpired status:stale, in-window slot plot, verified-only 429 plot & __proto__ safety', async () => {
+    const { checkManifestCeiling } = await import('@imp/core/mount.js');
+    const hostUiCeiling = {
+      capabilities: [
+        'ui.read',
+        'ui.navigate',
+        'state.read:models',
+        'state.read:quota_buckets',
+        'state.read:quota_samples',
+        'state.read:usage',
+        'state.read:agents',
+        'state.read:config',
+        'plugin.action:models',
+      ],
+      reads: ['models', 'quota_buckets', 'quota_samples', 'usage', 'agents', 'config'],
+    };
+    assert.equal(checkManifestCeiling(MODELS_QUOTA_PILL_MANIFEST.capabilities, hostUiCeiling), null);
+    assert.equal(checkManifestCeiling(MODELS_QUOTA_VIEW_MANIFEST.capabilities, hostUiCeiling), null);
+
+    // windowExpired within staleAfterMs counts in pill.hasStale, kpi.stalePools, and status:stale;
+    // unmetered with updated_ms = 0 is NOT counted stale; __proto__ bucket_key never pollutes Object.prototype.
+    const snap = evaluateQuotaRisk(
+      {
+        window: '1h',
+        buckets: [
+          {
+            bucket_key: 'alpha:rolled',
+            display_name: 'Alpha Rolled',
+            provider: 'alpha',
+            remaining_fraction: 0.0,
+            reset_time_ms: NOW - 2 * MIN,
+            updated_ms: NOW - 3 * MIN,
+            meta: { errors429Tracked: false },
+          },
+          {
+            bucket_key: 'alpha:free',
+            display_name: 'Alpha Unmetered',
+            provider: 'alpha',
+            no_limit: true,
+            updated_ms: 0,
+          },
+          {
+            bucket_key: 'slot:old',
+            display_name: 'Old Slot',
+            provider: 'router',
+            updated_ms: NOW - MIN,
+            meta: {
+              poolKind: 'slot',
+              guardrail: {
+                slotId: 'old',
+                dims: {
+                  qps: mkDim(1, 100, 10, 0.1),
+                  input_tps: mkDim(100, 10_000, 1000, 0.1),
+                  output_tps: mkDim(50, 5000, 500, 0.1),
+                },
+                series24h: [{ tsMs: NOW - 3 * HR, mineInTps: 100, poolInTps: 10_000 }],
+              },
+            },
+          },
+          {
+            bucket_key: 'slot:live',
+            display_name: 'Live Slot',
+            provider: 'router',
+            updated_ms: NOW - MIN,
+            meta: {
+              poolKind: 'slot',
+              guardrail: {
+                slotId: 'live',
+                dims: {
+                  qps: mkDim(2, 100, 10, 0.1),
+                  input_tps: mkDim(450, 10_000, 1000, 0.1),
+                  output_tps: mkDim(100, 5000, 500, 0.1),
+                },
+                series24h: [{ tsMs: NOW - 10 * MIN, mineInTps: 450, poolInTps: 10_000 }],
+              },
+            },
+          },
+          {
+            bucket_key: '__proto__',
+            display_name: 'Proto Pool',
+            provider: 'alpha',
+            remaining_fraction: 0.5,
+            updated_ms: NOW - MIN,
+            hidden: true,
+          },
+        ],
+        models: [
+          { id: 'alpha:m1', provider: 'alpha', available: true, status: 'live', meta: { bucket_key: 'alpha:rolled', in_config: true } },
+          { id: 'router:m2', provider: 'router', available: true, status: 'live', meta: { slot_id: 'live', in_config: true } },
+        ],
+        // Untracked 429 row must NOT synthesize a Verified 429 plot.
+        usage: [{ bucket_key: 'alpha:rolled', ts_ms: NOW - 10 * MIN, requests: 10, errors_429: 2 }],
+      },
+      { nowMs: NOW, window: '1h' },
+    );
+
+    assert.equal(({} as Record<string, unknown>)['severity'], undefined);
+    assert.equal(parseQuotaRoute('?view=quota&__proto__=polluted&tab=models')?.scope, 'all');
+    assert.equal(({} as Record<string, unknown>)['__proto__'] !== 'polluted', true);
+
+    assert.equal(snap.pill.hasStale, true);
+    assert.equal(snap.kpi.stalePools, 1);
+    const free = snap.buckets.find((b) => b.bucketKey === 'alpha:free')!;
+    assert.equal(free.isStale, false);
+    const staleFiltered = filterQuotaBuckets(snap, { query: 'status:stale' });
+    assert.deepEqual(staleFiltered.map((r) => r.bucket.bucketKey), ['alpha:rolled']);
+
+    // Guardrail plot skips slot:old (3h old, outside 1h window) and plots slot:live; errors429 omitted for untracked bucket.
+    const plot = buildQuotaPlotSpec(snap, snap.visibleBuckets, { metric: 'guardrail' })!;
+    assert.ok(plot);
+    assert.match(plot.title, /Live Slot/);
+    assert.equal(plot.availableMetrics.includes('errors429'), false);
+  });
+});
+
+describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () => {
+  it('Edge case 1: normalizes fractional levels (2.5% of 25% = 10%, not 2.5%) + 75/90% tone boundaries + floor protection', () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:frac',
+            bucket_id: 'frac',
+            display_name: 'Fractional Slot',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - MIN,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [
+                {
+                  id: 'qps',
+                  label: 'QPS',
+                  usage: 0.25,
+                  level: 2.5,
+                  unit: 'req/s',
+                  shareLimit: 0.25,
+                  shareUsage: 0.025,
+                  pool: 10,
+                  tsMs: NOW - MIN,
+                },
+              ],
+            },
+          },
+          {
+            bucket_key: 'alpha:pct-cap',
+            bucket_id: 'pct-cap',
+            display_name: 'Percent Cap Pool',
+            provider: 'alpha',
+            remaining_fraction: 0.9,
+            reset_time_ms: NOW + 4 * HR,
+            updated_ms: NOW - MIN,
+            meta: {
+              metrics5m: [{ id: 'share', label: 'Share', usage: 2.5, level: 25, unit: '%', tsMs: NOW - MIN }],
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+
+    const frac = snap.buckets.find((b) => b.bucketKey === 'slot:frac')!;
+    assert.equal(frac.maxUsage5mPct, 10);
+    assert.equal(frac.usage5mText, '10%');
+    assert.equal(frac.maxMetric5m?.clampedFraction, 0.1);
+    assert.equal(frac.maxMetric5m?.state, 'ok');
+    assert.equal(frac.maxMetric5m?.tone, 'ok');
+    assert.equal(frac.maxMetric5m?.rawPairText, '2.5% / 25%');
+    assert.equal(frac.maxMetric5m?.summaryText, '10% of 25% level (2.5% / 25%)');
+
+    const pctCap = snap.buckets.find((b) => b.bucketKey === 'alpha:pct-cap')!;
+    assert.equal(pctCap.maxUsage5mPct, 10);
+    assert.equal(pctCap.maxMetric5m?.summaryText, '10% of 25% level (2.5% / 25%)');
+
+    // Pill dial reflects 10% (gaugeFraction=0.1, tone='ok', severity='ok'), with Percent Cap Pool (finite 90% remaining) winning the 10% tie-break.
+    assert.equal(snap.pill.gaugeFraction, 0.1);
+    assert.equal(snap.pill.capProximityPct, 10);
+    assert.equal(snap.pill.tone, 'ok');
+    assert.equal(snap.pill.severity, 'ok');
+    assert.match(snap.pill.ariaLabel, /10% of cap, Percent Cap Pool, resets 4h, healthy/);
+    assert.match(snap.pill.tooltip, /10% of cap · Percent Cap Pool · resets 4h/);
+    assert.equal(snap.kpi.maxUsage5mText, '10%');
+    assert.equal(snap.kpi.maxUsage5mTone, 'ok');
+
+    // Threshold boundaries on normalized % of level (74% ok, 75% warn, 88% warn, 90% danger) for a 25% level.
+    const evalShare = (rawShare: number) =>
+      evaluateQuotaRisk(
+        {
+          buckets: [
+            {
+              bucket_key: 'slot:b',
+              display_name: 'Bound Slot',
+              provider: 'router',
+              updated_ms: NOW - 30_000,
+              meta: {
+                poolKind: 'slot',
+                metrics5m: [
+                  {
+                    id: 'input_tps',
+                    label: 'Input tok/s',
+                    usage: rawShare * 1000,
+                    level: 250,
+                    unit: 'tok/s',
+                    shareLimit: 0.25,
+                    shareUsage: rawShare,
+                    pool: 1000,
+                    tsMs: NOW - 30_000,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        { nowMs: NOW },
+      );
+
+    const ok74 = evalShare(0.185); // 74% of 25% level
+    assert.equal(ok74.pill.capProximityPct, 74);
+    assert.equal(ok74.pill.tone, 'ok');
+    assert.equal(ok74.pill.severity, 'ok');
+
+    const warn75 = evalShare(0.1875); // 75% of 25% level (only 18.75% raw!)
+    assert.equal(warn75.pill.capProximityPct, 75);
+    assert.equal(warn75.pill.gaugeFraction, 0.75);
+    assert.equal(warn75.pill.tone, 'warn');
+    assert.equal(warn75.pill.severity, 'warn');
+
+    const warn88 = evalShare(0.22); // 88% of 25% level
+    assert.equal(warn88.pill.capProximityPct, 88);
+    assert.equal(warn88.pill.tone, 'warn');
+
+    const danger90 = evalShare(0.225); // 90% of 25% level (only 22.5% raw!)
+    assert.equal(danger90.pill.capProximityPct, 90);
+    assert.equal(danger90.pill.gaugeFraction, 0.9);
+    assert.equal(danger90.pill.tone, 'danger');
+    assert.equal(danger90.pill.severity, 'danger');
+
+    // Floor-protected slot: raw share 62.5% > 25% shareLimit, but minFloor=1.0 req/s protects user (0.5/1.0 = 50% ok).
+    const floorSnap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:floor',
+            display_name: 'Floor Slot',
+            provider: 'router',
+            updated_ms: NOW - 30_000,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [
+                {
+                  id: 'qps',
+                  label: 'QPS',
+                  usage: 0.5,
+                  level: 1,
+                  unit: 'req/s',
+                  shareLimit: 0.25,
+                  shareUsage: 0.625,
+                  pool: 0.8,
+                  minFloor: 1,
+                  tsMs: NOW - 30_000,
+                },
+              ],
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    const fl = floorSnap.buckets[0]!.maxMetric5m!;
+    assert.equal(fl.floorProtected, true);
+    assert.equal(fl.pctOfLevel, 50);
+    assert.equal(fl.tone, 'ok');
+    assert.match(fl.summaryText, /50% of 1 req\/s floor/);
+  });
+
+  it('Edge case 2: clamps over-level bursts (>100%, e.g. 24% on 20% = 120%) to gaugeFraction=1 while displaying unclamped 120%', () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:burst',
+            display_name: 'Burst Slot',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - 20_000,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [
+                {
+                  id: 'output_tps',
+                  label: 'Output tok/s',
+                  usage: 240,
+                  level: 200,
+                  unit: 'tok/s',
+                  shareLimit: 0.2,
+                  shareUsage: 0.24,
+                  pool: 1000,
+                  tsMs: NOW - 20_000,
+                },
+              ],
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+
+    const b = snap.buckets[0]!;
+    assert.equal(b.maxUsage5mPct, 120);
+    assert.equal(b.usage5mText, '120%');
+    assert.equal(b.maxMetric5m?.clampedFraction, 1);
+    assert.equal(b.maxMetric5m?.state, 'danger');
+    assert.equal(b.maxMetric5m?.summaryText, '120% of 20% level (24% / 20%)');
+    assert.equal(snap.pill.gaugeFraction, 1);
+    assert.equal(snap.pill.capProximityPct, 120);
+    assert.equal(snap.pill.tone, 'danger');
+    assert.equal(snap.pill.severity, 'danger');
+    assert.match(snap.pill.ariaLabel, /120% of 20% level \(24% \/ 20%\)/);
+    assert.equal(snap.kpi.maxUsage5mText, '120%');
+  });
+
+  it('Edge case 3: handles zero level (Blocked, no NaN/Infinity), missing/unmetered, and stale (>5m) samples cleanly', () => {
+    const zeroSnap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:zero-share',
+            display_name: 'Zero Share Slot',
+            provider: 'router',
+            updated_ms: NOW - MIN,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [
+                {
+                  id: 'qps',
+                  label: 'QPS',
+                  usage: 0,
+                  level: 0,
+                  unit: 'req/s',
+                  shareLimit: 0,
+                  shareUsage: 0,
+                  pool: 10,
+                  tsMs: NOW - MIN,
+                },
+              ],
+            },
+          },
+          {
+            bucket_key: 'api:zero-rpm',
+            display_name: 'Zero RPM API',
+            provider: 'beta',
+            capacity: 0,
+            capacity_unit: 'rpm',
+            window: '1m',
+            updated_ms: NOW - MIN,
+            meta: {
+              regime: 'rate_ceiling',
+              metrics5m: [{ id: 'rpm', label: 'RPM', usage: 3, level: 0, unit: 'rpm', tsMs: NOW - MIN }],
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+
+    for (const b of zeroSnap.buckets) {
+      const m = b.maxMetric5m!;
+      assert.equal(m.state, 'blocked');
+      assert.equal(m.tone, 'danger');
+      assert.equal(m.pctText, 'Blocked');
+      assert.equal(m.clampedFraction, 1);
+      assert.equal(Number.isFinite(m.pctOfLevel), true);
+      assert.doesNotMatch(m.summaryText, /NaN|Infinity/i);
+      assert.match(m.summaryText, /Blocked · 0/);
+    }
+    assert.equal(zeroSnap.pill.tone, 'danger');
+    assert.equal(zeroSnap.pill.gaugeFraction, 1);
+    assert.equal(zeroSnap.kpi.maxUsage5mText, 'Blocked');
+    assert.doesNotMatch(zeroSnap.pill.tooltip, /NaN|Infinity/i);
+
+    // Idle shared pool (pool=0, usage=0, shareLimit=0.25) is 0% ok (NOT blocked); missing denominator is unknown (—).
+    const idleAndUnknown = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:idle-pool',
+            display_name: 'Idle Pool',
+            provider: 'router',
+            updated_ms: NOW - MIN,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [{ id: 'qps', label: 'QPS', usage: 0, level: 0, unit: 'req/s', shareLimit: 0.25, pool: 0, tsMs: NOW - MIN }],
+            },
+          },
+          {
+            bucket_key: 'slot:no-denom',
+            display_name: 'Missing Pool Telemetry',
+            provider: 'router',
+            updated_ms: NOW - MIN,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [{ id: 'qps', label: 'QPS', usage: 0.5, unit: 'req/s', shareLimit: 0.25, tsMs: NOW - MIN }],
+            },
+          },
+          {
+            bucket_key: 'alpha:unmetered',
+            display_name: 'Unmetered Pool',
+            provider: 'alpha',
+            no_limit: true,
+            updated_ms: NOW - MIN,
+          },
+          {
+            bucket_key: 'alpha:unknown',
+            display_name: 'Unreported Pool',
+            provider: 'alpha',
+            updated_ms: NOW - MIN,
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    const idleB = idleAndUnknown.buckets.find((b) => b.bucketKey === 'slot:idle-pool')!;
+    assert.equal(idleB.maxMetric5m?.state, 'ok');
+    assert.equal(idleB.maxUsage5mPct, 0);
+    assert.equal(idleB.maxMetric5m?.summaryText, '0% of 25% level (0% / 25%)');
+
+    const noDenom = idleAndUnknown.buckets.find((b) => b.bucketKey === 'slot:no-denom')!;
+    assert.equal(noDenom.metrics5m[0]?.state, 'unknown');
+    assert.equal(noDenom.maxUsage5mPct, null);
+    assert.equal(noDenom.usage5mText, '\u2014');
+
+    const unmet = idleAndUnknown.buckets.find((b) => b.bucketKey === 'alpha:unmetered')!;
+    assert.equal(unmet.metrics5m.length, 0);
+    assert.equal(unmet.usage5mText, 'Unmetered');
+
+    const unk = idleAndUnknown.buckets.find((b) => b.bucketKey === 'alpha:unknown')!;
+    assert.equal(unk.maxUsage5mPct, null);
+    assert.equal(unk.usage5mText, '\u2014');
+
+    // Exact 5m freshness boundary: age === 5m is fresh; age === 5m + 1ms (and 10m) is stale & never reported as active 0%!
+    const boundaryFresh = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:5m-exact',
+            display_name: 'Boundary Slot',
+            provider: 'router',
+            updated_ms: NOW - 5 * MIN,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [{ id: 'qps', label: 'QPS', usage: 1, level: 4, unit: 'req/s', shareLimit: 0.25, shareUsage: 0.0625, pool: 16, tsMs: NOW - 5 * MIN }],
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(boundaryFresh.pill.capProximityPct, 25);
+    assert.equal(boundaryFresh.pill.gaugeFraction, 0.25);
+    assert.equal(boundaryFresh.pill.tone, 'ok');
+
+    const staleSnap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:stale-5m',
+            display_name: 'Stale 5m Slot',
+            provider: 'router',
+            updated_ms: NOW - 10 * MIN,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [
+                { id: 'qps', label: 'QPS', usage: 2, level: 2.5, unit: 'req/s', shareLimit: 0.25, shareUsage: 0.2, pool: 10, tsMs: NOW - 5 * MIN - 1 },
+              ],
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    const staleB = staleSnap.buckets[0]!;
+    assert.equal(staleB.metrics5m[0]?.state, 'stale');
+    assert.equal(staleB.metrics5m[0]?.isFresh5m, false);
+    assert.equal(staleB.maxUsage5mPct, null);
+    assert.equal(staleB.usage5mText, '\u2014');
+    assert.match(staleB.usage5mDetailText, /Stale/);
+    assert.equal(staleSnap.pill.gaugeFraction, null);
+    assert.equal(staleSnap.pill.capProximityPct, null);
+    assert.equal(staleSnap.pill.tone, 'neutral');
+    assert.equal(staleSnap.kpi.maxUsage5mText, '\u2014');
+  });
+
+  it('Edge case 4: normalizes multi-metric buckets independently, surfaces max metric on bucket+topbar, excludes hidden/disabled, and supports 5m window routes', () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:multi',
+            bucket_id: 'multi',
+            display_name: 'Multi-Metric Slot',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - MIN,
+            meta: {
+              poolKind: 'slot',
+              guardrail: {
+                slotId: 'multi',
+                sampleTsMs: NOW - MIN,
+                dims: {
+                  qps: { mine: 0.25, pool: 10, minFloor: 0.1, shareFraction: 0.25, effectiveCeiling: 2.5, proximity: 0.1 }, // 10% of 25% level
+                  input_tps: { mine: 20_500, pool: 100_000, minFloor: 1000, shareFraction: 0.25, effectiveCeiling: 25_000, proximity: 0.82 }, // 82% of 25% level
+                  output_tps: { mine: 800, pool: 10_000, minFloor: 100, shareFraction: 0.2, effectiveCeiling: 2000, proximity: 0.4 }, // 40% of 20% level
+                },
+              },
+            },
+          },
+          {
+            bucket_key: 'beta:rate',
+            bucket_id: 'rate',
+            display_name: 'Beta API Rate',
+            provider: 'beta',
+            capacity: 100,
+            capacity_unit: 'rpm',
+            window: '1m',
+            updated_ms: NOW - MIN,
+            meta: { regime: 'rate_ceiling', rpmLimit: 100, tpmLimit: 50_000 },
+          },
+          {
+            bucket_key: 'slot:hidden-hot',
+            display_name: 'Hidden Hot Slot',
+            provider: 'router',
+            hidden: true,
+            updated_ms: NOW - MIN,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [{ id: 'qps', label: 'QPS', usage: 2.4, level: 2.5, unit: 'req/s', shareLimit: 0.25, shareUsage: 0.24, pool: 10, tsMs: NOW - MIN }],
+            },
+          },
+        ],
+        // 5m usage on beta:rate: 150 req over 5m = 30 rpm (30% of 100 rpm), 125k tok over 5m = 25k tpm (50% of 50k tpm); 8m-old row excluded!
+        usage: [
+          { bucket_key: 'beta:rate', ts_ms: NOW - 2 * MIN, requests: 150, tokens_in: 100_000, tokens_out: 25_000 },
+          { bucket_key: 'beta:rate', ts_ms: NOW - 8 * MIN, requests: 9_000, tokens_in: 9_000_000, tokens_out: 0 },
+        ],
+      },
+      { nowMs: NOW, window: '5m' },
+    );
+
+    assert.equal(snap.windowId, '5m');
+    const multi = snap.buckets.find((b) => b.bucketKey === 'slot:multi')!;
+    assert.deepEqual(
+      multi.metrics5m.map((m) => [m.id, m.pctOfLevel, m.tone, m.summaryText]),
+      [
+        ['qps', 10, 'ok', '10% of 25% level (2.5% / 25%)'],
+        ['input_tps', 82, 'warn', '82% of 25% level (20.5% / 25%)'],
+        ['output_tps', 40, 'ok', '40% of 20% level (8% / 20%)'],
+      ],
+    );
+    assert.equal(multi.maxMetric5m?.id, 'input_tps');
+    assert.equal(multi.maxUsage5mPct, 82);
+    assert.equal(multi.usage5mText, '82%');
+
+    const rate = snap.buckets.find((b) => b.bucketKey === 'beta:rate')!;
+    assert.deepEqual(
+      rate.metrics5m.map((m) => [m.id, m.pctOfLevel, m.tone]),
+      [
+        ['rpm', 30, 'ok'],
+        ['tpm', 50, 'ok'],
+      ],
+    );
+    assert.equal(rate.maxMetric5m?.id, 'tpm');
+    assert.equal(rate.maxUsage5mPct, 50);
+
+    // Topbar gauge & KPI pick multi.input_tps (82%, warn) and ignore hidden-hot (96%, danger)!
+    assert.equal(snap.pill.capProximityPct, 82);
+    assert.equal(snap.pill.gaugeFraction, 0.82);
+    assert.equal(snap.pill.tone, 'warn');
+    assert.equal(snap.pill.severity, 'warn');
+    assert.equal(snap.pill.governingBucket?.bucketKey, 'slot:multi');
+    assert.equal(snap.pill.metricLabel, 'Input tok/s');
+    assert.equal(snap.kpi.maxUsage5mText, '82%');
+    assert.equal(snap.kpi.maxUsage5mBucketKey, 'slot:multi');
+
+    // Canonical ?view=quota&window=5m round-trip
+    assert.equal(parseQuotaRoute('?view=quota&window=5m')?.window, '5m');
+    assert.equal(formatQuotaRoute({ window: '5m' }), '?view=quota&window=5m');
+  });
+
+  it('Exact owner oracle: Slot A [4%, 10%, 6%] of 25% + Slot B 7% (+ 12m-old 96% spike) -> green 10% dial, plus dynamic levels, 80%/95%/120% & 0% vs null', () => {
+    const ownerSnap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:a',
+            bucket_id: 'slot-a',
+            display_name: 'Shared Slot A',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - MIN,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [
+                { id: 'qps', label: 'QPS', usage: 0.1, level: 2.5, unit: 'req/s', shareLimit: 0.25, shareUsage: 0.01, pool: 10, tsMs: NOW - MIN }, // 1.0%/25% = 4%
+                { id: 'input_tps', label: 'Input tok/s', usage: 2_500, level: 25_000, unit: 'tok/s', shareLimit: 0.25, shareUsage: 0.025, pool: 100_000, tsMs: NOW - MIN }, // 2.5%/25% = 10%
+                { id: 'output_tps', label: 'Output tok/s', usage: 150, level: 2_500, unit: 'tok/s', shareLimit: 0.25, shareUsage: 0.015, pool: 10_000, tsMs: NOW - MIN }, // 1.5%/25% = 6%
+              ],
+            },
+          },
+          {
+            bucket_key: 'slot:b',
+            bucket_id: 'slot-b',
+            display_name: 'Shared Slot B',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - 2 * MIN,
+            meta: {
+              poolKind: 'slot',
+              guardrail: {
+                slotId: 'slot-b',
+                sampleTsMs: NOW - 2 * MIN,
+                dims: {
+                  qps: { mine: 0.05, pool: 10, minFloor: 0.1, shareFraction: 0.25, effectiveCeiling: 2.5, proximity: 0.02 },
+                  input_tps: { mine: 1_750, pool: 100_000, minFloor: 100, shareFraction: 0.25, effectiveCeiling: 25_000, proximity: 0.07 }, // 1.75%/25% = 7%
+                  output_tps: { mine: 100, pool: 10_000, minFloor: 50, shareFraction: 0.25, effectiveCeiling: 2_500, proximity: 0.04 },
+                },
+                // 12-minute-old 24%/25% = 96% spike MUST be excluded from trailing 5m!
+                series24h: [
+                  { tsMs: NOW - 12 * MIN, mineQps: 2.4, poolQps: 10, mineInTps: 24_000, poolInTps: 100_000, mineOutTps: 2_400, poolOutTps: 10_000 },
+                  { tsMs: NOW - 2 * MIN, mineQps: 0.05, poolQps: 10, mineInTps: 1_750, poolInTps: 100_000, mineOutTps: 100, poolOutTps: 10_000 },
+                ],
+              },
+            },
+          },
+          {
+            bucket_key: 'slot:c-stale',
+            bucket_id: 'slot-c',
+            display_name: 'Shared Slot C',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - 12 * MIN,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [
+                { id: 'input_tps', label: 'Input tok/s', usage: 23_750, level: 25_000, unit: 'tok/s', shareLimit: 0.25, shareUsage: 0.2375, pool: 100_000, tsMs: NOW - 12 * MIN }, // 95% stale >5m
+              ],
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+
+    assert.equal(ownerSnap.pill.capProximityPct, 10);
+    assert.equal(ownerSnap.pill.gaugeFraction, 0.1);
+    assert.equal(ownerSnap.pill.tone, 'ok');
+    assert.equal(ownerSnap.pill.severity, 'ok');
+    assert.equal(ownerSnap.pill.governingBucket?.displayName, 'Shared Slot A');
+    assert.equal(ownerSnap.pill.metricLabel, 'Input tok/s');
+    assert.equal(ownerSnap.pill.headlineText, '10% of 25% level (2.5% / 25%)');
+    assert.match(ownerSnap.pill.subheadlineText, /Shared Slot A · Input tok\/s/);
+    // Popover sorts Slot A (10%) above Slot B (7%).
+    assert.deepEqual(
+      ownerSnap.pill.popoverBuckets.slice(0, 2).map((b) => [b.bucketKey, b.maxUsage5mPct]),
+      [['slot:a', 10], ['slot:b', 7]],
+    );
+
+    // Dynamic level change: same 2.5% raw usage under 10% level = 25%, under 50% level = 5% (never hardcoded 25%!).
+    const evalLevel = (shareUsage: number, shareLimit: number) =>
+      evaluateQuotaRisk(
+        {
+          buckets: [
+            {
+              bucket_key: 'slot:dyn',
+              display_name: 'Dynamic Slot',
+              provider: 'router',
+              updated_ms: NOW - 30_000,
+              meta: {
+                poolKind: 'slot',
+                metrics5m: [
+                  {
+                    id: 'input_tps',
+                    label: 'Input tok/s',
+                    usage: shareUsage * 100_000,
+                    level: shareLimit * 100_000,
+                    unit: 'tok/s',
+                    shareLimit,
+                    shareUsage,
+                    pool: 100_000,
+                    tsMs: NOW - 30_000,
+                  },
+                ],
+              },
+            },
+          ],
+        },
+        { nowMs: NOW },
+      );
+
+    assert.equal(evalLevel(0.025, 0.1).pill.capProximityPct, 25);
+    assert.equal(evalLevel(0.025, 0.5).pill.capProximityPct, 5);
+
+    const amber80 = evalLevel(0.2, 0.25); // 80% of 25% -> amber 0.80
+    assert.equal(amber80.pill.capProximityPct, 80);
+    assert.equal(amber80.pill.gaugeFraction, 0.8);
+    assert.equal(amber80.pill.tone, 'warn');
+
+    const red95 = evalLevel(0.2375, 0.25); // 95% of 25% -> red 0.95
+    assert.equal(red95.pill.capProximityPct, 95);
+    assert.equal(red95.pill.gaugeFraction, 0.95);
+    assert.equal(red95.pill.tone, 'danger');
+
+    const burst120 = evalLevel(0.3, 0.25); // 30% / 25% = 120% -> red clamped 1.0 + 120% of 25% level (30% / 25%)
+    assert.equal(burst120.pill.capProximityPct, 120);
+    assert.equal(burst120.pill.gaugeFraction, 1);
+    assert.equal(burst120.pill.tone, 'danger');
+    assert.equal(burst120.pill.headlineText, '120% of 25% level (30% / 25%)');
+
+    const idleZero = evalLevel(0, 0.25); // verified 0% idle -> green 0%
+    assert.equal(idleZero.pill.capProximityPct, 0);
+    assert.equal(idleZero.pill.gaugeFraction, 0);
+    assert.equal(idleZero.pill.tone, 'ok');
+    assert.equal(idleZero.kpi.maxUsage5mText, '0%');
+
+    // Unreported null usage -> neutral unfilled gauge + '—' (never fake 0%).
+    const unreported = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:null',
+            display_name: 'Unreported Slot',
+            provider: 'router',
+            updated_ms: NOW - 30_000,
+            meta: { poolKind: 'slot', metrics5m: [{ id: 'qps', label: 'QPS', usage: null, level: 2.5, unit: 'req/s', shareLimit: 0.25, tsMs: NOW - 30_000 }] },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(unreported.pill.capProximityPct, null);
+    assert.equal(unreported.pill.gaugeFraction, null);
+    assert.equal(unreported.pill.tone, 'neutral');
+    assert.equal(unreported.pill.headlineText, '\u2014');
+    assert.equal(unreported.kpi.maxUsage5mText, '\u2014');
+  });
+
+  it('R2 P1-4 & P1-5: stale >5m wouldTrigger + static clampHours does not pin Blocked, and pool=0 + usage>0 never fabricates 400%', () => {
+    const staleTripAndHealthy = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:stale-trip',
+            bucket_id: 'stale-trip',
+            display_name: 'Stale Trip Slot',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - 20 * MIN,
+            meta: {
+              poolKind: 'slot',
+              regime: 'shared_guardrail',
+              guardrail: {
+                slotId: 'stale-trip',
+                updatedMs: NOW - 20 * MIN,
+                sampleTsMs: NOW - 20 * MIN,
+                requireOverload: true,
+                endpointOverloaded: true,
+                volumeFloorMet: true,
+                wouldTrigger: true,
+                clampHours: 2.0,
+                dims: {
+                  qps: { mine: 3, pool: 10, minFloor: 1, shareFraction: 0.25, effectiveCeiling: 2.5, proximity: 1.2, floorProtected: false, tripped: true },
+                  input_tps: { mine: 0, pool: 100_000, minFloor: 5_000, shareFraction: 0.25, effectiveCeiling: 25_000, proximity: 0, floorProtected: false, tripped: false },
+                  output_tps: { mine: 0, pool: 10_000, minFloor: 500, shareFraction: 0.25, effectiveCeiling: 2_500, proximity: 0, floorProtected: false, tripped: false },
+                },
+              },
+            },
+          },
+          {
+            bucket_key: 'slot:live',
+            bucket_id: 'live',
+            display_name: 'Live Slot',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - 30_000,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [
+                { id: 'qps', label: 'QPS', usage: 0.25, level: 2.5, unit: 'req/s', shareUsage: 0.025, shareLimit: 0.25, pool: 10, tsMs: NOW - 30_000 },
+                // Missing endpoint denominator (pool=0, usage>0, level=null) -> honest null, never 400%.
+                { id: 'input_tps', label: 'Input tok/s', usage: 500, level: null, unit: 'tok/s', shareUsage: null, shareLimit: 0.25, pool: 0, tsMs: NOW - 30_000 },
+              ],
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    const staleBucket = staleTripAndHealthy.buckets.find((b) => b.bucketKey === 'slot:stale-trip')!;
+    assert.equal(staleBucket.health, 'stale');
+    assert.equal(staleTripAndHealthy.pill.health, 'ok');
+    assert.equal(staleTripAndHealthy.pill.tone, 'ok');
+    assert.equal(staleTripAndHealthy.pill.capProximityPct, 10);
+    assert.equal(staleTripAndHealthy.pill.gaugeFraction, 0.1);
+
+    // Even a 7m-old wouldTrigger (within 15m staleAfterMs, >5m sampleTsMs) without circuitOpenUntilMs expires to stale.
+    const stale7mOnly = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:stale-7m',
+            bucket_id: 'stale-7m',
+            display_name: 'Stale 7m Slot',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - 7 * MIN,
+            meta: {
+              poolKind: 'slot',
+              regime: 'shared_guardrail',
+              guardrail: {
+                slotId: 'stale-7m',
+                updatedMs: NOW - 7 * MIN,
+                sampleTsMs: NOW - 7 * MIN,
+                requireOverload: true,
+                endpointOverloaded: true,
+                volumeFloorMet: true,
+                wouldTrigger: true,
+                clampHours: 2.0,
+                dims: {
+                  qps: { mine: 3, pool: 10, minFloor: 1, shareFraction: 0.25, effectiveCeiling: 2.5, proximity: 1.2, floorProtected: false, tripped: true },
+                  input_tps: { mine: 0, pool: 100_000, minFloor: 5_000, shareFraction: 0.25, effectiveCeiling: 25_000, proximity: 0, floorProtected: false, tripped: false },
+                  output_tps: { mine: 0, pool: 10_000, minFloor: 500, shareFraction: 0.25, effectiveCeiling: 2_500, proximity: 0, floorProtected: false, tripped: false },
+                },
+              },
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(stale7mOnly.pill.health, 'stale');
+    assert.equal(stale7mOnly.pill.tone, 'neutral');
+    assert.equal(stale7mOnly.pill.gaugeFraction, null);
+
+    // Missing pool denominator alone stays unknown (`—`), never 400%.
+    const zeroPoolOnly = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:zero-pool',
+            bucket_id: 'zero-pool',
+            display_name: 'Zero Pool Slot',
+            provider: 'router',
+            updated_ms: NOW - 30_000,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 500, level: null, unit: 'tok/s', shareLimit: 0.25, pool: 0, tsMs: NOW - 30_000 }],
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(zeroPoolOnly.pill.capProximityPct, null);
+    assert.equal(zeroPoolOnly.pill.gaugeFraction, null);
+    assert.equal(zeroPoolOnly.pill.headlineText, '\u2014');
+  });
+});
+
+describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
+  const NOW = 1_800_000_000_000;
+  const MIN = 60_000;
+  const HR = 3_600_000;
+
+  function makeLiveSchemaModel(opts: {
+    id: string;
+    displayName: string;
+    slotId: string;
+    slotLabel: string;
+    updatedMs?: number;
+    shareCap?: number;
+    outShareCap?: number;
+    userSource?: string;
+    endpointSource?: string;
+    extraSeriesPts?: number;
+    status?: string;
+    mineQps?: number;
+    poolQps?: number;
+    mineIn?: number;
+    poolIn?: number;
+    mineUnc?: number | null;
+    poolUnc?: number | null;
+    mineOut?: number;
+    poolOut?: number;
+    overloaded?: boolean;
+    overloadErr?: number;
+    wouldTrigger?: boolean;
+    overloadedWindows?: number;
+    trippedWindows?: number;
+    user429s24h?: number;
+    omitBounds?: boolean;
+  }) {
+    const upd = opts.updatedMs ?? NOW - 2 * MIN;
+    const share = opts.shareCap ?? 0.25;
+    const outShare = opts.outShareCap ?? share;
+    const mQps = opts.mineQps ?? 0.4;
+    const pQps = opts.poolQps ?? 40;
+    const mIn = opts.mineIn ?? 60_000;
+    const pIn = opts.poolIn ?? 2_400_000;
+    const mUnc = opts.mineUnc === undefined ? 4_000 : opts.mineUnc;
+    const pUnc = opts.poolUnc === undefined ? 400_000 : opts.poolUnc;
+    const mOut = opts.mineOut ?? 300;
+    const pOut = opts.poolOut ?? 30_000;
+    const pt0 = {
+      ts_ms: upd - 10 * MIN,
+      endpoint_qps: pQps * 0.9,
+      overload_error_rate: 0,
+      endpoint_overloaded: false,
+      endpoint_input_tps: pIn * 0.9,
+      ...(pUnc !== null ? { endpoint_uncached_input_tps: pUnc * 0.9 } : {}),
+      endpoint_output_tps: pOut * 0.9,
+      mine_requests: Math.round(mQps * 240),
+      mine_qps: mQps * 0.8,
+      mine_input_tps: mIn * 0.8,
+      ...(mUnc !== null ? { mine_uncached_input_tps: mUnc * 0.8 } : {}),
+      mine_output_tps: mOut * 0.8,
+      volume_floor_met: true,
+      would_trigger: false,
+    };
+    const pt1 = {
+      ts_ms: upd - MIN,
+      endpoint_qps: pQps,
+      overload_error_rate: opts.overloadErr ?? 0,
+      endpoint_overloaded: opts.overloaded ?? false,
+      endpoint_input_tps: pIn,
+      ...(pUnc !== null ? { endpoint_uncached_input_tps: pUnc } : {}),
+      endpoint_output_tps: pOut,
+      mine_requests: Math.round(mQps * 300),
+      mine_qps: mQps,
+      mine_input_tps: mIn,
+      ...(mUnc !== null ? { mine_uncached_input_tps: mUnc } : {}),
+      mine_output_tps: mOut,
+      volume_floor_met: mQps * 300 >= 20,
+      would_trigger: opts.wouldTrigger ?? false,
+    };
+    return {
+      id: opts.id,
+      display_name: opts.displayName,
+      provider: 'router',
+      meta: {
+        slot_family: opts.slotId,
+        slot_label: opts.slotLabel,
+        slot_telemetry: {
+          slot_id: opts.slotId,
+          label: opts.slotLabel,
+          status: 'ok',
+          updated_ms: upd,
+          serving_path: `/mesh/${opts.slotId}`,
+          backing_recipe: `recipe-${opts.slotId}`,
+          quota_policy: 'shared_fair_share',
+          ...(opts.omitBounds ? {} : { fair_share_fraction: share }),
+          windows: {
+            w1h: {
+              duration_seconds: 3600,
+              observed_hours: 1,
+              total_hours: 1,
+              user: {
+                requests: Math.round(mQps * 3600),
+                errors_429: 0,
+                tokens_in: Math.round(mIn * 3600),
+                ...(mUnc !== null ? { tokens_uncached_in: Math.round(mUnc * 3600) } : {}),
+                tokens_out: Math.round(mOut * 3600),
+                tokens_thought: 0,
+              },
+              pool: {
+                requests: Math.round(pQps * 3600),
+                errors_429: 0,
+                tokens_in: Math.round(pIn * 3600),
+                ...(pUnc !== null ? { tokens_uncached_in: Math.round(pUnc * 3600) } : {}),
+                tokens_out: Math.round(pOut * 3600),
+                tokens_thought: 0,
+                cache_hit_pct: 83.3,
+                ttft_p50_ms: 340,
+                decode_slot_util_pct: 58.5,
+              },
+            },
+            w24h: {
+              duration_seconds: 86_400,
+              observed_hours: 24,
+              total_hours: 24,
+              user: {
+                requests: Math.round(mQps * 43_200),
+                errors_429: opts.user429s24h ?? 0,
+                tokens_in: Math.round(mIn * 43_200),
+                ...(mUnc !== null ? { tokens_uncached_in: Math.round(mUnc * 43_200) } : {}),
+                tokens_out: Math.round(mOut * 43_200),
+                tokens_thought: 0,
+              },
+              pool: {
+                requests: Math.round(pQps * 86_400),
+                errors_429: 12,
+                tokens_in: Math.round(pIn * 86_400),
+                ...(pUnc !== null ? { tokens_uncached_in: Math.round(pUnc * 86_400) } : {}),
+                tokens_out: Math.round(pOut * 86_400),
+                tokens_thought: 0,
+                cache_hit_pct: 81.0,
+              },
+            },
+          },
+          series_7d: [
+            {
+              ts_ms: upd - 2 * HR,
+              user_requests: Math.round(mQps * 1800),
+              pool_requests: Math.round(pQps * 3600),
+              user_tokens_in: Math.round(mIn * 1800),
+              pool_tokens_in: Math.round(pIn * 3600),
+              ...(mUnc !== null ? { user_tokens_uncached_in: Math.round(mUnc * 1800) } : {}),
+              ...(pUnc !== null ? { pool_tokens_uncached_in: Math.round(pUnc * 3600) } : {}),
+              user_tokens_out: Math.round(mOut * 1800),
+              pool_tokens_out: Math.round(pOut * 3600),
+              user_errors_429: opts.user429s24h ?? 0,
+            },
+            {
+              ts_ms: upd - HR,
+              user_requests: Math.round(mQps * 3600),
+              pool_requests: Math.round(pQps * 3600),
+              user_tokens_in: Math.round(mIn * 3600),
+              pool_tokens_in: Math.round(pIn * 3600),
+              ...(mUnc !== null ? { user_tokens_uncached_in: Math.round(mUnc * 3600) } : {}),
+              ...(pUnc !== null ? { pool_tokens_uncached_in: Math.round(pUnc * 3600) } : {}),
+              user_tokens_out: Math.round(mOut * 3600),
+              pool_tokens_out: Math.round(pOut * 3600),
+              user_errors_429: 0,
+            },
+          ],
+        },
+        ...(opts.omitBounds
+          ? {}
+          : {
+              guardrail_bounds: {
+                status: opts.status ?? 'partial',
+                status_detail: 'Using local client usage + remote pool telemetry',
+                window_seconds: 300,
+                updated_ms: upd,
+                user_source: opts.userSource ?? 'local',
+                user_source_label: opts.userSource === 'unavailable' ? 'Unavailable' : 'Local Client',
+                endpoint_source: opts.endpointSource ?? 'remote',
+                endpoint_source_label: 'Pool Monitor',
+                agent_scope_note: 'Local workspace agents vs shared pool total',
+                bounds: {
+                  window_seconds: 300,
+                  min_endpoint_qps: 0.5,
+                  overload_error_rate_threshold: 0.05,
+                  require_endpoint_overload: true,
+                  min_user_requests_in_window: 20,
+                  max_qps: 1.0,
+                  max_qps_share: share,
+                  max_input_tps: 25_000,
+                  max_input_tps_share: share,
+                  max_output_tps: 500,
+                  max_output_tps_share: outShare,
+                  clamp_hours: 2.0,
+                },
+                latest: pt1,
+                peak_24h: {
+                  max_endpoint_qps: pQps * 1.2,
+                  max_overload_error_rate: opts.overloadErr ?? 0,
+                  overloaded_buckets: opts.overloadedWindows ?? 0,
+                  max_mine_requests: 240,
+                  max_mine_qps: mQps * 2,
+                  max_mine_input_tps: mIn * 2,
+                  max_mine_output_tps: mOut * 2,
+                  max_qps_share: (mQps * 2) / pQps,
+                  max_input_tps_share: (mIn * 2) / pIn,
+                  max_output_tps_share: (mOut * 2) / pOut,
+                  triggered_buckets: opts.trippedWindows ?? 0,
+                  bucket_count: 288,
+                },
+                frequency_24h: {
+                  window_count: 288,
+                  overloaded_windows: opts.overloadedWindows ?? 0,
+                  volume_floor_windows: 64,
+                  above_floor_windows: 64,
+                  above_share_windows: opts.trippedWindows ?? 0,
+                  above_both_windows: opts.trippedWindows ?? 0,
+                  tripped_windows: opts.trippedWindows ?? 0,
+                },
+                series_24h: [
+                  ...Array.from({ length: opts.extraSeriesPts ?? 0 }, (_, i) => ({
+                    ...pt0,
+                    ts_ms: upd - (60 - i) * MIN,
+                  })),
+                  pt0,
+                  pt1,
+                ],
+                source_links: [
+                  { label: 'Pool Monitor (24h)', url: 'https://monitor.example.org/pools/1', primary: true },
+                  { label: 'Unsafe link', url: 'javascript:alert(1)' },
+                ],
+              },
+            }),
+      },
+    };
+  }
+
+  it('synthesizes shared-slot buckets from live models.meta.{slot_telemetry,guardrail_bounds} with all 5 metrics across 5m/1h/24h/7d', () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'alpha:pro',
+            display_name: 'Alpha Pro',
+            provider: 'alpha',
+            remaining_fraction: 0.72,
+            updated_ms: NOW - MIN,
+          },
+        ],
+        models: [
+          makeLiveSchemaModel({
+            id: 'slot-1-high',
+            displayName: 'Slot 1 High',
+            slotId: 'shared-slot-1',
+            slotLabel: 'Slot 1 · Fast',
+            mineQps: 1.0,
+            poolQps: 40, // 2.5% share = 10% of 25%
+            mineIn: 60_000,
+            poolIn: 2_400_000, // 2.5% share = 10% of 25%
+            mineUnc: 20_000,
+            poolUnc: 400_000, // 5% share = 20% of 25%
+            mineOut: 900,
+            poolOut: 30_000, // 3% share = 12% of 25%
+          }),
+          makeLiveSchemaModel({
+            id: 'slot-1-low',
+            displayName: 'Slot 1 Low',
+            slotId: 'shared-slot-1',
+            slotLabel: 'Slot 1 · Fast',
+            mineQps: 1.0,
+            poolQps: 40,
+            mineIn: 60_000,
+            poolIn: 2_400_000,
+            mineUnc: 20_000,
+            poolUnc: 400_000,
+            mineOut: 900,
+            poolOut: 30_000,
+          }),
+          makeLiveSchemaModel({
+            id: 'slot-2-high',
+            displayName: 'Slot 2 High',
+            slotId: 'shared-slot-2',
+            slotLabel: 'Slot 2 · Backup',
+            mineQps: 0,
+            poolQps: 2,
+            mineIn: 0,
+            poolIn: 0,
+            mineUnc: null,
+            poolUnc: null,
+            mineOut: 0,
+            poolOut: 0,
+            overloaded: true,
+            overloadErr: 1.0,
+            overloadedWindows: 287,
+          }),
+          makeLiveSchemaModel({
+            id: 'slot-3-high',
+            displayName: 'Slot 3 High',
+            slotId: 'shared-slot-3',
+            slotLabel: 'Slot 3 · Deep',
+            shareCap: 0.15,
+            userSource: 'unavailable',
+            status: 'unavailable',
+          }),
+        ],
+      },
+      { nowMs: NOW, window: '5m' },
+    );
+
+    assert.deepEqual(snap.scopes.availableFilters, ['all', 'per-user', 'shared-slot']);
+    assert.equal(snap.scopes.perUser, 1);
+    assert.equal(snap.scopes.sharedSlot, 3);
+    assert.equal(snap.scopes.guardrails, 3);
+    assert.equal(snap.buckets.length, 4);
+
+    // Filter tabs: per-user/models (1), shared-slot/slots (3), guardrails (3).
+    assert.equal(filterQuotaBuckets(snap, { scope: 'per-user' }).length, 1);
+    assert.equal(filterQuotaBuckets(snap, { scope: 'shared-slot' }).length, 3);
+    assert.equal(filterQuotaBuckets(snap, { scope: 'guardrails' }).length, 3);
+
+    const slot1 = snap.buckets.find((b) => b.bucketKey === 'slot:shared-slot-1')!;
+    assert.ok(slot1);
+    assert.equal(slot1.displayName, 'Slot 1 · Fast');
+    assert.equal(slot1.models.length, 2);
+    assert.equal(slot1.metrics5m.length, 4, 'only real policy-enforced metrics in metrics5m');
+    assert.equal(slot1.sourceLinks.length, 1, 'javascript: URL stripped');
+
+    const ev5 = evaluateSlotMetrics(slot1, '5m');
+    assert.deepEqual(
+      ev5.map((e) => e.key),
+      ['qps', 'input_tps', 'uncached_input_tps', 'output_tps', 'total_tps'],
+    );
+    assert.equal(ev5[0]!.levelText, '25%');
+    assert.equal(ev5[0]!.pctOfLevel, 10);
+    assert.equal(ev5[2]!.pctOfLevel, 20); // uncached_input_tps: 20k / (0.25 * 400k = 100k) = 20%
+    assert.equal(ev5[3]!.pctOfLevel, 12); // output_tps: 900 / 7,500 = 12%
+    assert.ok(ev5[4]!.pctOfLevel !== null && Math.abs(ev5[4]!.pctOfLevel - 10.02) < 0.1);
+
+    // Multi-window parity: 1h, 24h (half user rate -> 10% uncached), 7d (168h series).
+    const ev1h = evaluateSlotMetrics(slot1, '1h');
+    assert.equal(ev1h[2]!.pctOfLevel, 20);
+    const ev24h = evaluateSlotMetrics(slot1, '24h');
+    assert.equal(ev24h[2]!.pctOfLevel, 10);
+    const ev7d = evaluateSlotMetrics(slot1, '7d');
+    assert.ok(ev7d[0]!.pctOfLevel !== null && ev7d[0]!.pctOfLevel > 0);
+
+    // Topbar dial reflects real 20% uncached_input_tps peak, never synthetic total_tps or idle overload.
+    assert.equal(snap.pill.capProximityPct, 20);
+
+    // Slot 2: idle user on 100% overloaded endpoint stays neutral/ok (not false danger).
+    const slot2 = snap.buckets.find((b) => b.bucketKey === 'slot:shared-slot-2')!;
+    assert.equal(slot2.poolOverloadIdle, true);
+    const enf2 = summarizeGuardrailEnforcement(slot2, evaluateSlotMetrics(slot2, '5m'));
+    assert.equal(enf2.state, 'ok');
+    assert.equal(evaluateSlotMetrics(slot2, '5m')[2]!.shareText, '\u2014');
+
+    // Slot 3: user_source unavailable reports honest em-dash on every metric, custom 15% level, zero fake 0%.
+    const slot3 = snap.buckets.find((b) => b.bucketKey === 'slot:shared-slot-3')!;
+    const ev3 = evaluateSlotMetrics(slot3, '5m');
+    for (const m of ev3) {
+      assert.equal(m.state, 'unavailable');
+      assert.equal(m.shareText, '\u2014');
+      assert.equal(m.pctOfLevelText, '\u2014');
+      assert.equal(m.levelText, '15%');
+    }
+    const enf3 = summarizeGuardrailEnforcement(slot3, ev3);
+    assert.equal(enf3.sourceStatus, 'unavailable');
+
+    // Multi-slot time-series plot builds cleanly across all 5 metric dimensions & windows (5m..7d).
+    const rawModels = [
+      makeLiveSchemaModel({
+        id: 'slot-1-high',
+        displayName: 'Slot 1 High',
+        slotId: 'shared-slot-1',
+        slotLabel: 'Slot 1 · Fast',
+        mineQps: 1.0,
+        poolQps: 40,
+        mineIn: 60_000,
+        poolIn: 2_400_000,
+        mineUnc: 20_000,
+        poolUnc: 400_000,
+        mineOut: 900,
+        poolOut: 30_000,
+      }),
+    ];
+    const slotBuckets = sortSharedSlotBuckets(filterQuotaBuckets(snap, { scope: 'guardrails' }).map((f) => f.bucket));
+    for (const dim of ['qps', 'input_tps', 'uncached_input_tps', 'output_tps', 'total_tps'] as const) {
+      const plot = buildQuotaPlotSpec(snap, slotBuckets, { metric: 'slot', dim });
+      assert.ok(plot !== null, `expected multi-slot plot for ${dim}`);
+      assert.ok(plot.marks.length >= 1);
+    }
+    const snap7d = evaluateQuotaRisk({ models: rawModels }, { nowMs: NOW, window: '7d' });
+    const plot7d = buildQuotaPlotSpec(
+      snap7d,
+      filterQuotaBuckets(snap7d, { scope: 'guardrails' }).map((f) => f.bucket),
+      {
+        metric: 'slot',
+        dim: 'input_tps',
+        focusBucketKey: 'slot:shared-slot-1',
+      },
+    );
+    assert.ok(plot7d !== null && plot7d.marks.length >= 1);
+
+    // Regression oracle: real UiState.queryTable wraps SQLite rows as `{ table, pk, fields, version }`
+    // with stringified `meta` JSON — verify slot synthesis & historical plot anchoring work identically.
+    const wrappedModels = rawModels.map((m) => ({
+      table: 'models',
+      pk: String(m['id']),
+      fields: m,
+      version: 1,
+    }));
+    const wrappedBuckets = [
+      {
+        table: 'quota_buckets',
+        pk: 'alpha:internal',
+        fields: { bucket_key: 'alpha:internal', display_name: 'Internal', provider: 'alpha', no_limit: 1, updated_ms: NOW - MIN },
+        version: 1,
+      },
+    ];
+    const wrappedSnap = evaluateQuotaRisk({ models: wrappedModels, buckets: wrappedBuckets }, { nowMs: NOW + 30 * HR, window: '24h' });
+    assert.equal(wrappedSnap.scopes.sharedSlot, 1);
+    assert.equal(wrappedSnap.scopes.guardrails, 1);
+    const wrappedSlots = filterQuotaBuckets(wrappedSnap, { scope: 'guardrails' }).map((f) => f.bucket);
+    assert.equal(wrappedSlots.length, 1);
+    assert.equal(wrappedSlots[0]!.bucketKey, 'slot:shared-slot-1');
+    const stalePlot = buildQuotaPlotSpec(wrappedSnap, wrappedSlots, { dim: 'input_tps' });
+    assert.ok(stalePlot !== null && stalePlot.marks.length >= 1 && /captured/.test(stalePlot.title));
+  });
+
+  it('deduplicates against explicit slot quota_buckets, never invents 25% when bounds absent, and tracks enforcement + transitions', () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:shared-slot-1',
+            bucket_id: 'shared-slot-1',
+            display_name: 'Slot 1 · Explicit',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            updated_ms: NOW - MIN,
+            meta: {
+              poolKind: 'slot',
+              regime: 'shared_guardrail',
+              circuitOpenUntilMs: NOW + 15 * MIN,
+              metrics5m: [
+                { id: 'qps', label: 'QPS', usage: 2.4, level: 2.5, pool: 10, minFloor: 1, shareLimit: 0.25, unit: 'req/s', tsMs: NOW - MIN },
+              ],
+            },
+          },
+        ],
+        models: [
+          makeLiveSchemaModel({
+            id: 'slot-1-m',
+            displayName: 'Slot 1 Model',
+            slotId: 'shared-slot-1',
+            slotLabel: 'Slot 1 · Explicit',
+            outShareCap: 0.1, // distinct output cap -> total_tps does not invent blended 25%
+            user429s24h: 3,
+          }),
+          {
+            ...makeLiveSchemaModel({
+              id: 'slot-tripped-m',
+              displayName: 'Slot Tripped Model',
+              slotId: 'shared-slot-trip',
+              slotLabel: 'Slot · Tripped',
+              mineQps: 12,
+              poolQps: 40,
+              overloaded: true,
+              overloadErr: 0.12,
+              wouldTrigger: true,
+              overloadedWindows: 4,
+              trippedWindows: 2,
+            }),
+            cooldown_until: NOW + 5 * MIN,
+          },
+          makeLiveSchemaModel({
+            id: 'slot-tripped-m2',
+            displayName: 'Slot Tripped Sibling',
+            slotId: 'shared-slot-trip',
+            slotLabel: 'Slot · Tripped',
+            mineQps: 12,
+            poolQps: 40,
+            overloaded: true,
+            overloadErr: 0.12,
+            wouldTrigger: true,
+            overloadedWindows: 4,
+            trippedWindows: 2,
+          }),
+          makeLiveSchemaModel({
+            id: 'slot-nobounds-m',
+            displayName: 'Slot Unbounded Model',
+            slotId: 'shared-slot-nobounds',
+            slotLabel: 'Slot · Telemetry Only',
+            omitBounds: true,
+          }),
+        ],
+      },
+      { nowMs: NOW, window: '5m' },
+    );
+
+    assert.equal(snap.buckets.filter((b) => b.bucketKey === 'slot:shared-slot-1').length, 1);
+    const s1 = snap.buckets.find((b) => b.bucketKey === 'slot:shared-slot-1')!;
+    const s1Ev = evaluateSlotMetrics(s1, '5m');
+    assert.equal(s1Ev.find((e) => e.key === 'total_tps')!.levelText, '\u2014');
+    assert.equal(summarizeGuardrailEnforcement(s1, s1Ev).state, 'blocked');
+
+    const sTrip = snap.buckets.find((b) => b.bucketKey === 'slot:shared-slot-trip')!;
+    assert.equal(summarizeGuardrailEnforcement(sTrip, evaluateSlotMetrics(sTrip, '5m')).state, 'throttled');
+
+    const sNoBounds = snap.buckets.find((b) => b.bucketKey === 'slot:shared-slot-nobounds')!;
+    for (const m of evaluateSlotMetrics(sNoBounds, '1h')) {
+      assert.equal(m.levelText, '\u2014', 'never fabricates 25% when no policy bounds exist');
+    }
+
+    const slots = sortSharedSlotBuckets(snap.buckets);
+    assert.equal(slots[0]!.bucketKey, 'slot:shared-slot-1'); // blocked sorts first
+    assert.equal(slots[1]!.bucketKey, 'slot:shared-slot-trip'); // throttled second
+
+    const kpis = computeSlotScopeKpis(snap, slots, '5m', 'guardrails');
+    assert.equal(kpis.statusTone, 'danger');
+    assert.equal(kpis.statusValue, '1 blocked');
+    assert.match(kpis.statusDetail, /throttled/);
+    assert.match(kpis.blocksValue, /active/);
+
+    const transitions = collectGuardrailTransitions(slots, [], NOW);
+    const kinds = new Set(transitions.map((t) => t.kind));
+    assert.ok(kinds.has('blocked'));
+    assert.ok(kinds.has('throttled'));
+    assert.ok(kinds.has('cooldown'));
+    assert.ok(kinds.has('quota_429'));
+  });
+
+  it('keeps pure per-user OSS setups clean with zero shared-slot chrome and parses ?view=quota&tab=guardrails cleanly', async () => {
+    const { formatQuotaRoute, parseQuotaParams, parseQuotaRoute } = await import('../dist/index.js');
+    const parsed = parseQuotaParams({ view: 'quota', tab: 'guardrails', window: '24h', focus: 'slot:shared-slot-1' });
+    assert.equal(parsed.scope, 'guardrails');
+    assert.equal(parsed.window, '24h');
+    assert.equal(parsed.pool, 'slot:shared-slot-1');
+    const route = formatQuotaRoute({ scope: 'guardrails', window: '5m', pool: 'slot:shared-slot-1' });
+    assert.equal(route, '?view=quota&tab=guardrails&window=5m&focus=slot%3Ashared-slot-1');
+    assert.equal(parseQuotaRoute(route).scope, 'guardrails');
+    assert.equal(parseQuotaRoute(route).window, '5m');
+
+    const ossOnly = evaluateQuotaRisk(
+      {
+        buckets: [
+          { bucket_key: 'p1:std', display_name: 'Provider 1', provider: 'p1', remaining_fraction: 0.8, updated_ms: NOW - MIN },
+          { bucket_key: 'p2:rpm', display_name: 'Provider 2', provider: 'p2', updated_ms: NOW - MIN, meta: { regime: 'rate_ceiling', rpmLimit: 60 } },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.deepEqual(ossOnly.scopes.availableFilters, []);
+    assert.equal(ossOnly.scopes.sharedSlot, 0);
+    assert.equal(ossOnly.scopes.guardrails, 0);
+
+    // Zero hardcoded provider/internal slot prefixes in plugins/models/ui/*.ts (exclude tests/).
+    const tsFiles = readdirSync(UI_DIR).filter((f) => f.endsWith('.ts'));
+    for (const f of tsFiles) {
+      const src = readFileSync(join(UI_DIR, f), 'utf8');
+      const banned = ['l' + 'sp', 'team' + 'food', 'mon' + 'arch', 'cloud' + 'top'];
+      for (const word of banned) {
+        assert.equal(new RegExp(`\\b${word}`, 'i').test(src), false, `${f} leaked "${word}"`);
+      }
+    }
+  });
+
+  it('never fabricates 0% on unavailable/error/w1h-only slots, never collapses null pool to minFloor, and keeps plots + KPIs honest (R2)', () => {
+    // 1. P1-1: Fresh user_source:'unavailable' (+ endpoint overloaded!) & status:'error' never fabricate 0% in
+    //    metrics5m, usage5mText, quota_pill, evaluateSlotMetrics, poolOverloadIdle, or all-unavailable KPI strip.
+    const unavailModel = makeLiveSchemaModel({
+      id: 'slot-u-model',
+      displayName: 'Slot U Model',
+      slotId: 'shared-slot-unavail',
+      slotLabel: 'Slot U · Unavail',
+      status: 'partial',
+      userSource: 'unavailable',
+      endpointSource: 'telemetry-pool',
+      overloaded: true,
+      mineQps: 0,
+      poolQps: 20,
+      mineIn: 0,
+      poolIn: 4_000_000,
+      mineUnc: null,
+      poolUnc: 2_000_000,
+      mineOut: 0,
+      poolOut: 80_000,
+    });
+    const errorModel = makeLiveSchemaModel({
+      id: 'slot-e-model',
+      displayName: 'Slot E Model',
+      slotId: 'shared-slot-err',
+      slotLabel: 'Slot E · Error',
+      status: 'error',
+      userSource: 'telemetry-user',
+      endpointSource: 'telemetry-pool',
+    });
+    const snapUnavail = evaluateQuotaRisk(
+      { models: [unavailModel, errorModel], config: { default_model: 'slot-u-model' } },
+      { nowMs: NOW, window: '5m' },
+    );
+    for (const b of snapUnavail.buckets) {
+      assert.ok(b.metrics5m.length >= 3, `${b.bucketKey} emits unknown 5m placeholders`);
+      for (const m of b.metrics5m) {
+        assert.equal(m.state, 'unknown', `${b.bucketKey}.${m.id} must be unknown, not ok/0%`);
+        assert.equal(m.usage, null);
+        assert.equal(m.pctOfLevel, null);
+      }
+      assert.equal(b.maxUsage5mPct, null);
+      assert.equal(b.usage5mText, '\u2014');
+      assert.equal(b.maxProximity, null);
+      assert.equal(b.poolOverloadIdle, false, `${b.bucketKey} must never claim 0% yours when user source is down`);
+      for (const win of ['5m', '1h', '24h'] as const) {
+        for (const ev of evaluateSlotMetrics(b, win)) {
+          assert.equal(ev.state, 'unavailable', `${b.bucketKey}.${ev.key}@${win}`);
+          assert.equal(ev.pctOfLevel, null);
+          assert.equal(ev.pctOfLevelText, '\u2014');
+        }
+      }
+    }
+    assert.equal(snapUnavail.pill.capProximityPct, null, 'quota_pill never displays fabricated 0% for unavailable slot');
+    assert.equal(snapUnavail.pill.gaugeFraction, null);
+    assert.equal(snapUnavail.pill.metricLabel, null);
+    assert.equal(snapUnavail.pill.headlineText, '\u2014');
+    const unavailKpis = computeSlotScopeKpis(snapUnavail, snapUnavail.buckets, '5m');
+    assert.equal(unavailKpis.statusValue, 'Unavailable', 'all-unavailable slots never report All clear');
+    assert.equal(unavailKpis.statusTone, 'neutral');
+    assert.equal(unavailKpis.hasStale, false, 'fresh partial/unavailable slots are not mislabeled stale');
+
+    // w1h-only slot (no 5m series or latest point) does not fabricate a fresh 0% 5m reading.
+    const w1hOnlySnap = evaluateQuotaRisk(
+      {
+        models: [
+          {
+            id: 'slot-w1h-model',
+            provider: 'shared-cloud',
+            updated_ms: NOW - MIN,
+            meta: JSON.stringify({
+              slot_id: 'shared-slot-w1h',
+              slot_label: 'Slot H · Hourly',
+              guardrail_bounds: {
+                slot_id: 'shared-slot-w1h',
+                status: 'available',
+                user_source: 'user-stream',
+                endpoint_source: 'pool-stream',
+                updated_ms: NOW - MIN,
+                bounds: {
+                  window_seconds: 300,
+                  max_qps: 0.25,
+                  max_qps_share: 0.25,
+                  max_input_tps: 25_000,
+                  max_input_tps_share: 0.25,
+                  max_output_tps: 500,
+                  max_output_tps_share: 0.25,
+                },
+                latest: null,
+                series_24h: [],
+              },
+              slot_telemetry: {
+                slot_id: 'shared-slot-w1h',
+                status: 'available',
+                updated_ms: NOW - MIN,
+                windows: {
+                  w1h: {
+                    total_hours: 1,
+                    user_observed_hours: 1,
+                    pool_observed_hours: 1,
+                    user: { requests: 360, tokens_in: 36_000_000, tokens_out: 1_800_000, tokens_thought: 1_800_000 },
+                    pool: { requests: 36_000, tokens_in: 3_600_000_000, tokens_out: 360_000_000, tokens_thought: 0 },
+                  },
+                },
+                // Sparse 7d hourly row with omitted user_tokens_out/pool_tokens_out must remain null, not 0.
+                series_7d: [{ ts_ms: NOW - 2 * 3_600_000, user_tokens_in: 3_600_000, pool_tokens_in: 360_000_000 }],
+              },
+            }),
+          },
+        ],
+      },
+      { nowMs: NOW, window: '1h' },
+    );
+    const bW1h = w1hOnlySnap.buckets[0]!;
+    assert.equal(bW1h.maxUsage5mPct, null, 'w1h-only slot never reports synthetic 5m pct');
+    assert.ok(bW1h.metrics5m.every((m) => m.usage === null && m.pctOfLevel === null));
+    // Thought tokens included in 1h output_tps: (1.8M + 1.8M) / 3600 = 1000 tok/s over 100k pool (4% of 25% ceiling).
+    const w1hOut = evaluateSlotMetrics(bW1h, '1h').find((e) => e.key === 'output_tps')!;
+    assert.equal(w1hOut.mineRate, 1000);
+    assert.equal(w1hOut.pctOfLevel, 4);
+    assert.equal(bW1h.slotDetail!.series1h[0]!.mineTokensOut, null, 'omitted series_7d field stays null');
+    assert.equal(bW1h.slotDetail!.series1h[0]!.poolTokensOut, null);
+
+    // 2. P1-2: pool === null never collapses effectiveCeiling to minFloor (neither 0% when mine=0 nor >100% Throttled
+    //    during pool telemetry outage), whereas observed pool === 0 still honors minFloor and share === 0 blocks.
+    const poolOutageModel = makeLiveSchemaModel({
+      id: 'slot-po-model',
+      displayName: 'Slot P Model',
+      slotId: 'shared-slot-outage',
+      slotLabel: 'Slot P · Pool Outage',
+      status: 'partial',
+      userSource: 'user-stream',
+      endpointSource: 'unavailable',
+      overloaded: false,
+      mineQps: 1.0,
+      poolQps: 40,
+      mineIn: 50_000,
+      poolIn: 4_000_000,
+      mineUnc: 0,
+      poolUnc: null,
+      mineOut: 2_000,
+      poolOut: 80_000,
+    });
+    // Also verify partial uncached metric (mine=0, pool=null) on a healthy slot reports '—', not '0% · floor'.
+    const backupModel = {
+      id: 'slot-b-model',
+      display_name: 'Slot 2 Model',
+      provider: 'router',
+      updated_ms: NOW - MIN,
+      meta: {
+        slot_family: 'shared-slot-backup',
+        slot_label: 'Slot 2 · Backup',
+        guardrail_bounds: {
+          slot_id: 'shared-slot-backup',
+          status: 'available',
+          updated_ms: NOW - MIN,
+          bounds: {
+            window_seconds: 300,
+            max_qps: 1.0,
+            max_qps_share: 0.25,
+            max_input_tps: 25_000,
+            max_input_tps_share: 0.25,
+            max_output_tps: 500,
+            max_output_tps_share: 0.25,
+          },
+          latest: {
+            ts_ms: NOW - MIN,
+            mine_qps: 0,
+            endpoint_qps: 0,
+            mine_input_tps: 0,
+            endpoint_input_tps: 0,
+            mine_uncached_input_tps: 0,
+            mine_output_tps: 0,
+            endpoint_output_tps: 0,
+          },
+          series_24h: [],
+        },
+        slot_telemetry: {
+          slot_id: 'shared-slot-backup',
+          status: 'ok',
+          updated_ms: NOW - MIN,
+          windows: {
+            w24h: {
+              total_hours: 24,
+              observed_hours: 24,
+              user: { requests: 0, tokens_in: 0, tokens_cached: 0, tokens_out: 0 },
+              pool: { requests: 1000, tokens_in: 1_000_000, tokens_out: 100_000 },
+            },
+          },
+        },
+      },
+    };
+    // Explicit 0% share limit with 0 floor stays 0 (blocked), not coerced to null.
+    const zeroShareSnap = evaluateQuotaRisk(
+      {
+        models: [
+          poolOutageModel,
+          backupModel,
+          {
+            id: 'slot-z-model',
+            provider: 'shared-cloud',
+            updated_ms: NOW - MIN,
+            meta: JSON.stringify({
+              slot_id: 'shared-slot-zero',
+              slot_label: 'Slot Z · Blocked',
+              guardrail_bounds: {
+                slot_id: 'shared-slot-zero',
+                status: 'available',
+                updated_ms: NOW - MIN,
+                bounds: {
+                  window_seconds: 300,
+                  max_qps: 0,
+                  max_qps_share: 0,
+                  max_input_tps: 0,
+                  max_input_tps_share: 0,
+                  max_output_tps: 0,
+                  max_output_tps_share: 0,
+                },
+                latest: { ts_ms: NOW - MIN, mine_qps: 0, endpoint_qps: 10, mine_input_tps: 0, endpoint_input_tps: 1000, mine_output_tps: 0, endpoint_output_tps: 100 },
+                series_24h: [],
+              },
+            }),
+          },
+        ],
+      },
+      { nowMs: NOW, window: '5m' },
+    );
+    const bOutage = zeroShareSnap.buckets.find((b) => b.bucketKey === 'slot:shared-slot-outage')!;
+    for (const ev of evaluateSlotMetrics(bOutage, '5m')) {
+      assert.equal(ev.effectiveCeiling, null, `pool outage ${ev.key} ceiling must be null, not minFloor`);
+      assert.equal(ev.pctOfLevel, null, `pool outage ${ev.key} pctOfLevel must be null, not 200%`);
+      assert.equal(ev.pctOfLevelText, '\u2014');
+      assert.equal(ev.ceilingText, '\u2014');
+    }
+    assert.notEqual(summarizeGuardrailEnforcement(bOutage).state, 'throttled');
+
+    const bBackup = zeroShareSnap.buckets.find((b) => b.bucketKey === 'slot:shared-slot-backup')!;
+    const bk24 = evaluateSlotMetrics(bBackup, '24h');
+    // Uncached has mineUncachedIn=0, poolUncachedIn=null -> must be '—' (null), NOT 0% · floor!
+    const bkUnc = bk24.find((e) => e.key === 'uncached_input_tps')!;
+    assert.equal(bkUnc.poolRate, null);
+    assert.equal(bkUnc.effectiveCeiling, null);
+    assert.equal(bkUnc.pctOfLevel, null);
+    assert.equal(bkUnc.pctOfLevelText, '\u2014');
+    // Observed idle pool (mine=0, pool=0) on input_tps still gets 25k minFloor and 0% · floor.
+    const bkIn5 = evaluateSlotMetrics(bBackup, '5m').find((e) => e.key === 'input_tps')!;
+    assert.equal(bkIn5.effectiveCeiling, 25_000);
+    assert.equal(bkIn5.floorDominates, true);
+    assert.equal(bkIn5.pctOfLevel, 0);
+
+    const bZero = zeroShareSnap.buckets.find((b) => b.bucketKey === 'slot:shared-slot-zero')!;
+    assert.equal(bZero.slotDetail!.bounds!.perMetric.input_tps!.shareFraction, 0);
+    const zIn = evaluateSlotMetrics(bZero, '5m').find((e) => e.key === 'input_tps')!;
+    assert.equal(zIn.effectiveCeiling, 0);
+    assert.equal(zIn.pctOfLevel, 100);
+    assert.equal(zIn.tone, 'danger');
+
+    // 3. P1-3 + P2-2 + P2-3 + P2-4: Plot x-axis never forces format:'date'; 24h KPI labels average honestly while
+    //    keeping live 5m enforcement state; multi-model merge prefers newer updated_ms over longer stale series.
+    const staleLong = makeLiveSchemaModel({
+      id: 'slot-merge-old',
+      displayName: 'Slot M Old',
+      slotId: 'shared-slot-merge',
+      slotLabel: 'Slot M · Merge',
+      updatedMs: NOW - 30 * MIN,
+      extraSeriesPts: 24,
+      mineIn: 10_000,
+      poolIn: 4_000_000,
+    });
+    const freshShort = makeLiveSchemaModel({
+      id: 'slot-merge-new',
+      displayName: 'Slot M New',
+      slotId: 'shared-slot-merge',
+      slotLabel: 'Slot M · Merge',
+      updatedMs: NOW - MIN,
+      extraSeriesPts: 2,
+      mineIn: 900_000, // 90% of 1M ceiling -> live 5m warning, even when 24h avg is low!
+      poolIn: 4_000_000,
+    });
+    // Lower freshShort's 24h window average so 5m (90% warning) diverges sharply from 24h avg (4% ok).
+    (
+      freshShort.meta.slot_telemetry.windows as Record<string, { user: { tokens_in: number } }>
+    )['w24h']!.user.tokens_in = Math.round(40_000 * 86_400);
+    const mergeSnap = evaluateQuotaRisk({ models: [staleLong, freshShort] }, { nowMs: NOW, window: '24h' });
+    const bMerge = mergeSnap.buckets[0]!;
+    assert.equal(evaluateSlotMetrics(bMerge, '5m').find((e) => e.key === 'input_tps')!.pctOfLevel, 90);
+    const kpi24 = computeSlotScopeKpis(mergeSnap, [bMerge], '24h');
+    assert.equal(kpi24.statusValue, '1 warning', 'live 5m warning is not hidden by 24h average window');
+    assert.equal(kpi24.peakLabel, 'Top vs ceiling (24h avg)');
+    assert.match(kpi24.peakValue, /of ceiling$/);
+
+    for (const metric of ['guardrail', 'pool'] as const) {
+      const spec = buildQuotaPlotSpec(mergeSnap, [bMerge], { metric, dim: 'input_tps' });
+      assert.ok(spec !== null);
+      assert.equal(spec.x?.format, undefined, `${metric} plot uses plot.ts smart compact time ticks`);
+    }
+  });
+});
+
+describe('Generic cap-proximity default & plugin-wirable quota dial (task-6204)', () => {
+  const NOW = 1_800_000_000_000;
+  const MIN = 60_000;
+
+  it('Edge case 1: standard OSS model plugins (no metrics5m, no custom dial wiring) render max used/cap proximity cleanly', () => {
+    // Standard windowed pool with 1,700 / 2,000 used (85% of cap, 15% remaining) + calmer sibling pools + unmetered pool.
+    const snap = evaluateQuotaRisk(
+      {
+        models: [
+          { id: 'claude-opus-4-6', provider: 'anthropic', bucket_id: 'daily', available: true },
+          { id: 'gpt-5', provider: 'openai', bucket_id: 'tier4', available: true },
+          { id: 'gemini-2.5-pro', provider: 'gemini', bucket_id: 'pro', available: true },
+          { id: 'local-llama', provider: 'ollama', bucket_id: 'local', available: true },
+        ],
+        buckets: [
+          {
+            bucket_key: 'anthropic:daily',
+            bucket_id: 'daily',
+            display_name: 'Anthropic Daily',
+            provider: 'anthropic',
+            capacity: 2_000,
+            capacity_unit: 'requests',
+            remaining_fraction: 0.15,
+            remaining_units_est: 300,
+            window: '24h',
+            reset_time_ms: NOW + 3 * 3_600_000,
+            updated_ms: NOW - 30_000,
+          },
+          {
+            bucket_key: 'openai:tier4',
+            bucket_id: 'tier4',
+            display_name: 'OpenAI Tier 4',
+            provider: 'openai',
+            capacity: 10_000,
+            capacity_unit: 'requests',
+            remaining_fraction: 0.68,
+            remaining_units_est: 6_800,
+            window: '24h',
+            reset_time_ms: NOW + 6 * 3_600_000,
+            updated_ms: NOW - 30_000,
+          },
+          {
+            bucket_key: 'gemini:pro',
+            bucket_id: 'pro',
+            display_name: 'Gemini Pro',
+            provider: 'gemini',
+            remaining_fraction: 0.9,
+            window: '1h',
+            reset_time_ms: NOW + 30 * MIN,
+            updated_ms: NOW - 30_000,
+          },
+          {
+            bucket_key: 'ollama:local',
+            bucket_id: 'local',
+            display_name: 'Local Unmetered',
+            provider: 'ollama',
+            no_limit: true,
+            updated_ms: NOW - 30_000,
+          },
+        ],
+        routing: {
+          defaultModel: 'openai:gpt-5',
+          fallbacks: ['anthropic:claude-opus-4-6', 'gemini/gemini-2.5-pro'],
+        },
+      },
+      { nowMs: NOW },
+    );
+
+    assert.equal(snap.pill.dialMode, 'default');
+    assert.equal(snap.pill.dialSource, null);
+    assert.equal(snap.pill.capProximityPct, 85);
+    assert.equal(snap.pill.gaugeFraction, 0.85);
+    assert.equal(snap.pill.health, 'warn');
+    assert.equal(snap.pill.severity, 'warn');
+    assert.equal(snap.pill.tone, 'warn');
+    assert.equal(snap.pill.marker, 'triangle');
+    assert.equal(snap.pill.governingBucket?.bucketKey, 'anthropic:daily');
+    assert.equal(snap.pill.targetPool, 'anthropic:daily');
+    assert.equal(snap.pill.targetUrl, '?view=quota');
+    assert.doesNotMatch(snap.pill.targetUrl, /[?&]focus=/);
+    assert.match(snap.pill.headlineText, /^85% of cap/);
+    assert.match(snap.pill.tooltip, /85% of cap/);
+    assert.match(snap.pill.tooltip, /Anthropic Daily/);
+    assert.match(snap.pill.tooltip, /resets 3h/);
+    assert.match(snap.pill.ariaLabel, /85% of cap.*Anthropic Daily.*resets 3h.*warning/);
+    assert.deepEqual(
+      snap.pill.popoverBuckets.map((b) => [b.bucketKey, b.capProximityPct]),
+      [
+        ['anthropic:daily', 85],
+        ['openai:tier4', 32],
+        ['gemini:pro', 10],
+      ],
+    );
+
+    // Low cap proximity (0% and 35%) stays calm green; 92% -> danger; 100% -> exhausted; unmetered-only -> neutral (never 100%).
+    const evalUsed = (used: number, cap: number) =>
+      evaluateQuotaRisk({
+        models: [{ id: 'm1', provider: 'openai', bucket_id: 'p1', available: true, is_default: true }],
+        buckets: [
+          {
+            bucket_key: 'openai:p1',
+            bucket_id: 'p1',
+            display_name: 'OpenAI Pool',
+            provider: 'openai',
+            capacity: cap,
+            capacity_unit: 'tokens',
+            used_units_est: used,
+            window: '1h',
+            reset_time_ms: NOW + 45 * MIN,
+            updated_ms: NOW - 10_000,
+          },
+        ],
+      }, { nowMs: NOW }).pill;
+
+    const zero = evalUsed(0, 5_000);
+    assert.equal(zero.capProximityPct, 0);
+    assert.equal(zero.gaugeFraction, 0);
+    assert.equal(zero.tone, 'ok');
+    assert.equal(zero.marker, 'none');
+
+    const calm = evalUsed(1_750, 5_000);
+    assert.equal(calm.capProximityPct, 35);
+    assert.equal(calm.gaugeFraction, 0.35);
+    assert.equal(calm.tone, 'ok');
+
+    const crit = evalUsed(4_600, 5_000);
+    assert.equal(crit.capProximityPct, 92);
+    assert.equal(crit.gaugeFraction, 0.92);
+    assert.equal(crit.tone, 'danger');
+    assert.equal(crit.marker, 'dot');
+
+    const exhausted = evalUsed(5_000, 5_000);
+    assert.equal(exhausted.capProximityPct, 100);
+    assert.equal(exhausted.gaugeFraction, 1);
+    assert.equal(exhausted.health, 'exhausted');
+    assert.equal(exhausted.tone, 'danger');
+
+    const overCap = evalUsed(6_000, 5_000);
+    assert.equal(overCap.capProximityPct, 120);
+    assert.equal(overCap.gaugeFraction, 1);
+    assert.match(overCap.headlineText, /^120% of cap/);
+
+    // Expired reset window never reports stale cap-proximity as live usage.
+    const expired = evaluateQuotaRisk({
+      models: [{ id: 'm1', provider: 'openai', bucket_id: 'p1', available: true, is_default: true }],
+      buckets: [
+        {
+          bucket_key: 'openai:p1',
+          bucket_id: 'p1',
+          display_name: 'OpenAI Pool',
+          provider: 'openai',
+          capacity: 2_000,
+          capacity_unit: 'requests',
+          remaining_fraction: 0.1,
+          window: '24h',
+          reset_time_ms: NOW - 10 * MIN,
+          updated_ms: NOW - 20 * MIN,
+        },
+      ],
+    }, { nowMs: NOW }).pill;
+    assert.equal(expired.capProximityPct, null);
+    assert.equal(expired.gaugeFraction, null);
+    assert.equal(expired.health, 'stale');
+
+    const unmeteredOnly = evaluateQuotaRisk({
+      models: [{ id: 'local', provider: 'ollama', bucket_id: 'local', available: true }],
+      buckets: [
+        {
+          bucket_key: 'ollama:local',
+          bucket_id: 'local',
+          display_name: 'Local',
+          provider: 'ollama',
+          no_limit: true,
+          remaining_fraction: 1,
+          updated_ms: NOW,
+        },
+      ],
+    }, { nowMs: NOW }).pill;
+    assert.equal(unmeteredOnly.health, 'unmetered');
+    assert.equal(unmeteredOnly.capProximityPct, null);
+    assert.equal(unmeteredOnly.gaugeFraction, null);
+    assert.equal(unmeteredOnly.tone, 'neutral');
+  });
+
+  it('Edge case 2: plugin-wired max-endpoint-metric dial signal covers 0%, mid, warn, >=100%, blocked, stale & unavailable + route hygiene', () => {
+    const slotBucket = (
+      id: string,
+      name: string,
+      dial: Record<string, unknown>,
+      updatedMs = NOW - 15_000,
+    ) => ({
+      bucket_key: `slot:${id}`,
+      bucket_id: id,
+      display_name: name,
+      provider: 'gateway',
+      sharing_scope: 'shared_pool',
+      window: '5m',
+      updated_ms: updatedMs,
+      meta: {
+        regime: 'shared_guardrail',
+        poolKind: 'slot',
+        staleAfterMs: 900_000,
+        dial: {
+          source: 'slot-max',
+          window: '5m',
+          staleAfterMs: 300_000,
+          warnPct: 75,
+          dangerPct: 90,
+          targetPool: `slot:${id}`,
+          ...dial,
+        },
+      },
+    });
+
+    // Multi-endpoint selection: Slot 3 Input tok/s at 62% beats Slot 1 QPS at 18% and stale Slot 2 Output tok/s at 97%.
+    const mid = evaluateQuotaRisk({
+      buckets: [
+        slotBucket('ep-1', 'Endpoint Slot 1', {
+          value: 0.9,
+          cap: 5.0,
+          label: 'QPS',
+          unit: 'req/s',
+          tsMs: NOW - 20_000,
+          targetRoute: '?view=quota&tab=slots&window=5m&focus=slot:ep-1',
+        }),
+        slotBucket('ep-2', 'Endpoint Slot 2', {
+          value: 19_400,
+          cap: 20_000,
+          label: 'Output tok/s',
+          unit: 'tok/s',
+          tsMs: NOW - 9 * MIN,
+          targetRoute: '?view=quota&tab=slots&window=5m&focus=slot:ep-2',
+        }),
+        slotBucket('ep-3', 'Endpoint Slot 3', {
+          value: 49_600,
+          cap: 80_000,
+          label: 'Input tok/s',
+          unit: 'tok/s',
+          tsMs: NOW - 15_000,
+          targetRoute: '?view=quota&tab=slots&window=5m&focus=slot:ep-3',
+        }),
+        // Even a 95% unrelated standard bucket does not hijack the selected plugin dial.
+        {
+          bucket_key: 'anthropic:daily',
+          bucket_id: 'daily',
+          display_name: 'Anthropic Daily',
+          provider: 'anthropic',
+          capacity: 1_000,
+          capacity_unit: 'requests',
+          remaining_fraction: 0.05,
+          window: '24h',
+          reset_time_ms: NOW + 3_600_000,
+          updated_ms: NOW - 10_000,
+        },
+      ],
+      routing: { quotaDial: 'slot-max' },
+    }, { nowMs: NOW }).pill;
+
+    assert.equal(mid.dialMode, 'plugin');
+    assert.equal(mid.dialSource, 'slot-max');
+    assert.equal(mid.capProximityPct, 62);
+    assert.equal(mid.gaugeFraction, 0.62);
+    assert.equal(mid.tone, 'ok');
+    assert.equal(mid.severity, 'ok');
+    assert.equal(mid.hasStale, true);
+    assert.equal(mid.governingBucket?.bucketKey, 'slot:ep-3');
+    assert.equal(mid.metricLabel, 'Input tok/s');
+    assert.equal(mid.windowLabel, '5m');
+    assert.equal(mid.targetPool, 'slot:ep-3');
+    assert.equal(mid.targetUrl, '?view=quota&tab=slots&window=5m');
+    assert.doesNotMatch(mid.targetUrl, /[?&]focus=/);
+    assert.match(mid.tooltip, /62% of cap \(49\.6k \/ 80k tok\/s\) · Endpoint Slot 3 · Input tok\/s \(5m\)/);
+    assert.match(mid.ariaLabel, /62% of cap.*Endpoint Slot 3 · Input tok\/s \(5m\), healthy/);
+
+    // 0% idle, 78% warn, 125% burst (>=100% clamped arc), blocked 0-cap, custom thresholds, all-stale, unavailable & bad route.
+    const idle = evaluateQuotaRisk({
+      buckets: [slotBucket('ep-1', 'Endpoint Slot 1', { value: 0, cap: 50_000, label: 'Uncached input tok/s', unit: 'tok/s', tsMs: NOW - 10_000 })],
+      routing: { quotaDial: 'slot-max' },
+    }, { nowMs: NOW }).pill;
+    assert.equal(idle.capProximityPct, 0);
+    assert.equal(idle.gaugeFraction, 0);
+    assert.equal(idle.tone, 'ok');
+
+    const warn = evaluateQuotaRisk({
+      buckets: [slotBucket('ep-1', 'Endpoint Slot 1', { value: 78_000, cap: 100_000, label: 'Uncached input tok/s', unit: 'tok/s', tsMs: NOW - 10_000 })],
+      routing: { quotaDial: 'slot-max' },
+    }, { nowMs: NOW }).pill;
+    assert.equal(warn.capProximityPct, 78);
+    assert.equal(warn.tone, 'warn');
+    assert.equal(warn.marker, 'triangle');
+
+    const burst = evaluateQuotaRisk({
+      buckets: [slotBucket('ep-4', 'Endpoint Slot 4', { value: 25_000, cap: 20_000, label: 'Output tok/s', unit: 'tok/s', tsMs: NOW - 10_000 })],
+      routing: { quotaDial: 'slot-max' },
+    }, { nowMs: NOW }).pill;
+    assert.equal(burst.capProximityPct, 125);
+    assert.equal(burst.gaugeFraction, 1);
+    assert.equal(burst.tone, 'danger');
+    assert.equal(burst.marker, 'dot');
+    assert.match(burst.headlineText, /^125% of cap/);
+
+    // Custom plugin thresholds (warnPct: 60, dangerPct: 80) + unsafe route sanitization.
+    const customThresh = evaluateQuotaRisk({
+      buckets: [
+        slotBucket('ep-1', 'Endpoint Slot 1', {
+          ratio: 0.65,
+          label: 'QPS',
+          warnPct: 60,
+          dangerPct: 80,
+          tsMs: NOW - 10_000,
+          targetRoute: 'javascript:alert(1)',
+        }),
+      ],
+      routing: { quotaDial: 'slot-max' },
+    }, { nowMs: NOW }).pill;
+    assert.equal(customThresh.tone, 'warn');
+    assert.equal(customThresh.targetUrl, '?view=quota');
+    assert.doesNotMatch(customThresh.targetUrl, /[?&]focus=/);
+
+    const blocked = evaluateQuotaRisk({
+      buckets: [slotBucket('ep-1', 'Endpoint Slot 1', { value: 0, cap: 0, label: 'QPS', unit: 'req/s', tsMs: NOW - 10_000 })],
+      routing: { quotaDial: 'slot-max' },
+    }, { nowMs: NOW }).pill;
+    assert.equal(blocked.health, 'blocked');
+    assert.equal(blocked.tone, 'danger');
+    assert.equal(blocked.marker, 'blocked');
+    assert.equal(blocked.gaugeFraction, 1);
+
+    const allStale = evaluateQuotaRisk({
+      buckets: [slotBucket('ep-1', 'Endpoint Slot 1', { value: 70_000, cap: 80_000, label: 'Input tok/s', unit: 'tok/s', tsMs: NOW - 8 * MIN })],
+      routing: { quotaDial: 'slot-max' },
+    }, { nowMs: NOW }).pill;
+    assert.equal(allStale.health, 'stale');
+    assert.equal(allStale.severity, 'stale');
+    assert.equal(allStale.tone, 'neutral');
+    assert.equal(allStale.marker, 'ring');
+    assert.equal(allStale.capProximityPct, null);
+    assert.equal(allStale.gaugeFraction, null);
+    assert.equal(allStale.headlineText, '\u2014');
+
+    const unavailable = evaluateQuotaRisk({
+      buckets: [slotBucket('ep-1', 'Endpoint Slot 1', { value: null, cap: null, ratio: null, label: null, tsMs: null })],
+      routing: { quotaDial: 'slot-max' },
+    }, { nowMs: NOW }).pill;
+    assert.equal(unavailable.health, 'ok');
+    assert.equal(unavailable.tone, 'neutral');
+    assert.equal(unavailable.marker, 'none');
+    assert.equal(unavailable.capProximityPct, null);
+    assert.equal(unavailable.gaugeFraction, null);
+    assert.equal(unavailable.headlineText, '\u2014');
+    assert.match(unavailable.subheadlineText, /No usage reported/);
+
+    const missingSource = evaluateQuotaRisk({
+      buckets: [
+        {
+          bucket_key: 'openai:p1',
+          bucket_id: 'p1',
+          display_name: 'OpenAI Pool',
+          provider: 'openai',
+          capacity: 1_000,
+          remaining_fraction: 0.1,
+          window: '24h',
+          reset_time_ms: NOW + 3_600_000,
+          updated_ms: NOW,
+        },
+      ],
+      routing: { quotaDial: 'unregistered-plugin' },
+    }, { nowMs: NOW }).pill;
+    assert.equal(missingSource.dialMode, 'plugin');
+    assert.equal(missingSource.dialSource, 'unregistered-plugin');
+    assert.equal(missingSource.capProximityPct, null);
+    assert.equal(missingSource.gaugeFraction, null);
+    assert.equal(missingSource.tone, 'neutral');
+  });
+
+  it('Edge case 3: multi-plugin coexistence obeys 3-tier precedence (explicit quotaDial -> defaultModel plugin dial -> default cap proximity)', () => {
+    const baseInput = {
+      models: [
+        { id: 'slot-3-high', provider: 'gateway', bucket_id: 'general', available: true, meta: { slot_id: 'ep-3', in_config: true } },
+        { id: 'gateway-standard', provider: 'gateway', bucket_id: 'general', available: true, meta: { in_config: true } },
+        { id: 'beta-coder', provider: 'beta', bucket_id: 'credits', available: true, meta: { in_config: true } },
+        { id: 'claude-opus-4-6', provider: 'anthropic', bucket_id: 'daily', available: true, meta: { in_config: true } },
+      ],
+      buckets: [
+        {
+          bucket_key: 'slot:ep-3',
+          bucket_id: 'ep-3',
+          display_name: 'Shared Slot 3',
+          provider: 'gateway',
+          sharing_scope: 'shared_pool',
+          window: '5m',
+          updated_ms: NOW - 10_000,
+          meta: {
+            regime: 'shared_guardrail',
+            poolKind: 'slot',
+            dial: {
+              source: 'slot-max',
+              value: 44_000,
+              cap: 100_000,
+              label: 'Input tok/s',
+              unit: 'tok/s',
+              window: '5m',
+              tsMs: NOW - 10_000,
+              staleAfterMs: 300_000,
+              targetRoute: '?view=quota&tab=slots&window=5m&focus=slot:ep-3',
+            },
+          },
+        },
+        {
+          bucket_key: 'gateway:general',
+          bucket_id: 'general',
+          display_name: 'Gateway Daily',
+          provider: 'gateway',
+          capacity: 5_000,
+          capacity_unit: 'requests',
+          remaining_fraction: 0.7,
+          window: '24h',
+          reset_time_ms: NOW + 3_600_000,
+          updated_ms: NOW - 10_000,
+        },
+        {
+          bucket_key: 'beta:credits',
+          bucket_id: 'credits',
+          display_name: 'Beta Credits',
+          provider: 'beta',
+          capacity: 500,
+          capacity_unit: 'credits',
+          remaining_fraction: 0.4,
+          window: '24h',
+          reset_time_ms: NOW + 3_600_000,
+          updated_ms: NOW - 10_000,
+          meta: {
+            dial: {
+              source: 'beta',
+              value: 260,
+              cap: 500,
+              label: 'Credit burn',
+              unit: 'credits',
+              window: '24h',
+              tsMs: NOW - 10_000,
+            },
+          },
+        },
+        {
+          bucket_key: 'anthropic:daily',
+          bucket_id: 'daily',
+          display_name: 'Anthropic Daily',
+          provider: 'anthropic',
+          capacity: 2_000,
+          capacity_unit: 'requests',
+          remaining_fraction: 0.12,
+          window: '24h',
+          reset_time_ms: NOW + 3_600_000,
+          updated_ms: NOW - 10_000,
+        },
+      ],
+    };
+
+    // Tier 2a: defaultModel on slot-3-high auto-selects 'slot-max' (44% Input tok/s).
+    const autoSlot = evaluateQuotaRisk({ ...baseInput, routing: { defaultModel: 'slot-3-high' } }, { nowMs: NOW }).pill;
+    assert.equal(autoSlot.dialMode, 'plugin');
+    assert.equal(autoSlot.dialSource, 'slot-max');
+    assert.equal(autoSlot.capProximityPct, 44);
+
+    // Tier 2b: defaultModel on beta-coder auto-selects 'beta' (52% Credit burn).
+    const autoBeta = evaluateQuotaRisk({ ...baseInput, routing: { defaultModel: 'beta-coder' } }, { nowMs: NOW }).pill;
+    assert.equal(autoBeta.dialMode, 'plugin');
+    assert.equal(autoBeta.dialSource, 'beta');
+    assert.equal(autoBeta.capProximityPct, 52);
+
+    // Tier 3a: defaultModel on claude-opus-4-6 (no custom dial) falls through to default max cap proximity (88% Anthropic Daily).
+    const defaultAnthropic = evaluateQuotaRisk({ ...baseInput, routing: { defaultModel: 'claude-opus-4-6' } }, { nowMs: NOW }).pill;
+    assert.equal(defaultAnthropic.dialMode, 'default');
+    assert.equal(defaultAnthropic.dialSource, null);
+    assert.equal(defaultAnthropic.capProximityPct, 88);
+    assert.equal(defaultAnthropic.governingBucket?.bucketKey, 'anthropic:daily');
+
+    // Tier 3b: defaultModel on gateway-standard (own bucket has dial=null, sibling slot has 'slot-max') does NOT get hijacked by slot-max.
+    const defaultGatewayStd = evaluateQuotaRisk({ ...baseInput, routing: { defaultModel: 'gateway-standard' } }, { nowMs: NOW }).pill;
+    assert.equal(defaultGatewayStd.dialMode, 'default');
+    assert.equal(defaultGatewayStd.capProximityPct, 88);
+
+    // Tier 1a: explicit quotaDial='slot-max' wins even when defaultModel is claude-opus-4-6.
+    const explicitSlot = evaluateQuotaRisk({
+      ...baseInput,
+      routing: { defaultModel: 'claude-opus-4-6', quotaDial: 'slot-max' },
+    }, { nowMs: NOW }).pill;
+    assert.equal(explicitSlot.dialMode, 'plugin');
+    assert.equal(explicitSlot.dialSource, 'slot-max');
+    assert.equal(explicitSlot.capProximityPct, 44);
+
+    // Tier 1b: explicit quotaDial='default' forces generic max cap proximity (88%) even when defaultModel is slot-3-high.
+    const explicitDefault = evaluateQuotaRisk({
+      ...baseInput,
+      routing: { defaultModel: 'slot-3-high', quotaDial: 'default' },
+    }, { nowMs: NOW }).pill;
+    assert.equal(explicitDefault.dialMode, 'default');
+    assert.equal(explicitDefault.dialSource, null);
+    assert.equal(explicitDefault.capProximityPct, 88);
+    assert.equal(explicitDefault.governingBucket?.bucketKey, 'anthropic:daily');
+
+    // Tier 1c: explicit quotaDial='anthropic' scopes cap proximity to the anthropic provider.
+    const explicitProv = evaluateQuotaRisk({
+      ...baseInput,
+      routing: { defaultModel: 'slot-3-high', quotaDial: 'anthropic' },
+    }, { nowMs: NOW }).pill;
+    assert.equal(explicitProv.dialMode, 'default');
+    assert.equal(explicitProv.dialSource, 'anthropic');
+    assert.equal(explicitProv.capProximityPct, 88);
+  });
+
+  it('R1 regressions: compareBucketsByRisk null-ETA/remaining secondary sort, one-sided warnPct, strict quotaDial=default & is_default auto-wiring', () => {
+    // (a) Null-ETA buckets sort by remainingPct ascending (0.4 before 0.9), not input order (no Infinity - Infinity NaN).
+    const remSorted = evaluateQuotaRisk(
+      {
+        buckets: [
+          { bucket_key: 'p:high', bucket_id: 'high', display_name: 'High', provider: 'p', remaining_fraction: 0.9, updated_ms: NOW - 5_000 },
+          { bucket_key: 'p:low', bucket_id: 'low', display_name: 'Low', provider: 'p', remaining_fraction: 0.4, updated_ms: NOW - 5_000 },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.deepEqual(remSorted.buckets.map((b) => b.bucketKey), ['p:low', 'p:high']);
+
+    // (b) Both etaHrs === null and remainingPct === null (unmetered & rate_ceiling) still sort by secondary displayName / 5m usage.
+    const unmeteredSorted = evaluateQuotaRisk(
+      {
+        buckets: [
+          { bucket_key: 'p:z', bucket_id: 'z', display_name: 'Zeta', provider: 'p', no_limit: true, updated_ms: NOW - 5_000 },
+          { bucket_key: 'p:a', bucket_id: 'a', display_name: 'Alpha', provider: 'p', no_limit: true, updated_ms: NOW - 5_000 },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.deepEqual(unmeteredSorted.buckets.map((b) => b.bucketKey), ['p:a', 'p:z']);
+
+    // (c) One-sided warnPct > 90 never yields warnPct > dangerPct; is_default: true auto-wires plugin dial even without routing.defaultModel.
+    const oneSided = evaluateQuotaRisk(
+      {
+        models: [{ id: 'ep-1-m', provider: 'gateway', bucket_id: 'ep-1', available: true, is_default: true }],
+        buckets: [
+          {
+            bucket_key: 'gateway:ep-1',
+            bucket_id: 'ep-1',
+            display_name: 'Gateway 1',
+            provider: 'gateway',
+            updated_ms: NOW - 5_000,
+            meta: { dial: { source: 'gw-dial', ratio: 0.92, warnPct: 95, tsMs: NOW - 5_000 } },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(oneSided.pill.dialMode, 'plugin');
+    assert.equal(oneSided.pill.dialSource, 'gw-dial');
+    assert.equal(oneSided.pill.severity, 'ok');
+    assert.equal(oneSided.buckets[0]?.dial?.warnPct, 95);
+    assert.equal(oneSided.buckets[0]?.dial?.dangerPct, 95);
+
+    // (d) quotaDial='default' ignores dial-only buckets that have no generic capacity/remaining/rate signal (even at 99% dial ratio),
+    // and never leaks a fresh meta.dial from an expired windowed_pool.
+    const forcedDefaultNoLeak = evaluateQuotaRisk(
+      {
+        models: [
+          { id: 'dial-only', provider: 'gateway', bucket_id: 'd1', available: true, is_default: true },
+          { id: 'oss-m', provider: 'openai', bucket_id: 't1', available: true, meta: { in_config: true } },
+        ],
+        buckets: [
+          {
+            bucket_key: 'gateway:d1',
+            bucket_id: 'd1',
+            display_name: 'Dial Only',
+            provider: 'gateway',
+            capacity: 100,
+            updated_ms: NOW - 5_000,
+            meta: { dial: { source: 'gw-dial', ratio: 0.99, tsMs: NOW - 5_000 } },
+          },
+          {
+            bucket_key: 'openai:expired',
+            bucket_id: 'expired',
+            display_name: 'Expired',
+            provider: 'openai',
+            capacity: 100,
+            remaining_fraction: 0.05,
+            reset_time_ms: NOW - 60_000,
+            updated_ms: NOW - 120_000,
+            meta: { dial: { source: 'gw-dial', ratio: 0.95, tsMs: NOW - 5_000 } },
+          },
+          {
+            bucket_key: 'openai:t1',
+            bucket_id: 't1',
+            display_name: 'OpenAI T1',
+            provider: 'openai',
+            capacity: 1000,
+            used_units_est: 250,
+            updated_ms: NOW - 5_000,
+          },
+        ],
+        routing: { defaultModel: 'dial-only', quotaDial: 'default' },
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(forcedDefaultNoLeak.pill.dialMode, 'default');
+    assert.equal(forcedDefaultNoLeak.pill.capProximityPct, 25);
+    assert.equal(forcedDefaultNoLeak.pill.governingBucket?.bucketKey, 'openai:t1');
+  });
+});
+
+describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', () => {
+  const NOW = 1_776_000_000_000;
+  const MIN = 60_000;
+
+  it('Item 1: topbar pill & overview navigation never auto-open slide-over drawer via focus param', () => {
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:live-1',
+            bucket_id: 'live-1',
+            display_name: 'Live Slot 1',
+            provider: 'router',
+            updated_ms: NOW - 30_000,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [
+                { id: 'input_tps', label: 'Input tok/s', usage: 10_000, level: 25_000, unit: 'tok/s', tsMs: NOW - 60_000 },
+              ],
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(snap.pill.targetUrl, '?view=quota');
+    assert.doesNotMatch(snap.pill.targetUrl, /[?&]focus=/);
+    // Explicit focus only appears when caller passes pool directly.
+    assert.equal(formatQuotaRoute({ scope: 'all', window: '24h' }), '?view=quota');
+    assert.equal(formatQuotaRoute({ scope: 'all', window: '24h', pool: 'slot:live-1' }), '?view=quota&focus=slot%3Alive-1');
+  });
+
+  it('Item 2: live aligned-5m bin stays fresh while collector is healthy, but expires strictly when collector stalls', () => {
+    // Healthy collector refreshed 45s ago; remote aligned 5m bin ended 6.5m ago -> still fresh.
+    const liveRollover = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:rollover-live',
+            bucket_id: 'rollover-live',
+            display_name: 'Rollover Live Slot',
+            provider: 'router',
+            updated_ms: NOW - 45_000,
+            stale_after_ms: 15 * MIN,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [
+                { id: 'input_tps', label: 'Input tok/s', usage: 12_500, level: 25_000, unit: 'tok/s', tsMs: NOW - 6.5 * MIN },
+              ],
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    const liveB = liveRollover.buckets[0]!;
+    assert.equal(liveB.metrics5m[0]?.isFresh5m, true);
+    assert.equal(liveB.metrics5m[0]?.state, 'ok');
+    assert.equal(liveB.maxUsage5mPct, 50);
+
+    // Same 6.5m-old bin, but collector itself has NOT refreshed in 6.5m -> strictly stale.
+    const stalledCollector = evaluateQuotaRisk(
+      {
+        buckets: [
+          {
+            bucket_key: 'slot:rollover-stalled',
+            bucket_id: 'rollover-stalled',
+            display_name: 'Rollover Stalled Slot',
+            provider: 'router',
+            updated_ms: NOW - 6.5 * MIN,
+            stale_after_ms: 15 * MIN,
+            meta: {
+              poolKind: 'slot',
+              metrics5m: [
+                { id: 'input_tps', label: 'Input tok/s', usage: 12_500, level: 25_000, unit: 'tok/s', tsMs: NOW - 6.5 * MIN },
+              ],
+            },
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    const stalledB = stalledCollector.buckets[0]!;
+    assert.equal(stalledB.metrics5m[0]?.isFresh5m, false);
+    assert.equal(stalledB.metrics5m[0]?.state, 'stale');
+    assert.equal(stalledB.maxUsage5mPct, null);
+  });
+
+  it('Items 4 & 6: Quota page view and shared imp-drawer enforce vertical scrolling and non-shrinking flex children', () => {
+    const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
+    const quotaCss = readFileSync(join(repoRoot, 'plugins/models/ui/quota.css'), 'utf8');
+    const drawerCss = readFileSync(join(repoRoot, 'ui/components/drawer.css'), 'utf8');
+    assert.match(
+      quotaCss,
+      /@scope\s*\(imp-models-quota-view\)[^{]*\{\s*:scope\s*\{[^}]*block-size:\s*100%;[^}]*min-block-size:\s*0;[^}]*overflow-x:\s*hidden;[^}]*overflow-y:\s*auto;[^}]*touch-action:\s*pan-y;/s,
+    );
+    assert.match(quotaCss, /:scope\s*>\s*:not\(imp-models-quota-drawer\)\s*\{\s*flex-shrink:\s*0;\s*\}/s);
+    assert.match(drawerCss, /overflow-y:\s*auto;[^}]*touch-action:\s*pan-y;/s);
+    assert.match(drawerCss, /:scope\s*>\s*:not\(\.imp-drawer-edge\)\s*\{\s*flex-shrink:\s*0;\s*\}/s);
+  });
+});

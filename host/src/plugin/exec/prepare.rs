@@ -126,6 +126,127 @@ pub(super) fn validate_exec_specs(specs: &[PluginSpec], tables_only: bool) -> Re
     Ok(())
 }
 
+/// Deep-merges `overlay` onto `base` (recursive JSON object merge; scalars and arrays replace).
+pub(crate) fn merge_config_overlay(base: &mut Value, overlay: Value) {
+    match (base, overlay) {
+        (Value::Object(dst), Value::Object(src)) => {
+            for (k, v) in src {
+                match dst.get_mut(&k) {
+                    Some(slot) => merge_config_overlay(slot, v),
+                    None => {
+                        dst.insert(k, v);
+                    }
+                }
+            }
+        }
+        (dst, src) => *dst = src,
+    }
+}
+
+fn is_dynamic_json_schema(val: &Value) -> bool {
+    val.as_object().is_some_and(|obj| {
+        obj.contains_key("properties")
+            || obj.contains_key("x-section")
+            || obj.contains_key("x-sections")
+            || obj.contains_key("additionalProperties")
+            || obj.get("type").and_then(Value::as_str) == Some("object")
+    })
+}
+
+pub(crate) fn merge_json_schema_properties(manifest: &mut Value, dynamic: &Value) {
+    let (Some(man_obj), Some(dyn_props)) = (
+        manifest.as_object_mut(),
+        dynamic.get("properties").and_then(Value::as_object),
+    ) else {
+        return;
+    };
+    let entry = man_obj
+        .entry("properties")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if let Some(man_props) = entry.as_object_mut() {
+        for (k, v) in dyn_props {
+            man_props.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+}
+
+/// Merges a dynamic `HelloReply.config_schema` into `spec` without clobbering manifest-declared
+/// JSON Schema properties or polluting group-declared manifests with legacy `{ section, fields }`
+/// descriptors (manifest wins on property collisions).
+pub fn merge_dynamic_config_schema(spec: &mut PluginSpec, dynamic: &Value) {
+    if let Some(ref mut man_schema) = spec.config_schema {
+        merge_json_schema_properties(man_schema, dynamic);
+        return;
+    }
+    let has_group_schema = spec.groups.iter().any(|g| g.config_schema.is_some());
+    if !has_group_schema {
+        spec.config_schema = Some(dynamic.clone());
+        return;
+    }
+    // Group-level schemas exist: ignore legacy `{ section, fields }` replies, and merge JSON Schema
+    // properties into the matching group schema (or attach as top-level `spec.config_schema` when
+    // targeting a distinct section).
+    if !is_dynamic_json_schema(dynamic) {
+        return;
+    }
+    let dyn_sec = dynamic
+        .get("x-section")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    for g in &mut spec.groups {
+        let default_gsec = format!("plugins.{}", g.name);
+        if let Some(ref mut gs) = g.config_schema {
+            let gsec = gs
+                .get("x-section")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&default_gsec);
+            let target_matches = match dyn_sec {
+                Some(ds) => ds == gsec,
+                None => g.name == spec.name,
+            };
+            if target_matches {
+                merge_json_schema_properties(gs, dynamic);
+                return;
+            }
+        }
+    }
+    spec.config_schema = Some(dynamic.clone());
+}
+
+fn load_config_root_with_overlay(
+    base_path: Option<&Path>,
+    overlay_path: Option<&Path>,
+) -> (Option<serde_json::Map<String, Value>>, Option<String>) {
+    let base_existing = base_path.filter(|p| p.exists());
+    let overlay_existing = overlay_path.filter(|p| p.exists() && base_existing != Some(*p));
+    if base_existing.is_none() && overlay_existing.is_none() {
+        return (None, None);
+    }
+    let mut merged = Value::Object(serde_json::Map::new());
+    for p in [base_existing, overlay_existing].into_iter().flatten() {
+        match crate::config::load_config_json(p) {
+            Ok(v) => {
+                if v.is_object() {
+                    merge_config_overlay(&mut merged, v);
+                } else {
+                    return (
+                        None,
+                        Some(format!(
+                            "config file {} must contain a top-level table",
+                            p.display()
+                        )),
+                    );
+                }
+            }
+            Err(e) => return (None, Some(e)),
+        }
+    }
+    (merged.as_object().cloned(), None)
+}
+
 /// Like [`apply_host_and_config`], additionally overlaying trusted programmatic per-group
 /// `group_overrides` (never populated from untrusted turn state).
 pub fn apply_host_config_and_groups(
@@ -134,15 +255,20 @@ pub fn apply_host_config_and_groups(
     plugin_configs: &std::collections::BTreeMap<String, Value>,
     group_overrides: &std::collections::BTreeMap<String, rpc::GroupConfigEntry>,
 ) {
-    let loaded_cfg = host
-        .config_path
-        .as_deref()
-        .filter(|p| p.exists())
-        .map(crate::config::load_config_json);
-    let file_err = loaded_cfg.as_ref().and_then(|r| r.as_ref().err().cloned());
-    let file_root: Option<serde_json::Map<String, Value>> = loaded_cfg
-        .and_then(Result::ok)
-        .and_then(|v| v.as_object().cloned());
+    apply_host_config_and_groups_with_overlay(specs, host, None, plugin_configs, group_overrides);
+}
+
+/// Like [`apply_host_config_and_groups`], optionally overlaying a user `config.toml` (`overlay_cfg`)
+/// on top of a bundle-default `host.config_path` before applying `plugin_configs` and `group_overrides`.
+pub fn apply_host_config_and_groups_with_overlay(
+    specs: &mut [PluginSpec],
+    host: &rpc::HostContext,
+    overlay_cfg: Option<&Path>,
+    plugin_configs: &std::collections::BTreeMap<String, Value>,
+    group_overrides: &std::collections::BTreeMap<String, rpc::GroupConfigEntry>,
+) {
+    let (file_root, file_err) =
+        load_config_root_with_overlay(host.config_path.as_deref(), overlay_cfg);
     let store_alias = host
         .store_target
         .as_deref()
@@ -281,8 +407,8 @@ fn apply_register_with_models(
         if has_background_source {
             spec.has_background_source = true;
         }
-        if config_schema.is_some() {
-            spec.config_schema = config_schema;
+        if let Some(ref dyn_schema) = config_schema {
+            merge_dynamic_config_schema(spec, dyn_schema);
         }
         spec.widgets.extend(widgets);
         for cmd in commands {

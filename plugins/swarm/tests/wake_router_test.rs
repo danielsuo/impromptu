@@ -99,11 +99,8 @@ fn bind_channel_lead(st: &Store, lead_actor: &str, channel: &str) {
 }
 
 fn delivered_targets(evs: &[StoreEvent]) -> Vec<String> {
-    let mut out: Vec<String> = evs
-        .iter()
-        .filter(|e| e.kind == EVENT_WAKE_DELIVER)
-        .map(|e| e.target.clone())
-        .collect();
+    let mut out: Vec<String> =
+        evs.iter().filter(|e| e.kind == EVENT_WAKE_DELIVER).map(|e| e.target.clone()).collect();
     out.sort();
     out
 }
@@ -189,7 +186,13 @@ async fn prose_role_lead_in_routine_task_thread_reply_emits_preview_without_waki
     let w1 = agent("w1");
 
     // (a) Direct task node as thread root.
-    put_node(&st, &agent("lead"), "t-direct", &["task", "status:in_progress"], json!({"title": "A"}));
+    put_node(
+        &st,
+        &agent("lead"),
+        "t-direct",
+        &["task", "status:in_progress"],
+        json!({"title": "A"}),
+    );
     // (b) S0.1 `task_create` creating its own root thread message.
     let created = task_create(
         &st,
@@ -203,7 +206,13 @@ async fn prose_role_lead_in_routine_task_thread_reply_emits_preview_without_waki
     .unwrap();
     let created_tid = created.thread_id.clone().expect("task_create returns thread_id");
     // (c) S0.1 `task_create` attached to an existing thread root.
-    put_node(&st, &agent("lead"), "th-attached", &["message", "channel:ui"], json!({"text": "root"}));
+    put_node(
+        &st,
+        &agent("lead"),
+        "th-attached",
+        &["message", "channel:ui"],
+        json!({"text": "root"}),
+    );
     task_create(
         &st,
         &agent("lead"),
@@ -216,7 +225,13 @@ async fn prose_role_lead_in_routine_task_thread_reply_emits_preview_without_waki
     )
     .unwrap();
     // (d) Edgeless task node referencing `body.thread_id`.
-    put_node(&st, &agent("lead"), "th-edgeless", &["message", "channel:ui"], json!({"text": "root"}));
+    put_node(
+        &st,
+        &agent("lead"),
+        "th-edgeless",
+        &["message", "channel:ui"],
+        json!({"text": "root"}),
+    );
     put_node(
         &st,
         &agent("lead"),
@@ -253,10 +268,7 @@ async fn prose_role_lead_in_routine_task_thread_reply_emits_preview_without_waki
             "r-edgeless",
             json!({"text": "FYI @role:lead progress note", "thread_id": "th-edgeless", "channel": "ui"}),
         ),
-        (
-            "r-conv-node",
-            json!({"body": "FYI @role:lead linked note", "node_id": "t-direct"}),
-        ),
+        ("r-conv-node", json!({"body": "FYI @role:lead linked note", "node_id": "t-direct"})),
         (
             "r-code-markers",
             json!({
@@ -278,10 +290,7 @@ async fn prose_role_lead_in_routine_task_thread_reply_emits_preview_without_waki
         put_node(&st, &w1, id, &["message"], body);
         flush_cron(&st).await;
         let evs = st.events_since(before, None).unwrap();
-        assert!(
-            delivered_targets(&evs).is_empty(),
-            "case {id} must NOT wake leads, got {evs:?}"
-        );
+        assert!(delivered_targets(&evs).is_empty(), "case {id} must NOT wake leads, got {evs:?}");
         assert!(
             !evs.iter().any(|e| e.kind == EVENT_WAKE_DISPATCH),
             "case {id} must NOT emit wake.dispatch"
@@ -295,7 +304,11 @@ async fn prose_role_lead_in_routine_task_thread_reply_emits_preview_without_waki
             "case {id} preview must not match lead's StoreWatcher: {watched:?}"
         );
         let (previews_seen, _) = watch_since(&st, &agent("lead"), &preview_watch, before).unwrap();
-        assert_eq!(previews_seen.len(), 1, "case {id} preview should be readable via preview target");
+        assert_eq!(
+            previews_seen.len(),
+            1,
+            "case {id} preview should be readable via preview target"
+        );
     }
 
     // Real `reply_in_store` on a task thread also stays preview-only.
@@ -319,7 +332,11 @@ async fn prose_role_lead_in_routine_task_thread_reply_emits_preview_without_waki
         ("root-1", &w1, json!({"text": "Hey @role:lead new question", "channel": "ui"})),
         ("root-self-tid", &w1, json!({"text": "Hey @role:lead", "thread_id": "root-self-tid"})),
         ("chat-reply", &w1, json!({"text": "Hey @role:lead thoughts?", "thread_id": "th-chat"})),
-        ("human-reply", &human("alice"), json!({"text": "@role:lead status?", "thread_id": "t-direct"})),
+        (
+            "human-reply",
+            &human("alice"),
+            json!({"text": "@role:lead status?", "thread_id": "t-direct"}),
+        ),
     ] {
         let before = st.head_seq().unwrap();
         put_node(&st, caller, id, &["message"], body);
@@ -340,7 +357,13 @@ async fn escalated_and_explicit_role_lead_wakes_all_lead_actors_and_merges_clean
     register_human(&st, "alice", &[], None);
     let w1 = agent("w1");
 
-    put_node(&st, &agent("lead-a"), "t-1", &["task", "status:in_progress", "channel:core"], json!({}));
+    put_node(
+        &st,
+        &agent("lead-a"),
+        "t-1",
+        &["task", "status:in_progress", "channel:core"],
+        json!({}),
+    );
     let all_leads = vec!["agent:lead-a".to_string(), "agent:lead-b".to_string()];
 
     let wake_cases = [
@@ -359,9 +382,18 @@ async fn escalated_and_explicit_role_lead_wakes_all_lead_actors_and_merges_clean
         ("p-signoff", json!({"text": "@role:lead ready for sign-off.", "thread_id": "t-1"})),
         ("p-scope", json!({"text": "@role:lead requesting scope change", "thread_id": "t-1"})),
         ("p-scope-nl", json!({"text": "@role:lead requesting scope\nchange", "thread_id": "t-1"})),
-        ("nd-bool", json!({"text": "@role:lead pick one", "thread_id": "t-1", "needs_decision": true})),
-        ("nd-obj", json!({"text": "@role:lead pick one", "thread_id": "t-1", "needs_decision": {"from": null}})),
-        ("notify", json!({"text": "routine @role:lead", "thread_id": "t-1", "notify": ["role:lead"]})),
+        (
+            "nd-bool",
+            json!({"text": "@role:lead pick one", "thread_id": "t-1", "needs_decision": true}),
+        ),
+        (
+            "nd-obj",
+            json!({"text": "@role:lead pick one", "thread_id": "t-1", "needs_decision": {"from": null}}),
+        ),
+        (
+            "notify",
+            json!({"text": "routine @role:lead", "thread_id": "t-1", "notify": ["role:lead"]}),
+        ),
         (
             "agents-notify",
             json!({"text": "routine", "thread_id": "t-1", "agents_to_notify": ["@role:lead"]}),
@@ -386,10 +418,7 @@ async fn escalated_and_explicit_role_lead_wakes_all_lead_actors_and_merges_clean
         json!({"text": "@role:lead FYI", "thread_id": "t-1", "needs_decision": {"from": "alice"}}),
     );
     let evs = st.events_since(before, None).unwrap();
-    assert_eq!(
-        delivered_targets(&evs),
-        vec!["agent:lead-a", "agent:lead-b", "human:alice"]
-    );
+    assert_eq!(delivered_targets(&evs), vec!["agent:lead-a", "agent:lead-b", "human:alice"]);
 
     // Mixed direct mention + routine prose `@role:lead`: `lead-a` wakes, `lead-b` gets preview only.
     let before = st.head_seq().unwrap();
@@ -408,8 +437,18 @@ async fn escalated_and_explicit_role_lead_wakes_all_lead_actors_and_merges_clean
     // - `lead-a` (`mentions_only` + subscribed) drops subscription wake, keeps `wake.preview`.
     // - `lead-b` (`hybrid` + subscribed) keeps subscription wake instead of downgrading to preview.
     register_agent(&st, "lead-b", &["lead"], Some(json!({"wake_mode": "hybrid"})));
-    channel_subscribe(&st, &agent("lead-a"), ChannelSubReq { thread_id: Some("t-1".into()), ..Default::default() }).unwrap();
-    channel_subscribe(&st, &agent("lead-b"), ChannelSubReq { thread_id: Some("t-1".into()), ..Default::default() }).unwrap();
+    channel_subscribe(
+        &st,
+        &agent("lead-a"),
+        ChannelSubReq { thread_id: Some("t-1".into()), ..Default::default() },
+    )
+    .unwrap();
+    channel_subscribe(
+        &st,
+        &agent("lead-b"),
+        ChannelSubReq { thread_id: Some("t-1".into()), ..Default::default() },
+    )
+    .unwrap();
 
     let before = st.head_seq().unwrap();
     put_node(
@@ -424,11 +463,8 @@ async fn escalated_and_explicit_role_lead_wakes_all_lead_actors_and_merges_clean
     assert_eq!(preview_targets(&evs), vec!["agent:lead-a"]);
 
     // Replaying the same `node.put` `store.commit.after` event is deduplicated for both wake & preview.
-    let node_put_ev = evs
-        .iter()
-        .find(|e| e.kind == "node.put" && e.target == "collapse-order")
-        .cloned()
-        .unwrap();
+    let node_put_ev =
+        evs.iter().find(|e| e.kind == "node.put" && e.target == "collapse-order").cloned().unwrap();
     let replay_before = st.head_seq().unwrap();
     st.dispatch_store_event(Event::new(EVENT_STORE_COMMIT_AFTER, json!({"event": node_put_ev})))
         .await
@@ -445,31 +481,52 @@ async fn human_post_routes_to_channel_leads_responder_and_primary_fallback() {
     let st = immediate_store();
     register_human(&st, "alice", &[], None);
     register_agent(&st, "lead", &["lead"], None);
-    register_agent(&st, "lead-ui", &["lead"], None);
-    register_agent(&st, "lead-ops", &["lead"], None);
+    register_agent(&st, "lead-other", &["lead"], None);
     register_agent(&st, "triage-bot", &["worker"], None);
     register_agent(&st, "w1", &["worker"], None);
     let alice = human("alice");
 
-    bind_channel_lead(&st, "agent:lead", "general");
-    bind_channel_lead(&st, "agent:lead-ui", "ui");
-    bind_channel_lead(&st, "agent:lead-ops", "ops");
+    bind_channel_lead(&st, "agent:lead", "main");
+    bind_channel_lead(&st, "agent:lead-other", "legacy-other");
 
-    // 1. Unmentioned human post on `#UI` wakes only `agent:lead-ui` (even in `mentions_only` mode).
+    // 1. Unmentioned human post (legacy `#UI`, explicit `channel:main`, or untagged Omni-Chat) wakes
+    //    `agent:lead` on the single main channel (even in `mentions_only` mode).
     let before = st.head_seq().unwrap();
-    put_node(&st, &alice, "hp-1", &["message"], json!({"text": "Button is misaligned", "channel": "#UI"}));
+    put_node(
+        &st,
+        &alice,
+        "hp-1",
+        &["message"],
+        json!({"text": "Button is misaligned", "channel": "#UI"}),
+    );
     let evs = st.events_since(before, None).unwrap();
-    assert_eq!(delivered_targets(&evs), vec!["agent:lead-ui"]);
+    assert_eq!(delivered_targets(&evs), vec!["agent:lead"]);
     assert_eq!(
         evs.iter().find(|e| e.kind == EVENT_WAKE_DELIVER).unwrap().payload["reason"],
         json!("human_post")
     );
 
-    // 2. Nested human reply omitting `channel` inherits `channel:ui` across `parent_id -> thread_id`.
-    put_node(&st, &agent("w1"), "hp-1-r1", &["message"], json!({"text": "checking", "thread_id": "hp-1"}));
     let before = st.head_seq().unwrap();
-    put_node(&st, &alice, "hp-1-r2", &["message"], json!({"text": "also check mobile", "parent_id": "hp-1-r1"}));
-    assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:lead-ui"]);
+    put_node(&st, &alice, "hp-untagged", &["message"], json!({"text": "Omni-Chat direct post"}));
+    assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:lead"]);
+
+    // 2. Nested human reply omitting `channel` inherits scope across `parent_id -> thread_id`.
+    put_node(
+        &st,
+        &agent("w1"),
+        "hp-1-r1",
+        &["message"],
+        json!({"text": "checking", "thread_id": "hp-1"}),
+    );
+    let before = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &alice,
+        "hp-1-r2",
+        &["message"],
+        json!({"text": "also check mobile", "parent_id": "hp-1-r1"}),
+    );
+    assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:lead"]);
 
     // 3. Unresolved `@HEAD` and self-mention `@alice` still count as unmentioned.
     let before = st.head_seq().unwrap();
@@ -477,22 +534,28 @@ async fn human_post_routes_to_channel_leads_responder_and_primary_fallback() {
         &st,
         &alice,
         "hp-head",
-        &["message", "channel:ui"],
+        &["message", "channel:main"],
         json!({"text": "Broken at @HEAD, cc @alice"}),
     );
-    assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:lead-ui"]);
+    assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:lead"]);
 
-    // 4. Human post explicitly mentioning `@w1` wakes only `w1`, not `lead-ui`.
-    let before = st.head_seq().unwrap();
-    put_node(&st, &alice, "hp-mention", &["message", "channel:ui"], json!({"text": "@w1 take a look"}));
-    assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:w1"]);
-
-    // 5. Configured channel `responder` / `responders` (without `leads` edge) wakes responder only.
+    // 4. Human post explicitly mentioning `@w1` wakes only `w1`, not `lead`.
     let before = st.head_seq().unwrap();
     put_node(
         &st,
         &alice,
-        "channel:support",
+        "hp-mention",
+        &["message", "channel:main"],
+        json!({"text": "@w1 take a look"}),
+    );
+    assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:w1"]);
+
+    // 5. Configured `channel:main` `responder` / `responders` wakes responder alongside bound lead.
+    let before = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &alice,
+        "channel:main",
         &["channel"],
         json!({"responder": "agent:triage-bot", "meta": {"responders": ["w1"]}}),
     );
@@ -500,83 +563,144 @@ async fn human_post_routes_to_channel_leads_responder_and_primary_fallback() {
     assert!(delivered_targets(&st.events_since(before, None).unwrap()).is_empty());
 
     let before = st.head_seq().unwrap();
-    put_node(&st, &alice, "hp-sup", &["message", "channel:support"], json!({"text": "need help"}));
+    put_node(&st, &alice, "hp-sup", &["message", "channel:main"], json!({"text": "need help"}));
     assert_eq!(
         delivered_targets(&st.events_since(before, None).unwrap()),
-        vec!["agent:triage-bot", "agent:w1"]
+        vec!["agent:lead", "agent:triage-bot", "agent:w1"]
     );
 
     // 6. `wake_on_human_posts = false` (top-level, `/meta`, or conflicting true/false) suppresses
     //    unmentioned wakes for `leads`, `responder`, and primary-lead fallback, while explicit
-    //    `@lead-ops` still wakes.
-    put_node(&st, &alice, "channel:ops", &["channel"], json!({"wake_on_human_posts": false}));
-    put_node(
-        &st,
-        &alice,
-        "channel:quiet",
-        &["channel"],
+    //    `@lead` still wakes.
+    for body in [
+        json!({"wake_on_human_posts": false}),
         json!({"wake_on_human_posts": true, "meta": {"wake_on_human_posts": false}}),
-    );
-    put_node(
-        &st,
-        &alice,
-        "channel:quiet-resp",
-        &["channel"],
         json!({"responder": "agent:triage-bot", "wake_on_human_posts": false}),
-    );
-    for (id, ch) in [("q1", "ops"), ("q2", "quiet"), ("q3", "quiet-resp")] {
+    ] {
+        put_node(&st, &alice, "channel:main", &["channel"], body);
         let before = st.head_seq().unwrap();
-        put_node(&st, &alice, id, &["message"], json!({"text": "just chatting", "channel": ch}));
+        put_node(&st, &alice, "hp-q", &["message"], json!({"text": "just chatting"}));
         assert!(
             delivered_targets(&st.events_since(before, None).unwrap()).is_empty(),
-            "channel {ch} has wake_on_human_posts=false"
+            "channel:main with wake_on_human_posts=false must suppress unmentioned human posts"
         );
     }
     let before = st.head_seq().unwrap();
-    put_node(&st, &alice, "q-direct", &["message"], json!({"text": "@lead-ops urgent", "channel": "ops"}));
-    assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:lead-ops"]);
-
-    // 7. Unbound channel falls back cleanly to primary `agent:lead` (not `lead-ui`/`lead-ops`).
-    let before = st.head_seq().unwrap();
-    put_node(&st, &alice, "hp-misc", &["message", "channel:misc"], json!({"text": "where does this go?"}));
+    put_node(&st, &alice, "q-direct", &["message"], json!({"text": "@lead urgent"}));
     assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:lead"]);
 
-    // 8. Bound offline lead does NOT silently leak to primary lead.
-    mark_actor_offline(&st, "lead-ui");
-    assert!(st.node_get("agent:lead-ui").unwrap().unwrap().has_tag("offline"));
+    // Restore default `channel:main` config and verify primary lead routing + offline lead isolation.
+    put_node(&st, &alice, "channel:main", &["channel"], json!({}));
     let before = st.head_seq().unwrap();
-    put_node(&st, &alice, "hp-offline", &["message", "channel:ui"], json!({"text": "anyone there?"}));
-    assert!(delivered_targets(&st.events_since(before, None).unwrap()).is_empty());
-
-    // 9. Non-post nodes, `[task]`/`[goal]` audit messages (including `task_create`), and agent posts
-    //    do NOT trigger `human_post` routing.
-    let before = st.head_seq().unwrap();
-    for (id, tag) in [("np-t", "task"), ("np-g", "goal"), ("np-i", "idea"), ("np-r", "review"), ("np-l", "lock")] {
-        put_node(&st, &alice, id, &[tag, "channel:misc"], json!({"title": "not a post"}));
-    }
-    put_node(&st, &alice, "np-audit", &["message", "channel:misc"], json!({"text": "[goal] goal-1 updated"}));
-    task_create(
+    put_node(
         &st,
         &alice,
-        TaskCreateReq { title: "Human card".into(), channel: Some("misc".into()), ..Default::default() },
-    )
-    .unwrap();
-    put_node(&st, &agent("w1"), "np-agent", &["message", "channel:misc"], json!({"text": "agent chatter"}));
+        "hp-misc",
+        &["message", "channel:misc"],
+        json!({"text": "where does this go?"}),
+    );
+    assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:lead"]);
+
+    // 7. Non-post nodes, `[task]`/`[goal]` audit messages (including `task_create`), and agent posts
+    //    do NOT trigger `human_post` routing (tested while `agent:lead` is still online so
+    //    wake-absence checks are non-vacuous).
+    let before = st.head_seq().unwrap();
+    for (id, tag) in
+        [("np-t", "task"), ("np-g", "goal"), ("np-i", "idea"), ("np-r", "review"), ("np-l", "lock")]
+    {
+        put_node(&st, &alice, id, &[tag, "channel:main"], json!({"title": "not a post"}));
+    }
+    put_node(
+        &st,
+        &alice,
+        "np-audit",
+        &["message", "channel:main"],
+        json!({"text": "[goal] goal-1 updated"}),
+    );
+    task_create(&st, &alice, TaskCreateReq { title: "Human card".into(), ..Default::default() })
+        .unwrap();
+    put_node(
+        &st,
+        &agent("w1"),
+        "np-agent",
+        &["message", "channel:main"],
+        json!({"text": "agent chatter"}),
+    );
     // Private isolated branch fork & reply inside it do not leak `human_post` to parent channel lead.
     put_node(
         &st,
         &alice,
         "br-priv",
-        &["branch", "channel:misc"],
+        &["branch", "channel:main"],
         json!({"parent_id": "hp-misc", "isolated": true, "title": "side exploration"}),
     );
-    put_node(&st, &alice, "br-priv-r1", &["message"], json!({"text": "private note", "thread_id": "br-priv"}));
+    put_node(
+        &st,
+        &alice,
+        "br-priv-r1",
+        &["message"],
+        json!({"text": "private note", "thread_id": "br-priv"}),
+    );
+    reply_in_store(
+        &st,
+        &alice,
+        ReplyReq {
+            body: "private reply via reply_in_store".into(),
+            thread_id: Some("br-priv".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    reply_in_store(
+        &st,
+        &agent("w1"),
+        ReplyReq {
+            body: "agent private reply via reply_in_store".into(),
+            thread_id: Some("br-priv".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Even if a message on an isolated branch is explicitly tagged `channel:main`, it must not leak.
+    put_node(
+        &st,
+        &alice,
+        "br-priv-r2",
+        &["message", "channel:main"],
+        json!({"text": "tagged private note", "thread_id": "br-priv"}),
+    );
     assert!(
         delivered_targets(&st.events_since(before, None).unwrap()).is_empty(),
-        "non-post/branch/audit/agent writes must not trigger human_post routing"
+        "non-post/branch/audit/agent/isolated-branch writes must not trigger human_post or channel:main wakes"
     );
+    // And an isolated store with just `br-priv` + `reply_in_store` has `migrated_messages == 0`.
+    {
+        let st2 = in_memory_store();
+        let alice2 = Caller::new("human:alice");
+        put_node(
+            &st2,
+            &alice2,
+            "br-priv",
+            &["branch", "channel:main"],
+            json!({"parent_id": "hp-misc", "isolated": true, "title": "side exploration"}),
+        );
+        let r = reply_in_store(
+            &st2,
+            &alice2,
+            ReplyReq {
+                body: "private reply via reply_in_store".into(),
+                thread_id: Some("br-priv".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!r.message.has_tag("channel:main"));
+        assert!(r.message.body.get("channel").is_none());
+        let rep = impromptu_swarm::consolidate_main_channel(&st2).unwrap();
+        assert_eq!(rep.migrated_messages, 0);
+    }
 
-    // Addressed `reply_in_store(to=["agent:w1"])` on a channel thread does not also wake `agent:lead`.
+    // Addressed `reply_in_store(to=["agent:w1"])` on a thread does not also wake `agent:lead`.
     let before = st.head_seq().unwrap();
     reply_in_store(
         &st,
@@ -591,7 +715,20 @@ async fn human_post_routes_to_channel_leads_responder_and_primary_fallback() {
     .unwrap();
     assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:w1"]);
 
-    // Unclosed inline `<code>` resets at paragraph end; mixed-case `@Role:lead` matches `role:lead`.
+    // 8. Bound offline lead does NOT silently leak to `lead-other`.
+    mark_actor_offline(&st, "lead");
+    assert!(st.node_get("agent:lead").unwrap().unwrap().has_tag("offline"));
+    let before = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &alice,
+        "hp-offline",
+        &["message", "channel:main"],
+        json!({"text": "anyone there?"}),
+    );
+    assert!(delivered_targets(&st.events_since(before, None).unwrap()).is_empty());
+
+    // Unclosed inline `<code>` resets at paragraph end; mixed-case `@Role:lead` matches online `role:lead`.
     let before = st.head_seq().unwrap();
     put_node(
         &st,
@@ -602,7 +739,7 @@ async fn human_post_routes_to_channel_leads_responder_and_primary_fallback() {
     );
     assert_eq!(
         delivered_targets(&st.events_since(before, None).unwrap()),
-        vec!["agent:lead", "agent:lead-ops"]
+        vec!["agent:lead-other"]
     );
     let before = st.head_seq().unwrap();
     put_node(
@@ -614,31 +751,37 @@ async fn human_post_routes_to_channel_leads_responder_and_primary_fallback() {
     );
     assert_eq!(
         delivered_targets(&st.events_since(before, None).unwrap()),
-        vec!["agent:lead", "agent:lead-ops"]
+        vec!["agent:lead-other"]
     );
     assert_no_after_errors(&st);
 
-    // 10. Fallback precedence when `agent:lead` is absent:
-    //     (a) `channel:general` lead -> (b) unbound `role:lead` -> (c) none (no leak to scoped lead).
+    // 9. Fallback precedence when `agent:lead` is absent:
+    //    (a) `channel:main` lead -> (b) unbound `role:lead` -> (c) none (no leak to stale scoped lead).
     let st2 = immediate_store();
     register_human(&st2, "alice", &[], None);
-    register_agent(&st2, "lead-ui", &["lead"], None);
-    bind_channel_lead(&st2, "agent:lead-ui", "ui");
+    register_agent(&st2, "lead-stale", &["lead"], None);
+    bind_channel_lead(&st2, "agent:lead-stale", "legacy-other");
 
     let before = st2.head_seq().unwrap();
-    put_node(&st2, &alice, "f-none", &["message", "channel:misc"], json!({"text": "hi"}));
+    put_node(&st2, &alice, "f-none", &["message"], json!({"text": "hi"}));
     assert!(delivered_targets(&st2.events_since(before, None).unwrap()).is_empty());
 
-    register_agent(&st2, "lead-main", &["lead"], None);
+    register_agent(&st2, "lead-unbound", &["lead"], None);
     let before = st2.head_seq().unwrap();
-    put_node(&st2, &alice, "f-unbound", &["message", "channel:misc"], json!({"text": "hi"}));
-    assert_eq!(delivered_targets(&st2.events_since(before, None).unwrap()), vec!["agent:lead-main"]);
+    put_node(&st2, &alice, "f-unbound", &["message"], json!({"text": "hi"}));
+    assert_eq!(
+        delivered_targets(&st2.events_since(before, None).unwrap()),
+        vec!["agent:lead-unbound"]
+    );
 
-    register_agent(&st2, "lead-gen", &["lead"], None);
-    bind_channel_lead(&st2, "agent:lead-gen", "general");
+    register_agent(&st2, "lead-main", &["lead"], None);
+    bind_channel_lead(&st2, "agent:lead-main", "main");
     let before = st2.head_seq().unwrap();
-    put_node(&st2, &alice, "f-gen", &["message", "channel:misc"], json!({"text": "hi"}));
-    assert_eq!(delivered_targets(&st2.events_since(before, None).unwrap()), vec!["agent:lead-gen"]);
+    put_node(&st2, &alice, "f-main", &["message"], json!({"text": "hi"}));
+    assert_eq!(
+        delivered_targets(&st2.events_since(before, None).unwrap()),
+        vec!["agent:lead-main"]
+    );
     assert_no_after_errors(&st2);
 }
 
@@ -654,7 +797,13 @@ async fn sticky_opt_out_parity_hybrid_vs_mentions_only_and_no_auto_subscribe() {
 
     // Posting and replying in default `mentions_only` mode NEVER auto-subscribes the author.
     put_node(&st, &poster, "th-1", &["message", "channel:ui"], json!({"text": "root"}));
-    put_node(&st, &agent("w-codex"), "th-1-r0", &["message", "channel:ui"], json!({"text": "reply", "thread_id": "th-1"}));
+    put_node(
+        &st,
+        &agent("w-codex"),
+        "th-1-r0",
+        &["message", "channel:ui"],
+        json!({"text": "reply", "thread_id": "th-1"}),
+    );
     assert!(
         st.edge_list_kind(Some("agent:poster"), None, Some(EDGE_SUBSCRIBES)).unwrap().is_empty(),
         "posting must not auto-subscribe author"
@@ -666,10 +815,21 @@ async fn sticky_opt_out_parity_hybrid_vs_mentions_only_and_no_auto_subscribe() {
 
     // Subscribe all three workers to `channel:ui` via S0.1 `channel_subscribe`.
     for id in ["w-codex", "w-hyb", "w-legacy"] {
-        channel_subscribe(&st, &agent(id), ChannelSubReq { channel: Some("ui".into()), ..Default::default() }).unwrap();
+        channel_subscribe(
+            &st,
+            &agent(id),
+            ChannelSubReq { channel: Some("ui".into()), ..Default::default() },
+        )
+        .unwrap();
     }
     let before = st.head_seq().unwrap();
-    put_node(&st, &poster, "th-1-r1", &["message"], json!({"text": "unmentioned", "parent_id": "th-1"}));
+    put_node(
+        &st,
+        &poster,
+        "th-1-r1",
+        &["message"],
+        json!({"text": "unmentioned", "parent_id": "th-1"}),
+    );
     assert_eq!(
         delivered_targets(&st.events_since(before, None).unwrap()),
         vec!["agent:w-hyb", "agent:w-legacy"],
@@ -677,19 +837,37 @@ async fn sticky_opt_out_parity_hybrid_vs_mentions_only_and_no_auto_subscribe() {
     );
 
     // Unsubscribe `w-hyb` via S0.1 `channel_unsubscribe` (removes edge + writes sticky `/meta/opt_out`).
-    channel_unsubscribe(&st, &agent("w-hyb"), ChannelSubReq { channel: Some("ui".into()), ..Default::default() }).unwrap();
+    channel_unsubscribe(
+        &st,
+        &agent("w-hyb"),
+        ChannelSubReq { channel: Some("ui".into()), ..Default::default() },
+    )
+    .unwrap();
     // `w-hyb` replies to `th-1` -> must NOT be auto-resubscribed, and opt-out stays sticky.
-    put_node(&st, &agent("w-hyb"), "th-1-r2", &["message", "channel:ui"], json!({"text": "stepping out", "thread_id": "th-1"}));
+    put_node(
+        &st,
+        &agent("w-hyb"),
+        "th-1-r2",
+        &["message", "channel:ui"],
+        json!({"text": "stepping out", "thread_id": "th-1"}),
+    );
     assert!(
         st.edge_list_kind(Some("agent:w-hyb"), None, Some(EDGE_SUBSCRIBES)).unwrap().is_empty(),
         "replying must never auto-resubscribe an opted-out actor"
     );
-    let opt_out = st.node_get("agent:w-hyb").unwrap().unwrap().body.pointer("/meta/opt_out").cloned();
-    assert_eq!(opt_out, Some(json!(["channel:ui"])));
+    let opt_out =
+        st.node_get("agent:w-hyb").unwrap().unwrap().body.pointer("/meta/opt_out").cloned();
+    assert_eq!(opt_out, Some(json!(["channel:main"])));
 
     // Even if a stale `subscribes` edge is re-inserted while `/meta/opt_out` holds, subscription
     // wakes (even urgent ones!) and non-urgent prose `@role:reviewer` remain suppressed.
-    st.edge_put_kind(&agent("w-hyb"), "agent:w-hyb", &Handle::Node("channel:ui".into()), EDGE_SUBSCRIBES).unwrap();
+    st.edge_put_kind(
+        &agent("w-hyb"),
+        "agent:w-hyb",
+        &Handle::Node("channel:main".into()),
+        EDGE_SUBSCRIBES,
+    )
+    .unwrap();
     let before = st.head_seq().unwrap();
     put_node(
         &st,
@@ -701,7 +879,13 @@ async fn sticky_opt_out_parity_hybrid_vs_mentions_only_and_no_auto_subscribe() {
     assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:w-legacy"]);
 
     let before = st.head_seq().unwrap();
-    put_node(&st, &poster, "th-1-r4", &["message", "channel:ui"], json!({"text": "hi @role:reviewer"}));
+    put_node(
+        &st,
+        &poster,
+        "th-1-r4",
+        &["message", "channel:ui"],
+        json!({"text": "hi @role:reviewer"}),
+    );
     assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:w-legacy"]);
 
     // Direct `@w-hyb`, explicit `notify`, `agents_to_notify`, and explicit `notify: ["role:reviewer"]`
@@ -709,13 +893,17 @@ async fn sticky_opt_out_parity_hybrid_vs_mentions_only_and_no_auto_subscribe() {
     for (id, body) in [
         ("d-mention", json!({"text": "hey @w-hyb", "channel": "ui"})),
         ("d-notify", json!({"text": "ping", "channel": "ui", "notify": ["w-hyb"]})),
-        ("d-anotify", json!({"text": "ping", "channel": "ui", "agents_to_notify": ["agent:w-hyb"]})),
+        (
+            "d-anotify",
+            json!({"text": "ping", "channel": "ui", "agents_to_notify": ["agent:w-hyb"]}),
+        ),
         ("d-role", json!({"text": "ping", "channel": "ui", "notify": ["role:reviewer"]})),
     ] {
         let before = st.head_seq().unwrap();
         put_node(&st, &poster, id, &["message"], body);
         assert!(
-            delivered_targets(&st.events_since(before, None).unwrap()).contains(&"agent:w-hyb".to_string()),
+            delivered_targets(&st.events_since(before, None).unwrap())
+                .contains(&"agent:w-hyb".to_string()),
             "case {id} must still deliver to opted-out actor"
         );
     }
@@ -724,7 +912,13 @@ async fn sticky_opt_out_parity_hybrid_vs_mentions_only_and_no_auto_subscribe() {
     // explicit `notify: ["role:lead"]`, while routine prose `@role:lead` is suppressed.
     put_node(&st, &poster, "t-ui", &["task", "channel:ui"], json!({}));
     let before = st.head_seq().unwrap();
-    put_node(&st, &poster, "lo-routine", &["message", "channel:ui"], json!({"text": "@role:lead fyi", "thread_id": "t-ui"}));
+    put_node(
+        &st,
+        &poster,
+        "lo-routine",
+        &["message", "channel:ui"],
+        json!({"text": "@role:lead fyi", "thread_id": "t-ui"}),
+    );
     let evs = st.events_since(before, None).unwrap();
     assert!(!delivered_targets(&evs).contains(&"agent:lead-opt".to_string()));
     assert!(!preview_targets(&evs).contains(&"agent:lead-opt".to_string()));
@@ -736,7 +930,8 @@ async fn sticky_opt_out_parity_hybrid_vs_mentions_only_and_no_auto_subscribe() {
         let before = st.head_seq().unwrap();
         put_node(&st, &poster, id, &["message", "channel:ui"], body);
         assert!(
-            delivered_targets(&st.events_since(before, None).unwrap()).contains(&"agent:lead-opt".to_string()),
+            delivered_targets(&st.events_since(before, None).unwrap())
+                .contains(&"agent:lead-opt".to_string()),
             "case {id} must wake opted-out lead"
         );
     }
@@ -749,11 +944,22 @@ async fn sticky_opt_out_parity_hybrid_vs_mentions_only_and_no_auto_subscribe() {
         Some(json!({"mentions_only": false, "unsubscribed": ["node:th-1"]})),
     );
     let before = st.head_seq().unwrap();
-    put_node(&st, &poster, "th-1-r5", &["message"], json!({"text": "nested", "parent_id": "th-1-r2"}));
+    put_node(
+        &st,
+        &poster,
+        "th-1-r5",
+        &["message"],
+        json!({"text": "nested", "parent_id": "th-1-r2"}),
+    );
     assert!(delivered_targets(&st.events_since(before, None).unwrap()).is_empty());
 
     // Explicit `channel_subscribe` clears sticky opt-out and resumes hybrid wakes.
-    channel_subscribe(&st, &agent("w-hyb"), ChannelSubReq { channel: Some("ui".into()), ..Default::default() }).unwrap();
+    channel_subscribe(
+        &st,
+        &agent("w-hyb"),
+        ChannelSubReq { channel: Some("ui".into()), ..Default::default() },
+    )
+    .unwrap();
     let before = st.head_seq().unwrap();
     put_node(&st, &poster, "th-2", &["message", "channel:ui"], json!({"text": "back online"}));
     assert_eq!(
@@ -762,9 +968,27 @@ async fn sticky_opt_out_parity_hybrid_vs_mentions_only_and_no_auto_subscribe() {
     );
 
     // Colon-containing thread IDs (`msg:42`) map cleanly to `node:msg:42` for subscriptions.
-    st.edge_put_kind(&agent("w-hyb"), "agent:w-hyb", &Handle::Node("msg:42".into()), EDGE_SUBSCRIBES).unwrap();
+    channel_unsubscribe(
+        &st,
+        &agent("w-legacy"),
+        ChannelSubReq { channel: Some("main".into()), ..Default::default() },
+    )
+    .unwrap();
+    st.edge_put_kind(
+        &agent("w-hyb"),
+        "agent:w-hyb",
+        &Handle::Node("msg:42".into()),
+        EDGE_SUBSCRIBES,
+    )
+    .unwrap();
     let before = st.head_seq().unwrap();
-    put_node(&st, &poster, "msg:43", &["message"], json!({"text": "colon reply", "thread_id": "msg:42"}));
+    put_node(
+        &st,
+        &poster,
+        "msg:43",
+        &["message"],
+        json!({"text": "colon reply", "thread_id": "msg:42"}),
+    );
     assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:w-hyb"]);
 
     assert_no_after_errors(&st);
@@ -776,8 +1000,14 @@ async fn self_suppression_holds_for_role_lead_and_channel_leads() {
     register_agent(&st, "lead", &["lead"], None);
     register_agent(&st, "lead-b", &["lead"], None);
     register_human(&st, "alice", &["lead"], None);
-    bind_channel_lead(&st, "human:alice", "ui");
-    put_node(&st, &human("alice"), "channel:ui", &["channel"], json!({"responder": "human:alice"}));
+    bind_channel_lead(&st, "human:alice", "main");
+    put_node(
+        &st,
+        &human("alice"),
+        "channel:main",
+        &["channel"],
+        json!({"responder": "human:alice"}),
+    );
     put_node(&st, &agent("lead"), "t-self", &["task"], json!({}));
 
     // Escalated + explicit `notify` by `agent:lead` wakes `lead-b` and `human:alice`, never `lead`.
@@ -807,9 +1037,15 @@ async fn self_suppression_holds_for_role_lead_and_channel_leads() {
     assert!(delivered_targets(&evs).is_empty());
     assert_eq!(preview_targets(&evs), vec!["agent:lead-b", "human:alice"]);
 
-    // `human:alice` bound via `leads` + `responder` on `channel:ui` never wakes herself.
+    // `human:alice` bound via `leads` + `responder` on `channel:main` never wakes herself.
     let before = st.head_seq().unwrap();
-    put_node(&st, &human("alice"), "s-3", &["message", "channel:ui"], json!({"text": "note to self"}));
+    put_node(
+        &st,
+        &human("alice"),
+        "s-3",
+        &["message", "channel:main"],
+        json!({"text": "note to self"}),
+    );
     assert!(delivered_targets(&st.events_since(before, None).unwrap()).is_empty());
 
     // `human:alice` as sole unbound `role:lead` posting in an unbound channel never wakes herself.
@@ -827,7 +1063,9 @@ async fn self_suppression_holds_for_role_lead_and_channel_leads() {
 async fn typed_enums_and_malformed_config_fail_closed() {
     // Strict `WakeRouter`, `WakeMode`, and `WakeDelivery` parsing.
     assert!(serde_json::from_value::<WakeRouter>(json!({"unknown": true})).is_err());
-    assert!(serde_json::from_value::<WakeRouter>(json!({"default_agent_mentions_only": "no"})).is_err());
+    assert!(
+        serde_json::from_value::<WakeRouter>(json!({"default_agent_mentions_only": "no"})).is_err()
+    );
     assert_eq!(WakeMode::parse("mentions_only").unwrap(), WakeMode::MentionsOnly);
     assert_eq!(WakeMode::parse("HYBRID").unwrap(), WakeMode::Hybrid);
     assert!(WakeMode::parse("everything").is_err());
@@ -843,7 +1081,12 @@ async fn typed_enums_and_malformed_config_fail_closed() {
     register_human(&st, "bad-mode", &[], Some(json!({"wake_mode": "everything"})));
     register_human(&st, "bad-type", &[], Some(json!({"wake_mode": 42})));
     register_human(&st, "bad-flag", &[], Some(json!({"mentions_only": "false"})));
-    register_human(&st, "conflict", &[], Some(json!({"wake_mode": "hybrid", "mentions_only": true})));
+    register_human(
+        &st,
+        "conflict",
+        &[],
+        Some(json!({"wake_mode": "hybrid", "mentions_only": true})),
+    );
     register_human(&st, "bad-opt-str", &[], Some(json!({"opt_out": "channel:dev"})));
     register_human(&st, "bad-opt-elem", &[], Some(json!({"unsubscribed": [123]})));
 
@@ -852,8 +1095,15 @@ async fn typed_enums_and_malformed_config_fail_closed() {
         assert!(parse_actor_wake_mode(&n, false).is_err(), "{id} must return parse error");
     }
 
-    for id in ["good", "bad-mode", "bad-type", "bad-flag", "conflict", "bad-opt-str", "bad-opt-elem"] {
-        channel_subscribe(&st, &human(id), ChannelSubReq { channel: Some("dev".into()), ..Default::default() }).unwrap();
+    for id in
+        ["good", "bad-mode", "bad-type", "bad-flag", "conflict", "bad-opt-str", "bad-opt-elem"]
+    {
+        channel_subscribe(
+            &st,
+            &human(id),
+            ChannelSubReq { channel: Some("dev".into()), ..Default::default() },
+        )
+        .unwrap();
     }
 
     // Malformed actors fail closed (no subscription wake) without poisoning `human:good`.
@@ -863,13 +1113,19 @@ async fn typed_enums_and_malformed_config_fail_closed() {
 
     // Direct mentions still reach malformed-meta actors.
     let before = st.head_seq().unwrap();
-    put_node(&st, &agent("poster"), "mc-2", &["message", "channel:dev"], json!({"text": "@bad-mode @bad-opt-str"}));
+    put_node(
+        &st,
+        &agent("poster"),
+        "mc-2",
+        &["message", "channel:dev"],
+        json!({"text": "@bad-mode @bad-opt-str"}),
+    );
     assert_eq!(
         delivered_targets(&st.events_since(before, None).unwrap()),
         vec!["human:bad-mode", "human:bad-opt-str", "human:good"]
     );
 
-    // Malformed channel routing config fails closed (no wake, no fallback to primary `agent:lead`).
+    // Malformed channel routing config on `channel:main` fails closed (no wake, no fallback to primary `agent:lead`).
     let bad_channels = [
         ("c-bool", json!({"wake_on_human_posts": "false"})),
         ("c-resp-num", json!({"responder": 42})),
@@ -877,13 +1133,19 @@ async fn typed_enums_and_malformed_config_fail_closed() {
         ("c-resps-str", json!({"responders": "agent:lead"})),
         ("c-resps-elem", json!({"responders": [""]})),
     ];
-    for (ch, body) in bad_channels {
-        put_node(&st, &human("good"), &format!("channel:{ch}"), &["channel"], body);
+    for (case_name, body) in bad_channels {
+        put_node(&st, &human("good"), "channel:main", &["channel"], body);
         let before = st.head_seq().unwrap();
-        put_node(&st, &human("good"), &format!("p-{ch}"), &["message"], json!({"text": "hi", "channel": ch}));
+        put_node(
+            &st,
+            &human("good"),
+            &format!("p-{case_name}"),
+            &["message"],
+            json!({"text": "hi"}),
+        );
         assert!(
             delivered_targets(&st.events_since(before, None).unwrap()).is_empty(),
-            "malformed channel {ch} must fail closed"
+            "malformed channel:main config ({case_name}) must fail closed"
         );
     }
 
@@ -912,10 +1174,8 @@ async fn oop_impromptu_swarm_emits_wake_preview_and_routes_human_posts_without_m
     let dir = tempfile::tempdir().unwrap();
     let plug_dir = dir.path().join("swarm");
     std::fs::create_dir_all(&plug_dir).unwrap();
-    let rewritten = raw_plugin_toml().replace(
-        "cmd = [\"impromptu-swarm\"]",
-        &format!("cmd = [\"{}\"]", bin.display()),
-    );
+    let rewritten = raw_plugin_toml()
+        .replace("cmd = [\"impromptu-swarm\"]", &format!("cmd = [\"{}\"]", bin.display()));
     std::fs::write(plug_dir.join("plugin.toml"), rewritten).unwrap();
 
     let cfg_path = dir.path().join("config.toml");
@@ -943,7 +1203,7 @@ async fn oop_impromptu_swarm_emits_wake_preview_and_routes_human_posts_without_m
     register_agent(&st, "lead-ui", &["lead"], None);
     register_agent(&st, "w1", &["worker"], None);
     register_agent(&st, "w2", &["worker"], None);
-    bind_channel_lead(&st, "agent:lead-ui", "ui");
+    bind_channel_lead(&st, "agent:lead-ui", "main");
     put_node(&st, &agent("lead"), "t-oop", &["task", "status:in_progress"], json!({}));
 
     // 1. Routine task-thread reply with prose `@role:lead` + direct `@w2`:
@@ -974,12 +1234,30 @@ async fn oop_impromptu_swarm_emits_wake_preview_and_routes_human_posts_without_m
     assert_eq!(delivered_targets(&evs), vec!["agent:lead", "agent:lead-ui"]);
     assert!(preview_targets(&evs).is_empty());
 
-    // 3. Unmentioned `human:alice` post on `channel:ui` wakes only `agent:lead-ui` over OOP.
+    // 3. Unmentioned `human:alice` post routes to `agent:lead-ui` bound to `channel:main` over OOP.
     let before = st.head_seq().unwrap();
-    put_node(&st, &human("alice"), "oop-hp", &["message", "channel:ui"], json!({"text": "hello ui"}));
+    put_node(
+        &st,
+        &human("alice"),
+        "oop-hp",
+        &["message", "channel:ui"],
+        json!({"text": "hello main"}),
+    );
     flush_cron(&st).await;
     let evs = st.events_since(before, None).unwrap();
     assert_eq!(delivered_targets(&evs), vec!["agent:lead-ui"]);
+
+    // 4. Forged `_consolidated_at_version: 1` on a new `version == 1` message cannot suppress wakes.
+    let before = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &agent("w2"),
+        "oop-spoof",
+        &["message", "channel:main"],
+        json!({"text": "hi @w1", "_consolidated_at_version": 1}),
+    );
+    let evs = st.events_since(before, None).unwrap();
+    assert_eq!(delivered_targets(&evs), vec!["agent:w1"]);
 
     assert_no_after_errors(&st);
 }

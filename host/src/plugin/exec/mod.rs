@@ -6,8 +6,14 @@ mod reload;
 #[cfg(test)]
 mod tests;
 
-pub use prepare::{apply_host_and_config, apply_host_config_and_groups, is_store_backend_plugin};
-pub(crate) use prepare::{filter_spec, spawn_register_and_filter};
+pub use prepare::{
+    apply_host_and_config, apply_host_config_and_groups,
+    apply_host_config_and_groups_with_overlay, is_store_backend_plugin,
+    merge_dynamic_config_schema,
+};
+pub(crate) use prepare::{
+    filter_spec, merge_config_overlay, merge_json_schema_properties, spawn_register_and_filter,
+};
 pub use reload::{InstalledPluginSpecs, OopPluginHandle, PluginReloadHandle};
 pub(crate) use reload::{send_widget_action, validate_widget_action_target};
 
@@ -659,6 +665,14 @@ impl ExecPlugins {
     /// restarting persistent multi-group plugin children (remains attached after `register`).
     pub fn reload_handle(&self) -> PluginReloadHandle {
         self.reload_handle.clone()
+    }
+
+    /// Binds a pre-registered [`PluginReloadHandle`] so consumers wired earlier in host bootstrap
+    /// (such as the embedded UI server) share the live slot table once [`Self::prepare`] and
+    /// `Context::install` complete.
+    pub fn with_reload_handle(mut self, handle: PluginReloadHandle) -> Self {
+        self.reload_handle = handle;
+        self
     }
 
     pub async fn shutdown(&mut self) {

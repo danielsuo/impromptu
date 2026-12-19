@@ -192,9 +192,9 @@ passing tests):
     -   Flag (`P1`/`P2`) tangled responsibilities that impede parallel work,
         new `#[allow(dead_code)]` / `#[allow(clippy::too_many_arguments)]`
         suppressions, or internal helpers exposed as `pub` without cross-crate
-        callers. Keep protected architectural root caps (`core/`, `imp/`,
-        `ui/tmux/`), and never require splitting cohesive modules or functions
-        for arbitrary LOC caps.
+        callers. Keep protected architectural root caps (`core/`, `imp/`), and
+        never require splitting cohesive modules or functions for arbitrary LOC
+        caps.
 
 --------------------------------------------------------------------------------
 

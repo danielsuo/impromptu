@@ -30,6 +30,37 @@ emits = [
 requires = ["store"]
 isolated_edge_kinds = ["forked_from"]
 
+[config_schema]
+type = "object"
+additionalProperties = true
+"x-section" = "swarm"
+"x-category" = "swarm"
+"x-title" = "Swarm"
+"x-description" = "Multi-agent swarm sizing and default worker model."
+"x-order" = 40
+
+[config_schema.properties]
+count = { type = "integer", minimum = 1, maximum = 128, default = 3, title = "Default worker count", description = "Number of worker agents launched when no explicit count is specified.", "x-reload" = "hot" }
+model = { type = ["string", "null"], minLength = 1, title = "Default swarm model", description = "Optional model identifier overriding [models].default for swarm workers.", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+"x-section" = "roles"
+"x-category" = "swarm"
+"x-title" = "Roles"
+"x-description" = "Per-role model, prompt, skill, and plugin overrides keyed by role name."
+"x-order" = 50
+"x-reload" = "hot"
+
+[config_schema."x-sections".additionalProperties]
+type = "object"
+additionalProperties = true
+
+[config_schema."x-sections".additionalProperties.properties]
+model = { type = "string", minLength = 1, title = "Role model", "x-reload" = "hot" }
+system_prompt = { type = "string", title = "Role system prompt", "x-reload" = "hot" }
+skills = { type = "array", items = { type = "string", minLength = 1 }, title = "Role skills", "x-reload" = "hot" }
+
 [[callbacks]]
 pattern = "store.commit.before"
 mode = "blocking"
@@ -285,7 +316,7 @@ additionalProperties = false
 
 [groups.config_schema.properties]
 primary_lead = { type = "string", default = "agent:lead", description = "Primary lead actor ID retaining board-wide scope when unbound or bound only to primary_channel." }
-primary_channel = { type = "string", default = "channel:general", description = "Primary channel scope whose sole leads binding keeps primary_lead board-wide." }
+primary_channel = { type = "string", default = "channel:main", description = "Primary channel scope whose sole leads binding keeps primary_lead board-wide." }
 
 [[groups]]
 name = "goal_sync"
@@ -317,6 +348,37 @@ emit_schemes = ["inproc", "proc", "stdio", "unix", "agent"]
 on = ["app.start", "turn.start", "turn.done", "app.shutdown", "loop_breaker.escalate", "turn.error"]
 lifecycle_emits = ["spawn.before", "spawn.started", "spawn.exited", "spawn.reloaded"]
 emits = ["trace.escalation"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "spawn"
+"x-category" = "swarm"
+"x-title" = "Spawn"
+
+[groups.config_schema.properties]
+enabled = { type = "boolean", default = true, title = "Enable child spawning", description = "Allow agents to spawn child agents via [spawn] runtime schemes.", "x-reload" = "hot" }
+default_scheme = { type = "string", enum = ["proc", "inproc", "stdio"], default = "proc", title = "Default spawn scheme", description = "Default runtime scheme used when spawning child agents.", "x-reload" = "hot" }
+allow_custom_cmd = { type = "boolean", default = false, title = "Allow custom spawn command", description = "Permit spawning arbitrary operator-configured executable commands.", "x-reload" = "hot", "x-door" = "one-way" }
+escalation = { type = "string", enum = ["notify_parent", "abort_child", "restart_child", "trace_only"], default = "notify_parent", title = "Escalation action", description = "Action taken when a child agent escalates on loop_breaker or fatal turn error.", "x-reload" = "hot" }
+stop_grace_ms = { type = "integer", minimum = 0, default = 1500, title = "Stop grace period (ms)", description = "Grace window in milliseconds before force-killing a stopping child process group.", "x-reload" = "hot" }
+reload_drain_timeout_secs = { type = "integer", minimum = 0, default = 15, title = "Reload drain timeout (s)", description = "Maximum seconds waited for child agents to drain before reload completes.", "x-reload" = "hot" }
+
+[[groups.config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "spawn.inproc"
+"x-category" = "swarm"
+"x-title" = "In-Process Spawn Defaults"
+"x-description" = "Default lifetime, fork, Store attachment, and workspace isolation modes for inproc:// child agents."
+"x-order" = 65
+
+[groups.config_schema."x-sections".properties]
+lifetime = { type = "string", enum = ["parent_scoped", "detached"], default = "parent_scoped", title = "Child lifetime", description = "Whether inproc:// child agents cancel with the parent or run detached.", "x-reload" = "hot" }
+fork_mode = { type = "string", enum = ["warm", "cold"], default = "warm", title = "Context fork mode", description = "Inherit warm conversation and tape prefix (warm) or start a clean context (cold).", "x-reload" = "hot" }
+state_mode = { type = "string", enum = ["shared_inproc", "rpc"], default = "shared_inproc", title = "Store attachment mode", description = "Attach child agents directly to the in-process Store handle or over authenticated RPC.", "x-reload" = "hot" }
+workspace = { type = "string", enum = ["inherit", "worktree", "clone"], default = "inherit", title = "Workspace isolation", description = "Share parent cwd (inherit), isolate via Git worktree (worktree), or clone tempdir (clone).", "x-reload" = "hot" }
+strip_role_tools = { type = "boolean", default = true, title = "Strip restricted role tools", description = "Filter parent-only tools out of spawned in-process child contexts.", "x-reload" = "hot" }
 
 [[groups]]
 name = "spawn_limits"
@@ -395,7 +457,7 @@ type = "string"
 
 [[tools]]
 name = "store_reply"
-description = "Post a message reply to a Store channel or thread"
+description = "Post a message reply to the Store main channel or a thread"
 door = "two_way"
 
 [tools.parameters]
@@ -415,6 +477,9 @@ type = ["string", "null"]
 [tools.parameters.properties.node_id]
 type = ["string", "null"]
 
+[tools.parameters.properties.channel]
+type = ["string", "null"]
+
 [tools.parameters.properties.to]
 type = "array"
 items = { type = "string" }
@@ -425,7 +490,7 @@ type = ["string", "null"]
 
 [[tools]]
 name = "store_conversation"
-description = "Read messages from a Store channel or thread conversation"
+description = "Read messages from the Store main channel or a thread conversation"
 door = "read"
 
 [tools.parameters]
@@ -442,6 +507,9 @@ type = ["string", "null"]
 type = ["string", "null"]
 
 [tools.parameters.properties.node_id]
+type = ["string", "null"]
+
+[tools.parameters.properties.channel]
 type = ["string", "null"]
 
 [tools.parameters.properties.author]
@@ -967,3 +1035,185 @@ type = ["string", "null"]
 
 [tools.parameters.properties.thread_id]
 type = ["string", "null"]
+
+[ui]
+entry = "ui/dist/index.js"
+register = "registerSwarmWidgets"
+dist_dir = "ui/dist"
+stylesheets = [
+    "ui/dist/feed.css",
+    "ui/dist/thread.css",
+    "ui/dist/agents_pet.css",
+    "ui/dist/agents.css",
+]
+assets = [
+    "ui/dist/index.js",
+    "ui/dist/tokens.js",
+    "ui/dist/mood.js",
+    "ui/dist/graph.js",
+    "ui/dist/bus.js",
+    "ui/dist/message_body.js",
+    "ui/dist/feed.js",
+    "ui/dist/feed.css",
+    "ui/dist/thread.js",
+    "ui/dist/thread.css",
+    "ui/dist/agents_pet.js",
+    "ui/dist/agents_pet.css",
+    "ui/dist/agents.js",
+    "ui/dist/agents.css",
+]
+
+[ui.omnibox]
+enabled = true
+node_tags = ["channel", "message", "task", "agent"]
+exclude_tags = [
+    "feedback",
+    "blob",
+    "blob_ref",
+    "artifact",
+    "artifact_version",
+    "hook",
+    "tape",
+    "heartbeat",
+    "event",
+    "telemetry",
+    "metric",
+    "snapshot",
+    "telemetry_snapshot",
+    "quota_snapshot",
+    "metric_snapshot",
+    "ephemeral",
+    "auto-audit",
+    "demo-audit",
+    "ui_state",
+]
+exclude_tag_prefixes = ["state:", "artifact:", "telemetry:", "quota:", "hook:"]
+
+[[ui.widgets]]
+id = "swarm.feed"
+kind = "swarm.feed"
+title = "Chat"
+mode = "module"
+entry = "ui/dist/feed.js"
+stylesheet = "ui/dist/feed.css"
+export = "createSwarmFeedFactory"
+view = "chat"
+surface = 2
+chrome = "quiet"
+params = ["q", "focus", "thread"]
+subscribes = ["store.commit.after"]
+
+[[ui.widgets]]
+id = "swarm.thread"
+kind = "swarm.thread"
+title = "Thread"
+mode = "module"
+entry = "ui/dist/thread.js"
+stylesheet = "ui/dist/thread.css"
+export = "createSwarmThreadFactory"
+view = "chat"
+surface = 1
+chrome = "header"
+params = ["thread"]
+subscribes = ["store.commit.after"]
+
+[[ui.widgets]]
+id = "swarm.agents_pet"
+kind = "swarm.agents_pet"
+title = "Agents"
+mode = "module"
+entry = "ui/dist/agents_pet.js"
+stylesheet = "ui/dist/agents_pet.css"
+export = "createSwarmAgentsPetFactory"
+slot = "bottom-nav"
+target_view = "agents"
+surface = 1
+chrome = "none"
+params = []
+subscribes = ["store.commit.after", "trace.actor_offline", "trace.pool_cap_reached"]
+
+[[ui.widgets]]
+id = "swarm.agents"
+kind = "swarm.agents"
+title = "Agents"
+mode = "module"
+entry = "ui/dist/agents.js"
+stylesheet = "ui/dist/agents.css"
+export = "createSwarmAgentsFactory"
+view = "agents"
+surface = 2
+chrome = "quiet"
+params = ["q", "status", "focus"]
+subscribes = ["store.commit.after", "trace.actor_offline", "trace.pool_cap_reached"]
+
+[[ui.chrome]]
+id = "swarm.agents_pet"
+region = "bottom-nav"
+order = 20
+widget = "swarm.agents_pet"
+target_view = "agents"
+icon_only = true
+
+[[ui.omnibox_providers]]
+id = "swarm.omnibox.mentions"
+trigger = "@"
+title = "Mention agent or role"
+entry = "ui/dist/feed.js"
+export = "createSwarmMentionsProvider"
+
+[[ui.omnibox_providers]]
+id = "swarm.omnibox.store"
+trigger = "#"
+title = "Channels, threads, tasks, and agents"
+entry = "ui/dist/index.js"
+export = "createSwarmOmniboxProvider"
+
+[[commands]]
+id = "swarm.open_chat"
+title = "Chat"
+subtitle = "Open single chronological Omni-Chat stream"
+kind = "open_window"
+target = "preset:chat"
+category = "commands"
+aliases = ["chat", "omni", "/chat"]
+default_enabled = true
+
+[[commands]]
+id = "swarm.open_agents"
+title = "Agents"
+subtitle = "Open live Agents status projection"
+kind = "open_window"
+target = "preset:agents"
+category = "commands"
+aliases = ["agents", "roster", "/agents"]
+default_enabled = true
+
+[[commands]]
+id = "swarm.feed.mark_read"
+title = "Mark Read"
+subtitle = "Advance the Omni-Chat read watermark with one-tap Undo"
+kind = "widget_action"
+target = "swarm.feed:mark_read"
+category = "commands"
+aliases = ["mark read", "/mark-read"]
+default_enabled = true
+
+[[commands]]
+id = "swarm.thread.close"
+title = "Close Thread"
+subtitle = "Collapse the active reply thread and restore focus"
+kind = "widget_action"
+target = "swarm.thread:close"
+category = "commands"
+aliases = ["close thread"]
+default_enabled = true
+
+[[objects]]
+id = "swarm.omnibox.mentions"
+title = "Agents"
+subtitle = "Mention an online agent, offline agent, or @role:<name>"
+kind = "agent"
+mention = "@{id}"
+tags = ["agent"]
+action_kind = "focus_node"
+default_enabled = true

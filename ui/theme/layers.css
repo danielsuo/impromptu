@@ -1,0 +1,2 @@
+/* Global 5-layer cascade contract shared by document root and sandboxed frames. */
+@layer reset, tokens, base, components, widgets;

@@ -1,0 +1,195 @@
+/* <imp-markdown> — Sanitized GFM prose with @scope donut isolating [data-embed] subtrees (ui/SPEC.md §7.3 #27). */
+@layer components {
+  @scope (imp-markdown) to ([data-embed]) {
+    :scope {
+      display: block;
+      min-inline-size: 0;
+      max-inline-size: var(--imp-measure);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-base);
+      line-height: var(--imp-lh-prose);
+      overflow-wrap: break-word;
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope > :where([data-md-block]) + :where([data-md-block]) {
+      margin-block-start: var(--imp-space-3);
+    }
+
+    h1,
+    h2,
+    h3,
+    h4,
+    h5,
+    h6 {
+      color: var(--imp-fg);
+      font-weight: var(--imp-fw-semibold);
+      line-height: var(--imp-lh-heading);
+      text-wrap: balance;
+    }
+
+    h1 {
+      font-size: var(--imp-fs-xl);
+      letter-spacing: var(--imp-track-display);
+    }
+
+    h2 {
+      font-size: var(--imp-fs-lg);
+      letter-spacing: var(--imp-track-display);
+    }
+
+    h3 {
+      font-size: var(--imp-fs-md);
+    }
+
+    h4,
+    h5,
+    h6 {
+      font-size: var(--imp-fs-base);
+    }
+
+    p {
+      text-wrap: pretty;
+    }
+
+    a {
+      color: var(--imp-on-accent-soft);
+      text-decoration-line: underline;
+      text-decoration-thickness: var(--imp-border-width);
+      text-underline-offset: 0.18em;
+      border-radius: var(--imp-radius-xs);
+    }
+
+    a:focus-visible,
+    .imp-md-table-wrap:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    :not(pre) > code {
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-1);
+      border: var(--imp-border-width) solid var(--imp-border-subtle);
+      border-radius: var(--imp-radius-xs);
+      background-color: var(--imp-surface-3);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-mono);
+      font-size: var(--imp-fs-xs);
+    }
+
+    blockquote {
+      padding-block: var(--imp-space-1);
+      padding-inline-start: var(--imp-space-3);
+      border-inline-start: 3px solid var(--imp-border-strong);
+      color: var(--imp-fg-muted);
+    }
+
+    blockquote > * + * {
+      margin-block-start: var(--imp-space-2);
+    }
+
+    ul,
+    ol {
+      padding-inline-start: var(--imp-space-5);
+    }
+
+    li + li {
+      margin-block-start: var(--imp-space-1);
+    }
+
+    li[data-task] {
+      list-style: none;
+      margin-inline-start: calc(-1 * var(--imp-space-4));
+    }
+
+    li[data-task] > input[type='checkbox'] {
+      accent-color: var(--imp-accent);
+      vertical-align: middle;
+      margin-inline-end: var(--imp-space-1);
+    }
+
+    hr {
+      border: 0;
+      border-block-start: var(--imp-border-width) solid var(--imp-border);
+    }
+
+    img {
+      display: block;
+      max-inline-size: 100%;
+      block-size: auto;
+      border-radius: var(--imp-radius-sm);
+    }
+
+    .imp-md-table-wrap {
+      overflow-x: auto;
+      overscroll-behavior: contain;
+      touch-action: pan-x pan-y;
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-md);
+    }
+
+    table {
+      inline-size: 100%;
+      border-collapse: collapse;
+      font-size: var(--imp-fs-sm);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+
+    th,
+    td {
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+      border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+      text-align: start;
+    }
+
+    th {
+      background-color: var(--imp-surface-1);
+      color: var(--imp-fg);
+      font-weight: var(--imp-fw-semibold);
+      border-block-end-color: var(--imp-border);
+    }
+
+    tbody tr:last-child td {
+      border-block-end: 0;
+    }
+
+    th[data-align='center'],
+    td[data-align='center'] {
+      text-align: center;
+    }
+
+    th[data-align='end'],
+    td[data-align='end'] {
+      text-align: end;
+    }
+
+    @media (any-pointer: coarse) {
+      a {
+        padding-block: var(--imp-space-1);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      a {
+        transition: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      a {
+        color: LinkText;
+      }
+
+      blockquote,
+      .imp-md-table-wrap,
+      :not(pre) > code {
+        border-color: CanvasText;
+      }
+    }
+  }
+}

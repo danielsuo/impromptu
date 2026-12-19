@@ -1,0 +1,245 @@
+/* <imp-confirm-gate> — Human-only one-way confirmation modal & inline bar over <imp-dialog> (ui/SPEC.md §§3.5, 7.3 #67). */
+@layer components {
+  @scope (imp-confirm-gate) {
+    :scope {
+      --_cta-bg: var(--imp-accent);
+      --_cta-fg: var(--imp-accent-fg);
+      display: contents;
+    }
+
+    :scope[data-tone='danger'] {
+      --_cta-bg: var(--imp-danger);
+      --_cta-fg: var(--imp-danger-fg);
+    }
+
+    :scope[data-variant='inline'] {
+      display: block;
+    }
+
+    :scope[hidden],
+    .imp-cg-body[hidden],
+    .imp-cg-details[hidden],
+    .imp-cg-match[hidden],
+    .imp-cg-error[hidden],
+    .imp-cg-inline-desc[hidden] {
+      display: none;
+    }
+
+    .imp-cg-body {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-3);
+      font-family: var(--imp-font-sans);
+    }
+
+    :scope[data-variant='inline'] > .imp-cg-body {
+      padding-block: var(--imp-space-3);
+      padding-inline: var(--imp-space-4);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-inline-start: 3px solid var(--_cta-bg);
+      border-radius: var(--imp-radius-lg);
+      background-color: var(--imp-surface-2);
+      box-shadow: var(--imp-shadow-1);
+    }
+
+    .imp-cg-inline-head {
+      display: none;
+      align-items: center;
+      gap: var(--imp-space-2);
+    }
+
+    :scope[data-variant='inline'] .imp-cg-inline-head {
+      display: flex;
+    }
+
+    .imp-cg-icon {
+      color: var(--imp-on-warn-soft);
+    }
+
+    :scope[data-tone='danger'] .imp-cg-icon {
+      color: var(--imp-on-danger-soft);
+    }
+
+    .imp-cg-inline-title {
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-base);
+      font-weight: var(--imp-fw-semibold);
+      line-height: var(--imp-lh-heading);
+    }
+
+    .imp-cg-inline-desc {
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-prose);
+    }
+
+    .imp-cg-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-2);
+    }
+
+    .imp-cg-details {
+      display: grid;
+      grid-template-columns: minmax(5rem, auto) 1fr;
+      gap: var(--imp-space-1) var(--imp-space-3);
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+      border: var(--imp-border-width) solid var(--imp-border-subtle);
+      border-radius: var(--imp-radius-sm);
+      background-color: var(--imp-surface-1);
+      font-size: var(--imp-fs-xs);
+    }
+
+    .imp-cg-details > dt {
+      color: var(--imp-fg-subtle);
+      font-weight: var(--imp-fw-medium);
+    }
+
+    .imp-cg-details > dd {
+      color: var(--imp-fg);
+      font-family: var(--imp-font-mono);
+      overflow-wrap: anywhere;
+    }
+
+    .imp-cg-match {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-1);
+    }
+
+    .imp-cg-label {
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+    }
+
+    .imp-cg-input {
+      inline-size: 100%;
+      min-block-size: var(--imp-control-md);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-md);
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-mono);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-control);
+    }
+
+    .imp-cg-error {
+      color: var(--imp-on-danger-soft);
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-control);
+    }
+
+    .imp-cg-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: flex-end;
+      gap: var(--imp-space-2);
+      padding-block-start: var(--imp-space-1);
+    }
+
+    .imp-cg-cancel,
+    .imp-cg-confirm {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-block-size: var(--imp-control-md);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-4);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-md);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-sm);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      cursor: pointer;
+      touch-action: manipulation;
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-cg-cancel {
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+    }
+
+    .imp-cg-confirm {
+      background-color: var(--_cta-bg);
+      border-color: transparent;
+      color: var(--_cta-fg);
+      font-weight: var(--imp-fw-semibold);
+    }
+
+    .imp-cg-cancel:disabled,
+    .imp-cg-confirm:disabled {
+      opacity: 0.46;
+      cursor: not-allowed;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-cg-cancel:hover:not(:disabled) {
+        background-color: var(--imp-state-hover);
+      }
+
+      .imp-cg-confirm:hover:not(:disabled):not([aria-disabled='true']) {
+        opacity: 0.92;
+      }
+    }
+
+    .imp-cg-cancel[data-pressed],
+    .imp-cg-confirm[data-pressed] {
+      transform: scale(var(--imp-scale-press));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-cg-input:focus-visible,
+    .imp-cg-cancel:focus-visible,
+    .imp-cg-confirm:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-cg-input,
+      .imp-cg-cancel,
+      .imp-cg-confirm {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .imp-cg-cancel,
+      .imp-cg-confirm {
+        transform: none !important;
+        transition: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      .imp-cg-cancel,
+      .imp-cg-confirm {
+        border-color: ButtonText;
+        background-color: ButtonFace;
+        color: ButtonText;
+      }
+
+      .imp-cg-confirm:not(:disabled) {
+        border-color: Highlight;
+        outline: 1px solid Highlight;
+      }
+
+      .imp-cg-input {
+        border-color: CanvasText;
+      }
+    }
+  }
+}

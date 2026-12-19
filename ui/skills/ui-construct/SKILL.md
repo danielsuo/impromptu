@@ -21,8 +21,8 @@ constructing pane in every connected browser via server→UI SSE
 1.  **Store-First Data Ingress (Zero Flicker):** Always ingest and persist
     external/connector data into `Store` first (`Nodes` or plugin `[[tables]]`),
     then bind `view_spec.sources` to `read: { Nodes: ... }` (or `EventsSince`).
-    `mountViewSpec` (`ui/core/view_spec.ts`) subscribes to live Store SSE
-    updates (`subscribe` / `read`) and deduplicates unchanged source snapshots,
+    `@imp/core` reactive signals (`ui/core/state.ts`) subscribe to live Store SSE
+    updates (`subscribe` / `read`) and deduplicate unchanged source snapshots,
     so steady-state heartbeats cause zero DOM wipes or flicker. Never build
     ephemeral client polling loops that clear and repopulate DOM on every tick.
 2.  **Reuse `ViewSpec` & `@imp/components` First:** Compose `stage: "live"`
@@ -50,11 +50,11 @@ constructing pane in every connected browser via server→UI SSE
     -   Standalone assets in `~/.config/impromptu/ui/widgets/` and
         `~/.config/impromptu/ui/components/` (`*.view.json`, `.js`, `.mjs`,
         `.html`, manifests) and layouts in `~/.config/impromptu/ui/layouts/`
-        (`.tmux`, `.json`, `.jsonc`) are auto-discovered at runtime
+        (`.layout.json`, `.json`, `.jsonc`) are auto-discovered at runtime
         (`ui/src/standalone_assets.rs`), with explicit `config.toml`
         `[panes].paths` / `[windows].paths` taking precedence.
-    -   Users can promote any live constructed view into a persistent Workspace
-        Window via the header **Save Window** button (`POST /api/windows`).
+    -   Users can persist any live constructed view as a `.layout.json` spec
+        under `~/.config/impromptu/ui/layouts/`.
 
 ## 4-Stage Choreography
 

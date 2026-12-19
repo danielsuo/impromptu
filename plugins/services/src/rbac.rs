@@ -1046,6 +1046,76 @@ impl Rbac {
                 }
                 Ok(())
             }
+            CommitOp::PatchNode { id, patch, .. } => {
+                let id_str = id.trim();
+                if is_model_selection_state_node(id_str) && !roster_elev && !host_delegated {
+                    return Err(rbac_deny(&format!(
+                        "caller '{caller}' cannot modify model-selection state '{id_str}' without Owner directive or roster_admin elevation"
+                    )));
+                }
+                let existing = fetch_existing_node(state, id_str).await.filter(|n| {
+                    n.get("deleted").and_then(serde_json::Value::as_bool) != Some(true)
+                });
+                let existing_tags = existing.as_ref().map(json_node_tags).unwrap_or_default();
+                let mut merged_body = existing
+                    .as_ref()
+                    .and_then(|n| n.get("body"))
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                impromptu_store::apply_json_merge_patch(&mut merged_body, patch)?;
+                self.check_target_id_and_tags(NodeTargetCheck {
+                    caller,
+                    is_human,
+                    id: id_str,
+                    tags: &existing_tags,
+                    body: Some(&merged_body),
+                    active_elevs,
+                    is_existing: existing.is_some(),
+                })?;
+                if !roster_elev && is_agent_node_target(id_str, &existing_tags) {
+                    check_agent_node_put(
+                        caller,
+                        id_str,
+                        &existing_tags,
+                        &merged_body,
+                        existing.as_ref(),
+                        &existing_tags,
+                        host_delegated,
+                    )?;
+                }
+                let mut existing_channel: Option<String> = None;
+                if let Some(ref existing) = existing {
+                    self.check_target_id_and_tags(NodeTargetCheck {
+                        caller,
+                        is_human,
+                        id: id_str,
+                        tags: &existing_tags,
+                        body: existing.get("body"),
+                        active_elevs,
+                        is_existing: true,
+                    })?;
+                    if self.config.enforce_channel_acls {
+                        existing_channel = extract_op_channel(
+                            &existing_tags,
+                            existing.get("body").unwrap_or(&serde_json::Value::Null),
+                        );
+                    }
+                }
+                if self.config.enforce_channel_acls {
+                    if let Some(ref old_ch) = existing_channel {
+                        self.check_channel_acl_node(caller, old_ch, active_elevs, state)
+                            .await?;
+                    }
+                    if let Some(ch) = extract_op_channel(&existing_tags, &merged_body) {
+                        if existing_channel.as_deref() != Some(ch.as_str()) {
+                            self.check_channel_acl_node(caller, &ch, active_elevs, state)
+                                .await?;
+                        }
+                    }
+                }
+                Ok(())
+            }
             CommitOp::DeleteNode { id, .. } => {
                 let id_str = id.trim();
                 if is_model_selection_state_node(id_str) && !roster_elev && !host_delegated {

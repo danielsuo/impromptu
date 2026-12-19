@@ -1,0 +1,145 @@
+/* <imp-section> — 0fr->1fr presence() disclosure & exclusive group accordion (ui/SPEC.md §7.3 #81) */
+@layer components {
+  @scope (imp-section) {
+    :scope {
+      display: grid;
+      min-inline-size: 0;
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+    }
+    :scope[hidden] { display: none; }
+    :scope > [data-part='header'] {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+    }
+    :scope > [data-part='header'] > [data-part='heading'] {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      margin-block: 0;
+      margin-inline: 0;
+      font-size: var(--imp-fs-sm);
+      font-weight: var(--imp-fw-semibold);
+      line-height: var(--imp-lh-control);
+    }
+    :scope > [data-part='header'] > [data-part='heading'] > [data-part='trigger'] {
+      display: flex;
+      align-items: center;
+      justify-content: flex-start;
+      gap: var(--imp-space-2);
+      inline-size: 100%;
+      min-block-size: var(--imp-control-md);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+      border: var(--imp-border-width) solid transparent;
+      border-radius: var(--imp-radius-sm);
+      background: transparent;
+      color: var(--imp-fg);
+      font: inherit;
+      text-align: start;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    @media (hover: hover) {
+      :scope > [data-part='header'] > [data-part='heading'] > [data-part='trigger']:hover:not(:disabled) {
+        background: var(--imp-state-hover);
+      }
+    }
+    :scope > [data-part='header'] > [data-part='heading'] > [data-part='trigger'][data-pressed]:not(:disabled) {
+      background: var(--imp-state-press);
+    }
+    :scope > [data-part='header'] > [data-part='heading'] > [data-part='trigger']:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+    :scope > [data-part='header'] > [data-part='heading'] > [data-part='trigger']:disabled {
+      color: var(--imp-fg-disabled);
+      cursor: not-allowed;
+    }
+    :scope > [data-part='header'] > [data-part='heading'] > [data-part='trigger'] > [data-part='chevron'] {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      inline-size: var(--imp-icon-sm);
+      block-size: var(--imp-icon-sm);
+      color: var(--imp-fg-muted);
+      transform: rotate(0deg);
+      transition: transform var(--imp-duration-normal) var(--imp-ease-standard);
+    }
+    :scope:dir(rtl) > [data-part='header'] > [data-part='heading'] > [data-part='trigger'] > [data-part='chevron'] {
+      transform: scaleX(-1);
+    }
+    :scope[open] > [data-part='header'] > [data-part='heading'] > [data-part='trigger'] > [data-part='chevron'] {
+      transform: rotate(90deg);
+    }
+    :scope:dir(rtl)[open] > [data-part='header'] > [data-part='heading'] > [data-part='trigger'] > [data-part='chevron'] {
+      transform: scaleX(-1) rotate(90deg);
+    }
+    :scope > [data-part='header'] > [data-part='heading'] > [data-part='trigger'] > [data-part='title'] {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    :scope > [data-part='panel'] {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      transform: translate3d(0, calc(-1 * var(--imp-space-1)), 0);
+      transition:
+        opacity var(--imp-duration-fast) var(--imp-ease-standard),
+        transform var(--imp-duration-normal) var(--imp-ease-spring);
+    }
+    :scope > [data-part='panel'][data-state='entering'],
+    :scope > [data-part='panel'][data-state='open'] {
+      grid-template-rows: 1fr;
+      opacity: 1;
+      transform: translate3d(0, 0, 0);
+    }
+    :scope > [data-part='panel'][data-state='exiting'] {
+      grid-template-rows: 1fr;
+      opacity: 0;
+      transform: translate3d(0, calc(-1 * var(--imp-space-1)), 0);
+      pointer-events: none;
+      transition-duration: var(--imp-duration-exit);
+      transition-timing-function: var(--imp-ease-exit);
+    }
+    :scope > [data-part='panel'][hidden] { display: none; }
+    :scope > [data-part='panel'] > [data-part='body'] {
+      overflow: hidden;
+      min-block-size: 0;
+      min-inline-size: 0;
+      padding-inline: var(--imp-space-2);
+    }
+    :scope > [data-part='panel']:is([data-state='entering'], [data-state='open'], [data-state='exiting']) > [data-part='body'] {
+      padding-block-start: var(--imp-space-1);
+      padding-block-end: var(--imp-space-2);
+    }
+    @media (any-pointer: coarse) {
+      :scope > [data-part='header'] > [data-part='heading'] > [data-part='trigger'] {
+        min-block-size: var(--imp-touch-min);
+        min-inline-size: var(--imp-touch-min);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope :is([data-part='panel'], [data-part='trigger'], [data-part='chevron']) { transition-duration: 0ms; }
+    }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope :is([data-part='panel'], [data-part='trigger'], [data-part='chevron']) { transition-duration: 0ms; }
+    @media (forced-colors: active) {
+      :scope > [data-part='header'] > [data-part='heading'] > [data-part='trigger'] {
+        color: ButtonText;
+        border-color: ButtonBorder;
+      }
+      :scope > [data-part='header'] > [data-part='heading'] > [data-part='trigger']:focus-visible {
+        outline: 2px solid Highlight;
+      }
+      :scope > [data-part='header'] > [data-part='heading'] > [data-part='trigger']:disabled {
+        color: GrayText;
+        border-color: GrayText;
+      }
+    }
+  }
+}

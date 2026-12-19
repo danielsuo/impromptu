@@ -1,0 +1,68 @@
+/* <imp-skeleton> — zero-CLS 120ms-delayed phase-synced shimmer (ui/SPEC.md §7.3 #42) */
+@layer components {
+  @keyframes imp-skeleton-reveal { to { opacity: 1; } }
+  @keyframes imp-skeleton-shimmer {
+    0% { transform: translateX(-100%); }
+    100% { transform: translateX(100%); }
+  }
+  @keyframes imp-skeleton-shimmer-rtl {
+    0% { transform: translateX(100%); }
+    100% { transform: translateX(-100%); }
+  }
+  @scope (imp-skeleton) {
+    :scope {
+      display: grid;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      opacity: 0;
+      pointer-events: none;
+      user-select: none;
+      animation: imp-skeleton-reveal var(--imp-duration-fast) var(--imp-ease-standard) var(--_delay, 120ms) forwards;
+    }
+    :scope[data-immediate] { opacity: 1; animation: none; }
+    :scope[variant='circle'] {
+      display: inline-block;
+      inline-size: var(--imp-skeleton-size, var(--imp-control-md));
+      block-size: var(--imp-skeleton-size, var(--imp-control-md));
+    }
+    :scope[variant='rect'] {
+      inline-size: var(--imp-skeleton-width, 100%);
+      block-size: var(--imp-skeleton-height, 64px);
+    }
+    :scope[hidden] { display: none; animation: none; }
+    :scope[hidden] [data-part='bone']::after { animation: none; }
+
+    [data-part='bone'] {
+      display: block;
+      position: relative;
+      overflow: hidden;
+      inline-size: 100%;
+      block-size: var(--imp-fs-sm);
+      border-radius: var(--imp-radius-xs);
+      background: var(--imp-surface-3);
+    }
+    :scope[variant='text'] [data-part='bone'][data-tail] { inline-size: 72%; }
+    :scope[variant='rect'] [data-part='bone'] { block-size: 100%; border-radius: var(--imp-radius-md); }
+    :scope[variant='circle'] [data-part='bone'] { block-size: 100%; border-radius: var(--imp-radius-full); }
+
+    [data-part='bone']::after {
+      content: '';
+      position: absolute;
+      inset: 0;
+      background: linear-gradient(90deg, transparent, var(--imp-state-hover), transparent);
+      animation: imp-skeleton-shimmer 1.6s var(--imp-ease-standard) var(--_phase, 0ms) infinite;
+    }
+    :scope:dir(rtl) [data-part='bone']::after { animation-name: imp-skeleton-shimmer-rtl; }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope { animation: none; opacity: 1; }
+      :root:not([data-motion='full']) :scope [data-part='bone']::after { animation: none; display: none; }
+    }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope { animation: none; opacity: 1; }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope [data-part='bone']::after { animation: none; display: none; }
+    @media (forced-colors: active) {
+      [data-part='bone'] { background: Canvas; border: var(--imp-border-width) solid ButtonBorder; }
+      [data-part='bone']::after { animation: none; display: none; }
+    }
+  }
+}

@@ -3,21 +3,20 @@
   "compilerOptions": {
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "paths": {
-      "@imp/*": ["./ui/sdk/*"]
+      "@imp/theme": ["./ui/theme/index.ts"],
+      "@imp/theme/*": ["./ui/theme/*"],
+      "@imp/core/*": ["./ui/core/*"],
+      "@imp/components/*": ["./ui/components/*"]
     },
     "noEmit": true
   },
   "include": [
-    "ui/types/**/*.d.ts",
-    "ui/assets/**/*.ts",
-    "ui/components/**/*.ts",
+    "ui/theme/*.ts",
     "ui/core/**/*.ts",
-    "ui/sdk/**/*.ts",
-    "ui/widgets/**/*.ts",
-    "plugins/*/assets/**/*.ts"
+    "ui/components/*.ts"
   ],
   "exclude": [
-    "ui/assets/sw.ts",
-    "**/dist/**"
+    "**/dist/**",
+    "**/tests/**"
   ]
 }

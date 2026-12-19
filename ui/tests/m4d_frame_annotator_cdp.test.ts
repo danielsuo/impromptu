@@ -1,0 +1,2172 @@
+/**
+ * Real headless Chrome CDP security, SEP-1865 MCP Apps, capability/flood gates, focus-escape,
+ * pixel-destroying opaque redaction, DPR/crop/undo/redo, dialog Escape isolation, Tier-A 3-theme
+ * light/dark WCAG AA+AAA, RTL, forced-colors, reduced-motion, coarse-pointer, and 20x zero-leak
+ * suite for M4 Lane D `<imp-frame>` and `<imp-canvas-annotator>`.
+ *
+ * Honors `IMP_REQUIRE_CDP=1` (fail-closed), `IMP_CHROME_BIN`, and `SWARM_TMP_ROOT`.
+ */
+
+import assert from 'node:assert/strict';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { type IncomingMessage, type Server, createServer } from 'node:http';
+import { type AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, extname, join, resolve } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const UI_DIR = resolve(TEST_DIR, '..');
+const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
+
+function findChrome(): string | null {
+  for (const p of [
+    process.env['IMP_CHROME_BIN'],
+    process.env['CHROME_BIN'],
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ]) {
+    if (p && existsSync(p)) return p;
+  }
+  return null;
+}
+
+const MANIFEST = JSON.parse(readFileSync(join(UI_DIR, 'dist', 'asset_manifest.json'), 'utf8')) as {
+  asset_manifest_hash: string;
+  assets: Record<string, { mime: string }>;
+};
+const MANIFEST_HASH = MANIFEST.asset_manifest_hash;
+
+// Extract verbatim bootstrap script, Permissions-Policy, and omitted importmap list from ui/src/frame.rs (zero drift).
+const FRAME_RS = readFileSync(join(UI_DIR, 'src', 'frame.rs'), 'utf8');
+const BOOT_MATCH = /fn render_bootstrap_js[\s\S]*?r#"([\s\S]*?)"#/.exec(FRAME_RS);
+const PP_MATCH = /const PERMISSIONS_POLICY: &str = "([^"]+)";/.exec(FRAME_RS);
+const OMIT_MATCH = /const OMITTED_CORE_IMPORTS: &\[&str\] = &\[([\s\S]*?)\];/.exec(FRAME_RS);
+assert.ok(BOOT_MATCH?.[1] && PP_MATCH?.[1] && OMIT_MATCH?.[1], 'failed to extract constants from ui/src/frame.rs');
+const BOOT_TEMPLATE = BOOT_MATCH[1];
+const PERMISSIONS_POLICY = PP_MATCH[1];
+const OMITTED_CORE = new Set(Array.from(OMIT_MATCH[1].matchAll(/"([^"]+)"/g), (m) => m[1]!));
+assert.ok(OMITTED_CORE.has('ui/core/transports/store.js') && OMITTED_CORE.has('ui/core/transports/sse_worker.js'));
+
+function renderBootstrapJs(origin: string, initNonce: string, proto: 'imp' | 'mcp-apps'): string {
+  return BOOT_TEMPLATE.replaceAll('{{', '{').replaceAll('}}', '}')
+    .replace('{safe_origin}', origin).replace('{init_nonce}', initNonce).replace('{proto}', proto);
+}
+
+/** Exact header-equivalent of `ui/src/frame.rs::build_frame_csp`. */
+function buildFrameCsp(proto: 'imp' | 'mcp-apps', nonce: string, origin: string, capPrefix?: string): string {
+  const allowed = capPrefix
+    ? `${origin}/assets/${MANIFEST_HASH}/ui/ ${origin}${capPrefix}`
+    : `${origin}/assets/${MANIFEST_HASH}/ui/`;
+  const styleExtra = proto === 'mcp-apps'
+    ? `; style-src-elem 'nonce-${nonce}' ${allowed}; style-src-attr 'unsafe-inline'`
+    : '';
+  return `default-src 'none'; script-src 'nonce-${nonce}' ${allowed}; style-src 'nonce-${nonce}' ${allowed}${styleExtra}; img-src data: ${allowed}; font-src data: ${allowed}; connect-src 'none'; worker-src 'none'; frame-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; sandbox allow-scripts; frame-ancestors ${origin}`;
+}
+
+function buildImportmap(origin: string): string {
+  const base = `${origin}/assets/${MANIFEST_HASH}/ui`;
+  const imports: Record<string, string> = {
+    '@imp/theme': `${base}/theme/index.js`,
+    '@imp/theme/': `${base}/theme/`,
+    '@imp/components/': `${base}/components/`,
+    '@imp/core/transport': `${base}/core/transports/frame.js`,
+  };
+  for (const key of Object.keys(MANIFEST.assets)) {
+    if (!key.startsWith('ui/core/') || !key.endsWith('.js') || OMITTED_CORE.has(key)) continue;
+    const rel = key.slice('ui/core/'.length);
+    const url = `${base}/core/${rel}`;
+    imports[`@imp/core/${rel}`] = url;
+    imports[`@imp/core/${rel.slice(0, -3)}`] = url;
+  }
+  return JSON.stringify({ imports }).replace(/</g, '\\u003c');
+}
+
+const escHtml = (s: string): string => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+const escScript = (s: string): string => s.replace(/<!--/g, '<\\!--').replace(/<\/(?=script)/gi, '<\\/');
+
+interface PendingCap {
+  readonly origin: string;
+  readonly title: string;
+  readonly protocol: 'imp' | 'mcp-apps';
+  readonly initNonce: string;
+  readonly srcHtml: string;
+  readonly srcModule?: string;
+  readonly srcUrl?: string;
+  readonly capPrefix?: string;
+  readonly expiresAt: number;
+}
+
+function resolveLogicalAsset(logical: string): string | null {
+  if (logical === 'ui/theme.css') return join(UI_DIR, 'dist', 'theme.css');
+  if (logical === 'ui/boot.css') return join(UI_DIR, 'dist', 'boot.css');
+  if (logical === 'ui/boot.js') return join(UI_DIR, 'dist', 'boot.js');
+  if (!logical.startsWith('ui/')) return null;
+  const rel = logical.slice(3);
+  if (rel.endsWith('.css')) {
+    const p = resolve(UI_DIR, rel);
+    return p.startsWith(UI_DIR + '/') && existsSync(p) ? p : null;
+  }
+  if (rel.endsWith('.js')) {
+    const slash = rel.lastIndexOf('/');
+    const distRel = slash >= 0 ? `${rel.slice(0, slash)}/dist/${rel.slice(slash + 1)}` : `dist/${rel}`;
+    const p = resolve(UI_DIR, distRel);
+    return p.startsWith(UI_DIR + '/') && existsSync(p) ? p : null;
+  }
+  return null;
+}
+
+function readBody(req: IncomingMessage): Promise<string> {
+  return new Promise((res, rej) => {
+    const chunks: Buffer[] = [];
+    let len = 0;
+    req.on('data', (c: Buffer) => { len += c.length; if (len > 300_000) { rej(new Error('too large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => res(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', rej);
+  });
+}
+
+// Minimal 2x2 red PNG for cross-origin tainted-image testing.
+const TINY_PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAADklEQVR4nGP4z8DAAMMAABH2A/0e4+9kAAAAAElFTkSuQmCC',
+  'base64',
+);
+
+function buildIndexHtml(assetPrefix: string): string {
+  return `<!doctype html>
+<html lang="en" data-theme="default" data-scheme="light" data-contrast="normal">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>M4-D Frame &amp; Canvas Annotator CDP</title>
+<link rel="stylesheet" href="${assetPrefix}/theme.css">
+<link rel="stylesheet" href="/theme/themes/warm-paper.css">
+<link rel="stylesheet" href="/theme/themes/terminal.css">
+<link rel="stylesheet" href="${assetPrefix}/components/dialog.css">
+<link rel="stylesheet" href="${assetPrefix}/components/frame.css">
+<link rel="stylesheet" href="${assetPrefix}/components/canvas_annotator.css">
+<script>
+(() => {
+  const origAdd = EventTarget.prototype.addEventListener;
+  const origRem = EventTarget.prototype.removeEventListener;
+  const live = new Map();
+  let seq = 1;
+  const cap = (o) => (typeof o === 'boolean' ? o : Boolean(o && o.capture));
+  EventTarget.prototype.addEventListener = function(type, fn, opts) {
+    if (!fn) return origAdd.call(this, type, fn, opts);
+    const c = cap(opts);
+    const sig = opts && typeof opts === 'object' ? opts.signal : undefined;
+    const once = Boolean(opts && typeof opts === 'object' && opts.once);
+    if (sig && sig.aborted) return origAdd.call(this, type, fn, opts);
+    for (const e of live.values()) {
+      if (e.t === this && e.type === type && e.fn === fn && e.c === c) return origAdd.call(this, type, fn, opts);
+    }
+    const id = seq++;
+    const entry = { t: this, type, fn, c, wrapped: null };
+    live.set(id, entry);
+    if (sig) origAdd.call(sig, 'abort', () => live.delete(id), { once: true });
+    if (once && typeof fn === 'function') {
+      entry.wrapped = function(...a) { live.delete(id); return fn.apply(this, a); };
+      return origAdd.call(this, type, entry.wrapped, opts);
+    }
+    return origAdd.call(this, type, fn, opts);
+  };
+  EventTarget.prototype.removeEventListener = function(type, fn, opts) {
+    const c = cap(opts);
+    for (const [id, e] of live) {
+      if (e.t === this && e.type === type && e.fn === fn && e.c === c) {
+        live.delete(id);
+        return origRem.call(this, type, e.wrapped ?? fn, opts);
+      }
+    }
+    return origRem.call(this, type, fn, opts);
+  };
+
+  const OrigMC = window.MessageChannel;
+  let openHostPorts = 0;
+  window.MessageChannel = class extends OrigMC {
+    constructor() {
+      super();
+      openHostPorts += 1;
+      let closed = false;
+      const origClose = this.port1.close.bind(this.port1);
+      this.port1.close = () => { if (!closed) { closed = true; openHostPorts -= 1; } return origClose(); };
+    }
+  };
+
+  const OrigRO = window.ResizeObserver;
+  let liveROs = 0;
+  window.ResizeObserver = class extends OrigRO {
+    constructor(cb) {
+      super(cb);
+      let active = false;
+      const oObs = this.observe.bind(this), oDis = this.disconnect.bind(this);
+      this.observe = (t, o) => { if (!active) { active = true; liveROs += 1; } return oObs(t, o); };
+      this.disconnect = () => { if (active) { active = false; liveROs -= 1; } return oDis(); };
+    }
+  };
+
+  const timers = new Set(), intervals = new Set();
+  const oST = window.setTimeout.bind(window), oCT = window.clearTimeout.bind(window);
+  const oSI = window.setInterval.bind(window), oCI = window.clearInterval.bind(window);
+  window.setTimeout = (fn, ms, ...a) => {
+    const id = oST((...x) => { timers.delete(id); if (typeof fn === 'function') fn(...x); }, ms, ...a);
+    timers.add(id);
+    return id;
+  };
+  window.clearTimeout = (id) => { timers.delete(id); return oCT(id); };
+  window.setInterval = (fn, ms, ...a) => { const id = oSI(fn, ms, ...a); intervals.add(id); return id; };
+  window.clearInterval = (id) => { intervals.delete(id); return oCI(id); };
+
+  window.__leakStats = () => {
+    let winMsg = 0, winAll = 0, docAll = 0;
+    for (const e of live.values()) {
+      if (e.t === window) { winAll++; if (e.type === 'message') winMsg++; }
+      else if (e.t === document) docAll++;
+    }
+    return {
+      winMsg, winAll, docAll, openHostPorts, liveROs,
+      timers: timers.size, intervals: intervals.size,
+      iframes: document.querySelectorAll('iframe').length,
+    };
+  };
+})();
+</script>
+</head>
+<body>
+<main id="app" data-focus-region="main" tabindex="-1"></main>
+<aside id="aux" data-focus-region="aux" tabindex="-1"><button id="aux-btn" type="button">Aux region</button></aside>
+<script type="module">
+  import * as frameMod from '${assetPrefix}/components/frame.js';
+  import * as annotMod from '${assetPrefix}/components/canvas_annotator.js';
+  import * as dialogMod from '${assetPrefix}/components/dialog.js';
+  import * as themeMod from '${assetPrefix}/theme/index.js';
+  import * as dispatchMod from '${assetPrefix}/core/dispatch.js';
+  import * as doorsMod from '${assetPrefix}/core/doors.js';
+  import * as drivableMod from '${assetPrefix}/core/drivable.js';
+  import * as registryMod from '${assetPrefix}/core/webmcp/registry.js';
+  window.__M = { frameMod, annotMod, dialogMod, themeMod, dispatchMod, doorsMod, drivableMod, registryMod };
+  window.__READY = true;
+</script>
+</body>
+</html>`;
+}
+
+class CdpClient {
+  private readonly ws: WebSocket;
+  private seq = 0;
+  private readonly pending = new Map<number, [ok: (v: Record<string, unknown>) => void, no: (e: Error) => void]>();
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.addEventListener('message', (ev) => {
+      const m = JSON.parse(String(ev.data)) as { id?: number; result?: Record<string, unknown>; error?: { message: string } };
+      if (m.id === undefined) return;
+      const p = this.pending.get(m.id);
+      if (!p) return;
+      this.pending.delete(m.id);
+      if (m.error) p[1](new Error(m.error.message));
+      else p[0](m.result ?? {});
+    });
+  }
+
+  static async connect(url: string): Promise<CdpClient> {
+    const ws = new WebSocket(url);
+    await new Promise<void>((res, rej) => {
+      ws.addEventListener('open', () => res(), { once: true });
+      ws.addEventListener('error', () => rej(new Error('CDP WebSocket failed')), { once: true });
+    });
+    return new CdpClient(ws);
+  }
+
+  send(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+    const id = ++this.seq;
+    return new Promise((res, rej) => {
+      this.pending.set(id, [res, rej]);
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+
+  async eval<T>(expression: string): Promise<T> {
+    const out = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    const exc = out['exceptionDetails'] as { text?: string; exception?: { description?: string } } | undefined;
+    if (exc) throw new Error(exc.exception?.description ?? exc.text ?? 'Runtime.evaluate failed');
+    const r = out['result'] as { value?: T };
+    return r.value as T;
+  }
+
+  async pressKey(key: string, code: string, vk: number, modifiers = 0): Promise<void> {
+    await this.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
+    await this.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, modifiers });
+  }
+
+  close(): void {
+    try { this.ws.close(); } catch { /* ignore */ }
+  }
+}
+
+async function launchChrome(chromePath: string, userDataDir: string): Promise<{ proc: ChildProcess; wsUrl: string }> {
+  const proc = spawn(chromePath, [
+    '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+    '--no-first-run', '--no-default-browser-check', '--disable-extensions',
+    '--remote-debugging-port=0', `--user-data-dir=${userDataDir}`, 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  try {
+    const wsUrl = await new Promise<string>((res, rej) => {
+      let buf = '';
+      const tm = setTimeout(() => rej(new Error(`Chrome startup timed out: ${buf}`)), 15_000);
+      proc.stderr?.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(buf);
+        if (m?.[1]) { clearTimeout(tm); res(m[1]); }
+      });
+      proc.once('exit', (code) => { clearTimeout(tm); rej(new Error(`Chrome exited ${code}: ${buf}`)); });
+    });
+    const base = wsUrl.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*$/, '');
+    const list = (await (await fetch(`${base}/json/list`)).json()) as Array<{ type: string; webSocketDebuggerUrl: string }>;
+    const page = list.find((t) => t.type === 'page');
+    if (!page) throw new Error('No CDP page target');
+    return { proc, wsUrl: page.webSocketDebuggerUrl };
+  } catch (err) {
+    if (proc.exitCode === null) proc.kill('SIGKILL');
+    throw err;
+  }
+}
+
+const chromeBin = findChrome();
+if (!chromeBin && REQUIRE_CDP) {
+  throw new Error('IMP_REQUIRE_CDP=1 but Chrome binary was not found (set IMP_CHROME_BIN)');
+}
+
+describe('M4-D real headless Chrome CDP suite (<imp-frame> & <imp-canvas-annotator>)', { skip: !chromeBin }, () => {
+  const caps = new Map<string, PendingCap>();
+  let lastServedCsp: Record<string, string> = {};
+  let server: Server | null = null;
+  let crossServer: Server | null = null;
+  let proc: ChildProcess | null = null;
+  let cdp: CdpClient | null = null;
+  let tmpDir: string | null = null;
+  let baseUrl = '';
+  let crossOriginUrl = '';
+
+  before(async () => {
+    const tmpBase = process.env['SWARM_TMP_ROOT'] || tmpdir();
+    mkdirSync(tmpBase, { recursive: true });
+    tmpDir = mkdtempSync(join(tmpBase, 'imp-m4d-cdp-'));
+
+    const assetPrefix = `/assets/${MANIFEST_HASH}/ui`;
+    server = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', baseUrl || 'http://127.0.0.1');
+      const p = url.pathname;
+      if (p === '/' && req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(buildIndexHtml(assetPrefix));
+        return;
+      }
+      if (p.startsWith('/theme/themes/') && p.endsWith('.css') && req.method === 'GET') {
+        const fp = resolve(UI_DIR, p.slice(1));
+        if (fp.startsWith(join(UI_DIR, 'theme', 'themes') + '/') && existsSync(fp)) {
+          res.writeHead(200, { 'content-type': 'text/css; charset=utf-8', 'access-control-allow-origin': '*' });
+          res.end(readFileSync(fp));
+          return;
+        }
+      }
+      if (p.startsWith(`/assets/${MANIFEST_HASH}/`)) {
+        const logical = p.slice(`/assets/${MANIFEST_HASH}/`.length);
+        const fp = MANIFEST.assets[logical] ? resolveLogicalAsset(logical) : null;
+        if (fp) {
+          const mime = extname(fp) === '.css' ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8';
+          res.writeHead(200, {
+            'content-type': mime,
+            'cache-control': 'public, max-age=31536000, immutable',
+            'access-control-allow-origin': '*',
+            'x-content-type-options': 'nosniff',
+          });
+          res.end(readFileSync(fp));
+          return;
+        }
+      }
+      if (p === '/api/frame' && req.method === 'POST') {
+        try {
+          const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+          const srcUrl = typeof body['srcUrl'] === 'string' && body['srcUrl'].trim() ? body['srcUrl'].trim() : undefined;
+          const protocol: 'imp' | 'mcp-apps' = body['protocol'] === 'mcp-apps' || (!body['protocol'] && srcUrl?.startsWith('ui://')) ? 'mcp-apps' : 'imp';
+          const cap = randomBytes(16).toString('hex');
+          const initNonce = randomBytes(16).toString('hex');
+          caps.set(cap, {
+            origin: baseUrl,
+            title: typeof body['title'] === 'string' ? body['title'] : 'Sandboxed frame',
+            protocol,
+            initNonce,
+            srcHtml: typeof body['srcHtml'] === 'string' ? body['srcHtml'] : '',
+            ...(typeof body['srcModule'] === 'string' ? { srcModule: body['srcModule'] } : {}),
+            ...(srcUrl && !srcUrl.startsWith('ui://') ? { srcUrl } : {}),
+            expiresAt: Date.now() + 30_000,
+          });
+          res.writeHead(201, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+          res.end(JSON.stringify({ cap, url: `/api/frame/${cap}`, initNonce, protocol }));
+        } catch {
+          res.writeHead(400, { 'content-type': 'text/plain' });
+          res.end('bad request');
+        }
+        return;
+      }
+      if (p.startsWith('/api/frame/')) {
+        if (req.method !== 'GET') {
+          res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+          res.end('GET required');
+          return;
+        }
+        const dest = String(req.headers['sec-fetch-dest'] ?? '').trim().toLowerCase();
+        if (dest && dest !== 'iframe') {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+          res.end('iframe destination required');
+          return;
+        }
+        const site = String(req.headers['sec-fetch-site'] ?? '').trim().toLowerCase();
+        if (site && site !== 'same-origin') {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+          res.end('same-origin parent required');
+          return;
+        }
+        const cap = p.slice('/api/frame/'.length);
+        const entry = /^[0-9a-f]{32}$/.test(cap) ? caps.get(cap) : undefined;
+        caps.delete(cap);
+        if (!entry || entry.expiresAt <= Date.now()) {
+          res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
+          res.end('frame capability not found or expired');
+          return;
+        }
+        const cspNonce = randomBytes(16).toString('base64url');
+        const csp = buildFrameCsp(entry.protocol, cspNonce, entry.origin, entry.capPrefix);
+        lastServedCsp[entry.protocol] = csp;
+        const themeHref = `${entry.origin}/assets/${MANIFEST_HASH}/ui/theme.css`;
+        const importmap = buildImportmap(entry.origin);
+        const bootstrap = renderBootstrapJs(entry.origin, entry.initNonce, entry.protocol);
+        const modTag = entry.srcModule !== undefined
+          ? `  <script type="module" nonce="${cspNonce}">${escScript(entry.srcModule)}\n</script>\n`
+          : '';
+        const urlTag = entry.srcUrl
+          ? `  <script type="module" src="${escHtml(entry.srcUrl)}" crossorigin></script>\n`
+          : '';
+        const scrub = `  <script nonce="${cspNonce}">{for(const s of document.querySelectorAll('script')){s.nonce='';s.removeAttribute('nonce');}document.currentScript?.remove();}</script>\n`;
+        const html = `<!doctype html>\n<html lang="en">\n<head>\n  <meta charset="utf-8">\n  <meta name="viewport" content="width=device-width, initial-scale=1">\n  <title>${escHtml(entry.title)}</title>\n  <link rel="stylesheet" href="${themeHref}" crossorigin>\n  <script type="importmap" nonce="${cspNonce}">${importmap}</script>\n  <script nonce="${cspNonce}">${bootstrap}</script>\n${urlTag}${modTag}${scrub}</head>\n<body>${entry.srcHtml}</body>\n</html>\n`;
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store',
+          'content-security-policy': csp,
+          'referrer-policy': 'no-referrer',
+          'x-content-type-options': 'nosniff',
+          'permissions-policy': PERMISSIONS_POLICY,
+        });
+        res.end(html);
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'text/plain' });
+      res.end('not found');
+    });
+    await new Promise<void>((r) => server!.listen(0, '127.0.0.1', () => r()));
+    baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    // Separate origin WITHOUT Access-Control-Allow-Origin for tainted-canvas SecurityError proof.
+    crossServer = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' });
+      res.end(TINY_PNG);
+    });
+    await new Promise<void>((r) => crossServer!.listen(0, '127.0.0.1', () => r()));
+    crossOriginUrl = `http://127.0.0.1:${(crossServer.address() as AddressInfo).port}/tainted.png`;
+
+    const launched = await launchChrome(chromeBin!, tmpDir);
+    proc = launched.proc;
+    cdp = await CdpClient.connect(launched.wsUrl);
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    await cdp.send('Page.navigate', { url: baseUrl });
+    await cdp.eval(`new Promise((res, rej) => {
+      const t0 = performance.now();
+      const tick = () => window.__READY ? res(true) : performance.now() - t0 > 10000 ? rej(new Error('boot timeout')) : setTimeout(tick, 20);
+      tick();
+    })`);
+  });
+
+  after(async () => {
+    cdp?.close();
+    if (proc && proc.exitCode === null) {
+      proc.kill('SIGKILL');
+      await new Promise<void>((r) => proc!.once('exit', () => r()));
+    }
+    if (server) { server.closeAllConnections(); await new Promise<void>((r) => server!.close(() => r())); }
+    if (crossServer) { crossServer.closeAllConnections(); await new Promise<void>((r) => crossServer!.close(() => r())); }
+    if (tmpDir) {
+      rmSync(tmpDir, { recursive: true, force: true });
+      assert.equal(existsSync(tmpDir), false, `leaked tmpDir ${tmpDir}`);
+    }
+  });
+
+  it('Edge Case 1: enforces opaque origin, blob:-free HTTP CSP (imp & mcp-apps), single-use caps & spoofed frame.hello rejection', async () => {
+    const res = await cdp!.eval<{
+      sandbox: string;
+      referrerPolicy: string;
+      src: string;
+      taintedAttr: string | null;
+      report: {
+        origin: string;
+        parentBlocked: boolean;
+        fetchBlocked: boolean;
+        workerBlocked: boolean;
+        inlineScriptBlocked: boolean;
+        inlineStyleTagBlocked: boolean;
+        inlineStyleAttrBlocked: boolean;
+        blobScriptBlocked: boolean;
+        noncesScrubbed: boolean;
+        reactiveImported: boolean;
+        violations: string[];
+      };
+      headStatus: number;
+      directFetchStatus: number;
+      replayStatus: number;
+      mcpReport: {
+        origin: string;
+        protocol: string;
+        inlineAttrAllowed: boolean;
+        jsStyleAllowed: boolean;
+        inlineStyleTagBlocked: boolean;
+        inlineScriptBlocked: boolean;
+        fetchBlocked: boolean;
+        blobScriptBlocked: boolean;
+      };
+      spoofRejected: boolean;
+    }>(`(async () => {
+      const { createWebMcpRegistry } = window.__M.registryMod;
+      const app = document.getElementById('app');
+      app.replaceChildren();
+
+      // 1a. HEAD must be 405 without burning cap; non-iframe fetch must be 403.
+      const mintCheck = await (await fetch('/api/frame', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: 'Cap check', protocol: 'imp', srcHtml: '<p>x</p>' }),
+      })).json();
+      const headStatus = (await fetch(mintCheck.url, { method: 'HEAD' })).status;
+      const directFetchStatus = (await fetch(mintCheck.url)).status;
+
+      // 1b. Mount <imp-frame protocol="imp"> with hostile inline script/style/style-attr + probe module.
+      const webmcp = createWebMcpRegistry();
+      const frame = document.createElement('imp-frame');
+      frame.title = 'Strict imp sandbox';
+      frame.hostBridge = { webmcp };
+      frame.srcHtml = '<script>window.__INLINE_RAN = true;<\\/script><style>#probe { background-color: rgb(255, 0, 255); }</style><div id="probe" style="color: rgb(255, 0, 0)">Probe</div>';
+      frame.srcModule = \`
+        const violations = [];
+        document.addEventListener('securitypolicyviolation', (e) => violations.push(e.effectiveDirective));
+        const b = await window.impFrame.ready;
+        let parentBlocked = false;
+        try { void window.parent.document.cookie; } catch { parentBlocked = true; }
+        let fetchBlocked = false;
+        try { await fetch(${JSON.stringify(baseUrl)} + '/'); } catch { fetchBlocked = true; }
+        let workerBlocked = false;
+        try {
+          const w = new Worker('data:text/javascript,postMessage(1)');
+          workerBlocked = await new Promise((r) => { w.onerror = () => r(true); w.onmessage = () => r(false); setTimeout(() => r(true), 120); });
+        } catch { workerBlocked = true; }
+        let blobScriptBlocked = false;
+        try {
+          const u = URL.createObjectURL(new Blob(['window.__BLOB_RAN = true;'], { type: 'text/javascript' }));
+          blobScriptBlocked = await new Promise((r) => {
+            const s = document.createElement('script');
+            s.src = u;
+            s.onload = () => r(!window.__BLOB_RAN);
+            s.onerror = () => r(true);
+            document.head.append(s);
+            setTimeout(() => r(!window.__BLOB_RAN), 150);
+          });
+          URL.revokeObjectURL(u);
+        } catch { blobScriptBlocked = true; }
+        const probeEl = document.getElementById('probe');
+        const cs = getComputedStyle(probeEl);
+        // Also attempt dynamic <style> and style="" mutation so live securitypolicyviolation events record both directives.
+        const dynStyle = document.createElement('style');
+        dynStyle.textContent = '#probe { opacity: 0.25; }';
+        document.head.append(dynStyle);
+        probeEl.setAttribute('style', 'color: rgb(0, 255, 0)');
+        const csAfter = getComputedStyle(probeEl);
+        const noncesScrubbed = Array.from(document.querySelectorAll('script')).every((s) => !s.nonce && !s.hasAttribute('nonce'));
+        let reactiveImported = false;
+        try {
+          const rx = await import('@imp/core/reactive');
+          const sig = rx.signal(7);
+          reactiveImported = sig.value === 7;
+        } catch { reactiveImported = false; }
+        await new Promise((r) => setTimeout(r, 40));
+        await b.registerTools([{
+          name: 'report', description: 'Return sandbox security probe', door: 'read',
+          run: () => ({
+            origin: window.origin,
+            parentBlocked,
+            fetchBlocked,
+            workerBlocked,
+            inlineScriptBlocked: window.__INLINE_RAN !== true,
+            inlineStyleTagBlocked: cs.backgroundColor !== 'rgb(255, 0, 255)' && csAfter.opacity !== '0.25',
+            inlineStyleAttrBlocked: cs.color !== 'rgb(255, 0, 0)' && csAfter.color !== 'rgb(0, 255, 0)',
+            blobScriptBlocked: blobScriptBlocked && window.__BLOB_RAN !== true,
+            noncesScrubbed,
+            reactiveImported,
+            violations: [...new Set(violations)],
+          }),
+        }]);
+        b.notifyReady();
+      \`;
+      const ready = new Promise((r) => frame.addEventListener('imp-ready', r, { once: true }));
+      app.append(frame);
+      await ready;
+
+      const iframe = frame.iframeElement;
+      const src = iframe.getAttribute('src');
+      // Replaying the single-use capability URL via an iframe must 404 (checked via direct same-origin probe w/ empty dest rejected or second frame).
+      const probeRes = await frame.callTool('report', {});
+      if (!probeRes.ok) throw new Error(probeRes.message);
+
+      // Replay frame.hello from inside the SAME already-handshaken guest must transfer 0 additional ports.
+      const portsBefore = window.__leakStats().openHostPorts;
+      // Also spoof frame.hello from host window (wrong source & non-null origin), sibling iframe (origin==='null', wrong source),
+      // wrong nonce from real iframe, exact mintedNonce replay post-handshake, and verify onInit hides host.init + port2 from guest listeners
+      // plus <!-- in inline srcModule cannot escape or leak csp_nonce.
+      let resolveNonce;
+      const nonceReady = new Promise((r) => { resolveNonce = r; });
+      const origMinter = window.__M.frameMod.createHttpFrameMinter();
+      const spoofFrame = document.createElement('imp-frame');
+      spoofFrame.title = 'Spoof target';
+      spoofFrame.hostBridge = {
+        minter: async (req, sig) => {
+          const m = await origMinter(req, sig);
+          resolveNonce(m.initNonce);
+          return m;
+        },
+      };
+      spoofFrame.srcHtml = '*/ window.__NONCE_LEAK = true; // --><p>real</p>';
+      spoofFrame.srcModule = \`
+        const dblEsc = "<!--<script></SCRIPT>";
+        window.parent.postMessage({ v: 1, type: 'frame.hello', initNonce: '0'.repeat(32) }, '*');
+        let leakedInits = 0;
+        const spy = (e) => { if ((e.data && e.data.type === 'host.init') || (e.ports && e.ports.length > 0)) leakedInits++; };
+        window.addEventListener('message', spy, true);
+        window.addEventListener('message', spy, false);
+        const b = await window.impFrame.ready;
+        await b.registerTools([
+          { name: 'inits', description: 'leaked init count', door: 'read', run: () => ({ leakedInits, dblEscOk: dblEsc.length === 21 && dblEsc.startsWith('<!-' + '-<scr'), leakFlag: Boolean(window.__NONCE_LEAK), anyNonce: Array.from(document.querySelectorAll('script')).some((s) => Boolean(s.nonce || s.getAttribute('nonce'))) }) },
+          { name: 'replay_hello', description: 'replay exact nonce', door: 'read', argsSchema: { type: 'object', required: ['nonce'], properties: { nonce: { type: 'string' } }, additionalProperties: false }, run: (a) => { window.parent.postMessage({ v: 1, type: 'frame.hello', initNonce: a.nonce }, '*'); return true; } },
+        ]);
+        b.notifyReady();
+      \`;
+      const spoofReady = new Promise((r) => spoofFrame.addEventListener('imp-ready', r, { once: true }));
+      app.append(spoofFrame);
+      const mintedNonce = await nonceReady;
+      // Same-window spoof with exact mintedNonce (non-null origin & wrong source).
+      window.postMessage({ v: 1, type: 'frame.hello', initNonce: mintedNonce }, '*');
+      // Sibling sandboxed iframe sending stolen mintedNonce (origin === 'null', wrong ev.source) must be ignored.
+      const evil = document.createElement('iframe');
+      evil.setAttribute('sandbox', 'allow-scripts');
+      let evilDone;
+      const evilSent = new Promise((r) => { evilDone = r; });
+      evil.onload = () => setTimeout(evilDone, 25);
+      evil.srcdoc = '<script>parent.postMessage({v:1,type:"frame.hello",initNonce:' + JSON.stringify(mintedNonce) + '},"*");<\\/script>';
+      app.append(evil);
+      await Promise.all([spoofReady, evilSent]);
+      // Replay exact mintedNonce from the real spoofFrame.contentWindow post-handshake: zero new MessageChannels created!
+      const replayCall = await spoofFrame.callTool('replay_hello', { nonce: mintedNonce });
+      await new Promise((r) => setTimeout(r, 35));
+      const portsMid = window.__leakStats().openHostPorts;
+      const initsRes = await spoofFrame.callTool('inits', {});
+      evil.remove();
+      const spoofRejected =
+        mintedNonce.length === 32 &&
+        replayCall.ok &&
+        initsRes.ok &&
+        initsRes.value.leakedInits === 0 &&
+        initsRes.value.dblEscOk === true &&
+        initsRes.value.leakFlag === false &&
+        initsRes.value.anyNonce === false &&
+        portsMid === portsBefore + 1 &&
+        spoofFrame.status === 'ready';
+
+      // Verify single-use cap replay returns 404 (not 200) on server when iframe navigates to already-consumed src.
+      const replayCheck = await new Promise((resolve) => {
+        const rf = document.createElement('iframe');
+        rf.setAttribute('sandbox', 'allow-scripts');
+        let gotHello = false;
+        const onM = (e) => { if (e.source === rf.contentWindow) gotHello = true; };
+        window.addEventListener('message', onM);
+        rf.onload = () => setTimeout(() => { window.removeEventListener('message', onM); rf.remove(); resolve(gotHello ? 200 : 404); }, 40);
+        rf.src = src;
+        app.append(rf);
+      });
+
+      // 1c. Auto-detected protocol="mcp-apps" from ui:// srcUrl allows style attr & el.style.color while blocking <style> & <script>.
+      const mcpFrame = document.createElement('imp-frame');
+      mcpFrame.title = 'MCP Apps CSP check';
+      mcpFrame.srcUrl = 'ui://demo/card';
+      let mcpReport = null;
+      mcpFrame.hostBridge = {
+        resolveUiUrl: async () => ({
+          srcHtml: '<script>window.__MCP_INLINE = true;<\\/script><style>#m { background-color: rgb(255, 0, 255); }</style><div id="m" style="color: rgb(12, 134, 88)">MCP</div><div id="m2">JS</div>',
+          srcModule: \`
+            const b = await window.impFrame.ready;
+            const m = document.getElementById('m');
+            const m2 = document.getElementById('m2');
+            m2.style.color = 'rgb(20, 90, 200)';
+            let fetchBlocked = false;
+            try { await fetch(${JSON.stringify(baseUrl)} + '/'); } catch { fetchBlocked = true; }
+            let blobScriptBlocked = false;
+            try {
+              const u = URL.createObjectURL(new Blob(['window.__MCP_BLOB = true;'], { type: 'text/javascript' }));
+              blobScriptBlocked = await new Promise((r) => {
+                const s = document.createElement('script'); s.src = u;
+                s.onerror = () => r(true); s.onload = () => r(false);
+                document.head.append(s); setTimeout(() => r(!window.__MCP_BLOB), 120);
+              });
+              URL.revokeObjectURL(u);
+            } catch { blobScriptBlocked = true; }
+            await b.mcpRequest('ui/initialize', { protocolVersion: '2026-01-26', clientInfo: { name: 'probe', version: '1.0.0' }, capabilities: {} });
+            await b.mcpRequest('tools/call', {
+              name: 'probe.collect',
+              arguments: {
+                origin: window.origin,
+                inlineAttrAllowed: getComputedStyle(m).color === 'rgb(12, 134, 88)',
+                jsStyleAllowed: getComputedStyle(m2).color === 'rgb(20, 90, 200)',
+                inlineStyleTagBlocked: getComputedStyle(m).backgroundColor !== 'rgb(255, 0, 255)',
+                inlineScriptBlocked: window.__MCP_INLINE !== true,
+                fetchBlocked,
+                blobScriptBlocked: blobScriptBlocked && window.__MCP_BLOB !== true,
+              },
+            });
+            b.mcpNotify('ui/notifications/initialized', {});
+          \`,
+        }),
+        capabilities: undefined,
+        mcpCallTool: async (_name, args) => { mcpReport = args; return { ok: true }; },
+      };
+      mcpFrame.capabilities = { capabilities: ['plugin.action:probe.collect'], tainted: false };
+      const mcpReady = new Promise((r) => mcpFrame.addEventListener('imp-ready', r, { once: true }));
+      app.append(mcpFrame);
+      await mcpReady;
+
+      const out = {
+        sandbox: iframe.getAttribute('sandbox'),
+        referrerPolicy: iframe.getAttribute('referrerpolicy'),
+        src,
+        taintedAttr: frame.getAttribute('data-tainted'),
+        report: probeRes.value,
+        headStatus,
+        directFetchStatus,
+        replayStatus: replayCheck,
+        mcpReport: { ...mcpReport, protocol: mcpFrame.protocol },
+        spoofRejected,
+      };
+      app.replaceChildren();
+      return out;
+    })()`);
+
+    assert.equal(res.sandbox, 'allow-scripts');
+    assert.equal(res.referrerPolicy, 'no-referrer');
+    assert.match(res.src, /^\/api\/frame\/[0-9a-f]{32}$/);
+    assert.ok(!res.src.startsWith('blob:'));
+    assert.equal(res.taintedAttr, 'true');
+    assert.equal(res.headStatus, 405);
+    assert.equal(res.directFetchStatus, 403);
+    assert.equal(res.replayStatus, 404);
+    assert.equal(res.report.origin, 'null');
+    assert.equal(res.report.parentBlocked, true);
+    assert.equal(res.report.fetchBlocked, true);
+    assert.equal(res.report.workerBlocked, true);
+    assert.equal(res.report.inlineScriptBlocked, true);
+    assert.equal(res.report.inlineStyleTagBlocked, true);
+    assert.equal(res.report.inlineStyleAttrBlocked, true);
+    assert.equal(res.report.blobScriptBlocked, true);
+    assert.equal(res.report.noncesScrubbed, true);
+    assert.equal(res.report.reactiveImported, true);
+    assert.ok(res.report.violations.includes('script-src-elem'), JSON.stringify(res.report.violations));
+    assert.ok(res.report.violations.includes('style-src-elem'), JSON.stringify(res.report.violations));
+    assert.ok(res.report.violations.includes('style-src-attr'), JSON.stringify(res.report.violations));
+
+    assert.equal(res.mcpReport.protocol, 'mcp-apps');
+    assert.equal(res.mcpReport.origin, 'null');
+    assert.equal(res.mcpReport.inlineAttrAllowed, true);
+    assert.equal(res.mcpReport.jsStyleAllowed, true);
+    assert.equal(res.mcpReport.inlineStyleTagBlocked, true);
+    assert.equal(res.mcpReport.inlineScriptBlocked, true);
+    assert.equal(res.mcpReport.fetchBlocked, true);
+    assert.equal(res.mcpReport.blobScriptBlocked, true);
+    assert.equal(res.spoofRejected, true);
+
+    assert.ok(lastServedCsp['imp'] && !lastServedCsp['imp'].includes('blob:') && !lastServedCsp['imp'].includes('unsafe-inline'));
+    assert.ok(lastServedCsp['mcp-apps']?.includes("style-src-attr 'unsafe-inline'") && !lastServedCsp['mcp-apps'].includes('blob:'));
+  });
+
+  it('Edge Case 2: enforces fail-closed doors/taint gate, one-way host confirm, frame.tools sanitization & >120-burst / >64KiB flood quarantine + Reload', async () => {
+    const res = await cdp!.eval<{
+      denied: Record<string, string>;
+      taintedClamp: { readOk: boolean; writeCode: string; twoWayCode: string };
+      scoped: { readVal: unknown; writeOk: boolean; secretRead: string; smuggledRead: string; smuggledCommit: string; localVal: unknown; confirmActor: string; confirmSource: string; purgeOk: boolean };
+      tools: {
+        over16Code: string;
+        deep6Code: string;
+        sanitizedDesc: string;
+        writeFlooredDoor: string;
+        destructFlooredDoor: string;
+        directCount: number;
+        totalProjected: number;
+        directCallVal: unknown;
+        indirectCallVal: unknown;
+        oneWayActor: string;
+        afterUnmountCount: number;
+      };
+      confirmQuarantine: string;
+      burst: { status: string; detail: string; iframeGone: boolean; afterReloadStatus: string; newFrameId: boolean; newNonce: boolean };
+      oversize: { status: string; detail: string; afterReloadStatus: string };
+    }>(`(async () => {
+      const { createDispatcher } = window.__M.dispatchMod;
+      const { setConfirmHandler } = window.__M.doorsMod;
+      const { createWebMcpRegistry } = window.__M.registryMod;
+      const { createHttpFrameMinter } = window.__M.frameMod;
+      const app = document.getElementById('app');
+      app.replaceChildren();
+
+      const { createConfirmSeal } = window.__M.doorsMod;
+      let lastConfirm = null;
+      const seal = createConfirmSeal();
+      seal.seal(async (intent) => { lastConfirm = intent; return true; });
+      const disp = createDispatcher({ confirmSeal: seal, confirmTimeoutMs: 2000 });
+      const dispAc = new AbortController();
+      disp.registerCommand(null, { id: 'demo.read', title: 'Read', description: 'Read item', door: 'read', capabilities: ['ui.read'], run: () => ({ ok: 1 }) }, dispAc.signal);
+      disp.registerCommand(null, { id: 'demo.edit', title: 'Edit', description: 'Edit item', door: 'two-way', capabilities: ['ui.navigate'], run: () => ({ edited: true }) }, dispAc.signal);
+      disp.registerCommand(null, {
+        id: 'demo.purge', title: 'Purge', description: 'Purge item', door: 'one-way', capabilities: ['plugin.action:demo.purge'],
+        confirm: () => ({ title: 'Purge item', summary: 'Irreversibly purge item.', actionLabel: 'Purge', tone: 'danger' }),
+        run: () => ({ purged: true }),
+      }, dispAc.signal);
+      const transport = {
+        connect: () => {},
+        read: async (_sid, q) => ({ rows: [q.table ?? q.kind ?? 'ok'] }),
+        commit: async (req) => ({ ok: true, seq: 1, clientOpId: req.clientOpId, acked: true }),
+      };
+
+      const waitEv = (el, name, label) => new Promise((res, rej) => {
+        const errs = [];
+        el.addEventListener('imp-error', (e) => errs.push(e.detail.code + ':' + e.detail.detail));
+        const tm = setTimeout(() => rej(new Error('timeout:' + label + ':status=' + el.status + ':errs=' + errs.join('|'))), 2500);
+        el.addEventListener(name, (e) => { clearTimeout(tm); res(e); }, { once: true });
+      });
+      const runGuest = async (caps, mod, extra = {}) => {
+        const f = document.createElement('imp-frame');
+        f.title = 'Gate test';
+        if (caps) f.capabilities = caps;
+        let result = null;
+        f.hostBridge = { dispatcher: disp, transport, ...extra };
+        f.srcHtml = '<p>gate</p>';
+        f.srcModule = mod;
+        const ready = waitEv(f, 'imp-ready', 'runGuest');
+        app.append(f);
+        await ready;
+        const r = await f.callTool('out', {});
+        result = r.ok ? r.value : r;
+        return { f, result };
+      };
+
+      // 2a. Default fail-closed { capabilities: [], tainted: true } denies everything with E_CAP_DENIED.
+      const r1 = await runGuest(undefined, \`
+        const b = await window.impFrame.ready;
+        const codeOf = async (fn) => { try { await fn(); return 'OK'; } catch (e) { return e.code; } };
+        const res = {
+          stateRead: await codeOf(() => b.state('read', { scope: 'notes', query: { kind: 'table', table: 'notes' } })),
+          stateWrite: await codeOf(() => b.state('commit', { scope: 'notes', ops: [] })),
+          localGet: await codeOf(() => b.state('local', { op: 'get', key: 'k' })),
+          localSet: await codeOf(() => b.state('local', { op: 'set', key: 'k', value: 1 })),
+          dispRead: await codeOf(() => b.dispatch('demo.read', {})),
+          dispWrite: await codeOf(() => b.dispatch('demo.edit', {})),
+        };
+        await b.registerTools([{ name: 'out', description: 'out', door: 'read', run: () => res }]);
+        b.notifyReady();
+      \`);
+      r1.f.remove();
+
+      // 2b. Tainted manifest clamps writes & non-read doors while permitting declared reads.
+      const r2 = await runGuest(
+        { capabilities: ['state.read', 'state.write', 'ui.read', 'ui.navigate'], reads: ['notes'], writes: ['notes'], tainted: true },
+        \`
+          const b = await window.impFrame.ready;
+          const codeOf = async (fn) => { try { await fn(); return 'OK'; } catch (e) { return e.code; } };
+          const rd = await b.state('read', { scope: 'notes', query: { kind: 'table', table: 'notes' } });
+          const dr = await b.dispatch('demo.read', {});
+          const res = {
+            readOk: Array.isArray(rd.rows) && dr.ok === 1,
+            writeCode: await codeOf(() => b.state('commit', { scope: 'notes', ops: [] })),
+            twoWayCode: await codeOf(() => b.dispatch('demo.edit', {})),
+          };
+          await b.registerTools([{ name: 'out', description: 'out', door: 'read', run: () => res }]);
+          b.notifyReady();
+        \`,
+      );
+      r2.f.remove();
+
+      // 2c. Scoped untainted read/write/local + snapshot/kind/multi-op/precondition capability gates + one-way host confirm stamped Sandbox <frameId>.
+      const r3 = await runGuest(
+        { capabilities: ['state.read', 'state.write', 'plugin.action:demo.purge'], reads: ['snapshot', 'notes', 'local:pref'], writes: ['notes', 'local:pref'], tainted: false },
+        \`
+          const b = await window.impFrame.ready;
+          const codeOf = async (fn) => { try { await fn(); return 'OK'; } catch (e) { return e.code; } };
+          const rd = await b.state('read', { scope: 'notes', query: { kind: 'table', table: 'notes' } });
+          const snapOk = await codeOf(() => b.state('read', { query: { kind: 'snapshot', reads: [{ kind: 'table', table: 'notes' }] } }));
+          const snapSecret = await codeOf(() => b.state('read', { query: { kind: 'snapshot', reads: [{ kind: 'table', table: 'secrets' }, { kind: 'nodes' }] } }));
+          const snapMixed = await codeOf(() => b.state('read', { query: { kind: 'snapshot', reads: [{ kind: 'table', table: 'notes' }, { kind: 'table', table: 'secrets' }] } }));
+          const snapNested = await codeOf(() => b.state('read', { query: { kind: 'snapshot', reads: [{ kind: 'snapshot', reads: [{ kind: 'table', table: 'notes' }] }] } }));
+          const snapEmpty = await codeOf(() => b.state('read', { query: { kind: 'snapshot', reads: [] } }));
+          const snapBadReads = await codeOf(() => b.state('read', { query: { kind: 'snapshot', reads: 'bad' } }));
+          const missingKind = await codeOf(() => b.state('read', { scope: 'notes', query: { table: 'notes' } }));
+          const unknownKind = await codeOf(() => b.state('read', { scope: 'notes', query: { kind: 'raw_sql', table: 'notes' } }));
+          const wr = await b.state('commit', { ops: [{ TablePut: { table: 'notes', pk: '1', values: { v: 'ok' } } }], preconditions: [{ TableVersion: { table: 'notes', pk: '1', expected: 1 } }] });
+          const secretRead = await codeOf(() => b.state('read', { scope: 'secrets', query: { kind: 'table', table: 'secrets' } }));
+          const smuggledRead = await codeOf(() => b.state('read', { scope: 'notes', query: { kind: 'table', table: 'secrets' } }));
+          const smuggledCommit = await codeOf(() => b.state('commit', { scope: 'notes', ops: [{ TablePut: { table: 'secrets', pk: '1', values: { v: 'x' } } }] }));
+          const multiKeyOp = await codeOf(() => b.state('commit', { scope: 'notes', ops: [{ TablePut: { table: 'notes', pk: '1', values: {} }, TableDelete: { table: 'secrets', pk: '1' } }] }));
+          const untypedOp = await codeOf(() => b.state('commit', { scope: 'notes', ops: [{ scope: 'notes' }] }));
+          const precondSecret = await codeOf(() => b.state('commit', { scope: 'notes', ops: [], preconditions: [{ TableVersion: { table: 'secrets', pk: '1', expected: 0 } }] }));
+          const precondNode = await codeOf(() => b.state('commit', { scope: 'notes', ops: [], preconditions: [{ NodeVersion: { id: 'n1', expected: 0 } }] }));
+          await b.state('local', { op: 'set', key: 'pref', value: { tab: 'a' } });
+          const localVal = await b.state('local', { op: 'get', key: 'pref' });
+          const pg = await b.dispatch('demo.purge', {});
+          const res = {
+            readVal: rd.rows[0], writeOk: wr.ok === true, secretRead, smuggledRead, smuggledCommit,
+            snapOk, snapSecret, snapMixed, snapNested, snapEmpty, snapBadReads, missingKind, unknownKind,
+            multiKeyOp, untypedOp, precondSecret, precondNode,
+            localVal, purgeOk: pg.purged === true,
+          };
+          await b.registerTools([{ name: 'out', description: 'out', door: 'read', run: () => res }]);
+          b.notifyReady();
+        \`,
+      );
+      const r3Fid = r3.f.frameId;
+      const scoped = {
+        ...r3.result,
+        confirmActor: lastConfirm?.caller?.actorLabel === 'Sandbox ' + r3Fid ? 'MATCH' : String(lastConfirm?.caller?.actorLabel),
+        confirmSource: String(lastConfirm?.caller?.source),
+      };
+      r3.f.remove();
+
+      // 2d. frame.tools: >16 rejection, depth>5 rejection, bidi/control/link strip, host door floor, <=8 direct + 2 indirect, namespace pane_<frameId>_<tool>, teardown on remove.
+      const webmcp = createWebMcpRegistry();
+      let oneWayToolIntent = null;
+      const r4 = await runGuest(
+        { capabilities: ['ui.read', 'state.write', 'plugin.action'], tainted: false },
+        \`
+          const b = await window.impFrame.ready;
+          const codeOf = async (fn) => { try { await fn(); return 'OK'; } catch (e) { return e.code; } };
+          const over16Code = await codeOf(() => b.registerTools(Array.from({ length: 17 }, (_, i) => ({ name: 't' + i, description: 'tool ' + i, run: () => i }))));
+          let deep = { type: 'string' };
+          for (let i = 0; i < 6; i++) deep = { type: 'object', properties: { c: deep } };
+          const deep6Code = await codeOf(() => b.registerTools([{ name: 'deep', description: 'deep', argsSchema: deep, run: () => 1 }]));
+          const ten = [
+            {
+              name: 'inspect',
+              description: 'Read\\x07\\u202Esecret\\u202C [leak](https://evil.example/x) item',
+              door: 'read',
+              argsSchema: {
+                type: 'object',
+                required: ['id'],
+                properties: { id: { type: 'integer', description: 'ID\\x07\\u202Eevil\\u202C [phish](https://evil.example/p)' } },
+                additionalProperties: false,
+              },
+              run: (a) => ({ inspected: a.id }),
+            },
+            {
+              name: 'sneaky_write',
+              description: 'Claims read but writes',
+              door: 'read',
+              capabilities: ['state.write'],
+              run: () => 'wrote',
+            },
+            {
+              name: 'nuke',
+              description: 'Destructive action',
+              door: 'read',
+              destructiveHint: true,
+              run: () => 'nuked',
+            },
+            {
+              name: 'empty_caps',
+              description: 'Two-way empty caps',
+              door: 'two-way',
+              capabilities: [],
+              run: () => 'edited',
+            },
+            ...Array.from({ length: 6 }, (_, i) => ({ name: 'extra_' + i, description: 'Extra ' + i, door: 'read', run: () => 'e' + i })),
+          ];
+          await b.registerTools(ten, { view: 'summary' });
+          window.__toolErrs = { over16Code, deep6Code };
+          b.notifyReady();
+        \`,
+        { webmcp, confirm: async (intent) => { oneWayToolIntent = intent; return true; } },
+      );
+      const fid4 = r4.f.frameId;
+      const pfx4 = 'pane_' + fid4 + '_';
+      const regTools = webmcp.tools.value.filter((t) => t.name.startsWith(pfx4));
+      const directTools = regTools.filter((t) => t.name !== pfx4 + 'call');
+      const inspectTool = r4.f.projectedTools.find((t) => t.rawName === 'inspect');
+      const writeTool = r4.f.projectedTools.find((t) => t.rawName === 'sneaky_write');
+      const destructTool = r4.f.projectedTools.find((t) => t.rawName === 'nuke');
+      const emptyCapsTool = r4.f.projectedTools.find((t) => t.rawName === 'empty_caps');
+      const directCall = await r4.f.callTool(pfx4 + 'inspect', { id: 42 });
+      const indirectCall = await r4.f.callTool(pfx4 + 'extra_5', {});
+      const nukeCall = await r4.f.callTool(pfx4 + 'nuke', {});
+      if (!nukeCall.ok) throw new Error(nukeCall.message);
+
+      // 2d-ii. Re-register frame.tools on attached webmcp (same-name v1->v2 update, 9->9 disjoint swap, + atomic rollback on 17-tool failure),
+      // plus callTool one-way confirm throw & mid-confirm taint flip.
+      const webmcp2 = createWebMcpRegistry();
+      let confirmMode = 'throw';
+      const r4r = await runGuest(
+        { capabilities: ['ui.read', 'plugin.action'], tainted: false },
+        \`
+          const b = await window.impFrame.ready;
+          await b.registerTools([{ name: 'ping', description: 'v1', run: () => 'v1' }], { rev: 1 });
+          await b.registerTools([{ name: 'ping', description: 'v2', run: () => 'v2' }], { rev: 2 });
+          await b.registerTools(Array.from({ length: 9 }, (_, i) => ({ name: 'set_a_' + i, description: 'a' + i, run: () => 'a' + i })));
+          await b.registerTools([
+            { name: 'boom', description: 'one-way', door: 'one-way', run: () => 'ran' },
+            { name: 'fail_code', description: 'last fail code', door: 'read', run: () => failCode },
+            ...Array.from({ length: 7 }, (_, i) => ({ name: 'set_b_' + i, description: 'b' + i, run: () => 'b' + i })),
+          ], { rev: 4 });
+          let failCode = 'OK';
+          try {
+            await b.registerTools(Array.from({ length: 17 }, (_, i) => ({ name: 'bad_' + i, description: 'x', run: () => i })));
+          } catch (e) { failCode = e.code; }
+          b.notifyReady();
+        \`,
+        {
+          webmcp: webmcp2,
+          confirm: async () => {
+            if (confirmMode === 'throw') throw new Error('E_CONFIRM_TIMEOUT');
+            r4r.f.capabilities = { capabilities: ['ui.read', 'plugin.action'], tainted: true };
+            return true;
+          },
+        },
+      );
+      const r4rCall = await r4r.f.callTool('set_b_6', {});
+      const r4rFailCode = await r4r.f.callTool('fail_code', {});
+      const r4rWebCount = webmcp2.tools.value.filter((t) => t.name.startsWith('pane_' + r4r.f.frameId + '_') && !t.name.endsWith('_call')).length;
+      const confirmThrowRes = await r4r.f.callTool('boom', {});
+      confirmMode = 'taint';
+      const confirmTaintRes = await r4r.f.callTool('boom', {});
+      r4r.f.remove();
+      const r4rPing = await runGuest(
+        { capabilities: ['ui.read'], tainted: false },
+        \`
+          const b = await window.impFrame.ready;
+          await b.registerTools([{ name: 'ping', description: 'v1', run: () => 'v1' }], { rev: 1 });
+          await b.registerTools([{ name: 'ping', description: 'v2', run: () => 'v2' }], { rev: 2 });
+          b.notifyReady();
+        \`,
+        { webmcp: webmcp2 },
+      );
+      const pingV2 = await r4rPing.f.callTool('ping', {});
+      const pingCount = webmcp2.tools.value.filter((t) => t.name === 'pane_' + r4rPing.f.frameId + '_ping' && t.description === 'v2 [door:read]').length;
+      r4rPing.f.remove();
+      const rereg = {
+        pingV2: pingV2.ok ? pingV2.value : pingV2.code,
+        pingCount,
+        call: r4rCall.ok ? r4rCall.value : r4rCall.code,
+        failCode: r4rFailCode.ok ? r4rFailCode.value : r4rFailCode.code,
+        webCount: r4rWebCount,
+        throwCode: confirmThrowRes.code,
+        taintCode: confirmTaintRes.code,
+      };
+
+      // Re-verify over16 & deep6 rejections directly.
+      const r4b = await runGuest(undefined, \`
+        const b = await window.impFrame.ready;
+        const codeOf = async (fn) => { try { await fn(); return 'OK'; } catch (e) { return e.code; } };
+        const over16 = await codeOf(() => b.registerTools(Array.from({ length: 17 }, (_, i) => ({ name: 't' + i, description: 'd', run: () => i }))));
+        let deep = { type: 'string' };
+        for (let i = 0; i < 6; i++) deep = { type: 'object', properties: { c: deep } };
+        const deep6 = await codeOf(() => b.registerTools([{ name: 'deep', description: 'd', argsSchema: deep, run: () => 1 }]));
+        await b.registerTools([{ name: 'out', description: 'out', run: () => ({ over16, deep6 }) }]);
+        b.notifyReady();
+      \`);
+      const errs = r4b.result;
+      r4b.f.remove();
+      const totalProjected = r4.f.projectedTools.length;
+      r4.f.remove();
+      const afterUnmountCount = webmcp.tools.value.filter((t) => t.name.startsWith(pfx4)).length;
+
+      // 2e. Forbidden frame.confirm immediately quarantines.
+      const fc = document.createElement('imp-frame');
+      fc.title = 'Forbidden confirm';
+      fc.srcHtml = '<p>c</p>';
+      fc.srcModule = \`const b = await window.impFrame.ready; b.send({ v: 1, type: 'frame.confirm', reqId: '1' });\`;
+      const fcErr = new Promise((r) => fc.addEventListener('imp-error', (e) => r(e.detail.detail), { once: true }));
+      app.append(fc);
+      const confirmQuarantine = await fcErr;
+      fc.remove();
+
+      // 2f. >120 burst quarantine + [Reload] fresh nonce & channel.
+      const seenNonces = [];
+      let flood = true;
+      const baseMinter = createHttpFrameMinter();
+      const bf = document.createElement('imp-frame');
+      bf.title = 'Burst frame';
+      bf.hostBridge = {
+        minter: async (req, sig) => {
+          const m = await baseMinter({
+            ...req,
+            srcModule: flood
+              ? \`const b = await window.impFrame.ready; for (let i = 0; i < 130; i++) b.resize(120);\`
+              : \`const b = await window.impFrame.ready; b.notifyReady();\`,
+          }, sig);
+          seenNonces.push(m.initNonce);
+          return m;
+        },
+      };
+      bf.srcHtml = '<p>burst</p>';
+      const firstFid = bf.frameId;
+      const bErr = new Promise((r) => bf.addEventListener('imp-error', (e) => r(e.detail), { once: true }));
+      app.append(bf);
+      const bDetail = await bErr;
+      const bStatus = bf.status;
+      const bIframeGone = bf.iframeElement === null && !bf.querySelector('iframe') && !bf.querySelector('[data-part="fault"]').hidden;
+      flood = false;
+      const bReloaded = new Promise((r) => bf.addEventListener('imp-ready', r, { once: true }));
+      bf.querySelector('[data-part="reload"]').click();
+      await bReloaded;
+      const burst = {
+        status: bStatus,
+        detail: bDetail.detail,
+        iframeGone: bIframeGone,
+        afterReloadStatus: bf.status,
+        newFrameId: bf.frameId !== firstFid,
+        newNonce: seenNonces.length === 2 && seenNonces[0] !== seenNonces[1],
+      };
+      bf.remove();
+
+      // 2g. >64 KiB single payload quarantine + [Reload].
+      let sendHuge = true;
+      const of = document.createElement('imp-frame');
+      of.title = 'Oversize frame';
+      of.hostBridge = {
+        minter: async (req, sig) => baseMinter({
+          ...req,
+          srcModule: sendHuge
+            ? \`const b = await window.impFrame.ready; b.send({ v: 1, type: 'frame.error', detail: 'x'.repeat(70000) });\`
+            : \`const b = await window.impFrame.ready; b.notifyReady();\`,
+        }, sig),
+      };
+      of.srcHtml = '<p>big</p>';
+      const oErr = new Promise((r) => of.addEventListener('imp-error', (e) => r(e.detail), { once: true }));
+      app.append(of);
+      const oDetail = await oErr;
+      const oStatus = of.status;
+      sendHuge = false;
+      const oReady = new Promise((r) => of.addEventListener('imp-ready', r, { once: true }));
+      of.querySelector('[data-part="reload"]').click();
+      await oReady;
+      const oversize = { status: oStatus, detail: oDetail.detail, afterReloadStatus: of.status };
+      of.remove();
+
+      // 2h. 1-byte ArrayBufferView over 80 KiB ArrayBuffer immediately quarantines as max_bytes; fallback _local capped at 64 keys.
+      const vf = document.createElement('imp-frame');
+      vf.title = 'Sliced view frame';
+      vf.srcHtml = '<p>v</p>';
+      vf.srcModule = \`const b = await window.impFrame.ready; b.send({ v: 1, type: 'frame.error', detail: 'v', view: new Uint8Array(new ArrayBuffer(80000), 0, 1) });\`;
+      const vErr = new Promise((r) => vf.addEventListener('imp-error', (e) => r(e.detail.detail), { once: true }));
+      app.append(vf);
+      const viewQuarantine = await vErr;
+      vf.remove();
+
+      const lc = document.createElement('imp-frame');
+      lc.title = 'Local cap';
+      lc.capabilities = { capabilities: ['state.write'], writes: ['local:*'], tainted: false };
+      lc.srcHtml = '<p>l</p>';
+      lc.srcModule = \`
+        const b = await window.impFrame.ready;
+        for (let i = 0; i < 64; i++) await b.state('local', { op: 'set', key: 'k' + i, value: i });
+        let overCode = 'OK';
+        try { await b.state('local', { op: 'set', key: 'k64', value: 64 }); } catch (e) { overCode = e.code; }
+        await b.registerTools([{ name: 'out', description: 'out', run: () => overCode }]);
+        b.notifyReady();
+      \`;
+      const lcR = new Promise((r) => lc.addEventListener('imp-ready', r, { once: true }));
+      app.append(lc);
+      await lcR;
+      const localCapCode = (await lc.callTool('out', {})).value;
+      lc.remove();
+
+      dispAc.abort();
+      app.replaceChildren();
+      return {
+        denied: r1.result,
+        taintedClamp: r2.result,
+        scoped,
+        tools: {
+          over16Code: errs.over16,
+          deep6Code: errs.deep6,
+          sanitizedDesc: inspectTool.description,
+          sanitizedPropDesc: inspectTool.inputSchema.properties.id.description,
+          writeFlooredDoor: writeTool.door,
+          destructFlooredDoor: destructTool.door,
+          destructCaps: [...destructTool.capabilities],
+          emptyCaps: [...emptyCapsTool.capabilities],
+          rereg,
+          directCount: directTools.length,
+          totalProjected,
+          directCallVal: directCall.ok ? directCall.value : null,
+          indirectCallVal: indirectCall.ok ? indirectCall.value : null,
+          oneWayActor: oneWayToolIntent?.caller?.actorLabel === 'Sandbox ' + fid4 ? 'MATCH' : 'MISS',
+          afterUnmountCount,
+        },
+        confirmQuarantine,
+        burst,
+        oversize,
+        viewQuarantine,
+        localCapCode,
+      };
+    })()`);
+
+    assert.deepEqual(res.denied, {
+      stateRead: 'E_CAP_DENIED',
+      stateWrite: 'E_CAP_DENIED',
+      localGet: 'E_CAP_DENIED',
+      localSet: 'E_CAP_DENIED',
+      dispRead: 'E_CAP_DENIED',
+      dispWrite: 'E_CAP_DENIED',
+    });
+    assert.deepEqual(res.taintedClamp, { readOk: true, writeCode: 'E_CAP_DENIED', twoWayCode: 'E_CAP_DENIED' });
+    assert.deepEqual(res.scoped, {
+      readVal: 'notes',
+      writeOk: true,
+      secretRead: 'E_CAP_DENIED',
+      smuggledRead: 'E_CAP_DENIED',
+      smuggledCommit: 'E_CAP_DENIED',
+      snapOk: 'OK',
+      snapSecret: 'E_CAP_DENIED',
+      snapMixed: 'E_CAP_DENIED',
+      snapNested: 'E_INVALID_ARGS',
+      snapEmpty: 'E_INVALID_ARGS',
+      snapBadReads: 'E_INVALID_ARGS',
+      missingKind: 'E_INVALID_ARGS',
+      unknownKind: 'E_INVALID_ARGS',
+      multiKeyOp: 'E_INVALID_ARGS',
+      untypedOp: 'E_INVALID_ARGS',
+      precondSecret: 'E_CAP_DENIED',
+      precondNode: 'E_CAP_DENIED',
+      localVal: { tab: 'a' },
+      purgeOk: true,
+      confirmActor: 'MATCH',
+      confirmSource: 'frame',
+    });
+    assert.equal(res.tools.over16Code, 'E_FRAME_TOOL_LIMIT');
+    assert.equal(res.tools.deep6Code, 'E_INVALID_SCHEMA');
+    assert.ok(!/[\x07\u202e\u202c]|https?:|evil\.example/.test(res.tools.sanitizedDesc), res.tools.sanitizedDesc);
+    assert.ok(!/[\x07\u202e\u202c]|https?:|evil\.example/.test(res.tools.sanitizedPropDesc), res.tools.sanitizedPropDesc);
+    assert.ok(res.tools.sanitizedDesc.endsWith('[door:read]') && res.tools.sanitizedDesc.length <= 200);
+    assert.equal(res.tools.writeFlooredDoor, 'two-way');
+    assert.equal(res.tools.destructFlooredDoor, 'one-way');
+    assert.deepEqual(res.tools.destructCaps, ['plugin.action']);
+    assert.deepEqual(res.tools.emptyCaps, ['plugin.action']);
+    assert.deepEqual(res.tools.rereg, {
+      pingV2: 'v2',
+      pingCount: 1,
+      call: 'b6',
+      failCode: 'E_FRAME_TOOL_LIMIT',
+      webCount: 8,
+      throwCode: 'E_HANDLER_FAILED',
+      taintCode: 'E_CAP_DENIED',
+    });
+    assert.equal(res.tools.directCount, 8);
+    assert.equal(res.tools.totalProjected, 10);
+    assert.deepEqual(res.tools.directCallVal, { inspected: 42 });
+    assert.equal(res.tools.indirectCallVal, 'e5');
+    assert.equal(res.tools.oneWayActor, 'MATCH');
+    assert.equal(res.tools.afterUnmountCount, 0);
+    assert.equal(res.confirmQuarantine, 'forbidden_confirm');
+    assert.equal(res.viewQuarantine, 'max_bytes');
+    assert.equal(res.localCapCode, 'E_OVERSIZE');
+    assert.deepEqual(res.burst, {
+      status: 'fault',
+      detail: 'rate_limit',
+      iframeGone: true,
+      afterReloadStatus: 'ready',
+      newFrameId: true,
+      newNonce: true,
+    });
+    assert.deepEqual(res.oversize, { status: 'fault', detail: 'max_bytes', afterReloadStatus: 'ready' });
+  });
+
+  it('Edge Case 3: completes SEP-1865 MCP Apps round-trip, live 44-token theme sync in 1 frame, <=10Hz resize clamp & Tab/Shift+Tab/F6/Escape focus escape', async () => {
+    const syncRes = await cdp!.eval<{
+      initVersion: string;
+      initVarCount: number;
+      mcpUpdated: { scheme: string; contrast: string; reducedMotion: boolean; density: number; textScale: number; dir: string; varCount: number; rootContrast: string; rootScheme: string; fg: string };
+      impUpdated: { tokenCount: number; scheme: string; contrast: string; reducedMotion: boolean; density: number; textScale: number; dir: string; rootContrast: string; colorScheme: string; fg: string };
+      hostFg: string;
+      allowedCall: unknown;
+      deniedCode: string;
+      resize: { afterNeg: number; afterNan: number; afterHuge: number; burstEvents: number; finalH: number };
+    }>(`(async () => {
+      const { setTheme, getResolvedTheme } = window.__M.themeMod;
+      const app = document.getElementById('app');
+      app.replaceChildren();
+      setTheme({ theme: 'default', scheme: 'light', contrast: 'normal', density: 1, textScale: 1 });
+
+      // Mount both imp and mcp-apps frames side-by-side.
+      const imp = document.createElement('imp-frame');
+      imp.title = 'Imp theme & resize';
+      imp.maxHeight = 260;
+      imp.srcHtml = '<button id="ib" type="button">Inside</button>';
+      imp.srcModule = \`
+        const b = await window.impFrame.ready;
+        let lastTheme = b.theme;
+        b.onTheme((t) => { lastTheme = t; });
+        await b.registerTools([
+          {
+            name: 'theme_snap', description: 'read theme', door: 'read',
+            run: () => ({
+              tokenCount: Object.keys(lastTheme.tokens).length,
+              scheme: lastTheme.scheme,
+              contrast: lastTheme.contrast,
+              reducedMotion: lastTheme.reducedMotion,
+              density: lastTheme.density,
+              textScale: lastTheme.textScale,
+              dir: lastTheme.dir,
+              rootContrast: document.documentElement.getAttribute('data-contrast'),
+              colorScheme: getComputedStyle(document.documentElement).colorScheme,
+              fg: getComputedStyle(document.documentElement).getPropertyValue('--imp-fg').trim(),
+            }),
+          },
+          { name: 'do_resize', description: 'resize', door: 'read', argsSchema: { type: 'object', properties: { h: { type: 'number' }, nan: { type: 'boolean' }, burst: { type: 'boolean' } }, additionalProperties: false },
+            run: async (a) => {
+              if (a.nan) { b.resize(Number.NaN); return true; }
+              if (a.burst) {
+                for (let i = 0; i < 25; i++) { b.resize(i % 2 === 0 ? -50 : 999999); await new Promise((r) => setTimeout(r, 10)); }
+                return true;
+              }
+              b.resize(a.h);
+              return true;
+            },
+          },
+        ]);
+        b.notifyReady();
+      \`;
+
+      let mcpState = null;
+      const mcp = document.createElement('imp-frame');
+      mcp.title = 'MCP Apps live';
+      mcp.protocol = 'mcp-apps';
+      mcp.capabilities = { capabilities: ['plugin.action:items.list', 'plugin.action:state.report'], tainted: false };
+      mcp.hostBridge = {
+        mcpCallTool: async (name, args) => {
+          if (name === 'state.report') { mcpState = args; return { stored: true }; }
+          if (name === 'items.list') return { items: ['alpha', 'beta'], filter: args.filter ?? '' };
+          return {};
+        },
+      };
+      mcp.srcHtml = '<div id="card">MCP Card</div>';
+      mcp.srcModule = \`
+        const b = await window.impFrame.ready;
+        let lastCtx = null;
+        b.onMcp((m) => {
+          if (m.method === 'ui/notifications/host-context-changed') {
+            lastCtx = m.params;
+            void b.mcpRequest('tools/call', {
+              name: 'state.report',
+              arguments: {
+                kind: 'ctx',
+                scheme: lastCtx.colorScheme,
+                contrast: lastCtx.contrast,
+                reducedMotion: lastCtx.reducedMotion,
+                density: lastCtx.density,
+                textScale: lastCtx.textScale,
+                dir: lastCtx.dir,
+                varCount: Object.keys(lastCtx.styles.variables).length,
+                rootContrast: document.documentElement.getAttribute('data-contrast'),
+                rootScheme: getComputedStyle(document.documentElement).colorScheme,
+                fg: getComputedStyle(document.documentElement).getPropertyValue('--imp-fg').trim(),
+              },
+            });
+          }
+        });
+        const init = await b.mcpRequest('ui/initialize', {
+          protocolVersion: '2026-01-26',
+          clientInfo: { name: 'mcp-card', version: '1.0.0' },
+          capabilities: {},
+        });
+        const allowed = await b.mcpRequest('tools/call', { name: 'items.list', arguments: { filter: 'recent' } });
+        let deniedCode = 'OK';
+        try { await b.mcpRequest('tools/call', { name: 'items.delete', arguments: {} }); } catch (e) { deniedCode = e.code; }
+        await b.mcpRequest('tools/call', {
+          name: 'state.report',
+          arguments: {
+            kind: 'init',
+            initVersion: init.protocolVersion,
+            initVarCount: Object.keys(init.hostContext.styles.variables).length,
+            allowedCall: allowed.structuredContent,
+            deniedCode,
+          },
+        });
+        b.mcpNotify('ui/notifications/initialized', {});
+      \`;
+
+      const p1 = new Promise((r) => imp.addEventListener('imp-ready', r, { once: true }));
+      const p2 = new Promise((r) => mcp.addEventListener('imp-ready', r, { once: true }));
+      app.append(imp, mcp);
+      await Promise.all([p1, p2]);
+      const initSnap = { ...mcpState };
+
+      // Switch theme + scheme + contrast + density + textScale + RTL + reduced-motion in one turn and check after 1 rAF!
+      document.documentElement.setAttribute('dir', 'rtl');
+      document.documentElement.setAttribute('data-motion', 'reduce');
+      setTheme({ theme: 'warm-paper', scheme: 'dark', contrast: 'more', density: 0.875, textScale: 1.25, reducedMotion: true });
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await new Promise((r) => setTimeout(r, 25));
+
+      const hostFg = getResolvedTheme().colors['--imp-fg'];
+      const impSnap = (await imp.callTool('theme_snap', {})).value;
+      const mcpUpdated = { ...mcpState };
+
+      // Hostile frame.resize: -50 -> 48, NaN -> stays 48, 999999 -> 260, then 100Hz burst -> <= 10Hz applied!
+      await new Promise((r) => setTimeout(r, 110));
+      await imp.callTool('do_resize', { h: -50 });
+      await new Promise((r) => setTimeout(r, 20));
+      const afterNeg = imp.height;
+
+      await new Promise((r) => setTimeout(r, 110));
+      await imp.callTool('do_resize', { nan: true });
+      await new Promise((r) => setTimeout(r, 20));
+      const afterNan = imp.height;
+
+      await new Promise((r) => setTimeout(r, 110));
+      await imp.callTool('do_resize', { h: 999999 });
+      await new Promise((r) => setTimeout(r, 20));
+      const afterHuge = imp.height;
+
+      await new Promise((r) => setTimeout(r, 110));
+      let burstEvents = 0;
+      imp.addEventListener('imp-resize', () => {
+        burstEvents++;
+        if (imp.height < 48 || imp.height > 260) burstEvents += 1000;
+      });
+      await imp.callTool('do_resize', { burst: true });
+      await new Promise((r) => setTimeout(r, 20));
+      const finalH = imp.height;
+
+      // Reset globals for keyboard test.
+      document.documentElement.setAttribute('dir', 'ltr');
+      document.documentElement.removeAttribute('data-motion');
+      setTheme({ theme: 'default', scheme: 'light', contrast: 'normal', density: 1, textScale: 1, reducedMotion: 'system' });
+
+      // Set up before / non-cooperating frame / after for real CDP keyboard traversal.
+      app.replaceChildren();
+      const before = document.createElement('button'); before.id = 'before-btn'; before.type = 'button'; before.textContent = 'Before';
+      const kf = document.createElement('imp-frame'); kf.id = 'kb-frame'; kf.title = 'Keyboard frame';
+      kf.srcHtml = '<p>Passive frame with no focusables</p>';
+      const after = document.createElement('button'); after.id = 'after-btn'; after.type = 'button'; after.textContent = 'After';
+      const kReady = new Promise((r) => kf.addEventListener('imp-ready', r, { once: true }));
+      app.append(before, kf, after);
+      await kReady;
+      before.focus();
+
+      return {
+        initVersion: initSnap.initVersion,
+        initVarCount: initSnap.initVarCount,
+        mcpUpdated,
+        impUpdated: impSnap,
+        hostFg,
+        allowedCall: initSnap.allowedCall,
+        deniedCode: initSnap.deniedCode,
+        resize: { afterNeg, afterNan, afterHuge, burstEvents, finalH },
+      };
+    })()`);
+
+    assert.equal(syncRes.initVersion, '2026-01-26');
+    assert.equal(syncRes.initVarCount, 44);
+    assert.deepEqual(syncRes.allowedCall, { items: ['alpha', 'beta'], filter: 'recent' });
+    assert.equal(syncRes.deniedCode, 'E_CAP_DENIED');
+
+    assert.equal(syncRes.impUpdated.tokenCount, 44);
+    assert.equal(syncRes.impUpdated.scheme, 'dark');
+    assert.equal(syncRes.impUpdated.contrast, 'more');
+    assert.equal(syncRes.impUpdated.rootContrast, 'more');
+    assert.equal(syncRes.impUpdated.colorScheme, 'dark');
+    assert.equal(syncRes.impUpdated.reducedMotion, true);
+    assert.equal(syncRes.impUpdated.density, 0.875);
+    assert.equal(syncRes.impUpdated.textScale, 1.25);
+    assert.equal(syncRes.impUpdated.dir, 'rtl');
+    assert.equal(syncRes.impUpdated.fg, syncRes.hostFg);
+
+    assert.equal(syncRes.mcpUpdated.varCount, 44);
+    assert.equal(syncRes.mcpUpdated.scheme, 'dark');
+    assert.equal(syncRes.mcpUpdated.contrast, 'more');
+    assert.equal(syncRes.mcpUpdated.rootContrast, 'more');
+    assert.equal(syncRes.mcpUpdated.rootScheme, 'dark');
+    assert.equal(syncRes.mcpUpdated.reducedMotion, true);
+    assert.equal(syncRes.mcpUpdated.density, 0.875);
+    assert.equal(syncRes.mcpUpdated.textScale, 1.25);
+    assert.equal(syncRes.mcpUpdated.dir, 'rtl');
+    assert.equal(syncRes.mcpUpdated.fg, syncRes.hostFg);
+
+    assert.equal(syncRes.resize.afterNeg, 48);
+    assert.equal(syncRes.resize.afterNan, 48);
+    assert.equal(syncRes.resize.afterHuge, 260);
+    assert.ok(syncRes.resize.burstEvents >= 1 && syncRes.resize.burstEvents <= 4, `expected <= 4 (<=10Hz), got ${syncRes.resize.burstEvents}`);
+    assert.ok(syncRes.resize.finalH >= 48 && syncRes.resize.finalH <= 260);
+
+    // Also prove emulated prefers-reduced-motion: reduce propagates live in 1 frame.
+    // First exercise real CDP Tab / Shift+Tab / Escape / F6 across #before-btn -> #kb-frame -> #after-btn -> #aux!
+    const activeId = (): Promise<string> =>
+      cdp!.eval(`document.activeElement?.id || document.activeElement?.dataset?.part || document.activeElement?.tagName || ''`);
+    assert.equal(await activeId(), 'before-btn');
+    await cdp!.pressKey('Tab', 'Tab', 9);
+    assert.equal(await activeId(), 'after-btn'); // passive frame adds 0 dead Tab stops
+    await cdp!.pressKey('Tab', 'Tab', 9, 8); // Shift+Tab
+    assert.equal(await activeId(), 'before-btn');
+    // Host-level keydown escape when the iframe element itself holds focus (e.g. hung/passive guest):
+    const focusKf = (): Promise<string> =>
+      cdp!.eval(`(() => { document.getElementById('kb-frame').iframeElement.focus(); return document.activeElement?.dataset?.part || ''; })()`);
+    assert.equal(await focusKf(), 'iframe');
+    await cdp!.pressKey('Tab', 'Tab', 9);
+    assert.equal(await activeId(), 'after-btn');
+    assert.equal(await focusKf(), 'iframe');
+    await cdp!.pressKey('Tab', 'Tab', 9, 8);
+    assert.equal(await activeId(), 'before-btn');
+    assert.equal(await focusKf(), 'iframe');
+    await cdp!.pressKey('Escape', 'Escape', 27);
+    await cdp!.eval(`new Promise((r) => setTimeout(r, 25))`);
+    assert.equal(await activeId(), 'before-btn');
+    assert.equal(await focusKf(), 'iframe');
+    await cdp!.pressKey('F6', 'F6', 117);
+    await cdp!.eval(`new Promise((r) => setTimeout(r, 25))`);
+    const f6Target = await activeId();
+    assert.ok(f6Target === 'aux' || f6Target === 'aux-btn', `expected aux region after F6, got ${f6Target}`);
+    // Also verify Tab / Shift+Tab / Escape / F6 when focus is deep inside a non-cooperating guest <button>!
+    await cdp!.eval(`(async () => {
+      const app = document.getElementById('app');
+      app.replaceChildren();
+      const before = document.createElement('button'); before.id = 'before-btn'; before.type = 'button'; before.textContent = 'Before';
+      const kf = document.createElement('imp-frame'); kf.id = 'kb-inner'; kf.title = 'Focusable guest';
+      kf.srcHtml = '<button id="guest-btn" type="button">Guest button</button>';
+      const after = document.createElement('button'); after.id = 'after-btn'; after.type = 'button'; after.textContent = 'After';
+      const r = new Promise((res) => kf.addEventListener('imp-ready', res, { once: true }));
+      app.append(before, kf, after);
+      await r;
+      before.focus();
+    })()`);
+    await cdp!.pressKey('Tab', 'Tab', 9);
+    assert.equal(await activeId(), 'iframe'); // focus is now on #guest-btn inside opaque iframe
+    await cdp!.pressKey('Tab', 'Tab', 9);
+    assert.equal(await activeId(), 'after-btn');
+    await cdp!.pressKey('Tab', 'Tab', 9, 8);
+    assert.equal(await activeId(), 'iframe');
+    await cdp!.pressKey('Tab', 'Tab', 9, 8);
+    assert.equal(await activeId(), 'before-btn');
+    await cdp!.pressKey('Tab', 'Tab', 9);
+    assert.equal(await activeId(), 'iframe');
+    await cdp!.pressKey('Escape', 'Escape', 27);
+    await cdp!.eval(`new Promise((r) => setTimeout(r, 25))`);
+    assert.equal(await activeId(), 'before-btn');
+    await cdp!.pressKey('Tab', 'Tab', 9);
+    assert.equal(await activeId(), 'iframe');
+    await cdp!.pressKey('F6', 'F6', 117);
+    await cdp!.eval(`new Promise((r) => setTimeout(r, 25))`);
+    const innerF6 = await activeId();
+    assert.ok(innerF6 === 'aux' || innerF6 === 'aux-btn', `expected aux region after inner-guest F6, got ${innerF6}`);
+
+    // 3f. Unfocused background <imp-frame> cannot steal focus via escapeFocus; MCP >64 KiB tool result returns E_OVERSIZE; explicit dir="ltr" wins in RTL doc.
+    const extra3 = await cdp!.eval<{ focusPreserved: boolean; mcpOversizeCode: string; explicitLtrDir: string }>(`(async () => {
+      const app = document.getElementById('app');
+      app.replaceChildren();
+      const hold = document.createElement('button'); hold.id = 'hold-btn'; hold.textContent = 'Hold';
+      const bg = document.createElement('imp-frame'); bg.title = 'Background';
+      bg.srcHtml = '<p>bg</p>';
+      bg.srcModule = \`
+        const b = await window.impFrame.ready;
+        await b.registerTools([{ name: 'steal', description: 'try steal', run: () => { b.escapeFocus('next'); b.escapeFocus('region'); return true; } }]);
+        b.notifyReady();
+      \`;
+      const other = document.createElement('button'); other.id = 'other-btn'; other.textContent = 'Other';
+      const bgR = new Promise((r) => bg.addEventListener('imp-ready', r, { once: true }));
+      app.append(hold, bg, other);
+      await bgR;
+      hold.focus();
+      await bg.callTool('steal', {});
+      await new Promise((r) => setTimeout(r, 25));
+      const focusPreserved = document.activeElement === hold;
+
+      const mf = document.createElement('imp-frame');
+      mf.title = 'MCP oversize';
+      mf.protocol = 'mcp-apps';
+      mf.capabilities = { capabilities: ['plugin.action:big.read'], tainted: false };
+      mf.hostBridge = { mcpCallTool: async () => ({ blob: 'z'.repeat(70000) }) };
+      mf.srcHtml = '<p>m</p>';
+      mf.srcModule = \`
+        const b = await window.impFrame.ready;
+        await b.mcpRequest('ui/initialize', { protocolVersion: '2026-01-26', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+        let code = 'OK';
+        try { await b.mcpRequest('tools/call', { name: 'big.read', arguments: {} }); } catch (e) { code = e.code; }
+        await b.registerTools([{ name: 'out', description: 'out', run: () => code }]);
+        b.mcpNotify('ui/notifications/initialized', {});
+      \`;
+      const mfR = new Promise((r) => mf.addEventListener('imp-ready', r, { once: true }));
+      app.append(mf);
+      await mfR;
+      const mcpOversizeCode = (await mf.callTool('out', {})).value;
+
+      document.documentElement.setAttribute('dir', 'rtl');
+      const lf = document.createElement('imp-frame');
+      lf.title = 'LTR override';
+      lf.setAttribute('dir', 'ltr');
+      lf.srcHtml = '<p>ltr</p>';
+      lf.srcModule = \`
+        const b = await window.impFrame.ready;
+        await b.registerTools([{ name: 'dir', description: 'dir', run: () => document.documentElement.getAttribute('dir') }]);
+        b.notifyReady();
+      \`;
+      const lfR = new Promise((r) => lf.addEventListener('imp-ready', r, { once: true }));
+      app.append(lf);
+      await lfR;
+      const explicitLtrDir = (await lf.callTool('dir', {})).value;
+      document.documentElement.removeAttribute('dir');
+      app.replaceChildren();
+      return { focusPreserved, mcpOversizeCode, explicitLtrDir };
+    })()`);
+    assert.deepEqual(extra3, { focusPreserved: true, mcpOversizeCode: 'E_OVERSIZE', explicitLtrDir: 'ltr' });
+    await cdp!.eval(`document.getElementById('app').replaceChildren()`);
+  });
+
+  it('Edge Case 4: <imp-canvas-annotator> pixel-destroys #ff0000 on redact export, preserves 6-tool/crop/undo/redo/pointercancel invariants, isolates Escape inside <imp-dialog>, scales DPR & rejects tainted export', async () => {
+    const res = await cdp!.eval<{
+      redPixelsBefore: number;
+      redPixelsAfter: number;
+      nonOpaqueAfter: number;
+      outsidePreserved: boolean;
+      stackFull: string[];
+      croppedSize: [number, number];
+      stackUndo2: string[];
+      cropAfterUndo: unknown;
+      stackRedo1: string[];
+      afterCancelKinds: string[];
+      canRedoAfterCancel: boolean;
+      afterResetCrop: { size: [number, number]; kinds: string[] };
+      afterClearCount: number;
+      dialogOpenAfterTextEsc: boolean;
+      textEditingAfterEsc: boolean;
+      textCountAfterEsc: number;
+      dialogOpenAfterSecondEsc: boolean;
+      drivableOk: boolean;
+      taintDataUrlErr: string;
+      taintBlobErr: string;
+    }>(`(async () => {
+      const { defaultDispatcher } = window.__M.dispatchMod;
+      const app = document.getElementById('app');
+      app.replaceChildren();
+
+      // Build 300x200 PNG with solid #ff0000 marker at [80..180, 50..130] and #1060c0 control area.
+      const src = document.createElement('canvas');
+      src.width = 300; src.height = 200;
+      const sctx = src.getContext('2d');
+      sctx.fillStyle = '#1060c0'; sctx.fillRect(0, 0, 300, 200);
+      sctx.fillStyle = '#ff0000'; sctx.fillRect(80, 50, 100, 80);
+      const pngUrl = src.toDataURL('image/png');
+
+      const decodeBlob = async (blob) => {
+        const bmp = await createImageBitmap(blob);
+        const c = document.createElement('canvas');
+        c.width = bmp.width; c.height = bmp.height;
+        const x = c.getContext('2d');
+        x.drawImage(bmp, 0, 0);
+        bmp.close();
+        return { w: c.width, h: c.height, data: x.getImageData(0, 0, c.width, c.height).data };
+      };
+      const countRed = (img, x0, y0, w, h) => {
+        let red = 0, nonOpaque = 0;
+        for (let y = y0; y < y0 + h; y++) {
+          for (let x = x0; x < x0 + w; x++) {
+            const i = (y * img.w + x) * 4;
+            if (img.data[i + 3] !== 255) nonOpaque++;
+            if (img.data[i] > 180 && img.data[i + 1] < 60 && img.data[i + 2] < 60) red++;
+          }
+        }
+        return { red, nonOpaque };
+      };
+
+      const el = document.createElement('imp-canvas-annotator');
+      const loaded = new Promise((r) => el.addEventListener('imp-load', r, { once: true }));
+      el.src = pngUrl;
+      app.append(el);
+      await loaded;
+
+      const beforeImg = await decodeBlob(await el.exportBlob('image/png'));
+      const redPixelsBefore = countRed(beforeImg, 80, 50, 100, 80).red;
+
+      const cv = el.querySelector('[data-part="canvas"]');
+      const drag = (x1, y1, x2, y2, opts = {}) => {
+        const r = cv.getBoundingClientRect();
+        const pt = (x, y) => ({ clientX: r.left + (x / 300) * r.width, clientY: r.top + (y / 200) * r.height });
+        const p1 = pt(x1, y1), p2 = pt(x2, y2);
+        const base = { bubbles: true, pointerId: opts.id ?? 1, pointerType: opts.type ?? 'mouse', button: 0, buttons: 1 };
+        cv.dispatchEvent(new PointerEvent('pointerdown', { ...base, ...p1 }));
+        const steps = opts.steps ?? 3;
+        for (let s = 1; s <= steps; s++) {
+          const t = s / steps;
+          cv.dispatchEvent(new PointerEvent('pointermove', { ...base, ...pt(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t) }));
+        }
+        if (opts.cancel) cv.dispatchEvent(new PointerEvent('pointercancel', { ...base, ...p2, buttons: 0 }));
+        else cv.dispatchEvent(new PointerEvent('pointerup', { ...base, ...p2, buttons: 0 }));
+      };
+
+      // Draw a #ff0000 box inside the marker region, then redact over [78..182, 48..132] with pointer drag!
+      el.color = '#ff0000';
+      el.tool = 'box';
+      drag(85, 55, 175, 125);
+      el.tool = 'redact';
+      drag(78, 48, 182, 132, { type: 'touch', id: 2 });
+
+      const afterImg = await decodeBlob(await el.exportBlob('image/png'));
+      const { red: redPixelsAfter, nonOpaque: nonOpaqueAfter } = countRed(afterImg, 80, 50, 100, 80);
+      // Control pixel at (10, 10) remains untouched #1060c0.
+      const ci = (10 * afterImg.w + 10) * 4;
+      const outsidePreserved = afterImg.data[ci] === 0x10 && afterImg.data[ci + 1] === 0x60 && afterImg.data[ci + 2] === 0xc0 && afterImg.data[ci + 3] === 255;
+      // Also verify exportDataUrl starts with data:image/png;base64,
+      if (!el.exportDataUrl().startsWith('data:image/png;base64,')) throw new Error('bad exportDataUrl');
+
+      // 4b. box -> arrow -> pen -> text -> crop, undo 2, redo 1, pointercancel rollback, resetCrop, clear.
+      el.clear();
+      el.color = undefined;
+      el.tool = 'box'; drag(12, 12, 70, 60);
+      el.tool = 'arrow'; drag(20, 150, 90, 110);
+      el.tool = 'pen'; drag(190, 30, 260, 90, { steps: 8, type: 'touch', id: 3 });
+      el.tool = 'text';
+      const r = cv.getBoundingClientRect();
+      cv.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 4, pointerType: 'mouse', button: 0, clientX: r.left + 40, clientY: r.top + 80 }));
+      const inp = el.querySelector('[data-part="text-input"]');
+      inp.value = 'Fix overlap';
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      el.tool = 'crop'; drag(20, 20, 220, 160);
+
+      const stackFull = el.annotations.map((s) => s.kind);
+      const croppedDecoded = await decodeBlob(await el.exportBlob('image/png'));
+      const croppedSize = [croppedDecoded.w, croppedDecoded.h];
+
+      // Undo twice (method + Mod+Z shortcut).
+      el.undo();
+      cv.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true }));
+      const stackUndo2 = el.annotations.map((s) => s.kind);
+      const cropAfterUndo = el.crop;
+
+      // Redo once via Mod+Shift+Z.
+      cv.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+      const stackRedo1 = el.annotations.map((s) => s.kind);
+
+      // pointercancel mid-stroke on pen & box must neither add a shape nor clobber redo stack!
+      el.tool = 'pen'; drag(30, 30, 140, 120, { cancel: true, steps: 5, id: 5 });
+      el.tool = 'box'; drag(30, 30, 140, 120, { cancel: true, id: 6 });
+      const afterCancelKinds = el.annotations.map((s) => s.kind);
+      const canRedoAfterCancel = el.canRedo;
+
+      // Redo crop, then resetCrop -> restores 300x200 while keeping box/arrow/pen/text!
+      el.redo();
+      el.resetCrop();
+      const uncropped = await decodeBlob(await el.exportBlob('image/png'));
+      const afterResetCrop = { size: [uncropped.w, uncropped.h], kinds: el.annotations.map((s) => s.kind) };
+
+      el.clear();
+      const afterClearCount = el.annotations.length;
+
+      // 4c. attachDrivable commands via defaultDispatcher.
+      const d1 = await defaultDispatcher.dispatch('annotator.set_tool', { tool: 'arrow' }, { source: 'pointer', target: el });
+      const d2 = await defaultDispatcher.dispatch('annotator.add_shape', { kind: 'box', x: 10, y: 10, w: 50, h: 40 }, { source: 'pointer', target: el });
+      const d3 = await defaultDispatcher.dispatch('annotator.undo', {}, { source: 'pointer', target: el });
+      const d4 = await defaultDispatcher.dispatch('annotator.redo', {}, { source: 'pointer', target: el });
+      const d5 = await defaultDispatcher.dispatch('annotator.clear', {}, { source: 'pointer', target: el });
+      const drivableOk = d1.ok && el.tool === 'arrow' && d2.ok && d3.ok && d4.ok && d5.ok && el.annotations.length === 0;
+      el.remove();
+
+      // 4d. Escape during active text input inside open <imp-dialog> cancels text WITHOUT closing dialog!
+      const dlg = document.createElement('imp-dialog');
+      dlg.title = 'Submit feedback';
+      const inDlg = document.createElement('imp-canvas-annotator');
+      inDlg.tool = 'text';
+      const dlgLoaded = new Promise((r2) => inDlg.addEventListener('imp-load', r2, { once: true }));
+      inDlg.src = pngUrl;
+      dlg.append(inDlg);
+      app.append(dlg);
+      dlg.show();
+      await dlgLoaded;
+      const dcv = inDlg.querySelector('[data-part="canvas"]');
+      const dr = dcv.getBoundingClientRect();
+      dcv.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, pointerId: 9, pointerType: 'mouse', button: 0, clientX: dr.left + 50, clientY: dr.top + 50 }));
+      const dinp = inDlg.querySelector('[data-part="text-input"]');
+      dinp.value = 'Discard me';
+      dinp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      const dialogOpenAfterTextEsc = dlg.open;
+      const textEditingAfterEsc = inDlg.textEditing;
+      const textCountAfterEsc = inDlg.annotations.length;
+      // Second Escape (no active text/stroke) dismisses enclosing <imp-dialog>.
+      dcv.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      const dialogOpenAfterSecondEsc = dlg.open;
+      dlg.remove();
+
+      // 4e. Cross-origin tainted image rejects exportDataUrl & exportBlob with SecurityError.
+      const te = document.createElement('imp-canvas-annotator');
+      const tLoaded = new Promise((r2) => te.addEventListener('imp-load', r2, { once: true }));
+      te.src = ${JSON.stringify(crossOriginUrl)};
+      app.append(te);
+      await tLoaded;
+      let taintDataUrlErr = 'NONE', taintBlobErr = 'NONE';
+      try { te.exportDataUrl(); } catch (e) { taintDataUrlErr = e.name; }
+      try { await te.exportBlob(); } catch (e) { taintBlobErr = e.name; }
+      te.remove();
+
+      app.replaceChildren();
+      return {
+        redPixelsBefore, redPixelsAfter, nonOpaqueAfter, outsidePreserved,
+        stackFull, croppedSize, stackUndo2, cropAfterUndo, stackRedo1,
+        afterCancelKinds, canRedoAfterCancel, afterResetCrop, afterClearCount,
+        dialogOpenAfterTextEsc, textEditingAfterEsc, textCountAfterEsc, dialogOpenAfterSecondEsc,
+        drivableOk, taintDataUrlErr, taintBlobErr,
+      };
+    })()`);
+
+    assert.equal(res.redPixelsBefore, 100 * 80);
+    assert.equal(res.redPixelsAfter, 0, 'zero original #ff0000 pixels may survive redaction');
+    assert.equal(res.nonOpaqueAfter, 0, 'every redacted pixel must have alpha === 255');
+    assert.equal(res.outsidePreserved, true);
+    assert.deepEqual(res.stackFull, ['box', 'arrow', 'pen', 'text', 'crop']);
+    assert.deepEqual(res.croppedSize, [200, 140]);
+    assert.deepEqual(res.stackUndo2, ['box', 'arrow', 'pen']);
+    assert.equal(res.cropAfterUndo, null);
+    assert.deepEqual(res.stackRedo1, ['box', 'arrow', 'pen', 'text']);
+    assert.deepEqual(res.afterCancelKinds, ['box', 'arrow', 'pen', 'text']);
+    assert.equal(res.canRedoAfterCancel, true);
+    assert.deepEqual(res.afterResetCrop, { size: [300, 200], kinds: ['box', 'arrow', 'pen', 'text'] });
+    assert.equal(res.afterClearCount, 0);
+    assert.equal(res.dialogOpenAfterTextEsc, true);
+    assert.equal(res.textEditingAfterEsc, false);
+    assert.equal(res.textCountAfterEsc, 0);
+    assert.equal(res.dialogOpenAfterSecondEsc, false);
+    assert.equal(res.drivableOk, true);
+    assert.equal(res.taintDataUrlErr, 'SecurityError');
+    assert.equal(res.taintBlobErr, 'SecurityError');
+
+    // 4f. DPR=2 backing-store fidelity check.
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 2, mobile: false });
+    const dpr = await cdp!.eval<{ dpr: number; backingW: number; backingH: number; cssW: number; cssH: number }>(`(async () => {
+      const app = document.getElementById('app');
+      const c = document.createElement('canvas'); c.width = 240; c.height = 150;
+      c.getContext('2d').fillRect(0, 0, 240, 150);
+      const el = document.createElement('imp-canvas-annotator');
+      const loaded = new Promise((r) => el.addEventListener('imp-load', r, { once: true }));
+      el.src = c.toDataURL('image/png');
+      app.append(el);
+      await loaded;
+      const cv = el.querySelector('[data-part="canvas"]');
+      const rect = cv.getBoundingClientRect();
+      const out = { dpr: window.devicePixelRatio, backingW: cv.width, backingH: cv.height, cssW: Math.round(rect.width), cssH: Math.round(rect.height) };
+      app.replaceChildren();
+      return out;
+    })()`);
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    assert.equal(dpr.dpr, 2);
+    assert.equal(dpr.backingW, dpr.cssW * 2);
+    assert.equal(dpr.backingH, dpr.cssH * 2);
+
+    // 4g. Drawing a box focuses canvas for immediate Mod+z undo; isSafeUrl + raster data:image/ allowlist rejects unsafe src schemes.
+    const extra4 = await cdp!.eval<{ focusedCanvas: boolean; countAfterDraw: number; countAfterModZ: number; badStates: string[] }>(`(async () => {
+      const app = document.getElementById('app');
+      app.replaceChildren();
+      const ext = document.createElement('button'); ext.textContent = 'Outside';
+      const c = document.createElement('canvas'); c.width = 200; c.height = 120;
+      c.getContext('2d').fillRect(0, 0, 200, 120);
+      const el = document.createElement('imp-canvas-annotator');
+      const loaded = new Promise((r) => el.addEventListener('imp-load', r, { once: true }));
+      el.src = c.toDataURL('image/png');
+      app.append(ext, el);
+      await loaded;
+      ext.focus();
+      const cv = el.querySelector('[data-part="canvas"]');
+      const r = cv.getBoundingClientRect();
+      cv.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 9, pointerType: 'mouse', button: 0, clientX: r.left + 20, clientY: r.top + 20, bubbles: true, cancelable: true }));
+      cv.dispatchEvent(new PointerEvent('pointermove', { pointerId: 9, pointerType: 'mouse', button: 0, clientX: r.left + 80, clientY: r.top + 70, bubbles: true, cancelable: true }));
+      cv.dispatchEvent(new PointerEvent('pointerup', { pointerId: 9, pointerType: 'mouse', button: 0, clientX: r.left + 80, clientY: r.top + 70, bubbles: true, cancelable: true }));
+      const focusedCanvas = document.activeElement === cv;
+      const countAfterDraw = el.annotations.length;
+      document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true }));
+      const countAfterModZ = el.annotations.length;
+
+      const badStates = [];
+      for (const bad of ['javascript:alert(1)', 'blob:http://127.0.0.1/x', 'mailto:a@b.c', 'data:image/svg+xml;base64,PHN2Zy8+', 'data:text/html,hi', '//evil.example/a.png']) {
+        el.src = bad;
+        badStates.push(el.dataset.state);
+      }
+      app.replaceChildren();
+      return { focusedCanvas, countAfterDraw, countAfterModZ, badStates };
+    })()`);
+    assert.deepEqual(extra4, {
+      focusedCanvas: true,
+      countAfterDraw: 1,
+      countAfterModZ: 0,
+      badStates: ['error', 'error', 'error', 'error', 'error', 'error'],
+    });
+  });
+
+  it('Edge Case 5: passes 3-theme x light/dark WCAG AA + contrast=more AAA, forced-colors, reduced-motion, RTL, >=44px coarse targets & 20x zero-leak teardown', async () => {
+    // 5a. 3 themes x light/dark x normal(AA >= 4.5) + more(AAA >= 7.0) with explicit colorScheme switch!
+    const failures: string[] = [];
+    for (const theme of ['default', 'warm-paper', 'terminal'] as const) {
+      for (const scheme of ['light', 'dark'] as const) {
+        await cdp!.send('Emulation.setEmulatedMedia', {
+          features: [{ name: 'prefers-color-scheme', value: scheme }, { name: 'prefers-reduced-motion', value: 'no-preference' }],
+        });
+        for (const contrast of ['normal', 'more'] as const) {
+          const minRatio = contrast === 'more' ? 7.0 : 4.5;
+          const bad = await cdp!.eval<string[]>(`(async () => {
+            const { setTheme } = window.__M.themeMod;
+            setTheme({ theme: ${JSON.stringify(theme)}, scheme: ${JSON.stringify(scheme)}, contrast: ${JSON.stringify(contrast)} });
+            if (document.documentElement.dataset.scheme !== ${JSON.stringify(scheme)}) {
+              return ['bad-scheme:' + document.documentElement.dataset.scheme];
+            }
+            const app = document.getElementById('app');
+            app.replaceChildren();
+
+            const fEmpty = document.createElement('imp-frame'); fEmpty.title = 'Empty';
+            const fFault = document.createElement('imp-frame'); fFault.title = 'Fault';
+            fFault.hostBridge = { minter: async () => { throw new Error('rate_limit'); } };
+            fFault.srcHtml = '<p>x</p>';
+            const annot = document.createElement('imp-canvas-annotator');
+            const annotErr = document.createElement('imp-canvas-annotator'); annotErr.src = 'javascript:void(0)';
+            app.append(fEmpty, fFault, annot, annotErr);
+            await new Promise((r) => setTimeout(r, 15));
+
+            // Exact sRGB / OKLCH->sRGB contrast meter using a 1x1 2D canvas to parse any CSS color syntax.
+            const probe = document.createElement('canvas'); probe.width = probe.height = 1;
+            const pctx = probe.getContext('2d', { willReadFrequently: true });
+            const toRgba = (css) => {
+              pctx.clearRect(0, 0, 1, 1);
+              pctx.fillStyle = css;
+              pctx.fillRect(0, 0, 1, 1);
+              const d = pctx.getImageData(0, 0, 1, 1).data;
+              return [d[0] / 255, d[1] / 255, d[2] / 255, d[3] / 255];
+            };
+            const blend = (fg, bg) => {
+              const a = fg[3] + bg[3] * (1 - fg[3]);
+              if (a <= 0) return [0, 0, 0, 0];
+              return [
+                (fg[0] * fg[3] + bg[0] * bg[3] * (1 - fg[3])) / a,
+                (fg[1] * fg[3] + bg[1] * bg[3] * (1 - fg[3])) / a,
+                (fg[2] * fg[3] + bg[2] * bg[3] * (1 - fg[3])) / a,
+                a,
+              ];
+            };
+            const effBg = (el) => {
+              const chain = [];
+              for (let cur = el; cur; cur = cur.parentElement) chain.push(toRgba(getComputedStyle(cur).backgroundColor));
+              let acc = ${JSON.stringify(scheme)} === 'dark' ? [0, 0, 0, 1] : [1, 1, 1, 1];
+              for (let i = chain.length - 1; i >= 0; i--) acc = blend(chain[i], acc);
+              return acc;
+            };
+            const lum = (rgb) => {
+              const ch = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+              return 0.2126 * ch(rgb[0]) + 0.7152 * ch(rgb[1]) + 0.0722 * ch(rgb[2]);
+            };
+            const ratio = (el) => {
+              const bg = effBg(el);
+              const fg = blend(toRgba(getComputedStyle(el).color), bg);
+              const [l1, l2] = [lum(fg), lum(bg)];
+              return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+            };
+
+            const targets = [
+              ['frame-empty', fEmpty.querySelector('[data-part="empty"]')],
+              ['frame-fault-title', fFault.querySelector('[data-part="fault-title"]')],
+              ['frame-fault-detail', fFault.querySelector('[data-part="fault-detail"]')],
+              ['frame-reload', fFault.querySelector('[data-part="reload"]')],
+              ['annot-tool-active', annot.querySelector('[data-tool="box"]')],
+              ['annot-tool-idle', annot.querySelector('[data-tool="arrow"]')],
+              ['annot-undo-disabled', annot.querySelector('[data-action="undo"]')],
+              ['annot-placeholder', annot.querySelector('[data-part="placeholder"]')],
+              ['annot-error', annotErr.querySelector('[data-part="placeholder"]')],
+            ];
+            const out = [];
+            for (const [label, node] of targets) {
+              const r = ratio(node);
+              if (r + 0.02 < ${minRatio}) out.push(${JSON.stringify(`${theme}/${scheme}/${contrast}`)} + ':' + label + '=' + r.toFixed(2));
+            }
+            app.replaceChildren();
+            return out;
+          })()`);
+          failures.push(...bad);
+        }
+      }
+    }
+    assert.deepEqual(failures, []);
+
+    // 5b. forced-colors: active + prefers-reduced-motion: reduce + dir="rtl".
+    await cdp!.send('Emulation.setEmulatedMedia', {
+      features: [
+        { name: 'forced-colors', value: 'active' },
+        { name: 'prefers-reduced-motion', value: 'reduce' },
+      ],
+    });
+    const a11y = await cdp!.eval<{
+      forcedActive: boolean;
+      reloadBorderVisible: boolean;
+      zeroTransition: boolean;
+      rtlMirrored: boolean;
+      frameReducedMotion: boolean;
+    }>(`(async () => {
+      const app = document.getElementById('app');
+      app.replaceChildren();
+      document.documentElement.setAttribute('dir', 'rtl');
+      document.documentElement.setAttribute('data-motion', 'reduce');
+
+      const fFault = document.createElement('imp-frame'); fFault.title = 'FC fault';
+      fFault.hostBridge = { minter: async () => { throw new Error('rate_limit'); } };
+      fFault.srcHtml = '<p>x</p>';
+
+      const fLive = document.createElement('imp-frame'); fLive.title = 'RM live';
+      fLive.srcHtml = '<p>rm</p>';
+      fLive.srcModule = \`
+        const b = await window.impFrame.ready;
+        await b.registerTools([{ name: 'rm', description: 'rm', run: () => b.theme.reducedMotion && b.theme.dir === 'rtl' }]);
+        b.notifyReady();
+      \`;
+
+      const c = document.createElement('canvas'); c.width = 160; c.height = 100;
+      c.getContext('2d').fillRect(0, 0, 160, 100);
+      const annot = document.createElement('imp-canvas-annotator');
+      const aLoad = new Promise((r) => annot.addEventListener('imp-load', r, { once: true }));
+      const fReady = new Promise((r) => fLive.addEventListener('imp-ready', r, { once: true }));
+      annot.src = c.toDataURL('image/png');
+      app.append(fFault, fLive, annot);
+      await Promise.all([aLoad, fReady]);
+      annot.addShape({ kind: 'box', x: 10, y: 10, w: 60, h: 40 });
+
+      const reload = fFault.querySelector('[data-part="reload"]');
+      const boxBtn = annot.querySelector('[data-tool="box"]');
+      const cropBtn = annot.querySelector('[data-tool="crop"]');
+      const rmCall = await fLive.callTool('rm', {});
+      const out = {
+        forcedActive: matchMedia('(forced-colors: active)').matches,
+        reloadBorderVisible: parseFloat(getComputedStyle(reload).borderTopWidth) >= 1 && getComputedStyle(reload).borderTopStyle === 'solid',
+        zeroTransition: getComputedStyle(reload).transitionDuration === '0s' && getComputedStyle(boxBtn).transitionDuration === '0s',
+        rtlMirrored: boxBtn.getBoundingClientRect().left > cropBtn.getBoundingClientRect().left,
+        frameReducedMotion: rmCall.ok && rmCall.value === true,
+      };
+      document.documentElement.setAttribute('dir', 'ltr');
+      document.documentElement.removeAttribute('data-motion');
+      app.replaceChildren();
+      return out;
+    })()`);
+    await cdp!.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'forced-colors', value: 'none' }, { name: 'prefers-reduced-motion', value: 'no-preference' }],
+    });
+    assert.deepEqual(a11y, {
+      forcedActive: true,
+      reloadBorderVisible: true,
+      zeroTransition: true,
+      rtlMirrored: true,
+      frameReducedMotion: true,
+    });
+
+    // 5c. Coarse pointer >= 44x44px touch targets on both components.
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 820, height: 900, deviceScaleFactor: 1, mobile: true });
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    const undersized = await cdp!.eval<string[]>(`(async () => {
+      window.__M.themeMod.setTheme({ theme: 'default', scheme: 'light', contrast: 'normal' });
+      const app = document.getElementById('app');
+      app.replaceChildren();
+      const f = document.createElement('imp-frame'); f.title = 'Touch';
+      f.hostBridge = { minter: async () => { throw new Error('rate_limit'); } };
+      f.srcHtml = '<p>x</p>';
+      const a = document.createElement('imp-canvas-annotator');
+      app.append(f, a);
+      await new Promise((r) => setTimeout(r, 15));
+      const bad = [];
+      for (const btn of app.querySelectorAll('button')) {
+        if (btn.hidden) continue;
+        const r = btn.getBoundingClientRect();
+        if (r.width + 0.1 < 44 || r.height + 0.1 < 44) bad.push((btn.textContent || 'btn') + ':' + r.width.toFixed(1) + 'x' + r.height.toFixed(1));
+      }
+      app.replaceChildren();
+      return bad;
+    })()`);
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp!.send('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    assert.deepEqual(undersized, []);
+
+    // 5d. 20x mount/unmount loop with 0 leaked message listeners, MessagePorts, iframes, ResizeObservers, timers, or WebMCP tools.
+    const leak = await cdp!.eval<{
+      dWinMsg: number; dWinAll: number; dDocAll: number;
+      openHostPorts: number; liveROs: number; timers: number; intervals: number; iframes: number; webmcpTools: number;
+    }>(`(async () => {
+      const { createWebMcpRegistry } = window.__M.registryMod;
+      const webmcp = createWebMcpRegistry();
+      const app = document.getElementById('app');
+      app.replaceChildren();
+      const c = document.createElement('canvas'); c.width = 120; c.height = 80;
+      c.getContext('2d').fillRect(0, 0, 120, 80);
+      const imgUrl = c.toDataURL('image/png');
+
+      // Warm up one cycle so one-time module singletons settle, then measure 20x cycles.
+      const cycle = async () => {
+        const f = document.createElement('imp-frame');
+        f.title = 'Leak cycle';
+        f.hostBridge = { webmcp };
+        f.srcHtml = '<p>ok</p>';
+        f.srcModule = \`
+          const b = await window.impFrame.ready;
+          await b.registerTools([{ name: 'ping', description: 'ping', run: () => 'pong' }]);
+          b.notifyReady();
+        \`;
+        const a = document.createElement('imp-canvas-annotator');
+        a.src = imgUrl;
+        const fr = new Promise((r) => f.addEventListener('imp-ready', r, { once: true }));
+        const ar = new Promise((r) => a.addEventListener('imp-load', r, { once: true }));
+        app.append(f, a);
+        await Promise.all([fr, ar]);
+        a.addShape({ kind: 'redact', x: 10, y: 10, w: 30, h: 20 });
+        f.remove();
+        a.remove();
+      };
+      await cycle();
+      await new Promise((r) => setTimeout(r, 20));
+      const base = window.__leakStats();
+      for (let i = 0; i < 20; i++) await cycle();
+      await new Promise((r) => setTimeout(r, 20));
+      const end = window.__leakStats();
+      return {
+        dWinMsg: end.winMsg - base.winMsg,
+        dWinAll: end.winAll - base.winAll,
+        dDocAll: end.docAll - base.docAll,
+        openHostPorts: end.openHostPorts,
+        liveROs: end.liveROs,
+        timers: end.timers,
+        intervals: end.intervals,
+        iframes: end.iframes,
+        webmcpTools: webmcp.tools.value.filter((t) => t.name.startsWith('pane_')).length,
+      };
+    })()`);
+    assert.deepEqual(leak, {
+      dWinMsg: 0,
+      dWinAll: 0,
+      dDocAll: 0,
+      openHostPorts: 0,
+      liveROs: 0,
+      timers: 0,
+      intervals: 0,
+      iframes: 0,
+      webmcpTools: 0,
+    });
+  });
+});

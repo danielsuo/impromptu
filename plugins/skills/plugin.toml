@@ -6,6 +6,24 @@ handshake = true
 handshake_timeout_ms = 5000
 consumes = ["app.start", "turn.start", "turn.done", "compaction.done", "tool.call", "tool.done"]
 
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "skills"
+"x-category" = "general"
+"x-title" = "Skills"
+"x-description" = "Agent skill discovery directories, workspace root, and allowlist enforcement."
+"x-order" = 40
+
+[config_schema.properties]
+paths = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Skill paths", description = "Additional skill directories or SKILL.md manifests searched at turn start.", "x-reload" = "hot" }
+workspace = { type = ["string", "null"], minLength = 1, title = "Workspace skills root", description = "Optional workspace root scanned for project skills.", "x-reload" = "hot" }
+enforce_allowed_tools = { type = "boolean", default = false, title = "Enforce skill tool allowlists", description = "Restrict tool invocations to tools declared by loaded skills.", "x-reload" = "hot" }
+no_global_skills = { type = "boolean", default = false, title = "Disable global skills", description = "Skip user-home global skill directories during discovery.", "x-reload" = "hot" }
+skills_cli = { type = ["string", "null"], minLength = 1, title = "CLI skill path", description = "Fallback skill directory or SKILL.md path injected by --skills when paths is empty.", "x-reload" = "hot", "x-advanced" = true }
+pinned_skills = { type = "array", items = { type = "object" }, default = [], title = "Pinned skills", description = "Skills pinned into prompt context across turns (optionally scoped by roles).", "x-reload" = "hot", "x-advanced" = true }
+channel_prompt_files = { type = "object", additionalProperties = { type = "array", items = { type = "string", minLength = 1 } }, default = {}, title = "Channel prompt files", description = "Per-channel prompt file overlays loaded at turn start.", "x-reload" = "hot", "x-advanced" = true }
+
 [[callbacks]]
 pattern = "app.start"
 mode = "blocking"
@@ -89,6 +107,18 @@ on = ["turn.start", "tool.call", "tool.done"]
 emits = []
 state_reads = ["skills.loaded", "skills.guard"]
 state_writes = ["skills.guard"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-title" = "Skill Guards"
+"x-description" = "Runtime enforcement of active skill tool allowlists, denylists, argument rules, and verifiers."
+
+[groups.config_schema.properties]
+enforce_allowed_tools = { type = "boolean", default = true, title = "Enforce allowed tools", description = "Enforce per-skill allowed-tools declarations.", "x-reload" = "hot" }
+enforce_deny_tools = { type = "boolean", default = true, title = "Enforce denied tools", description = "Enforce per-skill deny-tools declarations.", "x-reload" = "hot" }
+enforce_deny_arg_patterns = { type = "boolean", default = true, title = "Enforce denied arg patterns", description = "Block tool calls matching per-skill denied argument regexes.", "x-reload" = "hot" }
+enforce_verifiers = { type = "boolean", default = true, title = "Enforce skill verifiers", description = "Require declared skill verification gates before completion.", "x-reload" = "hot" }
 
 [[commands]]
 id = "skills.browse"

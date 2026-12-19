@@ -1,12 +1,12 @@
 //! Explicit user-facing [`ConversationMessage`] boundary and lightweight branch forking over [`Store`].
 
-use crate::edges::EVENT_KIND_MESSAGE;
+use crate::edges::{is_non_post_node, EVENT_KIND_MESSAGE, MAIN_CHANNEL, MAIN_CHANNEL_TAG};
+use impromptu_host::JsonSchema;
 use impromptu_store::backend::{
     canonical_caller_principal, next_node_id, opt_trimmed, validate_id, Caller, CommitError,
     CommitOp, Edge, Handle, Node, NodeQuery, Precondition, StoreEvent, DEFAULT_HUMAN_PRINCIPAL,
 };
 use impromptu_store::{commit_fresh_numbered_result, Store, StoreError, TagPredicate};
-use impromptu_host::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +16,39 @@ pub const BRANCH_TAG: &str = "branch";
 pub const EDGE_KIND_FORKED_FROM: &str = "forked_from";
 pub const THREAD_FORKED_EVENT: &str = "thread.forked";
 const MAX_LINEAGE_DEPTH: usize = 256;
+const EXCLUDED_CHAT_POST_TAGS: &[&str] = &[
+    BRANCH_TAG,
+    "feedback",
+    "idea",
+    "onboarding_state",
+    "ui_tmux_state",
+    "ui_construction",
+    "task",
+    "goal",
+    "review",
+    "channel",
+    "knowledge",
+    "artifact",
+    "aux",
+    "doc",
+    "report",
+    "plot",
+    "dataset",
+    "snapshot",
+    "decision",
+    "runbook",
+    "note",
+];
+
+pub fn is_excluded_chat_post_node(n: &Node) -> bool {
+    EXCLUDED_CHAT_POST_TAGS.iter().any(|t| n.has_tag(t))
+}
+
+pub fn is_chat_message_node(n: &Node) -> bool {
+    !n.deleted
+        && (n.has_tag(MESSAGE_TAG)
+            || (n.has_tag("post") && !is_non_post_node(n) && !is_excluded_chat_post_node(n)))
+}
 
 fn de_null_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     Option::<Vec<String>>::deserialize(d).map(Option::unwrap_or_default)
@@ -38,7 +71,7 @@ pub struct ConversationMessage {
 
 impl ConversationMessage {
     pub fn from_node(n: &Node) -> Option<Self> {
-        if n.deleted || !n.has_tag(MESSAGE_TAG) {
+        if !is_chat_message_node(n) {
             return None;
         }
         let body = n
@@ -62,15 +95,29 @@ impl ConversationMessage {
         } else {
             n.owner.strip_prefix("agent:").unwrap_or(&n.owner).to_string()
         };
+        let created_at = n
+            .body
+            .get("created_at")
+            .or_else(|| n.body.get("createdAt"))
+            .or_else(|| n.body.get("created_ms"))
+            .or_else(|| n.body.get("createdMs"))
+            .and_then(Value::as_i64)
+            .unwrap_or(n.updated_at);
         Some(Self {
             id: n.id.clone(),
             author,
             body,
-            thread_id: opt_trimmed(n.body["thread_id"].as_str()),
+            thread_id: opt_trimmed(
+                n.body["thread_id"]
+                    .as_str()
+                    .or_else(|| n.body["reply_to"].as_str())
+                    .or_else(|| n.body["parent_id"].as_str())
+                    .or_else(|| n.body["parentId"].as_str()),
+            ),
             node_id: opt_trimmed(n.body["node_id"].as_str()),
             to,
             version: n.version,
-            created_at: n.updated_at,
+            created_at,
         })
     }
 }
@@ -83,6 +130,8 @@ pub struct ReplyReq {
     pub thread_id: Option<String>,
     #[serde(default)]
     pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     #[serde(default, deserialize_with = "de_null_vec")]
     pub to: Vec<String>,
     #[serde(default)]
@@ -104,6 +153,8 @@ pub struct ConversationQuery {
     pub thread_id: Option<String>,
     #[serde(default)]
     pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     #[serde(default)]
     pub author: Option<String>,
     #[serde(default)]
@@ -216,9 +267,7 @@ fn require_existing_node_full(
 ) -> Result<Option<Node>, StoreError> {
     opt_trimmed(raw)
         .map(|r| {
-            let id = validate_id(field, &r)
-                .map_err(StoreError::BadRequest)?
-                .to_string();
+            let id = validate_id(field, &r).map_err(StoreError::BadRequest)?.to_string();
             s.node_get(&id)
                 .map_err(StoreError::Internal)?
                 .ok_or_else(|| StoreError::NotFound(format!("{kind} '{id}' not found")))
@@ -240,12 +289,8 @@ fn validate_clean_text(field: &str, raw: &str) -> Result<String, StoreError> {
     if t.is_empty() {
         return Err(StoreError::BadRequest(format!("{field} must not be empty")));
     }
-    if t.chars()
-        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-    {
-        return Err(StoreError::BadRequest(format!(
-            "{field} must not contain control characters"
-        )));
+    if t.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')) {
+        return Err(StoreError::BadRequest(format!("{field} must not contain control characters")));
     }
     Ok(t.into())
 }
@@ -286,11 +331,7 @@ fn parse_reply_handle(raw: &str) -> Result<Handle, StoreError> {
     if t.contains(':') {
         return Handle::parse(t).map_err(StoreError::BadRequest);
     }
-    Ok(Handle::Agent(
-        validate_id("to handle", t)
-            .map_err(StoreError::BadRequest)?
-            .into(),
-    ))
+    Ok(Handle::Agent(validate_id("to handle", t).map_err(StoreError::BadRequest)?.into()))
 }
 
 pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutcome, StoreError> {
@@ -311,8 +352,12 @@ pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutco
         }
     }
     let to_strs: Vec<String> = to_handles.iter().map(Handle::as_str).collect();
-    let msg_id = next_node_id(s.now_ms());
-    let mut node_body = json!({ "body": body });
+    let now_ms = s.now_ms();
+    let msg_id = next_node_id(now_ms);
+    let mut node_body = json!({ "body": body, "created_at": now_ms });
+    if !isolated_branch {
+        node_body["channel"] = json!(MAIN_CHANNEL);
+    }
     if let Some(ref tid) = thread_id {
         node_body["thread_id"] = json!(tid);
     }
@@ -322,9 +367,13 @@ pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutco
     if !to_strs.is_empty() {
         node_body["to"] = json!(to_strs);
     }
+    let mut node_tags = vec![MESSAGE_TAG.to_string()];
+    if !isolated_branch {
+        node_tags.push(MAIN_CHANNEL_TAG.to_string());
+    }
     let mut ops = vec![CommitOp::PutNode {
         id: Some(msg_id.clone()),
-        tags: vec![MESSAGE_TAG.into()],
+        tags: node_tags.clone(),
         owner: actor.clone(),
         body: node_body,
     }];
@@ -365,11 +414,14 @@ pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutco
         }
     }
     let mut pl = json!({
-        "tags": [MESSAGE_TAG],
+        "tags": node_tags,
         "message_id": msg_id,
         "author": actor,
         "body": body,
     });
+    if !isolated_branch {
+        pl["channel"] = json!(MAIN_CHANNEL);
+    }
     if let Some(ref tid) = thread_id {
         pl["thread_id"] = json!(tid);
     }
@@ -406,10 +458,7 @@ pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutco
 }
 
 fn node_counter(id: &str) -> u64 {
-    id.rsplit('-')
-        .next()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
+    id.rsplit('-').next().and_then(|s| s.parse().ok()).unwrap_or(0)
 }
 
 fn msg_order_key(m: &ConversationMessage) -> (i64, u64, &str) {
@@ -543,12 +592,9 @@ pub fn fork_conversation(s: &Store, c: &Caller, req: ForkReq) -> Result<ForkOutc
             }
         }
     }
-    let branch_anchor = anchor_node
-        .as_ref()
-        .map_or_else(|| parent_id.clone(), |n| n.id.clone());
-    let title = opt_trimmed(req.title.as_deref())
-        .map(|t| validate_clean_text("title", &t))
-        .transpose()?;
+    let branch_anchor = anchor_node.as_ref().map_or_else(|| parent_id.clone(), |n| n.id.clone());
+    let title =
+        opt_trimmed(req.title.as_deref()).map(|t| validate_clean_text("title", &t)).transpose()?;
     let summary = req.summary.map(BranchSummary::validate).transpose()?;
 
     let mut wake_handles = Vec::new();
@@ -590,23 +636,16 @@ pub fn fork_conversation(s: &Store, c: &Caller, req: ForkReq) -> Result<ForkOutc
     };
 
     let res = if let Some(raw_bid) = opt_trimmed(req.branch_id.as_deref()) {
-        let bid = validate_id("branch_id", &raw_bid)
-            .map_err(StoreError::BadRequest)?
-            .to_string();
+        let bid = validate_id("branch_id", &raw_bid).map_err(StoreError::BadRequest)?.to_string();
         let ops = build_fork_ops(&bid, &spec);
         match s.commit_as(
             &Caller::new(actor),
-            &[Precondition::NodeVersion {
-                id: bid.clone(),
-                expected: 0,
-            }],
+            &[Precondition::NodeVersion { id: bid.clone(), expected: 0 }],
             &ops,
         ) {
             Ok(res) => res,
             Err(CommitError::PreconditionFailed(_)) => {
-                return Err(StoreError::BadRequest(format!(
-                    "branch '{bid}' already exists"
-                )));
+                return Err(StoreError::BadRequest(format!("branch '{bid}' already exists")));
             }
             Err(err) => return Err(StoreError::Internal(err.to_string())),
         }
@@ -651,9 +690,7 @@ fn parse_branch_summary_from_body(body: &Value) -> Option<BranchSummary> {
 }
 
 pub fn branch_lineage(s: &Store, branch_id: &str) -> Result<BranchLineage, StoreError> {
-    let start_id = validate_id("branch_id", branch_id)
-        .map_err(StoreError::BadRequest)?
-        .to_string();
+    let start_id = validate_id("branch_id", branch_id).map_err(StoreError::BadRequest)?.to_string();
     let mut visited = BTreeSet::new();
     let mut cur = start_id.clone();
     let mut hops = Vec::new();
@@ -723,10 +760,7 @@ fn hop_parent_cutoff(s: &Store, hop: &BranchHop) -> Result<Option<(i64, u64, Str
         return Ok(Some((at, cnt, id)));
     }
     if hop.branch_anchor != hop.parent_id {
-        if let Some(anchor) = s
-            .node_get(&hop.branch_anchor)
-            .map_err(StoreError::Internal)?
-        {
+        if let Some(anchor) = s.node_get(&hop.branch_anchor).map_err(StoreError::Internal)? {
             return Ok(Some(node_order_key(&anchor)));
         }
     }
@@ -784,17 +818,46 @@ pub fn query_conversation(
         }
     }
 
-    let mut query_tags = vec![MESSAGE_TAG.to_string()];
-    query_tags.extend(filter.tags.all.iter().cloned());
-    let nodes = s
-        .node_query(NodeQuery {
+    let query_tags = filter.tags.all.clone();
+    let has_chat_all_tag = query_tags.iter().any(|t| t == MESSAGE_TAG || t == "post");
+    let nodes = if filter.tags.any.is_empty() && !has_chat_all_tag {
+        s.node_query(NodeQuery {
+            owner: author_filter,
+            tags: query_tags,
+            any_tags: vec![MESSAGE_TAG.to_string(), "post".to_string()],
+            exclude_tags: filter.tags.none.clone(),
+            limit: Some(500),
+        })
+        .map_err(StoreError::Internal)?
+    } else if !filter.tags.any.is_empty() && !has_chat_all_tag {
+        let mut by_id: BTreeMap<String, Node> = BTreeMap::new();
+        for kind_tag in [MESSAGE_TAG, "post"] {
+            let mut req_tags = query_tags.clone();
+            req_tags.push(kind_tag.to_string());
+            let batch = s
+                .node_query(NodeQuery {
+                    owner: author_filter.clone(),
+                    tags: req_tags,
+                    any_tags: filter.tags.any.clone(),
+                    exclude_tags: filter.tags.none.clone(),
+                    limit: Some(500),
+                })
+                .map_err(StoreError::Internal)?;
+            for n in batch {
+                by_id.entry(n.id.clone()).or_insert(n);
+            }
+        }
+        by_id.into_values().collect()
+    } else {
+        s.node_query(NodeQuery {
             owner: author_filter,
             tags: query_tags,
             any_tags: filter.tags.any.clone(),
             exclude_tags: filter.tags.none.clone(),
             limit: Some(500),
         })
-        .map_err(StoreError::Internal)?;
+        .map_err(StoreError::Internal)?
+    };
 
     let mut msgs: Vec<ConversationMessage> = Vec::new();
     for node in &nodes {
@@ -821,10 +884,7 @@ pub fn query_conversation(
         if !thread_ok {
             continue;
         }
-        if nid
-            .as_ref()
-            .is_some_and(|n| m.node_id.as_deref() != Some(n.as_str()))
-        {
+        if nid.as_ref().is_some_and(|n| m.node_id.as_deref() != Some(n.as_str())) {
             continue;
         }
         if to.as_ref().is_some_and(|h| !m.to.iter().any(|x| x == h)) {

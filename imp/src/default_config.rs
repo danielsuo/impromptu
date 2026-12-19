@@ -17,6 +17,16 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
         oop_toml: "",
     },
     DefaultPluginEntry {
+        name: "workbench",
+        embedded_manifest: include_str!("../../plugins/workbench/plugin.toml"),
+        oop_toml: "",
+    },
+    DefaultPluginEntry {
+        name: "speech2text",
+        embedded_manifest: include_str!("../../plugins/speech2text/plugin.toml"),
+        oop_toml: "",
+    },
+    DefaultPluginEntry {
         name: "workspace",
         embedded_manifest: include_str!("../../plugins/workspace/plugin.toml"),
         oop_toml: "",
@@ -39,11 +49,6 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
     DefaultPluginEntry {
         name: "feedback",
         embedded_manifest: include_str!("../../plugins/feedback/plugin.toml"),
-        oop_toml: "",
-    },
-    DefaultPluginEntry {
-        name: "gemini",
-        embedded_manifest: include_str!("../../plugins/gemini/plugin.toml"),
         oop_toml: "",
     },
     DefaultPluginEntry {

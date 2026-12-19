@@ -1,0 +1,100 @@
+/* Cohort-S Component #98: <imp-nav-stack> — mobile hierarchical live-child push/pop view stack (ui/SPEC.md §§3.1, 7.3 #98). */
+@layer components {
+  @scope (imp-nav-stack) {
+    :scope {
+      position: relative;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr);
+      box-sizing: border-box;
+      inline-size: 100%;
+      block-size: 100%;
+      min-inline-size: 0;
+      min-block-size: var(--imp-control-md);
+      background-color: var(--imp-surface-1);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      overflow: hidden;
+      overscroll-behavior: contain;
+      touch-action: pan-y;
+      isolation: isolate;
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope > [data-part='view'] {
+      grid-column: 1;
+      grid-row: 1;
+      box-sizing: border-box;
+      inline-size: 100%;
+      block-size: 100%;
+      min-inline-size: 0;
+      min-block-size: 0;
+      background-color: var(--imp-surface-1);
+      color: var(--imp-fg);
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      scroll-padding-block: var(--imp-inset-top) var(--imp-inset-bottom);
+      will-change: auto;
+    }
+
+    :scope > [data-part='view'][hidden] {
+      display: none;
+    }
+
+    :scope[data-swiping] > [data-part='view'][data-nav-state='active'],
+    :scope > [data-part='view'][data-nav-state='exiting'] {
+      border-inline-start-style: solid;
+      border-inline-start-width: var(--imp-border-width);
+      border-inline-start-color: var(--imp-border-strong);
+      box-shadow: var(--imp-shadow-2);
+      will-change: transform;
+    }
+
+    :scope > [data-part='view'][data-nav-state='under'] {
+      pointer-events: none;
+    }
+
+    :scope > [data-part='view']:focus-visible,
+    :scope:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: -2px;
+    }
+
+    @media (any-pointer: coarse) {
+      :scope {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :scope > [data-part='view'] {
+        transition-duration: var(--imp-duration-instant);
+        will-change: auto;
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope,
+      :scope > [data-part='view'] {
+        forced-color-adjust: none;
+        background-color: Canvas;
+        color: CanvasText;
+        box-shadow: none;
+      }
+      :scope[data-swiping] > [data-part='view'][data-nav-state='active'],
+      :scope > [data-part='view'][data-nav-state='exiting'] {
+        border-inline-start-color: ButtonBorder;
+        box-shadow: none;
+      }
+      :scope > [data-part='view']:focus-visible,
+      :scope:focus-visible {
+        outline: 2px solid Highlight;
+      }
+    }
+  }
+}

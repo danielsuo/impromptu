@@ -104,7 +104,8 @@ async fn core_get_input_tool_handles_schemas_media_validation_spawn_and_guards()
 
     let no_h = reply_calls(vec![tc("n", "get_input", json!({"prompt":"hi"}))]);
     let ni = Arc::new(MockModel::scripted(vec![no_h, reply_text("ok")]));
-    let st_ni = run_turn(with_gi(Context::with_model(ni), GetInput::default()), "go").await.unwrap();
+    let st_ni =
+        run_turn(with_gi(Context::with_model(ni), GetInput::reject_headless()), "go").await.unwrap();
     let ni_r = &st_ni.messages.iter().flat_map(|m| &m.results).next().unwrap().output;
     assert!(ni_r.as_ref().unwrap_err().contains("InputHandler"));
 

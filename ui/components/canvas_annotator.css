@@ -1,0 +1,247 @@
+/* <imp-canvas-annotator> — Light-DOM DPR 2D screenshot & image markup (ui/SPEC.md §7.3 #94). */
+
+@layer components {
+  @scope (imp-canvas-annotator) {
+    :scope {
+      --_annot-max-h: 520px;
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-2);
+      inline-size: 100%;
+      min-inline-size: 0;
+      box-sizing: border-box;
+      padding: var(--imp-space-2);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-md);
+      background: var(--imp-surface-1);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+    }
+
+    [data-part='toolbar'] {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-1);
+      min-inline-size: 0;
+    }
+
+    [data-part='tool-group'],
+    [data-part='action-group'] {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-1);
+    }
+
+    [data-part='action-group'] {
+      margin-inline-start: auto;
+    }
+
+    [data-part='toolbar'] button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-block-size: var(--imp-control-sm);
+      min-inline-size: var(--imp-control-sm);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-sm);
+      background: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-semibold);
+      line-height: var(--imp-lh-control);
+      cursor: pointer;
+      user-select: none;
+      touch-action: manipulation;
+    }
+
+    [data-part='toolbar'] button[hidden] {
+      display: none;
+    }
+
+    [data-part='toolbar'] button:hover:not(:disabled):not([aria-pressed='true']) {
+      background: var(--imp-surface-3);
+    }
+
+    [data-part='toolbar'] button[aria-pressed='true'] {
+      background: var(--imp-accent);
+      border-color: var(--imp-accent);
+      color: var(--imp-accent-fg);
+    }
+
+    [data-part='toolbar'] button[aria-pressed='true']:hover:not(:disabled) {
+      background: var(--imp-accent-hover);
+      border-color: var(--imp-accent-hover);
+    }
+
+    [data-part='toolbar'] button:disabled {
+      color: var(--imp-fg-muted);
+      border-color: var(--imp-border);
+      background: var(--imp-surface-1);
+      cursor: not-allowed;
+    }
+
+    [data-part='toolbar'] button:focus-visible,
+    [data-part='canvas']:focus-visible,
+    [data-part='text-input']:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    [data-part='stage'] {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      inline-size: 100%;
+      min-block-size: 9rem;
+      max-block-size: var(--_annot-max-h);
+      overflow: hidden;
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-sm);
+      background: var(--imp-surface-2);
+    }
+
+    :scope[data-fit-stage] {
+      gap: 0;
+      padding: 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+    }
+
+    :scope[data-fit-stage] > [data-part='toolbar'] {
+      display: none;
+    }
+
+    :scope[data-fit-stage] > [data-part='stage'] {
+      min-block-size: 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+    }
+
+    [data-part='canvas'] {
+      display: block;
+      max-inline-size: 100%;
+      max-block-size: var(--_annot-max-h);
+      touch-action: none;
+      user-select: none;
+      cursor: crosshair;
+    }
+
+    :scope[tool='text'] [data-part='canvas'] {
+      cursor: text;
+    }
+
+    [data-part='canvas'][hidden],
+    [data-part='placeholder'][hidden],
+    [data-part='text-input'][hidden] {
+      display: none;
+    }
+
+    [data-part='placeholder'] {
+      padding-block: var(--imp-space-5);
+      padding-inline: var(--imp-space-4);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-prose);
+      text-align: center;
+    }
+
+    :scope[data-state='error'] [data-part='stage'] {
+      background: var(--imp-danger-soft);
+      border-color: var(--imp-danger);
+    }
+
+    :scope[data-state='error'] [data-part='placeholder'] {
+      color: var(--imp-on-danger-soft);
+    }
+
+    [data-part='text-input'] {
+      position: absolute;
+      inset-block-start: var(--_text-y, 0px);
+      inset-inline-start: var(--_text-x, 0px);
+      min-inline-size: 8rem;
+      max-inline-size: min(18rem, calc(100% - var(--imp-space-2)));
+      min-block-size: var(--imp-control-sm);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+      box-sizing: border-box;
+      border: 2px solid var(--imp-accent);
+      border-radius: var(--imp-radius-sm);
+      background: var(--imp-surface-1);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-control);
+      box-shadow: var(--imp-shadow-1);
+    }
+
+    @media (pointer: coarse) {
+      [data-part='toolbar'] button,
+      [data-part='text-input'] {
+        min-block-size: var(--imp-touch-min);
+        min-inline-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      [data-part='toolbar'] button {
+        transition: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope,
+      [data-part='stage'] {
+        forced-color-adjust: auto;
+        border-color: CanvasText;
+        background: Canvas;
+        color: CanvasText;
+      }
+
+      [data-part='toolbar'] button {
+        border-color: ButtonText;
+        background: ButtonFace;
+        color: ButtonText;
+      }
+
+      [data-part='toolbar'] button[aria-pressed='true'] {
+        border-color: Highlight;
+        background: Highlight;
+        color: HighlightText;
+      }
+
+      [data-part='toolbar'] button:disabled {
+        border-color: GrayText;
+        color: GrayText;
+      }
+
+      [data-part='toolbar'] button:focus-visible,
+      [data-part='canvas']:focus-visible,
+      [data-part='text-input']:focus-visible {
+        outline-color: Highlight;
+      }
+
+      [data-part='text-input'] {
+        border-color: Highlight;
+        background: Field;
+        color: FieldText;
+      }
+    }
+
+    :root[data-contrast='more'] :scope {
+      border-color: var(--imp-border-strong);
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope [data-part='toolbar'] button {
+      transition: none;
+      transform: none;
+    }
+  }
+}

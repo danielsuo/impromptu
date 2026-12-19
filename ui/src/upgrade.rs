@@ -489,8 +489,6 @@ pub(crate) async fn handle_post_dev_rebuild(
     let timeout = Duration::from_secs(state.cfg.dev.timeout_secs.clamp(1, 1800));
     let restart_after = state.cfg.dev.restart_after_rebuild && state.cfg.allow_restart;
     let dev_state = Arc::clone(&state.dev_rebuild);
-    let engine = Arc::clone(&state.engine);
-    let active = state.active.subscribe();
     let restart_target = Arc::clone(&state.restart_target);
     let stop = state.stop.clone();
 
@@ -512,14 +510,6 @@ pub(crate) async fn handle_post_dev_rebuild(
                     if let Ok(exe) = std::env::current_exe() {
                         if let Ok(mut g) = restart_target.lock() {
                             *g = Some(exe);
-                        }
-                        let snap_state = engine.lock().ok().map(|g| g.state().clone());
-                        if let Some(st) = snap_state {
-                            let store = active.borrow().store.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                let _ = crate::tmux_ui::save_tmux_state_to_store(&store, &st);
-                            })
-                            .await;
                         }
                         dev_state.finish_run(run_id, Some(0), None, true);
                         tokio::time::sleep(Duration::from_millis(150)).await;

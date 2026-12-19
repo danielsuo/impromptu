@@ -241,7 +241,19 @@ pub fn resolve_effective_oop_specs(
         && (has_models_cfg || has_resolved_model || has_model_plugins)
     {
         if let Some(mspec) = resolve_models_plugin_spec() {
-            if !is_effective_spec_disabled(&mspec, services, &disabled_names) {
+            let sibling_explicitly_enabled = mspec.groups.iter().any(|g| {
+                g.name != mspec.name
+                    && impromptu_host::plugin::has_explicit_group_enable(
+                        services.config.root.as_object(),
+                        mspec.effective_scope(),
+                        &g.name,
+                        None,
+                        None,
+                    )
+            });
+            if !is_effective_spec_disabled(&mspec, services, &disabled_names)
+                && (!disabled_names.contains(&mspec.name) || sibling_explicitly_enabled)
+            {
                 specs.push(mspec);
             }
         }
@@ -327,20 +339,29 @@ pub(crate) async fn prepare_oop_plugins(
     }
     apply_host_and_config(&mut specs, &bootstrap.host, &bootstrap.plugin_configs);
     apply_per_plugin_env(&mut specs, plugin_env);
+    let shared_reload = ctx
+        .extensions
+        .get::<impromptu_host::plugin::PluginReloadHandle>()
+        .map(|h| (*h).clone())
+        .unwrap_or_default();
+    shared_reload.set_bootstrap_configs(bootstrap.plugin_configs.clone());
     let slot = Arc::new(StorePluginBridge::default());
     let mut oop = ExecPlugins::from_specs(specs)
         .with_ambient_specs(ambient_specs)
         .with_agent_id(bin)
         .with_extra_env(bootstrap.env)
         .with_subagent(impromptu_host::config::is_child_agent_process(&ctx.trusted()))
-        .with_store_bridge(slot.clone());
+        .with_store_bridge(slot.clone())
+        .with_reload_handle(shared_reload);
     oop.prepare().await?;
     let tables = oop.declared_tables_by_plugin();
     let widgets = oop.widget_descriptors();
     let layouts = oop.layout_descriptors();
     let models = oop.models();
     let has_bg = oop.has_background_sources();
+    let reload = oop.reload_handle();
     oop.register(ctx);
+    ctx.extensions.insert(reload);
     Ok(OopWireState { has_bg, slot, tables, widgets, layouts, models })
 }
 
@@ -374,16 +395,17 @@ fn spawn_model_catalog_discovery(
     peer: &impromptu_host::rpc::RpcPeer,
 ) {
     let mut disc_provs = BTreeSet::new();
-    for (prov, _, _) in &oop_state.models {
-        if prov == "models" || !disc_provs.insert(prov.clone()) {
+    for (prov, decl, _) in &oop_state.models {
+        let name = if decl.name.is_empty() { prov.as_str() } else { decl.name.as_str() };
+        if name == "models" || !disc_provs.insert(name.to_string()) {
             continue;
         }
-        let tool_name = format!("{prov}_discover");
+        let tool_name = format!("{name}_discover");
         let Some(f) = ctx.funcs.iter().find(|f| f.name == tool_name).cloned() else {
             continue;
         };
         let p_sync = peer.clone();
-        let prov_sync = prov.clone();
+        let prov_sync = name.to_string();
         tokio::spawn(async move {
             let Ok(out) = f
                 .invoke(
@@ -431,28 +453,37 @@ pub(crate) async fn register_oop_models(
         .map(str::to_string);
     let has_models_cfg = models_tbl.and_then(Value::as_object).is_some_and(|t| !t.is_empty());
     let has_resolved_model = w.resolved_model.as_deref().is_some_and(|s| !s.trim().is_empty());
-    let plugin_default = oop_state
-        .models
-        .iter()
-        .filter(|(n, _, _)| n != "models")
-        .find_map(|(pname, decl, _)| {
-            let raw = services
-                .config
-                .root
-                .get(pname)
-                .or_else(|| services.config.root.get("plugins").and_then(|p| p.get(pname)))
-                .and_then(|p| p.get("default_model").or_else(|| p.get("model")))
+    let plugin_default = oop_state.models.iter().find_map(|(pname, decl, _)| {
+        let dname = if decl.name.is_empty() { pname.as_str() } else { decl.name.as_str() };
+        if dname == "models" {
+            return None;
+        }
+        // Match `load_gemini_config_from_root` field-level precedence (`[plugins.<name>]` >
+        // `[<name>]` > `[<bundle>.<name>]`) so a policy-only `[plugins.gemini]` table without
+        // `default_model` falls through cleanly to `[gemini]` / `[models.gemini]`.
+        let root = &services.config.root;
+        let raw = [
+            root.get("plugins").and_then(|p| p.get(dname)),
+            root.get(dname),
+            (dname != pname.as_str()).then(|| root.get(pname).and_then(|p| p.get(dname))).flatten(),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(|p| {
+            p.get("default_model")
+                .or_else(|| p.get("model"))
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| !s.is_empty())?;
-            if raw.contains(':') || raw.contains('/') {
-                Some(raw.to_string())
-            } else if let Some(sc) = decl.schemes.iter().find(|s| *s != "*") {
-                Some(format!("{sc}:{raw}"))
-            } else {
-                Some(raw.to_string())
-            }
-        });
+                .filter(|s| !s.is_empty())
+        })?;
+        if raw.contains(':') || raw.contains('/') {
+            Some(raw.to_string())
+        } else if let Some(sc) = decl.schemes.iter().find(|s| *s != "*") {
+            Some(format!("{sc}:{raw}"))
+        } else {
+            Some(raw.to_string())
+        }
+    });
     let default_model = w.resolved_model.clone().or(models_default).or(plugin_default);
 
     if oop_state.models.is_empty() && !has_models_cfg && !has_resolved_model {
@@ -462,7 +493,7 @@ pub(crate) async fn register_oop_models(
     let models_peer = oop_state
         .models
         .iter()
-        .find(|(n, _, _)| n == "models")
+        .find(|(n, decl, _)| n == "models" && (decl.name.is_empty() || decl.name == "models"))
         .map(|(_, _, pm)| pm.handle().peer().clone());
 
     if let Some(ref peer) = models_peer {
@@ -478,13 +509,14 @@ pub(crate) async fn register_oop_models(
             || has_resolved_model
             || models_peer.is_some())
     {
+        let fallback_plugin = models_peer.as_ref().map(|_| "models".into());
         let active_slot = impromptu_host::plugin::ActiveModelSlot::new(default_model.clone());
         ctx.extensions.insert(active_slot.clone());
         ctx.set_model(Arc::new(OopModelRouter {
             default_model,
             active_model: Some(active_slot),
             entries: oop_state.models.clone(),
-            fallback_plugin: Some("models".into()),
+            fallback_plugin,
             delta_peer: models_peer,
             delta_event: Some("catalog.delta".into()),
             strip_meta_keys: vec!["_plugin_usage".into(), "catalog_delta".into()],

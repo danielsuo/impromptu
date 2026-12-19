@@ -3,7 +3,7 @@
 use crate::server::ActiveStore;
 use crate::standalone_assets::{
     merge_roots, standalone_pane_candidates, standalone_theme_candidates,
-    standalone_window_candidates, ResolvedPluginWindow,
+    standalone_window_candidates,
 };
 use impromptu_host::plugin::{
     is_reserved_core_table, is_safe_iframe_url, is_valid_plugin_ident, Capability,
@@ -1357,16 +1357,6 @@ fn find_disk_widget(
     Ok(widgets.into_iter().find(|w| w.plugin == plugin && w.kind == kind))
 }
 
-fn find_disk_layout(
-    plugins: &ExecPlugins,
-    plugin: &str,
-    name: &str,
-    enforce_allow: bool,
-) -> Result<Option<LayoutDescriptor>, String> {
-    let (_, layouts) = plugins.static_ui_descriptors(enforce_allow)?;
-    Ok(layouts.into_iter().find(|l| l.plugin == plugin && l.name == name))
-}
-
 fn find_plugin_widget_row(
     store: &Store,
     plugin: &str,
@@ -1643,56 +1633,6 @@ pub(crate) fn read_plugin_widget_spec(
     read_confined_spec_file(col_str(&row, "entry").unwrap_or(""), &roots)
 }
 
-fn read_confined_window_file(path: &Path) -> Result<ResolvedPluginWindow, (u16, String)> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| (500, format!("read {}: {e}", path.display())))?;
-    let is_json = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "json" | "jsonc"));
-    Ok(if is_json { ResolvedPluginWindow::Json(text) } else { ResolvedPluginWindow::Script(text) })
-}
-
-pub(crate) fn read_plugin_window_source(
-    store: &Store,
-    cfg_path: Option<&Path>,
-    layout_id: &str,
-    plugin_roots: &[PathBuf],
-) -> Result<ResolvedPluginWindow, (u16, String)> {
-    let Some((plugin, name)) = layout_id.split_once(':') else {
-        return Err((400, "layout id must be '<plugin>:<name>' or 'default'".into()));
-    };
-    if !is_valid_plugin_ident(plugin) || !is_valid_plugin_ident(name) {
-        return Err((400, "invalid plugin layout identifier".into()));
-    }
-    let (plugins, roots) = prepare_plugin_asset_lookup(store, cfg_path, plugin, plugin_roots)?;
-    let exts = ["tmux", "json", "jsonc"];
-    if plugin == "local" {
-        let (local_windows, win_roots) =
-            standalone_window_candidates(cfg_path).map_err(|e| (500, e))?;
-        let l = local_windows
-            .into_iter()
-            .find(|l| l.name == name)
-            .ok_or_else(|| (404, format!("plugin layout '{layout_id}' not found")))?;
-        let path = confine_plugin_file(&l.path, &exts, &merge_roots(&roots, &win_roots))
-            .map_err(|e| (403, e))?;
-        return read_confined_window_file(&path);
-    }
-    let path_str = if let Some(l) =
-        find_disk_layout(&plugins, plugin, name, cfg_path.is_some()).map_err(|e| (500, e))?
-    {
-        l.path
-    } else {
-        let row = store
-            .raw_table_get("oop_layouts", layout_id)
-            .map_err(|e| (500, e))?
-            .ok_or_else(|| (404, format!("plugin layout '{layout_id}' not found")))?;
-        col_str(&row, "path").unwrap_or("").to_string()
-    };
-    let path = confine_plugin_file(&path_str, &exts, &roots).map_err(|e| (403, e))?;
-    read_confined_window_file(&path)
-}
-
 fn resolve_widget_spec<'a>(
     plugins: &'a ExecPlugins,
     cfg_path: Option<&Path>,
@@ -1748,7 +1688,7 @@ pub(crate) fn read_plugin_widget_tables(
     for tbl in target_tables {
         if tbl == "agents" {
             let actors =
-                impromptu_swarm::agent_list(store, None, None).map_err(|e| (500, e))?;
+                impromptu_swarm::roster_agent_list(store, 120, now_ms).map_err(|e| (500, e))?;
             let list = actors
                 .iter()
                 .map(|a| impromptu_swarm::actor_to_ui_json(a, 120, now_ms).3)
@@ -1863,8 +1803,15 @@ impl DesiredPluginSource for UiDesiredPluginSource {
             .into_iter()
             .filter(|r| {
                 // Host-managed builtin tools (`fs`, `shell`, etc.) live in the agent runtime,
-                // except `tape` which serves `traces.db` query RPCs for UI trajectories/usage.
-                if (r.source == "builtin" && r.name != "tape")
+                // except `tape` (`traces.db` query RPCs) and `models` (when registered in-proc or
+                // installed alongside the binary so standalone `imp ui` can service interactive
+                // `models.refresh` discovery/quota refreshes).
+                let ui_hosted_builtin = r.name == "tape"
+                    || (r.name == "models"
+                        && (impromptu_host::plugin::lookup_builtin_plugin("models").is_some()
+                            || impromptu_host::plugin::resolve_bare_plugin_exe("impromptu-models")
+                                .is_some()));
+                if (r.source == "builtin" && !ui_hosted_builtin)
                     || impromptu_host::plugin::is_store_backend_plugin(&r.name)
                 {
                     return false;

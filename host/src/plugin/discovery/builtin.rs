@@ -84,7 +84,11 @@ pub fn find_builtin_plugin_dir_in(
 ) -> Option<PathBuf> {
     let sub = format!("plugins/{plugin_name}");
     for base in [manifest_dir, cwd].into_iter().flatten() {
-        for cand in [base.to_path_buf(), base.join(&sub)] {
+        if is_named_manifest_dir(base, plugin_name) {
+            return Some(absolutize_path(base.to_path_buf()));
+        }
+        for anc in base.ancestors().take(3) {
+            let cand = anc.join(&sub);
             if is_named_manifest_dir(&cand, plugin_name) {
                 return Some(absolutize_path(cand));
             }

@@ -262,6 +262,11 @@ fn doctor_gates_reject_seeded_vendor_url_missing_door_and_hot_full_state() {
     std::fs::create_dir_all(&vdir).unwrap();
     let scratch_doctor = vdir.join("doctor.sh");
     std::fs::copy(&doctor_sh, &scratch_doctor).unwrap();
+    std::fs::copy(
+        doctor_sh.with_file_name("_js_minify.py"),
+        vdir.join("_js_minify.py"),
+    )
+    .unwrap();
     for name in ["compile.sh", "test.sh", "mutants.sh", "README.md"] {
         std::fs::write(vdir.join(name), "#!/usr/bin/env bash\nexit 0\n").unwrap();
     }

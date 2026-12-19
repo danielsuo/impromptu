@@ -1,7 +1,7 @@
 use super::common::*;
 
 #[tokio::test] // allow_core_test
-async fn dynamic_plugins_and_skill_paths_lifecycle_and_cdp() {
+async fn dynamic_plugins_and_skill_paths_lifecycle() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg_plug = tmp.path().join("cfg_plug");
     let dyn_plug = tmp.path().join("dyn_plug");
@@ -27,7 +27,7 @@ async fn dynamic_plugins_and_skill_paths_lifecycle_and_cdp() {
     .unwrap();
     std::fs::write(
         cfg_plug.join("assets/card.js"),
-        "window.TMUX_WIDGETS['cfg_plug:cfg-card']=()=>{};",
+        "globalThis.__IMP_TEST_WIDGETS['cfg_plug:cfg-card']=()=>{};",
     )
     .unwrap();
 
@@ -38,7 +38,7 @@ async fn dynamic_plugins_and_skill_paths_lifecycle_and_cdp() {
     .unwrap();
     std::fs::write(
         dyn_plug.join("assets/card.js"),
-        "window.TMUX_WIDGETS['dyn_plug:dyn-card']=()=>{};",
+        "globalThis.__IMP_TEST_WIDGETS['dyn_plug:dyn-card']=()=>{};",
     )
     .unwrap();
     std::fs::write(
@@ -54,7 +54,7 @@ async fn dynamic_plugins_and_skill_paths_lifecycle_and_cdp() {
     .unwrap();
     std::fs::write(
         cdp_plug.join("assets/card.js"),
-        "window.TMUX_WIDGETS['cdp_plug:cdp-card']=()=>{};",
+        "globalThis.__IMP_TEST_WIDGETS['cdp_plug:cdp-card']=()=>{};",
     )
     .unwrap();
 
@@ -273,256 +273,14 @@ async fn dynamic_plugins_and_skill_paths_lifecycle_and_cdp() {
         .await;
     assert_eq!(del_sp.status, 200, "{}", del_sp.body());
 
-    // 5. Real Chrome CDP check: Settings -> Plugins & Skills tab on desktop (1440x900) + mobile (390x844), dark & light.
-    let py = r#"
-import asyncio, json, subprocess, sys, tempfile, urllib.request, websockets
-base_url, tok, cdp_plug, cdp_skills = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
-with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as prof:
-    p = subprocess.Popen(
-        ["/usr/bin/google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
-         "--remote-debugging-port=0", f"--user-data-dir={prof}", "--window-size=1440,900",
-         f"{base_url}/?token={tok}"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
-    ws_url = None
-    try:
-        for line in p.stdout:
-            if "DevTools listening on " in line:
-                ws_url = line.strip().split("DevTools listening on ", 1)[1]
-                break
-        assert ws_url, "Chrome did not emit DevTools WS URL"
-        targets = json.loads(urllib.request.urlopen(ws_url.replace("ws://", "http://").split("/devtools/")[0] + "/json/list").read())
-        page_ws = next(t["webSocketDebuggerUrl"] for t in targets if t.get("type") == "page")
-        async def run():
-            async with websockets.connect(page_ws, max_size=8_000_000) as ws:
-                mid = 0
-                errs = []
-                async def call(method, params=None):
-                    nonlocal mid
-                    mid += 1
-                    cid = mid
-                    await ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
-                    while True:
-                        msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
-                        if msg.get("method") == "Runtime.exceptionThrown":
-                            errs.append(msg["params"])
-                        if msg.get("id") == cid:
-                            assert "error" not in msg, msg
-                            return msg["result"]
-                await call("Runtime.enable")
-                await call("Page.enable")
-                for _ in range(40):
-                    r = await call("Runtime.evaluate", {"expression": "Boolean(document.getElementById('settingsBtn'))", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                await call("Runtime.evaluate", {"expression": "document.getElementById('settingsBtn').click()", "returnByValue": True})
-                for _ in range(30):
-                    r = await call("Runtime.evaluate", {"expression": "Boolean(document.querySelector('[data-settings-mode=\"plugins\"]'))", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                await call("Runtime.evaluate", {"expression": "document.querySelector('[data-settings-mode=\"plugins\"]').click()", "returnByValue": True})
-                for _ in range(30):
-                    r = await call("Runtime.evaluate", {"expression": "Boolean(document.querySelector('[data-plugins-card]') && document.querySelector('[data-skill-paths-card]'))", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-
-                # Add plugin via UI form
-                await call("Runtime.evaluate", {
-                    "expression": f"(() => {{ const inp = document.querySelector('[data-plugin-path-input]'); inp.value = {json.dumps(cdp_plug)}; inp.dispatchEvent(new Event('input', {{bubbles:true}})); document.querySelector('[data-action=\"plugin-add\"]').click(); }})()",
-                    "returnByValue": True,
-                })
-                for _ in range(30):
-                    r = await call("Runtime.evaluate", {"expression": "Boolean(document.querySelector('[data-plugin-row=\"cdp_plug\"]'))", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                else:
-                    raise AssertionError("cdp_plug did not appear in UI list")
-
-                # Add skill path via UI form
-                await call("Runtime.evaluate", {
-                    "expression": f"(() => {{ const inp = document.querySelector('[data-skill-path-input]'); inp.value = {json.dumps(cdp_skills)}; inp.dispatchEvent(new Event('input', {{bubbles:true}})); document.querySelector('[data-action=\"skill-path-add\"]').click(); }})()",
-                    "returnByValue": True,
-                })
-                for _ in range(30):
-                    r = await call("Runtime.evaluate", {"expression": "document.querySelectorAll('[data-skill-path-row]').length >= 2", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                else:
-                    diag = await call("Runtime.evaluate", {
-                        "expression": "(() => ({ rows: Array.from(document.querySelectorAll('[data-skill-path-row]')).map(e => e.getAttribute('data-skill-path-row')), banner: document.querySelector('.w-settings-banner, .w-banner, .imp-banner')?.textContent || '', inputVal: document.querySelector('[data-skill-path-input]')?.value || '', cardText: document.querySelector('[data-skill-paths-card]')?.textContent || '' }))()",
-                        "returnByValue": True,
-                    })
-                    raise AssertionError(f"cdp_skills did not appear in UI list: {diag}")
-
-                # Verify desktop (1440x900) and mobile (390x844) across dark & light themes.
-                for w, h in [(1440, 900), (390, 844)]:
-                    await call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": w < 600})
-                    for theme in ("dark", "light"):
-                        await call("Runtime.evaluate", {"expression": f"document.documentElement.dataset.theme = '{theme}'", "returnByValue": True})
-                        await asyncio.sleep(0.1)
-                        chk = await call("Runtime.evaluate", {
-                            "expression": """(() => {
-                                const root = document.querySelector('[data-widget="settings"]');
-                                const pCard = document.querySelector('[data-plugins-card]');
-                                const sCard = document.querySelector('[data-skill-paths-card]');
-                                return {
-                                    ok: Boolean(root && pCard && sCard),
-                                    docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-                                    rootRect: root ? root.getBoundingClientRect().width : 0,
-                                    pRect: pCard ? pCard.getBoundingClientRect().width : 0,
-                                    sRect: sCard ? sCard.getBoundingClientRect().width : 0,
-                                };
-                            })()""",
-                            "returnByValue": True,
-                        })
-                        v = chk["result"]["value"]
-                        assert v["ok"] and v["docOverflow"] <= 1, f"Layout issue at {w}x{h} {theme}: {v}"
-                        assert v["pRect"] > 100 and v["sRect"] > 100, f"Collapsed cards at {w}x{h} {theme}: {v}"
-
-                # Verify zero OOP wording in Settings -> Plugins & Skills tab and card.
-                oop_chk = await call("Runtime.evaluate", {
-                    "expression": """(() => {
-                        const tab = document.querySelector('[data-settings-mode="plugins"]');
-                        const card = document.querySelector('[data-plugins-card]');
-                        return {
-                            tabText: tab ? tab.textContent.trim() : '',
-                            hasOop: Boolean((card && /\\bOOP\\b/i.test(card.textContent || '')) || (tab && /\\bOOP\\b/i.test(tab.textContent || ''))),
-                            hasCompact: Boolean(card && /\\bw:\\d+\\s+l:\\d+/.test(card.textContent || '')),
-                        };
-                    })()""",
-                    "returnByValue": True,
-                })
-                assert oop_chk["result"]["value"]["tabText"] == "Plugins & Skills", oop_chk
-                assert not oop_chk["result"]["value"]["hasOop"], oop_chk
-                assert not oop_chk["result"]["value"]["hasCompact"], oop_chk
-
-                # Switch to dedicated Dependency Graph tab and verify interactive graph, legend, zoom/fit, hover highlight + tooltip, click-to-inspect, and filter
-                await call("Runtime.evaluate", {"expression": "document.querySelector('[data-settings-mode=\"graph\"]').click()", "returnByValue": True})
-                for _ in range(30):
-                    r = await call("Runtime.evaluate", {"expression": "Boolean(document.querySelector('[data-graph-node=\"plugin:cdp_plug\"]'))", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                graph_chk = await call("Runtime.evaluate", {
-                    "expression": """(() => {
-                        const g = document.querySelector('[data-plugin-graph]');
-                        const legend = document.querySelector('[data-plugin-graph-legend]');
-                        const fitBtn = document.querySelector('[data-graph-zoom-fit]');
-                        const zoomInBtn = document.querySelector('[data-graph-zoom-in]');
-                        const insp = document.querySelector('[data-plugin-inspector]');
-                        const pNode = document.querySelector('[data-graph-node="plugin:cdp_plug"]');
-                        const wNode = document.querySelector('[data-graph-node="widget:cdp_plug:cdp-card"]');
-                        if (!g || !legend || !fitBtn || !zoomInBtn || !insp || !pNode || !wNode) return { ok: false, reason: 'missing graph nodes' };
-                        zoomInBtn.click();
-                        const zoomedW = document.querySelector('.pg-svg')?.style.width || '';
-                        fitBtn.click();
-                        const fitW = document.querySelector('.pg-svg')?.style.width || '';
-                        pNode.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
-                        const tip = document.querySelector('[data-plugin-graph-tooltip]');
-                        const tipText = tip && !tip.hidden ? tip.textContent : '';
-                        const hoveredHighlighted = pNode.classList.contains('is-highlighted') && wNode.classList.contains('is-highlighted');
-                        pNode.dispatchEvent(new MouseEvent('mouseleave', { bubbles: true }));
-                        pNode.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-                        const pNodeAfter = document.querySelector('[data-graph-node="plugin:cdp_plug"]');
-                        const impact = document.querySelector('[data-plugin-impact="cdp_plug"]')?.textContent || '';
-                        const inspText = document.querySelector('[data-plugin-inspector]')?.textContent || '';
-                        return {
-                            ok: true,
-                            zoomedW,
-                            fitW,
-                            tipText,
-                            hoveredHighlighted,
-                            selected: pNodeAfter?.getAttribute('data-selected'),
-                            impact,
-                            inspHasPlugin: inspText.includes('cdp_plug'),
-                            edgesCount: document.querySelectorAll('[data-graph-edge]').length,
-                        };
-                    })()""",
-                    "returnByValue": True,
-                })
-                gv = graph_chk["result"]["value"]
-                assert gv["ok"] and gv["zoomedW"] == "120%" and gv["fitW"] == "100%", gv
-                assert gv["hoveredHighlighted"] and "cdp_plug" in gv["tipText"], gv
-                assert gv["selected"] == "1" and gv["inspHasPlugin"] and "widget:cdp_plug:cdp-card" in gv["impact"], gv
-                assert gv["edgesCount"] >= 1, gv
-
-                # Verify graph kind filter & search input keep focus
-                flt_chk = await call("Runtime.evaluate", {
-                    "expression": """(() => {
-                        document.querySelector('[data-graph-filter-kind="widget"]').click();
-                        const wVis = Boolean(document.querySelector('[data-graph-node="widget:cdp_plug:cdp-card"]'));
-                        document.querySelector('[data-graph-filter-kind="all"]').click();
-                        const inp = document.querySelector('[data-plugin-graph-filter]');
-                        inp.focus();
-                        inp.value = 'cdp';
-                        inp.dispatchEvent(new Event('input', { bubbles: true }));
-                        const focused = document.activeElement && document.activeElement.getAttribute('data-plugin-graph-filter') === '1';
-                        const hasCdp = Boolean(document.querySelector('[data-graph-node="plugin:cdp_plug"]'));
-                        inp.value = '';
-                        inp.dispatchEvent(new Event('input', { bubbles: true }));
-                        return { wVis, focused, hasCdp };
-                    })()""",
-                    "returnByValue": True,
-                })
-                fv = flt_chk["result"]["value"]
-                assert fv["wVis"] and fv["focused"] and fv["hasCdp"], fv
-
-                # Reset to desktop metrics and return to Plugins & Skills before clicking row toggle/remove
-                await call("Emulation.setDeviceMetricsOverride", {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False})
-                await call("Runtime.evaluate", {"expression": "document.querySelector('[data-settings-mode=\"plugins\"]')?.click()", "returnByValue": True})
-                for _ in range(30):
-                    r = await call("Runtime.evaluate", {"expression": "(() => { const el = document.querySelector('[data-plugin-row=\"cdp_plug\"] [data-action=\"plugin-toggle\"]'); return Boolean(el && !el.disabled); })()", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-
-                # Toggle and remove cdp_plug via checkbox and Remove button
-                await call("Runtime.evaluate", {"expression": "document.querySelector('[data-action=\"plugin-toggle\"][data-plugin-name=\"cdp_plug\"]').click()", "returnByValue": True})
-                for _ in range(30):
-                    r = await call("Runtime.evaluate", {"expression": "(() => { const st = document.querySelector('[data-plugin-state=\"cdp_plug\"]')?.textContent; const chk = document.querySelector('[data-action=\"plugin-toggle\"][data-plugin-name=\"cdp_plug\"]')?.checked; return st === 'stopped' && chk === false; })()", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                else:
-                    dbg = await call("Runtime.evaluate", {"expression": "({st: document.querySelector('[data-plugin-state=\"cdp_plug\"]')?.textContent, chk: document.querySelector('[data-action=\"plugin-toggle\"][data-plugin-name=\"cdp_plug\"]')?.checked, banner: document.querySelector('[data-settings-banner]')?.textContent})", "returnByValue": True})
-                    raise AssertionError(f"cdp_plug checkbox toggle did not update DOM to stopped: dbg={dbg['result'].get('value')} errs={errs}")
-
-                await call("Runtime.evaluate", {"expression": "document.querySelector('[data-action=\"plugin-remove\"][data-plugin-name=\"cdp_plug\"]').click()", "returnByValue": True})
-                for _ in range(30):
-                    r = await call("Runtime.evaluate", {"expression": "!document.querySelector('[data-plugin-row=\"cdp_plug\"]')", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                else:
-                    raise AssertionError("cdp_plug removal did not remove row from DOM")
-                assert not errs, f"uncaught JS exceptions: {errs}"
-        asyncio.run(run())
-    finally:
-        p.terminate()
-        p.wait(timeout=5)
-"#;
-    let base_url = format!("http://{}", u.addr);
-    let cdp_plug_s = cdp_plug.display().to_string();
-    let cdp_skills_s = cdp_skills.display().to_string();
-    if let Some(out) = run_cdp_python_script(py, &[&base_url, tok, &cdp_plug_s, &cdp_skills_s]).await {
-        assert!(
-            out.status.success(),
-            "Chrome CDP dynamic plugins/skills check failed:\nstdout={}\nstderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let reload_sk = u.http("POST", "/api/skills/reload", &auth, Some("{}")).await;
+    assert_eq!(reload_sk.status, 200, "{}", reload_sk.body());
 
     u.end().await;
 }
 
 #[tokio::test] // allow_core_test
-async fn plugin_host_live_lifecycle_checkbox_sse_restart_and_detach() {
+async fn plugin_host_live_lifecycle_sse_restart_and_detach() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -770,237 +528,11 @@ done
     assert_eq!(live_after["runtime"]["state"], json!("stopped"));
     assert!(live_after["runtime"]["pid"].is_null());
 
-    // 6. Chrome CDP check: toggle checkbox ON -> live running/PID/uptime/Restart in Settings -> Plugins + open iframe -> toggle OFF detaches iframe cleanly.
-    let py = r#"
-import asyncio, json, subprocess, sys, tempfile, urllib.request, websockets
-base_url, tok = sys.argv[1], sys.argv[2]
-with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as prof:
-    p = subprocess.Popen(
-        ["/usr/bin/google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
-         "--remote-debugging-port=0", f"--user-data-dir={prof}", "--window-size=1440,900",
-         f"{base_url}/?token={tok}"],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
-    ws_url = None
-    try:
-        for line in p.stdout:
-            if "DevTools listening on " in line:
-                ws_url = line.strip().split("DevTools listening on ", 1)[1]
-                break
-        assert ws_url
-        targets = json.loads(urllib.request.urlopen(ws_url.replace("ws://", "http://").split("/devtools/")[0] + "/json/list").read())
-        page_ws = next(t["webSocketDebuggerUrl"] for t in targets if t.get("type") == "page")
-        async def run():
-            async with websockets.connect(page_ws, max_size=8_000_000) as ws:
-                mid = 0
-                errs = []
-                async def call(method, params=None):
-                    nonlocal mid
-                    mid += 1
-                    cid = mid
-                    await ws.send(json.dumps({"id": cid, "method": method, "params": params or {}}))
-                    while True:
-                        msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
-                        if msg.get("method") == "Runtime.exceptionThrown":
-                            errs.append(msg["params"])
-                        if msg.get("id") == cid:
-                            assert "error" not in msg, msg
-                            return msg["result"]
-                await call("Runtime.enable")
-                await call("Page.enable")
-                for _ in range(40):
-                    r = await call("Runtime.evaluate", {"expression": "Boolean(document.getElementById('settingsBtn'))", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                await call("Runtime.evaluate", {"expression": "document.getElementById('settingsBtn').click()", "returnByValue": True})
-                for _ in range(30):
-                    r = await call("Runtime.evaluate", {"expression": "Boolean(document.querySelector('[data-settings-mode=\"plugins\"]'))", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                await call("Runtime.evaluate", {"expression": "document.querySelector('[data-settings-mode=\"plugins\"]').click()", "returnByValue": True})
-                for _ in range(30):
-                    r = await call("Runtime.evaluate", {"expression": "Boolean(document.querySelector('[data-plugin-row=\"live_svc\"]'))", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                # Click checkbox ON -> live_svc runs with PID & uptime & Restart button
-                await call("Runtime.evaluate", {"expression": "document.querySelector('[data-action=\"plugin-toggle\"][data-plugin-name=\"live_svc\"]').click()", "returnByValue": True})
-                for _ in range(40):
-                    r = await call("Runtime.evaluate", {"expression": """(() => {
-                        const st = document.querySelector('[data-plugin-state="live_svc"]')?.textContent;
-                        const pid = document.querySelector('[data-plugin-pid="live_svc"]')?.textContent || '';
-                        const up = document.querySelector('[data-plugin-uptime="live_svc"]')?.textContent || '';
-                        const rst = document.querySelector('[data-action="plugin-restart"][data-plugin-name="live_svc"]');
-                        return st === 'running' && pid.startsWith('PID ') && up.startsWith('up ') && rst && !rst.disabled;
-                    })()""", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                else:
-                    raise AssertionError("live_svc checkbox ON did not surface running/PID/uptime/Restart in Settings -> Plugins")
-                # Open live-panel widget via TMUX_RUN_CMD and verify iframe mounts, then uncheck -> iframe detaches cleanly.
-                await call("Runtime.evaluate", {"expression": "window.TMUX_RUN_CMD({ cmd: 'split-window', target: null, dir: 'horizontal', ratio: 0.4, pane_kind: 'live-panel', pane_title: 'Live' })", "returnByValue": True})
-                for _ in range(30):
-                    r = await call("Runtime.evaluate", {"expression": "Boolean(document.querySelector('iframe.imp-sandbox-frame'))", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                else:
-                    raise AssertionError("live-panel iframe did not mount")
-                await call("Runtime.evaluate", {"expression": "document.querySelector('[data-action=\"plugin-toggle\"][data-plugin-name=\"live_svc\"]').click()", "returnByValue": True})
-                for _ in range(40):
-                    r = await call("Runtime.evaluate", {"expression": "(() => { const st = document.querySelector('[data-plugin-state=\"live_svc\"]')?.textContent; const ifr = document.querySelector('iframe.imp-sandbox-frame'); return st === 'stopped' && !ifr; })()", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                else:
-                    raise AssertionError("unchecking live_svc did not stop plugin and detach mounted iframe")
-                assert not errs, f"uncaught JS exceptions: {errs}"
-        asyncio.run(run())
-    finally:
-        p.terminate()
-        p.wait(timeout=5)
-"#;
-    let base_url = format!("http://{}", u.addr);
-    if let Some(out) = run_cdp_python_script(py, &[&base_url, tok]).await {
-        assert!(
-            out.status.success(),
-            "Chrome CDP live plugin checkbox/status/detach check failed:\nstdout={}\nstderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    u.end().await;
-}
-
-#[tokio::test] // allow_core_test
-async fn plugin_graph_cross_plugin_events_tables_widgets_and_impact() {
-    let tmp = tempfile::tempdir().unwrap();
-    let prod = tmp.path().join("producer");
-    let cons = tmp.path().join("consumer");
-    std::fs::create_dir_all(prod.join("assets")).unwrap();
-    std::fs::create_dir_all(cons.join("assets")).unwrap();
-
-    std::fs::write(
-        prod.join("plugin.toml"),
-        r#"
-name = "producer"
-version = "1.0.0"
-description = "Emits custom events and owns producer_items table."
-emits = ["producer.updated"]
-
-[[tools]]
-name = "prod_ping"
-description = "Ping tool"
-
-[tools.parameters]
-type = "object"
-
-[[tables]]
-name = "producer_items"
-primary_key = "id"
-[[tables.columns]]
-name = "id"
-type = "text"
-"#,
-    )
-    .unwrap();
-
-    std::fs::write(
-        cons.join("plugin.toml"),
-        r#"
-name = "consumer"
-version = "0.2.0"
-consumes = ["turn.start", "producer.updated", "unmatched.topic"]
-
-[[callbacks]]
-pattern = "turn.start"
-mode = "blocking"
-priority = 10
-
-[[callbacks]]
-pattern = "producer.updated"
-mode = "observe"
-
-[[callbacks]]
-pattern = "unmatched.topic"
-mode = "observe"
-
-[[tables]]
-name = "producer_items"
-access = "read"
-
-[[widgets]]
-kind = "cons-view"
-title = "Consumer View"
-mode = "module"
-entry = "assets/view.js"
-subscribes = ["producer.updated"]
-tables = ["producer_items"]
-"#,
-    )
-    .unwrap();
-    std::fs::write(cons.join("assets/view.js"), "window.TMUX_WIDGETS['consumer:cons-view']=()=>{};")
-        .unwrap();
-
-    let cfg = tmp.path().join("config.toml");
-    std::fs::write(
-        &cfg,
-        format!(
-            "[plugins]\npaths = [\"{}\", \"{}\"]\n\n[plugins.producer]\nallow = [\"tools\", \"events.emit\", \"tables\"]\n\n[plugins.consumer]\nallow = [\"events.blocking\", \"events.observe\", \"tables\", \"widgets\"]\nread_tables = [\"producer_items\"]\n",
-            prod.display(),
-            cons.display(),
-        ),
-    )
-    .unwrap();
-
-    let auth = [("Authorization", "Bearer pg-tok")];
-    let u = Ui::start_cfg("pg_graph.db", |mut c| {
-        c.config_path = Some(cfg.clone());
-        c.auth_token = Some("pg-tok".into());
-        c
-    })
-    .await;
-
-    let body: Value =
-        serde_json::from_str(u.http("GET", "/api/plugins", &auth, None).await.body()).unwrap();
-    let arr = body["plugins"].as_array().unwrap();
-    assert_eq!(arr.len(), 2);
-    let p_row = arr.iter().find(|r| r["name"] == "producer").unwrap();
-    let c_row = arr.iter().find(|r| r["name"] == "consumer").unwrap();
-
-    assert_eq!(p_row["impact"]["tools"], json!(["prod_ping"]));
-    assert_eq!(p_row["impact"]["owned_tables"], json!(["producer_items"]));
-    assert_eq!(p_row["impact"]["downstream_plugins"], json!(["consumer"]));
-    assert_eq!(p_row["impact"]["downstream_widgets"], json!(["consumer:cons-view"]));
-    assert!(
-        c_row["details"]["contract_warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().unwrap_or("").contains("unmatched.topic")),
-        "expected unmatched.topic warning: {c_row}"
-    );
-
-    let nodes = body["graph"]["nodes"].as_array().unwrap();
-    let edges = body["graph"]["edges"].as_array().unwrap();
-    assert!(nodes.iter().any(|n| n["id"] == "core:bus"));
-    assert!(nodes.iter().any(|n| n["id"] == "tool:prod_ping"));
-    assert!(nodes.iter().any(|n| n["id"] == "table:producer_items"));
-    assert!(nodes.iter().any(|n| n["id"] == "widget:consumer:cons-view"));
-    assert!(edges.iter().any(|e| {
-        e["src"] == "plugin:producer" && e["dst"] == "plugin:consumer" && e["kind"] == "plugin_dep"
-    }));
-    assert!(body["graph"]["stats"]["warnings"].as_u64().unwrap() >= 1);
-
     u.end().await;
 }
 
 #[tokio::test]
-async fn builtin_core_plugins_surface_and_guard_cdp() {
+async fn builtin_core_plugins_surface_and_guard() {
     let tmp = tempfile::tempdir().unwrap();
     let builtin_root = tmp.path().join("builtin_plugins");
     let fs_dir = builtin_root.join("fs");
@@ -1071,129 +603,11 @@ description = "Run shell command"
     let d_res = u.http("DELETE", "/api/plugins/fs", &auth, None).await;
     assert_eq!(d_res.status, 400, "{}", d_res.body());
 
-    // 3. Chrome CDP check at 443x511 (Light) & 1440x900 (Dark): Settings -> Plugins & Dependency Graph.
-    let py = r#"
-import asyncio, json, os, subprocess, sys, tempfile, urllib.request, websockets
-
-base_url, tok = sys.argv[1], sys.argv[2]
-tmp_root = os.environ.get("SWARM_TMP_ROOT") or f"/tmp/swarm-{os.getuid()}"
-os.makedirs(tmp_root, exist_ok=True)
-with tempfile.TemporaryDirectory(dir=tmp_root, ignore_cleanup_errors=True) as prof:
-    p = subprocess.Popen([
-        "/usr/bin/google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
-        "--remote-debugging-port=0", f"--user-data-dir={prof}", "--window-size=443,511",
-        f"{base_url}/?token={tok}",
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        port = None
-        for _ in range(50):
-            try:
-                with open(f"{prof}/DevToolsActivePort") as f:
-                    port = f.read().splitlines()[0].strip()
-                break
-            except Exception:
-                import time; time.sleep(0.1)
-        assert port
-        targets = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json").read())
-        ws_url = [t for t in targets if t.get("type") == "page"][0]["webSocketDebuggerUrl"]
-
-        async def run():
-            async with websockets.connect(ws_url, max_size=8_000_000) as ws:
-                mid = 0
-                errs = []
-                async def call(method, params=None):
-                    nonlocal mid
-                    mid += 1
-                    rid = mid
-                    await ws.send(json.dumps({"id": rid, "method": method, "params": params or {}}))
-                    while True:
-                        m = json.loads(await ws.recv())
-                        if m.get("method") == "Runtime.exceptionThrown":
-                            errs.append(m["params"])
-                        if m.get("id") == rid:
-                            return m.get("result", {})
-
-                await call("Runtime.enable")
-                await call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": "light"}]})
-                await call("Emulation.setDeviceMetricsOverride", {"width": 443, "height": 511, "deviceScaleFactor": 1, "mobile": True})
-                for _ in range(40):
-                    r = await call("Runtime.evaluate", {"expression": "Boolean(document.getElementById('settingsBtn'))", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                await call("Runtime.evaluate", {"expression": "document.documentElement.setAttribute('data-theme', 'light')", "returnByValue": True})
-                await call("Runtime.evaluate", {"expression": "document.getElementById('settingsBtn').click()", "returnByValue": True})
-                for _ in range(40):
-                    r = await call("Runtime.evaluate", {"expression": "Boolean(document.querySelector('[data-settings-mode=\"plugins\"]'))", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-                await call("Runtime.evaluate", {"expression": "document.querySelector('[data-settings-mode=\"plugins\"]').click()", "returnByValue": True})
-                for _ in range(40):
-                    r = await call("Runtime.evaluate", {"expression": "Boolean(document.querySelector('[data-plugin-row=\"fs\"]'))", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-
-                p_chk = await call("Runtime.evaluate", {"expression": """(() => {
-                    const row = document.querySelector('[data-plugin-row="fs"]');
-                    const state = document.querySelector('[data-plugin-state="fs"]')?.textContent;
-                    const toggle = row?.querySelector('[data-action="plugin-toggle"]');
-                    const restart = row?.querySelector('[data-action="plugin-restart"]');
-                    const remove = row?.querySelector('[data-action="plugin-remove"]');
-                    return {
-                        hasRow: Boolean(row),
-                        state,
-                        toggleDisabled: Boolean(toggle?.disabled),
-                        restartDisabled: Boolean(restart?.disabled),
-                        removeHidden: Boolean(!remove || remove.hidden || remove.closest('[hidden]')),
-                    };
-                })()""", "returnByValue": True})
-                pv = p_chk["result"]["value"]
-                assert pv["hasRow"] and pv["state"] == "running" and pv["toggleDisabled"] and pv["restartDisabled"] and pv["removeHidden"], pv
-
-                # Switch to Dependency Graph at 443x511 Light and 1440x900 Dark
-                await call("Runtime.evaluate", {"expression": "document.querySelector('[data-settings-mode=\"graph\"]').click()", "returnByValue": True})
-                for _ in range(40):
-                    r = await call("Runtime.evaluate", {"expression": "Boolean(document.querySelector('[data-graph-node=\"plugin:fs\"]'))", "returnByValue": True})
-                    if r["result"].get("value"):
-                        break
-                    await asyncio.sleep(0.15)
-
-                for w, h, mobile, theme in [(443, 511, True, "light"), (1440, 900, False, "dark")]:
-                    await call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
-                    await call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": mobile})
-                    await call("Runtime.evaluate", {"expression": f"document.documentElement.setAttribute('data-theme', '{theme}')", "returnByValue": True})
-                    await asyncio.sleep(0.15)
-                    g_chk = await call("Runtime.evaluate", {"expression": """(() => ({
-                        fsNode: Boolean(document.querySelector('[data-graph-node="plugin:fs"]')),
-                        shellNode: Boolean(document.querySelector('[data-graph-node="plugin:shell"]')),
-                        toolNode: Boolean(document.querySelector('[data-graph-node="tool:read_file"]')),
-                        evtNode: Boolean(document.querySelector('[data-graph-node="event:fs.changed"]')),
-                        edges: document.querySelectorAll('[data-graph-edge]').length,
-                    }))()""", "returnByValue": True})
-                    gv = g_chk["result"]["value"]
-                    assert gv["fsNode"] and gv["shellNode"] and gv["toolNode"] and gv["evtNode"] and gv["edges"] >= 2, (w, h, theme, gv)
-                assert not errs, f"uncaught JS exceptions: {errs}"
-        asyncio.run(run())
-    finally:
-        p.terminate()
-        p.wait(timeout=5)
-"#;
-    let base_url = format!("http://{}", u.addr);
-    if let Some(out) = run_cdp_python_script(py, &[&base_url, tok]).await {
-        assert!(
-            out.status.success(),
-            "Chrome CDP builtin core plugins check failed:\nstdout={}\nstderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
     u.end().await;
 }
 
 #[tokio::test] // allow_core_test
-async fn plugin_graph_contracts_cascade_toggle_config_hot_reload_and_cdp() {
+async fn plugin_graph_contracts_cascade_toggle_config_hot_reload() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg_path = tmp.path().join("config.toml");
 
@@ -1585,229 +999,129 @@ additionalProperties = false
     assert_eq!(delivered_cfg["max_rps"], 42, "{log_line}");
     assert_eq!(delivered_cfg["mode"], "strict", "{log_line}");
 
-    // 4. Headless Chrome CDP E2E across 1440x900 & 390x844 in light + dark.
-    let py = r#"
-import asyncio, base64, json, os, subprocess, sys, tempfile, time, urllib.request, websockets
+    u.end().await;
+}
 
-base_url, tok = sys.argv[1], sys.argv[2]
-shot_dir = os.environ.get("IMP_GRAPH_SCREENSHOT_DIR", "").strip()
-if shot_dir:
-    os.makedirs(shot_dir, exist_ok=True)
-chrome_bin = (
-    os.environ.get("IMP_CHROME_BIN", "").strip()
-    or os.environ.get("CHROME_BIN", "").strip()
-    or "/usr/bin/google-chrome"
-)
-tmp_root = os.environ.get("SWARM_TMP_ROOT", "").strip() or None
-if tmp_root:
-    os.makedirs(tmp_root, exist_ok=True)
-with tempfile.TemporaryDirectory(dir=tmp_root, ignore_cleanup_errors=True) as prof:
-    p = subprocess.Popen([
-        chrome_bin, "--headless=new", "--no-sandbox", "--disable-gpu",
-        "--remote-debugging-port=0", f"--user-data-dir={prof}", "--window-size=1440,900",
-        f"{base_url}/?token={tok}",
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        port = None
-        for _ in range(50):
-            try:
-                with open(f"{prof}/DevToolsActivePort") as f:
-                    port = f.read().splitlines()[0].strip()
-                break
-            except Exception:
-                time.sleep(0.1)
-        assert port, "Chrome DevToolsActivePort not written"
-        targets = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json").read())
-        ws_url = [t for t in targets if t.get("type") == "page"][0]["webSocketDebuggerUrl"]
+#[tokio::test] // allow_core_test
+async fn plugin_graph_cross_plugin_events_tables_widgets_and_impact() {
+    let tmp = tempfile::tempdir().unwrap();
+    let prod = tmp.path().join("producer");
+    let cons = tmp.path().join("consumer");
+    std::fs::create_dir_all(prod.join("assets")).unwrap();
+    std::fs::create_dir_all(cons.join("assets")).unwrap();
 
-        async def run():
-            async with websockets.connect(ws_url, max_size=16_000_000) as ws:
-                mid = 0
-                errs = []
-                async def call(method, params=None):
-                    nonlocal mid
-                    mid += 1
-                    rid = mid
-                    await ws.send(json.dumps({"id": rid, "method": method, "params": params or {}}))
-                    while True:
-                        m = json.loads(await asyncio.wait_for(ws.recv(), timeout=20))
-                        if m.get("method") == "Runtime.exceptionThrown":
-                            errs.append(m["params"])
-                        if m.get("id") == rid:
-                            return m.get("result", {})
+    std::fs::write(
+        prod.join("plugin.toml"),
+        r#"
+name = "producer"
+version = "1.0.0"
+description = "Emits custom events and owns producer_items table."
+emits = ["producer.updated"]
 
-                async def eval_js(expr):
-                    r = await call("Runtime.evaluate", {"expression": expr, "returnByValue": True})
-                    return r.get("result", {}).get("value")
+[[tools]]
+name = "prod_ping"
+description = "Ping tool"
 
-                async def wait_for(expr, label, tries=50):
-                    for _ in range(tries):
-                        v = await eval_js(expr)
-                        if v:
-                            return v
-                        await asyncio.sleep(0.12)
-                    diag = await eval_js("({banner: document.querySelector('[data-settings-banner], .imp-banner')?.textContent || '', gates: document.querySelectorAll('imp-confirm-gate, [data-confirm-gate], dialog[open]').length, insp: (document.querySelector('[data-plugin-inspector]')?.textContent || '').slice(0, 300)})")
-                    raise AssertionError(f"timed out waiting for {label}: {diag} errs={errs[:2]}")
+[tools.parameters]
+type = "object"
 
-                async def set_view(w, h, mobile, theme):
-                    await call("Emulation.setEmulatedMedia", {"features": [{"name": "prefers-color-scheme", "value": theme}]})
-                    await call("Emulation.setDeviceMetricsOverride", {"width": w, "height": h, "deviceScaleFactor": 2, "mobile": mobile})
-                    await eval_js(f"document.documentElement.setAttribute('data-theme', '{theme}')")
-                    await asyncio.sleep(0.2)
+[[tables]]
+name = "producer_items"
+primary_key = "id"
+[[tables.columns]]
+name = "id"
+type = "text"
+"#,
+    )
+    .unwrap();
 
-                async def save_shot(name):
-                    if not shot_dir:
-                        return
-                    cap = await call("Page.captureScreenshot", {"format": "png"})
-                    if cap.get("data"):
-                        with open(os.path.join(shot_dir, f"{name}.png"), "wb") as f:
-                            f.write(base64.b64decode(cap["data"]))
+    std::fs::write(
+        cons.join("plugin.toml"),
+        r#"
+name = "consumer"
+version = "0.2.0"
+consumes = ["turn.start", "producer.updated", "unmatched.topic"]
 
-                await call("Page.enable")
-                await call("Runtime.enable")
-                await set_view(1440, 900, False, "light")
-                await wait_for("Boolean(document.getElementById('settingsBtn'))", "settingsBtn")
-                await eval_js("document.getElementById('settingsBtn').click()")
-                await wait_for("Boolean(document.querySelector('[data-settings-mode=\"graph\"]'))", "graph tab")
-                await eval_js("document.querySelector('[data-settings-mode=\"graph\"]').click()")
-                await wait_for("Boolean(document.querySelector('[data-graph-node=\"group:store:wake_router\"]'))", "wake_router node")
+[[callbacks]]
+pattern = "turn.start"
+mode = "blocking"
+priority = 10
 
-                health = await eval_js("""(() => ({
-                    pills: document.querySelectorAll('.pg-health-pill').length,
-                    hasCheckBtn: Boolean(document.querySelector('[data-action="graph-run-check"]')),
-                    scopeTabs: Array.from(document.querySelectorAll('[data-graph-scope]')).map(e => e.getAttribute('data-graph-scope')),
-                    nodes: document.querySelectorAll('[data-graph-node]').length,
-                    edges: document.querySelectorAll('[data-graph-edge]').length,
-                    relayEdges: document.querySelectorAll('[data-edge-kind="cross_scope_relay"]').length,
-                }))()""")
-                assert health["pills"] == 6 and health["hasCheckBtn"], health
-                assert health["scopeTabs"] == ["all", "agent", "store"], health
-                assert health["nodes"] >= 16 and health["edges"] >= 20 and health["relayEdges"] >= 1, health
+[[callbacks]]
+pattern = "producer.updated"
+mode = "observe"
 
-                # Pinned `plugin:store` / `store` group refuses toggle in UI (disabled + Pinned or builtin guard).
-                await eval_js("document.querySelector('[data-graph-node=\"plugin:store\"]').dispatchEvent(new MouseEvent('click', {bubbles:true}))")
-                pinned_state = await wait_for("""(() => {
-                    const b = document.querySelector('[data-toggle-group="store"][data-toggle-scope="store"]')
-                        || document.querySelector('[data-plugin-inspector] [data-inspector-action="toggle"]');
-                    return b ? { disabled: b.disabled, text: b.textContent.trim() } : null;
-                })()""", "pinned store toggle")
-                assert pinned_state["disabled"], pinned_state
+[[callbacks]]
+pattern = "unmatched.topic"
+mode = "observe"
 
-                # Filter to Store scope (must hide Agent-only plugins/groups like `turn` and `spawn_limits`)
-                # & inspect `wake_router`: config schema editor + impact preview + coupled toggle.
-                await eval_js("document.querySelector('[data-graph-scope=\"store\"]').click()")
-                await wait_for("document.querySelector('[data-graph-node=\"group:store:wake_router\"]') && !document.querySelector('[data-graph-node=\"plugin:turn\"]') && !document.querySelector('[data-graph-node=\"group:agent:spawn_limits\"]')", "store scope applied")
-                await eval_js("document.querySelector('[data-graph-node=\"group:store:wake_router\"]').dispatchEvent(new MouseEvent('click', {bubbles:true}))")
-                wr_info = await wait_for("""(() => {
-                    const ed = document.querySelector('[data-group-config-editor="wake_router"]');
-                    const tog = document.querySelector('[data-toggle-group="wake_router"]');
-                    return (ed && tog) ? {
-                        fields: Array.from(ed.querySelectorAll('[data-group-config-field]')).map(e => e.getAttribute('data-group-config-field')),
-                        funcs: document.querySelectorAll('[data-func-name]').length,
-                        inspectorText: document.querySelector('[data-plugin-inspector]')?.textContent || '',
-                    } : null;
-                })()""", "wake_router inspector")
-                assert "default_human_mentions_only" in wr_info["fields"] and wr_info["funcs"] >= 1, wr_info
+[[tables]]
+name = "producer_items"
+access = "read"
 
-                await save_shot("desktop_1440x900_light")
+[[widgets]]
+kind = "cons-view"
+title = "Consumer View"
+mode = "module"
+entry = "assets/view.js"
+subscribes = ["producer.updated"]
+tables = ["producer_items"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(cons.join("assets/view.js"), "window.TMUX_WIDGETS['consumer:cons-view']=()=>{};")
+        .unwrap();
 
-                # Save schema-generated config field (`default_human_mentions_only = true`) live from Inspector.
-                await eval_js("""(() => {
-                    const inp = document.querySelector('[data-group-config-field="default_human_mentions_only"]');
-                    inp.checked = true;
-                    inp.dispatchEvent(new Event('change', {bubbles:true}));
-                    document.querySelector('[data-group-config-save="wake_router"]').click();
-                })()""")
-                await wait_for("""(() => {
-                    const b = document.querySelector('[data-plugin-inspector] [data-toggle-group="wake_router"]');
-                    return Boolean(b && !b.disabled && document.body.textContent.includes("Saved config for group 'wake_router'"));
-                })()""", "wake_router config save finished")
+    let cfg = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[plugins]\npaths = [\"{}\", \"{}\"]\n\n[plugins.producer]\nallow = [\"tools\", \"events.emit\", \"tables\"]\n\n[plugins.consumer]\nallow = [\"events.blocking\", \"events.observe\", \"tables\", \"widgets\"]\nread_tables = [\"producer_items\"]\n",
+            prod.display(),
+            cons.display(),
+        ),
+    )
+    .unwrap();
 
-                # Proactive Impact Preview + `Disable Coupled (4)` button render right in the Inspector.
-                co_group = await wait_for("""(() => {
-                    const el = document.querySelector('[data-co-toggle-group]');
-                    const btn = document.querySelector('[data-plugin-inspector] [data-inspector-action="co-toggle-group"]');
-                    return (el && btn && !btn.disabled) ? { group: el.getAttribute('data-co-toggle-group'), label: btn.textContent.trim() } : null;
-                })()""", "wake_router impact preview")
-                assert co_group["group"] == "wake_router,attention_cap,review_gate,task_dag", co_group
-                assert "4" in co_group["label"], co_group
+    let auth = [("Authorization", "Bearer pg-tok")];
+    let u = Ui::start_cfg("pg_graph.db", |mut c| {
+        c.config_path = Some(cfg.clone());
+        c.auth_token = Some("pg-tok".into());
+        c
+    })
+    .await;
 
-                await set_view(1440, 900, False, "dark")
-                await save_shot("desktop_1440x900_dark")
+    let body: Value =
+        serde_json::from_str(u.http("GET", "/api/plugins", &auth, None).await.body()).unwrap();
+    let arr = body["plugins"].as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    let p_row = arr.iter().find(|r| r["name"] == "producer").unwrap();
+    let c_row = arr.iter().find(|r| r["name"] == "consumer").unwrap();
 
-                # Clicking single `Disable Group` triggers the 409 confirmOneWay modal listing all 4 groups;
-                # cancelling leaves wake_router enabled.
-                await eval_js("document.querySelector('[data-plugin-inspector] [data-toggle-group=\"wake_router\"]').click()")
-                gate_text = await wait_for("""(() => {
-                    const g = document.querySelector('[data-confirm-gate="1"]');
-                    return g ? g.textContent : null;
-                })()""", "confirmOneWay cascade gate")
-                assert "attention_cap" in gate_text and "review_gate" in gate_text and "task_dag" in gate_text, gate_text
-                await eval_js("""(() => {
-                    const btns = Array.from(document.querySelectorAll('[data-confirm-gate="1"] button'));
-                    const cancel = btns.find(b => b.textContent.includes('Cancel')) || btns[0];
-                    cancel?.click();
-                })()""")
-                await wait_for("""(() => {
-                    const b = document.querySelector('[data-plugin-inspector] [data-inspector-action="co-toggle-group"]');
-                    return !document.querySelector('[data-confirm-gate="1"]') && Boolean(b && !b.disabled);
-                })()""", "confirmOneWay dismissed")
+    assert_eq!(p_row["impact"]["tools"], json!(["prod_ping"]));
+    assert_eq!(p_row["impact"]["owned_tables"], json!(["producer_items"]));
+    assert_eq!(p_row["impact"]["downstream_plugins"], json!(["consumer"]));
+    assert_eq!(p_row["impact"]["downstream_widgets"], json!(["consumer:cons-view"]));
+    assert!(
+        c_row["details"]["contract_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("unmatched.topic")),
+        "expected unmatched.topic warning: {c_row}"
+    );
 
-                # Atomically disable all 4 coupled Store policies via `Disable Coupled (4)` and then re-enable.
-                await eval_js("document.querySelector('[data-plugin-inspector] [data-inspector-action=\"co-toggle-group\"]').click()")
-                after_off = await wait_for("""(() => {
-                    const b = document.querySelector('[data-plugin-inspector] [data-toggle-group="wake_router"]');
-                    return (b && !b.disabled && b.textContent.includes('Enable')) ? b.textContent.trim() : null;
-                })()""", "wake_router disabled via coupled toggle")
-                assert "Enable" in after_off, after_off
+    let nodes = body["graph"]["nodes"].as_array().unwrap();
+    let edges = body["graph"]["edges"].as_array().unwrap();
+    assert!(nodes.iter().any(|n| n["id"] == "core:bus"));
+    assert!(nodes.iter().any(|n| n["id"] == "tool:prod_ping"));
+    assert!(nodes.iter().any(|n| n["id"] == "table:producer_items"));
+    assert!(nodes.iter().any(|n| n["id"] == "widget:consumer:cons-view"));
+    assert!(edges.iter().any(|e| {
+        e["src"] == "plugin:producer" && e["dst"] == "plugin:consumer" && e["kind"] == "plugin_dep"
+    }));
+    assert!(body["graph"]["stats"]["warnings"].as_u64().unwrap() >= 1);
 
-                await wait_for("""(() => {
-                    const b = document.querySelector('[data-plugin-inspector] [data-inspector-action="co-toggle-group"]');
-                    return Boolean(b && !b.disabled);
-                })()""", "reenable coupled btn")
-                await eval_js("document.querySelector('[data-plugin-inspector] [data-inspector-action=\"co-toggle-group\"]').click()")
-                await wait_for("""(() => {
-                    const b = document.querySelector('[data-plugin-inspector] [data-toggle-group="wake_router"]');
-                    return Boolean(b && !b.disabled && b.textContent.includes('Disable'));
-                })()""", "wake_router re-enabled")
-
-                # Check all 4 viewport x theme combinations for zero horizontal overflow & readable controls.
-                for w, h, mobile, theme, label in [
-                    (1440, 900, False, "light", None),
-                    (1440, 900, False, "dark", None),
-                    (390, 844, True, "light", "mobile_390x844_light"),
-                    (390, 844, True, "dark", "mobile_390x844_dark"),
-                ]:
-                    await set_view(w, h, mobile, theme)
-                    ov = await eval_js("""(() => ({
-                        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-                        hasGraph: Boolean(document.querySelector('[data-plugin-graph]')),
-                        hasInspector: Boolean(document.querySelector('[data-plugin-inspector]')),
-                    }))()""")
-                    assert ov["docOverflow"] <= 1 and ov["hasGraph"] and ov["hasInspector"], (w, h, theme, ov)
-                    if label:
-                        await save_shot(label)
-
-                assert not errs, f"uncaught JS exceptions: {errs}"
-        asyncio.run(run())
-    finally:
-        p.terminate()
-        p.wait(timeout=5)
-"#;
-    let base_url = format!("http://{}", u.addr);
-    if let Some(out) = run_cdp_python_script(py, &[&base_url, tok]).await {
-        assert!(
-            out.status.success(),
-            "Chrome CDP plugin contract graph test failed:\nstdout={}\nstderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let saved_toml = std::fs::read_to_string(&cfg_path).unwrap();
-        assert!(
-            saved_toml.contains("default_human_mentions_only = true"),
-            "expected Inspector config edit in config.toml, got:\n{saved_toml}"
-        );
-    }
     u.end().await;
 }
 

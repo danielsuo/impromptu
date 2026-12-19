@@ -2329,3 +2329,240 @@ done
     stop.cancel();
     let _ = h_loop.await;
 }
+
+#[tokio::test] // allow_core_test
+async fn plugin_host_broadcast_event_validates_emits_preserves_inbox_and_passes_store_target() {
+    use impromptu_host::plugin::{
+        DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginHost, PluginHostConfig,
+        PluginRuntimeStatus, PluginSpec,
+    };
+    use std::path::PathBuf;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = TempDir::new().unwrap();
+    let emitter_dir = dir.path().join("emitter");
+    let sink_dir = dir.path().join("relay_sink");
+    let unpriv_dir = dir.path().join("unpriv");
+    std::fs::create_dir_all(&emitter_dir).unwrap();
+    std::fs::create_dir_all(&sink_dir).unwrap();
+    std::fs::create_dir_all(&unpriv_dir).unwrap();
+
+    let host_log = dir.path().join("emitter_host.log");
+    let relay_log = dir.path().join("relay_received.log");
+    let emitter_calls = dir.path().join("emitter_calls.log");
+
+    // 1. `emitter`: allowed `events.emit` with `emit_allow = ["relay.*", "models.refresh",
+    //    "store.commit.apply", "inbox.ping"]`. On `models.refresh`:
+    //    - sends an out-of-band `host/emit` (`inbox.ping`) which MUST reach `EmitSink` (never
+    //      stolen/dropped by `broadcast_event`),
+    //    - returns direct `res.emit` entries covering: valid untrimmed `" relay.ok "`, valid
+    //      `targets: ["self"]` (`relay.self_ok`), self-kind with whitespace `" models.refresh "`
+    //      (must NOT self-loop), forbidden `store.commit.apply`, disallowed `blocked.kind`, and
+    //      non-self `targets: ["other_agent"]` (`relay.targeted`, must NOT broadcast locally).
+    let emitter_sh = emitter_dir.join("emitter.sh");
+    write_fixture_file(
+        &emitter_sh,
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"plugin/hello"'*)
+      printf '%s\n' "$line" > '{host_log}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"rpc_version":1,"name":"emitter","version":"0.1.0","events":[{{"pattern":"models.refresh","mode":"blocking"}}]}}}}\n' "$id"
+      ;;
+    *'"event/handle"'*)
+      printf 'hit\n' >> '{emitter_calls}'
+      printf '{{"jsonrpc":"2.0","method":"event/emit","params":{{"kind":"inbox.ping","payload":{{"n":7}}}}}}\n'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"emit":[{{"kind":" relay.ok ","payload":{{"step":1}}}},{{"kind":"relay.self_ok","payload":{{"step":2}},"targets":["self"]}},{{"kind":" models.refresh ","payload":{{}}}},{{"kind":"store.commit.apply","payload":{{}}}},{{"kind":"blocked.kind","payload":{{}}}},{{"kind":"relay.targeted","payload":{{}},"targets":["other_agent"]}}]}}}}\n' "$id"
+      ;;
+    *'"plugin/shutdown"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            host_log = host_log.display(),
+            emitter_calls = emitter_calls.display(),
+        ),
+    );
+
+    // 2. `relay_sink`: subscribes to `*` (except `models.refresh` by filtering in script) so any
+    //    leaked `store.commit.apply`, `blocked.kind`, `relay.targeted`, or `unpriv.leaked` fails.
+    let sink_sh = sink_dir.join("sink.sh");
+    write_fixture_file(
+        &sink_sh,
+        &format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"plugin/hello"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"rpc_version":1,"name":"relay_sink","version":"0.1.0","events":[{{"pattern":"relay.*","mode":"blocking"}},{{"pattern":"store.commit.apply","mode":"blocking"}},{{"pattern":"blocked.kind","mode":"blocking"}},{{"pattern":"unpriv.leaked","mode":"blocking"}},{{"pattern":"inbox.ping","mode":"blocking"}}]}}}}\n' "$id"
+      ;;
+    *'"event/handle"'*)
+      kind=$(printf '%s' "$line" | sed -n 's/.*"kind":"\([^"]*\)".*/\1/p')
+      printf '%s\n' "$kind" >> '{relay_log}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"emit":[{{"kind":"relay.second_hop","payload":{{}}}}]}}}}\n' "$id"
+      ;;
+    *'"plugin/shutdown"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+            relay_log = relay_log.display(),
+        ),
+    );
+
+    // 3. `unpriv`: no `events.emit` capability; direct `res.emit` must be rejected.
+    let unpriv_sh = unpriv_dir.join("unpriv.sh");
+    write_fixture_file(
+        &unpriv_sh,
+        r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"plugin/hello"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"rpc_version":1,"name":"unpriv","version":"0.1.0","events":[{"pattern":"models.refresh","mode":"blocking"}]}}\n' "$id"
+      ;;
+    *'"event/handle"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"emit":[{"kind":"unpriv.leaked","payload":{}}]}}\n' "$id"
+      ;;
+    *'"plugin/shutdown"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"ok":true}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#,
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for sh in [&emitter_sh, &sink_sh, &unpriv_sh] {
+            std::fs::set_permissions(sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    write_fixture_file(
+        &emitter_dir.join("plugin.toml"),
+        "name = \"emitter\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"./emitter.sh\"]\nhandshake = true\nemits = [\"relay.*\", \"models.refresh\", \"store.commit.apply\", \"inbox.ping\"]\n[capabilities]\nallow = [\"events.blocking\", \"events.emit\"]\n",
+    );
+    write_fixture_file(
+        &sink_dir.join("plugin.toml"),
+        "name = \"relay_sink\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"./sink.sh\"]\nhandshake = true\nemits = [\"relay.*\"]\n[capabilities]\nallow = [\"events.blocking\", \"events.emit\"]\n",
+    );
+    write_fixture_file(
+        &unpriv_dir.join("plugin.toml"),
+        "name = \"unpriv\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [\"./unpriv.sh\"]\nhandshake = true\n[capabilities]\nallow = [\"events.blocking\"]\n",
+    );
+    let cfg_path = dir.path().join("config.toml");
+    write_fixture_file(
+        &cfg_path,
+        "[plugins.emitter]\nallow = [\"events.blocking\", \"events.emit\"]\nemit_allow = [\"relay.*\", \"models.refresh\", \"store.commit.apply\", \"inbox.ping\"]\n[plugins.relay_sink]\nallow = [\"events.blocking\", \"events.emit\"]\n[plugins.unpriv]\nallow = [\"events.blocking\"]\n",
+    );
+
+    struct ThreeDesired(Vec<(String, PathBuf)>);
+    impl DesiredPluginSource for ThreeDesired {
+        fn list_desired(&self) -> Result<Vec<DesiredPluginEntry>, String> {
+            Ok(self
+                .0
+                .iter()
+                .map(|(name, path)| DesiredPluginEntry {
+                    name: name.clone(),
+                    path: path.clone(),
+                    enabled: true,
+                    removed: false,
+                    source: "test".into(),
+                })
+                .collect())
+        }
+        fn ensure_tables(&self, _spec: &PluginSpec) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    struct RecordingSink(std::sync::Mutex<Vec<(String, String, serde_json::Value)>>);
+    impl EmitSink for RecordingSink {
+        fn emit_status(&self, _st: &PluginRuntimeStatus) -> Result<(), String> {
+            Ok(())
+        }
+        fn emit_plugin_event(&self, plugin: &str, ev: Event) -> Result<(), String> {
+            self.0.lock().unwrap().push((plugin.to_string(), ev.kind, ev.payload));
+            Ok(())
+        }
+    }
+
+    let expected_store = dir.path().join("primary_store.db").to_string_lossy().into_owned();
+    let mut extra_env = std::collections::BTreeMap::new();
+    extra_env.insert("IMP_STORE_PATH".into(), expected_store.clone());
+    let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
+    let host = Arc::new(PluginHost::new(
+        PluginHostConfig {
+            cfg_path: Some(cfg_path),
+            lock_path: Some(dir.path().join("host.lock")),
+            extra_env,
+            ..PluginHostConfig::default()
+        },
+        Arc::new(ThreeDesired(vec![
+            ("emitter".into(), emitter_dir),
+            ("relay_sink".into(), sink_dir),
+            ("unpriv".into(), unpriv_dir),
+        ])),
+        sink.clone(),
+        None,
+    ));
+    let stop = CancellationToken::new();
+    let h_loop = Arc::clone(&host).spawn_loop(stop.clone());
+
+    // Cold-start `broadcast_event` reconciles once and delivers to `emitter` + `unpriv`.
+    let delivered = host
+        .broadcast_event("models.refresh", serde_json::json!({ "request_seq": 42 }), Some(&stop))
+        .await;
+    assert_eq!(delivered, 2, "expected emitter + unpriv delivery");
+
+    // Verify OOP `plugin/register` received `host.store_target` populated from `IMP_STORE_PATH`.
+    let reg_line = std::fs::read_to_string(&host_log).unwrap();
+    let reg_json: serde_json::Value = serde_json::from_str(reg_line.trim()).unwrap();
+    assert_eq!(
+        reg_json["params"]["host"]["store_target"].as_str(),
+        Some(expected_store.as_str()),
+        "HostContext.store_target must be forwarded to OOP plugins: {reg_json}"
+    );
+
+    // Trimmed `" models.refresh "` must NOT self-loop onto `emitter`.
+    let hits: Vec<String> = std::fs::read_to_string(&emitter_calls)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(hits, vec!["hit"]);
+
+    // Only validated untargeted (`relay.ok`, trimmed) and local-`self` (`relay.self_ok`) first-hop
+    // direct emits reach `relay_sink`; `store.commit.apply`, `blocked.kind`, `relay.targeted`,
+    // `unpriv.leaked`, `inbox.ping`, and 2nd-hop `relay.second_hop` must NOT be relayed.
+    let relayed: Vec<String> = std::fs::read_to_string(&relay_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(relayed, vec!["relay.ok", "relay.self_ok"]);
+
+    // Out-of-band `host/emit` (`inbox.ping`) MUST reach `EmitSink` via `spawn_emit_drain_task`.
+    let dl = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let got = sink.0.lock().unwrap().clone();
+        if got.iter().any(|(p, k, v)| p == "emitter" && k == "inbox.ping" && v["n"] == 7) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < dl, "inbox.ping dropped before EmitSink: {got:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    stop.cancel();
+    let _ = h_loop.await;
+}

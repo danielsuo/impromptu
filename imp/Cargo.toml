@@ -68,6 +68,10 @@ path = "tests/feedback_e2e_test.rs"
 name = "inproc_builtins_test"
 path = "tests/inproc_builtins_test.rs"
 
+[[test]]
+name = "settings_schema_parity_test"
+path = "tests/settings_schema_parity_test.rs"
+
 [dependencies]
 async-trait.workspace = true
 clap.workspace = true
@@ -79,7 +83,6 @@ impromptu_core.workspace = true
 impromptu_cron.workspace = true
 impromptu_feedback.workspace = true
 impromptu_fs.workspace = true
-impromptu_gemini.workspace = true
 impromptu_host.workspace = true
 impromptu_knowledge.workspace = true
 impromptu_mcp.workspace = true
@@ -87,6 +90,7 @@ impromptu_models.workspace = true
 impromptu_net.workspace = true
 impromptu_services.workspace = true
 impromptu_shell.workspace = true
+impromptu_speech2text.workspace = true
 impromptu_skills.workspace = true
 impromptu_store = { workspace = true, features = ["sqlite"] }
 impromptu_swarm = { workspace = true, features = ["store"] }
@@ -94,7 +98,9 @@ impromptu_tape.workspace = true
 impromptu_telemetry.workspace = true
 impromptu_turn.workspace = true
 impromptu_ui = { workspace = true, optional = true }
+impromptu_workbench.workspace = true
 impromptu_workspace.workspace = true
+reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -106,6 +112,7 @@ toml_edit.workspace = true
 
 [dev-dependencies]
 agent_test_common.workspace = true
+impromptu_codemode.workspace = true
 impromptu_feedback.workspace = true
 impromptu_knowledge.workspace = true
 impromptu_skills.workspace = true

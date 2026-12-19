@@ -747,10 +747,10 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" || -d "${ROOT}/host/src" ]];
   fi
 fi
 
-# TypeScript-only frontend invariant for ui/ and plugins/*/assets/.
+# TypeScript-only frontend invariant for ui/ and plugins/*/ui/.
 if [[ -d "${ROOT}/ui" || -d "${ROOT}/plugins" ]]; then
   FE_FAIL=0
-  for fe_dir in "${ROOT}/ui" "${ROOT}"/plugins/*/assets; do
+  for fe_dir in "${ROOT}/ui" "${ROOT}"/plugins/*/ui; do
     [[ -d "${fe_dir}" ]] || continue
     while IFS= read -r -d '' js_file; do
       rel_js="${js_file#${ROOT}/}"
@@ -775,7 +775,7 @@ if [[ -d "${ROOT}/ui" || -d "${ROOT}/plugins" ]]; then
     fi
   fi
   if [[ "${FE_FAIL}" -eq 0 ]]; then
-    echo "  ✓ Frontend TypeScript invariant passed (ui/ & plugins/*/assets/)"
+    echo "  ✓ Frontend TypeScript invariant passed (ui/ & plugins/*/ui/)"
   fi
 fi
 

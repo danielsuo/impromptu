@@ -4,8 +4,9 @@ use super::store_wiring::register_agent_tools;
 use super::{ActorBridge, TAG_STATUS_STARTING};
 use crate::actors::{
     actor_active_node_ids, actor_delete, actor_get, actor_patch_meta, actor_upsert_host_spawn,
-    agent_list, canonical_actor_id, mark_actor_offline, next_worker_principal, strip_agent_prefix,
-    ActorUpsertReq, META_MANUALLY_STOPPED, TAG_ACTOR, TAG_AGENT, TAG_OFFLINE,
+    agent_list, canonical_actor_id, is_ephemeral_actor, mark_actor_offline, mark_actor_retired_as,
+    next_worker_principal, strip_agent_prefix, ActorUpsertReq, META_MANUALLY_STOPPED, TAG_ACTOR,
+    TAG_AGENT, TAG_OFFLINE,
 };
 use crate::process::{opt_trimmed, validate_child_id};
 use crate::spawn::{
@@ -400,11 +401,15 @@ impl SpawnExtension for ActorBridge {
         let this = self.clone();
         let principal = info.principal.clone();
         let delete = info.delete_actor;
+        let is_page_out = !delete
+            && info.stopped_by_parent
+            && info.stop_reason.as_deref() == Some(super::watchdog::REASON_IDLE_PAGE_OUT);
         let is_manual_stop = !delete
             && info.stopped_by_parent
             && info.stop_reason.as_deref().is_some_and(|r| {
                 r != super::watchdog::REASON_IDLE_PAGE_OUT && r != "parent_shutdown"
             });
+        let stop_reason = info.stop_reason.clone();
         tokio::task::spawn_blocking(move || {
             let active_work = actor_active_node_ids(&this.cfg.store, &principal);
             let bare = strip_agent_prefix(&principal);
@@ -444,9 +449,30 @@ impl SpawnExtension for ActorBridge {
                         );
                     }
                 }
-                mark_actor_offline(&this.cfg.store, &principal);
-                for ex in &this.cfg.extra_stores {
-                    mark_actor_offline(ex, &principal);
+                let retire_ephemeral = !is_page_out
+                    && actor_get(&this.cfg.store, bare)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|a| {
+                            is_ephemeral_actor(&a) && !super::watchdog::is_paged_out_actor(&a)
+                        });
+                if retire_ephemeral {
+                    let retire_caller = Caller::new(bare);
+                    let reason = stop_reason.as_deref().or(Some("exited"));
+                    let _ = mark_actor_retired_as(
+                        &this.cfg.store,
+                        Some(&retire_caller),
+                        bare,
+                        reason,
+                    );
+                    for ex in &this.cfg.extra_stores {
+                        let _ = mark_actor_retired_as(ex, Some(&retire_caller), bare, reason);
+                    }
+                } else {
+                    mark_actor_offline(&this.cfg.store, &principal);
+                    for ex in &this.cfg.extra_stores {
+                        mark_actor_offline(ex, &principal);
+                    }
                 }
             }
             AfterExitReport { active_work, suppress_wake: false }

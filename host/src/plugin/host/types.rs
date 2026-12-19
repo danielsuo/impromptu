@@ -96,6 +96,10 @@ pub trait EmitSink: Send + Sync {
 pub struct PluginHostConfig {
     pub agent_id: String,
     pub cfg_path: Option<PathBuf>,
+    /// Optional user `config.toml` overlaid onto `cfg_path` during reconciliation when `cfg_path`
+    /// points to a bundle-default config (e.g. `state_dir()/imp.default.toml`) or base file,
+    /// preserving bundle defaults (`grant_manifest = true`) while reflecting live user edits.
+    pub user_cfg_path: Option<PathBuf>,
     pub lock_path: Option<PathBuf>,
     pub extra_env: BTreeMap<String, String>,
     pub plugin_configs: BTreeMap<String, serde_json::Value>,
@@ -114,6 +118,7 @@ impl Default for PluginHostConfig {
         Self {
             agent_id: "plugin-host".into(),
             cfg_path: None,
+            user_cfg_path: None,
             lock_path: None,
             extra_env: BTreeMap::new(),
             plugin_configs: BTreeMap::new(),

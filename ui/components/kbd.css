@@ -1,0 +1,53 @@
+/* <imp-kbd> — Tactile monospace keycap sequence keeping LTR chord direction inside RTL surfaces (ui/SPEC.md §7.3 #28). */
+@layer components {
+  @scope (imp-kbd) {
+    :scope {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      direction: ltr;
+      unicode-bidi: isolate;
+      vertical-align: middle;
+    }
+
+    :scope[hidden],
+    :scope[data-empty] {
+      display: none;
+    }
+
+    .imp-kbd-cap {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-inline-size: 1.375rem;
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-1);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-xs);
+      background-color: var(--imp-surface-3);
+      box-shadow: var(--imp-shadow-1);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-mono);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-heading);
+      font-variant-numeric: tabular-nums lining-nums;
+      white-space: nowrap;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .imp-kbd-cap {
+        transition: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      .imp-kbd-cap {
+        border-color: CanvasText;
+        background-color: Canvas;
+        color: CanvasText;
+        box-shadow: none;
+      }
+    }
+  }
+}

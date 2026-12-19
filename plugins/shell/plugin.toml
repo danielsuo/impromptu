@@ -16,6 +16,17 @@ kind = "capability"
 default_enabled = true
 tools = ["run_shell_command", "shell_dry_run"]
 
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-title" = "Shell"
+"x-description" = "Shell command execution timeout, startup file, and background process controls."
+
+[groups.config_schema.properties]
+timeout_secs = { type = ["integer", "null"], minimum = 1, maximum = 86400, title = "Default timeout (s)", description = "Default shell command timeout in seconds.", "x-reload" = "hot", "x-env" = ["IMP_SHELL_TIMEOUT_SECS"] }
+bashrc = { type = ["string", "null"], minLength = 1, title = "Bash startup file", description = "Optional bash initialization script sourced before commands.", "x-reload" = "hot", "x-door" = "one-way" }
+allow_bg = { type = ["boolean", "null"], title = "Allow background commands", description = "Permit configured background shell sources to run.", "x-reload" = "hot" }
+
 [[groups]]
 name = "safe_shell"
 scope = "agent"
@@ -24,6 +35,21 @@ default_enabled = true
 requires = ["shell"]
 on = ["tool.call"]
 emits = []
+
+[groups.config_schema]
+type = "object"
+additionalProperties = true
+"x-title" = "Safe Shell"
+"x-description" = "Workspace jail, ancestor process kill-guard, credential protection, and command prefix rules."
+
+[groups.config_schema.properties]
+root_dir = { type = ["string", "null"], minLength = 1, title = "Workspace root", description = "Workspace root directory for credential and jail checks.", "x-reload" = "hot" }
+spill_dir = { type = ["string", "null"], minLength = 1, title = "Spill directory", description = "Optional trusted spillover directory exempted from workspace jail reads.", "x-reload" = "hot", "x-advanced" = true }
+workspace_jail = { type = "boolean", default = false, title = "Workspace jail", description = "Block commands referencing paths outside root_dir.", "x-reload" = "hot", "x-door" = "one-way" }
+kill_guard = { type = "boolean", default = true, title = "Process kill guard", description = "Block self, ancestor, and broadcast kill/pkill/killall commands.", "x-reload" = "hot", "x-door" = "one-way" }
+deny_credentials = { type = "boolean", default = true, title = "Deny credential files", description = "Block shell commands reading .env, .ssh, and cloud credential files.", "x-reload" = "hot", "x-door" = "one-way" }
+allow_prefixes = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed command prefixes", description = "When non-empty, every shell segment must match an allowed prefix.", "x-reload" = "hot", "x-door" = "one-way" }
+deny_prefixes = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Denied command prefixes", description = "Shell command prefixes unconditionally blocked before execution.", "x-reload" = "hot", "x-door" = "one-way" }
 
 [[groups]]
 name = "loop_breaker"

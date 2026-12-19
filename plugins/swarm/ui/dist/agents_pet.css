@@ -1,0 +1,276 @@
+/* swarm.agents_pet — Passive top-right icon-only 4-mood 20x20 stroke-SVG cat companion (WORKBENCH.md §5.5). */
+@layer widgets {
+  @keyframes swarm-cat-bob { 50% { transform: translateY(-1px); } }
+  @keyframes swarm-cat-tail { 50% { transform: rotate(6deg); } }
+  @keyframes swarm-cat-blink { 94% { transform: scaleY(1); } 97% { transform: scaleY(0.15); } }
+  @keyframes swarm-cat-alert { 40% { transform: translateY(-1.5px); } }
+  @keyframes swarm-cat-warn { 45% { transform: scale(1.06); } }
+  @keyframes swarm-cat-pat-wiggle { 30% { transform: rotate(-6deg); } 65% { transform: rotate(6deg); } }
+  @keyframes swarm-cat-spark {
+    0% { opacity: 0; transform: translateY(1px); }
+    35% { opacity: 1; transform: translateY(-1px); }
+    100% { opacity: 0; transform: translateY(-2px); }
+  }
+
+  @scope (.swarm-agents-pet) to (imp-popover) {
+    :scope {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+    }
+
+    .swarm-agents-pet-btn:hover {
+      color: var(--imp-fg);
+    }
+  }
+
+  /* Shared button + mood/pose/CVD-glyph styling for 20x20 topbar icon and 28x28 popover companion. */
+  @scope (.swarm-agents-pet-btn, .swarm-pet-pop-sprite) {
+    :scope {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      inline-size: var(--imp-space-8);
+      block-size: var(--imp-space-8);
+      padding: 0;
+      border: 0;
+      border-radius: var(--imp-radius-md);
+      background: none;
+      color: var(--imp-fg-muted);
+      cursor: pointer;
+      flex: 0 0 auto;
+    }
+
+    :scope:hover {
+      background: var(--imp-state-hover);
+    }
+
+    :scope:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    @media (pointer: coarse) {
+      :scope {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+    :scope[data-mood='sleeping'] {
+      color: var(--imp-fg-subtle);
+    }
+
+    :scope[data-mood='idle'] {
+      color: var(--imp-fg-muted);
+    }
+
+    :scope[data-mood='working'] {
+      color: var(--imp-ok);
+    }
+
+    :scope[data-mood='attention'][data-tone='warn'] {
+      color: var(--imp-warn);
+    }
+
+    :scope[data-mood='attention'][data-tone='danger'] {
+      color: var(--imp-danger);
+    }
+
+    .swarm-cat-stage {
+      display: inline-grid;
+      inline-size: 1.25rem;
+      block-size: 1.25rem;
+      pointer-events: none;
+      contain: layout style;
+    }
+
+    .swarm-cat-stage-lg {
+      inline-size: 1.75rem;
+      block-size: 1.75rem;
+    }
+
+    .swarm-cat-bob,
+    .swarm-cat-svg,
+    .swarm-cat-layer {
+      grid-area: 1 / 1;
+      display: block;
+      inline-size: 100%;
+      block-size: 100%;
+    }
+
+    .swarm-cat-bob {
+      display: grid;
+      transform-origin: 50% 55%;
+    }
+
+    .swarm-cat-head {
+      fill: var(--imp-surface-1);
+    }
+
+    .swarm-cat-pose,
+    .swarm-cat-cue,
+    .swarm-cat-eyes-layer {
+      display: none;
+    }
+
+    .swarm-cat-spark-layer {
+      opacity: 0;
+    }
+
+    :scope[data-mood='idle'] .swarm-cat-eyes-layer {
+      display: block;
+    }
+
+    :scope[data-mood='sleeping'] .swarm-cat-pose-sleeping,
+    :scope[data-mood='idle'] .swarm-cat-pose-idle,
+    :scope[data-mood='working'] .swarm-cat-pose-working,
+    :scope[data-mood='attention'] .swarm-cat-pose-attention {
+      display: inline;
+    }
+
+    :scope[data-glyph='dot'] .swarm-cat-cue-dot,
+    :scope[data-glyph='triangle'] .swarm-cat-cue-triangle {
+      display: inline;
+      stroke: var(--imp-surface-1);
+      stroke-width: 0.85;
+    }
+
+    :scope[data-glyph='dot'] .swarm-cat-cue-dot {
+      fill: var(--imp-danger);
+    }
+
+    :scope[data-glyph='triangle'] .swarm-cat-cue-triangle {
+      fill: var(--imp-warn);
+    }
+
+    :scope[data-mood='attention'] .swarm-cat-whiskers {
+      transform: translateY(-0.5px);
+    }
+
+    /* 120Hz GPU-compositor-only motion on outer HTML/SVG layers (:where keeps specificity below stop rules). */
+    :scope:where([data-quiet='false'][data-mood='working']) .swarm-cat-bob {
+      animation: swarm-cat-bob 1.8s var(--imp-ease-standard) infinite;
+    }
+    :scope:where([data-quiet='false'][data-mood='working']) .swarm-cat-tail-layer {
+      animation: swarm-cat-tail 1.8s var(--imp-ease-standard) infinite;
+      transform-origin: 75% 77.5%;
+    }
+    :scope:where([data-quiet='false'][data-mood='idle']) .swarm-cat-eyes-layer {
+      animation: swarm-cat-blink 6s var(--imp-ease-standard) infinite;
+      transform-origin: 50% 56.5%;
+    }
+    :scope:where([data-quiet='false'][data-mood='attention'][data-tone='danger']) .swarm-cat-bob {
+      animation: swarm-cat-alert 0.28s var(--imp-ease-standard) 2;
+    }
+    :scope:where([data-quiet='false'][data-mood='attention'][data-tone='warn']) .swarm-cat-bob {
+      animation: swarm-cat-warn 0.32s var(--imp-ease-standard);
+    }
+    :scope:where([data-quiet='false'][data-patted='true']) .swarm-cat-bob {
+      animation: swarm-cat-pat-wiggle 0.36s var(--imp-ease-standard);
+      transform-origin: 50% 60%;
+    }
+    :scope:where([data-quiet='false'][data-patted='true']) .swarm-cat-spark-layer {
+      animation: swarm-cat-spark 0.4s var(--imp-ease-standard);
+    }
+
+    imp-popover:not(:popover-open) :scope :is(.swarm-cat-bob, .swarm-cat-layer),
+    :scope[data-quiet='true'] :is(.swarm-cat-bob, .swarm-cat-layer),
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope :is(.swarm-cat-bob, .swarm-cat-layer) {
+      animation: none;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope :is(.swarm-cat-bob, .swarm-cat-layer) {
+        animation: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        color: ButtonText;
+      }
+
+      .swarm-cat-head {
+        fill: Canvas;
+      }
+
+      :scope[data-glyph='dot'] .swarm-cat-cue-dot,
+      :scope[data-glyph='triangle'] .swarm-cat-cue-triangle {
+        fill: Highlight;
+        stroke: Canvas;
+      }
+    }
+  }
+
+  @scope (.swarm-pet-pop) {
+    :scope {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-2);
+      inline-size: min(17.5rem, 86vw);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+    }
+
+    .swarm-pet-pop-head {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+    }
+
+    .swarm-pet-pop-headline,
+    .swarm-pet-pop-id,
+    .swarm-pet-pop-detail {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .swarm-pet-pop-headline {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-semibold);
+      color: var(--imp-fg);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+
+    .swarm-pet-pop-list[hidden] {
+      display: none;
+    }
+
+    .swarm-pet-pop-list imp-badge[data-slot='leading'] {
+      flex: 0 0 auto;
+      min-inline-size: calc(var(--imp-space-16) + var(--imp-space-2));
+      justify-content: flex-start;
+    }
+
+    .swarm-pet-pop-row-main {
+      display: flex;
+      flex-direction: column;
+      min-inline-size: 0;
+      overflow: hidden;
+    }
+
+    .swarm-pet-pop-id {
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      color: var(--imp-fg);
+    }
+
+    .swarm-pet-pop-detail {
+      font-size: var(--imp-fs-2xs);
+      color: var(--imp-fg-muted);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+
+    .swarm-pet-pop-foot {
+      display: flex;
+      justify-content: flex-end;
+      border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+      padding-block-start: var(--imp-space-1);
+    }
+  }
+}

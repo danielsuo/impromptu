@@ -27,6 +27,20 @@ internal hosts, paths, or proprietary references.
 :                                      : Reliability Ratchet) mapped to        :
 :                                      : prioritized Impromptu action items +  :
 :                                      : 5 hard scoreboard metrics.            :
+| [`UI.md`](UI.md)                     | Inverted 4-folder linear              |
+:                                      : `ui/{theme,core,components,widgets}`  :
+:                                      : DAG (zero vendoring, headless `core/` :
+:                                      : behaviors, retiring `sdk/`), unified  :
+:                                      : `core/mount` JSON-to-`<imp-*>` tree   :
+:                                      : (`ui/layouts/*.json`, shelving        :
+:                                      : `.tmux` UI layouts & retiring         :
+:                                      : `view_spec.ts`), 100% flat `<imp-*>`  :
+:                                      : components (`<imp-frame>`,            :
+:                                      : `<imp-scroll>`, zero-dep              :
+:                                      : `<imp-plot>`), universal WebMCP +     :
+:                                      : `imp ui state|tools|call` surface,    :
+:                                      : 3-rule styling law, and the full      :
+:                                      : 122-item component superset ledger.   :
 | [`WIDGETS.md`](WIDGETS.md)           | Product Bar, Impromptu Widgets        |
 :                                      : architecture & UX takeaways           :
 :                                      : (`ViewSpec` micro-atoms,              :

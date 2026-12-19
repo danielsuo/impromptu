@@ -1,0 +1,168 @@
+/* V0 Component #11: <imp-checkbox> — zero-shift Light-DOM native checkbox + vector check/dash (ui/SPEC.md §§2.5, 7.3 #11). */
+@layer components {
+  @scope (imp-checkbox) {
+    :scope {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      vertical-align: middle;
+      box-sizing: border-box;
+      min-block-size: var(--imp-control-xs);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-base);
+      font-weight: var(--imp-fw-regular);
+      line-height: var(--imp-lh-row);
+      cursor: pointer;
+      user-select: none;
+      touch-action: manipulation;
+    }
+
+    /* Native <input type="checkbox"> stays accessible & interactive, overlaid onto the indicator box */
+    [data-part='control'] {
+      position: absolute;
+      inset-block-start: var(--imp-space-0);
+      inset-inline-start: var(--imp-space-0);
+      inline-size: var(--imp-icon-lg);
+      block-size: 100%;
+      min-inline-size: var(--imp-icon-lg);
+      min-block-size: var(--imp-icon-lg);
+      margin-block: var(--imp-space-0);
+      margin-inline: var(--imp-space-0);
+      opacity: 0;
+      cursor: inherit;
+    }
+
+    [data-part='box'] {
+      --_cb-bg: var(--imp-surface-2);
+      --_cb-bd: var(--imp-border-strong);
+      --_cb-fg: var(--imp-accent-fg);
+
+      display: inline-grid;
+      place-items: center;
+      flex: 0 0 auto;
+      box-sizing: border-box;
+      inline-size: var(--imp-icon-lg);
+      block-size: var(--imp-icon-lg);
+      border-style: solid;
+      border-width: var(--imp-border-width);
+      border-color: var(--_cb-bd);
+      border-radius: var(--imp-radius-xs);
+      background-color: var(--_cb-bg);
+      color: var(--_cb-fg);
+      contain: layout style;
+      pointer-events: none;
+      transition-property: transform, opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-spring);
+    }
+
+    [data-part='box'] svg[data-imp-icon] {
+      inline-size: var(--imp-icon-sm);
+      block-size: var(--imp-icon-sm);
+      opacity: 0;
+      transform: scale(0.72);
+      transform-origin: center;
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-spring);
+    }
+
+    /* Keep active glyph visible while outer <svg> compositor-fades/scales out (0 SVG <path> repaint, 0 empty fade). */
+    [data-glyph='check'] { opacity: 1; }
+    [data-glyph='dash'] { opacity: 0; }
+
+    :scope:where([checked], [indeterminate]) [data-part='box'] {
+      --_cb-bg: var(--imp-accent);
+      --_cb-bd: var(--imp-accent);
+    }
+
+    :scope:where([checked], [indeterminate]) [data-part='box'] svg[data-imp-icon] {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    :scope:is([indeterminate], [data-last-glyph='dash']:not([checked])) [data-glyph='check'] { opacity: 0; }
+    :scope:is([indeterminate], [data-last-glyph='dash']:not([checked])) [data-glyph='dash'] { opacity: 1; }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope:not([disabled]):hover [data-part='box'] {
+        --_cb-bg: light-dark(
+          color-mix(in oklab, var(--imp-fg) 5%, var(--imp-surface-2)),
+          color-mix(in oklab, var(--imp-fg) 8%, var(--imp-surface-2))
+        );
+      }
+      :scope:not([disabled]):where([checked], [indeterminate]):hover [data-part='box'] {
+        --_cb-bg: var(--imp-accent-hover);
+        --_cb-bd: var(--imp-accent-hover);
+      }
+    }
+
+    :scope:not([disabled]):active [data-part='box'] {
+      transform: scale(var(--imp-scale-press));
+    }
+
+    :scope:has([data-part='control']:focus-visible) [data-part='box'] {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    :scope[invalid] [data-part='box'],
+    :scope:has([data-part='control'][aria-invalid='true']) [data-part='box'] {
+      --_cb-bd: var(--imp-danger);
+    }
+
+    :scope[invalid]:where([checked], [indeterminate]) [data-part='box'] {
+      --_cb-bg: var(--imp-danger);
+      --_cb-fg: var(--imp-danger-fg);
+    }
+
+    :scope[disabled] {
+      opacity: 0.46;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    @media (any-pointer: coarse) {
+      :scope {
+        min-block-size: var(--imp-touch-min);
+        min-inline-size: var(--imp-touch-min);
+      }
+      [data-part='control'] {
+        inline-size: var(--imp-touch-min);
+        block-size: var(--imp-touch-min);
+        inset-block-start: 50%;
+        inset-inline-start: calc((var(--_cb-box) - var(--imp-touch-min)) / 2);
+        transform: translateY(-50%);
+      }
+    }
+
+    @media (forced-colors: active) {
+      [data-part='box'] {
+        forced-color-adjust: none;
+        background-color: Field;
+        border-color: ButtonBorder;
+        color: HighlightText;
+      }
+      :scope:where([checked], [indeterminate]) [data-part='box'] {
+        background-color: Highlight;
+        border-color: Highlight;
+        color: HighlightText;
+      }
+      :scope:has([data-part='control']:focus-visible) [data-part='box'] {
+        outline: 2px solid Highlight !important;
+        outline-offset: 2px;
+      }
+      :scope[disabled] {
+        opacity: 1;
+        color: GrayText;
+      }
+      :scope[disabled] [data-part='box'] {
+        background-color: Field;
+        border-color: GrayText;
+        color: GrayText;
+      }
+    }
+  }
+}

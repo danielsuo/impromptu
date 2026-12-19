@@ -16,9 +16,10 @@ input handling, and `ToolPolicy` enforcement layered cleanly above
     `ContextPolicyExt`, and `Resources` (`impromptu_core::Extensions` alias in
     `src/resources.rs`).
 -   `src/config/`: layered TOML/JSON5 config parsing, duration/path/redaction
-    helpers (`resolve.rs`, `redact.rs`), `[store]` backend resolution, asset
-    discovery (`assets.rs`), and debounced stat-cached `ConfigWatch<T>`
-    (`watch.rs`).
+    helpers (`resolve.rs`, `redact.rs`), rolled-up `SettingsCatalog` + 6-layer
+    provenance (`settings.rs`), comment-preserving sparse `toml_edit` user
+    config patching (`patch.rs`), `[store]` backend resolution, asset discovery
+    (`assets.rs`), and debounced stat-cached `ConfigWatch<T>` (`watch.rs`).
 -   `src/rpc/`: JSON-RPC 2.0 / MCP typed protocol, schema validation, and
     full-duplex `RpcPeer` / `RpcRegistry` (`transport/`).
 -   `src/process/`: `process_wrap`-backed PGID child supervision, parent-death

@@ -359,14 +359,47 @@ pub(super) fn load_single_manifest(
 pub(crate) fn load_policies_from_config(
     cfg_path: Option<&Path>,
 ) -> Result<BTreeMap<String, PluginPolicyConfig>, String> {
-    let Some(cfg) = resolve_config_path(cfg_path).filter(|p| p.exists()) else {
-        return Ok(BTreeMap::new());
-    };
-    let root_val = crate::config::load_config_json(&cfg)?;
-    if let Some(root_obj) = root_val.as_object() {
-        crate::config::reject_legacy_plugin_config_keys(root_obj, Some(&cfg))?;
+    load_policies_from_config_with_overlay(cfg_path, None)
+}
+
+pub(crate) fn load_policies_from_config_with_overlay(
+    cfg_path: Option<&Path>,
+    overlay_cfg_path: Option<&Path>,
+) -> Result<BTreeMap<String, PluginPolicyConfig>, String> {
+    let base_cfg = resolve_config_path(cfg_path).filter(|p| p.exists());
+    let overlay_cfg = overlay_cfg_path
+        .filter(|p| p.exists() && base_cfg.as_deref() != Some(*p));
+    if overlay_cfg.is_none() {
+        let Some(cfg) = base_cfg else {
+            return Ok(BTreeMap::new());
+        };
+        let root_val = crate::config::load_config_json(&cfg)?;
+        if let Some(root_obj) = root_val.as_object() {
+            crate::config::reject_legacy_plugin_config_keys(root_obj, Some(&cfg))?;
+        }
+        let section: PluginsConfig = try_load_config_section(&cfg, "plugins")?;
+        return section.parse_policies();
     }
-    let section: PluginsConfig = try_load_config_section(&cfg, "plugins")?;
+    let mut merged = serde_json::Value::Object(serde_json::Map::new());
+    if let Some(ref cfg) = base_cfg {
+        let v = crate::config::load_config_json(cfg)?;
+        if let Some(obj) = v.as_object() {
+            crate::config::reject_legacy_plugin_config_keys(obj, Some(cfg))?;
+        }
+        crate::plugin::exec::merge_config_overlay(&mut merged, v);
+    }
+    if let Some(ov) = overlay_cfg {
+        let v = crate::config::load_config_json(ov)?;
+        if let Some(obj) = v.as_object() {
+            crate::config::reject_legacy_plugin_config_keys(obj, Some(ov))?;
+        }
+        crate::plugin::exec::merge_config_overlay(&mut merged, v);
+    }
+    let section: PluginsConfig = match merged.as_object().and_then(|o| o.get("plugins")) {
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| format!("invalid [plugins] config section: {e}"))?,
+        None => PluginsConfig::default(),
+    };
     section.parse_policies()
 }
 
@@ -398,6 +431,18 @@ pub fn validate_and_load_plugin_path(
 
 pub fn load_spec_from_path(path: &Path, cfg_path: Option<&Path>) -> Result<PluginSpec, String> {
     load_spec_from_path_with_default_grant(path, cfg_path, false)
+}
+
+pub(crate) fn load_spec_from_path_with_overlay(
+    path: &Path,
+    cfg_path: Option<&Path>,
+    overlay_cfg_path: Option<&Path>,
+    default_grant_manifest: bool,
+) -> Result<PluginSpec, String> {
+    let policies = load_policies_from_config_with_overlay(cfg_path, overlay_cfg_path)?;
+    let (spec, _) =
+        parse_plugin_manifest_entry_with_default_grant(path, &policies, default_grant_manifest)?;
+    Ok(spec)
 }
 
 pub fn load_spec_from_path_with_default_grant(

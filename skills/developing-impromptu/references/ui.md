@@ -1,51 +1,57 @@
 # UI Server, `plugin_graph` Contracts, Lightbulb UI & CDP Reference
 
-Progressive-disclosure reference for `ui/src/`, `ui/core/`, `ui/widgets/*`,
-frozen `ui/tmux/`, plugin dependency-web and contract checks, entity
-`core::Plugin` group toggles, Lightbulb `idea` triage, and frontend build/CDP
-verification.
+Progressive-disclosure reference for `ui/src/`, `ui/theme/`, `ui/core/`,
+`ui/components/`, `plugins/*/ui/`, plugin dependency-web and contract checks,
+entity `core::Plugin` group toggles, Lightbulb `idea` triage, and frontend
+build/CDP verification.
 Pair with [`../../developing-impromptu-ui/SKILL.md`](../../developing-impromptu-ui/SKILL.md)
 and [`../../developing-impromptu-ui/references/feature-map.md`](../../developing-impromptu-ui/references/feature-map.md)
-for the 5-module `@imp/*` SDK, component catalog, tokens, layouts, presets, and
-`ui/skills/`. Code is the source of truth; every section is tagged
-**`[Live at HEAD]`**, **`[In-Flight]`**, or **`[Queued Target]`** and must be
-updated in the same change when contracts move.
+for the 3-folder `@imp/{theme,core,components}` ES2022 stack, component catalog,
+tokens, `plugins/*/ui/`, and `ui/skills/`. Code is the source of truth; every
+section is tagged **`[Live at HEAD]`**, **`[In-Flight]`**, or **`[Queued Target]`**
+and must be updated in the same change when contracts move.
 
 --------------------------------------------------------------------------------
 
-## 1. UI Stack Boundaries (`ui/tmux/`, `ui/src/`, `ui/core/`, `ui/widgets/*`) `[Live at HEAD]`
+## 1. UI Stack Boundaries (`ui/src/`, `ui/theme/`, `ui/core/`, `ui/components/`, `plugins/*/ui/`) `[Live at HEAD]`
 
--   **Frozen layout kernel (`ui/tmux/`, `impromptu_tmux`)**: Protected root
-    (`ui/tmux/src/ <= 1,500` LOC, `ui/tmux/assets/index.html <= 450` lines) with
-    zero workspace, Store, SQLite, or PTY dependencies and private
-    `TmuxEngine.state` mutated strictly through `TmuxCmd` verbs.
 -   **Rust HTTP + SSE host (`ui/src/`, `impromptu_ui`)**: Loopback-first `axum`
     server with zero `rusqlite` dependency and zero `ui -> impromptu` coupling:
-    -   Core routing & streaming: `ui/src/{server,api,sse,rpc,auth,config,services,multistore,tmux_ui}.rs`.
-    -   Domain & ops endpoints: `ui/src/{api_ops,api_config,api_inspect,api_friction,api_feed,api_threads,api_inbox,api_tags,api_artifacts,api_blobs,api_feedback,api_observatory,api_onboarding,api_presence,api_skills,api_windows}.rs`
+    -   Core routing & streaming: `ui/src/{server,api,sse,rpc,auth,config,services,multistore}.rs`.
+    -   Domain & ops endpoints: `ui/src/{api_ops,api_config,api_inspect,api_friction,api_feed,api_threads,api_inbox,api_tags,api_artifacts,api_blobs,api_feedback,api_observatory,api_onboarding,api_presence,api_skills,api_ui_drive}.rs`
         (`ui/src/api_inspect.rs` invokes scratch simulation strictly through
         `Store::simulate_scratch*`).
-    -   Plugin registry, graph, widgets & runtime assets:
-        `ui/src/{plugins,plugin_graph,trace_rpc,ui_construct,standalone_assets,hot_reload,upgrade}.rs`.
--   **5-module `@imp/*` ES2022 SDK, runtime core & isolated 1P widgets
-    (`ui/sdk/`, `ui/components/`, `ui/core/`, `ui/widgets/*`,
-    `plugins/*/assets/`)**:
-    -   Runtime/shell substrate under `ui/core/` (`doors.ts`, `store_client.ts`,
-        `view_spec.ts`, `workspace/`, `selection_bus/`, `sse_mux/`) and 1P pane
-        widgets under `ui/widgets/` (`agents`, `aux`, `bar`, `branches`,
-        `channels`, `construction`, `feedback`, `friction`, `impromptu`,
-        `inbox`, `models`, `onboarding`, `palette`, `pet`, `plugin_graph`,
-        `projects`, `settings`) compose `@imp/{components,motion,store,doors}`
-        and `ui/assets/tokens.css` (`ui/sdk/widget_sdk.d.ts`).
-    -   Zero cross-widget imports between `ui/widgets/<a/>` and
-        `ui/widgets/<b/>`, zero `window.__IMP_*` globals in components/widgets,
+    -   Plugin registry, graph, frame & runtime assets:
+        `ui/src/{plugins,plugin_graph,frame,trace_rpc,ui_construct,standalone_assets,hot_reload,upgrade,asset_pack,api_settings,shortcuts}.rs`.
+-   **Built-in canonical Workbench plugin (`plugins/workbench/`, `Workbench`) `[Live at HEAD]`**:
+    Mounted as the sole canonical shell at `/` (with `/guardrails` redirecting to
+    `/?view=guardrails` and stale `?layout=mvp` bookmarks stripped via
+    `replaceState`) under strict per-request 128-bit nonced CSP, `@imp/*`
+    importmap, authenticated immutable `/plugin-assets/<plugin>/<sha16>/ui/*`
+    bundles, inline `#imp-mvp-plugins` + `GET /api/mvp/plugins` peer-plugin UI
+    discovery (`registerWorkbenchPlugin` / `workbenchPlugin`, zero cross-plugin
+    imports). Ships `plugins/workbench/ui/layouts/default.layout.json`, icon-only
+    eyes-top `workbench.topbar` (`quota`, `agents` status slots) and hands-bottom
+    `workbench.bottombar` (`←` Back, Chat, `workbench.omnibox`, `!` Feedback,
+    Settings; mobile `< 768px` `repeat(4, 1fr)` safe-area strip + VK hide),
+    context-targeted `workbench.omnibox` with per-target drafts & FIFO outbox,
+    silent secret-masked `workbench.feedback` with lazy `<imp-canvas-annotator>`,
+    rolled-up sparse `workbench.settings` over `GET/PATCH /api/settings` and
+    `GET /api/settings/raw`, and the strict two-shortcut default keymap
+    (`Mod+Shift+f`, `Mod+Shift+p`) with live `[ui.shortcuts].bindings` reload.
+-   **3-folder `@imp/*` ES2022 stack & isolated plugin UIs
+    (`ui/theme/`, `ui/core/`, `ui/components/`, `plugins/*/ui/`)**:
+    -   Strict DAG: `ui/theme/` (`@imp/theme`) -> `ui/core/` (`@imp/core`,
+        `ui/core/transports/*`, `ui/core/webmcp/*`) -> `ui/components/`
+        (`@imp/components`) -> `plugins/{workbench,models,swarm}/ui/`.
+    -   Zero cross-plugin imports between `plugins/<a/>/ui/` and
+        `plugins/<b/>/ui/`, zero `window.__IMP_*` globals in pure theme/components,
         zero `: any`, zero raw `#hex` outside token files, zero `!important`,
         and zero hand-authored `.js` (only `tsc`-generated `dist/*.js`).
-    -   **Graceful disablement (`ui/src/plugins.rs`, `ui/widgets/*`)**: When
-        any optional plugin, `[[groups]]` entry, or widget is disabled or
+    -   **Graceful disablement (`ui/src/plugins.rs`, `plugins/*/ui/`)**: When
+        any optional plugin, `[[groups]]` entry, or view is disabled or
         omitted, hide its controls/tabs/palette commands or render a clean empty
-        state with zero `404`/`500` console errors or broken
-        `ui/layouts/*.tmux` panes.
+        state with zero `404`/`500` console errors.
 
 --------------------------------------------------------------------------------
 
@@ -67,11 +73,9 @@ updated in the same change when contracts move.
     `POST /api/plugins/{name}/toggle`, `POST /api/plugins/{name}/restart`,
     `DELETE /api/plugins/{name}`, and sandboxed plugin widget routes under
     `/api/plugins/widgets/{plugin}/{kind}/{tables,store,action}`.
--   **Frontend surfaces**: `ui/widgets/plugin_graph/{index,inspector,layout,styles,types}.ts`
-    renders the interactive SVG dependency graph, neighbor highlighting, and
-    detail/impact inspector; `ui/widgets/settings/{plugins_tab,graph_tab,inspector_tab,inspector_scratch}.ts`
-    embeds plugin management, graph inspection, and scratch dry-runs inside
-    Settings.
+-   **Frontend surfaces**: `plugins/swarm/ui/graph.ts` renders the
+    interactive SVG dependency graph, and `plugins/workbench/ui/settings.ts`
+    renders rolled-up core and plugin configuration over `GET/PATCH /api/settings`.
 
 ### Unified `ContractGraph` & Atomic/Cascade `Plugin` Group Toggles `[In-Flight]`
 
@@ -123,11 +127,11 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
         the group's `config_schema`
         (`impromptu_host::rpc::validate_json_schema`) under authenticated
         `human:*` authorization and hot-reloads in place.
--   **Graph & inspector UI (`ui/widgets/plugin_graph/`,
-    `ui/widgets/settings/`)**: Adds `All | Agent | Store` scope tabs,
-    `All | Capabilities | Policies | Issues` filters, expandable
+-   **Graph & inspector UI (`plugins/swarm/ui/graph.ts`,
+    `plugins/workbench/ui/settings.ts`)**: Renders `All | Agent | Store` scope
+    tabs, `All | Capabilities | Policies | Issues` filters, expandable
     `plugin -> func` group nodes, typed `event` / `state_key` / `requires` /
-    `relay` edges with warning/error badges, `@imp/doors` confirmation for `409`
+    `relay` edges with warning/error badges, `@imp/core` confirmation for `409`
     cascade disables, and a `config_schema`-driven parameter editor.
 
 --------------------------------------------------------------------------------
@@ -148,14 +152,11 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
     -   `POST /api/friction/crystallize` promotes an `idea` `Node` to a
         `decision` `Node` (`status:promoted` + `promoted_to` `Edge`), freeing
         its open `AttentionCap` slot.
--   **Lightbulb & Actor panes (`ui/widgets/friction/`, `ui/widgets/agents/`,
-    `ui/widgets/channels/`, `ui/widgets/inbox/`)**:
-    `ui/widgets/friction/{index,friction_pane,styles,types}.ts` renders the
-    store-scoped idea triage surface (dismiss, reopen, promote/crystallize)
-    using `@imp/components` and `@imp/motion`; actor/conversation views project
-    symmetric `human:*` and `agent:*` Actor `Node`s and gate destructive or
-    policy actions through `@imp/doors` (`TwoWay` undo, `OneWay` `ConfirmGate`,
-    `clampTaintedManifest`).
+-   **Lightbulb & Actor panes (`plugins/swarm/ui/`, `plugins/workbench/ui/`)**:
+    Renders store-scoped idea/triage, actor/conversation (`human:*` and
+    `agent:*` Actor `Node`s), and omnibox/feedback surfaces using `@imp/core`
+    and `@imp/components`, gating destructive or policy actions through
+    `confirmGate` and `clampTaintedManifest`.
 
 --------------------------------------------------------------------------------
 
@@ -175,19 +176,19 @@ every Agent-scope and Store-scope `core::Plugin` group and `core::Func`:
 
 1.  **Compile TypeScript & sync inventories**:
     ```bash
-    ./ui/scripts/build_frontend.sh          # compile ui/ & plugins/*/assets/ .ts -> dist/*.js
+    ./ui/scripts/build_frontend.sh          # compile ui/ & plugins/*/ui/ .ts -> dist/*.js
     ./ui/scripts/build_frontend.sh --check  # verify dist/*.js matches sources (zero drift)
-    ./verifiers/doctor.sh --strict       # #10a-#10h UI/CSP/token/CDP + #11h-#11i skill sync
+    ./verifiers/doctor.sh --strict          # #10a-#10h UI/CSP/token/CDP + #11h-#11i skill sync
     ```
-    Keep `ui/sdk/widget_sdk.d.ts`, `ui/skills/` (`ui/src/api_skills.rs`), and
+    Keep `ui/src/widget_sandbox.d.ts`, `ui/skills/` (`ui/src/api_skills.rs`), and
     `skills/developing-impromptu-ui/references/feature-map.md` in lockstep with
-    any added/removed component, layout, preset, widget kind, or feature slice.
+    any added/removed component, plugin UI module, or feature slice.
 2.  **Run fail-closed headless Chrome CDP tests**:
     ```bash
     ./verifiers/test.sh --ui             # feature-scoped CDP suites (IMP_REQUIRE_CDP=1)
-    ./verifiers/test.sh --full-ui        # full_ui_cdp_sweep_test + all impromptu_ui CDP targets
+    ./verifiers/test.sh --full-ui        # ui_cdp_{core,feedback,layout}_test + all impromptu_ui CDP targets
     ```
     Never mock or skip CDP assertions; for UI and plugin/group toggle changes,
     verify both enabled and disabled paths, desktop and narrow mobile viewports,
     and `light` and `dark` themes (`ui/tests/plugin_disable_modularity_test.rs`,
-    `ui/tests/full_ui_cdp_sweep_test.rs`).
+    `ui/tests/ui_cdp_core_test.rs`).

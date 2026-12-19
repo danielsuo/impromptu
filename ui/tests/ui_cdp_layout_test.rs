@@ -6,8 +6,4 @@ pub(crate) use store_common::common;
 
 mod boot_sequence_test;
 mod channels_layout_test;
-mod channels_live_test;
-mod channels_mobile_test;
 mod feed_scroll_test;
-mod mobile_topbar_forehead_test;
-mod select_styles_test;

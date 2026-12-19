@@ -60,24 +60,24 @@ if "${DOCTOR_SH}" --root "${FIX}" --strict >/dev/null 2>&1; then
 fi
 rm -f "${FIX}/ui/tests/fake_ws_skip_test.rs"
 
-# 4. Negative: new ui/widgets/<slice>/ without mapped CDP test fails closed.
-echo "[4/5] Negative: unmapped ui/widgets/<slice>/ fails doctor.sh --strict"
-mkdir -p "${FIX}/ui/widgets/untested_slice"
-touch "${FIX}/ui/widgets/untested_slice/index.ts"
+# 4. Negative: new ui/core/<slice>/ without mapped CDP test fails closed.
+echo "[4/5] Negative: unmapped ui/core/<slice>/ fails doctor.sh --strict"
+mkdir -p "${FIX}/ui/core/untested_slice"
+touch "${FIX}/ui/core/untested_slice/index.ts"
 if "${DOCTOR_SH}" --root "${FIX}" --strict >/dev/null 2>&1; then
-  echo "  ✗ doctor.sh --strict failed to catch unmapped ui/widgets/untested_slice/" >&2
+  echo "  ✗ doctor.sh --strict failed to catch unmapped ui/core/untested_slice/" >&2
   exit 1
 fi
-rm -rf "${FIX}/ui/widgets/untested_slice"
+rm -rf "${FIX}/ui/core/untested_slice"
 
-# 5. Negative: IMP_REQUIRE_CDP=1 with missing Chrome fails closed on full_ui_cdp_sweep_test.
+# 5. Negative: IMP_REQUIRE_CDP=1 with missing Chrome fails closed on ui_cdp_core_test.
 echo "[5/5] Negative: IMP_REQUIRE_CDP=1 + missing Chrome fails closed in cargo test"
 if (
   cd "${ROOT}" && \
   IMP_REQUIRE_CDP=1 IMP_CHROME_BIN=/nonexistent/google-chrome \
-  cargo test -q -p impromptu_ui --test full_ui_cdp_sweep_test >/dev/null 2>&1
+  cargo test -q -p impromptu_ui --test ui_cdp_core_test >/dev/null 2>&1
 ); then
-  echo "  ✗ full_ui_cdp_sweep_test silently passed with IMP_REQUIRE_CDP=1 and missing Chrome!" >&2
+  echo "  ✗ ui_cdp_core_test silently passed with IMP_REQUIRE_CDP=1 and missing Chrome!" >&2
   exit 1
 fi
 

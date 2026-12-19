@@ -1,0 +1,41 @@
+/* Built-in theme: warm-paper — Low-blue warm stone neutral (H=60..84, terracotta accent, 100% sRGB).
+   Pure variable-only assignments; zero element selectors; zero user-owned a11y keys. */
+@layer tokens {
+  html[data-theme='warm-paper'] {
+    --imp-bg: light-dark(oklch(0.936 0.013 78), oklch(0.150 0.010 65));
+    --imp-surface-1: light-dark(oklch(0.966 0.009 80), oklch(0.190 0.011 65));
+    --imp-surface-2: light-dark(oklch(0.996 0.004 84), oklch(0.230 0.012 65));
+    --imp-surface-3: light-dark(oklch(0.906 0.015 76), oklch(0.272 0.013 65));
+    --imp-surface-4: light-dark(oklch(0.876 0.018 75), oklch(0.315 0.015 65));
+    --imp-surface-overlay: light-dark(oklch(0.998 0.001 84), oklch(0.262 0.013 65));
+    --imp-scrim: light-dark(oklch(0.190 0.016 65 / 0.42), oklch(0.065 0.008 65 / 0.64));
+    --imp-fg: light-dark(oklch(0.210 0.018 60), oklch(0.938 0.012 78));
+    --imp-fg-muted: light-dark(oklch(0.410 0.018 62), oklch(0.842 0.013 75));
+    --imp-fg-subtle: light-dark(oklch(0.470 0.016 64), oklch(0.782 0.012 75));
+    --imp-border: light-dark(oklch(0.810 0.018 74), oklch(0.370 0.016 65));
+    --imp-border-strong: light-dark(oklch(0.540 0.018 68), oklch(0.718 0.014 65));
+    --imp-accent: light-dark(oklch(0.475 0.135 38), oklch(0.785 0.112 58));
+    --imp-accent-fg: light-dark(oklch(0.994 0.003 75), oklch(0.145 0.010 60));
+    --imp-accent-text: light-dark(oklch(0.445 0.128 38), oklch(0.805 0.102 60));
+    --imp-ok: light-dark(oklch(0.470 0.120 150), oklch(0.775 0.138 150));
+    --imp-warn: light-dark(oklch(0.490 0.102 68), oklch(0.808 0.128 80));
+    --imp-danger: light-dark(oklch(0.480 0.172 27), oklch(0.768 0.118 25));
+    --imp-info: light-dark(oklch(0.470 0.100 236), oklch(0.782 0.105 230));
+    --imp-measure: 66ch;
+    --imp-radius-sm: 6px;
+    --imp-radius-md: 8px;
+    --imp-radius-lg: 12px;
+  }
+
+  html[data-theme='warm-paper'][data-contrast='more'] {
+    --imp-accent: light-dark(oklch(0.355 0.102 38), oklch(0.855 0.082 62));
+    --imp-accent-text: light-dark(oklch(0.335 0.095 38), oklch(0.865 0.076 62));
+  }
+
+  @media (prefers-contrast: more) {
+    html[data-theme='warm-paper']:not([data-contrast='normal']) {
+      --imp-accent: light-dark(oklch(0.355 0.102 38), oklch(0.855 0.082 62));
+      --imp-accent-text: light-dark(oklch(0.335 0.095 38), oklch(0.865 0.076 62));
+    }
+  }
+}

@@ -19,12 +19,6 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ResolvedPluginWindow {
-    Script(String),
-    Json(String),
-}
-
 pub(crate) fn merge_roots(base: &[PathBuf], extra: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = base.to_vec();
     for r in extra {

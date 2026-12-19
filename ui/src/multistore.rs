@@ -1,6 +1,5 @@
 //! Multi-store mount registry, target `store_id` routing, and federated state aggregation.
 
-use crate::api_windows::collect_store_windows;
 use crate::server::{blocking, json_ok, parse_req_json, req_str, ActiveStore, ApiErr, AppState};
 use crate::{collect_ui_state_json, init_ui_store, plugins, AgentServices, ServerConfig};
 use axum::body::Bytes;
@@ -14,7 +13,9 @@ use impromptu_store::{
     validate_identifier, NodeQuery, RpcStoreOpener, Store, StoreOpener, StoreTarget,
     DEFAULT_STORE_ALIAS,
 };
-use impromptu_swarm::{actor_to_ui_json, agent_list, query_conversation, ConversationQuery};
+use impromptu_swarm::{
+    actor_to_ui_json, query_conversation, roster_agent_list, ConversationQuery,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -297,7 +298,7 @@ fn append_mounted_store_rows(
         AgentServices::ensure_store_tables(st)?;
     }
     let head_seq = st.head_seq()?;
-    for row in agent_list(st, None, None)? {
+    for row in roster_agent_list(st, cfg.stale_after_secs, now_ms)? {
         let (online, upd, id, val) = actor_to_ui_json(&row, cfg.stale_after_secs, now_ms);
         out.agent_entries.push((online, upd, id, tag_value_store_id(val, &m.store_id)));
     }
@@ -316,9 +317,6 @@ fn append_mounted_store_rows(
     push_tagged(&mut out.node_tags, &tsnap.node_tags, &m.store_id)?;
     let since = head_seq.saturating_sub(200);
     for ev in st.events_since(since, Some(200))? {
-        if crate::tmux_ui::is_tmux_state_event(&ev) {
-            continue;
-        }
         let v = serde_json::to_value(&ev).map_err(|e| e.to_string())?;
         out.events.push((ev.created_at, ev.seq, tag_value_store_id(v, &m.store_id)));
     }
@@ -390,7 +388,6 @@ fn collect_federated_state_with_catalog(
     for m in all_mounted {
         avail.insert(m.store_path.display().to_string());
     }
-    let windows = collect_store_windows(selected)?;
     let store_ids: Vec<&str> = selected.iter().map(|m| m.store_id.as_str()).collect();
     let mut disabled_set = BTreeSet::new();
     for m in selected {
@@ -424,7 +421,6 @@ fn collect_federated_state_with_catalog(
         "edges": edges,
         "events": events,
         "conversation": conversation,
-        "windows": windows,
         "ui_version": &cat.ui_version,
         "human_user": crate::resolve_human_user(cfg),
         "hot_reload": cfg.hot_reload,
@@ -625,27 +621,9 @@ fn start_or_join_state_rebuild(
                         now_epoch_ms(),
                         head_seq,
                         stamp.construction_mode,
-                        Some(&overlay.active.store_id),
                     )?;
                     let silent_skills = collected.catalog.skills_marker;
                     tag_snapshot_store_id(&mut collected.value, &overlay.active.store_id);
-                    let windows = match collected.store_windows {
-                        Some(w) => w,
-                        None => {
-                            let cur_m = overlay
-                                .all_mounted
-                                .iter()
-                                .find(|m| m.store_id == overlay.active.store_id)
-                                .cloned()
-                                .unwrap_or(MountedStore {
-                                    store_id: overlay.active.store_id.clone(),
-                                    store: overlay.active.store.clone(),
-                                    store_path: overlay.active.store_path.clone(),
-                                    is_primary: false,
-                                });
-                            collect_store_windows(&[cur_m])?
-                        }
-                    };
                     if let Some(obj) = collected.value.as_object_mut() {
                         overlay.apply_common(obj, &collected.catalog, stamp.construction_mode);
                         obj.insert("active_store_id".into(), json!(overlay.active.store_id));
@@ -656,7 +634,6 @@ fn start_or_join_state_rebuild(
                                 &overlay.active.store_id
                             )),
                         );
-                        obj.insert("windows".into(), json!(windows));
                     }
                     let bytes = Bytes::from(
                         serde_json::to_vec(&collected.value)
@@ -963,7 +940,7 @@ mod tests {
     }
 
     #[test]
-    fn federated_state_excludes_internal_tmux_state_node() {
+    fn federated_state_excludes_internal_state_node() {
         let store = impromptu_store::in_memory_store();
         let lead = Caller::new("lead");
         store
@@ -977,8 +954,17 @@ mod tests {
                 },
             )
             .unwrap();
-        let eng = impromptu_tmux::TmuxEngine::from_script(crate::tmux_ui::DEFAULT_LAYOUT_TMUX).unwrap();
-        crate::tmux_ui::save_tmux_state_to_store(&store, eng.state()).unwrap();
+        store
+            .node_put(
+                &impromptu_store::Caller::store(),
+                NodePutReq {
+                    id: Some("state:internal_kv".into()),
+                    tags: vec![crate::INTERNAL_STATE_NODE_TAG.into()],
+                    body: json!({ "k": 1 }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
 
         let mounted = MountedStore {
             store_id: "primary".into(),
@@ -995,7 +981,7 @@ mod tests {
         assert_eq!(
             node_ids,
             vec!["metric-0"],
-            "internal ui_tmux_state node must never leak into federated /api/state nodes"
+            "internal state node must never leak into federated /api/state nodes"
         );
     }
 

@@ -1,0 +1,146 @@
+{
+  "schemaVersion": 1,
+  "id": "default",
+  "title": "Workbench",
+  "source": "plugin",
+  "document": {
+    "schemaVersion": 1,
+    "id": "workbench.default",
+    "title": "Impromptu",
+    "params": {
+      "view":     { "default": "chat",   "url": true },
+      "thread":   { "default": "",       "url": true },
+      "tab":      { "default": "models", "url": true },
+      "window":   { "default": "24h",    "url": true },
+      "focus":    { "default": "",       "url": true },
+      "section":  { "default": "",       "url": true },
+      "status":   { "default": "all",    "url": true },
+      "q":        { "default": "",       "url": true },
+      "modified": { "default": "",       "url": true }
+    },
+    "root": {
+      "id": "shell",
+      "tag": "imp-shell",
+      "children": [
+        {
+          "id": "pane-topbar",
+          "tag": "imp-pane",
+          "slot": "topbar",
+          "props": {
+            "widget": "workbench.topbar",
+            "title": "Status",
+            "surface": 1,
+            "chrome": "none"
+          }
+        },
+        {
+          "id": "pane-rail",
+          "tag": "imp-pane",
+          "slot": "rail",
+          "props": {
+            "widget": "workbench.rail",
+            "title": "Navigation",
+            "surface": 1,
+            "chrome": "none"
+          }
+        },
+        {
+          "id": "views",
+          "tag": "imp-tabs",
+          "slot": "main",
+          "props": {
+            "variant": "workspace",
+            "tablist": "hidden",
+            "keepAlive": true,
+            "maxKeepAlive": 4,
+            "lazy": true
+          },
+          "bind": { "target": "param.view", "prop": "value", "event": "imp-change", "history": "push" },
+          "children": [
+            {
+              "id": "chat",
+              "tag": "imp-split",
+              "props": {
+                "title": "Chat",
+                "orientation": "horizontal",
+                "ratios": [0.64, 0.36],
+                "minSizesPx": [360, 300],
+                "collapsible": [false, true],
+                "persistKey": "workbench.chat.split",
+                "breakpoints": [
+                  { "belowPx": 1120, "mode": "drawer-trail", "primaryChildId": "pane-feed" },
+                  { "belowPx": 768,  "mode": "nav-stack",    "primaryChildId": "pane-feed" }
+                ]
+              },
+              "children": [
+                {
+                  "id": "pane-feed",
+                  "tag": "imp-pane",
+                  "props": {
+                    "widget": "swarm.feed",
+                    "title": "Chat",
+                    "surface": 2,
+                    "chrome": "quiet"
+                  }
+                },
+                {
+                  "id": "pane-thread",
+                  "tag": "imp-pane",
+                  "when": { "$ne": [{ "$ref": "param.thread" }, ""] },
+                  "props": {
+                    "widget": "swarm.thread",
+                    "title": "Thread",
+                    "surface": 1,
+                    "chrome": "quiet",
+                    "edgePeek": true
+                  }
+                }
+              ]
+            },
+            {
+              "id": "quota",
+              "tag": "imp-pane",
+              "props": {
+                "widget": "models.quota",
+                "title": "Quota",
+                "surface": 2,
+                "chrome": "quiet"
+              }
+            },
+            {
+              "id": "agents",
+              "tag": "imp-pane",
+              "props": {
+                "widget": "swarm.agents",
+                "title": "Agents",
+                "surface": 2,
+                "chrome": "quiet"
+              }
+            },
+            {
+              "id": "settings",
+              "tag": "imp-pane",
+              "props": {
+                "widget": "workbench.settings",
+                "title": "Settings",
+                "surface": 2,
+                "chrome": "quiet"
+              }
+            }
+          ]
+        },
+        {
+          "id": "pane-bottombar",
+          "tag": "imp-pane",
+          "slot": "bottombar",
+          "props": {
+            "widget": "workbench.bottombar",
+            "title": "Navigation and Omnibox",
+            "surface": 1,
+            "chrome": "none"
+          }
+        }
+      ]
+    }
+  }
+}

@@ -2,8 +2,8 @@
 //! and [`crate::rpc_backend::RpcStoreBackend`].
 
 use crate::backend::{
-    CommitError, CommitOp, CommitResult, Handle, Precondition, StoreEvent, StoreFileAction,
-    StoreFileResult, StoreRead, StoreReadResult,
+    CommitError, CommitOp, CommitResult, Handle, OpCompletion, OpReserveResult, OpStatusRecord,
+    Precondition, StoreEvent, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult,
 };
 use crate::orm::TableSpec;
 use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
@@ -25,6 +25,11 @@ pub const METHOD_STORE_OPEN_SIBLING: &str = "store/open_sibling";
 pub const METHOD_STORE_DROP_TABLE: &str = "store/drop_table";
 pub const METHOD_STORE_SIMULATE_SCRATCH: &str = "store/simulate_scratch";
 pub const METHOD_STORE_FILE_ACTION: &str = "store/file_action";
+pub const METHOD_STORE_RESERVE_OP: &str = "store/reserve_op";
+pub const METHOD_STORE_COMPLETE_OP: &str = "store/complete_op";
+pub const METHOD_STORE_FAIL_OP_UNKNOWN: &str = "store/fail_op_unknown";
+pub const METHOD_STORE_OP_STATUS: &str = "store/op_status";
+pub const METHOD_STORE_PRUNE_EVENTS: &str = "store/prune_events";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -121,7 +126,7 @@ pub struct StoreTryReadTableResult {
     pub result: Option<StoreReadResult>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct StoreCommitParams {
     pub store_id: String,
     #[serde(default)]
@@ -133,6 +138,10 @@ pub struct StoreCommitParams {
     pub delegated_tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub isolated_edge_kinds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_op_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -172,6 +181,64 @@ pub struct StoreFileActionParams {
     pub action: StoreFileAction,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreReserveOpParams {
+    pub store_id: String,
+    pub caller: String,
+    pub client_op_id: String,
+    pub boot_id: String,
+    pub request_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreCompleteOpParams {
+    pub store_id: String,
+    pub caller: String,
+    pub client_op_id: String,
+    pub boot_id: String,
+    pub completion: OpCompletion,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreFailOpUnknownParams {
+    pub store_id: String,
+    pub caller: String,
+    pub client_op_id: String,
+    pub boot_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StoreOpStatusParams {
+    pub store_id: String,
+    pub caller: String,
+    pub client_op_id: String,
+    #[serde(default)]
+    pub current_boot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_request_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct StoreOpStatusResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record: Option<OpStatusRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commit: Option<CommitResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StorePruneEventsParams {
+    pub store_id: String,
+    pub through_seq: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct StorePruneEventsResult {
+    pub deleted: u64,
+}
+
 pub fn commit_error_to_rpc(err: CommitError) -> RpcError {
     match err {
         CommitError::Validation(msg) => RpcError::new(RpcErrorCode::InvalidParams, msg),
@@ -179,6 +246,11 @@ pub fn commit_error_to_rpc(err: CommitError) -> RpcError {
             RpcErrorCode::PreconditionFailed,
             msg,
             json!({ "kind": "precondition_failed" }),
+        ),
+        CommitError::IdempotencyConflict(msg) => RpcError::with_data(
+            RpcErrorCode::PreconditionFailed,
+            msg,
+            json!({ "kind": "idempotency_conflict" }),
         ),
         CommitError::PermissionDenied(msg) => RpcError::with_data(
             RpcErrorCode::InvalidParams,
@@ -229,6 +301,7 @@ pub fn rpc_error_to_commit(err: RpcError) -> CommitError {
             return CommitError::DepthExceeded { depth, max };
         }
         Some("precondition_failed") => return CommitError::PreconditionFailed(err.message),
+        Some("idempotency_conflict") => return CommitError::IdempotencyConflict(err.message),
         _ => {}
     }
     if err.code == RpcErrorCode::PreconditionFailed.code() {
@@ -259,6 +332,15 @@ pub fn store_methods() -> Vec<MethodSpec> {
             METHOD_STORE_SIMULATE_SCRATCH,
         ),
         MethodSpec::rpc::<StoreFileActionParams, StoreFileResult>(METHOD_STORE_FILE_ACTION),
+        MethodSpec::rpc::<StoreReserveOpParams, OpReserveResult>(METHOD_STORE_RESERVE_OP),
+        MethodSpec::rpc::<StoreCompleteOpParams, OpStatusRecord>(METHOD_STORE_COMPLETE_OP),
+        MethodSpec::rpc::<StoreFailOpUnknownParams, StoreOpStatusResult>(
+            METHOD_STORE_FAIL_OP_UNKNOWN,
+        ),
+        MethodSpec::rpc::<StoreOpStatusParams, StoreOpStatusResult>(METHOD_STORE_OP_STATUS),
+        MethodSpec::rpc::<StorePruneEventsParams, StorePruneEventsResult>(
+            METHOD_STORE_PRUNE_EVENTS,
+        ),
         MethodSpec::stream::<StoreWatchParams, StoreEvent, StoreWatchEnded>(METHOD_STORE_WATCH),
     ]
 }
@@ -285,17 +367,20 @@ mod tests {
     #[test]
     fn store_method_specs_validate_and_roundtrip_commit_errors() {
         let specs = methods();
-        assert_eq!(specs.len(), 15);
+        assert_eq!(specs.len(), 20);
         for spec in &specs {
             spec.validate().unwrap_or_else(|e| panic!("invalid MethodSpec {}: {e}", spec.method));
         }
         assert!(specs.iter().any(|s| s.method == METHOD_STORE_SIMULATE_SCRATCH));
         assert!(specs.iter().any(|s| s.method == METHOD_STORE_FILE_ACTION));
+        assert!(specs.iter().any(|s| s.method == METHOD_STORE_RESERVE_OP));
+        assert!(specs.iter().any(|s| s.method == METHOD_STORE_OP_STATUS));
         assert!(specs.iter().any(|s| s.method == METHOD_TOOLS_LIST));
         assert!(specs.iter().any(|s| s.method == METHOD_TOOLS_CALL));
         for err in [
             CommitError::Validation("bad id".into()),
             CommitError::PreconditionFailed("version mismatch".into()),
+            CommitError::IdempotencyConflict("duplicate op with different payload".into()),
             CommitError::PermissionDenied("denied".into()),
             CommitError::Vetoed { func: "review_gate".into(), reason: "needs approval".into() },
             CommitError::DepthExceeded { depth: 16, max: 16 },

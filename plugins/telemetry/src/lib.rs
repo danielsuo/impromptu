@@ -58,7 +58,9 @@ pub use backfill::{
 };
 pub use query::{ModelMetaLookup, UsageGroupBy};
 pub use rollups::{
-    build_slot_and_endpoint_rollups, build_slot_and_endpoint_rollups_with_buckets, RollupBundle,
+    build_slot_and_endpoint_rollups, build_slot_and_endpoint_rollups_with_buckets,
+    project_quota_bucket_rollups, RollupBundle, COARSE_QUOTA_STALE_AFTER_MS,
+    DEFAULT_QUOTA_STALE_AFTER_MS,
 };
 pub use views::{
     agent_effective_model, agent_model_map, live_store_agent_working, summarize_store_usage,
@@ -147,8 +149,15 @@ impl Telemetry {
     pub fn record_event(&mut self, kind: &str, turn: u64, p: &Value) {
         if !matches!(
             kind,
-            EVENT_TURN_START | EVENT_STEP_DONE | EVENT_TOOL_DONE | EVENT_TURN_DONE
+            EVENT_TURN_START
+                | EVENT_STEP_DONE
+                | EVENT_TOOL_DONE
+                | EVENT_TURN_DONE
+                | "trace.quota_cooldown"
         ) {
+            return;
+        }
+        if kind == "trace.quota_cooldown" && p["errors_429_tracked"].as_bool() == Some(false) {
             return;
         }
         let mut usage = self.usage.lock().unwrap_or_else(|e| e.into_inner());
@@ -231,6 +240,29 @@ impl Telemetry {
             EVENT_TURN_DONE => (
                 EVENT_TURN_DONE,
                 json!({"status": p["status"], "steps": p["steps"]}),
+            ),
+            "trace.quota_cooldown" => (
+                "trace.quota_cooldown",
+                json!({
+                    "agent": agent_val,
+                    "model": model_val,
+                    "provider": provider_val,
+                    "bucket_key": p["bucket_key"],
+                    "regime": p["regime"],
+                    "pool_kind": p["pool_kind"],
+                    "status": p["status"],
+                    "error_kind": p["error_kind"],
+                    "cooldown_ms": p["cooldown_ms"],
+                    "until_ms": p["until_ms"],
+                    "reset_time_ms": p["reset_time_ms"],
+                    "errors_429_tracked": p["errors_429_tracked"],
+                    "errors_429": p["errors_429"],
+                    "slot_id": p["slot_id"],
+                    "guardrail_triggered": p["guardrail_triggered"],
+                    "pre_dispatch": p["pre_dispatch"],
+                    "parked": p["parked"],
+                    "next_model": p["next_model"],
+                }),
             ),
             k => (k, json!({})),
         };

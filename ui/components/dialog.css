@@ -1,0 +1,188 @@
+/* <imp-dialog> — Top-Layer modal <dialog> w/ spatial spring curve, 60/30/10 restraint & unclipped focus (ui/SPEC.md §§2.5, 7.3 #90). */
+@layer components {
+  @scope (imp-dialog) {
+    :scope {
+      display: contents;
+    }
+
+    .imp-dialog-surface {
+      position: fixed;
+      inset-inline: 0;
+      inset-block-start: max(var(--_dlg-vv-top, 0px), var(--imp-inset-top));
+      inset-block-end: max(var(--_dlg-vv-bottom, var(--imp-inset-kb)), var(--imp-inset-bottom));
+      margin: auto;
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-3);
+      inline-size: min(30rem, calc(100vi - 2 * (var(--imp-space-4) + max(var(--imp-inset-left), var(--imp-inset-right)))));
+      max-block-size: calc(var(--_dlg-vv-h, calc(100vh - var(--imp-inset-kb))) - 2 * var(--imp-space-4) - max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) - max(0px, var(--imp-inset-bottom) - var(--_dlg-vv-bottom, var(--imp-inset-kb))));
+      max-block-size: calc(var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) - 2 * var(--imp-space-4) - max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) - max(0px, var(--imp-inset-bottom) - var(--_dlg-vv-bottom, var(--imp-inset-kb))));
+      padding-block: var(--imp-space-5);
+      padding-inline: var(--imp-space-5);
+      background-color: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-xl);
+      box-shadow: var(--imp-shadow-3);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      touch-action: pan-y;
+      scrollbar-gutter: stable;
+      transform-origin: center;
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-spatial);
+      transition-timing-function: var(--imp-ease-spring);
+    }
+
+    :scope[size='sm'] .imp-dialog-surface {
+      inline-size: min(22rem, calc(100vi - 2 * (var(--imp-space-4) + max(var(--imp-inset-left), var(--imp-inset-right)))));
+    }
+
+    :scope[size='lg'] .imp-dialog-surface {
+      inline-size: min(44rem, calc(100vi - 2 * (var(--imp-space-4) + max(var(--imp-inset-left), var(--imp-inset-right)))));
+    }
+
+    .imp-dialog-surface:not([open]),
+    .imp-dialog-surface[hidden] {
+      display: none;
+    }
+
+    .imp-dialog-surface::backdrop {
+      background-color: var(--imp-scrim);
+      opacity: 1;
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-normal);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-dialog-surface[data-state='closed'],
+    .imp-dialog-surface[data-state='exiting'] {
+      opacity: 0;
+      transform: scale(var(--imp-scale-overlay-enter));
+      pointer-events: none;
+      transition-duration: var(--imp-duration-exit);
+      transition-timing-function: var(--imp-ease-exit);
+    }
+
+    .imp-dialog-surface[data-state='closed']::backdrop,
+    .imp-dialog-surface[data-state='exiting']::backdrop {
+      opacity: 0;
+      transition-duration: var(--imp-duration-exit);
+      transition-timing-function: var(--imp-ease-exit);
+    }
+
+    .imp-dialog-surface[data-state='entering'],
+    .imp-dialog-surface[data-state='open'] {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    .imp-dialog-chrome {
+      order: -3;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: var(--imp-space-3);
+    }
+
+    .imp-dialog-title {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-lg);
+      font-weight: var(--imp-fw-semibold);
+      line-height: var(--imp-lh-heading);
+      letter-spacing: var(--imp-track-display);
+      text-wrap: balance;
+    }
+
+    .imp-dialog-desc {
+      order: -2;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-base);
+      line-height: var(--imp-lh-prose);
+      text-wrap: pretty;
+    }
+
+    .imp-dialog-surface > [data-slot='header'] {
+      order: -1;
+    }
+
+    .imp-dialog-surface > [data-slot='actions'],
+    .imp-dialog-surface > [data-slot='footer'] {
+      order: 2;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: flex-end;
+      gap: var(--imp-space-2);
+      padding-block-start: var(--imp-space-2);
+    }
+
+    .imp-dialog-close {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-inline-size: var(--imp-control-sm);
+      min-block-size: var(--imp-control-sm);
+      padding-block: 0;
+      padding-inline: var(--imp-space-1);
+      border: var(--imp-border-width) solid transparent;
+      border-radius: var(--imp-radius-sm);
+      background-color: transparent;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-lg);
+      line-height: 1;
+      cursor: pointer;
+      touch-action: manipulation;
+      transition-property: transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-dialog-close[hidden] {
+      display: none;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-dialog-close:hover {
+        background-color: var(--imp-state-hover);
+        color: var(--imp-fg);
+      }
+    }
+
+    .imp-dialog-close[data-pressed] {
+      background-color: var(--imp-state-press);
+      transform: scale(var(--imp-scale-press));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-dialog-close:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-dialog-close {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope :is(.imp-dialog-surface, .imp-dialog-close) { transform: none !important; transition-property: opacity; transition-duration: var(--imp-duration-fade); }
+    }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope :is(.imp-dialog-surface, .imp-dialog-close) { transform: none !important; transition-property: opacity; transition-duration: var(--imp-duration-fade); }
+
+    @media (forced-colors: active) {
+      .imp-dialog-surface {
+        border-color: CanvasText;
+      }
+
+      .imp-dialog-close {
+        border-color: ButtonText;
+      }
+    }
+  }
+}

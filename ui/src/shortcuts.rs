@@ -9,6 +9,12 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShortcutsConfig {
+    /// Active v2 keymap preset (`minimal` binds only `Mod+Shift+f` and `Mod+Shift+p`).
+    pub preset: String,
+    /// User-defined v2 command-to-chord map (`WORKBENCH.md` §2.5):
+    /// `<command_id> = "<1..4-stroke chord>"` (`""` unbinds).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<String, String>,
     pub toggle_omni: String,
     pub toggle_feedback: String,
     pub toggle_aux: String,
@@ -23,9 +29,13 @@ pub struct ShortcutsConfig {
     pub custom: BTreeMap<String, String>,
 }
 
+pub const SHORTCUT_PRESETS: &[&str] = &["minimal", "standard", "vim", "emacs"];
+
 impl Default for ShortcutsConfig {
     fn default() -> Self {
         Self {
+            preset: "minimal".into(),
+            bindings: BTreeMap::new(),
             toggle_omni: "Mod+Shift+p".into(),
             toggle_feedback: "Mod+Shift+f".into(),
             toggle_aux: "Mod+Shift+a".into(),
@@ -92,6 +102,18 @@ fn canonical_named_key(raw: &str) -> Option<&'static str> {
         "end" => Some("End"),
         "pageup" => Some("PageUp"),
         "pagedown" => Some("PageDown"),
+        // `@imp/core/key` DOM punctuation key names (`canonicalizeChord('Mod+,')` -> `'Mod+Comma'`).
+        "comma" => Some(","),
+        "period" => Some("."),
+        "slash" => Some("/"),
+        "backslash" => Some("\\"),
+        "semicolon" => Some(";"),
+        "quote" => Some("'"),
+        "backquote" => Some("`"),
+        "bracketleft" => Some("["),
+        "bracketright" => Some("]"),
+        "minus" => Some("-"),
+        "equal" => Some("="),
         "f1" => Some("F1"),
         "f2" => Some("F2"),
         "f3" => Some("F3"),
@@ -174,7 +196,59 @@ pub(crate) fn validate_shortcut_chord(action: &str, raw: &str) -> Result<String,
     Ok(out.join("+"))
 }
 
+/// Canonicalizes and validates a single chord or space-separated chord sequence (e.g. `Mod+,`, `g c`).
+pub fn validate_shortcut_sequence(action: &str, raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("shortcut chord for {action} must not be empty"));
+    }
+    let steps: Vec<&str> = trimmed.split_whitespace().collect();
+    if steps.len() > 4 {
+        return Err(format!("shortcut sequence '{raw}' for {action} exceeds 4 chords"));
+    }
+    let mut out = Vec::with_capacity(steps.len());
+    for step in steps {
+        let canon = validate_shortcut_chord(action, step)?;
+        if canon.is_empty() {
+            return Err(format!("shortcut chord for {action} must not be empty"));
+        }
+        out.push(canon);
+    }
+    Ok(out.join(" "))
+}
+
 pub fn validate_shortcuts(cfg: &ShortcutsConfig) -> Result<ShortcutsConfig, String> {
+    let preset = cfg.preset.trim().to_ascii_lowercase();
+    if !SHORTCUT_PRESETS.contains(&preset.as_str()) {
+        return Err(format!(
+            "invalid ui.shortcuts.preset '{}': expected one of {}",
+            cfg.preset,
+            SHORTCUT_PRESETS.join(", ")
+        ));
+    }
+    let mut bindings = BTreeMap::new();
+    let mut seen_binding_chords: HashMap<String, String> = HashMap::new();
+    for (raw_cmd, raw_chord) in &cfg.bindings {
+        let cmd = raw_cmd.trim();
+        if cmd.is_empty()
+            || cmd.len() > 128
+            || cmd.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(format!("invalid command id '{raw_cmd}' in ui.shortcuts.bindings"));
+        }
+        let canon = if raw_chord.trim().is_empty() {
+            String::new()
+        } else {
+            let seq = validate_shortcut_sequence(&format!("bindings.{cmd}"), raw_chord)?;
+            if let Some(prev) = seen_binding_chords.insert(seq.clone(), cmd.to_string()) {
+                return Err(format!(
+                    "duplicate shortcut '{seq}' assigned to 'bindings.{prev}' and 'bindings.{cmd}'"
+                ));
+            }
+            seq
+        };
+        bindings.insert(cmd.to_string(), canon);
+    }
     let mut custom = BTreeMap::new();
     for (target, raw_chord) in &cfg.custom {
         let key = target.trim();
@@ -185,6 +259,8 @@ pub fn validate_shortcuts(cfg: &ShortcutsConfig) -> Result<ShortcutsConfig, Stri
         custom.insert(key.to_string(), canon);
     }
     let out = ShortcutsConfig {
+        preset,
+        bindings,
         toggle_omni: validate_shortcut_chord("toggle_omni", &cfg.toggle_omni)?,
         toggle_feedback: validate_shortcut_chord("toggle_feedback", &cfg.toggle_feedback)?,
         toggle_aux: validate_shortcut_chord("toggle_aux", &cfg.toggle_aux)?,
@@ -296,19 +372,19 @@ pub(crate) fn validate_shortcuts_value(sc_val: &Value) -> Result<(), String> {
         .as_object()
         .ok_or_else(|| "[ui.shortcuts] must be an object/table".to_string())?;
     for (k, v) in sc_obj {
-        if k == "custom" {
+        if k == "custom" || k == "bindings" {
             if v.is_null() {
                 continue;
             }
-            let custom_obj = v
+            let map_obj = v
                 .as_object()
-                .ok_or_else(|| "[ui.shortcuts.custom] must be an object/table".to_string())?;
-            for (ck, cv) in custom_obj {
+                .ok_or_else(|| format!("[ui.shortcuts.{k}] must be an object/table"))?;
+            for (ck, cv) in map_obj {
                 if ck.trim().is_empty() {
-                    return Err("ui.shortcuts.custom key must not be empty".into());
+                    return Err(format!("ui.shortcuts.{k} key must not be empty"));
                 }
                 if !cv.is_string() {
-                    return Err(format!("ui.shortcuts.custom.{ck} must be a string"));
+                    return Err(format!("ui.shortcuts.{k}.{ck} must be a string"));
                 }
             }
             continue;
@@ -393,11 +469,28 @@ mod tests {
         let mut ui = Map::new();
         merge_shortcut_defaults(&mut ui);
         let sc = ui["shortcuts"].as_object().unwrap();
-        assert_eq!(sc.len(), SHORTCUT_SCHEMA_KEYS.len());
+        assert_eq!(sc.len(), SHORTCUT_SCHEMA_KEYS.len() + 1);
+        assert_eq!(sc["preset"], json!("minimal"));
         assert_eq!(sc["toggle_feedback"], json!("Mod+Shift+f"));
         assert_eq!(sc["toggle_aux"], json!("Mod+Shift+a"));
         assert_eq!(sc["open_settings"], json!("Mod+,"));
         assert!(validate_shortcuts_value(&ui["shortcuts"]).is_ok());
+        assert!(validate_shortcuts_value(&json!({
+            "preset": "minimal",
+            "bindings": {
+                "workbench.view.settings": "Mod+,",
+                "workbench.view.chat": "g c",
+                "workbench.feedback.open": ""
+            }
+        }))
+        .is_ok());
+        assert!(validate_shortcuts_value(&json!({
+            "bindings": {
+                "workbench.view.chat": "mod+,",
+                "workbench.view.settings": "Mod+,"
+            }
+        }))
+        .is_err());
         assert!(validate_shortcuts_value(&json!({"toggle_omni": 42})).is_err());
     }
 }

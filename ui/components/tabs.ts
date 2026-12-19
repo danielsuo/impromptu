@@ -1,245 +1,392 @@
-import {attachSlidingIndicator} from './motion';
+// Flagship Exemplar #9: <imp-tabs> — Light-DOM roving tabs w/ glide(), 0-reparent keepAlive & WebMCP (ui/SPEC.md §7.3 #82).
 
-/** Roving-tabindex accessible tablist custom element (`<imp-tabs>`). */
-export class ImpTabs extends HTMLElement {
-  private _built = false;
-  private _cfg: TabsConfig = {items: []};
-  private _activeId = '';
-  private _tablistEl: HTMLDivElement | null = null;
-  private _indicator: SlidingIndicatorHandle | null = null;
-  private _syncRaf = 0;
+import { type DrivableHandle, attachDrivable } from '../core/drivable';
+import { attachRovingFocus, ensureFocusVisible } from '../core/focus';
+import { formatNumber } from '../core/format';
+import { glide } from '../core/motion';
+import { attachPress } from '../core/press';
+
+export const IMP_TABS_TAG = 'imp-tabs';
+export type TabsVariant = 'line' | 'pill';
+export type TabsOrientation = 'horizontal' | 'vertical';
+export type TabsActivation = 'automatic' | 'manual';
+
+export interface TabItem {
+  readonly id: string;
+  readonly label: string;
+  readonly icon?: string;
+  readonly badge?: number | string;
+  readonly disabled?: boolean;
+  readonly closable?: boolean;
+  readonly pinned?: boolean;
+}
+
+export interface TabsProps {
+  readonly tabs: readonly TabItem[];
+  readonly value?: string;
+  readonly variant?: TabsVariant;
+  readonly orientation?: TabsOrientation;
+  readonly activation?: TabsActivation;
+  readonly keepAlive?: boolean;
+  readonly lazy?: boolean;
+  readonly disabled?: boolean;
+  readonly loading?: boolean;
+}
+
+export interface TabsChangeDetail { readonly value: string; readonly previous: string; }
+export interface TabsCloseDetail { readonly id: string; }
+
+const UPGRADE = ['tabs', 'value', 'variant', 'orientation', 'activation', 'keepAlive', 'lazy', 'disabled', 'loading'] as const;
+const NAV_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']);
+const Host: typeof HTMLElement = typeof HTMLElement !== 'undefined' ? HTMLElement : (class {} as unknown as typeof HTMLElement);
+let seq = 0;
+
+/** Orders pinned tabs at inline-start while preserving relative order in both groups. */
+export function orderTabs(tabs: readonly TabItem[]): TabItem[] {
+  return [...tabs.filter((t) => t.pinned), ...tabs.filter((t) => !t.pinned)];
+}
+
+/** Resolves the active tab id, picking the nearest adjacent enabled tab when `current` is absent or disabled. */
+export function resolveActiveTabId(tabs: readonly TabItem[], current: string, priorIdx = -1, disabled = false): string {
+  if (disabled || !tabs.length) return '';
+  if (tabs.some((t) => t.id === current && !t.disabled)) return current;
+  const s = priorIdx >= 0 ? Math.min(priorIdx, tabs.length - 1) : 0;
+  for (let i = s; i < tabs.length; i++) if (!tabs[i]!.disabled) return tabs[i]!.id;
+  for (let i = s - 1; i >= 0; i--) if (!tabs[i]!.disabled) return tabs[i]!.id;
+  return '';
+}
+
+export class ImpTabs extends Host {
+  static readonly observedAttributes = ['value', 'variant', 'orientation', 'activation', 'keep-alive', 'lazy', 'disabled', 'loading', 'dir'] as const;
+  private readonly _uid = `imp-tabs-${++seq}`;
+  private _tabs: readonly TabItem[] = [];
+  private _ord: TabItem[] = [];
+  private _val = '';
+  private _var: TabsVariant = 'line';
+  private _ori: TabsOrientation = 'horizontal';
+  private _act: TabsActivation = 'automatic';
+  private _keep = true;
+  private _lazy = false;
+  private _dis = false;
+  private _busy = false;
+  private _refl = false;
+  private _ready = false;
+  private _moving = false;
+  private _ac: AbortController | null = null;
+  private _lac: AbortController | null = null;
+  private _gac: AbortController | null = null;
+  private _drv: DrivableHandle | null = null;
+  private _list: HTMLDivElement | null = null;
+  private _ind: HTMLSpanElement | null = null;
+  private _btns = new Map<string, HTMLButtonElement>();
+  private _ancs = new Map<string, HTMLSpanElement>();
+  private _seen = new Set<string>();
+  private _scroll = new Map<string, readonly [number, number]>();
+  private _parked = new Map<string, { el: HTMLElement; mark: Comment }>();
+
+  get tabs(): readonly TabItem[] { return this._tabs; }
+  set tabs(next: readonly TabItem[]) {
+    const pIdx = this._ord.findIndex((t) => t.id === this._val);
+    const active = this.ownerDocument?.activeElement;
+    const hadFocus = Boolean(this._list?.contains(active ?? null));
+    const focusedTabId = hadFocus && active instanceof HTMLElement ? active.dataset['tabId'] : undefined;
+    this._tabs = Array.isArray(next) ? [...next] : [];
+    this._ord = orderTabs(this._tabs);
+    const prev = this._val;
+    this._val = resolveActiveTabId(this._ord, prev, pIdx, this._dis);
+    this._attr('value', this._val || null);
+    this._render(true);
+    if (hadFocus) {
+      const keepManual = this._act === 'manual' && focusedTabId && this._ord.some((t) => t.id === focusedTabId && !t.disabled);
+      const targetId = keepManual ? focusedTabId : this._val;
+      const b = targetId ? this._btns.get(targetId) : undefined;
+      if (b) {
+        for (const [tid, tb] of this._btns) tb.tabIndex = tid === targetId ? 0 : -1;
+        b.focus({ preventScroll: true }); ensureFocusVisible(b); this._placeInd(true);
+      }
+    }
+    this._drv?.bumpEpoch();
+    if (prev && prev !== this._val && pIdx >= 0) this._fire<TabsChangeDetail>('imp-change', { value: this._val, previous: prev });
+  }
+  get value(): string { return this._val; }
+  set value(v: string) { this._select(String(v ?? ''), false, false); }
+  get variant(): TabsVariant { return this._var; }
+  set variant(v: TabsVariant) { const n = v === 'pill' ? 'pill' : 'line'; if (this._var !== n) { this._var = n; this._attr('variant', n); this._ready = false; this._render(true); } }
+  get orientation(): TabsOrientation { return this._ori; }
+  set orientation(v: TabsOrientation) { const n = v === 'vertical' ? 'vertical' : 'horizontal'; if (this._ori !== n) { this._ori = n; this._attr('orientation', n); this._ready = false; this._render(true); } }
+  get activation(): TabsActivation { return this._act; }
+  set activation(v: TabsActivation) { this._act = v === 'manual' ? 'manual' : 'automatic'; this._attr('activation', this._act); }
+  get keepAlive(): boolean { return this._keep; }
+  set keepAlive(v: boolean) { this._keep = Boolean(v); this._attr('keep-alive', this._keep ? '' : null); this._syncPanels(); }
+  get lazy(): boolean { return this._lazy; }
+  set lazy(v: boolean) { this._lazy = Boolean(v); this._attr('lazy', this._lazy ? '' : null); this._syncPanels(); }
+  get disabled(): boolean { return this._dis; }
+  set disabled(v: boolean) {
+    const n = Boolean(v);
+    if (this._dis === n) return;
+    this._dis = n; this._attr('disabled', n ? '' : null);
+    if (!n && !this._val) { this._val = resolveActiveTabId(this._ord, this._val, -1, false); this._attr('value', this._val || null); }
+    this._render(true); this._drv?.bumpEpoch();
+  }
+  get loading(): boolean { return this._busy; }
+  set loading(v: boolean) { this._busy = Boolean(v); this._attr('loading', this._busy ? '' : null); this._attr('aria-busy', this._busy ? 'true' : null); }
+
+  attributeChangedCallback(n: string, old: string | null, v: string | null): void {
+    if (this._refl || old === v) return;
+    if (n === 'value') this._select(v ?? '', false, false);
+    else if (n === 'variant') this.variant = v === 'pill' ? 'pill' : 'line';
+    else if (n === 'orientation') this.orientation = v === 'vertical' ? 'vertical' : 'horizontal';
+    else if (n === 'activation') this.activation = v === 'manual' ? 'manual' : 'automatic';
+    else if (n === 'keep-alive') this.keepAlive = v !== null && v !== 'false';
+    else if (n === 'lazy') this.lazy = v !== null && v !== 'false';
+    else if (n === 'disabled') this.disabled = v !== null;
+    else if (n === 'loading') this.loading = v !== null;
+    else if (n === 'dir') this._placeInd(true);
+  }
 
   connectedCallback(): void {
-    if (!this._built) {
-      this.render();
-    } else if (!this._indicator && this._tablistEl) {
-      this._attachIndicator();
-    } else {
-      this._scheduleIndicatorSync(true);
+    if (this._ac) return;
+    const bag = this as unknown as Record<string, unknown>;
+    for (const k of UPGRADE) if (Object.prototype.hasOwnProperty.call(this, k)) { const v = bag[k]; delete bag[k]; bag[k] = v; }
+    const ac = (this._ac = new AbortController());
+    if (!this._tabs.length) this._inferTabs();
+    this._val = resolveActiveTabId(this._ord, this._val, -1, this._dis);
+    this._render(true);
+    if (typeof ResizeObserver === 'function' && this._list) {
+      const ro = new ResizeObserver(() => { if (!ac.signal.aborted) this._placeInd(true); });
+      ro.observe(this._list);
+      ac.signal.addEventListener('abort', () => ro.disconnect(), { once: true });
     }
+    this._drv = attachDrivable(this, {
+      kind: IMP_TABS_TAG,
+      key: () => this.getAttribute('data-key') ?? this.id,
+      label: () => this.getAttribute('aria-label') ?? 'Tabs',
+      expose: 'inspect',
+      state: () => ({
+        value: this._val, variant: this._var, orientation: this._ori, activation: this._act, keepAlive: this._keep, disabled: this._dis,
+        tabs: this._ord.map((t) => ({ id: t.id, label: t.label, disabled: Boolean(t.disabled), closable: Boolean(t.closable && !t.pinned), pinned: Boolean(t.pinned) })),
+      }),
+      commands: [
+        {
+          id: 'tabs.select', title: 'Select tab', description: 'Activate a tab by id', door: 'two-way', capabilities: ['ui.navigate'], expose: { omnibox: false, webmcp: 'inspect' },
+          argsSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+          run: (a) => {
+            const id = String(a['id']), prev = this._val;
+            if (!this._select(id, true, true)) throw new Error(`Tab '${id}' unavailable`);
+            return { value: { value: this._val, previous: prev }, undo: () => { if (prev) this._select(prev, true, true); }, redo: () => { this._select(id, true, true); } };
+          },
+        },
+        {
+          id: 'tabs.close', title: 'Close tab', description: 'Close a closable tab by id', door: 'two-way', capabilities: ['ui.navigate'], expose: { omnibox: false, webmcp: 'inspect' },
+          argsSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'], additionalProperties: false },
+          run: (a) => {
+            const id = String(a['id']), snap = [...this._tabs], prev = this._val;
+            const parked = this._parked.get(id);
+            const live = !parked && !this._keep ? Array.from(this.children).find((c): c is HTMLElement => c instanceof HTMLElement && c.dataset['panel'] === id) : undefined;
+            const anchor = parked ? parked.mark : live, nextSib = anchor?.parentNode === this ? anchor.nextSibling : null;
+            if (!this.closeTab(id)) throw new Error(`Tab '${id}' not closable`);
+            return {
+              value: { closed: id, value: this._val },
+              undo: () => {
+                const el = parked?.el ?? live;
+                if (el && !el.isConnected) {
+                  const mark = parked?.mark ?? this.ownerDocument.createComment('');
+                  this.insertBefore(mark, nextSib?.parentNode === this ? nextSib : null);
+                  this._parked.set(id, { el, mark });
+                }
+                this.tabs = snap; if (prev) this._select(prev, false, false);
+              },
+              redo: () => { this.closeTab(id); },
+            };
+          },
+        },
+      ],
+    }, { signal: ac.signal });
   }
 
+  connectedMoveCallback(): void { this._moving = true; queueMicrotask(() => { this._moving = false; }); }
   disconnectedCallback(): void {
-    if (this._syncRaf && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this._syncRaf);
-    }
-    this._syncRaf = 0;
-    this._indicator?.destroy();
-    this._indicator = null;
+    if (this._moving) return;
+    this._gac?.abort(); this._gac = null;
+    this._lac?.abort(); this._lac = null;
+    this._ac?.abort(); this._ac = null;
+    this._drv = null; this._ready = false;
   }
 
-  private _syncInstant: boolean | null = null;
-
-  private _scheduleIndicatorSync(instant = true): void {
-    if (!this._indicator) return;
-    if (typeof this._indicator.scheduleSync === 'function') {
-      this._indicator.scheduleSync(instant);
-      return;
-    }
-    if (typeof requestAnimationFrame !== 'function') {
-      this._indicator.sync(instant);
-      return;
-    }
-    this._syncInstant =
-      this._syncInstant === null ? instant : this._syncInstant && instant;
-    if (this._syncRaf) return;
-    this._syncRaf = requestAnimationFrame(() => {
-      this._syncRaf = 0;
-      const useInstant = this._syncInstant ?? true;
-      this._syncInstant = null;
-      if (this.isConnected) this._indicator?.sync(useInstant);
-    });
+  closeTab(id: string): boolean {
+    const t = this._tabs.find((x) => x.id === id);
+    if (!t || !t.closable || t.pinned || this._dis) return false;
+    this._scroll.delete(id); this._seen.delete(id);
+    this.tabs = this._tabs.filter((x) => x.id !== id);
+    const parked = this._parked.get(id);
+    if (parked) { parked.mark.remove(); this._parked.delete(id); }
+    this._fire<TabsCloseDetail>('imp-close', { id });
+    return true;
   }
 
-  private _attachIndicator(): void {
-    if (!this._tablistEl) return;
-    const variant = this._cfg.variant === 'pills' ? 'pills' : 'tabs';
-    this._indicator?.destroy();
-    this._indicator = attachSlidingIndicator({
-      container: this._tablistEl,
-      activeSelector: '.imp-tab.is-active',
-      mode: variant === 'pills' ? 'pill' : 'underline',
-    });
-    this._scheduleIndicatorSync(true);
+  private _inferTabs(): void {
+    const found: TabItem[] = [];
+    for (const c of Array.from(this.children)) {
+      if (c instanceof HTMLElement && c.dataset['panel']) found.push({ id: c.dataset['panel'], label: c.dataset['label'] ?? c.getAttribute('aria-label') ?? c.dataset['panel'] });
+    }
+    if (found.length) { this._tabs = found; this._ord = orderTabs(found); }
   }
 
-  set config(cfg: TabsConfig) {
-    this._cfg = cfg || {items: []};
-    const items = Array.isArray(this._cfg.items) ? this._cfg.items : [];
-    const fallback = items.find((it) => !it.disabled)?.id || items[0]?.id || '';
-    this._activeId = this._cfg.activeId || fallback;
-    this.render();
+  private _select(id: string, emit: boolean, reveal: boolean): boolean {
+    const hit = this._ord.find((t) => t.id === id && !t.disabled);
+    if (this._ord.length || emit || reveal) { if (this._dis || !hit) return false; }
+    const next = hit ? hit.id : id, prev = this._val;
+    if (next === prev) { if (reveal) this._placeInd(false); return true; }
+    this._val = next;
+    this._attr('value', next || null);
+    for (const [tid, b] of this._btns) {
+      b.setAttribute('aria-selected', tid === next ? 'true' : 'false');
+      b.tabIndex = tid === next ? 0 : -1;
+    }
+    this._syncPanels();
+    if (reveal) { const b = this._btns.get(next); if (b) ensureFocusVisible(b); }
+    this._placeInd(false);
+    this._drv?.bumpEpoch();
+    if (emit) this._fire<TabsChangeDetail>('imp-change', { value: next, previous: prev });
+    return true;
   }
 
-  get config(): TabsConfig {
-    return this._cfg;
-  }
-
-  setActive(id: string): void {
-    this._activeId = id;
-    if (!this._built || !this._tablistEl) {
-      this.render();
-      return;
+  private _render(instant: boolean): void {
+    this.dataset['variant'] = this._var;
+    this.dataset['orientation'] = this._ori;
+    if (!this.isConnected || !this._ac) return;
+    this._lac?.abort();
+    const { signal } = (this._lac = new AbortController());
+    const d = this.ownerDocument;
+    if (!this._list) {
+      const l = (this._list = d.createElement('div'));
+      l.setAttribute('role', 'tablist');
+      const ind = (this._ind = d.createElement('span'));
+      ind.dataset['part'] = 'indicator'; ind.setAttribute('aria-hidden', 'true'); ind.hidden = true;
+      this.prepend(l);
     }
-    const buttons = Array.from(
-      this._tablistEl.querySelectorAll<HTMLButtonElement>('[role="tab"]'),
-    );
-    let activeFound = false;
-    for (const btn of buttons) {
-      const isAct = btn.dataset.tabId === id && !btn.disabled;
-      if (isAct) activeFound = true;
-      btn.classList.toggle('is-active', isAct);
-      btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
-      btn.tabIndex = isAct ? 0 : -1;
-    }
-    if (!activeFound && buttons.length > 0) {
-      const firstEnabled = buttons.find((b) => !b.disabled);
-      if (firstEnabled) firstEnabled.tabIndex = 0;
-    }
-    this._scheduleIndicatorSync(false);
-  }
-
-  private _moveFocus(
-    fromBtn: HTMLButtonElement,
-    delta: number | 'home' | 'end',
-  ): void {
-    if (!this._tablistEl) return;
-    const enabled = Array.from(
-      this._tablistEl.querySelectorAll<HTMLButtonElement>(
-        '[role="tab"]:not([disabled])',
-      ),
-    );
-    if (!enabled.length) return;
-    const idx = enabled.indexOf(fromBtn);
-    let nextIdx = 0;
-    if (delta === 'home') nextIdx = 0;
-    else if (delta === 'end') nextIdx = enabled.length - 1;
-    else {
-      const base = idx >= 0 ? idx : 0;
-      nextIdx = (base + delta + enabled.length) % enabled.length;
-    }
-    const next = enabled[nextIdx];
-    const nextId = next.dataset.tabId || '';
-    this.setActive(nextId);
-    next.focus();
-    if (nextId && typeof this._cfg.onSelect === 'function') {
-      this._cfg.onSelect(nextId);
-    }
-  }
-
-  render(): void {
-    this._built = true;
-    const cfg = this._cfg || {items: []};
-    const items = Array.isArray(cfg.items) ? cfg.items : [];
-    const variant = cfg.variant === 'pills' ? 'pills' : 'tabs';
-
-    this._indicator?.destroy();
-    this._indicator = null;
-    this.innerHTML = '';
-    this.className = `imp-tabs is-${variant}`;
-
-    const tablist = document.createElement('div');
-    tablist.className = 'imp-tablist';
-    tablist.setAttribute('role', 'tablist');
-    tablist.setAttribute('aria-label', cfg.ariaLabel || 'Tabs');
-    this._tablistEl = tablist;
-
-    const enabledIds = items.filter((it) => !it.disabled).map((it) => it.id);
-    if (!enabledIds.includes(this._activeId)) {
-      this._activeId = enabledIds[0] || '';
-    }
-
-    for (const item of items) {
-      const isAct = item.id === this._activeId && !item.disabled;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.role = 'tab';
-      btn.className = `imp-tab${isAct ? ' is-active' : ''}`;
-      btn.dataset.tabId = item.id;
-      btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
-      btn.tabIndex = isAct ? 0 : -1;
-      if (item.disabled) btn.disabled = true;
-      if (item.title) btn.title = item.title;
-
-      const lbl = document.createElement('span');
-      lbl.textContent = item.label;
-      btn.appendChild(lbl);
-
-      if (
-        item.badge !== undefined &&
-        item.badge !== null &&
-        item.badge !== ''
-      ) {
-        const b = document.createElement('span');
-        b.className = 'imp-tab-badge imp-num';
-        b.textContent = String(item.badge);
-        btn.appendChild(b);
+    const list = this._list, ind = this._ind!;
+    list.setAttribute('aria-orientation', this._ori);
+    const lbl = this.getAttribute('aria-label');
+    if (lbl) list.setAttribute('aria-label', lbl);
+    this._btns.clear(); this._ancs.clear();
+    const firstEn = this._ord.find((t) => !t.disabled)?.id ?? '';
+    const nodes: HTMLElement[] = [ind];
+    for (const t of this._ord) {
+      const dis = this._dis || Boolean(t.disabled), sel = !this._dis && t.id === this._val;
+      const slot = d.createElement('div');
+      slot.dataset['part'] = 'tab-slot';
+      const anc = d.createElement('span'); anc.dataset['part'] = 'anchor'; anc.setAttribute('aria-hidden', 'true'); slot.append(anc);
+      const btn = d.createElement('button');
+      btn.type = 'button'; btn.id = `${this._uid}-tab-${t.id}`; btn.dataset['tabId'] = t.id;
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', sel ? 'true' : 'false');
+      btn.setAttribute('aria-controls', `${this._uid}-panel-${t.id}`);
+      btn.tabIndex = !dis && (sel || (!this._val && t.id === firstEn)) ? 0 : -1;
+      if (dis) btn.setAttribute('aria-disabled', 'true');
+      if (t.pinned) btn.toggleAttribute('data-pinned', true);
+      if (t.icon) { const ic = d.createElement('span'); ic.dataset['part'] = 'icon'; ic.setAttribute('aria-hidden', 'true'); ic.textContent = t.icon; btn.append(ic); }
+      const sp = d.createElement('span'); sp.dataset['part'] = 'label'; sp.textContent = t.label; btn.append(sp);
+      if (t.badge !== undefined) {
+        const bg = d.createElement('span'); bg.dataset['part'] = 'badge';
+        bg.textContent = typeof t.badge === 'number' ? formatNumber(t.badge) : String(t.badge);
+        btn.append(bg);
       }
-
-      btn.addEventListener('click', () => {
-        if (item.disabled) return;
-        this.setActive(item.id);
-        if (typeof cfg.onSelect === 'function') cfg.onSelect(item.id);
-      });
-      btn.addEventListener('keydown', (e: KeyboardEvent) => {
-        if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
-          e.preventDefault();
-          this._moveFocus(btn, 1);
-        } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
-          e.preventDefault();
-          this._moveFocus(btn, -1);
-        } else if (e.key === 'Home') {
-          e.preventDefault();
-          this._moveFocus(btn, 'home');
-        } else if (e.key === 'End') {
-          e.preventDefault();
-          this._moveFocus(btn, 'end');
-        }
-      });
-
-      tablist.appendChild(btn);
+      if (!dis) attachPress(btn, { signal, onPress: () => this._select(t.id, true, true) });
+      slot.append(btn);
+      if (t.closable && !t.pinned) {
+        slot.toggleAttribute('data-closable', true);
+        const cl = d.createElement('button');
+        cl.type = 'button'; cl.dataset['part'] = 'close'; cl.tabIndex = -1; cl.textContent = '×';
+        cl.setAttribute('aria-label', `Close ${t.label}`);
+        if (dis) cl.disabled = true;
+        else attachPress(cl, { signal, onPress: () => { this.closeTab(t.id); } });
+        slot.append(cl);
+      }
+      this._btns.set(t.id, btn); this._ancs.set(t.id, anc);
+      nodes.push(slot);
     }
+    list.replaceChildren(...nodes);
+    attachRovingFocus(list, { orientation: this._ori, selector: '[role="tab"]:not([aria-disabled="true"])', loop: true, signal });
+    list.addEventListener('keydown', (e) => {
+      if (!NAV_KEYS.has(e.key) || e.isComposing || e.keyCode === 229) return;
+      const f = d.activeElement instanceof HTMLElement ? d.activeElement : null;
+      if (!f || !list.contains(f) || f.getAttribute('role') !== 'tab') return;
+      ensureFocusVisible(f);
+      if (this._act === 'automatic' && f.dataset['tabId']) this._select(f.dataset['tabId'], true, false);
+    }, { signal });
+    this._syncPanels();
+    this._placeInd(instant);
+  }
 
-    this.appendChild(tablist);
-    this._attachIndicator();
-
-    const actions = (cfg.actions || []).filter((a): a is Node => Boolean(a));
-    if (actions.length) {
-      const actWrap = document.createElement('div');
-      actWrap.className = 'imp-tabs-actions';
-      for (const a of actions) actWrap.appendChild(a);
-      this.appendChild(actWrap);
+  private _syncPanels(): void {
+    const active = this._dis ? '' : this._val;
+    if (active) this._seen.add(active);
+    for (const [id, entry] of this._parked) {
+      if ((this._keep || id === active) && entry.mark.parentNode === this) {
+        this.insertBefore(entry.el, entry.mark); entry.mark.remove(); this._parked.delete(id);
+      }
     }
+    for (const c of Array.from(this.children)) {
+      if (!(c instanceof HTMLElement) || !c.dataset['panel']) continue;
+      const id = c.dataset['panel'], show = id === active;
+      c.id = `${this._uid}-panel-${id}`;
+      c.setAttribute('role', 'tabpanel');
+      c.setAttribute('aria-labelledby', `${this._uid}-tab-${id}`);
+      if (!c.hasAttribute('tabindex')) c.tabIndex = 0;
+      if (!show && !c.hidden) this._scroll.set(id, [c.scrollTop, c.scrollLeft]);
+      if (!this._keep && !show) {
+        const mark = this.ownerDocument.createComment(`panel:${id}`);
+        this.insertBefore(mark, c); c.remove(); this._parked.set(id, { el: c, mark });
+        continue;
+      }
+      if (!this._lazy || this._seen.has(id)) c.dataset['activated'] = 'true';
+      c.hidden = !show;
+      if (show) { const s = this._scroll.get(id); if (s) { c.scrollTop = s[0]; c.scrollLeft = s[1]; } }
+    }
+  }
+
+  private _placeInd(instant: boolean): void {
+    const list = this._list, ind = this._ind, anc = this._val && !this._dis ? this._ancs.get(this._val) : undefined;
+    if (!list || !ind) return;
+    if (!anc) { ind.hidden = true; ind.style.transform = ''; this._ready = false; return; }
+    const lr = list.getBoundingClientRect(), ar = anc.getBoundingClientRect();
+    const sized = ar.width > 0 && ar.height > 0;
+    ind.hidden = false;
+    if (instant || !this._ready || !sized) {
+      this._gac?.abort(); this._gac = null;
+      ind.getAnimations?.().forEach((a) => a.cancel());
+      ind.style.transform = '';
+      const d = this.closest('[dir]')?.getAttribute('dir');
+      const rtl = d === 'rtl' || (d !== 'ltr' && this.ownerDocument.defaultView?.getComputedStyle?.(list)?.direction === 'rtl');
+      const x = rtl ? lr.right - ar.right - list.scrollLeft : ar.left - lr.left + list.scrollLeft;
+      const y = ar.top - lr.top + list.scrollTop;
+      ind.style.setProperty('--_ind-x', `${x}px`);
+      ind.style.setProperty('--_ind-y', `${y}px`);
+      ind.style.setProperty('--_ind-w', `${ar.width}px`);
+      ind.style.setProperty('--_ind-h', `${ar.height}px`);
+      this._ready = sized;
+      return;
+    }
+    if (!this._gac) {
+      const gac = (this._gac = new AbortController());
+      this._ac?.signal.addEventListener('abort', () => gac.abort(), { once: true, signal: gac.signal });
+    }
+    glide(ind, anc, { signal: this._gac.signal });
+  }
+
+  private _attr(k: string, v: string | null): void {
+    this._refl = true;
+    try { if (v === null) this.removeAttribute(k); else if (this.getAttribute(k) !== v) this.setAttribute(k, v); }
+    finally { this._refl = false; }
+  }
+
+  private _fire<D>(name: string, detail: D): void {
+    this.dispatchEvent(new CustomEvent<D>(name, { detail, bubbles: true, composed: true }));
   }
 }
 
-/**
- * Create an accessible roving-tabindex tablist with optional external trailing actions.
- * @param {!Object} cfg Tablist configuration.
- * @return {!ImpTabs} Tabs custom element.
- */
-export function createTabs(cfg: TabsConfig): ImpTabs {
-  const el = document.createElement('imp-tabs') as ImpTabs;
-  el.config = cfg;
-  return el;
+export function defineTabs(): void {
+  if (typeof customElements !== 'undefined' && !customElements.get(IMP_TABS_TAG)) customElements.define(IMP_TABS_TAG, ImpTabs);
 }
-
-/**
- * Create a toggleable filter chip button (`<button class="imp-chip">`) with `aria-pressed`.
- * @param {!Object} cfg Chip configuration.
- * @return {!HTMLButtonElement} Styled filter chip button.
- */
-export function createChip(cfg: ChipConfig): HTMLButtonElement {
-  const btn = document.createElement('button');
-  btn.type = 'button';
-  const pressed = Boolean(cfg.pressed);
-  btn.className = `imp-chip${pressed ? ' active' : ''}`;
-  btn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
-  if (cfg.disabled) btn.disabled = true;
-  if (cfg.title) btn.title = cfg.title;
-  btn.textContent = cfg.label || '';
-  if (typeof cfg.onClick === 'function') {
-    btn.addEventListener('click', cfg.onClick);
-  }
-  return btn;
-}
+defineTabs();

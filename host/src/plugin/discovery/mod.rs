@@ -23,4 +23,4 @@ pub use manifest_parse::{
 pub(crate) use config_discovery::{
     load_plugins_with_disabled, normalize_store_scope_spec, parse_plugins_from_roots_with_policies,
 };
-pub(crate) use manifest_parse::load_policies_from_config;
+pub(crate) use manifest_parse::{load_policies_from_config, load_spec_from_path_with_overlay};

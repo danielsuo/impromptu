@@ -1,0 +1,118 @@
+/* <imp-error-boundary> — Quarantined fault container w/ collapsible diagnostics & retry (ui/SPEC.md §§4.2, 7.3 #44). */
+@layer components {
+  @scope (imp-error-boundary) {
+    :scope {
+      display: block;
+      min-inline-size: 0;
+    }
+
+    :scope[hidden],
+    .imp-eb-content[hidden] {
+      display: none;
+    }
+
+    .imp-eb-details {
+      inline-size: min(100%, 42rem);
+      margin-block-start: var(--imp-space-1);
+      text-align: start;
+    }
+
+    .imp-eb-summary {
+      display: inline-flex;
+      align-items: center;
+      min-block-size: var(--imp-control-xs);
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-2);
+      border-radius: var(--imp-radius-xs);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+
+    .imp-eb-summary:focus-visible,
+    .imp-eb-retry:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    .imp-eb-stack {
+      margin-block-start: var(--imp-space-2);
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+      max-block-size: 12rem;
+      overflow: auto;
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-sm);
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-mono);
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-code);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .imp-eb-retry {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-block-size: var(--imp-control-sm);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-md);
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-sm);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      cursor: pointer;
+      touch-action: manipulation;
+      transition-property: transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-eb-retry:hover {
+        background-color: var(--imp-state-hover);
+      }
+    }
+
+    .imp-eb-retry[data-pressed] {
+      background-color: var(--imp-state-press);
+      transform: scale(var(--imp-scale-press));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-eb-summary,
+      .imp-eb-retry {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .imp-eb-retry {
+        transform: none !important;
+        transition: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      .imp-eb-retry {
+        border-color: ButtonText;
+        background-color: ButtonFace;
+        color: ButtonText;
+      }
+
+      .imp-eb-stack {
+        border-color: CanvasText;
+      }
+    }
+  }
+}

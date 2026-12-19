@@ -1,0 +1,891 @@
+// Pure filtering, conditional telemetry <imp-plot> series & models.omnibox.models provider (todo/WORKBENCH.md §§2.3, 4.2).
+
+import type { OmniboxItem, OmniboxProvider, OmniboxProviderContext } from '@imp/components/omnibox';
+import type { AxisSpec, PlotMark } from '@imp/components/plot';
+import { formatNumber } from '@imp/core/format';
+import {
+  HEALTH_RANK,
+  MODELS_OMNIBOX_PROVIDER_ID,
+  RESET_PASSED_LABEL,
+  SLOT_METRIC_KEYS,
+  SLOT_METRIC_META,
+  USAGE_5M_WARN_PCT,
+  WINDOW_MS,
+  type GuardrailPolicyBounds,
+  type ProjectedBucket,
+  type ProjectedModel,
+  type QuotaHealth,
+  type QuotaScopeFilter,
+  type QuotaSnapshot,
+  type SlotMetricKey,
+  type SlotSeries5mPoint,
+  type SlotSeriesHourPoint,
+  computeEffectiveCeiling,
+  formatPct1,
+  formatShortDuration,
+  providerBucketIdKey,
+  round2,
+  summarizeGuardrailEnforcement,
+} from './quota_model';
+
+/** Sorts shared-slot pools with active blocks/throttles first, then natural numbered slot order (`slot1..N`), then label. */
+export function sortSharedSlotBuckets(buckets: readonly ProjectedBucket[]): readonly ProjectedBucket[] {
+  const slotNum = (b: ProjectedBucket): number => {
+    const id = b.guardrail?.slotId ?? b.bucketId;
+    const m = /(?:^|[-_:])slot[-_]?(\d+)(?:$|[-_:])/i.exec(id);
+    return m ? Number(m[1]) : 999;
+  };
+  const enfRank = (b: ProjectedBucket): number => {
+    const s = summarizeGuardrailEnforcement(b).state;
+    return s === 'blocked' ? 0 : s === 'throttled' ? 1 : s === 'warn' ? 2 : 3;
+  };
+  return [...buckets].sort((a, b) => {
+    const ea = enfRank(a);
+    const eb = enfRank(b);
+    if (ea !== eb && (ea < 2 || eb < 2)) return ea - eb;
+    const na = slotNum(a);
+    const nb = slotNum(b);
+    if (na !== nb) return na - nb;
+    return a.displayName.localeCompare(b.displayName);
+  });
+}
+
+export type QuotaPlotMetric = 'remaining' | 'guardrail' | 'pool' | 'usage' | 'errors429';
+
+interface ExtractedSlotPointMetric {
+  readonly mine: number | null;
+  readonly pool: number | null;
+  readonly ceiling: number | null;
+  readonly shareFraction: number | null;
+}
+
+function finalizePointMetric(
+  key: SlotMetricKey,
+  mine: number | null,
+  pool: number | null,
+  bounds: GuardrailPolicyBounds | null,
+  fallbackShare: number | null,
+): ExtractedSlotPointMetric {
+  const rule = bounds?.perMetric[key];
+  const shareFraction = rule?.shareFraction ?? fallbackShare;
+  const ceiling = computeEffectiveCeiling(shareFraction, rule?.minFloor ?? 0, pool, mine);
+  return { mine, pool, ceiling, shareFraction };
+}
+
+function extractSlot5mPointMetric(
+  pt: SlotSeries5mPoint,
+  key: SlotMetricKey,
+  bounds: GuardrailPolicyBounds | null,
+  fallbackShare: number | null,
+): ExtractedSlotPointMetric {
+  const [mine, pool]: [number | null, number | null] =
+    key === 'qps'
+      ? [pt.mineQps, pt.poolQps]
+      : key === 'input_tps'
+        ? [pt.mineInTps, pt.poolInTps]
+        : key === 'uncached_input_tps'
+          ? [pt.mineUncachedInTps, pt.poolUncachedInTps]
+          : key === 'output_tps'
+            ? [pt.mineOutTps, pt.poolOutTps]
+            : [
+                pt.mineInTps !== null && pt.mineOutTps !== null ? pt.mineInTps + pt.mineOutTps : null,
+                pt.poolInTps !== null && pt.poolOutTps !== null ? pt.poolInTps + pt.poolOutTps : null,
+              ];
+  return finalizePointMetric(key, mine, pool, bounds, fallbackShare);
+}
+
+function extractSlot1hPointMetric(
+  pt: SlotSeriesHourPoint,
+  key: SlotMetricKey,
+  bounds: GuardrailPolicyBounds | null,
+  fallbackShare: number | null,
+): ExtractedSlotPointMetric {
+  const r = (v: number | null): number | null => (v !== null ? v / 3600 : null);
+  const mOut = pt.mineTokensOut !== null ? pt.mineTokensOut + (pt.mineTokensThought ?? 0) : null;
+  const pOut = pt.poolTokensOut !== null ? pt.poolTokensOut + (pt.poolTokensThought ?? 0) : null;
+  const [mine, pool]: [number | null, number | null] =
+    key === 'qps'
+      ? [r(pt.mineRequests), r(pt.poolRequests)]
+      : key === 'input_tps'
+        ? [r(pt.mineTokensIn), r(pt.poolTokensIn)]
+        : key === 'uncached_input_tps'
+          ? [r(pt.mineUncachedIn), r(pt.poolUncachedIn)]
+          : key === 'output_tps'
+            ? [r(mOut), r(pOut)]
+            : [
+                pt.mineTokensIn !== null && mOut !== null ? (pt.mineTokensIn + mOut) / 3600 : null,
+                pt.poolTokensIn !== null && pOut !== null ? (pt.poolTokensIn + pOut) / 3600 : null,
+              ];
+  return finalizePointMetric(key, mine, pool, bounds, fallbackShare);
+}
+
+export interface QuotaFilterOptions {
+  readonly query?: string;
+  readonly scope?: QuotaScopeFilter;
+  readonly includeHidden?: boolean;
+  readonly activeOnly?: boolean;
+}
+
+export interface FilteredBucketRow {
+  readonly bucket: ProjectedBucket;
+  readonly matchedModelIds: readonly string[];
+}
+
+export interface QuotaPlotSpec {
+  readonly metric: QuotaPlotMetric;
+  readonly availableMetrics: readonly QuotaPlotMetric[];
+  readonly availableDims?: readonly SlotMetricKey[];
+  readonly dim?: SlotMetricKey;
+  readonly title: string;
+  readonly marks: readonly PlotMark[];
+  readonly x: AxisSpec;
+  readonly y: AxisSpec;
+  readonly pointCount: number;
+}
+
+export interface RankedOmniboxModel {
+  readonly model: ProjectedModel;
+  readonly bucket: ProjectedBucket | null;
+  readonly health: QuotaHealth | 'unavailable';
+  readonly badge: string;
+  readonly rankTier: number;
+  readonly scoreBoost: number;
+  readonly item: OmniboxItem;
+}
+
+export interface ModelsOmniboxOptions {
+  readonly onSelectModel?: (modelId: string) => void | Promise<void>;
+  readonly onOpenQuota?: (scope?: QuotaScopeFilter, focus?: string) => void | Promise<void>;
+  readonly onRefresh?: () => void | Promise<void>;
+  readonly isReadOnly?: () => boolean;
+}
+
+function matchesStatusToken(b: ProjectedBucket, token: string): boolean {
+  switch (token) {
+    case 'blocked':
+      return b.health === 'blocked' || summarizeGuardrailEnforcement(b).state === 'blocked';
+    case 'throttled':
+      return b.health === 'blocked' || summarizeGuardrailEnforcement(b).state === 'throttled' || b.guardrail?.wouldTrigger === true;
+    case 'overloaded':
+      return b.guardrail?.endpointOverloaded === true;
+    case 'partial':
+      return b.slotDetail?.sourceStatus === 'partial';
+    case 'unavailable':
+      return b.slotDetail?.sourceStatus === 'unavailable' || b.slotDetail?.sourceStatus === 'error';
+    case 'exhausted':
+      return b.health === 'exhausted';
+    case 'danger':
+    case 'critical':
+      return b.severity === 'danger';
+    case 'warn':
+    case 'warning':
+      return b.health === 'warn';
+    case 'low':
+      return b.health === 'warn' || b.health === 'danger' || b.health === 'exhausted';
+    case 'stale':
+      return b.isStale || b.windowExpired;
+    case 'issues':
+    case 'constrained':
+      return b.severity !== 'ok' || b.isStale || b.windowExpired;
+    case 'unmetered':
+      return b.regime === 'unmetered';
+    case 'ok':
+    case 'healthy':
+      return (b.health === 'ok' || b.health === 'unmetered') && !b.isStale && !b.windowExpired;
+    default:
+      return b.health === token || b.severity === token;
+  }
+}
+
+function modelMatchesTerm(m: ProjectedModel, term: string): boolean {
+  const slug = m.id.includes(':') ? m.id.slice(m.id.indexOf(':') + 1) : m.id;
+  return (
+    m.id.toLowerCase().includes(term) ||
+    slug.toLowerCase().includes(term) ||
+    m.displayName.toLowerCase().includes(term) ||
+    m.aliases.some((a) => a.toLowerCase().includes(term))
+  );
+}
+
+/** Filters sorted buckets by free text, `pool:`, `provider:`, `regime:`, `status:`, `model:`, and deep-linked model IDs. */
+export function filterQuotaBuckets(
+  snapshot: QuotaSnapshot,
+  opts?: QuotaFilterOptions,
+): readonly FilteredBucketRow[] {
+  const scope = opts?.scope ?? 'all';
+  const base = opts?.includeHidden ? snapshot.buckets : snapshot.visibleBuckets;
+  const rawQuery = (opts?.query ?? '').trim();
+  const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
+  const freeTerms: string[] = [];
+  const filters: Array<(b: ProjectedBucket) => boolean> = [];
+
+  for (const tok of tokens) {
+    const lower = tok.toLowerCase();
+    const colon = lower.indexOf(':');
+    if (colon > 0 && colon < lower.length - 1) {
+      const prefix = lower.slice(0, colon);
+      const val = lower.slice(colon + 1);
+      if (prefix === 'pool') {
+        filters.push((b) =>
+          val === 'slot' || val === 'slots' || val === 'shared-slot' || val === 'shared_slot'
+            ? b.poolKind === 'slot' || b.scopeCategory === 'shared-slot'
+            : val === 'model' || val === 'models' || val === 'per-user' || val === 'per_user'
+              ? b.poolKind === 'model' && b.scopeCategory === 'per-user'
+              : b.poolKind === val || b.sharingScope.includes(val),
+        );
+        continue;
+      }
+      if (prefix === 'provider') {
+        filters.push((b) => b.provider.toLowerCase() === val || b.provider.toLowerCase().includes(val));
+        continue;
+      }
+      if (prefix === 'status') {
+        filters.push((b) => matchesStatusToken(b, val));
+        continue;
+      }
+      if (prefix === 'regime') {
+        filters.push((b) => b.regime === val);
+        continue;
+      }
+      if (prefix === 'model') {
+        freeTerms.push(val);
+        filters.push((b) => b.models.some((m) => modelMatchesTerm(m, val)));
+        continue;
+      }
+    }
+    freeTerms.push(lower);
+    filters.push((b) =>
+      b.bucketKey.toLowerCase().includes(lower) ||
+      b.bucketId.toLowerCase().includes(lower) ||
+      b.displayName.toLowerCase().includes(lower) ||
+      b.provider.toLowerCase().includes(lower) ||
+      b.surface.toLowerCase().includes(lower) ||
+      (b.rollupGroup?.toLowerCase().includes(lower) ?? false) ||
+      (b.guardrail?.slotId.toLowerCase().includes(lower) ?? false) ||
+      (b.slotDetail?.endpoint?.toLowerCase().includes(lower) ?? false) ||
+      (b.slotDetail?.label?.toLowerCase().includes(lower) ?? false) ||
+      (b.slotDetail?.tier?.toLowerCase().includes(lower) ?? false) ||
+      (b.slotDetail?.backingRecipe?.toLowerCase().includes(lower) ?? false) ||
+      b.scopeLabel.toLowerCase().includes(lower) ||
+      b.models.some((m) => modelMatchesTerm(m, lower)),
+    );
+  }
+
+  const out: FilteredBucketRow[] = [];
+  for (const bucket of base) {
+    if (opts?.activeOnly && !bucket.isActive) continue;
+    if (scope === 'guardrails') {
+      if (bucket.guardrail === null && bucket.regime !== 'shared_guardrail' && bucket.slotDetail == null && bucket.scopeCategory !== 'shared-slot') {
+        continue;
+      }
+    } else if (scope !== 'all' && bucket.scopeCategory !== scope) {
+      continue;
+    }
+    if (!filters.every((fn) => fn(bucket))) continue;
+    const matchedModelIds =
+      freeTerms.length > 0
+        ? bucket.models.filter((m) => freeTerms.some((t) => modelMatchesTerm(m, t))).map((m) => m.id)
+        : [];
+    out.push({ bucket, matchedModelIds });
+  }
+  return out;
+}
+
+interface ExtractedSlotPoint {
+  readonly tsMs: number;
+  readonly mine: number | null;
+  readonly pool: number | null;
+  readonly ceiling: number | null;
+  readonly shareFraction: number | null;
+}
+
+function downsamplePoints<T>(pts: readonly T[], maxPts: number): readonly T[] {
+  if (pts.length <= maxPts || maxPts < 2) return pts;
+  const stride = Math.ceil(pts.length / maxPts);
+  const out: T[] = [];
+  for (let i = 0; i < pts.length; i += stride) out.push(pts[i]!);
+  const last = pts[pts.length - 1]!;
+  if (out[out.length - 1] !== last) out.push(last);
+  return out;
+}
+
+function extractBucketSlotSeries(
+  b: ProjectedBucket,
+  dim: SlotMetricKey,
+  cutoff: number,
+  nowMs: number,
+  preferHourly: boolean,
+): readonly ExtractedSlotPoint[] {
+  const detail = b.slotDetail;
+  const bounds = detail?.bounds ?? null;
+  const fallbackShare =
+    bounds?.defaultShareFraction ?? detail?.fairShareFraction ?? b.guardrail?.dims.input_tps.shareFraction ?? null;
+  const fromHourly = (): readonly ExtractedSlotPoint[] => {
+    const s1 = (detail?.series1h ?? []).filter((p) => p.tsMs >= cutoff && p.tsMs <= nowMs);
+    return s1
+      .map((p) => ({ tsMs: p.tsMs, ...extractSlot1hPointMetric(p, dim, bounds, fallbackShare) }))
+      .filter((p) => p.mine !== null || p.pool !== null);
+  };
+  const from5m = (): readonly ExtractedSlotPoint[] => {
+    const s5 = detail?.series5m ?? [];
+    if (s5.length > 0) {
+      return s5
+        .filter((p) => p.tsMs >= cutoff && p.tsMs <= nowMs)
+        .map((p) => ({ tsMs: p.tsMs, ...extractSlot5mPointMetric(p, dim, bounds, fallbackShare) }))
+        .filter((p) => p.mine !== null || p.pool !== null);
+    }
+    const raw = (b.guardrail?.series24h ?? []).filter((p) => p.tsMs >= cutoff && p.tsMs <= nowMs);
+    if (raw.length === 0 || dim === 'uncached_input_tps') return [];
+    const gr = b.guardrail!;
+    return raw.map((p) => {
+      const mine =
+        dim === 'qps' ? p.mineQps : dim === 'input_tps' ? p.mineInTps : dim === 'output_tps' ? p.mineOutTps : p.mineInTps + p.mineOutTps;
+      const pool =
+        dim === 'qps' ? p.poolQps : dim === 'input_tps' ? p.poolInTps : dim === 'output_tps' ? p.poolOutTps : p.poolInTps + p.poolOutTps;
+      const floor =
+        dim === 'total_tps' ? gr.dims.input_tps.minFloor + gr.dims.output_tps.minFloor : gr.dims[dim].minFloor;
+      const sh = dim === 'total_tps' ? gr.dims.input_tps.shareFraction : gr.dims[dim].shareFraction;
+      return { tsMs: p.tsMs, mine, pool, ceiling: Math.max(floor, sh * pool), shareFraction: sh };
+    });
+  };
+  if (preferHourly) {
+    const h = fromHourly();
+    if (h.length > 0) return h;
+  }
+  const f = from5m();
+  if (f.length > 0) return f;
+  return preferHourly ? [] : fromHourly();
+}
+
+/** Builds a real telemetry `<imp-plot>` spec for visible buckets, or returns `null` when zero real series points exist. */
+export function buildQuotaPlotSpec(
+  snapshot: QuotaSnapshot,
+  visibleBuckets: readonly ProjectedBucket[],
+  opts?: {
+    readonly metric?: QuotaPlotMetric;
+    readonly dim?: SlotMetricKey;
+    readonly focusBucketKey?: string | null;
+  },
+): QuotaPlotSpec | null {
+  if (visibleBuckets.length === 0) return null;
+  const winMs = WINDOW_MS[snapshot.windowId];
+  const cutoff = snapshot.nowMs - winMs;
+  const preferHourly = snapshot.windowId === '7d';
+  const visibleMap = new Map(visibleBuckets.map((b) => [b.bucketKey, b]));
+  const visibleModelIds = new Set(visibleBuckets.flatMap((b) => b.models.map((m) => m.id)));
+
+  const remPts = snapshot.samples
+    .filter((s) => {
+      const b = visibleMap.get(s.bucket_key);
+      return b !== undefined && !b.noLimit && s.remaining_fraction != null && s.ts_ms >= cutoff && s.ts_ms <= snapshot.nowMs;
+    })
+    .sort((a, b) => a.ts_ms - b.ts_ms);
+
+  const slotCandidates = sortSharedSlotBuckets(
+    visibleBuckets.filter((b) => b.guardrail !== null || b.slotDetail != null),
+  );
+  const focusCandidate = opts?.focusBucketKey ? visibleMap.get(opts.focusBucketKey) : undefined;
+  const targetSlots =
+    focusCandidate && visibleBuckets.length === 1 ? [focusCandidate] : slotCandidates;
+
+  const slotWinSpanMs = snapshot.windowId === '5m' ? Math.max(winMs, 3_600_000) : winMs;
+  let slotEndMs = snapshot.nowMs;
+  let slotCutoff = snapshot.nowMs - slotWinSpanMs;
+  let slotAnchoredStale = false;
+  let availableDims = SLOT_METRIC_KEYS.filter((k) =>
+    targetSlots.some((b) => extractBucketSlotSeries(b, k, slotCutoff, slotEndMs, preferHourly).length > 0),
+  );
+  if (availableDims.length === 0 && targetSlots.length > 0) {
+    let latestTs = 0;
+    for (const b of targetSlots) {
+      const s5 = b.slotDetail?.series5m;
+      const s1 = b.slotDetail?.series1h;
+      const g24 = b.guardrail?.series24h;
+      if (s5 && s5.length > 0) latestTs = Math.max(latestTs, s5[s5.length - 1]!.tsMs);
+      if (s1 && s1.length > 0) latestTs = Math.max(latestTs, s1[s1.length - 1]!.tsMs);
+      if (g24 && g24.length > 0) latestTs = Math.max(latestTs, g24[g24.length - 1]!.tsMs);
+    }
+    if (latestTs > 0 && latestTs <= snapshot.nowMs) {
+      slotEndMs = latestTs;
+      slotCutoff = latestTs - slotWinSpanMs;
+      slotAnchoredStale = true;
+      availableDims = SLOT_METRIC_KEYS.filter((k) =>
+        targetSlots.some((b) => extractBucketSlotSeries(b, k, slotCutoff, slotEndMs, preferHourly).length > 0),
+      );
+    }
+  }
+  const reqDim = opts?.dim ?? 'input_tps';
+  const dim: SlotMetricKey = availableDims.includes(reqDim) ? reqDim : availableDims[0] ?? 'input_tps';
+
+  const slotSeriesEntries: Array<{ readonly bucket: ProjectedBucket; readonly pts: readonly ExtractedSlotPoint[] }> = [];
+  for (const b of targetSlots) {
+    const pts = extractBucketSlotSeries(b, dim, slotCutoff, slotEndMs, preferHourly);
+    if (pts.length > 0) slotSeriesEntries.push({ bucket: b, pts });
+  }
+  const hasSlotMine = slotSeriesEntries.some((e) => e.pts.some((p) => p.mine !== null));
+  const hasSlotPool = slotSeriesEntries.some((e) => e.pts.some((p) => p.pool !== null));
+
+  const trackedModelIds = new Set<string>();
+  for (const b of visibleBuckets) {
+    if (b.errors429Tracked) {
+      for (const m of b.models) trackedModelIds.add(m.id);
+    }
+  }
+  const usagePts = snapshot.usage
+    .filter(
+      (u) =>
+        u.ts_ms >= cutoff &&
+        u.ts_ms <= snapshot.nowMs &&
+        ((u.bucket_key != null && visibleMap.has(u.bucket_key)) ||
+          (u.model != null && visibleModelIds.has(u.model))),
+    )
+    .sort((a, b) => a.ts_ms - b.ts_ms);
+  const isTracked429Row = (u: (typeof usagePts)[number]): boolean =>
+    u.bucket_key != null
+      ? visibleMap.get(u.bucket_key)?.errors429Tracked === true
+      : u.model != null && trackedModelIds.has(u.model);
+  const tracked429Pts = usagePts.filter(isTracked429Row);
+  const has429Series = tracked429Pts.some((u) => (u.errors_429 ?? 0) > 0);
+
+  const availableMetrics: QuotaPlotMetric[] = [];
+  if (remPts.length > 0) availableMetrics.push('remaining');
+  if (hasSlotMine) availableMetrics.push('guardrail');
+  if (hasSlotPool && slotSeriesEntries.length > 0) availableMetrics.push('pool');
+  if (usagePts.length > 0) availableMetrics.push('usage');
+  if (has429Series) availableMetrics.push('errors429');
+  if (availableMetrics.length === 0) return null;
+
+  const requested = opts?.metric;
+  const metric = requested && availableMetrics.includes(requested) ? requested : availableMetrics[0]!;
+
+  if (metric === 'remaining') {
+    const xs: number[] = [];
+    const ys: number[] = [];
+    const series: string[] = [];
+    for (const p of remPts) {
+      xs.push(p.ts_ms);
+      ys.push(round2((p.remaining_fraction ?? 0) * 100));
+      series.push(visibleMap.get(p.bucket_key)!.displayName);
+    }
+    return {
+      metric,
+      availableMetrics,
+      title: `Quota remaining (${snapshot.windowId})`,
+      marks: [
+        { type: 'line', data: { t: xs, pct: ys, pool: series }, x: 't', y: 'pct', series: 'pool', curve: 'monotone' },
+        { type: 'rule', data: { y: [25] }, y: 'y', tone: 'warn', label: '25% warn' },
+        { type: 'rule', data: { y: [10] }, y: 'y', tone: 'danger', label: '10% critical' },
+      ],
+      x: { type: 'time', grid: false },
+      y: { type: 'linear', domain: [0, 100], unit: '%', label: 'Remaining %', grid: true },
+      pointCount: xs.length,
+    };
+  }
+
+  const dimMeta = SLOT_METRIC_META[dim];
+  const baseWinLabel = snapshot.windowId === '5m' ? '1h · 5m bins' : snapshot.windowId;
+  const plotWinLabel = slotAnchoredStale ? `last ${baseWinLabel} captured` : baseWinLabel;
+
+  if (metric === 'guardrail' && slotSeriesEntries.length > 0) {
+    if (slotSeriesEntries.length > 1) {
+      const xs: number[] = [];
+      const ys: number[] = [];
+      const series: string[] = [];
+      let maxY = 0;
+      const maxPerSlot = Math.max(48, Math.floor(384 / slotSeriesEntries.length));
+      for (const entry of slotSeriesEntries) {
+        for (const p of downsamplePoints(entry.pts, maxPerSlot)) {
+          if (p.mine === null) continue;
+          const pct =
+            p.ceiling !== null && p.ceiling > 0
+              ? round2((p.mine / p.ceiling) * 100)
+              : p.ceiling === 0
+                ? p.shareFraction === 0
+                  ? 100
+                  : p.mine === 0
+                    ? 0
+                    : null
+                : p.shareFraction !== null && p.shareFraction > 0 && p.pool === 0 && p.mine === 0
+                  ? 0
+                  : null;
+          if (pct === null) continue;
+          xs.push(p.tsMs);
+          ys.push(pct);
+          series.push(entry.bucket.displayName);
+          if (pct > maxY) maxY = pct;
+        }
+      }
+      const marks: PlotMark[] = [
+        { type: 'line', data: { t: xs, pct: ys, slot: series }, x: 't', y: 'pct', series: 'slot', curve: 'monotone' },
+      ];
+      const topDomain =
+        maxY > 100 ? Math.ceil(maxY / 10) * 10 : maxY <= 35 ? Math.max(10, Math.ceil((maxY * 1.2) / 5) * 5) : 100;
+      if (topDomain >= 100) {
+        if (maxY >= 50) {
+          marks.push({ type: 'rule', data: { y: [USAGE_5M_WARN_PCT] }, y: 'y', tone: 'warn', label: `${USAGE_5M_WARN_PCT}% warn` });
+        }
+        marks.push({ type: 'rule', data: { y: [100] }, y: 'y', tone: 'danger', label: '100% ceiling' });
+      }
+      return {
+        metric,
+        availableMetrics,
+        availableDims,
+        dim,
+        title: `Shared slots · ${dimMeta.label} % of ceiling (${plotWinLabel})`,
+        marks,
+        x: { type: 'time', grid: false },
+        y: { type: 'linear', domain: [0, topDomain], unit: '%', label: '% of ceiling', grid: true },
+        pointCount: xs.length,
+      };
+    }
+
+    const only = slotSeriesEntries[0]!;
+    const pts = downsamplePoints(
+      only.pts.filter((p) => p.mine !== null),
+      144,
+    );
+    const xs = pts.map((p) => p.tsMs);
+    const mine = pts.map((p) => p.mine ?? 0);
+    const marks: PlotMark[] = [
+      { type: 'area', data: { t: xs, v: mine }, x: 't', y: 'v', tone: 'accent', label: 'Your rate', curve: 'monotone' },
+    ];
+    const ceilPts = pts.filter((p) => p.ceiling !== null);
+    if (ceilPts.length > 0) {
+      marks.push({
+        type: 'line',
+        data: { t: ceilPts.map((p) => p.tsMs), v: ceilPts.map((p) => p.ceiling!) },
+        x: 't',
+        y: 'v',
+        tone: 'warn',
+        label: 'Guardrail ceiling',
+        curve: 'monotone',
+      });
+    }
+    return {
+      metric,
+      availableMetrics,
+      availableDims,
+      dim,
+      title: `${only.bucket.displayName} · ${dimMeta.label} (${plotWinLabel})`,
+      marks,
+      x: { type: 'time', grid: false },
+      y: { type: 'linear', format: 'si', unit: dimMeta.unit, label: dimMeta.label, grid: true },
+      pointCount: xs.length,
+    };
+  }
+
+  if (metric === 'pool' && slotSeriesEntries.length > 0) {
+    const xs: number[] = [];
+    const ys: number[] = [];
+    const series: string[] = [];
+    const maxPerSlot = Math.max(48, Math.floor(384 / slotSeriesEntries.length));
+    for (const entry of slotSeriesEntries) {
+      for (const p of downsamplePoints(entry.pts, maxPerSlot)) {
+        if (p.pool === null) continue;
+        xs.push(p.tsMs);
+        ys.push(round2(p.pool));
+        series.push(entry.bucket.displayName);
+      }
+    }
+    return {
+      metric,
+      availableMetrics,
+      availableDims,
+      dim,
+      title:
+        slotSeriesEntries.length > 1
+          ? `Global slot throughput · ${dimMeta.label} (${plotWinLabel})`
+          : `${slotSeriesEntries[0]!.bucket.displayName} · Pool ${dimMeta.label} (${plotWinLabel})`,
+      marks: [
+        { type: 'line', data: { t: xs, v: ys, slot: series }, x: 't', y: 'v', series: 'slot', curve: 'monotone' },
+      ],
+      x: { type: 'time', grid: false },
+      y: { type: 'linear', format: 'si', unit: dimMeta.unit, label: `Pool ${dimMeta.unit}`, grid: true },
+      pointCount: xs.length,
+    };
+  }
+
+  const binCount = Math.min(24, Math.max(4, usagePts.length));
+  const step = Math.max(60_000, Math.ceil(winMs / binCount));
+  const bins = new Map<number, { req: number; tok: number; err: number }>();
+  const sourcePts = metric === 'errors429' ? tracked429Pts : usagePts;
+  for (const u of sourcePts) {
+    const key = Math.floor(u.ts_ms / step) * step;
+    let b = bins.get(key);
+    if (!b) bins.set(key, (b = { req: 0, tok: 0, err: 0 }));
+    b.req += Math.max(u.requests ?? 0, u.errors_429 ?? 0);
+    b.tok += (u.tokens_in ?? 0) + (u.tokens_cached ?? 0) + (u.tokens_out ?? 0) + (u.tokens_thought ?? 0);
+    b.err += u.errors_429 ?? 0;
+  }
+  const keys = [...bins.keys()].sort((a, b) => a - b);
+  if (metric === 'errors429') {
+    return {
+      metric,
+      availableMetrics,
+      title: `Verified 429 responses (${snapshot.windowId})`,
+      marks: [{ type: 'bar', data: { t: keys, v: keys.map((k) => bins.get(k)!.err) }, x: 't', y: 'v', tone: 'danger', label: '429 count' }],
+      x: { type: 'time', grid: false },
+      y: { type: 'linear', format: 'number', label: '429s', grid: true },
+      pointCount: keys.length,
+    };
+  }
+  const useTokens = keys.some((k) => bins.get(k)!.tok > 0);
+  const ys = keys.map((k) => (useTokens ? bins.get(k)!.tok : bins.get(k)!.req));
+  return {
+    metric: 'usage',
+    availableMetrics,
+    title: useTokens ? `Token throughput (${snapshot.windowId})` : `Requests (${snapshot.windowId})`,
+    marks: [{ type: 'area', data: { t: keys, v: ys }, x: 't', y: 'v', tone: 'accent', label: useTokens ? 'Tokens' : 'Requests', curve: 'monotone' }],
+    x: { type: 'time', grid: false },
+    y: { type: 'linear', format: useTokens ? 'si' : 'number', ...(useTokens ? { unit: 'tok' } : {}), grid: true },
+    pointCount: keys.length,
+  };
+}
+
+function modelHealthAndBadge(
+  model: ProjectedModel,
+  bucket: ProjectedBucket | null,
+): { readonly health: QuotaHealth | 'unavailable'; readonly badge: string; readonly rankTier: number; readonly scoreBoost: number } {
+  const def = model.isDefault ? 'Default · ' : model.isFallback ? 'Fallback · ' : '';
+  const boost = model.isDefault ? 25 : model.inConfig ? 12 : 0;
+  if (!model.available || (!model.healthy && !model.inCooldown)) {
+    return { health: 'unavailable', badge: `${def}Unavailable`, rankTier: 6, scoreBoost: -360 };
+  }
+  if (model.inCooldown) {
+    const cd = model.cooldownRemainingMs !== null ? ` · ${formatShortDuration(model.cooldownRemainingMs)}` : '';
+    return { health: 'blocked', badge: `${def}Blocked · cooldown${cd}`, rankTier: 5, scoreBoost: -300 };
+  }
+  if (bucket) {
+    if (bucket.health === 'blocked') {
+      const why = bucket.circuitRemainingMs !== null ? `cooldown ${formatShortDuration(bucket.circuitRemainingMs)}` : 'guardrail tripped';
+      return { health: 'blocked', badge: `${def}Blocked · ${why}`, rankTier: 5, scoreBoost: -300 };
+    }
+    if (bucket.health === 'exhausted') {
+      const rst = bucket.resetInMs !== null ? ` · resets ${formatShortDuration(bucket.resetInMs)}` : '';
+      return { health: 'exhausted', badge: `${def}Exhausted · 0%${rst}`, rankTier: 4, scoreBoost: -240 };
+    }
+    if (bucket.health === 'danger') {
+      const rem = bucket.remainingPct !== null ? `${formatPct1(bucket.remainingPct)} left` : 'critical';
+      return { health: 'danger', badge: `${def}Critical · ${rem}`, rankTier: 3, scoreBoost: -150 };
+    }
+    if (bucket.health === 'warn') {
+      const rem =
+        bucket.remainingPct !== null
+          ? `${formatPct1(bucket.remainingPct)} left`
+          : bucket.maxProximity !== null
+            ? `${formatNumber(bucket.maxProximity, { decimals: 2 })}× cap`
+            : 'low';
+      return { health: 'warn', badge: `${def}Low · ${rem}`, rankTier: 2, scoreBoost: -40 };
+    }
+    if (bucket.health === 'stale') {
+      return { health: 'stale', badge: `${def}${bucket.windowExpired ? RESET_PASSED_LABEL : bucket.freshnessText}`, rankTier: 1, scoreBoost: 20 };
+    }
+    if (bucket.regime === 'unmetered' || model.noLimit) {
+      return { health: 'unmetered', badge: `${def}Unmetered`, rankTier: 0, scoreBoost: 150 + boost };
+    }
+    const rem =
+      bucket.remainingPct !== null
+        ? `${formatPct1(bucket.remainingPct)} left`
+        : bucket.maxProximity !== null
+          ? `${formatNumber(bucket.maxProximity, { decimals: 2 })}× cap`
+          : 'Healthy';
+    return {
+      health: 'ok',
+      badge: `${def}${rem}`,
+      rankTier: 0,
+      scoreBoost: 140 + (bucket.remainingPct !== null ? Math.round(bucket.remainingPct * 0.2) : 10) + boost,
+    };
+  }
+  if (model.noLimit) return { health: 'unmetered', badge: `${def}Unmetered`, rankTier: 0, scoreBoost: 150 + boost };
+  if (model.quotaPct !== null) {
+    if (model.quotaPct <= 0) return { health: 'exhausted', badge: `${def}Exhausted · 0%`, rankTier: 4, scoreBoost: -240 };
+    if (model.quotaPct <= 10) return { health: 'danger', badge: `${def}Critical · ${formatPct1(model.quotaPct)} left`, rankTier: 3, scoreBoost: -150 };
+    if (model.quotaPct <= 25) return { health: 'warn', badge: `${def}Low · ${formatPct1(model.quotaPct)} left`, rankTier: 2, scoreBoost: -40 };
+    return { health: 'ok', badge: `${def}${formatPct1(model.quotaPct)} left`, rankTier: 0, scoreBoost: 140 + Math.round(model.quotaPct * 0.2) + boost };
+  }
+  return { health: 'ok', badge: `${def}Ready`, rankTier: 0, scoreBoost: 135 + boost };
+}
+
+function pickWorseBucket(
+  a: ProjectedBucket | undefined,
+  b: ProjectedBucket | undefined,
+): ProjectedBucket | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  const ra = HEALTH_RANK[a.health];
+  const rb = HEALTH_RANK[b.health];
+  if (ra !== rb) return ra < rb ? a : b;
+  if (a.remainingPct !== null && b.remainingPct !== null && a.remainingPct !== b.remainingPct) {
+    return a.remainingPct < b.remainingPct ? a : b;
+  }
+  return a;
+}
+
+/** Ranks models for `models.omnibox.models`: healthy models strictly ahead of low, exhausted, blocked, and unavailable ones. */
+export function rankOmniboxModels(
+  snapshot: QuotaSnapshot,
+  rawQuery = '',
+  onSelectModel?: (modelId: string) => void | Promise<void>,
+  readOnly = false,
+): readonly RankedOmniboxModel[] {
+  const bucketByKey = new Map<string, ProjectedBucket>();
+  const bucketByProviderId = new Map<string, ProjectedBucket>();
+  const bucketBySlot = new Map<string, ProjectedBucket>();
+  for (const b of snapshot.buckets) {
+    bucketByKey.set(b.bucketKey, b);
+    const idKey = providerBucketIdKey(b.provider, b.bucketId);
+    bucketByProviderId.set(idKey, pickWorseBucket(bucketByProviderId.get(idKey), b)!);
+    if (b.bucketKey !== b.bucketId) {
+      const fullKey = providerBucketIdKey(b.provider, b.bucketKey);
+      bucketByProviderId.set(fullKey, pickWorseBucket(bucketByProviderId.get(fullKey), b)!);
+    }
+    if (b.guardrail) {
+      bucketBySlot.set(b.guardrail.slotId, pickWorseBucket(bucketBySlot.get(b.guardrail.slotId), b)!);
+    }
+  }
+  const cleaned = rawQuery.trim().replace(/^\//, '').replace(/^models?\b\s*/i, '').trim().toLowerCase();
+  const terms = cleaned ? cleaned.split(/\s+/).filter(Boolean) : [];
+
+  const ranked: RankedOmniboxModel[] = [];
+  for (const model of snapshot.models) {
+    const keyBucket = model.explicitBucketKey
+      ? bucketByKey.get(model.explicitBucketKey)
+      : model.bucketId
+        ? bucketByProviderId.get(providerBucketIdKey(model.provider, model.bucketId))
+        : undefined;
+    const slotBucket = model.slotId ? bucketBySlot.get(model.slotId) : undefined;
+    if ((keyBucket?.hidden && (!slotBucket || slotBucket.hidden)) || (!keyBucket && slotBucket?.hidden)) {
+      continue;
+    }
+    const bucket =
+      pickWorseBucket(
+        keyBucket && !keyBucket.hidden ? keyBucket : undefined,
+        slotBucket && !slotBucket.hidden ? slotBucket : undefined,
+      ) ?? null;
+    if (terms.length > 0) {
+      const hay = `${model.id} ${model.displayName} ${model.provider} ${model.aliases.join(' ')} ${bucket?.displayName ?? ''}`.toLowerCase();
+      if (!terms.every((t) => hay.includes(t))) continue;
+    }
+    const { health, badge, rankTier, scoreBoost } = modelHealthAndBadge(model, bucket);
+    const disabled = readOnly || health === 'unavailable';
+    const actionProps: Partial<OmniboxItem> = disabled
+      ? {}
+      : onSelectModel
+        ? { onSelect: () => onSelectModel(model.id) }
+        : { commandId: 'models.set_default', args: { model: model.id } };
+    const item: OmniboxItem = {
+      id: `models.use:${model.id}`,
+      label: `/model ${model.id}`,
+      description: model.displayName !== model.id ? `${model.displayName} · ${badge}` : badge,
+      category: 'Models',
+      icon: 'gauge',
+      badge: badge.split(' · ')[0] ?? badge,
+      keywords: ['model', model.id, model.displayName, model.provider, ...model.aliases],
+      door: 'two-way',
+      scoreBoost,
+      disabled,
+      ...actionProps,
+    };
+    ranked.push({ model, bucket, health, badge, rankTier, scoreBoost, item });
+  }
+
+  ranked.sort((a, b) => {
+    if (a.rankTier !== b.rankTier) return a.rankTier - b.rankTier;
+    if (a.scoreBoost !== b.scoreBoost) return b.scoreBoost - a.scoreBoost;
+    if (a.model.isDefault !== b.model.isDefault) return a.model.isDefault ? -1 : 1;
+    if (a.model.inConfig !== b.model.inConfig) return a.model.inConfig ? -1 : 1;
+    return a.model.displayName.localeCompare(b.model.displayName) || a.model.id.localeCompare(b.model.id);
+  });
+  return ranked;
+}
+
+/** Creates the `models.omnibox.models` `<imp-omnibox>` command & model picker provider (todo/WORKBENCH.md §2.3 & §4). */
+export function createModelsOmniboxProvider(
+  getSnapshot: () => QuotaSnapshot,
+  opts?: ModelsOmniboxOptions,
+): OmniboxProvider {
+  return {
+    id: MODELS_OMNIBOX_PROVIDER_ID,
+    triggers: ['/', '>', ':', ''],
+    query(ctx: OmniboxProviderContext): readonly OmniboxItem[] {
+      if (ctx.signal.aborted) return [];
+      const snap = getSnapshot();
+      const readOnly = Boolean(opts?.isReadOnly?.());
+      const q = ctx.query.trim().toLowerCase();
+      const isJumpOnly = ctx.trigger === ':';
+      const isModelOnly = /^models?(?:\s|$)/.test(q);
+      const navItems: OmniboxItem[] = [];
+      if (!isModelOnly) {
+        const cmds: OmniboxItem[] = [];
+        if (!isJumpOnly) {
+          const quotaItem: OmniboxItem = {
+            id: 'models.cmd:quota',
+            label: '/quota',
+            description: `Open model & slot quota view (${snap.pill.tooltip})`,
+            category: 'Navigation',
+            icon: 'gauge',
+            keywords: ['quota', 'models', 'pools', 'slots', 'limits', 'usage', '429'],
+            door: 'read',
+            scoreBoost: 90,
+            ...(opts?.onOpenQuota
+              ? { onSelect: () => opts.onOpenQuota!('all') }
+              : { commandId: 'models.quota.open' }),
+          };
+          const refreshItem: OmniboxItem = {
+            id: 'models.cmd:refresh',
+            label: '/refresh',
+            description: 'Refresh model catalog and quota telemetry',
+            category: 'Models',
+            icon: 'refresh-cw',
+            keywords: ['refresh', 'quota', 'models', 'reload', 'poll'],
+            door: 'two-way',
+            scoreBoost: 70,
+            ...(opts?.onRefresh
+              ? { onSelect: () => opts.onRefresh!() }
+              : { commandId: 'models.refresh' }),
+          };
+          cmds.push(quotaItem);
+          const hasGuardrails = (snap.scopes.guardrails ?? 0) > 0 || snap.scopes.sharedSlot > 0;
+          if (hasGuardrails || q.startsWith('guardrail')) {
+            cmds.push({
+              id: 'models.cmd:guardrails',
+              label: '/guardrails',
+              description: `Open shared-slot guardrails, policy bounds & 5-metric telemetry (${formatNumber(snap.scopes.sharedSlot)} slots)`,
+              category: 'Navigation',
+              icon: 'gauge',
+              keywords: ['guardrails', 'guardrail', 'slots', 'shared', 'ceiling', 'throttle', 'quota'],
+              door: 'read',
+              scoreBoost: 88,
+              ...(opts?.onOpenQuota
+                ? { onSelect: () => opts.onOpenQuota!('guardrails') }
+                : { commandId: 'models.guardrails.open' }),
+            });
+          }
+          cmds.push(refreshItem);
+        }
+        for (const b of snap.buckets) {
+          if (b.hidden) continue;
+          const scope: QuotaScopeFilter = b.sharingScope === 'shared_pool' ? (b.guardrail ? 'guardrails' : 'shared-slot') : 'per-user';
+          const badge = b.guardrail ? 'Guardrail' : b.sharingScope === 'shared_pool' ? 'Slot' : 'Pool';
+          const statusTxt = b.remainingPct !== null ? `${formatPct1(b.remainingPct)} left` : b.freshnessText;
+          cmds.push({
+            id: `models.bucket:${b.bucketKey}`,
+            label: b.displayName || b.bucketId,
+            description: [b.provider, statusTxt, b.regime].filter(Boolean).join(' · '),
+            category: b.guardrail ? 'Guardrails' : 'Quota Pools',
+            icon: 'gauge',
+            badge,
+            keywords: [b.bucketId, b.bucketKey, b.provider, b.displayName, scope, 'quota', 'slot', 'pool'],
+            door: 'read',
+            scoreBoost: b.severity === 'danger' ? 75 : b.severity === 'warn' ? 65 : 45,
+            ...(opts?.onOpenQuota ? { onSelect: () => opts.onOpenQuota!(scope, b.bucketKey || b.bucketId) } : { commandId: 'models.quota.open' }),
+          });
+        }
+        navItems.push(...cmds);
+      }
+      if (isJumpOnly) return navItems;
+      const modelItems = rankOmniboxModels(snap, q, opts?.onSelectModel, readOnly).map((r) => r.item);
+      return isModelOnly ? modelItems : [...modelItems, ...navItems];
+    },
+  };
+}

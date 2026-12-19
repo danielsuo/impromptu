@@ -1,0 +1,132 @@
+@layer widgets {
+  .imp-s2t-mic {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    inline-size: var(--imp-control-sm);
+    block-size: var(--imp-control-sm);
+    padding: 0;
+    border: 0;
+    border-radius: var(--imp-radius-concentric);
+    background-color: transparent;
+    color: var(--imp-fg-muted);
+    cursor: pointer;
+    touch-action: manipulation;
+    transition-property: transform, opacity;
+    transition-duration: var(--imp-duration-fast);
+    transition-timing-function: var(--imp-ease-standard);
+  }
+
+  .imp-s2t-mic[hidden] {
+    display: none;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .imp-s2t-mic:not(:disabled):hover {
+      background-color: var(--imp-state-hover);
+      color: var(--imp-fg);
+    }
+  }
+
+  .imp-s2t-mic[data-pressed]:not(:disabled) {
+    transform: scale(var(--imp-scale-press));
+    transition-duration: var(--imp-duration-instant);
+  }
+
+  .imp-s2t-mic:focus-visible {
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: 2px;
+  }
+
+  .imp-s2t-mic:disabled {
+    opacity: 0.46;
+    cursor: not-allowed;
+  }
+
+  .imp-s2t-mic[data-recording='true'] {
+    border-color: var(--imp-danger);
+    background-color: var(--imp-danger);
+    color: var(--imp-danger-fg);
+  }
+
+  .imp-s2t-mic[data-recording='true'] imp-icon svg {
+    fill: currentColor;
+  }
+
+  .imp-s2t-mic[data-recording='true']::after {
+    content: '';
+    position: absolute;
+    inset: -3px;
+    border: 2px solid var(--imp-danger);
+    border-radius: var(--imp-radius-concentric);
+    opacity: 0;
+    pointer-events: none;
+    animation: imp-s2t-pulse 1.6s var(--imp-ease-standard) infinite;
+  }
+
+  .imp-s2t-mic[data-busy='true'] {
+    opacity: 0.72;
+  }
+
+  .imp-s2t-status {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--imp-space-1);
+    color: var(--imp-fg-muted);
+    font-size: var(--imp-fs-xs);
+    line-height: var(--imp-lh-control);
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .imp-s2t-status[hidden] {
+    display: none;
+  }
+
+  .imp-s2t-status[data-tone='recording'] {
+    color: var(--imp-danger);
+  }
+
+  .imp-s2t-status[data-tone='error'] {
+    color: var(--imp-danger);
+  }
+
+  @media (any-pointer: coarse) {
+    .imp-s2t-mic {
+      min-inline-size: var(--imp-touch-min);
+      min-block-size: var(--imp-touch-min);
+    }
+  }
+
+  @keyframes imp-s2t-pulse {
+    0% {
+      transform: scale(0.96);
+      opacity: 0.65;
+    }
+    70% {
+      transform: scale(1.18);
+      opacity: 0;
+    }
+    100% {
+      transform: scale(1.18);
+      opacity: 0;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :root:not([data-motion='full']) .imp-s2t-mic[data-recording='true']::after {
+      animation: none;
+      opacity: 0.45;
+    }
+  }
+
+  :root:is([data-motion='reduce'], [data-motion='reduced']) .imp-s2t-mic[data-recording='true']::after {
+    animation: none;
+    opacity: 0.45;
+  }
+}

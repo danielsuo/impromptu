@@ -4,12 +4,6 @@
 
 pub mod domain;
 pub mod flywheel;
-pub mod widget;
-
-pub use widget::{
-    FEEDBACK_FAB_JS, FEEDBACK_HOST_JS, FEEDBACK_INDEX_JS, FEEDBACK_STYLES_JS, FEEDBACK_TRIAGE_JS,
-    FEEDBACK_TYPES_JS,
-};
 
 pub use domain::{
     build_blob_url, canonical_image_mime, decode_image_data_url, feedback_node_to_item,
@@ -586,9 +580,10 @@ fn turn_start_feedback_patch(
         open_resp.counts.open,
         open_resp.counts.triaged
     )];
+    const PROMPT_TITLE_PREVIEW_CHARS: usize = 512;
     for item in newly_surfaced.iter().take(8) {
         let safe_id = sanitize_prompt_inline(&item.id, 64);
-        let safe_title = sanitize_prompt_inline(&item.title, MAX_TITLE_CHARS);
+        let safe_title = sanitize_prompt_inline(&item.title, PROMPT_TITLE_PREVIEW_CHARS);
         let task_note = item
             .promoted_task_id
             .as_deref()

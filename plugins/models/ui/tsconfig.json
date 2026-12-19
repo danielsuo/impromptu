@@ -1,0 +1,23 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noImplicitOverride": true,
+    "paths": {
+      "@imp/theme": ["../../../ui/theme/index.ts"],
+      "@imp/theme/*": ["../../../ui/theme/*"],
+      "@imp/core/*": ["../../../ui/core/*"],
+      "@imp/components/*": ["../../../ui/components/*"]
+    },
+    "noEmit": true
+  },
+  "include": [
+    "./*.ts"
+  ],
+  "exclude": [
+    "dist",
+    "tests"
+  ]
+}

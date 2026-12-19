@@ -6,7 +6,8 @@
 
 use crate::advisor::{Advisor, AdvisorConfig};
 use crate::catalog::apply_catalog_delta_value;
-use crate::models::list_active_models;
+use crate::models::{list_active_models, Model as StoreModel};
+use crate::quota::{telemetry_store, QuotaBucket};
 use crate::router::{ActiveModelMeta, ModelRouter};
 use crate::virtual_model::{
     fork_branch_virtual_state, load_branch_virtual_state, resolve_branch_lineage_from_state,
@@ -229,6 +230,116 @@ fn apply_cleared_watermarks(
     });
 }
 
+/// Resolves requested `models` against normalized `models` + `quota_buckets` Store tables
+/// (including mapped `slot:<slot_id>` shared-slot guardrail pools) with zero provider hardcoding.
+pub fn read_normalized_store_buckets(
+    store: Option<&Store>,
+    models: &[String],
+    now_ms: u64,
+    default_cooldown_ms: u64,
+) -> BTreeMap<String, QuotaBucket> {
+    let mut out = BTreeMap::new();
+    let Some(st) = store else {
+        return out;
+    };
+    let Ok(ts) = telemetry_store(st) else {
+        return out;
+    };
+    let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+    let def_cd_i64 = i64::try_from(default_cooldown_ms).unwrap_or(i64::MAX);
+    for raw in models {
+        let m = raw.trim();
+        if m.is_empty() || out.contains_key(m) {
+            continue;
+        }
+        let lookup_model = st.table_get::<StoreModel>(m).ok().flatten().or_else(|| {
+            let (prov, bare) = m.split_once(':').or_else(|| m.split_once('/'))?;
+            let row = st.table_get::<StoreModel>(bare.trim()).ok().flatten()?;
+            (row.provider.is_empty() || row.provider.eq_ignore_ascii_case(prov.trim()))
+                .then_some(row)
+        });
+        let Some(row) = lookup_model else {
+            continue;
+        };
+        let typed = row.typed_meta();
+        let mut candidate_keys = Vec::new();
+        if let Some(bk) = typed.bucket_key.filter(|s| !s.trim().is_empty()) {
+            candidate_keys.push(bk);
+        }
+        if let Some(bid) = row.bucket_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !row.provider.trim().is_empty() {
+                let derived = format!("{}:{bid}", row.provider.trim());
+                if !candidate_keys.contains(&derived) {
+                    candidate_keys.push(derived);
+                }
+            }
+            if !candidate_keys.iter().any(|k| k == bid) {
+                candidate_keys.push(bid.to_string());
+            }
+        }
+        if let Some(slot_id) = typed.slot_id.filter(|s| !s.trim().is_empty()) {
+            let slot_key =
+                if slot_id.starts_with("slot:") { slot_id } else { format!("slot:{slot_id}") };
+            if !candidate_keys.contains(&slot_key) {
+                candidate_keys.push(slot_key);
+            }
+        }
+        let mut primary: Option<QuotaBucket> = None;
+        let mut blocking: Option<QuotaBucket> = None;
+        for key in candidate_keys {
+            let Some(bucket) = ts.table_get::<QuotaBucket>(key.as_str()).ok().flatten() else {
+                continue;
+            };
+            if primary.is_none() {
+                primary = Some(bucket.clone());
+            }
+            if let Some(until) = bucket.active_block_until_ms(now_i64, def_cd_i64) {
+                let replace = blocking
+                    .as_ref()
+                    .and_then(|b| b.active_block_until_ms(now_i64, def_cd_i64))
+                    .is_none_or(|prev| until > prev);
+                if replace {
+                    blocking = Some(bucket);
+                }
+            }
+        }
+        if let Some(chosen) = blocking.or(primary) {
+            out.insert(m.to_string(), chosen);
+        }
+    }
+    out
+}
+
+fn enrich_cooldown_payload_from_bucket(
+    payload: &mut Value,
+    bucket: &QuotaBucket,
+    is_rate_limit: bool,
+) {
+    let Some(obj) = payload.as_object_mut() else {
+        return;
+    };
+    let meta = bucket.typed_meta();
+    obj.insert("bucket_key".into(), json!(bucket.bucket_key));
+    if !bucket.provider.is_empty() {
+        obj.insert("provider".into(), json!(bucket.provider));
+    }
+    obj.insert("regime".into(), json!(bucket.effective_regime()));
+    obj.insert("pool_kind".into(), json!(bucket.effective_pool_kind()));
+    if let Some(rt) = bucket.reset_time_ms {
+        obj.insert("reset_time_ms".into(), json!(rt));
+    }
+    if let Some(tracked) = meta.errors_429_tracked {
+        obj.insert("errors_429_tracked".into(), json!(tracked));
+        if tracked && is_rate_limit {
+            obj.insert("errors_429".into(), json!(1_u64));
+        }
+    }
+    if let Some(ref g) = meta.guardrail {
+        obj.insert("slot_id".into(), json!(g.slot_id));
+        obj.insert("guardrail_triggered".into(), json!(g.would_trigger));
+    }
+}
+
 /// Shared `quota.mark.*` reader used across [`QuotaGuard`], [`ModelRouter`], and
 /// `GoogleQuotaGuard`. Merges own-namespace `StateFn` keys with sibling actor & `swarm` state
 /// nodes stored in a shared [`Store`] (both through `StateFn("nodes?tag=state")` and an optional
@@ -238,6 +349,17 @@ pub async fn read_shared_quota_marks(
     store: Option<&Store>,
     models: &[String],
 ) -> Result<BTreeMap<String, QuotaMark>, String> {
+    read_shared_quota_marks_and_cleared(state, store, models).await.map(|(marks, _)| marks)
+}
+
+/// Reads both active shared [`QuotaMark`]s and per-model `quota.cleared.*` high-water marks across
+/// `state` and sibling/swarm `Store` nodes in a single pass so pre-clear `QuotaBucket` blocks are
+/// suppressed identically in-process and in OOP `impromptu-models`.
+pub async fn read_shared_quota_marks_and_cleared(
+    state: &Option<StateFn>,
+    store: Option<&Store>,
+    models: &[String],
+) -> Result<(BTreeMap<String, QuotaMark>, BTreeMap<String, u64>), String> {
     let mut marks = BTreeMap::new();
     let mut cleared: BTreeMap<String, u64> = BTreeMap::new();
 
@@ -279,7 +401,7 @@ pub async fn read_shared_quota_marks(
     }
 
     apply_cleared_watermarks(&mut marks, &cleared);
-    Ok(marks)
+    Ok((marks, cleared))
 }
 
 /// Write a shared [`QuotaMark`] to `state_put` and/or the caller's `state:<actor>:quota.mark.<model>`
@@ -1240,6 +1362,15 @@ impl QuotaDecision {
     }
 }
 
+/// Shared mark, Store [`QuotaBucket`], and `quota.cleared.*` inputs for [`QuotaGuard`] evaluation.
+#[derive(Clone, Copy)]
+pub struct QuotaEvalCtx<'a> {
+    pub marks: &'a BTreeMap<String, QuotaMark>,
+    pub buckets: &'a BTreeMap<String, QuotaBucket>,
+    pub cleared: &'a BTreeMap<String, u64>,
+    pub now_ms: u64,
+}
+
 /// Decoupled agent-scope 429/503 cooldown, candidate failover, exhausted-quota turn parking,
 /// shared `StateFn`/`Store` mark propagation, and token-budget cap policy `core::Plugin`
 /// (`"quota_guard"`), living solely in `plugins/models/src/policy.rs`.
@@ -1446,16 +1577,48 @@ impl QuotaGuard {
         Ok(StepDecision::Park(park))
     }
 
+    fn bucket_block_until_ms(
+        &self,
+        bucket: &QuotaBucket,
+        prev_cleared_ms: u64,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        if prev_cleared_ms > 0
+            && bucket.updated_ms > 0
+            && u64::try_from(bucket.updated_ms).ok().is_some_and(|upd| upd <= prev_cleared_ms)
+        {
+            return None;
+        }
+        let def_cd = i64::try_from(self.default_cooldown_ms).unwrap_or(i64::MAX);
+        let raw_until = bucket.active_block_until_ms(now_i64, def_cd)?;
+        let until_u64 = u64::try_from(raw_until).ok().filter(|&u| u > now_ms)?;
+        let raw_rem = until_u64.saturating_sub(now_ms);
+        let rem = if self.max_cooldown_ms == 0 {
+            return None;
+        } else {
+            raw_rem.min(self.max_cooldown_ms)
+        };
+        (rem > 0).then(|| now_ms.saturating_add(rem))
+    }
+
     fn pick_healthy_candidate(
         &self,
         exclude: &str,
-        marks: &BTreeMap<String, QuotaMark>,
-        now_ms: u64,
+        eval: &QuotaEvalCtx<'_>,
     ) -> Option<String> {
         self.candidates
             .iter()
             .filter(|c| c.as_str() != exclude)
-            .find(|c| marks.get(c.as_str()).is_none_or(|m| !m.is_active(now_ms)))
+            .find(|c| {
+                let clr = eval.cleared.get(c.as_str()).copied().unwrap_or(0);
+                eval.marks.get(c.as_str()).is_none_or(|m| !m.is_active(eval.now_ms))
+                    && eval
+                        .buckets
+                        .get(c.as_str())
+                        .and_then(|b| self.bucket_block_until_ms(b, clr, eval.now_ms))
+                        .is_none()
+            })
             .cloned()
     }
 
@@ -1467,7 +1630,26 @@ impl QuotaGuard {
         marks: &BTreeMap<String, QuotaMark>,
         now_ms: u64,
     ) -> Result<QuotaDecision, String> {
-        self.evaluate_inner(kind, payload, budget, marks, 0, now_ms)
+        let empty = BTreeMap::new();
+        let empty_cleared = BTreeMap::new();
+        self.evaluate_inner(
+            kind,
+            payload,
+            budget,
+            QuotaEvalCtx { marks, buckets: &empty, cleared: &empty_cleared, now_ms },
+        )
+    }
+
+    /// Evaluates `kind` against shared `quota.mark.*` marks, normalized Store [`QuotaBucket`] rows
+    /// (`QuotaBucketMeta`), and per-model `quota.cleared.*` high-water marks.
+    pub fn evaluate_with_buckets(
+        &self,
+        kind: &str,
+        payload: &Value,
+        budget: QuotaBudget,
+        eval: QuotaEvalCtx<'_>,
+    ) -> Result<QuotaDecision, String> {
+        self.evaluate_inner(kind, payload, budget, eval)
     }
 
     fn evaluate_inner(
@@ -1475,10 +1657,9 @@ impl QuotaGuard {
         kind: &str,
         payload: &Value,
         mut budget: QuotaBudget,
-        marks: &BTreeMap<String, QuotaMark>,
-        prev_cleared_ms: u64,
-        now_ms: u64,
+        eval: QuotaEvalCtx<'_>,
     ) -> Result<QuotaDecision, String> {
+        let QuotaEvalCtx { marks, buckets, cleared, now_ms } = eval;
         let mut dec = QuotaDecision::default();
         match kind {
             "model.call" => {
@@ -1497,7 +1678,8 @@ impl QuotaGuard {
                         || !self.candidates.is_empty();
                 let model = self.resolve_model_id(payload, &budget);
                 if let Some(mark) = marks.get(&model).filter(|m| m.is_active(now_ms)) {
-                    if let Some(next) = self.pick_healthy_candidate(&model, marks, now_ms) {
+                    if let Some(next) = self.pick_healthy_candidate(&model, &eval)
+                    {
                         budget.active_model = Some(next.clone());
                         dec.state_patch.insert(STATE_QUOTA_BUDGET.into(), Some(json!(budget)));
                         dec.switch_model = Some(next);
@@ -1518,6 +1700,45 @@ impl QuotaGuard {
                         let rem = mark.until_ms.saturating_sub(now_ms);
                         dec.decision =
                             Some(self.build_quota_decision(payload, &model, rem, mark.until_ms)?);
+                        return Ok(dec);
+                    }
+                }
+                if has_explicit_model {
+                    let prev_cleared_ms = cleared.get(&model).copied().unwrap_or(0);
+                    if let Some((bucket, until_ms)) = buckets.get(&model).and_then(|b| {
+                        self.bucket_block_until_ms(b, prev_cleared_ms, now_ms).map(|u| (b, u))
+                    }) {
+                        let rem = until_ms.saturating_sub(now_ms);
+                        let next_model = self.pick_healthy_candidate(&model, &eval);
+                        if let Some(ref next) = next_model {
+                            budget.active_model = Some(next.clone());
+                            dec.state_patch.insert(STATE_QUOTA_BUDGET.into(), Some(json!(budget)));
+                            dec.switch_model = Some(next.clone());
+                        } else {
+                            dec.decision =
+                                Some(self.build_quota_decision(payload, &model, rem, until_ms)?);
+                        }
+                        let meta = bucket.typed_meta();
+                        if meta.errors_429_tracked == Some(true) {
+                            let guardrail_hit =
+                                meta.guardrail.as_ref().is_some_and(|g| g.would_trigger);
+                            let error_kind = if guardrail_hit {
+                                "shared_guardrail"
+                            } else {
+                                "bucket_exhausted"
+                            };
+                            let mut ev_payload = json!({
+                                "model": model,
+                                "error_kind": error_kind,
+                                "cooldown_ms": rem,
+                                "until_ms": until_ms,
+                                "next_model": next_model,
+                                "parked": dec.is_park(),
+                                "pre_dispatch": true,
+                            });
+                            enrich_cooldown_payload_from_bucket(&mut ev_payload, bucket, false);
+                            dec.emit.push(Event::new(EVENT_TRACE_QUOTA_COOLDOWN, ev_payload));
+                        }
                         return Ok(dec);
                     }
                 }
@@ -1571,6 +1792,7 @@ impl QuotaGuard {
                 let cooldown_ms =
                     if self.max_cooldown_ms == 0 { 0 } else { raw_cd.min(self.max_cooldown_ms) };
                 let until_ms = now_ms.saturating_add(cooldown_ms);
+                let prev_cleared_ms = cleared.get(&model).copied().unwrap_or(0);
                 let marked_at_ms = if prev_cleared_ms > 0 && now_ms <= prev_cleared_ms {
                     prev_cleared_ms.saturating_add(1)
                 } else {
@@ -1590,7 +1812,9 @@ impl QuotaGuard {
 
                 let mut updated_marks = marks.clone();
                 updated_marks.insert(model.clone(), mark);
-                let next_model = self.pick_healthy_candidate(&model, &updated_marks, now_ms);
+                let next_eval =
+                    QuotaEvalCtx { marks: &updated_marks, buckets, cleared, now_ms };
+                let next_model = self.pick_healthy_candidate(&model, &next_eval);
                 if let Some(ref next) = next_model {
                     budget.active_model = Some(next.clone());
                     dec.state_patch.insert(STATE_QUOTA_BUDGET.into(), Some(json!(budget)));
@@ -1605,18 +1829,19 @@ impl QuotaGuard {
                     dec.decision =
                         Some(self.build_quota_decision(payload, &model, cooldown_ms, until_ms)?);
                 }
-                dec.emit.push(Event::new(
-                    EVENT_TRACE_QUOTA_COOLDOWN,
-                    json!({
-                        "model": model,
-                        "status": status,
-                        "error_kind": error_kind,
-                        "cooldown_ms": cooldown_ms,
-                        "until_ms": until_ms,
-                        "next_model": next_model,
-                        "parked": dec.is_park(),
-                    }),
-                ));
+                let mut cooldown_payload = json!({
+                    "model": model,
+                    "status": status,
+                    "error_kind": error_kind,
+                    "cooldown_ms": cooldown_ms,
+                    "until_ms": until_ms,
+                    "next_model": next_model,
+                    "parked": dec.is_park(),
+                });
+                if let Some(bucket) = buckets.get(&model) {
+                    enrich_cooldown_payload_from_bucket(&mut cooldown_payload, bucket, is_rate_limit);
+                }
+                dec.emit.push(Event::new(EVENT_TRACE_QUOTA_COOLDOWN, cooldown_payload));
                 Ok(dec)
             }
             "model.done" => {
@@ -1686,9 +1911,7 @@ impl QuotaGuard {
                     EVENT_QUOTA_CLEARED,
                     &payload["payload"],
                     budget,
-                    marks,
-                    prev_cleared_ms,
-                    now_ms,
+                    QuotaEvalCtx { marks, buckets, cleared, now_ms },
                 ),
             _ => Ok(dec),
         }
@@ -1710,7 +1933,8 @@ impl QuotaGuard {
         if !to_check.contains(&cur) {
             to_check.push(cur.clone());
         }
-        let mut marks = read_shared_quota_marks(state, self.store.as_ref(), &to_check).await?;
+        let (mut marks, cleared) =
+            read_shared_quota_marks_and_cleared(state, self.store.as_ref(), &to_check).await?;
         if kind == "model.done" && self.store.is_some() {
             if let Ok(raw_store) =
                 read_shared_quota_marks(&None, self.store.as_ref(), &to_check).await
@@ -1720,13 +1944,18 @@ impl QuotaGuard {
                 }
             }
         }
-        let prev_cleared_ms = state_get(state, &quota_cleared_key(&cur))
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| extract_cleared_at_ms(&v, 0))
-            .unwrap_or(0);
-        self.evaluate_inner(kind, payload, budget, &marks, prev_cleared_ms, now_ms)
+        let buckets = read_normalized_store_buckets(
+            self.store.as_ref(),
+            &to_check,
+            now_ms,
+            self.default_cooldown_ms,
+        );
+        self.evaluate_inner(
+            kind,
+            payload,
+            budget,
+            QuotaEvalCtx { marks: &marks, buckets: &buckets, cleared: &cleared, now_ms },
+        )
     }
 
     pub fn register(&self, ctx: &mut Context) -> Result<(), String> {
@@ -2148,7 +2377,7 @@ mod tests {
         )
         .unwrap();
         assert!(reloaded.ok);
-        assert_eq!(reloaded.active_groups, vec!["models".to_string()]);
+        assert_eq!(reloaded.active_groups, vec!["models".to_string(), "gemini".to_string()]);
 
         let oop_off: impromptu_host::plugin::EventHandleResult = serde_json::from_value(
             peer.call(

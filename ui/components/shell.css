@@ -1,0 +1,200 @@
+/* <imp-shell> — 100dvh chromeless-first workspace root with optional slots & safeWorkRect (ui/SPEC.md §§6.2, 6.4, 7.3 #71) */
+@layer components {
+  @scope (imp-shell) {
+    :scope {
+      --_inset-s: var(--imp-inset-left);
+      --_inset-e: var(--imp-inset-right);
+      position: relative;
+      display: grid;
+      grid-template-rows: auto minmax(0, 1fr) auto;
+      grid-template-columns: auto minmax(0, 1fr) auto;
+      inline-size: 100%;
+      block-size: 100vh;
+      block-size: 100dvh;
+      min-inline-size: 0;
+      min-block-size: 0;
+      overflow: clip;
+      overscroll-behavior: none;
+      background: var(--imp-surface-1);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      isolation: isolate;
+    }
+    :scope:dir(rtl) {
+      --_inset-s: var(--imp-inset-right);
+      --_inset-e: var(--imp-inset-left);
+    }
+    :scope[hidden] { display: none; }
+
+    /* Default/main slot: full-bleed with zero dead rails/gutters when chrome slots are omitted;
+       clears notched-landscape inline safe areas when no docked rail absorbs that edge, and scopes
+       --imp-reserve-bottom to only the unabsorbed local overlap (e.g. bottom-anchored float or
+       chromeless chin) so descendants never double-pad a docked grid-row-3 bottombar. */
+    :scope > :not([data-slot]):not([data-part]),
+    :scope > [data-slot='main'] {
+      grid-row: 2;
+      grid-column: 2;
+      min-inline-size: 0;
+      min-block-size: 0;
+      --imp-reserve-bottom: var(--_shell-main-reserve-bottom, 0px);
+    }
+    :scope:not(:has(> [data-slot='rail']:not([data-side='end']):not([hidden]))) > :is(:not([data-slot]):not([data-part]), [data-slot='main']) {
+      padding-inline-start: var(--_inset-s);
+    }
+    :scope:not(:has(> [data-slot='rail'][data-side='end']:not([hidden]))) > :is(:not([data-slot]):not([data-part]), [data-slot='main']) {
+      padding-inline-end: var(--_inset-e);
+    }
+    :scope > [data-slot='topbar'] {
+      grid-row: 1;
+      grid-column: 1 / -1;
+      min-inline-size: 0;
+      padding-block-start: var(--imp-inset-top);
+      padding-inline: var(--_inset-s) var(--_inset-e);
+      z-index: var(--imp-z-chrome);
+    }
+    :scope > [data-slot='rail'] {
+      grid-row: 2;
+      grid-column: 1;
+      min-inline-size: 0;
+      min-block-size: 0;
+      z-index: var(--imp-z-chrome);
+    }
+    :scope > [data-slot='rail']:not([data-side='end']) { padding-inline-start: var(--_inset-s); }
+    :scope > [data-slot='rail'][data-side='end'] { grid-column: 3; padding-inline-end: var(--_inset-e); }
+    :scope > [data-slot='bottombar'] {
+      position: relative;
+      grid-row: 3;
+      grid-column: 1 / -1;
+      min-inline-size: 0;
+      padding-block-end: var(--imp-inset-bottom);
+      padding-inline: var(--_inset-s) var(--_inset-e);
+      margin-block-end: var(--imp-inset-kb, 0px);
+      z-index: var(--imp-z-chrome);
+    }
+    /* Subpixel/dynamic-URL-bar/gesture-chin bleed skirt below the bottom bar (clipped by shell/root). */
+    :scope > [data-slot='bottombar']::after {
+      content: '';
+      position: absolute;
+      inset-block-start: 100%;
+      inset-inline: 0;
+      block-size: max(120px, 25lvb);
+      background: inherit;
+      pointer-events: none;
+    }
+    /* Virtual-keyboard bottom-icon-row awareness: drop bottom safe-area pad when VK covers the chin. */
+    :scope[data-kb-open] > [data-slot='bottombar'],
+    :scope > [data-slot='bottombar']:has([data-kb-open='true']) { padding-block-end: 0; }
+    :scope[data-kb-open] > [data-slot='bottombar']::after,
+    :scope > [data-slot='bottombar']:has([data-kb-open='true'])::after { display: none; }
+    :scope[data-kb-open] > [data-slot='bottombar'] [data-hide-on-kb] { display: none; }
+
+    :scope > [data-slot='drawer'] {
+      position: absolute;
+      inset-block-start: var(--_shell-top, 0px);
+      inset-block-end: var(--_shell-bottom, 0px);
+      inset-inline-start: 0;
+      z-index: var(--imp-z-sheet);
+      --imp-reserve-bottom: var(--_shell-main-reserve-bottom, 0px);
+    }
+    :scope > [data-slot='drawer'][data-side='end'] {
+      inset-inline-start: auto;
+      inset-inline-end: 0;
+    }
+
+    /* Anchored & free-floating overlay panes stacked cleanly inside --imp-z-float. */
+    :scope > [data-slot='float'] {
+      position: absolute;
+      z-index: var(--imp-z-float);
+      max-inline-size: calc(100% - var(--_shell-start, 0px) - var(--_shell-end, 0px) - var(--imp-space-4));
+    }
+    :scope > [data-slot='float']:is([anchor^='top-'], [data-anchor^='top-']) {
+      inset-block-start: calc(var(--_shell-top, var(--imp-inset-top)) + var(--_off-y, 0px));
+    }
+    :scope > [data-slot='float']:is([anchor^='bottom-'], [data-anchor^='bottom-']) {
+      inset-block-end: calc(var(--_shell-bottom, calc(var(--imp-inset-bottom) + var(--imp-inset-kb, 0px))) + var(--_off-y, 0px));
+    }
+    :scope > [data-slot='float']:is([anchor$='-start'], [data-anchor$='-start']) {
+      inset-inline-start: calc(var(--_shell-start, 0px) + var(--_off-x, 0px));
+      inline-size: var(--_float-w, fit-content);
+    }
+    :scope > [data-slot='float']:is([anchor$='-end'], [data-anchor$='-end']) {
+      inset-inline-end: calc(var(--_shell-end, 0px) + var(--_off-x, 0px));
+      inline-size: var(--_float-w, fit-content);
+    }
+    :scope > [data-slot='float']:is([anchor$='-center'], [data-anchor$='-center']) {
+      inset-inline-start: calc(var(--_shell-start, 0px) + var(--_off-x, 0px));
+      inset-inline-end: var(--_shell-end, 0px);
+      margin-inline: auto;
+      inline-size: var(--_float-w, fit-content);
+    }
+
+    /* First-Tab skip-to-main link: visually hidden until keyboard focus. */
+    :scope > [data-part='skip-link'] {
+      position: absolute;
+      inset-block-start: calc(var(--imp-inset-top) + var(--imp-space-2));
+      inset-inline-start: calc(var(--_inset-s) + var(--imp-space-2));
+      z-index: var(--imp-z-toast);
+      inline-size: 1px;
+      block-size: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+      border-radius: var(--imp-radius-md);
+      background: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-sm);
+      font-weight: var(--imp-fw-semibold);
+      text-decoration: none;
+    }
+    :scope > [data-part='skip-link']:focus,
+    :scope > [data-part='skip-link']:focus-visible {
+      display: inline-flex;
+      align-items: center;
+      inline-size: auto;
+      block-size: auto;
+      min-block-size: var(--imp-control-md);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      overflow: visible;
+      clip-path: none;
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      box-shadow: var(--imp-shadow-2);
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    /* Hidden zero-size probe measuring OS env(safe-area-inset-*). */
+    :scope > [data-part='inset-probe'] {
+      position: absolute;
+      inset-block-start: 0;
+      inset-inline-start: 0;
+      inline-size: 0;
+      block-size: 0;
+      padding-block-start: var(--imp-inset-top);
+      padding-block-end: var(--imp-inset-bottom);
+      padding-inline-start: var(--imp-inset-left);
+      padding-inline-end: var(--imp-inset-right);
+      visibility: hidden;
+      pointer-events: none;
+    }
+    :scope > [data-slot][hidden] { display: none; }
+
+    @media (any-pointer: coarse) {
+      :scope > [data-part='skip-link']:focus,
+      :scope > [data-part='skip-link']:focus-visible {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+    @media (forced-colors: active) {
+      :scope { background: Canvas; color: CanvasText; }
+      :scope > [data-part='skip-link']:focus,
+      :scope > [data-part='skip-link']:focus-visible {
+        background: Canvas;
+        color: CanvasText;
+        border-color: Highlight;
+        outline: 2px solid Highlight;
+      }
+    }
+  }
+}

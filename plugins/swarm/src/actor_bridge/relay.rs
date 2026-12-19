@@ -4,8 +4,8 @@ use super::spawn_ext::InprocSharedStoreOpener;
 use super::{ActorBridge, HUMAN_SCHEME, TAG_STATUS_STARTING};
 use crate::actors::{
     actor_delete, actor_get, actor_handles_for, actor_patch_meta, agent_list, canonical_actor_id,
-    mark_actor_offline, strip_agent_prefix, strip_human_prefix, Actor, META_MANUALLY_STOPPED,
-    TAG_STANDING, TAG_USER_CREATED,
+    is_retired_actor, mark_actor_offline, mark_actor_retired_as, strip_agent_prefix,
+    strip_human_prefix, Actor, META_MANUALLY_STOPPED, TAG_STANDING, TAG_USER_CREATED,
 };
 use crate::edges::{
     configure_swarm_store, is_authorized_supervisor_caller, is_swarm_control_event,
@@ -820,6 +820,16 @@ impl ActorBridge {
                         }
                     }
                 }
+            } else if is_ephemeral && !is_paged_out {
+                if !actor.offline || !is_retired_actor(&actor) {
+                    mark_actor_retired_clean(
+                        &self.cfg.store,
+                        &self.cfg.extra_stores,
+                        &bare,
+                        "supervisor_boot_reconcile",
+                    )
+                    .await;
+                }
             } else if !actor.offline {
                 mark_actor_offline_clean(&self.cfg.store, &self.cfg.extra_stores, &bare).await;
             }
@@ -916,6 +926,26 @@ async fn mark_actor_offline_clean(store: &Store, extra_stores: &[Store], bare: &
         for ex in &extras {
             let _ = actor_patch_meta(ex, &caller, &bare_c, [("active_turn".into(), None)], None);
             mark_actor_offline(ex, &bare_c);
+        }
+    })
+    .await;
+}
+
+async fn mark_actor_retired_clean(
+    store: &Store,
+    extra_stores: &[Store],
+    bare: &str,
+    reason: &str,
+) {
+    let st = store.clone();
+    let extras = extra_stores.to_vec();
+    let bare_c = bare.to_string();
+    let reason_c = reason.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        let caller = Caller::new(&bare_c);
+        let _ = mark_actor_retired_as(&st, Some(&caller), &bare_c, Some(&reason_c));
+        for ex in &extras {
+            let _ = mark_actor_retired_as(ex, Some(&caller), &bare_c, Some(&reason_c));
         }
     })
     .await;

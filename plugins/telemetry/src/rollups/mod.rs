@@ -2,14 +2,19 @@
 //! comparing local (`mine`) vs aggregate (`all_users_1h`) metrics without alias double-counting.
 
 mod accumulate;
+mod buckets;
 mod finalize;
 mod match_usage;
 mod types;
 
+pub use buckets::{
+    project_quota_bucket_rollups, COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS,
+};
 pub use types::RollupBundle;
 
 use crate::views::ACTIVE_AGENT_WINDOW_MS;
 use accumulate::{accumulate_model_rollups, attach_bucket_surface_totals, ModelRollupCtx};
+use buckets::attach_slot_bucket_meta;
 use finalize::{finalize_endpoint_rollups, finalize_slot_rollups};
 use match_usage::{deduplicated_primary_models, model_bare_candidates};
 use serde_json::{json, Value};
@@ -83,6 +88,7 @@ pub fn build_slot_and_endpoint_rollups_with_buckets(
     }
 
     attach_bucket_surface_totals(&mut eps, quota_buckets, endpoint_filter);
+    attach_slot_bucket_meta(&mut slots, quota_buckets);
 
     let active_covered = store_usage_summary
         .get("active_window_covered")
@@ -138,9 +144,14 @@ pub fn build_slot_and_endpoint_rollups_with_buckets(
         _ => by_source_map_to_json(tot.by_source),
     };
 
+    let rollup_now_ms = store_now_ms.unwrap_or(0);
+    let quota_bucket_rollups =
+        project_quota_bucket_rollups(quota_buckets, store_usage_summary, rollup_now_ms);
+
     RollupBundle {
         slot_rollups: finalize_slot_rollups(slots, store_usage_summary),
         endpoint_rollups: finalize_endpoint_rollups(eps),
+        quota_bucket_rollups,
         mine_usage_summary: json!({
             "source": if tot.has_collector { "collector" } else { "store" },
             "w1h": tot.m1.to_json_win(Some(60.0)),

@@ -14,6 +14,28 @@ store = 1
 allow = ["tools"]
 allow_in_subagent = true
 
+[config_schema]
+type = "object"
+additionalProperties = true
+"x-section" = "store"
+"x-category" = "general"
+"x-title" = "Store"
+"x-description" = "Primary SQLite/RPC Store connection and event watcher settings."
+"x-order" = 20
+
+[config_schema.properties]
+backend = { type = ["string", "null"], minLength = 1, title = "Store backend", description = "Primary Store backend engine (sqlite, memory, noop, or a registered backend plugin name; defaults to sqlite when unset).", "x-reload" = "restart" }
+path = { type = ["string", "null"], minLength = 1, title = "Store path", description = "Primary SQLite Store database path.", "x-reload" = "restart", "x-env" = ["IMP_STORE_PATH"] }
+principal = { type = ["string", "null"], minLength = 1, title = "Default principal", description = "Default Store caller principal when no per-call principal is provided.", "x-reload" = "hot" }
+role = { type = ["string", "null"], minLength = 1, title = "Default role", description = "Default Store caller role label.", "x-reload" = "hot" }
+watch = { type = "boolean", default = false, title = "Enable Store watcher", description = "Subscribe this agent to incoming Store events.", "x-reload" = "hot" }
+watch_targets = { type = "array", items = { type = "string" }, default = [], title = "Watched targets", description = "Actor handles watched by the Store event watcher.", "x-reload" = "hot" }
+watch_kinds = { type = "array", items = { type = "string" }, default = [], title = "Watched event kinds", description = "Event/node kinds watched by the Store event watcher.", "x-reload" = "hot" }
+watch_mentions = { type = "array", items = { type = "string" }, default = [], title = "Watched mentions", description = "Mention prefixes that trigger Store watcher wakeups.", "x-reload" = "hot" }
+since_seq = { type = ["integer", "null"], minimum = 0, title = "Start sequence", description = "Optional starting Store event sequence cursor.", "x-reload" = "restart" }
+turn = { type = ["boolean", "null"], title = "Wake turn on event", description = "Whether watched Store events automatically trigger an agent turn.", "x-reload" = "hot" }
+exclude_self = { type = "boolean", default = true, title = "Exclude self events", description = "Ignore Store events emitted by this agent's own principal.", "x-reload" = "hot" }
+
 [[groups]]
 name = "store"
 scope = "store"

@@ -1,0 +1,246 @@
+/* <imp-feed> — Calm variable-height virtualized stream over <imp-scroll> (ui/SPEC.md §§2.5, 7.3 #85). */
+@layer components {
+  @scope (imp-feed) {
+    :scope {
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      min-inline-size: 0;
+      min-block-size: 0;
+      block-size: 100%;
+      overflow: clip;
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    .imp-feed-scroll {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      min-block-size: 0;
+      block-size: 100%;
+    }
+
+    /* Stationary clip keeps scrollHeight/scrollbar locked while inner surface rubber-bands. */
+    .imp-feed-clip {
+      display: flex;
+      flex-direction: column;
+      min-inline-size: 0;
+      min-block-size: 100%;
+      overflow: clip;
+    }
+
+    .imp-feed-bounce {
+      display: flex;
+      flex-direction: column;
+      flex: 1 0 auto;
+      min-inline-size: 0;
+      min-block-size: 100%;
+    }
+
+    .imp-feed-log {
+      display: flex;
+      flex-direction: column;
+      min-inline-size: 0;
+      padding-block-end: max(var(--imp-space-2), var(--imp-reserve-bottom, 0px));
+    }
+
+    .imp-feed-log[hidden],
+    .imp-feed-older[hidden],
+    .imp-feed-empty[hidden],
+    .imp-feed-jump[hidden] {
+      display: none;
+    }
+
+    .imp-feed-spacer {
+      flex: none;
+      inline-size: 100%;
+      pointer-events: none;
+    }
+
+    .imp-feed-item {
+      flex: none;
+      min-inline-size: 0;
+      border-radius: var(--imp-radius-md);
+    }
+
+    .imp-feed-item:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: -2px;
+    }
+
+    .imp-feed-text {
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-base);
+      line-height: var(--imp-lh-prose);
+      overflow-wrap: break-word;
+    }
+
+    .imp-feed-older {
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      text-align: center;
+    }
+
+    /* Crisp unread divider between last-read item and first unread entry. */
+    .imp-feed-unread {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      color: var(--imp-on-accent-soft);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-semibold);
+      letter-spacing: var(--imp-track-caps);
+      text-transform: uppercase;
+    }
+
+    .imp-feed-unread::before,
+    .imp-feed-unread::after {
+      content: '';
+      flex: 1 1 auto;
+      block-size: var(--imp-border-width);
+      background-color: var(--imp-accent);
+    }
+
+    .imp-feed-unread-label {
+      flex: none;
+      padding-block: 0;
+      padding-inline: var(--imp-space-2);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--imp-accent-soft);
+      color: var(--imp-on-accent-soft);
+      line-height: var(--imp-lh-control);
+    }
+
+    .imp-feed-empty,
+    :scope > [data-slot='empty'] {
+      padding-block: var(--imp-space-8);
+      padding-inline: var(--imp-space-4);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-sm);
+      text-align: center;
+      text-wrap: balance;
+    }
+
+    :scope:not([data-empty]) > [data-slot='empty'] {
+      display: none;
+    }
+
+    /* Quiet floating unread / jump-to-latest pill clear of reserved bottom insets. */
+    .imp-feed-jump-wrap {
+      position: absolute;
+      inset-inline-start: 0;
+      inset-inline-end: 0;
+      inset-block-end: calc(var(--imp-reserve-bottom, 0px) + var(--imp-space-3));
+      display: flex;
+      justify-content: center;
+      pointer-events: none;
+      z-index: var(--imp-z-sticky);
+    }
+
+    .imp-feed-jump {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--imp-space-1);
+      min-block-size: var(--imp-control-sm);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      box-shadow: var(--imp-shadow-2);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      font-variant-numeric: tabular-nums lining-nums;
+      white-space: nowrap;
+      cursor: pointer;
+      pointer-events: auto;
+      touch-action: manipulation;
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-feed-jump-label {
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+
+    .imp-feed-jump[data-state='closed'],
+    .imp-feed-jump[data-state='exiting'] {
+      opacity: 0;
+      transform: scale(var(--imp-scale-overlay-enter));
+      pointer-events: none;
+      transition-duration: var(--imp-duration-exit);
+      transition-timing-function: var(--imp-ease-exit);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-feed-jump:hover {
+        background-color: var(--imp-surface-3);
+      }
+    }
+
+    .imp-feed-jump[data-pressed] {
+      transform: scale(var(--imp-scale-press));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-feed-jump:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-feed-jump {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope .imp-feed-jump {
+        transition-duration: 0ms;
+        transform: none;
+      }
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope .imp-feed-jump {
+      transition-duration: 0ms;
+      transform: none;
+    }
+
+    @media (forced-colors: active) {
+      .imp-feed-jump,
+      .imp-feed-unread-label {
+        background-color: ButtonFace;
+        color: ButtonText;
+        border-color: ButtonBorder;
+      }
+
+      .imp-feed-unread::before,
+      .imp-feed-unread::after {
+        background-color: Highlight;
+      }
+
+      .imp-feed-item:focus-visible,
+      .imp-feed-jump:focus-visible {
+        outline: 2px solid Highlight;
+      }
+    }
+  }
+}

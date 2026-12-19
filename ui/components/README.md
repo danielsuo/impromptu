@@ -2,28 +2,27 @@
 
 <!-- disableFinding(LINE_OVER_80) -->
 
-Reusable, zero-dependency Web Components (`imp-*`) and factory helpers exposed
-via `/components.js` and `window.IMP_COMPONENTS` (`I().ui()`).
+Reusable, zero-dependency Web Components (`<imp-*>`) and ESM helpers served via
+`@imp/components` (`/assets/<sha16>/ui/components/*.js` and
+`ui/dist/custom-elements.json`). See `ui/dist/llms.txt` for the generated
+Custom Elements reference.
 
-## Primitives
+## Primitives (see `ui/dist/custom-elements.json` & `ui/core/motion.ts`)
 
 | Tag / Factory           | File                | Key Contract & Accessibility          |
 | ----------------------- | ------------------- | ------------------------------------- |
 | `<imp-icon>`,           | `icon.ts`           | Unified `1.75px`-stroke 24x24 SVG     |
 : `createIcon`,           :                     : icon registry (`ICON_PATHS`,          :
 : `createIconSvg`         :                     : `aria-hidden="true"`, spin utility).   :
-| `IMP_MOTION`            | `motion.ts`         | Zero-dep WAAPI + `linear()` spring    |
-: (`animateEnter`,        :                     : motion library (`pop`, `modal`,       :
-: `animateDismiss`,       :                     : `scrim`, `toast`, `slide-forward`,    :
-: `animateHeight`,        :                     : `slide-back`, `item`, `hiddenClass`,  :
-: `animateScroll`)        :                     : interruptible `animateScroll`).       :
+| `ui/core/motion.ts`     | `../core/motion.ts` | Zero-dep WAAPI + CSS `linear()`       |
+: (`spring`, `presence`,  :                     : spring motion primitives (`isReducedMotion`, :
+: `glide`, `animateScroll`) :                   : interruptible `animateScroll`).       :
 | `<imp-button>`,         | `button.ts`         | `tonal` / `filled` / `outlined` /     |
-: `createButton`          :                     : `ghost` / `danger` variants, `sm` /   :
+: `defineButton`          :                     : `ghost` / `danger` variants, `sm` /   :
 :                         :                     : `md` / `icon` sizes, `aria-busy`      :
 :                         :                     : loading state, `aria-pressed`.        :
-| `<imp-card>`,           | `card.ts`           | M3 surface tier (`low` / `base` /     |
-: `createCard`            :                     : `high`), header/actions/body/footer,  :
-:                         :                     : optional interactive keyboard button. :
+| `<imp-surface>` /       | `surface.ts`        | M3 surface tiers (`canvas` / `low` /  |
+: `<imp-pane>`            | `pane.ts`           | `base` / `high`), header/actions/body.:
 | `<imp-banner>`,         | `banner.ts`         | Semantic `info` / `ok` / `warn` /     |
 : `createBanner`          :                     : `bad` container (`role="alert"` on    :
 :                         :                     : `warn`/`bad`, `role="status"`         :
@@ -161,28 +160,20 @@ via `/components.js` and `window.IMP_COMPONENTS` (`I().ui()`).
 :                         :                     : `Download Bundle`) on reopen, and     :
 :                         :                     : optional `Compose | Triage` mode      :
 :                         :                     : switch via `renderTriage`.            :
-| `<imp-pull-to-refresh>`,| `pull_to_refresh.ts`| Shared Pull-to-Refresh pill + status  |
-: `createPullToRefresh`,  :                     : indicator (`role="status"`,           :
-: `createPullToRefreshStatus`,                  : `aria-live="polite"`) supporting both :
-: `attachPullToRefresh`   :                     : separate shell+scroller (`Channels`) and :
-:                         :                     : self-scrolling `.pane-body` (`Agents`,:
-:                         :                     : OOP/agent widgets) with touch drag,   :
-:                         :                     : optional `mouseDrag`, latched desktop :
-:                         :                     : wheel overscroll, key-scoped          :
-:                         :                     : `TMUX_RERENDER` persistence, and      :
-:                         :                     : `prefers-reduced-motion` parity.      :
-
-## Pull-to-Refresh Usage (`built-in` & OOP/agent widgets)
-
-- **Attach to an existing scroller (`.pane-body` or custom scroll container):**
-  `I().ui().attachPullToRefresh({ container: body, scroller: body, key: 'my-pane:' + pane.id, statusEl, mouseDrag: true, onRefresh: () => I().refresh() })`.
-- **Declarative / wrapper element:**
-  Drop `<imp-pull-to-refresh show-status mouse-drag>` around widget content (listen for `'imp-refresh'` and call `e.detail.waitUntil(promise)`) or call `I().ui().createPullToRefresh({ showStatus: true, mouseDrag: true, onRefresh })`.
+| `<imp-scroll>`          | `scroll.ts`         | Unified general scroll primitive      |
+:                         :                     : preserving native 60fps in-bounds     :
+:                         :                     : scrolling with `@imp/core/motion`     :
+:                         :                     : interruptible smooth programmatic     :
+:                         :                     : scroll, subtle GPU-composited elastic :
+:                         :                     : boundary stretch & spring-back bounce :
+:                         :                     : (zero CLS, `transform: none` at rest, :
+:                         :                     : `prefers-reduced-motion` bypass,      :
+:                         :                     : nested-scroller safe).                :
 
 ## Motion & Accessibility Rules
 
 1. **Instant autocomplete (`0ms`):** `.imp-cmp-ac-popup` (`data-motion-gate="instant"`) never animates.
-2. **Dialogs, Popovers & Linear Motion (`<= 220ms`):** Use `IMP_MOTION` (`motion.ts`: WAAPI + CSS `linear()` springs `--imp-spring-linear` / `--imp-spring-settled`, `animateEnter`, `animateDismiss` before hide/remove, `animateHeight`, interruptible `animateScroll`, `animateIconAction` for gear/bug/refresh/swap/nudge icons, `attachSlidingIndicator` for `<imp-tabs>`/`.w-win-tabs`/`.pane-switcher-tabs`, `attachSwipePager` for continuous 1:1 finger-tracking horizontal swipe with edge guard + inner-scroller yield, and `animateFlip` for drop/collapse/equalize settle) alongside `@starting-style` / `setPopoverOrigin(popEl, triggerEl)`.
-3. **Reduced motion:** All WAAPI helpers (`prefersReducedMotion()`) and CSS transitions/animations collapse to instant under `@media (prefers-reduced-motion: reduce)` while preserving synchronous dismiss cleanup.
-4. **Build & Check:** Run `./ui/scripts/build_frontend.sh` after editing any `.ts` file; `ui/src/tmux_ui/assets.rs` (`COMPONENT_MODULES`) bundles `ui/components/dist/*.js` into `/components.js`.
+2. **Dialogs, Popovers & Linear Motion (`<= 220ms`):** Use `ui/core/motion.ts` (`spring`, `presence`, `glide`, `animateScroll`, `isReducedMotion`) alongside `@starting-style` / popover origin positioning.
+3. **Reduced motion:** All WAAPI helpers (`isReducedMotion()`) and CSS transitions/animations collapse to instant under `@media (prefers-reduced-motion: reduce)` while preserving synchronous dismiss cleanup.
+4. **Build & Check:** Run `./ui/scripts/build_frontend.sh` after editing any `.ts`/`.css` file; `ui/src/asset_pack.rs` serves `ui/dist/asset_manifest.json` ESM modules under `/assets/<sha16>/ui/*`.
 5. **UI Skill Suite:** Layout plumbing, widget archetypes, and stateful interaction contracts live in `ui/skills/{create-layout,ui-widgets,ui-interactions,web-ui-design,ui-craft,ui-animations}/SKILL.md`.

@@ -4,6 +4,4 @@
 mod store_common;
 pub(crate) use store_common::common;
 
-mod feedback_modal_test;
-mod feedback_pane_test;
 mod feedback_test;

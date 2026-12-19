@@ -22,7 +22,22 @@ pub const TAG_AGENT: &str = "agent";
 pub const TAG_OFFLINE: &str = "offline";
 pub const TAG_STANDING: &str = "standing";
 pub const TAG_USER_CREATED: &str = "user_created";
+pub const TAG_EPHEMERAL: &str = "ephemeral";
+pub const TAG_RETIRED: &str = "retired";
+pub const TAG_PREFIX_EPHEMERAL_FOR: &str = "ephemeral_for:";
 pub const META_MANUALLY_STOPPED: &str = "manually_stopped";
+pub const META_LIFECYCLE: &str = "lifecycle";
+pub const META_RETIRED: &str = "retired";
+pub const META_RETIRED_AT_MS: &str = "retired_at_ms";
+pub const META_RETIRED_REASON: &str = "retired_reason";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorLifecycle {
+    Standing,
+    EphemeralActive,
+    EphemeralRetired,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -219,17 +234,182 @@ pub fn eval_actor_liveness(actor: &Actor, stale_secs: u64, now_ms: i64) -> (bool
     (!actor.offline && !stale, stale, age_secs)
 }
 
+/// Matches canonical `TaskDispatcher` ephemeral worker IDs (`w-<task_id>-a<attempt>`) while never
+/// matching standing worker names such as `worker`, `worker1`, `worker1000`, `writer`, or `watchdog`.
+pub fn is_task_dispatch_worker_id(id: &str) -> bool {
+    let bare = strip_actor_prefix(id);
+    let Some(rest) = bare.strip_prefix("w-") else {
+        return false;
+    };
+    let Some((task_part, attempt_digits)) = rest.rsplit_once("-a") else {
+        return false;
+    };
+    !task_part.is_empty()
+        && !attempt_digits.is_empty()
+        && attempt_digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn collect_actor_marker_tags(actor: &Actor) -> Vec<String> {
+    let mut tags = actor.tags.clone();
+    tags.extend(actor.handles_list());
+    for val in [actor.meta.get("tags"), actor.spec.get("tags")] {
+        if let Some(arr) = val.and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str().and_then(|v| opt_trimmed(Some(v))) {
+                    tags.push(s.to_string());
+                }
+            }
+        }
+    }
+    tags
+}
+
+fn has_explicit_ephemeral_marker(actor: &Actor) -> bool {
+    if actor.meta.get(TAG_EPHEMERAL).and_then(Value::as_bool) == Some(true)
+        || actor
+            .meta
+            .get(META_LIFECYCLE)
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(TAG_EPHEMERAL))
+        || actor
+            .meta
+            .get("ephemeral_for")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    collect_actor_marker_tags(actor).iter().any(|t| {
+        let low = t.trim().to_ascii_lowercase();
+        low == TAG_EPHEMERAL || low.starts_with(TAG_PREFIX_EPHEMERAL_FOR)
+    })
+}
+
+pub fn is_protected_standing_actor(actor: &Actor) -> bool {
+    if actor.is_human() && !actor.tags.iter().any(|t| t == TAG_AGENT) {
+        return true;
+    }
+    if collect_actor_marker_tags(actor).iter().any(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            TAG_STANDING
+                | TAG_USER_CREATED
+                | "service"
+                | "role:standing"
+                | "role:service"
+                | "role:lead"
+                | "role:reviewer"
+                | "role:chat"
+        )
+    }) {
+        return true;
+    }
+    actor.spec.get("keep_alive").and_then(Value::as_bool) == Some(true)
+        && !has_explicit_ephemeral_marker(actor)
+}
+
+/// Returns `true` when `actor` is an ephemeral worker (by structured tags/meta or legacy
+/// `w-<task_id>-a<N>` principal) and NOT protected as a standing/service/role/user-created agent.
+pub fn is_ephemeral_actor(actor: &Actor) -> bool {
+    if is_protected_standing_actor(actor) {
+        return false;
+    }
+    has_explicit_ephemeral_marker(actor) || is_task_dispatch_worker_id(actor.short_id())
+}
+
+pub fn is_retired_actor(actor: &Actor) -> bool {
+    if is_protected_standing_actor(actor) {
+        return false;
+    }
+    actor.meta.get(META_RETIRED).and_then(Value::as_bool) == Some(true)
+        || actor
+            .meta
+            .get(META_LIFECYCLE)
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(TAG_RETIRED))
+        || actor
+            .meta
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(TAG_RETIRED))
+        || collect_actor_marker_tags(actor)
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(TAG_RETIRED))
+}
+
+fn has_active_human_escalation(actor: &Actor) -> bool {
+    actor.meta.get("waiting_on_human").and_then(Value::as_bool) == Some(true)
+        || actor
+            .meta
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "blocked" | "needs_decision"))
+}
+
+/// Returns `true` when `actor` is intentionally paged out / hibernated rather than retired.
+pub fn is_paged_out_actor(actor: &Actor) -> bool {
+    actor.meta.get("paged_out").and_then(Value::as_bool) == Some(true)
+        || actor
+            .meta
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("paged_out"))
+        || collect_actor_marker_tags(actor)
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case("paged_out"))
+}
+
+/// Classifies an actor's canonical roster lifecycle (`Standing`, `EphemeralActive`, or
+/// `EphemeralRetired`). Retired or offline stale ephemeral workers are `EphemeralRetired`, while
+/// running, paged-out, and unresolved human-escalation workers remain `EphemeralActive`.
+pub fn classify_actor_lifecycle(actor: &Actor, stale_secs: u64, now_ms: i64) -> ActorLifecycle {
+    if !is_ephemeral_actor(actor) {
+        return ActorLifecycle::Standing;
+    }
+    if is_retired_actor(actor) {
+        return ActorLifecycle::EphemeralRetired;
+    }
+    if is_paged_out_actor(actor) {
+        return ActorLifecycle::EphemeralActive;
+    }
+    let (online, stale, age_secs) = eval_actor_liveness(actor, stale_secs, now_ms);
+    let offline_meta = actor.meta.get("offline").and_then(Value::as_bool) == Some(true)
+        || actor.meta.get(META_MANUALLY_STOPPED).and_then(Value::as_bool) == Some(true)
+        || actor.meta.get("status").and_then(Value::as_str).is_some_and(|s| {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "offline" | "stopped" | "retired")
+        });
+    let offline_ttl_secs = stale_secs.max(300);
+    let ttl_expired = age_secs >= offline_ttl_secs;
+    if has_active_human_escalation(actor) && !offline_meta && !ttl_expired {
+        return ActorLifecycle::EphemeralActive;
+    }
+    if actor.offline || offline_meta || (!online && stale && ttl_expired) {
+        return ActorLifecycle::EphemeralRetired;
+    }
+    ActorLifecycle::EphemeralActive
+}
+
+pub fn is_roster_visible_actor(actor: &Actor, stale_secs: u64, now_ms: i64) -> bool {
+    classify_actor_lifecycle(actor, stale_secs, now_ms) != ActorLifecycle::EphemeralRetired
+}
+
 pub fn actor_to_ui_json(
     actor: &Actor,
     stale_secs: u64,
     now_ms: i64,
 ) -> (bool, i64, String, Value) {
     let (online, stale, age_secs) = eval_actor_liveness(actor, stale_secs, now_ms);
+    let ephemeral = is_ephemeral_actor(actor);
+    let lifecycle = classify_actor_lifecycle(actor, stale_secs, now_ms);
+    let retired = lifecycle == ActorLifecycle::EphemeralRetired;
+    let online = online && !retired;
     let active_turn = actor.is_turn_active();
     let parent_agent_id =
         actor.parent_actor_id().map(|p| strip_actor_prefix(&p).to_string());
     let depth = actor.meta.get("depth").and_then(Value::as_u64);
-    let live_status = if actor.offline {
+    let live_status = if retired {
+        "retired"
+    } else if actor.offline {
         "offline"
     } else if stale {
         "stale"
@@ -249,6 +429,9 @@ pub fn actor_to_ui_json(
         "endpoints": actor.endpoints,
         "working_on": actor.working_on,
         "live_status": live_status,
+        "ephemeral": ephemeral,
+        "retired": retired,
+        "lifecycle": lifecycle,
         "spec": actor.spec,
         "meta": actor.meta,
         "parent_agent_id": parent_agent_id,
@@ -353,6 +536,18 @@ pub fn agent_list(
     idle: Option<bool>,
 ) -> Result<Vec<Actor>, String> {
     actor_list(store, Some(TAG_AGENT), handle, idle)
+}
+
+/// Lists active/standing roster agent actors, excluding `EphemeralRetired` workers while keeping
+/// standing agents (even when offline) and live/escalated ephemeral workers visible.
+pub fn roster_agent_list(
+    store: &Store,
+    stale_secs: u64,
+    now_ms: i64,
+) -> Result<Vec<Actor>, String> {
+    let mut rows = agent_list(store, None, None)?;
+    rows.retain(|a| is_roster_visible_actor(a, stale_secs, now_ms));
+    Ok(rows)
 }
 
 /// Lists human actors (`tags` containing `["actor", "human"]`).
@@ -530,9 +725,10 @@ fn build_actor_tags_and_handles(
     tag_set.insert(TAG_ACTOR.into());
     tag_set.insert(if is_human { TAG_HUMAN } else { TAG_AGENT }.into());
     tag_set.remove(TAG_OFFLINE);
+    tag_set.remove(TAG_RETIRED);
     for t in &req.tags {
         let nt = normalize_tag(t)?;
-        if nt != TAG_OFFLINE {
+        if nt != TAG_OFFLINE && nt != TAG_RETIRED {
             tag_set.insert(nt);
         }
     }
@@ -596,6 +792,23 @@ fn build_actor_body(
     }
     if let Some(obj) = body.meta.as_object_mut() {
         obj.remove("offline");
+        obj.remove(META_RETIRED);
+        obj.remove(META_RETIRED_AT_MS);
+        obj.remove(META_RETIRED_REASON);
+        if obj
+            .get(META_LIFECYCLE)
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(TAG_RETIRED))
+        {
+            obj.remove(META_LIFECYCLE);
+        }
+        if obj
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(TAG_RETIRED))
+        {
+            obj.remove("status");
+        }
         if !extra_handles.is_empty() {
             let mut cur_hs: Vec<String> = obj
                 .get("handles")
@@ -826,12 +1039,11 @@ fn touch_actor_heartbeat_inner(
             return;
         }
         let had_offline = cur.has_tag(TAG_OFFLINE);
-        let mut body: ActorBody = serde_json::from_value(cur.body).unwrap_or_default();
-        let is_paged_out =
-            body.meta.get("paged_out").and_then(Value::as_bool) == Some(true);
-        if is_paged_out {
+        let cur_actor = Actor::from_node(&cur, None);
+        if is_paged_out_actor(&cur_actor) || is_retired_actor(&cur_actor) {
             return;
         }
+        let mut body: ActorBody = serde_json::from_value(cur.body).unwrap_or_default();
         body.heartbeat_ms = Some(now);
         let Ok(val) = serde_json::to_value(&body) else { return };
         let mut ops = vec![CommitOp::PutNode {
@@ -906,6 +1118,101 @@ pub fn mark_actor_offline_as(store: &Store, caller: Option<&Caller>, id: &str) {
             &ops,
         );
     }
+}
+
+/// Marks an exited ephemeral actor `offline` + `retired` with structured `meta.retired` metadata
+/// while preserving its `Actor` node (for workspace GC / audit / deferred reap) and leaving all
+/// task, message, and trace attribution nodes untouched.
+pub fn mark_actor_retired_as(
+    store: &Store,
+    caller: Option<&Caller>,
+    id: &str,
+    reason: Option<&str>,
+) -> Result<bool, String> {
+    let Ok(aid) = canonical_actor_id(id) else { return Ok(false) };
+    let caller_principal = caller
+        .and_then(|c| canonical_caller_principal(&c.principal).ok())
+        .unwrap_or_else(|| aid.clone());
+    for _ in 0..4 {
+        let Some(cur) = store.node_get(&aid)?.filter(|n| !n.deleted && n.has_tag(TAG_ACTOR)) else {
+            return Ok(false);
+        };
+        let actor = Actor::from_node(&cur, None);
+        if !is_ephemeral_actor(&actor) {
+            return Ok(false);
+        }
+        let was_offline = cur.has_tag(TAG_OFFLINE);
+        let was_retired = cur.has_tag(TAG_RETIRED);
+        let mut body: ActorBody = serde_json::from_value(cur.body).unwrap_or_default();
+        if !body.meta.is_object() {
+            body.meta = json!({});
+        }
+        let mut meta_changed = false;
+        if let Some(obj) = body.meta.as_object_mut() {
+            meta_changed |= obj.remove("active_turn").is_some();
+            if obj.get(TAG_EPHEMERAL).and_then(Value::as_bool) != Some(true) {
+                obj.insert(TAG_EPHEMERAL.into(), json!(true));
+                meta_changed = true;
+            }
+            if obj.get(META_RETIRED).and_then(Value::as_bool) != Some(true) {
+                obj.insert(META_RETIRED.into(), json!(true));
+                meta_changed = true;
+            }
+            if obj.get(META_LIFECYCLE).and_then(Value::as_str) != Some(TAG_RETIRED) {
+                obj.insert(META_LIFECYCLE.into(), json!(TAG_RETIRED));
+                meta_changed = true;
+            }
+            if !obj.contains_key(META_RETIRED_AT_MS) {
+                obj.insert(META_RETIRED_AT_MS.into(), json!(store.now_ms()));
+                meta_changed = true;
+            }
+            if !obj.contains_key(META_RETIRED_REASON) {
+                if let Some(r) = opt_trimmed(reason) {
+                    obj.insert(META_RETIRED_REASON.into(), json!(r));
+                    meta_changed = true;
+                }
+            }
+        }
+        let mut ops = Vec::new();
+        if caller_principal == aid || is_store_principal(&caller_principal) {
+            let _ = append_working_on_ops(store, &caller_principal, &aid, None, &mut ops);
+        }
+        if meta_changed {
+            ops.push(CommitOp::PutNode {
+                id: Some(aid.clone()),
+                tags: Vec::new(),
+                owner: cur.owner.clone(),
+                body: serde_json::to_value(&body).map_err(|e| e.to_string())?,
+            });
+        }
+        let mut add_tags = Vec::new();
+        if !was_offline {
+            add_tags.push(TAG_OFFLINE.into());
+        }
+        if !was_retired {
+            add_tags.push(TAG_RETIRED.into());
+        }
+        if !add_tags.is_empty() {
+            ops.push(CommitOp::AddTags {
+                id: aid.clone(),
+                tags: add_tags,
+                actor: caller_principal.clone(),
+            });
+        }
+        if ops.is_empty() {
+            return Ok(true);
+        }
+        match store.commit_as(
+            &Caller::raw(caller_principal.clone()),
+            &[Precondition::NodeVersion { id: aid.clone(), expected: cur.version }],
+            &ops,
+        ) {
+            Ok(_) => return Ok(true),
+            Err(CommitError::PreconditionFailed(_)) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err(format!("mark_actor_retired_as CAS contention exceeded for '{aid}'"))
 }
 
 pub fn actor_cursor_get(store: &Store, id: &str) -> Result<Option<u64>, String> {

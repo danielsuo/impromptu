@@ -1,4 +1,4 @@
-use super::prepare::apply_host_config_and_groups;
+use super::prepare::apply_host_config_and_groups_with_overlay;
 use super::ExecPlugins;
 use super::super::model::PluginModel;
 use super::super::rpc;
@@ -68,9 +68,30 @@ impl InstalledPluginSpecs {
 #[derive(Clone, Default)]
 pub struct PluginReloadHandle {
     pub(super) slots: Arc<std::sync::Mutex<Vec<LivePluginSlot>>>,
+    pub(super) bootstrap_configs: Arc<std::sync::Mutex<BTreeMap<String, Value>>>,
 }
 
 impl PluginReloadHandle {
+    /// Records trusted CLI/bootstrap per-plugin config overlays (for example `--timeout`,
+    /// `--bashrc`, `--skills` -> `skills.skills_cli`, tape/telemetry startup flags) so subsequent
+    /// [`Self::reload_from_config`] calls never lose bootstrap overrides or trigger spurious reloads.
+    pub fn set_bootstrap_configs(&self, configs: BTreeMap<String, Value>) {
+        *crate::lock_or_recover(&self.bootstrap_configs) = configs;
+    }
+
+    /// Returns a snapshot of the registered trusted bootstrap per-plugin config overlays.
+    pub fn bootstrap_configs(&self) -> BTreeMap<String, Value> {
+        crate::lock_or_recover(&self.bootstrap_configs).clone()
+    }
+
+    /// Returns the number of live plugin slots currently registered on this handle.
+    pub fn live_plugin_count(&self) -> usize {
+        crate::lock_or_recover(&self.slots)
+            .iter()
+            .filter(|s| s.handle.is_alive())
+            .count()
+    }
+
     /// Gracefully shuts down all live plugin handles registered through this [`ExecPlugins`].
     pub async fn shutdown_all(&self) {
         let handles: Vec<Arc<PluginChildHandle>> = crate::lock_or_recover(&self.slots)
@@ -133,6 +154,19 @@ impl PluginReloadHandle {
         group_overrides: &BTreeMap<String, rpc::GroupConfigEntry>,
         timeout: Duration,
     ) -> Result<Vec<(String, rpc::ConfigReloadResult)>, String> {
+        let mut effective_plugin_configs = self.bootstrap_configs();
+        for (name, extra) in plugin_configs {
+            match (effective_plugin_configs.get_mut(name), extra) {
+                (Some(Value::Object(dst)), Value::Object(src)) => {
+                    for (k, v) in src {
+                        dst.insert(k.clone(), v.clone());
+                    }
+                }
+                _ => {
+                    effective_plugin_configs.insert(name.clone(), extra.clone());
+                }
+            }
+        }
         let slots = crate::lock_or_recover(&self.slots).clone();
         let mut updates = Vec::new();
         for slot in slots {
@@ -141,13 +175,27 @@ impl PluginReloadHandle {
             }
             let mut next_spec = slot.spec.clone();
             let mut host = next_spec.host.clone();
-            if let Some(p) = cfg_path {
-                host.config_path = Some(p.to_path_buf());
-            }
-            apply_host_config_and_groups(
+            // When the child booted from an auto-generated bundle default (`*.default.toml`) and
+            // `cfg_path` points to a distinct user `config.toml`, keep the bundle default as base
+            // and overlay `cfg_path` on top so bundle defaults (and `grant_manifest = true`) stay
+            // intact when the user overrides or unsets a single key.
+            let overlay_cfg = match (host.config_path.as_deref(), cfg_path) {
+                (Some(base), Some(p))
+                    if base != p && crate::config::is_bundle_default_config_path(base, &[]) =>
+                {
+                    Some(p)
+                }
+                (_, Some(p)) => {
+                    host.config_path = Some(p.to_path_buf());
+                    None
+                }
+                (_, None) => None,
+            };
+            apply_host_config_and_groups_with_overlay(
                 std::slice::from_mut(&mut next_spec),
                 &host,
-                plugin_configs,
+                overlay_cfg,
+                &effective_plugin_configs,
                 group_overrides,
             );
             if let Some(err) = next_spec.group_config_error {

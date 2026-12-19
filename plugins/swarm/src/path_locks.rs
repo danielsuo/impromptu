@@ -135,6 +135,7 @@ impl PathLocks {
             .iter()
             .filter_map(|op| match op {
                 CommitOp::PutNode { id: Some(id), .. }
+                | CommitOp::PatchNode { id, .. }
                 | CommitOp::AddTags { id, .. }
                 | CommitOp::RemoveTags { id, .. }
                 | CommitOp::DeleteNode { id, .. } => {

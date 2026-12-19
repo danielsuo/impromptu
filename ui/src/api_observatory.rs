@@ -11,7 +11,7 @@ use impromptu_models::{
     QuotaBucket, QuotaSample,
 };
 use impromptu_store::{Store, VersionedRow};
-use impromptu_swarm::{actor_to_ui_json, agent_list};
+use impromptu_swarm::{actor_to_ui_json, agent_list, is_roster_visible_actor};
 use impromptu_telemetry::query::model_bucket_key;
 pub(crate) use impromptu_telemetry::query::{ModelMetaLookup, UsageGroupBy};
 use impromptu_telemetry::rollups::build_slot_and_endpoint_rollups_with_buckets;
@@ -488,14 +488,26 @@ pub(crate) fn get_or_refresh_observatory_snapshot(
     let tel_stamp = crate::services::telemetry_db_stamp(store_path);
     let head_seq = store.head_seq().unwrap_or(0);
     let mut cat = crate::load_ui_models(cfg, store, store_path, now_ms)?;
-    let agents: Cow<'_, [Value]> = match agents_opt {
-        Some(a) => Cow::Borrowed(a),
-        None => Cow::Owned(
-            agent_list(store, None, None)?
-                .iter()
-                .map(|r| actor_to_ui_json(r, cfg.stale_after_secs, now_ms).3)
-                .collect(),
-        ),
+    let (agents, usage_agents): (Cow<'_, [Value]>, Cow<'_, [Value]>) = match agents_opt {
+        Some(a) => {
+            let all = agent_list(store, None, None)?;
+            let all_json: Vec<Value> =
+                all.iter().map(|row| actor_to_ui_json(row, cfg.stale_after_secs, now_ms).3).collect();
+            (Cow::Borrowed(a), Cow::Owned(all_json))
+        }
+        None => {
+            let all = agent_list(store, None, None)?;
+            let mut roster = Vec::with_capacity(all.len());
+            let mut all_json = Vec::with_capacity(all.len());
+            for row in &all {
+                let val = actor_to_ui_json(row, cfg.stale_after_secs, now_ms).3;
+                if is_roster_visible_actor(row, cfg.stale_after_secs, now_ms) {
+                    roster.push(val.clone());
+                }
+                all_json.push(val);
+            }
+            (Cow::Owned(roster), Cow::Owned(all_json))
+        }
     };
     let bucket_rows = list_quota_buckets(store)?;
     let derived_burns = resolve_missing_bucket_burns(cfg, store, store_path, &bucket_rows, now_ms)?;
@@ -509,7 +521,7 @@ pub(crate) fn get_or_refresh_observatory_snapshot(
     );
     let switch_plan = build_switch_plan(&agents, &cat.models, &bucket_rows, now_ms);
     let since_ms = (now_ms - DEFAULT_USAGE_WINDOW_MS).max(0);
-    let agent_models = agent_model_map(&agents);
+    let agent_models = agent_model_map(&usage_agents);
     let model_lookup = ModelMetaLookup::from_models_and_buckets(&cat.models, &quota_buckets);
     let meta_digest = if tel_stamp.is_some() && cfg.caches.is_some() {
         let working = impromptu_telemetry::views::live_store_agent_working(store, now_ms);
@@ -815,10 +827,16 @@ pub(crate) fn collect_quota_history_json(
         derived_burns.entry(bkey).or_insert_with(|| b.burn_pct_per_hr_at(now_ms));
     }
     sample_vals.sort_by_key(|v| v.get("ts_ms").and_then(Value::as_i64).unwrap_or(0));
-    let agents: Vec<_> = agent_list(&m.store, None, None)?
-        .iter()
-        .map(|r| actor_to_ui_json(r, cfg.stale_after_secs, now_ms).3)
-        .collect();
+    let all_agents = agent_list(&m.store, None, None)?;
+    let mut agents = Vec::with_capacity(all_agents.len());
+    let mut usage_agents = Vec::with_capacity(all_agents.len());
+    for r in &all_agents {
+        let val = actor_to_ui_json(r, cfg.stale_after_secs, now_ms).3;
+        if is_roster_visible_actor(r, cfg.stale_after_secs, now_ms) {
+            agents.push(val.clone());
+        }
+        usage_agents.push(val);
+    }
     // Reuse warm Observatory models & bucket_rows when cached to avoid 2 redundant Store scans
     // on quota-history cold misses.
     let cached_obs = cfg
@@ -851,7 +869,7 @@ pub(crate) fn collect_quota_history_json(
         prefer_derived,
         now_ms,
     );
-    let agent_models = agent_model_map(&agents);
+    let agent_models = agent_model_map(&usage_agents);
     let model_lookup = ModelMetaLookup::from_models_and_buckets(&models, &quota_buckets);
     let trace_report = summarize_store_usage(StoreUsageQuery {
         store: &m.store, since_ms, until_ms: p.until_override, now_ms, is_all: p.win == QuotaWindow::WAll,

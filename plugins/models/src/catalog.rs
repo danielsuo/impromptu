@@ -2,7 +2,7 @@
 
 use crate::{
     append_quota_sample, ensure_model_tables, ensure_quota_tables, telemetry_store,
-    upsert_models_for_provider, upsert_quota_bucket, Model, ModelMeta, QuotaBucket, QuotaSample,
+    upsert_models_for_provider, Model, ModelMeta, QuotaBucket, QuotaSample,
 };
 use impromptu_host::plugin::{
     CatalogBucketEntry, CatalogDelta, CatalogModelEntry, CatalogSampleEntry, CatalogUsageEvent,
@@ -14,6 +14,10 @@ use serde_json::{json, Value};
 
 pub const MODELS_REFRESH_EVENT: &str = "models.refresh";
 pub const CATALOG_DELTA_EVENT: &str = "catalog.delta";
+pub const QUOTA_UPDATED_EVENT: &str = "quota.updated";
+pub const QUOTA_REFRESH_STARTED_EVENT: &str = "quota.refresh.started";
+pub const QUOTA_REFRESH_FAILED_EVENT: &str = "quota.refresh.failed";
+pub const QUOTA_EVENT_TARGET: &str = "quota";
 pub const USAGE_META_KEY: &str = "_plugin_usage";
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -61,8 +65,16 @@ fn entry_to_model(provider: &str, m: &CatalogModelEntry) -> Model {
     } else {
         Some(m.bucket_key.trim().to_string())
     };
+    let slot_id = m
+        .meta
+        .get("slot_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let meta_in = ModelMeta {
         aliases,
+        slot_id,
         surface: (!m.surface.trim().is_empty()).then(|| m.surface.trim().to_string()),
         bucket_key: bkey,
         cost_shorthand: m.cost_shorthand.clone(),
@@ -305,7 +317,36 @@ fn apply_usage_event(
     ensure_quota_tables(&ts)?;
     let (bkey_opt, bid_opt, remaining_fraction) = match &ev.quota {
         Some(qh) => {
-            let incoming = entry_to_bucket(provider, qh, ts_ms)?;
+            let mut incoming = entry_to_bucket(provider, qh, ts_ms)?;
+            let cooldown_429 = ev.is_429.then(|| {
+                ev.cooldown_until
+                    .or(incoming.reset_time_ms)
+                    .unwrap_or_else(|| ts_ms.saturating_add(60_000))
+            });
+            if let Some(until) = cooldown_429 {
+                let mut im = incoming.typed_meta();
+                if im.circuit_open_until_ms.is_none() {
+                    im.circuit_open_until_ms = Some(until);
+                }
+                incoming.set_typed_meta(&im)?;
+            }
+            let fill_429_defaults = |bk: &str, m: &mut crate::quota::QuotaBucketMeta| {
+                if cooldown_429.is_some() {
+                    if m.errors_429_tracked.is_none() {
+                        m.errors_429_tracked = Some(true);
+                    }
+                    if m.pool_kind.is_none() {
+                        m.pool_kind = Some(if bk.starts_with("slot:") || m.guardrail.is_some() {
+                            crate::quota::QuotaPoolKind::Slot
+                        } else {
+                            crate::quota::QuotaPoolKind::Model
+                        });
+                    }
+                    if m.stale_after_ms.is_none() {
+                        m.stale_after_ms = Some(crate::quota::DEFAULT_QUOTA_STALE_AFTER_MS);
+                    }
+                }
+            };
             let bk = incoming.bucket_key.clone();
             ts.table_upsert_cas::<QuotaBucket>(caller, bk.clone(), None, true, |cur| match cur {
                 Some(mut existing) => {
@@ -315,13 +356,36 @@ fn apply_usage_event(
                     if let Some(rt) = incoming.reset_time_ms {
                         existing.reset_time_ms = Some(rt);
                     }
-                    if incoming.meta.as_object().is_some_and(|m| !m.is_empty()) {
-                        existing.meta = incoming.meta.clone();
+                    let mut merged_typed = existing.typed_meta();
+                    let incoming_typed = incoming.typed_meta();
+                    merged_typed.overlay_from(&incoming_typed);
+                    fill_429_defaults(&existing.bucket_key, &mut merged_typed);
+                    if !ev.is_429 && ev.error.is_none() && incoming_typed.circuit_open_until_ms.is_none() {
+                        merged_typed.circuit_open_until_ms = None;
                     }
+                    if let Some(src_obj) = incoming.meta.as_object() {
+                        if !existing.meta.is_object() {
+                            existing.meta = serde_json::json!({});
+                        }
+                        if let Some(dst_obj) = existing.meta.as_object_mut() {
+                            for (k, v) in src_obj {
+                                if !crate::quota::QUOTA_BUCKET_META_KEYS.contains(&k.as_str()) {
+                                    dst_obj.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                    }
+                    existing.set_typed_meta(&merged_typed)?;
                     existing.updated_ms = ts_ms;
                     existing.normalized()
                 }
-                None => Ok(incoming.clone()),
+                None => {
+                    let mut fresh = incoming.clone();
+                    let mut fm = fresh.typed_meta();
+                    fill_429_defaults(&fresh.bucket_key, &mut fm);
+                    fresh.set_typed_meta(&fm)?;
+                    fresh.normalized()
+                }
             })?;
             stats.buckets_upserted += 1;
             (Some(bk), Some(qh.bucket_id.clone()), qh.remaining_fraction)
@@ -387,6 +451,22 @@ fn apply_usage_event(
                     if let Some(rt) = reset_429 {
                         c.reset_time_ms = Some(rt);
                     }
+                    let mut meta = c.typed_meta();
+                    if ev.is_429 {
+                        meta.circuit_open_until_ms = reset_429;
+                        if meta.errors_429_tracked.is_none() {
+                            meta.errors_429_tracked = Some(true);
+                        }
+                        if meta.pool_kind.is_none() {
+                            meta.pool_kind = Some(crate::quota::QuotaPoolKind::Model);
+                        }
+                        if meta.stale_after_ms.is_none() {
+                            meta.stale_after_ms = Some(crate::quota::DEFAULT_QUOTA_STALE_AFTER_MS);
+                        }
+                    } else if ev.error.is_none() {
+                        meta.circuit_open_until_ms = None;
+                    }
+                    c.set_typed_meta(&meta)?;
                     c.updated_ms = ts_ms;
                     c.normalized()
                 })?;
@@ -556,7 +636,32 @@ pub fn apply_catalog_delta(
     }
 
     for b in &delta.buckets {
-        upsert_quota_bucket(store, caller, entry_to_bucket(prov, b, now_ms)?)?;
+        let incoming = entry_to_bucket(prov, b, now_ms)?;
+        let ts = telemetry_store(store)?;
+        ensure_quota_tables(&ts)?;
+        let bk = incoming.bucket_key.clone();
+        ts.table_upsert_cas::<QuotaBucket>(caller, bk, None, false, |cur| match cur {
+            Some(existing) => {
+                let mut next = incoming.clone();
+                let mut merged = existing.typed_meta();
+                merged.overlay_from_raw(&incoming.typed_meta(), &b.meta);
+                if let Some(prev_obj) = existing.meta.as_object() {
+                    if !next.meta.is_object() {
+                        next.meta = serde_json::json!({});
+                    }
+                    if let Some(dst) = next.meta.as_object_mut() {
+                        for (k, v) in prev_obj {
+                            if !crate::quota::QUOTA_BUCKET_META_KEYS.contains(&k.as_str()) {
+                                dst.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                        }
+                    }
+                }
+                next.set_typed_meta(&merged)?;
+                next.normalized()
+            }
+            None => Ok(incoming.clone()),
+        })?;
         stats.buckets_upserted += 1;
     }
     for s in &delta.samples {
@@ -690,7 +795,13 @@ pub async fn record_completion_err(
         return;
     }
     let st_c = store.clone();
-    let prov = provider.to_string();
+    let prov = err
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(provider)
+        .to_string();
     let tgt = target.to_string();
     let err_c = err.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -710,18 +821,50 @@ pub async fn record_completion_err(
     .await;
 }
 
+pub fn emit_quota_updated(
+    store: &Store,
+    caller: &Caller,
+    provider: &str,
+    stats: &CatalogApplyStats,
+    request_seq: Option<u64>,
+    ts_ms: i64,
+) {
+    let mut payload = serde_json::Map::new();
+    payload.insert("provider".into(), json!(provider));
+    payload.insert("models".into(), json!(stats.models_upserted));
+    payload.insert("buckets".into(), json!(stats.buckets_upserted));
+    payload.insert("samples".into(), json!(stats.samples_appended));
+    payload.insert("ts_ms".into(), json!(ts_ms));
+    if let Some(seq) = request_seq {
+        payload.insert("request_seq".into(), json!(seq));
+    }
+    let _ = store.emit_event(caller, QUOTA_UPDATED_EVENT, QUOTA_EVENT_TARGET, Some(Value::Object(payload)));
+}
+
 pub fn apply_discovery_payload(store: &Store, provider: &str, payload: &Value) {
     let caller = Caller::new(provider);
-    if apply_catalog_delta_value(store, &caller, payload).ok().flatten().is_some() {
+    let req_seq = payload
+        .get("request_seq")
+        .and_then(Value::as_u64)
+        .or_else(|| payload.get("seq").and_then(Value::as_u64));
+    if let Some(stats) = apply_catalog_delta_value(store, &caller, payload).ok().flatten() {
+        let changed = stats.models_upserted
+            + stats.models_deleted
+            + stats.buckets_upserted
+            + stats.samples_appended;
+        if changed > 0 {
+            emit_quota_updated(store, &caller, provider, &stats, req_seq, epoch_now_ms());
+        }
         return;
     }
     if let Ok(rep) = serde_json::from_value::<LegacyDiscoveryReport>(payload.clone()) {
         if rep.models.is_empty() {
             return;
         }
+        let now = epoch_now_ms();
         let delta = CatalogDelta {
             provider: provider.to_string(),
-            discovered_at_ms: epoch_now_ms(),
+            discovered_at_ms: now,
             replace_provider_models: true,
             models: rep
                 .models
@@ -743,7 +886,11 @@ pub fn apply_discovery_payload(store: &Store, provider: &str, payload: &Value) {
                 .collect(),
             ..Default::default()
         };
-        let _ = apply_catalog_delta(store, &caller, &delta);
+        if let Ok(stats) = apply_catalog_delta(store, &caller, &delta) {
+            if stats.models_upserted + stats.models_deleted > 0 {
+                emit_quota_updated(store, &caller, provider, &stats, req_seq, now);
+            }
+        }
     }
 }
 

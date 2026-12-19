@@ -93,6 +93,8 @@ pub(crate) struct CommitCallMeta {
     pub in_before: bool,
     pub root: Option<RootCascade>,
     pub delegated_tags: Vec<String>,
+    pub client_op_id: Option<String>,
+    pub request_hash: Option<String>,
 }
 
 tokio::task_local! {
@@ -485,7 +487,33 @@ impl StoreHooks {
             return Err(CommitError::DepthExceeded { depth: meta.depth, max: max_depth });
         }
 
-        let stamped = stamp_ops_for_caller(&caller.principal, ops);
+        let dedupe_caller = if meta.client_op_id.is_some() {
+            crate::backend::canonical_caller_principal(&caller.principal)
+                .map_err(CommitError::Validation)?
+        } else {
+            caller.principal.clone()
+        };
+        let stamped = stamp_ops_for_caller(&dedupe_caller, ops);
+        let dedupe_meta = match meta.client_op_id.as_deref() {
+            Some(raw_id) => {
+                let op_id = crate::backend::validate_client_op_id(raw_id)
+                    .map_err(CommitError::Validation)?;
+                let req_hash = match meta.request_hash.as_deref() {
+                    Some(h) => {
+                        crate::backend::validate_request_hash(h).map_err(CommitError::Validation)?
+                    }
+                    None => {
+                        crate::backend::compute_commit_request_hash(preconditions, &stamped, None)
+                    }
+                };
+                Some(crate::backend::CommitMeta {
+                    client_op_id: Some(op_id),
+                    request_hash: Some(req_hash),
+                    delegated_tags: Vec::new(),
+                })
+            }
+            None => None,
+        };
         validate_commit_inputs(preconditions, &stamped)?;
 
         let is_top_level = meta.depth == 0 && meta.root.is_none();
@@ -501,6 +529,18 @@ impl StoreHooks {
                 Some(self.commit_gate.lock().await)
             };
 
+            if let Some(ref dm) = dedupe_meta {
+                if let (Some(op_id), Some(req_hash)) =
+                    (dm.client_op_id.as_deref(), dm.request_hash.as_deref())
+                {
+                    if let Some(cached) =
+                        backend.lookup_commit_dedupe(&dedupe_caller, op_id, req_hash)?
+                    {
+                        return Ok(cached);
+                    }
+                }
+            }
+
             let mut attempt = 0usize;
             let committed = loop {
                 attempt += 1;
@@ -514,7 +554,6 @@ impl StoreHooks {
                         &meta,
                     )
                     .await?;
-                let merged_pre = merge_preconditions(preconditions, step1.recorded_pre);
                 let merged_ops = finalize_merged_ops(
                     &caller.principal,
                     &stamped,
@@ -522,7 +561,17 @@ impl StoreHooks {
                     &step1.recorded_state_versions,
                     step1.state_overlay,
                 )?;
-                match backend.commit(&merged_pre, &merged_ops) {
+                let non_create_patch_ids =
+                    collect_non_create_patch_ids(preconditions, &merged_ops, &step1.known_nodes)?;
+                let merged_pre =
+                    merge_preconditions(preconditions, step1.recorded_pre, &non_create_patch_ids);
+                let commit_res = match &dedupe_meta {
+                    Some(dm) => {
+                        backend.commit_with_meta(&dedupe_caller, &merged_pre, &merged_ops, dm)
+                    }
+                    None => backend.commit(&merged_pre, &merged_ops),
+                };
+                match commit_res {
                     Ok(res) => break (res, step1.emits),
                     Err(CommitError::PreconditionFailed(msg))
                         if distributed
@@ -538,9 +587,11 @@ impl StoreHooks {
 
             // Enqueue `.after` while still ordered by `commit_gate` (preserving strict `head_seq`
             // order), then IMMEDIATELY drop `gate_guard` before any `.after` execution or await.
-            let has_after_work = has_after_subscribers(&ctx)
-                || !committed.1.is_empty()
-                || !committed.0.events.is_empty();
+            // Deduplicated replays never re-fire `.after` subscribers.
+            let has_after_work = !committed.0.deduped
+                && (has_after_subscribers(&ctx)
+                    || !committed.1.is_empty()
+                    || !committed.0.events.is_empty());
             if has_after_work {
                 root.inc();
                 let batch = AfterBatch {
@@ -576,12 +627,14 @@ impl StoreHooks {
         caller: &Caller,
         preconditions: &[Precondition],
         ops: &[CommitOp],
-        extra_delegated_tags: Vec<String>,
+        commit_meta: crate::backend::CommitMeta,
     ) -> Result<CommitResult, CommitError> {
         let mut meta = current_commit_meta();
-        if !extra_delegated_tags.is_empty() {
-            meta.delegated_tags.extend(extra_delegated_tags);
+        if !commit_meta.delegated_tags.is_empty() {
+            meta.delegated_tags.extend(commit_meta.delegated_tags);
         }
+        meta.client_op_id = commit_meta.client_op_id;
+        meta.request_hash = commit_meta.request_hash;
         if meta.in_before {
             return Err(CommitError::Validation(
                 "recursive Store::commit inside store.commit.before is forbidden; return Output.state_patch"
@@ -719,7 +772,12 @@ impl StoreHooks {
 
             let mut outputs = Vec::with_capacity(ordered.len());
             let mut emits = Vec::new();
-            let inner_meta = CommitCallMeta { in_before: true, ..current_commit_meta() };
+            let inner_meta = CommitCallMeta {
+                in_before: true,
+                client_op_id: None,
+                request_hash: None,
+                ..current_commit_meta()
+            };
             for (_, func) in ordered {
                 let inp = Input::new(&func.name, event.clone(), seq).with_ctx(Arc::clone(&ctx));
                 let out = TASK_COMMIT_META
@@ -820,6 +878,8 @@ impl StoreHooks {
             in_before: true,
             root: meta.root.clone(),
             delegated_tags: meta.delegated_tags.clone(),
+            client_op_id: None,
+            request_hash: None,
         };
 
         let mut emits = Vec::new();
@@ -1071,9 +1131,50 @@ impl BeforeStateRecorder {
     }
 }
 
+fn collect_non_create_patch_ids(
+    explicit_pre: &[Precondition],
+    ops: &[CommitOp],
+    known_nodes: &BTreeMap<String, Option<Node>>,
+) -> Result<BTreeSet<String>, CommitError> {
+    let mut staged: BTreeMap<&str, bool> = BTreeMap::new();
+    let mut non_create = BTreeSet::new();
+    for op in ops {
+        match op {
+            CommitOp::PutNode { id: Some(id), .. } => {
+                staged.insert(id.trim(), true);
+            }
+            CommitOp::DeleteNode { id, .. } => {
+                staged.insert(id.trim(), false);
+            }
+            CommitOp::PatchNode { id, .. } => {
+                let nid = id.trim();
+                let created_earlier = staged.get(nid).copied();
+                let explicit_create =
+                    crate::backend::has_create_if_absent_node_pre(explicit_pre, nid);
+                if created_earlier != Some(true) && !explicit_create {
+                    if created_earlier == Some(false)
+                        || known_nodes
+                            .get(nid)
+                            .is_some_and(|n| n.as_ref().is_none_or(|nd| nd.deleted))
+                    {
+                        return Err(CommitError::PreconditionFailed(format!(
+                            "node '{nid}' does not exist"
+                        )));
+                    }
+                    non_create.insert(nid.to_string());
+                }
+                staged.insert(nid, true);
+            }
+            _ => {}
+        }
+    }
+    Ok(non_create)
+}
+
 fn merge_preconditions(
     explicit: &[Precondition],
     recorded: Vec<Precondition>,
+    non_create_patch_ids: &BTreeSet<String>,
 ) -> Vec<Precondition> {
     let explicit_node_ids: BTreeSet<&str> = explicit
         .iter()
@@ -1086,6 +1187,11 @@ fn merge_preconditions(
     for p in recorded {
         match &p {
             Precondition::NodeVersion { id, .. } if explicit_node_ids.contains(id.as_str()) => {
+                continue;
+            }
+            Precondition::NodeVersion { id, expected: 0 }
+                if non_create_patch_ids.contains(id.trim()) =>
+            {
                 continue;
             }
             _ => extend_unique(&mut out, [p]),
@@ -1230,6 +1336,8 @@ async fn process_after_batch(
         in_before: false,
         root: Some(batch.root.clone()),
         delegated_tags: Vec::new(),
+        client_op_id: None,
+        request_hash: None,
     };
 
     // 1. Dispatch any buffered `.before` emits now that the commit is durable.

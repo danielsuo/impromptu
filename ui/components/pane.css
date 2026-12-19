@@ -1,0 +1,168 @@
+/* <imp-pane> — chromeless split pane & safeWorkRect-clamped floating PiP (ui/SPEC.md §§6.2–6.4, 7.3 #73) */
+@layer components {
+  @scope (imp-pane) {
+    :scope {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      box-sizing: border-box;
+      min-inline-size: 0;
+      min-block-size: 0;
+      background: var(--imp-bg);
+      color: var(--imp-fg);
+      overflow: clip;
+    }
+    :scope[hidden] { display: none; }
+
+    /* Quiet docked grab pill: zero titlebar height, reveals on hover/:focus-within/coarse. */
+    :scope:not([data-free-float]) > [data-part='grab-bar'] {
+      position: absolute;
+      inset-block-start: var(--imp-space-0h);
+      inset-inline-start: 0;
+      inset-inline-end: 0;
+      display: flex;
+      justify-content: center;
+      pointer-events: none;
+      z-index: var(--imp-z-raised);
+    }
+    :scope > [data-part='grab-bar'][hidden] { display: none; }
+    :scope:not([data-free-float]) > [data-part='grab-bar'] > [data-part='grab'] {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      inline-size: var(--imp-control-md);
+      block-size: var(--imp-space-3);
+      padding: 0;
+      border: 0;
+      border-radius: var(--imp-radius-full);
+      background: transparent;
+      color: var(--imp-fg-subtle);
+      cursor: grab;
+      opacity: 0;
+      touch-action: none;
+      transition: opacity var(--imp-duration-fast) var(--imp-ease-standard);
+    }
+    :scope:not([data-free-float]):is(:hover, :focus-within) > [data-part='grab-bar'] > [data-part='grab'] {
+      opacity: 1;
+    }
+    :scope > [data-part='grab-bar'] [data-part='pill'] {
+      display: block;
+      inline-size: var(--imp-space-6);
+      block-size: var(--imp-space-1);
+      flex: none;
+      border-radius: var(--imp-radius-full);
+      background: var(--imp-border-strong);
+    }
+    :scope:not([data-free-float]) > [data-part='grab-bar'] [data-part='title'],
+    :scope:not([data-free-float]) > [data-part='grab-bar'] > [data-part='dock'] { display: none; }
+
+    /* Free-floating PiP: compact reachable grab + dock header, --imp-surface-overlay + --imp-shadow-2. */
+    :scope[data-free-float] {
+      position: absolute;
+      z-index: var(--imp-z-float);
+      max-inline-size: none;
+      background: var(--imp-surface-overlay);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-lg);
+      box-shadow: var(--imp-shadow-2);
+    }
+    :scope[data-free-float] > [data-part='grab-bar'] {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      flex: none;
+      min-block-size: var(--imp-control-md);
+      padding-inline: var(--imp-space-2);
+      border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+      background: var(--imp-surface-1);
+      min-inline-size: 0;
+    }
+    :scope[data-free-float][minimized] > [data-part='grab-bar'] { border-block-end: 0; }
+    :scope[data-free-float] > [data-part='grab-bar'][hidden] { display: none; }
+    :scope[data-free-float][minimized] > :not([data-part='grab-bar']) { display: none; }
+
+    :scope[data-free-float] > [data-part='grab-bar'] > [data-part='grab'] {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      min-block-size: var(--imp-control-sm);
+      padding-block: 0;
+      padding-inline: var(--imp-space-1);
+      border: 0;
+      border-radius: var(--imp-radius-sm);
+      background: transparent;
+      color: var(--imp-fg);
+      font: inherit;
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      cursor: grab;
+      touch-action: none;
+      user-select: none;
+    }
+    :scope[data-free-float][data-dragging] > [data-part='grab-bar'] > [data-part='grab'] { cursor: grabbing; }
+    :scope[data-free-float] > [data-part='grab-bar'] [data-part='title'] {
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    :scope[data-free-float] > [data-part='grab-bar'] > [data-part='dock'] {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: none;
+      min-block-size: var(--imp-control-xs);
+      padding-block: 0;
+      padding-inline: var(--imp-space-2);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-sm);
+      background: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font: inherit;
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      cursor: pointer;
+    }
+    :scope[data-free-float] > [data-part='grab-bar'] > [data-part='dock']:hover { background: var(--imp-surface-3); }
+    :scope > [data-part='grab-bar'] > button:focus-visible {
+      opacity: 1;
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 1px;
+    }
+
+    /* Anchored float dock (e.g. bottom-center command bar). */
+    :scope[data-anchored-float] {
+      background: var(--imp-surface-overlay);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-lg);
+      box-shadow: var(--imp-shadow-2);
+    }
+    :scope:focus-visible { outline: 2px solid var(--imp-focus-ring); outline-offset: -2px; }
+
+    @media (any-pointer: coarse) {
+      :scope:not([data-free-float]) > [data-part='grab-bar'] > [data-part='grab'] {
+        opacity: 0.85;
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+      :scope[data-free-float] > [data-part='grab-bar'] { min-block-size: var(--imp-touch-min); }
+      :scope[data-free-float] > [data-part='grab-bar'] > [data-part='grab'],
+      :scope[data-free-float] > [data-part='grab-bar'] > [data-part='dock'] {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      :scope:not([data-free-float]) > [data-part='grab-bar'] > [data-part='grab'] { transition: none; }
+    }
+    @media (forced-colors: active) {
+      :scope[data-free-float],
+      :scope[data-anchored-float] { background: Canvas; color: CanvasText; border-color: CanvasText; }
+      :scope > [data-part='grab-bar'] [data-part='pill'] { background: ButtonText; }
+      :scope[data-free-float] > [data-part='grab-bar'] > [data-part='dock'] { border-color: ButtonText; }
+    }
+  }
+}

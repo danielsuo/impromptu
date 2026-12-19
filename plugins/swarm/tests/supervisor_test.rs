@@ -4247,3 +4247,359 @@ async fn watchdog_retires_offline_ephemeral_workers_on_dirty_done_and_parked_blo
         assert!(a.offline, "{kept} must stay visibly offline");
     }
 }
+
+#[tokio::test]
+async fn ephemeral_lifecycle_marks_exited_and_boot_reconciled_retired_and_hides_from_roster() {
+    use impromptu_store::CommitOp;
+    use impromptu_swarm::{
+        actor_get, actor_upsert, actor_upsert_host_spawn, classify_actor_lifecycle,
+        configure_swarm_store, is_ephemeral_actor, is_retired_actor, mark_actor_offline,
+        mark_actor_retired_as, roster_agent_list, touch_actor_heartbeat, ActorLifecycle,
+        AgentSpawnArgs, AgentStopArgs, EVENT_AGENT_RETIRED, TAG_RETIRED,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let st = Store::from_backend(Arc::new(impromptu_store::MemoryBackend::new()));
+    configure_swarm_store(&st);
+
+    // Standing role & worker agents (WITHOUT explicit `standing` tag, including keep_alive: false
+    // on chat/reviewer and `worker1000`/`writer`/`watchdog`) remain Standing and unretirable.
+    for (id, role, tags, ka) in [
+        ("lead", "lead", vec!["role:lead".into()], false),
+        ("chat", "chat", vec!["role:chat".into()], false),
+        ("reviewer", "reviewer", vec!["role:reviewer".into()], false),
+        ("worker", "worker", vec!["role:worker".into()], false),
+        ("worker1", "worker", vec!["role:worker".into()], false),
+        ("worker1000", "worker", vec!["role:worker".into()], false),
+        ("writer", "worker", vec!["role:worker".into()], false),
+        ("watchdog", "worker", vec!["role:worker".into()], false),
+    ] {
+        actor_upsert_host_spawn(
+            &st,
+            &Caller::new(id),
+            ActorUpsertReq {
+                id: Some(id.into()),
+                spec: Some(json!({ "keep_alive": ka, "role": role })),
+                ..Default::default()
+            },
+            &tags,
+        )
+        .unwrap();
+        let row = actor_get(&st, id).unwrap().unwrap();
+        assert!(!is_ephemeral_actor(&row), "{id} must NOT be classified ephemeral");
+        assert!(!mark_actor_retired_as(&st, None, id, Some("nope")).unwrap());
+    }
+    for off_id in ["chat", "reviewer", "worker", "worker1", "worker1000", "writer", "watchdog"] {
+        mark_actor_offline(&st, off_id);
+    }
+
+    // Legacy task-dispatch `w-task-6243-a1` without explicit `ephemeral` tag is still ephemeral.
+    // Owned by another active supervisor (`lead-other`) so `lead`'s boot reconcile leaves it live.
+    actor_upsert(
+        &st,
+        &Caller::new("w-task-6243-a1"),
+        ActorUpsertReq {
+            id: Some("w-task-6243-a1".into()),
+            meta: Some(json!({ "parent_agent_id": "agent:lead-other" })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let live_w6243 = actor_get(&st, "w-task-6243-a1").unwrap().unwrap();
+    assert!(is_ephemeral_actor(&live_w6243));
+    assert_eq!(classify_actor_lifecycle(&live_w6243, 120, st.now_ms()), ActorLifecycle::EphemeralActive);
+
+    // `mark_actor_retired_as` marks ephemeral workers cleanly and preserves the original reason,
+    // while `touch_actor_heartbeat` refuses to revive a retired actor.
+    assert!(mark_actor_retired_as(&st, None, "w-task-6243-a1", Some("turn_finished")).unwrap());
+    assert!(mark_actor_retired_as(&st, None, "w-task-6243-a1", Some("second_reason")).unwrap());
+    touch_actor_heartbeat(&st, "w-task-6243-a1");
+    let ret_w6243 = actor_get(&st, "w-task-6243-a1").unwrap().unwrap();
+    assert!(ret_w6243.offline);
+    assert!(is_retired_actor(&ret_w6243));
+    assert!(ret_w6243.tags.iter().any(|t| t == TAG_RETIRED));
+    assert_eq!(ret_w6243.meta.get("retired").and_then(Value::as_bool), Some(true));
+    assert_eq!(
+        ret_w6243.meta.get("retired_reason").and_then(Value::as_str),
+        Some("turn_finished")
+    );
+    assert_eq!(
+        classify_actor_lifecycle(&ret_w6243, 120, st.now_ms()),
+        ActorLifecycle::EphemeralRetired
+    );
+
+    // Fresh re-upsert of `w-task-6243-a1` clears `retired` + `meta.retired*`.
+    let revived = actor_upsert(
+        &st,
+        &Caller::new("w-task-6243-a1"),
+        ActorUpsertReq { id: Some("w-task-6243-a1".into()), ..Default::default() },
+    )
+    .unwrap();
+    assert!(!is_retired_actor(&revived));
+    assert_eq!(classify_actor_lifecycle(&revived, 120, st.now_ms()), ActorLifecycle::EphemeralActive);
+
+    // Live Spawn + ActorBridge: exiting an ephemeral worker with `delete=false` marks it `retired`
+    // immediately on exit (so `roster_agent_list` hides it), while standing `keep_alive` stays offline.
+    let remote = WatchdogTestRemote::new();
+    let spawn = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        persistent: true,
+        cwd: tmp.path().to_path_buf(),
+        default_scheme: "wmock".into(),
+        remotes: vec![remote.clone()],
+        ..SpawnConfig::default()
+    });
+    let sh = spawn.handle();
+    let mut bridge_cfg = ActorBridgeConfig::new(st.clone(), sh.clone());
+    bridge_cfg.poll_control_events = true;
+    let bridge = ActorBridge::new(bridge_cfg);
+    let mut ctx = Context::default();
+    ctx.install(&spawn).unwrap();
+    ctx.install(&bridge).unwrap();
+
+    sh.tool_spawn(AgentSpawnArgs {
+        principal: Some("worker6244".into()),
+        target: Some("wmock://worker6244".into()),
+        role: Some("worker".into()),
+        tags: Some(vec!["ephemeral".into(), "ephemeral_for:task-rev-1".into()]),
+        keep_alive: Some(false),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    sh.tool_spawn(AgentSpawnArgs {
+        principal: Some("worker-standing-2".into()),
+        target: Some("wmock://worker-standing-2".into()),
+        role: Some("worker".into()),
+        tags: Some(vec!["standing".into()]),
+        keep_alive: Some(true),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    sh.tool_stop(AgentStopArgs {
+        principal: "worker6244".into(),
+        delete: Some(false),
+        reason: Some("in_review_handoff".into()),
+    })
+    .await
+    .unwrap();
+    sh.tool_stop(AgentStopArgs {
+        principal: "worker-standing-2".into(),
+        delete: Some(false),
+        reason: Some("manual_stop".into()),
+    })
+    .await
+    .unwrap();
+
+    let w6244 = actor_get(&st, "worker6244").unwrap().unwrap();
+    assert!(w6244.offline && is_retired_actor(&w6244));
+    let ws2 = actor_get(&st, "worker-standing-2").unwrap().unwrap();
+    assert!(ws2.offline && !is_retired_actor(&ws2));
+
+    // Seed offline stale `worker6245` owned by `lead` and paged-out `worker6246`, then verify
+    // `reconcile_persisted_children_on_boot` marks `worker6245` retired and preserves `worker6246`.
+    actor_upsert_host_spawn(
+        &st,
+        &Caller::new("worker6245"),
+        ActorUpsertReq {
+            id: Some("worker6245".into()),
+            tags: vec!["ephemeral".into(), "ephemeral_for:task-rev-2".into()],
+            meta: Some(json!({ "ephemeral": true, "parent_agent_id": "agent:lead" })),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    actor_upsert_host_spawn(
+        &st,
+        &Caller::new("worker6246"),
+        ActorUpsertReq {
+            id: Some("worker6246".into()),
+            tags: vec!["ephemeral".into(), "paged_out".into()],
+            meta: Some(json!({ "ephemeral": true, "paged_out": true, "parent_agent_id": "agent:lead" })),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    mark_actor_offline(&st, "worker6246");
+
+    // Seed `task-rev-1` (`in_review`) and a `post` owned by an unbound offline ephemeral `worker6247`.
+    st.commit_as(
+        &Caller::new("worker6244"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("task-rev-1".into()),
+            tags: vec!["task".into(), "status:in_review".into()],
+            owner: "agent:worker6244".into(),
+            body: json!({"title": "Review handoff", "status": "in_review", "dispatched_worker": "worker6244"}),
+        }],
+    )
+    .unwrap();
+    st.commit_as(
+        &Caller::new("worker6247"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("post-ephemeral".into()),
+            tags: vec!["post".into()],
+            owner: "agent:worker6247".into(),
+            body: json!({"text": "done"}),
+        }],
+    )
+    .unwrap();
+    actor_upsert_host_spawn(
+        &st,
+        &Caller::new("worker6247"),
+        ActorUpsertReq {
+            id: Some("worker6247".into()),
+            tags: vec!["ephemeral".into()],
+            meta: Some(json!({ "ephemeral": true, "parent_agent_id": "agent:lead" })),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    mark_actor_offline(&st, "worker6247");
+
+    // Simulate a fresh supervisor boot on the persisted store and verify
+    // `reconcile_persisted_children_on_boot` marks `worker6245` retired and preserves `worker6246`.
+    let spawn2 = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        persistent: true,
+        cwd: tmp.path().to_path_buf(),
+        default_scheme: "wmock".into(),
+        remotes: vec![remote.clone()],
+        ..SpawnConfig::default()
+    });
+    let mut bcfg2 = ActorBridgeConfig::new(st.clone(), spawn2.handle());
+    bcfg2.poll_control_events = true;
+    let bridge2 = ActorBridge::new(bcfg2);
+    let mut ctx2 = Context::default();
+    ctx2.install(&spawn2).unwrap();
+    ctx2.install(&bridge2).unwrap();
+    let stop_tok = ctx2.cancel.child_token();
+    let inbox2 = impromptu_core::EventQueue::default();
+    let mut bg2 = tokio::task::JoinSet::new();
+    ctx2.spawn_sources(&inbox2, &stop_tok, &mut bg2);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if actor_get(&st, "worker6245").unwrap().as_ref().is_some_and(is_retired_actor) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for boot reconcile");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    stop_tok.cancel();
+    bg2.abort_all();
+    spawn2.handle().shutdown_all().await;
+
+    let w6245 = actor_get(&st, "worker6245").unwrap().unwrap();
+    assert!(w6245.offline && is_retired_actor(&w6245), "boot reconcile must retire orphaned ephemeral");
+    let w6246 = actor_get(&st, "worker6246").unwrap().unwrap();
+    assert!(!is_retired_actor(&w6246), "paged_out ephemeral must stay paged_out");
+
+    // Roster list hides all retired/offline ephemeral workers (`worker6244`, `worker6245`, `worker6247`)
+    // while keeping standing offline (`chat`, `reviewer`, `worker`, `worker1`, `worker1000`, `writer`,
+    // `watchdog`, `worker-standing-2`), live (`lead`, `w-task-6243-a1`), and paged-out (`worker6246`).
+    let mut visible: Vec<String> = roster_agent_list(&st, 120, st.now_ms())
+        .unwrap()
+        .into_iter()
+        .map(|a| a.short_id().to_string())
+        .collect();
+    visible.sort();
+    assert_eq!(
+        visible,
+        vec![
+            "chat",
+            "lead",
+            "reviewer",
+            "w-task-6243-a1",
+            "watchdog",
+            "worker",
+            "worker-standing-2",
+            "worker1",
+            "worker1000",
+            "worker6246",
+            "writer"
+        ]
+    );
+
+    // Watchdog with `delete_retired_ephemeral=false` retires unretired `worker6248` once
+    // (`EVENT_AGENT_RETIRED` == 1), does NOT re-emit on subsequent sweeps, and keeps `worker6244`
+    // intact while `task-rev-1` is `in_review`!
+    actor_upsert_host_spawn(
+        &st,
+        &Caller::new("worker6248"),
+        ActorUpsertReq {
+            id: Some("worker6248".into()),
+            tags: vec!["ephemeral".into()],
+            meta: Some(json!({ "ephemeral": true, "parent_agent_id": "agent:lead" })),
+            ..Default::default()
+        },
+        &["role:worker".into()],
+    )
+    .unwrap();
+    mark_actor_offline(&st, "worker6248");
+    let mut wd_keep = SwarmCapacityWatchdog::new(CapacityWatchdogConfig {
+        enabled: true,
+        ephemeral_idle_grace_secs: 0,
+        delete_retired_ephemeral: false,
+        ..Default::default()
+    });
+    let rep_keep = bridge.run_watchdog_sweep_once(&mut wd_keep, st.now_ms() + 5_000).await.unwrap();
+    assert!(!rep_keep.retired.contains(&"worker6244".to_string()), "rep_keep={rep_keep:?}");
+    let retired_ev_before = st
+        .events_since(0, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EVENT_AGENT_RETIRED && e.target == "agent:worker6248")
+        .count();
+    assert_eq!(retired_ev_before, 1);
+    let _rep_keep2 = bridge.run_watchdog_sweep_once(&mut wd_keep, st.now_ms() + 10_000).await.unwrap();
+    let retired_ev_after = st
+        .events_since(0, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EVENT_AGENT_RETIRED && e.target == "agent:worker6248")
+        .count();
+    assert_eq!(retired_ev_after, 1, "already-retired actor must not re-emit EVENT_AGENT_RETIRED");
+
+    // With `delete_retired_ephemeral=true`: unbound `worker6247` (`post` only) & `worker6248` are
+    // deleted, while `worker6244` (`task-rev-1` still `in_review`) stays preserved until `done`.
+    let mut wd = SwarmCapacityWatchdog::new(CapacityWatchdogConfig {
+        enabled: true,
+        ephemeral_idle_grace_secs: 0,
+        delete_retired_ephemeral: true,
+        ..Default::default()
+    });
+    let rep = bridge.run_watchdog_sweep_once(&mut wd, st.now_ms() + 15_000).await.unwrap();
+    assert!(!rep.retired.contains(&"worker6244".to_string()), "in_review must not destructively delete: {rep:?}");
+    assert!(rep.retired.contains(&"worker6247".to_string()), "rep={rep:?}");
+    assert!(actor_get(&st, "worker6244").unwrap().is_some());
+    assert!(actor_get(&st, "worker6247").unwrap().is_none());
+
+    // Once `task-rev-1` flips to `done`, watchdog sweeps and deletes `worker6244` while preserving task/post.
+    let task_rev = st.node_get("task-rev-1").unwrap().unwrap();
+    st.commit_as(
+        &Caller::new("worker6244"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("task-rev-1".into()),
+            tags: vec!["task".into(), "status:done".into()],
+            owner: task_rev.owner,
+            body: json!({"title": "Review handoff", "status": "done", "dispatched_worker": "worker6244"}),
+        }],
+    )
+    .unwrap();
+    let rep2 = bridge.run_watchdog_sweep_once(&mut wd, st.now_ms() + 20_000).await.unwrap();
+    assert!(rep2.retired.contains(&"worker6244".to_string()), "rep2={rep2:?}");
+    assert!(actor_get(&st, "worker6244").unwrap().is_none());
+    assert!(!st.node_get("task-rev-1").unwrap().unwrap().deleted);
+    assert!(!st.node_get("post-ephemeral").unwrap().unwrap().deleted);
+
+    sh.shutdown_all().await;
+}

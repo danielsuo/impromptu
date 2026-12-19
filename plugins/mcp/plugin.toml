@@ -20,6 +20,37 @@ lifecycle_emits = [
   "mcp.notification",
 ]
 
+[config_schema]
+type = "object"
+additionalProperties = true
+"x-section" = "plugins.mcp"
+"x-category" = "plugins"
+"x-title" = "MCP"
+"x-description" = "Model Context Protocol stdio and Streamable-HTTP client configuration."
+
+[config_schema.properties]
+servers = { type = "object", default = {}, title = "MCP servers", description = "Configured MCP server definitions keyed by server ID.", "x-reload" = "restart" }
+max_output_bytes = { type = "integer", minimum = 256, maximum = 1048576, default = 32768, title = "Max output bytes", description = "Maximum UTF-8 payload size returned per MCP tool or resource call.", "x-reload" = "restart" }
+connect_timeout_ms = { type = "integer", minimum = 100, default = 5000, title = "Connect timeout (ms)", description = "Initial MCP server connection and initialize handshake timeout in milliseconds.", "x-reload" = "restart" }
+default_timeout_ms = { type = "integer", minimum = 100, default = 30000, title = "Request timeout (ms)", description = "Default per-request MCP RPC timeout in milliseconds.", "x-reload" = "restart" }
+connect_on_hello = { type = "boolean", default = true, title = "Connect on startup", description = "Connect to configured MCP servers eagerly during plugin/hello.", "x-reload" = "restart" }
+max_subscriptions_per_server = { type = "integer", minimum = 1, maximum = 4096, default = 256, title = "Max subscriptions per server", description = "Maximum concurrent resource subscriptions per MCP server.", "x-reload" = "restart" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.mcp.reconnect"
+"x-category" = "plugins"
+"x-title" = "MCP Reconnect"
+"x-description" = "Exponential backoff policy for dropped MCP server connections."
+
+[config_schema."x-sections".properties]
+enabled = { type = "boolean", default = true, title = "Auto-reconnect", description = "Automatically reconnect dropped MCP server transports.", "x-reload" = "restart" }
+max_retries = { type = "integer", minimum = 0, maximum = 20, default = 5, title = "Max reconnect retries", description = "Maximum reconnect attempts before marking an MCP server offline.", "x-reload" = "restart" }
+base_delay_ms = { type = "integer", minimum = 10, maximum = 60000, default = 200, title = "Base delay (ms)", description = "Initial reconnect backoff delay in milliseconds.", "x-reload" = "restart" }
+max_delay_ms = { type = "integer", minimum = 10, maximum = 120000, default = 10000, title = "Max delay (ms)", description = "Maximum reconnect backoff delay in milliseconds.", "x-reload" = "restart" }
+jitter_pct = { type = "integer", minimum = 0, maximum = 50, default = 20, title = "Jitter (%)", description = "Random jitter percentage applied to reconnect delays.", "x-reload" = "restart" }
+
 [capabilities]
 allow = ["tools", "events.emit"]
 emit_allow = [

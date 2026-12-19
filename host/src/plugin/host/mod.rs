@@ -10,15 +10,20 @@ pub use types::{
 };
 
 use crate::plugin::exec::{
-    apply_host_config_and_groups, send_widget_action, validate_widget_action_target, PreparedPlugin,
+    apply_host_config_and_groups_with_overlay, merge_dynamic_config_schema, send_widget_action,
+    validate_widget_action_target, PreparedPlugin,
 };
-use crate::plugin::discovery::load_spec_from_path;
+use crate::plugin::discovery::{load_spec_from_path, load_spec_from_path_with_overlay};
 use crate::plugin::rpc::{ConfigReloadParams, HostContext};
-use crate::plugin::supervisor::PluginChildHandle;
-use crate::lock_or_recover;
-use crate::plugin::{
-    Capability, PluginSpec, PluginStoreBridge, WidgetActionError, WidgetActionResult,
+use crate::plugin::supervisor::{
+    dispatch_validated_emit_targets, validate_emit_msg, EmitInbox, PluginChildHandle,
 };
+use crate::{lock_or_recover, Event};
+use crate::plugin::{
+    CallbackDecl, CallbackMode, Capability, EventParams, PluginSpec, PluginStoreBridge,
+    WidgetActionError, WidgetActionResult, DEFAULT_CALLBACK_TIMEOUT_MS,
+};
+use impromptu_core::matches_event_pattern;
 use nix::errno::Errno;
 use nix::fcntl::{Flock, FlockArg};
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,6 +63,7 @@ struct HostState {
     pending_restarts: BTreeSet<String>,
     lock_guard: Option<Flock<File>>,
     lock_held_by_other: bool,
+    reconciled_once: bool,
 }
 
 #[derive(Clone)]
@@ -134,7 +140,12 @@ impl PluginHost {
             if entry.removed || !entry.enabled {
                 continue;
             }
-            let spec = load_spec_from_path(&entry.path, self.0.config.cfg_path.as_deref())?;
+            let spec = load_spec_from_path_with_overlay(
+                &entry.path,
+                self.0.config.cfg_path.as_deref(),
+                self.0.config.user_cfg_path.as_deref(),
+                entry.source == "builtin",
+            )?;
             if spec.name != entry.name {
                 return Err(format!(
                     "plugin manifest name '{}' does not match registry name '{}'",
@@ -142,7 +153,8 @@ impl PluginHost {
                 ));
             }
             if !spec.tables.is_empty()
-                && (self.0.config.cfg_path.is_none() || spec.allowed.allows(Capability::Tables))
+                && ((self.0.config.cfg_path.is_none() && self.0.config.user_cfg_path.is_none())
+                    || spec.allowed.allows(Capability::Tables))
             {
                 for t in &spec.tables {
                     if let Some(prev) = owners.insert(t.name.clone(), spec.name.clone()) {
@@ -185,6 +197,48 @@ impl PluginHost {
                     .map(|s| (p.prepared.spec.name.clone(), s))
             })
             .collect()
+    }
+
+    /// Returns all discovered and running [`PluginSpec`]s for `SettingsCatalog` rollup,
+    /// preserving manifest `[config_schema]`/`[groups.config_schema]` metadata (even for currently
+    /// disabled plugins) while folding in any dynamic `HelloReply.config_schema` properties.
+    pub fn catalog_specs(&self) -> Vec<PluginSpec> {
+        let mut by_name: BTreeMap<String, PluginSpec> = BTreeMap::new();
+        if let Ok(entries) = self.0.desired.list_desired() {
+            for entry in entries.into_iter().filter(|e| !e.removed) {
+                if let Ok(spec) = load_spec_from_path(&entry.path, None) {
+                    by_name.insert(spec.name.clone(), spec);
+                }
+            }
+        }
+        let guard = lock_or_recover(&self.0.state);
+        for active in guard.active.values() {
+            let live = &active.prepared.spec;
+            match by_name.get_mut(&live.name) {
+                None => {
+                    by_name.insert(live.name.clone(), live.clone());
+                }
+                Some(existing) => {
+                    if let Some(ref dyn_schema) = live.config_schema {
+                        merge_dynamic_config_schema(existing, dyn_schema);
+                    }
+                    for lg in &live.groups {
+                        if let Some(ref gschema) = lg.config_schema {
+                            if let Some(eg) = existing.groups.iter_mut().find(|g| g.name == lg.name)
+                            {
+                                match eg.config_schema.as_mut() {
+                                    None => eg.config_schema = Some(gschema.clone()),
+                                    Some(ms) => {
+                                        merge_dynamic_group_props(ms, gschema);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        by_name.into_values().collect()
     }
 
     /// Returns live command descriptors from running plugins (`plugin.toml` + `plugin/hello`).
@@ -360,7 +414,12 @@ impl PluginHost {
                 disabled_names.push(entry.name.clone());
                 continue;
             }
-            match load_spec_from_path(&entry.path, self.0.config.cfg_path.as_deref()) {
+            match load_spec_from_path_with_overlay(
+                &entry.path,
+                self.0.config.cfg_path.as_deref(),
+                self.0.config.user_cfg_path.as_deref(),
+                entry.source == "builtin",
+            ) {
                 Ok(spec) if spec.name != entry.name => {
                     load_errors.insert(
                         entry.name.clone(),
@@ -376,7 +435,8 @@ impl PluginHost {
                     }
                     if let Some(ref bridge) = self.0.store_bridge {
                         if !spec.tables.is_empty()
-                            && (self.0.config.cfg_path.is_none()
+                            && ((self.0.config.cfg_path.is_none()
+                                && self.0.config.user_cfg_path.is_none())
                                 || spec.allowed.allows(Capability::Tables))
                         {
                             if let Err(err) = bridge.ensure_tables(&spec.name, &spec.tables) {
@@ -393,13 +453,24 @@ impl PluginHost {
                     if spec.groups.is_empty() && spec.default_enabled == Some(false) {
                         spec.default_enabled = Some(true);
                     }
+                    let store_target = spec.host.store_target.clone().or_else(|| {
+                        self.0
+                            .config
+                            .extra_env
+                            .get("IMP_STORE_TARGET")
+                            .or_else(|| self.0.config.extra_env.get("IMP_STORE_PATH"))
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                    });
                     let host_ctx = HostContext {
                         config_path: self.0.config.cfg_path.clone(),
+                        store_target,
                         ..spec.host.clone()
                     };
-                    apply_host_config_and_groups(
+                    apply_host_config_and_groups_with_overlay(
                         std::slice::from_mut(&mut spec),
                         &host_ctx,
+                        self.0.config.user_cfg_path.as_deref(),
                         &self.0.config.plugin_configs,
                         &self.0.config.group_configs,
                     );
@@ -449,6 +520,7 @@ impl PluginHost {
                 self.maybe_start_plugin(spec, spec_hash).await;
             }
         }
+        lock_or_recover(&self.0.state).reconciled_once = true;
         Ok(())
     }
 
@@ -506,7 +578,7 @@ impl PluginHost {
             &spec,
             &widgets,
             widget_kind,
-            self.0.config.cfg_path.is_some(),
+            self.0.config.cfg_path.is_some() || self.0.config.user_cfg_path.is_some(),
         )?;
         let handle = handle.filter(|h| h.is_alive()).ok_or_else(|| {
             WidgetActionError::Upstream(format!("plugin '{plugin}' process is not running"))
@@ -536,6 +608,130 @@ impl PluginHost {
         }
         let handle = handle.ok_or_else(|| format!("plugin '{plugin}' is not running"))?;
         handle.call_raw(method, params, timeout).await
+    }
+
+    /// Fans a stateless event `kind` out to every active plugin declaring a matching callback,
+    /// with one-hop relay for capability-validated direct callback emits (e.g. discovery deltas).
+    /// Out-of-band `host/emit` notifications remain owned by each plugin's `EmitInbox` drain task.
+    pub async fn broadcast_event(
+        &self,
+        kind: &str,
+        payload: serde_json::Value,
+        cancel: Option<&CancellationToken>,
+    ) -> usize {
+        let kind = kind.trim();
+        if kind.is_empty() {
+            return 0;
+        }
+        let needs_cold_reconcile = {
+            let g = lock_or_recover(&self.0.state);
+            !g.reconciled_once && !g.lock_held_by_other
+        };
+        if needs_cold_reconcile && self.matching_event_targets(kind).is_empty() {
+            let _ = self.reconcile_once().await;
+        }
+        let (delivered, emitted) = self.fanout_event_once(kind, &payload, true, cancel).await;
+        for ev in emitted {
+            if ev.kind != kind {
+                let _ = self.fanout_event_once(&ev.kind, &ev.payload, false, cancel).await;
+            }
+        }
+        delivered
+    }
+
+    fn matching_event_targets(
+        &self,
+        kind: &str,
+    ) -> Vec<(PluginSpec, CallbackDecl, Arc<PluginChildHandle>, EmitInbox)> {
+        let g = lock_or_recover(&self.0.state);
+        g.active
+            .values()
+            .filter_map(|a| {
+                let h = a.prepared.handle.as_ref().filter(|x| x.is_alive())?.clone();
+                let cb = a
+                    .prepared
+                    .callbacks
+                    .iter()
+                    .find(|c| c.command.is_none() && c.pattern == kind)
+                    .or_else(|| {
+                        a.prepared.callbacks.iter().find(|c| {
+                            c.command.is_none() && matches_event_pattern(&c.pattern, kind)
+                        })
+                    })?
+                    .clone();
+                Some((a.prepared.spec.clone(), cb, h, a.prepared.inbox.clone()))
+            })
+            .collect()
+    }
+
+    async fn fanout_event_once(
+        &self,
+        kind: &str,
+        payload: &serde_json::Value,
+        relay_local: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> (usize, Vec<Event>) {
+        let targets = self.matching_event_targets(kind);
+        let mut emitted = Vec::new();
+        let mut delivered = 0usize;
+        for (spec, cb, handle, inbox) in targets {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                break;
+            }
+            let params = EventParams {
+                kind: kind.to_string(),
+                turn: 0,
+                payload: payload.clone(),
+                state: None,
+                state_meta: None,
+            };
+            let timeout =
+                Duration::from_millis(cb.timeout_ms.unwrap_or(DEFAULT_CALLBACK_TIMEOUT_MS).max(1));
+            let direct = match cb.mode {
+                CallbackMode::Observe => {
+                    handle.send_observe(params, cancel).await;
+                    delivered += 1;
+                    Vec::new()
+                }
+                CallbackMode::Blocking | CallbackMode::Async => {
+                    match handle.request_event(params, timeout, cancel).await {
+                        Ok(res) => {
+                            delivered += 1;
+                            res.emit
+                        }
+                        Err(_) => Vec::new(),
+                    }
+                }
+            };
+            if direct.is_empty() {
+                continue;
+            }
+            let router = inbox.emit_router();
+            for msg in direct {
+                match validate_emit_msg(&spec.allowed, &spec.emit_allow, msg) {
+                    Ok((ev, msg_targets)) => {
+                        if let Err(err) = dispatch_validated_emit_targets(
+                            ev,
+                            &msg_targets,
+                            router.as_ref(),
+                            |local| {
+                                if relay_local {
+                                    emitted.push(local);
+                                }
+                            },
+                        )
+                        .await
+                        {
+                            eprintln!("[plugin:{}] broadcast emit ignored: {err}", spec.name);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("[plugin:{}] broadcast emit rejected: {err}", spec.name);
+                    }
+                }
+            }
+        }
+        (delivered, emitted)
     }
 
     async fn call_if_running<T>(
@@ -600,6 +796,12 @@ impl PluginHost {
         let host = Arc::clone(self);
         let host_stat = Arc::clone(self);
         let cfg_p = crate::config::resolve_config_path(self.0.config.cfg_path.as_deref());
+        let user_cfg_p = self
+            .0
+            .config
+            .user_cfg_path
+            .clone()
+            .filter(|u| cfg_p.as_ref() != Some(u));
         let seq = Arc::new(AtomicU64::new(0));
         let seq_load = Arc::clone(&seq);
         let host_ev = Arc::clone(self);
@@ -609,6 +811,9 @@ impl PluginHost {
                 let mut paths = Vec::new();
                 if let Some(ref p) = cfg_p {
                     paths.push(p.clone());
+                }
+                if let Some(ref u) = user_cfg_p {
+                    paths.push(u.clone());
                 }
                 if let Ok(entries) = host_stat.0.desired.list_desired() {
                     for e in entries {
@@ -680,4 +885,8 @@ impl PluginHost {
         g.lock_guard.take();
         g.lock_held_by_other = false;
     }
+}
+
+fn merge_dynamic_group_props(manifest: &mut serde_json::Value, dynamic: &serde_json::Value) {
+    crate::plugin::exec::merge_json_schema_properties(manifest, dynamic);
 }

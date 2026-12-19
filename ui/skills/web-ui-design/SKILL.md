@@ -5,7 +5,7 @@ description: >-
   accessibility/keyboard/focus, forms, Intl formatting, URL state, and terse
   file:line audits (Anthropic frontend-design + Vercel web-design-guidelines).
   Use when starting a UI brief, planning visual direction/copy, or auditing
-  HTML/a11y/forms/state/performance. Don't use for Impromptu .tmux/widget
+  HTML/a11y/forms/state/performance. Don't use for Impromptu .layout.json/widget
   plumbing (create-layout), reusable widget archetypes (ui-widgets), stateful
   interaction mechanics (ui-interactions), static CSS typography/colors/surfaces
   (ui-craft), or motion/transitions (ui-animations).
@@ -30,8 +30,8 @@ Design**'s pre-code intent & native-first discipline.
     direction, UI copy, semantic HTML, ARIA/keyboard/focus, forms, URL state,
     `Intl.*`, virtualization, media CLS, and `file:line` compliance audits.
 -   **Don't use `web-ui-design` for**:
-    -   Impromptu `.tmux` windows, splits, `W[kind]` / `[[widgets]]` wiring,
-        `pane.select`, or `Store` window APIs -> load **`create-layout`**
+    -   Impromptu `.layout.json` layouts, splits, Workbench panes / `[[widgets]]`
+        wiring, selection sync, or `ViewSpec` APIs -> load **`create-layout`**
         (`ui/skills/create-layout/SKILL.md`).
     -   Reusable widget archetypes (reconciled tables, multi-segment SVG charts,
         `<select>`/trees, split detail panes) -> load **`ui-widgets`**
@@ -152,10 +152,10 @@ src/Button.tsx:55 - missing :focus-visible replacement for outline: none
 ## Library-First Component Composition
 
 Before authoring new feature HTML or CSS, compose `@imp/components` primitives
-(`createFeed`, `createComposer`, `createTable`, `createList`, `createItemRow`,
-`createBoard`, `createFilterBar`, `createField`, `createPopup`, `createButton`,
-`createStateCard`) and `ui/components/construction.ts` so ARIA roles, focus
-management, and light/dark tokens remain uniform across every surface.
+(`ui/components/`: `<imp-feed>`, `<imp-composer>`, `<imp-table>`, `<imp-list>`,
+`<imp-row>`, `<imp-omnibox>`, `<imp-field>`, `<imp-dialog>`, `<imp-button>`,
+`<imp-state-card>`, `<imp-confirm-gate>`) so ARIA roles, focus management,
+and light/dark tokens remain uniform across every surface.
 
 ## Upstream Attribution & Licenses
 

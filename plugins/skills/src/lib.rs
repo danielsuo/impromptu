@@ -17,7 +17,6 @@ mod store_migration;
 mod store_paths;
 pub mod sync;
 pub mod watch;
-pub mod widget;
 
 pub use contract::{
     config_schema, find_skills_bin, methods, skills_host_methods, skills_plugin_methods,

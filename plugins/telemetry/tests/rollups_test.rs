@@ -887,3 +887,539 @@ fn rollups_respect_endpoint_filter_for_active_agents_recent_24h_and_by_source() 
     assert_eq!(filtered_b.mine_usage_summary["recent_agents_24h"], json!(["agent-b", "old-b"]));
     assert_eq!(filtered_b.mine_usage_summary["by_source"]["client_b"]["requests"], json!(20));
 }
+
+#[test]
+fn quota_bucket_meta_round_trips_through_store_and_telemetry_rollups() {
+    use impromptu_models::{
+        ensure_quota_tables, list_quota_buckets, upsert_quota_bucket, GuardrailDim,
+        GuardrailHealth, GuardrailSeriesPoint, QuotaBucket, QuotaBucketMeta, QuotaGuardrail,
+        QuotaGuardrailDims, QuotaPoolKind, QuotaRegime, QuotaSourceLink, SlotWindowKey,
+        SlotWindowSummary, COARSE_QUOTA_STALE_AFTER_MS, DEFAULT_QUOTA_STALE_AFTER_MS,
+    };
+    use impromptu_store::open_store_path;
+    use impromptu_telemetry::{project_quota_bucket_rollups, Telemetry};
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store_path(tmp.path().join("store.db")).unwrap();
+    let caller = store.default_caller().clone();
+    ensure_quota_tables(&store).unwrap();
+    let now_ms: i64 = 1_800_000_000_000;
+
+    // 1. Metered windowed pool with verified 0 429s (`errors429Tracked: true`).
+    let mut metered = QuotaBucket {
+        bucket_key: "alpha:user:pro".into(),
+        provider: "alpha".into(),
+        surface: "alpha:prod".into(),
+        bucket_id: "pro".into(),
+        display_name: "Alpha Pro".into(),
+        sharing_scope: "shared_user".into(),
+        capacity: Some(1_000.0),
+        capacity_unit: Some("units".into()),
+        window: Some("20h".into()),
+        remaining_fraction: Some(0.62),
+        remaining_units_est: Some(620.0),
+        reset_time_ms: Some(now_ms + 3_600_000),
+        updated_ms: now_ms - 60_000,
+        ..Default::default()
+    };
+    metered
+        .set_typed_meta(&QuotaBucketMeta {
+            regime: Some(QuotaRegime::WindowedPool),
+            pool_kind: Some(QuotaPoolKind::Model),
+            stale_after_ms: Some(DEFAULT_QUOTA_STALE_AFTER_MS),
+            user_quota_429_count_1h: Some(0),
+            user_quota_429_pct_1h: Some(0.0),
+            errors_429_tracked: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    upsert_quota_bucket(&store, &caller, metered).unwrap();
+
+    // 2. Shared-slot guardrail pool (`poolKind: "slot"`, active `guardrail`, `errors429Tracked: true`).
+    let mut windows = BTreeMap::new();
+    windows.insert(
+        SlotWindowKey::W1h,
+        SlotWindowSummary {
+            mine_requests: 120.0,
+            pool_requests: 600.0,
+            mine_errors_429: Some(6.0),
+            pool_errors_429: Some(12.0),
+            mine_tokens_in: 480_000.0,
+            pool_tokens_in: 2_000_000.0,
+            mine_tokens_out: 48_000.0,
+            pool_tokens_out: 240_000.0,
+            cache_hit_pct: Some(82.5),
+            ..Default::default()
+        },
+    );
+    let mut slot_bucket = QuotaBucket {
+        bucket_key: "slot:shared-1".into(),
+        provider: "alpha".into(),
+        surface: "alpha:prod".into(),
+        bucket_id: "shared-1".into(),
+        display_name: "Shared Slot 1".into(),
+        sharing_scope: "shared_pool".into(),
+        updated_ms: now_ms - 120_000,
+        ..Default::default()
+    };
+    slot_bucket
+        .set_typed_meta(&QuotaBucketMeta {
+            regime: Some(QuotaRegime::SharedGuardrail),
+            pool_kind: Some(QuotaPoolKind::Slot),
+            stale_after_ms: Some(DEFAULT_QUOTA_STALE_AFTER_MS),
+            user_quota_429_count_1h: Some(6),
+            user_quota_429_pct_1h: Some(5.0),
+            capacity_429_pct_1h: Some(2.0),
+            errors_429_tracked: Some(true),
+            guardrail: Some(QuotaGuardrail {
+                slot_id: "shared-1".into(),
+                updated_ms: now_ms - 120_000,
+                require_overload: true,
+                endpoint_overloaded: true,
+                volume_floor_met: true,
+                would_trigger: true,
+                clamp_hours: Some(2.0),
+                dims: QuotaGuardrailDims {
+                    qps: GuardrailDim::compute(3.0, 10.0, 1.0, 0.25).unwrap(),
+                    input_tps: GuardrailDim::compute(20_000.0, 100_000.0, 5_000.0, 0.25).unwrap(),
+                    output_tps: GuardrailDim::compute(2_000.0, 12_000.0, 1_000.0, 0.25).unwrap(),
+                },
+                series_24h: vec![GuardrailSeriesPoint {
+                    ts_ms: now_ms - 300_000,
+                    mine_qps: 3.0,
+                    pool_qps: 10.0,
+                    ..Default::default()
+                }],
+                windows,
+                health: Some(GuardrailHealth {
+                    cache_hit_pct: Some(82.5),
+                    ttft_p50_ms: Some(410.0),
+                    decode_util_pct: Some(71.0),
+                }),
+                source_links: vec![QuotaSourceLink {
+                    label: "Pool Metrics".into(),
+                    url: "https://metrics.example.invalid/shared-1".into(),
+                }],
+                sample_ts_ms: Some(now_ms - 120_000),
+            }),
+            metrics_5m: vec![
+                impromptu_models::QuotaMetric5m {
+                    id: "input_tps".into(),
+                    label: "Input tok/s".into(),
+                    usage: Some(20_000.0),
+                    level: Some(25_000.0),
+                    unit: Some("tok/s".into()),
+                    share_limit: Some(0.25),
+                    share_usage: Some(0.20),
+                    pool: Some(100_000.0),
+                    min_floor: Some(5_000.0),
+                    ts_ms: Some(now_ms - 120_000),
+                },
+                impromptu_models::QuotaMetric5m {
+                    id: "uncached_input_tps".into(),
+                    label: "Uncached input tok/s".into(),
+                    usage: None,
+                    level: Some(20_000.0),
+                    unit: Some("tok/s".into()),
+                    share_limit: Some(0.25),
+                    share_usage: None,
+                    pool: Some(80_000.0),
+                    min_floor: Some(5_000.0),
+                    ts_ms: Some(now_ms - 120_000),
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+    upsert_quota_bucket(&store, &caller, slot_bucket).unwrap();
+
+    // 3. Unmetered (`no_limit = true`) and 4. Unknown-limit with `errors429Tracked: false` + 45m coarse SLA (stale).
+    let mut unmetered = QuotaBucket {
+        bucket_key: "alpha:user:free-tier".into(),
+        provider: "alpha".into(),
+        bucket_id: "free-tier".into(),
+        no_limit: true,
+        window: Some("NO_LIMIT".into()),
+        remaining_fraction: Some(0.0),
+        updated_ms: now_ms - 30_000,
+        ..Default::default()
+    };
+    unmetered
+        .set_typed_meta(&QuotaBucketMeta {
+            pool_kind: Some(QuotaPoolKind::Model),
+            errors_429_tracked: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    upsert_quota_bucket(&store, &caller, unmetered).unwrap();
+
+    let mut unknown_untracked = QuotaBucket {
+        bucket_key: "cli:opaque".into(),
+        provider: "cli".into(),
+        bucket_id: "opaque".into(),
+        updated_ms: now_ms - (COARSE_QUOTA_STALE_AFTER_MS + 60_000),
+        ..Default::default()
+    };
+    unknown_untracked
+        .set_typed_meta(&QuotaBucketMeta {
+            stale_after_ms: Some(COARSE_QUOTA_STALE_AFTER_MS),
+            user_quota_429_count_1h: Some(0),
+            user_quota_429_pct_1h: Some(0.0),
+            errors_429_tracked: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    upsert_quota_bucket(&store, &caller, unknown_untracked).unwrap();
+
+    // 5. Post-reset expired `0%` bucket does not report active `0.0` effective remaining.
+    let mut expired = QuotaBucket {
+        bucket_key: "beta:daily".into(),
+        provider: "beta".into(),
+        bucket_id: "daily".into(),
+        window: Some("24h".into()),
+        remaining_fraction: Some(0.0),
+        reset_time_ms: Some(now_ms - 5_000),
+        updated_ms: now_ms - 1_200_000,
+        ..Default::default()
+    };
+    expired
+        .set_typed_meta(&QuotaBucketMeta {
+            circuit_open_until_ms: Some(now_ms + 30_000),
+            errors_429_tracked: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    upsert_quota_bucket(&store, &caller, expired).unwrap();
+
+    let stored_json: Vec<serde_json::Value> = list_quota_buckets(&store)
+        .unwrap()
+        .into_iter()
+        .map(|b| serde_json::to_value(b).unwrap())
+        .collect();
+    let store_summary = json!({ "now_ms": now_ms });
+    let bundle = build_slot_and_endpoint_rollups_with_buckets(&[], &store_summary, &stored_json, None);
+    let by_key: BTreeMap<&str, &serde_json::Value> = bundle
+        .quota_bucket_rollups
+        .iter()
+        .map(|b| (b["bucket_key"].as_str().unwrap(), b))
+        .collect();
+
+    assert_eq!(by_key["alpha:user:pro"]["regime"], "windowed_pool");
+    assert_eq!(by_key["alpha:user:pro"]["poolKind"], "model");
+    assert_eq!(by_key["alpha:user:pro"]["staleAfterMs"], DEFAULT_QUOTA_STALE_AFTER_MS);
+    assert_eq!(by_key["alpha:user:pro"]["isStale"], false);
+    assert_eq!(by_key["alpha:user:pro"]["remaining_fraction"], 0.62);
+    assert_eq!(by_key["alpha:user:pro"]["errors429Tracked"], true);
+    assert_eq!(by_key["alpha:user:pro"]["userQuota429Count1h"], 0);
+    assert_eq!(by_key["alpha:user:pro"]["userQuota429Pct1h"], 0.0);
+
+    assert_eq!(by_key["slot:shared-1"]["regime"], "shared_guardrail");
+    assert_eq!(by_key["slot:shared-1"]["poolKind"], "slot");
+    assert_eq!(by_key["slot:shared-1"]["guardrail"]["wouldTrigger"], true);
+    assert_eq!(by_key["slot:shared-1"]["guardrail"]["dims"]["qps"]["proximity"], 1.2);
+    assert_eq!(by_key["slot:shared-1"]["userQuota429Count1h"], 6);
+    assert_eq!(bundle.slot_rollups.len(), 1);
+    assert_eq!(bundle.slot_rollups[0]["slot_id"], "shared-1");
+    assert_eq!(bundle.slot_rollups[0]["poolKind"], "slot");
+    assert_eq!(bundle.slot_rollups[0]["staleAfterMs"], DEFAULT_QUOTA_STALE_AFTER_MS);
+    assert_eq!(bundle.slot_rollups[0]["errors429Tracked"], true);
+    assert_eq!(bundle.slot_rollups[0]["guardrail"]["wouldTrigger"], true);
+    assert_eq!(bundle.slot_rollups[0]["source_links"].as_array().unwrap().len(), 1);
+
+    assert_eq!(by_key["alpha:user:free-tier"]["regime"], "unmetered");
+    assert_eq!(by_key["alpha:user:free-tier"]["no_limit"], true);
+    assert!(by_key["alpha:user:free-tier"]["remaining_fraction"].is_null());
+    assert!(by_key["alpha:user:free-tier"]["effective_remaining_fraction"].is_null());
+
+    assert_eq!(by_key["cli:opaque"]["regime"], "unknown");
+    assert_eq!(by_key["cli:opaque"]["staleAfterMs"], COARSE_QUOTA_STALE_AFTER_MS);
+    assert_eq!(by_key["cli:opaque"]["isStale"], true);
+    assert!(by_key["cli:opaque"]["remaining_fraction"].is_null());
+    assert_eq!(by_key["cli:opaque"]["errors429Tracked"], false);
+    assert!(by_key["cli:opaque"]["userQuota429Count1h"].is_null());
+    assert!(by_key["cli:opaque"]["userQuota429Pct1h"].is_null());
+
+    assert_eq!(by_key["beta:daily"]["windowExpired"], true);
+    assert_eq!(by_key["beta:daily"]["isStale"], true);
+    assert!(by_key["beta:daily"]["effective_remaining_fraction"].is_null());
+    assert_eq!(by_key["beta:daily"]["meta"]["circuitOpenUntilMs"], now_ms + 30_000);
+
+    // `metrics5m` survives rollup normalization verbatim (both top-level and under `meta`),
+    // including `usage: null` rows that prevent unavailable sources from collapsing to fake 0%.
+    let m5_top = by_key["slot:shared-1"]["metrics5m"].as_array().expect("top-level metrics5m");
+    let m5_meta = by_key["slot:shared-1"]["meta"]["metrics5m"].as_array().expect("meta.metrics5m");
+    assert_eq!(m5_top, m5_meta);
+    assert_eq!(m5_top.len(), 2);
+    assert_eq!(m5_top[0]["id"], "input_tps");
+    assert_eq!(m5_top[0]["usage"], 20_000.0);
+    assert_eq!(m5_top[0]["level"], 25_000.0);
+    assert_eq!(m5_top[1]["id"], "uncached_input_tps");
+    assert!(m5_top[1]["usage"].is_null());
+    assert!(m5_top[1]["shareUsage"].is_null());
+    assert!(by_key["cli:opaque"]["metrics5m"].is_null());
+    assert!(by_key["cli:opaque"]["meta"].get("metrics5m").is_none());
+
+    // Malformed raw JSON ratios (negative discarded, >1.0 clamped) and non-positive staleAfterMs fallback.
+    let sanitized = project_quota_bucket_rollups(
+        &[
+            json!({
+                "bucket_key": "raw:neg",
+                "remaining_fraction": -0.25,
+                "updated_ms": now_ms - 100,
+                "meta": { "staleAfterMs": -5, "userQuota429Pct1h": 145.0, "errors429Tracked": true }
+            }),
+            json!({
+                "bucket_key": "raw:over",
+                "remaining_fraction": 1.35,
+                "updated_ms": now_ms - 100,
+                "meta": { "rpmLimit": 60.0, "utilizationPct15m": 120.0 }
+            }),
+        ],
+        &json!({}),
+        now_ms,
+    );
+    assert!(sanitized[0]["remaining_fraction"].is_null());
+    assert_eq!(sanitized[0]["regime"], "unknown");
+    assert_eq!(sanitized[0]["staleAfterMs"], DEFAULT_QUOTA_STALE_AFTER_MS);
+    assert_eq!(sanitized[0]["userQuota429Pct1h"], 100.0);
+    assert_eq!(sanitized[1]["remaining_fraction"], 1.0);
+    assert_eq!(sanitized[1]["meta"]["utilizationPct15m"], 100.0);
+
+    // Normalized `trace.quota_cooldown` event emitted when `errors429Tracked == true` round-trips cleanly.
+    let log_path = tmp.path().join("telemetry.jsonl");
+    let mut tel = Telemetry::open(&log_path).unwrap();
+    tel.record_event(
+        "trace.quota_cooldown",
+        1,
+        &json!({
+            "model": "alpha/shared-1",
+            "provider": "alpha",
+            "bucket_key": "slot:shared-1",
+            "regime": "shared_guardrail",
+            "pool_kind": "slot",
+            "status": 429,
+            "error_kind": "shared_guardrail",
+            "cooldown_ms": 30_000,
+            "errors_429_tracked": true,
+            "errors_429": 1,
+            "slot_id": "shared-1",
+            "guardrail_triggered": true,
+            "pre_dispatch": true,
+        }),
+    );
+    tel.flush();
+    let logged: serde_json::Value =
+        serde_json::from_str(std::fs::read_to_string(&log_path).unwrap().trim()).unwrap();
+    assert_eq!(logged["kind"], "trace.quota_cooldown");
+    assert_eq!(logged["bucket_key"], "slot:shared-1");
+    assert_eq!(logged["pool_kind"], "slot");
+    assert_eq!(logged["errors_429_tracked"], true);
+    assert_eq!(logged["errors_429"], 1);
+    assert_eq!(logged["guardrail_triggered"], true);
+}
+
+#[test]
+fn bucket_rollups_consume_real_summarize_store_usage_1h_slice_without_fake_zeros() {
+    use impromptu_store::open_store_path;
+    use impromptu_telemetry::views::{
+        summarize_store_usage, StoreUsageQuery, DEFAULT_USAGE_WINDOW_MS,
+    };
+    use impromptu_telemetry::{
+        append_usage_batch, ensure_usage_tables, project_quota_bucket_rollups, UsageRecord,
+    };
+    use std::collections::BTreeMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_store_path(tmp.path().join("store.db")).unwrap();
+    let caller = store.default_caller().clone();
+    ensure_usage_tables(&store).unwrap();
+    let now_ms: i64 = 1_800_000_000_000;
+
+    let mut rows = Vec::new();
+    // `alpha:hit`: 4 requests in last 1h (1 of them HTTP 429 -> 25.0%) + 3 older 429s 3h ago
+    // (must NOT leak from the 24h `per_bucket` into `userQuota429{Count,Pct}1h`).
+    for (idx, (age_ms, e429)) in [
+        (5 * 60_000, 1),
+        (10 * 60_000, 0),
+        (20 * 60_000, 0),
+        (30 * 60_000, 0),
+        (3 * 3_600_000, 1),
+        (3 * 3_600_000 + 1_000, 1),
+        (3 * 3_600_000 + 2_000, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rows.push(UsageRecord {
+            id: format!("hit-{idx}"),
+            ts_ms: now_ms - age_ms,
+            agent_id: "worker1".into(),
+            provider: "alpha".into(),
+            bucket_key: "alpha:hit".into(),
+            model: "alpha/pro".into(),
+            requests: 1,
+            tokens_in: 100,
+            tokens_out: 20,
+            errors_429: e429,
+            ..Default::default()
+        });
+    }
+    // `alpha:quiet_1h`: had a 429 4h ago, 0 requests/429s in last 1h -> verified `0` / `0.0%`.
+    rows.push(UsageRecord {
+        id: "quiet-0".into(),
+        ts_ms: now_ms - 4 * 3_600_000,
+        agent_id: "worker1".into(),
+        provider: "alpha".into(),
+        bucket_key: "alpha:quiet_1h".into(),
+        model: "alpha/flash".into(),
+        requests: 1,
+        errors_429: 1,
+        ..Default::default()
+    });
+    // `alpha:unflagged`: `errors429Tracked` omitted (`None`) with spurious meta count + 1h 429 ->
+    // stays `(null, null)` (only `errors429Tracked == true` surfaces verified 429 metrics).
+    rows.push(UsageRecord {
+        id: "unflagged-0".into(),
+        ts_ms: now_ms - 60_000,
+        agent_id: "worker1".into(),
+        provider: "alpha".into(),
+        bucket_key: "alpha:unflagged".into(),
+        model: "alpha/raw".into(),
+        requests: 1,
+        errors_429: 1,
+        ..Default::default()
+    });
+    rows.push(UsageRecord {
+        id: "hit-explicit-0".into(),
+        ts_ms: now_ms - 60_000,
+        agent_id: "worker1".into(),
+        provider: "alpha".into(),
+        bucket_key: "alpha:hit_explicit_cnt".into(),
+        model: "alpha/pro".into(),
+        requests: 10,
+        errors_429: 1,
+        ..Default::default()
+    });
+    append_usage_batch(&store, &caller, &rows).unwrap();
+
+    let buckets = vec![
+        json!({
+            "bucket_key": "alpha:hit",
+            "provider": "alpha",
+            "remaining_fraction": 0.6,
+            "updated_ms": now_ms,
+            "meta": { "errors429Tracked": true },
+        }),
+        json!({
+            "bucket_key": "alpha:quiet_1h",
+            "provider": "alpha",
+            "remaining_fraction": 0.9,
+            "updated_ms": now_ms,
+            "meta": { "errors429Tracked": true },
+        }),
+        json!({
+            "bucket_key": "alpha:no_usage",
+            "provider": "alpha",
+            "remaining_fraction": 0.8,
+            "updated_ms": now_ms,
+            "meta": { "errors429Tracked": true },
+        }),
+        json!({
+            "bucket_key": "alpha:explicit_cnt_only",
+            "provider": "alpha",
+            "remaining_fraction": 0.5,
+            "updated_ms": now_ms,
+            "meta": { "errors429Tracked": true, "userQuota429Count1h": 5 },
+        }),
+        json!({
+            "bucket_key": "alpha:unflagged",
+            "provider": "alpha",
+            "remaining_fraction": 0.7,
+            "updated_ms": now_ms,
+            "meta": { "userQuota429Count1h": 2, "userQuota429Pct1h": 10.0 },
+        }),
+        // Post-reset sample (`updated_ms > reset_time_ms`) is NOT marked `windowExpired`, and
+        // short-rate metadata wins over `capacity` in `infer_regime` (matching `quota.rs`).
+        json!({
+            "bucket_key": "alpha:rpm",
+            "provider": "alpha",
+            "capacity": 120.0,
+            "capacity_unit": "qpm",
+            "window": "60s",
+            "remaining_fraction": 0.5,
+            "reset_time_ms": now_ms - 5_000,
+            "updated_ms": now_ms - 1_000,
+            "meta": { "errors429Tracked": true, "userQuota429Count1h": 0 },
+        }),
+        json!({
+            "bucket_key": "alpha:hit_explicit_cnt",
+            "provider": "alpha",
+            "surface": "api",
+            "window": "5h",
+            "remaining_fraction": 0.5,
+            "updated_ms": now_ms - 5_000,
+            "meta": { "errors429Tracked": true, "userQuota429Count1h": 5 },
+        }),
+    ];
+
+    let agent_models = std::collections::HashMap::new();
+    let model_lookup = impromptu_telemetry::query::ModelMetaLookup::default();
+    let make_q = |since_ms: i64| StoreUsageQuery {
+        store: &store,
+        since_ms,
+        until_ms: None,
+        now_ms,
+        is_all: false,
+        fixed_step_ms: None,
+        endpoint_filter: None,
+        bucket_filter: None,
+        agent_filter: None,
+        model_filter: None,
+        slot_filter: None,
+        query_filter: None,
+        group_by: None,
+        group_focus: None,
+        rank_by: None,
+        fallback_earliest_ms: None,
+        agent_models: &agent_models,
+        model_lookup: &model_lookup,
+        include_series: false,
+    };
+    let report_24h = summarize_store_usage(make_q(now_ms - DEFAULT_USAGE_WINDOW_MS)).unwrap();
+    assert_eq!(report_24h.summary["covers_1h"], true);
+
+    let projected = project_quota_bucket_rollups(&buckets, &report_24h.summary, now_ms);
+    let by_key: BTreeMap<String, Value> =
+        projected.into_iter().map(|v| (v["bucket_key"].as_str().unwrap().to_string(), v)).collect();
+
+    assert_eq!(by_key["alpha:hit"]["userQuota429Count1h"], 1);
+    assert_eq!(by_key["alpha:hit"]["userQuota429Pct1h"], 25.0);
+    assert_eq!(by_key["alpha:quiet_1h"]["userQuota429Count1h"], 0);
+    assert_eq!(by_key["alpha:quiet_1h"]["userQuota429Pct1h"], 0.0);
+    assert!(by_key["alpha:no_usage"]["userQuota429Count1h"].is_null());
+    assert!(by_key["alpha:no_usage"]["userQuota429Pct1h"].is_null());
+    assert_eq!(by_key["alpha:explicit_cnt_only"]["userQuota429Count1h"], 5);
+    assert!(
+        by_key["alpha:explicit_cnt_only"]["userQuota429Pct1h"].is_null(),
+        "explicit_cnt > 0 without pct must not fabricate 0.0%"
+    );
+    assert!(by_key["alpha:unflagged"]["userQuota429Count1h"].is_null());
+    assert!(by_key["alpha:unflagged"]["userQuota429Pct1h"].is_null());
+    assert_eq!(by_key["alpha:rpm"]["regime"], "rate_ceiling");
+    assert_eq!(by_key["alpha:rpm"]["windowExpired"], false);
+    assert_eq!(by_key["alpha:rpm"]["userQuota429Count1h"], 0);
+    assert_eq!(by_key["alpha:rpm"]["userQuota429Pct1h"], 0.0);
+    assert_eq!(by_key["alpha:hit_explicit_cnt"]["userQuota429Count1h"], 5);
+    assert!(
+        by_key["alpha:hit_explicit_cnt"]["userQuota429Pct1h"].is_null(),
+        "explicit_cnt must not mix with store_w1h denominator to derive pct"
+    );
+
+    // Sub-1h query window (`15m`, `covers_1h == false`) must NOT claim a full 1h 429 count.
+    let report_15m = summarize_store_usage(make_q(now_ms - 15 * 60_000)).unwrap();
+    assert_eq!(report_15m.summary["covers_1h"], false);
+    let proj_15m = project_quota_bucket_rollups(&buckets[..1], &report_15m.summary, now_ms);
+    assert!(proj_15m[0]["userQuota429Count1h"].is_null());
+    assert!(proj_15m[0]["userQuota429Pct1h"].is_null());
+}

@@ -10,7 +10,7 @@ description: >-
   feedback, popovers, drawers, or gestures. Don't use for stateful interaction
   mechanics (ui-interactions), widget-type patterns (ui-widgets), static visual
   craft (ui-craft), overall direction/a11y/forms (web-ui-design), or Impromptu
-  .tmux/widget wiring (create-layout).
+  .layout.json/widget wiring (create-layout).
 license: Apache-2.0 AND MIT
 tags:
   - ui-animations
@@ -44,8 +44,8 @@ Dynamic motion, micro-interaction, and performance craft synthesized from
         icons -> **`ui-craft`**.
     -   Overall aesthetic direction, UI copy, semantic HTML, a11y, forms,
         `Intl.*`, or `file:line` compliance audits -> **`web-ui-design`**.
-    -   Impromptu `.tmux` layouts, `W[kind]`, `[[widgets]]`, or `Store` windows
-        -> **`create-layout`**.
+    -   Impromptu `.layout.json` layouts, Workbench panes, `[[widgets]]`, or
+        `Store` views -> **`create-layout`**.
 
 Motion must clarify **spatial continuity**, **state change**, **action
 feedback**, or **one authored focal moment**. Never animate merely because an
@@ -159,10 +159,9 @@ Trigger Frequency     | Examples                                                
     OS back edges, yield to inner horizontal scrollers, and apply exponential
     rubber-band damping past natural edges
     (`IMP_COMPONENTS.motion.attachSwipePager`).
--   **Shared motion library primitives (`ui/components/motion.ts`)**: Never
+-   **Shared motion library primitives (`ui/core/motion.ts`, `ui/core/gesture.ts`)**: Never
     hand-roll duplicate tab indicators, icon spin keyframes, swipe pagers, or
-    drop-settle transforms per widget. Compose from
-    `window.IMP_COMPONENTS.motion`:
+    drop-settle transforms per widget. Compose `@imp/core` motion & gesture primitives:
     - `attachSwipePager`: 1:1 finger-tracking horizontal pager (`translate3d`),
       OS edge guard (`<= 20px`), inner horizontal-scroller yield, rubber-band
       edges, live `onProgress` hook, and velocity-aware spring settle.
@@ -209,11 +208,9 @@ Trigger Frequency     | Examples                                                
     (2–5× duration) and frame-by-frame in DevTools Animations across normal and
     `prefers-reduced-motion` states; report findings in a single
     `Location | Before | After | Why` Markdown table.
--   **Canonical `@imp/motion` & `construction.ts` reuse**: Use `IMP_MOTION`
-    (`animateEnter`, `animateDismiss`, `animateFlip`, `animateHeight`) and
-    `ui/components/construction.ts` (`reconcileConstructionTree`,
-    `animateConstructionStage`, `animateConstructionFlip`) instead of custom
-    keyframe timers or scroll-resetting `innerHTML = ''` swaps.
+-   **Canonical `@imp/core` motion reuse**: Use `ui/core/motion.ts`
+    (`animateEnter`, `animateDismiss`, `animateFlip`, `animateHeight`) instead
+    of custom keyframe timers or scroll-resetting `innerHTML = ''` swaps.
 
 ## Upstream Attribution & Licenses
 

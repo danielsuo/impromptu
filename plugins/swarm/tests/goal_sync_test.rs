@@ -67,10 +67,8 @@ fn write_oop_plugin_dir(root: &Path) -> PathBuf {
     let bin = swarm_bin();
     let plug_dir = root.join("swarm");
     std::fs::create_dir_all(&plug_dir).unwrap();
-    let rewritten = raw_plugin_toml().replace(
-        "cmd = [\"impromptu-swarm\"]",
-        &format!("cmd = [\"{}\"]", bin.display()),
-    );
+    let rewritten = raw_plugin_toml()
+        .replace("cmd = [\"impromptu-swarm\"]", &format!("cmd = [\"{}\"]", bin.display()));
     assert!(rewritten.contains(&bin.display().to_string()));
     std::fs::write(plug_dir.join("plugin.toml"), rewritten).unwrap();
     plug_dir
@@ -177,7 +175,12 @@ fn wake_events_since(st: &Store, since: u64) -> Vec<StoreEvent> {
         .collect()
 }
 
-async fn invoke_tool(st: &Store, caller: &Caller, name: &str, args: Value) -> Result<Value, String> {
+async fn invoke_tool(
+    st: &Store,
+    caller: &Caller,
+    name: &str,
+    args: Value,
+) -> Result<Value, String> {
     let mut ctx = Context::new();
     register_swarm_domain_tools(&mut ctx, &StoreRouter::new(st.clone(), caller.clone()));
     let func = ctx
@@ -238,18 +241,19 @@ async fn goal_upsert_graph_model_cas_steps_and_store_event_timeline() {
     assert_eq!(g1.goal.id, "goal-1");
     assert_eq!(g1.status, GoalStatus::Active);
     assert_eq!(g1.owner.as_deref(), Some("agent:pm"));
-    assert_eq!(g1.channel.as_deref(), Some("impromptu"));
+    assert_eq!(g1.channel.as_deref(), Some("main"));
     assert_eq!(g1.steps, vec!["t-1"]);
     assert!(g1.goal.has_tag("goal"));
     assert!(g1.goal.has_tag("status:active"));
-    assert!(g1.goal.has_tag("channel:impromptu"));
+    assert!(g1.goal.has_tag("channel:main"));
     assert!(g1.goal.has_tag("swarm"));
     assert!(!g1.goal.has_tag("status:shipped"));
     assert!(!g1.goal.has_tag("channel:other"));
     assert!(!g1.goal.has_tag("wl:model:spoof"));
 
     // Verify exact `task --step_of--> node:<goal>` edge shape.
-    let edges = st.edge_list_kind(Some("t-1"), Some("node:goal-1"), Some(EDGE_KIND_STEP_OF)).unwrap();
+    let edges =
+        st.edge_list_kind(Some("t-1"), Some("node:goal-1"), Some(EDGE_KIND_STEP_OF)).unwrap();
     assert_eq!(edges.len(), 1);
 
     // Second auto-allocated goal gets `goal-2`.
@@ -304,9 +308,10 @@ async fn goal_upsert_graph_model_cas_steps_and_store_event_timeline() {
     .unwrap();
     assert_eq!(upd.steps, vec!["t-1", "t-2"]);
     assert!(upd.owner.is_none());
-    assert!(upd.channel.is_none());
+    assert_eq!(upd.channel.as_deref(), Some("main"));
     assert!(upd.goal.body.get("summary").is_none());
     assert!(!upd.goal.has_tag("channel:impromptu"));
+    assert!(upd.goal.has_tag("channel:main"));
 
     // Unrelated edge targeting `node:goal-1` must NOT pollute the `step_of` timeline.
     st.edge_put_kind(&lead, "note-1", &Handle::Node("goal-1".into()), EDGE_KIND_RELATES_TO)
@@ -364,9 +369,8 @@ async fn goal_upsert_graph_model_cas_steps_and_store_event_timeline() {
 
     // Zero new Store tables.
     for tbl in ["goals", "goal_steps", "goal_history", "goal_sync"] {
-        let err = st
-            .read(StoreRead::TableGet { table: tbl.into(), pk: "goal-1".into() })
-            .unwrap_err();
+        let err =
+            st.read(StoreRead::TableGet { table: tbl.into(), pk: "goal-1".into() }).unwrap_err();
         assert!(err.contains("not registered"), "unexpected table '{tbl}': {err}");
     }
 
@@ -409,7 +413,18 @@ async fn goal_upsert_graph_model_cas_steps_and_store_event_timeline() {
         ),
         Err(CommitError::Validation(_))
     ));
-    for bad_id in ["new", "none", "NEW", "None", "agent:x", "human:x", "state:x", "channel:x", "tool:x", "g&x=1"] {
+    for bad_id in [
+        "new",
+        "none",
+        "NEW",
+        "None",
+        "agent:x",
+        "human:x",
+        "state:x",
+        "channel:x",
+        "tool:x",
+        "g&x=1",
+    ] {
         assert!(
             matches!(
                 goal_upsert(
@@ -466,7 +481,11 @@ async fn goal_upsert_graph_model_cas_steps_and_store_event_timeline() {
     }
     // Reserved `store` caller rejected.
     assert!(matches!(
-        goal_upsert(&st, &Caller::store(), GoalUpsertReq { title: Some("x".into()), ..Default::default() }),
+        goal_upsert(
+            &st,
+            &Caller::store(),
+            GoalUpsertReq { title: Some("x".into()), ..Default::default() }
+        ),
         Err(CommitError::PermissionDenied(_))
     ));
 
@@ -480,7 +499,10 @@ async fn goal_upsert_graph_model_cas_steps_and_store_event_timeline() {
         ("none", &["goal", "status:active"][..], json!({})),
     ] {
         let err = put_node(&st, &lead, id, tags, body).unwrap_err();
-        assert!(matches!(err, CommitError::Vetoed { ref func, .. } if func == GOAL_SYNC_NAME), "{id}: {err:?}");
+        assert!(
+            matches!(err, CommitError::Vetoed { ref func, .. } if func == GOAL_SYNC_NAME),
+            "{id}: {err:?}"
+        );
     }
     // Conflicting `status:*` tags are rejected under full `Swarm` (`task_dag` runs first) and by
     // `GoalSync` itself when `task_dag` is disabled.
@@ -541,7 +563,7 @@ async fn auto_goal_binding_directives_and_after_cursor_replay_idempotency() {
     let auto_node = st.node_get(&auto_id).unwrap().expect("auto goal created");
     assert!(auto_node.has_tag("goal"));
     assert!(auto_node.has_tag("status:active"));
-    assert!(auto_node.has_tag("channel:core"));
+    assert!(auto_node.has_tag("channel:main"));
     assert_eq!(auto_node.body["title"], json!("Feature milestone"));
     assert_eq!(auto_node.body["summary"], json!("Deliver the full feature end to end."));
     assert_eq!(auto_node.body["origin_task_id"], json!("t-new"));
@@ -709,9 +731,7 @@ async fn auto_goal_binding_directives_and_after_cursor_replay_idempotency() {
         if ev.kind == StoreEventKind::NodePut.as_str()
             || ev.kind == StoreEventKind::NodeTagsAdded.as_str()
         {
-            st.dispatch_store_event(Event::new(EVENT_STORE_COMMIT_AFTER, json!(ev)))
-                .await
-                .unwrap();
+            st.dispatch_store_event(Event::new(EVENT_STORE_COMMIT_AFTER, json!(ev))).await.unwrap();
         }
     }
     assert_eq!(all_goals(&st).len(), goal_count_before);
@@ -791,7 +811,10 @@ async fn auto_goal_binding_directives_and_after_cursor_replay_idempotency() {
     replay_store.install_hook_plugin(&GoalSync::default()).unwrap();
     let replayed = replay_store.replay_after_cursor().await.unwrap();
     assert_eq!(replayed, 5);
-    assert_eq!(goal_steps(&replay_store, &auto_goal_id("t-replay-new")).unwrap(), vec!["t-replay-new"]);
+    assert_eq!(
+        goal_steps(&replay_store, &auto_goal_id("t-replay-new")).unwrap(),
+        vec!["t-replay-new"]
+    );
     assert_eq!(goal_steps(&replay_store, "g-pre").unwrap(), vec!["t-replay-pin"]);
     assert_eq!(
         goal_steps(&replay_store, &auto_goal_id("t-replay-human")).unwrap(),
@@ -854,10 +877,10 @@ async fn allow_unbound_authz_strictly_gated_to_lead_or_owner() {
     register_actor(&st, &alice, "agent:w1", &["worker"], &[]);
     register_actor(&st, &alice, "agent:rev1", &["reviewer"], &[]);
     register_actor(&st, &alice, "agent:pm", &["program_manager"], &[]);
-    put_node(&st, &alice, "channel:ui", &["channel", "channel-kind:agent"], json!({})).unwrap();
-    st.edge_put_kind(&lead_ch, "agent:lead-ui", &Handle::Node("channel:ui".into()), EDGE_LEADS)
+    put_node(&st, &alice, "channel:main", &["channel", "channel-kind:agent"], json!({})).unwrap();
+    st.edge_put_kind(&lead_ch, "agent:lead-ui", &Handle::Node("channel:main".into()), EDGE_LEADS)
         .unwrap();
-    put_node(&st, &alice, "ask-1", &["message", "channel:ui"], json!({"text": "fix button"}))
+    put_node(&st, &alice, "ask-1", &["message", "channel:main"], json!({"text": "fix button"}))
         .unwrap();
 
     // Non-lead/non-owner callers are rejected with `PermissionDenied` on human-originated tasks
@@ -1259,15 +1282,13 @@ async fn cron_tick_freshness_sweep_trusted_clock_cooldown_and_rate_limits() {
     let wakes = wake_events_since(&st, before);
     assert_eq!(nudges.len(), 4, "{nudges:?}");
     assert_eq!(wakes.len(), 4, "{wakes:?}");
-    let routed: Vec<(&str, &str)> = nudges
-        .iter()
-        .map(|e| (e.target.as_str(), e.payload["target"].as_str().unwrap()))
-        .collect();
+    let routed: Vec<(&str, &str)> =
+        nudges.iter().map(|e| (e.target.as_str(), e.payload["target"].as_str().unwrap())).collect();
     assert_eq!(
         routed,
         vec![
             ("g-board", "agent:pm-board"),
-            ("g-off-owner", "agent:pm-ui"),
+            ("g-off-owner", "agent:pm-board"),
             ("g-owned", "agent:owner-on"),
             ("g-spoof-ts", "agent:pm-board"),
         ]
@@ -1304,17 +1325,19 @@ async fn cron_tick_freshness_sweep_trusted_clock_cooldown_and_rate_limits() {
     register_actor(&fb_st, &alice, "agent:lead", &["lead"], &[]);
     register_actor(&fb_st, &alice, "agent:lead-net", &["lead"], &[]);
     fb_st
-        .edge_put_kind(&agent("lead-net"), "agent:lead-net", &Handle::Node("channel:net".into()), EDGE_LEADS)
+        .edge_put_kind(
+            &agent("lead-net"),
+            "agent:lead-net",
+            &Handle::Node("channel:net".into()),
+            EDGE_LEADS,
+        )
         .unwrap();
-    goal_upsert(
+    put_node(
         &fb_st,
         &lead,
-        GoalUpsertReq {
-            id: Some("g-net".into()),
-            title: Some("Net".into()),
-            channel: Some("net".into()),
-            ..Default::default()
-        },
+        "g-net",
+        &["goal", "status:active", "channel:net"],
+        json!({"title": "Net", "status": "active", "channel": "net"}),
     )
     .unwrap();
     goal_upsert(
@@ -1337,10 +1360,7 @@ async fn cron_tick_freshness_sweep_trusted_clock_cooldown_and_rate_limits() {
         .collect();
     assert_eq!(
         fb_routed,
-        vec![
-            ("g-misc".into(), "agent:lead".into()),
-            ("g-net".into(), "agent:lead-net".into()),
-        ]
+        vec![("g-misc".into(), "agent:lead".into()), ("g-net".into(), "agent:lead-net".into()),]
     );
 
     // 4. Hard rate limits: `<= 5` per sweep and `<= 20` per rolling 10-minute window.
@@ -1441,8 +1461,9 @@ async fn config_validation_manifest_contract_and_inproc_disable() {
         impromptu_services::EntityScope::Store,
     );
     assert!(cg.check().is_clean(), "{:#?}", cg.check().findings);
-    let impact =
-        cg.simulate_group_toggle(impromptu_services::EntityScope::Store, GOAL_SYNC_NAME, false).unwrap();
+    let impact = cg
+        .simulate_group_toggle(impromptu_services::EntityScope::Store, GOAL_SYNC_NAME, false)
+        .unwrap();
     assert!(!impact.requires_confirmation(), "{impact:#?}");
     assert_eq!(impact.connected_group, vec![GOAL_SYNC_NAME.to_string()]);
 
@@ -1714,12 +1735,13 @@ async fn leads_channel_scope_nested_threads_pin_detach_and_omitted_goal_allow_un
 
     register_actor(&st, &alice, "agent:lead", &["lead"], &[]);
     register_actor(&st, &alice, "agent:w1", &["worker"], &[]);
-    put_node(&st, &alice, "channel:ui", &["channel", "channel-kind:agent"], json!({})).unwrap();
+    put_node(&st, &alice, "channel:main", &["channel", "channel-kind:agent"], json!({})).unwrap();
     put_node(&st, &alice, "channel:scratch", &["channel", "channel-kind:agent"], json!({}))
         .unwrap();
-    st.edge_put_kind(&lead_ui, "agent:lead-ui", &Handle::Node("channel:ui".into()), EDGE_LEADS)
+    st.edge_put_kind(&lead_ui, "agent:lead-ui", &Handle::Node("channel:main".into()), EDGE_LEADS)
         .unwrap();
-    put_node(&st, &alice, "ask-ui", &["message", "channel:ui"], json!({"text": "ui ask"})).unwrap();
+    put_node(&st, &alice, "ask-ui", &["message", "channel:main"], json!({"text": "ui ask"}))
+        .unwrap();
     put_node(
         &st,
         &alice,
@@ -1748,11 +1770,15 @@ async fn leads_channel_scope_nested_threads_pin_detach_and_omitted_goal_allow_un
         assert!(matches!(err, CommitError::PermissionDenied(_)), "got {err:?}");
     }
 
-    // 1b. Cross-channel `leads` edge (`node:channel:scratch`) cannot pass `allow_unbound` on a
-    //     `channel:ui` human thread (even when spoofing `channel: "scratch"` on the task), while
-    //     succeeding on its own `channel:scratch` thread.
-    st.edge_put_kind(&scratch, "agent:scratch", &Handle::Node("channel:scratch".into()), EDGE_LEADS)
-        .unwrap();
+    // 1b. Cross-channel `leads` edge (`node:channel:scratch`) cannot pass `allow_unbound` on
+    //     `channel:main`, while `lead-ui` bound to `channel:main` succeeds.
+    st.edge_put_kind(
+        &scratch,
+        "agent:scratch",
+        &Handle::Node("channel:scratch".into()),
+        EDGE_LEADS,
+    )
+    .unwrap();
     let spoof_ch_err = task_create(
         &st,
         &scratch,
@@ -1766,14 +1792,17 @@ async fn leads_channel_scope_nested_threads_pin_detach_and_omitted_goal_allow_un
         },
     )
     .unwrap_err();
-    assert!(matches!(spoof_ch_err, CommitError::PermissionDenied(_)), "got {spoof_ch_err:?}");
+    assert!(
+        matches!(spoof_ch_err, CommitError::Vetoed { .. } | CommitError::PermissionDenied(_)),
+        "got {spoof_ch_err:?}"
+    );
     task_create(
         &st,
-        &scratch,
+        &lead_ui,
         TaskCreateReq {
             id: Some("t-scratch-ok".into()),
             title: "Own channel unbound".into(),
-            thread_id: Some("ask-scratch".into()),
+            thread_id: Some("ask-ui".into()),
             goal_id: Some("none".into()),
             allow_unbound: true,
             ..Default::default()
@@ -1787,7 +1816,8 @@ async fn leads_channel_scope_nested_threads_pin_detach_and_omitted_goal_allow_un
     let solo = in_memory_store();
     configure_swarm_store(&solo);
     solo.install_hook_plugin(&GoalSync::default()).unwrap();
-    put_node(&solo, &alice, "ask-ui", &["message", "channel:ui"], json!({"text": "ui ask"})).unwrap();
+    put_node(&solo, &alice, "ask-ui", &["message", "channel:ui"], json!({"text": "ui ask"}))
+        .unwrap();
     solo.edge_put_kind(
         &scratch,
         "agent:scratch",
@@ -1825,9 +1855,9 @@ async fn leads_channel_scope_nested_threads_pin_detach_and_omitted_goal_allow_un
         );
     }
 
-    // 2. Nested 4-hop reply chain (`m0` human in `channel:ui` -> `m1` -> `m2` -> `m3` -> `m4`,
-    //    replies omit `channel:ui`) plus a `thread_id` cycle guard.
-    put_node(&st, &alice, "m0", &["message", "channel:ui"], json!({"text": "root"})).unwrap();
+    // 2. Nested 4-hop reply chain (`m0` human in `channel:main` -> `m1` -> `m2` -> `m3` -> `m4`,
+    //    replies omit `channel:main`) plus a `thread_id` cycle guard.
+    put_node(&st, &alice, "m0", &["message", "channel:main"], json!({"text": "root"})).unwrap();
     put_node(&st, &lead, "m1", &["message"], json!({"text": "r1", "thread_id": "m0"})).unwrap();
     put_node(&st, &worker, "m2", &["message"], json!({"text": "r2", "thread_id": "m1"})).unwrap();
     put_node(&st, &worker, "m3", &["message"], json!({"text": "r3", "thread_id": "m2"})).unwrap();
@@ -1848,7 +1878,7 @@ async fn leads_channel_scope_nested_threads_pin_detach_and_omitted_goal_allow_un
         .unwrap_err();
         assert!(matches!(err, CommitError::PermissionDenied(_)), "allow={allow_unbound}: {err:?}");
     }
-    // `lead_ui` owns `m0`'s `channel:ui` across the 4-hop chain (whereas `scratch` is denied).
+    // `lead_ui` owns `m0`'s `channel:main` across the 4-hop chain (whereas `scratch` is denied).
     assert!(matches!(
         task_create(
             &st,
@@ -1862,7 +1892,7 @@ async fn leads_channel_scope_nested_threads_pin_detach_and_omitted_goal_allow_un
                 ..Default::default()
             },
         ),
-        Err(CommitError::PermissionDenied(_))
+        Err(CommitError::Vetoed { .. } | CommitError::PermissionDenied(_))
     ));
     task_create(
         &st,

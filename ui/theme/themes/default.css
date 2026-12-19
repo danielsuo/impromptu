@@ -1,0 +1,51 @@
+/* Built-in theme: default — Calm Porcelain & Obsidian (whisper-warm porcelain light H=80,
+   near-achromatic obsidian-graphite dark H=265, restrained slate-indigo accent H=270, 100% sRGB).
+   Pure variable-only assignments; zero element selectors; zero user-owned a11y keys. */
+@layer tokens {
+  html[data-theme='default'] {
+    --imp-bg: light-dark(oklch(0.975 0.002 80), oklch(0.140 0.003 265));
+    --imp-surface-1: light-dark(oklch(0.988 0.001 80), oklch(0.175 0.003 265));
+    --imp-surface-2: light-dark(oklch(1.000 0.000 0), oklch(0.210 0.004 265));
+    --imp-surface-3: light-dark(oklch(0.955 0.002 80), oklch(0.248 0.004 265));
+    --imp-surface-4: light-dark(oklch(0.922 0.003 80), oklch(0.288 0.005 265));
+    --imp-surface-overlay: light-dark(oklch(1.000 0.000 0), oklch(0.246 0.004 265));
+    --imp-scrim: light-dark(oklch(0.150 0.004 265 / 0.28), oklch(0.040 0.002 265 / 0.64));
+    --imp-fg: light-dark(oklch(0.195 0.004 265), oklch(0.936 0.003 265));
+    --imp-fg-muted: light-dark(oklch(0.415 0.005 265), oklch(0.835 0.004 265));
+    --imp-fg-subtle: light-dark(oklch(0.482 0.004 265), oklch(0.774 0.004 265));
+    --imp-border: light-dark(oklch(0.910 0.003 80), oklch(0.305 0.004 265));
+    --imp-border-strong: light-dark(oklch(0.588 0.004 80), oklch(0.706 0.005 265));
+    --imp-accent: light-dark(oklch(0.415 0.068 270), oklch(0.768 0.056 270));
+    --imp-accent-fg: light-dark(oklch(0.992 0.002 80), oklch(0.140 0.006 270));
+    --imp-accent-text: light-dark(oklch(0.402 0.065 270), oklch(0.792 0.052 270));
+    --imp-ok: light-dark(oklch(0.478 0.108 154), oklch(0.772 0.128 148));
+    --imp-warn: light-dark(oklch(0.492 0.096 66), oklch(0.798 0.098 76));
+    --imp-danger: light-dark(oklch(0.482 0.134 24), oklch(0.770 0.102 23));
+    --imp-info: light-dark(oklch(0.478 0.074 240), oklch(0.778 0.072 236));
+    --imp-chart-1: light-dark(oklch(0.455 0.135 266), oklch(0.695 0.160 246));
+    --imp-chart-2: light-dark(oklch(0.610 0.115 90), oklch(0.910 0.170 100));
+    --imp-chart-3: light-dark(oklch(0.598 0.092 215), oklch(0.835 0.105 200));
+    --imp-chart-4: light-dark(oklch(0.325 0.122 324), oklch(0.698 0.142 338));
+    --imp-chart-5: light-dark(oklch(0.605 0.132 0), oklch(0.695 0.162 56));
+    --imp-chart-6: light-dark(oklch(0.598 0.148 294), oklch(0.790 0.100 284));
+    --imp-chart-7: light-dark(oklch(0.330 0.082 144), oklch(0.902 0.162 150));
+    --imp-chart-8: light-dark(oklch(0.440 0.008 265), oklch(0.946 0.010 265));
+    --imp-chart-seq-low: light-dark(oklch(0.928 0.026 200), oklch(0.275 0.062 276));
+    --imp-chart-seq-mid: light-dark(oklch(0.640 0.098 238), oklch(0.590 0.092 212));
+    --imp-chart-seq-high: light-dark(oklch(0.345 0.118 272), oklch(0.880 0.108 92));
+    --imp-chart-div-neg: light-dark(oklch(0.465 0.118 262), oklch(0.735 0.108 258));
+    --imp-chart-div-pos: light-dark(oklch(0.515 0.128 44), oklch(0.750 0.122 48));
+    --imp-font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+    --imp-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --imp-measure: 68ch;
+    --imp-border-width: 1px;
+    --imp-radius-sm: 6px;
+    --imp-radius-md: 8px;
+    --imp-radius-lg: 12px;
+    --imp-shadow-1: var(--_scale-shadow-1);
+    --imp-shadow-2: var(--_scale-shadow-2);
+    --imp-shadow-3: var(--_scale-shadow-3);
+    --imp-ease-standard: var(--_scale-ease-out);
+    --imp-ease-spring: var(--_scale-spring-snappy);
+  }
+}

@@ -126,51 +126,53 @@ async fn healthz_readyz_probes_and_sw_versioning() {
     assert_eq!(rz_obj["boot_id"].as_str(), Some(boot_id));
     assert_eq!(rz_obj["ui_version"].as_str(), Some(ui_version));
 
-    // 4. GET /sw.js injects live ui_version into CACHE_NAME and bypasses ESM, /readyz, and no-store.
+    // 4. GET /sw.js serves the v2 Service Worker controller with no-cache, Service-Worker-Allowed: /,
+    //    and strict bypass/deny guards (no raw placeholders).
     let sw = raw_http(addr, "GET", "/sw.js", &[], None).await;
     assert_eq!(sw.status, 200);
-    assert!(header_val(&sw.headers, "cache-control")
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .contains("no-store"));
+    assert_eq!(
+        header_val(&sw.headers, "cache-control"),
+        Some("no-cache"),
+        "unexpected /sw.js headers: {}",
+        sw.headers
+    );
     assert_eq!(header_val(&sw.headers, "service-worker-allowed"), Some("/"));
     let sw_body = sw.body();
-    assert!(sw_body.contains(ui_version), "/sw.js must inject concrete ui_version '{ui_version}'");
     assert!(
-        !sw_body.contains("__IMP_UI_VERSION__"),
-        "/sw.js must not leave raw __IMP_UI_VERSION__ placeholder"
+        !sw_body.contains("__IMP_ASSET_MANIFEST_HASH__")
+            && !sw_body.contains("__IMP_UI_VERSION__"),
+        "/sw.js must not leave raw placeholders"
     );
     for needle in [
-        "/readyz",
-        "/sse_mux_worker.js",
-        "/widget_frame",
-        "/themes/oop/",
-        "/sdk/",
-        "/core/",
-        "/widgets/",
-        "/presets/",
-        "/widgets/plugins/",
+        "imp-sw-v1:",
+        "createSwController",
+        "IMM_RE",
+        "widget_frame",
+        "healthz",
+        "readyz",
         "no-store",
     ] {
-        assert!(sw_body.contains(needle), "/sw.js missing required bypass/guard '{needle}'");
+        assert!(sw_body.contains(needle), "/sw.js missing required v2 guard '{needle}'");
     }
 
-    // 5. GET /core/sse_mux/index.js versions SharedWorker URL by <meta name="store-ui-version">,
-    // and GET /runtime.js detects boot_id changes across both SSE ready and live /api/state polls.
+    // 5. Legacy v1 asset/tmux/windows/v2 routes must all return 404.
     let auth = [("authorization", "Bearer super-secret-probe-token")];
-    let mux_js = raw_http(addr, "GET", "/core/sse_mux/index.js", &auth, None).await;
-    assert_eq!(mux_js.status, 200);
-    assert!(
-        mux_js.body().contains("/sse_mux_worker.js?v="),
-        "/core/sse_mux/index.js must version SharedWorker script URL by ui_version"
-    );
-    let runtime_js = raw_http(addr, "GET", "/widgets.js", &auth, None).await;
-    assert_eq!(runtime_js.status, 200);
-    assert!(
-        runtime_js.body().contains("formatReloadKey(")
-            && runtime_js.body().contains("sawInitialSseReady"),
-        "/widgets.js must pair (ui_version, boot_id) for reload keys and reload on first-ready boot_id drift"
-    );
+    for retired in [
+        "/v2",
+        "/tmux/api/state",
+        "/api/windows",
+        "/components",
+        "/components.js",
+        "/widgets.js",
+        "/sdk/components.js",
+        "/core/sse_mux/index.js",
+        "/sse_mux_worker.js",
+        "/presets/tasks_board.view.json",
+        "/tokens.css",
+    ] {
+        let rr = raw_http(addr, "GET", retired, &auth, None).await;
+        assert_eq!(rr.status, 404, "retired legacy route {retired} must return 404");
+    }
 
     srv.shutdown().await;
 
@@ -197,11 +199,19 @@ async fn healthz_readyz_probes_and_sw_versioning() {
     let st2_json: Value = serde_json::from_str(st2.body()).unwrap();
     assert_eq!(st2_json["boot_id"].as_str(), Some(boot_id_2));
     assert_eq!(st2_json["hot_reload"], Value::Bool(true));
+    let ver2 = raw_http(srv2.addr(), "GET", "/api/version", &[], None).await;
+    assert_eq!(ver2.status, 200);
+    let ver2_json: Value = serde_json::from_str(ver2.body()).unwrap();
+    let mhash = ver2_json["asset_manifest_hash"].as_str().expect("asset_manifest_hash");
+    assert_eq!(rz2_json["ui_version"].as_str(), Some(ui_version));
     let html2 = raw_http(srv2.addr(), "GET", "/", &[], None).await;
     assert_eq!(html2.status, 200);
     assert!(
-        html2.body().contains(&format!("<meta name=\"store-ui-version\" content=\"{ui_version}\">")),
-        "GET / must embed current store-ui-version meta tag"
+        html2
+            .body()
+            .contains(&format!("<meta name=\"imp-asset-manifest\" content=\"{mhash}\">"))
+            && html2.body().contains(r#"<div id="imp-root" data-imp-shell="mvp"></div>"#),
+        "GET / must serve canonical Workbench shell stamped with current imp-asset-manifest"
     );
     srv2.shutdown().await;
 }
@@ -340,11 +350,8 @@ async fn impromptu_ui_sigterm_during_watch_exe_shutdown_exits_without_reexec() {
     )
     .unwrap();
     let cfg_path = dir.path().join("config.toml");
-    std::fs::write(
-        &cfg_path,
-        format!("[plugins]\npaths = [{:?}]\n", plug_dir.to_string_lossy()),
-    )
-    .unwrap();
+    std::fs::write(&cfg_path, format!("[plugins]\npaths = [{:?}]\n", plug_dir.to_string_lossy()))
+        .unwrap();
 
     let bin = find_impromptu_ui_bin();
     let mut cmd = std::process::Command::new(&bin);
@@ -427,4 +434,145 @@ async fn impromptu_ui_sigterm_during_watch_exe_shutdown_exits_without_reexec() {
     );
     assert!(t_sig.elapsed() < std::time::Duration::from_secs(5));
     assert!(!disc.exists(), "discovery descriptor removed on SIGTERM exit");
+}
+
+#[tokio::test]
+async fn llms_txt_and_custom_elements_json_serve_deterministic_cem_and_respect_auth() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let db = tmp.path().join("cem_routes.db");
+    let _seed = impromptu_store::open_store_path(&db).unwrap();
+
+    let token = "secret-m4e-cem-auth-token";
+    let mut cfg = ServerConfig::new(&db);
+    cfg.port = 0;
+    cfg.auth_token = Some(token.into());
+    cfg.poll_ms = 50;
+    let srv = start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    // 1. Auth-gated server rejects unauthenticated GETs without leaking the token or manifest body.
+    for path in ["/llms.txt", "/custom-elements.json"] {
+        let unauth = raw_http(addr, "GET", path, &[], None).await;
+        assert_eq!(unauth.status, 401, "{path} must require auth when auth_token is configured");
+        assert_eq!(header_val(&unauth.headers, "x-content-type-options"), Some("nosniff"));
+        assert!(!unauth.body().contains(token), "{path} 401 body leaked auth token");
+    }
+
+    // 2. Authenticated GET /llms.txt returns 200 text/plain; charset=utf-8 matching ui/dist/llms.txt.
+    let auth = [("authorization", "Bearer secret-m4e-cem-auth-token")];
+    let llms = raw_http(addr, "GET", "/llms.txt", &auth, None).await;
+    assert_eq!(llms.status, 200, "GET /llms.txt failed: {}", llms.headers);
+    assert_eq!(header_val(&llms.headers, "content-type"), Some("text/plain; charset=utf-8"));
+    assert_eq!(header_val(&llms.headers, "x-content-type-options"), Some("nosniff"));
+    assert_eq!(header_val(&llms.headers, "referrer-policy"), Some("same-origin"));
+    assert_eq!(header_val(&llms.headers, "cache-control"), Some("no-cache"));
+    let llms_etag = header_val(&llms.headers, "etag").expect("/llms.txt ETag");
+    let llms_304 =
+        raw_http(addr, "GET", "/llms.txt", &[auth[0], ("if-none-match", llms_etag)], None).await;
+    assert_eq!(llms_304.status, 304);
+    assert!(llms_304.body().is_empty());
+    let llms_body = llms.body();
+    assert_eq!(llms_body, include_str!("../dist/llms.txt"));
+    assert!(llms_body.len() <= 16 * 1024, "/llms.txt exceeds 16 KiB budget: {}B", llms_body.len());
+    assert!(llms_body.contains("# Impromptu UI") && llms_body.contains("/custom-elements.json"));
+    assert!(llms_body.contains("--imp-bg") && llms_body.contains("--imp-accent"));
+    assert!(llms_body.contains("`<imp-button>`") && llms_body.contains("`<imp-frame>`"));
+    assert!(!llms_body.contains(token) && !llms_body.contains("legacy_"));
+
+    // 3. Authenticated GET /custom-elements.json returns 200 application/json matching CEM 2.1.0.
+    let cem = raw_http(addr, "GET", "/custom-elements.json", &auth, None).await;
+    assert_eq!(cem.status, 200, "GET /custom-elements.json failed: {}", cem.headers);
+    assert_eq!(header_val(&cem.headers, "content-type"), Some("application/json"));
+    assert_eq!(header_val(&cem.headers, "x-content-type-options"), Some("nosniff"));
+    assert_eq!(header_val(&cem.headers, "referrer-policy"), Some("same-origin"));
+    assert_eq!(header_val(&cem.headers, "cache-control"), Some("no-cache"));
+    let cem_etag = header_val(&cem.headers, "etag").expect("/custom-elements.json ETag");
+    let cem_304 = raw_http(
+        addr,
+        "GET",
+        "/custom-elements.json",
+        &[auth[0], ("if-none-match", cem_etag)],
+        None,
+    )
+    .await;
+    assert_eq!(cem_304.status, 304);
+    assert!(cem_304.body().is_empty());
+    let cem_body = cem.body();
+    assert_eq!(cem_body, include_str!("../dist/custom-elements.json"));
+    assert!(!cem_body.contains(token) && !cem_body.contains("legacy_"));
+    let cem_json: Value = serde_json::from_str(cem_body).expect("valid CEM 2.1.0 JSON");
+    assert_eq!(cem_json["schemaVersion"].as_str(), Some("2.1.0"));
+    let mods = cem_json["modules"].as_array().expect("CEM modules array");
+    assert!(
+        mods.len() >= 53,
+        "expected >= 53 shipped v2 component modules (48 V0 + 5 M4-S), got {}",
+        mods.len()
+    );
+    let mut pane_slots: Option<Vec<String>> = None;
+    for m in mods {
+        let path = m["path"].as_str().expect("module path");
+        assert!(
+            path.starts_with("ui/components/")
+                && path.ends_with(".js")
+                && !path.contains("legacy_")
+                && !path.contains("gallery"),
+            "unexpected CEM module path: {path}"
+        );
+        let decl = &m["declarations"][0];
+        assert_eq!(decl["customElement"], Value::Bool(true));
+        let tag = decl["tagName"].as_str().unwrap_or("");
+        assert!(tag.starts_with("imp-"));
+        if tag == "imp-pane" {
+            pane_slots = Some(
+                decl["slots"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter().filter_map(|s| s["name"].as_str().map(str::to_string)).collect()
+                    })
+                    .unwrap_or_default(),
+            );
+        }
+    }
+    assert_eq!(
+        pane_slots.as_deref(),
+        Some(&[String::new()][..]),
+        "<imp-pane> must expose only its default child slot (not host data-slot='float')"
+    );
+
+    // 3b. Immutable /assets/<ui_version>/ui/* never exposes dev-only ui/gallery/*, fixtures, or an
+    // unauthenticated copy of custom-elements.json / llms.txt.
+    let ver_resp = raw_http(srv.addr(), "GET", "/api/version", &auth, None).await;
+    assert_eq!(ver_resp.status, 200);
+    let ver_json: Value = serde_json::from_str(ver_resp.body()).expect("valid /api/version JSON");
+    let hash = ver_json["asset_manifest_hash"].as_str().expect("asset_manifest_hash");
+    for blocked in [
+        format!("/assets/{hash}/ui/gallery/index.js"),
+        format!("/assets/{hash}/ui/gallery/index.html"),
+        format!("/assets/{hash}/ui/gallery/fixtures/button.fixture.js"),
+        format!("/assets/{hash}/ui/custom-elements.json"),
+        format!("/assets/{hash}/ui/llms.txt"),
+    ] {
+        let r = raw_http(srv.addr(), "GET", &blocked, &[], None).await;
+        assert_eq!(r.status, 404, "expected 404 for non-packed path {blocked}, got {}", r.status);
+        assert_eq!(header_val(&r.headers, "x-content-type-options"), Some("nosniff"));
+    }
+    // Sanity check: packed immutable theme.css at the same hash serves 200.
+    let ok_asset =
+        raw_http(srv.addr(), "GET", &format!("/assets/{hash}/ui/theme.css"), &[], None).await;
+    assert_eq!(ok_asset.status, 200);
+
+    srv.shutdown().await;
+
+    // 4. Default loopback server (auth_token = None) serves both routes directly with nosniff.
+    let mut open_cfg = ServerConfig::new(&db);
+    open_cfg.port = 0;
+    open_cfg.poll_ms = 50;
+    let srv2 = start_server(open_cfg).await.unwrap();
+    let llms_open = raw_http(srv2.addr(), "GET", "/llms.txt", &[], None).await;
+    let cem_open = raw_http(srv2.addr(), "GET", "/custom-elements.json", &[], None).await;
+    assert_eq!(llms_open.status, 200);
+    assert_eq!(cem_open.status, 200);
+    assert_eq!(header_val(&llms_open.headers, "x-content-type-options"), Some("nosniff"));
+    assert_eq!(header_val(&cem_open.headers, "x-content-type-options"), Some("nosniff"));
+    srv2.shutdown().await;
 }

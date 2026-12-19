@@ -1,0 +1,134 @@
+/* Private --_scale-* primitives (internal to ui/theme/; never read outside ui/theme/). */
+
+/* Non-inheriting public concentric-radius inputs prevent nested container leakage. */
+@property --imp-radius-outer {
+  syntax: '*';
+  inherits: false;
+}
+
+@property --imp-radius-pad {
+  syntax: '*';
+  inherits: false;
+}
+
+@layer tokens {
+  :root {
+    /* Private sRGB-verified OKLCH material & high-contrast ink primitives */
+    --_scale-white: oklch(1 0 0);
+    --_scale-black: oklch(0 0 0);
+    --_scale-status-fg-light: oklch(0.995 0 0);
+    --_scale-status-fg-dark: oklch(0.120 0.004 265);
+    --_scale-edge-light: oklch(1 0 0 / 0.65);
+    --_scale-edge-dark: oklch(1 0 0 / 0.055);
+    --_scale-shadow-ink-1-light: oklch(0.160 0.004 265 / 0.04);
+    --_scale-shadow-amb-1-light: oklch(0.160 0.004 265 / 0.02);
+    --_scale-shadow-ink-1-dark: oklch(0.000 0.000 0 / 0.28);
+    --_scale-shadow-ink-2-light: oklch(0.150 0.004 265 / 0.085);
+    --_scale-shadow-amb-2-light: oklch(0.150 0.004 265 / 0.04);
+    --_scale-shadow-ink-2-dark: oklch(0.000 0.000 0 / 0.50);
+    --_scale-shadow-ink-3-light: oklch(0.140 0.004 265 / 0.14);
+    --_scale-shadow-amb-3-light: oklch(0.140 0.004 265 / 0.055);
+    --_scale-shadow-ink-3-dark: oklch(0.000 0.000 0 / 0.66);
+
+    /* Layered light key+ambient shadows vs dark crisp 1px inner top surface-edge highlight.
+       Uses light-dark(<color>, <color>) per shadow color slot so local color-scheme works. */
+    --_scale-shadow-1:
+      0 1px 0 0 light-dark(transparent, var(--_scale-edge-dark)) inset,
+      0 1px 2px 0 light-dark(var(--_scale-shadow-ink-1-light), var(--_scale-shadow-ink-1-dark)),
+      0 1px 1px -0.5px light-dark(var(--_scale-shadow-amb-1-light), transparent);
+    --_scale-shadow-2:
+      0 1px 0 0 light-dark(transparent, var(--_scale-edge-dark)) inset,
+      0 10px 28px -6px light-dark(var(--_scale-shadow-ink-2-light), var(--_scale-shadow-ink-2-dark)),
+      0 2px 6px -1px light-dark(var(--_scale-shadow-amb-2-light), transparent);
+    --_scale-shadow-3:
+      0 1px 0 0 light-dark(transparent, var(--_scale-edge-dark)) inset,
+      0 24px 52px -12px light-dark(var(--_scale-shadow-ink-3-light), var(--_scale-shadow-ink-3-dark)),
+      0 6px 16px -4px light-dark(var(--_scale-shadow-amb-3-light), transparent);
+
+    /* Base 4px spacing scale (2px half-step 0h; density-scaled in tokens.css) */
+    --_scale-space-0: 0px;
+    --_scale-space-0h: 2px;
+    --_scale-space-1: 4px;
+    --_scale-space-2: 8px;
+    --_scale-space-3: 12px;
+    --_scale-space-4: 16px;
+    --_scale-space-5: 20px;
+    --_scale-space-6: 24px;
+    --_scale-space-8: 32px;
+    --_scale-space-10: 40px;
+    --_scale-space-11: 44px;
+    --_scale-space-12: 48px;
+    --_scale-space-16: 64px;
+
+    /* Base typography scale (14px body baseline, 11px hard floor, pane-safe xl) */
+    --_scale-fs-2xs: 0.6875rem;
+    --_scale-fs-xs: 0.75rem;
+    --_scale-fs-sm: 0.8125rem;
+    --_scale-fs-base: 0.875rem;
+    --_scale-fs-md: 1rem;
+    --_scale-fs-lg: 1.125rem;
+    --_scale-fs-xl: clamp(1.125rem, 1rem + 0.45vw, 1.375rem);
+    --_scale-fw-regular: 400;
+    --_scale-fw-medium: 500;
+    --_scale-fw-semibold: 600;
+    --_scale-lh-heading: 1.2;
+    --_scale-lh-control-ratio: 1.35;
+    --_scale-lh-prose: 1.5;
+    --_scale-lh-code: 1.45;
+    --_scale-track-display: -0.018em;
+    --_scale-track-body: -0.005em;
+    --_scale-track-caps: 0.05em;
+
+    /* Control heights, WCAG 2.5.8/2.5.5 hit targets, and optical 1.5px-stroke icon sizes */
+    --_scale-control-xs: 24px;
+    --_scale-control-sm: 28px;
+    --_scale-control-md: 34px;
+    --_scale-control-lg: 40px;
+    --_scale-control-floor: 24px;
+    --_scale-touch-min: 44px;
+    --_scale-icon-sm: 14px;
+    --_scale-icon-md: 16px;
+    --_scale-icon-lg: 18px;
+    --_scale-icon-stroke: 1.5px;
+
+    /* Minimal in-flow z-index ladder (anchored [popover] and <dialog> use browser Top Layer) */
+    --_scale-z-base: 0;
+    --_scale-z-raised: 1;
+    --_scale-z-sticky: 2;
+    --_scale-z-chrome: 10;
+    --_scale-z-float: 20;
+    --_scale-z-sheet: 30;
+    --_scale-z-toast: 40;
+
+    /* Frequency-tiered motion grammar (never ease-in on user input):
+       0ms repeat/chord | 110-150ms crisp ease-out enter | 100ms faster exit | 230ms zeta=1 spring */
+    --_scale-duration-instant: 0ms;
+    --_scale-duration-fast: 110ms;
+    --_scale-duration-normal: 150ms;
+    --_scale-duration-exit: 100ms;
+    --_scale-duration-spatial: 230ms;
+    --_scale-duration-fade: 80ms;
+    --_scale-delay-loading: 120ms;
+    --_scale-delay-tooltip: 400ms;
+    --_scale-handoff-tooltip: 300ms;
+    --_scale-scale-press: 0.98;
+    --_scale-scale-press-wide: 0.992;
+    --_scale-scale-overlay-enter: 0.97;
+    --_scale-ease-out: cubic-bezier(0.2, 0, 0, 1);
+    --_scale-ease-exit: cubic-bezier(0.3, 0, 0.8, 0.15);
+    /* 32-stop critically-damped spring (zeta = 1.0, 0% overshoot) */
+    --_scale-spring-snappy: linear(
+      0, 0.0295, 0.0994, 0.1894, 0.2863, 0.3821, 0.4721, 0.5537,
+      0.6261, 0.6891, 0.7431, 0.7889, 0.8275, 0.8597, 0.8863, 0.9083,
+      0.9264, 0.9411, 0.9531, 0.9629, 0.9707, 0.9771, 0.9822, 0.9863,
+      0.9896, 0.9923, 0.9944, 0.9961, 0.9974, 0.9985, 0.9993, 1
+    );
+    /* 32-stop taut underdamped spring (zeta = 0.80, 1.5% overshoot; scroll rubber-band only) */
+    --_scale-spring-bouncy: linear(
+      0, 0.0317, 0.1097, 0.2129, 0.3264, 0.4399, 0.5466, 0.6426,
+      0.726, 0.7963, 0.8539, 0.8999, 0.9357, 0.9627, 0.9824, 0.9962,
+      1.0054, 1.011, 1.014, 1.0151, 1.0149, 1.0139, 1.0125, 1.0108,
+      1.009, 1.0074, 1.0059, 1.0045, 1.0034, 1.0025, 1.0017, 1
+    );
+  }
+}

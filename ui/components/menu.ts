@@ -1,336 +1,238 @@
-import {createIcon} from './icon';
-import {animateDismiss, animateEnter, cancelMotion} from './motion';
-import {
-  isFeedbackInteractionTarget,
-  isFeedbackOverlayActive,
-  setPopoverOrigin,
-} from './popup';
+// <imp-menu> — Top-Layer dropdown & context menu w/ roving focus, typeahead, check/radio, submenus & chords (ui/SPEC.md §7.3 #95).
+import { type DrivableHandle, attachDrivable } from '../core/drivable';
+import { type Placement, attachFloating, computeFloatingPosition, resolveSafeWorkRect } from '../core/floating';
+import { attachRovingFocus, getResponderChain, isElementInert, pushFocusScope } from '../core/focus';
+import { type KeyEngine, formatChord } from '../core/key';
+import { presence } from '../core/motion';
+import { attachPress } from '../core/press';
 
-/** Accessible floating menu/listbox primitive (`<imp-menu>`). */
+export interface MenuActionItem { readonly kind?: 'action'; readonly id: string; readonly label: string; readonly chord?: string; readonly command?: string; readonly tone?: 'neutral' | 'danger'; readonly disabled?: boolean; readonly onSelect?: () => void; }
+export interface MenuCheckboxItem { readonly kind: 'checkbox'; readonly id: string; readonly label: string; readonly checked: boolean; readonly chord?: string; readonly disabled?: boolean; }
+export interface MenuRadioItem { readonly kind: 'radio'; readonly id: string; readonly group: string; readonly label: string; readonly checked: boolean; readonly chord?: string; readonly disabled?: boolean; }
+export interface MenuSubmenuItem { readonly kind: 'submenu'; readonly id: string; readonly label: string; readonly items: readonly MenuItem[]; readonly disabled?: boolean; }
+export interface MenuSeparatorItem { readonly kind: 'separator'; readonly id?: string; }
+export type MenuItem = MenuActionItem | MenuCheckboxItem | MenuRadioItem | MenuSubmenuItem | MenuSeparatorItem;
+export interface ContextPoint { readonly x: number; readonly y: number; }
+type LeafItem = MenuActionItem | MenuCheckboxItem | MenuRadioItem;
+
+const SEL = ':scope > [role="menuitem"],:scope > [role="menuitemcheckbox"],:scope > [role="menuitemradio"]';
+const EN = `:is(${SEL}):not([disabled])`;
+let seq = 0;
+const uid = (el: HTMLElement, p: string): string => el.id || (el.id = `imp-${p}-${++seq}`);
+const topOn = (el: HTMLElement): void => { try { if (el.showPopover && !el.matches(':popover-open')) el.showPopover(); } catch { /* noop */ } };
+const topOff = (el: HTMLElement): void => { try { if (el.hidePopover && el.matches(':popover-open')) el.hidePopover(); } catch { /* noop */ } };
+const isEsc = (e: KeyboardEvent): boolean => e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229 && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey;
+const ESEQ = Symbol.for('imp.overlay.escSeq');
+const stampEsc = (el: HTMLElement): void => { const g = globalThis as Record<symbol, number | undefined>; el.dataset['impEsc'] = String((g[ESEQ] = (g[ESEQ] ?? 0) + 1)); };
+const isTopEsc = (r: HTMLElement): boolean => !isElementInert(r) && !Array.from(r.ownerDocument.querySelectorAll<HTMLElement>('[data-imp-esc]')).some((p) => p !== r && !isElementInert(p) && Number(p.dataset['impEsc']) > Number(r.dataset['impEsc']));
+const isRtl = (el: HTMLElement): boolean => (el.closest('[dir]')?.getAttribute('dir')?.toLowerCase() ?? el.ownerDocument.defaultView?.getComputedStyle?.(el).direction) === 'rtl';
+const mkSig = () => { let v = false; const s = new Set<(b: boolean) => void>(); return { get value() { return v; }, peek: () => v, set(n: boolean) { if (v !== n) { v = n; s.forEach((f) => f(v)); } }, subscribe(f: (b: boolean) => void) { s.add(f); return () => { s.delete(f); }; } }; };
+const upgrade = (el: object, ks: readonly string[]): void => { const r = el as Record<string, unknown>; for (const k of ks) if (Object.prototype.hasOwnProperty.call(r, k)) { const v = r[k]; delete r[k]; r[k] = v; } };
+
 export class ImpMenu extends HTMLElement {
-  private _built = false;
-  private _open = false;
-  private _cfg: MenuConfig = {items: []};
-  private _anchor: HTMLElement | null = null;
-  private _abort: AbortController | null = null;
-  private _itemEls: HTMLButtonElement[] = [];
+  static readonly observedAttributes = ['open', 'anchor', 'placement', 'disabled', 'loading'] as const;
+  private _items: readonly MenuItem[] = [];
+  private _anchorEl: HTMLElement | null = null; private _pt: ContextPoint | null = null; private _keys: KeyEngine | null = null;
+  private _ac: AbortController | null = null; private _itemAc: AbortController | null = null; private _trigAc: AbortController | null = null;
+  private _scopeAc: AbortController | null = null; private _floatAc: AbortController | null = null;
+  private _sub: { el: ImpMenu; btn: HTMLButtonElement; id: string } | null = null;
+  private _parent: ImpMenu | null = null; private _drv: DrivableHandle | null = null; private _sync = false;
+  private readonly _sig = mkSig();
+
+  get items(): readonly MenuItem[] { return this._items; }
+  set items(v: readonly MenuItem[]) { this._items = Array.isArray(v) ? [...v] : []; if (this._ac) this._render(); this._drv?.bumpEpoch(); }
+  get open(): boolean { return this.hasAttribute('open'); }
+  set open(v: boolean) { this._setOpen(Boolean(v), false); }
+  get anchor(): HTMLElement | string | null { return this._anchorEl ?? this.getAttribute('anchor'); }
+  set anchor(v: HTMLElement | string | null) {
+    this._anchorEl = v instanceof HTMLElement ? v : null;
+    if (typeof v === 'string') this.setAttribute('anchor', v); else if (v === null) this.removeAttribute('anchor');
+    if (this._ac) { this._bindTrigger(); if (this.open) this._place(); }
+  }
+  get contextPoint(): ContextPoint | null { return this._pt; }
+  set contextPoint(v: ContextPoint | null) { this._pt = v; if (this._ac && this.open) this._place(); }
+  get placement(): Placement { return (this.getAttribute('placement') as Placement | null) ?? 'bottom-start'; }
+  set placement(v: Placement) { this.setAttribute('placement', v); }
+  get disabled(): boolean { return this.hasAttribute('disabled'); }
+  set disabled(v: boolean) { this.toggleAttribute('disabled', Boolean(v)); }
+  get loading(): boolean { return this.hasAttribute('loading'); }
+  set loading(v: boolean) { this.toggleAttribute('loading', Boolean(v)); }
+  get keyEngine(): KeyEngine | null { return this._keys; }
+  set keyEngine(v: KeyEngine | null) { this._keys = v; if (this._ac) this._render(); }
+  get activeSubmenu(): ImpMenu | null { return this._sub?.el ?? null; }
 
   connectedCallback(): void {
-    this.classList.add('imp-menu');
-    if (!this._built) this.render();
-    if (this._open) this._bindOpenListeners();
+    upgrade(this, ['items', 'anchor', 'contextPoint', 'keyEngine', 'placement', 'disabled', 'loading', 'open']);
+    this._ac?.abort(); const ac = (this._ac = new AbortController());
+    this.setAttribute('popover', 'manual'); this.setAttribute('role', 'menu'); uid(this, 'menu');
+    if (this.loading) this.setAttribute('aria-busy', 'true');
+    this._sig.set(false);
+    presence(this, this._sig, { keepAlive: true, onExited: () => { if (!this.open) { this._floatAc?.abort(); this._floatAc = null; topOff(this); if (this._parent) this.remove(); } }, signal: ac.signal });
+    attachRovingFocus(this, { selector: SEL, orientation: 'vertical', loop: true, typeahead: true, signal: ac.signal });
+    this.addEventListener('keydown', (e) => this._onKey(e), { signal: ac.signal });
+    if (!this._parent) this._drv = attachDrivable(this, {
+      kind: 'menu', label: () => this.getAttribute('aria-label') ?? 'Menu',
+      state: () => ({ open: this.open, disabled: this.disabled, loading: this.loading, itemCount: this._items.length }),
+      commands: [
+        { id: 'menu.open', title: 'Open menu', description: 'Opens menu', door: 'two-way', capabilities: ['ui.navigate'], run: () => { this.show(); return { value: true, undo: () => this.hide() }; } },
+        { id: 'menu.close', title: 'Close menu', description: 'Closes menu', door: 'two-way', capabilities: ['ui.navigate'], run: () => { this.hide(); return { value: false, undo: () => this.show() }; } },
+        { id: 'menu.invoke', title: 'Invoke item', description: 'Activates item by id', door: 'two-way', capabilities: ['ui.select'],
+          argsSchema: { type: 'object', required: ['id'], properties: { id: { type: 'string' } }, additionalProperties: false },
+          run: (a) => ({ value: this.invokeItem(String(a['id'] ?? '')) }) },
+      ],
+    }, { signal: ac.signal });
+    this._render(); this._bindTrigger();
+    if (this.open) { if (!this.disabled) this._activate(); else { this._sync = true; this.removeAttribute('open'); this._sync = false; } }
   }
 
+  connectedMoveCallback(): void { /* moveBefore() safe */ }
   disconnectedCallback(): void {
-    this._abort?.abort();
-    this._abort = null;
+    delete this.dataset['impEsc']; this._closeSub(true); this._itemAc?.abort(); this._scopeAc?.abort(); this._floatAc?.abort(); this._trigAc?.abort(); this._ac?.abort();
+    this._itemAc = this._scopeAc = this._floatAc = this._trigAc = this._ac = null; topOff(this);
+  }
+  attributeChangedCallback(n: string, o: string | null, v: string | null): void {
+    if (o === v || !this._ac || this._sync) return;
+    if (n === 'open') { if (!this.open) this._deactivate(); else if (!this.disabled) this._activate(); else { this._sync = true; this.removeAttribute('open'); this._sync = false; } }
+    else if (n === 'anchor') { this._bindTrigger(); if (this.open) this._place(); }
+    else if (n === 'placement' && this.open) this._place();
+    else if (n === 'loading') { if (this.loading) this.setAttribute('aria-busy', 'true'); else this.removeAttribute('aria-busy'); this._drv?.bumpEpoch(); }
+    else if (n === 'disabled' && this.disabled && this.open) this.hide();
   }
 
-  set config(cfg: MenuConfig) {
-    this._cfg = cfg || {items: []};
-    this._anchor = this._cfg.anchor ?? null;
-    this.render();
+  show(anchor?: HTMLElement | null): void {
+    if (anchor !== undefined) { const p = this._resolveAnchor(); if (p && !this._parent) p.setAttribute('aria-expanded', 'false'); this._pt = null; this._anchorEl = anchor; if (this._ac) this._bindTrigger(); }
+    if (!this.disabled) { if (this.open) { if (this._ac) this._place(); } else this._setOpen(true, true); }
+  }
+  showAt(x: number, y: number): void { this._pt = { x, y }; if (!this.disabled) { if (this.open) { if (this._ac) this._place(); } else this._setOpen(true, true); } }
+  hide(): void { this._setOpen(false, true); }
+  toggle(anchor?: HTMLElement | null): void { if (this.open) this.hide(); else this.show(anchor); }
+  invokeItem(id: string): boolean {
+    if (this.disabled) return false;
+    const hit = this._apply(this._items, id); if (!hit) return false;
+    this._items = hit.list; if (this._ac) this._render(); this._drv?.bumpEpoch();
+    const { item } = hit;
+    if (item.kind === 'checkbox') this.dispatchEvent(new CustomEvent('imp-change', { detail: { id: item.id, checked: item.checked, items: this._items }, bubbles: true, composed: true }));
+    else if (item.kind === 'radio') this.dispatchEvent(new CustomEvent('imp-change', { detail: { id: item.id, group: item.group, value: item.id, items: this._items }, bubbles: true, composed: true }));
+    this.dispatchEvent(new CustomEvent('imp-action', { detail: { id: item.id }, bubbles: true, composed: true }));
+    if (!item.kind || item.kind === 'action') item.onSelect?.();
+    this.hide(); return true;
   }
 
-  get config(): MenuConfig {
-    return this._cfg;
+  private _root(): ImpMenu { return this._parent ? this._parent._root() : this; }
+  private _resolveAnchor(): HTMLElement | null {
+    if (this._anchorEl?.isConnected) return this._anchorEl;
+    const id = this.getAttribute('anchor')?.trim().replace(/^#/, '');
+    return id ? this.ownerDocument.getElementById(id) : null;
   }
-
-  private _resolvedAnchor(): HTMLElement | null {
-    return this._anchor || this._cfg.anchor || null;
+  private _bindTrigger(): void {
+    this._trigAc?.abort(); this._trigAc = null;
+    const anc = this._parent ? null : this._resolveAnchor(); if (!anc) return;
+    anc.setAttribute('aria-haspopup', 'menu'); anc.setAttribute('aria-controls', this.id); anc.setAttribute('aria-expanded', String(this.open));
+    const sig = (this._trigAc = new AbortController()).signal;
+    attachPress(anc, { signal: sig, disabled: () => this.disabled, onPress: () => this.toggle() });
+    anc.addEventListener('keydown', (e) => { if (!this.open && !this.disabled && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) { e.preventDefault(); this.show(); } }, { signal: sig });
   }
-
-  isOpen(): boolean {
-    return this._open;
-  }
-
-  open(anchor?: HTMLElement | null): void {
-    if (anchor !== undefined) this._anchor = anchor;
-    const resolved = this._resolvedAnchor();
-    if (!this._built) this.render();
-    cancelMotion(this);
-    this._open = true;
-    this.hidden = false;
-    this.classList.remove('is-leaving');
-    this.classList.add('is-open');
-    if (resolved) {
-      resolved.setAttribute('aria-expanded', 'true');
-    }
-    this._position();
-    this._bindOpenListeners();
-    animateEnter(this, 'pop', {
-      direction: this.dataset.flipY === 'up' ? 'up' : 'down',
-    });
-    const first = this._enabledItems()[0];
-    if (first) first.focus({preventScroll: true});
-  }
-
-  close(restoreFocus = true): void {
-    if (!this._open && this.hidden) return;
-    this._open = false;
-    this.classList.remove('is-open');
-    this._abort?.abort();
-    this._abort = null;
-    const resolved = this._resolvedAnchor();
-    if (resolved) {
-      resolved.setAttribute('aria-expanded', 'false');
-      if (restoreFocus && resolved.isConnected) {
-        resolved.focus({preventScroll: true});
+  private _render(): void {
+    this._closeSub(); this._itemAc?.abort(); const isig = this._ac ? (this._itemAc = new AbortController()).signal : null;
+    const [doc, out] = [this.ownerDocument, [] as Node[]];
+    for (const it of this._items) {
+      if (it.kind === 'separator') { const s = doc.createElement('div'); s.className = 'imp-menu-sep'; s.setAttribute('role', 'separator'); out.push(s); continue; }
+      const [btn, mk, lb, tr] = [doc.createElement('button'), doc.createElement('span'), doc.createElement('span'), doc.createElement('span')];
+      btn.type = 'button'; btn.className = 'imp-menu-item'; btn.dataset['itemId'] = it.id; btn.tabIndex = -1;
+      btn.setAttribute('role', it.kind === 'checkbox' ? 'menuitemcheckbox' : it.kind === 'radio' ? 'menuitemradio' : 'menuitem');
+      if (it.kind === 'checkbox' || it.kind === 'radio') btn.setAttribute('aria-checked', String(it.checked));
+      if (it.kind === 'submenu') { btn.setAttribute('aria-haspopup', 'menu'); btn.setAttribute('aria-expanded', 'false'); }
+      if ((!it.kind || it.kind === 'action') && it.tone === 'danger') btn.dataset['tone'] = 'danger';
+      if (it.disabled) { btn.disabled = true; btn.setAttribute('aria-disabled', 'true'); }
+      mk.className = 'imp-menu-mark'; mk.setAttribute('aria-hidden', 'true');
+      lb.className = 'imp-menu-label'; lb.textContent = it.label; tr.className = 'imp-menu-trail'; tr.setAttribute('aria-hidden', 'true');
+      const keys = this._root()._keys;
+      const ch = it.kind === 'submenu' ? '' : it.chord ?? ((!it.kind || it.kind === 'action') && it.command ? keys?.chordsFor(it.command)[0] : undefined) ?? '';
+      if (it.kind === 'submenu') { tr.textContent = '›'; tr.dataset['submenu'] = 'true'; }
+      else if (ch) { tr.textContent = keys ? keys.formatChord(ch) : formatChord(ch); btn.setAttribute('aria-keyshortcuts', ch); }
+      btn.append(mk, lb, tr);
+      if (isig) {
+        attachPress(btn, { signal: isig, disabled: () => Boolean(it.disabled), onPress: () => { if (it.kind === 'submenu') this._openSub(it, btn); else this._root().invokeItem(it.id); } });
+        btn.addEventListener('pointerenter', (e) => { if (e.pointerType !== 'touch' && !it.disabled) { if (it.kind === 'submenu') this._openSub(it, btn); else if (this._sub) this._closeSub(); } }, { signal: isig });
       }
+      out.push(btn);
     }
-    this._cfg.onClose?.();
-    if (this.isConnected) {
-      void animateDismiss(
-        this,
-        'pop',
-        () => {
-          if (!this._open) this.hidden = true;
-        },
-        {direction: this.dataset.flipY === 'up' ? 'up' : 'down'},
-      );
-    } else {
-      this.hidden = true;
-    }
+    if (!out.length) { const e = doc.createElement('div'); e.className = 'imp-menu-empty'; e.dataset['slot'] = 'empty'; e.textContent = 'No actions'; out.push(e); }
+    const first = out.find((n): n is HTMLButtonElement => n instanceof HTMLButtonElement && !n.disabled);
+    if (first) first.tabIndex = 0;
+    this.replaceChildren(...out);
   }
-
-  toggle(anchor?: HTMLElement | null): void {
-    if (this._open) this.close();
-    else this.open(anchor);
-  }
-
-  private _enabledItems(): HTMLButtonElement[] {
-    return this._itemEls.filter((b) => !b.disabled);
-  }
-
-  private _position(): void {
-    const anchor = this._resolvedAnchor();
-    if (!anchor || typeof anchor.getBoundingClientRect !== 'function') return;
-    setPopoverOrigin(this, anchor);
-
-    const ar = anchor.getBoundingClientRect();
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
-    const pad = 8;
-
-    const useFixed = this._cfg.positionMode === 'fixed';
-    if (useFixed) {
-      // Reset offsets to (0, 0) before measuring so `mr.left`/`mr.top` reflect
-      // any non-viewport `position: fixed` containing block (defense-in-depth).
-      this.style.position = 'fixed';
-      this.style.left = '0px';
-      this.style.top = '0px';
-      this.style.right = 'auto';
-      this.style.bottom = 'auto';
-      this.style.maxHeight = '';
-      this.style.overflowY = '';
-      const mr = this.getBoundingClientRect();
-      const cbLeft = mr.left;
-      const cbTop = mr.top;
-      const w = mr.width || 180;
-      const h = mr.height || 160;
-
-      let maxBottom = vh;
-      if (typeof document !== 'undefined') {
-        const omni = document.querySelector<HTMLElement>(
-          '#floatingLayer .tmux-floating-widget[data-mobile-omni="1"]',
-        );
-        if (omni && !omni.hasAttribute('hidden')) {
-          const omniCs = getComputedStyle(omni);
-          if (omniCs.display !== 'none' && omniCs.visibility !== 'hidden') {
-            const or = omni.getBoundingClientRect();
-            if (or.height > 0 && or.top > pad * 2) {
-              maxBottom = Math.min(maxBottom, or.top);
-            }
-          }
-        }
-      }
-
-      let left = ar.right - w;
-      if (left < pad) left = Math.min(ar.left, Math.max(pad, vw - w - pad));
-      left = Math.max(pad, Math.min(left, vw - w - pad));
-
-      const belowTop = ar.bottom + 4;
-      const spaceBelow = maxBottom - pad - belowTop;
-      const spaceAbove = ar.top - 4 - pad;
-      const flipUp = h > spaceBelow && spaceAbove >= spaceBelow;
-      let top = belowTop;
-      if (flipUp) {
-        const clampedH = Math.min(h, Math.max(96, spaceAbove));
-        top = Math.max(pad, ar.top - 4 - clampedH);
-        if (h > spaceAbove) {
-          this.style.maxHeight = `${Math.max(96, Math.floor(spaceAbove))}px`;
-          this.style.overflowY = 'auto';
-        }
-      } else if (h > spaceBelow && spaceBelow > 0) {
-        this.style.maxHeight = `${Math.max(96, Math.floor(spaceBelow))}px`;
-        this.style.overflowY = 'auto';
-      }
-      this.style.left = `${Math.round(left - cbLeft)}px`;
-      this.style.top = `${Math.round(Math.max(pad, top) - cbTop)}px`;
-      this.dataset.flipY = flipUp ? 'up' : 'down';
-    } else {
-      const mr = this.getBoundingClientRect();
-      const w = mr.width || 180;
-      const h = mr.height || 160;
-      const clipEl = this.closest<HTMLElement>(
-        '.pane-body, .imp-popup-body, .imp-feed-composer',
-      );
-      const clipRect = clipEl ? clipEl.getBoundingClientRect() : null;
-      const minTop = clipRect ? Math.max(pad, clipRect.top) : pad;
-      const maxBottom = clipRect ? Math.min(vh, clipRect.bottom) : vh;
-      const minLeft = clipRect ? Math.max(pad, clipRect.left) : pad;
-      const flipUp =
-        ar.bottom + 4 + h > maxBottom - pad && ar.top - 4 - h >= minTop;
-      this.style.position = 'absolute';
-      this.style.top = flipUp ? 'auto' : 'calc(100% + 4px)';
-      this.style.bottom = flipUp ? 'calc(100% + 4px)' : 'auto';
-      this.dataset.flipY = flipUp ? 'up' : 'down';
-      const overflowLeft = ar.right - w < minLeft;
-      this.style.right = overflowLeft ? 'auto' : '0';
-      this.style.left = overflowLeft ? '0' : 'auto';
-    }
-  }
-
-  private _bindOpenListeners(): void {
-    this._abort?.abort();
-    if (typeof window === 'undefined') return;
-    this._abort = new AbortController();
-    const sig = this._abort.signal;
-
-    window.addEventListener(
-      'pointerdown',
-      (e: PointerEvent) => {
-        if (!this._open) return;
-        const target = e.target as Node | null;
-        if (
-          isFeedbackInteractionTarget(target) ||
-          isFeedbackOverlayActive()
-        ) {
-          return;
-        }
-        if (
-          target &&
-          (this.contains(target) || this._resolvedAnchor()?.contains(target))
-        ) {
-          return;
-        }
-        this.close(false);
-      },
-      {capture: true, signal: sig},
-    );
-
-    window.addEventListener(
-      'keydown',
-      (e: KeyboardEvent) => {
-        if (!this._open || !this.isConnected || isFeedbackOverlayActive()) return;
-        if (e.key === 'Escape') {
-          e.preventDefault();
-          e.stopPropagation();
-          this.close(true);
-          return;
-        }
-        const enabled = this._enabledItems();
-        if (!enabled.length) return;
-        const cur = document.activeElement as HTMLButtonElement | null;
-        const idx = cur ? enabled.indexOf(cur) : -1;
-        if (e.key === 'ArrowDown') {
-          e.preventDefault();
-          enabled[(idx + 1 + enabled.length) % enabled.length].focus({
-            preventScroll: true,
-          });
-        } else if (e.key === 'ArrowUp') {
-          e.preventDefault();
-          enabled[(idx <= 0 ? enabled.length : idx) - 1].focus({
-            preventScroll: true,
-          });
-        } else if (e.key === 'Home') {
-          e.preventDefault();
-          enabled[0].focus({preventScroll: true});
-        } else if (e.key === 'End') {
-          e.preventDefault();
-          enabled[enabled.length - 1].focus({preventScroll: true});
-        }
-      },
-      {capture: true, signal: sig},
-    );
-  }
-
-  render(): void {
-    this._built = true;
-    const cfg = this._cfg || {items: []};
-    const roleKind = cfg.role === 'listbox' ? 'listbox' : 'menu';
-    const itemRole = roleKind === 'listbox' ? 'option' : 'menuitem';
-
-    this.classList.add('imp-menu');
-    if (cfg.className) {
-      for (const token of cfg.className.split(/\s+/).filter(Boolean)) {
-        this.classList.add(token);
+  private _apply(list: readonly MenuItem[], id: string): { list: MenuItem[]; item: LeafItem } | null {
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i]!; if (it.kind === 'separator') continue;
+      if (it.kind === 'submenu') { if (it.disabled) continue; const s = this._apply(it.items, id); if (s) { const c = [...list]; c[i] = { ...it, items: s.list }; return { list: c, item: s.item }; } }
+      else if (it.id === id && !it.disabled) {
+        if (it.kind === 'checkbox') { const nx = { ...it, checked: !it.checked }; const c = [...list]; c[i] = nx; return { list: c, item: nx }; }
+        if (it.kind === 'radio') return { list: list.map((x) => (x.kind === 'radio' && x.group === it.group ? { ...x, checked: x.id === id } : x)), item: { ...it, checked: true } };
+        return { list: [...list], item: it };
       }
     }
-    this.setAttribute('role', roleKind);
-    if (cfg.ariaLabel) this.setAttribute('aria-label', cfg.ariaLabel);
-    this.hidden = !this._open;
-    this.classList.toggle('is-open', this._open);
-
-    this.replaceChildren();
-    this._itemEls = [];
-
-    for (const item of cfg.items || []) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'imp-menu-item';
-      if (item.danger) btn.classList.add('is-danger', 'danger');
-      if (item.selected) btn.classList.add('is-selected');
-      btn.setAttribute('role', itemRole);
-      if (roleKind === 'listbox') {
-        btn.setAttribute('aria-selected', item.selected ? 'true' : 'false');
-      }
-      if (item.id) btn.dataset.menuId = item.id;
-      if (item.attrs) {
-        for (const [k, v] of Object.entries(item.attrs)) {
-          btn.setAttribute(k, v);
-        }
-      }
-      btn.disabled = Boolean(item.disabled);
-      btn.tabIndex = -1;
-
-      if (item.icon) {
-        const iconSpan = document.createElement('span');
-        iconSpan.className = 'imp-menu-item-icon';
-        if (item.icon instanceof Node) {
-          iconSpan.appendChild(item.icon);
-        } else {
-          iconSpan.appendChild(createIcon(item.icon, 14));
-        }
-        btn.appendChild(iconSpan);
-      }
-
-      const lbl = document.createElement('span');
-      lbl.className = 'imp-menu-item-label';
-      lbl.textContent = String(item.label || '');
-      btn.appendChild(lbl);
-
-      btn.onclick = (e: MouseEvent) => {
-        e.stopPropagation();
-        if (btn.disabled) return;
-        this.close(cfg.restoreFocusOnSelect === true);
-        item.onSelect?.(item);
-        cfg.onSelect?.(item);
+    return null;
+  }
+  private _openSub(it: MenuSubmenuItem, btn: HTMLButtonElement): void {
+    if (this._sub?.id === it.id && this._sub.el.open) { this._sub.el.querySelector<HTMLElement>(EN)?.focus({ preventScroll: true }); return; }
+    this._closeSub();
+    const sub = this.ownerDocument.createElement('imp-menu') as ImpMenu;
+    sub._parent = this; sub._keys = this._root()._keys; sub.placement = 'end-start'; sub.setAttribute('aria-label', it.label);
+    if (isRtl(this)) sub.setAttribute('dir', 'rtl');
+    (this.closest('dialog[open]') ?? this._resolveAnchor()?.closest('dialog[open]') ?? this.ownerDocument.body).append(sub); sub.items = it.items;
+    btn.setAttribute('aria-expanded', 'true'); btn.setAttribute('aria-controls', sub.id);
+    this._sub = { el: sub, btn, id: it.id }; sub.show(btn);
+  }
+  private _closeSub(now = false): void {
+    if (!this._sub) return; const { el, btn } = this._sub; this._sub = null; btn.setAttribute('aria-expanded', 'false');
+    if (now || !el.open) { topOff(el); el.remove(); } else el.hide();
+  }
+  private _onKey(e: KeyboardEvent): void {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey) return;
+    const [ok, ck] = isRtl(this) ? ['ArrowLeft', 'ArrowRight'] : ['ArrowRight', 'ArrowLeft'];
+    if (e.key === ok) {
+      const raw = e.target instanceof HTMLButtonElement ? e.target : this.ownerDocument.activeElement;
+      const btn = raw instanceof HTMLButtonElement && raw.parentElement === this ? raw : null;
+      const it = btn ? this._items.find((x): x is MenuSubmenuItem => x.kind === 'submenu' && x.id === btn.dataset['itemId'] && !x.disabled) : undefined;
+      if (it && btn) { e.preventDefault(); e.stopPropagation(); this._openSub(it, btn); }
+    } else if (e.key === ck && this._parent) { e.preventDefault(); e.stopPropagation(); this._parent._closeSub(); }
+    else if (e.key === 'Tab') this._root().hide();
+  }
+  private _place(): void {
+    this._floatAc?.abort(); const [ac, anc] = [(this._floatAc = new AbortController()), this._resolveAnchor()];
+    if (this._pt) {
+      if (anc) this.setAttribute('data-anchor-owner', uid(anc, 'anc'));
+      const upd = (): void => {
+        const { x, y } = this._pt!;
+        Object.assign(this.style, { position: 'fixed', inset: 'auto', margin: '0', left: '0px', top: '0px', maxInlineSize: '', maxBlockSize: '' });
+        const p = computeFloatingPosition({ anchorRect: { x, y, width: 0, height: 0, top: y, right: x, bottom: y, left: x }, floatingSize: { width: this.offsetWidth, height: this.offsetHeight }, safeRect: resolveSafeWorkRect(anc ?? this), placement: this.placement, offset: 2, rtl: isRtl(this) });
+        Object.assign(this.style, { left: `${p.x}px`, top: `${p.y}px`, maxInlineSize: `${p.maxWidth}px`, maxBlockSize: `${p.maxHeight}px` });
+        this.style.setProperty('--imp-transform-origin', p.transformOrigin); this.dataset['placement'] = p.placement; this.dataset['side'] = p.side;
       };
-
-      this._itemEls.push(btn);
-      this.appendChild(btn);
+      upd(); this.ownerDocument.defaultView?.addEventListener('resize', upd, { passive: true, signal: ac.signal });
+    } else if (anc) {
+      this.setAttribute('data-anchor-owner', uid(anc, 'anc')); if (!this._parent) anc.setAttribute('aria-expanded', 'true');
+      attachFloating(anc, this, { placement: this.placement, offset: this._parent ? 4 : 6, flip: true, shift: true, signal: ac.signal });
     }
   }
+  private _setOpen(next: boolean, emit: boolean): void {
+    if ((next && this.disabled) || next === this.open) return;
+    this._sync = true; this.toggleAttribute('open', next); this._sync = false;
+    if (this._ac) { if (next) this._activate(); else this._deactivate(); }
+    this._drv?.bumpEpoch();
+    if (emit) { this.dispatchEvent(new CustomEvent('imp-open-change', { detail: { open: next }, bubbles: true, composed: true })); if (!next) this.dispatchEvent(new CustomEvent('imp-close', { bubbles: true, composed: true })); }
+  }
+  private _activate(): void {
+    this._scopeAc?.abort(); const sc = (this._scopeAc = new AbortController());
+    this.hidden = false; topOn(this); this._place(); this._sig.set(true);
+    const shut = (): void => { if (this._parent) this._parent._closeSub(); else this.hide(); };
+    // Menus anchored inside a modal <dialog> remain Top-Layer & Esc-dismissible even when portaled to <body>; mount inside dialog[open] for native focus/pointer.
+    pushFocusScope(this, { layer: 'popover', trap: false, modal: false, restoreFocus: true, initialFocus: () => this.querySelector<HTMLElement>(EN) ?? this, onDismiss: shut, signal: sc.signal });
+    stampEsc(this);
+    this.ownerDocument.addEventListener('keydown', (e) => { if (isEsc(e) && this.open && !this._sub?.el.open && isTopEsc(this)) { e.preventDefault(); e.stopImmediatePropagation(); shut(); } }, { signal: sc.signal });
+    if (!this._parent) this.ownerDocument.addEventListener('pointerdown', (e) => { const t = e.target instanceof Element ? e.target : null; if (t && !this.contains(t) && !this._resolveAnchor()?.contains(t) && !getResponderChain(t).includes(this)) this.hide(); }, { capture: true, signal: sc.signal });
+  }
+  private _deactivate(): void { delete this.dataset['impEsc']; this._closeSub(); const a = this._resolveAnchor(); if (a && !this._parent) a.setAttribute('aria-expanded', 'false'); this._scopeAc?.abort(); this._scopeAc = null; this._sig.set(false); }
 }
-
-/**
- * Create an accessible floating `<imp-menu>` primitive.
- * @param {!Object} cfg Menu configuration options.
- * @return {!ImpMenu} Menu custom element.
- */
-export function createMenu(cfg: MenuConfig): ImpMenu {
-  const el = document.createElement('imp-menu') as ImpMenu;
-  el.config = cfg;
-  return el;
-}
+if (typeof customElements !== 'undefined' && !customElements.get('imp-menu')) customElements.define('imp-menu', ImpMenu);

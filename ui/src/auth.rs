@@ -16,19 +16,19 @@ const AUTH_COOKIE_NAME: &str = "imp_ui_auth";
 const LOGIN_HTML: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Impromptu Sign In</title>
-<script>(function(){try{var t=localStorage.getItem('imp_theme');if(t==='light'||t==='dark'){document.documentElement.setAttribute('data-theme',t);}}catch(e){}})();</script>
-<link id="imp-tokens-css" rel="stylesheet" href="/tokens.css">
+<script>(function(){try{var s=localStorage.getItem('imp:theme')||'',d=s==='light'||s==='dark'?{scheme:s}:(s?JSON.parse(s):{}),r=document.documentElement;if(d&&typeof d==='object'){var id=typeof d.theme==='string'?d.theme:d.id;if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);var sc=d.scheme||d.colorScheme;if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);r.style.colorScheme=sc;}}}catch(e){}})();</script>
+<style id="imp-tokens-css">/*__IMP_THEME_CSS__*/</style>
 <style>
   :root { color-scheme: light dark; }
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; font: 14px/1.45 var(--imp-font-sans, ui-sans-serif, system-ui, sans-serif); background: var(--bg); color: var(--fg); padding: 16px; box-sizing: border-box; }
-  .card { width: min(380px, 100%); padding: 20px; border-radius: var(--imp-radius-lg, 10px); background: var(--imp-surface-base, var(--surface)); border: 1px solid var(--imp-hairline-strong, var(--bd)); box-shadow: var(--shadow-float, none); box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; font: 14px/1.45 var(--imp-font-sans, ui-sans-serif, system-ui, sans-serif); background: var(--imp-bg, #fbfbfa); color: var(--imp-fg, #141416); padding: 16px; box-sizing: border-box; }
+  .card { width: min(380px, 100%); padding: 20px; border-radius: var(--imp-radius-lg, 10px); background: var(--imp-surface-1, #ffffff); border: 1px solid var(--imp-border, rgba(0,0,0,0.12)); box-sizing: border-box; }
   h1 { margin: 0 0 8px; font-size: 16px; }
-  p { margin: 0 0 12px; font-size: 13px; color: var(--muted); line-height: 1.45; }
-  .hint { margin: 0 0 14px; padding: 8px 10px; border-radius: var(--imp-radius-sm, 6px); background: var(--imp-surface-high, var(--soft)); font-size: 12px; color: var(--muted); line-height: 1.45; }
-  code { font-family: var(--imp-font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--fg); }
-  input { width: 100%; box-sizing: border-box; min-height: 36px; padding: 8px 10px; border-radius: var(--imp-radius-sm, 6px); border: 1px solid var(--imp-hairline-strong, var(--bd)); background: var(--imp-surface-low, var(--soft)); color: var(--fg); margin-bottom: 10px; font: inherit; }
-  button { width: 100%; min-height: 36px; padding: 8px 12px; border: 0; border-radius: var(--imp-radius-sm, 6px); background: var(--accent); color: var(--accent-fg); font: inherit; font-weight: 600; cursor: pointer; }
-  #err { color: var(--bad); font-size: 12px; min-height: 16px; margin-top: 8px; }
+  p { margin: 0 0 12px; font-size: 13px; color: var(--imp-fg-muted, #5c5c66); line-height: 1.45; }
+  .hint { margin: 0 0 14px; padding: 8px 10px; border-radius: var(--imp-radius-sm, 6px); background: var(--imp-surface-2, rgba(0,0,0,0.04)); font-size: 12px; color: var(--imp-fg-muted, #5c5c66); line-height: 1.45; }
+  code { font-family: var(--imp-font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--imp-fg, #141416); }
+  input { width: 100%; box-sizing: border-box; min-height: 36px; padding: 8px 10px; border-radius: var(--imp-radius-sm, 6px); border: 1px solid var(--imp-border, rgba(0,0,0,0.12)); background: var(--imp-bg, #fbfbfa); color: var(--imp-fg, #141416); margin-bottom: 10px; font: inherit; }
+  button { width: 100%; min-height: 36px; padding: 8px 12px; border: 0; border-radius: var(--imp-radius-sm, 6px); background: var(--imp-accent, #1e62d0); color: var(--imp-accent-fg, #ffffff); font: inherit; font-weight: 600; cursor: pointer; }
+  #err { color: var(--imp-danger, #c62828); font-size: 12px; min-height: 16px; margin-top: 8px; }
 </style></head>
 <body><form class="card" id="f"><h1>Impromptu UI Sign In</h1>
 <p>Remote access requires your Impromptu UI access token.</p>
@@ -155,6 +155,14 @@ pub(crate) fn resolve_http_caller(headers: &HeaderMap) -> Result<impromptu_store
     })
 }
 
+fn login_html() -> String {
+    LOGIN_HTML.replacen(
+        "/*__IMP_THEME_CSS__*/",
+        &include_str!("../dist/theme.css").replace("</", "<\\/"),
+        1,
+    )
+}
+
 fn is_public_auth_exempt_path(path: &str) -> bool {
     matches!(
         path,
@@ -163,9 +171,9 @@ fn is_public_auth_exempt_path(path: &str) -> bool {
             | "/api/auth/login"
             | "/api/auth/logout"
             | "/api/auth/status"
-            | "/tokens.css"
             | "/widget_frame"
             | "/manifest.webmanifest"
+            | "/icon.svg"
             | "/icon-192.png"
             | "/icon-512.png"
             | "/icon-512-maskable.png"
@@ -183,22 +191,27 @@ pub(crate) async fn auth_middleware(State(s): State<AppState>, req: Request, nex
     if is_public_auth_exempt_path(path) {
         return next.run(req).await;
     }
-    if matches!(path, "/" | "/index.html") {
-        if let Some(qtok) = extract_query_token(req.uri().query()) {
-            if ct_eq(qtok.as_bytes(), expected.as_bytes()) {
-                let cookie = auth_cookie_header(expected, is_https_request(req.headers()), false);
-                let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
-                if let Ok(v) = HeaderValue::from_str(&cookie) {
-                    resp.headers_mut().insert(header::SET_COOKIE, v);
+    if crate::api_ui_drive::is_turn_authed_drive_request(req.method(), path) {
+        return next.run(req).await;
+    }
+    if matches!(path, "/" | "/index.html" | "/guardrails") {
+        if matches!(path, "/" | "/index.html") {
+            if let Some(qtok) = extract_query_token(req.uri().query()) {
+                if ct_eq(qtok.as_bytes(), expected.as_bytes()) {
+                    let cookie = auth_cookie_header(expected, is_https_request(req.headers()), false);
+                    let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
+                    if let Ok(v) = HeaderValue::from_str(&cookie) {
+                        resp.headers_mut().insert(header::SET_COOKIE, v);
+                    }
+                    return resp;
                 }
-                return resp;
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                    login_html(),
+                )
+                    .into_response();
             }
-            return (
-                StatusCode::UNAUTHORIZED,
-                [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                LOGIN_HTML,
-            )
-                .into_response();
         }
         if is_request_authenticated(req.headers(), expected) {
             return next.run(req).await;
@@ -206,7 +219,7 @@ pub(crate) async fn auth_middleware(State(s): State<AppState>, req: Request, nex
         return (
             StatusCode::UNAUTHORIZED,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            LOGIN_HTML,
+            login_html(),
         )
             .into_response();
     }

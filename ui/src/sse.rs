@@ -48,21 +48,24 @@ fn generate_frame_nonce() -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
-const WIDGET_FRAME_CSP_TEMPLATE: &str = "default-src 'none'; script-src 'nonce-__NONCE__' blob:; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
+const WIDGET_FRAME_CSP_TEMPLATE: &str = "default-src 'none'; script-src 'nonce-__NONCE__' __ORIGIN__/assets/__HASH__/ui/ blob:; style-src 'unsafe-inline' __ORIGIN__/assets/__HASH__/ui/; img-src data: blob: __ORIGIN__/assets/__HASH__/ui/; font-src data: __ORIGIN__/assets/__HASH__/ui/; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'";
 
-fn build_widget_frame_csp(nonce: &str) -> String {
-    WIDGET_FRAME_CSP_TEMPLATE.replace("__NONCE__", nonce)
+fn build_widget_frame_csp(nonce: &str, origin: &str, asset_hash: &str) -> String {
+    WIDGET_FRAME_CSP_TEMPLATE
+        .replace("__NONCE__", nonce)
+        .replace("__ORIGIN__", origin)
+        .replace("__HASH__", asset_hash)
 }
 
 const WIDGET_FRAME_HTML: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><style id="imp-tokens-css">/*__IMP_TOKENS_CSS__*/</style><style>
   @layer overrides {
     :root { color-scheme: light dark; }
-    html, body { margin: 0; padding: 0; font: 400 var(--imp-fs-sm, 13px)/1.45 var(--imp-font-sans, ui-sans-serif, system-ui, sans-serif); color: var(--fg); background: transparent; }
+    html, body { margin: 0; padding: 0; font: 400 var(--imp-fs-sm, 13px)/1.45 var(--imp-font-sans, ui-sans-serif, system-ui, sans-serif); color: var(--imp-fg); background: transparent; }
     #root { width: 100%; box-sizing: border-box; padding: 6px; }
   }
-</style></head>
-<body><div id="root"></div><script id="imp-sdk-bundle" type="application/json">__IMP_SDK_BUNDLE__</script><script nonce="__IMP_NONCE__">
+</style><script type="importmap" nonce="__IMP_NONCE__">__IMP_IMPORTMAP__</script></head>
+<body><div id="root"></div><script nonce="__IMP_NONCE__">
 (() => {
   const clearNonce = (el) => {
     if (!el) return;
@@ -71,10 +74,9 @@ const WIDGET_FRAME_HTML: &str = r#"<!doctype html>
   };
   const curScript = document.currentScript;
   const BOOT_NONCE = curScript ? (curScript.nonce || curScript.getAttribute('nonce') || '') : '';
-  if (curScript) {
-    clearNonce(curScript);
-    curScript.remove();
-  }
+  const hasImportmap = Boolean(document.querySelector('script[type="importmap"]'));
+  for (const s of document.querySelectorAll('script')) clearNonce(s);
+  if (curScript) curScript.remove();
   let channelId = null;
   window.addEventListener('error', (ev) => {
     window.parent.postMessage({
@@ -127,34 +129,6 @@ const WIDGET_FRAME_HTML: &str = r#"<!doctype html>
     }
   };
 
-  // Strictly ordered: construct @imp/* blob: URLs and insert <script type="importmap">
-  // BEFORE any <script type="module"> is created.
-  const bundleEl = document.getElementById('imp-sdk-bundle');
-  let sdkMap = null;
-  if (bundleEl) {
-    try {
-      const parsed = JSON.parse(bundleEl.textContent || '{}');
-      bundleEl.remove();
-      if (parsed && typeof parsed === 'object' && origCreateObjectURL) {
-        const imports = {};
-        for (const [spec, code] of Object.entries(parsed)) {
-          if (typeof code === 'string') {
-            imports[spec] = origCreateObjectURL(new Blob([code], { type: 'text/javascript' }));
-          }
-        }
-        const im = document.createElement('script');
-        im.type = 'importmap';
-        if (BOOT_NONCE) im.nonce = BOOT_NONCE;
-        im.textContent = JSON.stringify({ imports });
-        document.head.appendChild(im);
-        clearNonce(im);
-        sdkMap = imports;
-      }
-    } catch {
-      try { bundleEl.remove(); } catch {}
-    }
-  }
-
   let currentTables = {};
   let currentState = {};
   let currentThemeMode = 'system';
@@ -205,6 +179,14 @@ const WIDGET_FRAME_HTML: &str = r#"<!doctype html>
         currentTheme = msg.resolvedTheme;
       } else if (dt === 'dark' || dt === 'light') {
         currentTheme = dt;
+      }
+      if (msg.resolvedTheme === 'dark' || msg.resolvedTheme === 'light' || msg.theme === 'dark' || msg.theme === 'light') {
+        const scheme = (msg.resolvedTheme === 'dark' || msg.resolvedTheme === 'light') ? msg.resolvedTheme : msg.theme;
+        document.documentElement.setAttribute('data-scheme', scheme);
+        document.documentElement.style.colorScheme = scheme;
+      } else if (msg.theme === 'system') {
+        document.documentElement.removeAttribute('data-scheme');
+        document.documentElement.style.colorScheme = '';
       }
     }
     if (msg.density === 'compact' || msg.density === 'comfortable') {
@@ -564,33 +546,31 @@ const WIDGET_FRAME_HTML: &str = r#"<!doctype html>
       }
     }
   });
-  window.parent.postMessage({ type: 'widget.ready', importmap: Boolean(sdkMap) }, '*');
+  window.parent.postMessage({ type: 'widget.ready', importmap: hasImportmap }, '*');
 })();
 </script></body></html>"#;
 
-pub(crate) async fn handle_widget_frame(State(s): State<AppState>) -> Response {
-    let tokens_css = crate::hot_reload::read_asset(
-        s.cfg.frontend_dir.as_deref(),
-        "/tokens.css",
-        &s.cfg.extra_widgets,
-    )
-    .map(|(_, _, b)| String::from_utf8_lossy(&b).into_owned())
-    .unwrap_or_else(|| include_str!("../assets/tokens.css").to_string());
-    let safe_css = tokens_css.replace("</style>", "<\\/style>");
-    let sdk_bundle = crate::tmux_ui::widget_frame_sdk_bundle(
-        s.cfg.frontend_dir.as_deref(),
-        &tokens_css,
-    );
-    let sdk_json = serde_json::to_string(&sdk_bundle)
-        .unwrap_or_else(|_| "{}".to_string())
-        .replace("</", "<\\/");
+pub(crate) async fn handle_widget_frame(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiErr> {
+    let origin =
+        crate::frame::resolve_request_origin_with(&headers, s.cfg.allow_remote).map_err(ApiErr::bad)?;
+    let frontend_dir = s.cfg.frontend_dir.clone();
+    let manifest = blocking(move || {
+        crate::asset_pack::load_asset_manifest(frontend_dir.as_deref())
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))
+    })
+    .await?;
+    let safe_css = include_str!("../dist/theme.css").replace("</", "<\\/");
+    let importmap_json = crate::frame::build_frame_importmap_json(&origin, &manifest);
     let nonce = generate_frame_nonce();
-    let csp = build_widget_frame_csp(&nonce);
+    let csp = build_widget_frame_csp(&nonce, &origin, &manifest.asset_manifest_hash);
     let html = WIDGET_FRAME_HTML
         .replacen("/*__IMP_TOKENS_CSS__*/", &safe_css, 1)
-        .replacen("__IMP_SDK_BUNDLE__", &sdk_json, 1)
-        .replacen("__IMP_NONCE__", &nonce, 1);
-    (
+        .replacen("__IMP_IMPORTMAP__", &importmap_json, 1)
+        .replace("__IMP_NONCE__", &nonce);
+    Ok((
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
@@ -601,7 +581,7 @@ pub(crate) async fn handle_widget_frame(State(s): State<AppState>) -> Response {
         ],
         html,
     )
-        .into_response()
+        .into_response())
 }
 
 fn spawn_sse<Fut: Future<Output = Result<(), ()>> + Send + 'static>(
@@ -713,10 +693,73 @@ fn parse_sse_handles(q: &HashMap<String, String>) -> Result<Option<Vec<Handle>>,
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct RequestedStoreCursor {
+    since: Option<u64>,
+    store_uid: Option<String>,
+    schema_version: Option<u64>,
+}
+
+/// Parses a per-store cursor vector `<store_id>.<store_uid>.<seq>[@<schema_version>],...`.
+fn parse_cursor_vector(raw: &str) -> Result<HashMap<String, RequestedStoreCursor>, ApiErr> {
+    let mut out = HashMap::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let mut parts = entry.rsplitn(3, '.');
+        let Some(seq_part) = parts.next() else {
+            return Err(ApiErr::bad(format!("invalid cursor '{entry}'")));
+        };
+        let Some(uid_part) = parts.next().filter(|s| !s.is_empty()) else {
+            return Err(ApiErr::bad(format!("invalid cursor '{entry}'")));
+        };
+        let Some(sid_part) = parts.next().filter(|s| !s.is_empty()) else {
+            return Err(ApiErr::bad(format!("invalid cursor '{entry}'")));
+        };
+        let (seq_raw, schema_version) = match seq_part.split_once('@') {
+            Some((s, v)) => (s, Some(parse_u64("cursor schema_version", v)?)),
+            None => (seq_part, None),
+        };
+        let since = parse_u64("cursor seq", seq_raw)?;
+        out.insert(
+            sid_part.to_string(),
+            RequestedStoreCursor {
+                since: Some(since),
+                store_uid: Some(uid_part.to_string()),
+                schema_version,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn parse_sse_cursors_and_since(
+    q: &HashMap<String, String>,
+    hdrs: &HeaderMap,
+) -> Result<(Option<u64>, HashMap<String, RequestedStoreCursor>), ApiErr> {
+    if let Some(raw_vec) = opt_trimmed(q.get("cursors").map(String::as_str)) {
+        return Ok((None, parse_cursor_vector(&raw_vec)?));
+    }
+    if let Some(since_raw) = q.get("since").map(String::as_str) {
+        return Ok((Some(parse_u64("since query", since_raw)?), HashMap::new()));
+    }
+    if let Some(last_id) = hdr(hdrs, "last-event-id").map(str::trim).filter(|s| !s.is_empty()) {
+        if last_id.contains('.') {
+            return Ok((None, parse_cursor_vector(last_id)?));
+        }
+        return Ok((Some(parse_u64("Last-Event-ID", last_id)?), HashMap::new()));
+    }
+    Ok((None, HashMap::new()))
+}
+
 struct SseStoreCursor {
     store_id: String,
     store: Store,
+    store_uid: String,
+    schema_version: u64,
     last_seq: u64,
+    pending_expected_uid: Option<String>,
+    pending_expected_schema: Option<u64>,
+    fence_schema: bool,
+    needs_initial_drain: bool,
     cancel: CancellationToken,
 }
 
@@ -761,7 +804,7 @@ impl SseCursors {
         }
     }
 
-    fn sync(&mut self, mounted: &[MountedStore], c: &SseLoopCtx, init_since: Option<u64>) {
+    fn sync(&mut self, mounted: &[MountedStore], c: &SseLoopCtx, initial: bool) {
         let allowed = |sid: &str| {
             c.stores_filter
                 .as_deref()
@@ -778,10 +821,46 @@ impl SseCursors {
             if !allowed(&m.store_id) || self.entries.iter().any(|cur| cur.store_id == m.store_id) {
                 continue;
             }
-            let last_seq = match init_since {
-                Some(s) if c.stores_filter.is_some() || m.store_id == c.active_store_id => s,
-                _ => m.store.head_seq().unwrap_or(0),
+            let meta = c
+                .init_meta
+                .get(&m.store_id)
+                .filter(|_| initial)
+                .cloned()
+                .or_else(|| m.store.sync_meta().ok())
+                .unwrap_or_default();
+            let applies_scalar = initial
+                && (c.stores_filter.as_ref().is_some_and(|f| f.len() == 1)
+                    || (c.stores_filter.is_some()
+                        && c.init_store_uid.is_none()
+                        && c.init_schema_version.is_none())
+                    || m.store_id == c.primary_store_id);
+            let req_cur = if initial {
+                c.init_cursors.get(&m.store_id).cloned().or_else(|| {
+                    applies_scalar.then(|| RequestedStoreCursor {
+                        since: c.init_since,
+                        store_uid: c.init_store_uid.clone(),
+                        schema_version: c.init_schema_version,
+                    })
+                })
+            } else {
+                None
             };
+            let (last_seq, pending_expected_uid, pending_expected_schema, needs_initial_drain) =
+                match req_cur {
+                    Some(rc) => {
+                        let has_req = rc.since.is_some()
+                            || rc.store_uid.is_some()
+                            || rc.schema_version.is_some();
+                        (
+                            rc.since.unwrap_or(meta.head_seq),
+                            rc.store_uid,
+                            rc.schema_version,
+                            has_req,
+                        )
+                    }
+                    None => (meta.head_seq, None, None, false),
+                };
+            let fence_schema = pending_expected_schema.is_some();
             let cancel = spawn_store_push_bridge(
                 m.store_id.clone(),
                 &m.store,
@@ -792,14 +871,21 @@ impl SseCursors {
             self.entries.push(SseStoreCursor {
                 store_id: m.store_id.clone(),
                 store: m.store.clone(),
+                store_uid: meta.store_uid,
+                schema_version: meta.schema_version,
                 last_seq,
+                pending_expected_uid,
+                pending_expected_schema,
+                fence_schema,
+                needs_initial_drain,
                 cancel,
             });
         }
     }
 }
 
-const DEFAULT_SSE_RESYNC_MAX_GAP: u64 = 200;
+pub const DEFAULT_SSE_RESYNC_MAX_GAP: u64 = 2_000;
+const SSE_REPLAY_BATCH_CAP: usize = 256;
 
 fn sse_resync_max_gap() -> u64 {
     std::env::var("IMP_SSE_RESYNC_MAX_GAP")
@@ -809,39 +895,79 @@ fn sse_resync_max_gap() -> u64 {
         .unwrap_or(DEFAULT_SSE_RESYNC_MAX_GAP)
 }
 
+fn classify_resync_reason(
+    meta: &impromptu_store::StoreSyncMeta,
+    requested_since: u64,
+    expected_uid: Option<&str>,
+    expected_schema: Option<u64>,
+    max_gap: u64,
+) -> Option<&'static str> {
+    if expected_uid.is_some_and(|u| u != meta.store_uid) {
+        Some("store_changed")
+    } else if expected_schema.is_some_and(|v| v != meta.schema_version) {
+        Some("schema_changed")
+    } else if requested_since > meta.head_seq {
+        Some("cursor_ahead")
+    } else if requested_since < meta.events_floor_seq
+        || meta.head_seq.saturating_sub(requested_since) > max_gap
+    {
+        Some("gap_exceeded")
+    } else {
+        None
+    }
+}
+
+async fn send_resync_frame(
+    cursor: &mut SseStoreCursor,
+    meta: &impromptu_store::StoreSyncMeta,
+    requested_since: u64,
+    max_gap: u64,
+    reason: &str,
+    tx: &mpsc::Sender<Result<Event, Infallible>>,
+) -> Result<(), ()> {
+    cursor.store_uid = meta.store_uid.clone();
+    cursor.schema_version = meta.schema_version;
+    cursor.last_seq = meta.head_seq;
+    let payload = json!({
+        "store_id": cursor.store_id,
+        "store_uid": meta.store_uid,
+        "schema_version": meta.schema_version,
+        "requested_since": requested_since,
+        "head_seq": meta.head_seq,
+        "events_floor_seq": meta.events_floor_seq,
+        "max_gap": max_gap,
+        "reason": reason,
+    });
+    sse_send(tx, Some(meta.head_seq as i64), "resync", &payload).await
+}
+
 async fn emit_resync_if_needed(
     cursor: &mut SseStoreCursor,
     requested_since: u64,
     tx: &mpsc::Sender<Result<Event, Infallible>>,
-    lagged_reason: Option<&str>,
-) -> Result<bool, ()> {
+    forced_reason: Option<&str>,
+) -> Result<(bool, impromptu_store::StoreSyncMeta, u64), ()> {
     let s = cursor.store.clone();
-    let Ok(head_seq) = blocking(move || Ok(s.head_seq()?)).await else {
+    let Ok(meta) = blocking(move || Ok(s.sync_meta()?)).await else {
         return Err(());
     };
     let max_gap = sse_resync_max_gap();
-    let reason = if let Some(r) = lagged_reason {
-        Some(r)
-    } else if requested_since > head_seq {
-        Some("cursor_ahead")
-    } else if head_seq.saturating_sub(requested_since) > max_gap {
-        Some("gap_exceeded")
-    } else {
-        None
-    };
-    let Some(reason) = reason else {
-        return Ok(false);
-    };
-    cursor.last_seq = head_seq;
-    let payload = json!({
-        "store_id": cursor.store_id,
-        "requested_since": requested_since,
-        "head_seq": head_seq,
-        "max_gap": max_gap,
-        "reason": reason,
-    });
-    sse_send(tx, Some(head_seq as i64), "resync", &payload).await?;
-    Ok(true)
+    let init_uid = cursor.pending_expected_uid.take();
+    let init_schema = cursor.pending_expected_schema.take();
+    let exp_uid = init_uid
+        .as_deref()
+        .or_else(|| (!cursor.store_uid.is_empty()).then_some(cursor.store_uid.as_str()));
+    let exp_schema = init_schema
+        .or_else(|| (cursor.fence_schema && cursor.schema_version > 0).then_some(cursor.schema_version));
+    let reason = forced_reason
+        .or_else(|| classify_resync_reason(&meta, requested_since, exp_uid, exp_schema, max_gap));
+    if let Some(reason) = reason {
+        send_resync_frame(cursor, &meta, requested_since, max_gap, reason, tx).await?;
+        return Ok((true, meta, max_gap));
+    }
+    cursor.store_uid = meta.store_uid.clone();
+    cursor.schema_version = meta.schema_version;
+    Ok((false, meta, max_gap))
 }
 
 async fn drain_store_cursor(
@@ -849,36 +975,96 @@ async fn drain_store_cursor(
     hf: Option<&[Handle]>,
     tx: &mpsc::Sender<Result<Event, Infallible>>,
 ) -> Result<(), ()> {
-    let since = cursor.last_seq;
-    if emit_resync_if_needed(cursor, since, tx, None).await? {
+    let initial_since = cursor.last_seq;
+    let (resynced, meta, max_gap) = emit_resync_if_needed(cursor, initial_since, tx, None).await?;
+    if resynced || cursor.last_seq >= meta.head_seq {
         return Ok(());
     }
-    let cap = (sse_resync_max_gap() as usize).clamp(1, 2000);
-    let s = cursor.store.clone();
-    let Ok(events) = blocking(move || Ok(s.events_since(since, Some(cap))?)).await else {
-        return Err(());
-    };
-    for ev in &events {
-        cursor.last_seq = cursor.last_seq.max(ev.seq);
-        if crate::tmux_ui::is_tmux_state_event(ev) {
-            continue;
+    let mut remaining = max_gap.min(usize::MAX as u64) as usize;
+    while remaining > 0 && cursor.last_seq < meta.head_seq {
+        let batch = remaining.clamp(1, SSE_REPLAY_BATCH_CAP);
+        let since = cursor.last_seq;
+        let s = cursor.store.clone();
+        // Fetch the event batch and `(store_uid, schema_version, head_seq, events_floor_seq)`
+        // inside a single repeatable-read snapshot transaction (fail-closed on backend error) so
+        // concurrent compaction — including selective mid-range pruning that preserves `since + 1`
+        // while advancing `events_floor_seq` — always emits `resync` instead of skipping events.
+        let Ok((snap_meta, events)) = blocking(move || {
+            let mut snap = s.read_snapshot(vec![impromptu_store::StoreRead::EventsSince {
+                since_seq: since,
+                limit: Some(batch),
+            }])?;
+            let events = match snap.results.pop() {
+                Some(impromptu_store::StoreReadResult::Events(evs)) => evs,
+                _ => {
+                    return Err(crate::server::ApiErr(
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        "unexpected EventsSince snapshot result".into(),
+                    ));
+                }
+            };
+            let sm = impromptu_store::StoreSyncMeta {
+                store_uid: snap.store_uid,
+                schema_version: snap.schema_version,
+                head_seq: snap.seq,
+                events_floor_seq: snap.events_floor_seq,
+            };
+            Ok((sm, events))
+        })
+        .await
+        else {
+            return Err(());
+        };
+        if !cursor.store_uid.is_empty() && snap_meta.store_uid != cursor.store_uid {
+            send_resync_frame(cursor, &snap_meta, since, max_gap, "store_changed", tx).await?;
+            return Ok(());
         }
-        if hf.as_ref().is_none_or(|f| event_matches_handles(ev, f)) {
-            if let Ok(val) = serde_json::to_value(ev) {
-                let tagged = tag_value_store_id(val, &cursor.store_id);
-                sse_send(tx, Some(ev.seq as i64), "store_event", &tagged).await?;
-                if ev.kind == crate::ui_construct::UI_CONSTRUCT_EVENT_KIND && !ev.payload.is_null() {
-                    let ctagged = tag_value_store_id(ev.payload.clone(), &cursor.store_id);
-                    sse_send(tx, Some(ev.seq as i64), "ui_construct", &ctagged).await?;
+        if cursor.fence_schema
+            && cursor.schema_version > 0
+            && snap_meta.schema_version != cursor.schema_version
+        {
+            send_resync_frame(cursor, &snap_meta, since, max_gap, "schema_changed", tx).await?;
+            return Ok(());
+        }
+        if since < snap_meta.events_floor_seq {
+            send_resync_frame(cursor, &snap_meta, since, max_gap, "gap_exceeded", tx).await?;
+            return Ok(());
+        }
+        if since > snap_meta.head_seq {
+            send_resync_frame(cursor, &snap_meta, since, max_gap, "cursor_ahead", tx).await?;
+            return Ok(());
+        }
+        if events.is_empty() {
+            break;
+        }
+        for ev in &events {
+            cursor.last_seq = cursor.last_seq.max(ev.seq);
+            if hf.as_ref().is_none_or(|f| event_matches_handles(ev, f)) {
+                if let Ok(val) = serde_json::to_value(ev) {
+                    let tagged = tag_value_store_id(val, &cursor.store_id);
+                    sse_send(tx, Some(ev.seq as i64), "store_event", &tagged).await?;
+                    if ev.kind == crate::ui_construct::UI_CONSTRUCT_EVENT_KIND
+                        && !ev.payload.is_null()
+                    {
+                        let ctagged = tag_value_store_id(ev.payload.clone(), &cursor.store_id);
+                        sse_send(tx, Some(ev.seq as i64), "ui_construct", &ctagged).await?;
+                    }
                 }
             }
         }
+        remaining = remaining.saturating_sub(events.len());
+        if events.len() < batch {
+            break;
+        }
     }
-    if events.len() >= cap {
+    if remaining == 0 {
         let s2 = cursor.store.clone();
-        if let Ok(head_seq) = blocking(move || Ok(s2.head_seq()?)).await {
-            if head_seq > cursor.last_seq {
-                let _ = emit_resync_if_needed(cursor, since, tx, Some("lagged")).await?;
+        if let Ok(fresh) = blocking(move || Ok(s2.sync_meta()?)).await {
+            if fresh.head_seq.saturating_sub(cursor.last_seq) > max_gap
+                || cursor.last_seq < fresh.events_floor_seq
+            {
+                send_resync_frame(cursor, &fresh, initial_since, max_gap, "gap_exceeded", tx)
+                    .await?;
             }
         }
     }
@@ -887,6 +1073,8 @@ async fn drain_store_cursor(
 
 struct SseLoopCtx {
     _sse_guard: crate::api_presence::SseConnGuard,
+    _drive_guard: crate::api_ui_drive::UiDriveConnGuard,
+    drive_rx: mpsc::Receiver<serde_json::Value>,
     stop: CancellationToken,
     rx: watch::Receiver<ActiveStore>,
     mounted_rx: watch::Receiver<Vec<MountedStore>>,
@@ -897,15 +1085,20 @@ struct SseLoopCtx {
     plugin_host: std::sync::Arc<impromptu_host::plugin::PluginHost>,
     plugin_status_rx: watch::Receiver<u64>,
     stores_filter: Option<Vec<String>>,
+    primary_store_id: String,
     active_store_id: String,
     init_mounted: Vec<MountedStore>,
+    init_meta: HashMap<String, impromptu_store::StoreSyncMeta>,
     init_since: Option<u64>,
+    init_store_uid: Option<String>,
+    init_schema_version: Option<u64>,
+    init_cursors: HashMap<String, RequestedStoreCursor>,
     hf: Option<Vec<Handle>>,
     agent_filter: Option<String>,
     fe_dir: Option<std::path::PathBuf>,
-    extra_widgets: Vec<&'static str>,
     hot_reload: bool,
     poll: Duration,
+    hello: serde_json::Value,
     ready: serde_json::Value,
     active_gen: u64,
 }
@@ -917,10 +1110,12 @@ async fn run_sse_loop(
     let stream_stop = c.stop.child_token();
     let (wake_tx, mut wake_rx) = mpsc::channel::<String>(128);
     let mut cursors = SseCursors::new(wake_tx, stream_stop.clone());
-    cursors.sync(&c.init_mounted, &c, c.init_since);
+    cursors.sync(&c.init_mounted, &c, true);
+    sse_send(&tx, None, "hello", &c.hello).await?;
     sse_send(&tx, None, "ready", &c.ready).await?;
-    if c.init_since.is_some() {
-        for cur in &mut cursors.entries {
+    for cur in &mut cursors.entries {
+        if cur.needs_initial_drain {
+            cur.needs_initial_drain = false;
             drain_store_cursor(cur, c.hf.as_deref(), &tx).await?;
         }
     }
@@ -928,30 +1123,57 @@ async fn run_sse_loop(
         tokio::select! {
             _ = c.stop.cancelled() => break,
             _ = tx.closed() => break,
+            Some(frame) = c.drive_rx.recv() => {
+                sse_send(&tx, None, crate::api_ui_drive::UI_DRIVE_SSE_EVENT, &frame).await?;
+            }
             res = c.rx.changed() => {
                 if res.is_err() { break; }
                 let next = c.rx.borrow_and_update().clone();
                 if next.generation != c.active_gen {
                     c.active_gen = next.generation;
                     c.active_store_id = next.store_id.clone();
-                    let Ok(seq) = next.store.head_seq() else { break };
+                    let next_store = next.store.clone();
+                    let Ok(meta) = blocking(move || Ok(next_store.sync_meta()?)).await else { break };
                     let cur_mounted = c.mounted_rx.borrow_and_update().clone();
-                    cursors.sync(&cur_mounted, &c, None);
-                    if let Some(cur) = cursors.entries.iter_mut().find(|x| x.store_id == c.active_store_id) { cur.last_seq = seq; }
-                    let chg = json!({ "store_id": c.active_store_id, "store_path": next.store_path.display().to_string(), "seq": seq });
+                    cursors.sync(&cur_mounted, &c, false);
+                    let wake_tx_cl = cursors.wake_tx.clone();
+                    let stop_cl = cursors.stream_stop.clone();
+                    if let Some(cur) = cursors.entries.iter_mut().find(|x| x.store_id == c.active_store_id) {
+                        cur.cancel.cancel();
+                        cur.store = next.store.clone();
+                        cur.store_uid = meta.store_uid.clone();
+                        cur.schema_version = meta.schema_version;
+                        cur.last_seq = meta.head_seq;
+                        cur.cancel = spawn_store_push_bridge(
+                            cur.store_id.clone(),
+                            &cur.store,
+                            c.hf.as_deref(),
+                            wake_tx_cl,
+                            &stop_cl,
+                        );
+                    }
+                    let chg = json!({
+                        "store_id": c.active_store_id,
+                        "store_path": next.store_path.display().to_string(),
+                        "store_uid": meta.store_uid,
+                        "schema_version": meta.schema_version,
+                        "seq": meta.head_seq,
+                        "head_seq": meta.head_seq,
+                        "events_floor_seq": meta.events_floor_seq,
+                    });
                     sse_send(&tx, None, "store_changed", &chg).await?;
                 }
             }
             res = c.mounted_rx.changed() => {
                 if res.is_err() { break; }
                 let cur_mounted = c.mounted_rx.borrow_and_update().clone();
-                cursors.sync(&cur_mounted, &c, None);
+                cursors.sync(&cur_mounted, &c, false);
             }
             res = c.fe_rx.changed() => {
                 if res.is_err() { break; }
                 let ev = json!({
                     "generation": *c.fe_rx.borrow_and_update(),
-                    "ui_version": compute_ui_version(c.fe_dir.as_deref(), None, &c.extra_widgets),
+                    "ui_version": compute_ui_version(c.fe_dir.as_deref()),
                     "hot_reload": c.hot_reload,
                 });
                 sse_send(&tx, None, "frontend_reload", &ev).await?;
@@ -1010,7 +1232,14 @@ pub(crate) async fn handle_get_events(
     headers: HeaderMap,
 ) -> Result<Response, ApiErr> {
     let hf = parse_sse_handles(&q)?;
-    let stores_filter = match opt_trimmed(q.get("stores").map(String::as_str)) {
+    let explicit_store_id = opt_trimmed(q.get("store_id").map(String::as_str));
+    let explicit_stores = opt_trimmed(q.get("stores").map(String::as_str));
+    if let (Some(sid), Some(st)) = (&explicit_store_id, &explicit_stores) {
+        if sid != st {
+            return Err(ApiErr::bad("conflicting store_id and stores query parameters"));
+        }
+    }
+    let stores_filter: Option<Vec<String>> = match explicit_stores.or(explicit_store_id) {
         Some(raw) => Some(
             resolve_stores_filter(&state, Some(&raw))?
                 .into_iter()
@@ -1033,11 +1262,49 @@ pub(crate) async fn handle_get_events(
     let active = rx.borrow().clone();
     let init_mounted = mounted_rx.borrow_and_update().clone();
     let _ = *fe_rx.borrow_and_update();
-    let init_since = parse_sse_since(q.get("since").map(String::as_str), &headers)?;
-    let active_last_seq = match init_since {
-        Some(s) => s,
-        None => active.store.head_seq().map_err(ApiErr::bad)?,
+    let (init_since, init_cursors) = parse_sse_cursors_and_since(&q, &headers)?;
+    let init_store_uid = opt_trimmed(q.get("store_uid").map(String::as_str));
+    let init_schema_version = opt_trimmed(q.get("schema_version").map(String::as_str))
+        .as_deref()
+        .map(|raw| parse_u64("schema_version query", raw))
+        .transpose()?;
+    let meta_targets: Vec<(String, Store)> = init_mounted
+        .iter()
+        .filter(|m| {
+            stores_filter
+                .as_deref()
+                .is_none_or(|f| f.iter().any(|x| x == &m.store_id))
+        })
+        .map(|m| (m.store_id.clone(), m.store.clone()))
+        .collect();
+    let active_for_meta = (active.store_id.clone(), active.store.clone());
+    let (init_meta, active_meta) = blocking(move || {
+        let mut map = HashMap::with_capacity(meta_targets.len());
+        for (sid, st) in meta_targets {
+            let meta = st.sync_meta().map_err(ApiErr::bad)?;
+            map.insert(sid, meta);
+        }
+        let am = match map.get(&active_for_meta.0) {
+            Some(m) => m.clone(),
+            None => active_for_meta.1.sync_meta().map_err(ApiErr::bad)?,
+        };
+        Ok((map, am))
+    })
+    .await?;
+    let primary_store_id = match stores_filter.as_deref() {
+        Some([only]) => only.clone(),
+        Some(list) if !list.iter().any(|x| x == &active.store_id) => {
+            list.first().cloned().unwrap_or_else(|| active.store_id.clone())
+        }
+        _ => active.store_id.clone(),
     };
+    let primary_meta =
+        init_meta.get(&primary_store_id).cloned().unwrap_or_else(|| active_meta.clone());
+    let active_last_seq = init_cursors
+        .get(&active.store_id)
+        .and_then(|c| c.since)
+        .or(init_since)
+        .unwrap_or(active_meta.head_seq);
     let trace_rx = state.trace_events.subscribe();
     let mut trace_ready_rx = state.trace_ready.subscribe();
     state.trace_wake.notify_one();
@@ -1060,12 +1327,42 @@ pub(crate) async fn handle_get_events(
     let init_upd = crate::api_ops::snapshot_update_status(&state);
     let mut plugin_status_rx = state.plugin_host.subscribe_status();
     let _ = *plugin_status_rx.borrow_and_update();
+    let ui_version = compute_ui_version(state.cfg.frontend_dir.as_deref());
+    let max_gap = sse_resync_max_gap();
+    let stores_sync: Vec<serde_json::Value> = init_mounted
+        .iter()
+        .filter_map(|m| {
+            let sm = init_meta.get(&m.store_id)?;
+            Some(json!({
+                "store_id": m.store_id,
+                "store_uid": sm.store_uid,
+                "schema_version": sm.schema_version,
+                "head_seq": sm.head_seq,
+                "events_floor_seq": sm.events_floor_seq,
+            }))
+        })
+        .collect();
+    let hello = json!({
+        "store_id": primary_store_id,
+        "store_uid": primary_meta.store_uid,
+        "schema_version": primary_meta.schema_version,
+        "head_seq": primary_meta.head_seq,
+        "events_floor_seq": primary_meta.events_floor_seq,
+        "max_gap": max_gap,
+        "boot_id": state.boot_id,
+        "ui_version": ui_version,
+        "stores": stores_sync,
+    });
     let ready = json!({
         "seq": active_last_seq,
+        "head_seq": active_meta.head_seq,
+        "events_floor_seq": active_meta.events_floor_seq,
+        "store_uid": active_meta.store_uid,
+        "schema_version": active_meta.schema_version,
         "active_store_id": active.store_id,
         "mounted_stores": mounted_stores_json(&init_mounted, &active.store_id),
         "boot_id": state.boot_id,
-        "ui_version": compute_ui_version(state.cfg.frontend_dir.as_deref(), None, &state.cfg.extra_widgets),
+        "ui_version": ui_version,
         "hot_reload": state.cfg.hot_reload,
         "allow_restart": state.cfg.allow_restart,
         "construction_mode": crate::effective_construction_mode(&state.cfg),
@@ -1074,8 +1371,29 @@ pub(crate) async fn handle_get_events(
         "plugin_statuses": state.plugin_host.statuses(),
         "plugin_host_lock_held": state.plugin_host.lock_held(),
     });
+    let sse_principal = crate::auth::resolve_http_caller(&headers)?.principal;
+    let sse_tab_id = match q.get("tab_id").map(|s| s.trim()) {
+        None => None,
+        Some(tid) if crate::surface_verify::is_valid_drive_id(tid) => Some(tid.to_string()),
+        Some(_) => return Err(ApiErr::bad("invalid tab_id query parameter")),
+    };
+    let sse_visible = !matches!(
+        q.get("visible").map(|s| s.trim()),
+        Some("0" | "false" | "FALSE")
+    );
+    let sse_tainted = matches!(
+        q.get("surface_tainted").map(|s| s.trim()),
+        Some("1" | "true" | "TRUE")
+    );
+    let sse_view = opt_trimmed(q.get("view").map(String::as_str));
+    let (drive_rx, _drive_guard) = state
+        .ui_drive
+        .connect_sse(sse_principal, sse_tab_id, sse_visible, sse_view, sse_tainted)
+        .map_err(|(st, msg)| ApiErr(st, msg.into()))?;
     let ctx = SseLoopCtx {
         _sse_guard: state.presence.track_sse(),
+        _drive_guard,
+        drive_rx,
         stop: state.stop.clone(),
         rx,
         mounted_rx,
@@ -1086,15 +1404,20 @@ pub(crate) async fn handle_get_events(
         plugin_host: std::sync::Arc::clone(&state.plugin_host),
         plugin_status_rx,
         stores_filter,
+        primary_store_id,
         active_store_id: active.store_id,
         init_mounted,
+        init_meta,
         init_since,
+        init_store_uid,
+        init_schema_version,
+        init_cursors,
         hf,
         agent_filter,
         fe_dir: state.cfg.frontend_dir.clone(),
-        extra_widgets: state.cfg.extra_widgets.clone(),
         hot_reload: state.cfg.hot_reload,
         poll: Duration::from_millis(state.cfg.poll_ms),
+        hello,
         ready,
         active_gen: active.generation,
     };
@@ -1199,7 +1522,13 @@ mod tests {
         let mut cursor = SseStoreCursor {
             store_id: "default".into(),
             store: store.clone(),
+            store_uid: String::new(),
+            schema_version: 0,
             last_seq: 0,
+            pending_expected_uid: None,
+            pending_expected_schema: None,
+            fence_schema: false,
+            needs_initial_drain: false,
             cancel: CancellationToken::new(),
         };
         drain_store_cursor(&mut cursor, None, &tx).await.unwrap();
@@ -1234,7 +1563,13 @@ mod tests {
         let mut cursor = SseStoreCursor {
             store_id: "default".into(),
             store: store.clone(),
+            store_uid: String::new(),
+            schema_version: 0,
             last_seq: 0,
+            pending_expected_uid: None,
+            pending_expected_schema: None,
+            fence_schema: false,
+            needs_initial_drain: false,
             cancel: CancellationToken::new(),
         };
         let filter = vec![Handle::parse("agent:someone-else").unwrap()];
@@ -1246,45 +1581,5 @@ mod tests {
         let wire = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(wire.is_empty(), "expected no SSE events for unmatched filter, got: {wire}");
         assert!(cursor.last_seq >= 1);
-    }
-
-    #[tokio::test]
-    async fn drain_store_cursor_filters_internal_tmux_state_events_and_advances_cursor() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("sse_tmux_filter.db");
-        let store = open_store_path(&db).unwrap();
-        let eng = impromptu_tmux::TmuxEngine::from_script(crate::tmux_ui::DEFAULT_LAYOUT_TMUX)
-            .unwrap();
-        crate::tmux_ui::save_tmux_state_to_store(&store, eng.state()).unwrap();
-        store
-            .commit(
-                &[],
-                &[CommitOp::PutNode {
-                    id: Some("task-visible".into()),
-                    tags: vec!["task".into()],
-                    owner: "tester".into(),
-                    body: json!({ "title": "Visible Task" }),
-                }],
-            )
-            .unwrap();
-        let expected_seq = store.head_seq().unwrap();
-
-        let (tx, rx) = mpsc::channel(32);
-        let mut cursor = SseStoreCursor {
-            store_id: "default".into(),
-            store: store.clone(),
-            last_seq: 0,
-            cancel: CancellationToken::new(),
-        };
-        drain_store_cursor(&mut cursor, None, &tx).await.unwrap();
-        drop(tx);
-
-        let resp = Sse::new(ReceiverStream::new(rx)).into_response();
-        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
-        let wire = String::from_utf8(bytes.to_vec()).unwrap();
-        assert_eq!(wire.matches("event: store_event").count(), 1, "wire={wire}");
-        assert!(wire.contains("task-visible"), "wire={wire}");
-        assert!(!wire.contains("ui_tmux_state"), "wire={wire}");
-        assert_eq!(cursor.last_seq, expected_seq);
     }
 }

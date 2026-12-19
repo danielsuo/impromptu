@@ -1,0 +1,50 @@
+/* <imp-spinner> — 120ms-delayed calm activity indicator (ui/SPEC.md §7.3 #41) */
+@layer components {
+  @keyframes imp-spinner-turn { to { transform: rotate(360deg); } }
+  @keyframes imp-spinner-reveal { to { opacity: 1; } }
+  @scope (imp-spinner) {
+    :scope {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      vertical-align: middle;
+      flex-shrink: 0;
+      inline-size: var(--_sz, 16px);
+      block-size: var(--_sz, 16px);
+      color: currentColor;
+    }
+    :scope[size='sm'] { --_sz: 14px; }
+    :scope[size='md'] { --_sz: 16px; }
+    :scope[size='lg'] { --_sz: 20px; }
+    :scope[hidden] { display: none; }
+    :scope[disabled], :scope[aria-disabled='true'] { opacity: 0.46; }
+    :scope:focus-visible { outline: 2px solid var(--imp-focus-ring); outline-offset: 2px; border-radius: var(--imp-radius-full); }
+
+    svg {
+      display: block;
+      inline-size: 100%;
+      block-size: 100%;
+      opacity: 0;
+      animation:
+        imp-spinner-turn 850ms linear infinite,
+        imp-spinner-reveal var(--imp-duration-fast) var(--imp-ease-standard) var(--_delay, 120ms) forwards;
+    }
+    :scope[data-immediate] svg { opacity: 1; animation: imp-spinner-turn 850ms linear infinite; }
+    :scope[hidden] svg { animation: none; }
+    [data-part='track'] { fill: none; stroke: currentColor; stroke-opacity: 0.22; stroke-width: 1.75; }
+    [data-part='arc'] { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; }
+
+    :root[data-contrast='more'] :scope [data-part='track'] { stroke-opacity: 0.36; stroke-width: 2; }
+    :root[data-contrast='more'] :scope [data-part='arc'] { stroke-width: 2; }
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :is(:scope, :scope[data-immediate]) svg { animation: none; opacity: 1; transform: none; }
+      :root:not([data-motion='full']) :scope [data-part='arc'] { stroke-dasharray: 4 3; }
+    }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :is(:scope, :scope[data-immediate]) svg { animation: none; opacity: 1; transform: none; }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope [data-part='arc'] { stroke-dasharray: 4 3; }
+    @media (forced-colors: active) {
+      :scope { color: CanvasText; }
+      :scope:focus-visible { outline: 2px solid Highlight; }
+    }
+  }
+}

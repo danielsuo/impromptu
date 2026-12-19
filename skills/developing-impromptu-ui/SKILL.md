@@ -1,10 +1,10 @@
 ---
 name: developing-impromptu-ui
 description: >-
-  Compositional UI feature map, 5-module @imp/* ES2022 SDK guide, layered DAG,
-  state ownership rules, and structural invariants for ui/, plugins/*/assets/,
-  and ui/skills/. Auto-triggers whenever designing, editing, extending, or
-  reviewing Impromptu UI code, styles, layouts, or widgets.
+  Compositional UI feature map, 3-folder @imp/{theme,core,components} ES2022
+  guide, strict linear DAG, state ownership rules, and structural invariants for
+  ui/, plugins/*/ui/, and ui/skills/. Auto-triggers whenever designing, editing,
+  extending, or reviewing Impromptu UI code, styles, layouts, or plugin UIs.
 tags:
   - impromptu
   - ui
@@ -17,32 +17,32 @@ tags:
 
 # Developing Impromptu UI
 
-Build Impromptu UI widgets by composing the **5-module `@imp/*` SDK** inside
-decoupled first-party widget slices (`ui/widgets/<name>/` or
-`plugins/<name>/assets/`) without touching `ui/tmux/` or creating cross-widget
-merge bottlenecks.
+Build Impromptu UI surfaces by composing the **3-folder `@imp/{theme,core,components}`**
+v2 stack inside decoupled plugin UI slices (`plugins/<name>/ui/`) or
+userland `~/.config/impromptu/ui/` without creating cross-plugin dependencies.
 
-> **1P `ui/widgets/` vs. 3P `/widget_frame` Embeds:**
-> - **1P pane widgets (`ui/widgets/<name>/`)** are first-party ES2022 modules
->   served at `/widgets/<name>/*.js` and mounted into `ui/layouts/*.tmux` panes
->   via `registerWidget(...)`, sharing state through `@imp/store` +
->   `ui/core/{workspace,selection_bus,sse_mux}/`.
-> - **3P / user sandboxed widgets (`/widget_frame`)** are untrusted or
->   agent-generated embeds isolated inside `<iframe sandbox>` with per-request
->   CSP nonces (`WIDGET_FRAME_CSP`), communicating strictly over the
->   `IMP_WIDGET` `postMessage` bridge (`ui/skills/ui-widgets/`).
+> **1P `plugins/*/ui/` vs. 3P `/widget_frame` Embeds:**
+> - **1P plugin UIs (`plugins/<name>/ui/`)** are ES2022 modules served via
+>   `/plugin-assets/<plugin>/<sha16>/ui/*` and composed onto `plugins/workbench/ui/`
+>   (`registerWorkbenchPlugin`) using `@imp/theme`, `@imp/core`, and `@imp/components`.
+> - **3P / user sandboxed widgets (`<imp-frame>`, `ui/src/frame.rs`)** are untrusted
+>   or agent-generated embeds isolated inside `<iframe sandbox="allow-scripts">` with
+>   per-request CSP nonces (`WIDGET_FRAME_CSP`), communicating strictly over a
+>   dedicated `MessageChannel` transport (`ui/core/transports/frame.ts`,
+>   `ui/skills/ui-widgets/`).
 
 > **Reuse Library Components & Primitives First:** Before writing custom markup
-> or widget-local CSS, check `ui/components/README.md` and compose
-> `@imp/components` (`createFeed`, `createComposer`, `createList`,
-> `createItemRow`, `createTable`, `createBoard`, `createFilterBar`,
-> `createTimeseriesChart`, `createStreamLog`, `createDetailKV`, `createPopup`)
-> + `ui/components/construction.ts` (`reconcileConstructionTree`,
-> `animateConstructionStage`). Keep shipped `ui/skills/` and
-> `references/feature-map.md` synced (`verifiers/doctor.sh --strict` `#11i`).
+> or plugin-local CSS, check `ui/components/README.md` and `ui/SPEC.md` and
+> compose `@imp/components` (`<imp-shell>`, `<imp-split>`, `<imp-pane>`,
+> `<imp-stack>`, `<imp-grid>`, `<imp-scroll>`, `<imp-feed>`, `<imp-message>`,
+> `<imp-composer>`, `<imp-omnibox>`, `<imp-list>`, `<imp-row>`, `<imp-table>`,
+> `<imp-board>`, `<imp-plot>`, `<imp-sparkline>`, `<imp-kpi>`, `<imp-dialog>`,
+> `<imp-drawer>`, `<imp-popup>`, `<imp-confirm-gate>`). Keep shipped `ui/skills/`
+> and `references/feature-map.md` synced (`verifiers/doctor.sh --strict` `#11i`).
 
 See [`references/feature-map.md`](references/feature-map.md) for the complete
-module-by-module inventory, and
+module-by-module inventory, [`../../ui/SPEC.md`](../../ui/SPEC.md) for the
+normative v2 architecture specification, and
 [`../../docs/VISUAL_STYLE.md`](../../docs/VISUAL_STYLE.md) for the canonical
 **Visual Style, Component Reference & Evaluation Rubric** ("Calm Operational
 Workbench" philosophy, 5-tier OKLCH surfaces, 3-role interactive grammar,
@@ -58,69 +58,53 @@ breakpoints, and fixed-point UI audit contract). For harness crates (`core/`,
 
 | If you want to add or change... | Canonical Home | Compose From | NEVER Do This (Blocked / Anti-Pattern) |
 |---|---|---|---|
-| **Theme, color, spacing, radius, type, density, or motion tokens** | `ui/assets/tokens.css` *(see `[planned: ui/tokens/tokens.css]`)* | `--imp-*` tokens + `light`/`dark` themes | Hardcode raw `#hex` outside token defs, add `!important`, or duplicate token namespaces |
-| **Reusable leaf control** (button, icon, tabs, list, table, board, filter bar, sparkline, confirm gate, proposal bar) | `ui/components/<name>.ts` (re-export in `ui/sdk/components.ts`) | `ui/assets/tokens.css`, `ui/components/registry.ts`, `ui/components/motion.ts` | Read `window.__IMP_*` globals, call `fetch('/api/...')` directly from leaf components, or import `ui/widgets/*` |
-| **Gesture, transition, FLIP, swipe pager, or pull-to-refresh** | `ui/components/motion.ts` or `ui/components/pull_to_refresh.ts` (re-exported via `ui/sdk/motion.ts`) | `@imp/motion` | Hand-roll bespoke `touchstart` swipe physics, duplicate `@keyframes`, or ignore `prefers-reduced-motion` |
-| **Window / split arrangement of existing panes** | `ui/layouts/<name>.tmux` (or `/api/windows` via `ui/src/api_windows.rs`) | Existing `pane.kind`s | Edit `ui/tmux/` for domain layouts or wrap panes in custom multi-pane scripts |
-| **1P UI widget slice** (isolated pane widget module) | `ui/widgets/<widget>/` (or `plugins/<plugin>/assets/` for plugin widgets) | `@imp/*` (`ui/sdk/{components,motion,store,doors}.ts`) | Import another `ui/widgets/<other>/`, write `window.__IMP_*` globals, or use `: any` |
-| **Runtime/shell substrate** (workspace tiling/nav, selection bus, SSE mux, Store client, doors) | `ui/core/` (`doors.ts`, `store_client.ts`, `view_spec.ts`, `workspace/`, `selection_bus/`, `sse_mux/`) | `@imp/store`, `@imp/doors`, `@imp/motion` | Branch on domain `pane.kind` in `ui/core/workspace/` or touch `window.IMP_*` / `window.TMUX_*` |
-| **Two-Way undoable vs One-Way gated action** | `ui/core/doors.ts` (via `ui/sdk/doors.ts`) + `ui/components/confirm_gate.ts` | `@imp/doors` (`TwoWay`, `OneWay`, `propose`, `confirmOneWay`) | Execute destructive/One-Way actions without `ConfirmGate` or build view-local confirm modals |
-| **Runtime agent UI skill** | `ui/skills/<name>/SKILL.md` (registered in `ui/src/api_skills.rs`) | Composable SDK & layout rules | Hardcode internal paths/providers or contradict `@imp/*` contracts |
-| **UI Rust HTTP route / SSE / asset host** | `ui/src/` (`api*.rs`, `sse.rs`, `server.rs`, `standalone_assets.rs`, `hot_reload.rs`) | `impromptu_store` + `ui/tmux/` commands | Put domain policy into `ui/tmux/` or hardcode downstream provider names in `plugins/telemetry/src/rollups/mod.rs` |
+| **Theme, color, spacing, radius, type, density, or motion tokens** | `ui/theme/` (`tokens.css`, `scales.css`, `themes/*.css`, `theme.ts`) | `--imp-*` tokens + `light`/`dark` themes | Hardcode raw `#hex` outside token defs, add `!important`, or duplicate token namespaces |
+| **Reusable leaf control** (button, icon, tabs, list, table, board, filter bar, sparkline, confirm gate) | `ui/components/<name>.ts` + `<name>.css` | `@imp/theme`, `@imp/core` | Read `window.__IMP_*` globals, call `fetch('/api/...')` directly from leaf components, or import `plugins/*` |
+| **Motion, springs, gestures, focus, keybindings, or Store sync** | `ui/core/` (`motion.ts`, `gesture.ts`, `focus.ts`, `key.ts`, `state.ts`, `doors.ts`, `dispatch.ts`, `transports/`) | `@imp/theme` | Hand-roll bespoke `touchstart` swipe physics, duplicate `@keyframes`, or ignore `prefers-reduced-motion` |
+| **Workbench shell, layouts, or chrome slots** | `plugins/workbench/ui/` (`shell.ts`, `topbar.ts`, `bottombar.ts`, `omnibox.ts`, `feedback.ts`, `settings.ts`, `layouts/default.layout.json`) | `@imp/theme`, `@imp/core`, `@imp/components` | Import sibling `plugins/*/ui/` directly or hardcode domain views into `ui/` |
+| **1P Plugin UI surface** (isolated plugin UI slice) | `plugins/<plugin>/ui/` (`plugins/models/ui/`, `plugins/swarm/ui/`) | `@imp/theme`, `@imp/core`, `@imp/components` | Import another `plugins/<other>/ui/`, write `window.__IMP_*` globals, or use `: any` |
+| **Two-Way undoable vs One-Way gated action** | `ui/core/doors.ts` + `ui/components/confirm_gate.ts` | `DoorClass`, `sealConfirmHandler`, `clampTaintedManifest` | Execute destructive/One-Way actions without `<imp-confirm-gate>` |
+| **Runtime agent UI skill** | `ui/skills/<name>/SKILL.md` (registered in `ui/src/api_skills.rs`) | Composable `@imp/*` & layout rules | Hardcode internal paths/providers or contradict `@imp/*` contracts |
+| **UI Rust HTTP route / SSE / asset host** | `ui/src/` (`api*.rs`, `sse.rs`, `server.rs`, `asset_pack.rs`, `frame.rs`, `standalone_assets.rs`, `hot_reload.rs`) | `impromptu_store` + `impromptu_host` | Put plugin policy into `ui/src/` or hardcode downstream provider names |
 
 --------------------------------------------------------------------------------
 
-## 2. The 5-Module `@imp/*` SDK (`ui/sdk/`)
+## 2. The 3-Folder `@imp/*` Stack (`ui/theme/`, `ui/core/`, `ui/components/`)
 
-First-party ESM features and sandboxed custom widgets share one typed surface
-declared in `ui/sdk/widget_sdk.d.ts` (`WidgetMount`, `WidgetEnv`,
-`WidgetMountHandle`):
+First-party plugin UIs and sandboxed custom frames share the importmap declared in
+`ui/src/asset_pack.rs`:
 
-- **`@imp/tokens.css`** (`ui/assets/tokens.css`): Theme tokens (`light`/`dark`),
-  spacing, typography, elevation, and `--select-chev`.
-- **`@imp/components`** (`ui/sdk/components.ts` -> `ui/components/*`): Pure
-  `imp-*` custom elements and factories (`Icon`, `Button`, `Card`, `Banner`,
-  `Menu`, `Popup`, `Composer` + `composer_rich` + `EmojiPicker`, `Badge` +
-  `StatusDot`, `ItemRow`, `Toolbar`, `Field`, `Tabs` + `Chip`, `Section`,
-  `KpiStrip`, `StateCard`, `Skeleton`, `StreamLog`, `DetailKV`, `Toast`, `Fab`,
-  `List`, `Feed`, `Table`, `Board`, `Sparkline`, `TimeseriesChart`, `FilterBar`,
-  `ProposalBar`, `ConfirmGate`; see `ui/components/index.ts` and
-  `ui/components/README.md`).
-- **`@imp/motion`** (`ui/sdk/motion.ts` -> `ui/components/motion.ts`,
-  `ui/components/pull_to_refresh.ts`, `ui/components/construction.ts`):
-  `animateIconAction`, `attachSlidingIndicator`, `attachSwipePager`,
-  `animateFlip`, `animateEnter`, `attachPullToRefresh`,
-  `reconcileConstructionTree`, `animateConstructionStage`, and
-  `animateConstructionFlip`.
-- **`@imp/store`** (`ui/sdk/store.ts` -> `ui/core/store_client.ts`): `read`,
-  `commit`, `subscribe`, `getState`, `setState`, and `onTheme` (transparent over
-  HTTP/SSE or iframe `IMP_WIDGET` bridge).
-- **`@imp/doors`** (`ui/sdk/doors.ts` -> `ui/core/doors.ts`): `TwoWay`,
-  `OneWay`, `propose`, `confirmOneWay`, `can`, and `clampTaintedManifest`.
+- **`@imp/theme`** (`ui/theme/index.ts`, `ui/theme/tokens.css`, `ui/theme/scales.css`,
+  `ui/theme/themes/{default,warm-paper,terminal}.css`): 44 public `--imp-*` tokens,
+  OKLCH scales, user-owned accessibility preferences, and runtime theme registry.
+- **`@imp/core`** (`ui/core/`): Headless reactive signals (`reactive.ts`), 3-lane
+  scheduler (`queue.ts`), eager seq state + DAG pending outbox (`state.ts`, `idb.ts`),
+  command dispatch (`dispatch.ts`), doors (`doors.ts`), focus stack (`focus.ts`),
+  prefix-trie keybindings (`key.ts`), gesture/press (`gesture.ts`, `press.ts`),
+  motion/springs (`motion.ts`), anchored floating (`floating.ts`), virtualizer
+  (`virtual.ts`), layout engine (`layout.ts`, `mount.ts`), widget registry
+  (`widgets.ts`), `transports/` (`store.ts`, `sse_worker.ts`, `frame.ts`, `memory.ts`),
+  and `webmcp/` (`registry.ts`, `browser.ts`, `server.ts`).
+- **`@imp/components`** (`ui/components/`): 50+ Light-DOM `<imp-*>` custom elements
+  and paired `@layer components` + `@scope (imp-*)` CSS sheets.
 
 --------------------------------------------------------------------------------
 
 ## 3. Layering & Decoupling Rules
 
 ```text
-Layer 0: ui/tmux/          Frozen spatial layout kernel (0 Store/domain deps)
-Layer 1: ui/assets/tokens.css  Single CSS token cascade
-Layer 2: ui/components/    Pure UI & motion atoms (0 window.__IMP_*, 0 widget imports)
-Layer 3: ui/core/ & ui/sdk/    Runtime/shell substrate (workspace, selection_bus, sse_mux, store_client, doors, view_spec) & @imp/* barrel exports
-Layer 4: ui/widgets/<name>/ & plugins/*/assets/    Disjoint 1P pane widgets (0 cross-widget imports; distinct from 3P /widget_frame embeds)
-Layer 5: ui/layouts/, ui/skills/, ui/src/          Layouts, runtime skills, Rust HTTP/SSE host
+Layer 1: ui/theme/                 44 --imp-* CSS tokens, OKLCH scales, base styles & @imp/theme
+Layer 2: ui/core/                  Headless TS runtime, transports/, webmcp/ (@imp/core; 0 CSS, 0 <imp-*>)
+Layer 3: ui/components/            Pure Light-DOM <imp-*> components (@imp/components; 0 plugin imports, 0 fetch)
+Layer 4: plugins/*/ui/             Disjoint 1P plugin UIs (workbench, models, swarm; 0 cross-plugin imports)
+Layer 5: ui/static/, ui/skills/, ui/src/   PWA icons/manifest, runtime UI skills, Rust HTTP/SSE/CSP server
 ```
-
-*[Planned P2B-P4 migrations: `ViewSpec` declarative renderer, generic shell
-and presets layers, and retiring legacy `ui/assets/` IIFE globals — do not add
-new legacy IIFE globals or `window.__IMP_*` reads while migrating.]*
 
 ### State Ownership Table
 
-- **URL / route**: Shareable view, active window, selected channel/agent/model filter.
-- **`ui/tmux/` + `ui/src/api_windows.rs`**: Window/split tree topology and pane specs.
-- **`Store` (`@imp/store`)**: Durable shared records, tasks, preferences, and user-facing messages.
-- **`config.toml`**: Runtime/plugin/model infrastructure configuration.
+- **URL / route**: Shareable view (`?view=...`), active filters, selected thread/agent/model ID.
+- **`Store` (`@imp/core/transports/store`)**: Durable shared nodes, edges, tasks, messages, and plugin tables.
+- **`config.toml`**: Runtime/plugin/model infrastructure configuration (`GET/PATCH /api/settings`).
 - **Closure / local component state**: Ephemeral pointer/drag/focus/draft state only.
 
 --------------------------------------------------------------------------------
@@ -128,13 +112,11 @@ new legacy IIFE globals or `window.__IMP_*` reads while migrating.]*
 ## 4. Pre-Code Subtraction & Composition Checklist
 
 Before writing new UI code, verify:
-1. Can an existing `ui/layouts/*.tmux` arrangement solve it with **0 TS**?
-2. Does `@imp/components` or `@imp/motion` already provide the primitive?
-3. Are all TypeScript files strict (`0` `: any`, `0` hand-authored `.js`) and compiled via `./ui/scripts/build_frontend.sh`?
-4. Is every mutating user action classified as `TwoWay` (undoable) or `OneWay` (`ConfirmGate` via `@imp/doors`)?
-5. Does `ui/widgets/<name>/` avoid importing any sibling `ui/widgets/<other>/`?
-6. Are all files 100% OSS-pure with zero external npm/CDN fetches
-   (local/vendored `tsc` only)?
+1. Does `ui/components/` or `ui/core/` already provide the primitive?
+2. Are all TypeScript files strict (`0` `: any`, `0` hand-authored `.js`) and compiled via `./ui/scripts/build_frontend.sh`?
+3. Is every mutating user action classified (`'read' | 'two-way' | 'one-way'`) with `<imp-confirm-gate>` for `'one-way'` via `ui/core/doors.ts`?
+4. Does `plugins/<name>/ui/` avoid importing any sibling `plugins/<other>/ui/`?
+5. Are all files 100% OSS-pure with zero external npm/CDN fetches (local/vendored `tsc` only)?
 
 ### Verification Commands & Mandatory Headless Chrome CDP Rules
 
@@ -142,20 +124,16 @@ Before writing new UI code, verify:
    with `IMP_REQUIRE_CDP=1` (`./verifiers/test.sh --ui` or targeting the
    owning `ui/tests/*_test.rs` via `./verifiers/test.sh`). Mocked or silently
    skipped browser passes fail closed (`verifiers/doctor.sh --strict` `#10h`).
-2. **Every major UI refactor** (touching `ui/core/`, `ui/sdk/`,
-   `ui/components/`, `ui/layouts/`, `ui/tmux/`, `ui/assets/`, core `ui/src/`
-   routing/shell, or `>= 4` UI files) MUST run & pass the full-UI headless
-   Chrome CDP suite (`./verifiers/test.sh --full-ui`) covering all surfaces
-   (`Projects`, `Impromptu`, `Project Work`, `Board`, `Channels`, `Agents`,
-   `Models`, `Usage`, `Settings`, `Plugin Graph`, `Command Palette`,
-   `Feedback`, `Construction Mode`) via `ui/tests/full_ui_cdp_sweep_test.rs`
-   plus all `impromptu_ui` CDP test targets.
+2. **Every major UI refactor** (touching `ui/theme/`, `ui/core/`,
+   `ui/components/`, `ui/static/`, core `ui/src/` routing/shell, or `>= 4` UI
+   files) MUST run & pass `./verifiers/test.sh --full-ui` plus the TypeScript
+   component/plugin CDP suites (`ui/tests/*.test.ts`, `plugins/*/ui/tests/*.test.ts`).
 
 ```bash
 ./ui/scripts/build_frontend.sh --check
 ./verifiers/doctor.sh --strict
 ./verifiers/test.sh --ui         # feature-scoped fail-closed Chrome CDP (IMP_REQUIRE_CDP=1)
-./verifiers/test.sh --full-ui    # mandatory after major UI/SDK/component/layout refactors
+./verifiers/test.sh --full-ui    # mandatory after major UI/core/component refactors
 ./verifiers/pre_push_audit.sh --skip-tests
 ```
 
@@ -184,7 +162,7 @@ surfaces consistently against
         0 tok"` / all-offline seeded rosters when backing data exists; honest
         `— (shared pool)` / `— (no telemetry)` cells instead of fake `0`s.
     -   **`errors`**: Zero console/JS runtime errors, HTTP `>= 400` responses,
-        visible error banners, or disconnected `window.__IMP_SSE_MUX` streams.
+        visible error banners, or disconnected SSE streams.
 2.  **Fixed-Point Consistency Rule**:
     -   Anchor every finding to exact visible text/selector, viewport
         (`desktop`, `desktop_1280`, `tablet`, `mobile`, `mobile_ime`), and theme

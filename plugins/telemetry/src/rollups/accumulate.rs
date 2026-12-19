@@ -353,7 +353,7 @@ struct SlotEntryInput<'a> {
     rollup_groups: &'a BTreeMap<String, String>,
 }
 
-fn pick_preferred_series_blob(existing: &mut Option<Value>, incoming: &Value, series_key: &str) {
+pub(super) fn pick_preferred_series_blob(existing: &mut Option<Value>, incoming: &Value, series_key: &str) {
     let incoming_has_series =
         incoming.get(series_key).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
     let existing_has_series = existing

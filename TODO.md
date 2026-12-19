@@ -50,6 +50,22 @@ while keeping `core/`, `host/`, `plugins/`, `imp/`, `ui/`, `eval/`, `skills/`,
 :                                                : `False-Green Escape Rate`,          :
 :                                                : `Verifier Catch Rate`,              :
 :                                                : `Undo/Correction Rate`, `MTTR`).    :
+| [`todo/UI.md`](todo/UI.md)                     | Inverted 4-folder linear `ui/` DAG  |
+:                                                : (`theme`, `core`, `components`,     :
+:                                                : `widgets`; zero vendoring, headless :
+:                                                : `core/` behaviors, retiring         :
+:                                                : `sdk/`), unified `core/mount`       :
+:                                                : JSON-to-`<imp-*>` tree              :
+:                                                : (`ui/layouts/*.json`, shelving      :
+:                                                : `.tmux` UI layouts & retiring       :
+:                                                : `view_spec.ts`), 100% flat          :
+:                                                : `<imp-*>` components                :
+:                                                : (`<imp-frame>`, `<imp-scroll>`,     :
+:                                                : zero-dep `<imp-plot>`), universal   :
+:                                                : WebMCP + `imp ui state|tools|call`  :
+:                                                : surface, 3-rule styling law, and    :
+:                                                : the full 122-item component         :
+:                                                : superset ledger.                    :
 | [`todo/WIDGETS.md`](todo/WIDGETS.md)           | Impromptu Widgets architecture      |
 :                                                : (`ViewSpec` micro-atoms,            :
 :                                                : `sm`/`md`/`lg` slots,               :

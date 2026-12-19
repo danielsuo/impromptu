@@ -1,0 +1,99 @@
+# Impromptu UI
+> Zero-dependency, domain-free ES2022 Light-DOM UI system: 44 OKLCH tokens (ui/theme/), 27 headless core modules (ui/core/), 53 <imp-*> components (ui/components/). Full CEM 2.1.0: /custom-elements.json
+
+## Authoring Rules
+- DAG: `theme -> core -> components -> plugins/<name>/ui/*` (0 cross-plugin imports, 0 3P deps, 0 Shadow DOM, 0 inline styles/raw colors/`!important`).
+- Cascade: `@layer reset, tokens, base, components, widgets;` using CSS logical properties (`dir="rtl"` ready) and 0-reparent `data-slot="<name>"` direct children.
+- State & Doors: reflect scalar/boolean attrs; pass objects/arrays via JS props; emit typed `imp-*` `CustomEvent`s (`bubbles: true, composed: true`); classify actions as `read | two-way | one-way` and expose WebMCP commands via `attachDrivable` (`expectEpoch` TOCTOU guard; `one-way` requires human `<imp-confirm-gate>`).
+
+## Theme Tokens (44 public semantic tokens; themes: default, terminal, warm-paper)
+- User-owned axes (`ui/theme/theme.ts`): `colorScheme` (`light|dark|system`), `data-contrast` (`normal|more`), `--imp-density` (`compact|default|comfortable`), `--imp-text-scale` (`0.85..2`), `data-motion` (`full|reduce`), `dir` (`ltr|rtl`), `forced-colors: active`.
+- Surfaces (7): --imp-bg, --imp-surface-1, --imp-surface-2, --imp-surface-3, --imp-surface-4, --imp-surface-overlay, --imp-scrim
+- Ink & Borders (5): --imp-fg, --imp-fg-muted, --imp-fg-subtle, --imp-border, --imp-border-strong
+- Accent & Status (7): --imp-accent, --imp-accent-fg, --imp-accent-text, --imp-ok, --imp-warn, --imp-danger, --imp-info
+- Data-Viz (13): --imp-chart-1, --imp-chart-2, --imp-chart-3, --imp-chart-4, --imp-chart-5, --imp-chart-6, --imp-chart-7, --imp-chart-8, --imp-chart-seq-low, --imp-chart-seq-mid, --imp-chart-seq-high, --imp-chart-div-neg, --imp-chart-div-pos
+- Type, Shape, Depth & Motion (12): --imp-font-sans, --imp-font-mono, --imp-measure, --imp-border-width, --imp-radius-sm, --imp-radius-md, --imp-radius-lg, --imp-shadow-1, --imp-shadow-2, --imp-shadow-3, --imp-ease-standard, --imp-ease-spring
+
+## Core Primitives (27 modules in ui/core/)
+- `ui/core/dispatch.js`: createDispatcher, defaultDispatcher, dispatch, isFocusChanging (+6)
+- `ui/core/doors.js`: DoorError, can, canRead, canWrite (+16)
+- `ui/core/drivable.js`: actOnDrivable, attachDrivable, createDrivableRegistry, defaultDrivableRegistry (+2)
+- `ui/core/floating.js`: attachFloating, computeFloatingPosition, resolveSafeWorkRect
+- `ui/core/focus.js`: announce, attachRovingFocus, computeSafeWorkRect, cycleFocusRegion (+22)
+- `ui/core/format.js`: formatBytes, formatCount, formatDate, formatDuration (+8)
+- `ui/core/gesture.js`: attachDrag, attachLongPress, attachOverscroll, attachPinchPan (+7)
+- `ui/core/idb.js`: createIdbStorage, createLeaderLock, decodeBootSnapshot, encodeBootSnapshot (+3)
+- `ui/core/key.js`: canonicalizeChord, compileWhen, createKeyEngine, detectPlatform (+10)
+- `ui/core/layout.js`: applyLayoutMutation, applyReservedInsets, clampFloatGeometry, computeSafeWorkRect (+22)
+- `ui/core/motion.js`: getMotionScale, glide, hapticTick, isHydrating (+9)
+- `ui/core/mount.js`: MountError, checkCapabilities, checkManifestCeiling, dict (+18)
+- `ui/core/plot_math.js`: computeContinuousDomain, computeSeriesStats, createBandScale, createContinuousScale (+21)
+- `ui/core/press.js`: attachPress
+- `ui/core/queue.js`: createIngestor, createQueue
+- `ui/core/reactive.js`: ReactiveCycleError, batch, computed, createScope (+7)
+- `ui/core/state.js`: StateError, applyMergePatch, createState, mintUuidV7 (+2)
+- `ui/core/sw.js`: createSwController, versionCacheName, SW_CACHE_PREFIX
+- `ui/core/transports/frame.js`: attachFrameHost, createFrameChannel, createFrameTransport, FRAME_PROTOCOL
+- `ui/core/transports/memory.js`: createMemoryTransport
+- `ui/core/transports/sse_worker.js`: buildEventsUrl, createSseMuxHub, formatCursorVector
+- `ui/core/transports/store.js`: createStoreTransport, isValidClientOpId, sqlLike
+- `ui/core/virtual.js`: createVirtualizer
+- `ui/core/webmcp/browser.js`: attachBrowserWebMcp
+- `ui/core/webmcp/registry.js`: WebMcpError, createWebMcpRegistry, isValidToolName, sanitizeToolDescription (+2)
+- `ui/core/webmcp/server.js`: attachServerWebMcp, constantTimeEqual, mintTabId
+- `ui/core/widgets.js`: WidgetError, createWidgetRegistry, validateWidgetManifest, wrapCapabilityState
+
+## Components (53 Light-DOM custom elements; paired .js + .css; full types in /custom-elements.json)
+- `<imp-avatar>` (`ui/components/avatar.js`) | attrs: src,name,size,status
+- `<imp-badge>` (`ui/components/badge.js`) | attrs: tone,variant,size,dot | slots: default
+- `<imp-button>` (`ui/components/button.js`) | attrs: variant,size,tone,type,loading,disabled,icon-only,copy | props: accessibleName,copied | events: imp-action | slots: default,leading,trailing | cmds: button.copy,button.press
+- `<imp-callout>` (`ui/components/callout.js`) | attrs: tone,title,dismissible,hidden | props: dismissed | events: imp-close | slots: default,actions | cmds: callout.dismiss
+- `<imp-canvas-annotator>` (`ui/components/canvas_annotator.js`) | attrs: src,tool,color,dir | props: annotations,canRedo,canUndo,crop,naturalHeight,naturalWidth,textEditing | events: imp-change,imp-error,imp-load | cmds: annotator.add_shape,annotator.clear,annotator.redo,annotator.set_tool,annotator.undo
+- `<imp-checkbox>` (`ui/components/checkbox.js`) | attrs: checked,indeterminate,value,name,disabled,invalid,required,aria-label,aria-labelledby | props: defaultChecked,inputElement | events: imp-change,imp-input | slots: default | cmds: checkbox.set,checkbox.toggle
+- `<imp-chip>` (`ui/components/chip.js`) | attrs: selected,removable,disabled,loading,invalid,value,tone,size,aria-label | props: buttonElement,removeButtonElement | events: imp-action,imp-change,imp-close,imp-remove | slots: default | cmds: chip.remove,chip.toggle
+- `<imp-code-block>` (`ui/components/code_block.js`) | attrs: code,language,line-numbers,highlight-lines,wrap | props: copied,isVirtualized,lineCount | events: imp-copy | cmds: code_block.copy
+- `<imp-composer>` (`ui/components/composer.js`) | attrs: value,placeholder,loading,disabled,accept,max-bytes,submit-key | props: attachments,inputElement,mentions,target | events: imp-action,imp-change,imp-input,imp-select | cmds: composer.clear,composer.remove_attachment,composer.set_value,composer.submit
+- `<imp-confirm-gate>` (`ui/components/confirm_gate.js`) | attrs: open,title,description,confirm-label,cancel-label,tone,require-match,reversibility,variant,guard-ms | props: guarded,intent,matchSatisfied,matchValue,onCancel,onConfirm,pending,requireTrusted | events: imp-cancel,imp-close,imp-confirm,imp-open-change | slots: default | cmds: confirm_gate.cancel
+- `<imp-dialog>` (`ui/components/dialog.js`) | attrs: open,title,description,size,dismissible,loading | props: dialogElement | events: imp-close,imp-open-change | slots: default,actions,footer,header | cmds: dialog.close,dialog.open
+- `<imp-drawer>` (`ui/components/drawer.js`) | attrs: open,side,modal,size,width,pin,title,dismissible,loading | props: dragHandle | events: imp-close,imp-open-change,imp-pin-change | slots: default,actions,footer,header | cmds: drawer.close,drawer.open
+- `<imp-error-boundary>` (`ui/components/error_boundary.js`) | attrs: fallback-title,scope,title | props: error,hasError,onError,onReset,onRetry,owner | events: imp-reset | slots: default | cmds: error_boundary.reset
+- `<imp-feed>` (`ui/components/feed.js`) | attrs: pin,streaming,unread-after-key | props: itemKey,items,mountedCount,onLoadOlder,onRefresh,pinned,renderItem,scrollerElement,unreadCount | events: imp-pin-change,imp-select | slots: empty | cmds: feed.jump_latest,feed.load_older,feed.scroll_to
+- `<imp-field>` (`ui/components/field.js`) | attrs: label,hint,error,required,orientation,disabled | props: controlElement,errorElement,hintElement,labelElement | slots: default,actions
+- `<imp-form>` (`ui/components/form.js`) | attrs: disabled,busy,dirty,validate-on | props: errors,onSubmit,schema,validator,values | events: imp-change,imp-dirty,imp-invalid,imp-reset,imp-submit | slots: default,footer | cmds: form.reset,form.submit,form.validate
+- `<imp-frame>` (`ui/components/frame.js`) | attrs: title,src-html,src-module,src-url,protocol,max-height,dir | props: capabilities,faultReason,frameId,height,hostBridge,iframeElement,projectedTools,status | events: imp-error,imp-ready,imp-resize | cmds: frame.reload
+- `<imp-grid>` (`ui/components/grid.js`) | attrs: columns,min-col-width,gap | props: activeColumns | slots: default
+- `<imp-icon>` (`ui/components/icon.js`) | attrs: name,size,label
+- `<imp-input>` (`ui/components/input.js`) | attrs: type,value,placeholder,name,size,clearable,invalid,disabled,readonly,required,loading,min,max,step,minlength,maxlength,pattern,autocomplete,inputmode,spellcheck,enterkeyhint,aria-label,aria-labelledby | props: composing,defaultValue,inputElement,revealed | events: imp-change,imp-input | slots: leading,trailing | cmds: input.clear,input.focus,input.set
+- `<imp-kbd>` (`ui/components/kbd.js`) | attrs: chord,platform | slots: default
+- `<imp-kpi>` (`ui/components/kpi.js`) | attrs: label,value,format,unit,delta,delta-label,polarity,completeness,aria-label | slots: sparkline
+- `<imp-list>` (`ui/components/list.js`) | attrs: selection,estimate-size,completeness,total-known,disabled,loading | props: activeKey,itemKey,items,mountedCount,renderItem,selectedKeys,totalExact | events: imp-action,imp-activate,imp-change,imp-select | slots: empty | cmds: list.activate,list.scroll_to,list.select
+- `<imp-markdown>` (`ui/components/markdown.js`) | attrs: src,streaming,allow-embeds | events: imp-embed
+- `<imp-menu>` (`ui/components/menu.js`) | attrs: open,anchor,placement,disabled,loading | props: activeSubmenu,contextPoint,items,keyEngine | events: imp-action,imp-change,imp-close,imp-open-change | slots: default | cmds: menu.close,menu.invoke,menu.open
+- `<imp-message>` (`ui/components/message.js`) | attrs: author,avatar,timestamp,status,pending,tainted,reply-count,body | events: imp-action | slots: default,actions,attachments | cmds: message.reply,message.retry
+- `<imp-meter>` (`ui/components/meter.js`) | attrs: value,min,max,warn-at,danger-at,label,format,unit,tone,disabled,aria-invalid | props: status
+- `<imp-nav-stack>` (`ui/components/nav_stack.js`) | attrs: edge-width,keep-alive,history | props: activeId,canPop,onPop,stack | events: imp-pop | slots: default | cmds: nav_stack.pop
+- `<imp-omnibox>` (`ui/components/omnibox.js`) | attrs: value,placeholder,mode,loading | props: inputElement,popupOpen,providers,target | events: imp-action,imp-close,imp-input,imp-open-change,imp-select | cmds: omnibox.clear,omnibox.focus,omnibox.run_command,omnibox.set_value,omnibox.submit
+- `<imp-pane>` (`ui/components/pane.js`) | attrs: widget,label,pin,anchor,offset,width,height,minimized,chrome | props: appliedOffset,isAnchoredFloat,isFreeFloat | events: imp-action,imp-change | slots: default | cmds: pane.move,pane.set_pin,pane.toggle_minimize
+- `<imp-plot>` (`ui/components/plot.js`) | attrs: tz,legend,title,completeness,sync-key,brush,disabled,loading,aria-busy | props: color,lastDrawMs,marks,streamLocked,x,y,zoom | events: imp-export-csv,imp-select,imp-series-toggle | cmds: plot.export_csv,plot.reset_zoom,plot.toggle_series,plot.zoom
+- `<imp-popover>` (`ui/components/popover.js`) | attrs: open,anchor,placement,trigger,modal,arrow,disabled | props: chordSource | events: imp-close,imp-open-change | slots: default,actions,body,footer,header | cmds: popover.close,popover.open,popover.toggle
+- `<imp-progress>` (`ui/components/progress.js`) | attrs: value,max,label,tone,disabled,aria-invalid | props: indeterminate
+- `<imp-row>` (`ui/components/row.js`) | attrs: title,subtitle,selected,interactive,disabled,role,data-list-managed | events: imp-action | slots: leading,trailing | cmds: row.activate
+- `<imp-scroll>` (`ui/components/scroll.js`) | attrs: axis,pin,bounce,fade | props: atBottom,onRefresh,refreshing,unreadCount | events: imp-pin-change | slots: default | cmds: scroll.page,scroll.refresh,scroll.to
+- `<imp-section>` (`ui/components/section.js`) | attrs: title,open,group,lazy,disabled | props: bodyMounted,renderBody | events: imp-open-change | slots: default,actions,body | cmds: section.toggle
+- `<imp-select>` (`ui/components/select.js`) | attrs: value,placeholder,name,size,open,disabled,invalid,loading,required,placement,aria-label,aria-labelledby,aria-describedby | props: form,options,popupElement,triggerElement | events: imp-change,imp-open-change | slots: default | cmds: select.close,select.open,select.set
+- `<imp-sheet>` (`ui/components/sheet.js`) | attrs: open,side,title,dismissible,modal,active-detent | props: detents,handleElement | events: imp-change,imp-close,imp-open-change | slots: default,actions,footer,header | cmds: sheet.close,sheet.open,sheet.snap
+- `<imp-shell>` (`ui/components/shell.js`) | attrs: skip-label,kb-threshold | props: keyboardOpen,reservedInsets,safeWorkRect,tier | events: imp-safe-rect-change | slots: default,bottombar,drawer,float,main,rail,topbar | cmds: shell.cycle_region,shell.focus_main
+- `<imp-skeleton>` (`ui/components/skeleton.js`) | attrs: variant,lines,delay
+- `<imp-sparkline>` (`ui/components/sparkline.js`) | attrs: kind,baseline,tone,threshold,label,values
+- `<imp-spinner>` (`ui/components/spinner.js`) | attrs: size,label,delay
+- `<imp-split>` (`ui/components/split.js`) | attrs: orientation,sizes,min-px,collapsible,collapsed,breakpoints,collapse-below,active-pane | props: dragging,mode,paneSizesPx,peekingIndex,zoomedIndex | events: imp-change,imp-mode-change,imp-zoom | slots: default | cmds: split.reset,split.resize,split.toggle_collapse,split.toggle_zoom
+- `<imp-stack>` (`ui/components/stack.js`) | attrs: direction,gap,align,justify,wrap | slots: default
+- `<imp-state-card>` (`ui/components/state_card.js`) | attrs: kind,title,description,icon | slots: default,actions
+- `<imp-statusbar>` (`ui/components/statusbar.js`) | attrs: compact,label | props: hiddenIds,items | events: imp-action | slots: default,center,end,start
+- `<imp-switch>` (`ui/components/switch.js`) | attrs: checked,size,name,value,disabled,invalid,required,aria-label,aria-labelledby | props: controlElement,defaultChecked | events: imp-change,imp-input | slots: default | cmds: switch.set,switch.toggle
+- `<imp-table>` (`ui/components/table.js`) | attrs: row-key,selection,row-height,loading,error,empty-label | props: columns,focusedItemKey,isEditing,rows,selectedKeys,sort | events: imp-action,imp-change,imp-column-resize,imp-copy,imp-load-more,imp-select,imp-sort | slots: empty,error,loading | cmds: table.copy_tsv,table.edit_cell,table.select,table.sort
+- `<imp-tabs>` (`ui/components/tabs.js`) | attrs: value,variant,orientation,activation,keep-alive,lazy,disabled,loading,dir | props: tabs | events: imp-change,imp-close | slots: default | cmds: tabs.close,tabs.select
+- `<imp-textarea>` (`ui/components/textarea.js`) | attrs: value,placeholder,rows,name,invalid,disabled,required,loading,minlength,autocomplete,spellcheck,enterkeyhint,wrap,auto-resize,max-rows,maxlength,readonly,aria-label,aria-labelledby,aria-describedby | props: composing,defaultValue,maxLength,readOnly,textareaElement | events: imp-change,imp-input | cmds: textarea.clear,textarea.set_value
+- `<imp-toast>` (`ui/components/toast.js`) | attrs: tone,action,undo,duration,message,description | props: dismissed,onAction,onUndo,paused,repeatCount,undoLabel | events: imp-action,imp-close,imp-dismiss | cmds: toast.dismiss,toast.undo
+- `<imp-toolbar>` (`ui/components/toolbar.js`) | attrs: label,gap,overflow,distribute | props: overflowCount,overflowOpen | events: imp-open-change | slots: default,spacer | cmds: toolbar.toggle_overflow
+- `<imp-tooltip>` (`ui/components/tooltip.js`) | attrs: text,chord,placement,anchor,open,disabled,arrow | events: imp-open-change | slots: default

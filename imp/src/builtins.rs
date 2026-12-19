@@ -1,4 +1,4 @@
-//! In-process registration of all 18 first-party OSS plugins over the `core::rpc` boundary.
+//! In-process registration of all 17 first-party OSS plugins over the `core::rpc` boundary.
 //!
 //! Each entry wraps the plugin's existing `serve_io` / `run_plugin_io` entrypoint over a
 //! `tokio::io::duplex` stream so `imp` (and downstream binaries built atop `impromptu`) host
@@ -18,13 +18,12 @@ use impromptu_store_sqlite::rpc_server as store_sqlite_rpc;
 #[cfg(not(split_store_sqlite))]
 use impromptu_store::rpc_server as store_sqlite_rpc;
 
-/// Canonical names of all 18 first-party OSS plugins linked in-process into `impromptu`.
+/// Canonical names of all 17 first-party OSS plugins linked in-process into `impromptu`.
 pub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[
     "compaction",
     "cron",
     "feedback",
     "fs",
-    "gemini",
     "knowledge",
     "mcp",
     "models",
@@ -32,11 +31,13 @@ pub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[
     "rbac",
     "shell",
     "skills",
+    "speech2text",
     "store",
     "swarm",
     "tape",
     "telemetry",
     "turn",
+    "workbench",
     "workspace",
 ];
 
@@ -54,7 +55,7 @@ fn launch_cfg_path(launch: &InprocLaunch) -> Option<PathBuf> {
     launch.config_path().or_else(|| resolve_config_path(None))
 }
 
-/// Builds the [`BuiltinEntry`] list for all 18 first-party OSS plugins.
+/// Builds the [`BuiltinEntry`] list for all 17 first-party OSS plugins.
 pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
     vec![
         BuiltinEntry::new(
@@ -92,16 +93,6 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             |launch, r, w| async move {
                 let cfg = launch.config_path();
                 impromptu_fs::run_plugin_io_with_env(cfg.as_deref(), launch.spec.env, r, w).await
-            },
-        ),
-        BuiltinEntry::new(
-            "gemini",
-            "impromptu-gemini",
-            Some(include_str!("../../plugins/gemini/plugin.toml")),
-            |launch, r, w| async move {
-                let cfg = launch_cfg_path(&launch);
-                let rt = impromptu_gemini::GeminiRuntime::from_config_path(cfg.as_deref());
-                impromptu_gemini::run_plugin_io(r, w, rt).await
             },
         ),
         BuiltinEntry::new(
@@ -226,6 +217,24 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             },
         ),
         BuiltinEntry::new(
+            "workbench",
+            "impromptu-workbench",
+            Some(include_str!("../../plugins/workbench/plugin.toml")),
+            |launch, r, w| async move {
+                let cfg = launch.config_path();
+                impromptu_workbench::run_stdio_plugin_with_io(cfg.as_deref(), r, w).await
+            },
+        ),
+        BuiltinEntry::new(
+            "speech2text",
+            "impromptu-speech2text",
+            Some(include_str!("../../plugins/speech2text/plugin.toml")),
+            |launch, r, w| async move {
+                let cfg = launch.config_path();
+                impromptu_speech2text::run_stdio_plugin_with_io(cfg.as_deref(), r, w).await
+            },
+        ),
+        BuiltinEntry::new(
             "workspace",
             "impromptu-workspace",
             Some(include_str!("../../plugins/workspace/plugin.toml")),
@@ -237,7 +246,25 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
     ]
 }
 
-/// Idempotently registers all 18 first-party OSS plugins in `impromptu_host`'s process-wide
+/// Static `(relative_path, bytes)` entries embedded by a built-in plugin's UI bundle.
+pub type EmbeddedUiAssetList = &'static [(&'static str, &'static [u8])];
+
+/// Static `(plugin_name, assets)` table returned by [`oss_embedded_plugin_ui_assets`].
+pub type EmbeddedPluginUiAssetTable = &'static [(&'static str, EmbeddedUiAssetList)];
+
+/// Returns compile-time embedded UI asset bundles `(plugin_name, &[(rel_path, bytes)])` for OSS
+/// built-in plugins that ship v2 `/plugin-assets/<plugin>/<sha16>/*` modules.
+pub const fn oss_embedded_plugin_ui_assets() -> EmbeddedPluginUiAssetTable {
+    const ASSETS: EmbeddedPluginUiAssetTable = &[
+        (impromptu_workbench::PLUGIN_NAME, impromptu_workbench::EMBEDDED_UI_ASSETS),
+        (impromptu_speech2text::PLUGIN_NAME, impromptu_speech2text::EMBEDDED_UI_ASSETS),
+        (impromptu_models::PLUGIN_NAME, impromptu_models::embedded_ui_assets()),
+        (impromptu_swarm::PLUGIN_NAME, impromptu_swarm::embedded_ui_assets()),
+    ];
+    ASSETS
+}
+
+/// Idempotently registers all 19 first-party OSS plugins in `impromptu_host`'s process-wide
 /// in-process built-in registry.
 pub fn register_oss_builtins() {
     static INIT: Once = Once::new();

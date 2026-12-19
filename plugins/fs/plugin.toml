@@ -8,6 +8,19 @@ handshake_timeout_ms = 5000
 emits = ["fs.changed"]
 lifecycle_emits = ["fs.changed"]
 
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "fs"
+"x-category" = "plugins"
+"x-title" = "Filesystem Watcher"
+"x-description" = "Watched paths, hot-reload trigger, and debounce window for filesystem events."
+
+[config_schema.properties]
+watch_paths = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Watched paths", description = "Files or directories monitored for fs.changed events.", "x-reload" = "hot", "x-env" = ["IMP_FS_WATCH_PATHS"] }
+hot_reload = { type = "boolean", default = false, title = "Hot reload on change", description = "Trigger live plugin/config reload when watched paths change.", "x-reload" = "hot", "x-env" = ["IMP_FS_HOT_RELOAD"] }
+debounce_ms = { type = ["integer", "null"], minimum = 1, maximum = 60000, title = "Debounce window (ms)", description = "Optional coalescing window in milliseconds for filesystem change bursts.", "x-reload" = "hot" }
+
 [[groups]]
 name = "fs"
 scope = "agent"
@@ -27,6 +40,19 @@ on = ["tool.call", "tool.done"]
 emits = []
 state_reads = ["fs.read_set"]
 state_writes = ["fs.read_set"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = true
+"x-title" = "Safe Filesystem"
+"x-description" = "Root jailing, credential-file protection, and read-before-edit policy."
+
+[groups.config_schema.properties]
+jail_roots = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Jail roots", description = "Allowed filesystem root directories (empty disables root jailing).", "x-reload" = "hot", "x-door" = "one-way" }
+working_dir = { type = ["string", "null"], minLength = 1, title = "Working directory", description = "Optional base directory used to resolve relative tool paths.", "x-reload" = "hot" }
+spill_dir = { type = ["string", "null"], minLength = 1, title = "Spill directory", description = "Optional trusted tool-output spillover directory permitted for read_file.", "x-reload" = "hot", "x-advanced" = true }
+deny_credentials = { type = "boolean", default = true, title = "Deny credential files", description = "Block access to .env files, private keys, and cloud credential stores.", "x-reload" = "hot", "x-door" = "one-way" }
+require_read_before_edit = { type = "boolean", default = false, title = "Require read before edit", description = "Require read_file on an existing file before edit_file may modify it.", "x-reload" = "hot" }
 
 [[callbacks]]
 pattern = "tool.call"

@@ -83,9 +83,9 @@ done
 }
 
 #[tokio::test] // allow_core_test
-async fn all_18_oss_builtins_registered_and_spawn_in_process_without_child_pids() {
+async fn all_19_oss_builtins_registered_and_spawn_in_process_without_child_pids() {
     register_oss_builtins();
-    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 18);
+    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 19);
     for &name in OSS_BUILTIN_PLUGIN_NAMES {
         let entry = lookup_builtin_plugin(name)
             .unwrap_or_else(|| panic!("missing registered OSS built-in plugin `{name}`"));
@@ -171,7 +171,7 @@ async fn all_18_oss_builtins_registered_and_spawn_in_process_without_child_pids(
     }
     store_exec.shutdown().await;
 
-    // Every one of the 18 OSS built-ins was covered across agent + store scopes (plus `store`
+    // Every one of the 17 OSS built-ins was covered across agent + store scopes (plus `store`
     // backend tested directly below).
     let mut covered: BTreeSet<String> = agent_names.into_iter().collect();
     covered.extend(store_names);

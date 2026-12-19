@@ -162,6 +162,18 @@ pub(super) fn finalize_slot_rollups(
             obj.insert("by_endpoint".into(), json!(by_endpoint));
             obj.insert("variant_breakdown".into(), json!(variant_breakdown));
             obj.insert("source_links".into(), json!(sa.source_links));
+            if let Some(pk) = sa.pool_kind {
+                obj.insert("poolKind".into(), json!(pk));
+            }
+            if let Some(ms) = sa.stale_after_ms {
+                obj.insert("staleAfterMs".into(), json!(ms));
+            }
+            if let Some(tracked) = sa.errors_429_tracked {
+                obj.insert("errors429Tracked".into(), json!(tracked));
+            }
+            if let Some(g) = sa.guardrail {
+                obj.insert("guardrail".into(), g);
+            }
             if let Some(gb) = sa.guardrail_bounds {
                 obj.insert("guardrail_bounds".into(), gb);
             }

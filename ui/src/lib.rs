@@ -12,15 +12,16 @@ mod api_observatory;
 mod api_onboarding;
 mod api_ops;
 mod api_presence;
+pub mod api_settings;
 mod api_skills;
 mod api_tags;
 mod api_threads;
-mod api_windows;
+pub mod api_ui_drive;
+pub mod asset_pack;
 mod auth;
-mod command_palette_widget;
 pub mod config;
+pub mod frame;
 mod hot_reload;
-mod models_widget;
 mod multistore;
 mod plugin_graph;
 mod plugins;
@@ -32,15 +33,14 @@ pub mod shortcuts;
 mod sse;
 mod standalone_assets;
 pub mod surface_verify;
-mod tmux_ui;
 pub mod trace_rpc;
 pub mod ui_construct;
 pub mod upgrade;
 pub mod usage_backfill;
 
+pub use asset_pack::EmbeddedPluginAssetPack;
 pub use hot_reload::resolve_frontend_dir;
 pub use impromptu_host::plugin::plugin_roots_from_config as load_plugin_roots;
-pub use models_widget::MODELS_WIDGET_JS;
 pub use services::*;
 pub use settings::{resolve_ui_auth_token, ui_config_hot_reload};
 pub use shortcuts::{load_ui_shortcuts, validate_shortcuts, ShortcutsConfig};
@@ -63,7 +63,8 @@ use impromptu_store::{
     resolve_store_db_path, NodeQuery, Store, StoreConfig, DEFAULT_STORE_POLL_MS, STORE_SOCKET_ENV,
 };
 use impromptu_swarm::{
-    actor_to_ui_json, agent_list, query_conversation, ConversationQuery, DEFAULT_STALE_AFTER_SECS,
+    actor_to_ui_json, query_conversation, roster_agent_list, ConversationQuery,
+    DEFAULT_STALE_AFTER_SECS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -261,6 +262,23 @@ impl PartialEq for UpdateCheckerHook {
 
 impl Eq for UpdateCheckerHook {}
 
+#[derive(Clone)]
+pub(crate) struct TranscribeBackendHook(pub Arc<dyn impromptu_speech2text::TranscribeBackend>);
+
+impl std::fmt::Debug for TranscribeBackendHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TranscribeBackendHook(..)")
+    }
+}
+
+impl PartialEq for TranscribeBackendHook {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TranscribeBackendHook {}
+
 type PreopenedStoreParts = (Store, PathBuf, Arc<impromptu_store::RpcStoreOpener>);
 
 #[derive(Clone)]
@@ -377,17 +395,24 @@ pub struct ServerConfig {
     pub config_path: Option<PathBuf>,
     pub plugin_roots: Vec<PathBuf>,
     pub builtin_plugin_roots: Vec<PathBuf>,
+    pub(crate) embedded_plugin_assets: Vec<EmbeddedPluginAssetPack>,
     pub upgrade: upgrade::UpgradeConfig,
     pub dev: upgrade::DevConfig,
     pub diagnostics: Vec<StartupDiagnostic>,
     pub(crate) model_catalog: Option<ModelCatalogHook>,
-    pub(crate) extra_widgets: Vec<&'static str>,
     pub(crate) update_checker: Option<UpdateCheckerHook>,
+    pub(crate) transcribe_backend: Option<TranscribeBackendHook>,
     pub(crate) caches: Option<UiCachesHook>,
     pub(crate) preopened: Option<PreopenedStoreHook>,
     pub(crate) store_socket: Option<PathBuf>,
     pub(crate) reexec_args: Option<Vec<String>>,
     pub(crate) human_user: Option<String>,
+    pub(crate) user_config_path: Option<PathBuf>,
+    pub(crate) bundle_config_path: Option<PathBuf>,
+    pub(crate) active_role: Option<String>,
+    pub(crate) cli_overrides: Vec<api_settings::SettingsOverride>,
+    pub(crate) env_overrides: Vec<api_settings::SettingsOverride>,
+    pub(crate) plugin_reload: Option<api_settings::PluginReloadHook>,
 }
 
 impl ServerConfig {
@@ -409,22 +434,107 @@ impl ServerConfig {
             config_path: None,
             plugin_roots: Vec::new(),
             builtin_plugin_roots: Vec::new(),
+            embedded_plugin_assets: Vec::new(),
             upgrade: upgrade::UpgradeConfig::default(),
             dev: upgrade::DevConfig::default(),
             diagnostics: Vec::new(),
             model_catalog: None,
-            extra_widgets: Vec::new(),
             update_checker: None,
+            transcribe_backend: None,
             caches: None,
             preopened: None,
             store_socket: None,
             reexec_args: None,
             human_user: None,
+            user_config_path: None,
+            bundle_config_path: None,
+            active_role: None,
+            cli_overrides: Vec::new(),
+            env_overrides: Vec::new(),
+            plugin_reload: None,
         }
     }
 
     pub fn with_config_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.config_path = Some(path.into());
+        self
+    }
+
+    pub fn with_embedded_plugin_assets(
+        mut self,
+        packs: impl IntoIterator<Item = EmbeddedPluginAssetPack>,
+    ) -> Self {
+        self.embedded_plugin_assets = packs.into_iter().collect();
+        self
+    }
+
+    /// Sets the explicit user `config.toml` write target (distinct from any auto-generated
+    /// `state_dir()/*.default.toml` bundle default).
+    pub fn with_user_config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.user_config_path = Some(path.into());
+        self
+    }
+
+    /// Attaches a read-only Layer-1 bundle default config file (e.g. `state_dir()/imp.default.toml`).
+    pub fn with_bundle_config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.bundle_config_path = Some(path.into());
+        self
+    }
+
+    /// Sets the active agent role name used to resolve Layer-3 `[roles.<role>]` provenance overlays.
+    pub fn with_active_role(mut self, role: impl Into<String>) -> Self {
+        let s: String = role.into();
+        self.active_role = opt_trimmed(Some(s.as_str()));
+        self
+    }
+
+    /// Records an active Layer-5 CLI flag override (e.g. `("ui.port", json!(7799), "--ui-port")`),
+    /// marking `path` locked against `PATCH /api/settings` `op: "set"` mutations.
+    pub fn with_cli_override(
+        mut self,
+        path: impl Into<String>,
+        value: Value,
+        label: impl Into<String>,
+    ) -> Self {
+        self.record_cli_override(path, value, label);
+        self
+    }
+
+    pub(crate) fn record_cli_override(
+        &mut self,
+        path: impl Into<String>,
+        value: Value,
+        label: impl Into<String>,
+    ) {
+        let path = path.into();
+        let label = label.into();
+        self.cli_overrides.retain(|o| o.path != path);
+        self.cli_overrides.push(api_settings::SettingsOverride { path, value, label });
+    }
+
+    /// Records an active Layer-4 environment override (layered alongside live process env vars),
+    /// marking `path` locked against `PATCH /api/settings` `op: "set"` mutations.
+    pub fn with_env_override(
+        mut self,
+        path: impl Into<String>,
+        value: Value,
+        label: impl Into<String>,
+    ) -> Self {
+        let path = path.into();
+        let label = label.into();
+        self.env_overrides.retain(|o| o.path != path);
+        self.env_overrides.push(api_settings::SettingsOverride { path, value, label });
+        self
+    }
+
+    /// Attaches an in-process agent [`impromptu_host::plugin::PluginReloadHandle`] so
+    /// `PATCH /api/settings` delivers live `config/reload` RPCs to agent-scope plugins as well as
+    /// UI/Store-scope plugins supervised by [`impromptu_host::plugin::PluginHost`].
+    pub fn with_plugin_reload_handle(
+        mut self,
+        handle: impromptu_host::plugin::PluginReloadHandle,
+    ) -> Self {
+        self.plugin_reload = Some(api_settings::PluginReloadHook(handle));
         self
     }
 
@@ -450,13 +560,6 @@ impl ServerConfig {
         self
     }
 
-    pub fn with_extra_widgets(mut self, js: &'static str) -> Self {
-        if !js.is_empty() && !self.extra_widgets.contains(&js) {
-            self.extra_widgets.push(js);
-        }
-        self
-    }
-
     pub fn with_upgrade_config(mut self, upgrade: upgrade::UpgradeConfig) -> Self {
         self.upgrade = upgrade;
         self
@@ -464,6 +567,14 @@ impl ServerConfig {
 
     pub fn with_update_checker(mut self, checker: Arc<dyn upgrade::UpstreamUpdateChecker>) -> Self {
         self.update_checker = Some(UpdateCheckerHook(checker));
+        self
+    }
+
+    pub fn with_transcribe_backend(
+        mut self,
+        backend: Arc<dyn impromptu_speech2text::TranscribeBackend>,
+    ) -> Self {
+        self.transcribe_backend = Some(TranscribeBackendHook(backend));
         self
     }
 
@@ -655,16 +766,19 @@ impl Ui {
         self.config = self.config.with_model_catalog(f);
         self
     }
-    pub fn with_extra_widgets(mut self, js: &'static str) -> Self {
-        self.config = self.config.with_extra_widgets(js);
-        self
-    }
     pub fn with_upgrade_config(mut self, upgrade: upgrade::UpgradeConfig) -> Self {
         self.config = self.config.with_upgrade_config(upgrade);
         self
     }
     pub fn with_update_checker(mut self, checker: Arc<dyn upgrade::UpstreamUpdateChecker>) -> Self {
         self.config = self.config.with_update_checker(checker);
+        self
+    }
+    pub fn with_transcribe_backend(
+        mut self,
+        backend: Arc<dyn impromptu_speech2text::TranscribeBackend>,
+    ) -> Self {
+        self.config = self.config.with_transcribe_backend(backend);
         self
     }
     pub fn with_auto_start(mut self, auto_start: bool) -> Self {
@@ -677,6 +791,13 @@ impl Ui {
     }
     pub fn with_builtin_plugin_roots(mut self, roots: impl IntoIterator<Item = PathBuf>) -> Self {
         self.config = self.config.with_builtin_plugin_roots(roots);
+        self
+    }
+    pub fn with_embedded_plugin_assets(
+        mut self,
+        packs: impl IntoIterator<Item = EmbeddedPluginAssetPack>,
+    ) -> Self {
+        self.config = self.config.with_embedded_plugin_assets(packs);
         self
     }
     pub fn with_addr_slot(mut self, addr: Arc<Mutex<Option<SocketAddr>>>) -> Self {
@@ -709,8 +830,38 @@ impl Ui {
             hot_reload: ui_args.hot_reload,
             no_hot_reload: ui_args.no_hot_reload,
         };
+        let has_cli_auth_token =
+            ui_args.auth_token.as_deref().and_then(|s| opt_trimmed(Some(s))).is_some();
         let watch_override = ui_args.watch_exe.clone();
         let (mut cfg, mut watch) = ui_args.into_server_and_watch(store_path)?;
+        if !mask.bind_is_default {
+            let b = cfg.bind.clone();
+            cfg.record_cli_override("ui.bind", json!(b), "--bind");
+        }
+        if !mask.port_is_default {
+            let p = cfg.port;
+            cfg.record_cli_override("ui.port", json!(p), "--port");
+        }
+        if mask.allow_remote {
+            cfg.record_cli_override("ui.allow_remote", json!(true), "--allow-remote");
+        }
+        if mask.no_auth {
+            cfg.record_cli_override("ui.allow_unauthenticated", json!(true), "--no-auth");
+        }
+        if has_cli_auth_token {
+            if let Some(tok) = cfg.auth_token.clone() {
+                cfg.record_cli_override("ui.auth_token", json!(tok), "--auth-token");
+            }
+        }
+        if !mask.stale_is_default {
+            let st = cfg.stale_after_secs;
+            cfg.record_cli_override("ui.stale_after_secs", json!(st), "--stale-secs");
+        }
+        if mask.hot_reload {
+            cfg.record_cli_override("ui.hot_reload", json!(true), "--hot-reload");
+        } else if mask.no_hot_reload {
+            cfg.record_cli_override("ui.hot_reload", json!(false), "--no-hot-reload");
+        }
         cfg.config_path = cfg_p
             .and_then(|p| resolve_config_path(Some(p)).or_else(|| Some(p.to_path_buf())))
             .or_else(|| resolve_config_path(None))
@@ -749,9 +900,10 @@ impl Ui {
             default_store,
             preset_stores,
             preset_builtin_roots,
+            preset_embedded_assets,
             model_catalog,
-            extra_widgets,
             update_checker,
+            transcribe_backend,
             preset_upgrade,
             preset_config_path,
         ) = match preset {
@@ -759,13 +911,14 @@ impl Ui {
                 Some(u.config.store_path).filter(|p| !p.as_os_str().is_empty()),
                 u.config.stores,
                 u.config.builtin_plugin_roots,
+                u.config.embedded_plugin_assets,
                 u.config.model_catalog,
-                u.config.extra_widgets,
                 u.config.update_checker,
+                u.config.transcribe_backend,
                 Some(u.config.upgrade),
                 u.config.config_path,
             ),
-            None => (None, Vec::new(), Vec::new(), None, Vec::new(), None, None, None),
+            None => (None, Vec::new(), Vec::new(), Vec::new(), None, None, None, None, None),
         };
         let effective_cfg = cfg_p.or(preset_config_path.as_deref());
         let resolved_cfg = resolve_config_path(effective_cfg);
@@ -792,6 +945,13 @@ impl Ui {
         let sp = services.store_path.clone().unwrap_or_else(|| resolve_store_db_path(None));
         let (mut cfg, watch) =
             Self::build_cli_server_config(sp.clone(), effective_cfg, ui_args, preset_upgrade)?;
+        if let Some(cli_store) = store_arg {
+            cfg.record_cli_override(
+                "store.path",
+                json!(cli_store.to_string_lossy().to_string()),
+                "--store",
+            );
+        }
         cfg.diagnostics = AgentServices::merge_diagnostics(&cfg.diagnostics, services.diagnostics);
         if let (Some(store), Some(primary_path), Some(opener)) =
             (services.store, services.store_path, services.store_opener)
@@ -812,10 +972,12 @@ impl Ui {
                 cfg.stores.push((sid, spath));
             }
         }
-        cfg = cfg.with_builtin_plugin_roots(preset_builtin_roots);
+        cfg = cfg
+            .with_builtin_plugin_roots(preset_builtin_roots)
+            .with_embedded_plugin_assets(preset_embedded_assets);
         cfg.model_catalog = model_catalog;
-        cfg.extra_widgets = extra_widgets;
         cfg.update_checker = update_checker;
+        cfg.transcribe_backend = transcribe_backend;
         Ok((cfg, watch))
     }
 
@@ -930,9 +1092,40 @@ impl Ui {
                 ui.config.plugin_roots = load_plugin_roots(cfg_p.as_deref())?;
             }
         }
+        if let Some(ext_ov) =
+            ctx.extensions.get::<impromptu_host::config::CliSettingsOverrides>()
+        {
+            for (path, val, flag) in &ext_ov.0 {
+                ui.config.record_cli_override(path.clone(), val.clone(), flag.clone());
+            }
+        }
         if let Some(p) = ui_port {
             ui.allow_in_child = true;
             ui.config.port = p;
+            ui.config.record_cli_override("ui.port", json!(p), "--ui-port");
+        }
+        if enabled && !ui_toml.core.enabled {
+            ui.config.record_cli_override("ui.enabled", json!(true), "--ui");
+        }
+        if let Some(cli_store) = store_arg {
+            ui.config.record_cli_override(
+                "store.path",
+                json!(cli_store.to_string_lossy().to_string()),
+                "--store",
+            );
+        }
+        if ui.config.active_role.is_none() {
+            if let Some(r) =
+                ctx.trusted().get("role").and_then(Value::as_str).and_then(|s| opt_trimmed(Some(s)))
+            {
+                ui.config.active_role = Some(r);
+            }
+        }
+        if ui.config.plugin_reload.is_none() {
+            if let Some(reload) = ctx.extensions.get::<impromptu_host::plugin::PluginReloadHandle>()
+            {
+                ui.config.plugin_reload = Some(api_settings::PluginReloadHook((*reload).clone()));
+            }
         }
         if ui.config.config_path.is_none() {
             ui.config.config_path = cfg_p.clone().or_else(|| resolve_config_path(None));
@@ -1239,19 +1432,21 @@ pub(crate) fn init_ui_store(store: &Store) -> Result<(), String> {
         &impromptu_store::human_caller(),
     )
     .map_err(|e| eprintln!("warning: legacy blob migration skipped: {e}"));
+    let _ = impromptu_swarm::consolidate_main_channel(store)
+        .map_err(|e| eprintln!("warning: main channel consolidation skipped: {e}"));
     api_skills::seed_bundled_ui_skills(store)?;
     Ok(())
 }
 
 /// Tag applied to internal `StateFn` key-value nodes in `impromptu_store`; excluded from
-/// `/api/state`'s `nodes` list alongside `ui_tmux_state` and `blob_ref`.
+/// `/api/state`'s `nodes` list alongside `blob_ref`.
 pub(crate) const INTERNAL_STATE_NODE_TAG: &str = "state";
 
 pub(crate) fn state_excluded_node_tags() -> Vec<String> {
     vec![
-        tmux_ui::TMUX_STATE_KIND.into(),
         impromptu_services::blobs::BLOB_REF_TAG.into(),
         INTERNAL_STATE_NODE_TAG.into(),
+        "ui_tmux_state".into(),
     ]
 }
 
@@ -1268,7 +1463,6 @@ pub(crate) fn effective_construction_mode(cfg: &ServerConfig) -> bool {
 pub(crate) struct CollectedUiState {
     pub store_path: String,
     pub value: Value,
-    pub store_windows: Option<Vec<Value>>,
     pub catalog: Arc<services::CatalogSnapshot>,
     pub observatory: Arc<services::ObservatoryCacheEntry>,
 }
@@ -1288,7 +1482,6 @@ pub(crate) fn collect_ui_state_json(
         now_ms,
         head_seq,
         construction_mode,
-        None,
     )?;
     Ok((out.store_path, out.value))
 }
@@ -1300,12 +1493,12 @@ pub(crate) fn collect_ui_state_json_with_context(
     now_ms: i64,
     head_seq: u64,
     construction_mode: bool,
-    store_id_for_windows: Option<&str>,
 ) -> Result<CollectedUiState, String> {
-    let agent_entries: Vec<(bool, i64, String, Value)> = agent_list(store, None, None)?
-        .iter()
-        .map(|row| actor_to_ui_json(row, cfg.stale_after_secs, now_ms))
-        .collect();
+    let agent_entries: Vec<(bool, i64, String, Value)> =
+        roster_agent_list(store, cfg.stale_after_secs, now_ms)?
+            .iter()
+            .map(|row| actor_to_ui_json(row, cfg.stale_after_secs, now_ms))
+            .collect();
     let live_agents = agent_entries.iter().filter(|a| a.0).count();
     let agents: Vec<Value> = agent_entries.into_iter().map(|a| a.3).collect();
     let since = head_seq.saturating_sub(200);
@@ -1343,17 +1536,8 @@ pub(crate) fn collect_ui_state_json_with_context(
             ..Default::default()
         })?
     };
-    let store_windows = if !hit_node_limit {
-        store_id_for_windows.map(|sid| api_windows::windows_json_from_nodes(&raw_nodes, sid))
-    } else {
-        None
-    };
     let nodes = raw_nodes;
-    let events: Vec<_> = store
-        .events_since(since, Some(200))?
-        .into_iter()
-        .filter(|ev| !tmux_ui::is_tmux_state_event(ev))
-        .collect();
+    let events: Vec<_> = store.events_since(since, Some(200))?;
     let disabled: Vec<&str> = cat.disabled_plugins.iter().map(String::as_str).collect();
     let mut val = json!({
         "store_path": sp,
@@ -1401,7 +1585,7 @@ pub(crate) fn collect_ui_state_json_with_context(
     if let Some(obj) = val.as_object_mut() {
         obj.insert("disabled_plugins".into(), json!(disabled));
     }
-    Ok(CollectedUiState { store_path: sp, value: val, store_windows, catalog: cat, observatory: obs })
+    Ok(CollectedUiState { store_path: sp, value: val, catalog: cat, observatory: obs })
 }
 
 #[cfg(test)]
@@ -1544,9 +1728,9 @@ mod tests {
     }
 
     #[test]
-    fn collect_ui_state_json_excludes_internal_tmux_state_node() {
+    fn collect_ui_state_json_excludes_internal_state_node() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("tmux_filter.db");
+        let db = dir.path().join("state_filter.db");
         let store = impromptu_store::open_store_path(&db).unwrap();
         store
             .commit(
@@ -1561,17 +1745,23 @@ mod tests {
             .unwrap();
         let cfg = ServerConfig::new(&db);
 
-        // Baseline without ui_tmux_state degrades cleanly and returns the single user node.
         let (_, before) = collect_ui_state_json(&store, &db, &cfg, 1_000).unwrap();
         let before_ids: Vec<&str> =
             before["nodes"].as_array().unwrap().iter().filter_map(|n| n["id"].as_str()).collect();
         assert_eq!(before_ids, vec!["metric-0"]);
 
-        // Persisting internal TmuxState must remain readable by load_tmux_state_from_store
-        // while never leaking into /api/state `nodes`.
-        let eng = impromptu_tmux::TmuxEngine::from_script(tmux_ui::DEFAULT_LAYOUT_TMUX).unwrap();
-        tmux_ui::save_tmux_state_to_store(&store, eng.state()).unwrap();
-        assert!(tmux_ui::load_tmux_state_from_store(&store).is_some());
+        // Internal `state` nodes must never leak into `/api/state` `nodes`, `tags`, or `node_tags`.
+        store
+            .node_put(
+                &impromptu_store::Caller::new("lead"),
+                impromptu_store::NodePutReq {
+                    id: Some("state:agent:lead:kv".into()),
+                    tags: vec![INTERNAL_STATE_NODE_TAG.into()],
+                    body: json!({ "k": 1 }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
 
         let (_, after) = collect_ui_state_json(&store, &db, &cfg, 2_000).unwrap();
         let after_ids: Vec<&str> =
@@ -1579,34 +1769,20 @@ mod tests {
         assert_eq!(
             after_ids,
             vec!["metric-0"],
-            "internal ui_tmux_state node must never leak into /api/state nodes"
+            "internal state node must never leak into /api/state nodes"
         );
-        let after_ev_targets: Vec<&str> = after["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|e| e["target"].as_str())
-            .collect();
+        let after_tags: Vec<&str> =
+            after["tags"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(
-            !after_ev_targets.contains(&tmux_ui::TMUX_STATE_NODE_ID),
-            "internal ui_tmux_state events must never leak into /api/state events: {after_ev_targets:?}"
-        );
-        let after_tags: Vec<&str> = after["tags"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        assert!(
-            !after_tags.contains(&tmux_ui::TMUX_STATE_KIND),
-            "internal ui_tmux_state tag must never leak into /api/state tags: {after_tags:?}"
+            !after_tags.contains(&INTERNAL_STATE_NODE_TAG),
+            "internal state tag must never leak into /api/state tags: {after_tags:?}"
         );
         assert!(
             after["node_tags"].as_array().unwrap().iter().all(|nt| {
-                nt["node_id"].as_str() != Some(tmux_ui::TMUX_STATE_NODE_ID)
-                    && nt["tag"].as_str() != Some(tmux_ui::TMUX_STATE_KIND)
+                nt["node_id"].as_str() != Some("state:agent:lead:kv")
+                    && nt["tag"].as_str() != Some(INTERNAL_STATE_NODE_TAG)
             }),
-            "internal ui_tmux_state must never leak into /api/state node_tags: {:?}",
+            "internal state node must never leak into /api/state node_tags: {:?}",
             after["node_tags"]
         );
     }

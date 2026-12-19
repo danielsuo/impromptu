@@ -1,0 +1,190 @@
+/* Cohort-S Component #84: <imp-row> — uniform dense row w/ 0-reparent leading/trailing slots & tabular-nums (ui/SPEC.md §7.3 #84). */
+@layer components {
+  @scope (imp-row) {
+    :scope {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      box-sizing: border-box;
+      inline-size: 100%;
+      max-inline-size: 100%;
+      min-inline-size: 0;
+      min-block-size: var(--imp-control-md);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      border-style: solid;
+      border-width: var(--imp-border-width);
+      border-color: transparent;
+      border-radius: var(--imp-radius-sm);
+      background-color: transparent;
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      overflow: hidden;
+      transition-property: transform, opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    /* 0-reparent leading / body / trailing flex ordering */
+    :scope > :where([data-slot='leading'], [slot='leading']) {
+      order: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      color: var(--imp-fg-muted);
+    }
+
+    :scope > [data-part='body'] {
+      order: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      flex: 1 1 0%;
+      min-inline-size: 0;
+      overflow: hidden;
+    }
+
+    :scope > :where([data-slot='trailing'], [slot='trailing']) {
+      order: 2;
+      display: inline-flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: var(--imp-space-1);
+      flex: 0 0 auto;
+      max-inline-size: 45%;
+      margin-inline-start: auto;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-control);
+      font-variant-numeric: tabular-nums lining-nums;
+      text-align: end;
+    }
+
+    [data-part='title'] {
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-sm);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      text-align: start;
+    }
+
+    [data-part='subtitle'] {
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-regular);
+      line-height: var(--imp-lh-control);
+      text-align: start;
+    }
+
+    [data-part='subtitle'][hidden] {
+      display: none;
+    }
+
+    :scope[interactive] {
+      cursor: pointer;
+      user-select: none;
+      touch-action: manipulation;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope[interactive]:not([disabled]):not([selected]):not([data-selected]):hover {
+        background-color: var(--imp-state-hover);
+      }
+    }
+
+    :scope[interactive][data-gallery-hover]:not([disabled]):not([selected]):not([data-selected]) {
+      background-color: var(--imp-state-hover);
+    }
+
+    :scope:where([selected], [data-selected]) {
+      background-color: var(--imp-state-selected);
+      border-inline-start-color: var(--imp-accent);
+    }
+
+    :scope[interactive][data-pressed]:not([disabled]) {
+      background-color: var(--imp-state-press);
+      transform: scale(var(--imp-scale-press-wide));
+    }
+
+    :scope:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    :scope[disabled] {
+      opacity: 0.46;
+      cursor: not-allowed;
+    }
+
+    @media (any-pointer: coarse) {
+      :scope {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :scope,
+      :scope[interactive][data-pressed]:not([disabled]) {
+        transition-duration: var(--imp-duration-instant);
+        transform: none;
+      }
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope,
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope[interactive][data-pressed]:not([disabled]) {
+      transition-duration: var(--imp-duration-instant);
+      transform: none;
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        forced-color-adjust: none;
+        background-color: Canvas;
+        color: CanvasText;
+        border-color: transparent;
+        box-shadow: none;
+      }
+      :scope[interactive] {
+        border-color: ButtonBorder;
+      }
+      [data-part='title'],
+      [data-part='subtitle'],
+      :scope > :where([data-slot='leading'], [slot='leading']),
+      :scope > :where([data-slot='trailing'], [slot='trailing']) {
+        color: inherit;
+      }
+      :scope:where([selected], [data-selected]) {
+        background-color: Highlight;
+        color: HighlightText;
+        border-color: Highlight;
+      }
+      :scope:focus-visible {
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
+      }
+      :scope[disabled] {
+        opacity: 1;
+        color: GrayText;
+        border-color: GrayText;
+      }
+    }
+  }
+}

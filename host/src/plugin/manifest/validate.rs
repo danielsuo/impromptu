@@ -9,11 +9,15 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub fn is_reserved_core_table(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
     matches!(
-        name.trim(),
+        low.as_str(),
         "nodes"
+            | "node_tags"
             | "node_tag_index"
             | "store_meta"
+            | "op_dedupe"
+            | "_orm_tables"
             | "edges"
             | "events"
             | "skills"
@@ -29,7 +33,7 @@ pub fn is_reserved_core_table(name: &str) -> bool {
             | "oop_layouts"
             | "plugins"
             | "skill_paths"
-    )
+    ) || low.starts_with("sqlite_")
 }
 
 pub fn is_valid_plugin_ident(s: &str) -> bool {

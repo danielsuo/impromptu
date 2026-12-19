@@ -1,0 +1,112 @@
+/* <imp-state-card> — Calm centered empty/error/offline panel with zero-reparent actions slot (ui/SPEC.md §7.3 #43). */
+@layer components {
+  @scope (imp-state-card) {
+    :scope {
+      --_icon-bg: var(--imp-surface-3);
+      --_icon-fg: var(--imp-fg-muted);
+      --_bd: var(--imp-border-subtle);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: var(--imp-space-2);
+      padding-block: var(--imp-space-6);
+      padding-inline: var(--imp-space-5);
+      border: var(--imp-border-width) solid var(--_bd);
+      border-radius: var(--imp-radius-lg);
+      background-color: var(--imp-surface-1);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      text-align: center;
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope[data-kind='error'] {
+      --_icon-bg: var(--imp-danger-soft);
+      --_icon-fg: var(--imp-on-danger-soft);
+      --_bd: var(--imp-danger);
+    }
+
+    :scope[data-kind='offline'] {
+      --_icon-bg: var(--imp-warn-soft);
+      --_icon-fg: var(--imp-on-warn-soft);
+      --_bd: var(--imp-warn);
+      border-style: dashed;
+    }
+
+    .imp-state-card-icon {
+      order: -3;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      inline-size: 2.25rem;
+      block-size: 2.25rem;
+      border-radius: var(--imp-radius-full);
+      background-color: var(--_icon-bg);
+      color: var(--_icon-fg);
+    }
+
+    .imp-state-card-title {
+      order: -2;
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-md);
+      font-weight: var(--imp-fw-semibold);
+      line-height: var(--imp-lh-heading);
+      text-wrap: balance;
+    }
+
+    .imp-state-card-desc {
+      order: -1;
+      max-inline-size: 46ch;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-prose);
+      text-wrap: pretty;
+    }
+
+    .imp-state-card-title[hidden],
+    .imp-state-card-desc[hidden] {
+      display: none;
+    }
+
+    :scope > [data-slot='actions'] {
+      order: 2;
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: var(--imp-space-2);
+      margin-block-start: var(--imp-space-2);
+    }
+
+    @media (any-pointer: coarse) {
+      :scope > [data-slot='actions'] button {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :scope {
+        transition: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        border-color: CanvasText;
+        background-color: Canvas;
+        color: CanvasText;
+      }
+
+      .imp-state-card-icon {
+        border: 1px solid CanvasText;
+        background-color: Canvas;
+        color: CanvasText;
+      }
+    }
+  }
+}

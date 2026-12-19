@@ -1,0 +1,1961 @@
+/**
+ * Deterministic unit, boundary, fault-injection, and structural-contract suite for all 6 M2a
+ * modules: `ui/core/{idb,sw}.ts` and `ui/core/transports/{sse_worker,store,frame,memory}.ts`.
+ */
+
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import type {
+  BootSnapshot,
+  CheckpointInput,
+  NodeRecord,
+  OutboxEntry,
+  PersistedCacheDump,
+  PersistedMeta,
+} from '../core/idb.ts';
+import {
+  DEFAULT_LEADER_TIMEOUT_MS,
+  IDB_PREFIX,
+  MAX_BOOT_SNAPSHOT_BYTES,
+  createIdbStorage,
+  createLeaderLock,
+  decodeBootSnapshot,
+  encodeBootSnapshot,
+  formatIdbName,
+  onCrossTabPurge,
+  purgeAll,
+} from '../core/dist/idb.js';
+import type { SwAckMsg } from '../core/sw.ts';
+import {
+  SW_CACHE_PREFIX,
+  createSwController,
+  purgeServiceWorkerCaches,
+  registerServiceWorker,
+  versionCacheName,
+} from '../core/dist/sw.js';
+import {
+  DEFAULT_FRAME_BURST,
+  DEFAULT_FRAME_MAX_BYTES,
+  DEFAULT_FRAME_RATE,
+  FRAME_PROTOCOL,
+  attachFrameHost,
+  createFrameChannel,
+  createFrameTransport,
+} from '../core/transports/dist/frame.js';
+import { createMemoryTransport } from '../core/transports/dist/memory.js';
+import type { EventSourceLike, MuxPort, SseClientMsg, SseWorkerMsg } from '../core/transports/sse_worker.ts';
+import { buildEventsUrl, createSseMuxHub, formatCursorVector, probeAuthStatus } from '../core/transports/dist/sse_worker.js';
+import type { InboundSyncEvent, SyncTransport } from '../core/transports/store.ts';
+import { createStoreTransport, isValidClientOpId, sqlLike } from '../core/transports/dist/store.js';
+
+const CORE_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'core');
+const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+const tick = (): Promise<void> => new Promise((r) => setImmediate(r));
+
+function makeNode(id: string, version = 1, body: Record<string, string | number | boolean | null> = { title: id }): NodeRecord {
+  return { id, tags: ['note'], owner: 'human:alice', body, version, updated_at: 1_700_000_000_000 + version };
+}
+
+function makeOutbox(clientOpId: string, nodeId: string): OutboxEntry {
+  return {
+    clientOpId,
+    storeId: 'default',
+    door: 'two-way',
+    dependsOn: [],
+    preconditions: [{ NodeVersion: { id: nodeId, expected: 1 } }],
+    ops: [{ PatchNode: { id: nodeId, patch: { title: 'edited' } } }],
+    baseSnapshot: { [`node:${nodeId}`]: { title: nodeId } },
+    status: 'queued',
+    attempts: 0,
+    createdAt: 1_700_000_000_100,
+  };
+}
+
+/** Minimal deterministic in-memory `IDBFactory` supporting quota injection & raw corruption. */
+function makeFakeIdb(opts: { failStores?: Set<string>; failRemaining?: number; openDelayMs?: number } = {}) {
+  let failLeft = opts.failRemaining ?? 0;
+  const dbs = new Map<string, { stores: Map<string, { keyPath: string; idx: Map<string, string>; rows: Map<string, unknown> }>; conns: Set<IDBDatabase> }>();
+
+  const mkReq = <T>(run: () => T, onDone?: () => void): IDBRequest<T> => {
+    const req = { result: undefined as unknown as T, error: null as DOMException | null, onsuccess: null as ((ev: Event) => void) | null, onerror: null as ((ev: Event) => void) | null };
+    queueMicrotask(() => {
+      try {
+        req.result = run();
+        req.onsuccess?.(new Event('success'));
+        onDone?.();
+      } catch (e) {
+        req.error = e instanceof DOMException ? e : new DOMException(String(e), 'UnknownError');
+        req.onerror?.(new Event('error'));
+      }
+    });
+    return req as unknown as IDBRequest<T>;
+  };
+
+  const factory = {
+    async databases() {
+      return [...dbs.keys()].map((name) => ({ name, version: 1 }));
+    },
+    deleteDatabase(name: string) {
+      const req = { onsuccess: null as ((ev: Event) => void) | null, onerror: null as ((ev: Event) => void) | null, onblocked: null as ((ev: Event) => void) | null };
+      queueMicrotask(() => {
+        const entry = dbs.get(name);
+        if (entry) {
+          for (const c of [...entry.conns]) (c as { onversionchange?: ((ev: Event) => void) | null }).onversionchange?.(new Event('versionchange'));
+          dbs.delete(name);
+        }
+        req.onsuccess?.(new Event('success'));
+      });
+      return req as unknown as IDBOpenDBRequest;
+    },
+    open(name: string, _version?: number) {
+      const req = {
+        result: undefined as unknown as IDBDatabase,
+        error: null,
+        onupgradeneeded: null as ((ev: Event) => void) | null,
+        onsuccess: null as ((ev: Event) => void) | null,
+        onerror: null as ((ev: Event) => void) | null,
+        onblocked: null as ((ev: Event) => void) | null,
+      };
+      const finishOpen = () => {
+        let entry = dbs.get(name);
+        const created = !entry;
+        if (!entry) dbs.set(name, entry = { stores: new Map(), conns: new Set() });
+        const dbEntry = entry;
+        let connClosed = false;
+        const db = {
+          onversionchange: null as ((ev: Event) => void) | null,
+          onclose: null as ((ev: Event) => void) | null,
+          forceClose() { connClosed = true; dbEntry.conns.delete(db as unknown as IDBDatabase); db.onclose?.(new Event('close')); },
+          objectStoreNames: { contains: (n: string) => dbEntry.stores.has(n) },
+          createObjectStore(n: string, cfg: { keyPath: string }) {
+            const st = { keyPath: cfg.keyPath, idx: new Map<string, string>(), rows: new Map<string, unknown>() };
+            dbEntry.stores.set(n, st);
+            return { createIndex: (iname: string, kp: string) => { st.idx.set(iname, kp); } };
+          },
+          transaction(names: string | string[], mode: IDBTransactionMode = 'readonly') {
+            if (connClosed || !dbEntry.conns.has(db as unknown as IDBDatabase)) throw new DOMException('Connection closed', 'InvalidStateError');
+            const list = Array.isArray(names) ? names : [names];
+            let pending = 0;
+            let aborted = false;
+            const tx = {
+              error: null as DOMException | null,
+              oncomplete: null as ((ev: Event) => void) | null,
+              onerror: null as ((ev: Event) => void) | null,
+              onabort: null as ((ev: Event) => void) | null,
+              objectStore(sn: string) {
+                if (!list.includes(sn)) throw new Error(`store ${sn} not in tx`);
+                const st = dbEntry.stores.get(sn)!;
+                const done = () => {
+                  if (--pending === 0 && !aborted) queueMicrotask(() => { if (!aborted) tx.oncomplete?.(new Event('complete')); });
+                };
+                const guardQuota = () => {
+                  if (mode === 'readwrite' && failLeft > 0 && (!opts.failStores || opts.failStores.has(sn))) {
+                    failLeft--;
+                    aborted = true;
+                    const err = new DOMException('Quota exceeded', 'QuotaExceededError');
+                    tx.error = err;
+                    queueMicrotask(() => tx.onabort?.(new Event('abort')));
+                    throw err;
+                  }
+                };
+                const wrap = <T>(fn: () => T) => { pending++; return mkReq(fn, done); };
+                return {
+                  get: (k: unknown) => wrap(() => structuredClone(st.rows.get(String(k)))),
+                  getAll: () => wrap(() => [...st.rows.values()].map((v) => structuredClone(v))),
+                  put: (v: Record<string, unknown>) => wrap(() => { guardQuota(); st.rows.set(String(v[st.keyPath]), structuredClone(v)); return v[st.keyPath]; }),
+                  delete: (k: unknown) => wrap(() => { st.rows.delete(String(k)); }),
+                  clear: () => wrap(() => { st.rows.clear(); }),
+                  index: (iname: string) => {
+                    const kp = st.idx.get(iname)!;
+                    return { getAll: (val: unknown) => wrap(() => [...st.rows.values()].filter((r) => (r as Record<string, unknown>)[kp] === val).map((v) => structuredClone(v))) };
+                  },
+                };
+              },
+            };
+            queueMicrotask(() => { if (pending === 0 && !aborted) tx.oncomplete?.(new Event('complete')); });
+            return tx as unknown as IDBTransaction;
+          },
+          close() { dbEntry.conns.delete(db as unknown as IDBDatabase); },
+        } as unknown as IDBDatabase;
+        dbEntry.conns.add(db);
+        req.result = db;
+        if (created) req.onupgradeneeded?.(new Event('upgradeneeded'));
+        req.onsuccess?.(new Event('success'));
+      };
+      if (opts.openDelayMs) setTimeout(finishOpen, opts.openDelayMs); else queueMicrotask(finishOpen);
+      return req as unknown as IDBOpenDBRequest;
+    },
+  } as unknown as IDBFactory;
+
+  return {
+    factory,
+    dbs,
+    setQuotaFailures(n: number) { failLeft = n; },
+    rawStore(dbName: string, store: string) { return dbs.get(dbName)?.stores.get(store)?.rows; },
+  };
+}
+
+function makeFakeStorage(): Storage {
+  const m = new Map<string, string>();
+  return {
+    get length() { return m.size; },
+    clear: () => m.clear(),
+    getItem: (k: string) => m.get(k) ?? null,
+    key: (i: number) => [...m.keys()][i] ?? null,
+    removeItem: (k: string) => { m.delete(k); },
+    setItem: (k: string, v: string) => { m.set(k, String(v)); },
+  };
+}
+
+function makeFakeCaches(): CacheStorage {
+  const map = new Map<string, Map<string, Response>>();
+  return {
+    async keys() { return [...map.keys()]; },
+    async delete(name: string) { return map.delete(name); },
+    async has(name: string) { return map.has(name); },
+    async match(req: RequestInfo | URL) {
+      const k = req instanceof Request ? req.url : String(req);
+      for (const c of map.values()) { const hit = c.get(k); if (hit) return hit.clone(); }
+      return undefined;
+    },
+    async open(name: string) {
+      let c = map.get(name);
+      if (!c) map.set(name, c = new Map());
+      const bucket = c;
+      return {
+        async match(req: RequestInfo | URL) { const k = req instanceof Request ? req.url : String(req); return bucket.get(k)?.clone(); },
+        async put(req: RequestInfo | URL, res: Response) { const k = req instanceof Request ? req.url : String(req); bucket.set(k, res.clone()); },
+        async delete(req: RequestInfo | URL) { const k = req instanceof Request ? req.url : String(req); return bucket.delete(k); },
+        async keys() { return [...bucket.keys()].map((u) => new Request(u)); },
+      } as unknown as Cache;
+    },
+  } as unknown as CacheStorage;
+}
+
+class FakeEventSource implements EventSourceLike {
+  readonly url: string;
+  closed = false;
+  onopen: ((ev: Event) => void) | null = null;
+  onerror: ((ev: Event) => void) | null = null;
+  private readonly ls = new Map<string, ((ev: MessageEvent) => void)[]>();
+  constructor(url: string) { this.url = url; }
+  addEventListener(type: string, fn: (ev: MessageEvent) => void): void {
+    const a = this.ls.get(type) ?? []; a.push(fn); this.ls.set(type, a);
+  }
+  close(): void { this.closed = true; }
+  open(): void { if (!this.closed) this.onopen?.(new Event('open')); }
+  fail(): void { if (!this.closed) this.onerror?.(new Event('error')); }
+  emit(type: string, data: unknown): void {
+    if (this.closed) return;
+    const raw = typeof data === 'string' ? data : JSON.stringify(data);
+    for (const fn of this.ls.get(type) ?? []) fn({ data: raw } as MessageEvent);
+  }
+}
+
+function makeMuxPortPair(): { client: { send(m: SseClientMsg): void; msgs: SseWorkerMsg[]; autoPong: boolean; closed: boolean }; worker: MuxPort } {
+  const msgs: SseWorkerMsg[] = [];
+  const state = { autoPong: true, closed: false };
+  const worker: MuxPort = {
+    onmessage: null,
+    postMessage(m: SseWorkerMsg) {
+      if (state.closed) throw new Error('Dead port');
+      msgs.push(m);
+      if (m.type === 'ping' && state.autoPong) worker.onmessage?.({ data: { type: 'pong', tabId: m.tabId } } as MessageEvent);
+    },
+    close() { state.closed = true; },
+  };
+  return {
+    worker,
+    client: {
+      msgs,
+      get autoPong() { return state.autoPong; },
+      set autoPong(v: boolean) { state.autoPong = v; },
+      get closed() { return state.closed; },
+      set closed(v: boolean) { state.closed = v; },
+      send(m: SseClientMsg) { worker.onmessage?.({ data: m } as MessageEvent); },
+    },
+  };
+}
+
+describe('M2a static purity & state.ts 1:1 structural contract', () => {
+  it('enforces zero 3P deps, zero domain schemas, zero ui/components imports, zero window.postMessage, zero any', () => {
+    const files = [
+      'idb.ts',
+      'sw.ts',
+      'transports/sse_worker.ts',
+      'transports/store.ts',
+      'transports/frame.ts',
+      'transports/memory.ts',
+    ];
+    let totalLines = 0;
+    for (const rel of files) {
+      const src = readFileSync(resolve(CORE_DIR, rel), 'utf8');
+      totalLines += src.split('\n').length - (src.endsWith('\n') ? 1 : 0);
+      assert.equal(/:\s*any\b|\bas\s+any\b/.test(src), false, `${rel} must not use any`);
+      assert.equal(/components\//.test(src), false, `${rel} must not import ui/components`);
+      assert.equal(/window\.postMessage|globalThis\.postMessage|postMessage\([^)]*['"]\*['"]/.test(src), false, `${rel} must not use window.postMessage`);
+      for (const m of src.matchAll(/from\s+['"]([^'"]+)['"]/g)) {
+        assert.ok(m[1]!.startsWith('./') || m[1]!.startsWith('../'), `${rel} has non-relative import ${m[1]}`);
+      }
+    }
+    assert.ok(totalLines <= 1_600, `expected <= 1600 total LOC, got ${totalLines}`);
+    // Gallery isolation: dist/memory.js must be zero-runtime-import (never pull store.js/sse_worker.js).
+    const memDist = readFileSync(resolve(CORE_DIR, 'transports/dist/memory.js'), 'utf8');
+    assert.equal(/\bimport\s/.test(memDist), false, 'dist/memory.js must have zero runtime imports');
+
+    // Compile-time structural compatibility with ui/core/state.ts StateStorage, LockProvider, SyncTransport.
+    type StateStorageCompat = {
+      readonly degraded?: boolean;
+      load(viewId?: string): Promise<PersistedCacheDump>;
+      saveCheckpoint(data: CheckpointInput): Promise<void>;
+      saveOutbox(entries: readonly OutboxEntry[]): Promise<void>;
+      saveLocal(key: string, value: string | number | boolean | null | undefined): Promise<void>;
+      clearRemoteCache(): Promise<void>;
+      purge(): Promise<void>;
+      close(): void;
+    };
+    type LockProviderCompat = { withLock<T>(name: string, timeoutMs: number, fn: () => Promise<T>): Promise<T> };
+    type StateSyncCursor = { readonly storeId: string; readonly storeEpoch: string | null; readonly storeUid?: string | null; readonly sinceSeq: number; readonly schemaVersion?: number };
+    type StateSyncTransport = { connect(c: StateSyncCursor, fn: (ev: InboundSyncEvent) => void, sig: AbortSignal): void };
+
+    const st: StateStorageCompat = createIdbStorage({ principalHash: 'p1', storeId: 'default', indexedDB: null });
+    const lk: LockProviderCompat = createLeaderLock({ locks: null });
+    const mem: SyncTransport = createMemoryTransport();
+    const tr: StateSyncTransport = mem;
+    const storeTr: StateSyncTransport = createStoreTransport({ useSharedWorker: false, fetch: globalThis.fetch });
+    const mc = createFrameChannel();
+    const frameTr: StateSyncTransport = createFrameTransport(mc.port1);
+    assert.ok(st && lk && tr && storeTr && frameTr);
+    st.close();
+    (storeTr as ReturnType<typeof createStoreTransport>).close();
+    (frameTr as ReturnType<typeof createFrameTransport>).close();
+    mc.port2.close();
+  });
+});
+
+describe('ui/core/idb.ts', () => {
+  it('partitions DB names collision-free by principalHash and storeId', () => {
+    const a = formatIdbName('sha256:alice', 'default');
+    const b = formatIdbName('sha256:bob', 'default');
+    const c = formatIdbName('sha256', 'alice:default');
+    assert.ok(a.startsWith(`${IDB_PREFIX}:`));
+    assert.notEqual(a, b);
+    assert.notEqual(a, c);
+    assert.throws(() => formatIdbName('  ', 'default'));
+    assert.throws(() => formatIdbName('p1', ''));
+  });
+
+  it('encodes/decodes <= 512 KiB CRC32 boot_snapshot, truncates oversized payloads, and rejects corruption', () => {
+    const meta: PersistedMeta = { storeId: 'default', storeUid: '0123456789abcdef0123456789abcdef', schemaVersion: 3, lastSeq: 42, lastTxSeq: 42, updatedAt: 1_700_000_000_000 };
+    const snap: BootSnapshot = {
+      viewId: 'chat:root',
+      meta,
+      nodes: [makeNode('n1', 2, { text: 'hello' })],
+      rows: [{ table: 'kv', pk: 'k1', fields: { k: 'k1', v: 7 }, version: 1 }],
+      edges: [{ src: 'n1', dst: 'node:n2', kind: 'reply', created_at: 100 }],
+    };
+    const bytes = encodeBootSnapshot(snap);
+    assert.ok(bytes.byteLength < 1_024);
+    const dec = decodeBootSnapshot(bytes);
+    assert.ok(dec);
+    assert.equal(dec.viewId, 'chat:root');
+    assert.equal(dec.truncated, false);
+    assert.deepEqual(dec.meta, meta);
+    assert.deepEqual(dec.nodes, snap.nodes);
+    assert.deepEqual(dec.rows, snap.rows);
+    assert.deepEqual(dec.edges, snap.edges);
+
+    // Flip 1 payload bit -> CRC32 rejects; flip magic -> rejects; truncate -> rejects.
+    const corrupt = bytes.slice();
+    corrupt[corrupt.length - 2]! ^= 0x01;
+    assert.equal(decodeBootSnapshot(corrupt), null);
+    const badMagic = bytes.slice();
+    badMagic[0] = 0xff;
+    assert.equal(decodeBootSnapshot(badMagic), null);
+    assert.equal(decodeBootSnapshot(bytes.subarray(0, 6)), null);
+    assert.equal(decodeBootSnapshot(new Uint8Array(MAX_BOOT_SNAPSHOT_BYTES + 1)), null);
+
+    // Oversized (> 512 KiB) snapshot truncates deterministically within <= 512 KiB with valid CRC32.
+    const pad = 'x'.repeat(8_192);
+    const bigNodes = Array.from({ length: 90 }, (_, i) => makeNode(`big-${i}`, 1, { pad }));
+    const bigBytes = encodeBootSnapshot({ viewId: 'big', meta, nodes: bigNodes, rows: [], edges: [] });
+    assert.ok(bigBytes.byteLength <= MAX_BOOT_SNAPSHOT_BYTES);
+    const bigDec = decodeBootSnapshot(bigBytes);
+    assert.ok(bigDec && bigDec.truncated === true);
+    assert.ok(bigDec.nodes.length > 50 && bigDec.nodes.length < 90);
+    assert.throws(() => encodeBootSnapshot({ ...snap, viewId: '  ' }));
+  });
+
+  it('preserves outbox across schema bump, corrupt rows, LRU & QuotaExceededError, wipes <= 100 ms, and degrades cleanly', async () => {
+    // 1. Degraded memory fallback when IDB is unavailable.
+    const degradedReasons: string[] = [];
+    const memStore = createIdbStorage({ principalHash: 'p0', storeId: 'default', indexedDB: null, onDegraded: (r) => degradedReasons.push(r) });
+    assert.equal(memStore.degraded, true);
+    const m0: PersistedMeta = { storeId: 'default', storeUid: 'u0', schemaVersion: 1, lastSeq: 5, lastTxSeq: 5, updatedAt: 100 };
+    await memStore.saveCheckpoint({ meta: m0, nodes: [makeNode('n1')], rows: [], edges: [] });
+    await memStore.saveBootSnapshot({ viewId: 'main', meta: m0, nodes: [makeNode('n1')], rows: [], edges: [] });
+    await memStore.saveOutbox([makeOutbox('op-m', 'n1')]);
+    await memStore.saveLocal('draft', 'hi');
+    const memLoaded = await memStore.load('main');
+    assert.equal(memLoaded.fromBootSnapshot, true);
+    assert.equal(memLoaded.nodes.length, 1);
+    assert.equal(memLoaded.outbox.length, 1);
+    assert.equal(memLoaded.localPersisted['draft'], 'hi');
+    memStore.close();
+    assert.equal(degradedReasons.length, 0);
+
+    // 2. Partitioned collection index, LRU pinning of outbox keys, corrupt-row & corrupt-snapshot tolerance, schema bump, and quota recovery.
+    const fake = makeFakeIdb({ failStores: new Set(['records', 'boot_snapshot']) });
+    const ac = new AbortController();
+    const s1 = createIdbStorage({ principalHash: 'alice', storeId: 'default', schemaVersion: 1, maxRecords: 3, indexedDB: fake.factory, signal: ac.signal });
+    const ob = makeOutbox('op-1', 'n-old');
+    await s1.saveOutbox([ob]);
+    await s1.saveLocal('theme', 'dark');
+    await s1.saveCheckpoint({
+      meta: { storeId: 'default', storeUid: 'uid-1', schemaVersion: 1, lastSeq: 10, lastTxSeq: 10, updatedAt: 500 },
+      nodes: [
+        { ...makeNode('n-old', 1), updated_at: 10 }, // oldest, but pinned by outbox!
+        { ...makeNode('n-evict', 1), updated_at: 20 }, // evicted under maxRecords=3
+        { ...makeNode('n-keep', 1), updated_at: 30 },
+      ],
+      rows: [{ table: 'tasks', pk: 't1', fields: { id: 't1', title: 'ship' }, version: 1 }],
+      edges: [],
+    });
+    const nodeCol = await s1.readCollection('nodes');
+    assert.deepEqual(nodeCol.map((r) => r.key).sort(), ['node:n-keep', 'node:n-old']);
+    const taskCol = await s1.readCollection('table:tasks');
+    assert.equal(taskCol.length, 1);
+
+    // Inject corrupt record, corrupt outbox entry, and corrupt boot_snapshot bytes -> load recovers gracefully!
+    fake.rawStore(s1.dbName, 'records')!.set('node:bad', { key: 'node:bad', collection: 'nodes', kind: 'n', value: { broken: true }, touchedAt: 1, bytes: 5 });
+    fake.rawStore(s1.dbName, 'outbox')!.set('99', { order: 99, entry: { broken: true } });
+    fake.rawStore(s1.dbName, 'boot_snapshot')!.set('home', { viewId: 'home', b: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) });
+    const recovered = await s1.load('home');
+    assert.equal(recovered.fromBootSnapshot, undefined);
+    assert.equal(recovered.nodes.length, 2);
+    assert.equal(recovered.rows.length, 1);
+    assert.deepEqual(recovered.outbox, [ob]);
+    assert.equal(recovered.localPersisted['theme'], 'dark');
+
+    // QuotaExceededError on saveCheckpoint evicts unpinned records + boot_snapshot and preserves outbox!
+    fake.setQuotaFailures(1);
+    await s1.saveCheckpoint({
+      meta: { storeId: 'default', storeUid: 'uid-1', schemaVersion: 1, lastSeq: 11, lastTxSeq: 11, updatedAt: 600 },
+      nodes: [{ ...makeNode('n-old', 1), updated_at: 10 }, { ...makeNode('n-keep', 2), updated_at: 30 }, { ...makeNode('n-new', 1), updated_at: 40 }],
+      rows: [],
+      edges: [],
+    });
+    assert.equal(s1.degraded, false);
+    const afterQuota = await s1.load();
+    assert.deepEqual(afterQuota.outbox, [ob]);
+    assert.ok(afterQuota.nodes.some((n) => n.id === 'n-old'));
+    assert.equal(afterQuota.meta?.lastSeq, 11);
+
+    // Schema bump v1 -> v2 clears stale meta/records/boot_snapshot while preserving outbox + local!
+    await s1.saveBootSnapshot({ viewId: 'home', meta: afterQuota.meta!, nodes: afterQuota.nodes, rows: [], edges: [] });
+    s1.close();
+    const s2 = createIdbStorage({ principalHash: 'alice', storeId: 'default', schemaVersion: 2, indexedDB: fake.factory });
+    const bumped = await s2.load('home');
+    assert.equal(bumped.meta, null);
+    assert.equal(bumped.nodes.length, 0);
+    assert.deepEqual(bumped.outbox, [ob]);
+    assert.equal(bumped.localPersisted['theme'], 'dark');
+    assert.equal(await s2.loadBootSnapshot('home'), null);
+
+    // Cross-tab purgeAll() <= 100 ms closes DBs, deletes all imp-ui-v1:* DBs, fires purge callbacks, and preserves unrelated localStorage keys.
+    const purgedTabs: string[] = [];
+    const sOther = createIdbStorage({ principalHash: 'alice', storeId: 'other', schemaVersion: 2, indexedDB: fake.factory, onPurge: () => purgedTabs.push('other') });
+    await sOther.saveLocal('k', 'v');
+    const unsubPurge = onCrossTabPurge((db) => purgedTabs.push(db ?? '*'));
+    const t0 = performance.now();
+    await purgeAll({ indexedDB: fake.factory });
+    const elapsed = performance.now() - t0;
+    unsubPurge();
+    assert.ok(elapsed <= 100, `purgeAll took ${elapsed.toFixed(1)} ms (> 100 ms)`);
+    assert.equal(fake.dbs.size, 0);
+    assert.ok(purgedTabs.includes('other') && purgedTabs.includes('*'));
+
+    // AbortSignal teardown disables further writes.
+    ac.abort();
+    s2.close();
+    sOther.close();
+  });
+
+  it('bounds leader lock at 5s default with Web Locks timeout/abort and Safari/crashed-tab lease fallback', async () => {
+    assert.equal(DEFAULT_LEADER_TIMEOUT_MS, 5_000);
+
+    // 1. Web Locks: mutual exclusion, timeout on wedged holder, caller abort, and handoff on release.
+    const queue: (() => void)[] = [];
+    let busy = false;
+    const fakeLocks = {
+      request(_name: string, opts: LockOptions, cb: (l: Lock | null) => Promise<unknown>) {
+        if (opts.ifAvailable) {
+          if (busy) return Promise.resolve(cb(null));
+          busy = true;
+          return Promise.resolve().then(() => cb({} as Lock)).finally(() => { busy = false; queue.shift()?.(); });
+        }
+        return new Promise((resolve, reject) => {
+          const grant = () => {
+            busy = true;
+            Promise.resolve().then(() => cb({} as Lock)).then(resolve, reject).finally(() => { busy = false; queue.shift()?.(); });
+          };
+          if (!busy) { grant(); return; }
+          const onAbort = () => {
+            const idx = queue.indexOf(grant);
+            if (idx >= 0) queue.splice(idx, 1);
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          opts.signal?.addEventListener('abort', onAbort, { once: true });
+          queue.push(() => { opts.signal?.removeEventListener('abort', onAbort); grant(); });
+        });
+      },
+    } as unknown as LockManager;
+
+    const wl = createLeaderLock({ locks: fakeLocks });
+    assert.equal(wl.usesWebLocks, true);
+    let releaseFirst!: () => void;
+    const hold = wl.withLock('outbox', 500, () => new Promise<string>((r) => { releaseFirst = () => r('first'); }));
+    await tick();
+    const timedOut = await wl.tryLock('outbox', 25, async () => 'never');
+    assert.deepEqual(timedOut, { acquired: false });
+    const ab = new AbortController();
+    setTimeout(() => ab.abort(), 10);
+    await assert.rejects(wl.withLock('outbox', 500, async () => 'aborted', ab.signal), (e: unknown) => e instanceof Error && e.name === 'AbortError');
+    setTimeout(() => releaseFirst(), 15);
+    const second = await wl.withLock('outbox', 500, async () => 'second');
+    assert.equal(await hold, 'first');
+    assert.equal(second, 'second');
+
+    // 2. Safari / no-locks fallback + crashed-tab stale-lease recovery.
+    const storage = makeFakeStorage();
+    storage.setItem(`${IDB_PREFIX}:lock:drain`, JSON.stringify(['crashed-tab:1', Date.now() + 45]));
+    const fbA = createLeaderLock({ locks: null, storage, leaseTtlMs: 90, channelName: 'test-lock-m2a' });
+    const fbB = createLeaderLock({ locks: null, storage, leaseTtlMs: 90, channelName: 'test-lock-m2a' });
+    assert.equal(fbA.usesWebLocks, false);
+    const order: string[] = [];
+    await Promise.all([
+      fbA.withLock('drain', 400, async () => { order.push('A-in'); await sleep(25); order.push('A-out'); }),
+      (async () => { await sleep(5); await fbB.withLock('drain', 400, async () => { order.push('B-in'); order.push('B-out'); }); })(),
+    ]);
+    assert.equal(order.length, 4);
+    assert.equal(order[0]![0], order[1]![0]); // zero interleaving
+    assert.equal(order[2]![0], order[3]![0]);
+  });
+});
+
+describe('ui/core/transports/sse_worker.ts', () => {
+  it('multiplexes 2 tabs over 1 SSE stream, routes by tabId, survives abrupt close & dead port, and advances cursors monotonically', async () => {
+    assert.equal(
+      formatCursorVector([
+        { storeId: 'work', storeUid: 'bbb', sinceSeq: 9, schemaVersion: 2 },
+        { storeId: 'default', storeUid: 'aaa', sinceSeq: 4 },
+      ]),
+      'default.aaa.4,work.bbb.9@2',
+    );
+    assert.equal(
+      buildEventsUrl('/api/events', [{ storeId: 'default', storeUid: null, sinceSeq: 0, schemaVersion: 1 }]),
+      '/api/events?stores=default&since=0&schema_version=1',
+    );
+    assert.equal(
+      buildEventsUrl('/api/events', [{ storeId: 'default', storeUid: 'uid1', sinceSeq: 7, schemaVersion: 2 }]),
+      '/api/events?stores=default&cursors=default.uid1.7%402',
+    );
+
+    const streams: FakeEventSource[] = [];
+    let denyAuth = false;
+    const hub = createSseMuxHub({
+      createEventSource: (u) => { const s = new FakeEventSource(u); streams.push(s); return s; },
+      probeAuth: async () => denyAuth,
+      silentWindowMs: 40,
+      baseDelayMs: 25,
+      maxDelayMs: 80,
+      heartbeatMs: 30,
+      random: () => 0.5,
+    });
+
+    const t1 = makeMuxPortPair();
+    const t2 = makeMuxPortPair();
+    hub.attachPort(t1.worker);
+    hub.attachPort(t2.worker);
+    t1.client.send({ type: 'subscribe', tabId: 'tab-1', cursors: [{ storeId: 'default', storeUid: 'uid-a', sinceSeq: 3, schemaVersion: 1 }] });
+    t2.client.send({ type: 'subscribe', tabId: 'tab-2', cursors: [{ storeId: 'default', storeUid: 'uid-a', sinceSeq: 3, schemaVersion: 1 }] });
+    assert.equal(hub.clientCount, 2);
+    assert.equal(hub.upstreamCount, 1);
+    assert.equal(streams.length, 1);
+
+    const s0 = streams[0]!;
+    s0.emit('hello', {
+      store_id: 'default', store_uid: 'uid-a', schema_version: 1, head_seq: 3,
+      events_floor_seq: 1, max_gap: 1000, boot_id: 'boot-1', ui_version: 'sha1111111111111',
+      stores: [{ store_id: 'default', store_uid: 'uid-a', schema_version: 1, head_seq: 3, events_floor_seq: 1 }],
+    });
+    // Event seq 4 advances monotonically; duplicate/stale seq 3 is suppressed.
+    s0.emit('store_event', { store_id: 'default', seq: 4, kind: 'node.deleted', actor: 'human:a', target: 'n1', payload: { id: 'n1', version: 2 }, created_at: 10, client_op_id: 'op-4' });
+    s0.emit('store_event', { store_id: 'default', seq: 3, kind: 'node.deleted', actor: 'human:a', target: 'n0', payload: { id: 'n0' }, created_at: 9 });
+    // tabId-routed ui_drive_req only lands on tab-2.
+    s0.emit('ui_drive_req', { tab_id: 'tab-2', cmd: 'snapshot' });
+    assert.equal(t1.client.msgs.filter((m) => m.type === 'ui_drive_req').length, 0);
+    assert.equal(t2.client.msgs.filter((m) => m.type === 'ui_drive_req').length, 1);
+    assert.equal(t1.client.msgs.filter((m) => m.type === 'event').length, 1);
+    assert.equal(t2.client.msgs.filter((m) => m.type === 'event').length, 1);
+
+    // Late joiners behind, ahead, wrong storeUid, and wrong schemaVersion get exact resync without opening a 2nd stream.
+    for (const [cursor, expected] of [
+      [{ storeId: 'default', storeUid: 'uid-a', sinceSeq: 1, schemaVersion: 1 }, 'gap_exceeded'],
+      [{ storeId: 'default', storeUid: 'uid-a', sinceSeq: 99, schemaVersion: 1 }, 'cursor_ahead'],
+      [{ storeId: 'default', storeUid: 'uid-other', sinceSeq: 4, schemaVersion: 1 }, 'store_changed'],
+      [{ storeId: 'default', storeUid: 'uid-a', sinceSeq: 4, schemaVersion: 9 }, 'schema_changed'],
+    ] as const) {
+      const late = makeMuxPortPair();
+      hub.attachPort(late.worker);
+      late.client.send({ type: 'subscribe', tabId: `late-${expected}`, cursors: [cursor] });
+      assert.equal(streams.length, 1);
+      const r = late.client.msgs.find((m): m is Extract<SseWorkerMsg, { type: 'resync' }> => m.type === 'resync');
+      assert.equal(r?.resync.reason, expected);
+      late.client.send({ type: 'close', tabId: `late-${expected}` });
+    }
+
+    // Tab 1 stops responding to ping (crashed tab) -> auto-pruned while Tab 2 continues receiving events uninterrupted.
+    t1.client.autoPong = false;
+    await sleep(85);
+    assert.equal(hub.clientCount, 1);
+    assert.equal(t1.client.closed, true);
+    s0.emit('store_event', { store_id: 'default', seq: 5, kind: 'node.deleted', actor: 'human:a', target: 'n2', payload: { id: 'n2' }, created_at: 11 });
+    assert.equal(t2.client.msgs.filter((m) => m.type === 'event').length, 2);
+
+    // Transient disconnect -> silent reconnecting first, then reconnects with monotonic cursor seq=5!
+    s0.fail();
+    await sleep(10);
+    assert.ok(t2.client.msgs.some((m) => m.type === 'status' && m.state === 'reconnecting' && m.silent === true));
+    await sleep(45);
+    assert.equal(streams.length, 2);
+    assert.ok(decodeURIComponent(streams[1]!.url).includes('cursors=default.uid-a.5@1'));
+
+    // 401 disconnect -> auth_required pauses reconnect until resume_auth.
+    denyAuth = true;
+    streams[1]!.fail();
+    await sleep(55);
+    assert.equal(streams.length, 2);
+    assert.ok(t2.client.msgs.some((m) => m.type === 'status' && m.state === 'auth_required'));
+    denyAuth = false;
+    t2.client.send({ type: 'resume_auth' });
+    assert.equal(streams.length, 3);
+
+    t2.client.send({ type: 'close', tabId: 'tab-2' });
+    assert.equal(hub.clientCount, 0);
+    assert.equal(hub.upstreamCount, 0);
+    hub.dispose();
+  });
+});
+
+describe('ui/core/transports/store.ts', () => {
+  it('matches live /api/{events,read,commit,ops} wire contract, SharedWorker + Safari fallback, silent reconnect, and 401 wipe', async () => {
+    assert.equal(sqlLike('helloXworld', 'hello\\_%'), false);
+    assert.equal(sqlLike('hello_world', 'hello\\_%'), true);
+    assert.equal(sqlLike('abc', 'a_c'), true);
+    assert.equal(isValidClientOpId('op_1:a.b-c'), true);
+    assert.equal(isValidClientOpId('..'), false);
+    assert.equal(isValidClientOpId('bad/id'), false);
+    assert.equal(isValidClientOpId('x'.repeat(129)), false);
+
+    const streams: FakeEventSource[] = [];
+    let authDenied = false;
+    let failNodeHydrate = false;
+    const uiVersions: string[] = [];
+    let authHooks = 0;
+
+    const fakeFetch: typeof fetch = async (input, init) => {
+      const u = new URL(String(input), 'http://127.0.0.1');
+      if (u.pathname === '/api/auth/status') {
+        // Real ui/src/auth.rs contract: public 200 OK JSON with { auth_required, authenticated }.
+        return new Response(JSON.stringify({ auth_required: true, authenticated: !authDenied }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (authDenied) return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+      const syncHeaders = {
+        'content-type': 'application/json',
+        'x-imp-store-uid': 'uid-live',
+        'x-imp-store-schema-version': '2',
+        'x-imp-store-seq': '12',
+        'x-imp-store-floor-seq': '3',
+      };
+      if (u.pathname === '/api/read') {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown> | string;
+        if (body === 'SyncMeta') {
+          return new Response(JSON.stringify({ SyncMeta: { store_uid: 'uid-live', schema_version: 2, head_seq: 12, events_floor_seq: 3 } }), { headers: syncHeaders });
+        }
+        if (typeof body === 'object' && 'Snapshot' in body) {
+          return new Response(JSON.stringify({
+            Snapshot: {
+              store_uid: 'uid-live', schema_version: 2, seq: 12, events_floor_seq: 3,
+              results: [{ Nodes: [makeNode('n1', 2, { title: 'snap' })] }, { TagCounts: [{ tag: 'note', count: 1 }] }],
+            },
+          }), { headers: syncHeaders });
+        }
+        if (typeof body === 'object' && 'Node' in body) {
+          if (failNodeHydrate) return new Response(JSON.stringify({ error: 'db busy' }), { status: 503 });
+          const id = (body['Node'] as { id: string }).id;
+          return new Response(JSON.stringify({ Node: makeNode(id, 3, { title: `hydrated:${id}` }) }), { headers: syncHeaders });
+        }
+        if (typeof body === 'object' && 'TableGet' in body) {
+          const pk = (body['TableGet'] as { pk: Record<string, unknown> }).pk;
+          if ('Text' in pk) return new Response(JSON.stringify({ error: 'type mismatch: expected Int' }), { status: 400 });
+          const n = pk['Int'] as number;
+          return new Response(JSON.stringify({ TableRow: { columns: { id: { Int: n }, name: { Text: 'alpha' }, done: { Bool: true } }, version: 4 } }), { headers: syncHeaders });
+        }
+        if (typeof body === 'object' && 'TableQuery' in body) {
+          return new Response(JSON.stringify({
+            TableRows: [
+              { columns: { id: { Text: 'r1' }, label: { Text: 'foo_1' } }, version: 1 },
+              { columns: { id: { Text: 'r2' }, label: { Text: 'bar_2' } }, version: 1 },
+            ],
+          }), { headers: syncHeaders });
+        }
+      }
+      if (u.pathname === '/api/commit') {
+        const body = JSON.parse(String(init?.body)) as { client_op_id: string; preconditions: unknown[]; ops: unknown[] };
+        if (body.client_op_id === 'op-cas') {
+          return new Response(JSON.stringify({
+            ok: false, code: 'E_CAS_CONFLICT', error: 'version mismatch', seq: 12, store_uid: 'uid-live',
+            server_version: 5, server_record: makeNode('n1', 5, { title: 'server' }),
+          }), { status: 409 });
+        }
+        if (body.client_op_id === 'op-idem') {
+          return new Response(JSON.stringify({ ok: false, code: 'E_IDEMPOTENCY_MISMATCH', error: 'hash mismatch' }), { status: 409 });
+        }
+        if (body.client_op_id === 'op-perm') {
+          return new Response(JSON.stringify({ error: 'permission denied: forbidden tag' }), { status: 403 });
+        }
+        if (body.client_op_id === 'op-veto') {
+          return new Response(JSON.stringify({ error: 'hook veto: blocked' }), { status: 403 });
+        }
+        if (body.client_op_id === 'op-rate') {
+          return new Response(JSON.stringify({ error: 'slow down' }), { status: 429, headers: { 'retry-after': '2' } });
+        }
+        if (body.client_op_id === 'op-pending') return new Response(JSON.stringify({ status: 'pending' }), { status: 202 });
+        return new Response(JSON.stringify({
+          head_seq: 13, client_op_id: body.client_op_id, deduped: body.client_op_id === 'op-dedup',
+          outcome_truncated: body.client_op_id === 'op-dedup',
+          nodes: [makeNode('n1', 6, { title: 'patched' })],
+          table_rows: [{ table: 'items', row: { columns: { id: { Int: 7 }, name: { Text: 'ok' } }, version: 2 } }],
+          edges: [], deleted_rows: [], events: [],
+        }), { status: 200 });
+      }
+      if (u.pathname.startsWith('/api/ops/')) {
+        const id = decodeURIComponent(u.pathname.slice('/api/ops/'.length));
+        if (id === 'op-missing') return new Response(JSON.stringify({ ok: false, code: 'E_OP_NOT_FOUND' }), { status: 404 });
+        const map: Record<string, Record<string, unknown>> = {
+          'op-p': { ok: true, boot_id: 'b1', client_op_id: id, status: 'pending' },
+          'op-c': { ok: true, boot_id: 'b1', client_op_id: id, status: 'committed', seq: 15, outcome: { sent: true } },
+          'op-r': { ok: true, boot_id: 'b1', client_op_id: id, status: 'rejected', error: 'denied' },
+          'op-u': { ok: true, boot_id: 'b2', client_op_id: id, status: 'unknown', error: 'process restarted' },
+        };
+        return new Response(JSON.stringify(map[id]), { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const tr = createStoreTransport({
+      useSharedWorker: false,
+      fetch: fakeFetch,
+      createEventSource: (u) => { const s = new FakeEventSource(u); streams.push(s); return s; },
+      silentWindowMs: 50,
+      baseDelayMs: 25,
+      onAuthRequired: () => { authHooks++; },
+      onUiVersion: (v) => uiVersions.push(v),
+    });
+    assert.equal(tr.mode, 'direct');
+
+    const ac = new AbortController();
+    const evs: InboundSyncEvent[] = [];
+    tr.connect({ storeId: 'default', storeUid: 'uid-live', sinceSeq: 10, schemaVersion: 2 }, (e) => evs.push(e), ac.signal);
+    assert.equal(streams.length, 1);
+    streams[0]!.emit('hello', { store_id: 'default', store_uid: 'uid-live', schema_version: 2, head_seq: 10, events_floor_seq: 3, boot_id: 'b1', ui_version: 'v-init' });
+    // node.put without inline body -> hydrates from /api/read; table.patch with stringified int PK + field names -> hydrates row!
+    streams[0]!.emit('store_event', { store_id: 'default', seq: 11, kind: 'node.put', actor: 'human:a', target: 'n9', payload: { id: 'n9', tags: ['note'], owner: 'human:a', version: 3 }, created_at: 20, client_op_id: 'op-n9' });
+    streams[0]!.emit('store_event', { store_id: 'default', seq: 12, kind: 'table.patch', actor: 'human:a', target: 'items:42', payload: { table: 'items', pk: '42', version: 4, fields: ['done'] }, created_at: 21 });
+    await sleep(20);
+
+    assert.deepEqual(uiVersions, ['v-init']);
+    const deltas = evs.filter((e): e is Extract<InboundSyncEvent, { kind: 'delta' }> => e.kind === 'delta');
+    assert.equal(deltas.length, 2);
+    assert.deepEqual(deltas[0]!.echoedOpIds, ['op-n9']);
+    assert.equal(deltas[0]!.ops[0]?.kind, 'put_node');
+    assert.deepEqual(deltas[1]!.ops[0], { kind: 'table_patch', table: 'items', pk: 42, fields: { done: true }, version: 4 });
+
+    // Fail-closed hydration: if /api/read fails with 503 during node.put, emits resync instead of silently advancing lastSeq!
+    failNodeHydrate = true;
+    streams[0]!.emit('store_event', { store_id: 'default', seq: 13, kind: 'node.put', actor: 'human:a', target: 'n-fail', payload: { id: 'n-fail', version: 1 }, created_at: 22 });
+    await sleep(20);
+    failNodeHydrate = false;
+    assert.equal(evs.filter((e) => e.kind === 'delta').length, 2);
+    assert.ok(evs.some((e) => e.kind === 'resync' && e.reason === 'gap_exceeded'));
+
+    // Consistent snapshot & sync_meta & LIKE table read.
+    const snap = await tr.read('default', { kind: 'snapshot', reads: [{ kind: 'nodes' }, { kind: 'tag_counts' }] }, ac.signal);
+    assert.equal(snap.kind, 'snapshot');
+    assert.equal(snap.asOfSeq, 12);
+    assert.equal(snap.storeUid, 'uid-live');
+    assert.equal(snap.eventsFloorSeq, 3);
+    assert.equal(snap.results.length, 2);
+    const meta = await tr.read('default', { kind: 'sync_meta' }, ac.signal);
+    assert.deepEqual(meta, { kind: 'sync_meta', storeUid: 'uid-live', schemaVersion: 2, asOfSeq: 12, eventsFloorSeq: 3 });
+    const rows = await tr.read('default', { kind: 'table', table: 'items', filters: [{ op: 'like', col: 'label', val: 'foo%' }] }, ac.signal);
+    assert.equal(rows.kind, 'table');
+    assert.equal(rows.items.length, 1);
+
+    // Commit: PatchNode, deduped+outcome_truncated, 409 E_CAS_CONFLICT, 409 E_IDEMPOTENCY_MISMATCH, 403 perm/veto, 429 retry-after, 202 pending, invalid opId.
+    const invalid = await tr.commit({ storeId: 'default', clientOpId: '../bad', preconditions: [], ops: [] }, ac.signal);
+    assert.equal(invalid.ok, false);
+    assert.equal(invalid.sent, false);
+    const ok = await tr.commit({ storeId: 'default', clientOpId: 'op-dedup', preconditions: [{ NodeVersion: { id: 'n1', expected: 5 } }], ops: [{ PatchNode: { id: 'n1', patch: { title: 'patched' } } }] }, ac.signal);
+    assert.equal(ok.ok, true);
+    assert.equal(ok.headSeq, 13);
+    assert.equal(ok.deduplicated, true);
+    assert.equal(ok.outcomeTruncated, true);
+    assert.equal(ok.newVersions?.['node:n1'], 6);
+    assert.equal(ok.newVersions?.['row:items:7'], 2);
+
+    const cas = await tr.commit({ storeId: 'default', clientOpId: 'op-cas', preconditions: [{ NodeVersion: { id: 'n1', expected: 2 } }], ops: [{ PatchNode: { id: 'n1', patch: { title: 'stale' } } }] }, ac.signal);
+    assert.equal(cas.ok, false);
+    assert.equal(cas.kind, 'precondition');
+    assert.equal(cas.code, 'E_CAS_CONFLICT');
+    assert.equal(cas.seq, 12);
+    assert.equal(cas.serverVersion, 5);
+    assert.equal(cas.serverNode?.version, 5);
+
+    const idem = await tr.commit({ storeId: 'default', clientOpId: 'op-idem', preconditions: [], ops: [] }, ac.signal);
+    assert.equal(idem.ok, false);
+    assert.equal(!idem.ok && idem.kind, 'idempotency');
+    assert.equal(idem.code, 'E_IDEMPOTENCY_MISMATCH');
+    const perm = await tr.commit({ storeId: 'default', clientOpId: 'op-perm', preconditions: [], ops: [] }, ac.signal);
+    assert.equal(!perm.ok && perm.kind, 'permission');
+    const veto = await tr.commit({ storeId: 'default', clientOpId: 'op-veto', preconditions: [], ops: [] }, ac.signal);
+    assert.equal(!veto.ok && veto.kind, 'vetoed');
+    assert.equal(authHooks, 0); // RBAC/veto 403 must NOT trigger auth wipe!
+    const rate = await tr.commit({ storeId: 'default', clientOpId: 'op-rate', preconditions: [], ops: [] }, ac.signal);
+    assert.equal(!rate.ok && rate.retryAfterMs, 2_000);
+    const pend = await tr.commit({ storeId: 'default', clientOpId: 'op-pending', preconditions: [], ops: [] }, ac.signal);
+    assert.equal(!pend.ok && pend.pending, true);
+
+    // 4-state probeOp + not_found.
+    assert.equal((await tr.probeOp!('default', 'op-p', ac.signal)).status, 'pending');
+    const pc = await tr.probeOp!('default', 'op-c', ac.signal);
+    assert.equal(pc.status, 'committed');
+    assert.equal(pc.committed, true);
+    assert.equal(pc.headSeq, 15);
+    assert.deepEqual(pc.outcome, { sent: true });
+    assert.equal((await tr.probeOp!('default', 'op-r', ac.signal)).status, 'rejected');
+    const pu = await tr.probeOp!('default', 'op-u', ac.signal);
+    assert.equal(pu.status, 'unknown');
+    assert.equal(pu.committed, false);
+    assert.equal(pu.bootId, 'b2');
+    assert.equal((await tr.probeOp!('default', 'op-missing', ac.signal)).notFound, true);
+
+    // 401 -> auth_required + onAuthRequired hook fires once.
+    authDenied = true;
+    const unauth = await tr.commit({ storeId: 'default', clientOpId: 'op-401', preconditions: [], ops: [] }, ac.signal);
+    assert.equal(!unauth.ok && unauth.kind, 'auth_required');
+    assert.equal(authHooks, 1);
+    assert.ok(evs.some((e) => e.kind === 'status' && e.state === 'auth_required'));
+
+    ac.abort();
+    tr.close();
+  });
+});
+
+describe('ui/core/transports/memory.ts', () => {
+  it('supports RFC-7396 PatchNode, op_dedupe, 2-phase boot_id unknown probeOp, all 4 resync reasons, and every fault hook', async () => {
+    const mem = createMemoryTransport({ storeUid: 'mem-uid-1', schemaVersion: 1, bootId: 'boot-a' });
+    const ac = new AbortController();
+    const evs: InboundSyncEvent[] = [];
+    mem.connect({ storeId: 'default', storeUid: 'mem-uid-1', sinceSeq: 0, schemaVersion: 1 }, (e) => evs.push(e), ac.signal);
+    await tick();
+    assert.ok(evs.some((e) => e.kind === 'hello' && e.storeUid === 'mem-uid-1'));
+
+    // Create + RFC-7396 nested merge/delete + op_dedupe replay + E_IDEMPOTENCY_MISMATCH.
+    const c1 = await mem.commit({
+      storeId: 'default', clientOpId: 'op-1', preconditions: [{ NodeVersion: { id: 'doc', expected: 0 } }],
+      ops: [{ PutNode: { id: 'doc', tags: ['doc'], body: { a: 1, nested: { keep: true, drop: 'x' } } } }],
+    }, ac.signal);
+    assert.equal(c1.ok && c1.headSeq, 1);
+    const replay = await mem.commit({
+      storeId: 'default', clientOpId: 'op-1', preconditions: [{ NodeVersion: { id: 'doc', expected: 0 } }],
+      ops: [{ PutNode: { id: 'doc', tags: ['doc'], body: { a: 1, nested: { keep: true, drop: 'x' } } } }],
+    }, ac.signal);
+    assert.equal(replay.ok && replay.deduplicated, true);
+    assert.equal(mem.inspect().headSeq, 1);
+    const mismatch = await mem.commit({ storeId: 'default', clientOpId: 'op-1', preconditions: [], ops: [] }, ac.signal);
+    assert.equal(!mismatch.ok && mismatch.code, 'E_IDEMPOTENCY_MISMATCH');
+
+    const c2 = await mem.commit({
+      storeId: 'default', clientOpId: 'op-2', preconditions: [{ NodeVersion: { id: 'doc', expected: 1 } }],
+      ops: [{ PatchNode: { id: 'doc', patch: { nested: { drop: null, added: 9 } } } }],
+    }, ac.signal);
+    assert.equal(c2.ok && c2.headSeq, 2);
+    const got = await mem.read('default', { kind: 'node', id: 'doc' }, ac.signal);
+    assert.deepEqual(got.kind === 'node' && got.node?.body, { a: 1, nested: { keep: true, added: 9 } });
+
+    // 2-phase reserveOp + server boot_id restart -> probeOp transitions pending -> unknown!
+    assert.deepEqual(mem.reserveOp('one-way-1', 'h1'), { reserved: true });
+    assert.equal((await mem.probeOp!('default', 'one-way-1', ac.signal)).status, 'pending');
+    mem.restartServer('boot-b');
+    const afterCrash = await mem.probeOp!('default', 'one-way-1', ac.signal);
+    assert.equal(afterCrash.status, 'unknown');
+    assert.equal(afterCrash.committed, false);
+    assert.equal(afterCrash.bootId, 'boot-b');
+
+    // Fault hooks: dropBeforeServer, dropAfterCommit (ambiguous timeout resolved by probeOp!), forceConflict, forceProbeUnknown, forceAuthRequired, duplicate/out-of-order, offline, latencyMs.
+    mem.setFaults({ dropBeforeServer: 1 });
+    const d1 = await mem.commit({ storeId: 'default', clientOpId: 'op-drop0', preconditions: [], ops: [{ PatchNode: { id: 'doc', patch: { a: 2 } } }] }, ac.signal);
+    assert.equal(!d1.ok && d1.sent, false);
+    assert.equal((await mem.probeOp!('default', 'op-drop0', ac.signal)).notFound, true);
+
+    mem.setFaults({ dropAfterCommit: 1 });
+    const d2 = await mem.commit({ storeId: 'default', clientOpId: 'op-drop1', preconditions: [], ops: [{ PatchNode: { id: 'doc', patch: { a: 3 } } }] }, ac.signal);
+    assert.equal(!d2.ok && d2.sent, true);
+    assert.equal((await mem.probeOp!('default', 'op-drop1', ac.signal)).committed, true);
+
+    mem.setFaults({ forceConflict: 1, forceProbeUnknown: 1 });
+    const fc = await mem.commit({ storeId: 'default', clientOpId: 'op-fc', preconditions: [{ NodeVersion: { id: 'doc', expected: 3 } }], ops: [] }, ac.signal);
+    assert.equal(!fc.ok && fc.kind, 'precondition');
+    mem.setFaults({ forceAuthRequired: 1 });
+    const fa = await mem.commit({ storeId: 'default', clientOpId: 'op-fa', preconditions: [], ops: [] }, ac.signal);
+    assert.equal(!fa.ok && fa.kind, 'auth_required');
+    assert.equal((await mem.probeOp!('default', 'op-drop1', ac.signal)).status, 'unknown');
+
+    mem.setFaults({ outOfOrderDelta: true, duplicateDelta: true, latencyMs: 5 });
+    const before = evs.filter((e) => e.kind === 'delta').length;
+    await mem.commit({ storeId: 'default', clientOpId: 'op-oo1', preconditions: [], ops: [{ PatchNode: { id: 'doc', patch: { a: 4 } } }] }, ac.signal);
+    await mem.commit({ storeId: 'default', clientOpId: 'op-oo2', preconditions: [], ops: [{ PatchNode: { id: 'doc', patch: { a: 5 } } }] }, ac.signal);
+    const tail = evs.filter((e): e is Extract<InboundSyncEvent, { kind: 'delta' }> => e.kind === 'delta').slice(before);
+    assert.deepEqual(tail.map((d) => d.txSeq), [5, 5, 4]);
+    mem.clearFaults();
+
+    // Resync: gap_exceeded via compactEvents, bumpSchema, rotateStore.
+    mem.compactEvents(4);
+    const gapEvs: InboundSyncEvent[] = [];
+    const ac2 = new AbortController();
+    mem.connect({ storeId: 'default', storeUid: 'mem-uid-1', sinceSeq: 2, schemaVersion: 1 }, (e) => gapEvs.push(e), ac2.signal);
+    await tick();
+    assert.ok(gapEvs.some((e) => e.kind === 'resync' && e.reason === 'gap_exceeded'));
+    mem.bumpSchema(2);
+    mem.rotateStore('mem-uid-2');
+    assert.ok(evs.some((e) => e.kind === 'resync' && e.reason === 'schema_changed'));
+    assert.ok(evs.some((e) => e.kind === 'resync' && e.reason === 'store_changed'));
+    ac.abort();
+    ac2.abort();
+  });
+});
+
+describe('ui/core/transports/frame.ts', () => {
+  it('bridges typed RPC/streams over private MessageChannel and rejects spoofed, oversized, non-finite, and flooded messages', async () => {
+    assert.equal(DEFAULT_FRAME_MAX_BYTES, 65_536);
+    assert.equal(DEFAULT_FRAME_RATE, 60);
+    assert.equal(DEFAULT_FRAME_BURST, 120);
+    assert.throws(() => createFrameTransport(globalThis as unknown as MessagePort), TypeError);
+
+    const backing = createMemoryTransport({ storeUid: 'f-uid' });
+    const ch = createFrameChannel();
+    const ac = new AbortController();
+    const resized: number[] = [];
+    const escaped: string[] = [];
+    let cancelledOnHost = false;
+
+    const host = attachFrameHost(ch.port1, {
+      transport: backing,
+      signal: ac.signal,
+      canRead: (sid) => sid === 'default',
+      canWrite: (req) => req.clientOpId !== 'op-denied',
+      canProbe: (sid) => sid === 'default',
+      canSubscribe: (cur) => cur.storeId === 'default',
+      onDispatch: (action, payload, sig) => {
+        if (action === 'slow') return new Promise((_r, rej) => sig.addEventListener('abort', () => { cancelledOnHost = true; rej(new Error('aborted')); }));
+        return { echoed: action, payload };
+      },
+      onResize: (h) => resized.push(h),
+      onEscapeFocus: (d) => escaped.push(d),
+    });
+    const leaf = createFrameTransport(ch.port2, { timeoutMs: 60, signal: ac.signal });
+
+    const themes: Record<string, unknown>[] = [];
+    leaf.onTheme((t) => themes.push(t));
+    assert.equal(host.sendTheme({ mode: 'dark' }), true);
+    assert.equal(leaf.resize(12), true); // clamped to 48
+    assert.equal(leaf.resize(200), false); // debounced < 100ms
+    assert.equal(leaf.resize(Number.NaN), false);
+    assert.equal(leaf.escapeFocus('next'), true);
+
+    const live: InboundSyncEvent[] = [];
+    leaf.connect({ storeId: 'default', storeUid: 'f-uid', sinceSeq: 0 }, (e) => live.push(e), ac.signal);
+    const ok = await leaf.commit({ storeId: 'default', clientOpId: 'op-ok', preconditions: [], ops: [{ PutNode: { id: 'f1', body: { v: 1 } } }] }, ac.signal);
+    assert.equal(ok.ok && ok.headSeq, 1);
+    const denied = await leaf.commit({ storeId: 'default', clientOpId: 'op-denied', preconditions: [], ops: [] }, ac.signal);
+    assert.equal(!denied.ok && denied.kind, 'permission');
+    assert.equal(!denied.ok && denied.sent, false);
+    const rd = await leaf.read('default', { kind: 'node', id: 'f1' }, ac.signal);
+    assert.equal(rd.kind === 'node' && rd.node?.id, 'f1');
+    assert.equal((await leaf.probeOp!('default', 'op-ok', ac.signal)).committed, true);
+    assert.deepEqual(await leaf.dispatch('ping', { x: 1 }), { echoed: 'ping', payload: { x: 1 } });
+
+    // Timeout cancels in-flight host handler cleanly.
+    await assert.rejects(leaf.dispatch('slow'), /timeout/);
+    await sleep(15);
+    assert.equal(cancelledOnHost, true);
+    assert.deepEqual(themes, [{ mode: 'dark' }]);
+    assert.deepEqual(resized, [48]);
+    assert.deepEqual(escaped, ['next']);
+    assert.ok(live.some((e) => e.kind === 'delta' && e.txSeq === 1));
+
+    // AbortSignal tears down both ports cleanly.
+    ac.abort();
+    assert.equal(host.closed, true);
+    assert.equal(leaf.closed, true);
+
+    // Adversarial frames: spoofed protocol, oversize > maxBytes, NaN, __proto__, and burst flood -> clean violation + disconnect, zero throws.
+    for (const [payload, expected, opts] of [
+      [{ p: 'wrong', t: 'req', id: 1, op: 'read', a: {} }, 'bad_envelope', {}],
+      [{ p: FRAME_PROTOCOL, t: 'unknown' }, 'unknown_type', {}],
+      [{ p: FRAME_PROTOCOL, t: 'frame.resize', h: Number.POSITIVE_INFINITY }, 'non_finite', {}],
+      [{ p: FRAME_PROTOCOL, t: 'req', id: 1, op: 'dispatch', a: { action: 'x', payload: 'z'.repeat(2_048) } }, 'max_bytes', { maxBytes: 512 }],
+      [{ p: FRAME_PROTOCOL, t: 'req', id: 1, op: 'dispatch', a: JSON.parse('{"__proto__":{"polluted":1}}') }, 'forbidden_key', {}],
+    ] as const) {
+      const c = createFrameChannel();
+      const violations: string[] = [];
+      const h = attachFrameHost(c.port1, { ...opts, onViolation: (r) => violations.push(r) });
+      c.port2.postMessage(payload);
+      await sleep(15);
+      assert.deepEqual(violations, [expected]);
+      assert.equal(h.closed, true);
+      c.port2.close();
+    }
+
+    // Token-bucket flood rejection.
+    const flood = createFrameChannel();
+    const floodReasons: string[] = [];
+    const fh = attachFrameHost(flood.port1, { burst: 4, ratePerSec: 1, onViolation: (r) => floodReasons.push(r) });
+    for (let i = 0; i < 10; i++) flood.port2.postMessage({ p: FRAME_PROTOCOL, t: 'frame.escape_focus', dir: 'prev' });
+    await sleep(20);
+    assert.deepEqual(floodReasons, ['rate_limit']);
+    assert.equal(fh.closed, true);
+    flood.port2.close();
+  });
+});
+
+describe('ui/core/sw.ts', () => {
+  it('enforces atomic ui_version precache, zero split-brain ESM, 0-RTT offline shell, /api denylist, and <= 100 ms PURGE_AUTH', async () => {
+    const caches = makeFakeCaches();
+    const hits = new Map<string, number>();
+    const broadcasts: SwAckMsg[] = [];
+    const liveClients = new Set<string>(['tab-1']);
+    let offline = false;
+    let releaseSlow!: () => void;
+
+    const V1 = '1111111111111111';
+    const V2 = '2222222222222222';
+    const fakeFetch: typeof fetch = async (input) => {
+      if (offline) throw new TypeError('Failed to fetch');
+      const u = new URL(input instanceof Request ? input.url : String(input));
+      hits.set(u.pathname, (hits.get(u.pathname) ?? 0) + 1);
+      if (u.pathname.endsWith('/missing.js')) return new Response('missing', { status: 404 });
+      if (u.pathname.endsWith('/private.js')) return new Response('secret', { status: 200, headers: { 'cache-control': 'private, no-store' } });
+      if (u.pathname.endsWith('/slow.js')) {
+        await new Promise<void>((r) => { releaseSlow = r; });
+        return new Response('export const slow = 1;', { status: 200, headers: { 'cache-control': 'public, max-age=31536000, immutable' } });
+      }
+      if (u.pathname === '/') return new Response(`<!doctype html><title>${hits.get('/')}</title>`, { status: 200 });
+      return new Response(`export const asset = "${u.pathname}";`, { status: 200, headers: { 'cache-control': 'public, max-age=31536000, immutable' } });
+    };
+
+    const sw = createSwController({
+      origin: 'https://imp.example.test',
+      caches,
+      fetch: fakeFetch,
+      listClientIds: async () => [...liveClients],
+      broadcast: (m) => broadcasts.push(m),
+    });
+
+    // 1. Atomic precache of V1 + navigation pins tab-1 + cache-first hit makes 0 extra network requests.
+    const p1 = await sw.precache(V1, [`/assets/${V1}/ui/boot.js`, `/assets/${V1}/ui/chunk.js`], '/');
+    assert.deepEqual(p1, { type: 'PRECACHE_ACK', ok: true, uiVersion: V1, active: true });
+    assert.equal(sw.activeVersion, V1);
+    const navReq = (u: string): Request => Object.defineProperty(new Request(u), 'mode', { value: 'navigate' });
+    const nav1 = await sw.handleFetch(navReq('https://imp.example.test/'), '', 'tab-1');
+    assert.ok((await nav1?.text())?.includes('<!doctype html>'));
+    const bootHits = hits.get(`/assets/${V1}/ui/boot.js`);
+    const bootRes = await sw.handleFetch(new Request(`https://imp.example.test/assets/${V1}/ui/boot.js`), 'tab-1');
+    assert.equal(await bootRes?.text(), `export const asset = "/assets/${V1}/ui/boot.js";`);
+    assert.equal(hits.get(`/assets/${V1}/ui/boot.js`), bootHits);
+
+    // 2. Failed manifest (404 or private/no-store or /api/*) rolls back with 0 partial caches and keeps V1 untouched.
+    assert.equal((await sw.precache('vbad404', [`/assets/${V1}/ui/boot.js`, `/assets/${V1}/ui/missing.js`])).type === 'PRECACHE_ACK' && sw.activeVersion, V1);
+    const priv = await sw.precache('vbadpriv', [`/assets/${V1}/ui/private.js`]);
+    assert.equal(priv.type === 'PRECACHE_ACK' && priv.ok, false);
+    const denied = await sw.precache('vbadapi', ['/api/read']);
+    assert.equal(denied.type === 'PRECACHE_ACK' && denied.ok, false);
+    assert.deepEqual(await caches.keys(), [versionCacheName(V1)]);
+
+    // 3. Stage V2 while tab-1 is still open on V1 -> zero split-brain! Even after tab-2 navigates onto V2, tab-1 stays pinned to V1 until closed.
+    const p2 = await sw.precache(V2, [`/assets/${V2}/ui/boot.js`, `/assets/${V2}/ui/chunk.js`], '/');
+    assert.deepEqual(p2, { type: 'PRECACHE_ACK', ok: true, uiVersion: V2, active: false });
+    assert.equal(sw.activeVersion, V1);
+    assert.equal(sw.stagedVersion, V2);
+    assert.ok(broadcasts.some((m) => m.type === 'UPDATE_READY' && m.uiVersion === V2));
+
+    liveClients.add('tab-2');
+    const nav2 = await sw.handleFetch(navReq('https://imp.example.test/workspace'), '', 'tab-2');
+    assert.equal(sw.activeVersion, V2);
+    assert.ok((await nav2?.text())?.includes('<!doctype html>'));
+    // tab-1 still gets V1 chunk from cache (zero network, zero mixed V1/V2 chunks), even offline!
+    offline = true;
+    const tab1Chunk = await sw.handleFetch(new Request(`https://imp.example.test/assets/${V1}/ui/chunk.js`), 'tab-1');
+    assert.equal(await tab1Chunk?.text(), `export const asset = "/assets/${V1}/ui/chunk.js";`);
+    const offlineNav = await sw.handleFetch(navReq('https://imp.example.test/offline/deep/link'), '', 'tab-3');
+    assert.ok((await offlineNav?.text())?.includes('<!doctype html>'));
+    offline = false;
+
+    // Once tab-1 closes, sweep() deletes V1 cache cleanly.
+    liveClients.delete('tab-1');
+    await sw.sweep();
+    assert.deepEqual(await caches.keys(), [versionCacheName(V2)]);
+
+    // 4. Strict /api/*, /auth/*, /sw.js, /manifest.webmanifest, /manifest.json, POST, Authorization, Range, and cross-origin denylist.
+    for (const req of [
+      new Request('https://imp.example.test/api/read'),
+      new Request('https://imp.example.test/api/events'),
+      new Request('https://imp.example.test/auth/login'),
+      new Request('https://imp.example.test/sw.js'),
+      new Request('https://imp.example.test/manifest.webmanifest'),
+      new Request('https://imp.example.test/manifest.webmanifest?theme=terminal&scheme=dark'),
+      new Request('https://imp.example.test/manifest.json'),
+      new Request(`https://imp.example.test/assets/${V2}/ui/boot.js`, { method: 'POST' }),
+      new Request(`https://imp.example.test/assets/${V2}/ui/boot.js`, { headers: { authorization: 'Bearer tok' } }),
+      new Request(`https://imp.example.test/assets/${V2}/ui/boot.js`, { headers: { range: 'bytes=0-10' } }),
+      new Request(`https://evil.example.test/assets/${V2}/ui/boot.js`),
+    ]) {
+      assert.equal(sw.handleFetch(req), null, `must bypass ${req.method} ${req.url}`);
+    }
+
+    // 5. <= 100 ms PURGE_AUTH wipes all SW_CACHE_PREFIX caches AND fences in-flight immutable fetches from repopulating!
+    const inflight = sw.handleFetch(new Request(`https://imp.example.test/assets/${V2}/ui/slow.js`), 'tab-2')!;
+    await tick();
+    const t0 = performance.now();
+    const purged = await sw.purgeAuth();
+    const purgeMs = performance.now() - t0;
+    assert.equal(purged.ok, true);
+    assert.ok(purgeMs <= 100, `purgeAuth took ${purgeMs.toFixed(1)} ms`);
+    releaseSlow();
+    await inflight;
+    assert.deepEqual((await caches.keys()).filter((k) => k.startsWith(SW_CACHE_PREFIX)), []);
+    assert.equal(sw.activeVersion, null);
+    assert.ok(broadcasts.some((m) => m.type === 'AUTH_PURGED'));
+
+    // Graceful no-op when navigator.serviceWorker is unsupported.
+    const unsupported = await registerServiceWorker({ serviceWorker: null, caches });
+    assert.equal(unsupported.supported, false);
+    await purgeServiceWorkerCaches({ serviceWorker: null, caches });
+
+    // /widget_frame/* bypass + cold SW restart picks newest precached version when 2 caches exist.
+    assert.equal(sw.handleFetch(new Request('https://imp.example.test/widget_frame/abc')), null);
+    liveClients.clear();
+    liveClients.add('pin-1');
+    await sw.precache(V1, [`/assets/${V1}/ui/boot.js`], '/');
+    await sw.handleFetch(navReq('https://imp.example.test/'), '', 'pin-1');
+    await sleep(5);
+    await sw.precache(V2, [`/assets/${V2}/ui/boot.js`], '/');
+    const restarted = createSwController({ origin: 'https://imp.example.test', caches, fetch: (async (r: RequestInfo | URL) => new Response(String(r))) as typeof fetch });
+    const bootAfterRestart = await restarted.handleFetch(navReq('https://imp.example.test/'), '', 'new-tab');
+    assert.equal(restarted.activeVersion, V2);
+    assert.ok(bootAfterRestart);
+  });
+});
+
+describe('M2a cross-module boundary regressions', () => {
+  it('handles >2^31 53-bit seqs, mixed known/unknown cursor vectors, int vs string pk isolation, and mid-flight FrameTransport abort sent:true', async () => {
+    // 1. 53-bit seqs & mixed known/unknown storeUid cursor vector in buildEventsUrl.
+    const bigSeq = 5_000_000_001;
+    const mixed = buildEventsUrl('/api/events', [
+      { storeId: 'alpha', storeUid: 'uid-a', sinceSeq: bigSeq, schemaVersion: 2 },
+      { storeId: 'beta', storeUid: null, sinceSeq: bigSeq + 9 },
+    ]);
+    assert.equal(mixed, `/api/events?stores=alpha%2Cbeta&cursors=alpha.uid-a.${bigSeq}%402`);
+
+    // 2. Integer `1` vs string `"1"` pk isolation + atomic multi-op validation + row:<table>:<json_pk> newVersions & IDB pinning.
+    const mem = createMemoryTransport({ storeUid: 'pk-uid' });
+    const ac = new AbortController();
+    const r1 = await mem.commit({
+      storeId: 'default', clientOpId: 'op-pk-1', preconditions: [],
+      ops: [
+        { TablePut: { table: 'items', pk: 1, values: { v: 'int' } } },
+        { TablePut: { table: 'items', pk: '1', values: { v: 'str' } } },
+      ],
+    }, ac.signal);
+    assert.equal(r1.ok, true);
+    if (r1.ok) {
+      assert.equal(r1.newVersions?.['row:items:1'], 1);
+      assert.equal(r1.newVersions?.['row:items:"1"'], 1);
+    }
+    assert.equal((await mem.read('default', { kind: 'table_get', table: 'items', pk: 1 }, ac.signal)).items[0]?.fields['v'], 'int');
+    assert.equal((await mem.read('default', { kind: 'table_get', table: 'items', pk: '1' }, ac.signal)).items[0]?.fields['v'], 'str');
+
+    // Invalid pk in 2nd op never partially commits 1st op.
+    const badTx = await mem.commit({
+      storeId: 'default', clientOpId: 'op-atomic', preconditions: [],
+      ops: [{ PutNode: { id: 'never', body: { x: 1 } } }, { TablePut: { table: 'items', pk: null, values: {} } }],
+    }, ac.signal);
+    assert.equal(badTx.ok, false);
+    assert.equal((await mem.read('default', { kind: 'node', id: 'never' }, ac.signal)).node, null);
+
+    // IDB outbox row pin matches row:<table>:<json_pk> and separates 1 vs "1".
+    const { factory: idb } = makeFakeIdb();
+    const st = createIdbStorage({ principalHash: 'p', storeId: 'default', indexedDB: idb, maxRecords: 1 });
+    await st.saveOutbox([{
+      clientOpId: 'op-row-pin', storeId: 'default', door: 'two-way', dependsOn: [],
+      preconditions: [], ops: [{ TablePatch: { table: 'items', pk: 1, fields: { v: 'pinned' } } }],
+      baseSnapshot: {}, status: 'queued', attempts: 0, createdAt: 1,
+    }]);
+    await st.saveCheckpoint({
+      meta: { storeId: 'default', storeUid: 'pk-uid', schemaVersion: 1, lastSeq: 1, lastTxSeq: 1, updatedAt: 1 },
+      nodes: [makeNode('newer-unpinned', 999)],
+      rows: [{ table: 'items', pk: 1, fields: { v: 'int' }, version: 1 }, { table: 'items', pk: '1', fields: { v: 'str' }, version: 1 }],
+      edges: [],
+    });
+    const loaded = await st.load();
+    assert.equal(loaded.rows.length, 1);
+    assert.strictEqual(loaded.rows[0]?.pk, 1);
+    assert.equal(loaded.nodes.length, 0);
+    st.close();
+
+    // 3. FrameTransport commit: pre-aborted -> sent:false; mid-flight abort -> sent:true (prevents one-way double-fire!).
+    const ch = createFrameChannel();
+    mem.setFaults({ latencyMs: 60 });
+    const host = attachFrameHost(ch.port1, { transport: mem, maxPending: 2, canWrite: () => true });
+    const ft = createFrameTransport(ch.port2, { maxPending: 2 });
+    const preAc = new AbortController();
+    preAc.abort();
+    const preRes = await ft.commit({ storeId: 'default', clientOpId: 'op-pre', preconditions: [], ops: [] }, preAc.signal);
+    assert.equal(!preRes.ok && preRes.sent, false);
+    const midAc = new AbortController();
+    const midP = ft.commit({ storeId: 'default', clientOpId: 'op-mid', preconditions: [], ops: [] }, midAc.signal);
+    await sleep(10);
+    midAc.abort();
+    const midRes = await midP;
+    assert.equal(!midRes.ok && midRes.sent, true);
+    ft.close();
+    host.close();
+  });
+
+  it('covers R1 auth-probe/pause, SW activate/offline precache, IDB onclose/purge epoch, Frame UTF-8/authz, and store header/PK edges', async () => {
+    // [P1.1] + [P2.3]: probeAuthStatus handles 200 JSON {auth_required, authenticated}, proxy 401/403, timeout;
+    // pause_auth shuts upstream SSE and refuses to let stale frames clear auth; new-store subscribe while auth=true
+    // immediately receives auth_required; silent reconnect never flickers true->false->true; mixed bare store resyncs.
+    assert.equal(await probeAuthStatus('/api/auth/status', async () => new Response(JSON.stringify({ auth_required: true, authenticated: false }), { status: 200 })), true);
+    assert.equal(await probeAuthStatus('/api/auth/status', async () => new Response(JSON.stringify({ auth_required: true, authenticated: true }), { status: 200 })), false);
+    assert.equal(await probeAuthStatus('/api/auth/status', async () => new Response(JSON.stringify({ auth_required: false, authenticated: false }), { status: 200 })), false);
+    assert.equal(await probeAuthStatus('/api/auth/status', async () => new Response('', { status: 401 })), true);
+    assert.equal(await probeAuthStatus('/api/auth/status', async () => new Response('', { status: 403 })), true);
+    assert.equal(await probeAuthStatus('/api/auth/status', async () => new Response('oops', { status: 503 })), false);
+    assert.equal(await probeAuthStatus('/api/auth/status', (_u, init) => new Promise((_r, rej) => init?.signal?.addEventListener('abort', () => rej(new DOMException('Aborted', 'AbortError')))), 20), false);
+
+    const esList: FakeEventSource[] = [];
+    let deny = false;
+    const hub = createSseMuxHub({
+      createEventSource: (u) => { const e = new FakeEventSource(u); esList.push(e); return e; },
+      probeAuth: async () => deny,
+      silentWindowMs: 35,
+      baseDelayMs: 20,
+      maxDelayMs: 25,
+      heartbeatMs: 0,
+      random: () => 0.5,
+    });
+    const p1 = makeMuxPortPair();
+    hub.attachPort(p1.worker);
+    // Mixed cursor vector (uid on `a`, bare on `b`) emits resync for bare `b` when headSeq !== sinceSeq.
+    p1.client.send({
+      type: 'subscribe',
+      tabId: 't1',
+      visible: true,
+      cursors: [
+        { storeId: 'a', storeUid: 'uid-a', sinceSeq: 2, schemaVersion: 1 },
+        { storeId: 'b', storeUid: null, sinceSeq: 1, schemaVersion: 1 },
+      ],
+    });
+    assert.equal(esList[0]?.url.includes('cursors=a.uid-a.2%401'), true);
+    assert.equal(esList[0]?.url.includes('since='), false);
+    esList[0]!.emit('hello', {
+      store_id: 'a', store_uid: 'uid-a', schema_version: 1, head_seq: 2, events_floor_seq: 0,
+      stores: [
+        { store_id: 'a', store_uid: 'uid-a', schema_version: 1, head_seq: 2, events_floor_seq: 0 },
+        { store_id: 'b', store_uid: 'uid-b', schema_version: 1, head_seq: 5, events_floor_seq: 0 },
+      ],
+    });
+    const bResync = p1.client.msgs.find((m) => m.type === 'resync' && m.resync.storeId === 'b');
+    assert.equal(bResync?.type === 'resync' && bResync.resync.reason, 'gap_exceeded');
+    assert.equal(bResync?.type === 'resync' && bResync.resync.headSeq, 5);
+
+    // Silent reconnect transitions true -> false once and never flickers back to true on subsequent failures.
+    p1.client.msgs.length = 0;
+    esList[0]!.fail();
+    await sleep(95);
+    const recons = p1.client.msgs.filter((m): m is Extract<SseWorkerMsg, { type: 'status' }> => m.type === 'status' && m.state === 'reconnecting');
+    assert.deepEqual(recons.map((m) => m.silent), [true, false]);
+
+    // pause_auth shuts upstream immediately; late subscriber on a brand-new store `c` still gets auth_required!
+    p1.client.send({ type: 'pause_auth' });
+    assert.equal(hub.upstreamCount, 0);
+    const p2 = makeMuxPortPair();
+    hub.attachPort(p2.worker);
+    p2.client.send({ type: 'subscribe', tabId: 't2', visible: true, cursors: [{ storeId: 'c', storeUid: null, sinceSeq: 0 }] });
+    assert.equal(hub.upstreamCount, 0);
+    assert.ok(p2.client.msgs.some((m) => m.type === 'status' && m.state === 'auth_required'));
+    deny = false;
+    p1.client.send({ type: 'resume_auth' });
+    assert.equal(hub.upstreamCount, 1);
+    hub.dispose();
+
+    // [P1.1.2] + [P1.5] + [P2.4]: StoreTransport read 401 pauses SSE hub; absent sync headers stay undefined;
+    // deleted TEXT PK "42" does not fall back to {Int:42}; non-id PK hint works in commit; async SharedWorker onerror falls back to direct.
+    const stStreams: FakeEventSource[] = [];
+    const readPks: unknown[] = [];
+    let force401 = false;
+    let lastWorker: { port: MuxPort; onerror: ((e: Event) => void) | null } | null = null;
+    const swHub = createSseMuxHub({ createEventSource: (u) => { const e = new FakeEventSource(u); stStreams.push(e); return e; }, heartbeatMs: 0 });
+    const tr = createStoreTransport({
+      useSharedWorker: true,
+      createSharedWorker: () => {
+        const pair = makeMuxPortPair();
+        swHub.attachPort(pair.worker);
+        const w = {
+          port: {
+            onmessage: null as ((e: MessageEvent) => void) | null,
+            postMessage: (m: unknown) => pair.worker.onmessage?.({ data: m } as MessageEvent),
+            start() {},
+            close() {},
+          },
+          onerror: null as ((e: Event) => void) | null,
+        };
+        pair.worker.postMessage = (m: unknown) => w.port.onmessage?.({ data: m } as MessageEvent);
+        lastWorker = w as unknown as { port: MuxPort; onerror: ((e: Event) => void) | null };
+        return w as unknown as SharedWorker;
+      },
+      createEventSource: (u) => { const e = new FakeEventSource(u); stStreams.push(e); return e; },
+      fetch: async (input, init) => {
+        const u = new URL(String(input), 'http://127.0.0.1');
+        if (u.pathname === '/api/auth/status') return new Response(JSON.stringify({ auth_required: true, authenticated: !force401 }), { status: 200 });
+        if (force401) return new Response(JSON.stringify({ error: 'expired' }), { status: 401 });
+        if (u.pathname === '/api/read') {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+          if ('TableGet' in body) {
+            const tg = body['TableGet'] as { pk: unknown };
+            readPks.push(tg.pk);
+            if (typeof tg.pk === 'object' && tg.pk && 'Int' in tg.pk) return new Response(JSON.stringify({ error: 'type mismatch' }), { status: 400 });
+            return new Response(JSON.stringify({ TableRow: null }), { status: 200, headers: { 'content-type': 'application/json' } });
+          }
+          // Intentionally omit x-imp-store-schema-version & x-imp-store-floor-seq headers!
+          return new Response(JSON.stringify({ Nodes: [] }), { status: 200, headers: { 'content-type': 'application/json', 'x-imp-store-seq': '7' } });
+        }
+        if (u.pathname === '/api/commit') {
+          return new Response(JSON.stringify({
+            head_seq: 8,
+            table_rows: [{ table: 'docs', row: { fields: { alpha: { Text: 'aaa' }, slug: { Text: 'my-doc' } }, version: 4 } }],
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        return new Response('{}', { status: 404 });
+      },
+    });
+    const stAc = new AbortController();
+    const stEvs: InboundSyncEvent[] = [];
+    tr.connect({ storeId: 'default', storeUid: 'u1', sinceSeq: 0 }, (e) => stEvs.push(e), stAc.signal);
+    assert.equal(tr.mode, 'shared-worker');
+    assert.equal(swHub.upstreamCount, 1);
+
+    // [P1.5]: missing headers are undefined (never fabricated as 0).
+    const bareRead = await tr.read('default', { kind: 'nodes' }, stAc.signal);
+    assert.equal(bareRead.asOfSeq, 7);
+    assert.equal(bareRead.schemaVersion, undefined);
+    assert.equal(bareRead.eventsFloorSeq, undefined);
+    assert.equal(bareRead.storeUid, undefined);
+
+    // [P2.4b]: concurrently deleted TEXT PK "42" hits TableRow:null once and emits table_delete without {Int:42} 400/resync.
+    stStreams[0]!.emit('store_event', { store_id: 'default', seq: 1, kind: 'table.put', actor: 'a', target: 'docs', payload: { table: 'docs', pk: '42' }, created_at: 1 });
+    await sleep(15);
+    assert.deepEqual(readPks, [{ Text: '42' }]);
+    assert.equal(stEvs.some((e) => e.kind === 'resync'), false);
+    assert.ok(stEvs.some((e) => e.kind === 'delta' && e.ops[0]?.kind === 'table_delete' && e.ops[0].pk === '42'));
+
+    // [P2.4d]: commit table_rows resolves non-'id' PK `slug` from req.ops instead of alphabetical `alpha`.
+    const slugCommit = await tr.commit({
+      storeId: 'default',
+      clientOpId: 'op-slug',
+      preconditions: [],
+      ops: [{ TablePut: { table: 'docs', pk: 'my-doc', values: { slug: 'my-doc', alpha: 'aaa' } } }],
+    }, stAc.signal);
+    assert.equal(slugCommit.ok && slugCommit.newVersions?.['row:docs:"my-doc"'], 4);
+
+    // [P1.1.2]: 401 on /api/read pauses the SharedWorker upstream immediately; resumeAuth reopens it.
+    force401 = true;
+    await assert.rejects(tr.read('default', { kind: 'nodes' }, stAc.signal), (e: unknown) => e instanceof Error && e.name === 'AuthRequiredError');
+    assert.equal(swHub.upstreamCount, 0);
+    assert.ok(stEvs.some((e) => e.kind === 'status' && e.state === 'auth_required'));
+    force401 = false;
+    tr.resumeAuth();
+    assert.equal(swHub.upstreamCount, 1);
+
+    // [P2.4a]: async SharedWorker.onerror falls back to direct mode and re-subscribes from latest cursor (seq 1).
+    const beforeDirect = stStreams.length;
+    lastWorker!.onerror?.(new Event('error'));
+    assert.equal(tr.mode, 'direct');
+    assert.equal(stStreams.length, beforeDirect + 1);
+    assert.ok(stStreams.at(-1)!.url.includes('default.u1.1'));
+    stAc.abort();
+    tr.close();
+    swHub.dispose();
+
+    // [P1.2] + [P2.5]: SW cold sweep() after restart preserves active cache; offline re-precache preserves live v1;
+    // mid-precache purgeAuth leaves zero cache; registerServiceWorker cleans up on reject & mid-register abort.
+    const caches = makeFakeCaches();
+    let swOffline = false;
+    const swFetch: typeof fetch = async (input) => {
+      if (swOffline) throw new TypeError('offline');
+      const u = new URL(input instanceof Request ? input.url : String(input));
+      return new Response(`body:${u.pathname}`, { status: 200, headers: { 'cache-control': 'public, max-age=60' } });
+    };
+    const sw1 = createSwController({ origin: 'https://imp.test', caches, fetch: swFetch, listClientIds: async () => [] });
+    assert.equal((await sw1.precache('v1', ['/assets/a1/app.js'], '/')).ok, true);
+    // Simulate SW worker restart + `activate` calling `sweep()` before any other method.
+    const sw2 = createSwController({ origin: 'https://imp.test', caches, fetch: swFetch, listClientIds: async () => [] });
+    assert.equal(await sw2.sweep(), 0);
+    assert.equal(sw2.activeVersion, 'v1');
+    assert.equal(await caches.has(versionCacheName('v1')), true);
+    // Second tab boots offline: exact manifest hits cache; expanded manifest fails network WITHOUT wiping live v1!
+    swOffline = true;
+    const cachedAck = await sw2.precache('v1', ['/assets/a1/app.js'], '/');
+    assert.equal(cachedAck.ok && cachedAck.active, true);
+    const failedAck = await sw2.precache('v1', ['/assets/a1/app.js', '/assets/a1/extra.js'], '/');
+    assert.equal(failedAck.ok, false);
+    assert.equal(await caches.has(versionCacheName('v1')), true);
+    const offShell = await sw2.handleFetch({ url: 'https://imp.test/', method: 'GET', mode: 'navigate', headers: new Headers() } as unknown as Request, '', 'c-off');
+    assert.equal(await offShell?.text(), 'body:/');
+
+    // Mid-precache purgeAuth during prunePins must not resurrect cache or broadcast UPDATE_READY.
+    swOffline = false;
+    let updates = 0;
+    let sw3!: ReturnType<typeof createSwController>;
+    let purgeDuringPrune = false;
+    sw3 = createSwController({
+      origin: 'https://imp.test',
+      caches,
+      fetch: swFetch,
+      listClientIds: async () => { if (purgeDuringPrune) { purgeDuringPrune = false; await sw3.purgeAuth(); } return ['c-off']; },
+      broadcast: (m) => { if (m.type === 'UPDATE_READY') updates++; },
+    });
+    await sw3.handleFetch({ url: 'https://imp.test/', method: 'GET', mode: 'navigate', headers: new Headers() } as unknown as Request, '', 'c-off');
+    purgeDuringPrune = true;
+    const purgedAck = await sw3.precache('v2', ['/assets/a2/app.js'], '/');
+    assert.equal(purgedAck.ok, false);
+    assert.equal(updates, 0);
+    assert.equal(await caches.has(versionCacheName('v2')), false);
+
+    // [P2.5]: registerServiceWorker removes message listener on register() failure and on mid-register abort.
+    // Also enforces updateViaCache: 'none' and okRes rejects redirected 200 responses (SSO login redirects).
+    let listeners = 0;
+    let precacheSent = 0;
+    let seenRegOpts: RegistrationOptions | undefined;
+    const makeSwc = (fail: boolean, abortAc?: AbortController): ServiceWorkerContainer => ({
+      controller: { postMessage: () => { precacheSent++; } } as unknown as ServiceWorker,
+      addEventListener: () => { listeners++; },
+      removeEventListener: () => { listeners--; },
+      register: async (_url: string | URL, opts?: RegistrationOptions) => {
+        seenRegOpts = opts;
+        if (fail) throw new Error('register denied');
+        abortAc?.abort();
+        return { active: { state: 'activated', postMessage: () => { precacheSent++; } } } as unknown as ServiceWorkerRegistration;
+      },
+    } as unknown as ServiceWorkerContainer);
+    await assert.rejects(registerServiceWorker({ serviceWorker: makeSwc(true), caches }));
+    assert.equal(seenRegOpts?.updateViaCache, 'none');
+    assert.equal(listeners, 0);
+    const regAc = new AbortController();
+    await registerServiceWorker({ serviceWorker: makeSwc(false, regAc), caches, signal: regAc.signal, uiVersion: 'v1', assets: ['/a.js'] });
+    assert.equal(seenRegOpts?.updateViaCache, 'none');
+    assert.equal(listeners, 0);
+    assert.equal(precacheSent, 0);
+    const redirCache = makeFakeCaches();
+    const redirSw = createSwController({
+      origin: 'https://imp.example.test',
+      caches: redirCache,
+      fetch: async () => {
+        const res = new Response('<html>login</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+        Object.defineProperty(res, 'redirected', { value: true });
+        return res;
+      },
+    });
+    const redirAck = await redirSw.precache('v-redir', ['/assets/deadbeefdeadbeef/app.js'], '/');
+    assert.equal(redirAck.ok, false);
+    assert.equal(await redirCache.has(versionCacheName('v-redir')), false);
+
+    // [P1.3] + [P2.1] + [P2.2]: IDB onclose reopen, purgeAll race fence, step-2 quota meta clear, omitted schemaVersion, single onPurge, tryLock TimeoutError, storage throw fallback.
+    const fake1 = makeFakeIdb();
+    let purges = 0;
+    const idb1 = createIdbStorage({ principalHash: 'p-r1', storeId: 'default', indexedDB: fake1.factory, onPurge: () => { purges++; } });
+    // [P2.1b]: omitted opts.schemaVersion with meta.schemaVersion = 3 keeps schemaVersion = 3 and boot_snapshot across checkpoints.
+    const meta3: PersistedMeta = { storeId: 'default', storeUid: 'u3', schemaVersion: 3, lastSeq: 4, lastTxSeq: 4, updatedAt: 100 };
+    await idb1.saveCheckpoint({ meta: meta3, nodes: [makeNode('n1')], rows: [], edges: [] });
+    await idb1.saveBootSnapshot({ viewId: 'root', meta: meta3, nodes: [makeNode('n1')], rows: [], edges: [] });
+    await idb1.saveCheckpoint({ meta: { ...meta3, lastSeq: 4 }, nodes: [makeNode('n1')], rows: [], edges: [] });
+    assert.equal((await idb1.load('root')).fromBootSnapshot, true);
+    // [P1.3.1]: unexpected onclose clears cached open promise and reopens cleanly without degrading.
+    const entry = fake1.dbs.get(idb1.dbName)!;
+    for (const c of [...entry.conns]) (c as unknown as { forceClose(): void }).forceClose();
+    const reloaded = await idb1.load();
+    assert.equal(idb1.degraded, false);
+    assert.equal(reloaded.meta?.schemaVersion, 3);
+    assert.equal(reloaded.nodes.length, 1);
+    // [P2.2a]: originating tab fires onPurge once (no BroadcastChannel self-echo duplicate).
+    await purgeAll({ indexedDB: fake1.factory, clearLocal: false, clearSession: false });
+    await sleep(15);
+    assert.equal(purges, 1);
+    idb1.close();
+
+    // [P1.3.2]: in-flight saveCheckpoint/saveOutbox across purgeAll() must NOT resurrect pre-logout data in IDB.
+    const slowFake = makeFakeIdb({ openDelayMs: 25 });
+    const idbRace = createIdbStorage({ principalHash: 'p-race', storeId: 'default', indexedDB: slowFake.factory });
+    const pendingSave = Promise.all([
+      idbRace.saveCheckpoint({ meta: meta3, nodes: [makeNode('secret')], rows: [], edges: [] }),
+      idbRace.saveOutbox([makeOutbox('op-secret', 'secret')]),
+      idbRace.saveLocal('draft', 'top-secret'),
+    ]);
+    await sleep(5);
+    await purgeAll({ indexedDB: slowFake.factory, clearLocal: false, clearSession: false });
+    await pendingSave;
+    await sleep(35);
+    assert.equal(slowFake.dbs.has(idbRace.dbName), false);
+    const postPurge = await idbRace.load();
+    assert.equal(postPurge.meta, null);
+    assert.equal(postPurge.nodes.length, 0);
+    assert.equal(postPurge.outbox.length, 0);
+    assert.deepEqual(postPurge.localPersisted, {});
+    idbRace.close();
+
+    // [P2.1a]: step-2 QuotaExceededError (records fail twice, then empty clear succeeds) clears meta so seq != stale with 0 rows.
+    const qFake = makeFakeIdb({ failStores: new Set(['records']), failRemaining: 3 });
+    const idbQ = createIdbStorage({ principalHash: 'p-q2', storeId: 'default', indexedDB: qFake.factory });
+    await idbQ.saveOutbox([makeOutbox('op-survive', 'n1')]);
+    await idbQ.saveCheckpoint({ meta: meta3, nodes: [makeNode('n1'), makeNode('n2')], rows: [], edges: [] });
+    idbQ.close();
+    const idbQ2 = createIdbStorage({ principalHash: 'p-q2', storeId: 'default', indexedDB: qFake.factory });
+    const qDump = await idbQ2.load();
+    assert.equal(qDump.meta, null);
+    assert.equal(qDump.nodes.length, 0);
+    assert.equal(qDump.outbox.length, 1);
+    idbQ2.close();
+
+    // [P2.2b/c]: tryLock rethrows user TimeoutError; throwing localStorage.setItem falls back to in-memory lease cleanly.
+    const badStorage = { getItem: () => null, setItem: () => { throw new DOMException('Quota', 'QuotaExceededError'); }, removeItem: () => {} } as unknown as Storage;
+    const lk = createLeaderLock({ locks: null, storage: badStorage });
+    await assert.rejects(
+      lk.tryLock('q', 50, async () => { throw Object.assign(new Error('inner rpc timeout'), { name: 'TimeoutError' }); }),
+      /inner rpc timeout/,
+    );
+    const lkOk = await lk.tryLock('q', 50, async () => 42);
+    assert.deepEqual(lkOk, { acquired: true, value: 42 });
+
+    // [P1.4] + [P2.6]: FrameTransport exact UTF-8 byte cap (3x CJK bypass + multibyte keys + huge string),
+    // fail-closed authz + recursive snapshot canRead + filterEvent + oversize delta->resync + exact local `sent` tag;
+    // MemoryTransport E_IDEMPOTENCY_MISMATCH returns kind:'idempotency'.
+    const fMem = createMemoryTransport({ storeUid: 'fm-uid' });
+    const fa = new AbortController();
+    await fMem.commit({ storeId: 'default', clientOpId: 'dup', preconditions: [], ops: [{ PutNode: { id: 'pub', body: { ok: 1 } } }] }, fa.signal);
+    const dupMis = await fMem.commit({ storeId: 'default', clientOpId: 'dup', preconditions: [], ops: [{ PutNode: { id: 'other', body: { ok: 2 } } }] }, fa.signal);
+    assert.equal(!dupMis.ok && dupMis.kind, 'idempotency');
+
+    // Fail-closed default host denies read, commit (sent:false), probeOp, and sub when callbacks omitted.
+    const fc0 = createFrameChannel();
+    const fh0 = attachFrameHost(fc0.port1, { transport: fMem });
+    const fl0 = createFrameTransport(fc0.port2, { timeoutMs: 80 });
+    const sub0: InboundSyncEvent[] = [];
+    fl0.connect({ storeId: 'default', storeUid: 'fm-uid', sinceSeq: 0 }, (e) => sub0.push(e), fa.signal);
+    await assert.rejects(fl0.read('default', { kind: 'nodes' }, fa.signal), /Permission denied/);
+    await assert.rejects(fl0.probeOp!('default', 'dup', fa.signal), /Permission denied/);
+    const den0 = await fl0.commit({ storeId: 'default', clientOpId: 'c0', preconditions: [], ops: [] }, fa.signal);
+    assert.equal(!den0.ok && den0.kind === 'permission' && den0.sent === false, true);
+    await fMem.commit({ storeId: 'default', clientOpId: 'c1', preconditions: [], ops: [{ PutNode: { id: 'secret', body: { s: 1 } } }] }, fa.signal);
+    await sleep(15);
+    assert.equal(sub0.length, 0);
+    fl0.close();
+    fh0.close();
+
+    // Recursive snapshot canRead, filterEvent, oversize outbound delta -> resync, and host 'rejected:' error keeping sent:true.
+    const fc1 = createFrameChannel();
+    const hostViols: string[] = [];
+    const customTr: SyncTransport = {
+      ...fMem,
+      commit: async (req, sig) => {
+        if (req.clientOpId === 'host-rej') throw new Error('rejected: upstream policy');
+        return fMem.commit(req, sig);
+      },
+    };
+    const fh1 = attachFrameHost(fc1.port1, {
+      transport: customTr,
+      maxBytes: 4_096,
+      onViolation: (r) => hostViols.push(r),
+      canRead: (sid, q) => sid === 'default' && (q.kind === 'snapshot' || (q.kind === 'node' && q.id === 'pub')),
+      canWrite: () => true,
+      canProbe: (sid, opId) => sid === 'default' && opId === 'dup',
+      canSubscribe: (c) => c.storeId === 'default',
+      filterEvent: (ev) => ev.kind === 'delta' && ev.ops.some((op) => op.kind === 'put_node' && op.node.id.startsWith('priv')) ? null : ev,
+    });
+    const fl1 = createFrameTransport(fc1.port2, { maxBytes: 4_096, timeoutMs: 80 });
+    const sub1: InboundSyncEvent[] = [];
+    fl1.connect({ storeId: 'default', storeUid: 'fm-uid', sinceSeq: 2 }, (e) => sub1.push(e), fa.signal);
+    const snapOk = await fl1.read('default', { kind: 'snapshot', reads: [{ kind: 'node', id: 'pub' }] }, fa.signal);
+    assert.equal(snapOk.kind === 'snapshot' && snapOk.results.length, 1);
+    await assert.rejects(fl1.read('default', { kind: 'snapshot', reads: [{ kind: 'node', id: 'secret' }] }, fa.signal), /Permission denied/);
+    await assert.rejects(fl1.probeOp!('default', 'c1', fa.signal), /Permission denied/);
+    assert.equal((await fl1.probeOp!('default', 'dup', fa.signal)).committed, true);
+    const hostRej = await fl1.commit({ storeId: 'default', clientOpId: 'host-rej', preconditions: [], ops: [] }, fa.signal);
+    assert.equal(!hostRej.ok && hostRej.sent, true);
+    const localRej = await fl1.commit({ storeId: 'default', clientOpId: 'big', preconditions: [], ops: [{ PutNode: { id: 'big', body: { x: '中'.repeat(2_000) } } }] }, fa.signal);
+    assert.equal(!localRej.ok && localRej.sent, false);
+    // Filtered private delta dropped; oversize public delta (>4096B) converts to resync(gap_exceeded) instead of silent seq skip.
+    await fMem.commit({ storeId: 'default', clientOpId: 'c-priv', preconditions: [], ops: [{ PutNode: { id: 'priv-1', body: { v: 1 } } }] }, fa.signal);
+    await fMem.commit({ storeId: 'default', clientOpId: 'c-big', preconditions: [], ops: [{ PutNode: { id: 'pub-big', body: { blob: 'x'.repeat(5_000) } } }] }, fa.signal);
+    await sleep(15);
+    assert.equal(sub1.some((e) => e.kind === 'delta'), false);
+    assert.ok(sub1.some((e) => e.kind === 'resync' && e.reason === 'gap_exceeded' && e.headSeq === 4));
+    assert.ok(hostViols.includes('outbound_max_bytes'));
+    fl1.close();
+    fh1.close();
+    fa.abort();
+
+    // Exact multibyte UTF-8 enforcement: 48,000 CJK chars (144,000 UTF-8 bytes), multibyte key, and 2 MiB ASCII rejected.
+    const cjkChunks = ['中'.repeat(10_000), '中'.repeat(10_000), '中'.repeat(10_000), '中'.repeat(10_000), '中'.repeat(8_000)];
+    for (const bad of [
+      { p: FRAME_PROTOCOL, t: 'req', id: 1, op: 'dispatch', a: { action: 'x', payload: cjkChunks } },
+      { p: FRAME_PROTOCOL, t: 'req', id: 1, op: 'dispatch', a: { ['中'.repeat(25_000)]: 1 } },
+      { p: FRAME_PROTOCOL, t: 'req', id: 1, op: 'dispatch', a: { action: 'x', payload: 'A'.repeat(2_000_000) } },
+    ]) {
+      const c = createFrameChannel();
+      const vs: string[] = [];
+      const h = attachFrameHost(c.port1, { onViolation: (r) => vs.push(r) });
+      c.port2.postMessage(bad);
+      await sleep(15);
+      assert.deepEqual(vs, ['max_bytes']);
+      assert.equal(h.closed, true);
+      c.port2.close();
+    }
+  });
+
+  it('13. store transport coalesces raw /api/read responses with per-caller decRead, refcounted abort, and commit + SSE fences', async () => {
+    let readHits = 0;
+    let fetchAborts = 0;
+    const pending: Array<{ resolve: (seq: number, body?: unknown) => void }> = [];
+    const pendingCommits: Array<() => void> = [];
+    let liveEs: FakeEventSource | null = null;
+    const tr = createStoreTransport({
+      baseUrl: 'https://imp.test',
+      useSharedWorker: false,
+      createEventSource: (u) => {
+        liveEs = new FakeEventSource(u);
+        return liveEs;
+      },
+      fetch: async (input, init) => {
+        const u = new URL(String(input));
+        if (u.pathname === '/api/commit') {
+          await new Promise<void>((r) => pendingCommits.push(r));
+          return new Response(JSON.stringify({ head_seq: 99 }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        readHits += 1;
+        return await new Promise<Response>((resolve, reject) => {
+          const onAbort = (): void => {
+            fetchAborts += 1;
+            reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          };
+          init?.signal?.addEventListener('abort', onAbort, { once: true });
+          pending.push({
+            resolve: (seq, customBody) => {
+              init?.signal?.removeEventListener('abort', onAbort);
+              resolve(
+                new Response(
+                  JSON.stringify(
+                    customBody ?? {
+                      TableRows: [
+                        { columns: { id: { Text: 'r-a' }, model: { Text: 'alpha-1' } }, version: seq },
+                        { columns: { id: { Text: 'r-b' }, model: { Text: 'beta-2' } }, version: seq },
+                      ],
+                    },
+                  ),
+                  {
+                    status: 200,
+                    headers: {
+                      'content-type': 'application/json',
+                      'x-imp-store-seq': String(seq),
+                      'x-imp-store-uid': 'u1',
+                      'x-imp-store-schema-version': '1',
+                    },
+                  },
+                ),
+              );
+            },
+          });
+        });
+      },
+    });
+
+    try {
+      const q = { kind: 'table' as const, table: 'usage', limit: 2000 };
+      const a1 = new AbortController();
+      const a2 = new AbortController();
+      const a3 = new AbortController();
+      const p1 = tr.read('default', q, a1.signal);
+      const p2 = tr.read('default', q, a2.signal);
+      const p3 = tr.read('default', q, a3.signal);
+      assert.equal(readHits, 1, '3 identical concurrent reads must share 1 HTTP POST /api/read');
+
+      // Aborting 1 of 3 callers rejects only that caller without cancelling the shared fetch.
+      a1.abort();
+      await assert.rejects(p1, (e: Error) => e.name === 'AbortError');
+      assert.equal(fetchAborts, 0, 'shared fetch must stay alive while 2 callers remain');
+
+      // Start commit (bumps pre-commit gen), start mid-commit read #2, settle commit (bumps post-commit gen),
+      // then start post-commit read #3: #3 must NOT coalesce onto stale mid-commit #2.
+      const ca = new AbortController();
+      const commitP = tr.commit(
+        { storeId: 'default', clientOpId: 'op-fence-0001', preconditions: [], ops: [] },
+        ca.signal,
+      );
+      assert.equal(pendingCommits.length, 1);
+      const aMid = new AbortController();
+      const pMid = tr.read('default', q, aMid.signal);
+      assert.equal(readHits, 2, 'mid-commit read must not coalesce onto pre-commit read #1');
+      pendingCommits.shift()!();
+      const commitRes = await commitP;
+      assert.equal(commitRes.ok, true, 'mock /api/commit must settle ok:true');
+      const aPost = new AbortController();
+      const pPost = tr.read('default', q, aPost.signal);
+      assert.equal(readHits, 3, 'post-commit read must not coalesce onto stale mid-commit read #2');
+
+      pending[0]!.resolve(10);
+      pending[1]!.resolve(50);
+      pending[2]!.resolve(99);
+      const [r2, r3, rMid, rPost] = await Promise.all([p2, p3, pMid, pPost]);
+      assert.equal(r2.asOfSeq, 10);
+      assert.equal(r3.asOfSeq, 10);
+      assert.equal(rMid.asOfSeq, 50);
+      assert.equal(rPost.asOfSeq, 99);
+
+      // Concurrent queries sharing the same encoded wire body but differing in client-side decRead
+      // filters/orderBy/cursor/limit must share 1 fetch AND return distinct per-caller decoded slices.
+      const sig = new AbortController().signal;
+      const likeA = tr.read(
+        'default',
+        { kind: 'table', table: 'usage', filters: [{ col: 'model', op: 'like', val: 'alpha%' }] },
+        sig,
+      );
+      const likeB = tr.read(
+        'default',
+        { kind: 'table', table: 'usage', filters: [{ col: 'model', op: 'like', val: 'beta%' }] },
+        sig,
+      );
+      assert.equal(readHits, 4, 'concurrent table like filters with identical wire body share 1 fetch');
+      pending[3]!.resolve(100);
+      const [resA, resB] = await Promise.all([likeA, likeB]);
+      assert.equal(resA.kind, 'table');
+      assert.equal(resB.kind, 'table');
+      assert.deepEqual(resA.items.map((r) => r.fields['model']), ['alpha-1']);
+      assert.deepEqual(resB.items.map((r) => r.fields['model']), ['beta-2']);
+
+      const nodesAsc = tr.read(
+        'default',
+        { kind: 'nodes', tags: ['message'], orderBy: { field: 'updated_at', dir: 'asc' }, limit: 1 },
+        sig,
+      );
+      const nodesDesc = tr.read(
+        'default',
+        { kind: 'nodes', tags: ['message'], orderBy: { field: 'updated_at', dir: 'desc' }, limit: 1 },
+        sig,
+      );
+      assert.equal(readHits, 5, 'concurrent nodes orderBy asc vs desc share 1 wire fetch');
+      pending[4]!.resolve(101, {
+        Nodes: [
+          { id: 'm1', tags: ['message'], body: { text: 'first' }, version: 1, created_at: 10, updated_at: 10 },
+          { id: 'm2', tags: ['message'], body: { text: 'second' }, version: 1, created_at: 20, updated_at: 20 },
+        ],
+      });
+      const [nAsc, nDesc] = await Promise.all([nodesAsc, nodesDesc]);
+      assert.equal(nAsc.kind, 'nodes');
+      assert.equal(nDesc.kind, 'nodes');
+      assert.deepEqual(nAsc.items.map((n) => n.id), ['m1']);
+      assert.deepEqual(nDesc.items.map((n) => n.id), ['m2']);
+
+      // Inbound SSE event (node.put without inline payload) and resync bump per-store readGen so
+      // toOp/post-resync reads never coalesce onto a stale pre-event in-flight read (while leaving
+      // other stores untouched).
+      const subAc = new AbortController();
+      const deltas: unknown[] = [];
+      tr.connect(
+        { storeId: 'default', storeUid: 'u1', sinceSeq: 101, schemaVersion: 1 },
+        (ev) => { if (ev.kind === 'delta') deltas.push(ev); },
+        subAc.signal,
+      );
+      assert.ok(liveEs, 'EventSource connected');
+      liveEs!.open();
+      liveEs!.emit('hello', { store_id: 'default', store_uid: 'u1', head_seq: 101, events_floor_seq: 0, schema_version: 1 });
+
+      const preEvRead = tr.read('default', { kind: 'node', id: 'n-hot' }, sig);
+      const otherStoreA = tr.read('aux', { kind: 'node', id: 'n-aux' }, sig);
+      assert.equal(readHits, 7);
+      // Emit thin node.put (no inline version/body) forcing toOp fetch-back on 'default'.
+      liveEs!.emit('store_event', {
+        store_id: 'default',
+        seq: 102,
+        kind: 'node.put',
+        actor: 'sys',
+        target: 'n-hot',
+        payload: { id: 'n-hot' },
+        created_at: 200,
+      });
+      await Promise.resolve();
+      assert.equal(readHits, 8, 'SSE event fetch-back must not coalesce onto pre-event in-flight node read');
+      // Other store ('aux') generation is unaffected and still coalesces.
+      const otherStoreB = tr.read('aux', { kind: 'node', id: 'n-aux' }, sig);
+      assert.equal(readHits, 8, 'other storeId in-flight read still coalesces across default store SSE event');
+      pending[5]!.resolve(101, { Node: null });
+      pending[6]!.resolve(5, { Node: null });
+      pending[7]!.resolve(102, {
+        Node: { id: 'n-hot', tags: ['t'], body: { fresh: true }, version: 2, created_at: 200, updated_at: 200 },
+      });
+      const [staleNode] = await Promise.all([preEvRead, otherStoreA, otherStoreB]);
+      await sleep(10);
+      assert.equal(staleNode.kind === 'node' ? staleNode.node : 'bad', null);
+      assert.equal(deltas.length, 1);
+      assert.equal(
+        (deltas[0] as { ops: Array<{ kind: string; node?: { body: Record<string, unknown> } }> }).ops[0]?.kind,
+        'put_node',
+        'fresh post-SSE node.put preserved',
+      );
+      assert.equal(
+        (deltas[0] as { ops: Array<{ kind: string; node?: { body: Record<string, unknown> } }> }).ops[0]?.node?.body['fresh'],
+        true,
+      );
+
+      // SSE resync also bumps default store readGen.
+      const preResync = tr.read('default', q, sig);
+      assert.equal(readHits, 9);
+      liveEs!.emit('resync', { store_id: 'default', reason: 'gap_exceeded', store_uid: 'u1', head_seq: 120, schema_version: 1 });
+      const postResync = tr.read('default', q, sig);
+      assert.equal(readHits, 10, 'post-resync read must not coalesce onto pre-resync in-flight read');
+      pending[8]!.resolve(102);
+      pending[9]!.resolve(120);
+      const [rr1, rr2] = await Promise.all([preResync, postResync]);
+      assert.equal(rr1.asOfSeq, 102);
+      assert.equal(rr2.asOfSeq, 120);
+      subAc.abort();
+
+      // Aborting ALL callers cancels the underlying in-flight fetch.
+      const b1 = new AbortController();
+      const b2 = new AbortController();
+      const q1 = tr.read('default', q, b1.signal);
+      const q2 = tr.read('default', q, b2.signal);
+      assert.equal(readHits, 11);
+      b1.abort();
+      assert.equal(fetchAborts, 0);
+      b2.abort();
+      assert.equal(fetchAborts, 1, 'aborting final subscriber must cancel underlying fetch');
+      await assert.rejects(q1, (e: Error) => e.name === 'AbortError');
+      await assert.rejects(q2, (e: Error) => e.name === 'AbortError');
+    } finally {
+      tr.close();
+    }
+  });
+
+  it('14. SharedWorker silent termination auto-recovers via Web Lock preserving cursor and never respawns on close', async () => {
+    const held = new Map<string, Array<{ signal?: AbortSignal; run: () => Promise<void> }>>();
+    const drain = (name: string): void => {
+      const q = held.get(name);
+      while (q?.length && q[0]!.signal?.aborted) q.shift();
+      if (!q?.length) { held.delete(name); return; }
+      const head = q[0]!;
+      void Promise.resolve().then(head.run).finally(() => { q.shift(); drain(name); });
+    };
+    const fakeLocks = {
+      request(name: string, optsOrFn: { signal?: AbortSignal } | (() => unknown), maybeFn?: () => unknown): Promise<void> {
+        const fn = (typeof optsOrFn === 'function' ? optsOrFn : maybeFn)!;
+        const signal = typeof optsOrFn === 'function' ? undefined : optsOrFn.signal;
+        if (signal?.aborted) return Promise.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+        return new Promise<void>((res, rej) => {
+          const entry = { signal, run: async () => { try { await fn(); res(); } catch (e) { rej(e); } } };
+          signal?.addEventListener('abort', () => rej(Object.assign(new Error('Aborted'), { name: 'AbortError' })), { once: true });
+          const q = held.get(name);
+          if (q) q.push(entry); else { held.set(name, [entry]); drain(name); }
+        });
+      },
+    };
+    const nav = globalThis.navigator as unknown as Record<string, unknown>;
+    const prevLocks = Object.getOwnPropertyDescriptor(nav, 'locks');
+    Object.defineProperty(nav, 'locks', { value: fakeLocks, configurable: true });
+
+    const hubs: ReturnType<typeof createSseMuxHub>[] = [];
+    const streams: FakeEventSource[] = [];
+    const events: InboundSyncEvent[] = [];
+    const subAc = new AbortController();
+    const tr = createStoreTransport({
+      fetch: async () => new Response(JSON.stringify({ auth_required: true, authenticated: true }), { status: 200 }),
+      createSharedWorker: () => {
+        const hub = createSseMuxHub({
+          createEventSource: (u) => { const es = new FakeEventSource(u); streams.push(es); return es; },
+          probeAuth: async () => false,
+        });
+        hubs.push(hub);
+        const pair = makeMuxPortPair();
+        hub.attachPort(pair.worker);
+        const clientPort = {
+          onmessage: null as ((ev: MessageEvent) => void) | null,
+          postMessage(m: unknown) { pair.client.send(m as SseClientMsg); },
+          start() {},
+          close() {},
+        };
+        const origPost = pair.worker.postMessage.bind(pair.worker);
+        pair.worker.postMessage = (m: SseWorkerMsg) => { origPost(m); clientPort.onmessage?.({ data: m } as MessageEvent); };
+        return { port: clientPort, onerror: null };
+      },
+    });
+    try {
+      tr.connect({ storeId: 'default', storeUid: 'uid-1', sinceSeq: 10, schemaVersion: 2 }, (ev) => events.push(ev), subAc.signal);
+      assert.equal(hubs.length, 1);
+      streams[0]!.open();
+      streams[0]!.emit('hello', { store_id: 'default', store_uid: 'uid-1', schema_version: 2, head_seq: 10, events_floor_seq: 0 });
+      streams[0]!.emit('store_event', { store_id: 'default', seq: 11, kind: 'custom.ping', actor: 'a', target: 't', payload: {}, created_at: 1 });
+      await new Promise((r) => setTimeout(r, 15));
+
+      // Simulate browser terminating the SharedWorker silently (no `w.onerror`, lock released).
+      hubs[0]!.dispose();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(hubs.length, 2, 'tab must automatically spawn a replacement SharedWorker');
+      assert.match(streams[1]!.url, /cursors=default\.uid-1\.11(%40|@)2/, 'resubscribe must resume from latest cursor');
+      streams[1]!.open();
+      assert.equal(events.filter((e) => e.kind === 'status' && e.state === 'live').length, 2);
+
+      // Normal close must abort lock waiter and never spawn a third SharedWorker.
+      tr.close();
+      hubs[1]!.dispose();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(hubs.length, 2);
+    } finally {
+      subAc.abort();
+      tr.close();
+      for (const h of hubs) h.dispose();
+      if (prevLocks) Object.defineProperty(nav, 'locks', prevLocks);
+      else delete nav['locks'];
+    }
+  });
+});

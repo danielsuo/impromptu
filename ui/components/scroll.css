@@ -1,0 +1,123 @@
+/* <imp-scroll> — native 60fps scroll container with sticky tail & safe-inset awareness (ui/SPEC.md §7.2.1, §7.3 #77) */
+@layer components {
+  @scope (imp-scroll) {
+    :scope {
+      display: block;
+      position: relative;
+      min-inline-size: 0;
+      min-block-size: 0;
+      overflow-y: auto;
+      overflow-x: hidden;
+      overscroll-behavior: contain;
+      touch-action: pan-y;
+      scrollbar-gutter: stable;
+      scroll-padding-block-end: var(--imp-reserve-bottom, 0px);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+    }
+    :scope[axis='x'] {
+      overflow-x: auto;
+      overflow-y: hidden;
+      touch-action: pan-x;
+      scrollbar-gutter: auto;
+    }
+    :scope[axis='both'] {
+      overflow: auto;
+      touch-action: pan-x pan-y;
+    }
+    :scope[hidden] { display: none; }
+    :scope:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: -2px;
+    }
+
+    /* Subtle edge overflow fade mask (opt-in `fade`, horizontal + RTL-aware on `axis='x'`). */
+    :scope[fade] { --_fade-s: 180deg; --_fade-e: 0deg; }
+    :scope[axis='x'][fade] { --_fade-s: 90deg; --_fade-e: 270deg; }
+    :scope:dir(rtl)[axis='x'][fade] { --_fade-s: 270deg; --_fade-e: 90deg; }
+    :scope[fade][data-fade-start]:not([data-fade-end]) {
+      mask-image: linear-gradient(var(--_fade-s), transparent, CanvasText var(--imp-space-4));
+    }
+    :scope[fade][data-fade-end]:not([data-fade-start]) {
+      mask-image: linear-gradient(var(--_fade-e), transparent, CanvasText var(--imp-space-4));
+    }
+    :scope[fade][data-fade-start][data-fade-end] {
+      mask-image: linear-gradient(var(--_fade-s), transparent, CanvasText var(--imp-space-4), CanvasText calc(100% - var(--imp-space-4)), transparent);
+    }
+
+    /* Zero-layout-shift sticky Jump-to-latest pill anchored clear of --imp-reserve-bottom. */
+    :scope > [data-part='jump-anchor'] {
+      position: sticky;
+      inset-block-end: calc(var(--imp-reserve-bottom, 0px) + var(--imp-space-2));
+      display: flex;
+      justify-content: center;
+      block-size: 0;
+      overflow: visible;
+      pointer-events: none;
+      z-index: var(--imp-z-sticky);
+    }
+    :scope > [data-part='jump-anchor'] > [data-part='jump'] {
+      align-self: flex-end;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--imp-space-1);
+      min-block-size: var(--imp-control-sm);
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-3);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-full);
+      background: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      box-shadow: var(--imp-shadow-2);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      font-variant-numeric: tabular-nums lining-nums;
+      white-space: nowrap;
+      cursor: pointer;
+      pointer-events: auto;
+      touch-action: manipulation;
+      opacity: 1;
+      transform: translateY(0);
+      transition: opacity var(--imp-duration-fast) var(--imp-ease-standard), transform var(--imp-duration-fast) var(--imp-ease-standard);
+    }
+    :scope > [data-part='jump-anchor'] > [data-part='jump'][data-state='closed'],
+    :scope > [data-part='jump-anchor'] > [data-part='jump'][data-state='exiting'] {
+      opacity: 0;
+      transform: translateY(var(--imp-space-1));
+      transition-duration: var(--imp-duration-exit);
+    }
+    @media (hover: hover) {
+      :scope > [data-part='jump-anchor'] > [data-part='jump']:hover { background: var(--imp-surface-3); }
+    }
+    :scope > [data-part='jump-anchor'] > [data-part='jump']:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+    :scope > [data-part='jump-anchor'] > [data-part='jump'][hidden] { display: none; }
+
+    @media (any-pointer: coarse) {
+      :scope > [data-part='jump-anchor'] > [data-part='jump'] {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      :scope > [data-part='jump-anchor'] > [data-part='jump'] { transition-duration: 0ms; transform: none; }
+    }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope > [data-part='jump-anchor'] > [data-part='jump'] {
+      transition-duration: 0ms;
+      transform: none;
+    }
+    @media (forced-colors: active) {
+      :scope > [data-part='jump-anchor'] > [data-part='jump'] {
+        background: ButtonFace;
+        color: ButtonText;
+        border-color: ButtonBorder;
+      }
+      :scope > [data-part='jump-anchor'] > [data-part='jump']:focus-visible { outline: 2px solid Highlight; }
+    }
+  }
+}

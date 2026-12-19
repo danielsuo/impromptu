@@ -1,0 +1,124 @@
+/* <imp-tooltip> — WCAG 1.4.13 Top-Layer hint w/ instant warm sibling handoff (ui/SPEC.md §§2.5, 7.3 #93). */
+@layer components {
+  @scope (imp-tooltip) {
+    :scope {
+      position: fixed;
+      inset: auto;
+      margin: 0;
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      max-inline-size: 22rem;
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+      background-color: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-sm);
+      box-shadow: var(--imp-shadow-2);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      text-wrap: pretty;
+      overflow: visible;
+      transform-origin: var(--imp-transform-origin);
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    /* 0ms instant handoff when gliding across adjacent toolbars/icons within 300ms (SPEC §2.5). */
+    :scope[data-warm] {
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    :scope[data-state='closed'],
+    :scope[data-state='exiting'] {
+      opacity: 0;
+      transform: scale(var(--imp-scale-overlay-enter));
+      pointer-events: none;
+      transition-duration: var(--imp-duration-exit);
+      transition-timing-function: var(--imp-ease-exit);
+    }
+
+    :scope[data-state='entering'],
+    :scope[data-state='open'] {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    .imp-tooltip-text {
+      min-inline-size: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .imp-tooltip-kbd {
+      display: inline-flex;
+      align-items: center;
+      padding-block: 0;
+      padding-inline: var(--imp-space-1);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-xs);
+      background-color: var(--imp-surface-3);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-mono);
+      font-size: var(--imp-fs-2xs);
+      line-height: var(--imp-lh-code);
+      font-variant-numeric: tabular-nums lining-nums;
+      white-space: nowrap;
+    }
+
+    .imp-tooltip-arrow {
+      position: absolute;
+      inline-size: var(--imp-space-2);
+      block-size: var(--imp-space-2);
+      background-color: var(--imp-surface-overlay);
+      border: var(--imp-border-width) solid var(--imp-border);
+      transform: rotate(45deg);
+      pointer-events: none;
+    }
+
+    :scope:dir(rtl) > .imp-tooltip-arrow {
+      transform: rotate(-45deg);
+    }
+
+    :scope[data-placement^='top'] > .imp-tooltip-arrow {
+      inset-block-end: calc(var(--imp-space-1) * -1);
+      border-block-start-width: 0;
+      border-inline-start-width: 0;
+    }
+
+    :scope[data-placement^='bottom'] > .imp-tooltip-arrow {
+      inset-block-start: calc(var(--imp-space-1) * -1);
+      border-block-end-width: 0;
+      border-inline-end-width: 0;
+    }
+
+    :scope[data-placement^='end'] > .imp-tooltip-arrow {
+      inset-inline-start: calc(var(--imp-space-1) * -1);
+      border-block-start-width: 0;
+      border-inline-end-width: 0;
+    }
+
+    :scope[data-placement^='start'] > .imp-tooltip-arrow {
+      inset-inline-end: calc(var(--imp-space-1) * -1);
+      border-block-end-width: 0;
+      border-inline-start-width: 0;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope { transform: none !important; transition-property: opacity; transition-duration: var(--imp-duration-fade); }
+    }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope { transform: none !important; transition-property: opacity; transition-duration: var(--imp-duration-fade); }
+
+    @media (forced-colors: active) {
+      :scope {
+        border-color: CanvasText;
+      }
+    }
+  }
+}

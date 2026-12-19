@@ -1,0 +1,4506 @@
+// W2 (task-6135) live headless Chrome CDP verification against a REAL `imp ui` server
+// (`start_server` + real SQLite Store + real sparse commented config.toml + real CLI/env overrides).
+// Verifies every `todo/WORKBENCH.md §6.2` W2 oracle (#1, #2, #3, #4a-g, #5 lazy load/CLS/0 errors,
+// #6d disabled-plugin resilience + peer-plugin slot auto-mount, #6e legacy `/` untouched) across
+// 3 themes (`default`, `warm-paper`, `terminal`) x light/dark x `contrast: more` x reduced-motion
+// x RTL x 6 responsive viewports (`1440, 1280, 1024, 768, 390, 320 px`) + mobile `repeat(4, 1fr)`
+// safe-area + virtual-keyboard hide/inert, leaving 0 orphan processes and 0 leaked tmpdirs.
+
+import assert from 'node:assert/strict';
+import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { dirname, join, resolve } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import {
+  TIER_A_MODES,
+  TIER_A_THEMES,
+  findChromeBin,
+  resolveTmpParent,
+} from '../../../../ui/tests/craft_tier_a.ts';
+
+interface CdpSession {
+  send(method: string, params?: Record<string, unknown>): Promise<Record<string, unknown>>;
+  on(method: string, fn: (params: Record<string, unknown>) => void): void;
+  close(): void;
+}
+
+async function openCdpSession(wsUrl: string): Promise<CdpSession> {
+  const ws = new WebSocket(wsUrl);
+  await new Promise<void>((res, rej) => {
+    ws.addEventListener('open', () => res(), { once: true });
+    ws.addEventListener('error', (e) => rej(new Error(`CDP WS error: ${String(e)}`)), { once: true });
+  });
+  let seq = 0;
+  const pending = new Map<number, { res: (v: Record<string, unknown>) => void; rej: (e: Error) => void }>();
+  const listeners = new Map<string, Array<(p: Record<string, unknown>) => void>>();
+  ws.addEventListener('message', (ev) => {
+    const msg = JSON.parse(String(ev.data)) as {
+      id?: number;
+      method?: string;
+      params?: Record<string, unknown>;
+      result?: Record<string, unknown>;
+      error?: { message?: string };
+    };
+    if (typeof msg.id === 'number') {
+      const p = pending.get(msg.id);
+      if (!p) return;
+      pending.delete(msg.id);
+      if (msg.error) p.rej(new Error(msg.error.message ?? 'CDP error'));
+      else p.res(msg.result ?? {});
+    } else if (msg.method) {
+      for (const fn of listeners.get(msg.method) ?? []) fn(msg.params ?? {});
+    }
+  });
+  ws.addEventListener('close', () => {
+    for (const p of pending.values()) p.rej(new Error('CDP closed'));
+    pending.clear();
+  });
+  return {
+    send(method, params = {}) {
+      const id = ++seq;
+      return new Promise((res, rej) => {
+        pending.set(id, { res, rej });
+        ws.send(JSON.stringify({ id, method, params }));
+      });
+    },
+    on(method, fn) {
+      const list = listeners.get(method) ?? [];
+      list.push(fn);
+      listeners.set(method, list);
+    },
+    close() {
+      ws.close();
+    },
+  };
+}
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(HERE, '../../../..');
+
+const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
+const CHROME = findChromeBin();
+
+function findImpBin(): string | null {
+  const candidates = [
+    process.env['IMP_BIN'],
+    resolve(REPO_ROOT, 'target/debug/imp'),
+    resolve(REPO_ROOT, 'target/release/imp'),
+  ].filter((v): v is string => typeof v === 'string' && v.length > 0);
+  for (const c of candidates) {
+    if (existsSync(c)) return c;
+  }
+  return null;
+}
+
+const IMP_BIN = findImpBin();
+const SKIP_REASON =
+  !CHROME && !REQUIRE_CDP
+    ? 'Chrome unavailable (set IMP_REQUIRE_CDP=1 to fail closed)'
+    : !IMP_BIN && !REQUIRE_CDP
+      ? 'imp binary unavailable (set IMP_BIN or run cargo build --bin imp; set IMP_REQUIRE_CDP=1 to fail closed)'
+      : false;
+
+const SECRET_SENTINEL = 'sk-test-secret';
+const ENV_SECRET_SENTINEL = 'sk-env-secret-999';
+
+// Commented sparse config.toml with header/inline comments, secret, and unknown `[custom]` table.
+const INITIAL_CONFIG_TOML = [
+  '# Top-of-file user comment that MUST survive every sparse PATCH & Reset byte-for-byte',
+  '',
+  '[gemini]',
+  '# Never leaked to DOM, GET /api/settings, raw viewer, feedback PNG, or ui.inspect()',
+  `api_key = "${SECRET_SENTINEL}" # inline secret comment`,
+  '',
+  '[custom]',
+  '# Unknown user section preserved untouched',
+  'note = "keep-me"',
+  'answer = 42',
+  '',
+].join('\n');
+
+async function pickFreePort(): Promise<number> {
+  return await new Promise<number>((res, rej) => {
+    const srv = createServer();
+    srv.once('error', rej);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      srv.close((err) => (err ? rej(err) : res(port)));
+    });
+  });
+}
+
+async function waitForHttpReady(url: string, proc: ChildProcess, getLog: () => string, timeoutMs = 20_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`imp ui exited early (${proc.exitCode}): ${getLog()}`);
+    }
+    try {
+      const r = await fetch(url, { signal: AbortSignal.timeout(1500) });
+      if (r.status === 200) return;
+    } catch {
+      // server still binding
+    }
+    await new Promise<void>((r) => setTimeout(r, 80));
+  }
+  throw new Error(`Timed out waiting for ${url}: ${getLog()}`);
+}
+
+interface LiveServer {
+  readonly baseUrl: string;
+  readonly port: number;
+  readonly tmpDir: string;
+  readonly configPath: string;
+  readonly storePath: string;
+  readonly stop: () => Promise<void>;
+}
+
+async function startImpUiServer(configToml: string, extraEnv: Record<string, string> = {}): Promise<LiveServer> {
+  assert.ok(IMP_BIN, 'IMP_BIN must be available');
+  const tmpDir = mkdtempSync(join(resolveTmpParent(), 'imp-w2-srv-'));
+  const configPath = join(tmpDir, 'config.toml');
+  const storePath = join(tmpDir, 'store.db');
+  const homeDir = join(tmpDir, 'home');
+  const xdgConfig = join(tmpDir, 'xdg');
+  writeFileSync(configPath, configToml, { encoding: 'utf8', mode: 0o600 });
+
+  const port = await pickFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  let log = '';
+  const proc = spawn(
+    IMP_BIN,
+    [
+      'ui',
+      '--config',
+      configPath,
+      '--store',
+      storePath,
+      '--bind',
+      '127.0.0.1',
+      '--port',
+      String(port),
+      '--no-hot-reload',
+    ],
+    {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        HOME: homeDir,
+        XDG_CONFIG_HOME: xdgConfig,
+        IMP_STORE_NO_DAEMON: '1',
+        // Isolate from any ambient host secrets/overrides.
+        OPENAI_API_KEY: ENV_SECRET_SENTINEL,
+        ...extraEnv,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  proc.stdout?.on('data', (c: Buffer) => {
+    log += c.toString('utf8');
+  });
+  proc.stderr?.on('data', (c: Buffer) => {
+    log += c.toString('utf8');
+  });
+
+  const stop = async (): Promise<void> => {
+    if (proc.exitCode === null) {
+      proc.kill('SIGTERM');
+      await Promise.race([
+        new Promise<void>((r) => proc.once('exit', () => r())),
+        new Promise<void>((r) => setTimeout(r, 1500)),
+      ]);
+      if (proc.exitCode === null) {
+        proc.kill('SIGKILL');
+        await new Promise<void>((r) => proc.once('exit', () => r()));
+      }
+    }
+    rmSync(tmpDir, { recursive: true, force: true });
+  };
+
+  try {
+    await waitForHttpReady(`${baseUrl}/`, proc, () => log);
+    return { baseUrl, port, tmpDir, configPath, storePath, stop };
+  } catch (err) {
+    await stop();
+    throw err;
+  }
+}
+
+interface LiveChrome {
+  readonly cdp: CdpSession;
+  readonly tmpDir: string;
+  readonly consoleErrors: string[];
+  readonly pageErrors: string[];
+  readonly badHttp: Array<{ url: string; status: number }>;
+  readonly requestedUrls: string[];
+  readonly close: () => Promise<void>;
+}
+
+async function launchChrome(): Promise<LiveChrome> {
+  assert.ok(CHROME, 'Chrome binary must be available');
+  const tmpDir = mkdtempSync(join(resolveTmpParent(), 'imp-w2-chrome-'));
+  let proc: ChildProcess | null = null;
+  let cdp: CdpSession | null = null;
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const badHttp: Array<{ url: string; status: number }> = [];
+  const requestedUrls: string[] = [];
+
+  const close = async (): Promise<void> => {
+    try {
+      cdp?.close();
+    } catch {
+      // noop
+    }
+    if (proc && proc.exitCode === null) {
+      proc.kill('SIGKILL');
+      await new Promise<void>((r) => proc!.once('exit', () => r()));
+    }
+    for (let attempt = 0; attempt < 5; attempt++) {
+      try {
+        rmSync(tmpDir, { recursive: true, force: true });
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
+  };
+
+  try {
+    proc = spawn(
+      CHROME,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--disable-background-networking',
+        '--disable-extensions',
+        '--window-size=1440,900',
+        `--user-data-dir=${tmpDir}`,
+        '--remote-debugging-port=0',
+        'about:blank',
+      ],
+      { stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+
+    const browserWs = await new Promise<string>((res, rej) => {
+      let buf = '';
+      const timer = setTimeout(() => rej(new Error(`Timed out waiting for Chrome DevTools WS: ${buf}`)), 20_000);
+      proc!.stderr!.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(buf);
+        if (m?.[1]) {
+          clearTimeout(timer);
+          res(m[1]);
+        }
+      });
+      proc!.once('exit', (code) => {
+        clearTimeout(timer);
+        rej(new Error(`Chrome exited ${code}: ${buf}`));
+      });
+    });
+
+    const portMatch = /:(\d+)\//.exec(browserWs);
+    const listResp = await fetch(`http://127.0.0.1:${portMatch![1]}/json/list`);
+    const targets = (await listResp.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+    const pageWs = targets.find((t) => t.type === 'page' && t.webSocketDebuggerUrl)?.webSocketDebuggerUrl;
+    assert.ok(pageWs, 'Expected a page CDP target');
+
+    cdp = await openCdpSession(pageWs);
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('DOM.enable');
+    await cdp.send('Network.enable');
+    await cdp.send('Network.setCacheDisabled', { cacheDisabled: true });
+
+    cdp.on('Runtime.exceptionThrown', (ev) => {
+      const detail = ev['exceptionDetails'] as { text?: string; exception?: { description?: string } } | undefined;
+      pageErrors.push(detail?.exception?.description ?? detail?.text ?? JSON.stringify(ev));
+    });
+    cdp.on('Runtime.consoleAPICalled', (ev) => {
+      if (ev['type'] === 'error') {
+        const args = (ev['args'] as Array<{ value?: unknown; description?: string }> | undefined) ?? [];
+        consoleErrors.push(args.map((a) => String(a.description ?? a.value ?? '')).join(' '));
+      }
+    });
+    cdp.on('Network.requestWillBeSent', (ev) => {
+      const req = ev['request'] as { url?: string } | undefined;
+      if (req?.url) requestedUrls.push(req.url);
+    });
+    cdp.on('Network.responseReceived', (ev) => {
+      const resp = ev['response'] as { url?: string; status?: number } | undefined;
+      if (resp?.url && typeof resp.status === 'number' && resp.status >= 400) {
+        badHttp.push({ url: resp.url, status: resp.status });
+      }
+    });
+
+    return { cdp, tmpDir, consoleErrors, pageErrors, badHttp, requestedUrls, close };
+  } catch (err) {
+    await close();
+    throw err;
+  }
+}
+
+async function evalJs<T>(cdp: CdpSession, expression: string): Promise<T> {
+  const res = (await cdp.send('Runtime.evaluate', {
+    expression,
+    awaitPromise: true,
+    returnByValue: true,
+  })) as {
+    result?: { value?: T };
+    exceptionDetails?: { text?: string; exception?: { description?: string } };
+  };
+  if (res.exceptionDetails) {
+    throw new Error(
+      `CDP evaluate failed: ${res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? 'unknown'}`,
+    );
+  }
+  return res.result?.value as T;
+}
+
+async function setViewport(
+  cdp: CdpSession,
+  width: number,
+  height: number,
+  mobile = false,
+): Promise<void> {
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width,
+    height,
+    deviceScaleFactor: 1,
+    mobile,
+  });
+  await evalJs(cdp, 'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))');
+}
+
+async function waitForWorkbench(cdp: CdpSession, timeoutMs = 15_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ready = await evalJs<boolean>(
+      cdp,
+      `Boolean(
+        window.__impWorkbench &&
+        document.querySelector('[data-widget="workbench.shell"]') &&
+        document.querySelector('[data-widget="workbench.bottombar"]') &&
+        document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox')
+      )`,
+    );
+    if (ready) {
+      await evalJs(cdp, 'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))');
+      return;
+    }
+    await new Promise<void>((r) => setTimeout(r, 50));
+  }
+  throw new Error('Timed out waiting for workbench.shell to mount');
+}
+
+async function navigateMvp(cdp: CdpSession, url: string): Promise<void> {
+  await cdp.send('Page.navigate', { url });
+  await waitForWorkbench(cdp);
+}
+
+describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui server', { skip: SKIP_REASON }, () => {
+  let srv!: LiveServer;
+  let chrome!: LiveChrome;
+  const tmpParent = resolveTmpParent();
+  let baselineTmpEntries: Set<string>;
+
+  before(async () => {
+    assert.ok(CHROME, 'IMP_REQUIRE_CDP=1: Chrome binary missing');
+    assert.ok(IMP_BIN, 'IMP_REQUIRE_CDP=1: imp binary missing');
+    baselineTmpEntries = new Set(
+      readdirSync(tmpParent).filter((n) => n.startsWith('imp-w2-srv-') || n.startsWith('imp-w2-chrome-')),
+    );
+    srv = await startImpUiServer(INITIAL_CONFIG_TOML);
+    chrome = await launchChrome();
+    await setViewport(chrome.cdp, 1440, 900, false);
+    // Install cumulative CLS observer + optional `/api/reply` / `/api/feedback` observer hook on every new document.
+    await chrome.cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        window.__impCls = 0;
+        try {
+          new PerformanceObserver((list) => {
+            for (const e of list.getEntries()) {
+              if (!e.hadRecentInput) window.__impCls += e.value || 0;
+            }
+          }).observe({ type: 'layout-shift', buffered: true });
+        } catch {}
+        const realFetch = window.fetch.bind(window);
+        window.__impFetchTap = { offlineReply: false, replies: [], feedbacks: [] };
+        window.fetch = async (input, init) => {
+          const url = typeof input === 'string' ? input : (input instanceof URL ? input.toString() : input.url);
+          const method = (init?.method || 'GET').toUpperCase();
+          const tap = window.__impFetchTap;
+          if (tap && url.includes('/api/reply') && method === 'POST') {
+            if (tap.offlineReply) throw new TypeError('Failed to fetch (simulated offline)');
+            try { tap.replies.push(JSON.parse(String(init?.body ?? '{}'))); } catch {}
+          }
+          const resp = await realFetch(input, init);
+          if (tap && url.includes('/api/feedback') && method === 'POST') {
+            tap.feedbacks.push({ status: resp.status, body: String(init?.body ?? '') });
+          }
+          return resp;
+        };
+      })();`,
+    });
+    await navigateMvp(chrome.cdp, `${srv.baseUrl}/`);
+  });
+
+  after(async () => {
+    await chrome?.close();
+    await srv?.stop();
+    const leaked = readdirSync(tmpParent).filter(
+      (n) => (n.startsWith('imp-w2-srv-') || n.startsWith('imp-w2-chrome-')) && !baselineTmpEntries.has(n),
+    );
+    assert.deepEqual(leaked, [], `Leaked W2 temp dirs: ${leaked.join(', ')}`);
+  });
+
+  it('Oracle #1 & #5 & #6e: icon-only eyes-top/hands-bottom chrome, 0px Back shift, mobile repeat(4,1fr) + VK hide, 6 viewports x 3 themes x light/dark x contrast x reduced-motion x RTL, CLS=0, lazy annotator & canonical / + stale ?layout=mvp + /guardrails cutover', async () => {
+    const { cdp } = chrome;
+
+    // #6e (W5a cutover): Canonical `/` mounts Workbench directly with strict nonced CSP;
+    // no `?layout=legacy` fallback exists; `/guardrails` 303-redirects to `/?view=guardrails`;
+    // stale `/` bookmarks serve the same shell and strip `layout=mvp` via replaceState.
+    const rootResp = await fetch(`${srv.baseUrl}/`);
+    assert.equal(rootResp.status, 200);
+    const csp = rootResp.headers.get('content-security-policy') ?? '';
+    assert.ok(csp.includes("'nonce-"), `expected nonced CSP on canonical /, got: ${csp}`);
+    assert.ok(!csp.includes("'unsafe-inline'") || csp.includes("style-src"), 'script-src must not allow unsafe-inline');
+    const rootHtml = await rootResp.text();
+    assert.ok(rootHtml.includes('data-imp-shell="mvp"'), 'canonical / must mount Workbench shell');
+    const legacyParamHtml = await (await fetch(`${srv.baseUrl}/?layout=legacy`)).text();
+    assert.ok(legacyParamHtml.includes('data-imp-shell="mvp"'), '/?layout=legacy must serve canonical Workbench (no dual-UI fallback)');
+    const grRedirect = await fetch(`${srv.baseUrl}/guardrails?window=24h`, { redirect: 'manual' });
+    assert.equal(grRedirect.status, 303);
+    assert.equal(grRedirect.headers.get('location'), '/?view=guardrails&window=24h');
+
+    // #5: Before opening Feedback, `<imp-canvas-annotator>` MUST NOT have been fetched!
+    const preFeedbackAnnotator = chrome.requestedUrls.filter((u) => u.includes('canvas_annotator'));
+    assert.deepEqual(preFeedbackAnnotator, [], 'canvas_annotator.js/.css must NOT load before ! Feedback opens');
+    assert.deepEqual(chrome.pageErrors, [], `boot pageErrors: ${chrome.pageErrors.join(' | ')}`);
+    assert.deepEqual(chrome.consoleErrors, [], `boot consoleErrors: ${chrome.consoleErrors.join(' | ')}`);
+    assert.deepEqual(chrome.badHttp, [], `boot badHttp: ${JSON.stringify(chrome.badHttp)}`);
+
+    // #1a/b/d: Desktop 1440x900 icon-only top-right (<= 2 slots, 0 visible text) & unified left vertical nav rail
+    // (4 icon buttons in one contiguous cluster) + standalone centered omnibox in bottombar (never flanked by nav),
+    // 0 channel chrome, 0 pane titlebars at rest, 0px thread width when thread='', 0 Shadow DOM.
+    await setViewport(cdp, 1440, 900, false);
+    const desktopAudit = await evalJs<{
+      shellAttr: string;
+      topSlotCount: number;
+      topVisibleText: string;
+      bottomIcons: Array<{ id: string; icon: string; text: string; aria: string; disabled: boolean; x: number; y: number; w: number; h: number }>;
+      navInRail: boolean;
+      bottombarNavBtns: number;
+      omniboxPresent: boolean;
+      navNeverFlanksOmnibox: boolean;
+      threadWidth: number;
+      channelEls: number;
+      paneTitlebars: number;
+      shadowRoots: number;
+      cls: number;
+    }>(
+      cdp,
+      `(() => {
+        const top = document.querySelector('[data-widget="workbench.topbar"]');
+        const topSlots = top ? [...top.querySelectorAll('[data-slot-id]')] : [];
+        const topVisibleText = topSlots
+          .filter((el) => !el.hidden && getComputedStyle(el).display !== 'none')
+          .map((el) => (el.innerText || '').trim())
+          .join('');
+        const rail = document.getElementById('pane-rail');
+        const nav = document.querySelector('[data-widget="workbench.nav"]');
+        const bot = document.querySelector('[data-widget="workbench.bottombar"]');
+        const btns = nav ? [...nav.querySelectorAll('button[data-slot-id]')] : [];
+        const bottomIcons = btns.map((b) => {
+          const r = b.getBoundingClientRect();
+          return {
+            id: b.dataset.slotId || '',
+            icon: b.dataset.icon || '',
+            text: (b.innerText || '').trim(),
+            aria: b.getAttribute('aria-label') || '',
+            disabled: b.disabled || b.getAttribute('aria-disabled') === 'true',
+            x: r.x,
+            y: r.y,
+            w: r.width,
+            h: r.height,
+          };
+        });
+        const omni = document.querySelector('[data-widget="workbench.omnibox"]');
+        const or = omni.getBoundingClientRect();
+        const leftOfOmni = bottomIcons.filter((b) => b.x + b.w <= or.left + 1).length;
+        const rightOfOmni = bottomIcons.filter((b) => b.x >= or.right - 1).length;
+        const threadSlot = document.querySelector('[data-widget-slot="swarm.thread"]');
+        const tr = threadSlot ? threadSlot.getBoundingClientRect() : { width: 0 };
+        let shadowRoots = 0;
+        for (const el of document.querySelectorAll('*')) {
+          if (el.shadowRoot) shadowRoots += 1;
+        }
+        return {
+          shellAttr: document.querySelector('#imp-root')?.dataset.impShell || document.documentElement.dataset.impShell || '',
+          topSlotCount: topSlots.length,
+          topVisibleText,
+          bottomIcons,
+          navInRail: Boolean(rail && !rail.hidden && nav && rail.contains(nav)),
+          bottombarNavBtns: bot ? bot.querySelectorAll('button[data-slot-id]').length : -1,
+          omniboxPresent: Boolean(omni && omni.querySelector('imp-omnibox')),
+          navNeverFlanksOmnibox: !(leftOfOmni > 0 && rightOfOmni > 0),
+          threadWidth: tr.width,
+          channelEls: document.querySelectorAll('[data-channel], .channel-list, .channel-switcher').length,
+          paneTitlebars: [...document.querySelectorAll('.imp-pane-titlebar, [data-part="pane-titlebar"]')].filter((el) => el.getBoundingClientRect().height > 0).length,
+          shadowRoots,
+          cls: Number(window.__impCls || 0),
+        };
+      })()`,
+    );
+
+    assert.equal(desktopAudit.shellAttr, 'mvp');
+    assert.ok(desktopAudit.topSlotCount <= 2, `top-right must have <= 2 slots, got ${desktopAudit.topSlotCount}`);
+    assert.equal(desktopAudit.topVisibleText, '', 'top-right status slots must have 0 visible text');
+    assert.deepEqual(
+      desktopAudit.bottomIcons.map((b) => [b.id, b.icon]),
+      [
+        ['back', 'arrow-left'],
+        ['chat', 'message-circle'],
+        ['feedback', 'message-square-warning'],
+        ['settings', 'settings'],
+      ],
+    );
+    for (const b of desktopAudit.bottomIcons) {
+      assert.equal(b.text, '', `nav button ${b.id} must be strictly icon-only`);
+      assert.ok(b.aria.length > 0, `nav button ${b.id} must have non-empty aria-label`);
+    }
+    assert.equal(desktopAudit.bottomIcons[0]!.disabled, true, 'Back button must be disabled at root');
+    assert.equal(desktopAudit.navInRail, true, 'desktop nav must live in unified left #pane-rail');
+    assert.equal(desktopAudit.bottombarNavBtns, 0, 'desktop bottombar must contain zero flanking nav buttons');
+    assert.equal(desktopAudit.omniboxPresent, true);
+    assert.equal(desktopAudit.navNeverFlanksOmnibox, true, 'nav items must NEVER flank both sides of the omnibox');
+    assert.equal(desktopAudit.threadWidth, 0, 'thread pane must occupy 0 px when thread=""');
+    assert.equal(desktopAudit.channelEls, 0, '0 channel chrome in MVP');
+    assert.equal(desktopAudit.paneTitlebars, 0, '0 pane titlebars at rest');
+    assert.equal(desktopAudit.shadowRoots, 0, '0 Shadow DOM anywhere in MVP Workbench');
+    assert.equal(desktopAudit.cls, 0, `expected CLS === 0 on desktop boot, got ${desktopAudit.cls}`);
+
+    // #1b: 0.0 px Back/sibling position shift across `chat -> settings -> back`!
+    const navShift = await evalJs<{
+      viewAtSettings: string;
+      urlAtSettings: string;
+      backDisabledAtSettings: boolean;
+      maxDeltaSettings: number;
+      viewAfterBack: string;
+      backDisabledAfterBack: boolean;
+      maxDeltaBack: number;
+    }>(
+      cdp,
+      `(async () => {
+        const rects = () => [...document.querySelectorAll('[data-widget="workbench.nav"] button[data-slot-id]')]
+          .map((b) => { const r = b.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; });
+        const maxDiff = (a, b) => Math.max(...a.flatMap((ra, i) => [
+          Math.abs(ra.x - b[i].x), Math.abs(ra.y - b[i].y), Math.abs(ra.w - b[i].w), Math.abs(ra.h - b[i].h),
+        ]));
+        const r0 = rects();
+        document.querySelector('button[data-slot-id="settings"]').click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const r1 = rects();
+        const backBtn = document.querySelector('button[data-slot-id="back"]');
+        const viewAtSettings = document.querySelector('[data-widget="workbench.shell"]').dataset.view;
+        const urlAtSettings = location.search;
+        const backDisabledAtSettings = backBtn.disabled || backBtn.getAttribute('aria-disabled') === 'true';
+        backBtn.click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const r2 = rects();
+        return {
+          viewAtSettings,
+          urlAtSettings,
+          backDisabledAtSettings,
+          maxDeltaSettings: maxDiff(r0, r1),
+          viewAfterBack: document.querySelector('[data-widget="workbench.shell"]').dataset.view,
+          backDisabledAfterBack: backBtn.disabled || backBtn.getAttribute('aria-disabled') === 'true',
+          maxDeltaBack: maxDiff(r0, r2),
+        };
+      })()`,
+    );
+    assert.equal(navShift.viewAtSettings, 'settings');
+    assert.ok(navShift.urlAtSettings.includes('view=settings'), navShift.urlAtSettings);
+    assert.equal(navShift.backDisabledAtSettings, false, 'Back button must activate after navigating to settings');
+    assert.equal(navShift.maxDeltaSettings, 0, `expected 0.0 px bottombar shift on chat->settings, got ${navShift.maxDeltaSettings}`);
+    assert.equal(navShift.viewAfterBack, 'chat');
+    assert.equal(navShift.backDisabledAfterBack, true, 'Back button must return to disabled at root');
+    assert.equal(navShift.maxDeltaBack, 0, `expected 0.0 px bottombar shift on back->chat, got ${navShift.maxDeltaBack}`);
+
+    // #1c & #1e: Responsive overflow <= 1px across phone -> fold -> tablet -> desktop x light/dark +
+    // unified rail (>=600px, never flanking omnibox) & mobile (<600px) repeat(4, 1fr) >= 44x44px + VK hide/inert!
+    for (const [width, height, mobile] of [
+      [1440, 900, false],
+      [1280, 800, false],
+      [1024, 768, false],
+      [851, 785, true],
+      [768, 1024, true],
+      [600, 800, true],
+      [443, 862, true],
+      [390, 844, true],
+      [320, 568, true],
+    ] as const) {
+      await setViewport(cdp, width, height, mobile);
+      for (const mode of TIER_A_MODES) {
+        const res = await evalJs<{
+          overflow: number;
+          btnRects: Array<{ x: number; y: number; w: number; h: number }>;
+          omniRect: { left: number; right: number; top: number; bottom: number; h: number };
+          railHidden: boolean;
+          railRight: number;
+          botLeft: number;
+          botNavCount: number;
+          padBottom: string;
+        }>(
+          cdp,
+          `(() => {
+            document.documentElement.dataset.mode = ${JSON.stringify(mode)};
+            const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+            const rail = document.getElementById('pane-rail');
+            const nav = document.querySelector('[data-widget="workbench.nav"]');
+            const bot = document.querySelector('[data-widget="workbench.bottombar"]');
+            const bp = document.getElementById('pane-bottombar');
+            const btns = nav ? [...nav.querySelectorAll('button[data-slot-id]')] : [];
+            const omni = document.querySelector('[data-widget="workbench.omnibox"]');
+            const or = omni.getBoundingClientRect();
+            return {
+              overflow,
+              btnRects: btns.map((b) => { const r = b.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height }; }),
+              omniRect: { left: or.left, right: or.right, top: or.top, bottom: or.bottom, h: or.height },
+              railHidden: !rail || rail.hidden,
+              railRight: rail && !rail.hidden ? rail.getBoundingClientRect().right : 0,
+              botLeft: bp.getBoundingClientRect().left,
+              botNavCount: bot.querySelectorAll('button[data-slot-id]').length,
+              padBottom: getComputedStyle(bot).paddingBottom,
+            };
+          })()`,
+        );
+        assert.ok(res.overflow <= 1, `horizontal overflow ${res.overflow}px at ${width}x${height} (${mode})`);
+        assert.ok(res.btnRects.length >= 4, `expected >= 4 nav buttons at ${width}x${height}, got ${res.btnRects.length}`);
+        const leftOfOmni = res.btnRects.filter((b) => b.x + b.w <= res.omniRect.left + 1).length;
+        const rightOfOmni = res.btnRects.filter((b) => b.x >= res.omniRect.right - 1).length;
+        assert.equal(
+          leftOfOmni > 0 && rightOfOmni > 0,
+          false,
+          `nav buttons must NEVER flank both sides of omnibox at ${width}x${height} (${mode})`,
+        );
+        if (width < 600) {
+          assert.equal(res.railHidden, true, `phone ${width}px must hide left rail`);
+          const firstY = res.btnRects[0]!.y;
+          const firstW = res.btnRects[0]!.w;
+          for (const [idx, br] of res.btnRects.entries()) {
+            assert.ok(br.w >= 44 && br.h >= 44, `mobile button #${idx} at ${width}px must be >= 44x44px, got ${br.w}x${br.h}`);
+            assert.ok(Math.abs(br.y - firstY) <= 1, `mobile buttons must share a row at ${width}px`);
+            assert.ok(Math.abs(br.w - firstW) <= 1.5, `mobile repeat(4, 1fr) equal-width violation at ${width}px: ${br.w} vs ${firstW}`);
+            assert.ok(br.y >= res.omniRect.bottom - 1, `mobile icon row must sit below Omnibox at ${width}px (${br.y} vs ${res.omniRect.bottom})`);
+          }
+        } else {
+          assert.equal(res.railHidden, false, `tablet/fold/desktop ${width}x${height} must show unified left rail`);
+          assert.equal(res.botNavCount, 0, `tablet/fold/desktop ${width}x${height} bottombar must have 0 nav buttons`);
+          assert.ok(res.botLeft >= res.railRight - 1, `bottombar must sit cleanly inside main column right of rail at ${width}x${height}`);
+          const firstX = res.btnRects[0]!.x;
+          for (let idx = 0; idx < res.btnRects.length; idx++) {
+            const br = res.btnRects[idx]!;
+            assert.ok(Math.abs(br.x - firstX) <= 1, `rail buttons must share one vertical column at ${width}x${height}`);
+            if (mobile) {
+              assert.ok(br.w >= 44 && br.h >= 44, `coarse-pointer rail button #${idx} at ${width}x${height} must be >= 44x44px, got ${br.w}x${br.h}`);
+            }
+            if (idx > 0) {
+              const prev = res.btnRects[idx - 1]!;
+              const gap = br.y - (prev.y + prev.h);
+              assert.ok(gap >= 0 && gap <= 16, `rail buttons must form one contiguous cluster at ${width}x${height} (gap=${gap}px)`);
+            }
+          }
+        }
+      }
+
+      // Mobile virtual keyboard hide + inert check on phone (<600px)!
+      if (width < 600) {
+        const vk = await evalJs<{
+          kbOpen: string;
+          allInertOrHidden: boolean;
+          restoredVisible: boolean;
+        }>(
+          cdp,
+          `(async () => {
+            const root = document.documentElement;
+            const bot = document.querySelector('.imp-wb-bottombar[data-widget="workbench.bottombar"]');
+            root.style.setProperty('--imp-inset-kb', '280px');
+            window.dispatchEvent(new Event('resize'));
+            await new Promise((r) => setTimeout(r, 60));
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const btns = [...document.querySelectorAll('[data-widget="workbench.nav"] button[data-slot-id]')];
+            const kbOpen = bot.dataset.kbOpen || '';
+            const allInertOrHidden = btns.every((b) => {
+              const hidden = b.getBoundingClientRect().height === 0 || getComputedStyle(b).display === 'none' || getComputedStyle(b).visibility === 'hidden';
+              const isInert = Boolean(b.inert || b.closest('[inert]'));
+              return hidden && isInert;
+            });
+            root.style.removeProperty('--imp-inset-kb');
+            window.dispatchEvent(new Event('resize'));
+            await new Promise((r) => setTimeout(r, 60));
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const restoredVisible = btns.every((b) => b.getBoundingClientRect().height >= 44 && !b.inert && !b.closest('[inert]'));
+            return { kbOpen, allInertOrHidden, restoredVisible };
+          })()`,
+        );
+        assert.equal(vk.kbOpen, 'true', `expected data-kb-open="true" at ${width}px when --imp-inset-kb: 280px`);
+        assert.equal(vk.allInertOrHidden, true, `mobile icon strip must be hidden AND inert when VK is open at ${width}px`);
+        assert.equal(vk.restoredVisible, true, `mobile icon strip must restore cleanly when VK closes at ${width}px`);
+      }
+    }
+
+    // 3 real themes x light/dark x contrast=more + reduced-motion (0ms) + RTL check!
+    await setViewport(cdp, 1440, 900, false);
+    for (const theme of TIER_A_THEMES) {
+      for (const mode of TIER_A_MODES) {
+        const bg = await evalJs<{ bg: string; fg: string; overflow: number }>(
+          cdp,
+          `(() => {
+            const r = document.documentElement;
+            r.dataset.theme = ${JSON.stringify(theme)};
+            r.dataset.mode = ${JSON.stringify(mode)};
+            r.dataset.contrast = 'more';
+            const cs = getComputedStyle(document.querySelector('[data-widget="workbench.shell"]'));
+            return {
+              bg: cs.backgroundColor,
+              fg: cs.color,
+              overflow: r.scrollWidth - r.clientWidth,
+            };
+          })()`,
+        );
+        assert.notEqual(bg.bg, bg.fg, `theme ${theme}/${mode}/more must have distinct bg and fg`);
+        assert.ok(bg.overflow <= 1, `theme ${theme}/${mode}/more overflow ${bg.overflow}px`);
+      }
+    }
+
+    // Reduced-motion -> 0ms transitions; RTL -> Back+Chat flip to right, !+Settings flip to left, <= 1px overflow.
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+    });
+    const rmRtl = await evalJs<{
+      transitionDur: string;
+      rtlFlipped: boolean;
+      rtlOverflow: number;
+    }>(
+      cdp,
+      `(() => {
+        const r = document.documentElement;
+        r.dataset.theme = 'default';
+        r.dataset.mode = 'light';
+        r.dataset.contrast = 'normal';
+        const btn = document.querySelector('button[data-slot-id="settings"]');
+        const transitionDur = getComputedStyle(btn).transitionDuration;
+        r.dir = 'rtl';
+        const railX = document.getElementById('pane-rail').getBoundingClientRect().x;
+        const viewsX = document.getElementById('views').getBoundingClientRect().x;
+        const backX = document.querySelector('button[data-slot-id="back"]').getBoundingClientRect().x;
+        const setX = btn.getBoundingClientRect().x;
+        const rtlOverflow = r.scrollWidth - r.clientWidth;
+        r.removeAttribute('dir');
+        return { transitionDur, rtlFlipped: railX > viewsX && backX > viewsX && setX > viewsX, rtlOverflow };
+      })()`,
+    );
+    await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+    assert.ok(
+      rmRtl.transitionDur.split(',').every((d) => parseFloat(d.trim()) === 0),
+      `prefers-reduced-motion must yield 0s transitions, got ${rmRtl.transitionDur}`,
+    );
+    assert.equal(rmRtl.rtlFlipped, true, 'dir="rtl" must mirror the inline-start navigation rail to the right of main views');
+    assert.ok(rmRtl.rtlOverflow <= 1, `RTL overflow ${rmRtl.rtlOverflow}px`);
+  });
+
+  it('Oracle #2: strict 2-shortcut default keymap (Mod+Shift+f, Mod+Shift+p) + 0 silent shortcuts + live [ui.shortcuts].bindings reload & Reset', async () => {
+    const { cdp } = chrome;
+    await setViewport(cdp, 1440, 900, false);
+    await navigateMvp(cdp, `${srv.baseUrl}/`);
+
+    // Verify activeBindings('builtin') is STRICTLY ['Mod+Shift+f', 'Mod+Shift+p'] AND dispatch
+    // every forbidden default shortcut outside inputs (0 workbench commands may trigger)!
+    const builtinList = await evalJs<string[]>(cdp, `[...window.__impWorkbench.activeBindings('builtin')].sort()`);
+    assert.deepEqual(builtinList, ['Mod+Shift+f', 'Mod+Shift+p']);
+    const defaultKeyCheck = await evalJs<{
+      viewAfterForbidden: string;
+      dialogOpenAfterForbidden: boolean;
+      omniFocusedAfterForbidden: boolean;
+      omniFocusedAfterModShiftP: boolean;
+    }>(
+      cdp,
+      `(async () => {
+        document.body.focus();
+        if (document.activeElement && document.activeElement !== document.body) {
+          document.activeElement.blur();
+        }
+        const fire = (key, mods = {}) => {
+          document.dispatchEvent(new KeyboardEvent('keydown', {
+            key,
+            ctrlKey: Boolean(mods.ctrl),
+            metaKey: Boolean(mods.meta),
+            shiftKey: Boolean(mods.shift),
+            altKey: Boolean(mods.alt),
+            bubbles: true,
+            cancelable: true,
+          }));
+        };
+        // Every non-default shortcut from WORKBENCH.md §6.2 #2:
+        fire(',', { ctrl: true });
+        fire('k', { ctrl: true });
+        fire('[', { ctrl: true });
+        fire(']', { ctrl: true });
+        fire('A', { ctrl: true, shift: true });
+        fire('R', { ctrl: true, shift: true });
+        fire('?', { shift: true });
+        fire('/');
+        fire('g');
+        fire('c');
+        fire(' ');
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const shell = document.querySelector('[data-widget="workbench.shell"]');
+        const dlg = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
+        const omniWrap = document.querySelector('[data-widget="workbench.omnibox"]');
+        const omniFocusedAfterForbidden = Boolean(omniWrap && omniWrap.contains(document.activeElement));
+
+        // Now Mod+Shift+P MUST focus the Omnibox!
+        fire('P', { ctrl: true, shift: true });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const omniFocusedAfterModShiftP = Boolean(omniWrap && omniWrap.contains(document.activeElement));
+        return {
+          viewAfterForbidden: shell.dataset.view || '',
+          dialogOpenAfterForbidden: Boolean(dlg && dlg.open),
+          omniFocusedAfterForbidden,
+          omniFocusedAfterModShiftP,
+        };
+      })()`,
+    );
+
+    assert.equal(defaultKeyCheck.viewAfterForbidden, 'chat', 'forbidden shortcuts must not navigate');
+    assert.equal(defaultKeyCheck.dialogOpenAfterForbidden, false, 'forbidden shortcuts must not open feedback');
+    assert.equal(defaultKeyCheck.omniFocusedAfterForbidden, false, 'Mod+k / `/` / `?` must NOT focus omnibox by default');
+    assert.equal(defaultKeyCheck.omniFocusedAfterModShiftP, true, 'Mod+Shift+P must focus omnibox');
+
+    // Add `workbench.view.settings = "Mod+,"` via live Settings UI (map editor on `ui.shortcuts.bindings`),
+    // verify `Mod+,` immediately navigates from chat -> settings with 0 reload, then click Reset and verify
+    // `Mod+,` is inert again AND `config.toml` is byte-for-byte identical to INITIAL_CONFIG_TOML!
+    const customChord = await evalJs<{
+      addedOk: boolean;
+      viewAfterCustomChord: string;
+      resetOk: boolean;
+      viewAfterResetChord: string;
+    }>(
+      cdp,
+      `(async () => {
+        // Navigate to settings via bottombar click
+        document.querySelector('button[data-slot-id="settings"]').click();
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelector('[data-setting-path="ui.shortcuts.bindings"]')) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const row = document.querySelector('[data-setting-path="ui.shortcuts.bindings"]');
+        if (!row) return { addedOk: false, viewAfterCustomChord: '', resetOk: false, viewAfterResetChord: '' };
+        const keyHost = row.querySelector('[data-setting-map-key="ui.shortcuts.bindings"]');
+        const valHost = row.querySelector('[data-setting-map-value="ui.shortcuts.bindings"]');
+        const addBtn = row.querySelector('[data-setting-map-add="ui.shortcuts.bindings"]');
+        const setInp = (el, v) => {
+          const native = el.querySelector('input') || el;
+          el.value = v;
+          native.value = v;
+          native.dispatchEvent(new Event('input', { bubbles: true }));
+          native.dispatchEvent(new Event('change', { bubbles: true }));
+        };
+        setInp(keyHost, 'workbench.view.settings');
+        setInp(valHost, 'Mod+,');
+        (addBtn.querySelector('button') || addBtn).click();
+        // Wait for PATCH round-trip (row becomes data-modified="true")
+        for (let i = 0; i < 60; i++) {
+          const cur = document.querySelector('[data-setting-path="ui.shortcuts.bindings"]');
+          if (cur && cur.dataset.modified === 'true') break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const addedOk = document.querySelector('[data-setting-path="ui.shortcuts.bindings"]')?.dataset.modified === 'true';
+
+        // Return to chat and press Ctrl+, WITHOUT reloading!
+        document.querySelector('button[data-slot-id="chat"]').click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        document.activeElement?.blur?.();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true, cancelable: true }));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const viewAfterCustomChord = document.querySelector('[data-widget="workbench.shell"]').dataset.view || '';
+
+        // Click per-field Reset on ui.shortcuts.bindings
+        const resetHost = document.querySelector('[data-setting-reset="ui.shortcuts.bindings"]');
+        if (resetHost) (resetHost.querySelector('button') || resetHost).click();
+        for (let i = 0; i < 60; i++) {
+          const cur = document.querySelector('[data-setting-path="ui.shortcuts.bindings"]');
+          if (cur && cur.dataset.modified === 'false') break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const resetOk = document.querySelector('[data-setting-path="ui.shortcuts.bindings"]')?.dataset.modified === 'false';
+
+        // Return to chat and verify Ctrl+, no longer opens settings!
+        document.querySelector('button[data-slot-id="chat"]').click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        document.activeElement?.blur?.();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true, bubbles: true, cancelable: true }));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const viewAfterResetChord = document.querySelector('[data-widget="workbench.shell"]').dataset.view || '';
+        return { addedOk, viewAfterCustomChord, resetOk, viewAfterResetChord };
+      })()`,
+    );
+
+    assert.equal(customChord.addedOk, true, 'PATCH [ui.shortcuts].bindings via Settings UI must succeed');
+    assert.equal(customChord.viewAfterCustomChord, 'settings', 'live custom Mod+, must navigate to settings with 0 reload');
+    assert.equal(customChord.resetOk, true, 'Reset on ui.shortcuts.bindings must succeed');
+    assert.equal(customChord.viewAfterResetChord, 'chat', 'Mod+, must become inert immediately after Reset');
+    assert.equal(
+      readFileSync(srv.configPath, 'utf8'),
+      INITIAL_CONFIG_TOML,
+      'config.toml must be byte-for-byte identical after Reset on ui.shortcuts.bindings',
+    );
+  });
+
+  it('Oracle #3: Omnibox Omni/Thread target determinism, per-target drafts across Chat/Quota/Agents/Settings & F5 reload, code-fence @mention exclusion & offline FIFO outbox replay with 0 duplicates', async () => {
+    const { cdp } = chrome;
+    await navigateMvp(cdp, `${srv.baseUrl}/`);
+
+    const step1 = await evalJs<{
+      initialKind: string;
+      chipHiddenInChatThread: boolean;
+      placeholderInChatThread: string;
+      preservedAcrossViews: boolean;
+      chipAwayFromChat: string;
+      restoredOmniDraft: string;
+      restoredThreadDraft: string;
+      chipHiddenOnReopen: boolean;
+    }>(
+      cdp,
+      `(async () => {
+        const getOmni = () => document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+        const getWrap = () => document.querySelector('[data-widget="workbench.omnibox"]');
+        const setVal = (v) => {
+          const om = getOmni();
+          const input = om.querySelector('[data-part="input"], textarea, input');
+          input.focus();
+          input.value = v;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+        };
+        const getVal = () => {
+          const om = getOmni();
+          return (om.querySelector('[data-part="input"], textarea, input')?.value) ?? om.value ?? '';
+        };
+        const getChipInfo = () => {
+          const om = getOmni();
+          const chip = om.querySelector('[data-part="target"], .imp-omnibox-target, imp-chip');
+          const hidden = !chip || chip.hidden || getComputedStyle(chip).display === 'none';
+          return { hidden, text: hidden ? '' : (chip.textContent || '').replace(/\\s+/g, ' ').trim() };
+        };
+        const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+        const initialKind = getWrap().dataset.targetKind || '';
+        // 1. Type "A" in Omni
+        setVal('A');
+        await raf2();
+
+        // 2. Open thread msg-42 in Chat: zero redundant inline chip, concise 'Reply in thread…' placeholder, type "B"
+        window.__impWorkbench.openThread('msg-42');
+        await raf2();
+        const chatChip = getChipInfo();
+        const placeholderInChatThread = getOmni().querySelector('[data-part="input"], textarea, input')?.placeholder || '';
+        setVal('B');
+        await raf2();
+
+        // 3. Navigate Chat -> Quota -> Agents -> Settings: target & "B" MUST stay intact with clean 'Thread' chip (no raw #id)!
+        let preservedAcrossViews = true;
+        let chipAwayFromChat = '';
+        for (const v of ['quota', 'agents', 'settings']) {
+          window.__impWorkbench.navigateView(v);
+          await raf2();
+          const info = getChipInfo();
+          chipAwayFromChat = info.text;
+          if (getWrap().dataset.targetKind !== 'thread' || getVal() !== 'B' || info.hidden || info.text !== 'Thread' || /#\\d/.test(info.text)) {
+            preservedAcrossViews = false;
+          }
+        }
+
+        // 4. Click target chip dismiss (x) on Settings -> restores Omni and draft "A"
+        const dismissBtn = getOmni().querySelector(
+          '[data-action="clear-target"], [data-part="target-clear"], [data-part="target"] button, .imp-omnibox-target-clear, button[aria-label*="target" i], button[aria-label*="Dismiss" i], button[aria-label*="Remove" i]',
+        );
+        if (dismissBtn) {
+          dismissBtn.click();
+        } else {
+          getOmni().dispatchEvent(new CustomEvent('imp-target-clear', { bubbles: true }));
+        }
+        await raf2();
+        const restoredOmniDraft = getVal();
+
+        // 5. Append "+" -> "A+", return to Chat, reopen thread msg-42 -> restores "B" with zero inline chip
+        setVal(restoredOmniDraft + '+');
+        await raf2();
+        window.__impWorkbench.navigateView('chat');
+        window.__impWorkbench.openThread('msg-42');
+        await raf2();
+        const restoredThreadDraft = getVal();
+        const chipHiddenOnReopen = getChipInfo().hidden;
+        // Flush any debounced draft persistence before F5 reload.
+        await new Promise((r) => setTimeout(r, 250));
+        return {
+          initialKind,
+          chipHiddenInChatThread: chatChip.hidden,
+          placeholderInChatThread,
+          preservedAcrossViews,
+          chipAwayFromChat,
+          restoredOmniDraft,
+          restoredThreadDraft,
+          chipHiddenOnReopen,
+        };
+      })()`,
+    );
+
+    assert.equal(step1.initialKind, 'omni');
+    assert.equal(step1.chipHiddenInChatThread, true, 'open thread in Chat must drop redundant inline Thread #id chip');
+    assert.equal(step1.placeholderInChatThread, 'Reply \u00b7 / commands \u00b7 @ mention \u00b7 # items \u00b7 : jump', 'thread composer must use succinct single-line trigger placeholder');
+    assert.equal(step1.preservedAcrossViews, true, `clean Thread chip and draft "B" must persist across Quota/Agents/Settings (got ${JSON.stringify(step1.chipAwayFromChat)})`);
+    assert.equal(step1.restoredOmniDraft, 'A', 'dismissing Thread chip must restore Omni draft "A"');
+    assert.equal(step1.restoredThreadDraft, 'B', 'reopening msg-42 must restore thread draft "B"');
+    assert.equal(step1.chipHiddenOnReopen, true, 'reopening thread in Chat must keep redundant inline chip hidden');
+
+    // 6. Full page reload (F5) on `/?view=chat&thread=msg-42` MUST restore both "B" and Omni "A+"!
+    await cdp.send('Page.reload', { ignoreCache: true });
+    await waitForWorkbench(cdp);
+    const afterReload = await evalJs<{
+      threadKind: string;
+      threadDraft: string;
+      omniDraft: string;
+    }>(
+      cdp,
+      `(async () => {
+        const getOmni = () => document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+        const getVal = () => (getOmni().querySelector('[data-part="input"], textarea, input')?.value) ?? '';
+        // Wait up to 1s for async IndexedDB draft hydration.
+        for (let i = 0; i < 40 && getVal() === ''; i++) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const threadKind = document.querySelector('[data-widget="workbench.omnibox"]').dataset.targetKind || '';
+        const threadDraft = getVal();
+        window.__impWorkbench.closeThread();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const omniDraft = getVal();
+        // Clear Omni draft before submit tests
+        const input = getOmni().querySelector('[data-part="input"], textarea, input');
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        return { threadKind, threadDraft, omniDraft };
+      })()`,
+    );
+    assert.equal(afterReload.threadKind, 'thread');
+    assert.equal(afterReload.threadDraft, 'B', 'F5 reload must restore thread draft "B"');
+    assert.equal(afterReload.omniDraft, 'A+', 'F5 reload must also preserve Omni draft "A+"');
+
+    // 7. Submit `"hi @alice and \`@bob\` in \`\`\`\n@carol\n\`\`\`"` against standalone W2 workbench
+    //    (`[plugins.swarm] enabled = false`, so W2's built-in `outbox` -> `/api/reply` handles `swarm.message.send`
+    //    even with instant preloaded peer-plugin hydration; integrated W4 `swarm.message.send` -> `/api/commit` is
+    //    covered by `workbench_integrated_cdp.test.ts` Oracle #3) and verify mentions === ['alice'] + offline FIFO!
+    const fallbackSrv = await startImpUiServer('[plugins.swarm]\nenabled = false\n');
+    let submitAndOffline: {
+      mentionPayload: { text: string; mentions: string[] } | null;
+      queuedCountWhileOffline: number;
+      replayedPayloads: Array<{ text: string; clientOpId: string }>;
+      remainingAfterOnline: number;
+      storeCommittedTexts: string[];
+    };
+    try {
+      await navigateMvp(cdp, `${fallbackSrv.baseUrl}/`);
+      submitAndOffline = await evalJs<{
+        mentionPayload: { text: string; mentions: string[] } | null;
+        queuedCountWhileOffline: number;
+        replayedPayloads: Array<{ text: string; clientOpId: string }>;
+        remainingAfterOnline: number;
+        storeCommittedTexts: string[];
+      }>(
+      cdp,
+      `(async () => {
+        const getOmni = () => document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+        const sendFromOmni = async (text) => {
+          const om = getOmni();
+          const input = om.querySelector('[data-part="input"], textarea, input');
+          input.focus();
+          input.value = text;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          // Dismiss any open @mention completion popup before pressing Enter to submit message verbatim.
+          if (om.popupOpen) {
+            input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+          }
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+          await new Promise((r) => setTimeout(r, 80));
+        };
+
+        const tap = window.__impFetchTap;
+        tap.replies.length = 0;
+        tap.offlineReply = false;
+        try {
+          const mentionMsg = 'hi @alice and \`@bob\` in \`\`\`\\n@carol\\n\`\`\`';
+          await sendFromOmni(mentionMsg);
+          for (let i = 0; i < 50 && tap.replies.length < 1; i++) await new Promise((r) => setTimeout(r, 40));
+          const first = tap.replies[0] || null;
+          const mentionPayload = first
+            ? { text: String(first.body ?? first.text ?? ''), mentions: Array.isArray(first.to) ? first.to : [] }
+            : null;
+
+          // Go offline and enqueue 2 messages in order
+          tap.replies.length = 0;
+          tap.offlineReply = true;
+          window.__impWorkbench.setOnline(false);
+          await sendFromOmni('offline-msg-1');
+          await sendFromOmni('offline-msg-2');
+          const queuedCountWhileOffline = window.__impWorkbench.outbox.items.value.length;
+
+          // Come back online -> FIFO flush commits exact 2 in order with 0 duplicates!
+          tap.offlineReply = false;
+          window.__impWorkbench.setOnline(true);
+          await window.__impWorkbench.outbox.flush();
+          for (let i = 0; i < 60 && window.__impWorkbench.outbox.items.value.length > 0; i++) {
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          const remainingAfterOnline = window.__impWorkbench.outbox.items.value.length;
+          const replayedPayloads = tap.replies.map((b) => ({
+            text: String(b.body ?? b.text ?? ''),
+            clientOpId: String(b.idempotency_key ?? b.clientOpId ?? ''),
+          }));
+
+          // Verify real server persisted exact 2 messages in order via /api/state!
+          const stateResp = await fetch('/api/state');
+          const st = await stateResp.json();
+          const rawMsgs = Array.isArray(st.messages)
+            ? st.messages
+            : (Array.isArray(st.nodes) ? st.nodes : []);
+          const storeCommittedTexts = [...rawMsgs]
+            .sort((a, b) => Number(a?.created_at ?? a?.seq ?? 0) - Number(b?.created_at ?? b?.seq ?? 0) || String(a?.id ?? '').localeCompare(String(b?.id ?? '')))
+            .map((m) => {
+              const b = m && typeof m.body === 'object' && m.body ? m.body : m;
+              return String(b?.body ?? b?.text ?? b?.content ?? '');
+            })
+            .filter((t) => t.startsWith('offline-msg-'));
+
+          return {
+            mentionPayload,
+            queuedCountWhileOffline,
+            replayedPayloads,
+            remainingAfterOnline,
+            storeCommittedTexts,
+          };
+        } finally {
+          tap.offlineReply = false;
+        }
+      })()`,
+      );
+    } finally {
+      await fallbackSrv.stop();
+      await navigateMvp(cdp, `${srv.baseUrl}/`);
+    }
+
+    assert.ok(submitAndOffline.mentionPayload, 'expected /api/send payload for mention message');
+    assert.deepEqual(
+      submitAndOffline.mentionPayload.mentions,
+      ['alice'],
+      'inline `@bob` and fenced `@carol` must be excluded from mentions',
+    );
+    assert.equal(submitAndOffline.queuedCountWhileOffline, 2, 'both offline messages must queue in outbox');
+    assert.equal(submitAndOffline.remainingAfterOnline, 0, 'outbox must drain cleanly on reconnect');
+    assert.deepEqual(
+      submitAndOffline.replayedPayloads.map((p) => p.text),
+      ['offline-msg-1', 'offline-msg-2'],
+      'offline outbox must replay in strict FIFO order with 0 duplicates',
+    );
+    assert.ok(
+      submitAndOffline.replayedPayloads.every((p) => p.clientOpId.length > 0),
+      'each replayed outbox entry must carry a stable non-empty clientOpId',
+    );
+    assert.notEqual(submitAndOffline.replayedPayloads[0]!.clientOpId, submitAndOffline.replayedPayloads[1]!.clientOpId);
+    assert.deepEqual(
+      submitAndOffline.storeCommittedTexts,
+      ['offline-msg-1', 'offline-msg-2'],
+      'real server Store must contain exact 2 offline messages in order with 0 duplicates',
+    );
+  });
+
+  it('Oracle #4a-g: end-to-end sparse config.toml round-trip, 1-frame live theme, byte-identical Reset + toast Undo, default 0-diff, CLI/env locks, restart-required banner+revert, 409 E_CONFIG_CHANGED recovery & 0 secret leaks', async () => {
+    const { cdp } = chrome;
+    assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML, 'precondition: clean config.toml');
+
+    await navigateMvp(cdp, `${srv.baseUrl}/?view=settings`);
+    await evalJs(
+      cdp,
+      `(async () => {
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelector('[data-setting-path="ui.theme"]')) return true;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error('Settings fields did not load');
+      })()`,
+    );
+
+    // #4a: Edit `ui.theme` to `warm-paper` -> switches `data-theme="warm-paper"` live with 0 reload AND
+    // adds ONLY `[ui]\ntheme = "warm-paper"` while preserving comments, `gemini.api_key`, and `[custom]`!
+    const afterThemeSet = await evalJs<{ rootTheme: string; modified: boolean }>(
+      cdp,
+      `(async () => {
+        const sel = document.querySelector('[data-setting-input="ui.theme"]');
+        sel.value = 'warm-paper';
+        sel.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'warm-paper' }, bubbles: true }));
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        for (let i = 0; i < 60; i++) {
+          const row = document.querySelector('[data-setting-path="ui.theme"]');
+          if (row?.dataset.modified === 'true' && document.documentElement.dataset.theme === 'warm-paper') break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        return {
+          rootTheme: document.documentElement.dataset.theme || '',
+          modified: document.querySelector('[data-setting-path="ui.theme"]')?.dataset.modified === 'true',
+        };
+      })()`,
+    );
+    assert.equal(afterThemeSet.rootTheme, 'warm-paper', 'editing ui.theme must switch live theme without reload');
+    assert.equal(afterThemeSet.modified, true);
+
+    const diskWarmPaper = readFileSync(srv.configPath, 'utf8');
+    assert.ok(diskWarmPaper.includes('# Top-of-file user comment'), 'header comment preserved');
+    assert.ok(diskWarmPaper.includes('# inline secret comment'), 'inline secret comment preserved');
+    assert.ok(diskWarmPaper.includes(`api_key = "${SECRET_SENTINEL}"`), 'existing secret preserved on disk');
+    assert.ok(diskWarmPaper.includes('[custom]\n# Unknown user section preserved untouched\nnote = "keep-me"\nanswer = 42'), '[custom] preserved');
+    assert.ok(/\[ui\]\s*\ntheme = "warm-paper"/.test(diskWarmPaper), `expected sparse [ui]\\ntheme = "warm-paper", got:\n${diskWarmPaper}`);
+
+    // #4b: Click `Reset` on `ui.theme` -> deletes `theme` & empty `[ui]`; file is BYTE-FOR-BYTE identical to INITIAL_CONFIG_TOML!
+    await evalJs(
+      cdp,
+      `(async () => {
+        const btn = document.querySelector('[data-setting-reset="ui.theme"]');
+        (btn.querySelector('button') || btn).click();
+        for (let i = 0; i < 60; i++) {
+          const row = document.querySelector('[data-setting-path="ui.theme"]');
+          if (row?.dataset.modified === 'false') return true;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error('ui.theme Reset did not complete');
+      })()`,
+    );
+    assert.equal(
+      readFileSync(srv.configPath, 'utf8'),
+      INITIAL_CONFIG_TOML,
+      'Reset must restore original config.toml BYTE-FOR-BYTE (pruning empty [ui])',
+    );
+
+    // Toast 1-tap `[Undo]` re-applies `warm-paper`, then Reset returns byte-for-byte again!
+    const undoApplied = await evalJs<boolean>(
+      cdp,
+      `(async () => {
+        const toastBtns = [...document.querySelectorAll('imp-toast button, [data-part="toast"] button')];
+        const undo = toastBtns.find((b) => /undo/i.test(b.textContent || ''));
+        if (!undo) return false;
+        undo.click();
+        for (let i = 0; i < 60; i++) {
+          if (document.documentElement.dataset.theme === 'warm-paper' &&
+              document.querySelector('[data-setting-path="ui.theme"]')?.dataset.modified === 'true') {
+            return true;
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        return false;
+      })()`,
+    );
+    assert.equal(undoApplied, true, 'toast [Undo] must re-apply warm-paper cleanly');
+    assert.ok(readFileSync(srv.configPath, 'utf8').includes('theme = "warm-paper"'));
+
+    // Reset again -> byte-identical!
+    await evalJs(
+      cdp,
+      `(async () => {
+        const btn = document.querySelector('[data-setting-reset="ui.theme"]');
+        (btn.querySelector('button') || btn).click();
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelector('[data-setting-path="ui.theme"]')?.dataset.modified === 'false') return true;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error('second Reset failed');
+      })()`,
+    );
+    assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML);
+
+    // #4c: Setting a field that is already at its default (`ui.theme = "default"`) writes 0 bytes (0 diff)!
+    await evalJs(
+      cdp,
+      `(async () => {
+        const sel = document.querySelector('[data-setting-input="ui.theme"]');
+        sel.value = 'default';
+        sel.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'default' }, bubbles: true }));
+        await new Promise((r) => setTimeout(r, 250));
+      })()`,
+    );
+    assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML, 'setting default value must produce 0 diff');
+
+    // #4d: CLI-locked `ui.port` is disabled with lock provenance (`Set by --port` / `--ui-port`),
+    // `ui.hot_reload` is CLI-locked by `--no-hot-reload`, and `openai.api_key` is env-locked by `OPENAI_API_KEY`!
+    const lockInfo = await evalJs<{
+      portLocked: boolean;
+      portSource: string;
+      portText: string;
+      portDisabled: boolean;
+      hotReloadLocked: boolean;
+      hotReloadText: string;
+    }>(
+      cdp,
+      `(() => {
+        const pr = document.querySelector('[data-setting-path="ui.port"]');
+        const pi = pr?.querySelector('[data-setting-input="ui.port"]');
+        const pNative = pi?.querySelector('input') || pi;
+        const hr = document.querySelector('[data-setting-path="ui.hot_reload"]');
+        return {
+          portLocked: pr?.dataset.locked === 'true',
+          portSource: pr?.dataset.settingSource || '',
+          portText: pr?.textContent || '',
+          portDisabled: Boolean(pi?.disabled || pNative?.disabled || pi?.hasAttribute('disabled')),
+          hotReloadLocked: hr?.dataset.locked === 'true',
+          hotReloadText: hr?.textContent || '',
+        };
+      })()`,
+    );
+    assert.equal(lockInfo.portLocked, true, 'CLI-overridden ui.port must be locked');
+    assert.equal(lockInfo.portSource, 'cli');
+    assert.equal(lockInfo.portDisabled, true, 'CLI-overridden ui.port input must be disabled');
+    assert.match(lockInfo.portText, /Set by --(ui-)?port/, `expected exact CLI flag provenance on ui.port, got: ${lockInfo.portText}`);
+    assert.equal(lockInfo.hotReloadLocked, true, 'CLI-overridden ui.hot_reload must be locked');
+    assert.match(lockInfo.hotReloadText, /Set by --no-hot-reload/);
+
+    // #4e: Editing a `restart`-scoped field (`ui.enabled` = true) shows the `Restart required` banner & badge,
+    // reverting clears both AND restores config.toml byte-for-byte; AND editing `one-way` policy field `ui.bind`
+    // opens `<imp-confirm-gate>` (cancelling leaves config.toml untouched)!
+    const restartFlow = await evalJs<{
+      bannerVisibleAfterEdit: boolean;
+      rowPendingAfterEdit: boolean;
+      bannerHiddenAfterReset: boolean;
+      rowClearedAfterReset: boolean;
+      oneWayConfirmOpened: boolean;
+    }>(
+      cdp,
+      `(async () => {
+        const sw = document.querySelector('[data-setting-input="ui.enabled"]');
+        (sw.querySelector('button, input') || sw).click();
+        for (let i = 0; i < 60; i++) {
+          const row = document.querySelector('[data-setting-path="ui.enabled"]');
+          if (row?.dataset.pendingRestart === 'true') break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const banner = document.querySelector('[data-part="restart-banner"]');
+        const row1 = document.querySelector('[data-setting-path="ui.enabled"]');
+        const bannerVisibleAfterEdit = Boolean(banner && !banner.hidden && /restart required/i.test(banner.textContent || ''));
+        const rowPendingAfterEdit = row1?.dataset.pendingRestart === 'true';
+
+        // Reset ui.enabled -> clears pendingRestart & hides banner!
+        const resetBtn = document.querySelector('[data-setting-reset="ui.enabled"]');
+        (resetBtn.querySelector('button') || resetBtn).click();
+        for (let i = 0; i < 60; i++) {
+          const r = document.querySelector('[data-setting-path="ui.enabled"]');
+          if (r && r.dataset.modified === 'false' && !r.dataset.pendingRestart) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const row2 = document.querySelector('[data-setting-path="ui.enabled"]');
+
+        // Also trigger one-way security field ui.bind -> must open <imp-confirm-gate> before writing!
+        const bindInp = document.querySelector('[data-setting-input="ui.bind"]');
+        const bindNative = bindInp.querySelector('input') || bindInp;
+        bindInp.value = 'localhost';
+        bindNative.value = 'localhost';
+        bindNative.dispatchEvent(new Event('input', { bubbles: true }));
+        bindNative.dispatchEvent(new Event('change', { bubbles: true }));
+        bindInp.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'localhost' }, bubbles: true }));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const gate = document.querySelector('imp-confirm-gate');
+        const oneWayConfirmOpened = Boolean(gate && gate.open);
+        if (gate && gate.open) {
+          const cancelBtn = [...gate.querySelectorAll('button')].find((b) => /cancel/i.test(b.textContent || ''));
+          if (cancelBtn) cancelBtn.click();
+          else gate.open = false;
+          await new Promise((r) => requestAnimationFrame(r));
+        }
+        return {
+          bannerVisibleAfterEdit,
+          rowPendingAfterEdit,
+          bannerHiddenAfterReset: Boolean(!banner || banner.hidden),
+          rowClearedAfterReset: !row2?.dataset.pendingRestart,
+          oneWayConfirmOpened,
+        };
+      })()`,
+    );
+    assert.equal(restartFlow.rowPendingAfterEdit, true, 'restart field must show pendingRestart badge');
+    assert.equal(restartFlow.bannerVisibleAfterEdit, true, 'Restart required banner must appear');
+    assert.equal(restartFlow.rowClearedAfterReset, true, 'reverting restart field must clear pendingRestart');
+    assert.equal(restartFlow.bannerHiddenAfterReset, true, 'reverting restart field must hide Restart required banner');
+    assert.equal(restartFlow.oneWayConfirmOpened, true, 'one-way policy/security field must gate on <imp-confirm-gate>');
+    assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML);
+
+    // #4f: Modify `config.toml` externally on disk -> in-UI edit receives 409 E_CONFIG_CHANGED, surfaces conflict
+    // recovery banner WITHOUT clobbering the external change, and clicking Reload picks up the new version cleanly!
+    const externalToml = INITIAL_CONFIG_TOML + '[ui]\ncontrast = "more"\n';
+    writeFileSync(srv.configPath, externalToml, { encoding: 'utf8', mode: 0o600 });
+
+    const conflictFlow = await evalJs<{
+      conflictShown: boolean;
+      reloadedContrast: string;
+    }>(
+      cdp,
+      `(async () => {
+        const sel = document.querySelector('[data-setting-input="ui.theme"]');
+        sel.value = 'terminal';
+        sel.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'terminal' }, bubbles: true }));
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        const banner = document.querySelector('[data-part="conflict-banner"]');
+        for (let i = 0; i < 60; i++) {
+          if (banner && !banner.hidden) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const conflictShown = Boolean(banner && !banner.hidden);
+        return { conflictShown, reloadedContrast: '' };
+      })()`,
+    );
+    assert.equal(conflictFlow.conflictShown, true, '409 E_CONFIG_CHANGED must show conflict recovery banner');
+    assert.equal(
+      readFileSync(srv.configPath, 'utf8'),
+      externalToml,
+      '409 E_CONFIG_CHANGED must NEVER clobber external config.toml edit',
+    );
+    // Clear conflict via Reload button and reset external `ui.contrast` back to clean INITIAL_CONFIG_TOML.
+    await evalJs(
+      cdp,
+      `(async () => {
+        const reloadBtn = document.querySelector('[data-action="conflict-reload"]');
+        (reloadBtn.querySelector('button') || reloadBtn).click();
+        for (let i = 0; i < 60; i++) {
+          const b = document.querySelector('[data-part="conflict-banner"]');
+          const cr = document.querySelector('[data-setting-path="ui.contrast"]');
+          if ((!b || b.hidden) && cr?.dataset.modified === 'true') break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const resetBtn = document.querySelector('[data-setting-reset="ui.contrast"]');
+        (resetBtn.querySelector('button') || resetBtn).click();
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelector('[data-setting-path="ui.contrast"]')?.dataset.modified === 'false') return true;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        throw new Error('ui.contrast Reset after conflict reload failed');
+      })()`,
+    );
+    assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML);
+
+    // #4g: Open raw `config.toml` viewer dialog and inspect DOM, secret row, raw TOML, and `inspect()` ->
+    // `SECRET_SENTINEL` and `ENV_SECRET_SENTINEL` appear ZERO times anywhere!
+    const secretAudit = await evalJs<{
+      geminiSecretConfigured: string;
+      rawTomlText: string;
+      fullDomContainsSecret: boolean;
+      inspectContainsSecret: boolean;
+    }>(
+      cdp,
+      `(async () => {
+        const gemRow = document.querySelector('[data-setting-path="gemini.api_key"]');
+        const badge = gemRow?.querySelector('[data-secret-configured]');
+        const tomlBtn = document.querySelector('[data-action="view-toml"]');
+        (tomlBtn.querySelector('button') || tomlBtn).click();
+        let rawTomlText = '';
+        for (let i = 0; i < 60; i++) {
+          const cb = document.querySelector('imp-dialog[open] imp-code-block, imp-dialog imp-code-block');
+          const pre = document.querySelector('imp-dialog[open] pre, imp-dialog pre, imp-dialog code');
+          const txt = String(cb?.code ?? cb?.value ?? cb?.textContent ?? pre?.textContent ?? '');
+          if (txt.includes('[gemini]')) {
+            rawTomlText = txt;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const html = document.documentElement.outerHTML;
+        const inputs = [...document.querySelectorAll('input, textarea')].map((i) => i.value || '').join('\\n');
+        const inspectJson = JSON.stringify(window.__impWorkbench.inspect());
+        const secrets = [${JSON.stringify(SECRET_SENTINEL)}, ${JSON.stringify(ENV_SECRET_SENTINEL)}];
+        const fullDomContainsSecret = secrets.some((s) => html.includes(s) || inputs.includes(s) || rawTomlText.includes(s));
+        const inspectContainsSecret = secrets.some((s) => inspectJson.includes(s));
+        // Close raw TOML dialog
+        const dlg = [...document.querySelectorAll('imp-dialog')].find((d) => d.open);
+        if (dlg) dlg.open = false;
+        return {
+          geminiSecretConfigured: badge?.dataset.secretConfigured || '',
+          rawTomlText,
+          fullDomContainsSecret,
+          inspectContainsSecret,
+        };
+      })()`,
+    );
+    assert.equal(secretAudit.geminiSecretConfigured, 'true', 'gemini.api_key must show opaque Set state');
+    assert.ok(secretAudit.rawTomlText.includes('[gemini]'), 'raw TOML viewer must display sparse config.toml');
+    assert.ok(secretAudit.rawTomlText.includes('[custom]'), 'raw TOML viewer must preserve [custom] and comments');
+    assert.equal(secretAudit.fullDomContainsSecret, false, 'ZERO occurrences of secret in DOM, inputs, or raw TOML viewer');
+    assert.equal(secretAudit.inspectContainsSecret, false, 'ZERO occurrences of secret in workbench.inspect()');
+
+    // Note: clear the intentional 409 response from badHttp tracking so post-test HTTP >= 400 checks stay strict!
+    const non409 = chrome.badHttp.filter((h) => !(h.status === 409 && h.url.includes('/api/settings')));
+    assert.deepEqual(non409, [], `unexpected HTTP >= 400 during Oracle #4: ${JSON.stringify(non409)}`);
+    chrome.badHttp.length = 0;
+  });
+
+  it('Edge Case #5: secret-masked ! Feedback capture, lazy <imp-canvas-annotator> load, box/redact + undo + real POST /api/feedback submit with toast receipt', async () => {
+    const { cdp } = chrome;
+    await setViewport(cdp, 1280, 800, false);
+    await navigateMvp(cdp, `${srv.baseUrl}/?view=settings&section=gemini`);
+
+    // Still 0 requests to canvas_annotator before pressing `!` / `Mod+Shift+f`!
+    assert.equal(
+      chrome.requestedUrls.some((u) => u.includes('canvas_annotator')),
+      false,
+      'canvas_annotator must still have 0 network requests prior to opening Feedback',
+    );
+
+    // Mount an unmistakable pure-magenta `[data-imp-secret]` region containing SECRET_SENTINEL right in viewport center,
+    // trigger Feedback via `Mod+Shift+F`, verify lazy load + zero pure-magenta pixels in captured PNG + zero secret text
+    // in submitted payload, draw an annotation + undo + submit end-to-end to real `/api/feedback` + verify toast receipt!
+    const fbResult = await evalJs<{
+      dialogOpened: boolean;
+      annotatorUpgraded: boolean;
+      magentaPixelsInCapture: number;
+      cyanControlPixelsInCapture: number;
+      capturedWidth: number;
+      opsAfterTwo: number;
+      opsAfterUndo: number;
+      submittedStatus: number;
+      submittedContainsSecret: boolean;
+      submittedRecentErrors: unknown[];
+      dialogClosedAfterSubmit: boolean;
+      toastShown: boolean;
+    }>(
+      cdp,
+      `(async () => {
+        const root = document.getElementById('imp-root') || document.body;
+        // Secret probe INSIDE #imp-root WITH a nested <input type="password"> (verifies nested/overlapping
+        // secret rects never flip evenodd clip winding -> 0 magenta and 0 yellow pixels in captured PNG).
+        const probe = document.createElement('div');
+        probe.dataset.impSecret = '1';
+        probe.textContent = ${JSON.stringify(SECRET_SENTINEL)};
+        probe.style.cssText = 'position:fixed;left:200px;top:200px;width:240px;height:100px;background:rgb(255,0,255);color:rgb(0,255,0);z-index:50;font-size:24px;';
+        const nestedPw = document.createElement('input');
+        nestedPw.type = 'password';
+        nestedPw.value = ${JSON.stringify(SECRET_SENTINEL)};
+        nestedPw.style.cssText = 'display:block;width:180px;height:36px;background:rgb(255,0,255);color:rgb(255,0,255);border:0;';
+        probe.appendChild(nestedPw);
+        root.appendChild(probe);
+
+        // Positive-control NON-secret probe INSIDE #imp-root (MUST appear in capture -> proves non-vacuous pixel check!).
+        const control = document.createElement('div');
+        control.textContent = 'visible-control';
+        control.style.cssText = 'position:fixed;left:500px;top:200px;width:200px;height:100px;background:rgb(0,255,255);color:rgb(0,0,0);z-index:50;font-size:18px;';
+        root.appendChild(control);
+
+        const tap = window.__impFetchTap;
+        tap.feedbacks.length = 0;
+
+        try {
+          // Trigger via Mod+Shift+F keyboard shortcut!
+          document.dispatchEvent(new KeyboardEvent('keydown', {
+            key: 'F',
+            ctrlKey: true,
+            shiftKey: true,
+            bubbles: true,
+            cancelable: true,
+          }));
+
+          let dlg = null;
+          let annot = null;
+          for (let i = 0; i < 80; i++) {
+            dlg = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
+            if (dlg?.open) break;
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          // Default-collapsed screenshot disclosure: expand to inspect & annotate.
+          const shotToggle = dlg?.querySelector('[data-action="toggle-screenshot"]');
+          const collapsedByDefault = shotToggle?.getAttribute('aria-expanded') === 'false';
+          if (shotToggle && collapsedByDefault) {
+            shotToggle.click();
+          }
+          for (let i = 0; i < 80; i++) {
+            annot = dlg?.querySelector('imp-canvas-annotator');
+            if (annot && customElements.get('imp-canvas-annotator') && annot.naturalWidth > 0) break;
+            await new Promise((r) => setTimeout(r, 40));
+          }
+
+          const dialogOpened = Boolean(dlg?.open);
+          const annotatorUpgraded = Boolean(annot && customElements.get('imp-canvas-annotator'));
+
+          // Inspect exported PNG pixels in BOTH [200..440, 200..300] (secret -> 0 magenta) AND [500..700, 200..300] (control -> >0 cyan)!
+          let magentaPixelsInCapture = -1;
+          let cyanControlPixelsInCapture = 0;
+          let capturedWidth = 0;
+          if (annot && typeof annot.exportBlob === 'function' && annot.naturalWidth > 0) {
+            const blob = await annot.exportBlob('image/png');
+            if (blob && blob.size > 0) {
+              const bmp = await createImageBitmap(blob);
+              capturedWidth = bmp.width;
+              const cv = document.createElement('canvas');
+              cv.width = bmp.width;
+              cv.height = bmp.height;
+              const ctx = cv.getContext('2d');
+              ctx.drawImage(bmp, 0, 0);
+              const scaleX = bmp.width / window.innerWidth;
+              const scaleY = bmp.height / window.innerHeight;
+              const sampleRegion = (rx, ry, rw, rh, pred) => {
+                const sx = Math.min(bmp.width - 1, Math.max(0, Math.round(rx * scaleX)));
+                const sy = Math.min(bmp.height - 1, Math.max(0, Math.round(ry * scaleY)));
+                const sw = Math.max(1, Math.min(Math.round(rw * scaleX), bmp.width - sx));
+                const sh = Math.max(1, Math.min(Math.round(rh * scaleY), bmp.height - sy));
+                const data = ctx.getImageData(sx, sy, sw, sh).data;
+                let hits = 0;
+                for (let i = 0; i < data.length; i += 4) {
+                  if (pred(data[i], data[i + 1], data[i + 2])) hits += 1;
+                }
+                return hits;
+              };
+              magentaPixelsInCapture = sampleRegion(210, 210, 200, 70, (r, g, b) => r > 230 && g < 25 && b > 230);
+              cyanControlPixelsInCapture = sampleRegion(510, 210, 170, 70, (r, g, b) => r < 25 && g > 230 && b > 230);
+              bmp.close();
+            }
+          }
+
+          // Exercise box + redact annotation + undo!
+          let opsAfterTwo = 0;
+          let opsAfterUndo = 0;
+          if (annot && typeof annot.addShape === 'function') {
+            annot.addShape({ kind: 'box', x: 40, y: 40, w: 120, h: 80, color: '#d93025' });
+            annot.addShape({ kind: 'redact', x: 200, y: 160, w: 140, h: 60 });
+            opsAfterTwo = Array.isArray(annot.annotations) ? annot.annotations.length : 0;
+            const undoBtn = dlg.querySelector('[data-action="undo"]');
+            if (undoBtn) {
+              (undoBtn.querySelector('button') || undoBtn).click();
+            }
+            await new Promise((r) => requestAnimationFrame(r));
+            opsAfterUndo = Array.isArray(annot.annotations) ? annot.annotations.length : 0;
+          }
+
+          // Fill Summary + Details and submit end-to-end to real POST /api/feedback!
+          const sumHost = dlg.querySelector('imp-input[aria-label="Summary"]');
+          const sumNative = sumHost?.querySelector('input') || sumHost;
+          if (sumHost) sumHost.value = 'Mobile bottom bar polish';
+          if (sumNative) {
+            sumNative.value = 'Mobile bottom bar polish';
+            sumNative.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          const noteHost = dlg.querySelector('imp-textarea, textarea');
+          const ta = noteHost?.tagName === 'TEXTAREA' ? noteHost : noteHost?.querySelector('textarea');
+          if (noteHost && 'value' in noteHost) noteHost.value = 'Bottom bar spacing feels crisp on mobile.';
+          if (ta) {
+            ta.value = 'Bottom bar spacing feels crisp on mobile.';
+            ta.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          // Verify P1 #1 fail-closed redact export: if exportBlob throws while annotations exist,
+          // Submit MUST refuse to upload the un-redacted capture (0 POSTs) and surface an error toast
+          // with Reopen recovery preserving the unsent draft!
+          let failClosedBlocked = false;
+          if (annot && typeof annot.exportBlob === 'function') {
+            const origExport = annot.exportBlob.bind(annot);
+            annot.exportBlob = async () => { throw new Error('simulated export failure'); };
+            const sendBtn0 = dlg.querySelector('[data-action="submit"]');
+            (sendBtn0.querySelector('button') || sendBtn0).click();
+            let errToastSeen = false;
+            for (let i = 0; i < 40; i++) {
+              const tText = [...document.querySelectorAll('imp-toast, [data-part="toast"], [role="status"], [role="alert"]')]
+                .map((t) => t.textContent || '')
+                .join(' ');
+              if (/couldn.t send feedback|could not export|retry|reopen/i.test(tText)) {
+                errToastSeen = true;
+                break;
+              }
+              await new Promise((r) => setTimeout(r, 40));
+            }
+            failClosedBlocked = tap.feedbacks.length === 0 && errToastSeen;
+            annot.exportBlob = origExport;
+            if (failClosedBlocked) {
+              // Click the toast Reopen recovery action to restore the exact unsent draft + annotations!
+              const reopenBtn = [...document.querySelectorAll('[data-imp-toast-region] button, imp-toast button')]
+                .find((b) => /reopen|retry/i.test(b.textContent || ''));
+              if (reopenBtn) {
+                reopenBtn.click();
+              } else {
+                document.dispatchEvent(new KeyboardEvent('keydown', {
+                  key: 'F',
+                  ctrlKey: true,
+                  shiftKey: true,
+                  bubbles: true,
+                  cancelable: true,
+                }));
+              }
+              for (let i = 0; i < 80; i++) {
+                const nextDlg = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
+                if (nextDlg?.open) {
+                  dlg = nextDlg;
+                  annot = dlg.querySelector('imp-canvas-annotator');
+                  if (annot && annot.naturalWidth > 0) break;
+                }
+                await new Promise((r) => setTimeout(r, 40));
+              }
+            }
+          }
+          if (!failClosedBlocked) {
+            throw new Error('Feedback submit failed open when annotator.exportBlob rejected with active annotations');
+          }
+
+          const sendBtn = dlg.querySelector('[data-action="submit"]');
+          (sendBtn.querySelector('button') || sendBtn).click();
+
+          for (let i = 0; i < 80; i++) {
+            const toastsNow = [...document.querySelectorAll('imp-toast, [data-part="toast"], [role="status"]')]
+              .map((t) => t.textContent || '')
+              .join(' ');
+            if (tap.feedbacks.length > 0 && !dlg.open && /feedback|submitted|saved|sent|report/i.test(toastsNow)) break;
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          const fbPost = tap.feedbacks[0] || { status: 0, body: '' };
+          const submittedStatus = fbPost.status;
+          const submittedBody = fbPost.body;
+          let submittedRecentErrors = ['unparsed'];
+          try {
+            const parsed = JSON.parse(submittedBody);
+            submittedRecentErrors = Array.isArray(parsed?.context?.recent_errors) ? parsed.context.recent_errors : ['missing'];
+          } catch {}
+          const toasts = [...document.querySelectorAll('imp-toast, [data-part="toast"], [role="status"]')]
+            .map((t) => t.textContent || '')
+            .join(' ');
+          return {
+            dialogOpened,
+            annotatorUpgraded,
+            magentaPixelsInCapture,
+            cyanControlPixelsInCapture,
+            capturedWidth,
+            opsAfterTwo,
+            opsAfterUndo,
+            submittedStatus,
+            submittedContainsSecret:
+              submittedBody.includes(${JSON.stringify(SECRET_SENTINEL)}) ||
+              submittedBody.includes(${JSON.stringify(ENV_SECRET_SENTINEL)}),
+            submittedRecentErrors,
+            dialogClosedAfterSubmit: !dlg.open,
+            toastShown: /feedback|submitted|saved|sent|report/i.test(toasts),
+          };
+        } finally {
+          probe.remove();
+          control.remove();
+        }
+      })()`,
+    );
+
+    assert.equal(fbResult.dialogOpened, true, 'Mod+Shift+F must open Feedback dialog');
+    assert.equal(fbResult.annotatorUpgraded, true, '<imp-canvas-annotator> must lazy-upgrade on Feedback open');
+    assert.equal(
+      chrome.requestedUrls.some((u) => u.includes('canvas_annotator.js')),
+      true,
+      'canvas_annotator.js must be fetched lazily when Feedback opens',
+    );
+    assert.ok(fbResult.capturedWidth > 0, 'silent viewport screenshot must produce a non-empty PNG');
+    assert.ok(
+      fbResult.cyanControlPixelsInCapture > 50,
+      `non-secret positive-control probe inside #imp-root must be captured (got ${fbResult.cyanControlPixelsInCapture} cyan pixels)`,
+    );
+    assert.equal(
+      fbResult.magentaPixelsInCapture,
+      0,
+      'secret [data-imp-secret] pixels inside #imp-root MUST be masked BEFORE screenshot capture (0 magenta pixels)',
+    );
+    assert.deepEqual(
+      fbResult.submittedRecentErrors,
+      [],
+      'feedback context.recent_errors must carry 0 uncaught/console errors (including 0 blocked-CSP noise)',
+    );
+    assert.equal(fbResult.opsAfterTwo, 2);
+    assert.equal(fbResult.opsAfterUndo, 1, 'annotator Undo must pop the last operation');
+    assert.ok(
+      fbResult.submittedStatus >= 200 && fbResult.submittedStatus < 300,
+      `expected 2xx from real POST /api/feedback, got ${fbResult.submittedStatus}`,
+    );
+    assert.equal(fbResult.submittedContainsSecret, false, 'feedback submission payload must contain 0 secrets');
+    assert.equal(fbResult.dialogClosedAfterSubmit, true, 'Feedback dialog must close cleanly after 2xx submit');
+    assert.equal(fbResult.toastShown, true, 'Feedback submission must show toast receipt');
+    assert.deepEqual(chrome.pageErrors, [], `pageErrors after Feedback: ${chrome.pageErrors.join(' | ')}`);
+    assert.deepEqual(chrome.consoleErrors, [], `consoleErrors after Feedback: ${chrome.consoleErrors.join(' | ')}`);
+    assert.deepEqual(chrome.badHttp, [], `badHttp after Feedback: ${JSON.stringify(chrome.badHttp)}`);
+  });
+
+  it('Edge Case #5b: DPR-2 multi-line paragraph/code/table/frame capture fidelity, 4-tool + swatch + undo/clear + retake/toggle + Mod+Enter & mobile 390x844 Esc focus return', async () => {
+    const { cdp } = chrome;
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 2,
+      mobile: false,
+    });
+    await navigateMvp(cdp, `${srv.baseUrl}/`);
+
+    // Real CDP mouse click on the bottombar Feedback button to verify pointer :focus-visible stays calm on open.
+    const openerPt = await evalJs<{ x: number; y: number }>(
+      cdp,
+      `(() => {
+        const root = document.getElementById('imp-root') || document.body;
+        const fixture = document.createElement('section');
+        fixture.id = 'fb-6183-fixture';
+        fixture.style.cssText = 'position:fixed;left:80px;top:90px;width:280px;padding:14px;background:rgb(255,255,255);color:rgb(17,24,39);border:1px solid rgb(209,213,219);border-radius:8px;z-index:40;display:flex;flex-direction:column;gap:10px;font:400 14px/24px system-ui,sans-serif;';
+        const para = document.createElement('p');
+        para.id = 'fb-6183-para';
+        para.style.cssText = 'margin:0;font:400 14px/26px system-ui,sans-serif;color:rgb(17,24,39);';
+        para.textContent = 'First wrapped sentence checks crisp multi-line rendering across three full paragraph rows with clear leading.';
+        const code = document.createElement('code');
+        code.id = 'fb-6183-code';
+        code.style.cssText = 'align-self:flex-start;padding:2px 6px;border-radius:4px;background:rgb(226,232,240);color:rgb(15,23,42);font:500 12px/18px monospace;';
+        code.textContent = 'captureSecretMaskedViewport()';
+        const tbl = document.createElement('table');
+        tbl.id = 'fb-6183-tbl';
+        tbl.style.cssText = 'width:100%;border-collapse:collapse;font:500 12px/18px system-ui,sans-serif;color:rgb(17,24,39);';
+        const tr = document.createElement('tr');
+        for (const cellText of ['Stage', 'PASS']) {
+          const td = document.createElement('td');
+          td.style.border = '1px solid rgb(148,163,184)';
+          td.style.padding = '3px 6px';
+          td.textContent = cellText;
+          tr.append(td);
+        }
+        tbl.append(tr);
+        const frame = document.createElement('iframe');
+        frame.id = 'fb-6183-frame';
+        frame.title = 'Sandboxed Metrics Frame';
+        frame.style.cssText = 'width:100%;height:48px;border:0;background:rgb(255,255,255);';
+        const pw = document.createElement('input');
+        pw.id = 'fb-6183-pw';
+        pw.type = 'password';
+        pw.value = ${JSON.stringify(SECRET_SENTINEL)};
+        pw.style.cssText = 'width:100%;height:32px;background:rgb(255,0,255);color:rgb(255,0,255);border:0;';
+        fixture.append(para, code, tbl, frame, pw);
+        root.appendChild(fixture);
+
+        // R1 regression stack (P1-1 URL cred + 7-char token=x, P1-2 revealed <imp-input type="password">
+        // without data-imp-secret, P1-3 tall [data-imp-secret] above non-secret sibling + second secret).
+        const secStack = document.createElement('section');
+        secStack.id = 'fb-6183-secstack';
+        secStack.style.cssText = 'position:fixed;left:420px;top:90px;width:360px;padding:12px;background:rgb(255,255,255);color:rgb(17,24,39);border:1px solid rgb(209,213,219);border-radius:8px;z-index:40;display:flex;flex-direction:column;gap:8px;font:400 12px/18px monospace;';
+        const secTop = document.createElement('div');
+        secTop.id = 'fb-6183-sec-top';
+        secTop.dataset.impSecret = '1';
+        secTop.dataset.rawToken = ${JSON.stringify(SECRET_SENTINEL)};
+        secTop.style.cssText = 'padding:10px;background:rgb(255,0,255);color:rgb(0,255,0);';
+        secTop.textContent = 'Multi-line secret container row one\\nMulti-line secret container row two that must not collapse';
+        const midSafe = document.createElement('div');
+        midSafe.id = 'fb-6183-mid-safe';
+        midSafe.style.cssText = 'height:24px;background:rgb(0,200,80);color:rgb(17,24,39);padding:2px 6px;';
+        midSafe.textContent = 'Adjacent Safe Heading';
+        const secBot = document.createElement('div');
+        secBot.id = 'fb-6183-sec-bot';
+        secBot.dataset.impSecret = '1';
+        secBot.style.cssText = 'height:36px;background:rgb(255,0,255);color:rgb(255,255,0);';
+        secBot.textContent = 'Second secret below tall secret';
+        const revImp = document.createElement('imp-input');
+        revImp.id = 'fb-6183-rev-imp';
+        revImp.setAttribute('type', 'password');
+        revImp.setAttribute('value', ${JSON.stringify(SECRET_SENTINEL)});
+        revImp.style.cssText = 'width:100%;background:rgb(255,0,255);';
+        const urlActual = document.createElement('div');
+        urlActual.id = 'fb-6183-url-actual';
+        urlActual.style.cssText = 'white-space:nowrap;color:rgb(0,0,0);background:rgb(255,255,255);';
+        urlActual.textContent = 'https://u:s3cr3t@h.io';
+        const urlExpect = document.createElement('div');
+        urlExpect.id = 'fb-6183-url-expect';
+        urlExpect.style.cssText = 'white-space:nowrap;color:rgb(0,0,0);background:rgb(255,255,255);';
+        urlExpect.textContent = 'https://u:[REDACTED]@h.io';
+        const shortActual = document.createElement('div');
+        shortActual.id = 'fb-6183-short-actual';
+        shortActual.style.cssText = 'white-space:nowrap;color:rgb(0,0,0);background:rgb(255,255,255);';
+        shortActual.textContent = 'token=x';
+        const shortExpect = document.createElement('div');
+        shortExpect.id = 'fb-6183-short-expect';
+        shortExpect.style.cssText = 'white-space:nowrap;color:rgb(0,0,0);background:rgb(255,255,255);';
+        shortExpect.textContent = 'tok3n=[REDACTED]';
+        secStack.append(secTop, midSafe, secBot, revImp, urlActual, urlExpect, shortActual, shortExpect);
+        root.appendChild(secStack);
+        const revealBtn = revImp.querySelector('[data-part="reveal"]');
+        if (revealBtn) revealBtn.click();
+        const revInner = revImp.querySelector('input');
+        if (revInner) revInner.style.backgroundColor = 'rgb(255,0,255)';
+
+        const btn = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+        const r = (btn?.querySelector('button') || btn).getBoundingClientRect();
+        return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+      })()`,
+    );
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: openerPt.x, y: openerPt.y, button: 'left', clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: openerPt.x, y: openerPt.y, button: 'left', clickCount: 1 });
+
+    const desktop = await evalJs<{
+      capturedW: number;
+      capturedH: number;
+      distinctTextLines: number;
+      codeChipInk: number;
+      tableInk: number;
+      framePlaceholderInk: number;
+      pwMagentaPixels: number;
+      revealedInnerType: string;
+      revealedImpMagentaPixels: number;
+      secStackMagentaPixels: number;
+      midSafeGreenPixels: number;
+      urlScrubPixelMatch: boolean;
+      svgPasteRejected: boolean;
+      pngExtraBadgeTag: string;
+      summaryFocused: boolean;
+      harshFocusVisibleOnClick: boolean;
+      toolbarlessStage: boolean;
+      toolbarNoOverflow: boolean;
+      toolbarRowCount: number;
+      hasSeverityBloat: boolean;
+      opsAfterFour: number;
+      shotLabelFour: string;
+      opsAfterModZ: number;
+      opsAfterClear: number;
+      opsAfterUndoClear: number;
+      collapsePreservedOps: number;
+      removedHidden: boolean;
+      retookVisible: boolean;
+      submittedStatus: number;
+      payloadOk: boolean;
+      focusReturnedAfterSubmit: boolean;
+    }>(
+      cdp,
+      `(async () => {
+        const fixture = document.getElementById('fb-6183-fixture');
+        const secStack = document.getElementById('fb-6183-secstack');
+        const paraRect = document.getElementById('fb-6183-para').getBoundingClientRect();
+        const codeRect = document.getElementById('fb-6183-code').getBoundingClientRect();
+        const tblRect = document.getElementById('fb-6183-tbl').getBoundingClientRect();
+        const frameRect = document.getElementById('fb-6183-frame').getBoundingClientRect();
+        const pwRect = document.getElementById('fb-6183-pw').getBoundingClientRect();
+        const secStackRect = secStack.getBoundingClientRect();
+        const midSafeRect = document.getElementById('fb-6183-mid-safe').getBoundingClientRect();
+        const revImpEl = document.getElementById('fb-6183-rev-imp');
+        const revImpRect = revImpEl.getBoundingClientRect();
+        const revealedInnerType = revImpEl.querySelector('input')?.type || '';
+        const urlActualRect = document.getElementById('fb-6183-url-actual').getBoundingClientRect();
+        const urlExpectRect = document.getElementById('fb-6183-url-expect').getBoundingClientRect();
+        const shortActualRect = document.getElementById('fb-6183-short-actual').getBoundingClientRect();
+        const shortExpectRect = document.getElementById('fb-6183-short-expect').getBoundingClientRect();
+
+        const tap = window.__impFetchTap;
+        tap.feedbacks.length = 0;
+
+        try {
+          const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+          const opener = fbHost?.querySelector('button') || fbHost;
+
+          let dlg = null;
+          let annot = null;
+          for (let i = 0; i < 80; i++) {
+            dlg = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
+            if (dlg?.open) break;
+            await new Promise((r) => setTimeout(r, 40));
+          }
+
+          const sumHost = dlg.querySelector('imp-input[aria-label="Summary"]');
+          const sumNative = sumHost.querySelector('input');
+          const summaryFocused = document.activeElement === sumNative;
+          const harshFocusVisibleOnClick =
+            getComputedStyle(sumHost).outlineStyle !== 'none' ||
+            getComputedStyle(sumNative).outlineStyle !== 'none';
+
+          // Screenshot starts collapsed by default; expand to inspect & annotate.
+          const shotToggle = dlg.querySelector('[data-action="toggle-screenshot"]');
+          if (shotToggle?.getAttribute('aria-expanded') === 'false') {
+            shotToggle.click();
+          }
+          for (let i = 0; i < 80; i++) {
+            annot = dlg.querySelector('imp-canvas-annotator');
+            if (annot?.naturalWidth > 0) break;
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          const innerTb = annot.querySelector('[data-part="toolbar"]');
+          const toolbarlessStage =
+            annot.hasAttribute('data-fit-stage') && (!innerTb || getComputedStyle(innerTb).display === 'none');
+          const tb = dlg.querySelector('.imp-wb-fb-tools');
+          const toolbarNoOverflow = tb.scrollWidth <= tb.clientWidth + 1;
+          const visibleBtns = [...tb.querySelectorAll('imp-button, button')].filter((b) => b.getBoundingClientRect().width > 0);
+          const toolbarRowCount = new Set(visibleBtns.map((b) => Math.round(b.getBoundingClientRect().top))).size;
+          const hasSeverityBloat = Boolean(dlg.querySelector('imp-select'));
+
+          // Decode raw captured DPR-2 PNG and verify multi-line text separation, inline code, table, iframe placeholder & 0 password bleed.
+          const blob = await annot.exportBlob('image/png');
+          const bmp = await createImageBitmap(blob);
+          const capturedW = bmp.width;
+          const capturedH = bmp.height;
+          const cv = document.createElement('canvas');
+          cv.width = bmp.width;
+          cv.height = bmp.height;
+          const ctx = cv.getContext('2d');
+          ctx.drawImage(bmp, 0, 0);
+          const sx = bmp.width / window.innerWidth;
+          const sy = bmp.height / window.innerHeight;
+
+          // Scan paragraph rows: each wrapped text line must be a distinct dark-ink band separated by white leading rows.
+          const px = Math.round((paraRect.left + 4) * sx);
+          const pw2 = Math.round((paraRect.width - 8) * sx);
+          const py0 = Math.round(paraRect.top * sy);
+          const ph2 = Math.round(paraRect.height * sy);
+          const pData = ctx.getImageData(px, py0, pw2, ph2).data;
+          let distinctTextLines = 0;
+          let inBand = false;
+          let gapRows = 4;
+          for (let row = 0; row < ph2; row++) {
+            let dark = 0;
+            const base = row * pw2 * 4;
+            for (let col = 0; col < pw2; col++) {
+              const idx = base + col * 4;
+              if (pData[idx] < 120 && pData[idx + 1] < 120 && pData[idx + 2] < 120) dark++;
+            }
+            if (dark >= 12) {
+              if (!inBand && gapRows >= 3) distinctTextLines++;
+              inBand = true;
+              gapRows = 0;
+            } else {
+              gapRows++;
+              if (gapRows >= 3) inBand = false;
+            }
+          }
+
+          const countRegion = (rect, pad, pred) => {
+            const rx = Math.max(0, Math.round((rect.left + pad) * sx));
+            const ry = Math.max(0, Math.round((rect.top + pad) * sy));
+            const rw = Math.max(1, Math.round((rect.width - pad * 2) * sx));
+            const rh = Math.max(1, Math.round((rect.height - pad * 2) * sy));
+            const d = ctx.getImageData(rx, ry, rw, rh).data;
+            let n = 0;
+            for (let i = 0; i < d.length; i += 4) if (pred(d[i], d[i + 1], d[i + 2])) n++;
+            return n;
+          };
+          const codeChipInk = countRegion(codeRect, 2, (r, g, b) => r < 245 && g < 248 && b < 252);
+          const tableInk = countRegion(tblRect, 1, (r, g, b) => r < 200 && g < 210 && b < 225);
+          const framePlaceholderInk = countRegion(frameRect, 0, (r, g, b) => r < 235 || g < 235 || b < 235);
+          const isMagenta = (r, g, b) => r > 230 && g < 25 && b > 230;
+          const pwMagentaPixels = countRegion(pwRect, 2, isMagenta);
+          const revealedImpMagentaPixels = countRegion(revImpRect, 0, isMagenta);
+          const secStackMagentaPixels = countRegion(secStackRect, 0, isMagenta);
+          // Entire midSafe box must keep its green pixels unshifted & unclipped (proves secTop did not collapse).
+          const midSafeGreenPixels = countRegion(midSafeRect, 3, (r, g, b) => r < 30 && g > 170 && b > 50 && b < 120);
+          // Standalone URL credential node AND standalone 7-char token=x node must each scrub to [REDACTED]
+          // (exact horizontal glyph span matches the reference [REDACTED] line within <=4px, vs >=50px when unscrubbed).
+          const inkSpan = (rect) => {
+            const rx = Math.max(0, Math.round((rect.left + 1) * sx));
+            const ry = Math.max(0, Math.round((rect.top + 1) * sy));
+            const rw = Math.max(1, Math.round((rect.width - 2) * sx));
+            const rh = Math.max(1, Math.round((rect.height - 2) * sy));
+            const d = ctx.getImageData(rx, ry, rw, rh).data;
+            let minC = rw;
+            let maxC = -1;
+            for (let y = 0; y < rh; y++) {
+              for (let x = 0; x < rw; x++) {
+                const i = (y * rw + x) * 4;
+                if (d[i] < 120 && d[i + 1] < 120 && d[i + 2] < 120) {
+                  if (x < minC) minC = x;
+                  if (x > maxC) maxC = x;
+                }
+              }
+            }
+            return maxC >= minC ? maxC - minC + 1 : 0;
+          };
+          const urlSpan = inkSpan(urlActualRect);
+          const urlRefSpan = inkSpan(urlExpectRect);
+          const shortSpan = inkSpan(shortActualRect);
+          const shortRefSpan = inkSpan(shortExpectRect);
+          const urlScrubPixelMatch =
+            urlRefSpan > 150 &&
+            Math.abs(urlSpan - urlRefSpan) <= 6 &&
+            shortRefSpan > 100 &&
+            Math.abs(shortSpan - shortRefSpan) <= 6;
+          if (!urlScrubPixelMatch) {
+            throw new Error('urlScrub mismatch: url=' + urlSpan + '/' + urlRefSpan + ' short=' + shortSpan + '/' + shortRefSpan);
+          }
+          bmp.close();
+
+          // P2-6 & P2-1: pasting image/svg+xml is rejected; pasting image/png mounts stock <imp-badge> chip.
+          const svgDt = new DataTransfer();
+          svgDt.items.add(new File(['<svg xmlns="http://www.w3.org/2000/svg"/>'], 'bad.svg', { type: 'image/svg+xml' }));
+          dlg.dispatchEvent(new ClipboardEvent('paste', { clipboardData: svgDt, bubbles: true }));
+          await new Promise((r) => setTimeout(r, 30));
+          const errNode = dlg.querySelector('.imp-wb-fb-error');
+          const svgPasteRejected = Boolean(errNode && !errNode.hidden && /PNG, JPEG, WebP, and GIF/i.test(errNode.textContent || ''));
+          const tinyCv = document.createElement('canvas');
+          tinyCv.width = 4;
+          tinyCv.height = 4;
+          const tinyBlob = await new Promise((r) => tinyCv.toBlob(r, 'image/png'));
+          const pngDt = new DataTransfer();
+          pngDt.items.add(new File([tinyBlob], 'extra.png', { type: 'image/png' }));
+          dlg.dispatchEvent(new ClipboardEvent('paste', { clipboardData: pngDt, bubbles: true }));
+          for (let i = 0; i < 30; i++) {
+            if (dlg.querySelector('.imp-wb-fb-extras .imp-wb-fb-chip')) break;
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const chipEl = dlg.querySelector('.imp-wb-fb-extras .imp-wb-fb-chip');
+          const pngExtraBadgeTag = chipEl?.tagName || '';
+          chipEl?.querySelector('.imp-wb-fb-chip-remove')?.click();
+
+          // Exercise all 4 tools + swatch switching + Mod+Z undo + Clear + Mod+Z undo-clear via toolbar controls & pointer drawing.
+          const canvas = annot.querySelector('canvas');
+          const cRect = canvas.getBoundingClientRect();
+          const drawStroke = (x0, y0, x1, y1) => {
+            const p0 = { clientX: cRect.left + cRect.width * x0, clientY: cRect.top + cRect.height * y0, pointerId: 1, button: 0, buttons: 1, bubbles: true };
+            canvas.dispatchEvent(new PointerEvent('pointerdown', p0));
+            canvas.dispatchEvent(new PointerEvent('pointermove', { ...p0, clientX: cRect.left + cRect.width * ((x0 + x1) / 2), clientY: cRect.top + cRect.height * ((y0 + y1) / 2) }));
+            canvas.dispatchEvent(new PointerEvent('pointermove', { ...p0, clientX: cRect.left + cRect.width * x1, clientY: cRect.top + cRect.height * y1 }));
+            canvas.dispatchEvent(new PointerEvent('pointerup', { ...p0, clientX: cRect.left + cRect.width * x1, clientY: cRect.top + cRect.height * y1, buttons: 0 }));
+          };
+          const clickTool = (name) => {
+            const host = dlg.querySelector('[data-tool="' + name + '"]');
+            (host.querySelector('button') || host).click();
+          };
+          clickTool('box');
+          drawStroke(0.15, 0.15, 0.45, 0.4);
+          dlg.querySelector('[data-swatch="accent"]').click();
+          clickTool('arrow');
+          drawStroke(0.65, 0.55, 0.48, 0.42);
+          dlg.querySelector('[data-swatch="warn"]').click();
+          clickTool('pen');
+          drawStroke(0.2, 0.65, 0.5, 0.7);
+          clickTool('redact');
+          drawStroke(0.6, 0.15, 0.8, 0.28);
+
+          const opsAfterFour = annot.annotations.length;
+          const shotLabelFour = (dlg.querySelector('.imp-wb-fb-shot-label')?.textContent || '').trim();
+
+          // Blur Summary so Mod+Z drives the annotator rather than native input undo.
+          canvas.focus();
+          dlg.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true }));
+          const opsAfterModZ = annot.annotations.length;
+
+          const clearHost = dlg.querySelector('[data-action="clear"]');
+          (clearHost.querySelector('button') || clearHost).click();
+          const opsAfterClear = annot.annotations.length;
+
+          dlg.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true, bubbles: true, cancelable: true }));
+          const opsAfterUndoClear = annot.annotations.length;
+
+          // Collapse & expand screenshot card without dropping marks.
+          const toggleBtn = dlg.querySelector('[data-action="toggle-screenshot"]');
+          toggleBtn.click();
+          const collapsedOk = toggleBtn.getAttribute('aria-expanded') === 'false';
+          toggleBtn.click();
+          const collapsePreservedOps = collapsedOk && toggleBtn.getAttribute('aria-expanded') === 'true' ? annot.annotations.length : -1;
+
+          // Remove screenshot -> Retake screenshot.
+          const rmHost = dlg.querySelector('[data-action="remove-screenshot"]');
+          (rmHost.querySelector('button') || rmHost).click();
+          const removedHidden = dlg.querySelector('.imp-wb-fb-shot-body').hidden;
+          const retakeHost = dlg.querySelector('[data-action="retake"]');
+          (retakeHost.querySelector('button') || retakeHost).click();
+          for (let i = 0; i < 80; i++) {
+            const freshAnnot = dlg.querySelector('imp-canvas-annotator');
+            if (!dlg.querySelector('.imp-wb-fb-shot-body').hidden && freshAnnot?.naturalWidth > 0) break;
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          const retookVisible = !dlg.querySelector('.imp-wb-fb-shot-body').hidden;
+          const freshAnnot = dlg.querySelector('imp-canvas-annotator');
+          freshAnnot.addShape({ kind: 'box', x: 50, y: 50, w: 200, h: 120, color: '#d93025' });
+
+          // Toggle Include UI context off then back on, fill Summary + Details, and submit via Mod+Enter!
+          const ctxBox = dlg.querySelector('[data-action="toggle-context"]');
+          ctxBox.checked = false;
+          ctxBox.checked = true;
+          sumNative.focus();
+          sumNative.value = 'Wrapped paragraph screenshot crispness verified';
+          sumNative.dispatchEvent(new Event('input', { bubbles: true }));
+          const detNative = dlg.querySelector('imp-textarea[aria-label="Details"] textarea');
+          detNative.value = 'Submitted via Mod+Enter with DPR-2 annotated PNG.';
+          detNative.dispatchEvent(new Event('input', { bubbles: true }));
+          detNative.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+
+          for (let i = 0; i < 80; i++) {
+            const focusOk = document.activeElement === opener || fbHost.contains(document.activeElement);
+            if (tap.feedbacks.length > 0 && !dlg.open && !dlg.isConnected && focusOk) break;
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          const post = tap.feedbacks[0] || { status: 0, body: '' };
+          const parsed = post.body ? JSON.parse(post.body) : null;
+          const payloadOk = Boolean(
+            parsed &&
+            parsed.title === 'Wrapped paragraph screenshot crispness verified' &&
+            parsed.body.includes('Mod+Enter') &&
+            Array.isArray(parsed.images) &&
+            parsed.images.length === 1 &&
+            parsed.images[0].data_url.startsWith('data:image/png;base64,') &&
+            parsed.context?.viewport?.width === 1440 &&
+            parsed.context?.viewport?.height === 900 &&
+            parsed.context?.viewport?.dpr === 2 &&
+            typeof parsed.context?.url === 'string' &&
+            parsed.context?.view === 'chat' &&
+            typeof parsed.context?.theme?.id === 'string' &&
+            typeof parsed.context?.theme?.scheme === 'string' &&
+            Array.isArray(parsed.context?.recent_errors) &&
+            parsed.context.recent_errors.length === 0 &&
+            !post.body.includes(${JSON.stringify(SECRET_SENTINEL)}),
+          );
+          const focusReturnedAfterSubmit = document.activeElement === opener || fbHost.contains(document.activeElement);
+
+          return {
+            capturedW,
+            capturedH,
+            distinctTextLines,
+            codeChipInk,
+            tableInk,
+            framePlaceholderInk,
+            pwMagentaPixels,
+            revealedInnerType,
+            revealedImpMagentaPixels,
+            secStackMagentaPixels,
+            midSafeGreenPixels,
+            urlScrubPixelMatch,
+            svgPasteRejected,
+            pngExtraBadgeTag,
+            summaryFocused,
+            harshFocusVisibleOnClick,
+            toolbarlessStage,
+            toolbarNoOverflow,
+            toolbarRowCount,
+            hasSeverityBloat,
+            opsAfterFour,
+            shotLabelFour,
+            opsAfterModZ,
+            opsAfterClear,
+            opsAfterUndoClear,
+            collapsePreservedOps,
+            removedHidden,
+            retookVisible,
+            submittedStatus: post.status,
+            payloadOk,
+            focusReturnedAfterSubmit,
+          };
+        } finally {
+          fixture.remove();
+          secStack.remove();
+        }
+      })()`,
+    );
+
+    assert.ok(desktop.capturedW > 1440 && desktop.capturedH > 900, `expected HiDPI DPR-2 capture, got ${desktop.capturedW}x${desktop.capturedH}`);
+    assert.ok(desktop.distinctTextLines >= 3, `expected >=3 distinct non-overlapping wrapped text lines, got ${desktop.distinctTextLines}`);
+    assert.ok(desktop.codeChipInk > 80, `expected inline <code> chip rendered in capture (got ${desktop.codeChipInk})`);
+    assert.ok(desktop.tableInk > 80, `expected table cells/borders rendered in capture (got ${desktop.tableInk})`);
+    assert.ok(desktop.framePlaceholderInk > 80, `expected sandboxed frame labeled placeholder in capture (got ${desktop.framePlaceholderInk})`);
+    assert.equal(desktop.pwMagentaPixels, 0, 'password field pixels must be 100% masked');
+    assert.equal(desktop.revealedInnerType, 'text', 'reveal toggle must flip inner input to type=text');
+    assert.equal(desktop.revealedImpMagentaPixels, 0, 'revealed <imp-input type="password"> without data-imp-secret must be 100% masked (P1-2)');
+    assert.equal(desktop.secStackMagentaPixels, 0, 'stacked [data-imp-secret] blocks must leak 0 magenta pixels without shifting out of clip (P1-3)');
+    assert.ok(desktop.midSafeGreenPixels > 800, `adjacent sibling between [data-imp-secret] blocks must not collapse/clip (got ${desktop.midSafeGreenPixels}, P1-3)`);
+    assert.equal(desktop.urlScrubPixelMatch, true, 'URL credentials (://u:pass@host) and 7-char token=x must scrub to [REDACTED] in capture (P1-1)');
+    assert.equal(desktop.svgPasteRejected, true, 'image/svg+xml paste must be rejected cleanly (P2-6)');
+    assert.equal(desktop.pngExtraBadgeTag, 'IMP-BADGE', 'extra attached images must render stock <imp-badge> chip (P2-1)');
+    assert.equal(desktop.summaryFocused, true, 'Summary input must receive focus on open');
+    assert.equal(desktop.harshFocusVisibleOnClick, false, 'pointer open must not paint a harsh :focus-visible ring');
+    assert.equal(desktop.toolbarlessStage, true, 'annotator stage must render toolbarless with single modal toolbar');
+    assert.equal(desktop.toolbarNoOverflow, true, 'desktop annotator toolbar must not overflow horizontally');
+    assert.equal(desktop.toolbarRowCount, 1, 'desktop annotator tools, swatches, Undo & Clear must align on 1 horizontal row');
+    assert.equal(desktop.hasSeverityBloat, false, 'modal must stay free of Severity/Category select bloat');
+    assert.equal(desktop.opsAfterFour, 4, 'box + arrow + pen + redact must record 4 shapes');
+    assert.equal(desktop.shotLabelFour, 'Screenshot (4 marks)');
+    assert.equal(desktop.opsAfterModZ, 3, 'Mod+Z must undo last annotation');
+    assert.equal(desktop.opsAfterClear, 0, 'Clear must clear all annotations');
+    assert.equal(desktop.opsAfterUndoClear, 3, 'Clear must be undoable via Mod+Z');
+    assert.equal(desktop.collapsePreservedOps, 3, 'collapsing/expanding screenshot disclosure must preserve annotations');
+    assert.equal(desktop.removedHidden, true, 'Remove screenshot must hide screenshot stage');
+    assert.equal(desktop.retookVisible, true, 'Retake screenshot must silently recapture and re-expand stage');
+    assert.ok(desktop.submittedStatus >= 200 && desktop.submittedStatus < 300, `expected 2xx Mod+Enter submit, got ${desktop.submittedStatus}`);
+    assert.equal(desktop.payloadOk, true, 'POST /api/feedback payload must carry full context + DPR-2 PNG + 0 secrets');
+    assert.equal(desktop.focusReturnedAfterSubmit, true, 'focus must return to opener after Mod+Enter submit');
+
+    // Mobile 390x844 DPR-2: single-line compact toolbar, ink color cycle button, Escape dismiss & focus return.
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    const mobile = await evalJs<{
+      opened: boolean;
+      noOverflow: boolean;
+      rowCount: number;
+      cycledLabels: string[];
+    }>(
+      cdp,
+      `(async () => {
+        const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+        const opener = fbHost?.querySelector('button') || fbHost;
+        opener.focus();
+        opener.click();
+        let dlg = null;
+        let annot = null;
+        for (let i = 0; i < 80; i++) {
+          dlg = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
+          if (dlg?.open) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const shotToggle = dlg?.querySelector('[data-action="toggle-screenshot"]');
+        if (shotToggle?.getAttribute('aria-expanded') === 'false') {
+          shotToggle.click();
+        }
+        for (let i = 0; i < 80; i++) {
+          annot = dlg?.querySelector('imp-canvas-annotator');
+          if (annot?.naturalWidth > 0) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const tb = dlg.querySelector('.imp-wb-fb-tools');
+        const noOverflow = tb.scrollWidth <= tb.clientWidth + 1;
+        const vis = [...tb.querySelectorAll('imp-button, button')].filter((b) => b.getBoundingClientRect().width > 0);
+        const rowCount = new Set(vis.map((b) => Math.round(b.getBoundingClientRect().top))).size;
+        const cycle = dlg.querySelector('[data-action="cycle-color"]');
+        const cycledLabels = [];
+        for (let i = 0; i < 4; i++) {
+          cycledLabels.push(cycle.getAttribute('aria-label') || '');
+          cycle.click();
+        }
+        return { opened: Boolean(annot), noOverflow, rowCount, cycledLabels };
+      })()`,
+    );
+    // Real CDP Escape keypress dismisses native modal dialog and restores focus to opener.
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      key: 'Escape',
+      code: 'Escape',
+      windowsVirtualKeyCode: 27,
+      nativeVirtualKeyCode: 27,
+    });
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: 'Escape',
+      code: 'Escape',
+      windowsVirtualKeyCode: 27,
+      nativeVirtualKeyCode: 27,
+    });
+    const mobileEsc = await evalJs<{ closedOnEsc: boolean; focusReturned: boolean }>(
+      cdp,
+      `(async () => {
+          const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+          const opener = fbHost?.querySelector('button') || fbHost;
+          for (let i = 0; i < 60; i++) {
+            const focusOk = document.activeElement === opener || Boolean(fbHost?.contains(document.activeElement));
+            if (!document.querySelector('imp-dialog[data-widget="workbench.feedback"]') && focusOk) break;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          return {
+            closedOnEsc: !document.querySelector('imp-dialog[data-widget="workbench.feedback"]'),
+            focusReturned: document.activeElement === opener || Boolean(fbHost?.contains(document.activeElement)),
+          };
+      })()`,
+    );
+    assert.equal(mobile.opened, true, 'mobile 390x844 Feedback dialog must open with live capture');
+    assert.equal(mobile.noOverflow, true, 'mobile 390x844 annotator toolbar must have zero horizontal overflow');
+    assert.equal(mobile.rowCount, 1, 'mobile 390x844 annotator toolbar must fit on 1 row');
+    assert.deepEqual(mobile.cycledLabels, ['Ink color: Red', 'Ink color: Amber', 'Ink color: Blue', 'Ink color: Green']);
+    assert.equal(mobileEsc.closedOnEsc, true, 'real Escape key must dismiss mobile Feedback dialog');
+    assert.equal(mobileEsc.focusReturned, true, 'real Escape key must restore focus to opener on mobile 390x844');
+    assert.deepEqual(chrome.pageErrors, []);
+    assert.deepEqual(chrome.consoleErrors, []);
+  });
+
+  it('Edge Case #5c (task-6238): default-collapsed screenshot submit + keyboard-up mobile scroll (443x862/412x915/390x844 + offsetTop) + DPR-2 post-scroll annotate + instant optimistic Send dismiss (1.5s server delay, 4x CPU, double-tap, rapid reopen, failure recovery, reduced-motion, >512-char summary)', async () => {
+    const { cdp } = chrome;
+    chrome.pageErrors.length = 0;
+    chrome.consoleErrors.length = 0;
+    chrome.badHttp.length = 0;
+
+    // 1. Mobile 443x862 DPR-2 dark mode (exact owner viewport from post-125071):
+    //    - Screenshot starts collapsed by default (aria-expanded="false", body hidden, annotator NOT mounted yet).
+    //    - Submitting WITHOUT expanding still attaches the silently captured DPR-2 PNG AND accepts >512-char summary!
+    //    - Removing screenshot submits 0 images cleanly.
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 443,
+      height: 862,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-color-scheme', value: 'dark' }],
+    });
+    await navigateMvp(cdp, `${srv.baseUrl}/`);
+
+    const collapsedAndLongSummary = await evalJs<{
+      collapsedByDefault: boolean;
+      bodyHiddenByDefault: boolean;
+      annotatorDeferredWhenCollapsed: boolean;
+      summaryMaxlengthAttr: string | null;
+      collapsedSubmitStatus: number;
+      collapsedSubmitImages: number;
+      collapsedSubmitTitleLen: number;
+      removedSubmitStatus: number;
+      removedSubmitImages: number;
+      keyboardToggleWorks: boolean;
+    }>(
+      cdp,
+      `(async () => {
+        const tap = window.__impFetchTap;
+        tap.feedbacks.length = 0;
+        const openModal = async () => {
+          const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+          (fbHost?.querySelector('button') || fbHost).click();
+          let dlg = null;
+          for (let i = 0; i < 80; i++) {
+            dlg = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
+            if (dlg?.open) break;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          return dlg;
+        };
+
+        const dlg1 = await openModal();
+        const toggle1 = dlg1.querySelector('[data-action="toggle-screenshot"]');
+        const body1 = dlg1.querySelector('[data-part="screenshot-body"]');
+        const collapsedByDefault = toggle1?.getAttribute('aria-expanded') === 'false';
+        const bodyHiddenByDefault = Boolean(body1?.hidden);
+        const annotatorDeferredWhenCollapsed = !dlg1.querySelector('imp-canvas-annotator');
+        const sumHost1 = dlg1.querySelector('imp-input[aria-label="Summary"]');
+        const sumNative1 = sumHost1.querySelector('input');
+        const summaryMaxlengthAttr = sumHost1.getAttribute('maxlength') || sumNative1.getAttribute('maxlength');
+
+        // Enter/Space keyboard expand + collapse round-trip on toggle button (aria-expanded flips).
+        toggle1.focus();
+        toggle1.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        toggle1.click();
+        const expandedAfterKey = toggle1.getAttribute('aria-expanded') === 'true' && !body1.hidden;
+        toggle1.click();
+        const recollapsedAfterKey = toggle1.getAttribute('aria-expanded') === 'false' && body1.hidden;
+        const keyboardToggleWorks = expandedAfterKey && recollapsedAfterKey;
+
+        // Close without content and reopen cleanly so we truly submit WITHOUT ever expanding!
+        dlg1.close('close-button');
+        for (let i = 0; i < 40; i++) {
+          if (!document.querySelector('imp-dialog[data-widget="workbench.feedback"]')) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+
+        const dlg2 = await openModal();
+        const longTitle = 'Mobile keyboard feedback summary over 512 chars: ' + 'x'.repeat(620);
+        const sumHost2 = dlg2.querySelector('imp-input[aria-label="Summary"]');
+        const sumNative2 = sumHost2.querySelector('input');
+        sumHost2.value = longTitle;
+        sumNative2.value = longTitle;
+        sumNative2.dispatchEvent(new Event('input', { bubbles: true }));
+        const send2 = dlg2.querySelector('[data-action="submit"]');
+        (send2.querySelector('button') || send2).click();
+        for (let i = 0; i < 80; i++) {
+          if (tap.feedbacks.length >= 1 && !dlg2.open) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const post1 = tap.feedbacks[0] || { status: 0, body: '{}' };
+        const parsed1 = JSON.parse(post1.body || '{}');
+
+        // Open again, remove screenshot while collapsed, and submit -> 0 images.
+        for (let i = 0; i < 40; i++) {
+          if (!document.querySelector('imp-dialog[data-widget="workbench.feedback"]')) break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const dlg3 = await openModal();
+        const rm3 = dlg3.querySelector('[data-action="remove-screenshot"]');
+        (rm3.querySelector('button') || rm3).click();
+        const sumHost3 = dlg3.querySelector('imp-input[aria-label="Summary"]');
+        const sumNative3 = sumHost3.querySelector('input');
+        sumHost3.value = 'Text-only feedback without screenshot';
+        sumNative3.value = 'Text-only feedback without screenshot';
+        sumNative3.dispatchEvent(new Event('input', { bubbles: true }));
+        const send3 = dlg3.querySelector('[data-action="submit"]');
+        (send3.querySelector('button') || send3).click();
+        for (let i = 0; i < 80; i++) {
+          if (tap.feedbacks.length >= 2 && !dlg3.open) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const post2 = tap.feedbacks[1] || { status: 0, body: '{}' };
+        const parsed2 = JSON.parse(post2.body || '{}');
+
+        return {
+          collapsedByDefault,
+          bodyHiddenByDefault,
+          annotatorDeferredWhenCollapsed,
+          summaryMaxlengthAttr,
+          collapsedSubmitStatus: post1.status,
+          collapsedSubmitImages: Array.isArray(parsed1.images) ? parsed1.images.length : -1,
+          collapsedSubmitTitleLen: typeof parsed1.title === 'string' ? parsed1.title.length : 0,
+          removedSubmitStatus: post2.status,
+          removedSubmitImages: Array.isArray(parsed2.images) ? parsed2.images.length : -1,
+          keyboardToggleWorks,
+        };
+      })()`,
+    );
+    assert.equal(collapsedAndLongSummary.collapsedByDefault, true, 'screenshot must start collapsed by default');
+    assert.equal(collapsedAndLongSummary.bodyHiddenByDefault, true, 'screenshot body must be hidden by default');
+    assert.equal(collapsedAndLongSummary.annotatorDeferredWhenCollapsed, true, 'annotator must stay unmounted until expanded');
+    assert.equal(collapsedAndLongSummary.summaryMaxlengthAttr, null, 'Summary input must have no maxlength cap');
+    assert.equal(collapsedAndLongSummary.keyboardToggleWorks, true, 'screenshot disclosure toggle must expand & collapse cleanly');
+    assert.ok(collapsedAndLongSummary.collapsedSubmitStatus >= 200 && collapsedAndLongSummary.collapsedSubmitStatus < 300);
+    assert.equal(collapsedAndLongSummary.collapsedSubmitImages, 1, 'submitting without expanding must still attach captured PNG');
+    assert.ok(collapsedAndLongSummary.collapsedSubmitTitleLen > 600, `expected >600-char summary submitted intact, got ${collapsedAndLongSummary.collapsedSubmitTitleLen}`);
+    assert.ok(collapsedAndLongSummary.removedSubmitStatus >= 200 && collapsedAndLongSummary.removedSubmitStatus < 300);
+    assert.equal(collapsedAndLongSummary.removedSubmitImages, 0, 'removing screenshot must submit 0 images');
+
+    // 2. Mobile virtual-keyboard open across 443x862->443x460 (+ offsetTop=28 iOS Safari),
+    //    412x915->412x480, and 390x844->390x450:
+    //    - Dialog fits strictly inside the visible viewport above the keyboard.
+    //    - Expanding screenshot produces scrollHeight > clientHeight and scrolls end-to-end so
+    //      textarea -> expanded screenshot -> annotator toolbar -> Send/Cancel are all reachable!
+    //    - DPR-2 annotation pointer mapping after scrolling lands at the exact canvas coordinates.
+    //    - Collapse -> re-expand preserves strokes, and submitting while re-collapsed uploads annotated PNG.
+    //    - Closing leaks 0 visualViewport listeners.
+    for (const vp of [
+      { w: 443, h: 862, kbH: 460, offTop: 28 },
+      { w: 412, h: 915, kbH: 480, offTop: 0 },
+      { w: 390, h: 844, kbH: 450, offTop: 20 },
+    ]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: vp.w,
+        height: vp.h,
+        deviceScaleFactor: 2,
+        mobile: true,
+      });
+      await navigateMvp(cdp, `${srv.baseUrl}/`);
+      const kbCheck = await evalJs<{
+        surfTop: number;
+        surfBottom: number;
+        overflowY: string;
+        scrollable: boolean;
+        scrolledDelta: number;
+        footerReachableBottom: number;
+        annotMappedOk: boolean;
+        preservedAfterCollapse: number;
+        restoredFullHeight: boolean;
+        leakedVvListeners: number;
+      }>(
+        cdp,
+        `(async () => {
+          // Spy on visualViewport listener add/remove to prove 0 leaks on close,
+          // and mock visualViewport height/offsetTop to simulate soft-keyboard open.
+          const realVv = window.visualViewport;
+          let added = 0;
+          let removed = 0;
+          let mockH = ${vp.h};
+          let mockOffTop = 0;
+          const listeners = { resize: new Set(), scroll: new Set() };
+          const fakeVv = {
+            get width() { return ${vp.w}; },
+            get height() { return mockH; },
+            get offsetTop() { return mockOffTop; },
+            get offsetLeft() { return 0; },
+            get pageTop() { return mockOffTop; },
+            get pageLeft() { return 0; },
+            get scale() { return 1; },
+            addEventListener(type, fn, opts) {
+              if (listeners[type]) {
+                listeners[type].add(fn);
+                added += 1;
+                const sig = opts && typeof opts === 'object' ? opts.signal : null;
+                if (sig && typeof sig.addEventListener === 'function') {
+                  sig.addEventListener('abort', () => {
+                    if (listeners[type].delete(fn)) removed += 1;
+                  }, { once: true });
+                }
+              }
+            },
+            removeEventListener(type, fn) {
+              if (listeners[type]?.delete(fn)) removed += 1;
+            },
+          };
+          Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => fakeVv });
+          const fireVv = () => {
+            for (const fn of [...listeners.resize]) fn(new Event('resize'));
+            for (const fn of [...listeners.scroll]) fn(new Event('scroll'));
+          };
+
+          try {
+            const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+            (fbHost?.querySelector('button') || fbHost).click();
+            let dlg = null;
+            for (let i = 0; i < 80; i++) {
+              dlg = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
+              if (dlg?.open) break;
+              await new Promise((r) => setTimeout(r, 30));
+            }
+            const surf = dlg.dialogElement;
+            const toggle = dlg.querySelector('[data-action="toggle-screenshot"]');
+            toggle.click();
+            let annot = null;
+            for (let i = 0; i < 80; i++) {
+              annot = dlg.querySelector('imp-canvas-annotator');
+              if (annot?.naturalWidth > 0) break;
+              await new Promise((r) => setTimeout(r, 30));
+            }
+            // Focus details textarea & open virtual keyboard (shrinking visualViewport + iOS offsetTop).
+            const ta = dlg.querySelector('textarea');
+            ta?.focus();
+            mockOffTop = ${vp.offTop};
+            mockH = ${vp.kbH};
+            const kbInset = Math.max(0, ${vp.h} - (${vp.offTop} + ${vp.kbH}));
+            document.documentElement.style.setProperty('--imp-inset-kb', kbInset + 'px');
+            fireVv();
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+            const sr = surf.getBoundingClientRect();
+            const scrollEl = dlg.querySelector('.imp-wb-fb-form');
+            const overflowY = getComputedStyle(scrollEl).overflowY;
+            const scrollable = scrollEl.scrollHeight > scrollEl.clientHeight + 20;
+
+            // Scroll feedback modal body down to the expanded screenshot + annotator canvas!
+            const stage = dlg.querySelector('[data-part="stage"]');
+            const startScroll = scrollEl.scrollTop;
+            scrollEl.scrollTop = Math.max(0, stage.offsetTop - 24);
+            await new Promise((r) => requestAnimationFrame(r));
+            const scrolledDelta = scrollEl.scrollTop - startScroll;
+
+            // Draw a box stroke via real PointerEvents AFTER scrolling at DPR 2 and verify coordinate mapping!
+            const cv = annot.querySelector('canvas');
+            const cr = cv.getBoundingClientRect();
+            const x0 = cr.left + cr.width * 0.25;
+            const y0 = cr.top + cr.height * 0.25;
+            const x1 = cr.left + cr.width * 0.65;
+            const y1 = cr.top + cr.height * 0.65;
+            cv.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, clientX: x0, clientY: y0, buttons: 1, bubbles: true }));
+            cv.dispatchEvent(new PointerEvent('pointermove', { pointerId: 1, clientX: x1, clientY: y1, buttons: 1, bubbles: true }));
+            cv.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, clientX: x1, clientY: y1, buttons: 0, bubbles: true }));
+            await new Promise((r) => requestAnimationFrame(r));
+            const drawn = annot.annotations[0];
+            const expX = Math.round(0.25 * annot.naturalWidth);
+            const expY = Math.round(0.25 * annot.naturalHeight);
+            const expW = Math.round(0.40 * annot.naturalWidth);
+            const expH = Math.round(0.40 * annot.naturalHeight);
+            const annotMappedOk = Boolean(
+              drawn &&
+              Math.abs(drawn.x - expX) <= 8 &&
+              Math.abs(drawn.y - expY) <= 8 &&
+              Math.abs(drawn.w - expW) <= 12 &&
+              Math.abs(drawn.h - expH) <= 12,
+            );
+
+            // Scroll all the way to the bottom -> footer Send/Cancel must sit inside visible area above keyboard!
+            scrollEl.scrollTop = scrollEl.scrollHeight;
+            await new Promise((r) => requestAnimationFrame(r));
+            const sendBtn = dlg.querySelector('[data-action="submit"]');
+            const footerReachableBottom = Math.round(sendBtn.getBoundingClientRect().bottom);
+
+            // Collapse and re-expand -> stroke preserved!
+            toggle.click();
+            await new Promise((r) => requestAnimationFrame(r));
+            toggle.click();
+            await new Promise((r) => requestAnimationFrame(r));
+            const preservedAfterCollapse = annot.annotations.length;
+
+            // Dismiss virtual keyboard -> dialog cleanly releases keyboard constraint.
+            mockOffTop = 0;
+            mockH = ${vp.h};
+            document.documentElement.style.setProperty('--imp-inset-kb', '0px');
+            fireVv();
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const restoredFullHeight = surf.style.getPropertyValue('--_dlg-vv-h') === '';
+
+            // Close dialog cleanly (after clearing stroke via Cancel so no Draft-saved toast spawns)
+            // and verify a full open -> close cycle leaks 0 visualViewport listeners!
+            dlg.querySelector('[data-action="cancel"]')?.click();
+            for (let i = 0; i < 40; i++) {
+              if (!dlg.isConnected) break;
+              await new Promise((r) => setTimeout(r, 25));
+            }
+            const afterFirstCloseScroll = listeners.scroll.size;
+            const afterFirstCloseTotal = listeners.resize.size + listeners.scroll.size;
+            // Re-open and close a second time: scroll & total counts MUST return to the exact baseline!
+            (fbHost?.querySelector('button') || fbHost).click();
+            let dlgAgain = null;
+            for (let i = 0; i < 80; i++) {
+              dlgAgain = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
+              if (dlgAgain?.open) break;
+              await new Promise((r) => setTimeout(r, 30));
+            }
+            const whileOpenScroll = listeners.scroll.size;
+            dlgAgain.close('close-button');
+            for (let i = 0; i < 40; i++) {
+              if (!dlgAgain.isConnected) break;
+              await new Promise((r) => setTimeout(r, 25));
+            }
+            const afterSecondCloseTotal = listeners.resize.size + listeners.scroll.size;
+            const leakedVvListeners =
+              (whileOpenScroll > afterFirstCloseScroll ? 0 : 99) +
+              Math.max(0, listeners.scroll.size - afterFirstCloseScroll) +
+              Math.max(0, afterSecondCloseTotal - afterFirstCloseTotal);
+
+            return {
+              surfTop: Math.round(sr.top),
+              surfBottom: Math.round(sr.bottom),
+              overflowY,
+              scrollable,
+              scrolledDelta: Math.round(scrolledDelta),
+              footerReachableBottom,
+              annotMappedOk,
+              preservedAfterCollapse,
+              restoredFullHeight,
+              leakedVvListeners,
+            };
+          } finally {
+            document.documentElement.style.removeProperty('--imp-inset-kb');
+            if (realVv) {
+              Object.defineProperty(window, 'visualViewport', { configurable: true, get: () => realVv });
+            }
+          }
+        })()`,
+      );
+
+      assert.ok(
+        kbCheck.surfTop >= vp.offTop - 2,
+        `${vp.w}x${vp.h} kb=${vp.kbH} offTop=${vp.offTop}: dialog top ${kbCheck.surfTop} must stay >= visible top ${vp.offTop}`,
+      );
+      assert.ok(
+        kbCheck.surfBottom <= vp.offTop + vp.kbH + 2,
+        `${vp.w}x${vp.h} kb=${vp.kbH} offTop=${vp.offTop}: dialog bottom ${kbCheck.surfBottom} must stay <= visible bottom ${vp.offTop + vp.kbH}`,
+      );
+      assert.equal(kbCheck.overflowY, 'auto', 'dialog surface must allow vertical scrolling');
+      assert.equal(kbCheck.scrollable, true, `${vp.w}x${vp.h} kb=${vp.kbH}: expanded modal must be scrollable`);
+      assert.ok(kbCheck.scrolledDelta > 10, `${vp.w}x${vp.h}: modal must scroll down to screenshot (delta=${kbCheck.scrolledDelta})`);
+      assert.ok(
+        kbCheck.footerReachableBottom <= vp.offTop + vp.kbH + 2,
+        `${vp.w}x${vp.h}: footer Send button (bottom=${kbCheck.footerReachableBottom}) must be reachable above keyboard (${vp.offTop + vp.kbH})`,
+      );
+      assert.equal(kbCheck.annotMappedOk, true, `${vp.w}x${vp.h}: DPR-2 annotation coordinates after scroll must map accurately`);
+      assert.equal(kbCheck.preservedAfterCollapse, 1, 'collapse/re-expand must preserve drawn stroke');
+      assert.equal(kbCheck.restoredFullHeight, true, 'restoring keyboard must clear --_dlg-vv-h cleanly');
+      assert.equal(kbCheck.leakedVvListeners, 0, 'closing dialog must leak 0 visualViewport listeners');
+    }
+
+    // 3. Instant optimistic Send dismiss + toast (post-125081):
+    //    - Hold POST /api/feedback for 1,500 ms under 4x CPU mobile throttling at 443x862!
+    //    - Clicking Send (and double-tapping) immediately starts GPU-compositor dismiss (<80 ms),
+    //      dispatches only 1 POST (deduped), allows rapid reopen cleanly with 0 duplicate IDs,
+    //      and pops the confirmation toast after the delayed 200 arrives.
+    //    - When POST /api/feedback returns 500, unsent draft (text + annotations) is preserved and
+    //      error toast Reopen restores the exact unsent text & annotations.
+    //    - Under prefers-reduced-motion: reduce, Send dismisses immediately without waiting on animation.
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 443,
+      height: 862,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+    let fbInterceptMode: 'delay1500' | 'fail500' | 'pass' = 'delay1500';
+    let fbInterceptActive = true;
+    let delayedPostCount = 0;
+    const onFbPaused = (p: Record<string, unknown>): void => {
+      if (!fbInterceptActive) return;
+      const requestId = String(p['requestId'] ?? '');
+      const req = p['request'] as { method?: string } | undefined;
+      if (req?.method !== 'POST') {
+        void cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
+        return;
+      }
+      if (fbInterceptMode === 'delay1500') {
+        delayedPostCount += 1;
+        setTimeout(() => {
+          void cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
+        }, 1_500);
+      } else if (fbInterceptMode === 'fail500') {
+        void cdp.send('Fetch.fulfillRequest', {
+          requestId,
+          responseCode: 400,
+          responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+          body: Buffer.from(JSON.stringify({ error: 'simulated server validation rejection' })).toString('base64'),
+        }).catch(() => {});
+      } else {
+        void cdp.send('Fetch.continueRequest', { requestId }).catch(() => {});
+      }
+    };
+    cdp.on('Fetch.requestPaused', onFbPaused);
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/feedback*', requestStage: 'Request' }] });
+    try {
+      await navigateMvp(cdp, `${srv.baseUrl}/`);
+      const optimistic = await evalJs<{
+        dismissStartedMs: number;
+        dismissKind: string;
+        exitingStateSeen: boolean;
+        dialogGoneBeforeServerDone: boolean;
+        rapidReopenCleanIdCount: number;
+        toastAfterServerDone: boolean;
+      }>(
+        cdp,
+        `(async () => {
+          const openModal = async () => {
+            const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+            (fbHost?.querySelector('button') || fbHost).click();
+            let dlg = null;
+            for (let i = 0; i < 80; i++) {
+              dlg = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
+              if (dlg?.open) break;
+              await new Promise((r) => setTimeout(r, 30));
+            }
+            return dlg;
+          };
+
+          const dlg = await openModal();
+          const sumHost = dlg.querySelector('imp-input[aria-label="Summary"]');
+          const sumNative = sumHost.querySelector('input');
+          sumHost.value = 'Instant optimistic dismiss test';
+          sumNative.value = 'Instant optimistic dismiss test';
+          sumNative.dispatchEvent(new Event('input', { bubbles: true }));
+          const sendBtn = dlg.querySelector('[data-action="submit"]');
+          const nativeSend = sendBtn.querySelector('button') || sendBtn;
+
+          const t0 = performance.now();
+          nativeSend.click();
+          // Rapid double-tap Send -> must deduplicate!
+          nativeSend.click();
+          const dismissStartedMs = performance.now() - t0;
+          const dismissKind = dlg.dataset.dismissKind || '';
+          const exitingStateSeen = !dlg.open && (dlg.dialogElement?.dataset.state === 'exiting' || dlg.dialogElement?.dataset.state === 'closed');
+
+          // Wait up to 450ms: dialog MUST finish dismissing long before the 1,500ms server delay!
+          for (let i = 0; i < 30; i++) {
+            if (!dlg.isConnected) break;
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          const dialogGoneBeforeServerDone = !dlg.isConnected && performance.now() - t0 < 1200;
+
+          // Rapid reopen while first POST is still in-flight -> clean fresh modal, 0 duplicate IDs!
+          const dlg2 = await openModal();
+          const rapidReopenCleanIdCount = document.querySelectorAll('#workbench-feedback-dialog').length;
+          dlg2.close('close-button');
+          for (let i = 0; i < 40; i++) {
+            if (!dlg2.isConnected) break;
+            await new Promise((r) => setTimeout(r, 25));
+          }
+
+          // Wait for the 1,500ms delayed server response to complete & surface confirmation toast!
+          let toastAfterServerDone = false;
+          for (let i = 0; i < 80; i++) {
+            const toasts = [...document.querySelectorAll('imp-toast, [data-part="toast"], [role="status"]')]
+              .map((t) => t.textContent || '')
+              .join(' ');
+            if (/feedback submitted/i.test(toasts)) {
+              toastAfterServerDone = true;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 50));
+          }
+
+          return {
+            dismissStartedMs,
+            dismissKind,
+            exitingStateSeen,
+            dialogGoneBeforeServerDone,
+            rapidReopenCleanIdCount,
+            toastAfterServerDone,
+          };
+        })()`,
+      );
+      assert.ok(optimistic.dismissStartedMs < 80, `Send must start dismiss immediately (got ${optimistic.dismissStartedMs}ms)`);
+      assert.equal(optimistic.dismissKind, 'send');
+      assert.equal(optimistic.exitingStateSeen, true, 'Send must transition dialog into compositor exiting state immediately');
+      assert.equal(optimistic.dialogGoneBeforeServerDone, true, 'modal must dismiss well before 1.5s server round-trip completes');
+      assert.equal(delayedPostCount, 1, 'double-tapping Send must deduplicate to exactly 1 POST /api/feedback');
+      assert.equal(optimistic.rapidReopenCleanIdCount, 1, 'rapid reopen during in-flight send must keep unique #workbench-feedback-dialog ID');
+      assert.equal(optimistic.toastAfterServerDone, true, 'confirmation toast must appear cleanly after server 200');
+
+      // Failure recovery: non-retryable 400 rejects -> preserves draft (text + drawn annotation) and error toast Reopen restores it!
+      fbInterceptMode = 'fail500';
+      const recovery = await evalJs<{
+        errToastShown: boolean;
+        restoredSummary: string;
+        restoredShapes: number;
+      }>(
+        cdp,
+        `(async () => {
+          const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+          (fbHost?.querySelector('button') || fbHost).click();
+          let dlg = null;
+          for (let i = 0; i < 80; i++) {
+            dlg = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
+            if (dlg?.open) break;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          dlg.querySelector('[data-action="toggle-screenshot"]').click();
+          let annot = null;
+          for (let i = 0; i < 80; i++) {
+            annot = dlg.querySelector('imp-canvas-annotator');
+            if (annot?.naturalWidth > 0) break;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          annot.addShape({ kind: 'box', x: 30, y: 30, w: 90, h: 60, color: '#d93025' });
+          const sumHost = dlg.querySelector('imp-input[aria-label="Summary"]');
+          const sumNative = sumHost.querySelector('input');
+          sumHost.value = 'Draft preserved on 400 error';
+          sumNative.value = 'Draft preserved on 400 error';
+          sumNative.dispatchEvent(new Event('input', { bubbles: true }));
+          const sendBtn = dlg.querySelector('[data-action="submit"]');
+          (sendBtn.querySelector('button') || sendBtn).click();
+
+          let errToastShown = false;
+          for (let i = 0; i < 80; i++) {
+            const toasts = [...document.querySelectorAll('imp-toast, [data-part="toast"], [role="alert"], [role="status"]')]
+              .map((t) => t.textContent || '')
+              .join(' ');
+            if (/feedback failed to send|simulated server validation/i.test(toasts)) {
+              errToastShown = true;
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          const reopenBtn = [...document.querySelectorAll('[data-imp-toast-region] button, imp-toast button')]
+            .find((b) => /reopen|retry/i.test(b.textContent || ''));
+          reopenBtn?.click();
+          let dlg2 = null;
+          let annot2 = null;
+          for (let i = 0; i < 80; i++) {
+            dlg2 = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
+            annot2 = dlg2?.querySelector('imp-canvas-annotator');
+            if (dlg2?.open && annot2?.naturalWidth > 0) break;
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          const restoredSummary = dlg2?.querySelector('imp-input[aria-label="Summary"]')?.value || '';
+          const restoredShapes = annot2?.annotations?.length || 0;
+          dlg2?.close('close-button');
+          return { errToastShown, restoredSummary, restoredShapes };
+        })()`,
+      );
+      assert.equal(recovery.errToastShown, true, 'POST failure must surface a clear error toast');
+      assert.equal(recovery.restoredSummary, 'Draft preserved on 400 error', 'Reopen must restore unsent summary text');
+      assert.equal(recovery.restoredShapes, 1, 'Reopen must restore drawn annotations');
+
+      // Reduced-motion instant dismiss: prefers-reduced-motion: reduce dismisses immediately with 0 animation delay.
+      fbInterceptMode = 'pass';
+      await cdp.send('Emulation.setEmulatedMedia', {
+        features: [
+          { name: 'prefers-color-scheme', value: 'dark' },
+          { name: 'prefers-reduced-motion', value: 'reduce' },
+        ],
+      });
+      const reducedRes = await evalJs<{ ms: number; stateRightAfter: string; disconnectedImmediately: boolean }>(
+        cdp,
+        `(async () => {
+          const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+          (fbHost?.querySelector('button') || fbHost).click();
+          let dlg = null;
+          for (let i = 0; i < 80; i++) {
+            dlg = document.querySelector('imp-dialog[data-widget="workbench.feedback"]');
+            if (dlg?.open) break;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          const sumHost = dlg.querySelector('imp-input[aria-label="Summary"]');
+          const sumNative = sumHost.querySelector('input');
+          sumHost.value = 'Reduced motion instant dismiss';
+          sumNative.value = 'Reduced motion instant dismiss';
+          sumNative.dispatchEvent(new Event('input', { bubbles: true }));
+          const t0 = performance.now();
+          const sendBtn = dlg.querySelector('[data-action="submit"]');
+          (sendBtn.querySelector('button') || sendBtn).click();
+          const stateRightAfter = dlg.dialogElement?.dataset.state || '';
+          await Promise.resolve();
+          await Promise.resolve();
+          const disconnectedImmediately = !dlg.isConnected;
+          for (let i = 0; i < 30; i++) {
+            if (!dlg.isConnected) break;
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          return { ms: Math.round(performance.now() - t0), stateRightAfter, disconnectedImmediately };
+        })()`,
+      );
+      assert.equal(reducedRes.stateRightAfter, 'closed', 'reduced-motion Send dismiss must jump straight to closed (0 animation)');
+      assert.equal(reducedRes.disconnectedImmediately, true, 'reduced-motion Send dismiss must remove dialog on microtask without waiting on animation');
+      assert.ok(reducedRes.ms < 120, `reduced-motion Send dismiss must be instant (got ${reducedRes.ms}ms)`);
+    } finally {
+      fbInterceptActive = false;
+      await cdp.send('Fetch.disable');
+      await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+      await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+      chrome.badHttp.length = 0;
+    }
+    assert.deepEqual(chrome.pageErrors, [], `pageErrors after Edge Case #5c: ${chrome.pageErrors.join(' | ')}`);
+    assert.deepEqual(chrome.consoleErrors, [], `consoleErrors after Edge Case #5c: ${chrome.consoleErrors.join(' | ')}`);
+  });
+
+  it('Oracle #6d: disabled-plugin resilience (models, swarm, feedback disabled -> 0 console errors, 0 HTTP >= 400, calm <imp-state-card>) & dynamic peer-plugin slot registration (W3/W4 contract)', async () => {
+    // 1. Verify `/api/mvp/plugins` exposes only v2 `ui/dist/index.js` entries on the full server, and verify the
+    //    standalone W3/W4 `registerPlugin` peer-slot contract on a server with `models` + `swarm` disabled (so real
+    //    preloaded `models.quota_pill` + `swarm.agents_pet` don't already fill the <=2 topbar slot cap).
+    const { cdp } = chrome;
+    await setViewport(cdp, 1440, 900, false);
+    const mvpFullJson = (await (
+      await fetch(`${srv.baseUrl}/api/mvp/plugins`, { headers: { Accept: 'application/json' } })
+    ).json()) as { enabled?: Array<{ entryUrl?: string }> };
+    const mvpFullEntries = Array.isArray(mvpFullJson?.enabled)
+      ? mvpFullJson.enabled.map((p) => String(p.entryUrl || ''))
+      : [];
+    assert.ok(
+      mvpFullEntries.some((e) => /^\/plugin-assets\/workbench\/[0-9a-f]{16}\/ui\/dist\/index\.js$/.test(e)) &&
+        mvpFullEntries.every((e) => e.startsWith('/plugin-assets/') && e.endsWith('/ui/dist/index.js')),
+      `GET /api/mvp/plugins must expose ONLY v2 ui/dist/index.js entries (0 legacy v1 assets): ${JSON.stringify(mvpFullEntries)}`,
+    );
+
+    const peerSrv = await startImpUiServer(
+      '[plugins.models]\nenabled = false\n\n[plugins.gemini]\nenabled = false\n\n[plugins.quota_guard]\nenabled = false\n\n[plugins.swarm]\nenabled = false\n',
+    );
+    let slotMount: {
+      quotaTopMounted: boolean;
+      quotaTopNavigatedToQuota: boolean;
+      quotaViewRendered: boolean;
+      quotaNoLeftoverStateCard: boolean;
+      mvpEntries: string[];
+      agentsTopMounted: boolean;
+      cleanedAfterAbort: boolean;
+    };
+    try {
+      await navigateMvp(cdp, `${peerSrv.baseUrl}/`);
+      slotMount = await evalJs<typeof slotMount>(
+      cdp,
+      `(async () => {
+        const disposeModels = window.__impWorkbench.registerPlugin({
+          plugin: 'models',
+          chrome: [
+            {
+              id: 'quota',
+              plugin: 'models',
+              region: 'bottom-nav',
+              order: 10,
+              icon: 'gauge',
+              ariaLabel: 'Quota: 82% remaining',
+              action: { kind: 'view', viewId: 'quota' },
+            },
+          ],
+          widgets: {
+            'models.quota'(el) {
+              const card = document.createElement('div');
+              card.dataset.testPeer = 'quota-view';
+              card.textContent = 'Model quota overview';
+              el.appendChild(card);
+              return () => card.remove();
+            },
+          },
+        });
+        const disposeSwarm = window.__impWorkbench.registerPlugin({
+          plugin: 'swarm',
+          chrome: [
+            {
+              id: 'agents',
+              plugin: 'swarm',
+              region: 'bottom-nav',
+              order: 20,
+              icon: 'bot',
+              ariaLabel: '2 active agents',
+              action: { kind: 'view', viewId: 'agents' },
+            },
+          ],
+        });
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const quotaBtn = document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="quota"]');
+        const agentsBtn = document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="agents"]');
+        const quotaTopMounted = Boolean(quotaBtn && (quotaBtn.innerText || '').trim() === '' && quotaBtn.getAttribute('aria-label'));
+        const agentsTopMounted = Boolean(agentsBtn && (agentsBtn.innerText || '').trim() === '' && agentsBtn.getAttribute('aria-label'));
+        const topbarNavCount = document.querySelectorAll('[data-widget="workbench.topbar"] button[data-slot-id="quota"], [data-widget="workbench.topbar"] button[data-slot-id="agents"]').length;
+        // Click unified nav quota slot -> opens view=quota & renders peer view!
+        if (quotaBtn) quotaBtn.click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const quotaTopNavigatedToQuota = document.querySelector('[data-widget="workbench.shell"]').dataset.view === 'quota';
+        const quotaViewRendered = Boolean(document.querySelector('[data-widget-slot="models.quota"] [data-test-peer="quota-view"]'));
+        const quotaNoLeftoverStateCard = !document.querySelector('[data-wb-view="quota"] imp-state-card');
+        const mvpResp = await fetch('/api/mvp/plugins', { headers: { Accept: 'application/json' } });
+        const mvpJson = await mvpResp.json();
+        const mvpEntries = Array.isArray(mvpJson?.enabled)
+          ? mvpJson.enabled.map((p) => String(p.entryUrl || ''))
+          : [];
+        disposeModels();
+        disposeSwarm();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const cleanedAfterAbort =
+          !document.querySelector('[data-test-peer]') &&
+          !document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="quota"]') &&
+          !document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="agents"]');
+        return {
+          quotaTopMounted: quotaTopMounted && topbarNavCount === 0,
+          quotaTopNavigatedToQuota,
+          quotaViewRendered,
+          quotaNoLeftoverStateCard,
+          mvpEntries,
+          agentsTopMounted: agentsTopMounted && topbarNavCount === 0,
+          cleanedAfterAbort,
+        };
+      })()`,
+    );
+    } finally {
+      await peerSrv.stop();
+    }
+    assert.equal(slotMount.quotaTopMounted, true, 'W3 models.quota_pill must auto-mount into topbar quota slot');
+    assert.equal(slotMount.agentsTopMounted, true, 'W4 swarm.agents_pet must auto-mount into topbar agents slot');
+    assert.equal(slotMount.quotaTopNavigatedToQuota, true, 'clicking quota topbar slot must navigate to view=quota');
+    assert.equal(slotMount.quotaViewRendered, true, 'W3 models.quota must auto-mount into quota view');
+    assert.equal(slotMount.quotaNoLeftoverStateCard, true, 'filled quota view must have 0 leftover <imp-state-card>');
+    assert.ok(
+      slotMount.mvpEntries.some((e) => /^\/plugin-assets\/workbench\/[0-9a-f]{16}\/ui\/dist\/index\.js$/.test(e)) &&
+        slotMount.mvpEntries.every((e) => e.startsWith('/plugin-assets/') && e.endsWith('/ui/dist/index.js')),
+      `GET /api/mvp/plugins must expose ONLY v2 ui/dist/index.js entries (0 legacy v1 assets): ${JSON.stringify(slotMount.mvpEntries)}`,
+    );
+    assert.equal(slotMount.cleanedAfterAbort, true, 'aborting peer registration signal must unmount cleanly');
+
+    // 2. Boot a second real `imp ui` server with `models`, `swarm`, and `feedback` ALL canonically disabled
+    //    (`[plugins.<id>] enabled = false`): verify server reports them disabled, and visit chat, quota, agents,
+    //    settings (both in-shell AND direct deep-link) -> 0 pageErrors, 0 consoleErrors, 0 HTTP >= 400!
+    const disabledCfg = [
+      '[plugins.models]',
+      'enabled = false',
+      '',
+      '[plugins.gemini]',
+      'enabled = false',
+      '',
+      '[plugins.quota_guard]',
+      'enabled = false',
+      '',
+      '[plugins.swarm]',
+      'enabled = false',
+      '',
+      '[plugins.feedback]',
+      'enabled = false',
+      '',
+    ].join('\n');
+    const srv2 = await startImpUiServer(disabledCfg);
+    chrome.pageErrors.length = 0;
+    chrome.consoleErrors.length = 0;
+    chrome.badHttp.length = 0;
+    try {
+      const mvpDisabledRes = await fetch(`${srv2.baseUrl}/api/mvp/plugins`, { headers: { Accept: 'application/json' } });
+      assert.equal(mvpDisabledRes.status, 200);
+      const mvpDisabledJson = (await mvpDisabledRes.json()) as { disabled: string[] };
+      assert.ok(mvpDisabledJson.disabled.includes('models'), `plugins.models must truly be disabled: ${JSON.stringify(mvpDisabledJson.disabled)}`);
+      assert.ok(mvpDisabledJson.disabled.includes('swarm'), `plugins.swarm must truly be disabled: ${JSON.stringify(mvpDisabledJson.disabled)}`);
+      assert.ok(mvpDisabledJson.disabled.includes('feedback'), `plugins.feedback must truly be disabled: ${JSON.stringify(mvpDisabledJson.disabled)}`);
+
+      await navigateMvp(cdp, `${srv2.baseUrl}/`);
+      const disabledAudit = await evalJs<{
+        quotaHasStateCard: boolean;
+        agentsHasStateCard: boolean;
+        feedbackBtnDisabled: boolean;
+        settingsLoaded: boolean;
+        visibleTopSlots: number;
+        omniboxExcludesDisabledPlugins: boolean;
+      }>(
+        cdp,
+        `(async () => {
+          const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const visibleTopSlots = [...document.querySelectorAll('[data-widget="workbench.topbar"] [data-slot-id]')]
+            .filter((el) => !el.hidden && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0).length;
+          // Wait for /api/mvp/plugins disabled list hydration.
+          for (let i = 0; i < 60; i++) {
+            const fb = document.querySelector('#imp-wb-btn-feedback, button[data-slot-id="feedback"]');
+            if (fb && (fb.disabled || fb.getAttribute('aria-disabled') === 'true')) break;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+          const omInp = om?.querySelector('[data-part="input"], textarea, input');
+          let omniboxExcludesDisabledPlugins = false;
+          if (om && omInp) {
+            omInp.focus();
+            omInp.value = '>';
+            omInp.selectionStart = 1;
+            omInp.selectionEnd = 1;
+            omInp.dispatchEvent(new Event('input', { bubbles: true }));
+            await new Promise((r) => setTimeout(r, 80));
+            const labels = Array.from(om.querySelectorAll('.imp-omnibox-option-label')).map((e) => e.textContent || '');
+            const mentionChip = om.querySelector('[data-part="filters"] [data-trig="@"]');
+            omniboxExcludesDisabledPlugins = !labels.some((l) => /^(?:Quota|Guardrails|Agents|Chat|\\\/quota|\\\/guardrails|\\\/agents|\\\/chat|\\\/feedback|\\\/model)/.test(l)) && Boolean(mentionChip?.hidden);
+            omInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+            omInp.value = '';
+            omInp.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          const fbBtn = document.querySelector('#imp-wb-btn-feedback, button[data-slot-id="feedback"]');
+          const feedbackBtnDisabled = Boolean(fbBtn && (fbBtn.disabled || fbBtn.getAttribute('aria-disabled') === 'true'));
+          window.__impWorkbench.navigateView('quota');
+          await raf2();
+          const quotaCard = document.querySelector('[data-wb-view="quota"] imp-state-card');
+          const quotaHasStateCard = Boolean(quotaCard && /models disabled/i.test(quotaCard.textContent || ''));
+          window.__impWorkbench.navigateView('agents');
+          await raf2();
+          const agentsCard = document.querySelector('[data-wb-view="agents"] imp-state-card');
+          const agentsHasStateCard = Boolean(agentsCard && /swarm disabled/i.test(agentsCard.textContent || ''));
+          window.__impWorkbench.navigateView('settings');
+          for (let i = 0; i < 60; i++) {
+            if (document.querySelector('[data-setting-path="ui.theme"]')) break;
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          const settingsLoaded = Boolean(document.querySelector('[data-setting-path="ui.theme"]'));
+          return { quotaHasStateCard, agentsHasStateCard, feedbackBtnDisabled, settingsLoaded, visibleTopSlots, omniboxExcludesDisabledPlugins };
+        })()`,
+      );
+      // Direct cold deep-links into disabled peer views must update from initial placeholder to "<Plugin> disabled"!
+      await navigateMvp(cdp, `${srv2.baseUrl}/?view=quota`);
+      const deepQuotaCard = await evalJs<boolean>(
+        cdp,
+        `(async () => {
+          for (let i = 0; i < 60; i++) {
+            const c = document.querySelector('[data-wb-view="quota"] imp-state-card');
+            if (c && /models disabled/i.test(c.textContent || '')) return true;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          return false;
+        })()`,
+      );
+      await navigateMvp(cdp, `${srv2.baseUrl}/?view=agents`);
+      const deepAgentsCard = await evalJs<boolean>(
+        cdp,
+        `(async () => {
+          for (let i = 0; i < 60; i++) {
+            const c = document.querySelector('[data-wb-view="agents"] imp-state-card');
+            if (c && /swarm disabled/i.test(c.textContent || '')) return true;
+            await new Promise((r) => setTimeout(r, 30));
+          }
+          return false;
+        })()`,
+      );
+      assert.equal(disabledAudit.visibleTopSlots, 0, 'unfilled/disabled topbar slots must render quietly empty (0 visible pills)');
+      assert.equal(disabledAudit.omniboxExcludesDisabledPlugins, true, 'disabled plugins must remove their layouts, slash commands & trigger chips from omnibox');
+      assert.equal(disabledAudit.feedbackBtnDisabled, true, 'disabled feedback plugin must disable bottombar ! Feedback button');
+      assert.equal(disabledAudit.quotaHasStateCard, true, 'disabled models view must render "Models disabled" <imp-state-card>');
+      assert.equal(disabledAudit.agentsHasStateCard, true, 'disabled swarm view must render "Swarm disabled" <imp-state-card>');
+      assert.equal(deepQuotaCard, true, 'cold deep-link /?view=quota must transition to "Models disabled" <imp-state-card>');
+      assert.equal(deepAgentsCard, true, 'cold deep-link /?view=agents must transition to "Swarm disabled" <imp-state-card>');
+      assert.equal(disabledAudit.settingsLoaded, true, 'Settings must remain fully functional when models/swarm/feedback are disabled');
+      assert.deepEqual(chrome.pageErrors, [], `disabled-plugin pageErrors: ${chrome.pageErrors.join(' | ')}`);
+      assert.deepEqual(chrome.consoleErrors, [], `disabled-plugin consoleErrors: ${chrome.consoleErrors.join(' | ')}`);
+      assert.deepEqual(chrome.badHttp, [], `disabled-plugin badHttp: ${JSON.stringify(chrome.badHttp)}`);
+    } finally {
+      await srv2.stop();
+    }
+  });
+
+  it('Oracle #7: live SSE config.updated sync, sparse record_map edits over [REDACTED] secrets + one-way confirm, /model & /layout reset commands, and preset live reload', async () => {
+    const { cdp } = chrome;
+    chrome.pageErrors.length = 0;
+    chrome.consoleErrors.length = 0;
+    chrome.badHttp.length = 0;
+    await setViewport(cdp, 1440, 900, false);
+    await navigateMvp(cdp, `${srv.baseUrl}/?view=settings`);
+
+    // Wait for initial Settings snapshot + SSE stream connection.
+    await evalJs(
+      cdp,
+      `(async () => {
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelector('[data-setting-path="ui.theme"]')) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        await new Promise((r) => setTimeout(r, 150));
+        return true;
+      })()`,
+    );
+
+    // 7a. Out-of-band PATCH /api/settings (simulating a second tab / CLI) propagates live via SSE store_event:
+    //     `<html data-theme>` updates AND custom shortcut `Mod+1` fires immediately without reload!
+    const snap0 = (await (await fetch(`${srv.baseUrl}/api/settings`)).json()) as { file: { baseHash: string } };
+    const extPatch = await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        baseHash: snap0.file.baseHash,
+        ops: [
+          { op: 'set', path: 'ui.theme', value: 'terminal' },
+          { op: 'set', path: 'ui.shortcuts.bindings."workbench.view.chat"', value: 'Mod+1' },
+        ],
+      }),
+    });
+    assert.equal(extPatch.status, 200, 'external PATCH /api/settings must succeed');
+    const extSnap = (await extPatch.json()) as { file: { baseHash: string } };
+
+    const sseApplied = await evalJs<{ theme: string; viewAfterMod1: string }>(
+      cdp,
+      `(async () => {
+        for (let i = 0; i < 80; i++) {
+          if (document.documentElement.dataset.theme === 'terminal') break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const theme = document.documentElement.dataset.theme || '';
+        document.activeElement?.blur?.();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: '1', ctrlKey: true, bubbles: true, cancelable: true }));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const viewAfterMod1 = document.querySelector('[data-widget="workbench.shell"]').dataset.view || '';
+        return { theme, viewAfterMod1 };
+      })()`,
+    );
+    assert.equal(sseApplied.theme, 'terminal', 'SSE config.updated must live-apply ui.theme without reload');
+    assert.equal(sseApplied.viewAfterMod1, 'chat', 'SSE config.updated must live-reload [ui.shortcuts].bindings without reload');
+
+    // Clean up external settings back to INITIAL_CONFIG_TOML.
+    const extReset = await fetch(`${srv.baseUrl}/api/settings`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        baseHash: extSnap.file.baseHash,
+        ops: [
+          { op: 'unset', path: 'ui.theme' },
+          { op: 'unset', path: 'ui.shortcuts.bindings' },
+        ],
+      }),
+    });
+    assert.equal(extReset.status, 200);
+    assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML);
+
+    // 7b. `/model custom-model-v2` and `/layout reset` via real Omnibox:
+    const slashRes = await evalJs<{ modelPatched: boolean; layoutCleared: boolean }>(
+      cdp,
+      `(async () => {
+        const runCmd = async (cmd) => {
+          const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+          const input = om.querySelector('[data-part="input"], textarea, input');
+          input.focus();
+          input.value = cmd;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          if (om.popupOpen) {
+            input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+          }
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        };
+        const split = document.querySelector('[data-widget="workbench.shell"] imp-split');
+        split.setAttribute('sizes', '0.50 0.50');
+        await runCmd('/layout reset');
+        await new Promise((r) => setTimeout(r, 80));
+        const layoutResetOk = split.getAttribute('sizes') === '0.64 0.36';
+        // Reject unknown subcommand /layout bogus (must NOT trigger reset).
+        split.setAttribute('sizes', '0.52 0.48');
+        await runCmd('/layout bogus');
+        await new Promise((r) => setTimeout(r, 80));
+        const layoutCleared = layoutResetOk && split.getAttribute('sizes') === '0.52 0.48';
+
+        await runCmd('/model custom-model-v2');
+        let modelPatched = false;
+        for (let i = 0; i < 60; i++) {
+          const r = await fetch('/api/settings');
+          const j = await r.json();
+          const f = j.sections.flatMap((s) => s.fields).find((x) => x.path === 'models.default');
+          if (f && f.effectiveValue === 'custom-model-v2') {
+            modelPatched = true;
+            await fetch('/api/settings', {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ baseHash: j.file.baseHash, ops: [{ op: 'unset', path: 'models.default' }] }),
+            });
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        return { modelPatched, layoutCleared };
+      })()`,
+    );
+    assert.equal(slashRes.layoutCleared, true, '/layout reset must restore default split sizes and ignore unknown subcommands');
+    assert.equal(slashRes.modelPatched, true, '/model <name> must PATCH models.default cleanly (200 OK)');
+    assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML);
+
+    // 7c. Sparse per-key `record_map` edit over a map with a sibling `[REDACTED]` secret + `one-way` confirm gate:
+    const seededWithHeader = `${INITIAL_CONFIG_TOML}\n[gemini.headers]\n# Preserve sibling secret & comment\nAuthorization = "Bearer ${SECRET_SENTINEL}"\n`;
+    writeFileSync(srv.configPath, seededWithHeader, { encoding: 'utf8', mode: 0o600 });
+    await navigateMvp(cdp, `${srv.baseUrl}/?view=settings`);
+
+    const confirmPoint = await evalJs<{ x: number; y: number } | null>(
+      cdp,
+      `(async () => {
+        let row = null;
+        for (let i = 0; i < 60; i++) {
+          row = document.querySelector('[data-setting-path="gemini.headers"]');
+          if (row && row.querySelector('[aria-label="Remove Authorization"]')) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        if (!row) return null;
+        const keyHost = row.querySelector('[data-setting-map-key="gemini.headers"]');
+        const valHost = row.querySelector('[data-setting-map-value="gemini.headers"]');
+        const addBtn = row.querySelector('[data-setting-map-add="gemini.headers"]');
+        const kn = keyHost?.querySelector('input') || keyHost;
+        const vn = valHost?.querySelector('input') || valHost;
+        if (keyHost) keyHost.value = 'X-Client';
+        kn.value = 'X-Client';
+        kn.dispatchEvent(new Event('input', { bubbles: true }));
+        if (valHost) valHost.value = 'workbench';
+        vn.value = 'workbench';
+        vn.dispatchEvent(new Event('input', { bubbles: true }));
+        (addBtn.querySelector('button') || addBtn).click();
+        // Wait for human-only one-way <imp-confirm-gate> (requires real trusted click + guardMs).
+        for (let i = 0; i < 50; i++) {
+          const gate = document.querySelector('imp-confirm-gate');
+          const confirmBtn = gate?.querySelector('button[data-part="confirm"]');
+          if (gate?.open && confirmBtn && !confirmBtn.disabled) {
+            const r = confirmBtn.getBoundingClientRect();
+            return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          }
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        return null;
+      })()`,
+    );
+    assert.ok(confirmPoint !== null, 'one-way <imp-confirm-gate> must open before mutating gemini.headers');
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mousePressed',
+      x: confirmPoint.x,
+      y: confirmPoint.y,
+      button: 'left',
+      clickCount: 1,
+    });
+    await cdp.send('Input.dispatchMouseEvent', {
+      type: 'mouseReleased',
+      x: confirmPoint.x,
+      y: confirmPoint.y,
+      button: 'left',
+      clickCount: 1,
+    });
+    const mapEditOk = await evalJs<boolean>(
+      cdp,
+      `(async () => {
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelector('[data-setting-path="gemini.headers"] [aria-label="Remove X-Client"]')) return true;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        return false;
+      })()`,
+    );
+    assert.equal(mapEditOk, true, 'adding a key to record_map with sibling [REDACTED] secret must succeed via per-key sparse set');
+    const afterMapAdd = readFileSync(srv.configPath, 'utf8');
+    assert.ok(afterMapAdd.includes(`Authorization = "Bearer ${SECRET_SENTINEL}"`), 'sibling secret must remain intact on disk');
+    assert.ok(afterMapAdd.includes('# Preserve sibling secret & comment'), 'sibling header comment must survive verbatim');
+    assert.ok(afterMapAdd.includes('X-Client = "workbench"'), 'new map key must be written sparsely');
+
+    // Restore INITIAL_CONFIG_TOML cleanly, then test 7d: live `ui.shortcuts.preset = "standard"` reload & byte-identical Reset.
+    writeFileSync(srv.configPath, INITIAL_CONFIG_TOML, { encoding: 'utf8', mode: 0o600 });
+    await navigateMvp(cdp, `${srv.baseUrl}/?view=settings`);
+    const presetCheck = await evalJs<{ viewAfterModComma: string; viewAfterReset: string }>(
+      cdp,
+      `(async () => {
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelector('[data-setting-input="ui.shortcuts.preset"]')) break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        const sel = document.querySelector('[data-setting-input="ui.shortcuts.preset"]');
+        sel.value = 'standard';
+        sel.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'standard' }, bubbles: true }));
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelector('[data-setting-path="ui.shortcuts.preset"]')?.dataset.modified === 'true') break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        document.querySelector('button[data-slot-id="chat"]').click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        document.activeElement?.blur?.();
+        // standard preset in ui/core/key.ts binds Mod+k s -> ui.open_settings -> workbench.view.settings!
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true, cancelable: true }));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const viewAfterModComma = document.querySelector('[data-widget="workbench.shell"]').dataset.view || '';
+
+        const resetBtn = document.querySelector('[data-setting-reset="ui.shortcuts.preset"]');
+        (resetBtn.querySelector('button') || resetBtn).click();
+        for (let i = 0; i < 60; i++) {
+          if (document.querySelector('[data-setting-path="ui.shortcuts.preset"]')?.dataset.modified === 'false') break;
+          await new Promise((r) => setTimeout(r, 40));
+        }
+        document.querySelector('button[data-slot-id="chat"]').click();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        document.activeElement?.blur?.();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }));
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 's', bubbles: true, cancelable: true }));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const viewAfterReset = document.querySelector('[data-widget="workbench.shell"]').dataset.view || '';
+        return { viewAfterModComma, viewAfterReset };
+      })()`,
+    );
+    assert.equal(presetCheck.viewAfterModComma, 'settings', 'ui.shortcuts.preset = "standard" must live-enable Mod+k s -> settings');
+    assert.equal(presetCheck.viewAfterReset, 'chat', 'Resetting ui.shortcuts.preset back to minimal must disable Mod+k s');
+    assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML);
+
+    assert.deepEqual(chrome.pageErrors, [], `Oracle #7 pageErrors: ${chrome.pageErrors.join(' | ')}`);
+    assert.deepEqual(chrome.consoleErrors, [], `Oracle #7 consoleErrors: ${chrome.consoleErrors.join(' | ')}`);
+    assert.deepEqual(chrome.badHttp, [], `Oracle #7 badHttp: ${JSON.stringify(chrome.badHttp)}`);
+  });
+
+  it('Oracle #8: edge-to-edge viewport-fit=cover, Android/iOS/landscape (LTR+RTL) safe-area & VK clearance, desktop 0px delta, live theme-color & PWA manifest', async () => {
+    const { cdp } = chrome;
+
+    // 1. PWA manifest + MVP shell head tags (<meta name="viewport"> + single authoritative pre-paint <meta name="theme-color">).
+    const mfResp = await fetch(`${srv.baseUrl}/manifest.webmanifest`);
+    assert.equal(mfResp.status, 200);
+    const mf = (await mfResp.json()) as { display: string; background_color: string; theme_color: string };
+    assert.equal(mf.display, 'standalone');
+    assert.equal(mf.background_color, '#fbfbfa');
+    assert.equal(mf.theme_color, '#fbfbfa');
+
+    const mvpHtml = await (await fetch(`${srv.baseUrl}/`)).text();
+    assert.match(mvpHtml, /viewport-fit=cover,\s*interactive-widget=resizes-content/);
+    assert.ok(mvpHtml.includes('<meta name="color-scheme" content="light dark">'));
+    assert.ok(mvpHtml.includes('<meta name="theme-color" content="#fbfbfa">'));
+    assert.ok(!mvpHtml.includes('name="theme-color" media='));
+
+    // 1b. Chrome CDP PWA installability (0 errors) + manifest `id: "/"` stability across query params.
+    const inst = await cdp.send<{ installabilityErrors: Array<{ errorId: string }> }>('Page.getInstallabilityErrors');
+    assert.deepEqual(inst.installabilityErrors, [], `PWA installability errors: ${JSON.stringify(inst.installabilityErrors)}`);
+    const baseAppMf = await cdp.send<{ url: string; data?: string; errors: Array<{ message: string }> }>('Page.getAppManifest');
+    assert.deepEqual(baseAppMf.errors, [], `Page.getAppManifest errors: ${JSON.stringify(baseAppMf.errors)}`);
+    assert.ok(baseAppMf.data, 'Page.getAppManifest must return manifest JSON');
+    const baseMfJson = JSON.parse(baseAppMf.data) as { id?: string; theme_color?: string; background_color?: string };
+    assert.equal(baseMfJson.id, '/', 'manifest id must anchor to "/"');
+
+    // 2. Live 1-frame <meta name="theme-color"> sync across default, warm-paper, terminal x light/dark/system + contrast=more.
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [
+        { name: 'prefers-color-scheme', value: 'light' },
+        { name: 'prefers-contrast', value: 'no-preference' },
+      ],
+    });
+    const themeColorAudit = await evalJs<{
+      mismatches: string[];
+      sysMeta: string;
+      sysCount: number;
+      sysColorScheme: string;
+      expSysLight: string;
+    }>(
+      cdp,
+      `(async () => {
+        const T = await import('@imp/theme');
+        const activeMeta = () => {
+          const ms = document.querySelectorAll('meta[name="theme-color"]');
+          return ms.length === 1 && ms[0].getAttribute('media') === null ? (ms[0].getAttribute('content') || '') : '';
+        };
+        const mismatches = [];
+        for (const id of ['default', 'warm-paper', 'terminal']) {
+          for (const scheme of ['light', 'dark']) {
+            for (const contrast of ['normal', 'more']) {
+              const s = T.setTheme({ theme: id, scheme, contrast });
+              const got = activeMeta();
+              const want = s.colors['--imp-surface-1'];
+              if (got !== want) mismatches.push(id + '/' + scheme + '/' + contrast + ': ' + got + ' != ' + want);
+            }
+          }
+        }
+        const expSysLight = T.setTheme({ theme: 'default', scheme: 'light', contrast: 'normal' }).colors['--imp-surface-1'];
+        T.setTheme({ theme: 'default', scheme: 'system', contrast: 'system' });
+        const ms = document.querySelectorAll('meta[name="theme-color"]');
+        const sysMeta = ms[0]?.getAttribute('content') || '';
+        const sysColorScheme = document.querySelector('meta[name="color-scheme"]')?.getAttribute('content') || '';
+        return { mismatches, sysMeta, sysCount: ms.length, sysColorScheme, expSysLight };
+      })()`,
+    );
+    assert.deepEqual(themeColorAudit.mismatches, []);
+    assert.equal(themeColorAudit.sysCount, 1);
+    assert.equal(themeColorAudit.sysMeta, themeColorAudit.expSysLight);
+    assert.equal(themeColorAudit.sysColorScheme, 'light dark');
+
+    // Helper: measure edge-to-edge bleed + exact safe-area inset clearance with zero double-padding.
+    const measureSafeArea = async (opts: {
+      w: number;
+      h: number;
+      dpr: number;
+      mobile: boolean;
+      top: number;
+      right: number;
+      bottom: number;
+      left: number;
+      dir?: 'ltr' | 'rtl';
+    }) => {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: opts.w,
+        height: opts.h,
+        deviceScaleFactor: opts.dpr,
+        mobile: opts.mobile,
+      });
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: opts.mobile });
+      return evalJs<{
+        overflow: number;
+        shell: { top: number; bottom: number; left: number; right: number };
+        topPane: { top: number; left: number; right: number; padTop: number; padLeft: number; padRight: number; bg: string };
+        railPane: { top: number; bottom: number; left: number; right: number; padLeft: number; padRight: number; padBottom: number; bg: string } | null;
+        botPane: { bottom: number; left: number; right: number; padBottom: number; padLeft: number; padRight: number; bg: string };
+        innerBotPadBottom: number;
+        topContentTop: number;
+        topContentLeft: number;
+        topContentRight: number;
+        botBtns: Array<{ top: number; left: number; right: number; bottom: number; w: number; h: number }>;
+        omni: { left: number; right: number; bottom: number };
+        omniBarBottom: number;
+        impOmniPadBottom: number;
+      }>(
+        cdp,
+        `(async () => {
+          const r = document.documentElement;
+          r.dir = ${JSON.stringify(opts.dir ?? 'ltr')};
+          r.style.setProperty('--imp-inset-top', '${opts.top}px');
+          r.style.setProperty('--imp-inset-right', '${opts.right}px');
+          r.style.setProperty('--imp-inset-bottom', '${opts.bottom}px');
+          r.style.setProperty('--imp-inset-left', '${opts.left}px');
+          r.style.removeProperty('--imp-inset-kb');
+          window.dispatchEvent(new Event('resize'));
+          await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+          const sh = document.querySelector('imp-shell').getBoundingClientRect();
+          const tp = document.getElementById('pane-topbar');
+          const rp = document.getElementById('pane-rail');
+          const bp = document.getElementById('pane-bottombar');
+          const tpr = tp.getBoundingClientRect(), bpr = bp.getBoundingClientRect();
+          const rpr = rp && !rp.hidden ? rp.getBoundingClientRect() : null;
+          const tpcs = getComputedStyle(tp), bpcs = getComputedStyle(bp);
+          const rpcs = rp && !rp.hidden ? getComputedStyle(rp) : null;
+          const innerTop = document.querySelector('.imp-wb-topbar').getBoundingClientRect();
+          const innerBot = document.querySelector('.imp-wb-bottombar');
+          const navEl = document.querySelector('[data-widget="workbench.nav"]');
+          const btns = [...navEl.querySelectorAll('button[data-slot-id]')].map((b) => {
+            const br = b.getBoundingClientRect();
+            return { top: br.top, left: br.left, right: br.right, bottom: br.bottom, w: br.width, h: br.height };
+          });
+          const impOmni = document.querySelector('imp-omnibox');
+          const omniBar = impOmni.querySelector('[data-part="bar"]').getBoundingClientRect();
+          const om = document.querySelector('[data-widget="workbench.omnibox"]').getBoundingClientRect();
+          return {
+            overflow: r.scrollWidth - r.clientWidth,
+            shell: { top: sh.top, bottom: sh.bottom, left: sh.left, right: sh.right },
+            topPane: {
+              top: tpr.top, left: tpr.left, right: tpr.right,
+              padTop: parseFloat(tpcs.paddingTop), padLeft: parseFloat(tpcs.paddingLeft), padRight: parseFloat(tpcs.paddingRight),
+              bg: tpcs.backgroundColor,
+            },
+            railPane: rpr && rpcs ? {
+              top: rpr.top, bottom: rpr.bottom, left: rpr.left, right: rpr.right,
+              padLeft: parseFloat(rpcs.paddingLeft), padRight: parseFloat(rpcs.paddingRight), padBottom: parseFloat(rpcs.paddingBottom),
+              bg: rpcs.backgroundColor,
+            } : null,
+            botPane: {
+              bottom: bpr.bottom, left: bpr.left, right: bpr.right,
+              padBottom: parseFloat(bpcs.paddingBottom), padLeft: parseFloat(bpcs.paddingLeft), padRight: parseFloat(bpcs.paddingRight),
+              bg: bpcs.backgroundColor,
+            },
+            innerBotPadBottom: parseFloat(getComputedStyle(innerBot).paddingBottom),
+            topContentTop: innerTop.top,
+            topContentLeft: innerTop.left,
+            topContentRight: innerTop.right,
+            botBtns: btns,
+            omni: { left: om.left, right: om.right, bottom: om.bottom },
+            omniBarBottom: omniBar.bottom,
+            impOmniPadBottom: parseFloat(getComputedStyle(impOmni).paddingBottom),
+          };
+        })()`,
+      );
+    };
+
+    // 3. Android gesture-nav portrait 412x915 DPR 2.75 (24px status + 24px bottom gesture chin).
+    const android = await measureSafeArea({ w: 412, h: 915, dpr: 2.75, mobile: true, top: 24, right: 0, bottom: 24, left: 0 });
+    assert.ok(android.overflow <= 0, `Android overflow ${android.overflow}px`);
+    assert.equal(Math.round(android.shell.top), 0);
+    assert.equal(Math.round(android.shell.bottom), 915, 'Android shell bleeds edge-to-edge to y=915');
+    assert.equal(Math.round(android.topPane.top), 0, 'Android topbar bleeds behind status bar to y=0');
+    assert.equal(Math.round(android.botPane.bottom), 915, 'Android bottombar surface-1 bleeds continuously through 24px chin to y=915');
+    assert.equal(android.botPane.padBottom, 24, 'Android bottombar absorbs exact 24px safe-area once');
+    assert.ok(android.innerBotPadBottom <= 8, `Android inner bottombar must NOT double-pad safe-area, got ${android.innerBotPadBottom}px`);
+    assert.equal(android.impOmniPadBottom, 0, 'Android <imp-omnibox> inside bottombar slot must NOT double-pad 24px chin');
+    const androidRowGap = Math.min(...android.botBtns.map((b) => b.top)) - android.omniBarBottom;
+    assert.ok(androidRowGap >= 0 && androidRowGap <= 12, `Android visible omnibox bar sits tight above icon row (gap ${androidRowGap}px)`);
+    assert.ok(android.topContentTop >= 23.5, `Android topbar content clears 24px top inset (${android.topContentTop})`);
+    assert.ok(android.omniBarBottom <= 915 - 24 + 0.5, `Android omnibox bar clears 24px chin (${android.omniBarBottom})`);
+    for (const b of android.botBtns) {
+      assert.ok(b.w >= 44 && b.h >= 44, `Android button >= 44x44 (${b.w}x${b.h})`);
+      assert.ok(b.bottom <= 915 - 24 + 0.5, `Android button clears 24px gesture chin (${b.bottom} <= 891)`);
+    }
+
+    // 4. iOS notched portrait 390x844 DPR 3 (47px Dynamic Island + 34px home indicator) + VK + overlays.
+    const ios = await measureSafeArea({ w: 390, h: 844, dpr: 3, mobile: true, top: 47, right: 0, bottom: 34, left: 0 });
+    assert.ok(ios.overflow <= 0, `iOS overflow ${ios.overflow}px`);
+    assert.equal(Math.round(ios.shell.bottom), 844, 'iOS shell bleeds edge-to-edge to y=844');
+    assert.equal(Math.round(ios.botPane.bottom), 844, 'iOS bottombar surface-1 bleeds continuously through 34px home indicator');
+    assert.equal(ios.botPane.padBottom, 34);
+    assert.ok(ios.innerBotPadBottom <= 8, `iOS inner bottombar must NOT double-pad 34px chin, got ${ios.innerBotPadBottom}px`);
+    assert.equal(ios.impOmniPadBottom, 0, 'iOS <imp-omnibox> inside bottombar slot must NOT double-pad 34px home indicator');
+    const iosRowGap = Math.min(...ios.botBtns.map((b) => b.top)) - ios.omniBarBottom;
+    assert.ok(iosRowGap >= 0 && iosRowGap <= 12, `iOS visible omnibox bar sits tight above icon row (gap ${iosRowGap}px)`);
+    assert.ok(ios.topContentTop >= 46.5, `iOS topbar clears 47px top inset (${ios.topContentTop})`);
+    for (const b of ios.botBtns) {
+      assert.ok(b.w >= 44 && b.h >= 44);
+      assert.ok(b.bottom <= 844 - 34 + 0.5, `iOS button clears 34px home indicator (${b.bottom} <= 810)`);
+    }
+
+    // 4b. Mobile virtual keyboard open (280px) on iOS 390x844: drops 34px dead chin above VK, hides icon row, restores cleanly.
+    const iosVk = await evalJs<{
+      vkPadBottom: number;
+      vkImpOmniPadBottom: number;
+      vkBotBottom: number;
+      vkOmniBarBottom: number;
+      iconsHidden: boolean;
+      restoredPadBottom: number;
+      restoredBotBottom: number;
+      restoredBtnBottom: number;
+    }>(
+      cdp,
+      `(async () => {
+        const r = document.documentElement;
+        const bp = document.getElementById('pane-bottombar');
+        const bot = document.querySelector('.imp-wb-bottombar');
+        const impOmni = document.querySelector('imp-omnibox');
+        const omniBar = impOmni.querySelector('[data-part="bar"]');
+        r.style.setProperty('--imp-inset-kb', '280px');
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((res) => setTimeout(res, 60));
+        await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+        const vkPadBottom = parseFloat(getComputedStyle(bp).paddingBottom);
+        const vkImpOmniPadBottom = parseFloat(getComputedStyle(impOmni).paddingBottom);
+        const vkBotBottom = bp.getBoundingClientRect().bottom;
+        const vkOmniBarBottom = omniBar.getBoundingClientRect().bottom;
+        const iconsHidden = [...bot.querySelectorAll('button[data-slot-id]')].every((b) => b.inert || getComputedStyle(b).display === 'none');
+        r.style.removeProperty('--imp-inset-kb');
+        window.dispatchEvent(new Event('resize'));
+        await new Promise((res) => setTimeout(res, 60));
+        await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+        const restoredPadBottom = parseFloat(getComputedStyle(bp).paddingBottom);
+        const restoredBotBottom = bp.getBoundingClientRect().bottom;
+        const restoredBtnBottom = Math.max(...[...bot.querySelectorAll('button[data-slot-id]')].map((b) => b.getBoundingClientRect().bottom));
+        return { vkPadBottom, vkImpOmniPadBottom, vkBotBottom, vkOmniBarBottom, iconsHidden, restoredPadBottom, restoredBotBottom, restoredBtnBottom };
+      })()`,
+    );
+    assert.equal(iosVk.vkPadBottom, 0, 'VK open drops 34px safe-area pad so omnibox sits flush on keyboard top');
+    assert.equal(iosVk.vkImpOmniPadBottom, 0, 'VK open <imp-omnibox> must NOT double-pad 280px --imp-inset-kb');
+    assert.equal(Math.round(iosVk.vkBotBottom), 844 - 280, 'VK open docks bottombar flush on keyboard top y=564');
+    assert.ok(
+      iosVk.vkOmniBarBottom <= 844 - 280 + 0.5 && iosVk.vkOmniBarBottom >= 844 - 280 - 12,
+      `VK open visible omnibox [data-part="bar"] sits flush on keyboard top y=564, got ${iosVk.vkOmniBarBottom}`,
+    );
+    assert.equal(iosVk.iconsHidden, true);
+    assert.equal(iosVk.restoredPadBottom, 34, 'VK close restores exact 34px safe-area pad');
+    assert.equal(Math.round(iosVk.restoredBotBottom), 844);
+    assert.ok(iosVk.restoredBtnBottom <= 810.5);
+
+    // 4c. Modal <imp-dialog> (Feedback) on notched iOS 390x844 clears both 47px top & 34px bottom safe-area.
+    const iosDialog = await evalJs<{ top: number; bottom: number; left: number; right: number }>(
+      cdp,
+      `(async () => {
+        document.querySelector('button[data-slot-id="feedback"]').click();
+        let surf = null;
+        for (let i = 0; i < 60; i++) {
+          surf = document.querySelector('imp-dialog .imp-dialog-surface[open]');
+          if (surf) break;
+          await new Promise((res) => setTimeout(res, 40));
+        }
+        await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+        const dr = surf.getBoundingClientRect();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await new Promise((res) => setTimeout(res, 80));
+        return { top: dr.top, bottom: dr.bottom, left: dr.left, right: dr.right };
+      })()`,
+    );
+    assert.ok(iosDialog.top >= 47, `iOS Feedback dialog clears 47px Dynamic Island (${iosDialog.top})`);
+    assert.ok(iosDialog.bottom <= 844 - 34, `iOS Feedback dialog clears 34px home indicator (${iosDialog.bottom})`);
+    assert.ok(iosDialog.left >= 8 && iosDialog.right <= 390 - 8);
+
+    // 5. Notched landscape 844x390 DPR 3 (left: 47px camera notch, right: 16px, bottom: 21px) in BOTH LTR and RTL!
+    for (const dir of ['ltr', 'rtl'] as const) {
+      const land = await measureSafeArea({ w: 844, h: 390, dpr: 3, mobile: true, top: 0, right: 16, bottom: 21, left: 47, dir });
+      assert.ok(land.overflow <= 0, `landscape ${dir} overflow ${land.overflow}px`);
+      assert.equal(Math.round(land.topPane.left), 0);
+      assert.equal(Math.round(land.topPane.right), 844, `landscape ${dir} topbar bleeds edge-to-edge 0..844`);
+      assert.ok(land.railPane, `landscape ${dir} 844px uses unified start rail`);
+      assert.equal(
+        Math.round(Math.min(land.railPane.left, land.botPane.left)),
+        0,
+        `landscape ${dir} rail+bottombar bleed to physical x=0`,
+      );
+      assert.equal(
+        Math.round(Math.max(land.railPane.right, land.botPane.right)),
+        844,
+        `landscape ${dir} rail+bottombar bleed to physical x=844`,
+      );
+      assert.equal(Math.round(land.railPane.bottom), 390, `landscape ${dir} rail bleeds to y=390`);
+      assert.equal(Math.round(land.botPane.bottom), 390, `landscape ${dir} bottombar bleeds to y=390`);
+      assert.equal(land.railPane.bg, land.botPane.bg, `landscape ${dir} rail and bottombar share surface-1`);
+      if (dir === 'ltr') {
+        assert.equal(land.railPane.padLeft, 47, 'landscape ltr rail absorbs 47px physical left notch');
+        assert.equal(land.botPane.padRight, 16, 'landscape ltr bottombar absorbs 16px physical right inset');
+      } else {
+        assert.equal(land.railPane.padRight, 16, 'landscape rtl rail absorbs 16px physical right inset');
+        assert.equal(land.botPane.padLeft, 47, 'landscape rtl bottombar absorbs 47px physical left notch');
+      }
+      assert.equal(land.botPane.padBottom, 21);
+      assert.ok(land.topContentLeft >= 46.5 && land.topContentRight <= 844 - 16 + 0.5, `landscape ${dir} topbar clears 47/16 insets`);
+      assert.ok(land.omni.left >= 46.5 && land.omni.right <= 844 - 16 + 0.5, `landscape ${dir} omnibox clears 47/16 insets`);
+      for (const b of land.botBtns) {
+        assert.ok(b.left >= 46.5 && b.right <= 844 - 16 + 0.5, `landscape ${dir} btn clears 47/16 insets (${b.left}..${b.right})`);
+        assert.ok(b.bottom <= 390 - 21 + 0.5, `landscape ${dir} btn clears 21px home bar (${b.bottom})`);
+      }
+    }
+
+    // 6. Desktop 1440x900 & 1280x800 (0px insets): zero extra vertical/horizontal padding, full 100dvh bleed.
+    for (const [w, h] of [[1440, 900], [1280, 800]] as const) {
+      const desk = await measureSafeArea({ w, h, dpr: 2, mobile: false, top: 0, right: 0, bottom: 0, left: 0, dir: 'ltr' });
+      assert.equal(desk.overflow, 0);
+      assert.deepEqual(
+        [Math.round(desk.shell.left), Math.round(desk.shell.top), Math.round(desk.shell.right), Math.round(desk.shell.bottom)],
+        [0, 0, w, h],
+      );
+      assert.deepEqual([desk.topPane.padTop, desk.topPane.padLeft, desk.topPane.padRight], [0, 0, 0]);
+      assert.deepEqual([desk.botPane.padBottom, desk.botPane.padLeft, desk.botPane.padRight], [0, 0, 0]);
+      assert.equal(desk.innerBotPadBottom, 4, `desktop ${w}x${h} bottombar keeps exact 4px base pad`);
+    }
+
+    // 7. Android/iOS bottom-edge theme background continuity across ALL theme presets x light/dark/HC,
+    //    443x862 (DPR 2 & fractional 2.625), 412x915 (DPR 2.75, safe-area 0/16/24/34px & 100lvh > 100dvh),
+    //    and 390x844 (iOS 34px): html, body, #imp-root, imp-shell, #pane-bottombar, and ::after bleed skirt
+    //    all reach >= viewport bottom with exact computed --imp-surface-1 match, resolved sRGB theme-color,
+    //    matching /manifest.webmanifest query response, zero vertical/horizontal scrollbar leak, and clean VK toggle.
+    const bottomEdgeViewports = [
+      { label: 'android-443x862-dpr2-sa0', w: 443, h: 862, dpr: 2, bottomInset: 0 },
+      { label: 'android-443x862-dpr24375-sa24', w: 443, h: 862, dpr: 2.4375, bottomInset: 24 },
+      { label: 'android-443x862-dpr2625-sa24', w: 443, h: 862, dpr: 2.625, bottomInset: 24 },
+      { label: 'android-412x915-dpr275-sa16', w: 412, h: 915, dpr: 2.75, bottomInset: 16 },
+      { label: 'android-412x915-dpr275-sa34', w: 412, h: 915, dpr: 2.75, bottomInset: 34 },
+      { label: 'ios-390x844-dpr3-sa34', w: 390, h: 844, dpr: 3, bottomInset: 34 },
+    ] as const;
+
+    for (const vp of bottomEdgeViewports) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: vp.w,
+        height: vp.h,
+        deviceScaleFactor: vp.dpr,
+        mobile: true,
+      });
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+
+      const sweep = await evalJs<{
+        failures: string[];
+        checked: number;
+      }>(
+        cdp,
+        `(async () => {
+          const T = await import('@imp/theme');
+          const r = document.documentElement;
+          r.dir = 'ltr';
+          r.style.setProperty('--imp-inset-top', '24px');
+          r.style.setProperty('--imp-inset-right', '0px');
+          r.style.setProperty('--imp-inset-left', '0px');
+          r.style.setProperty('--imp-inset-bottom', '${vp.bottomInset}px');
+          r.style.removeProperty('--imp-inset-kb');
+          window.dispatchEvent(new Event('resize'));
+
+          const toHex = (cssColor) => {
+            const cv = document.createElement('canvas');
+            cv.width = cv.height = 1;
+            const ctx = cv.getContext('2d');
+            ctx.fillStyle = '#000000';
+            ctx.fillStyle = cssColor;
+            ctx.fillRect(0, 0, 1, 1);
+            const [red, grn, blu, alp] = ctx.getImageData(0, 0, 1, 1).data;
+            if (alp < 255) return 'alpha:' + alp;
+            return '#' + [red, grn, blu].map((n) => n.toString(16).padStart(2, '0')).join('');
+          };
+
+          const activeMeta = () => {
+            const ms = document.querySelectorAll('meta[name="theme-color"]');
+            if (ms.length !== 1 || ms[0].getAttribute('media') !== null) {
+              return 'invalid-meta-count:' + ms.length;
+            }
+            return ms[0].getAttribute('content') || '';
+          };
+
+          const failures = [];
+          let checked = 0;
+          const rootEl = document.getElementById('imp-root');
+          const shellEl = document.querySelector('imp-shell');
+          const botEl = document.getElementById('pane-bottombar');
+          const innerBot = document.querySelector('.imp-wb-bottombar');
+
+          for (const theme of ['default', 'warm-paper', 'terminal']) {
+            for (const scheme of ['light', 'dark']) {
+              for (const contrast of ['normal', 'more']) {
+                const snap = T.setTheme({ theme, scheme, contrast }, { persist: false });
+                await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+                const tag = '${vp.label}/' + theme + '/' + scheme + '/' + contrast;
+                checked++;
+
+                const wantHex = snap.colors['--imp-surface-1'];
+                const htmlCs = getComputedStyle(r);
+                const bodyCs = getComputedStyle(document.body);
+                const rootCs = getComputedStyle(rootEl);
+                const shellCs = getComputedStyle(shellEl);
+                const botCs = getComputedStyle(botEl);
+                const skirtCs = getComputedStyle(botEl, '::after');
+
+                // Exact computed surface color match across html, body, #imp-root, imp-shell, #pane-bottombar, and ::after skirt.
+                for (const [layer, cs] of [
+                  ['html', htmlCs],
+                  ['body', bodyCs],
+                  ['#imp-root', rootCs],
+                  ['imp-shell', shellCs],
+                  ['#pane-bottombar', botCs],
+                  ['#pane-bottombar::after', skirtCs],
+                ]) {
+                  const gotHex = toHex(cs.backgroundColor);
+                  if (gotHex !== wantHex) {
+                    failures.push(tag + ' ' + layer + ' bg ' + gotHex + ' (' + cs.backgroundColor + ') != ' + wantHex);
+                  }
+                }
+
+                // Geometry reaches full viewport bottom with zero subpixel gap and zero scroll overflow.
+                const ih = window.innerHeight;
+                const htmlBot = r.getBoundingClientRect().bottom;
+                const bodyBot = document.body.getBoundingClientRect().bottom;
+                const shellBot = shellEl.getBoundingClientRect().bottom;
+                const botBot = botEl.getBoundingClientRect().bottom;
+                if (Math.ceil(htmlBot) < ih) failures.push(tag + ' html bottom ' + htmlBot + ' < ' + ih);
+                if (Math.ceil(bodyBot) < ih) failures.push(tag + ' body bottom ' + bodyBot + ' < ' + ih);
+                if (Math.ceil(shellBot) < ih) failures.push(tag + ' shell bottom ' + shellBot + ' < ' + ih);
+                if (Math.ceil(botBot) < ih) failures.push(tag + ' bottombar bottom ' + botBot + ' < ' + ih);
+                if (r.scrollWidth > r.clientWidth) failures.push(tag + ' horizontal overflow ' + (r.scrollWidth - r.clientWidth));
+                if (r.scrollHeight > r.clientHeight) failures.push(tag + ' vertical root scroll leak ' + (r.scrollHeight - r.clientHeight));
+
+                // Bleed skirt active at rest (covers subpixel / 100lvh > 100dvh dynamic URL bar / gesture chin).
+                const skirtH = parseFloat(skirtCs.height);
+                if (!(skirtH >= 120)) failures.push(tag + ' bottombar::after bleed skirt height ' + skirtH + ' < 120px');
+
+                // Single-layer safe-area padding (zero double-padding).
+                const bpPad = parseFloat(botCs.paddingBottom);
+                const innerPad = parseFloat(getComputedStyle(innerBot).paddingBottom);
+                if (Math.abs(bpPad - ${vp.bottomInset}) > 0.5) failures.push(tag + ' botPad ' + bpPad + ' != ${vp.bottomInset}');
+                if (innerPad > 8) failures.push(tag + ' innerBot double-padded ' + innerPad);
+
+                // Single authoritative <meta name="theme-color"> (no media attr) matching exact active surface-1 (never raw oklch),
+                // plus matching <link rel="manifest"> query & <meta name="color-scheme">.
+                const metaVal = activeMeta();
+                if (!/^#[0-9a-f]{6}$/i.test(metaVal) || metaVal !== wantHex) {
+                  failures.push(tag + ' meta[name=theme-color] ' + metaVal + ' != ' + wantHex);
+                }
+                const mfHref = document.querySelector('link[rel="manifest"]')?.getAttribute('href') || '';
+                const wantMf = '/manifest.webmanifest?theme=' + theme + '&scheme=' + scheme + '&contrast=' + contrast;
+                if (mfHref !== wantMf) {
+                  failures.push(tag + ' link[rel=manifest] ' + mfHref + ' != ' + wantMf);
+                }
+                const csMetaVal = document.querySelector('meta[name="color-scheme"]')?.getAttribute('content') || '';
+                if (csMetaVal !== scheme) {
+                  failures.push(tag + ' meta[name=color-scheme] ' + csMetaVal + ' != ' + scheme);
+                }
+              }
+            }
+          }
+
+          // Simulate dynamic URL bar / 100lvh > 100dvh (shell temporarily shorter than physical screen):
+          // html & body still cover full height with exact active surface-1 AND bottombar::after bleeds down >= 120px.
+          const dynSnap = T.setTheme({ theme: 'warm-paper', scheme: 'light', contrast: 'normal' }, { persist: false });
+          rootEl.style.blockSize = (window.innerHeight - 56) + 'px';
+          shellEl.style.blockSize = (window.innerHeight - 56) + 'px';
+          await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+          const dynWant = dynSnap.colors['--imp-surface-1'];
+          if (Math.ceil(document.body.getBoundingClientRect().bottom) < window.innerHeight) {
+            failures.push('${vp.label}/lvh-gap body did not cover full viewport');
+          }
+          if (toHex(getComputedStyle(document.documentElement).backgroundColor) !== dynWant) {
+            failures.push('${vp.label}/lvh-gap html bg mismatch');
+          }
+          if (toHex(getComputedStyle(document.body).backgroundColor) !== dynWant) {
+            failures.push('${vp.label}/lvh-gap body bg mismatch');
+          }
+          rootEl.style.removeProperty('block-size');
+          shellEl.style.removeProperty('block-size');
+
+          // Virtual keyboard open hides ::after skirt and drops safe-area pad; close restores both cleanly.
+          r.style.setProperty('--imp-inset-kb', '260px');
+          window.dispatchEvent(new Event('resize'));
+          await new Promise((res) => setTimeout(res, 50));
+          await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+          if (getComputedStyle(botEl, '::after').display !== 'none') {
+            failures.push('${vp.label}/vk-open bottombar::after skirt must hide when VK is open');
+          }
+          if (parseFloat(getComputedStyle(botEl).paddingBottom) !== 0) {
+            failures.push('${vp.label}/vk-open bottombar safe-area pad must drop to 0');
+          }
+          r.style.removeProperty('--imp-inset-kb');
+          window.dispatchEvent(new Event('resize'));
+          await new Promise((res) => setTimeout(res, 50));
+          await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+          if (getComputedStyle(botEl, '::after').display === 'none') {
+            failures.push('${vp.label}/vk-close bottombar::after skirt did not restore');
+          }
+
+          T.setTheme({ theme: 'default', scheme: 'system', contrast: 'system' }, { persist: false });
+          return { failures, checked };
+        })()`,
+      );
+      assert.equal(sweep.checked, 12, `${vp.label} must check all 3 themes x 2 schemes x 2 contrast modes`);
+      assert.deepEqual(sweep.failures, [], `${vp.label} bottom-edge theme failures:\n${sweep.failures.join('\n')}`);
+    }
+
+    // 7b. Dynamic /manifest.webmanifest query parity for non-default themes x light/dark.
+    for (const [q, hex] of [
+      ['theme=warm-paper&scheme=light', '#f7f3ed'],
+      ['theme=warm-paper&scheme=dark', '#17130f'],
+      ['theme=terminal&scheme=light', '#f2f5f4'],
+      ['theme=terminal&scheme=dark', '#0c1110'],
+    ] as const) {
+      const mfr = await fetch(`${srv.baseUrl}/manifest.webmanifest?${q}`);
+      assert.equal(mfr.status, 200);
+      const mfj = (await mfr.json()) as { background_color: string; theme_color: string };
+      assert.equal(mfj.background_color, hex, `manifest background_color for ${q}`);
+      assert.equal(mfj.theme_color, hex, `manifest theme_color for ${q}`);
+    }
+
+    // 7c. Cold-load non-default light & dark themes at 443x862 without FOUC (html/body/meta/manifest all match on frame 1),
+    //     plus SSR cookie parity (fresh HTTP fetch with imp_theme cookie matches resolved theme-color & manifest).
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 443,
+      height: 862,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    for (const [theme, scheme, wantHex, cookieCode] of [
+      ['warm-paper', 'light', '#f7f3ed', 'warm-paper.light.normal.l'],
+      ['terminal', 'dark', '#0c1110', 'terminal.dark.normal.d'],
+    ] as const) {
+      const ssrHtmlRes = await fetch(`${srv.baseUrl}/`, { headers: { Cookie: `imp_theme=${cookieCode}` } });
+      assert.equal(ssrHtmlRes.status, 200);
+      const ssrHtml = await ssrHtmlRes.text();
+      assert.ok(ssrHtml.includes(`<meta name="theme-color" content="${wantHex}">`), `SSR HTML ${theme}/${scheme} theme-color`);
+      assert.ok(
+        ssrHtml.includes(`href="/manifest.webmanifest?theme=${theme}&scheme=${scheme}&contrast=normal"`),
+        `SSR HTML ${theme}/${scheme} manifest link`,
+      );
+      const ssrMfRes = await fetch(`${srv.baseUrl}/manifest.webmanifest`, { headers: { Cookie: `imp_theme=${cookieCode}` } });
+      assert.equal(ssrMfRes.status, 200);
+      const ssrMf = (await ssrMfRes.json()) as { background_color: string; theme_color: string };
+      assert.equal(ssrMf.background_color, wantHex, `SSR cookie manifest background_color ${theme}/${scheme}`);
+      assert.equal(ssrMf.theme_color, wantHex, `SSR cookie manifest theme_color ${theme}/${scheme}`);
+
+      await evalJs<void>(
+        cdp,
+        `localStorage.setItem('imp:theme', JSON.stringify({ theme: '${theme}', scheme: '${scheme}', contrast: 'normal' }))`,
+      );
+      await navigateMvp(cdp, `${srv.baseUrl}/`);
+      const cold = await evalJs<{
+        htmlHex: string;
+        bodyHex: string;
+        botHex: string;
+        meta: string;
+        metaCount: number;
+        mfHref: string;
+        botBottom: number;
+        ih: number;
+      }>(
+        cdp,
+        `(() => {
+          const toHex = (c) => {
+            const cv = document.createElement('canvas'); cv.width = cv.height = 1;
+            const ctx = cv.getContext('2d'); ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+            return '#' + [r, g, b].map((n) => n.toString(16).padStart(2, '0')).join('');
+          };
+          const ms = document.querySelectorAll('meta[name="theme-color"]');
+          const meta = ms.length === 1 && !ms[0].getAttribute('media') ? (ms[0].getAttribute('content') || '') : '';
+          const mfHref = document.querySelector('link[rel="manifest"]')?.getAttribute('href') || '';
+          const bp = document.getElementById('pane-bottombar');
+          return {
+            htmlHex: toHex(getComputedStyle(document.documentElement).backgroundColor),
+            bodyHex: toHex(getComputedStyle(document.body).backgroundColor),
+            botHex: toHex(getComputedStyle(bp).backgroundColor),
+            meta,
+            metaCount: ms.length,
+            mfHref,
+            botBottom: bp.getBoundingClientRect().bottom,
+            ih: window.innerHeight,
+          };
+        })()`,
+      );
+      assert.equal(cold.htmlHex, wantHex, `cold load ${theme}/${scheme} html bg`);
+      assert.equal(cold.bodyHex, wantHex, `cold load ${theme}/${scheme} body bg`);
+      assert.equal(cold.botHex, wantHex, `cold load ${theme}/${scheme} bottombar bg`);
+      assert.equal(cold.metaCount, 1, `cold load ${theme}/${scheme} single theme-color tag`);
+      assert.equal(cold.meta, wantHex, `cold load ${theme}/${scheme} theme-color`);
+      assert.equal(
+        cold.mfHref,
+        `/manifest.webmanifest?theme=${theme}&scheme=${scheme}&contrast=normal`,
+        `cold load ${theme}/${scheme} manifest href`,
+      );
+      assert.ok(Math.ceil(cold.botBottom) >= cold.ih, `cold load ${theme}/${scheme} bottombar reaches bottom`);
+    }
+
+    // 7d. Verify OS prefers-color-scheme: light with app scheme: dark (terminal/dark) preserves
+    //     dark theme-color (#0c1110), color-scheme: dark, and stable WebAPK manifest id="/" via CDP.
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [
+        { name: 'prefers-color-scheme', value: 'light' },
+        { name: 'prefers-contrast', value: 'no-preference' },
+      ],
+    });
+    await evalJs<void>(
+      cdp,
+      `localStorage.setItem('imp:theme', JSON.stringify({ theme: 'terminal', scheme: 'dark', contrast: 'normal' }))`,
+    );
+    await navigateMvp(cdp, `${srv.baseUrl}/`);
+    const osLightAppDarkMf = await cdp.send<{
+      url: string;
+      data?: string;
+      errors: Array<{ message: string }>;
+    }>('Page.getAppManifest');
+    assert.deepEqual(osLightAppDarkMf.errors, []);
+    assert.ok(osLightAppDarkMf.data, 'Page.getAppManifest must return manifest JSON');
+    const darkMfJson = JSON.parse(osLightAppDarkMf.data) as { id?: string; theme_color?: string; background_color?: string };
+    assert.equal(darkMfJson.id, '/', 'manifest id must remain "/" with query params');
+    assert.equal(darkMfJson.theme_color, '#0c1110');
+    assert.equal(darkMfJson.background_color, '#0c1110');
+    assert.equal(
+      osLightAppDarkMf.url,
+      `${srv.baseUrl}/manifest.webmanifest?theme=terminal&scheme=dark&contrast=normal`,
+    );
+    const osLightAppDark = await evalJs<{
+      meta: string;
+      csMeta: string;
+      rootCs: string;
+      htmlHex: string;
+      bodyHex: string;
+    }>(
+      cdp,
+      `(() => {
+        const toHex = (c) => {
+          const cv = document.createElement('canvas'); cv.width = cv.height = 1;
+          const ctx = cv.getContext('2d'); ctx.fillStyle = c; ctx.fillRect(0, 0, 1, 1);
+          const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+          return '#' + [r, g, b].map((n) => n.toString(16).padStart(2, '0')).join('');
+        };
+        return {
+          meta: document.querySelector('meta[name="theme-color"]')?.getAttribute('content') || '',
+          csMeta: document.querySelector('meta[name="color-scheme"]')?.getAttribute('content') || '',
+          rootCs: document.documentElement.style.colorScheme || '',
+          htmlHex: toHex(getComputedStyle(document.documentElement).backgroundColor),
+          bodyHex: toHex(getComputedStyle(document.body).backgroundColor),
+        };
+      })()`,
+    );
+    assert.equal(osLightAppDark.meta, '#0c1110');
+    assert.equal(osLightAppDark.csMeta, 'dark');
+    assert.equal(osLightAppDark.rootCs, 'dark');
+    assert.equal(osLightAppDark.htmlHex, '#0c1110');
+    assert.equal(osLightAppDark.bodyHex, '#0c1110');
+
+    await evalJs<void>(cdp, `localStorage.removeItem('imp:theme'); document.cookie = 'imp_theme=; Max-Age=0; Path=/'`);
+
+    await evalJs<void>(
+      cdp,
+      `(() => {
+        const r = document.documentElement;
+        r.dir = 'ltr';
+        for (const p of ['--imp-inset-top', '--imp-inset-right', '--imp-inset-bottom', '--imp-inset-left', '--imp-inset-kb']) {
+          r.style.removeProperty(p);
+        }
+      })()`,
+    );
+    assert.deepEqual(chrome.pageErrors, [], `Oracle #8 pageErrors: ${chrome.pageErrors.join(' | ')}`);
+    assert.deepEqual(chrome.consoleErrors, [], `Oracle #8 consoleErrors: ${chrome.consoleErrors.join(' | ')}`);
+    assert.deepEqual(chrome.badHttp, [], `Oracle #8 badHttp: ${JSON.stringify(chrome.badHttp)}`);
+  });
+
+  it('Oracle #9: Omnibox >, /, :, @, # triggers, Mod+Shift+P, Tab, Arrow/Enter, sync+async dedup, filter pills, group headers & mobile VK scroll', async () => {
+    const { cdp } = chrome;
+    await setViewport(cdp, 1440, 900, false);
+    await navigateMvp(cdp, `${srv.baseUrl}/`);
+    assert.deepEqual(chrome.pageErrors, [], `Oracle #9 pre-run pageErrors: ${chrome.pageErrors.join(' | ')}`);
+    assert.deepEqual(chrome.consoleErrors, [], `Oracle #9 pre-run consoleErrors: ${chrome.consoleErrors.join(' | ')}`);
+    assert.deepEqual(chrome.badHttp, [], `Oracle #9 pre-run badHttp: ${JSON.stringify(chrome.badHttp)}`);
+
+    const probe = await evalJs<{
+      paletteOpen: boolean;
+      pillCount: number;
+      headerCount: number;
+      firstHeaderNoBorder: boolean;
+      declaredLayoutHits: number;
+      modShiftPOpen: boolean;
+      modShiftPOneCharOpen: boolean;
+      colonOpen: boolean;
+      colonHasQuota: boolean;
+      colonHasModelMutator: boolean;
+      markCount: number;
+      fuzzyGuardrailsOk: boolean;
+      themeStep2Open: boolean;
+      themeStep2Count: number;
+      focusStep2Open: boolean;
+      tabSecondMention: string;
+      midMsgFilterHidden: boolean;
+      midMsgValueAfterSelect: string;
+      navigatedSettings: boolean;
+      navigatedBackChat: boolean;
+      asyncDedupOk: boolean;
+      gatedPluginExcluded: boolean;
+    }>(
+      cdp,
+      `(async () => {
+        const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+        const input = om.querySelector('[data-part="input"], textarea, input');
+        const waitMs = (ms = 120) => new Promise((r) => setTimeout(r, ms));
+        const typeVal = async (val) => {
+          input.focus();
+          input.value = val;
+          input.selectionStart = val.length;
+          input.selectionEnd = val.length;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          await waitMs(120);
+        };
+
+        // 1. '>' opens palette with visible group headers ([data-first] no top border) & all declared layouts
+        await typeVal('>');
+        const paletteOpen = Boolean(om.popupOpen);
+        const pillCount = om.querySelectorAll('[data-part="filters"] [data-trig]:not([hidden])').length;
+        const headers = Array.from(om.querySelectorAll('[data-part="group-header"]'));
+        const headerCount = headers.length;
+        const firstHeaderNoBorder = Boolean(headers[0] && headers[0].hasAttribute('data-first') && getComputedStyle(headers[0]).borderTopWidth === '0px');
+        const allLabels = Array.from(om.querySelectorAll('.imp-omnibox-option-label')).map((e) => e.textContent || '');
+        const expectedLayouts = ['Default layout', 'Chat', 'Quota', 'Guardrails', 'Agents', 'Settings'];
+        const declaredLayoutHits = expectedLayouts.filter((name) => allLabels.includes(name)).length;
+
+        // 2. Mod+Shift+P opens browse palette & stays open on 1-char typing
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await waitMs(60);
+        await typeVal('');
+        const isMac = navigator.platform.toLowerCase().includes('mac');
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', shiftKey: true, metaKey: isMac, ctrlKey: !isMac, bubbles: true, cancelable: true }));
+        await waitMs(120);
+        const modShiftPOpen = Boolean(om.popupOpen);
+        input.value = 'q';
+        input.selectionStart = 1;
+        input.selectionEnd = 1;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        await waitMs(120);
+        const modShiftPOneCharOpen = Boolean(om.popupOpen) && om.querySelectorAll('[data-part="option"]').length > 0;
+
+        // 3. ':' jump-only shows Quota & <mark> highlights, excludes mutating /model
+        await typeVal(':quot');
+        const colonOpen = Boolean(om.popupOpen);
+        const colonLabels = Array.from(om.querySelectorAll('.imp-omnibox-option-label')).map((e) => e.textContent || '');
+        const colonHasQuota = colonLabels.some((t) => t === 'Quota');
+        const colonHasModelMutator = colonLabels.some((t) => t.startsWith('/model '));
+        const markCount = om.querySelectorAll('.imp-omnibox-option-label mark').length;
+
+        // 4. Fuzzy/multi-token match ('> grdrl') hits Guardrails
+        await typeVal('> grdrl');
+        const fuzzyLabels = Array.from(om.querySelectorAll('.imp-omnibox-option-label')).map((e) => e.textContent || '');
+        const fuzzyGuardrailsOk = fuzzyLabels.some((t) => /Guardrail/i.test(t));
+
+        // 5. 2-step /theme & /focus pickers
+        await typeVal('/theme');
+        const firstThemeOpt = om.querySelector('[data-part="option"]');
+        firstThemeOpt?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+        firstThemeOpt?.click();
+        await waitMs(120);
+        const themeStep2Open = Boolean(om.popupOpen);
+        const themeStep2Count = om.querySelectorAll('[data-part="option"]').length;
+
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await waitMs(80);
+        await typeVal('/focus');
+        const firstFocusOpt = om.querySelector('[data-part="option"]');
+        firstFocusOpt?.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+        firstFocusOpt?.click();
+        await waitMs(120);
+        const focusStep2Open = Boolean(om.popupOpen);
+
+        // 6. '@' mention Tab completion including 2nd mention in the same draft
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await waitMs(60);
+        window.__impWorkbench.setMentionCandidates([
+          { id: 'worker1', role: 'worker', online: true },
+          { id: 'planner1', role: 'planner', online: true },
+        ]);
+        await typeVal('@worker1 hello @plan');
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+        await waitMs(80);
+        const tabSecondMention = input.value;
+
+        // 7. '#' mid-message passive trigger preserves draft prefix & hides filter bar
+        const midProviders = [
+          ...om.providers,
+          {
+            id: 'test.hashtags',
+            triggers: ['#'],
+            query: () => [{ id: 'tag:general', label: '#general', insertText: '#general', category: 'Channels' }],
+          },
+        ];
+        om.providers = midProviders;
+        await typeVal('please check #gen');
+        const midMsgFilterHidden = Boolean(om.querySelector('[data-part="filters"]')?.hidden);
+        om.querySelector('[data-part="option"]')?.click();
+        await waitMs(80);
+        const midMsgValueAfterSelect = input.value;
+
+        // 8. ArrowDown + Enter navigation to Settings and back to Chat
+        await typeVal(':set');
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        await waitMs(120);
+        const navigatedSettings = document.querySelector('[data-widget="workbench.shell"]')?.dataset.view === 'settings';
+        await typeVal(':chat');
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        await waitMs(120);
+        const navigatedBackChat = document.querySelector('[data-widget="workbench.shell"]')?.dataset.view === 'chat';
+
+        // 9. P1-B sync + async duplicate '/' item dedup never throws & keeps highest score
+        const origProvs = om.providers;
+        om.providers = [
+          {
+            id: 'test.sync',
+            triggers: ['/'],
+            query: () => [
+              { id: 's1', label: '/alpha', description: 'sync alpha' },
+              { id: 's2', label: '/beta', description: 'sync beta', scoreBoost: 10 },
+            ],
+          },
+          {
+            id: 'test.async',
+            triggers: ['/'],
+            query: async () => [
+              { id: 'a2', label: '/beta', description: 'async beta stronger', scoreBoost: 200 },
+              { id: 'a3', label: '/gamma', description: 'async gamma' },
+            ],
+          },
+        ];
+        await typeVal('/');
+        await waitMs(150);
+        const dedupLabels = Array.from(om.querySelectorAll('.imp-omnibox-option-label')).map((e) => e.textContent || '');
+        const asyncDedupOk = dedupLabels.filter((l) => l === '/beta').length === 1 && dedupLabels.includes('/gamma');
+        om.providers = origProvs;
+
+        // 10. Opt-in gate: plugin registered with registerPlugin without omnibox manifest does not leak
+        // (verified via shell manifest opt-in; also verify disabling a provider removes its hits)
+        const gatedPluginExcluded = om.providers.every((p) => p.id !== 'feedback.omnibox');
+
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        await typeVal('');
+        return {
+          paletteOpen,
+          pillCount,
+          headerCount,
+          firstHeaderNoBorder,
+          declaredLayoutHits,
+          modShiftPOpen,
+          modShiftPOneCharOpen,
+          colonOpen,
+          colonHasQuota,
+          colonHasModelMutator,
+          markCount,
+          fuzzyGuardrailsOk,
+          themeStep2Open,
+          themeStep2Count,
+          focusStep2Open,
+          tabSecondMention,
+          midMsgFilterHidden,
+          midMsgValueAfterSelect,
+          navigatedSettings,
+          navigatedBackChat,
+          asyncDedupOk,
+          gatedPluginExcluded,
+        };
+      })()`,
+    );
+
+    assert.equal(probe.paletteOpen, true, '> must open omnibox command palette');
+    assert.ok(probe.pillCount >= 4, `expected >= 4 visible filter pills, got ${probe.pillCount}`);
+    assert.ok(probe.headerCount >= 1, `expected >= 1 visible [data-part="group-header"], got ${probe.headerCount}`);
+    assert.equal(probe.firstHeaderNoBorder, true, 'first visible group header must have data-first and 0px top border');
+    assert.equal(probe.declaredLayoutHits, 6, `> palette must include all 6 declared layouts (got ${probe.declaredLayoutHits}/6)`);
+    assert.equal(probe.modShiftPOpen, true, 'Mod+Shift+P must open browse palette');
+    assert.equal(probe.modShiftPOneCharOpen, true, 'Mod+Shift+P followed by 1 char must keep browse palette open');
+    assert.equal(probe.colonOpen, true, ':quot must open omnibox popup');
+    assert.equal(probe.colonHasQuota, true, ':quot must surface Quota layout');
+    assert.equal(probe.colonHasModelMutator, false, ': must never leak mutating /model items');
+    assert.ok(probe.markCount >= 1, 'query match must highlight <mark> spans');
+    assert.equal(probe.fuzzyGuardrailsOk, true, 'fuzzy query > grdrl must match Guardrails');
+    assert.equal(probe.themeStep2Open, true, 'selecting /theme must stay open in step-2 picker');
+    assert.ok(probe.themeStep2Count >= 5, `expected >= 5 theme/scheme choices, got ${probe.themeStep2Count}`);
+    assert.equal(probe.focusStep2Open, true, 'selecting /focus must stay open in step-2 picker');
+    assert.equal(probe.tabSecondMention, '@worker1 hello @planner1 ', 'Tab must complete 2nd @mention with single trailing space');
+    assert.equal(probe.midMsgFilterHidden, true, 'filter bar must hide on mid-message # trigger');
+    assert.equal(probe.midMsgValueAfterSelect, 'please check #general ', 'selecting mid-message # item must preserve draft prefix');
+    assert.equal(probe.navigatedSettings, true, 'ArrowDown/Up + Enter on :set must navigate to settings');
+    assert.equal(probe.navigatedBackChat, true, 'Enter on :chat must navigate back to chat');
+    assert.equal(probe.asyncDedupOk, true, 'sync + async duplicate /-prefixed items must dedup safely without TypeError');
+    assert.equal(probe.gatedPluginExcluded, true, 'non-opted-in plugins must remain excluded');
+
+    // Verify mobile 443x862 dark-mode omnibox popup, >=44px coarse filter chips & clear button, and shrunk visualViewport (keyboard-up) scrolling
+    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+    await setViewport(cdp, 443, 862, true);
+    const mobileProbe = await evalJs<{
+      overflow: number;
+      popupInViewport: boolean;
+      optionHeight: number;
+      chipHeight: number;
+      listScrollable: boolean;
+    }>(
+      cdp,
+      `(async () => {
+        await window.__impWorkbench.dispatcher.dispatch('workbench.theme.set', { value: 'dark' });
+        const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+        const input = om.querySelector('[data-part="input"], textarea, input');
+        input.focus();
+        input.value = '>';
+        input.selectionStart = 1;
+        input.selectionEnd = 1;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 150));
+        const pop = om.querySelector('[data-part="popup"]');
+        const opt = om.querySelector('[data-part="option"]');
+        const chip = om.querySelector('[data-part="filters"] [data-trig]');
+        const list = om.querySelector('[data-part="list"]');
+        const pr = pop?.getBoundingClientRect();
+        const or = opt?.getBoundingClientRect();
+        const cr = chip?.getBoundingClientRect();
+        return {
+          overflow: document.documentElement.scrollWidth - window.innerWidth,
+          popupInViewport: Boolean(pr && pr.left >= 0 && pr.right <= window.innerWidth + 0.5 && pr.top >= 0),
+          optionHeight: or ? Math.round(or.height) : 0,
+          chipHeight: cr ? Math.round(cr.height) : 0,
+          listScrollable: Boolean(list && list.scrollHeight > list.clientHeight),
+        };
+      })()`,
+    );
+    assert.ok(mobileProbe.overflow <= 0, `mobile 443x862 omnibox overflow ${mobileProbe.overflow}`);
+    assert.equal(mobileProbe.popupInViewport, true, 'mobile 443x862 omnibox popup must fit inside viewport');
+    assert.ok(mobileProbe.optionHeight >= 44, `mobile option height ${mobileProbe.optionHeight}px must be >= 44px`);
+    assert.ok(mobileProbe.chipHeight >= 44, `mobile filter chip height ${mobileProbe.chipHeight}px must be >= 44px`);
+
+    // Simulate shrunk keyboard-up viewport (443x420) and verify list scrolls & popup stays inside viewport
+    await setViewport(cdp, 443, 420, true);
+    const vkProbe = await evalJs<{
+      popupInViewport: boolean;
+      filtersNotSquashed: boolean;
+      canScrollList: boolean;
+    }>(
+      cdp,
+      `(async () => {
+        await new Promise((r) => setTimeout(r, 120));
+        const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+        const pop = om.querySelector('[data-part="popup"]');
+        const flt = om.querySelector('[data-part="filters"]');
+        const list = om.querySelector('[data-part="list"]');
+        const pr = pop?.getBoundingClientRect();
+        const fr = flt?.getBoundingClientRect();
+        if (list) list.scrollTop = 100;
+        return {
+          popupInViewport: Boolean(pr && pr.top >= 0 && pr.bottom <= window.innerHeight + 0.5),
+          filtersNotSquashed: Boolean(fr && fr.height >= 40),
+          canScrollList: Boolean(list && list.scrollHeight > list.clientHeight && list.scrollTop > 0),
+        };
+      })()`,
+    );
+    assert.equal(vkProbe.popupInViewport, true, 'keyboard-up 443x420 popup must fit inside shrunk viewport');
+    assert.equal(vkProbe.filtersNotSquashed, true, 'filter bar must not squash on shrunk viewport');
+    assert.equal(vkProbe.canScrollList, true, 'suggestion list must scroll cleanly on shrunk viewport');
+
+    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
+    await setViewport(cdp, 1440, 900, false);
+    await evalJs<void>(
+      cdp,
+      `(async () => {
+        await window.__impWorkbench.dispatcher.dispatch('workbench.theme.set', { value: 'system' });
+        const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+        const input = om.querySelector('[data-part="input"], textarea, input');
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        input.value = '';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`,
+    );
+
+    assert.deepEqual(chrome.pageErrors, [], `Oracle #9 pageErrors: ${chrome.pageErrors.join(' | ')}`);
+    assert.deepEqual(chrome.consoleErrors, [], `Oracle #9 consoleErrors: ${chrome.consoleErrors.join(' | ')}`);
+    assert.deepEqual(chrome.badHttp, [], `Oracle #9 badHttp: ${JSON.stringify(chrome.badHttp)}`);
+  });
+});

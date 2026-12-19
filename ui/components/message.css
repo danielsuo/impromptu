@@ -1,0 +1,338 @@
+/* <imp-message> — Calm editorial stream entry w/ 0-reparent slots & 0px hover action bar (ui/SPEC.md §§2.5, 7.3 #63). */
+@layer components {
+  @scope (imp-message) {
+    :scope {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      column-gap: var(--imp-space-3);
+      row-gap: var(--imp-space-1);
+      position: relative;
+      min-inline-size: 0;
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+      border-radius: var(--imp-radius-md);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope:hover {
+        background-color: var(--imp-state-hover);
+      }
+    }
+
+    :scope:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: -2px;
+    }
+
+    :scope[data-status='failed'] {
+      border-inline-start: 2px solid var(--imp-danger);
+    }
+
+    :scope[data-tainted='true'] {
+      border-inline-start: 2px solid var(--imp-warn);
+    }
+
+    .imp-message-avatar {
+      grid-column: 1;
+      grid-row: 1 / span 2;
+      align-self: start;
+      margin-block-start: var(--imp-space-0h);
+    }
+
+    .imp-message-header {
+      grid-column: 2;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      line-height: var(--imp-lh-control);
+    }
+
+    .imp-message-author {
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-sm);
+      font-weight: var(--imp-fw-semibold);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .imp-message-time,
+    .imp-message-edited {
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-regular);
+      font-variant-numeric: tabular-nums lining-nums;
+      white-space: nowrap;
+    }
+
+    .imp-message-time[hidden],
+    .imp-message-edited[hidden],
+    .imp-message-streaming[hidden],
+    .imp-message-body[hidden],
+    .imp-message-footer[hidden],
+    .imp-message-retry[hidden],
+    .imp-message-reply[hidden] {
+      display: none;
+    }
+
+    .imp-message-streaming {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      padding-block: 0;
+      padding-inline: var(--imp-space-2);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--imp-accent-soft);
+      color: var(--imp-on-accent-soft);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-medium);
+    }
+
+    .imp-message-pulse {
+      inline-size: 6px;
+      block-size: 6px;
+      border-radius: var(--imp-radius-full);
+      background-color: currentColor;
+      animation: imp-message-pulse 1100ms var(--imp-ease-standard) infinite alternate;
+    }
+
+    /* Zero-reparent default slot + sanitized <imp-markdown> body column. */
+    .imp-message-body,
+    :scope > :not([data-imp-chrome]):not([data-slot='attachments']):not([data-slot='actions']) {
+      grid-column: 2;
+      min-inline-size: 0;
+      max-inline-size: var(--imp-measure);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-base);
+      line-height: var(--imp-lh-prose);
+      overflow-wrap: break-word;
+      text-wrap: pretty;
+    }
+
+    :scope[pending] > .imp-message-body,
+    :scope[data-status='sending'] > .imp-message-body {
+      color: var(--imp-fg-muted);
+    }
+
+    :scope > [data-slot='attachments'] {
+      grid-column: 2;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      margin-block-start: var(--imp-space-1);
+    }
+
+    /* Zero-layout-shift floating hover/focus-within action bar (always keyboard & coarse-touch reachable). */
+    :scope > [data-slot='actions'] {
+      --imp-radius-outer: var(--imp-radius-md);
+      --imp-radius-pad: var(--imp-space-0h);
+      position: absolute;
+      inset-block-start: var(--imp-space-1);
+      inset-inline-end: var(--imp-space-2);
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-0h);
+      padding: var(--imp-space-0h);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-md);
+      background-color: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      box-shadow: var(--imp-shadow-1);
+      z-index: var(--imp-z-raised);
+      opacity: 0;
+      pointer-events: none;
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope:hover > [data-slot='actions'] {
+        opacity: 1;
+        pointer-events: auto;
+      }
+    }
+
+    :scope:focus-within > [data-slot='actions'] {
+      opacity: 1;
+      pointer-events: auto;
+      transition-duration: 0ms;
+    }
+
+    :scope > [data-slot='actions'] :where(button, [role='button']) {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--imp-space-1);
+      min-inline-size: var(--imp-control-xs);
+      min-block-size: var(--imp-control-xs);
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-2);
+      border: 0;
+      border-radius: var(--imp-radius-concentric);
+      background: transparent;
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope > [data-slot='actions'] :where(button, [role='button']):hover {
+        background-color: var(--imp-state-hover);
+      }
+    }
+
+    :scope > [data-slot='actions'] :where(button, [role='button']):focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    .imp-message-footer {
+      grid-column: 2;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-2);
+      margin-block-start: var(--imp-space-0h);
+    }
+
+    .imp-message-retry,
+    .imp-message-reply {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      min-block-size: var(--imp-control-xs);
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-2);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      font-variant-numeric: tabular-nums lining-nums;
+      cursor: pointer;
+      touch-action: manipulation;
+      transition-property: transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-message-retry {
+      background-color: var(--imp-danger-soft);
+      color: var(--imp-on-danger-soft);
+    }
+
+    .imp-message-reply-count {
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-message-reply:hover {
+        background-color: var(--imp-surface-3);
+      }
+
+      .imp-message-retry:hover {
+        border-color: var(--imp-danger);
+      }
+    }
+
+    .imp-message-retry[data-pressed],
+    .imp-message-reply[data-pressed] {
+      transform: scale(var(--imp-scale-press));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-message-retry:focus-visible,
+    .imp-message-reply:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    @media (any-pointer: coarse) {
+      :scope > [data-slot='actions'] {
+        opacity: 1;
+        pointer-events: auto;
+      }
+
+      :scope > [data-slot='actions'] :where(button, [role='button']),
+      .imp-message-retry,
+      .imp-message-reply {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope,
+      :root:not([data-motion='full']) :scope > [data-slot='actions'],
+      :root:not([data-motion='full']) :scope :is(.imp-message-retry, .imp-message-reply) {
+        transition-duration: 0ms;
+        transform: none;
+      }
+
+      :root:not([data-motion='full']) :scope .imp-message-pulse {
+        animation: none;
+      }
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope,
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope > [data-slot='actions'],
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope :is(.imp-message-retry, .imp-message-reply) {
+      transition-duration: 0ms;
+      transform: none;
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope .imp-message-pulse {
+      animation: none;
+    }
+
+    @media (forced-colors: active) {
+      :scope > [data-slot='actions'],
+      .imp-message-retry,
+      .imp-message-reply {
+        background-color: ButtonFace;
+        color: ButtonText;
+        border-color: ButtonBorder;
+      }
+
+      :scope[data-status='failed'],
+      :scope[data-tainted='true'] {
+        border-inline-start-color: Mark;
+      }
+
+      :scope:focus-visible,
+      :scope > [data-slot='actions'] :where(button, [role='button']):focus-visible,
+      .imp-message-retry:focus-visible,
+      .imp-message-reply:focus-visible {
+        outline: 2px solid Highlight;
+      }
+    }
+  }
+
+  @keyframes imp-message-pulse {
+    from {
+      opacity: 0.35;
+    }
+
+    to {
+      opacity: 1;
+    }
+  }
+}

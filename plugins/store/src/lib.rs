@@ -36,19 +36,26 @@ pub use adapter::{
     STORE_BACKEND_ENV_TARGET,
 };
 pub use backend::{
-    build_event, build_node, canonical_agent_principal, canonical_caller_principal,
-    canonical_human_principal, cas_conflict, decode_scope_segment, edge_event_payload,
-    encode_scope_segment, epoch_now_ms, id_event_payload, is_actor_principal, is_agent_principal,
-    is_human_principal, is_store_principal, next_node_id, node_put_event_payload,
-    node_tags_delta_payload, normalize_filter_tags, normalize_fingerprint, normalize_tag,
-    normalize_tags, opt_trimmed, opt_trimmed_str, resolve_put_node_owner, stamp_ops_for_caller,
-    table_event_payload, table_event_target, tags_match_query, validate_canonical_principal,
-    validate_commit_inputs, validate_edge_kind, validate_id, validate_non_empty,
-    validate_store_relative_path, Caller, ClockFn, CommitError, CommitOp, CommitResult, Edge,
-    Handle, Node, NodePutReq, NodeQuery, NodeTagEntry, Precondition, StoreBackend, StoreEvent,
-    StoreEventKind, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, TagCount,
-    DEFAULT_AGENT_PRINCIPAL, DEFAULT_HUMAN_ID, DEFAULT_HUMAN_PRINCIPAL, DEFAULT_STORE_POLL_MS,
-    MAX_STORE_FILE_ACTION_BYTES, MAX_TAG_LEN, OMITTED_ACTOR, STORE_PRINCIPAL,
+    apply_json_merge_patch, build_event, build_event_with_op_id, build_node,
+    canonical_agent_principal, canonical_caller_principal, canonical_human_principal, cas_conflict,
+    compute_commit_request_hash, decode_scope_segment, edge_event_payload, encode_scope_segment,
+    epoch_now_ms, generate_store_uid, has_create_if_absent_node_pre, id_event_payload,
+    is_actor_principal, is_agent_principal, is_human_principal, is_store_principal,
+    is_valid_store_uid, next_node_id, node_put_event_payload, node_tags_delta_payload,
+    normalize_filter_tags, normalize_fingerprint, normalize_tag, normalize_tags, opt_trimmed,
+    opt_trimmed_str, resolve_op_status, resolve_put_node_owner, sha256_hex_json,
+    stamp_ops_for_caller, table_event_payload, table_event_target, tags_match_query,
+    validate_boot_id, validate_canonical_principal, validate_client_op_id, validate_commit_inputs,
+    validate_edge_kind, validate_id, validate_non_empty, validate_request_hash,
+    validate_snapshot_reads, validate_store_relative_path, Caller, ClockFn, CommitError,
+    CommitMeta, CommitOp, CommitResult, Edge, Handle, Node, NodePutReq, NodeQuery, NodeTagEntry,
+    OpCompletion, OpDedupeLimits, OpReserveResult, OpStatusKind, OpStatusRecord, Precondition,
+    StoreBackend, StoreEvent, StoreEventKind, StoreFileAction, StoreFileResult, StoreRead,
+    StoreReadResult, StoreSnapshot, StoreSyncMeta, TagCount, DEFAULT_AGENT_PRINCIPAL,
+    DEFAULT_HUMAN_ID, DEFAULT_HUMAN_PRINCIPAL, DEFAULT_STORE_POLL_MS, MAX_CLIENT_OP_ID_LEN,
+    MAX_SNAPSHOT_READS, MAX_STORE_FILE_ACTION_BYTES, MAX_TAG_LEN, OMITTED_ACTOR,
+    OP_DEDUPE_MAX_OUTCOME_BYTES, OP_DEDUPE_MAX_ROWS, OP_DEDUPE_PRUNE_BATCH, OP_DEDUPE_TTL_MS,
+    STORE_PRINCIPAL,
 };
 pub use daemon::{
     canonical_store_path_str, ensure_store_daemon, ensure_store_daemon_with_roots, is_noop_target,
@@ -66,7 +73,7 @@ pub use memory::{in_memory_store, MemoryBackend, MemoryStoreOpener};
 pub use orm::{
     validate_sql_ident, ColDef, ColSpec, ColType, DeletedRowRef, Filter, FilterOp, FromSqlVal,
     IndexDef, IndexSpec, OrderBy, RowData, SqlVal, StoreRecord, TableQuery, TableRowResult,
-    TableSchema, TableSpec, VersionedRow,
+    TableSchema, TableSpec, VersionedRow, is_builtin_store_table,
 };
 pub use plugin_bridge::{
     ensure_plugin_tables, exec_store_table_rpc, extract_store_table_and_write, row_to_json,

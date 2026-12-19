@@ -585,61 +585,7 @@ async fn observatory_state_probe_history_bulk_and_layouts() {
     assert_eq!(bulk_partial["results"][0]["ok"], true);
     assert_eq!(bulk_partial["results"][1]["ok"], false);
 
-    // 5. Separated presets and layouts (agents.tmux, models.tmux, usage.tmux, default.tmux 7 windows).
-    let wins_list = u.req("GET", "/api/windows?include_presets=true", None, 200).await;
-    let pw = wins_list["windows"].as_array().unwrap();
-    assert!(pw.iter().any(|w| w["id"] == "preset:agents"));
-    assert!(pw.iter().any(|w| w["id"] == "preset:models"));
-    assert!(pw.iter().any(|w| w["id"] == "preset:usage"));
-
-    let act_agents =
-        u.req("POST", "/api/windows/activate", Some(r#"{"id":"preset:agents"}"#), 200).await;
-    let a_panes = serde_json::to_string(&act_agents["state"]["sessions"][0]["windows"][0]).unwrap();
-    assert!(
-        a_panes.contains("agent-manager")
-            && a_panes.contains("agent-detail")
-            && !a_panes.contains("trajectory")
-            && !a_panes.contains("quota-summary")
-            && !a_panes.contains("\"models\"")
-    );
-
-    let act_models = u.req("POST", "/api/tmux/layout", Some(r#"{"id":"models"}"#), 200).await;
-    let m_wins = act_models["state"]["sessions"][0]["windows"].as_array().unwrap();
-    assert_eq!(m_wins.len(), 1);
-    assert_eq!(m_wins[0]["name"], "Models");
-    let m0 = serde_json::to_string(&m_wins[0]).unwrap();
-    assert!(
-        m0.contains("\"models\"")
-            && !m0.contains("\"model-detail\"")
-            && !m0.contains("\"model-usage\"")
-            && !m0.contains("quota-plots")
-            && !m0.contains("quota-summary")
-    );
-
-    // Split Usage & Quota Explorer preset (preset:usage).
-    let act_usage_lay = u.req("POST", "/api/tmux/layout", Some(r#"{"id":"usage"}"#), 200).await;
-    let u_wins = act_usage_lay["state"]["sessions"][0]["windows"].as_array().unwrap();
-    assert_eq!(u_wins.len(), 1);
-    assert!(serde_json::to_string(&u_wins[0]).unwrap().contains("\"usage-quota\""));
-    let _act_usage_win = u.req("POST", "/api/windows/activate", Some(r#"{"id":"preset:usage"}"#), 200).await;
-
-    let act_def = u.req("POST", "/api/tmux/layout", Some(r#"{"id":"default"}"#), 200).await;
-    let d_wins = act_def["state"]["sessions"][0]["windows"].as_array().unwrap();
-    assert_eq!(d_wins.len(), 7);
-    assert_eq!(d_wins[3]["name"], "Agents");
-    assert_eq!(d_wins[4]["name"], "Models");
-    assert_eq!(d_wins[5]["name"], "Channels");
-    assert_eq!(d_wins[6]["name"], "Usage");
-    let d_agents = serde_json::to_string(&d_wins[3]).unwrap();
-    assert!(d_agents.contains("agent-manager") && !d_agents.contains("\"models\""));
-    let d_models = serde_json::to_string(&d_wins[4]).unwrap();
-    assert!(
-        d_models.contains("\"models\"")
-            && !d_models.contains("\"model-detail\"")
-            && !d_models.contains("\"model-usage\"")
-    );
-
-    // 6. Strict store scoping + watermarked backfill: external usage_store.json, non-store
+    // 5. Strict store scoping + watermarked backfill: external usage_store.json, non-store
     //    `ext-*.jsonl` trajectories, and unregistered telemetry.jsonl entries must NOT leak into
     //    `usage`, while store-registered trajectories, telemetry, and traces DO backfill idempotently.
     let u_scoped = Ui::start_seeded(

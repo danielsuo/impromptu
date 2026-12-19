@@ -226,6 +226,7 @@ async fn rpc_store_watch_stream_since_seq_filter_and_cancel() {
                 caller: None,
                 delegated_tags: Vec::new(),
                 isolated_edge_kinds: Vec::new(),
+                ..Default::default()
             },
             Some(Duration::from_secs(2)),
             None,
@@ -458,6 +459,7 @@ async fn rpc_store_read_only_rejects_writes_and_allows_reads_and_watch() {
                 caller: None,
                 delegated_tags: Vec::new(),
                 isolated_edge_kinds: Vec::new(),
+                ..Default::default()
             },
             Some(Duration::from_secs(2)),
             None,
@@ -1478,6 +1480,7 @@ async fn store_simulate_scratch_rpc_empty_and_live_fork_is_side_effect_free() {
                 caller: None,
                 delegated_tags: Vec::new(),
                 isolated_edge_kinds: Vec::new(),
+                ..Default::default()
             },
             Some(Duration::from_secs(2)),
             None,
@@ -2633,6 +2636,7 @@ done
                 caller: Some("agent:alice".into()),
                 delegated_tags: vec![],
                 isolated_edge_kinds: vec![],
+                ..Default::default()
             },
             Some(rpc_timeout),
             None,
@@ -3454,3 +3458,438 @@ fn ensure_store_daemon_survives_client_disconnect_and_dies_on_parent_sigkill() {
         "store pid file should be cleaned up on PDEATHSIG SIGTERM"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rpc_store_sync_meta_snapshot_patch_node_op_dedupe_and_two_phase_ops_parity() {
+    use impromptu_store::{
+        sha256_hex_json, CommitMeta, OpCompletion, OpReserveResult, OpStatusKind,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("rpc_sync_parity.db");
+    let open_params = || StoreOpenParams {
+        target: db.to_string_lossy().into(),
+        scope: None,
+        poll_ms: None,
+        config_path: None,
+        read_only: false,
+    };
+    let rpc = RpcStoreBackend::connect_stdio(&store_bin_path(), &[], &[], open_params()).unwrap();
+    let store = Store::from_backend(Arc::new(rpc));
+
+    let meta0 = store.sync_meta().unwrap();
+    assert_eq!(meta0.store_uid.len(), 32);
+    assert_eq!((meta0.schema_version, meta0.head_seq, meta0.events_floor_seq), (1, 0, 0));
+
+    let mut sub = store.subscribe_all().unwrap();
+    let alice = cal("human:alice");
+    let bob = cal("agent:bob");
+
+    // 1. Create-if-absent PatchNode + client_op_id dedupe over OOP RpcStoreBackend.
+    let pre0 = [Precondition::NodeVersion { id: "item-1".into(), expected: 0 }];
+    let ops0 = [CommitOp::PatchNode {
+        id: "item-1".into(),
+        patch: json!({ "title": "Init", "keep": 7, "remove": "soon" }),
+        actor: alice.principal.clone(),
+    }];
+    let c1 = store
+        .commit_with_meta(&alice, &pre0, &ops0, CommitMeta::with_client_op_id("rpc-op-1"))
+        .unwrap();
+    assert!(!c1.deduped);
+    assert_eq!(c1.head_seq, 1);
+    assert_eq!(c1.client_op_id.as_deref(), Some("rpc-op-1"));
+    assert_eq!(c1.events[0].client_op_id.as_deref(), Some("rpc-op-1"));
+
+    // Watch stream delivers client_op_id echo on the pushed event.
+    let notif = recv_2s(&mut sub).await;
+    assert_eq!(notif.head_seq, 1);
+    let watched = store.events_since(0, Some(10)).unwrap();
+    assert_eq!(watched.len(), 1);
+    assert_eq!(watched[0].client_op_id.as_deref(), Some("rpc-op-1"));
+
+    // Retry with identical (caller, client_op_id, pre0, ops0) returns original seq and appends 0.
+    let c1_retry = store
+        .commit_with_meta(&alice, &pre0, &ops0, CommitMeta::with_client_op_id("rpc-op-1"))
+        .unwrap();
+    assert!(c1_retry.deduped);
+    assert_eq!(c1_retry.head_seq, 1);
+    assert_eq!(store.head_seq().unwrap(), 1);
+
+    // Payload mismatch under same (caller, client_op_id) round-trips IdempotencyConflict cleanly.
+    let mismatch = store
+        .commit_with_meta(
+            &alice,
+            &[],
+            &[CommitOp::PatchNode {
+                id: "item-1".into(),
+                patch: json!({ "title": "Tampered" }),
+                actor: alice.principal.clone(),
+            }],
+            CommitMeta::with_client_op_id("rpc-op-1"),
+        )
+        .unwrap_err();
+    assert!(matches!(mismatch, CommitError::IdempotencyConflict(_)), "got {mismatch:?}");
+
+    // Cross-caller isolation: Bob reuses "rpc-op-1" without colliding and cannot see Alice's op.
+    assert!(store.op_status(&bob, "rpc-op-1", "boot-1").unwrap().is_none());
+    let c_bob = store
+        .commit_with_meta(
+            &bob,
+            &[Precondition::NodeVersion { id: "item-bob".into(), expected: 0 }],
+            &[CommitOp::PutNode {
+                id: Some("item-bob".into()),
+                tags: vec!["note".into()],
+                owner: bob.principal.clone(),
+                body: json!({ "who": "bob" }),
+            }],
+            CommitMeta::with_client_op_id("rpc-op-1"),
+        )
+        .unwrap();
+    assert_eq!(c_bob.head_seq, 2);
+
+    // PatchNode merge + null deletion + CAS conflict + atomic snapshot + floor pruning over RPC.
+    let c_patch = store
+        .commit_with_meta(
+            &alice,
+            &[Precondition::NodeVersion { id: "item-1".into(), expected: 1 }],
+            &[CommitOp::PatchNode {
+                id: "item-1".into(),
+                patch: json!({ "title": "Updated", "remove": null }),
+                actor: alice.principal.clone(),
+            }],
+            CommitMeta::with_client_op_id("rpc-op-2"),
+        )
+        .unwrap();
+    assert_eq!(c_patch.head_seq, 3);
+    assert_eq!(c_patch.nodes[0].version, 2);
+    assert_eq!(c_patch.nodes[0].body, json!({ "title": "Updated", "keep": 7 }));
+
+    let snap = store
+        .read_snapshot(vec![
+            StoreRead::Node { id: "item-1".into() },
+            StoreRead::Node { id: "item-bob".into() },
+        ])
+        .unwrap();
+    assert_eq!((snap.store_uid.as_str(), snap.seq, snap.events_floor_seq), (meta0.store_uid.as_str(), 3, 0));
+    assert_eq!(snap.results.len(), 2);
+
+    assert_eq!(store.prune_events_through(2).unwrap(), 2);
+    let meta1 = store.sync_meta().unwrap();
+    assert_eq!(
+        (meta1.store_uid.as_str(), meta1.head_seq, meta1.events_floor_seq),
+        (meta0.store_uid.as_str(), 3, 2)
+    );
+
+    // 2. Two-phase boot_id op reservation + crash-recovery Unknown over RPC.
+    let req_hash = sha256_hex_json(&json!({ "op": "webhook" }));
+    assert_eq!(
+        store.reserve_op(&alice, "rpc-oneway-1", "boot-1", &req_hash).unwrap(),
+        OpReserveResult::Reserved
+    );
+    assert_eq!(
+        store.op_status(&alice, "rpc-oneway-1", "boot-1").unwrap().unwrap().status,
+        OpStatusKind::Pending
+    );
+    assert_eq!(
+        store.op_status(&alice, "rpc-oneway-1", "boot-2").unwrap().unwrap().status,
+        OpStatusKind::Unknown
+    );
+    assert!(matches!(
+        store.reserve_op(&alice, "rpc-oneway-1", "boot-2", &req_hash).unwrap(),
+        OpReserveResult::Existing { record } if record.status == OpStatusKind::Unknown
+    ));
+
+    assert_eq!(
+        store.reserve_op(&alice, "rpc-oneway-2", "boot-2", &req_hash).unwrap(),
+        OpReserveResult::Reserved
+    );
+    let done = store
+        .complete_op(
+            &alice,
+            "rpc-oneway-2",
+            "boot-2",
+            OpCompletion::Committed { seq: Some(3), outcome: json!({ "ok": true }) },
+        )
+        .unwrap();
+    assert_eq!((done.status, done.seq), (OpStatusKind::Committed, Some(3)));
+    assert_eq!(
+        store.op_status(&alice, "rpc-oneway-2", "boot-3").unwrap().unwrap().status,
+        OpStatusKind::Committed
+    );
+    drop(store);
+
+    // 3. Reopen the same SQLite DB via standalone OOP `impromptu-store` binary: store_uid,
+    //    events_floor_seq, op_dedupe idempotency, and crashed one-way Unknown survive across process.
+    let oop = Store::from_backend(Arc::new(
+        RpcStoreBackend::connect_stdio(&store_bin_path(), &[], &[], open_params()).unwrap(),
+    ));
+    let meta2 = oop.sync_meta().unwrap();
+    assert_eq!((meta2.store_uid, meta2.head_seq, meta2.events_floor_seq), (meta1.store_uid, 3, 2));
+    let oop_retry = oop
+        .commit_with_meta(&alice, &pre0, &ops0, CommitMeta::with_client_op_id("rpc-op-1"))
+        .unwrap();
+    assert!(oop_retry.deduped);
+    assert_eq!(oop_retry.head_seq, 1);
+    assert_eq!(oop.head_seq().unwrap(), 3);
+    assert_eq!(
+        oop.op_status(&alice, "rpc-oneway-1", "boot-oop").unwrap().unwrap().status,
+        OpStatusKind::Unknown
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn r1_op_dedupe_builtin_table_isolation_domain_separation_and_atomic_sync_meta() {
+    use impromptu_host::plugin::is_reserved_core_table;
+    use impromptu_store::{
+        mint_principal_token_for_socket, sha256_hex_json, socket_admin_token_path,
+        validate_client_op_id, Caller, ColSpec, ColType, CommitError, CommitMeta, OpCompletion,
+        OpReserveResult, OpStatusKind, SqlVal, SqliteBackend, StoreOpenParams, TableQuery,
+        TableSpec,
+    };
+
+    // 1. P0: `op_dedupe`, `store_meta`, and all built-in tables (case-insensitive) are rejected by
+    //    `is_reserved_core_table`, `ensure_table_spec`, `try_read_table_spec`, `TableQuery`,
+    //    `TableDelete`, and `drop_table` — including by restricted RPC sessions.
+    for reserved in ["op_dedupe", "OP_DEDUPE", "store_meta", "STORE_META", "nodes", "events"] {
+        assert!(is_reserved_core_table(reserved), "{reserved} must be reserved");
+    }
+    assert!(validate_client_op_id(".").is_err());
+    assert!(validate_client_op_id("..").is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("r1_guard.db");
+    let sock = dir.path().join("r1_guard.sock");
+    let mut daemon_cmd = std::process::Command::new(store_bin_path());
+    daemon_cmd
+        .arg("--listen")
+        .arg(&sock)
+        .env("IMP_DIE_WITH_PARENT", "1")
+        .env_remove("IMP_STORE_ADMIN_TOKEN")
+        .env_remove("IMP_STORE_AUTH_TOKEN");
+    let mut daemon = impromptu_host::process::ChildProcessGroup::spawn(daemon_cmd, true)
+        .expect("spawn impromptu-store --listen");
+    let tok_path = socket_admin_token_path(&sock);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !sock.exists() || !tok_path.exists() {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for store daemon");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let bob_tok = mint_principal_token_for_socket(Some(&sock), None, "agent:bob").unwrap();
+
+    let open = StoreOpenParams {
+        target: db.to_string_lossy().into_owned(),
+        ..StoreOpenParams::default()
+    };
+    let admin = Store::from_backend(Arc::new(
+        RpcStoreBackend::connect_unix(&sock, open.clone()).unwrap(),
+    ));
+    let bob_rpc = Arc::new(
+        RpcStoreBackend::connect_unix_with_token(&sock, Some(bob_tok), open).unwrap(),
+    );
+    let bob = Store::from_backend(bob_rpc.clone());
+
+    let alice = Caller::human("alice").unwrap();
+    let bob_caller = Caller::agent("bob").unwrap();
+    let ops = vec![CommitOp::PutNode {
+        id: Some("doc:secret".into()),
+        tags: vec!["doc".into()],
+        owner: alice.principal.clone(),
+        body: json!({ "secret": "alice-only" }),
+    }];
+    let c1 = admin
+        .commit_with_meta(&alice, &[], &ops, CommitMeta::with_client_op_id("alice-op"))
+        .unwrap();
+    assert!(!c1.outcome_truncated);
+    let rhash = sha256_hex_json(&json!({ "action": "deploy" }));
+    assert_eq!(
+        admin.reserve_op(&alice, "alice-oneway", "boot-a", &rhash).unwrap(),
+        OpReserveResult::Reserved
+    );
+
+    let spoof_op_dedupe = TableSpec {
+        name: "op_dedupe".into(),
+        primary_key: "caller".into(),
+        versioned: false,
+        columns: vec![
+            ColSpec { name: "caller".into(), ty: ColType::Text, nullable: false },
+            ColSpec { name: "client_op_id".into(), ty: ColType::Text, nullable: false },
+            ColSpec { name: "status".into(), ty: ColType::Text, nullable: false },
+            ColSpec { name: "outcome_json".into(), ty: ColType::Text, nullable: true },
+        ],
+        indexes: vec![],
+    };
+    let spoof_store_meta = TableSpec {
+        name: "store_meta".into(),
+        primary_key: "key".into(),
+        versioned: false,
+        columns: vec![
+            ColSpec { name: "key".into(), ty: ColType::Text, nullable: false },
+            ColSpec { name: "value".into(), ty: ColType::Text, nullable: false },
+        ],
+        indexes: vec![],
+    };
+    for spec in [&spoof_op_dedupe, &spoof_store_meta] {
+        assert!(spec.validate().is_err(), "{} must fail TableSpec::validate", spec.name);
+        assert!(
+            bob_rpc
+                .try_read_table_spec(
+                    spec,
+                    StoreRead::TableQuery {
+                        table: spec.name.clone(),
+                        query: TableQuery::default(),
+                    },
+                )
+                .is_err(),
+            "try_read_table_spec must reject {}",
+            spec.name
+        );
+        assert!(
+            bob_rpc.ensure_table_spec(spec).is_err(),
+            "ensure_table_spec must reject {}",
+            spec.name
+        );
+        assert!(
+            bob_rpc
+                .read(StoreRead::TableQuery {
+                    table: spec.name.clone(),
+                    query: TableQuery::default(),
+                })
+                .is_err(),
+            "TableQuery must reject {}",
+            spec.name
+        );
+        assert!(
+            bob.commit_as(
+                &bob_caller,
+                &[],
+                &[CommitOp::TableDelete {
+                    table: spec.name.clone(),
+                    pk: SqlVal::Text("human:alice".into()),
+                    actor: bob_caller.principal.clone(),
+                    silent: false,
+                }],
+            )
+            .is_err(),
+            "TableDelete must reject {}",
+            spec.name
+        );
+    }
+    // Alice's committed dedupe and pending one-way reservation remain 100% intact.
+    let retry = admin
+        .commit_with_meta(&alice, &[], &ops, CommitMeta::with_client_op_id("alice-op"))
+        .unwrap();
+    assert!(retry.deduped);
+    assert_eq!(retry.head_seq, c1.head_seq);
+    assert_eq!(
+        admin.op_status(&alice, "alice-oneway", "boot-a").unwrap().unwrap().status,
+        OpStatusKind::Pending
+    );
+    assert!(admin.op_status(&bob_caller, "alice-op", "boot-a").unwrap().is_none());
+    assert!(
+        admin.op_status(&bob_caller, "alice-oneway", "boot-a").unwrap().is_none()
+    );
+
+    // 2. Domain separation between store commits and 2-phase `boot_id` operations (even on exact
+    //    matching request_hash), plus `outcome_truncated` on > 64 KiB commit outcomes.
+    let commit_hash = impromptu_store::compute_commit_request_hash(&[], &ops, None);
+    assert!(matches!(
+        admin.reserve_op(&alice, "alice-op", "boot-a", &commit_hash),
+        Err(CommitError::IdempotencyConflict(_))
+    ));
+    assert_eq!(
+        admin.reserve_op(&alice, "two-phase-committed", "boot-a", &commit_hash).unwrap(),
+        OpReserveResult::Reserved
+    );
+    admin
+        .complete_op(
+            &alice,
+            "two-phase-committed",
+            "boot-a",
+            OpCompletion::Committed { seq: Some(99), outcome: json!({ "custom": true }) },
+        )
+        .unwrap();
+    assert!(matches!(
+        admin.commit_with_meta(
+            &alice,
+            &[],
+            &ops,
+            CommitMeta {
+                client_op_id: Some("two-phase-committed".into()),
+                request_hash: Some(commit_hash),
+                delegated_tags: Vec::new(),
+            },
+        ),
+        Err(CommitError::IdempotencyConflict(_))
+    ));
+
+    let big = "x".repeat(80 * 1024);
+    let big_ops = vec![CommitOp::PutNode {
+        id: Some("doc:big".into()),
+        tags: vec!["doc".into()],
+        owner: alice.principal.clone(),
+        body: json!({ "blob": big }),
+    }];
+    let big_first = admin
+        .commit_with_meta(&alice, &[], &big_ops, CommitMeta::with_client_op_id("alice-big"))
+        .unwrap();
+    assert!(!big_first.outcome_truncated);
+    let big_replay = admin
+        .commit_with_meta(&alice, &[], &big_ops, CommitMeta::with_client_op_id("alice-big"))
+        .unwrap();
+    assert!(big_replay.deduped);
+    assert!(big_replay.outcome_truncated);
+    assert_eq!(big_replay.head_seq, big_first.head_seq);
+
+    drop(bob);
+    drop(bob_rpc);
+    drop(admin);
+    daemon.kill_group();
+    let _ = daemon.wait();
+
+    // 3. P1: Concurrent cross-connection `SyncMeta` + `prune_events_through` never regresses
+    //    `head_seq` to 0 when all events up to `head_seq` are deleted.
+    let writer = Store::from_backend(Arc::new(SqliteBackend::open(&db).unwrap()));
+    let reader = Store::from_backend(Arc::new(SqliteBackend::open(&db).unwrap()));
+    for i in 0..80u64 {
+        writer
+            .commit_as(
+                &alice,
+                &[],
+                &[CommitOp::EmitEvent {
+                    kind: "sync.tick".into(),
+                    target: "node:doc:secret".into(),
+                    actor: alice.principal.clone(),
+                    payload: json!({ "i": i }),
+                }],
+            )
+            .unwrap();
+    }
+    let target_head = writer.head_seq().unwrap();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_r = done.clone();
+    let reader_th = std::thread::spawn(move || {
+        while !done_r.load(std::sync::atomic::Ordering::Acquire) {
+            let m = reader.sync_meta().unwrap();
+            assert!(
+                m.head_seq >= target_head && m.head_seq >= m.events_floor_seq,
+                "SyncMeta tore across concurrent prune: {m:?} (expected head_seq >= {target_head})"
+            );
+            let h = reader.head_seq().unwrap();
+            assert!(
+                h >= target_head,
+                "HeadSeq tore across concurrent prune: {h} < {target_head}"
+            );
+        }
+    });
+    for step in (1..=target_head).step_by(3) {
+        writer.prune_events_through(step).unwrap();
+    }
+    writer.prune_events_through(target_head).unwrap();
+    done.store(true, std::sync::atomic::Ordering::Release);
+    reader_th.join().unwrap();
+    let end = writer.sync_meta().unwrap();
+    assert_eq!((end.head_seq, end.events_floor_seq), (target_head, target_head));
+}
+
+

@@ -521,9 +521,35 @@ pub async fn dispatch_cli_command(cli: &AgentCli) -> Option<Result<(), String>> 
         EngineCommand::Plugin { command } => {
             Some(plugin::run_plugin_command(command, cli.opts.config.as_deref(), cli.opts.output_format).await)
         }
-        EngineCommand::Ui(ui_args) => ui_args.command.as_ref().map(|command| {
-            ui::run_ui_command(command, cli.opts.config.as_deref(), cli.opts.output_format)
-        }),
+        EngineCommand::Ui(ui_args) => match ui_args.command.as_ref() {
+            Some(command) => Some(
+                match ui::run_ui_command_async(
+                    command,
+                    cli.opts.store.as_deref(),
+                    cli.opts.config.as_deref(),
+                    cli.opts.output_format,
+                )
+                .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.exit_code <= 1 && !e.as_json => Err(e.message),
+                    Err(e) => {
+                        use std::io::Write;
+                        if e.as_json {
+                            if let Ok(s) = serde_json::to_string_pretty(&e.body) {
+                                println!("{s}");
+                            }
+                        } else {
+                            eprintln!("Error: [{}] {}", e.code, e.message);
+                        }
+                        let _ = std::io::stdout().flush();
+                        let _ = std::io::stderr().flush();
+                        std::process::exit(e.exit_code.max(1));
+                    }
+                },
+            ),
+            None => None,
+        },
         EngineCommand::Upgrade { command } => {
             Some(upgrade::run_upgrade_command(command, cli.opts.config.as_deref(), cli.opts.output_format).await)
         }

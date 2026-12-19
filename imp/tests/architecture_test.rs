@@ -369,13 +369,13 @@ fn imp_links_builtin_plugins_only_through_builtins_module() {
         "impromptu_cron",
         "impromptu_feedback",
         "impromptu_fs",
-        "impromptu_gemini",
         "impromptu_knowledge",
         "impromptu_mcp",
         "impromptu_models",
         "impromptu_net",
         "impromptu_shell",
         "impromptu_skills",
+        "impromptu_speech2text",
         "impromptu_store_sqlite",
         "SqliteStoreOpener",
         "SqliteBackend",
@@ -386,6 +386,7 @@ fn imp_links_builtin_plugins_only_through_builtins_module() {
         "temp_sqlite",
         "impromptu_tape",
         "impromptu_telemetry",
+        "impromptu_workbench",
         "impromptu_workspace",
     ];
     let mut imp_files = Vec::new();

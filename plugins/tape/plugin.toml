@@ -19,6 +19,20 @@ consumes = [
   "trace.*",
 ]
 
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "tape"
+"x-category" = "plugins"
+"x-title" = "Tape Retention"
+"x-description" = "Trajectory recording retention window and disk storage caps."
+
+[config_schema.properties]
+max_age_secs = { type = "integer", minimum = 0, default = 604800, title = "Max retention age (s)", description = "Maximum age in seconds for retained tape trajectories (default 7 days).", "x-reload" = "hot" }
+max_trajectories_bytes = { type = "integer", minimum = 0, default = 536870912, title = "Max trajectories size (bytes)", description = "Disk budget in bytes for stored trajectory logs (default 512 MiB).", "x-reload" = "hot" }
+max_blobs_bytes = { type = "integer", minimum = 0, default = 536870912, title = "Max blobs size (bytes)", description = "Disk budget in bytes for tape blob artifacts (default 512 MiB).", "x-reload" = "hot" }
+prune_on_start = { type = "boolean", default = true, title = "Prune on startup", description = "Prune expired or over-budget tape files on startup.", "x-reload" = "restart" }
+
 [[callbacks]]
 pattern = "app.start"
 mode = "blocking"
@@ -139,3 +153,16 @@ on = ["turn.done", "tool.done", "turn.error"]
 emits = ["trace.idea_proposed"]
 state_reads = ["lightbulb.signals"]
 state_writes = ["lightbulb.signals"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-title" = "Lightbulb"
+"x-description" = "Friction and repeated-pattern detector proposing improvement ideas."
+
+[groups.config_schema.properties]
+min_occurrences = { type = "integer", minimum = 1, default = 2, title = "Min occurrences", description = "Minimum repeated friction occurrences before proposing an idea.", "x-reload" = "hot" }
+repeat_call_threshold = { type = "integer", minimum = 1, default = 3, title = "Repeat call threshold", description = "Repeated identical tool-call count that records a friction signal.", "x-reload" = "hot" }
+min_confidence = { type = "integer", minimum = 0, maximum = 100, default = 55, title = "Min confidence", description = "Minimum confidence score (0-100) required to emit an idea.", "x-reload" = "hot" }
+max_ideas_per_turn = { type = "integer", minimum = 0, default = 3, title = "Max ideas per turn", description = "Maximum improvement ideas emitted within a single turn.", "x-reload" = "hot" }
+scope = { type = ["string", "null"], minLength = 1, title = "Idea scope", description = "Optional scope tag attached to emitted ideas.", "x-reload" = "hot" }

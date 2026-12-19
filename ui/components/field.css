@@ -1,0 +1,133 @@
+/* V0 Component #24: <imp-field> — 0-reparent, 0-shift label/hint/error/required wrapper (ui/SPEC.md §§2.5, 7.3 #24). */
+@layer components {
+  @scope (imp-field) {
+    :scope {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-rows: auto auto minmax(var(--imp-lh-control), auto);
+      column-gap: var(--imp-space-2);
+      row-gap: var(--imp-space-1);
+      align-items: center;
+      box-sizing: border-box;
+      inline-size: 100%;
+      min-inline-size: var(--imp-space-0);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+    }
+
+    :scope > [data-part='label'] {
+      grid-column: 1;
+      grid-row: 1;
+      display: inline-flex;
+      align-items: baseline;
+      gap: var(--imp-space-0h);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-sm);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      cursor: pointer;
+    }
+
+    :scope > [data-slot='actions'] {
+      grid-column: 2;
+      grid-row: 1;
+      justify-self: end;
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-control);
+    }
+
+    :scope > :not([data-part]):not([data-slot='actions']) {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      min-inline-size: var(--imp-space-0);
+    }
+
+    :scope > :is(imp-input, imp-select, input:not([type='checkbox']):not([type='radio']), textarea, select) {
+      inline-size: 100%;
+    }
+
+    /* Reserved 1-line description track shared by hint & error for 0px error swap. */
+    :scope > [data-part='hint'],
+    :scope > [data-part='error'] {
+      grid-column: 1 / -1;
+      grid-row: 3;
+      align-self: start;
+      min-block-size: var(--imp-lh-control);
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-control);
+      overflow-wrap: anywhere;
+    }
+
+    :scope > [data-part='hint'] {
+      color: var(--imp-fg-muted);
+      font-weight: var(--imp-fw-regular);
+    }
+
+    :scope > [data-part='error'] {
+      color: var(--imp-danger);
+      font-weight: var(--imp-fw-medium);
+    }
+
+    :scope > [data-part='label'][hidden],
+    :scope > [data-part='label'] > [data-part='required'][hidden],
+    :scope > [data-part='hint'][hidden],
+    :scope > [data-part='error'][hidden] {
+      display: none;
+    }
+
+    :scope[data-invalid] > [data-part='hint'] {
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    :scope:not([label]):not(:has(> [data-slot='actions'])),
+    :scope[orientation='horizontal'] {
+      grid-template-rows: auto minmax(var(--imp-lh-control), auto);
+    }
+
+    :scope:not([label]):not(:has(> [data-slot='actions'])) > :not([data-part]):not([data-slot='actions']) {
+      grid-row: 1;
+    }
+
+    :scope:not([label]):not(:has(> [data-slot='actions'])) > [data-part='hint'],
+    :scope:not([label]):not(:has(> [data-slot='actions'])) > [data-part='error'] {
+      grid-row: 2;
+    }
+
+    :scope > [data-part='label'] > [data-part='required'] {
+      color: var(--imp-danger);
+      font-weight: var(--imp-fw-semibold);
+    }
+
+    :scope[orientation='horizontal'] {
+      grid-template-columns: minmax(0, 11rem) minmax(0, 1fr);
+      column-gap: var(--imp-space-3);
+    }
+
+    :scope[orientation='horizontal'] > :not([data-part]):not([data-slot='actions']) {
+      grid-column: 2;
+      grid-row: 1;
+    }
+
+    :scope[orientation='horizontal'] > [data-part='hint'],
+    :scope[orientation='horizontal'] > [data-part='error'] {
+      grid-column: 2;
+      grid-row: 2;
+    }
+
+    :scope[disabled] > [data-part='label'],
+    :scope[disabled] > [data-part='hint'] {
+      color: var(--imp-fg-disabled);
+      cursor: not-allowed;
+    }
+
+    @media (forced-colors: active) {
+      :scope > [data-part='label'],
+      :scope > [data-part='hint'] { color: CanvasText; }
+      :scope > [data-part='error'],
+      :scope > [data-part='label'] > [data-part='required'] { color: LinkText; }
+      :scope[disabled] > [data-part='label'],
+      :scope[disabled] > [data-part='hint'] { color: GrayText; }
+    }
+  }
+}

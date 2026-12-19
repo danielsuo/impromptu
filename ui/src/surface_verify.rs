@@ -20,20 +20,39 @@ pub const MAX_TSC_OUTPUT_BYTES: usize = 64 * 1024;
 
 const WIDGET_SANDBOX_DTS: &str = include_str!("widget_sandbox.d.ts");
 
-pub const BUILTIN_VIEW_PRESETS: &[(&str, &str)] = &[
-    ("tasks_board.view.json", include_str!("../presets/tasks_board.view.json")),
-    ("store_explorer.view.json", include_str!("../presets/store_explorer.view.json")),
-    ("activity_pulse.view.json", include_str!("../presets/activity_pulse.view.json")),
-];
+fn is_allowed_sdk_import(spec: &str) -> bool {
+    if matches!(spec, "@imp/sdk" | "@imp/theme") {
+        return true;
+    }
+    if let Some(rest) = spec.strip_prefix("@imp/theme/") {
+        return is_clean_rel_import(rest);
+    }
+    if let Some(rest) = spec.strip_prefix("@imp/components/") {
+        return rest.ends_with(".js") && !rest.contains('/') && is_clean_rel_import(rest);
+    }
+    if let Some(rest) = spec.strip_prefix("@imp/core/") {
+        let stem = rest.strip_suffix(".js").unwrap_or(rest);
+        if matches!(
+            stem,
+            "sw" | "transports/sse_worker" | "transports/store" | "webmcp/server"
+        ) {
+            return false;
+        }
+        return is_clean_rel_import(rest);
+    }
+    false
+}
 
-const ALLOWED_SDK_IMPORTS: &[&str] = &[
-    "@imp/tokens.css",
-    "@imp/components",
-    "@imp/motion",
-    "@imp/store",
-    "@imp/doors",
-    "@imp/sdk",
-];
+fn is_clean_rel_import(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.ends_with('/')
+        && rel.split('/').all(|seg| {
+            !seg.is_empty()
+                && !seg.starts_with('.')
+                && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DoorClass {
@@ -535,6 +554,8 @@ pub struct ViewSpec {
     pub capabilities: Vec<String>,
     #[serde(default)]
     pub tainted: bool,
+    #[serde(default, rename = "surfaceTainted", alias = "surface_tainted")]
+    pub surface_tainted: bool,
     pub atoms: Vec<ViewAtom>,
 }
 
@@ -543,17 +564,45 @@ pub struct VerifiedViewSpec {
     pub spec: ViewSpec,
     pub effective_capabilities: Vec<String>,
     pub tainted: bool,
+    #[serde(rename = "surfaceTainted")]
+    pub surface_tainted: bool,
+}
+
+#[derive(Deserialize)]
+struct WidgetVerifyRequestWire {
+    title: String,
+    module_ts: String,
+    #[serde(default)]
+    reads: Vec<String>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default)]
+    tainted: bool,
+    #[serde(default, rename = "surfaceTainted")]
+    surface_tainted_camel: bool,
+    #[serde(default, rename = "surface_tainted")]
+    surface_tainted_snake: bool,
+}
+
+impl From<WidgetVerifyRequestWire> for WidgetVerifyRequest {
+    fn from(w: WidgetVerifyRequestWire) -> Self {
+        Self {
+            title: w.title,
+            module_ts: w.module_ts,
+            reads: w.reads,
+            capabilities: w.capabilities,
+            tainted: w.tainted || w.surface_tainted_camel || w.surface_tainted_snake,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "WidgetVerifyRequestWire")]
 pub struct WidgetVerifyRequest {
     pub title: String,
     pub module_ts: String,
-    #[serde(default)]
     pub reads: Vec<String>,
-    #[serde(default)]
     pub capabilities: Vec<String>,
-    #[serde(default)]
     pub tainted: bool,
 }
 
@@ -584,23 +633,243 @@ pub struct VerifiedWidgetSpec {
     pub compiled_js: String,
     pub effective_capabilities: Vec<String>,
     pub tainted: bool,
+    #[serde(rename = "surfaceTainted")]
+    pub surface_tainted: bool,
     pub tsc_checked: bool,
 }
 
-pub fn builtin_view_preset(name: &str) -> Option<&'static str> {
-    let trimmed = name.trim();
-    BUILTIN_VIEW_PRESETS.iter().find_map(|&(fname, body)| {
-        if fname == trimmed || fname.strip_suffix(".view.json") == Some(trimmed) {
-            Some(body)
-        } else {
-            None
+/// Canonical `ui/SPEC.md` v2.0 three-door action class (`read | two-way | one-way`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiDoorClass {
+    #[serde(rename = "read")]
+    Read,
+    #[serde(rename = "two-way", alias = "two_way")]
+    TwoWay,
+    #[serde(rename = "one-way", alias = "one_way")]
+    OneWay,
+}
+
+impl UiDoorClass {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "read" => Some(Self::Read),
+            "two-way" | "two_way" => Some(Self::TwoWay),
+            "one-way" | "one_way" => Some(Self::OneWay),
+            _ => None,
         }
+    }
+
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::Read)
+    }
+}
+
+/// Canonical `ui/SPEC.md` v2.0 `CapabilityManifest` shared by `ui/core/doors.ts`,
+/// `ui/src/api_ui_drive.rs`, and `surface_verify.rs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityManifest {
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reads: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tainted: Option<bool>,
+}
+
+fn is_proto_segment(seg: &str) -> bool {
+    matches!(
+        seg,
+        "__proto__"
+            | "prototype"
+            | "constructor"
+            | "toString"
+            | "valueOf"
+            | "hasOwnProperty"
+            | "isPrototypeOf"
+            | "propertyIsEnumerable"
+            | "toLocaleString"
+            | "__defineGetter__"
+            | "__defineSetter__"
+            | "__lookupGetter__"
+            | "__lookupSetter__"
+    )
+}
+
+fn is_valid_capability_scope(scope: &str) -> bool {
+    let body = scope.strip_suffix(":*").unwrap_or(scope);
+    !body.is_empty()
+        && body.len() <= 96
+        && body.split([':', '.']).all(|s| !s.is_empty() && !is_proto_segment(s))
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+/// Validates a canonical `ui/SPEC.md` v2.0 `Capability` string.
+pub fn is_valid_ui_capability(raw: &str) -> bool {
+    if matches!(
+        raw,
+        "ui.read"
+            | "ui.navigate"
+            | "ui.select"
+            | "ui.layout"
+            | "ui.clipboard"
+            | "state.read"
+            | "state.write"
+            | "plugin.action"
+            | "agent.spawn"
+            | "shell"
+    ) {
+        return true;
+    }
+    raw.split_once(':').is_some_and(|(base, scope)| {
+        matches!(base, "state.read" | "state.write" | "plugin.action")
+            && is_valid_capability_scope(scope)
     })
+}
+
+/// Strict v2.0 taint-survival predicate (`ui/core/doors.ts::isReadOnlyCapability`):
+/// only `ui.read` and `state.read[:<scope>]` survive `surfaceTainted` (strips `ui.navigate`,
+/// `ui.select`, `ui.layout`, `ui.clipboard`, `state.write[:*]`, `plugin.action[:*]`,
+/// `agent.spawn`, and `shell`).
+pub fn is_taint_safe_capability(cap: &str) -> bool {
+    cap == "ui.read"
+        || cap == "state.read"
+        || (cap.starts_with("state.read:") && is_valid_ui_capability(cap))
+}
+
+/// Clamps a [`CapabilityManifest`] to strict read-only when `surface_tainted` or
+/// `manifest.tainted == Some(true)` (`ui/SPEC.md` §3.5, §5.3).
+pub fn clamp_tainted_manifest(
+    manifest: &CapabilityManifest,
+    surface_tainted: bool,
+) -> CapabilityManifest {
+    let tainted = surface_tainted || manifest.tainted == Some(true);
+    if !tainted {
+        return CapabilityManifest {
+            capabilities: manifest
+                .capabilities
+                .iter()
+                .filter(|c| is_valid_ui_capability(c))
+                .cloned()
+                .collect(),
+            reads: manifest.reads.clone(),
+            writes: manifest.writes.clone(),
+            tainted: manifest.tainted,
+        };
+    }
+    CapabilityManifest {
+        capabilities: manifest
+            .capabilities
+            .iter()
+            .filter(|c| is_taint_safe_capability(c))
+            .cloned()
+            .collect(),
+        reads: manifest.reads.clone(),
+        writes: None,
+        tainted: Some(true),
+    }
+}
+
+/// Extracts unified `surfaceTainted` state from a UI snapshot or drive payload, checking
+/// `surfaceTainted`, `surface_tainted`, and visible `tree[*].tainted` nodes (bounded depth).
+pub fn detect_surface_tainted(val: &Value) -> bool {
+    fn walk_tree(nodes: &[Value], depth: usize) -> bool {
+        if depth > 16 {
+            return true;
+        }
+        nodes.iter().any(|n| {
+            n.get("tainted").and_then(Value::as_bool) == Some(true)
+                || n.get("surfaceTainted").and_then(Value::as_bool) == Some(true)
+                || n.get("surface_tainted").and_then(Value::as_bool) == Some(true)
+                || n.get("children")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ch| walk_tree(ch, depth + 1))
+        })
+    }
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.get("surfaceTainted").and_then(Value::as_bool) == Some(true)
+        || obj.get("surface_tainted").and_then(Value::as_bool) == Some(true)
+        || obj.get("tainted").and_then(Value::as_bool) == Some(true)
+        || obj.get("tree").and_then(Value::as_array).is_some_and(|t| walk_tree(t, 0))
+}
+
+/// Inspects a serialized WebMCP `ProjectedTool` JSON value and returns its validated
+/// `(name, UiDoorClass, all_caps_taint_safe)` tuple.
+pub fn classify_projected_tool(tool: &Value) -> Option<(&str, UiDoorClass, bool)> {
+    let obj = tool.as_object()?;
+    let name = obj.get("name").and_then(Value::as_str)?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let ann = obj.get("annotations").and_then(Value::as_object);
+    let door_raw = ann
+        .and_then(|a| a.get("door"))
+        .or_else(|| obj.get("door"))
+        .and_then(Value::as_str)?;
+    let door = UiDoorClass::parse(door_raw)?;
+    let destructive = ann
+        .and_then(|a| a.get("destructiveHint"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let caps_val = ann.and_then(|a| a.get("capabilities")).or_else(|| obj.get("capabilities"));
+    let caps_safe = match caps_val {
+        None => true,
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .all(|v| v.as_str().is_some_and(is_taint_safe_capability)),
+        Some(_) => false,
+    };
+    let ro_hint_ok = ann.and_then(|a| a.get("readOnlyHint")).and_then(Value::as_bool) != Some(false);
+    Some((name, door, door.is_read_only() && !destructive && ro_hint_ok && caps_safe))
+}
+
+/// Bounds a projected WebMCP tool list to `<= max_tools` and clamps to strict read-only tools
+/// whenever `surface_tainted` is `true` (`ui/SPEC.md` §5.1, §5.3).
+pub fn clamp_projected_tools(tools: &[Value], surface_tainted: bool, max_tools: usize) -> Vec<Value> {
+    tools
+        .iter()
+        .filter(|t| {
+            !surface_tainted
+                || classify_projected_tool(t)
+                    .is_some_and(|(_, door, safe)| door.is_read_only() && safe)
+        })
+        .take(max_tools)
+        .cloned()
+        .collect()
+}
+
+/// Validates a relay/tab/tool identifier (`^[A-Za-z0-9._:-]{1,128}$`, no prototype keys).
+pub fn is_valid_drive_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 128
+        && !is_proto_segment(raw)
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// Returns `true` if `val` contains any prototype-pollution key or exceeds nesting depth 24.
+pub fn has_proto_key(val: &Value, depth: usize) -> bool {
+    depth > 24
+        || match val {
+            Value::Object(m) => {
+                m.iter().any(|(k, v)| is_proto_segment(k) || has_proto_key(v, depth + 1))
+            }
+            Value::Array(a) => a.iter().any(|v| has_proto_key(v, depth + 1)),
+            _ => false,
+        }
 }
 
 pub fn is_read_only_capability(cap: &str) -> bool {
     let c = cap.trim();
-    c == "store.read"
+    is_taint_safe_capability(c)
+        || c == "store.read"
         || c.starts_with("store.read:")
         || c == "api.read"
         || c.starts_with("api.read:")
@@ -609,7 +878,8 @@ pub fn is_read_only_capability(cap: &str) -> bool {
 }
 
 fn matches_denied_tool_prefix(s: &str) -> bool {
-    const DENIED_PREFIXES: &[&str] = &["shell", "bash", "sh", "exec", "fs.write", "web.fetch"];
+    const DENIED_PREFIXES: &[&str] =
+        &["shell", "agent.spawn", "bash", "sh", "exec", "fs.write", "web.fetch"];
     DENIED_PREFIXES.iter().any(|p| {
         s == *p
             || s.starts_with(&format!("{p}."))
@@ -800,10 +1070,36 @@ fn validate_store_read(
                 ));
             }
         }
+        StoreRead::Snapshot { reads } => {
+            if reads.len() > impromptu_store::MAX_SNAPSHOT_READS {
+                diags.push(VerifyDiagnostic::new(
+                    format!("{path}.reads"),
+                    "limit_too_large",
+                    format!(
+                        "StoreRead::Snapshot reads count must be <= {}",
+                        impromptu_store::MAX_SNAPSHOT_READS
+                    ),
+                    None,
+                ));
+            }
+            for (idx, sub) in reads.iter().enumerate() {
+                if matches!(sub, StoreRead::Snapshot { .. }) {
+                    diags.push(VerifyDiagnostic::new(
+                        format!("{path}.reads[{idx}]"),
+                        "nested_snapshot",
+                        "nested StoreRead::Snapshot is not allowed",
+                        None,
+                    ));
+                } else {
+                    validate_store_read(sub, &format!("{path}.reads[{idx}]"), diags);
+                }
+            }
+        }
         StoreRead::Edges { .. }
         | StoreRead::TagCounts { .. }
         | StoreRead::HeadSeq
-        | StoreRead::AfterCursor => {}
+        | StoreRead::AfterCursor
+        | StoreRead::SyncMeta => {}
     }
 }
 
@@ -1451,8 +1747,9 @@ pub fn verify_view_spec_json(
         ));
     }
 
+    let surface_tainted = tainted_override || spec.tainted || spec.surface_tainted;
     validate_capabilities(&spec.capabilities, "$.capabilities", &mut diags);
-    validate_view_sources_and_actions(&spec, tainted_override || spec.tainted, &mut diags);
+    validate_view_sources_and_actions(&spec, surface_tainted, &mut diags);
 
     for (i, atom) in spec.atoms.iter().enumerate() {
         let p = format!("$.atoms[{i}]");
@@ -1465,12 +1762,12 @@ pub fn verify_view_spec_json(
         return Err(diags);
     }
 
-    let tainted = spec.tainted || tainted_override;
-    let effective_capabilities = clamp_capabilities(&spec.capabilities, tainted);
+    let effective_capabilities = clamp_capabilities(&spec.capabilities, surface_tainted);
     Ok(VerifiedViewSpec {
         spec,
         effective_capabilities,
-        tainted,
+        tainted: surface_tainted,
+        surface_tainted,
     })
 }
 
@@ -1646,35 +1943,35 @@ fn scan_widget_source(src: &str, diags: &mut Vec<VerifyDiagnostic>) {
     }
 
     for (line_no, spec) in extract_import_specifiers(&clean_src) {
-        if !ALLOWED_SDK_IMPORTS.contains(&spec.as_str()) {
+        if !is_allowed_sdk_import(spec.as_str()) {
             diags.push(VerifyDiagnostic::new(
                 format!("$.module_ts:{line_no}"),
                 "forbidden_import",
                 format!("import '{spec}' is not allowed in sandboxed widgets"),
-                Some("Only @imp/{tokens.css,components,motion,store,doors,sdk} imports are permitted."),
+                Some("Only @imp/{sdk,theme,theme/*,components/*.js,core/*} imports are permitted."),
             ));
         }
     }
 
     const FORBIDDEN_TOKENS: &[(&str, &str, &str)] = &[
         ("import(", "forbidden_dynamic_import", "dynamic import() is forbidden in sandboxed widgets"),
-        ("fetch(", "forbidden_network", "fetch() is forbidden; use @imp/store"),
-        ("WebSocket", "forbidden_network", "WebSocket is forbidden; use @imp/store"),
-        ("XMLHttpRequest", "forbidden_network", "XMLHttpRequest is forbidden; use @imp/store"),
-        ("EventSource", "forbidden_network", "EventSource is forbidden; use @imp/store subscribe()"),
+        ("fetch(", "forbidden_network", "fetch() is forbidden; use IMP_WIDGET"),
+        ("WebSocket", "forbidden_network", "WebSocket is forbidden; use IMP_WIDGET"),
+        ("XMLHttpRequest", "forbidden_network", "XMLHttpRequest is forbidden; use IMP_WIDGET"),
+        ("EventSource", "forbidden_network", "EventSource is forbidden; use IMP_WIDGET.onUpdate()"),
         ("eval(", "forbidden_eval", "eval() is forbidden"),
         ("new Function", "forbidden_eval", "new Function() is forbidden"),
         ("Function(", "forbidden_eval", "Function() constructor is forbidden"),
-        ("innerHTML", "forbidden_dom_sink", "innerHTML is forbidden; construct DOM via @imp/components or textContent"),
+        ("innerHTML", "forbidden_dom_sink", "innerHTML is forbidden; construct DOM via @imp/components/*.js or textContent"),
         ("outerHTML", "forbidden_dom_sink", "outerHTML is forbidden"),
         ("document.write", "forbidden_dom_sink", "document.write is forbidden"),
-        ("window.parent", "forbidden_escape", "direct window.parent access is forbidden; use @imp/store or @imp/doors"),
+        ("window.parent", "forbidden_escape", "direct window.parent access is forbidden; use IMP_WIDGET"),
         ("window.top", "forbidden_escape", "direct window.top access is forbidden"),
         ("parent.document", "forbidden_escape", "parent.document access is forbidden"),
         ("top.document", "forbidden_escape", "top.document access is forbidden"),
         ("document.cookie", "forbidden_escape", "document.cookie access is forbidden"),
-        ("localStorage", "forbidden_storage", "localStorage is forbidden; use @imp/store state"),
-        ("sessionStorage", "forbidden_storage", "sessionStorage is forbidden; use @imp/store state"),
+        ("localStorage", "forbidden_storage", "localStorage is forbidden; use IMP_WIDGET.getState()/setState()"),
+        ("sessionStorage", "forbidden_storage", "sessionStorage is forbidden; use IMP_WIDGET.getState()/setState()"),
         ("createObjectURL", "forbidden_blob_url", "URL.createObjectURL is forbidden in sandboxed widgets"),
         ("new Worker", "forbidden_worker", "Web Workers are forbidden in sandboxed widgets"),
         ("SharedWorker", "forbidden_worker", "SharedWorker is forbidden in sandboxed widgets"),
@@ -1971,13 +2268,15 @@ pub fn verify_widget_spec(
     }
 
     let (compiled_js, tsc_checked) = run_bounded_tsc(&req.module_ts, opts)?;
-    let effective_capabilities = clamp_capabilities(&req.capabilities, req.tainted);
+    let surface_tainted = req.tainted;
+    let effective_capabilities = clamp_capabilities(&req.capabilities, surface_tainted);
 
     Ok(VerifiedWidgetSpec {
         title: req.title.clone(),
         compiled_js,
         effective_capabilities,
-        tainted: req.tainted,
+        tainted: surface_tainted,
+        surface_tainted,
         tsc_checked,
     })
 }
@@ -1985,17 +2284,6 @@ pub fn verify_widget_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn builtin_view_presets_all_pass_strict_verification() {
-        for &(name, raw) in BUILTIN_VIEW_PRESETS {
-            let res = verify_view_spec_json(raw, false);
-            assert!(res.is_ok(), "preset {name} failed verification: {:?}", res.err());
-            let verified = res.unwrap();
-            assert_eq!(verified.spec.v, 1);
-            assert!(!verified.spec.atoms.is_empty());
-        }
-    }
 
     #[test]
     fn viewspec_rejects_unknown_atoms_missing_explain_and_xss() {
@@ -2018,7 +2306,19 @@ mod tests {
 
     #[test]
     fn viewspec_enforces_tainted_capability_clamp_and_door_class() {
-        let raw = builtin_view_preset("tasks_board").unwrap();
+        let raw = r#"{
+          "v": 1,
+          "title": "Tasks Board",
+          "capabilities": ["store.read:node:task", "store.write:node:task", "store.delete:node:task"],
+          "sources": { "tasks": { "read": { "Nodes": { "tags": ["task"] } } } },
+          "actions": {
+            "save": { "label": "Save", "door": "two_way", "capability": "store.write:node:task", "target": "store.node.patch" },
+            "remove": { "label": "Remove", "door": "one_way", "capability": "store.delete:node:task", "target": "store.node.delete", "confirm": { "title": "Remove task", "summary": "Delete this task permanently.", "blast_radius": "1 task", "confirm_label": "Delete" } }
+          },
+          "atoms": [
+            { "kind": "metric_chip", "label": "Tasks", "source": "tasks", "agg": "count", "unit": "tasks", "explain": "Total tasks", "empty_label": "0" }
+          ]
+        }"#;
         let clamped = verify_view_spec_json(raw, true).unwrap();
         assert!(clamped.tainted);
         assert!(clamped.effective_capabilities.iter().all(|c| is_read_only_capability(c)));
@@ -2126,7 +2426,7 @@ export const mount = () => {
 
             let req = WidgetVerifyRequest {
                 title: "Slow".into(),
-                module_ts: "import { createBadge } from '@imp/components';\nexport const mount = (root: HTMLElement) => { root.appendChild(createBadge({ label: 'ok' })); };\n".into(),
+                module_ts: "import { defineBadge } from '@imp/components/badge.js';\nexport const mount = (root: HTMLElement) => { defineBadge(); const b = document.createElement('imp-badge'); b.textContent = 'ok'; root.appendChild(b); };\n".into(),
                 reads: vec![],
                 capabilities: vec!["store.read".into()],
                 tainted: false,
@@ -2195,5 +2495,111 @@ export const mount = () => {
         let errs = verify_view_spec_json(bad_feed, false).unwrap_err();
         assert!(errs.iter().any(|d| d.code == "invalid_binding_path"), "got {errs:?}");
         assert!(errs.iter().any(|d| d.code == "missing_empty_label"), "got {errs:?}");
+    }
+
+    #[test]
+    fn unified_surface_tainted_and_constant_time_nonce_helpers() {
+        use crate::api_ui_drive::{ct_decode_hex16, ct_eq_fixed};
+        use serde_json::json;
+
+        // 1. Constant-time 128-bit hex decode + fixed-array equality across every single-bit flip.
+        let good = "0123456789abcdefABCDEF0011223344";
+        let (bytes, ok) = ct_decode_hex16(good);
+        assert_eq!(ok, 1);
+        assert_eq!(hex::encode(bytes), good.to_ascii_lowercase());
+        assert_eq!(ct_eq_fixed(&bytes, &bytes), 1);
+        for bit in 0..128usize {
+            let mut flipped = bytes;
+            flipped[bit / 8] ^= 1u8 << (bit % 8);
+            assert_eq!(ct_eq_fixed(&bytes, &flipped), 0, "bit {bit} flip must fail");
+        }
+        for bad in ["", "0123", &good[..31], &format!("{good}0"), "g123456789abcdef0123456789abcdef", "/123456789abcdef0123456789abcdef", ":123456789abcdef0123456789abcdef"] {
+            assert_eq!(ct_decode_hex16(bad).1, 0, "bad nonce '{bad}' must reject");
+        }
+
+        // 2. CapabilityManifest strict taint clamp matches ui/core/doors.ts::clampTaintedManifest.
+        let full = CapabilityManifest {
+            capabilities: vec![
+                "ui.read".into(), "ui.navigate".into(), "ui.select".into(), "ui.layout".into(),
+                "ui.clipboard".into(), "state.read".into(), "state.read:swarm".into(),
+                "state.write".into(), "state.write:swarm".into(), "plugin.action:swarm.post".into(),
+                "agent.spawn".into(), "shell".into(), "state.read:__proto__".into(),
+            ],
+            reads: Some(vec!["remote.swarm".into()]),
+            writes: Some(vec!["remote.swarm".into()]),
+            tainted: None,
+        };
+        let clamped = clamp_tainted_manifest(&full, true);
+        assert_eq!(clamped.capabilities, vec!["ui.read", "state.read", "state.read:swarm"]);
+        assert_eq!(clamped.reads, Some(vec!["remote.swarm".into()]));
+        assert_eq!(clamped.writes, None);
+        assert_eq!(clamped.tainted, Some(true));
+
+        // 3. detect_surface_tainted catches camelCase, snake_case, and nested tree[*].tainted.
+        assert!(!detect_surface_tainted(&json!({ "surfaceTainted": false, "tree": [{ "key": "a" }] })));
+        assert!(detect_surface_tainted(&json!({ "surfaceTainted": true })));
+        assert!(detect_surface_tainted(&json!({ "tainted": true })));
+        assert!(detect_surface_tainted(&json!({ "surface_tainted": true })));
+        assert!(detect_surface_tainted(&json!({ "tree": [{ "children": [{ "tainted": true }] }] })));
+
+        // 4. clamp_projected_tools caps at <= 32 and strips two-way/one-way/non-read-cap/destructive under taint.
+        let mut tools = vec![
+            json!({ "name": "ui__inspect", "annotations": { "door": "read", "capabilities": ["ui.read"] } }),
+            json!({ "name": "swarm__read", "annotations": { "door": "read", "capabilities": ["state.read:swarm"] } }),
+            json!({ "name": "nav__jump", "annotations": { "door": "read", "capabilities": ["ui.navigate"] } }),
+            json!({ "name": "sneaky__rm", "annotations": { "door": "read", "destructiveHint": true, "capabilities": ["ui.read"] } }),
+            json!({ "name": "swarm__post", "annotations": { "door": "two-way", "capabilities": ["state.write"] } }),
+            json!({ "name": "swarm__delete", "annotations": { "door": "one-way", "capabilities": ["plugin.action:swarm.del"] } }),
+        ];
+        for i in 0..34 {
+            tools.push(json!({ "name": format!("extra__{i}"), "annotations": { "door": "two-way", "capabilities": ["state.write"] } }));
+        }
+        assert_eq!(clamp_projected_tools(&tools, false, 32).len(), 32);
+        let ro = clamp_projected_tools(&tools, true, 32);
+        let ro_names: Vec<&str> = ro.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(ro_names, vec!["ui__inspect", "swarm__read"]);
+
+        // 5. ViewSpec `surfaceTainted: true` clamps capabilities & rejects two-way/one-way actions.
+        let tainted_ok = verify_view_spec_json(
+            r#"{
+                "v": 1, "title": "Tainted Read", "surfaceTainted": true,
+                "capabilities": ["ui.read", "state.read:swarm", "state.write", "ui.navigate", "store.read", "store.write"],
+                "sources": { "s": { "read": { "Nodes": { "tags": ["t"] } } } },
+                "atoms": [{ "kind": "text", "variant": "body", "template": "safe" }]
+            }"#,
+            false,
+        )
+        .unwrap();
+        assert!(tainted_ok.surface_tainted && tainted_ok.tainted);
+        assert_eq!(tainted_ok.effective_capabilities, vec!["ui.read", "state.read:swarm", "store.read"]);
+
+        let tainted_rpc = verify_view_spec_json(
+            r#"{
+                "v": 1, "title": "Tainted Rpc", "surfaceTainted": true,
+                "capabilities": ["store.read", "plugin.rpc:swarm/post"],
+                "sources": { "s": { "rpc": { "plugin": "swarm", "action": "post" } } },
+                "atoms": [{ "kind": "text", "variant": "body", "template": "nope" }]
+            }"#,
+            false,
+        )
+        .unwrap_err();
+        assert!(tainted_rpc.iter().any(|d| d.code == "tainted_plugin_rpc_blocked"), "got {tainted_rpc:?}");
+
+        // 6. WidgetVerifyRequest accepts both `tainted` + `surfaceTainted` together (ORed) & clamps caps.
+        let wreq: WidgetVerifyRequest = serde_json::from_value(json!({
+            "title": "W",
+            "module_ts": "import { defineBadge } from '@imp/components/badge.js';\nexport const mount = (r: HTMLElement) => { defineBadge(); const b = document.createElement('imp-badge'); b.textContent = 'x'; r.appendChild(b); };\n",
+            "capabilities": ["ui.read", "state.write", "plugin.action:x"],
+            "tainted": false,
+            "surfaceTainted": true
+        }))
+        .unwrap();
+        let w = verify_widget_spec(
+            &wreq,
+            &WidgetVerifyOptions { require_tsc: false, tsc_bin: None, ..Default::default() },
+        )
+        .unwrap();
+        assert!(w.surface_tainted && w.tainted);
+        assert_eq!(w.effective_capabilities, vec!["ui.read"]);
     }
 }

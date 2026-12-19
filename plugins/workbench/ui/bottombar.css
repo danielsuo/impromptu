@@ -1,0 +1,167 @@
+@layer widgets {
+  #pane-rail {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    grid-row: 2 / 4;
+    grid-column: 1;
+    min-block-size: 0;
+    background: var(--imp-surface-1);
+    border-inline-end: var(--imp-border-width) solid var(--imp-border-subtle);
+    padding-block-end: var(--imp-inset-bottom);
+    box-sizing: border-box;
+    overflow: visible;
+  }
+
+  #pane-rail::after {
+    content: '';
+    position: absolute;
+    inset-block-start: 100%;
+    inset-inline: 0;
+    block-size: max(120px, 25lvb);
+    background: inherit;
+    pointer-events: none;
+  }
+
+  imp-shell[data-kb-open] > #pane-rail,
+  imp-shell:has(> #pane-bottombar [data-kb-open='true']) > #pane-rail {
+    padding-block-end: 0;
+  }
+
+  imp-shell[data-kb-open] > #pane-rail::after,
+  imp-shell:has(> #pane-bottombar [data-kb-open='true']) > #pane-rail::after {
+    display: none;
+  }
+
+  #shell[data-widget='workbench.shell']:has(> #pane-rail:not([hidden])) > #pane-bottombar {
+    grid-column: 2 / -1;
+    padding-inline-start: 0;
+  }
+
+  #pane-bottombar {
+    background: var(--imp-surface-1);
+    border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+    overflow: visible;
+  }
+
+  .imp-wb-bottombar {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    justify-content: center;
+    gap: var(--imp-space-1);
+    inline-size: 100%;
+    min-block-size: 48px;
+    padding-block: var(--imp-space-1);
+    padding-inline: var(--imp-space-4);
+    /* Safe-area chin padding lives on #pane-bottombar[data-slot='bottombar'] (shell.css) so
+       --imp-surface-1 bleeds edge-to-edge to y === innerHeight with zero double-counting. */
+    box-sizing: border-box;
+    min-inline-size: 0;
+  }
+
+  .imp-wb-bottombar:not([data-slot='bottombar'] *) {
+    padding-block-end: calc(var(--imp-space-1) + var(--imp-inset-bottom));
+  }
+
+  .imp-wb-bottombar[data-nav-mode='rail'] {
+    flex-direction: row;
+    align-items: center;
+    justify-content: center;
+    gap: 0;
+  }
+
+  .imp-wb-bottombar > [data-part='omnibox-host'] {
+    display: flex;
+    justify-content: center;
+    inline-size: 100%;
+    min-inline-size: 0;
+    padding-inline: 0;
+    box-sizing: border-box;
+  }
+
+  .imp-wb-nav {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    box-sizing: border-box;
+    min-inline-size: 0;
+  }
+
+  .imp-wb-nav[data-orientation='vertical'] {
+    flex-direction: column;
+    gap: var(--imp-space-1);
+    padding-block: var(--imp-space-2);
+    padding-inline: var(--imp-space-2);
+    max-block-size: 100%;
+    overflow-y: auto;
+    overflow-x: clip;
+    scrollbar-width: none;
+  }
+
+  .imp-wb-nav[data-orientation='vertical']::-webkit-scrollbar {
+    display: none;
+  }
+
+  .imp-wb-nav[data-orientation='vertical'] > :is(.imp-wb-icon-btn, .imp-wb-slot-host),
+  .imp-wb-nav[data-orientation='vertical'] > .imp-wb-slot-host button[data-slot-id] {
+    inline-size: var(--imp-control-md);
+    block-size: var(--imp-control-md);
+  }
+
+  .imp-wb-nav[data-orientation='horizontal'] {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    column-gap: 0;
+    inline-size: 100%;
+  }
+
+  .imp-wb-nav[data-orientation='horizontal'] > :is(.imp-wb-icon-btn, .imp-wb-slot-host) {
+    justify-self: stretch;
+    inline-size: 100%;
+    min-inline-size: var(--imp-touch-min);
+    block-size: var(--imp-touch-min);
+    min-block-size: var(--imp-touch-min);
+    border-radius: var(--imp-radius-md);
+  }
+
+  .imp-wb-nav[data-orientation='horizontal'] > .imp-wb-slot-host > *,
+  .imp-wb-nav[data-orientation='horizontal'] > .imp-wb-slot-host button[data-slot-id] {
+    inline-size: 100%;
+    block-size: 100%;
+    min-inline-size: var(--imp-touch-min);
+    min-block-size: var(--imp-touch-min);
+    border-radius: var(--imp-radius-md);
+  }
+
+  .imp-wb-bottombar[data-nav-mode='bottom'] {
+    padding-block-start: var(--imp-space-2);
+    padding-inline: var(--imp-space-2);
+    padding-block-end: var(--imp-space-1);
+  }
+
+  .imp-wb-bottombar[data-nav-mode='bottom'][data-kb-open='true'] {
+    gap: 0;
+    padding-block-end: var(--imp-space-1);
+  }
+
+  .imp-wb-nav[data-kb-hidden='true'] {
+    display: none;
+  }
+
+  @media (any-pointer: coarse), (max-width: 1023.98px) {
+    .imp-wb-nav[data-orientation='vertical'] {
+      padding-inline: var(--imp-space-1);
+    }
+
+    .imp-wb-nav[data-orientation='vertical'] > :is(.imp-wb-icon-btn, .imp-wb-slot-host),
+    .imp-wb-nav[data-orientation='vertical'] > .imp-wb-slot-host button[data-slot-id] {
+      inline-size: var(--imp-touch-min);
+      block-size: var(--imp-touch-min);
+      min-inline-size: var(--imp-touch-min);
+      min-block-size: var(--imp-touch-min);
+    }
+  }
+}

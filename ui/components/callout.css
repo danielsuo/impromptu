@@ -1,0 +1,153 @@
+/* <imp-callout> — Quiet tinted notice banner w/ start accent bar, icon, actions slot & dismiss (ui/SPEC.md §7.3 #37). */
+@layer components {
+  @scope (imp-callout) {
+    :scope {
+      --_bg: var(--imp-info-soft);
+      --_accent: var(--imp-on-info-soft);
+      --_bar: var(--imp-info);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      gap: var(--imp-space-3);
+      padding-block: var(--imp-space-3);
+      padding-inline: var(--imp-space-4);
+      border: var(--imp-border-width) solid var(--imp-border-subtle);
+      border-inline-start: 3px solid var(--_bar);
+      border-radius: var(--imp-radius-md);
+      background-color: var(--_bg);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-prose);
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-normal);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope[data-state='exiting'],
+    :scope[data-state='closed'] {
+      opacity: 0;
+      transition-duration: var(--imp-duration-exit);
+      transition-timing-function: var(--imp-ease-exit);
+    }
+
+    :scope[data-tone='success'] {
+      --_bg: var(--imp-ok-soft);
+      --_accent: var(--imp-on-ok-soft);
+      --_bar: var(--imp-ok);
+    }
+
+    :scope[data-tone='warning'] {
+      --_bg: var(--imp-warn-soft);
+      --_accent: var(--imp-on-warn-soft);
+      --_bar: var(--imp-warn);
+    }
+
+    :scope[data-tone='danger'] {
+      --_bg: var(--imp-danger-soft);
+      --_accent: var(--imp-on-danger-soft);
+      --_bar: var(--imp-danger);
+    }
+
+    .imp-callout-icon {
+      flex: 0 0 auto;
+      margin-block-start: var(--imp-space-0h);
+      color: var(--_accent);
+    }
+
+    .imp-callout-body {
+      flex: 1 1 12rem;
+      min-inline-size: 0;
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-1);
+      text-wrap: pretty;
+    }
+
+    .imp-callout-title {
+      color: var(--_accent);
+      font-weight: var(--imp-fw-semibold);
+      line-height: var(--imp-lh-control);
+    }
+
+    .imp-callout-title[hidden],
+    .imp-callout-dismiss[hidden] {
+      display: none;
+    }
+
+    :scope > [data-slot='actions'] {
+      order: 1;
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-2);
+    }
+
+    .imp-callout-dismiss {
+      order: 2;
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-inline-size: var(--imp-control-xs);
+      min-block-size: var(--imp-control-xs);
+      padding-block: 0;
+      padding-inline: var(--imp-space-1);
+      border: var(--imp-border-width) solid transparent;
+      border-radius: var(--imp-radius-xs);
+      background-color: transparent;
+      color: var(--_accent);
+      cursor: pointer;
+      touch-action: manipulation;
+      transition-property: transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-callout-dismiss:hover {
+        background-color: var(--imp-state-hover);
+      }
+    }
+
+    .imp-callout-dismiss[data-pressed] {
+      background-color: var(--imp-state-press);
+      transform: scale(var(--imp-scale-press));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-callout-dismiss:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-callout-dismiss {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :is(:scope, .imp-callout-dismiss) { transform: none !important; transition-property: opacity; transition-duration: var(--imp-duration-fade); }
+    }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :is(:scope, .imp-callout-dismiss) { transform: none !important; transition-property: opacity; transition-duration: var(--imp-duration-fade); }
+
+    @media (forced-colors: active) {
+      :scope {
+        border-color: CanvasText;
+        border-inline-start-color: Highlight;
+        background-color: Canvas;
+        color: CanvasText;
+      }
+
+      .imp-callout-dismiss {
+        border-color: ButtonText;
+      }
+    }
+  }
+}

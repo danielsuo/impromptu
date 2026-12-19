@@ -278,6 +278,11 @@ impl Agent {
             store_socket: w.store_socket.as_deref(),
             builtin_plugin_roots: &self.builtin_plugin_roots,
         };
+        // Pre-register a shared `PluginReloadHandle` before `wire_ui` so the embedded UI
+        // settings endpoint receives live `config/reload` slots + bootstrap plugin overrides once
+        // `wire_plugins_and_models` prepares OOP plugins.
+        ctx.extensions
+            .insert(impromptu_host::plugin::PluginReloadHandle::default());
         let (has_ui_bg, ui_srv) =
             widgets::wire_ui(ui_preset.as_deref(), ui_detached, &cli.opts, ui_target, idle, &mut ctx).await?;
         let bootstrap_opts = build_bootstrap_opts(BootstrapBuildOpts {

@@ -1,0 +1,38 @@
+/* <imp-sparkline> — inline axis-free micro-chart (ui/SPEC.md §7.3 #51) */
+@layer components {
+  @scope (imp-sparkline) {
+    :scope {
+      display: inline-flex;
+      align-items: center;
+      vertical-align: middle;
+      inline-size: var(--imp-sparkline-width, 96px);
+      block-size: var(--imp-sparkline-height, 24px);
+      color: var(--imp-accent);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+    :scope[tone='neutral'] { color: var(--imp-fg-muted); }
+    :scope[tone='ok'] { color: var(--imp-ok); }
+    :scope[tone='warn'] { color: var(--imp-warn); }
+    :scope[tone='danger'], :scope[aria-invalid='true'] { color: var(--imp-danger); }
+    :scope[tone='info'] { color: var(--imp-info); }
+    :scope[disabled], :scope[aria-disabled='true'] { opacity: 0.46; pointer-events: none; }
+    :scope[aria-busy='true'] { opacity: 0.65; }
+    :scope:focus-visible { outline: 2px solid var(--imp-focus-ring); outline-offset: 2px; border-radius: var(--imp-radius-xs); }
+
+    svg { display: block; inline-size: 100%; block-size: 100%; overflow: visible; }
+    [data-part='line'] { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+    [data-part='area'] { fill: currentColor; fill-opacity: 0.16; stroke: none; }
+    [data-part='bar'] { fill: currentColor; }
+    [data-part='dot'] { fill: currentColor; }
+    [data-part='threshold'] { stroke: var(--imp-border-strong); stroke-width: 1; stroke-dasharray: 2.5 2.5; vector-effect: non-scaling-stroke; }
+    [data-part='empty'] { stroke: var(--imp-border); stroke-width: 1; stroke-dasharray: 2 2; vector-effect: non-scaling-stroke; }
+
+    :root[data-contrast='more'] :scope [data-part='line'] { stroke-width: 2.25; }
+    :root[data-contrast='more'] :scope [data-part='threshold'] { stroke-width: 1.5; }
+    @media (forced-colors: active) {
+      :scope { color: CanvasText; }
+      [data-part='threshold'], [data-part='empty'] { stroke: ButtonBorder; }
+      :scope:focus-visible { outline: 2px solid Highlight; }
+    }
+  }
+}

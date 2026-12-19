@@ -1,0 +1,161 @@
+@layer widgets {
+  #pane-topbar {
+    background: var(--imp-surface-1);
+    border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+    overflow: visible;
+  }
+
+  .imp-wb-topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--imp-space-2);
+    inline-size: 100%;
+    min-block-size: calc(var(--imp-control-md) + var(--imp-space-2));
+    padding-block: var(--imp-space-1);
+    padding-inline: var(--imp-space-4);
+    box-sizing: border-box;
+    min-inline-size: 0;
+  }
+
+  .imp-wb-topbar-title {
+    font-size: var(--imp-fs-sm);
+    font-weight: var(--imp-fw-medium);
+    line-height: var(--imp-lh-control);
+    letter-spacing: var(--imp-track-body);
+    color: var(--imp-fg-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    user-select: none;
+    min-inline-size: 0;
+  }
+
+  .imp-wb-topbar-status {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--imp-space-1);
+    flex-shrink: 0;
+    margin-inline-start: auto;
+  }
+
+  .imp-wb-slot-host {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .imp-wb-slot-host > [data-widget] {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .imp-wb-slot-host[data-active='true'] button[data-slot-id] {
+    background: var(--imp-state-selected);
+    color: var(--imp-fg);
+  }
+
+  .imp-wb-icon-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: var(--imp-control-sm);
+    block-size: var(--imp-control-sm);
+    padding: 0;
+    margin: 0;
+    border: none;
+    border-radius: var(--imp-radius-md);
+    background: transparent;
+    color: var(--imp-fg-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    box-sizing: border-box;
+    transition:
+      transform var(--imp-duration-fast) var(--imp-ease-spring),
+      opacity var(--imp-duration-fast) var(--imp-ease-standard);
+  }
+
+  .imp-wb-icon-btn:hover:not(:disabled) {
+    background: var(--imp-state-hover);
+    color: var(--imp-fg);
+  }
+
+  .imp-wb-icon-btn:active:not(:disabled) {
+    background: var(--imp-state-press);
+    transform: scale(var(--imp-scale-press));
+  }
+
+  .imp-wb-icon-btn:focus-visible {
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: -2px;
+  }
+
+  .imp-wb-icon-btn[data-active='true'] {
+    background: var(--imp-state-selected);
+    color: var(--imp-fg);
+  }
+
+  .imp-wb-icon-btn:disabled {
+    color: var(--imp-fg-disabled);
+    opacity: 0.48;
+    cursor: default;
+  }
+
+  :root:is([data-motion='reduce'], [data-motion='reduced']) .imp-wb-icon-btn {
+    transition: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    :root:not([data-motion='full']) .imp-wb-icon-btn {
+      transition: none;
+    }
+  }
+
+  .imp-wb-slot-pip {
+    position: absolute;
+    inset-block-start: var(--imp-space-1);
+    inset-inline-end: var(--imp-space-1);
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: var(--imp-radius-full);
+    background: var(--imp-accent);
+    pointer-events: none;
+  }
+
+  .imp-wb-slot-pip[hidden] {
+    display: none;
+  }
+
+  .imp-wb-slot-pip[data-tone='ok'] { background: var(--imp-ok); }
+  .imp-wb-slot-pip[data-tone='warn'] { background: var(--imp-warn); }
+  .imp-wb-slot-pip[data-tone='danger'] { background: var(--imp-danger); }
+  .imp-wb-slot-pip[data-tone='neutral'] { background: var(--imp-fg-subtle); }
+
+  .imp-wb-slot-pip[data-glyph='triangle'] {
+    inline-size: 8px;
+    block-size: 8px;
+    border-radius: 0;
+    clip-path: polygon(50% 0%, 100% 100%, 0% 100%);
+  }
+
+  .imp-wb-slot-pip[data-glyph='ring'] {
+    background: transparent;
+    border: 1.5px solid var(--imp-fg-muted);
+    box-sizing: border-box;
+  }
+
+  .imp-wb-slot-pip[data-glyph='ring'][data-tone='warn'] { border-color: var(--imp-warn); }
+  .imp-wb-slot-pip[data-glyph='ring'][data-tone='danger'] { border-color: var(--imp-danger); }
+
+  @media (pointer: coarse) {
+    .imp-wb-icon-btn {
+      min-inline-size: var(--imp-touch-min);
+      min-block-size: var(--imp-touch-min);
+    }
+  }
+}

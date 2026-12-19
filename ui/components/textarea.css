@@ -1,0 +1,163 @@
+/* Cohort-S Component #8: <imp-textarea> — auto-growing Light-DOM multiline text input (ui/SPEC.md §§2.5, 7.1, 7.3 #8). */
+@layer components {
+  @scope (imp-textarea) {
+    :scope {
+      --_ta-bg: var(--imp-surface-2);
+      --_ta-bd: var(--imp-border-strong);
+
+      position: relative;
+      display: flex;
+      box-sizing: border-box;
+      inline-size: 100%;
+      max-inline-size: 100%;
+      min-block-size: var(--imp-control-md);
+      border-style: solid;
+      border-width: var(--imp-border-width);
+      border-color: var(--_ta-bd);
+      border-radius: var(--imp-radius-md);
+      background-color: var(--_ta-bg);
+      color: var(--imp-fg);
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    [data-part='control'] {
+      display: block;
+      flex: 1 1 0%;
+      box-sizing: border-box;
+      inline-size: 100%;
+      min-inline-size: 0;
+      min-block-size: 0;
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+      border-width: 0;
+      border-radius: inherit;
+      background-color: transparent;
+      color: inherit;
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-base);
+      font-weight: var(--imp-fw-regular);
+      line-height: var(--imp-lh-row);
+      text-align: start;
+      resize: none;
+      overflow-x: hidden;
+      overflow-y: hidden;
+      overscroll-behavior: contain;
+      outline: none;
+    }
+
+    :scope[auto-resize='false'] [data-part='control'] {
+      resize: vertical;
+      overflow-y: auto;
+    }
+
+    [data-part='control']::placeholder {
+      color: var(--imp-fg-subtle);
+      opacity: 1;
+    }
+
+    [data-part='control']:focus,
+    [data-part='control']:focus-visible {
+      outline: none;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope:not([disabled]):not([readonly]):hover {
+        --_ta-bg: light-dark(
+          color-mix(in oklab, var(--imp-fg) 3%, var(--imp-surface-2)),
+          color-mix(in oklab, var(--imp-fg) 6%, var(--imp-surface-2))
+        );
+      }
+    }
+
+    :scope[data-gallery-hover]:not([disabled]):not([readonly]) {
+      --_ta-bg: light-dark(
+        color-mix(in oklab, var(--imp-fg) 3%, var(--imp-surface-2)),
+        color-mix(in oklab, var(--imp-fg) 6%, var(--imp-surface-2))
+      );
+    }
+
+    :scope[readonly] {
+      --_ta-bg: var(--imp-surface-1);
+    }
+
+    :scope:has([data-part='control']:focus),
+    :scope:has([data-part='control']:focus-visible) {
+      --_ta-bd: var(--imp-accent);
+    }
+
+    :scope:has([data-part='control']:focus-visible) {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    :scope[invalid],
+    :scope:has([data-part='control'][aria-invalid='true']) {
+      --_ta-bd: var(--imp-danger);
+    }
+
+    :scope[loading] {
+      cursor: progress;
+    }
+
+    :scope[disabled] {
+      opacity: 0.46;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    :scope[disabled] [data-part='control'] {
+      opacity: 1;
+    }
+
+    @media (any-pointer: coarse) {
+      :scope {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+      }
+      [data-part='control'] {
+        touch-action: pan-y;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :scope {
+        transition-duration: var(--imp-duration-instant);
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        forced-color-adjust: none;
+        background-color: Field;
+        color: FieldText;
+        border-color: ButtonBorder;
+        box-shadow: none;
+      }
+      [data-part='control'] {
+        background-color: transparent;
+        color: FieldText;
+      }
+      :scope:where([invalid], :has([data-part='control'][aria-invalid='true'])) {
+        border-color: Highlight;
+      }
+      :scope:has([data-part='control']:focus-visible) {
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
+      }
+      :scope[disabled] {
+        opacity: 1;
+        color: GrayText;
+        border-color: GrayText;
+      }
+      :scope[disabled] [data-part='control'] {
+        color: GrayText;
+      }
+    }
+  }
+}

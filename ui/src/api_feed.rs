@@ -7,8 +7,10 @@ use crate::server::{ApiErr, AppState};
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use impromptu_store::{list_tag_summaries, normalize_tag, Edge, Node, NodeTagEntry, Store};
-use impromptu_swarm::{is_non_post_node, EDGE_KIND_FORKED_FROM};
+use impromptu_store::{list_tag_summaries, Edge, Node, NodeTagEntry, Store};
+use impromptu_swarm::{
+    is_excluded_chat_post_node, is_non_post_node, EDGE_KIND_FORKED_FROM, MAIN_CHANNEL, MESSAGE_TAG,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -88,27 +90,16 @@ fn is_reply_edge(edge: &Edge) -> bool {
         return false;
     }
     // Untyped `node:<id>` edge (`kind == ""`) is treated as a reply if target exists,
-    // matching `ui/widgets/channels/channels_index.ts:linkSlackReplies`.
+    // matching canonical `swarm.feed` reply resolution.
     kind.is_empty()
 }
 
 fn is_excluded_from_feed(node: &Node) -> bool {
-    node.deleted
-        || is_non_post_node(node)
-        || [
-            "branch",
-            "feedback",
-            "idea",
-            "onboarding_state",
-            "ui_tmux_state",
-            "ui_construction",
-        ]
-        .iter()
-        .any(|t| node.has_tag(t))
+    node.deleted || is_non_post_node(node) || is_excluded_chat_post_node(node)
 }
 
-/// Evaluates reply status using the same rules as `channels_index.ts:linkSlackReplies` and returns
-/// the node's outgoing edges so the caller can reuse them without a second `edge_list` query.
+/// Evaluates reply status and returns the node's outgoing edges so the caller can reuse them
+/// without a second `edge_list` query.
 fn check_reply_and_edges(
     store: &Store,
     node: &Node,
@@ -133,8 +124,12 @@ fn check_reply_and_edges(
     }
     let reply_ref = node.body["reply_to"]
         .as_str()
+        .or_else(|| node.body["parent_id"].as_str())
+        .or_else(|| node.body["parentId"].as_str())
+        .or_else(|| node.body["thread_id"].as_str())
         .or_else(|| node.body["node_id"].as_str())
         .map(str::trim)
+        .map(|s| s.strip_prefix("node:").unwrap_or(s))
         .filter(|s| !s.is_empty() && *s != node.id);
     if let Some(target_id) = reply_ref {
         stats.node_gets += 1;
@@ -221,42 +216,105 @@ fn is_before_cursor(ts: i64, id: &str, before_ts: Option<i64>, before_id: Option
     }
 }
 
+struct PendingTagEntry {
+    entry: NodeTagEntry,
+    from_message: bool,
+}
+
+fn cmp_pending_entry_desc(a: &PendingTagEntry, b: &PendingTagEntry) -> std::cmp::Ordering {
+    b.entry
+        .created_at
+        .cmp(&a.entry.created_at)
+        .then_with(|| b.entry.node_id.cmp(&a.entry.node_id))
+        .then_with(|| a.from_message.cmp(&b.from_message))
+}
+
 pub(crate) fn query_channel_feed_with_stats(
     store: &Store,
     q: &FeedQueryParams,
-    channel: &str,
+    _channel: &str,
 ) -> Result<(StatusCode, Value, FeedQueryStats), ApiErr> {
     let mut stats = FeedQueryStats::default();
     let limit = q.limit.unwrap_or(DEFAULT_CHANNEL_LIMIT).clamp(1, MAX_FEED_LIMIT);
-    let trimmed = channel.trim().trim_start_matches('#');
-    let canonical = normalize_tag(trimmed).unwrap_or_else(|_| "general".to_string());
     let all_tags = list_tag_summaries(store, None)
         .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let batch_limit = ((limit + 1) * 3).clamp(64, 500);
-    let mut cur_ts = q.before_ts;
-    let mut cur_id: Option<String> = q
-        .before_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
+    let init_id: Option<String> =
+        q.before_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let mut cur_msg: Option<(i64, Option<String>)> = q.before_ts.map(|ts| (ts, init_id.clone()));
+    let mut cur_post: Option<(i64, Option<String>)> = q.before_ts.map(|ts| (ts, init_id.clone()));
+    let mut exhausted_msg = false;
+    let mut exhausted_post = false;
+    let mut pending: Vec<PendingTagEntry> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut picked_desc: Vec<(i64, Node, Vec<Edge>)> = Vec::with_capacity(limit + 1);
 
     loop {
-        let cursor = cur_ts.map(|ts| (ts, cur_id.as_deref()));
-        let (batch, exhausted) =
-            fetch_tag_batch(store, &canonical, cursor, batch_limit, &mut stats)?;
-        if batch.is_empty() {
+        let mut msg_tail: Option<(i64, String)> = None;
+        let mut post_tail: Option<(i64, String)> = None;
+
+        if !exhausted_msg {
+            let cursor = cur_msg.as_ref().map(|(ts, bid)| (*ts, bid.as_deref()));
+            let (batch, ex) = fetch_tag_batch(store, MESSAGE_TAG, cursor, batch_limit, &mut stats)?;
+            exhausted_msg = ex;
+            if let Some(last) = batch.last() {
+                let tail = (last.created_at, last.node_id.clone());
+                cur_msg = Some((tail.0, Some(tail.1.clone())));
+                msg_tail = Some(tail);
+            }
+            pending.extend(
+                batch.into_iter().map(|entry| PendingTagEntry { entry, from_message: true }),
+            );
+        }
+        if !exhausted_post {
+            let cursor = cur_post.as_ref().map(|(ts, bid)| (*ts, bid.as_deref()));
+            let (batch, ex) = fetch_tag_batch(store, "post", cursor, batch_limit, &mut stats)?;
+            exhausted_post = ex;
+            if let Some(last) = batch.last() {
+                let tail = (last.created_at, last.node_id.clone());
+                cur_post = Some((tail.0, Some(tail.1.clone())));
+                post_tail = Some(tail);
+            }
+            pending.extend(
+                batch.into_iter().map(|entry| PendingTagEntry { entry, from_message: false }),
+            );
+        }
+
+        if pending.is_empty() {
             break;
         }
-        let last_row = batch.last().expect("batch non-empty");
-        let next_ts = last_row.created_at;
-        let next_id = last_row.node_id.clone();
+        pending.sort_by(cmp_pending_entry_desc);
 
-        for nt in &batch {
-            if !seen_ids.insert(nt.node_id.clone()) {
+        // Safe floor: we have already seen every entry from both streams >= `safe_floor` (in DESC
+        // order), so items strictly newer-or-equal to `safe_floor` can be emitted deterministically.
+        let safe_floor: Option<(i64, String)> = match (exhausted_msg, exhausted_post) {
+            (true, true) => None,
+            (false, true) => msg_tail,
+            (true, false) => post_tail,
+            (false, false) => match (msg_tail, post_tail) {
+                (Some(a), Some(b)) => Some(if a >= b { a } else { b }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            },
+        };
+
+        let mut split_at = pending.len();
+        if let Some((ref f_ts, ref f_id)) = safe_floor {
+            if let Some(idx) =
+                pending.iter().position(|item| (item.entry.created_at, &item.entry.node_id) < (*f_ts, f_id))
+            {
+                split_at = idx;
+            }
+        }
+
+        let tail_rest = pending.split_off(split_at);
+        let ready = std::mem::replace(&mut pending, tail_rest);
+
+        for item in &ready {
+            let nt = &item.entry;
+            if seen_ids.contains(&nt.node_id) {
                 continue;
             }
             stats.node_gets += 1;
@@ -266,6 +324,14 @@ pub(crate) fn query_channel_feed_with_stats(
             else {
                 continue;
             };
+            // Dual-tagged `["message", "post"]` nodes are emitted solely from their `"post"` index
+            // entry so a fresh `"message"` tag never jumps them ahead or duplicates across pages.
+            if item.from_message && node.has_tag("post") {
+                continue;
+            }
+            if !seen_ids.insert(nt.node_id.clone()) {
+                continue;
+            }
             if is_excluded_from_feed(&node) {
                 continue;
             }
@@ -279,11 +345,9 @@ pub(crate) fn query_channel_feed_with_stats(
             }
         }
 
-        if picked_desc.len() > limit || exhausted {
+        if picked_desc.len() > limit || (exhausted_msg && exhausted_post && pending.is_empty()) {
             break;
         }
-        cur_ts = Some(next_ts);
-        cur_id = Some(next_id);
     }
 
     let has_more = picked_desc.len() > limit;
@@ -310,7 +374,7 @@ pub(crate) fn query_channel_feed_with_stats(
         StatusCode::OK,
         json!({
             "ok": true,
-            "channel": canonical,
+            "channel": MAIN_CHANNEL,
             "posts": posts,
             "has_more": has_more,
             "next_cursor": next_cursor,
@@ -391,18 +455,19 @@ pub(crate) async fn handle_get_feed(
     let store_id = q.store_id.clone();
     let thread_root =
         q.thread_root_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let channel =
-        q.channel.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-
-    if thread_root.is_none() && channel.is_none() {
-        return ApiErr::bad("channel or thread_root_id query parameter is required").into_response();
-    }
+    let channel = q
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| MAIN_CHANNEL.to_string());
 
     run_json_for_store(&st, store_id.as_deref(), move |_cfg, target| {
         if let Some(root_id) = thread_root.as_deref() {
             query_thread_feed(&target.store, &q, root_id)
         } else {
-            query_channel_feed(&target.store, &q, channel.as_deref().unwrap_or("general"))
+            query_channel_feed(&target.store, &q, &channel)
         }
     })
     .await
@@ -447,9 +512,10 @@ mod tests {
         let (st1, v1, stats1) = query_channel_feed_with_stats(&store, &q1, "perfchan")
             .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
         assert_eq!(st1, StatusCode::OK);
+        assert_eq!(v1["channel"], json!(MAIN_CHANNEL));
         assert_eq!(v1["posts"].as_array().unwrap().len(), 30);
         assert_eq!(v1["has_more"], json!(true));
-        assert_eq!(stats1.node_tag_batches, 1);
+        assert!(stats1.node_tag_batches <= 2);
         assert!(stats1.node_gets <= 35, "expected O(page) node_gets, got {stats1:?}");
         assert!(stats1.edge_lists <= 35, "expected O(page) edge_lists, got {stats1:?}");
 
@@ -473,5 +539,169 @@ mod tests {
         assert!(stats2.node_tag_batches <= 2);
         assert!(stats2.node_gets <= 35);
     }
-}
 
+    #[test]
+    fn single_main_channel_merges_legacy_channels_preserves_threads_and_excludes_internal() {
+        let clock = Arc::new(AtomicI64::new(100));
+        let c2 = Arc::clone(&clock);
+        let backend = MemoryBackend::new().with_clock(Arc::new(move || c2.load(Ordering::Relaxed)));
+        let store = Store::from_backend(Arc::new(backend));
+        let alice = Caller::new("human:alice");
+
+        let commit = |ts: i64, id: &str, tags: Vec<&str>, body: Value| {
+            clock.store(ts, Ordering::Relaxed);
+            store
+                .commit_as(
+                    &alice,
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(id.into()),
+                        tags: tags.into_iter().map(str::to_string).collect(),
+                        owner: "human:alice".into(),
+                        body,
+                    }],
+                )
+                .unwrap();
+        };
+
+        commit(
+            101,
+            "m-general",
+            vec!["post", "general"],
+            json!({"text": "legacy general", "channel": "general"}),
+        );
+        commit(
+            102,
+            "m-ui",
+            vec!["post", "ui-polish"],
+            json!({"text": "legacy ui", "channel": "ui-polish"}),
+        );
+        commit(
+            103,
+            "m-imp",
+            vec!["message", "channel:impromptu"],
+            json!({"text": "legacy impromptu", "channel": "impromptu"}),
+        );
+        clock.store(104, Ordering::Relaxed);
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("m-reply".into()),
+                        tags: vec!["post".into()],
+                        owner: "human:alice".into(),
+                        body: json!({"text": "threaded reply", "parent_id": "m-general"}),
+                    },
+                    CommitOp::PutEdge {
+                        actor: "human:alice".into(),
+                        src: "m-reply".into(),
+                        dst: impromptu_store::Handle::Node("m-general".into()),
+                        kind: Some("replies_to".into()),
+                    },
+                ],
+            )
+            .unwrap();
+        commit(
+            105,
+            "m-reply-no-edge",
+            vec!["post"],
+            json!({"text": "body-only reply", "parent_id": "m-general"}),
+        );
+        commit(106, "m-fb", vec!["post", "feedback"], json!({"text": "should not leak"}));
+        commit(
+            107,
+            "m-main",
+            vec!["message", "channel:main"],
+            json!({"text": "new main", "channel": "main"}),
+        );
+
+        let (st, v, _) = query_channel_feed_with_stats(
+            &store,
+            &FeedQueryParams {
+                channel: Some("ui-polish".into()),
+                limit: Some(20),
+                ..Default::default()
+            },
+            "ui-polish",
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["channel"], json!(MAIN_CHANNEL));
+        let ids: Vec<&str> =
+            v["posts"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, vec!["m-general", "m-ui", "m-imp", "m-main"]);
+
+        let (tst, tv) = query_thread_feed(&store, &FeedQueryParams::default(), "m-general")
+            .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(tst, StatusCode::OK);
+        let reply_ids: Vec<&str> =
+            tv["replies"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(reply_ids, vec!["m-reply"]);
+    }
+
+    #[test]
+    fn post_consolidation_feed_preserves_order_and_excludes_post_task_note() {
+        let clock = Arc::new(AtomicI64::new(1000));
+        let c2 = Arc::clone(&clock);
+        let backend = MemoryBackend::new().with_clock(Arc::new(move || c2.load(Ordering::Relaxed)));
+        let store = Store::from_backend(Arc::new(backend));
+        let alice = Caller::new("human:alice");
+        let commit = |ts: i64, id: &str, tags: Vec<&str>, body: Value| {
+            clock.store(ts, Ordering::Relaxed);
+            store
+                .commit_as(
+                    &alice,
+                    &[],
+                    &[CommitOp::PutNode {
+                        id: Some(id.into()),
+                        tags: tags.into_iter().map(str::to_string).collect(),
+                        owner: "human:alice".into(),
+                        body,
+                    }],
+                )
+                .unwrap();
+        };
+        commit(1000, "p1", vec!["post", "ui-polish"], json!({"text": "old post", "channel": "ui-polish"}));
+        commit(1500, "p-task", vec!["post", "task"], json!({"text": "task-post"}));
+        commit(1600, "p-note", vec!["post", "note"], json!({"text": "note-post"}));
+        commit(2000, "m1", vec!["message", "channel:ops"], json!({"body": "msg 1", "channel": "ops"}));
+        commit(3000, "m2", vec!["message", "channel:main"], json!({"body": "msg 2", "channel": "main"}));
+
+        clock.store(4000, Ordering::Relaxed);
+        let rep = impromptu_swarm::consolidate_main_channel(&store).unwrap();
+        assert_eq!(rep.migrated_messages, 2);
+
+        let (st1, v1, _) = query_channel_feed_with_stats(
+            &store,
+            &FeedQueryParams { limit: Some(2), ..Default::default() },
+            MAIN_CHANNEL,
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(st1, StatusCode::OK);
+        let p1_ids: Vec<&str> =
+            v1["posts"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(p1_ids, vec!["m1", "m2"]);
+        assert_eq!(v1["has_more"], json!(true));
+
+        let nc = &v1["next_cursor"];
+        let (st2, v2, _) = query_channel_feed_with_stats(
+            &store,
+            &FeedQueryParams {
+                limit: Some(2),
+                before_ts: nc["before_ts"].as_i64(),
+                before_id: nc["before_id"].as_str().map(str::to_string),
+                ..Default::default()
+            },
+            MAIN_CHANNEL,
+        )
+        .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(st2, StatusCode::OK);
+        let p2_ids: Vec<&str> =
+            v2["posts"].as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(p2_ids, vec!["p1"]);
+        assert_eq!(v2["has_more"], json!(false));
+        assert_eq!(v2["posts"][0]["body"]["created_at"], json!(1000));
+    }
+}

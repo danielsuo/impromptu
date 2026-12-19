@@ -584,7 +584,7 @@ async fn imp_routes_gemini_provider_through_gemini_plugin_with_thinking_config()
         &format!(
             "[gemini]\nbase_url = \"{}\"\napi_key = \"test-gem-key\"\nstream = false\nthinking_budget = 256\ntier = \"paid\"\n\n{}\n",
             srv.base_url,
-            oss_plugins_toml(&["gemini", "telemetry"])
+            oss_plugins_toml(&["models", "telemetry"])
         ),
     );
     let out = tokio::task::spawn_blocking({
@@ -793,7 +793,7 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
         &format!(
             "[gemini]\ndefault_model = \"gemini-2.5-flash\"\nbase_url = \"{}\"\napi_key = \"test-gem-key\"\nstream = false\ntier = \"paid\"\n\n[gemini.retry]\nmax_retries = 0\n\n{}\n",
             srv.base_url,
-            oss_plugins_toml(&["gemini"])
+            oss_plugins_toml(&["models"])
         ),
     );
     let out = tokio::task::spawn_blocking({
@@ -917,7 +917,7 @@ async fn imp_gemini_preserves_other_models_buckets_handles_errors_and_bad_config
         &h.join("bad_gemini.toml"),
         &format!(
             "[gemini]\nbase_url = \"http://remote.example.com\"\napi_key = \"k\"\n\n{}\n",
-            oss_plugins_toml(&["gemini"])
+            oss_plugins_toml(&["models"])
         ),
     );
     let out_bad = tokio::task::spawn_blocking({
@@ -987,7 +987,7 @@ async fn imp_gemini_startup_discovers_models_into_store_for_live_lead() {
         &format!(
             "[gemini]\nbase_url = \"{}\"\napi_key = \"test-gem-key\"\ntier = \"paid\"\n\n{}\n",
             srv.base_url,
-            oss_plugins_toml(&["gemini"])
+            oss_plugins_toml(&["models", "store"])
         ),
     );
     let mut cmd = agent_cmd(&h, &st);

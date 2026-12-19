@@ -2630,7 +2630,7 @@ mod virtual_and_advisor_tests {
             }
         };
 
-        // 1. Default OOP config (no `[models.advisor]`): registers ZERO tools.
+        // 1. Default OOP config (no `[models.advisor]`): exposes `gemini_discover` only (never `advisor`).
         let (peer0, _srv0) = spawn_oop(Arc::new(Mutex::new(BTreeMap::new()))).await;
         let hello0: HelloReply = peer0
             .call_typed(
@@ -2641,8 +2641,9 @@ mod virtual_and_advisor_tests {
             )
             .await
             .unwrap();
-        assert!(
-            hello0.tools.is_empty(),
+        assert_eq!(
+            hello0.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["gemini_discover"],
             "unexpected tools without [models.advisor]: {:?}",
             hello0.tools
         );
@@ -2690,8 +2691,10 @@ max_total_tokens = 500
             )
             .await
             .unwrap();
-        assert_eq!(hello.tools.len(), 1);
-        assert_eq!(hello.tools[0].name, ADVISOR_TOOL_NAME);
+        assert_eq!(
+            hello.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["gemini_discover", ADVISOR_TOOL_NAME]
+        );
 
         // `model.call` resolves logical `auto/oop` -> physical `phys/one` (stages `model_hint`
         // for OopModelRouter), captures the delta transcript, and writes `models.virtual.oop-sess.main`!
@@ -4289,5 +4292,266 @@ max_calls_per_turn = 4
                 && call2_str.contains("verify branch keys"),
             "step-3 OOP advisor under real PluginHost+Turn missed multi-step delta context: {call2_str}"
         );
+    }
+
+    #[test]
+    fn w3_plugin_toml_declares_ui_quota_widgets_command_and_config_schemas() {
+        let raw = include_str!("../plugin.toml");
+        let (spec, _) = impromptu_host::plugin::parse_plugin_manifest_str(
+            "models",
+            std::path::Path::new("."),
+            raw,
+            None,
+        )
+        .unwrap();
+        let val = impromptu_host::config::parse_config_str(Some("toml"), raw).unwrap();
+        assert_eq!(spec.name, "models");
+
+        let ui = &val["ui"];
+        assert_eq!(ui["entry"], "ui/dist/index.js");
+        assert_eq!(ui["styles"], serde_json::json!(["ui/quota.css"]));
+        assert_eq!(ui["widgets"], serde_json::json!(["models.quota_pill", "models.quota"]));
+        assert_eq!(ui["providers"], serde_json::json!(["models.omnibox.models"]));
+        assert_eq!(ui["route"], "?view=quota");
+        assert_eq!(
+            ui["capabilities"]["reads"],
+            serde_json::json!(["models", "quota_buckets", "quota_samples", "usage", "agents", "config"]),
+        );
+        assert!(ui["capabilities"].get("writes").is_none());
+
+        let chrome = ui["chrome"].as_array().expect("[[ui.chrome]] array");
+        assert_eq!(chrome.len(), 1);
+        assert_eq!(chrome[0]["id"], "quota");
+        assert_eq!(chrome[0]["region"], "bottom-nav");
+        assert_eq!(chrome[0]["order"], 10);
+        assert_eq!(chrome[0]["widget"], "models.quota_pill");
+        assert_eq!(chrome[0]["view"], "quota");
+
+        let ui_cmds = ui["commands"].as_array().expect("[[ui.commands]] array");
+        let ui_cmd_ids: Vec<&str> = ui_cmds.iter().filter_map(|c| c["id"].as_str()).collect();
+        assert_eq!(
+            ui_cmd_ids,
+            vec![
+                "models.quota.open",
+                "models.guardrails.open",
+                "models.refresh",
+                "models.set_default",
+            ],
+        );
+
+        // Dotted v2 widget IDs live strictly under [ui] (matching plugins/workbench/plugin.toml),
+        // keeping legacy [[widgets]] empty and legacy [[commands]] 100% valid for ui/src/plugins.rs.
+        assert!(spec.widgets.is_empty(), "dotted v2 widgets must not use legacy [[widgets]]");
+        assert_eq!(spec.commands.len(), 1);
+        assert_eq!(spec.commands[0].id, "models.switch");
+        assert_eq!(spec.commands[0].kind.as_deref(), Some("open_window"));
+
+        let root_schema = spec.config_schema.as_ref().expect("root [config_schema]");
+        assert_eq!(root_schema["x-section"], "models");
+        assert_eq!(root_schema["x-category"], "models");
+        assert_eq!(root_schema["x-order"], 10);
+
+        assert_eq!(spec.groups.len(), 3);
+        let models_grp = spec.groups.iter().find(|g| g.name == "models").unwrap();
+        let models_schema = models_grp.config_schema.as_ref().unwrap();
+        assert_eq!(models_schema["x-category"], "models");
+        assert_eq!(models_schema["x-order"], 15);
+        assert_eq!(models_schema["properties"]["exec_cmd"]["x-door"], "one-way");
+
+        let gemini = spec.groups.iter().find(|g| g.name == "gemini").unwrap();
+        let gemini_schema = gemini.config_schema.as_ref().unwrap();
+        assert_eq!(gemini_schema["x-section"], "gemini");
+        assert_eq!(gemini_schema["x-category"], "models");
+        assert_eq!(gemini_schema["x-order"], 45);
+        assert_eq!(gemini_schema["properties"]["api_key"]["x-secret"], true);
+        assert_eq!(gemini_schema["properties"]["api_key"]["x-door"], "one-way");
+        assert_eq!(gemini_schema["properties"]["headers"]["additionalProperties"]["x-secret"], true);
+
+        let guard = spec.groups.iter().find(|g| g.name == "quota_guard").unwrap();
+        let guard_schema = guard.config_schema.as_ref().unwrap();
+        assert_eq!(guard_schema["x-category"], "models");
+        assert_eq!(guard_schema["x-order"], 50);
+
+        let css = include_str!("../ui/quota.css");
+        assert!(css.contains("@layer widgets") && css.contains("@scope"));
+        for (rel, js) in [
+            ("plugins/models/ui/index.ts", include_str!("../ui/dist/index.js")),
+            ("plugins/models/ui/quota_drawer.ts", include_str!("../ui/dist/quota_drawer.js")),
+            ("plugins/models/ui/quota_model.ts", include_str!("../ui/dist/quota_model.js")),
+            ("plugins/models/ui/quota_pill.ts", include_str!("../ui/dist/quota_pill.js")),
+            ("plugins/models/ui/quota_query.ts", include_str!("../ui/dist/quota_query.js")),
+            ("plugins/models/ui/quota_schema.ts", include_str!("../ui/dist/quota_schema.js")),
+            ("plugins/models/ui/quota.ts", include_str!("../ui/dist/quota.js")),
+        ] {
+            assert!(
+                js.starts_with(&format!("// Code generated by tsc from {rel}. DO NOT EDIT.\n// @generated\n")),
+                "missing generated banner for {rel}",
+            );
+            assert!(!js.contains("innerHTML") && !js.contains("attachShadow"), "unsafe DOM in {rel}");
+            assert!(!js.contains("../../../ui/"), "use @imp/* specifiers in {rel}");
+        }
+    }
+
+    #[test]
+    fn quota_metric_5m_normalizes_fractional_burst_blocked_idle_and_meta_overlay() {
+        use impromptu_models::{
+            QuotaBucketMeta, QuotaMetric5m, SlotWindowKey, SlotWindowSummary, TRAILING_5M_WINDOW_MS,
+        };
+
+        assert_eq!(TRAILING_5M_WINDOW_MS, 300_000);
+
+        // 2.5% share of a 25% allowed level -> 10% of level (ratio 0.10), not blocked.
+        let m10 = QuotaMetric5m {
+            id: " input_tps ".into(),
+            label: " Input tok/s ".into(),
+            usage: Some(2_500.0),
+            level: Some(25_000.0),
+            unit: Some(" tok/s ".into()),
+            share_limit: Some(0.25),
+            share_usage: Some(0.025),
+            pool: Some(100_000.0),
+            min_floor: Some(1_000.0),
+            ts_ms: Some(1_800_000_000_000),
+        }
+        .normalized()
+        .expect("valid metric");
+        assert_eq!(m10.id, "input_tps");
+        assert_eq!(m10.label, "Input tok/s");
+        assert_eq!(m10.unit.as_deref(), Some("tok/s"));
+        assert!(!m10.is_blocked_level());
+        assert!((m10.usage_of_level_ratio().unwrap() - 0.10).abs() < 1e-9);
+
+        // Over-level burst: 30% of a 25% level -> 120% (unclamped ratio 1.20).
+        let burst = QuotaMetric5m {
+            id: "output_tps".into(),
+            label: "Output tok/s".into(),
+            usage: Some(300.0),
+            level: Some(250.0),
+            unit: Some("tok/s".into()),
+            share_limit: Some(0.25),
+            share_usage: Some(0.30),
+            pool: Some(1_000.0),
+            min_floor: None,
+            ts_ms: Some(1_800_000_000_000),
+        }
+        .normalized()
+        .expect("burst metric");
+        assert!((burst.usage_of_level_ratio().unwrap() - 1.20).abs() < 1e-9);
+
+        // Zero level (blocked): is_blocked_level() == true, usage_of_level_ratio() == None (no NaN/Inf).
+        let blocked = QuotaMetric5m {
+            id: "qps".into(),
+            label: "QPS".into(),
+            usage: Some(0.0),
+            level: Some(0.0),
+            unit: Some("req/s".into()),
+            share_limit: Some(0.0),
+            share_usage: Some(0.0),
+            pool: Some(10.0),
+            min_floor: None,
+            ts_ms: Some(1_800_000_000_000),
+        }
+        .normalized()
+        .expect("blocked metric");
+        assert!(blocked.is_blocked_level());
+        assert_eq!(blocked.usage_of_level_ratio(), None);
+
+        // Idle shared pool (pool=0, usage=0, share_limit=0.25) is NOT blocked and reports verified 0.0;
+        // missing pool denominator (pool=None, usage=0.5, level=None) reports honest None.
+        let idle = QuotaMetric5m {
+            id: "qps".into(),
+            label: "QPS".into(),
+            usage: Some(0.0),
+            level: Some(0.0),
+            unit: Some("req/s".into()),
+            share_limit: Some(0.25),
+            share_usage: None,
+            pool: Some(0.0),
+            min_floor: None,
+            ts_ms: Some(1_800_000_000_000),
+        }
+        .normalized()
+        .unwrap();
+        assert!(!idle.is_blocked_level());
+        assert_eq!(idle.usage_of_level_ratio(), Some(0.0));
+
+        // Zero pool denominator with active usage and no floor never fabricates 100% / 400%.
+        let zero_pool = QuotaMetric5m {
+            id: "qps".into(),
+            label: "QPS".into(),
+            usage: Some(0.5),
+            level: None,
+            unit: Some("req/s".into()),
+            share_limit: Some(0.25),
+            share_usage: None,
+            pool: Some(0.0),
+            min_floor: None,
+            ts_ms: Some(1_800_000_000_000),
+        }
+        .normalized()
+        .unwrap();
+        assert!(!zero_pool.is_blocked_level());
+        assert_eq!(zero_pool.usage_of_level_ratio(), None);
+
+        let unknown = QuotaMetric5m {
+            id: "qps".into(),
+            label: "QPS".into(),
+            usage: Some(0.5),
+            level: None,
+            unit: Some("req/s".into()),
+            share_limit: Some(0.25),
+            share_usage: None,
+            pool: None,
+            min_floor: None,
+            ts_ms: Some(1_800_000_000_000),
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!(unknown.usage_of_level_ratio(), None);
+
+        // Rejects empty id and non-finite/negative numbers; supports w5m window key and overlay clearing.
+        assert!(QuotaMetric5m { id: "  ".into(), ..m10.clone() }.normalized().is_err());
+        assert!(QuotaMetric5m { usage: Some(f64::NAN), ..m10.clone() }.normalized().is_err());
+        assert_eq!(
+            serde_json::to_string(&SlotWindowKey::W5m).unwrap(),
+            "\"w5m\""
+        );
+        let w5 = SlotWindowSummary {
+            ts_ms: Some(1_800_000_000_000),
+            mine_requests: 12.0,
+            pool_requests: 480.0,
+            request_share_pct: Some(2.5),
+            ..Default::default()
+        };
+        let v = serde_json::to_value(&w5).unwrap();
+        assert_eq!(v["requestSharePct"], 2.5);
+
+        let mut base = QuotaBucketMeta {
+            metrics_5m: vec![m10.clone()],
+            ..Default::default()
+        }
+        .normalized()
+        .unwrap();
+        let raw = serde_json::to_value(&base).unwrap();
+        assert_eq!(raw["metrics5m"][0]["shareLimit"], 0.25);
+        assert_eq!(raw["metrics5m"][0]["shareUsage"], 0.025);
+
+        // Omitting metrics5m preserves existing metrics; explicit [] or null clears them.
+        base.overlay_from_raw(&QuotaBucketMeta::default(), &serde_json::json!({}));
+        assert_eq!(base.metrics_5m.len(), 1);
+        base.overlay_from_raw(&QuotaBucketMeta::default(), &serde_json::json!({ "metrics5m": [] }));
+        assert!(base.metrics_5m.is_empty());
+    }
+
+    #[test]
+    fn models_embedded_ui_assets_include_plugin_toml_omnibox_manifest() {
+        let (_, raw) = impromptu_models::embedded_ui_assets()
+            .iter()
+            .find(|(k, _)| *k == "plugin.toml")
+            .expect("plugins/models must embed plugin.toml for standalone imp binaries");
+        let text = std::str::from_utf8(raw).expect("plugin.toml utf8");
+        let parsed: serde_json::Value =
+            impromptu_host::config::parse_toml_str(text).expect("parse embedded models plugin.toml");
+        assert_eq!(parsed["ui"]["omnibox"]["enabled"], serde_json::json!(true));
     }
 }

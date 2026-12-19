@@ -127,7 +127,7 @@ jobs:
             impromptu-compaction
             impromptu-cron
             impromptu-fs
-            impromptu-gemini
+            impromptu-models
             impromptu-net
             impromptu-shell
             impromptu-skills
@@ -152,18 +152,31 @@ jobs:
             cp "${manifest}" "${STAGE_ROOT}/${manifest}"
           done
 
-          # Bundle compiled frontend dist/ assets & design tokens.
+          # Bundle compiled frontend dist/ assets, component/theme CSS, manifests, & PWA static files.
           while IFS= read -r -d '' asset; do
             dest="${STAGE_ROOT}/${asset}"
             mkdir -p "$(dirname "${dest}")"
             cp "${asset}" "${dest}"
           done < <(
-            find ui/assets/dist ui/components/dist ui/core ui/sdk/dist ui/widgets \
+            find ui/dist ui/theme/dist ui/components/dist ui/core plugins \
               -type f \( -path '*/dist/*.js' -o -path '*/dist/*.css' \) -print0 2>/dev/null \
               | LC_ALL=C sort -z
           )
-          mkdir -p "${STAGE_ROOT}/ui/assets"
-          cp ui/assets/tokens.css "${STAGE_ROOT}/ui/assets/tokens.css"
+          for ui_meta in \
+            ui/dist/asset_manifest.json \
+            ui/dist/custom-elements.json \
+            ui/dist/llms.txt \
+            ui/theme/tokens.css \
+            ui/static/manifest.webmanifest; do
+            if [[ -f "${ui_meta}" ]]; then
+              mkdir -p "${STAGE_ROOT}/$(dirname "${ui_meta}")"
+              cp "${ui_meta}" "${STAGE_ROOT}/${ui_meta}"
+            fi
+          done
+          mkdir -p "${STAGE_ROOT}/ui/components"
+          for comp_css in ui/components/*.css; do
+            [[ -f "${comp_css}" ]] && cp "${comp_css}" "${STAGE_ROOT}/${comp_css}"
+          done
 
           cp README.md "${STAGE_ROOT}/README.md"
           cp LICENSE "${STAGE_ROOT}/LICENSE"

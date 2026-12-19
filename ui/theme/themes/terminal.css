@@ -1,0 +1,43 @@
+/* Built-in theme: terminal — Crisp 2px/4px radii, mono-forward high-density telemetry (H=175, 100% sRGB).
+   Pure variable-only assignments; zero element selectors; zero user-owned a11y keys. */
+@layer tokens {
+  html[data-theme='terminal'] {
+    --imp-bg: light-dark(oklch(0.938 0.006 175), oklch(0.132 0.008 175));
+    --imp-surface-1: light-dark(oklch(0.968 0.004 175), oklch(0.172 0.009 175));
+    --imp-surface-2: light-dark(oklch(0.998 0.001 175), oklch(0.212 0.010 175));
+    --imp-surface-3: light-dark(oklch(0.908 0.008 175), oklch(0.255 0.011 175));
+    --imp-surface-4: light-dark(oklch(0.878 0.010 175), oklch(0.300 0.012 175));
+    --imp-surface-overlay: light-dark(oklch(1.000 0.000 0), oklch(0.245 0.011 175));
+    --imp-scrim: light-dark(oklch(0.175 0.014 175 / 0.46), oklch(0.055 0.008 175 / 0.70));
+    --imp-fg: light-dark(oklch(0.195 0.016 180), oklch(0.940 0.010 170));
+    --imp-fg-muted: light-dark(oklch(0.410 0.014 180), oklch(0.836 0.011 170));
+    --imp-fg-subtle: light-dark(oklch(0.470 0.012 180), oklch(0.776 0.010 170));
+    --imp-border: light-dark(oklch(0.805 0.012 175), oklch(0.355 0.014 175));
+    --imp-border-strong: light-dark(oklch(0.540 0.014 175), oklch(0.710 0.012 175));
+    --imp-accent: light-dark(oklch(0.470 0.088 172), oklch(0.785 0.122 165));
+    --imp-accent-fg: light-dark(oklch(0.995 0.002 175), oklch(0.130 0.010 170));
+    --imp-accent-text: light-dark(oklch(0.445 0.084 172), oklch(0.800 0.118 165));
+    --imp-ok: light-dark(oklch(0.470 0.126 150), oklch(0.780 0.142 150));
+    --imp-warn: light-dark(oklch(0.490 0.104 68), oklch(0.805 0.130 78));
+    --imp-danger: light-dark(oklch(0.480 0.175 27), oklch(0.765 0.120 25));
+    --imp-info: light-dark(oklch(0.470 0.100 236), oklch(0.780 0.108 230));
+    --imp-font-sans: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --imp-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --imp-measure: 72ch;
+    --imp-radius-sm: 2px;
+    --imp-radius-md: 2px;
+    --imp-radius-lg: 4px;
+  }
+
+  html[data-theme='terminal'][data-contrast='more'] {
+    --imp-accent: light-dark(oklch(0.355 0.065 172), oklch(0.855 0.102 165));
+    --imp-accent-text: light-dark(oklch(0.335 0.062 172), oklch(0.865 0.096 165));
+  }
+
+  @media (prefers-contrast: more) {
+    html[data-theme='terminal']:not([data-contrast='normal']) {
+      --imp-accent: light-dark(oklch(0.355 0.065 172), oklch(0.855 0.102 165));
+      --imp-accent-text: light-dark(oklch(0.335 0.062 172), oklch(0.865 0.096 165));
+    }
+  }
+}

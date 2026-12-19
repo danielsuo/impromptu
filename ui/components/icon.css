@@ -1,0 +1,58 @@
+/* <imp-icon> — Optical 1.5px-stroke monochrome inline SVG glyph & RTL directional mirror (ui/SPEC.md §§2.5, 7.3 #29). */
+@layer components {
+  @scope (imp-icon) {
+    :scope {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      inline-size: var(--imp-icon-md);
+      block-size: var(--imp-icon-md);
+      color: currentcolor;
+      line-height: 0;
+      vertical-align: middle;
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope[size='sm'] {
+      inline-size: var(--imp-icon-sm);
+      block-size: var(--imp-icon-sm);
+    }
+
+    :scope[size='lg'] {
+      inline-size: var(--imp-icon-lg);
+      block-size: var(--imp-icon-lg);
+    }
+
+    :scope:not([size='sm']):not([size='md']):not([size='lg'])[size] {
+      inline-size: auto;
+      block-size: auto;
+    }
+
+    svg {
+      display: block;
+      flex: 0 0 auto;
+      stroke-width: var(--imp-icon-stroke);
+      overflow: visible;
+    }
+
+    :scope[data-flip-rtl]:dir(rtl) svg {
+      transform: scaleX(-1);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      svg {
+        transition: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        color: currentcolor;
+      }
+    }
+  }
+}

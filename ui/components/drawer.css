@@ -1,0 +1,210 @@
+/* <imp-drawer> — RTL-logical start/end slide-over drawer w/ spring motion & safe-area insets (ui/SPEC.md §§2.5, 7.3 #91). */
+@layer components {
+  .imp-drawer-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: var(--imp-z-sheet);
+    background-color: var(--imp-scrim);
+    opacity: var(--_drawer-scrim, 1);
+  }
+
+  @scope (imp-drawer) {
+    :scope {
+      --_drw-is: var(--imp-inset-left);
+      --_drw-ie: var(--imp-inset-right);
+      position: fixed;
+      inset-block-start: 0;
+      inset-block-end: var(--imp-inset-kb, 0px);
+      z-index: var(--imp-z-sheet);
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-3);
+      inline-size: min(var(--_drawer-w, 22rem), calc(100vi - var(--imp-space-8)));
+      max-block-size: calc(100vh - var(--imp-inset-kb, 0px));
+      max-block-size: calc(100dvb - var(--imp-inset-kb, 0px));
+      padding-block-start: calc(var(--imp-space-4) + var(--imp-inset-top));
+      padding-block-end: calc(var(--imp-space-4) + max(0px, var(--imp-inset-bottom) - var(--imp-inset-kb, 0px)));
+      padding-inline: var(--imp-space-4);
+      background-color: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      border-color: var(--imp-border);
+      border-style: solid;
+      border-width: 0;
+      box-shadow: var(--imp-shadow-3);
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
+      contain: layout style;
+      scrollbar-gutter: stable;
+      transform: translate3d(var(--_drawer-x, 0px), 0, 0);
+    }
+
+    :scope > :not(.imp-drawer-edge) {
+      flex-shrink: 0;
+    }
+
+    :scope:dir(rtl) {
+      --_drw-is: var(--imp-inset-right);
+      --_drw-ie: var(--imp-inset-left);
+    }
+
+    :scope:not([side]),
+    :scope[side='start'] {
+      inset-inline-start: 0;
+      padding-inline-start: calc(var(--imp-space-4) + var(--_drw-is));
+      border-inline-end-width: var(--imp-border-width);
+    }
+
+    :scope[side='end'] {
+      inset-inline-end: 0;
+      padding-inline-end: calc(var(--imp-space-4) + var(--_drw-ie));
+      border-inline-start-width: var(--imp-border-width);
+    }
+
+    :scope[size='sm'] {
+      inline-size: min(17rem, calc(100vi - var(--imp-space-8)));
+    }
+
+    :scope[size='lg'] {
+      inline-size: min(30rem, calc(100vi - var(--imp-space-8)));
+    }
+
+    :scope[pin='docked'] {
+      position: relative;
+      inset: auto;
+      padding-block: var(--imp-space-4);
+      padding-inline: var(--imp-space-4);
+      box-shadow: none;
+      transform: none;
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope[data-state='exiting'] {
+      pointer-events: none;
+    }
+
+    .imp-drawer-edge {
+      position: absolute;
+      inset-block: 0;
+      inline-size: var(--imp-space-3);
+      touch-action: pan-y;
+      cursor: ew-resize;
+    }
+
+    :scope:not([side]) .imp-drawer-edge,
+    :scope[side='start'] .imp-drawer-edge {
+      inset-inline-end: 0;
+    }
+
+    :scope[side='end'] .imp-drawer-edge {
+      inset-inline-start: 0;
+    }
+
+    .imp-drawer-head {
+      order: -2;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--imp-space-3);
+    }
+
+    .imp-drawer-title {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-md);
+      font-weight: var(--imp-fw-semibold);
+      line-height: var(--imp-lh-heading);
+      text-wrap: balance;
+    }
+
+    .imp-drawer-close {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-inline-size: var(--imp-control-sm);
+      min-block-size: var(--imp-control-sm);
+      padding-block: 0;
+      padding-inline: var(--imp-space-1);
+      border: var(--imp-border-width) solid transparent;
+      border-radius: var(--imp-radius-sm);
+      background-color: transparent;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-lg);
+      line-height: 1;
+      cursor: pointer;
+      touch-action: manipulation;
+      transition-property: transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-drawer-close[hidden] {
+      display: none;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-drawer-close:hover {
+        background-color: var(--imp-state-hover);
+        color: var(--imp-fg);
+      }
+    }
+
+    .imp-drawer-close[data-pressed] {
+      background-color: var(--imp-state-press);
+      transform: scale(var(--imp-scale-press));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-drawer-close:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    :scope > [data-slot='header'] {
+      order: -1;
+    }
+
+    :scope > [data-slot='actions'],
+    :scope > [data-slot='footer'] {
+      order: 2;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: var(--imp-space-2);
+      margin-block-start: auto;
+      padding-block-start: var(--imp-space-2);
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-drawer-close {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+      }
+
+      .imp-drawer-edge {
+        inline-size: var(--imp-space-4);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :scope,
+      .imp-drawer-close {
+        transition-property: opacity;
+        transition-duration: var(--imp-duration-fade);
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        border-color: CanvasText;
+      }
+    }
+  }
+}

@@ -21,6 +21,38 @@ read = ["node:*"]
 [capabilities]
 allow = ["events.blocking", "tools"]
 
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "tools"
+"x-category" = "general"
+"x-title" = "Tools"
+"x-description" = "Declarative tool drop-in paths and scrubbed environment passthrough."
+"x-order" = 50
+
+[config_schema.properties]
+paths = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Tool config paths", description = "Declarative tool configuration directories or manifests.", "x-reload" = "restart", "x-door" = "one-way" }
+env_passthrough = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Environment passthrough", description = "Environment variable names forwarded to scrubbed shell and drop-in tools.", "x-reload" = "restart", "x-door" = "one-way" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.tool_policy"
+"x-category" = "general"
+"x-title" = "Tool Policy"
+"x-description" = "Door-class ceiling, tool allow/deny lists, resource scopes, and one-way confirmation rules."
+"x-order" = 55
+
+[config_schema."x-sections".properties]
+enabled = { type = "boolean", default = true, title = "Enable tool policy", description = "Enforce tool authorization policy checks on every tool call.", "x-reload" = "hot", "x-door" = "one-way" }
+max_door = { anyOf = [{ type = "string", enum = ["read", "two_way", "one_way"] }, { type = "null" }], title = "Maximum door class", description = "Optional highest tool door class permitted without override.", "x-reload" = "hot", "x-env" = ["IMP_TOOL_POLICY_MAX_DOOR"] }
+allow = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Allowed tools", description = "Explicitly permitted tool names or glob patterns.", "x-reload" = "hot", "x-env" = ["IMP_TOOL_POLICY_ALLOW"] }
+deny = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Denied tools", description = "Blocked tool names or glob patterns (always wins over allow).", "x-reload" = "hot", "x-env" = ["IMP_TOOL_POLICY_DENY"] }
+allow_resources = { type = "array", items = { anyOf = [{ type = "string", minLength = 1 }, { type = "object" }] }, default = [], title = "Allowed resources", description = "Explicitly permitted resource-scope rules evaluated alongside tool allowlists.", "x-reload" = "hot", "x-advanced" = true }
+deny_resources = { type = "array", items = { anyOf = [{ type = "string", minLength = 1 }, { type = "object" }] }, default = [], title = "Denied resources", description = "Blocked resource-scope rules (always wins over allow_resources).", "x-reload" = "hot", "x-advanced" = true }
+one_way_allow = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Pre-approved one-way tools", description = "One-way tools allowed without interactive confirmation.", "x-reload" = "hot", "x-door" = "one-way", "x-env" = ["IMP_TOOL_POLICY_ONE_WAY_ALLOW"] }
+require_one_way_confirmation = { type = ["boolean", "null"], title = "Confirm one-way tools", description = "Require explicit confirmation before executing one-way tools.", "x-reload" = "hot", "x-env" = ["IMP_TOOL_CONFIRM_ONE_WAY"] }
+
 [[groups]]
 name = "rbac"
 scope = "store"
@@ -29,6 +61,17 @@ default_enabled = true
 requires = ["store"]
 on = ["store.commit.before"]
 state_reads = ["node:*"]
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-title" = "RBAC"
+"x-description" = "Store-scope multi-tenant role-based access control and channel ACL enforcement."
+
+[groups.config_schema.properties]
+tenancy = { type = ["object", "null"], title = "Tenancy mode", description = "Optional single_user or multi_user tenancy boundary governing owner and member authority.", "x-reload" = "hot", "x-door" = "one-way", "x-advanced" = true }
+enforce_channel_acls = { type = "boolean", default = true, title = "Enforce channel ACLs", description = "Enforce per-channel membership and write ACLs on Store commits.", "x-reload" = "hot", "x-door" = "one-way" }
+protected_kinds = { type = "array", items = { type = "string", minLength = 1 }, default = [], title = "Protected node kinds", description = "Additional Store node kinds requiring elevated authorization to mutate.", "x-reload" = "hot" }
 
 [[groups]]
 name = "elevations"

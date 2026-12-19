@@ -1,0 +1,227 @@
+/* Cohort-S Component #50: <imp-kpi> — editorial tabular-nums metric card w/ 0-reparent sparkline slot (ui/SPEC.md §7.3 #50). */
+@layer components {
+  @scope (imp-kpi) {
+    :scope {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-rows: auto auto auto;
+      align-items: center;
+      column-gap: var(--imp-space-3);
+      row-gap: var(--imp-space-1);
+      box-sizing: border-box;
+      min-inline-size: 0;
+      padding-block: var(--imp-space-3);
+      padding-inline: var(--imp-space-4);
+      border-style: solid;
+      border-width: var(--imp-border-width);
+      border-color: var(--imp-border-strong);
+      border-radius: var(--imp-radius-lg);
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope > [data-part='header'] {
+      grid-column: 1 / -1;
+      grid-row: 1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+    }
+
+    [data-part='label'] {
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      text-align: start;
+    }
+
+    [data-part='completeness'] {
+      display: inline-flex;
+      align-items: center;
+      flex: 0 0 auto;
+      padding-block: 0;
+      padding-inline: var(--imp-space-2);
+      border-style: solid;
+      border-width: var(--imp-border-width);
+      border-color: var(--imp-border);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--imp-surface-3);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      white-space: nowrap;
+    }
+
+    [data-part='completeness'][data-tone='warn'] {
+      background-color: var(--imp-warn-soft);
+      color: var(--imp-on-warn-soft);
+      border-color: transparent;
+    }
+
+    :scope > [data-part='body'] {
+      grid-column: 1;
+      grid-row: 2;
+      display: flex;
+      align-items: baseline;
+      gap: var(--imp-space-1);
+      min-inline-size: 0;
+    }
+
+    [data-part='value'] {
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-xl);
+      font-weight: var(--imp-fw-semibold);
+      line-height: var(--imp-lh-heading);
+      letter-spacing: var(--imp-track-display);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+
+    :scope[data-missing] [data-part='value'] {
+      color: var(--imp-fg-muted);
+    }
+
+    [data-part='unit'] {
+      flex: 0 0 auto;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-sm);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      white-space: nowrap;
+    }
+
+    /* 0-reparent sparkline slot stays a direct child of <imp-kpi> */
+    :scope > :where([data-slot='sparkline'], [slot='sparkline']) {
+      grid-column: 2;
+      grid-row: 2;
+      justify-self: end;
+      align-self: center;
+      flex: 0 0 auto;
+    }
+
+    :scope > [data-part='footer'] {
+      grid-column: 1 / -1;
+      grid-row: 3;
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+    }
+
+    [data-part='delta'] {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      padding-block: 0;
+      padding-inline: var(--imp-space-2);
+      border-style: solid;
+      border-width: var(--imp-border-width);
+      border-color: transparent;
+      border-radius: var(--imp-radius-full);
+      background-color: var(--imp-surface-3);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      font-variant-numeric: tabular-nums lining-nums;
+      white-space: nowrap;
+    }
+
+    [data-part='delta'][data-tone='ok'] {
+      background-color: var(--imp-ok-soft);
+      color: var(--imp-on-ok-soft);
+    }
+
+    [data-part='delta'][data-tone='danger'] {
+      background-color: var(--imp-danger-soft);
+      color: var(--imp-on-danger-soft);
+    }
+
+    [data-part='delta-value'] {
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+
+    [data-part='delta-label'] {
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-control);
+    }
+
+    [data-part='completeness'][hidden],
+    [data-part='unit'][hidden],
+    [data-part='delta'][hidden],
+    [data-part='delta-label'][hidden],
+    [data-part='footer'][hidden] {
+      display: none;
+    }
+
+    :scope:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    :scope[disabled] {
+      opacity: 0.46;
+    }
+
+    @media (any-pointer: coarse) {
+      :scope {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :scope {
+        transition-duration: var(--imp-duration-instant);
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        forced-color-adjust: none;
+        background-color: Canvas;
+        color: CanvasText;
+        border-color: ButtonBorder;
+        box-shadow: none;
+      }
+      [data-part='label'],
+      [data-part='value'],
+      [data-part='unit'],
+      [data-part='delta-label'] {
+        color: CanvasText;
+      }
+      [data-part='delta'],
+      [data-part='completeness'] {
+        background-color: Canvas;
+        color: CanvasText;
+        border-color: ButtonBorder;
+      }
+      :scope:focus-visible {
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
+      }
+    }
+  }
+}

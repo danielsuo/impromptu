@@ -1,0 +1,138 @@
+/* Minimal logical/RTL-safe box, typography, floating-root, tabular, and a11y reset. */
+@layer reset {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html {
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+    tab-size: 2;
+    hanging-punctuation: first allow-end last;
+  }
+
+  body,
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6,
+  p,
+  figure,
+  blockquote,
+  dl,
+  dd,
+  ul,
+  ol,
+  pre,
+  fieldset {
+    margin-block: 0;
+    margin-inline: 0;
+  }
+
+  fieldset {
+    padding-block: 0;
+    padding-inline: 0;
+    border-width: 0;
+    min-inline-size: 0;
+  }
+
+  ul[role='list'],
+  ol[role='list'] {
+    list-style: none;
+    padding-inline-start: 0;
+  }
+
+  img,
+  svg,
+  video,
+  canvas {
+    display: block;
+    max-inline-size: 100%;
+  }
+
+  svg {
+    flex-shrink: 0;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+    letter-spacing: inherit;
+    margin-block: 0;
+    margin-inline: 0;
+  }
+
+  textarea {
+    resize: vertical;
+  }
+
+  table {
+    border-collapse: separate;
+    border-spacing: 0;
+    text-indent: 0;
+  }
+
+  /* Break inherited toolbar/cell layout typography on in-place Top-Layer roots
+     while keeping local color-scheme and --imp-* custom-property inheritance. */
+  :where([popover], dialog, [data-imp-floating]) {
+    margin-block: 0;
+    margin-inline: 0;
+    padding-block: 0;
+    padding-inline: 0;
+    border-width: 0;
+    font-family: var(--imp-font-sans);
+    font-size: var(--imp-fs-base);
+    font-style: normal;
+    font-weight: var(--imp-fw-regular);
+    line-height: var(--imp-lh-row);
+    color: var(--imp-fg);
+    white-space: normal;
+    text-transform: none;
+    letter-spacing: normal;
+    text-align: start;
+    overflow-wrap: break-word;
+  }
+
+  :where(.imp-tabular, [data-tabular], table td, table th, time, output) {
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+
+  [hidden]:not([hidden='until-found']) {
+    display: none;
+  }
+
+  @media (forced-colors: active) {
+    :where([data-imp-swatch], [data-imp-series]) {
+      forced-color-adjust: none;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html:not([data-motion='full']):focus-within {
+      scroll-behavior: auto;
+    }
+
+    html:not([data-motion='full']),
+    html:not([data-motion='full']) *,
+    html:not([data-motion='full']) *::before,
+    html:not([data-motion='full']) *::after {
+      scroll-behavior: auto !important;
+      animation-iteration-count: 1 !important;
+    }
+  }
+
+  html:is([data-motion='reduce'], [data-motion='reduced']),
+  html:is([data-motion='reduce'], [data-motion='reduced']) *,
+  html:is([data-motion='reduce'], [data-motion='reduced']) *::before,
+  html:is([data-motion='reduce'], [data-motion='reduced']) *::after {
+    scroll-behavior: auto !important;
+    animation-iteration-count: 1 !important;
+  }
+}

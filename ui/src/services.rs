@@ -155,13 +155,6 @@ struct CatalogCacheSlot {
     prewarmed: bool,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct BundleCacheEntry {
-    pub frontend_gen: u64,
-    pub body: axum::body::Bytes,
-    pub etag: String,
-}
-
 use impromptu_models::{BucketBurnState, QuotaBucket};
 use impromptu_store::VersionedRow;
 
@@ -273,11 +266,6 @@ fn sorted_raw_table_values(store: &Store, table: &str) -> Vec<Value> {
         ka.cmp(kb)
     });
     rows
-}
-
-pub(crate) fn query_oop_layouts_hash(store: &Store) -> u64 {
-    let rows = sorted_raw_table_values(store, "oop_layouts");
-    crate::multistore::hash_json_value(&Value::Array(rows))
 }
 
 fn try_query_versioned_pk_markers<R: impromptu_store::StoreRecord>(
@@ -545,32 +533,6 @@ impl Drop for StateInflightGuard {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct WindowsCacheKey {
-    pub store_ids: Vec<(String, PathBuf)>,
-    pub include_presets: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WindowsCacheStamp {
-    pub store_stamps: Vec<(u64, DbFileStamp)>,
-    pub active_store_id: String,
-    pub active_generation: u64,
-    pub active_head_seq: u64,
-    pub active_db_stamp: DbFileStamp,
-    pub active_tmux_window: Option<String>,
-    pub frontend_gen: u64,
-    pub cfg_stamp: Option<(u64, u128)>,
-}
-
-#[derive(Clone)]
-struct WindowsCacheSlot {
-    body: axum::body::Bytes,
-    stamp: WindowsCacheStamp,
-    oop_layouts_hash: Option<u64>,
-    cached_at: Instant,
-}
-
 fn put_bounded_slot<K: Eq + std::hash::Hash + Clone, V>(
     map: &mut HashMap<K, V>,
     cap: usize,
@@ -592,13 +554,9 @@ pub(crate) struct UiReadCache {
     quota_history: StdRwLock<HashMap<QuotaHistoryCacheKey, QuotaHistorySlot>>,
     state_snapshot: StdRwLock<HashMap<StateCacheKey, StateCacheSlot>>,
     federated_snapshot: StdRwLock<HashMap<FederatedStateCacheKey, FederatedStateCacheSlot>>,
-    windows_snapshot: StdRwLock<HashMap<WindowsCacheKey, WindowsCacheSlot>>,
     tags_snapshot: StdRwLock<HashMap<PathBuf, TagsCacheSlot>>,
     construction_mode: StdRwLock<Option<ConstructionModeSlot>>,
     bg_stores: StdMutex<HashMap<PathBuf, (PathBuf, Store)>>,
-    pub components_js: StdRwLock<Option<BundleCacheEntry>>,
-    pub widgets_js: StdRwLock<Option<(Vec<String>, BundleCacheEntry)>>,
-    pub esm_modules: StdRwLock<HashMap<String, BundleCacheEntry>>,
     pub ui_version: StdRwLock<Option<(u64, String)>>,
     frontend_gen: StdMutex<Option<watch::Receiver<u64>>>,
     observatory_refreshing: StdMutex<HashSet<PathBuf>>,
@@ -630,13 +588,9 @@ impl UiReadCache {
             quota_history: StdRwLock::new(HashMap::new()),
             state_snapshot: StdRwLock::new(HashMap::new()),
             federated_snapshot: StdRwLock::new(HashMap::new()),
-            windows_snapshot: StdRwLock::new(HashMap::new()),
             tags_snapshot: StdRwLock::new(HashMap::new()),
             construction_mode: StdRwLock::new(None),
             bg_stores: StdMutex::new(HashMap::new()),
-            components_js: StdRwLock::new(None),
-            widgets_js: StdRwLock::new(None),
-            esm_modules: StdRwLock::new(HashMap::new()),
             ui_version: StdRwLock::new(None),
             frontend_gen: StdMutex::new(None),
             observatory_refreshing: StdMutex::new(HashSet::new()),
@@ -667,20 +621,14 @@ impl UiReadCache {
             .map_or(0, |rx| *rx.borrow())
     }
 
-    pub(crate) fn invalidate_windows(&self) {
-        rw_write(&self.windows_snapshot).clear();
-    }
-
     pub(crate) fn invalidate_state(&self) {
         rw_write(&self.state_snapshot).clear();
         rw_write(&self.federated_snapshot).clear();
-        self.invalidate_windows();
     }
 
     pub(crate) fn invalidate_catalog(&self) {
         rw_write(&self.catalog).clear();
         *rw_write(&self.construction_mode) = None;
-        *rw_write(&self.widgets_js) = None;
         self.invalidate_state();
     }
 
@@ -1041,120 +989,6 @@ impl UiReadCache {
                 selected_stamps,
                 cached_at: Instant::now(),
             },
-            |s| s.cached_at,
-        );
-    }
-
-    #[cfg(test)]
-    pub(crate) fn try_get_windows_bytes(
-        &self,
-        key: &WindowsCacheKey,
-        stamp: &WindowsCacheStamp,
-    ) -> Option<axum::body::Bytes> {
-        let g = rw_read(&self.windows_snapshot);
-        let slot = g.get(key)?;
-        if slot.stamp == *stamp && slot.cached_at.elapsed() < self.observatory_ttl {
-            return Some(slot.body.clone());
-        }
-        None
-    }
-
-    pub(crate) fn try_get_windows_bytes_checked(
-        &self,
-        selected: &[crate::multistore::MountedStore],
-        active: &crate::server::ActiveStore,
-        key: &WindowsCacheKey,
-        stamp: &WindowsCacheStamp,
-    ) -> Option<axum::body::Bytes> {
-        let slot = {
-            let g = rw_read(&self.windows_snapshot);
-            g.get(key)?.clone()
-        };
-        if slot.cached_at.elapsed() >= self.observatory_ttl
-            || slot.stamp.active_store_id != stamp.active_store_id
-            || slot.stamp.active_generation != stamp.active_generation
-            || slot.stamp.active_tmux_window != stamp.active_tmux_window
-            || slot.stamp.frontend_gen != stamp.frontend_gen
-            || slot.stamp.cfg_stamp != stamp.cfg_stamp
-            || slot.stamp.store_stamps.len() != stamp.store_stamps.len()
-            || stamp.active_head_seq < slot.stamp.active_head_seq
-        {
-            return None;
-        }
-        let mut checked: HashMap<(&Path, u64, u64), bool> = HashMap::new();
-        for ((m, &(cur_seq, _)), &(cached_seq, _)) in
-            selected.iter().zip(stamp.store_stamps.iter()).zip(slot.stamp.store_stamps.iter())
-        {
-            if cur_seq < cached_seq {
-                return None;
-            }
-            if cur_seq > cached_seq {
-                let k = (m.store_path.as_path(), cached_seq, cur_seq);
-                let dirty = *checked
-                    .entry(k)
-                    .or_insert_with(|| store_events_touch_windows(&m.store, cached_seq, cur_seq));
-                if dirty {
-                    return None;
-                }
-            }
-        }
-        if stamp.active_head_seq > slot.stamp.active_head_seq {
-            let k = (active.store_path.as_path(), slot.stamp.active_head_seq, stamp.active_head_seq);
-            let dirty = *checked
-                .entry(k)
-                .or_insert_with(|| {
-                    store_events_touch_windows(
-                        &active.store,
-                        slot.stamp.active_head_seq,
-                        stamp.active_head_seq,
-                    )
-                });
-            if dirty {
-                return None;
-            }
-        }
-        if key.include_presets
-            && (stamp.active_db_stamp != slot.stamp.active_db_stamp
-                || stamp.active_db_stamp.is_none())
-            && Some(query_oop_layouts_hash(&active.store)) != slot.oop_layouts_hash
-        {
-            return None;
-        }
-        if slot.stamp != *stamp {
-            if let Some(entry) = rw_write(&self.windows_snapshot).get_mut(key) {
-                if entry.stamp == slot.stamp {
-                    entry.stamp.store_stamps = stamp.store_stamps.clone();
-                    entry.stamp.active_head_seq = stamp.active_head_seq;
-                    entry.stamp.active_db_stamp = stamp.active_db_stamp;
-                }
-            }
-        }
-        Some(slot.body)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn put_windows_bytes(
-        &self,
-        key: WindowsCacheKey,
-        stamp: WindowsCacheStamp,
-        body: axum::body::Bytes,
-    ) {
-        self.put_windows_bytes_checked(key, stamp, None, body);
-    }
-
-    pub(crate) fn put_windows_bytes_checked(
-        &self,
-        key: WindowsCacheKey,
-        stamp: WindowsCacheStamp,
-        oop_layouts_hash: Option<u64>,
-        body: axum::body::Bytes,
-    ) {
-        let mut g = rw_write(&self.windows_snapshot);
-        put_bounded_slot(
-            &mut g,
-            MAX_STATE_CACHE_ENTRIES,
-            key,
-            WindowsCacheSlot { body, stamp, oop_layouts_hash, cached_at: Instant::now() },
             |s| s.cached_at,
         );
     }
@@ -1684,55 +1518,7 @@ fn state_stamp_static_eq(a: &StateCacheStamp, b: &StateCacheStamp) -> bool {
 }
 
 fn is_state_cache_ignorable_event(ev: &impromptu_store::StoreEvent) -> bool {
-    ev.kind == "plugin.status" || crate::tmux_ui::is_tmux_state_event(ev)
-}
-
-fn event_payload_has_tag(payload: &Value, tag: &str) -> bool {
-    payload
-        .get("tags")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(tag)))
-}
-
-fn is_windows_relevant_event(ev: &impromptu_store::StoreEvent) -> bool {
-    if ev.kind == "node.put" {
-        return ev.payload.get("tags").is_none() || event_payload_has_tag(&ev.payload, "window");
-    }
-    if matches!(ev.kind.as_str(), "tags.added" | "tags.removed") {
-        return event_payload_has_tag(&ev.payload, "window");
-    }
-    if ev.kind == "tags.merged" {
-        return ev.payload.get("source_tag").and_then(Value::as_str) == Some("window")
-            || ev.payload.get("target_tag").and_then(Value::as_str) == Some("window");
-    }
-    if ev.kind == "node.deleted" {
-        return ev.target != crate::tmux_ui::TMUX_STATE_NODE_ID;
-    }
-    if matches!(ev.kind.as_str(), "fs.changed" | "plugin.reconciled" | "plugins.reloaded") {
-        return true;
-    }
-    if ev.kind.starts_with("table.") {
-        return ev
-            .payload
-            .get("table")
-            .and_then(Value::as_str)
-            .is_none_or(|t| matches!(t, "plugins" | "oop_layouts"));
-    }
-    false
-}
-
-fn store_events_touch_windows(store: &Store, cached_seq: u64, cur_seq: u64) -> bool {
-    let Ok(events) = store.events_since(cached_seq, Some(512)) else {
-        return true;
-    };
-    if events.is_empty()
-        || events.len() >= 512
-        || events.first().is_some_and(|e| e.seq > cached_seq + 1)
-        || events.last().is_none_or(|e| e.seq < cur_seq)
-    {
-        return true;
-    }
-    events.iter().any(is_windows_relevant_event)
+    ev.kind == "plugin.status"
 }
 
 pub(crate) fn store_events_touch_any(
@@ -1892,7 +1678,7 @@ fn build_catalog_snapshot(
     )?;
     let feedback = ui_settings.feedback_state(!hidden.contains(impromptu_feedback::PLUGIN_NAME));
     let available_stores = crate::discover_store_paths(store_path);
-    let ui_version = crate::compute_ui_version(cfg.frontend_dir.as_deref(), None, &cfg.extra_widgets);
+    let ui_version = crate::compute_ui_version(cfg.frontend_dir.as_deref());
     let snap = Arc::new(CatalogSnapshot {
         config_path: cfg.config_path.clone(),
         frontend_gen,
@@ -2093,9 +1879,6 @@ fn store_events_touch_tags_at(
         return Ok(true);
     }
     for ev in &events {
-        if crate::tmux_ui::is_tmux_state_event(ev) {
-            continue;
-        }
         match ev.kind.as_str() {
             impromptu_store::EVENT_TAGS_APPLIED
             | impromptu_swarm::EVENT_TAGS_MERGED
@@ -2158,14 +1941,11 @@ pub(crate) fn get_or_refresh_tags_snapshot_at(
     }
     let mut raw_snap = impromptu_store::list_tags_snapshot(store)?;
     // Keep /api/state tags aligned with state_excluded_node_tags() so internal
-    // nodes (e.g. ui_tmux_state, skipped by store_events_touch_tags_at) never
+    // state nodes (`state` and retained `ui_tmux_state` rows) never
     // leak into the tag catalog on a subsequent unrelated node write.
     let excluded = crate::state_excluded_node_tags();
     raw_snap.tags.retain(|t| !excluded.iter().any(|e| e == &t.name));
-    raw_snap.node_tags.retain(|nt| {
-        nt.node_id != crate::tmux_ui::TMUX_STATE_NODE_ID
-            && !excluded.iter().any(|e| e == &nt.tag)
-    });
+    raw_snap.node_tags.retain(|nt| !excluded.iter().any(|e| e == &nt.tag));
     let snap = Arc::new(raw_snap);
     if let Some(ref cache) = cfg.caches {
         let head_seq = store.head_seq().unwrap_or(cur_seq);
@@ -2318,46 +2098,11 @@ mod read_cache_tests {
     }
 
     #[test]
-    fn windows_snapshot_stamp_and_invalidation_semantics() {
-        let cache = UiReadCache::new();
-        let store_path = PathBuf::from("/tmp/win-store.db");
-        let key = WindowsCacheKey {
-            store_ids: vec![("default".into(), store_path.clone())],
-            include_presets: true,
-        };
-        let stamp = WindowsCacheStamp {
-            store_stamps: vec![(1, None)],
-            active_store_id: "default".into(),
-            active_generation: 1,
-            active_head_seq: 1,
-            active_db_stamp: None,
-            active_tmux_window: Some("impromptu".into()),
-            frontend_gen: 0,
-            cfg_stamp: None,
-        };
-        cache.put_windows_bytes(key.clone(), stamp.clone(), axum::body::Bytes::from_static(b"{}"));
-        assert!(cache.try_get_windows_bytes(&key, &stamp).is_some());
-
-        let mut changed_tmux = stamp.clone();
-        changed_tmux.active_tmux_window = Some("channels".into());
-        assert!(cache.try_get_windows_bytes(&key, &changed_tmux).is_none());
-
-        let mut changed_seq = stamp.clone();
-        changed_seq.store_stamps = vec![(2, None)];
-        assert!(cache.try_get_windows_bytes(&key, &changed_seq).is_none());
-
-        cache.invalidate_windows();
-        assert!(cache.try_get_windows_bytes(&key, &stamp).is_none());
-    }
-
-    #[test]
-    fn state_and_windows_caches_ignore_tmux_state_and_plugin_status_but_invalidate_on_real_writes() {
+    fn state_cache_ignores_plugin_status_but_invalidates_on_real_writes() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("cache_filter.db");
         let store = impromptu_store::open_store_path(&db).unwrap();
         let cache = UiReadCache::new();
-        let eng = impromptu_tmux::TmuxEngine::from_script(crate::tmux_ui::DEFAULT_LAYOUT_TMUX)
-            .unwrap();
 
         let seq0 = store.head_seq().unwrap();
         let state_key = StateCacheKey {
@@ -2383,41 +2128,7 @@ mod read_cache_tests {
             axum::body::Bytes::from_static(b"{\"ok\":true}"),
         );
 
-        let win_key = WindowsCacheKey {
-            store_ids: vec![("default".into(), db.clone())],
-            include_presets: true,
-        };
-        let win_stamp0 = WindowsCacheStamp {
-            store_stamps: vec![(seq0, db_file_stamp(&db))],
-            active_store_id: "default".into(),
-            active_generation: 0,
-            active_head_seq: seq0,
-            active_db_stamp: db_file_stamp(&db),
-            active_tmux_window: Some("w1".into()),
-            frontend_gen: 0,
-            cfg_stamp: None,
-        };
-        cache.put_windows_bytes_checked(
-            win_key.clone(),
-            win_stamp0.clone(),
-            Some(query_oop_layouts_hash(&store)),
-            axum::body::Bytes::from_static(b"{\"windows\":[]}"),
-        );
-        let mounted = vec![crate::multistore::MountedStore {
-            store_id: "default".into(),
-            store: store.clone(),
-            store_path: db.clone(),
-            is_primary: true,
-        }];
-        let active = crate::server::ActiveStore {
-            store_id: "default".into(),
-            store_path: db.clone(),
-            store: store.clone(),
-            generation: 0,
-        };
-
-        // Committing internal ui_tmux_state + plugin.status must NOT invalidate either cache.
-        crate::tmux_ui::save_tmux_state_to_store(&store, eng.state()).unwrap();
+        // Emitting plugin.status must NOT invalidate state cache.
         store
             .commit(
                 &[],
@@ -2430,27 +2141,16 @@ mod read_cache_tests {
             )
             .unwrap();
         let seq1 = store.head_seq().unwrap();
-        assert!(seq1 >= seq0 + 2);
-        let mut state_stamp1 = state_stamp0.clone();
+        assert!(seq1 > seq0);
+        let mut state_stamp1 = state_stamp0;
         state_stamp1.head_seq = seq1;
         state_stamp1.db_stamp = db_file_stamp(&db);
         assert!(
             cache.try_get_state_bytes_checked(&store, &state_key, &state_stamp1).is_some(),
-            "state cache must ignore ui_tmux_state + plugin.status noise"
-        );
-        let mut win_stamp1 = win_stamp0.clone();
-        win_stamp1.store_stamps = vec![(seq1, db_file_stamp(&db))];
-        win_stamp1.active_head_seq = seq1;
-        win_stamp1.active_db_stamp = db_file_stamp(&db);
-        assert!(
-            cache
-                .try_get_windows_bytes_checked(&mounted, &active, &win_key, &win_stamp1)
-                .is_some(),
-            "windows cache must ignore ui_tmux_state + plugin.status noise"
+            "state cache must ignore plugin.status noise"
         );
 
-        // A real task node write must invalidate state cache immediately, while windows cache
-        // stays warm (task != window).
+        // A real task node write must invalidate state cache immediately.
         store
             .commit(
                 &[],
@@ -2463,46 +2163,12 @@ mod read_cache_tests {
             )
             .unwrap();
         let seq2 = store.head_seq().unwrap();
-        let mut state_stamp2 = state_stamp1.clone();
+        let mut state_stamp2 = state_stamp1;
         state_stamp2.head_seq = seq2;
         state_stamp2.db_stamp = db_file_stamp(&db);
         assert!(
             cache.try_get_state_bytes_checked(&store, &state_key, &state_stamp2).is_none(),
             "state cache must invalidate immediately on task node.put"
-        );
-        let mut win_stamp2 = win_stamp1.clone();
-        win_stamp2.store_stamps = vec![(seq2, db_file_stamp(&db))];
-        win_stamp2.active_head_seq = seq2;
-        win_stamp2.active_db_stamp = db_file_stamp(&db);
-        assert!(
-            cache
-                .try_get_windows_bytes_checked(&mounted, &active, &win_key, &win_stamp2)
-                .is_some(),
-            "windows cache must stay warm on non-window task node.put"
-        );
-
-        // A real window node write must invalidate windows cache immediately.
-        store
-            .commit(
-                &[],
-                &[impromptu_store::CommitOp::PutNode {
-                    id: Some("win-cache-inv".into()),
-                    tags: vec!["window".into()],
-                    owner: "human:owner".into(),
-                    body: serde_json::json!({ "title": "Win" }),
-                }],
-            )
-            .unwrap();
-        let seq3 = store.head_seq().unwrap();
-        let mut win_stamp3 = win_stamp2;
-        win_stamp3.store_stamps = vec![(seq3, db_file_stamp(&db))];
-        win_stamp3.active_head_seq = seq3;
-        win_stamp3.active_db_stamp = db_file_stamp(&db);
-        assert!(
-            cache
-                .try_get_windows_bytes_checked(&mounted, &active, &win_key, &win_stamp3)
-                .is_none(),
-            "windows cache must invalidate immediately on window node.put"
         );
     }
 
@@ -2548,94 +2214,6 @@ mod read_cache_tests {
         let seq2 = store.head_seq().unwrap();
         let s2 = get_or_refresh_tags_snapshot_at(&cfg, &store, &db, seq2).unwrap();
         assert_eq!(s2.tags.len(), 1);
-    }
-
-    #[test]
-    fn windows_cache_invalidates_on_silent_oop_layouts_write() {
-        use impromptu_store::{ColDef, ColType, CommitOp, SqlVal, TableSchema};
-        use std::collections::BTreeMap;
-
-        let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("win_oop_silent.db");
-        let store = impromptu_store::open_store_path(&db).unwrap();
-        store
-            .ensure_table(&TableSchema {
-                name: "oop_layouts",
-                primary_key: "id",
-                columns: &[
-                    ColDef { name: "id", ty: ColType::Text, nullable: false },
-                    ColDef { name: "plugin", ty: ColType::Text, nullable: false },
-                    ColDef { name: "name", ty: ColType::Text, nullable: false },
-                    ColDef { name: "path", ty: ColType::Text, nullable: false },
-                ],
-                indexes: &[],
-                versioned: false,
-            })
-            .unwrap();
-        let cache = UiReadCache::new();
-        let seq0 = store.head_seq().unwrap();
-        let key = WindowsCacheKey {
-            store_ids: vec![("default".into(), db.clone())],
-            include_presets: true,
-        };
-        let stamp0 = WindowsCacheStamp {
-            store_stamps: vec![(seq0, db_file_stamp(&db))],
-            active_store_id: "default".into(),
-            active_generation: 0,
-            active_head_seq: seq0,
-            active_db_stamp: db_file_stamp(&db),
-            active_tmux_window: Some("w1".into()),
-            frontend_gen: 0,
-            cfg_stamp: None,
-        };
-        let oop_hash0 = query_oop_layouts_hash(&store);
-        cache.put_windows_bytes_checked(
-            key.clone(),
-            stamp0.clone(),
-            Some(oop_hash0),
-            axum::body::Bytes::from_static(b"{\"windows\":[]}"),
-        );
-        let mounted = vec![crate::multistore::MountedStore {
-            store_id: "default".into(),
-            store: store.clone(),
-            store_path: db.clone(),
-            is_primary: true,
-        }];
-        let active = crate::server::ActiveStore {
-            store_id: "default".into(),
-            store_path: db.clone(),
-            store: store.clone(),
-            generation: 0,
-        };
-        assert!(cache.try_get_windows_bytes_checked(&mounted, &active, &key, &stamp0).is_some());
-
-        // Silent TablePut to oop_layouts does NOT advance head_seq, only db_stamp.
-        let mut values = BTreeMap::new();
-        values.insert("id".into(), SqlVal::Text("ops:extra".into()));
-        values.insert("plugin".into(), SqlVal::Text("ops".into()));
-        values.insert("name".into(), SqlVal::Text("extra".into()));
-        values.insert("path".into(), SqlVal::Text("extra.tmux".into()));
-        store
-            .commit(
-                &[],
-                &[CommitOp::TablePut {
-                    table: "oop_layouts".into(),
-                    pk: SqlVal::Text("ops:extra".into()),
-                    values,
-                    actor: "human:owner".into(),
-                    silent: true,
-                }],
-            )
-            .unwrap();
-        assert_eq!(store.head_seq().unwrap(), seq0);
-
-        let mut stamp1 = stamp0;
-        stamp1.store_stamps = vec![(seq0, db_file_stamp(&db))];
-        stamp1.active_db_stamp = db_file_stamp(&db);
-        assert!(
-            cache.try_get_windows_bytes_checked(&mounted, &active, &key, &stamp1).is_none(),
-            "silent oop_layouts write must immediately invalidate /api/windows cache"
-        );
     }
 
     #[test]

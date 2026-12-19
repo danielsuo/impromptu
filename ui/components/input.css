@@ -1,0 +1,251 @@
+/* Flagship Exemplar #2: <imp-input> — zero-shift 9-state Light-DOM text input (ui/SPEC.md §§2.5, 7.1, 7.3 #6). */
+@layer components {
+  @scope (imp-input) {
+    :scope {
+      --_inp-h: var(--imp-control-md);
+      --_inp-fs: var(--imp-fs-base);
+      --_inp-lh: var(--imp-lh-row);
+      --_inp-icon: var(--imp-icon-md);
+      --_inp-bg: var(--imp-surface-2);
+      --_inp-bd: var(--imp-border-strong);
+
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      vertical-align: middle;
+      box-sizing: border-box;
+      inline-size: 16rem;
+      max-inline-size: 100%;
+      min-block-size: var(--_inp-h);
+      padding-inline: var(--imp-space-3);
+      border-style: solid;
+      border-width: var(--imp-border-width);
+      border-color: var(--_inp-bd);
+      border-radius: var(--imp-radius-md);
+      background-color: var(--_inp-bg);
+      color: var(--imp-fg);
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    :scope[size='sm'] {
+      --_inp-h: var(--imp-control-sm);
+      --_inp-fs: var(--imp-fs-sm);
+      --_inp-lh: var(--imp-lh-control);
+      --_inp-icon: var(--imp-icon-sm);
+      padding-inline: var(--imp-space-2);
+      border-radius: var(--imp-radius-sm);
+    }
+
+    :scope[size='lg'] {
+      --_inp-h: var(--imp-control-lg);
+      --_inp-icon: var(--imp-icon-lg);
+      padding-inline: var(--imp-space-4);
+    }
+
+    /* 0-reparent leading / control / action / trailing slots */
+    :scope > [data-slot='leading'] { order: 0; }
+    :scope > [data-part='control'] { order: 1; }
+    :scope > [data-part='clear'] { order: 2; }
+    :scope > [data-part='reveal'] { order: 3; }
+    :scope > [data-slot='trailing'] { order: 4; }
+
+    :scope > :where([data-slot='leading'], [data-slot='trailing']) {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      color: var(--imp-fg-muted);
+    }
+
+    [data-part='control'] {
+      flex: 1 1 0%;
+      inline-size: 0;
+      min-inline-size: 0;
+      min-block-size: 0;
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-0);
+      border-width: 0;
+      border-radius: 0;
+      background-color: transparent;
+      color: inherit;
+      font-family: var(--imp-font-sans);
+      font-size: var(--_inp-fs);
+      font-weight: var(--imp-fw-regular);
+      line-height: var(--_inp-lh);
+      text-align: start;
+      outline: none;
+    }
+
+    :scope[size='lg'] [data-part='control'] {
+      padding-block: var(--imp-space-2);
+    }
+
+    :scope[type='number'] [data-part='control'] {
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+
+    [data-part='control']::placeholder {
+      color: var(--imp-fg-subtle);
+      opacity: 1;
+    }
+
+    [data-part='control']::-webkit-search-decoration,
+    [data-part='control']::-webkit-search-cancel-button {
+      -webkit-appearance: none;
+      appearance: none;
+    }
+
+    [data-part='control']:focus,
+    [data-part='control']:focus-visible {
+      outline: none;
+    }
+
+    /* Inline clear & password reveal buttons fit strictly inside control height (0px shift) */
+    [data-part='clear'],
+    [data-part='reveal'] {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      inline-size: var(--_inp-lh);
+      block-size: var(--_inp-lh);
+      min-inline-size: 0;
+      min-block-size: 0;
+      padding-block: var(--imp-space-0);
+      padding-inline: var(--imp-space-0);
+      border-width: 0;
+      border-radius: var(--imp-radius-xs);
+      background-color: transparent;
+      color: var(--imp-fg-muted);
+      cursor: pointer;
+      touch-action: manipulation;
+      transition-property: opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    [data-part='clear'][hidden],
+    [data-part='reveal'][hidden],
+    [data-part='reveal'][aria-pressed='true'] [data-icon='open'],
+    [data-part='reveal']:not([aria-pressed='true']) [data-icon='off'] {
+      display: none;
+    }
+
+    [data-part='clear']:focus-visible,
+    [data-part='reveal']:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 1px;
+    }
+
+    :scope :where(svg[data-imp-icon]) {
+      inline-size: var(--_inp-icon);
+      block-size: var(--_inp-icon);
+      flex: 0 0 auto;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope:not([disabled]):not([readonly]):hover {
+        --_inp-bg: light-dark(
+          color-mix(in oklab, var(--imp-fg) 3%, var(--imp-surface-2)),
+          color-mix(in oklab, var(--imp-fg) 6%, var(--imp-surface-2))
+        );
+      }
+      :where([data-part='clear'], [data-part='reveal']):not(:disabled):hover {
+        background-color: var(--imp-state-hover);
+        color: var(--imp-fg);
+      }
+    }
+
+    :scope[readonly] {
+      --_inp-bg: var(--imp-surface-1);
+    }
+
+    :scope:has([data-part='control']:focus),
+    :scope:has([data-part='control']:focus-visible) {
+      --_inp-bd: var(--imp-accent);
+    }
+
+    :scope:has([data-part='control']:focus-visible) {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    :scope[invalid],
+    :scope:has([data-part='control'][aria-invalid='true']) {
+      --_inp-bd: var(--imp-danger);
+    }
+
+    :scope[loading] {
+      cursor: progress;
+    }
+
+    :scope[disabled] {
+      opacity: 0.46;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    :scope[disabled] [data-part='control'] {
+      opacity: 1;
+    }
+
+    @media (any-pointer: coarse) {
+      :scope {
+        min-block-size: max(var(--_inp-h), var(--imp-touch-min));
+      }
+      [data-part='control'] {
+        min-block-size: 0;
+        min-inline-size: 0;
+      }
+      [data-part='clear'],
+      [data-part='reveal'] {
+        position: relative;
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: calc(var(--imp-touch-min) - 2 * var(--imp-border-width));
+        margin-inline-end: calc(-1 * var(--imp-space-2));
+      }
+      [data-part='clear']::after,
+      [data-part='reveal']::after {
+        content: '';
+        position: absolute;
+        inset-inline: var(--imp-space-0);
+        inset-block: calc(-1 * var(--imp-border-width));
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        forced-color-adjust: none;
+        background-color: Field;
+        color: FieldText;
+        border-color: ButtonBorder;
+      }
+      [data-part='control'] {
+        background-color: transparent;
+        color: FieldText;
+      }
+      :where([data-part='clear'], [data-part='reveal']) {
+        background-color: transparent;
+        color: FieldText;
+      }
+      :scope:where([invalid], :has([data-part='control'][aria-invalid='true'])) {
+        border-color: Highlight;
+      }
+      :scope:has([data-part='control']:focus-visible) {
+        outline: 2px solid Highlight !important;
+        outline-offset: 2px;
+      }
+      :scope[disabled] {
+        opacity: 1;
+        color: GrayText;
+        border-color: GrayText;
+      }
+      :scope[disabled] [data-part='control'] {
+        color: GrayText;
+      }
+    }
+  }
+}

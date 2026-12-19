@@ -54,8 +54,8 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `TraceDb` (`plugins/tape/src/trace_db.rs`, queried by `ui/` over
     `impromptu-tape` `core::rpc`); user-facing replies go through `Store`
     `message` nodes (`reply_in_store` / `query_conversation`).
--   **UI widgets (`ui/components/`, `ui/assets/`)**: Register
-    `window.TMUX_WIDGETS[kind]` over `window.IMP.ui()`.
+-   **UI components (`ui/components/`, `ui/static/`)**: Light-DOM custom
+    elements over `@imp/core/*` and `@imp/theme/*`.
 
 ## 3. Out-of-Process (OOP) `plugin.toml` Contract
 
@@ -92,9 +92,6 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `ReadOperations`, `would_refuse`, head+tail spillover, `notify` file watcher
     (`fs_watch`, `fs_unwatch`, `fs_list_watches`), `fs.changed` hot-reload
     events, and `watched_paths` `Store` table sync.
--   **`gemini`** (`plugins/gemini/`): Non-native `plugin.toml` +
-    `impromptu-gemini` (`GeminiRuntime`, `GeminiModel`, `discover_gemini_models`
-    `GET /v1beta/models`).
 -   **`knowledge`** (`plugins/knowledge/`): Non-native `plugin.toml` +
     `Knowledge` (`impromptu-knowledge`, `inproc` + `oop`) providing
     Store-backed versioned artifacts (`artifact` + `artifact_version` nodes,
@@ -105,18 +102,24 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     (`impromptu-mcp`, `plugin.toml`) connecting `stdio` and Streamable-HTTP
     servers with output-size guards, namespaced `mcp.<server>.<tool>` tools,
     resources/prompts tools, and `mcp.*` server notification events.
--   **`models`** (`plugins/models/`): Single OSS owner of `Model`,
-    `ModelBackend`, `ModelRouter`, `Models`, `EchoModel`, `models` /
-    `quota_buckets` / `quota_samples` ORM tables, `wire_oop_model_plugins`,
-    `wire_oss_models`, and the unified `CatalogDelta` applier.
+-   **`models`** (`plugins/models/`): Single consolidated OSS models plugin
+    (`impromptu-models`, `plugin.toml`) with decoupled `[[groups]]` (`models`,
+    `gemini`, `quota_guard`), `impromptu_models::gemini` (`Gemini`,
+    `GeminiRuntime`, `gemini_discover`), `models` / `quota_buckets`
+    (`QuotaBucketMeta`) / `quota_samples` ORM tables, virtual-model & `advisor`
+    routing, and the unified `CatalogDelta` applier.
 -   **`net`** (`plugins/net/`): Non-native `impromptu-net` (`plugin.toml`,
     `src/bin/net.rs`) inbound `/events` source + `NetEvents` (`wire_client`,
     `EventRouter`).
 -   **`skills`** (`plugins/skills/`): Non-native `impromptu-skills`
     (`plugin.toml`) + `Skills` discovery (`SKILL.md` / `[skills].paths`),
-    `BundledSkills`, `SkillsSyncState`, `allowed_tools`, `Store` sync
-    (`sync_plugin_skills`), and UI widget (`plugins/skills/src/widget.rs`,
-    `window.IMP_SKILLS_PATHS`).
+    `BundledSkills`, `SkillsSyncState`, `allowed_tools`, and `Store` sync
+    (`sync_plugin_skills`).
+-   **`speech2text`** (`plugins/speech2text/`): Built-in `plugin.toml`
+    (`impromptu-speech2text`) and `Speech2Text` plugin owning Omnibox
+    streaming voice dictation (non-clobbering Web Speech + `stopOnSend`),
+    hot-reloaded `[plugins.speech2text]` config schema, and the pluggable
+    `TranscribeBackend` contract (`OssTranscribeBackend` + server fallback).
 -   **`store`** (`plugins/store/`): Unified tag-native coordination graph &
     `core::Plugin` (`default = []` zero-`rusqlite`/zero-`clap` client +
     `MemoryBackend`; opt-in `sqlite` feature enabling SQLite WAL
@@ -126,8 +129,8 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `store.commit.before` / `store.commit.after` hook pipeline + `StateFn`
     adapter + `StoreMeta.after_cursor` (`src/hooks.rs`), `ProtectedWrites` +
     HMAC capability-token OOP auth (`src/policy.rs`, `src/rpc_server.rs`),
-    `*scratch*` snapshot simulation, `StoreAdapter` / `StoreRouter` /
-    `StoreWatcher`, and Store widgets (`src/widgets.rs`).
+    `*scratch*` snapshot simulation, and `StoreAdapter` / `StoreRouter` /
+    `StoreWatcher`.
 -   **`swarm`** (`plugins/swarm/`): Store-free `Spawn` + `SpawnLimits`
     (`default = []`; `agent_spawn`/`agent_send`/`agent_stop`/`agent_list`,
     `InProc`/`Process`/`Remote`, `spawn.*` lifecycle) plus opt-in `store`
@@ -135,8 +138,7 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `PoolCaps`, `AttentionCap`, `Swarm`, and OOP `impromptu-swarm` binary).
 -   **`tape`** (`plugins/tape/`): Non-native `plugin.toml` (`impromptu-tape`
     with `turn.start` `StatePatch` restore + `trace/*` `core::rpc` handlers),
-    `TraceDb`, `trajectory` widget (`assets/widget.js`), `prune_tapes`,
-    `trace`, and `replay`.
+    `TraceDb`, `prune_tapes`, `trace`, and `replay`.
 -   **`telemetry`** (`plugins/telemetry/`): Non-native `plugin.toml`
     (`impromptu-telemetry`) running secret-redacted `Console`, `JsonlOutput`,
     `Telemetry` writer (`Tracing` consolidated into `Telemetry` and `Tape`
@@ -150,6 +152,13 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `would_refuse`, `LoopBreaker`, declarative `[[tools]]` / `[[sources]]`,
     `shell_guard`, and `HeadTail` `shell_output` (`ToolPolicy` and `get_input`
     live in `core/`).
+-   **`workbench`** (`plugins/workbench/`): Built-in `plugin.toml`
+    (`impromptu-workbench`) and `Workbench` plugin owning the canonical Workbench
+    shell (`/`, `ui/layouts/default.layout.json`), icon-only
+    eyes-top/hands-bottom chrome, context-targeted Omnibox with per-target
+    drafts and FIFO outbox, secret-masked Feedback with lazy canvas annotator,
+    unified sparse Settings, strict 2-shortcut default keymap, and domain-free
+    peer-plugin view/slot contributions (zero sibling plugin dependencies).
 -   **`workspace`** (`plugins/workspace/`): Standalone, non-prescriptive
     `plugin.toml` (`impromptu-workspace`) and `Workspace` plugin exposing
     `workspace_{create,list,diff,sync,merge,gc}` over a pluggable

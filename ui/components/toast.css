@@ -1,0 +1,238 @@
+/* <imp-toast> — Top-Layer non-modal top toast stack w/ tone borders, Undo slot & swipe-dismiss (ui/SPEC.md §§2.5, 7.3 #96). */
+@layer components {
+  .imp-toast-region {
+    --_inset-s: var(--imp-inset-left);
+    --_inset-e: var(--imp-inset-right);
+    --_s: max(var(--_toast-s, 0px), var(--_inset-s));
+    --_e: max(var(--_toast-e, 0px), var(--_inset-e));
+    position: fixed;
+    inset: auto;
+    inset-block-start: calc(var(--imp-space-3) + max(var(--_toast-t, 0px), var(--imp-inset-top)));
+    inset-inline-end: calc(var(--imp-space-4) + var(--_e));
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background-color: transparent;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: var(--imp-space-2);
+    inline-size: min(24rem, calc(100vi - 2 * var(--imp-space-4) - var(--_s) - var(--_e)));
+    max-inline-size: calc(100vi - 2 * var(--imp-space-4) - var(--_s) - var(--_e));
+    overflow: visible;
+    pointer-events: none;
+
+    @media (max-width: 40rem) {
+      inset-inline-start: calc(var(--imp-space-3) + var(--_s));
+      inset-inline-end: calc(var(--imp-space-3) + var(--_e));
+      inline-size: min(26rem, calc(100vi - 2 * var(--imp-space-3) - var(--_s) - var(--_e)));
+      max-inline-size: calc(100vi - 2 * var(--imp-space-3) - var(--_s) - var(--_e));
+      margin-inline: auto;
+      align-items: stretch;
+    }
+  }
+
+  .imp-toast-region:dir(rtl) {
+    --_inset-s: var(--imp-inset-right);
+    --_inset-e: var(--imp-inset-left);
+  }
+
+  .imp-toast-region:not(:popover-open) {
+    display: none;
+  }
+
+  @scope (imp-toast) {
+    :scope {
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--imp-space-3);
+      inline-size: 100%;
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+      background-color: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-inline-start-width: 3px;
+      border-radius: var(--imp-radius-lg);
+      box-shadow: var(--imp-shadow-2);
+      font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-prose);
+      touch-action: none;
+      transform: translate3d(var(--_toast-x, 0px), var(--_toast-y, 0px), 0);
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-spring);
+    }
+
+    :scope[data-dragging] {
+      transition: none;
+      will-change: transform;
+    }
+
+    :scope[data-swiping] {
+      transition-property: opacity;
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope[tone='info'] {
+      border-inline-start-color: var(--imp-info);
+    }
+
+    :scope[tone='ok'] {
+      border-inline-start-color: var(--imp-ok);
+    }
+
+    :scope[tone='warn'] {
+      border-inline-start-color: var(--imp-warn);
+    }
+
+    :scope[tone='danger'] {
+      border-inline-start-color: var(--imp-danger);
+    }
+
+    :scope[data-state='closed'],
+    :scope[data-state='exiting'] {
+      opacity: 0;
+      transform: translate3d(var(--_toast-x, 0px), calc(var(--_toast-y, 0px) - var(--imp-space-3)), 0);
+      pointer-events: none;
+      transition-duration: var(--imp-duration-exit);
+      transition-timing-function: var(--imp-ease-exit);
+    }
+
+    :scope[data-state='entering'],
+    :scope[data-state='open'] {
+      opacity: 1;
+    }
+
+    .imp-toast-copy {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-1);
+    }
+
+    .imp-toast-msg {
+      color: var(--imp-fg);
+      font-weight: var(--imp-fw-medium);
+      text-wrap: pretty;
+    }
+
+    .imp-toast-desc {
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      text-wrap: pretty;
+    }
+
+    .imp-toast-desc[hidden] {
+      display: none;
+    }
+
+    .imp-toast-actions {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+    }
+
+    .imp-toast-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-block-size: var(--imp-control-xs);
+      padding-block: 0;
+      padding-inline: var(--imp-space-2);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-sm);
+      background-color: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-semibold);
+      cursor: pointer;
+      user-select: none;
+      touch-action: manipulation;
+      transition-property: transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-toast-btn[data-kind='undo'] {
+      color: var(--imp-accent-text);
+      border-color: var(--imp-accent);
+      background-color: var(--imp-accent-soft);
+    }
+
+    .imp-toast-btn[hidden] {
+      display: none;
+    }
+
+    .imp-toast-close {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-inline-size: var(--imp-control-xs);
+      min-block-size: var(--imp-control-xs);
+      padding: 0;
+      border: var(--imp-border-width) solid transparent;
+      border-radius: var(--imp-radius-sm);
+      background-color: transparent;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-md);
+      line-height: 1;
+      cursor: pointer;
+      touch-action: manipulation;
+      transition-property: transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-toast-btn:hover {
+        background-color: var(--imp-surface-3);
+        border-color: var(--imp-border-strong);
+      }
+
+      .imp-toast-close:hover {
+        background-color: var(--imp-state-hover);
+        color: var(--imp-fg);
+      }
+    }
+
+    .imp-toast-btn[data-pressed],
+    .imp-toast-close[data-pressed] {
+      transform: scale(var(--imp-scale-press));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-toast-btn:focus-visible,
+    .imp-toast-close:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-toast-btn,
+      .imp-toast-close {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :is(:scope, .imp-toast-btn, .imp-toast-close) { transform: none !important; transition-property: opacity; transition-duration: var(--imp-duration-fade); }
+    }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :is(:scope, .imp-toast-btn, .imp-toast-close) { transform: none !important; transition-property: opacity; transition-duration: var(--imp-duration-fade); }
+
+    @media (forced-colors: active) {
+      :scope,
+      .imp-toast-btn {
+        border-color: CanvasText;
+      }
+    }
+  }
+}

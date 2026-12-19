@@ -2,8 +2,8 @@
 
 use serde_json::{Map, Value};
 
-const REDACTED: &str = "[REDACTED]";
-const REDACTED_PEM: &str = "[REDACTED_PRIVATE_KEY]";
+pub(crate) const REDACTED: &str = "[REDACTED]";
+pub(crate) const REDACTED_PEM: &str = "[REDACTED_PRIVATE_KEY]";
 const PEM_BEGIN: &str = "-----BEGIN ";
 const PEM_END: &str = "-----END ";
 const PEM_PRIV_TAIL: &str = "PRIVATE KEY-----";
@@ -456,7 +456,7 @@ fn try_redact_prefixed_token(
     None
 }
 
-pub(crate) fn is_sensitive_key_name(key: &str) -> bool {
+pub(crate) fn normalize_sensitive_key_name(key: &str) -> String {
     let mut norm = String::with_capacity(key.len() + 4);
     let mut prev_lower = false;
     for b in key.trim().bytes() {
@@ -471,6 +471,11 @@ pub(crate) fn is_sensitive_key_name(key: &str) -> bool {
             prev_lower = b.is_ascii_lowercase();
         }
     }
+    norm
+}
+
+pub fn is_sensitive_key_name(key: &str) -> bool {
+    let norm = normalize_sensitive_key_name(key);
     if SENSITIVE_KV_EXACT.contains(&norm.as_str()) {
         return true;
     }

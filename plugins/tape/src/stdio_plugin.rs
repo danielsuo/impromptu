@@ -103,6 +103,10 @@ pub struct TapeHelloConfig {
     pub retention_days: Option<u64>,
     #[schemars(range(min = 1))]
     pub max_files: Option<usize>,
+    pub max_age_secs: Option<u64>,
+    pub max_trajectories_bytes: Option<u64>,
+    pub max_blobs_bytes: Option<u64>,
+    pub prune_on_start: Option<bool>,
 }
 
 impl TapeHelloConfig {

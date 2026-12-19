@@ -10,7 +10,6 @@ mod replay;
 mod retention;
 pub mod stdio_plugin;
 pub mod trace_db;
-pub mod widget;
 
 pub use branch_state::{
     branch_state_fn, branch_state_io, branch_state_put_fn, decode_branch_segment,

@@ -4,12 +4,12 @@ Open-source, tool-agnostic agent skills and engineering principle manuals loaded
 via `plugins/skills/` (`SKILL.md` discovery) and `skills.json`.
 
 -   `developing-impromptu/`: Unified Impromptu harness & UI feature map, 6
-    orthogonal harness primitives, protected directories (`core/`, `ui/tmux/`,
-    `imp/`), `verify` / `verifiers/` pipeline, and the "Touch X -> Update Y"
-    coupling matrix.
--   `developing-impromptu-ui/`: Compositional UI feature map, 5-module `@imp/*`
-    ES2022 SDK (`@imp/{tokens.css,components,motion,store,doors}`), strict layer
-    DAG, state ownership, and UI structural invariants.
+    orthogonal harness primitives, protected directories (`core/`, `imp/`),
+    `verify` / `verifiers/` pipeline, and the "Touch X -> Update Y" coupling
+    matrix.
+-   `developing-impromptu-ui/`: Compositional UI feature map, 3-folder
+    `@imp/{theme,core,components}` ES2022 stack, strict layer DAG, state
+    ownership, and UI structural invariants.
 -   `explain/`: Literal, analogy-free top-down technical explanation skill.
 -   `hacking-impromptu/`: Live workspace introspection (`imp inspect`),
     Command Palette (`Cmd+Shift+P`) hacking, declarative UI/workflow seams,

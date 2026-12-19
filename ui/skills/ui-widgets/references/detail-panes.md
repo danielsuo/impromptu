@@ -7,9 +7,9 @@ gracefully recombine into tabs when opened in a standalone popup.
 
 ## 1. Split Monoliths into Focused Sibling Panes
 
-Decompose rich entity views into 3 clean, scannable panes (as in `Models`:
-`models` + `model-detail` + `model-usage` + `model-agents` in
-`ui/layouts/default.tmux`):
+Decompose rich entity views into clean, scannable views and drawers (as in
+`plugins/workbench/ui/layouts/default.layout.json`, `plugins/models/ui/quota.ts`,
+and `plugins/models/ui/quota_drawer.ts`):
 
 1.  **Overview & Running Config (`*-detail`)**: Identity header, status badge,
     running endpoints/targets, `<imp-kv>` configuration/provenance pairs, and
@@ -24,10 +24,9 @@ Decompose rich entity views into 3 clean, scannable panes (as in `Models`:
 
 ## 2. Canonical Companion Ordering & Popup Tab Fallback
 
--   **Register `COMPANION_PREFS` (`ui/assets/pane_ux.ts`)**: List each pane
-    kind's preferred companion panes in canonical order (for example,
-    `'model-detail': ['model-usage', 'model-agents', ...]`) so mobile tab bars
-    and split menus surface related panes first.
+-   **Sibling navigation & drawer fallback**: Keep list/drawer navigation
+    predictable via `ui/core/layout.ts` and `plugins/workbench/ui/shell.ts`
+    (such as `plugins/models/ui/quota_drawer.ts` or `<imp-drawer>`).
 -   **Standalone & `<imp-popup>` tab fallback**: When a detail view is triggered
     from another window (e.g., clicking a model or agent link inside `Channels` or
     `Nodes`) where the 3 tiled panes are not mounted, open the detail widget

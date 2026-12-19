@@ -43,12 +43,9 @@ fn clocked_swarm_store(start_ms: i64) -> (Store, Arc<AtomicI64>) {
 }
 
 fn swarm_bin() -> PathBuf {
-    for p in [
-        option_env!("CARGO_BIN_EXE_impromptu-swarm"),
-        option_env!("IMP_SWARM_BIN_REL"),
-    ]
-    .into_iter()
-    .flatten()
+    for p in [option_env!("CARGO_BIN_EXE_impromptu-swarm"), option_env!("IMP_SWARM_BIN_REL")]
+        .into_iter()
+        .flatten()
     {
         let pb = PathBuf::from(p);
         if pb.exists() {
@@ -65,10 +62,7 @@ fn swarm_bin() -> PathBuf {
             }
         }
     }
-    panic!(
-        "could not locate impromptu-swarm binary next to {}",
-        self_exe.display()
-    );
+    panic!("could not locate impromptu-swarm binary next to {}", self_exe.display());
 }
 
 fn raw_plugin_toml() -> String {
@@ -100,9 +94,7 @@ async fn call_inproc_tool(
         .into_iter()
         .find(|f| f.is_tool() && f.name == name)
         .unwrap_or_else(|| panic!("missing in-proc tool {name}"));
-    let out = func
-        .invoke(Input::new(name, Event::new("tool.call", args), 1), None)
-        .await?;
+    let out = func.invoke(Input::new(name, Event::new("tool.call", args), 1), None).await?;
     Ok(serde_json::from_str(out.as_text().unwrap()).unwrap())
 }
 
@@ -171,11 +163,7 @@ fn claim_if_unassigned_concurrent_cas_race_has_single_winner() {
             }
         }
         assert_eq!(winners.len(), 1, "round {round}: expected exactly 1 winner");
-        assert_eq!(
-            losers,
-            WORKERS - 1,
-            "round {round}: all losers must get PreconditionFailed"
-        );
+        assert_eq!(losers, WORKERS - 1, "round {round}: all losers must get PreconditionFailed");
 
         let (winner, out) = &winners[0];
         assert_eq!(out.owner.as_deref(), Some(winner.as_str()));
@@ -183,16 +171,13 @@ fn claim_if_unassigned_concurrent_cas_race_has_single_winner() {
         assert!(!out.task.has_tag("status:todo"));
         assert_eq!(out.task.body["self_claimed_by"], json!(winner));
 
-        let assigned = store
-            .edge_list_kind(Some(&tid), None, Some(EDGE_KIND_ASSIGNED_TO))
-            .unwrap();
+        let assigned = store.edge_list_kind(Some(&tid), None, Some(EDGE_KIND_ASSIGNED_TO)).unwrap();
         assert_eq!(assigned.len(), 1);
         assert_eq!(assigned[0].dst, *winner);
 
         let task_dst = Handle::Node(tid.clone()).as_str();
-        let working = store
-            .edge_list_kind(None, Some(&task_dst), Some(EDGE_KIND_WORKING_ON))
-            .unwrap();
+        let working =
+            store.edge_list_kind(None, Some(&task_dst), Some(EDGE_KIND_WORKING_ON)).unwrap();
         assert_eq!(working.len(), 1);
         assert_eq!(working[0].src, *winner);
     }
@@ -209,10 +194,7 @@ fn claim_if_unassigned_concurrent_cas_race_has_single_winner() {
         },
     )
     .unwrap_err();
-    assert!(
-        matches!(err, CommitError::PreconditionFailed(_)),
-        "got {err:?}"
-    );
+    assert!(matches!(err, CommitError::PreconditionFailed(_)), "got {err:?}");
 
     // Parked tasks reject self-claim with `PreconditionFailed`.
     task_update(
@@ -228,17 +210,10 @@ fn claim_if_unassigned_concurrent_cas_race_has_single_winner() {
     let parked_err = task_update(
         &store,
         &Caller::new("agent:w0"),
-        TaskUpdateReq {
-            task_id: "task-1".into(),
-            claim_if_unassigned: true,
-            ..Default::default()
-        },
+        TaskUpdateReq { task_id: "task-1".into(), claim_if_unassigned: true, ..Default::default() },
     )
     .unwrap_err();
-    assert!(
-        matches!(parked_err, CommitError::PreconditionFailed(_)),
-        "got {parked_err:?}"
-    );
+    assert!(matches!(parked_err, CommitError::PreconditionFailed(_)), "got {parked_err:?}");
 }
 
 #[test]
@@ -336,10 +311,7 @@ fn self_claim_grace_window_and_stalled_owner_steal_boundaries() {
         },
     )
     .unwrap_err();
-    assert!(
-        matches!(denied, CommitError::PermissionDenied(_)),
-        "got {denied:?}"
-    );
+    assert!(matches!(denied, CommitError::PermissionDenied(_)), "got {denied:?}");
 
     // At +60_001ms (> 60s), unforced overwrite succeeds.
     clock.store(t0 + SELF_CLAIM_GRACE_MS + 1, Ordering::SeqCst);
@@ -460,26 +432,19 @@ fn self_claim_grace_window_and_stalled_owner_steal_boundaries() {
     .unwrap();
     assert_eq!(stolen_todo.owner.as_deref(), Some("agent:w2"));
     assert!(stolen_todo.task.has_tag("status:in_progress"));
-    let edges = store
-        .edge_list_kind(Some(&t_queued), None, Some(EDGE_KIND_ASSIGNED_TO))
-        .unwrap();
+    let edges = store.edge_list_kind(Some(&t_queued), None, Some(EDGE_KIND_ASSIGNED_TO)).unwrap();
     assert_eq!(edges.len(), 1);
     assert_eq!(edges[0].dst, "agent:w2");
 
     let stolen_active = task_update(
         &store,
         &Caller::new("agent:w3"),
-        TaskUpdateReq {
-            task_id: t_busy.clone(),
-            claim_if_unassigned: true,
-            ..Default::default()
-        },
+        TaskUpdateReq { task_id: t_busy.clone(), claim_if_unassigned: true, ..Default::default() },
     )
     .unwrap();
     assert_eq!(stolen_active.owner.as_deref(), Some("agent:w3"));
-    let busy_edges = store
-        .edge_list_kind(Some(&t_busy), None, Some(EDGE_KIND_ASSIGNED_TO))
-        .unwrap();
+    let busy_edges =
+        store.edge_list_kind(Some(&t_busy), None, Some(EDGE_KIND_ASSIGNED_TO)).unwrap();
     assert_eq!(busy_edges.len(), 1);
     assert_eq!(busy_edges[0].dst, "agent:w3");
 }
@@ -507,11 +472,7 @@ fn engine_only_wl_tags_stripped_and_wl_model_preserved_and_updated() {
     .unwrap();
     assert!(plain.task.has_tag("rust"));
     assert!(
-        !plain
-            .task
-            .tags
-            .iter()
-            .any(|t| t == "wl" || t.starts_with("wl:")),
+        !plain.task.tags.iter().any(|t| t == "wl" || t.starts_with("wl:")),
         "unexpected wl tag on create: {:?}",
         plain.task.tags
     );
@@ -522,11 +483,7 @@ fn engine_only_wl_tags_stripped_and_wl_model_preserved_and_updated() {
         &Caller::new("agent:lead"),
         TaskCreateReq {
             title: "Model-pinned task".into(),
-            tags: vec![
-                "rust".into(),
-                "wl:forged".into(),
-                "wl:model:attacker".into(),
-            ],
+            tags: vec!["rust".into(), "wl:forged".into(), "wl:model:attacker".into()],
             model: Some("model-pro-max".into()),
             ..Default::default()
         },
@@ -558,11 +515,7 @@ fn engine_only_wl_tags_stripped_and_wl_model_preserved_and_updated() {
         &Caller::new("agent:w1"),
         TaskUpdateReq {
             task_id: tid.clone(),
-            tags: Some(vec![
-                "swarm".into(),
-                "wl:evil".into(),
-                "wl:model:hijack".into(),
-            ]),
+            tags: Some(vec!["swarm".into(), "wl:evil".into(), "wl:model:hijack".into()]),
             ..Default::default()
         },
     )
@@ -661,21 +614,14 @@ fn quiet_active_form_and_steps_updates_suppress_audit_posts_and_validate_bounds(
     )
     .unwrap();
     assert!(r1.audit_post_id.is_none());
-    assert_eq!(
-        r1.task.body["active_form"],
-        json!("Running workflow_tools_test")
-    );
+    assert_eq!(r1.task.body["active_form"], json!("Running workflow_tools_test"));
 
     let r2 = task_update(
         &store,
         &Caller::new("agent:w1"),
         TaskUpdateReq {
             task_id: tid.clone(),
-            steps: Some(vec![
-                "[x] Plan".into(),
-                "[~] Code".into(),
-                "[ ] Test".into(),
-            ]),
+            steps: Some(vec!["[x] Plan".into(), "[~] Code".into(), "[ ] Test".into()]),
             ..Default::default()
         },
     )
@@ -689,26 +635,14 @@ fn quiet_active_form_and_steps_updates_suppress_audit_posts_and_validate_bounds(
         TaskUpdateReq {
             task_id: tid.clone(),
             active_form: Some("x".repeat(160)),
-            steps: Some(vec![
-                "[x] Plan".into(),
-                "[x] Code".into(),
-                "[~] Test".into(),
-            ]),
+            steps: Some(vec!["[x] Plan".into(), "[x] Code".into(), "[~] Test".into()]),
             ..Default::default()
         },
     )
     .unwrap();
     assert!(r3.audit_post_id.is_none());
-    assert_eq!(
-        count_messages(),
-        1,
-        "quiet progress updates must emit zero thread audit posts"
-    );
-    assert_eq!(
-        count_msg_events(),
-        1,
-        "quiet progress updates must emit zero message events"
-    );
+    assert_eq!(count_messages(), 1, "quiet progress updates must emit zero thread audit posts");
+    assert_eq!(count_msg_events(), 1, "quiet progress updates must emit zero message events");
 
     // Validation bounds on `active_form` and `steps`.
     assert!(task_update(
@@ -749,11 +683,7 @@ fn quiet_active_form_and_steps_updates_suppress_audit_posts_and_validate_bounds(
         TaskUpdateReq {
             task_id: tid.clone(),
             status: Some(TaskStatus::InReview),
-            steps: Some(vec![
-                "[x] Plan".into(),
-                "[x] Code".into(),
-                "[x] Test".into(),
-            ]),
+            steps: Some(vec!["[x] Plan".into(), "[x] Code".into(), "[x] Test".into()]),
             ..Default::default()
         },
     )
@@ -837,9 +767,7 @@ fn atomic_task_review_retracts_prior_opposite_edge_and_drives_review_gate_and_wa
         .collect();
     assert_eq!(
         wake_targets,
-        ["agent:rev1".to_string(), "agent:rev2".to_string()]
-            .into_iter()
-            .collect()
+        ["agent:rev1".to_string(), "agent:rev2".to_string()].into_iter().collect()
     );
 
     // Self-approval by assignee `agent:w1` is vetoed atomically: zero review node or edge leaked.
@@ -900,11 +828,7 @@ fn atomic_task_review_retracts_prior_opposite_edge_and_drives_review_gate_and_wa
     assert!(r_changes.task.has_tag("status:in_progress"));
     assert_eq!(
         store
-            .edge_list_kind(
-                Some(&r_changes.review.id),
-                Some(&task_dst),
-                Some(EDGE_KIND_RELATES_TO)
-            )
+            .edge_list_kind(Some(&r_changes.review.id), Some(&task_dst), Some(EDGE_KIND_RELATES_TO))
             .unwrap()
             .len(),
         1
@@ -984,9 +908,8 @@ fn atomic_task_review_retracts_prior_opposite_edge_and_drives_review_gate_and_wa
     assert_eq!(r_flip.approvals, 1);
     assert_eq!(r_flip.outstanding_changes, 1);
     assert!(r_flip.task.has_tag("status:in_progress"));
-    let remaining_app = store
-        .edge_list_kind(None, Some(&task_dst), Some(EDGE_KIND_APPROVES))
-        .unwrap();
+    let remaining_app =
+        store.edge_list_kind(None, Some(&task_dst), Some(EDGE_KIND_APPROVES)).unwrap();
     assert_eq!(remaining_app.len(), 1);
     assert_eq!(remaining_app[0].src, "agent:rev1");
 
@@ -1051,9 +974,7 @@ fn channel_subscribe_and_unsubscribe_manage_edges_sticky_opt_out_and_wake_router
     .unwrap();
 
     // Mutual-exclusion and input validation.
-    assert!(
-        channel_subscribe(&store, &Caller::new("agent:sub"), ChannelSubReq::default()).is_err()
-    );
+    assert!(channel_subscribe(&store, &Caller::new("agent:sub"), ChannelSubReq::default()).is_err());
     assert!(channel_subscribe(
         &store,
         &Caller::new("agent:sub"),
@@ -1080,26 +1001,20 @@ fn channel_subscribe_and_unsubscribe_manage_edges_sticky_opt_out_and_wake_router
     let sub1 = channel_subscribe(
         &store,
         &Caller::new("agent:sub"),
-        ChannelSubReq {
-            channel: Some("#Impromptu".into()),
-            ..Default::default()
-        },
+        ChannelSubReq { channel: Some("#Impromptu".into()), ..Default::default() },
     )
     .unwrap();
     assert_eq!(sub1.status, SubscriptionStatus::Subscribed);
     assert_eq!(sub1.target_type, SubscriptionTargetKind::Channel);
-    assert_eq!(sub1.target_id, "impromptu");
-    assert_eq!(sub1.scope, "channel:impromptu");
+    assert_eq!(sub1.target_id, "main");
+    assert_eq!(sub1.scope, "channel:main");
     assert!(sub1.changed);
     assert!(!sub1.opt_out);
 
     let sub_dup = channel_subscribe(
         &store,
         &Caller::new("agent:sub"),
-        ChannelSubReq {
-            channel: Some("channel:impromptu".into()),
-            ..Default::default()
-        },
+        ChannelSubReq { channel: Some("channel:impromptu".into()), ..Default::default() },
     )
     .unwrap();
     assert!(!sub_dup.changed);
@@ -1134,40 +1049,27 @@ fn channel_subscribe_and_unsubscribe_manage_edges_sticky_opt_out_and_wake_router
     let unsub = channel_unsubscribe(
         &store,
         &Caller::new("agent:sub"),
-        ChannelSubReq {
-            channel: Some("impromptu".into()),
-            ..Default::default()
-        },
+        ChannelSubReq { channel: Some("impromptu".into()), ..Default::default() },
     )
     .unwrap();
     assert_eq!(unsub.status, SubscriptionStatus::Unsubscribed);
     assert!(unsub.changed);
     assert!(unsub.opt_out);
     assert!(store
-        .edge_list_kind(
-            Some("agent:sub"),
-            Some("node:channel:impromptu"),
-            Some(EDGE_KIND_SUBSCRIBES)
-        )
+        .edge_list_kind(Some("agent:sub"), Some("node:channel:main"), Some(EDGE_KIND_SUBSCRIBES))
         .unwrap()
         .is_empty());
     let actor_node = store.node_get("agent:sub").unwrap().unwrap();
-    assert_eq!(
-        actor_node.body.pointer("/meta/opt_out"),
-        Some(&json!(["channel:impromptu"]))
-    );
+    assert_eq!(actor_node.body.pointer("/meta/opt_out"), Some(&json!(["channel:main"])));
     // Unrelated meta keys (`mentions_only: false`) are preserved.
-    assert_eq!(
-        actor_node.body.pointer("/meta/mentions_only"),
-        Some(&json!(false))
-    );
+    assert_eq!(actor_node.body.pointer("/meta/mentions_only"), Some(&json!(false)));
 
     // Even if a stray `subscribes` edge is re-inserted externally, sticky `meta.opt_out` blocks wakes.
     store
         .edge_put_kind(
             &Caller::new("agent:sub"),
             "agent:sub",
-            &Handle::Node("channel:impromptu".into()),
+            &Handle::Node("channel:main".into()),
             EDGE_KIND_SUBSCRIBES,
         )
         .unwrap();
@@ -1189,19 +1091,10 @@ fn channel_subscribe_and_unsubscribe_manage_edges_sticky_opt_out_and_wake_router
     channel_subscribe(
         &store,
         &Caller::new("agent:sub"),
-        ChannelSubReq {
-            channel: Some("impromptu".into()),
-            ..Default::default()
-        },
+        ChannelSubReq { channel: Some("impromptu".into()), ..Default::default() },
     )
     .unwrap();
-    assert!(store
-        .node_get("agent:sub")
-        .unwrap()
-        .unwrap()
-        .body
-        .pointer("/meta/opt_out")
-        .is_none());
+    assert!(store.node_get("agent:sub").unwrap().unwrap().body.pointer("/meta/opt_out").is_none());
     store
         .node_put(
             &Caller::new("agent:lead"),
@@ -1240,20 +1133,12 @@ fn channel_subscribe_and_unsubscribe_manage_edges_sticky_opt_out_and_wake_router
     let tunsub = channel_unsubscribe(
         &store,
         &Caller::new("agent:sub"),
-        ChannelSubReq {
-            thread_id: Some("post-1".into()),
-            ..Default::default()
-        },
+        ChannelSubReq { thread_id: Some("post-1".into()), ..Default::default() },
     )
     .unwrap();
     assert!(tunsub.changed && tunsub.opt_out);
     assert_eq!(
-        store
-            .node_get("agent:sub")
-            .unwrap()
-            .unwrap()
-            .body
-            .pointer("/meta/opt_out"),
+        store.node_get("agent:sub").unwrap().unwrap().body.pointer("/meta/opt_out"),
         Some(&json!(["post-1"]))
     );
 }
@@ -1286,10 +1171,7 @@ async fn multi_store_routing_and_reserved_store_principal_rejection() {
         .invoke(
             Input::new(
                 "task_create",
-                Event::new(
-                    "tool.call",
-                    json!({ "store": "sec", "title": "Secondary task" }),
-                ),
+                Event::new("tool.call", json!({ "store": "sec", "title": "Secondary task" })),
                 1,
             ),
             None,
@@ -1305,16 +1187,11 @@ async fn multi_store_routing_and_reserved_store_principal_rejection() {
     for (tool, args) in [
         ("task_create", json!({ "title": "x" })),
         ("task_update", json!({ "task_id": tid, "title": "y" })),
-        (
-            "task_review",
-            json!({ "task_id": tid, "verdict": "approve" }),
-        ),
+        ("task_review", json!({ "task_id": tid, "verdict": "approve" })),
         ("channel_subscribe", json!({ "channel": "general" })),
         ("channel_unsubscribe", json!({ "channel": "general" })),
     ] {
-        let err = call_inproc_tool(&secondary, "store", tool, args)
-            .await
-            .unwrap_err();
+        let err = call_inproc_tool(&secondary, "store", tool, args).await.unwrap_err();
         assert!(
             err.contains("PermissionDenied") && err.contains("store"),
             "{tool} must reject reserved store principal, got: {err}"
@@ -1369,30 +1246,21 @@ where
     let thread_id = created["thread_id"].as_str().unwrap().to_string();
 
     // 2. Worker w1 self-claims; worker w2 loses with PreconditionFailed.
-    let claimed = call(
-        "agent:w1",
-        "task_update",
-        json!({ "task_id": tid, "claim_if_unassigned": true }),
-    )
-    .await
-    .unwrap();
+    let claimed =
+        call("agent:w1", "task_update", json!({ "task_id": tid, "claim_if_unassigned": true }))
+            .await
+            .unwrap();
     assert_eq!(claimed["owner"], json!("agent:w1"));
-    let loser_err = call(
-        "agent:w2",
-        "task_update",
-        json!({ "task_id": tid, "claim_if_unassigned": true }),
-    )
-    .await
-    .unwrap_err();
+    let loser_err =
+        call("agent:w2", "task_update", json!({ "task_id": tid, "claim_if_unassigned": true }))
+            .await
+            .unwrap_err();
     let loser_precondition_failed = loser_err.contains("PreconditionFailed");
 
     // 3. Quiet `active_form` + `steps` updates suppress thread audit posts.
     let audits_before = query_conversation(
         store,
-        ConversationQuery {
-            thread_id: Some(thread_id.clone()),
-            ..Default::default()
-        },
+        ConversationQuery { thread_id: Some(thread_id.clone()), ..Default::default() },
     )
     .unwrap()
     .len();
@@ -1449,18 +1317,12 @@ where
         post_changes.has_tag("status:in_progress"),
         "expected status:in_progress after changes review, got tags={:?} edges={:?}",
         post_changes.tags,
-        store
-            .edge_list_kind(None, None, Some(EDGE_KIND_REQUESTS_CHANGES))
-            .unwrap()
+        store.edge_list_kind(None, None, Some(EDGE_KIND_REQUESTS_CHANGES)).unwrap()
     );
 
-    call(
-        "agent:w1",
-        "task_update",
-        json!({ "task_id": tid, "status": "in_review" }),
-    )
-    .await
-    .unwrap();
+    call("agent:w1", "task_update", json!({ "task_id": tid, "status": "in_review" }))
+        .await
+        .unwrap();
     let rev_approve = call(
         "agent:rev1",
         "task_review",
@@ -1471,20 +1333,8 @@ where
     assert_eq!(rev_approve["retracted_verdict"], json!("changes"));
 
     // 6. Channel subscribe -> unsubscribe (sticky opt_out) -> re-subscribe (clears opt_out).
-    call(
-        "agent:w1",
-        "channel_subscribe",
-        json!({ "channel": "general" }),
-    )
-    .await
-    .unwrap();
-    call(
-        "agent:w1",
-        "channel_unsubscribe",
-        json!({ "channel": "general" }),
-    )
-    .await
-    .unwrap();
+    call("agent:w1", "channel_subscribe", json!({ "channel": "general" })).await.unwrap();
+    call("agent:w1", "channel_unsubscribe", json!({ "channel": "general" })).await.unwrap();
     let unsub_opt_out: Vec<String> = store
         .node_get("agent:w1")
         .unwrap()
@@ -1496,28 +1346,13 @@ where
         .iter()
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
-    call(
-        "agent:w1",
-        "channel_subscribe",
-        json!({ "channel": "#general" }),
-    )
-    .await
-    .unwrap();
+    call("agent:w1", "channel_subscribe", json!({ "channel": "#general" })).await.unwrap();
     let resub_has_edge = !store
-        .edge_list_kind(
-            Some("agent:w1"),
-            Some("node:channel:general"),
-            Some(EDGE_KIND_SUBSCRIBES),
-        )
+        .edge_list_kind(Some("agent:w1"), Some("node:channel:main"), Some(EDGE_KIND_SUBSCRIBES))
         .unwrap()
         .is_empty();
-    let resub_opt_out_cleared = store
-        .node_get("agent:w1")
-        .unwrap()
-        .unwrap()
-        .body
-        .pointer("/meta/opt_out")
-        .is_none();
+    let resub_opt_out_cleared =
+        store.node_get("agent:w1").unwrap().unwrap().body.pointer("/meta/opt_out").is_none();
 
     let final_task = store.node_get(&tid).unwrap().unwrap();
     assert!(final_task.has_tag(TAG_TASK));
@@ -1614,10 +1449,8 @@ async fn in_process_and_oop_impromptu_swarm_workflow_tools_match_one_to_one() {
     // `WakeRouter` execute out-of-process in real `impromptu-swarm` processes.
     let manifest_dir = tmp.path().join("swarm_plugin");
     std::fs::create_dir_all(&manifest_dir).unwrap();
-    let patched_manifest = raw_plugin_toml().replace(
-        "cmd = [\"impromptu-swarm\"]",
-        &format!("cmd = [{:?}]", bin.to_string_lossy()),
-    );
+    let patched_manifest = raw_plugin_toml()
+        .replace("cmd = [\"impromptu-swarm\"]", &format!("cmd = [{:?}]", bin.to_string_lossy()));
     assert!(patched_manifest.contains(&*bin.to_string_lossy()));
     let manifest_file = manifest_dir.join("plugin.toml");
     std::fs::write(&manifest_file, patched_manifest).unwrap();
@@ -1636,10 +1469,8 @@ async fn in_process_and_oop_impromptu_swarm_workflow_tools_match_one_to_one() {
     let backing = Store::from_backend(Arc::clone(&mem));
     configure_swarm_store(&backing);
     let hooks = backing.hooks().unwrap().clone();
-    let loaded = hooks
-        .load_oop_store_plugins(Some(&cfg_path), &[], HostContext::default())
-        .await
-        .unwrap();
+    let loaded =
+        hooks.load_oop_store_plugins(Some(&cfg_path), &[], HostContext::default()).await.unwrap();
     assert_eq!(loaded, 1);
 
     struct SharedHookedMem {
@@ -1747,27 +1578,17 @@ async fn in_process_and_oop_impromptu_swarm_workflow_tools_match_one_to_one() {
     .await;
     srv.abort();
 
-    assert_eq!(
-        inproc_snap, oop_snap,
-        "in-process vs OOP impromptu-swarm diverged"
-    );
+    assert_eq!(inproc_snap, oop_snap, "in-process vs OOP impromptu-swarm diverged");
     assert!(inproc_snap.loser_precondition_failed);
-    assert!(inproc_snap
-        .task_tags
-        .contains(&"status:approved".to_string()));
-    assert!(inproc_snap
-        .task_tags
-        .contains(&"wl:model:model-beta-high".to_string()));
+    assert!(inproc_snap.task_tags.contains(&"status:approved".to_string()));
+    assert!(inproc_snap.task_tags.contains(&"wl:model:model-beta-high".to_string()));
     assert!(!inproc_snap
         .task_tags
         .iter()
         .any(|t| t == "wl:forged" || t == "wl:injected" || t == "wl:model:spoof"));
     assert_eq!(inproc_snap.approves, vec!["agent:rev1".to_string()]);
     assert!(inproc_snap.requests_changes.is_empty());
-    assert_eq!(
-        inproc_snap.unsub_opt_out,
-        vec!["channel:general".to_string()]
-    );
+    assert_eq!(inproc_snap.unsub_opt_out, vec!["channel:main".to_string()]);
     assert!(inproc_snap.resub_has_edge && inproc_snap.resub_opt_out_cleared);
     assert_eq!(inproc_snap.audit_count_after_quiet, 2); // create + claim, zero from quiet update
     assert_eq!(inproc_snap.audit_count_final, 6); // + in_review + changes + in_review + approve
@@ -1838,26 +1659,18 @@ fn parked_tag_and_reason_survive_status_changes_across_human_store_and_agent_cal
     .unwrap();
     assert!(!unparked.task.has_tag("parked"));
     assert!(unparked.task.body.get("parked_reason").is_none());
-    let audit = store
-        .node_get(unparked.audit_post_id.as_deref().unwrap())
-        .unwrap()
-        .unwrap();
+    let audit = store.node_get(unparked.audit_post_id.as_deref().unwrap()).unwrap().unwrap();
     assert!(audit.body["body"].as_str().unwrap().contains("unparked"));
 
     // 2. Store-parked task (as set by `TaskDispatcher`): agent status transition succeeds.
     let t_store = task_create(
         &store,
         &Caller::new("agent:lead"),
-        TaskCreateReq {
-            title: "store-parked".into(),
-            ..Default::default()
-        },
+        TaskCreateReq { title: "store-parked".into(), ..Default::default() },
     )
     .unwrap()
     .task;
-    store
-        .node_add_tags(&Caller::store(), &t_store.id, vec!["parked".into()], None)
-        .unwrap();
+    store.node_add_tags(&Caller::store(), &t_store.id, vec!["parked".into()], None).unwrap();
     let store_moved = task_update(
         &store,
         &Caller::new("agent:lead"),
@@ -1904,14 +1717,9 @@ fn parked_tag_and_reason_survive_status_changes_across_human_store_and_agent_cal
     .unwrap();
     assert!(agent_moved.task.has_tag("parked"));
     assert_eq!(agent_moved.task.body["parked_reason"], json!("cap wait"));
-    let agent_audit = store
-        .node_get(agent_moved.audit_post_id.as_deref().unwrap())
-        .unwrap()
-        .unwrap();
-    assert!(!agent_audit.body["body"]
-        .as_str()
-        .unwrap()
-        .contains("unparked"));
+    let agent_audit =
+        store.node_get(agent_moved.audit_post_id.as_deref().unwrap()).unwrap().unwrap();
+    assert!(!agent_audit.body["body"].as_str().unwrap().contains("unparked"));
     let agent_cleared = task_update(
         &store,
         &Caller::new("agent:lead"),
@@ -2025,9 +1833,7 @@ fn task_create_auto_id_gallops_past_1130_tasks_and_stalled_steal_ignores_500_cap
                 body: json!({ "title": "fresh", "status": "in_progress", "owner": "agent:other" }),
             })
             .collect();
-        store
-            .commit_as(&Caller::new("agent:other"), &[], &ops)
-            .unwrap();
+        store.commit_as(&Caller::new("agent:other"), &[], &ops).unwrap();
     }
     let stolen = task_update(
         &store,
@@ -2061,12 +1867,7 @@ fn reverse_assigned_to_and_review_by_edges_retract_for_self_and_fail_closed_for_
 
     // `agent:w1` self-asserts reverse `agent:w1 --assigned_to--> node:task-1`.
     store
-        .edge_put_kind(
-            &Caller::new("agent:w1"),
-            "agent:w1",
-            &task_h,
-            EDGE_KIND_ASSIGNED_TO,
-        )
+        .edge_put_kind(&Caller::new("agent:w1"), "agent:w1", &task_h, EDGE_KIND_ASSIGNED_TO)
         .unwrap();
 
     // Third parties (including human & stalled steal) cannot retract `w1`'s actor-subject edge and
@@ -2141,12 +1942,7 @@ fn reverse_assigned_to_and_review_by_edges_retract_for_self_and_fail_closed_for_
     // Reverse `agent:rev1 --review_by--> node:task-1`: keeping `rev1` + adding `rev2` succeeds;
     // dropping `rev1` fails closed for `agent:lead`, succeeds for `agent:rev1`.
     store
-        .edge_put_kind(
-            &Caller::new("agent:rev1"),
-            "agent:rev1",
-            &task_h,
-            EDGE_KIND_REVIEW_BY,
-        )
+        .edge_put_kind(&Caller::new("agent:rev1"), "agent:rev1", &task_h, EDGE_KIND_REVIEW_BY)
         .unwrap();
     let added = task_update(
         &store,
@@ -2158,10 +1954,7 @@ fn reverse_assigned_to_and_review_by_edges_retract_for_self_and_fail_closed_for_
         },
     )
     .unwrap();
-    assert_eq!(
-        added.reviewers,
-        vec!["agent:rev1".to_string(), "agent:rev2".to_string()]
-    );
+    assert_eq!(added.reviewers, vec!["agent:rev1".to_string(), "agent:rev2".to_string()]);
     assert!(matches!(
         task_update(
             &store,
@@ -2360,11 +2153,7 @@ fn stale_working_on_edges_pruned_after_third_party_close_preserving_in_review_an
     .is_err());
     assert_eq!(
         store
-            .edge_list_kind(
-                Some("agent:w1"),
-                Some("node:doc-1"),
-                Some(EDGE_KIND_WORKING_ON)
-            )
+            .edge_list_kind(Some("agent:w1"), Some("node:doc-1"), Some(EDGE_KIND_WORKING_ON))
             .unwrap()
             .len(),
         1
@@ -2383,32 +2172,23 @@ fn stale_working_on_edges_pruned_after_third_party_close_preserving_in_review_an
         },
     )
     .unwrap();
-    store
-        .node_delete(&Caller::new("agent:w1"), "doc-1", None)
-        .unwrap();
+    store.node_delete(&Caller::new("agent:w1"), "doc-1", None).unwrap();
     task_update(
         &store,
         &Caller::new("agent:w1"),
-        TaskUpdateReq {
-            task_id: t3.id,
-            status: Some(TaskStatus::Blocked),
-            ..Default::default()
-        },
+        TaskUpdateReq { task_id: t3.id, status: Some(TaskStatus::Blocked), ..Default::default() },
     )
     .unwrap();
     assert!(store
         .edge_list_kind(Some("agent:w1"), None, Some(EDGE_KIND_WORKING_ON))
         .unwrap()
         .is_empty());
-    assert_eq!(
-        actor_get(&store, "agent:w1").unwrap().unwrap().working_on,
-        None
-    );
+    assert_eq!(actor_get(&store, "agent:w1").unwrap().unwrap().working_on, None);
 }
 
 #[test]
-fn task_review_approve_atomically_flips_in_review_to_approved_without_review_gate_and_is_idempotent()
-{
+fn task_review_approve_atomically_flips_in_review_to_approved_without_review_gate_and_is_idempotent(
+) {
     // Plain Store with NO ReviewGate hook attached: task_review itself must atomically flip
     // in_review -> approved once quorum is reached with zero outstanding requests_changes.
     let store = in_memory_store();
@@ -2561,12 +2341,248 @@ fn task_update_sets_validates_and_clears_pending_cl_and_resolution() {
     let cleared_res = task_update(
         &store,
         &Caller::new("agent:w1"),
-        TaskUpdateReq {
-            task_id: tid,
-            resolution: Some(String::new()),
+        TaskUpdateReq { task_id: tid, resolution: Some(String::new()), ..Default::default() },
+    )
+    .unwrap();
+    assert!(cleared_res.task.body.get("resolution").is_none());
+}
+
+#[test]
+fn consolidate_main_channel_is_idempotent_preserves_threads_and_emits_zero_spurious_wakes() {
+    use impromptu_store::CommitOp;
+    let (store, _) = clocked_swarm_store(1_000_000);
+    let human = Caller::new("human:owner");
+    actor_upsert(
+        &store,
+        &human,
+        ActorUpsertReq {
+            id: Some("agent:w1".into()),
+            tags: vec!["role:worker".into()],
             ..Default::default()
         },
     )
     .unwrap();
-    assert!(cleared_res.task.body.get("resolution").is_none());
+    actor_upsert(
+        &store,
+        &human,
+        ActorUpsertReq {
+            id: Some("agent:lead".into()),
+            tags: vec!["role:lead".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Seed legacy multi-channel state: explicit channel nodes, legacy `post` nodes across
+    // `general`/`ui-polish`, `channel:impromptu` message with `@w1` mention, threaded reply,
+    // `subscribes` + `leads` edges, and legacy `#general` / `#impromptu` opt-outs.
+    store
+        .commit_as(
+            &human,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("channel:ops".into()),
+                    tags: vec!["channel".into()],
+                    owner: "human:owner".into(),
+                    body: json!({"name": "ops"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("legacy-post-1".into()),
+                    tags: vec!["post".into(), "ui-polish".into()],
+                    owner: "human:owner".into(),
+                    body: json!({"text": "UI note", "channel": "ui-polish", "created_ms": 1111}),
+                },
+                CommitOp::PutNode {
+                    id: Some("legacy-reply-1".into()),
+                    tags: vec!["post".into()],
+                    owner: "human:owner".into(),
+                    body: json!({"text": "Reply @w1", "parent_id": "legacy-post-1"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("legacy-msg-1".into()),
+                    tags: vec!["message".into(), "channel:impromptu".into()],
+                    owner: "human:owner".into(),
+                    body: json!({"text": "Ping @w1", "channel": "impromptu"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("legacy-post-bare-channel".into()),
+                    tags: vec!["post".into()],
+                    owner: "human:owner".into(),
+                    body: json!({"text": "Body channel post", "channel": "post"}),
+                },
+                CommitOp::PutNode {
+                    id: Some("legacy-task-1".into()),
+                    tags: vec!["task".into(), "status:todo".into(), "channel:ops".into()],
+                    owner: "human:owner".into(),
+                    body: json!({"title": "Ops task", "channel": "ops"}),
+                },
+            ],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &Caller::new("agent:w1"),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("legacy-agent-msg-1".into()),
+                tags: vec!["message".into(), "channel:impromptu".into()],
+                owner: "agent:w1".into(),
+                body: json!({"text": "Agent update @lead", "channel": "impromptu"}),
+            }],
+        )
+        .unwrap();
+    let orig_reply_ts = store.node_get("legacy-reply-1").unwrap().unwrap().updated_at;
+    let orig_msg_ts = store.node_get("legacy-msg-1").unwrap().unwrap().updated_at;
+
+    // Give agent:w1 a legacy `channel:general` opt_out + thread opt_out AND a `leads` edge to `channel:ops`.
+    actor_upsert(
+        &store,
+        &human,
+        ActorUpsertReq {
+            id: Some("agent:w1".into()),
+            tags: vec!["role:worker".into()],
+            meta: Some(json!({
+                "opt_out": ["channel:general", "node:legacy-post-99"],
+                "unsubscribed": ["#ops", "legacy-post-88"]
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    store
+        .commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::PutEdge {
+                actor: "store".into(),
+                src: "agent:w1".into(),
+                dst: Handle::Node("channel:ops".into()),
+                kind: Some("leads".into()),
+            }],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &Caller::new("agent:w1"),
+            &[],
+            &[CommitOp::PutEdge {
+                actor: "agent:w1".into(),
+                src: "agent:w1".into(),
+                dst: Handle::Node("channel:ops".into()),
+                kind: Some(EDGE_KIND_SUBSCRIBES.into()),
+            }],
+        )
+        .unwrap();
+
+    let seq_before = store.head_seq().unwrap();
+    let r1 = impromptu_swarm::consolidate_main_channel(&store).unwrap();
+    assert_eq!(r1.deleted_channel_nodes, 1);
+    assert_eq!(r1.migrated_messages, 5);
+    assert_eq!(r1.migrated_tasks_goals, 2);
+    assert_eq!(r1.migrated_actors, 1);
+    assert_eq!(r1.migrated_subscriptions, 1);
+
+    // Migration must NOT trigger WakeRouter deliveries for historical @mentions or human posts.
+    let wakes: Vec<_> = store
+        .events_since(seq_before, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EVENT_WAKE_DELIVER)
+        .collect();
+    assert!(wakes.is_empty(), "unexpected migration wakes: {wakes:?}");
+
+    assert!(store.node_get("channel:ops").unwrap().is_none_or(|n| n.deleted));
+    let p1 = store.node_get("legacy-post-1").unwrap().unwrap();
+    assert!(p1.has_tag("post") && p1.has_tag("channel:main") && !p1.has_tag("ui-polish"));
+    assert_eq!(p1.body["channel"], json!("main"));
+    assert_eq!(p1.body["created_at"], json!(1111));
+    let bare_ch = store.node_get("legacy-post-bare-channel").unwrap().unwrap();
+    assert!(bare_ch.has_tag("post") && bare_ch.has_tag("channel:main"));
+    assert_eq!(bare_ch.body["channel"], json!("main"));
+    let agent_msg = store.node_get("legacy-agent-msg-1").unwrap().unwrap();
+    assert_eq!(agent_msg.owner, "agent:w1");
+    assert!(agent_msg.has_tag("channel:main") && !agent_msg.has_tag("channel:impromptu"));
+    let r1_node = store.node_get("legacy-reply-1").unwrap().unwrap();
+    assert_eq!(r1_node.body["parent_id"], json!("legacy-post-1"));
+    assert_eq!(r1_node.body["created_at"], json!(orig_reply_ts));
+    assert!(r1_node.has_tag("post") && r1_node.has_tag("channel:main"));
+    let r1_conv = impromptu_swarm::ConversationMessage::from_node(&r1_node).unwrap();
+    assert_eq!(r1_conv.thread_id.as_deref(), Some("legacy-post-1"));
+    assert_eq!(r1_conv.created_at, orig_reply_ts);
+    let m1 = store.node_get("legacy-msg-1").unwrap().unwrap();
+    assert!(m1.has_tag("channel:main") && !m1.has_tag("channel:impromptu"));
+    assert_eq!(m1.body["created_at"], json!(orig_msg_ts));
+    let t1 = store.node_get("legacy-task-1").unwrap().unwrap();
+    assert!(t1.has_tag("channel:main") && !t1.has_tag("channel:ops"));
+    let w1_actor = store.node_get("agent:w1").unwrap().unwrap();
+    assert_eq!(w1_actor.body["meta"]["opt_out"], json!(["node:legacy-post-99"]));
+    assert_eq!(w1_actor.body["meta"]["unsubscribed"], json!(["legacy-post-88"]));
+    assert!(!store
+        .edge_list_kind(Some("agent:w1"), Some("node:channel:main"), Some(EDGE_KIND_SUBSCRIBES))
+        .unwrap()
+        .is_empty());
+    assert!(!store
+        .edge_list_kind(Some("agent:w1"), Some("node:channel:main"), Some("leads"))
+        .unwrap()
+        .is_empty());
+
+    // Idempotent on repeat.
+    let r2 = impromptu_swarm::consolidate_main_channel(&store).unwrap();
+    assert_eq!(r2, impromptu_swarm::ConsolidateMainChannelReport::default());
+
+    // New `reply_in_store` messages (including with legacy `channel` param) already carry
+    // `channel:main` + `created_at` so subsequent `consolidate_main_channel` rewrites 0 nodes.
+    let reply_out = impromptu_swarm::reply_in_store(
+        &store,
+        &Caller::new("agent:w1"),
+        impromptu_swarm::ReplyReq {
+            body: "clean reply".into(),
+            thread_id: Some("legacy-post-1".into()),
+            channel: Some("general".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(reply_out.message.has_tag("channel:main"));
+    let r3 = impromptu_swarm::consolidate_main_channel(&store).unwrap();
+    assert_eq!(r3, impromptu_swarm::ConsolidateMainChannelReport::default());
+
+    // `query_conversation` accepts optional legacy `channel` and is not starved by `any_tags`
+    // shared across 500 non-message nodes.
+    let noise_ops: Vec<CommitOp> = (0..500)
+        .map(|i| CommitOp::PutNode {
+            id: Some(format!("noise-tag-{i}")),
+            tags: vec!["task".into(), "urgent".into()],
+            owner: "human:owner".into(),
+            body: json!({"title": format!("n{i}")}),
+        })
+        .collect();
+    store.commit_as(&human, &[], &noise_ops).unwrap();
+    store
+        .commit_as(
+            &Caller::new("agent:w1"),
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("urgent-msg".into()),
+                tags: vec!["message".into(), "channel:main".into(), "urgent".into()],
+                owner: "agent:w1".into(),
+                body: json!({"body": "urgent msg"}),
+            }],
+        )
+        .unwrap();
+    let found = impromptu_swarm::query_conversation(
+        &store,
+        impromptu_swarm::ConversationQuery {
+            channel: Some("general".into()),
+            tags: impromptu_store::TagPredicate {
+                any: vec!["urgent".into()],
+                ..Default::default()
+            },
+            limit: Some(10),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(found.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["urgent-msg"]);
 }

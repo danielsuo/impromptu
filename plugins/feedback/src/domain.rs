@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 pub const FEEDBACK_NODE_KIND: &str = "feedback";
-pub const MAX_TITLE_CHARS: usize = 512;
+pub const MAX_TITLE_CHARS: usize = 16_384;
 pub const MAX_BODY_CHARS: usize = 16_384;
 pub const MAX_TRIAGE_NOTE_CHARS: usize = 4_096;
 pub const MAX_FEEDBACK_IMAGES: usize = 4;

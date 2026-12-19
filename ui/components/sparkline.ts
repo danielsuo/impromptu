@@ -1,171 +1,126 @@
-const SPARK_SVG_NS = 'http://www.w3.org/2000/svg';
+// <imp-sparkline> — inline axis-free micro-chart (ui/SPEC.md §7.1, §7.3 #51).
+import { formatNumber } from '../core/format';
 
-export interface SparklineConfig {
-  values: readonly (number | null | undefined)[];
-  width?: number;
-  height?: number;
-  tone?: 'accent' | 'ok' | 'warn' | 'bad';
-  label?: string;
-  unit?: string;
-  explain?: string;
-  fill?: boolean;
-  showMinMax?: boolean;
-  className?: string;
-}
+export type SparklineValues = readonly (number | null)[] | Float32Array | Float64Array;
+export type SparklineKind = 'line' | 'area' | 'bar';
+export type SparklineBaseline = 'auto' | 'zero';
+export type SparklineTone = 'neutral' | 'accent' | 'ok' | 'warn' | 'danger' | 'info';
 
-/** Pure SVG sparkline custom element (`<imp-sparkline>`) using CSS tokens and honest null handling. */
+const NS = 'http://www.w3.org/2000/svg', W = 96, H = 24, P = 2;
+const TONES = new Set<string>(['neutral', 'accent', 'ok', 'warn', 'danger', 'info']);
+const svgEl = <K extends keyof SVGElementTagNameMap>(t: K, part?: string): SVGElementTagNameMap[K] => {
+  const n = document.createElementNS(NS, t); if (part) n.dataset['part'] = part; return n;
+};
+
 export class ImpSparkline extends HTMLElement {
-  private _built = false;
-  private _cfg: SparklineConfig = {values: []};
+  static readonly observedAttributes = ['kind', 'baseline', 'tone', 'threshold', 'label', 'values'];
+  private _vals: SparklineValues = [];
+  private _svg: SVGSVGElement | null = null;
+
+  get values(): SparklineValues { return this._vals; }
+  set values(v: SparklineValues) { this._vals = v ?? []; this._render(); }
+  get kind(): SparklineKind { const v = this.getAttribute('kind'); return v === 'area' || v === 'bar' ? v : 'line'; }
+  set kind(v: SparklineKind) { this.setAttribute('kind', v === 'area' || v === 'bar' ? v : 'line'); }
+  get baseline(): SparklineBaseline { return this.getAttribute('baseline') === 'zero' ? 'zero' : 'auto'; }
+  set baseline(v: SparklineBaseline) { this.setAttribute('baseline', v === 'zero' ? 'zero' : 'auto'); }
+  get tone(): SparklineTone { const v = this.getAttribute('tone'); return v && TONES.has(v) ? (v as SparklineTone) : 'accent'; }
+  set tone(v: SparklineTone) { this.setAttribute('tone', TONES.has(v) ? v : 'accent'); }
+  get threshold(): number | undefined {
+    const r = this.getAttribute('threshold'), n = r === null || r === '' ? NaN : Number(r);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  set threshold(v: number | undefined) {
+    if (v !== undefined && Number.isFinite(v)) this.setAttribute('threshold', String(v)); else this.removeAttribute('threshold');
+  }
+  get label(): string { return this.getAttribute('label') ?? ''; }
+  set label(v: string) { if (v) this.setAttribute('label', v); else this.removeAttribute('label'); }
 
   connectedCallback(): void {
-    if (!this._built) this.render();
-  }
-
-  set config(cfg: SparklineConfig) {
-    this._cfg = cfg || {values: []};
-    this.render();
-  }
-
-  get config(): SparklineConfig {
-    return this._cfg;
-  }
-
-  set values(values: readonly (number | null | undefined)[]) {
-    this._cfg = {...this._cfg, values: values || []};
-    this.render();
-  }
-
-  render(): void {
-    this._built = true;
-    const cfg = this._cfg;
-    const width = Math.max(48, Math.round(cfg.width || 120));
-    const height = Math.max(18, Math.round(cfg.height || 28));
-    const pad = 2;
-    const tone = cfg.tone || 'accent';
-
-    this.className = ['imp-sparkline', `is-${tone}`, cfg.className || '']
-      .filter(Boolean)
-      .join(' ');
-    this.replaceChildren();
-
-    const numeric: Array<{idx: number; val: number}> = [];
-    const rawValues = cfg.values || [];
-    for (let i = 0; i < rawValues.length; i++) {
-      const v = rawValues[i];
-      if (typeof v === 'number' && Number.isFinite(v)) {
-        numeric.push({idx: i, val: v});
+    for (const k of ['values', 'kind', 'baseline', 'tone', 'threshold', 'label'] as const) {
+      if (Object.prototype.hasOwnProperty.call(this, k)) {
+        const s = this as unknown as Record<string, unknown>, v = s[k]; delete s[k]; s[k] = v;
       }
     }
+    if (!this._svg) {
+      const s = (this._svg = svgEl('svg')); s.setAttribute('viewBox', `0 0 ${W} ${H}`);
+      s.setAttribute('preserveAspectRatio', 'none'); s.setAttribute('aria-hidden', 'true'); this.appendChild(s);
+    }
+    this.setAttribute('role', 'img');
+    const attrVals = this.getAttribute('values');
+    if (attrVals && !this._vals.length) this._vals = attrVals.split(',').map((t) => (t.trim() === '' ? null : Number(t)));
+    this._render();
+  }
 
-    const svg = document.createElementNS(SPARK_SVG_NS, 'svg');
-    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
-    svg.setAttribute('width', String(width));
-    svg.setAttribute('height', String(height));
-    svg.classList.add('imp-sparkline-svg');
-    svg.setAttribute('role', 'img');
+  attributeChangedCallback(n: string, pv: string | null, nx: string | null): void {
+    if (pv === nx) return;
+    if (n === 'values' && nx !== null) this._vals = nx ? nx.split(',').map((t) => (t.trim() === '' ? null : Number(t))) : [];
+    this._render();
+  }
 
-    const unitSuffix = cfg.unit ? ` ${cfg.unit}` : '';
-    const latest = numeric.length ? numeric[numeric.length - 1].val : null;
-    const ariaLabel = cfg.label
-      ? latest != null
-        ? `${cfg.label}: ${latest}${unitSuffix}`
-        : `${cfg.label}: no data`
-      : latest != null
-        ? `Sparkline latest ${latest}${unitSuffix}`
-        : 'Sparkline: no data';
-    svg.setAttribute('aria-label', ariaLabel);
-
-    const titleEl = document.createElementNS(SPARK_SVG_NS, 'title');
-    titleEl.textContent = cfg.explain
-      ? `${ariaLabel} (${cfg.explain})`
-      : ariaLabel;
-    svg.appendChild(titleEl);
-
-    if (!numeric.length) {
-      const line = document.createElementNS(SPARK_SVG_NS, 'line');
-      line.setAttribute('x1', String(pad));
-      line.setAttribute('x2', String(width - pad));
-      line.setAttribute('y1', String(height / 2));
-      line.setAttribute('y2', String(height / 2));
-      line.classList.add('imp-sparkline-empty-line');
-      svg.appendChild(line);
-      this.appendChild(svg);
+  private _render(): void {
+    const svg = this._svg; if (!svg || !this.isConnected) return;
+    const vs = this._vals, th = this.threshold, kind = this.kind, n = vs.length;
+    let lo = Infinity, hi = -Infinity, cnt = 0, last = NaN, lastX = 0, lastY = 0;
+    for (let i = 0; i < n; i++) {
+      const v = vs[i]; if (typeof v === 'number' && Number.isFinite(v)) { cnt++; last = v; if (v < lo) lo = v; if (v > hi) hi = v; }
+    }
+    const dLo = lo, dHi = hi;
+    if (cnt && (this.baseline === 'zero' || kind === 'bar')) { if (lo > 0) lo = 0; if (hi < 0) hi = 0; }
+    if (cnt && th !== undefined) { if (th < lo) lo = th; if (th > hi) hi = th; }
+    this.toggleAttribute('data-empty', !cnt);
+    this.setAttribute('aria-label', cnt
+      ? `${this.label || 'Sparkline'}: ${formatNumber(last)} (min ${formatNumber(dLo)}, max ${formatNumber(dHi)})`
+      : `${this.label || 'Sparkline'}: no data`);
+    svg.replaceChildren();
+    if (!cnt) {
+      const ln = svgEl('line', 'empty');
+      ln.setAttribute('x1', `${P}`); ln.setAttribute('x2', `${W - P}`); ln.setAttribute('y1', `${H / 2}`); ln.setAttribute('y2', `${H / 2}`);
+      svg.appendChild(ln); return;
+    }
+    const iw = W - P * 2, ih = H - P * 2, sp = hi - lo;
+    const yOf = (v: number): number => (sp ? P + ih - ((v - lo) / sp) * ih : H / 2);
+    const zy = yOf(Math.min(hi, Math.max(lo, 0)));
+    if (th !== undefined) {
+      const rl = svgEl('line', 'threshold'), ty = yOf(th).toFixed(2);
+      rl.setAttribute('x1', `${P}`); rl.setAttribute('x2', `${W - P}`); rl.setAttribute('y1', ty); rl.setAttribute('y2', ty);
+      svg.appendChild(rl);
+    }
+    if (kind === 'bar') {
+      const step = iw / Math.max(1, n), bw = Math.max(1, step * 0.72);
+      for (let i = 0; i < n; i++) {
+        const v = vs[i]; if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+        const r = svgEl('rect', 'bar'), y = yOf(v);
+        r.setAttribute('x', (P + i * step + (step - bw) / 2).toFixed(2)); r.setAttribute('width', bw.toFixed(2));
+        r.setAttribute('y', Math.min(y, zy).toFixed(2)); r.setAttribute('height', Math.max(1, Math.abs(zy - y)).toFixed(2));
+        svg.appendChild(r);
+      }
       return;
     }
-
-    let min = numeric[0].val;
-    let max = numeric[0].val;
-    for (const pt of numeric) {
-      if (pt.val < min) min = pt.val;
-      if (pt.val > max) max = pt.val;
+    const runs: [number, number][][] = [];
+    let cur: [number, number][] = [];
+    for (let i = 0; i < n; i++) {
+      const v = vs[i];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        lastX = n < 2 ? W / 2 : P + (i / (n - 1)) * iw; lastY = yOf(v); cur.push([lastX, lastY]);
+      } else if (cur.length) { runs.push(cur); cur = []; }
     }
-    const span = max - min || 1;
-    const denomX = Math.max(1, rawValues.length - 1);
-    const innerW = width - pad * 2;
-    const innerH = height - pad * 2;
-
-    const coords = numeric.map((pt) => {
-      const x =
-        numeric.length === 1 ? width / 2 : pad + (pt.idx / denomX) * innerW;
-      const y =
-        max === min
-          ? height / 2
-          : pad + innerH - ((pt.val - min) / span) * innerH;
-      return {x: Number(x.toFixed(2)), y: Number(y.toFixed(2))};
-    });
-
-    if (cfg.fill && coords.length >= 2) {
-      const area = document.createElementNS(SPARK_SVG_NS, 'polygon');
-      const pts = [
-        `${coords[0].x},${height - pad}`,
-        ...coords.map((c) => `${c.x},${c.y}`),
-        `${coords[coords.length - 1].x},${height - pad}`,
-      ].join(' ');
-      area.setAttribute('points', pts);
-      area.classList.add('imp-sparkline-area');
-      svg.appendChild(area);
-    }
-
-    if (coords.length >= 2) {
-      const poly = document.createElementNS(SPARK_SVG_NS, 'polyline');
-      poly.setAttribute('fill', 'none');
-      poly.setAttribute('points', coords.map((c) => `${c.x},${c.y}`).join(' '));
-      poly.classList.add('imp-sparkline-line');
-      svg.appendChild(poly);
-    }
-
-    const last = coords[coords.length - 1];
-    const dot = document.createElementNS(SPARK_SVG_NS, 'circle');
-    dot.setAttribute('cx', String(last.x));
-    dot.setAttribute('cy', String(last.y));
-    dot.setAttribute('r', '2.25');
-    dot.classList.add('imp-sparkline-dot');
-    svg.appendChild(dot);
-
-    this.appendChild(svg);
-
-    if (cfg.showMinMax || cfg.explain) {
-      const meta = document.createElement('span');
-      meta.className = 'imp-sparkline-meta imp-num';
-      const parts: string[] = [];
-      if (cfg.showMinMax) {
-        parts.push(`min ${min}${unitSuffix} · max ${max}${unitSuffix}`);
+    if (cur.length) runs.push(cur);
+    for (const run of runs) if (run.length > 1) {
+      const d = run.map(([x, y], j) => `${j ? 'L' : 'M'}${x.toFixed(2)} ${y.toFixed(2)}`).join(' ');
+      if (kind === 'area') {
+        const a = svgEl('path', 'area');
+        a.setAttribute('d', `${d} L${run[run.length - 1]![0].toFixed(2)} ${zy.toFixed(2)} L${run[0]![0].toFixed(2)} ${zy.toFixed(2)} Z`);
+        svg.appendChild(a);
       }
-      if (cfg.explain) parts.push(cfg.explain);
-      meta.textContent = parts.join(' · ');
-      this.appendChild(meta);
+      const ln = svgEl('path', 'line'); ln.setAttribute('d', d); svg.appendChild(ln);
     }
+    const dot = svgEl('circle', 'dot');
+    dot.setAttribute('cx', lastX.toFixed(2)); dot.setAttribute('cy', lastY.toFixed(2)); dot.setAttribute('r', '2');
+    svg.appendChild(dot);
   }
 }
 
-/**
- * Create a pure SVG `<imp-sparkline>` element.
- * @param {!Object} cfg Sparkline configuration options.
- * @return {!ImpSparkline} Sparkline custom element.
- */
-export function createSparkline(cfg: SparklineConfig): ImpSparkline {
-  const el = document.createElement('imp-sparkline') as ImpSparkline;
-  el.config = cfg;
-  return el;
+export function defineSparkline(): void {
+  if (typeof customElements !== 'undefined' && !customElements.get('imp-sparkline')) customElements.define('imp-sparkline', ImpSparkline);
 }
+defineSparkline();

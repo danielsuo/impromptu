@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en" data-theme="default" data-contrast="normal" data-motion="full" data-density="default" data-pointer="fine" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#fbfbfa">
+  <title>Impromptu UI — Component Gallery</title>
+  <link rel="stylesheet" href="/ui/dist/theme.css">
+  <link rel="stylesheet" href="/ui/dist/boot.css">
+  <link rel="stylesheet" href="/ui/theme/themes/warm-paper.css">
+  <link rel="stylesheet" href="/ui/theme/themes/terminal.css">
+  <link rel="stylesheet" href="/ui/gallery/harness.css">
+</head>
+<body>
+  <main id="gallery-root" data-gallery-root></main>
+  <script type="module">
+    import { mountGalleryIndex } from '/ui/gallery/index.js';
+    const root = document.getElementById('gallery-root');
+    if (root) {
+      const loadManifest = async () => {
+        const res = await fetch('/custom-elements.json', { headers: { Accept: 'application/json' } });
+        if (!res.ok) throw new Error(`Failed to load /custom-elements.json: ${res.status}`);
+        return res.json();
+      };
+      const gallery = await mountGalleryIndex(root, { loadManifest });
+      Object.defineProperty(window, '__impGallery', { value: gallery, configurable: true });
+    }
+  </script>
+</body>
+</html>

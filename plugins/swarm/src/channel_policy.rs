@@ -26,7 +26,7 @@ pub const TAG_CHANNEL_KIND_PREFIX: &str = "channel-kind:";
 pub const TAG_CHANNEL_KIND_HUMAN: &str = "channel-kind:human";
 pub const TAG_CHANNEL_KIND_AGENT: &str = "channel-kind:agent";
 pub const DEFAULT_PRIMARY_LEAD: &str = "agent:lead";
-pub const DEFAULT_PRIMARY_CHANNEL: &str = "channel:general";
+pub const DEFAULT_PRIMARY_CHANNEL: &str = "channel:main";
 
 const TAG_ROLE_PREFIX: &str = "role:";
 const TAG_ROLE_LEAD: &str = "role:lead";
@@ -210,7 +210,7 @@ pub struct ChannelPolicy {
     /// [`Self::primary_channel`].
     #[serde(default = "default_primary_lead")]
     pub primary_lead: String,
-    /// Primary channel scope (e.g. `"channel:general"`) whose sole `leads` binding preserves
+    /// Primary channel scope (e.g. `"channel:main"`) whose sole `leads` binding preserves
     /// board-wide scope for [`Self::primary_lead`].
     #[serde(default = "default_primary_channel")]
     pub primary_channel: String,

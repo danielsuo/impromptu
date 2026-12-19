@@ -35,8 +35,10 @@ pub use discovery::{
     validate_and_load_plugin_path, PluginDiscoveryIssue, PluginDiscoveryReport,
 };
 pub use exec::{
-    apply_host_and_config, apply_host_config_and_groups, is_store_backend_plugin, ExecPlugins,
-    InstalledPluginSpecs, OopPluginHandle, PluginReloadHandle,
+    apply_host_and_config, apply_host_config_and_groups,
+    apply_host_config_and_groups_with_overlay, is_store_backend_plugin,
+    merge_dynamic_config_schema, ExecPlugins, InstalledPluginSpecs, OopPluginHandle,
+    PluginReloadHandle,
 };
 pub use host::{
     compute_spawn_hash, compute_spec_hash, DesiredPluginEntry, DesiredPluginSource, EmitSink,

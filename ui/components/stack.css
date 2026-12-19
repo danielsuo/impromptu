@@ -1,0 +1,27 @@
+/* <imp-stack> — 0-reparent 1D logical flex layout primitive (ui/SPEC.md §7.3 #74) */
+@layer components {
+  @scope (imp-stack) {
+    :scope {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      justify-content: flex-start;
+      flex-wrap: nowrap;
+      gap: var(--_gap, var(--imp-space-2));
+      min-inline-size: 0;
+      min-block-size: 0;
+    }
+    :scope[direction='row'] { flex-direction: row; }
+    :scope[wrap]:not([wrap='false']) { flex-wrap: wrap; }
+    :scope[align='start'] { align-items: flex-start; }
+    :scope[align='center'] { align-items: center; }
+    :scope[align='end'] { align-items: flex-end; }
+    :scope[align='baseline'] { align-items: baseline; }
+    :scope[justify='center'] { justify-content: center; }
+    :scope[justify='end'] { justify-content: flex-end; }
+    :scope[justify='between'] { justify-content: space-between; }
+    :scope[justify='around'] { justify-content: space-around; }
+    :scope[justify='evenly'] { justify-content: space-evenly; }
+    :scope[hidden] { display: none; }
+  }
+}

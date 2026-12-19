@@ -5,6 +5,11 @@ use crate::advisor::{
     ADVISOR_TOOL_NAME,
 };
 use crate::catalog::{apply_discovery_payload, record_completion_err, record_completion_ok};
+use crate::gemini::{
+    complete_gemini_rpc, discover_gemini_rpc, gemini_discover_tool_decl, gemini_model_decl,
+    handle_gemini_refresh_event, GeminiDiscoverArgs, GeminiRuntime, CAPABILITY_EVENTS_EMIT,
+    GEMINI_NAME, TOOL_GEMINI_DISCOVER,
+};
 use crate::virtual_model::{
     fork_branch_virtual_state, load_branch_virtual_state, plan_model_fork,
     resolve_branch_lineage_from_state, save_branch_virtual_state, BranchScope, BranchVirtualState,
@@ -18,13 +23,14 @@ use impromptu_host::plugin::{
 };
 use impromptu_host::process::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
 use impromptu_host::rpc::{RpcError, RpcErrorCode};
-use impromptu_host::{InputTurnExt, Message, ModelReply, StreamChunk};
-use impromptu_store::{open_store_path, Store};
+use impromptu_host::{FuncToolExt, InputTurnExt, Message, ModelReply, OutputTurnExt, StreamChunk};
+use impromptu_store::{open_store_target, Store};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -149,8 +155,53 @@ struct OopVirtualInFlight {
     reason: RouteReason,
 }
 
+/// Validated `[plugins.models]` capability-group config overlay.
+///
+/// Uses `exec_cmd` rather than `cmd` so it never collides with the host-reserved
+/// `PLUGIN_POLICY_KEYS` (`cmd = ["..."]` OOP binary override in `host/src/plugin/manifest`).
+/// Permits additional keys (matching `additionalProperties = true` in `plugin.toml`) because
+/// `resolve_named_plugin_group` layers open root `[models]` / `[models.<provider>]` tables first.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct ModelsGroupConfig {
+    default: Option<String>,
+    exec_cmd: Option<String>,
+    timeout_secs: Option<u64>,
+    quota_dial: Option<String>,
+}
+
+impl ModelsGroupConfig {
+    fn from_group_value(raw: &Value) -> Result<Self, String> {
+        if raw.is_null() {
+            return Ok(Self::default());
+        }
+        if !raw.is_object() {
+            return Err("invalid [plugins.models] config: expected object or null".into());
+        }
+        let parsed: Self = serde_json::from_value(raw.clone()).map_err(|e| {
+            format!("invalid [plugins.models] config: {}", redact_secrets(&e.to_string()))
+        })?;
+        if parsed.default.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err("invalid [plugins.models] config: default must not be empty".into());
+        }
+        if parsed.exec_cmd.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err("invalid [plugins.models] config: exec_cmd must not be empty".into());
+        }
+        if parsed.timeout_secs.is_some_and(|t| t == 0 || t > 3600) {
+            return Err(
+                "invalid [plugins.models] config: timeout_secs must be in 1..=3600".into(),
+            );
+        }
+        if parsed.quota_dial.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err("invalid [plugins.models] config: quota_dial must not be empty".into());
+        }
+        Ok(parsed)
+    }
+}
+
 struct LoadedModelsCfg {
     runtime: Arc<ActiveModelRuntime>,
+    gemini: Option<GeminiRuntime>,
     virtual_models: BTreeMap<String, DeclarativeVirtualModel>,
     advisor: Option<AdvisorConfig>,
     validate_err: Option<String>,
@@ -158,10 +209,15 @@ struct LoadedModelsCfg {
 
 struct ModelsRuntimeState {
     runtime: Option<Arc<ActiveModelRuntime>>,
+    models_group_cfg: Option<ModelsGroupConfig>,
+    gemini: GeminiRuntime,
+    gemini_seeded: bool,
     store_target: Option<String>,
+    config_path: Option<PathBuf>,
     store: Option<Store>,
     role: Option<String>,
     models_enabled: bool,
+    gemini_enabled: bool,
     quota_guard: Option<crate::policy::QuotaGuard>,
     budget: crate::policy::QuotaBudget,
     marks: BTreeMap<String, crate::policy::QuotaMark>,
@@ -177,10 +233,15 @@ impl Default for ModelsRuntimeState {
     fn default() -> Self {
         Self {
             runtime: None,
+            models_group_cfg: None,
+            gemini: GeminiRuntime::default(),
+            gemini_seeded: false,
             store_target: None,
+            config_path: None,
             store: None,
             role: None,
             models_enabled: true,
+            gemini_enabled: true,
             quota_guard: Some(crate::policy::QuotaGuard::default()),
             budget: crate::policy::QuotaBudget::default(),
             marks: BTreeMap::new(),
@@ -312,16 +373,128 @@ async fn run_advisor_cmd(
     Ok(rep)
 }
 
+fn active_oop_events(g: &ModelsRuntimeState) -> Vec<impromptu_host::plugin::CallbackDecl> {
+    use impromptu_host::plugin::{CallbackDecl, CallbackMode, StateView};
+    let m = g.models_enabled;
+    let gem = g.gemini_enabled;
+    let q = g.quota_guard.is_some();
+    let cb = |pattern: &str, mode: CallbackMode, priority: i32, state: StateView| CallbackDecl {
+        pattern: pattern.into(),
+        mode,
+        priority,
+        state,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    if m {
+        out.push(cb(EVENT_CATALOG_DELTA, CallbackMode::Blocking, 0, StateView::None));
+    }
+    if m || gem {
+        out.push(cb(EVENT_MODELS_REFRESH, CallbackMode::Blocking, 0, StateView::None));
+    }
+    if m {
+        out.push(cb("model.swap", CallbackMode::Blocking, -25, StateView::Delta));
+        out.push(cb("model.fork", CallbackMode::Blocking, -25, StateView::Delta));
+    }
+    if m || q {
+        out.push(cb("model.call", CallbackMode::Blocking, -20, StateView::Delta));
+        out.push(cb("model.error", CallbackMode::Blocking, -20, StateView::Delta));
+        out.push(cb("model.done", CallbackMode::Blocking, -20, StateView::Delta));
+    }
+    if q {
+        out.push(cb("quota.cleared", CallbackMode::Blocking, -20, StateView::Own));
+    }
+    if q || gem {
+        out.push(cb(
+            "store.event",
+            CallbackMode::Blocking,
+            -20,
+            if q { StateView::Own } else { StateView::None },
+        ));
+    }
+    if m {
+        out.push(cb("*.discovered", CallbackMode::Observe, 0, StateView::None));
+        out.push(cb("*.usage", CallbackMode::Observe, 0, StateView::None));
+    }
+    out
+}
+
+fn resolve_active_model_runtime(g: &ModelsRuntimeState) -> Arc<ActiveModelRuntime> {
+    let base = g.runtime.clone();
+    if let Some(ref mcfg) = g.models_group_cfg {
+        if let Some(cmd) = mcfg.exec_cmd.as_deref().map(str::trim) {
+            let base_timeout = match base.as_deref() {
+                Some(ActiveModelRuntime::Exec(exec)) => exec.timeout_secs,
+                _ => 120,
+            };
+            return Arc::new(ActiveModelRuntime::Exec(ExecModel {
+                cmd: cmd.to_string(),
+                timeout_secs: mcfg.timeout_secs.unwrap_or(base_timeout),
+            }));
+        }
+        match base.as_deref() {
+            Some(ActiveModelRuntime::Exec(exec)) => {
+                // Never shadow a configured `[models].cmd` `Exec` runtime with `Echo` when
+                // `[plugins.models]` sets only `default` or `timeout_secs`.
+                if let Some(timeout_secs) = mcfg.timeout_secs {
+                    return Arc::new(ActiveModelRuntime::Exec(ExecModel {
+                        cmd: exec.cmd.clone(),
+                        timeout_secs,
+                    }));
+                }
+                if let Some(rt) = base {
+                    return rt;
+                }
+            }
+            Some(ActiveModelRuntime::Error(_)) => {
+                if let Some(rt) = base {
+                    return rt;
+                }
+            }
+            Some(ActiveModelRuntime::Echo { .. }) | None => {
+                if let Some(d) = mcfg.default.as_deref().map(str::trim) {
+                    return Arc::new(ActiveModelRuntime::Echo {
+                        default_spec: Some(d.to_string()),
+                    });
+                }
+            }
+        }
+    }
+    base.unwrap_or_else(|| Arc::new(ActiveModelRuntime::Echo { default_spec: None }))
+}
+
 fn apply_models_group_configs(
     g: &mut ModelsRuntimeState,
     group_configs: &std::collections::BTreeMap<String, impromptu_host::plugin::GroupConfigEntry>,
 ) -> Result<Vec<String>, RpcError> {
     if !group_configs.is_empty() {
-        g.models_enabled =
+        // Phase 1: validate every enabled group's config BEFORE mutating `g` so any `-32602`
+        // failure leaves live runtime state untouched.
+        let next_models_enabled =
             group_configs.get(crate::policy::MODELS_NAME).map(|c| c.enabled).unwrap_or(true);
+        let next_models_cfg = if next_models_enabled {
+            let raw_models = group_configs
+                .get(crate::policy::MODELS_NAME)
+                .map(|c| &c.config)
+                .unwrap_or(&Value::Null);
+            let mcfg = ModelsGroupConfig::from_group_value(raw_models)
+                .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+            (!raw_models.is_null()).then_some(mcfg)
+        } else {
+            None
+        };
+        let next_gemini_enabled =
+            group_configs.get(GEMINI_NAME).map(|c| c.enabled).unwrap_or(true);
+        let next_gemini_cfg = if next_gemini_enabled {
+            let raw_gemini =
+                group_configs.get(GEMINI_NAME).map(|c| &c.config).unwrap_or(&Value::Null);
+            Some(g.gemini.validate_group_config(raw_gemini)?)
+        } else {
+            None
+        };
         let qg_en =
             group_configs.get(crate::policy::QUOTA_GUARD_NAME).map(|c| c.enabled).unwrap_or(true);
-        g.quota_guard = if qg_en {
+        let next_qg = if qg_en {
             let raw = group_configs
                 .get(crate::policy::QUOTA_GUARD_NAME)
                 .map(|c| &c.config)
@@ -333,10 +506,27 @@ fn apply_models_group_configs(
         } else {
             None
         };
+
+        // Phase 2: commit atomically across all three groups.
+        g.models_enabled = next_models_enabled;
+        g.models_group_cfg = next_models_cfg;
+        if !next_models_enabled {
+            g.virtual_in_flight = None;
+        }
+        g.gemini_enabled = next_gemini_enabled;
+        if let Some(gem_cfg) = next_gemini_cfg {
+            g.gemini.commit_group_config(gem_cfg);
+        }
+        g.quota_guard = next_qg;
+    } else if g.gemini_enabled {
+        g.gemini.apply_group_config(&Value::Null)?;
     }
     let mut active = Vec::new();
     if g.models_enabled {
         active.push(crate::policy::MODELS_NAME.to_string());
+    }
+    if g.gemini_enabled {
+        active.push(GEMINI_NAME.to_string());
     }
     if g.quota_guard.is_some() {
         active.push(crate::policy::QUOTA_GUARD_NAME.to_string());
@@ -349,19 +539,19 @@ fn lock_state<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 async fn resolve_store(state: &Arc<Mutex<ModelsRuntimeState>>) -> Result<Option<Store>, String> {
-    let target = {
+    let (target, cfg_path) = {
         let g = lock_state(state);
         if let Some(ref s) = g.store {
             return Ok(Some(s.clone()));
         }
-        g.store_target.clone()
+        (g.store_target.clone(), g.config_path.clone())
     };
     let Some(t) = target.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    let store = tokio::task::spawn_blocking(move || open_store_path(std::path::Path::new(&t)))
+    let store = tokio::task::spawn_blocking(move || open_store_target(&t, cfg_path.as_deref()))
         .await
-        .map_err(|e| format!("open_store_path join error: {e}"))??;
+        .map_err(|e| format!("open_store_target join error: {e}"))??;
     let mut g = lock_state(state);
     if g.store.is_none() {
         g.store = Some(store.clone());
@@ -462,11 +652,22 @@ fn build_runtime_from_hello(
     role: Option<String>,
     model_override: Option<String>,
 ) -> LoadedModelsCfg {
+    let mut gemini = None;
     let loaded = (|| -> Result<ModelsExecConfig, String> {
         if let Some(p) = cfg_path.as_deref().filter(|p| p.exists()) {
             let root_val: Value = try_load_config(p)?;
+            if let Some(root_map) = root_val.as_object() {
+                gemini = Some(GeminiRuntime::from_root(root_map, Some(p)));
+            }
             load_exec_cfg(&root_val, Some(p), role.as_deref(), model_override)
         } else {
+            if let Some(env_p) = std::env::var("IMP_CONFIG_PATH")
+                .ok()
+                .map(|s| PathBuf::from(s.trim()))
+                .filter(|p| !p.as_os_str().is_empty() && p.exists())
+            {
+                gemini = Some(GeminiRuntime::from_config_path(Some(&env_p)));
+            }
             let root_val =
                 if inline_cfg.is_object() { json!({ "models": inline_cfg }) } else { json!({}) };
             load_exec_cfg(&root_val, None, role.as_deref(), model_override)
@@ -478,6 +679,7 @@ fn build_runtime_from_hello(
         Err(err) => {
             return LoadedModelsCfg {
                 runtime: Arc::new(ActiveModelRuntime::Error(redact_secrets(&err))),
+                gemini,
                 virtual_models: BTreeMap::new(),
                 advisor: None,
                 validate_err: None,
@@ -517,15 +719,33 @@ fn build_runtime_from_hello(
             mc.default.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         Arc::new(ActiveModelRuntime::Echo { default_spec })
     };
-    LoadedModelsCfg { runtime, virtual_models, advisor: mc.advisor, validate_err }
+    LoadedModelsCfg { runtime, gemini, virtual_models, advisor: mc.advisor, validate_err }
+}
+
+fn models_model_decl() -> ModelDecl {
+    ModelDecl { name: "models".into(), schemes: vec!["echo".into()], ..Default::default() }
+}
+
+fn active_oop_models(g: &ModelsRuntimeState) -> Vec<ModelDecl> {
+    let mut out = Vec::new();
+    if g.models_enabled {
+        out.push(models_model_decl());
+    }
+    if g.gemini_enabled {
+        out.push(gemini_model_decl());
+    }
+    out
 }
 
 fn active_oop_tools(g: &ModelsRuntimeState) -> Vec<impromptu_host::plugin::ToolDecl> {
-    if g.models_enabled && g.advisor.as_ref().is_some_and(|a| a.enabled) {
-        vec![advisor_tool_decl()]
-    } else {
-        Vec::new()
+    let mut out = Vec::new();
+    if g.gemini_enabled {
+        out.push(gemini_discover_tool_decl());
     }
+    if g.models_enabled && g.advisor.as_ref().is_some_and(|a| a.enabled) {
+        out.push(advisor_tool_decl());
+    }
+    out
 }
 
 async fn resolve_oop_virtual_call(
@@ -568,15 +788,36 @@ async fn resolve_oop_virtual_call(
             }
         }
     };
-    let mut marks = crate::policy::read_shared_quota_marks(&sf, open_store, &vm.candidates)
-        .await
-        .unwrap_or_default();
+    let (mut marks, cleared) =
+        crate::policy::read_shared_quota_marks_and_cleared(&sf, open_store, &vm.candidates)
+            .await
+            .unwrap_or_default();
     for (k, v) in in_mem_marks {
         if marks.get(k).is_none_or(|prev| v.until_ms > prev.until_ms) {
             marks.insert(k.clone(), v.clone());
         }
     }
-    let is_healthy = |id: &str| !marks.get(id).is_some_and(|m| m.is_active(now_ms));
+    let store_buckets = crate::policy::read_normalized_store_buckets(
+        open_store,
+        &vm.candidates,
+        now_ms,
+        crate::policy::DEFAULT_QUOTA_COOLDOWN_MS,
+    );
+    let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+    let def_cd_i64 = i64::try_from(crate::policy::DEFAULT_QUOTA_COOLDOWN_MS).unwrap_or(i64::MAX);
+    let is_healthy = |id: &str| {
+        let clr = cleared.get(id).copied().unwrap_or(0);
+        !marks.get(id).is_some_and(|m| m.is_active(now_ms))
+            && store_buckets
+                .get(id)
+                .filter(|b| {
+                    !(clr > 0
+                        && b.updated_ms > 0
+                        && u64::try_from(b.updated_ms).ok().is_some_and(|u| u <= clr))
+                })
+                .and_then(|b| b.active_block_until_ms(now_i64, def_cd_i64))
+                .is_none()
+    };
 
     let entry = branch.entries.get(&vm.id);
     let sticky_hit = if vm.sticky.pins_reason(reason) {
@@ -604,7 +845,22 @@ async fn resolve_oop_virtual_call(
 }
 
 pub fn build_models_plugin() -> PluginBuilder {
-    let state = Arc::new(Mutex::new(ModelsRuntimeState::default()));
+    build_models_plugin_inner(None)
+}
+
+/// Constructs the consolidated `models` (`models` + `gemini` + `quota_guard`) [`PluginBuilder`]
+/// with a pre-seeded [`GeminiRuntime`] (used by hermetic duplex RPC contract tests).
+pub fn build_models_plugin_with_gemini(gemini: GeminiRuntime) -> PluginBuilder {
+    build_models_plugin_inner(Some(gemini))
+}
+
+fn build_models_plugin_inner(seeded_gemini: Option<GeminiRuntime>) -> PluginBuilder {
+    let mut init = ModelsRuntimeState::default();
+    if let Some(rt) = seeded_gemini {
+        init.gemini = rt;
+        init.gemini_seeded = true;
+    }
+    let state = Arc::new(Mutex::new(init));
     let s_hello = Arc::clone(&state);
     let s_comp = Arc::clone(&state);
     let s_ev_h = Arc::clone(&state);
@@ -612,18 +868,53 @@ pub fn build_models_plugin() -> PluginBuilder {
     let s_reload = Arc::clone(&state);
     let s_tool = Arc::clone(&state);
     let slot = PluginPeerSlot::new();
+    let slot_comp = slot.clone();
     let slot_ev = slot.clone();
+    let slot_ev_o = slot.clone();
     let slot_tool = slot.clone();
 
     PluginBuilder::new("models")
         .version("0.1.0")
         .with_slot(slot)
-        .model(ModelDecl {
-            name: "models".into(),
-            schemes: vec!["echo".into()],
-            ..Default::default()
-        })
+        .model(models_model_decl())
+        .model(gemini_model_decl())
         .dynamic_tool_resolver(move |name| {
+            if name == TOOL_GEMINI_DISCOVER {
+                let st = Arc::clone(&s_tool);
+                let slot_t = slot_tool.clone();
+                let (enabled, gem_rt, models_enabled) = {
+                    let g = lock_state(&st);
+                    (g.gemini_enabled, g.gemini.clone(), g.models_enabled)
+                };
+                if !enabled {
+                    return None;
+                }
+                return Some(Func::tool_typed_null_safe_with_door::<GeminiDiscoverArgs, _, _>(
+                    TOOL_GEMINI_DISCOVER,
+                    crate::gemini::TOOL_GEMINI_DISCOVER_DESC,
+                    impromptu_host::DoorClass::Read,
+                    move |args: GeminiDiscoverArgs, _| {
+                        let st = Arc::clone(&st);
+                        let rt = gem_rt.clone();
+                        let slot_t = slot_t.clone();
+                        async move {
+                            let store_opt = if models_enabled {
+                                resolve_store(&st).await.ok().flatten()
+                            } else {
+                                None
+                            };
+                            let res = discover_gemini_rpc(rt, args, slot_t, store_opt)
+                                .await
+                                .map_err(|e| e.message)?;
+                            let out = match res.text {
+                                Some(t) => Output::text(t),
+                                None => Output::default(),
+                            };
+                            Ok(out.with_parts(res.parts))
+                        }
+                    },
+                ));
+            }
             if name != ADVISOR_TOOL_NAME {
                 return None;
             }
@@ -698,6 +989,13 @@ pub fn build_models_plugin() -> PluginBuilder {
                 return Err(RpcError::new(RpcErrorCode::InvalidParams, err));
             }
             let mut g = lock_state(&s_hello);
+            let emit_granted = hello.granted.iter().any(|cap| cap == CAPABILITY_EVENTS_EMIT);
+            if !g.gemini_seeded {
+                if let Some(gem_rt) = loaded.gemini {
+                    g.gemini = gem_rt;
+                }
+            }
+            g.gemini.emit_granted.store(emit_granted, Ordering::Release);
             let _ = apply_models_group_configs(&mut g, &hello.group_configs)?;
             g.runtime = Some(loaded.runtime);
             g.virtual_models = loaded.virtual_models;
@@ -707,41 +1005,71 @@ pub fn build_models_plugin() -> PluginBuilder {
             g.transcript.clear();
             g.tool_names.clear();
             g.role = hello.host.role.clone();
-            if g.store_target != hello.host.store_target {
+            if g.store_target != hello.host.store_target
+                || g.config_path != hello.host.config_path
+            {
                 g.store = None;
             }
             g.store_target = hello.host.store_target.clone();
+            g.config_path = hello.host.config_path.clone();
             reply.tools = active_oop_tools(&g);
+            reply.models = active_oop_models(&g);
+            reply.events = active_oop_events(&g);
             Ok(())
         })
         .on_config_reload(move |params: impromptu_host::plugin::ConfigReloadParams| {
             let st = Arc::clone(&s_reload);
             async move {
-                let (active_groups, tools) = {
+                let (active_groups, tools, events) = {
                     let mut g = lock_state(&st);
                     let active = apply_models_group_configs(&mut g, &params.group_configs)?;
                     let tools = active_oop_tools(&g);
-                    (active, tools)
+                    let events = active_oop_events(&g);
+                    (active, tools, events)
                 };
                 Ok(impromptu_host::plugin::ConfigReloadResult {
                     ok: true,
                     active_groups,
                     tools,
-                    events: Vec::new(),
+                    events,
                 })
             }
         })
-        .on_model_complete(move |params: ModelCompleteParams, sink, _cancel| {
-            let rt = {
+        .on_model_complete(move |params: ModelCompleteParams, sink, cancel| {
+            let st_c = Arc::clone(&s_comp);
+            let slot_c = slot_comp.clone();
+            let (rt, models_enabled, gemini_enabled, gem_rt) = {
                 let mut g = lock_state(&s_comp);
                 if !params.tool_specs.is_empty() {
                     g.tool_names = crate::advisor::extract_executor_tool_names(&params.tool_specs);
                 }
-                g.runtime
-                    .clone()
-                    .unwrap_or_else(|| Arc::new(ActiveModelRuntime::Echo { default_spec: None }))
+                let rt = resolve_active_model_runtime(&g);
+                (rt, g.models_enabled, g.gemini_enabled, g.gemini.clone())
             };
             async move {
+                let is_gemini_req = crate::gemini::plugin::is_gemini_model_spec(&params.model)
+                    || (!models_enabled && gemini_enabled && params.model.trim().is_empty());
+                if is_gemini_req {
+                    if !gemini_enabled {
+                        return Err(ModelRpcError::invalid_config(
+                            "model provider group 'gemini' is disabled",
+                        )
+                        .into_rpc_error());
+                    }
+                    let store_opt = if models_enabled {
+                        resolve_store(&st_c).await.ok().flatten()
+                    } else {
+                        None
+                    };
+                    return complete_gemini_rpc(gem_rt, params, sink, cancel, slot_c, store_opt)
+                        .await;
+                }
+                if !models_enabled {
+                    return Err(ModelRpcError::invalid_config(
+                        "model provider group 'models' is disabled",
+                    )
+                    .into_rpc_error());
+                }
                 let (tx, mut rx) = mpsc::unbounded_channel::<StreamChunk>();
                 let fwd = tokio::spawn(async move {
                     while let Some(c) = rx.recv().await {
@@ -1070,13 +1398,16 @@ pub fn build_models_plugin() -> PluginBuilder {
                     // broadcast via `StoreEvent("quota.cleared")`; for `model.call` / `model.error`,
                     // honor local `quota.cleared.*` watermarks so stale marks never re-park.
                     let mark_reader = if ev.kind == "model.done" { &None } else { &slot_sf };
-                    if let Ok(shared) = crate::policy::read_shared_quota_marks(
-                        mark_reader,
-                        open_store.as_ref(),
-                        &check,
-                    )
-                    .await
+                    let mut cleared = BTreeMap::new();
+                    if let Ok((shared, shared_cleared)) =
+                        crate::policy::read_shared_quota_marks_and_cleared(
+                            mark_reader,
+                            open_store.as_ref(),
+                            &check,
+                        )
+                        .await
                     {
+                        cleared = shared_cleared;
                         if ev.kind == "model.done"
                             || slot_failed.load(std::sync::atomic::Ordering::Relaxed)
                         {
@@ -1093,13 +1424,23 @@ pub fn build_models_plugin() -> PluginBuilder {
                         }
                     }
                     let eval_now_ms = crate::policy::now_epoch_ms();
+                    let store_buckets = crate::policy::read_normalized_store_buckets(
+                        open_store.as_ref(),
+                        &check,
+                        eval_now_ms,
+                        eval_policy.default_cooldown_ms,
+                    );
                     let mut dec = eval_policy
-                        .evaluate(
+                        .evaluate_with_buckets(
                             &ev.kind,
                             &payload,
                             budget,
-                            &marks,
-                            eval_now_ms,
+                            crate::policy::QuotaEvalCtx {
+                                marks: &marks,
+                                buckets: &store_buckets,
+                                cleared: &cleared,
+                                now_ms: eval_now_ms,
+                            },
                         )
                         .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?;
                     if let Some(mut inf) = staged_inflight {
@@ -1409,7 +1750,26 @@ pub fn build_models_plugin() -> PluginBuilder {
                     }
                     return Ok(res);
                 }
-                if !lock_state(&st).models_enabled {
+                let (models_enabled, gemini_enabled, gem_rt) = {
+                    let g = lock_state(&st);
+                    (g.models_enabled, g.gemini_enabled, g.gemini.clone())
+                };
+                if gemini_enabled
+                    && matches!(ev.kind.as_str(), EVENT_MODELS_REFRESH | "store.event")
+                    && crate::gemini::plugin::is_gemini_refresh_trigger(&ev.kind, &ev.payload)
+                {
+                    let slot_g = slot_ev.clone();
+                    let store_g =
+                        if models_enabled { resolve_store(&st).await.ok().flatten() } else { None };
+                    tokio::spawn(handle_gemini_refresh_event(
+                        gem_rt,
+                        ev.kind.clone(),
+                        ev.payload.clone(),
+                        slot_g,
+                        store_g,
+                    ));
+                }
+                if !models_enabled || ev.kind == "store.event" {
                     return Ok(EventHandleResult::default());
                 }
                 apply_catalog_event(&st, &ev.kind, ev.payload)
@@ -1420,8 +1780,27 @@ pub fn build_models_plugin() -> PluginBuilder {
         })
         .on_event_observe(move |ev: EventParams| {
             let st = Arc::clone(&s_ev_o);
+            let slot_o = slot_ev_o.clone();
             async move {
-                if !lock_state(&st).models_enabled {
+                let (models_enabled, gemini_enabled, gem_rt) = {
+                    let g = lock_state(&st);
+                    (g.models_enabled, g.gemini_enabled, g.gemini.clone())
+                };
+                if gemini_enabled
+                    && matches!(ev.kind.as_str(), EVENT_MODELS_REFRESH | "store.event")
+                    && crate::gemini::plugin::is_gemini_refresh_trigger(&ev.kind, &ev.payload)
+                {
+                    let store_g =
+                        if models_enabled { resolve_store(&st).await.ok().flatten() } else { None };
+                    tokio::spawn(handle_gemini_refresh_event(
+                        gem_rt,
+                        ev.kind.clone(),
+                        ev.payload.clone(),
+                        slot_o,
+                        store_g,
+                    ));
+                }
+                if !models_enabled || ev.kind == "store.event" {
                     return Ok(());
                 }
                 if let Err(err) = apply_catalog_event(&st, &ev.kind, ev.payload).await {
@@ -1440,6 +1819,18 @@ where
     build_models_plugin().serve_io(reader, writer).await
 }
 
+pub async fn run_models_plugin_io_with_gemini<R, W>(
+    reader: R,
+    writer: W,
+    gemini: GeminiRuntime,
+) -> Result<(), String>
+where
+    R: tokio::io::AsyncRead + Unpin + Send + 'static,
+    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    build_models_plugin_with_gemini(gemini).serve_io(reader, writer).await
+}
+
 pub async fn run_models_plugin_stdio() -> Result<(), String> {
     build_models_plugin().serve_stdio().await
 }
@@ -1454,6 +1845,7 @@ mod tests {
     };
     use impromptu_host::rpc::{RpcPeer, RpcRegistry};
     use impromptu_host::Message;
+    use impromptu_store::open_store_path;
     use tokio::io::BufReader;
 
     async fn spawn_duplex_models_peer() -> (RpcPeer, tokio::task::JoinHandle<Result<(), String>>) {
@@ -1841,7 +2233,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(reloaded.active_groups, vec!["models"]);
+        assert_eq!(reloaded.active_groups, vec!["models", "gemini"]);
 
         peer.call(
             METHOD_EVENT_HANDLE,

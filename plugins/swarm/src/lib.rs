@@ -41,6 +41,35 @@ pub mod tools;
 #[cfg(feature = "store")]
 pub mod wake_router;
 
+/// Canonical manifest name of the `swarm` plugin bundle.
+pub const PLUGIN_NAME: &str = "swarm";
+
+/// Compile-time embedded v2 UI assets (`rel_path`, `bytes`) served from
+/// `/plugin-assets/swarm/<sha16>/*` when running a standalone `imp` binary without an
+/// on-disk `plugins/swarm/` tree.
+pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
+    ("plugin.toml", include_bytes!("../plugin.toml")),
+    ("ui/dist/agents.css", include_bytes!("../ui/dist/agents.css")),
+    ("ui/dist/agents.js", include_bytes!("../ui/dist/agents.js")),
+    ("ui/dist/agents_pet.css", include_bytes!("../ui/dist/agents_pet.css")),
+    ("ui/dist/agents_pet.js", include_bytes!("../ui/dist/agents_pet.js")),
+    ("ui/dist/bus.js", include_bytes!("../ui/dist/bus.js")),
+    ("ui/dist/feed.css", include_bytes!("../ui/dist/feed.css")),
+    ("ui/dist/feed.js", include_bytes!("../ui/dist/feed.js")),
+    ("ui/dist/graph.js", include_bytes!("../ui/dist/graph.js")),
+    ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
+    ("ui/dist/message_body.js", include_bytes!("../ui/dist/message_body.js")),
+    ("ui/dist/mood.js", include_bytes!("../ui/dist/mood.js")),
+    ("ui/dist/thread.css", include_bytes!("../ui/dist/thread.css")),
+    ("ui/dist/thread.js", include_bytes!("../ui/dist/thread.js")),
+    ("ui/dist/tokens.js", include_bytes!("../ui/dist/tokens.js")),
+];
+
+/// Returns compile-time embedded v2 UI assets for `plugins/swarm`.
+pub const fn embedded_ui_assets() -> &'static [(&'static str, &'static [u8])] {
+    EMBEDDED_UI_ASSETS
+}
+
 pub use host_placement::{
     validate_host_uri, HostAffinity, HostPlacement, HostPlacementConfig, HostPlacementState,
     HostSpec, PlacementDecision, PlacementError, PlacementRequest, PreferredUnavailablePolicy,
@@ -83,21 +112,22 @@ pub use actor_bridge::{
     StoreAgentSpec, StoreWireResult, StoreWiringOpts, SwarmCapacityWatchdog, WiredStore,
     ACTOR_BRIDGE_NAME, ACTOR_LIVENESS_NAME, DEFAULT_ACTOR_TTL_MS, DEFAULT_IN_REVIEW_COOLDOWN_MS,
     DEFAULT_IN_REVIEW_POLL_INTERVAL_MS, DEFAULT_IN_REVIEW_STARTUP_DELAY_MS,
-    EVENT_TRACE_ACTOR_OFFLINE, HUMAN_SCHEME, IN_REVIEW_RECONCILE_PREFIX,
+    EVENT_AGENT_RETIRED, EVENT_TRACE_ACTOR_OFFLINE, HUMAN_SCHEME, IN_REVIEW_RECONCILE_PREFIX,
     IN_REVIEW_RECONCILE_SOURCE, REPLY_BOUNDARY_PROMPT, TAG_STATUS_STARTING,
 };
-#[cfg(feature = "store")]
-pub use store_util::status_of;
 #[cfg(feature = "store")]
 pub use actors::{
     actor_active_node_ids, actor_cursor_get, actor_cursor_set, actor_delete, actor_get,
     actor_handles_for, actor_list, actor_merge_meta, actor_patch_meta, actor_patch_spec,
     actor_to_ui_json, actor_upsert, actor_upsert_host_spawn, agent_list, canonical_actor_id,
-    eval_actor_liveness, human_list, mark_actor_offline, mark_actor_offline_as,
-    next_worker_principal, set_working_on, strip_actor_prefix, strip_agent_prefix,
-    strip_human_prefix, touch_actor_heartbeat,
-    touch_actor_heartbeat_online_if, Actor, ActorBody, ActorUpsertReq, META_MANUALLY_STOPPED,
-    TAG_ACTOR, TAG_AGENT, TAG_HUMAN, TAG_OFFLINE, TAG_STANDING, TAG_USER_CREATED,
+    classify_actor_lifecycle, eval_actor_liveness, human_list, is_ephemeral_actor,
+    is_protected_standing_actor, is_retired_actor, is_roster_visible_actor,
+    is_task_dispatch_worker_id, mark_actor_offline, mark_actor_offline_as, mark_actor_retired_as,
+    next_worker_principal, roster_agent_list, set_working_on, strip_actor_prefix,
+    strip_agent_prefix, strip_human_prefix, touch_actor_heartbeat, touch_actor_heartbeat_online_if,
+    Actor, ActorBody, ActorLifecycle, ActorUpsertReq, META_LIFECYCLE, META_MANUALLY_STOPPED,
+    META_RETIRED, META_RETIRED_AT_MS, META_RETIRED_REASON, TAG_ACTOR, TAG_AGENT, TAG_EPHEMERAL,
+    TAG_HUMAN, TAG_OFFLINE, TAG_PREFIX_EPHEMERAL_FOR, TAG_RETIRED, TAG_STANDING, TAG_USER_CREATED,
 };
 #[cfg(feature = "store")]
 pub use attention_cap::{
@@ -112,9 +142,10 @@ pub use channel_policy::{
 };
 #[cfg(feature = "store")]
 pub use conversation::{
-    branch_lineage, fork_conversation, fork_node, query_conversation, reply_in_store, BranchHop,
-    BranchLineage, BranchLineageQuery, BranchSummary, ConversationMessage, ConversationQuery,
-    ForkOutcome, ForkReq, ReplyOutcome, ReplyReq, BRANCH_TAG, EDGE_KIND_FORKED_FROM, MESSAGE_TAG,
+    branch_lineage, fork_conversation, fork_node, is_chat_message_node,
+    is_excluded_chat_post_node, query_conversation, reply_in_store, BranchHop, BranchLineage,
+    BranchLineageQuery, BranchSummary, ConversationMessage, ConversationQuery, ForkOutcome,
+    ForkReq, ReplyOutcome, ReplyReq, BRANCH_TAG, EDGE_KIND_FORKED_FROM, MESSAGE_TAG,
     THREAD_FORKED_EVENT,
 };
 #[cfg(feature = "store")]
@@ -125,25 +156,26 @@ pub use dedup::{
 };
 #[cfg(feature = "store")]
 pub use edges::{
-    blocking_deps, blocking_deps_with, configure_swarm_store, dependency_edges_for,
-    dependency_pair, dependent_edges_for, detect_dependency_cycle, is_actor_subject_edge_kind,
-    is_authorized_supervisor_caller, is_dependency_edge_kind, is_node_ready,
-    is_node_resolved_default, is_non_post_node, is_non_post_tag, is_swarm_control_event,
-    is_urgent_event, is_urgent_event_for, node_readiness, steer_in_store,
+    blocking_deps, blocking_deps_with, configure_swarm_store, consolidate_main_channel,
+    dependency_edges_for, dependency_pair, dependent_edges_for, detect_dependency_cycle,
+    is_actor_subject_edge_kind, is_authorized_supervisor_caller, is_dependency_edge_kind,
+    is_node_ready, is_node_resolved_default, is_non_post_node, is_non_post_tag,
+    is_swarm_control_event, is_urgent_event, is_urgent_event_for, node_readiness, steer_in_store,
     swarm_protected_writes_rules, swarm_watcher_hooks, watcher_cursor_get, watcher_cursor_set,
     with_swarm_watch_defaults, with_swarm_watcher_defaults, BlockingDep, BlockingDepState,
-    NodeReadiness, SteerOutcome, SteerReq, SwarmWatcherHooks, WatcherCursor,
-    ACTOR_SUBJECT_EDGE_KINDS, DEFAULT_STALE_AFTER_SECS, EDGE_KIND_APPROVES, EDGE_KIND_ASSIGNED_TO,
-    EDGE_KIND_BLOCKS, EDGE_KIND_CHILD_OF, EDGE_KIND_CLAIMS, EDGE_KIND_DEPENDS_ON,
-    EDGE_KIND_DISMISSES, EDGE_KIND_PROPOSES, EDGE_KIND_RELATES_TO, EDGE_KIND_REPLIES_TO,
-    EDGE_KIND_REQUESTS_CHANGES, EDGE_KIND_REVIEW_BY, EDGE_KIND_SUBSCRIBES, EDGE_KIND_SUPERSEDED_BY,
-    EDGE_KIND_WORKING_ON, EVENT_KIND_MESSAGE, EVENT_KIND_SHUTDOWN, EVENT_KIND_STEER,
-    NON_POST_NODE_TAGS, SWARM_CONTROL_KINDS, SWARM_URGENT_FIELDS, SWARM_URGENT_KINDS,
+    ConsolidateMainChannelReport, NodeReadiness, SteerOutcome, SteerReq, SwarmWatcherHooks,
+    WatcherCursor, ACTOR_SUBJECT_EDGE_KINDS, DEFAULT_STALE_AFTER_SECS, EDGE_KIND_APPROVES,
+    EDGE_KIND_ASSIGNED_TO, EDGE_KIND_BLOCKS, EDGE_KIND_CHILD_OF, EDGE_KIND_CLAIMS,
+    EDGE_KIND_DEPENDS_ON, EDGE_KIND_DISMISSES, EDGE_KIND_PROPOSES, EDGE_KIND_RELATES_TO,
+    EDGE_KIND_REPLIES_TO, EDGE_KIND_REQUESTS_CHANGES, EDGE_KIND_REVIEW_BY, EDGE_KIND_SUBSCRIBES,
+    EDGE_KIND_SUPERSEDED_BY, EDGE_KIND_WORKING_ON, EVENT_KIND_MESSAGE, EVENT_KIND_SHUTDOWN,
+    EVENT_KIND_STEER, MAIN_CHANNEL, MAIN_CHANNEL_TAG, NON_POST_NODE_TAGS, SWARM_CONTROL_KINDS,
+    SWARM_URGENT_FIELDS, SWARM_URGENT_KINDS,
 };
 #[cfg(feature = "store")]
 pub use goal_sync::{
-    auto_goal_id, goal_steps, goal_timeline, goal_timeline_from_events, goal_upsert,
-    GoalDirective, GoalNudgeState, GoalOutcome, GoalStatus, GoalSync, GoalSyncError, GoalUpsertReq,
+    auto_goal_id, goal_steps, goal_timeline, goal_timeline_from_events, goal_upsert, GoalDirective,
+    GoalNudgeState, GoalOutcome, GoalStatus, GoalSync, GoalSyncError, GoalUpsertReq,
     DEFAULT_GOAL_NUDGE_COOLDOWN_MS, DEFAULT_GOAL_STALE_AFTER_MS, EDGE_KIND_STEP_OF,
     EVENT_TRACE_GOAL_NUDGE, GOAL_SYNC_NAME, MAX_GOAL_SUMMARY_CHARS, MAX_GOAL_TITLE_CHARS,
     MAX_NUDGES_PER_SWEEP, MAX_NUDGES_PER_WINDOW, NUDGE_RATE_WINDOW_MS, STATE_GOAL_SYNC_NUDGES,
@@ -169,6 +201,8 @@ pub use spare_quota::{
     DEFAULT_SPARE_RESET_HORIZON_MS, DEFAULT_SPARE_WAKE_ROLE_TAG, EVENT_TRACE_SPARE_QUOTA_DISPATCH,
     SPARE_QUOTA_NAME, STATE_SPARE_QUOTA_DISPATCHED,
 };
+#[cfg(feature = "store")]
+pub use store_util::status_of;
 #[cfg(feature = "store")]
 pub use task_dag::{
     reconcile_dependency_event, resolve_node_watch_enabled, try_unblock_node,
@@ -540,6 +574,8 @@ pub mod store_util {
         sf: &StateFn,
     ) -> Result<BTreeMap<String, ProjectedNode>, String> {
         let mut map: BTreeMap<String, ProjectedNode> = BTreeMap::new();
+        let mut created_in_batch: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for (idx, op) in ops.iter().enumerate() {
             match op {
                 CommitOp::PutNode { id, tags, owner, body } => {
@@ -549,13 +585,40 @@ pub mod store_util {
                             Some(eid) => (eid.to_string(), false),
                             None => (format!("__anon_put_{idx}"), true),
                         };
+                    let was_created = created_in_batch.contains(&key);
                     let entry = ensure_projected(&mut map, &key, !anonymous, anonymous, sf).await?;
+                    let fresh_or_tombstoned = entry.deleted || (!entry.existed && !was_created);
                     entry.deleted = false;
                     entry.tags = norm;
                     entry.body = body.clone();
-                    if !entry.existed || entry.owner.is_empty() {
+                    if (fresh_or_tombstoned || entry.owner.is_empty())
+                        && owner != impromptu_store::OMITTED_ACTOR
+                    {
                         entry.owner = owner.clone();
                     }
+                    if !entry.existed {
+                        created_in_batch.insert(key);
+                    }
+                }
+                CommitOp::PatchNode { id, patch, actor } => {
+                    let key = id.trim();
+                    if key.is_empty() {
+                        continue;
+                    }
+                    let was_created = created_in_batch.contains(key);
+                    let entry = ensure_projected(&mut map, key, true, false, sf).await?;
+                    if entry.deleted || (!entry.existed && !was_created) {
+                        entry.deleted = false;
+                        entry.tags.clear();
+                        entry.body = serde_json::json!({});
+                        if !actor.is_empty() && actor != impromptu_store::OMITTED_ACTOR {
+                            entry.owner = actor.clone();
+                        }
+                        if !entry.existed {
+                            created_in_batch.insert(key.to_string());
+                        }
+                    }
+                    let _ = impromptu_store::apply_json_merge_patch(&mut entry.body, patch);
                 }
                 CommitOp::AddTags { id, tags, .. } => {
                     let key = id.trim();
@@ -586,6 +649,7 @@ pub mod store_util {
                     if key.is_empty() {
                         continue;
                     }
+                    created_in_batch.remove(key);
                     let entry = ensure_projected(&mut map, key, true, false, sf).await?;
                     entry.deleted = true;
                     entry.tags.clear();

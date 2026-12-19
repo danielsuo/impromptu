@@ -1,0 +1,14 @@
+/* <imp-grid> — 2D responsive CSS Grid primitive with span clamping (ui/SPEC.md §7.3 #75) */
+@layer components {
+  @scope (imp-grid) {
+    :scope {
+      display: grid;
+      grid-template-columns: var(--_cols, repeat(auto-fit, minmax(min(100%, var(--_min-col, 180px)), 1fr)));
+      gap: var(--_gap, var(--imp-space-3));
+      min-inline-size: 0;
+      min-block-size: 0;
+    }
+    :scope > * { min-inline-size: 0; }
+    :scope[hidden] { display: none; }
+  }
+}

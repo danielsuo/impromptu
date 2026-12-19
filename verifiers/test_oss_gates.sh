@@ -56,8 +56,8 @@ make_fixture() {
   local dest="$1"
   mkdir -p "${dest}/core/src" "${dest}/core/tests" "${dest}/host/src" "${dest}/imp/src" \
     "${dest}/plugins/store/src" "${dest}/plugins/store/tests" \
-    "${dest}/ui/assets/dist" "${dest}/ui/components/dist" "${dest}/ui/core" \
-    "${dest}/ui/sdk/dist" "${dest}/ui/widgets" "${dest}/ui/tests" "${dest}/ui/tmux" \
+    "${dest}/ui/dist" "${dest}/ui/components/dist" "${dest}/ui/core" \
+    "${dest}/ui/theme" "${dest}/ui/static" "${dest}/ui/tests" \
     "${dest}/skills/developing-impromptu" "${dest}/skills/developing-impromptu-ui/references" \
     "${dest}/ui/scripts" "${dest}/verifiers" "${dest}/.github/workflows"
 
@@ -67,11 +67,13 @@ make_fixture() {
   cp -a "${ROOT}/host/Cargo.toml" "${dest}/host/Cargo.toml"
   cp -a "${ROOT}/plugins/store/Cargo.toml" "${dest}/plugins/store/Cargo.toml"
   cp -a "${ROOT}/plugins/store/plugin.toml" "${dest}/plugins/store/plugin.toml"
-  cp -a "${ROOT}/ui/assets/tokens.css" "${dest}/ui/assets/tokens.css"
-  cp -a "${ROOT}/ui/tests/common.rs" "${ROOT}/ui/tests/impromptu_ui_common.rs" \
-    "${ROOT}/ui/tests/full_ui_cdp_sweep_test.rs" "${dest}/ui/tests/"
-  cp -a "${ROOT}/ui/tmux" "${dest}/ui/"
+  cp -a "${ROOT}/ui/theme/tokens.css" "${dest}/ui/theme/tokens.css"
+  for f in theme.css boot.css boot.js index.html asset_manifest.json embedded_assets.in; do
+    [[ -f "${ROOT}/ui/dist/${f}" ]] && cp -a "${ROOT}/ui/dist/${f}" "${dest}/ui/dist/${f}"
+  done
+  cp -a "${ROOT}/ui/tests/common.rs" "${ROOT}/ui/tests/impromptu_ui_common.rs" "${dest}/ui/tests/"
   cp -a "${ROOT}/verifiers/README.md" "${ROOT}/verifiers/doctor.sh" \
+    "${ROOT}/verifiers/_js_minify.py" \
     "${ROOT}/verifiers/compile.sh" "${ROOT}/verifiers/test.sh" \
     "${ROOT}/verifiers/mutants.sh" "${ROOT}/verifiers/pre_push_audit.sh" "${dest}/verifiers/"
   cp -a "${ROOT}/ui/scripts/build_frontend.sh" "${dest}/ui/scripts/"
@@ -81,12 +83,12 @@ make_fixture() {
   printf '# imp\ncore/README.md plugins/README.md imp/src/lib.rs imp/src/lifecycle.rs imp/src/bin/imp.rs\n' > "${dest}/imp/README.md"
   printf '#[test] fn store_smoke() {}\n' > "${dest}/plugins/store/tests/s_test.rs"
   printf 'pub fn ok() {}\n' > "${dest}/core/src/lib.rs"
-  printf '# Minimal AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `host/` `imp/` `plugins/store/` `ui/tmux/` `verifiers/`\nIMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\nskills/developing-impromptu/SKILL.md skills/developing-impromptu-ui/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n' \
+  printf '# Minimal AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `host/` `imp/` `plugins/store/` `verifiers/`\nIMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\nskills/developing-impromptu/SKILL.md skills/developing-impromptu-ui/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n' \
     > "${dest}/AGENTS.md"
-  printf '# Minimal Skill\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `host/` `imp/` `plugins/store/` `ui/tmux/` `verifiers/`\n' \
+  printf '# Minimal Skill\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `host/` `imp/` `plugins/store/` `verifiers/`\n' \
     > "${dest}/skills/developing-impromptu/SKILL.md"
   printf '# Minimal UI Skill\n' > "${dest}/skills/developing-impromptu-ui/SKILL.md"
-  printf '# Feature Map\nui/sdk/ ui/core/ ui/widgets/ ui/assets/tokens.css\n' > "${dest}/skills/developing-impromptu-ui/references/feature-map.md"
+  printf '# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n' > "${dest}/skills/developing-impromptu-ui/references/feature-map.md"
   cat > "${dest}/.github/workflows/release.yml" <<'EOF'
 name: Release
 jobs:
@@ -100,8 +102,8 @@ jobs:
           for manifest in plugins/*/plugin.toml; do
             echo "${manifest}"
           done
-          find ui/assets/dist ui/components/dist ui/core ui/sdk/dist ui/widgets -type f
-          cp ui/assets/tokens.css "${RUNNER_TEMP}/tokens.css"
+          find ui/dist ui/components/dist ui/core plugins -type f
+          cp ui/theme/tokens.css "${RUNNER_TEMP}/tokens.css"
           cp README.md "${RUNNER_TEMP}/README.md"
           cp LICENSE "${RUNNER_TEMP}/LICENSE"
           cd "${RUNNER_TEMP}/dist"
@@ -144,7 +146,7 @@ cp "${FIX}/.github/workflows/release.yml" "${TMP_ROOT}/release.yml.bak"
 python3 - "${FIX}/.github/workflows/release.yml" <<'PY'
 import pathlib, sys
 p = pathlib.Path(sys.argv[1])
-p.write_text(p.read_text(encoding="utf-8").replace("ui/assets/dist", "ui/deleted_features"), encoding="utf-8")
+p.write_text(p.read_text(encoding="utf-8").replace("ui/dist", "ui/deleted_features"), encoding="utf-8")
 PY
 assert_fail_contains \
   "G1-OSS doctor.sh catches missing find path in .github/workflows/release.yml" \
@@ -277,7 +279,7 @@ assert_fail_contains \
 rm -rf "${MOCK_TMP}/imp_leaked_orphan_999"
 
 # 4. G3: .imp-* CSS/token class & state-variant coverage in ui/.
-cat > "${FIX}/ui/assets/fake_g3_check.ts" <<'EOF'
+cat > "${FIX}/ui/static/fake_g3_check.ts" <<'EOF'
 export function badClass(el: HTMLElement): void {
   el.className = 'imp-unmapped-ghost-class';
 }
@@ -287,7 +289,7 @@ assert_fail_contains \
   ".imp-unmapped-ghost-class" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
 
-cat > "${FIX}/ui/assets/fake_g3_check.ts" <<'EOF'
+cat > "${FIX}/ui/static/fake_g3_check.ts" <<'EOF'
 declare function createBadge(text: string, opts?: { variant?: string; state?: string }): HTMLElement;
 export function badBadge(): HTMLElement {
   return createBadge('oops', { variant: 'state', state: 'nonexistent_tone' });
@@ -298,7 +300,7 @@ assert_fail_contains \
   ".imp-state-pill.nonexistent_tone" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
 
-cat > "${FIX}/ui/assets/fake_g3_check.ts" <<'EOF'
+cat > "${FIX}/ui/static/fake_g3_check.ts" <<'EOF'
 declare function createStatusDot(state: string): HTMLElement;
 export function badDot(): HTMLElement {
   return createStatusDot('phantom_dot_state');
@@ -309,7 +311,7 @@ assert_fail_contains \
   ".imp-dot.phantom_dot_state" \
   "${DOCTOR_SH}" --root "${FIX}" --strict
 
-cat > "${FIX}/ui/assets/fake_g3_check.ts" <<'EOF'
+cat > "${FIX}/ui/static/fake_g3_check.ts" <<'EOF'
 export function badClassList(el: HTMLElement): void {
   el.classList.add('imp-state-pill', 'unmapped_variant');
 }
@@ -325,8 +327,9 @@ mkdir -p "${FIX}/ui/styles"
 cat > "${FIX}/ui/styles/extra.css" <<'EOF'
 .imp-custom-styled { color: var(--fg); }
 .imp-state-pill.custom_ok { color: var(--working); }
+.imp-state-pill.idle { color: var(--muted); }
 EOF
-cat > "${FIX}/ui/assets/fake_g3_check.ts" <<'EOF'
+cat > "${FIX}/ui/static/fake_g3_check.ts" <<'EOF'
 declare function createBadge(text: string, opts?: { variant?: string; state?: string }): HTMLElement;
 export function goodDynamic(el: HTMLElement, kind: string, status: string): HTMLElement {
   el.className = `imp-custom-styled imp-${kind}`;

@@ -97,6 +97,7 @@ impl ScratchDiff {
 #[serde(rename_all = "snake_case")]
 pub enum ScratchErrorKind {
     PreconditionFailed,
+    IdempotencyConflict,
     PermissionDenied,
     Vetoed,
     DepthExceeded,
@@ -466,6 +467,9 @@ fn execute_ephemeral(
                 CommitError::PermissionDenied(m) => (ScratchErrorKind::PermissionDenied, m.clone()),
                 CommitError::Vetoed { .. } => (ScratchErrorKind::Vetoed, err.to_string()),
                 CommitError::DepthExceeded { .. } => (ScratchErrorKind::DepthExceeded, err.to_string()),
+                CommitError::IdempotencyConflict(m) => {
+                    (ScratchErrorKind::IdempotencyConflict, m.clone())
+                }
                 CommitError::Validation(m) => (ScratchErrorKind::Validation, m.clone()),
                 CommitError::Backend(m) => (ScratchErrorKind::Backend, m.clone()),
             };

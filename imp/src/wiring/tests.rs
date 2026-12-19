@@ -392,6 +392,7 @@ owners = ["human:alice"]
             actor: actor.into(),
             target: "supervisor:lead".into(),
             payload: serde_json::json!({ "principal": "denied-w", "role": "worker" }),
+            client_op_id: None,
         };
         let handled = bridge.handle_control_event(&ev).await.unwrap();
         assert!(!handled, "control_authorizer must refuse {actor} in multi_user mode");
@@ -412,6 +413,7 @@ owners = ["human:alice"]
             "role": "worker",
             "model": "m2",
         }),
+        client_op_id: None,
     };
     let handled = bridge.handle_control_event(&owner_ev).await.unwrap();
     assert!(handled, "owner human:alice must be allowed to spawn inproc child with explicit model");

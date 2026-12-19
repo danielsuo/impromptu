@@ -1,16 +1,19 @@
 //! Pure-Rust in-memory ([`MemoryBackend`]) and null-sink ([`NoopBackend`]) [`StoreBackend`]s.
 
 use crate::backend::{
-    cas_conflict, edge_event_payload, epoch_now_ms,
-    id_event_payload, next_node_id, node_put_event_payload,
-    node_tags_delta_payload as node_tags_event_payload,
+    apply_json_merge_patch, cas_conflict, compute_commit_request_hash, decode_commit_outcome,
+    edge_event_payload, encode_bounded_commit_outcome, encode_bounded_op_outcome, epoch_now_ms,
+    generate_store_uid, has_create_if_absent_node_pre, id_event_payload, next_node_id,
+    node_put_event_payload, node_tags_delta_payload as node_tags_event_payload,
     normalize_filter_tags as normalize_tag_filter, normalize_tags, opt_trimmed, opt_trimmed_str,
-    resolve_put_node_owner, table_event_payload, table_event_target,
-    tags_match_query as node_matches_tag_filters, validate_commit_inputs,
-    validate_edge_kind, validate_id, validate_sibling_filename, ClockFn, CommitError, CommitOp,
-    CommitResult, Edge, Handle, Node, NodeTagEntry, Precondition, StoreBackend, StoreEvent,
-    StoreEventKind, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, TagCount,
-    DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR,
+    resolve_op_status, resolve_put_node_owner, table_event_payload, table_event_target,
+    tags_match_query as node_matches_tag_filters, validate_boot_id, validate_client_op_id,
+    validate_commit_inputs, validate_edge_kind, validate_id, validate_request_hash,
+    validate_sibling_filename, validate_snapshot_reads, ClockFn, CommitError, CommitMeta, CommitOp,
+    CommitResult, Edge, Handle, Node, NodeTagEntry, OpCompletion, OpDedupeLimits, OpReserveResult,
+    OpStatusKind, OpStatusRecord, Precondition, StoreBackend, StoreEvent, StoreEventKind,
+    StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, StoreSnapshot, StoreSyncMeta,
+    TagCount, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, OP_DEDUPE_PRUNE_BATCH,
 };
 use crate::orm::{
     ColType, DeletedRowRef, FilterOp, RowData, SqlVal, TableQuery, TableRowResult, TableSchema,
@@ -304,8 +307,74 @@ impl MemoryTable {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Clone)]
+struct MemDedupeEntry {
+    request_hash: String,
+    status: OpStatusKind,
+    seq: Option<u64>,
+    outcome_json: Option<String>,
+    error: Option<String>,
+    boot_id: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl MemDedupeEntry {
+    fn to_status_record(&self, client_op_id: &str, current_boot_id: &str) -> OpStatusRecord {
+        let status = resolve_op_status(self.status, &self.boot_id, current_boot_id);
+        let outcome =
+            self.outcome_json.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok());
+        OpStatusRecord {
+            client_op_id: client_op_id.to_string(),
+            status,
+            seq: self.seq,
+            outcome,
+            error: self.error.clone(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+
+    fn eval_commit(
+        &self,
+        client_op_id: &str,
+        request_hash: &str,
+    ) -> Result<CommitResult, CommitError> {
+        if !self.boot_id.is_empty() {
+            return Err(CommitError::IdempotencyConflict(format!(
+                "client_op_id '{client_op_id}' was already reserved as a two-phase operation"
+            )));
+        }
+        if self.request_hash != request_hash {
+            return Err(CommitError::IdempotencyConflict(format!(
+                "client_op_id '{client_op_id}' was already used with a different request payload"
+            )));
+        }
+        match self.status {
+            OpStatusKind::Committed => {
+                let raw = self.outcome_json.as_deref().unwrap_or("{}");
+                Ok(decode_commit_outcome(raw, self.seq.unwrap_or(0), client_op_id))
+            }
+            OpStatusKind::Pending => Err(CommitError::IdempotencyConflict(format!(
+                "client_op_id '{client_op_id}' is currently pending"
+            ))),
+            OpStatusKind::Rejected => Err(CommitError::IdempotencyConflict(format!(
+                "client_op_id '{client_op_id}' was already rejected: {}",
+                self.error.as_deref().unwrap_or("rejected")
+            ))),
+            OpStatusKind::Unknown => Err(CommitError::IdempotencyConflict(format!(
+                "client_op_id '{client_op_id}' has unknown outcome from a prior server boot"
+            ))),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct MemoryState {
+    store_uid: String,
+    schema_version: u64,
+    next_seq: u64,
+    events_floor_seq: u64,
     nodes: BTreeMap<String, Node>,
     /// Secondary tag index `(tag, node_id) -> (source, created_at)`, populated only for
     /// non-deleted (`deleted == false`) nodes.
@@ -315,9 +384,85 @@ struct MemoryState {
     tables: HashMap<String, MemoryTable>,
     files: BTreeMap<String, Vec<u8>>,
     after_cursor: u64,
+    op_dedupe: BTreeMap<(String, String), MemDedupeEntry>,
+    dedupe_limits: OpDedupeLimits,
+    active_client_op_id: Option<String>,
+}
+
+fn fresh_mem_uid() -> String {
+    static FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    generate_store_uid().unwrap_or_else(|_| {
+        format!("{:016x}{:016x}", epoch_now_ms() as u64, FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    })
+}
+
+impl Default for MemoryState {
+    fn default() -> Self {
+        Self {
+            store_uid: fresh_mem_uid(),
+            schema_version: 1,
+            next_seq: 0,
+            events_floor_seq: 0,
+            nodes: BTreeMap::new(),
+            node_tag_index: BTreeMap::new(),
+            edges: BTreeMap::new(),
+            events: Vec::new(),
+            tables: HashMap::new(),
+            files: BTreeMap::new(),
+            after_cursor: 0,
+            op_dedupe: BTreeMap::new(),
+            dedupe_limits: OpDedupeLimits::default(),
+            active_client_op_id: None,
+        }
+    }
 }
 
 impl MemoryState {
+    fn head_seq(&self) -> u64 {
+        self.events.last().map_or(0, |e| e.seq).max(self.next_seq).max(self.events_floor_seq)
+    }
+
+    fn sync_meta(&self) -> StoreSyncMeta {
+        StoreSyncMeta {
+            store_uid: self.store_uid.clone(),
+            schema_version: self.schema_version,
+            head_seq: self.head_seq(),
+            events_floor_seq: self.events_floor_seq,
+        }
+    }
+
+    fn prune_op_dedupe_before_insert(&mut self, now: i64) {
+        if self.dedupe_limits.ttl_ms >= 0 {
+            let cutoff = now.saturating_sub(self.dedupe_limits.ttl_ms);
+            let mut expired: Vec<(i64, String, String)> = self
+                .op_dedupe
+                .iter()
+                .filter(|(_, e)| e.created_at <= cutoff)
+                .map(|((c, id), e)| (e.created_at, c.clone(), id.clone()))
+                .collect();
+            expired.sort();
+            for (_, c, id) in expired.into_iter().take(OP_DEDUPE_PRUNE_BATCH) {
+                self.op_dedupe.remove(&(c, id));
+            }
+        }
+        let max_rows = self.dedupe_limits.max_rows.max(1);
+        if self.op_dedupe.len() >= max_rows {
+            let need = self.op_dedupe.len() + 1 - max_rows;
+            let mut candidates: Vec<(u8, i64, String, String)> = self
+                .op_dedupe
+                .iter()
+                .map(|((c, id), e)| {
+                    let pending_rank = u8::from(e.status == OpStatusKind::Pending);
+                    (pending_rank, e.created_at, c.clone(), id.clone())
+                })
+                .collect();
+            candidates.sort();
+            for (_, _, c, id) in candidates.into_iter().take(need) {
+                self.op_dedupe.remove(&(c, id));
+            }
+        }
+    }
+
     fn sync_node_tags(&mut self, node_id: &str, tags: &[String], source: &str, now: i64) {
         let want: std::collections::BTreeSet<&str> = tags.iter().map(String::as_str).collect();
         self.node_tag_index
@@ -341,7 +486,8 @@ impl MemoryState {
         payload: Value,
         now: i64,
     ) {
-        let seq = self.events.len() as u64 + 1;
+        self.next_seq += 1;
+        let seq = self.next_seq;
         let ev = StoreEvent {
             seq,
             kind: kind.into(),
@@ -349,6 +495,7 @@ impl MemoryState {
             target: target.into(),
             payload,
             created_at: now,
+            client_op_id: self.active_client_op_id.clone(),
         };
         self.events.push(ev.clone());
         r.events.push(ev);
@@ -376,13 +523,18 @@ impl MemoryState {
                         "table '{table}' is not registered; call ensure_table first"
                     ))
                 })?;
+                let pk = tbl.spec.validate_pk(pk.clone()).map_err(CommitError::Validation)?;
+                let key = MemKey::from_pk(&pk, table).map_err(CommitError::Validation)?;
                 if !tbl.spec.versioned {
+                    if *expected == 0 {
+                        return (!tbl.rows.contains_key(&key)).then_some(()).ok_or_else(|| {
+                            Pf(cas_conflict(table, &pk.display_key(), 0, 1))
+                        });
+                    }
                     return Err(CommitError::Validation(format!(
                         "table '{table}' is not versioned"
                     )));
                 }
-                let pk = tbl.spec.validate_pk(pk.clone()).map_err(CommitError::Validation)?;
-                let key = MemKey::from_pk(&pk, table).map_err(CommitError::Validation)?;
                 let cur = tbl.rows.get(&key).and_then(|r| r.version).unwrap_or(0);
                 (cur == *expected)
                     .then_some(())
@@ -394,6 +546,7 @@ impl MemoryState {
     fn apply_op(
         &mut self,
         op: &CommitOp,
+        pre: &[Precondition],
         now: i64,
         r: &mut CommitResult,
     ) -> Result<(), CommitError> {
@@ -462,6 +615,62 @@ impl MemoryState {
                 };
                 self.sync_node_tags(&node.id, &node.tags, &event_actor, now);
                 self.nodes.insert(id, node.clone());
+                let pl = node_put_event_payload(
+                    &node.id,
+                    &node.tags,
+                    &node.owner,
+                    node.version,
+                    &node.body,
+                );
+                self.push_event(r, NodePut.as_str(), &event_actor, &node.id, pl, now);
+                r.nodes.push(node);
+            }
+            CommitOp::PatchNode { id, patch, actor } => {
+                let id = id.trim().to_string();
+                let raw_actor = actor.trim();
+                let node = match self.nodes.get(&id).cloned() {
+                    Some(mut cur) if !cur.deleted => {
+                        apply_json_merge_patch(&mut cur.body, patch)
+                            .map_err(CommitError::Validation)?;
+                        cur.version += 1;
+                        cur.updated_at = now;
+                        self.nodes.insert(id.clone(), cur.clone());
+                        cur
+                    }
+                    prev => {
+                        if !has_create_if_absent_node_pre(pre, &id) {
+                            return Err(CommitError::PreconditionFailed(format!(
+                                "node '{id}' does not exist"
+                            )));
+                        }
+                        let mut body = serde_json::json!({});
+                        apply_json_merge_patch(&mut body, patch)
+                            .map_err(CommitError::Validation)?;
+                        let eff_owner = if raw_actor.is_empty() || raw_actor == OMITTED_ACTOR {
+                            DEFAULT_HUMAN_PRINCIPAL.to_string()
+                        } else {
+                            raw_actor.to_string()
+                        };
+                        let next_ver = prev.as_ref().map_or(1, |d| d.version + 1);
+                        let created = Node {
+                            id: id.clone(),
+                            tags: Vec::new(),
+                            owner: eff_owner.clone(),
+                            body,
+                            version: next_ver,
+                            updated_at: now,
+                            deleted: false,
+                        };
+                        self.sync_node_tags(&id, &[], &eff_owner, now);
+                        self.nodes.insert(id.clone(), created.clone());
+                        created
+                    }
+                };
+                let event_actor = if raw_actor.is_empty() || raw_actor == OMITTED_ACTOR {
+                    node.owner.clone()
+                } else {
+                    raw_actor.to_string()
+                };
                 let pl = node_put_event_payload(
                     &node.id,
                     &node.tags,
@@ -780,6 +989,16 @@ impl MemoryBackend {
         self.clock = clock;
         self
     }
+    pub fn with_dedupe_limits(self, limits: OpDedupeLimits) -> Self {
+        self.set_dedupe_limits(limits);
+        self
+    }
+    pub fn set_dedupe_limits(&self, limits: OpDedupeLimits) {
+        lock_or_recover(&self.state).dedupe_limits = limits;
+    }
+    pub fn op_dedupe_len(&self) -> usize {
+        lock_or_recover(&self.state).op_dedupe.len()
+    }
 
     /// Seeds a fresh ephemeral [`MemoryBackend`] with pre-existing nodes, edges, and table rows
     /// while preserving exact row versions and timestamps (used by `*scratch*` dry-run commits).
@@ -830,173 +1049,269 @@ impl StoreBackend for MemoryBackend {
         spec.validate()?;
         let mut st = lock_or_recover(&self.state);
         match st.tables.get_mut(&spec.name) {
-            Some(tbl) => tbl.ensure_spec(spec),
+            Some(tbl) => {
+                let prev_cols = tbl.spec.columns.len();
+                tbl.ensure_spec(spec)?;
+                if tbl.spec.columns.len() != prev_cols {
+                    st.schema_version = st.schema_version.saturating_add(1);
+                }
+                Ok(())
+            }
             None => {
                 st.tables.insert(spec.name.clone(), MemoryTable::new(spec.clone()));
+                st.schema_version = st.schema_version.saturating_add(1);
                 Ok(())
             }
         }
     }
 
     fn commit(&self, pre: &[Precondition], ops: &[CommitOp]) -> Result<CommitResult, CommitError> {
+        self.commit_with_meta(DEFAULT_HUMAN_PRINCIPAL, pre, ops, &CommitMeta::default())
+    }
+
+    fn commit_with_meta(
+        &self,
+        caller: &str,
+        pre: &[Precondition],
+        ops: &[CommitOp],
+        meta: &CommitMeta,
+    ) -> Result<CommitResult, CommitError> {
+        let dedupe_key = match meta.client_op_id.as_deref() {
+            Some(raw_id) => {
+                let c_id = validate_id("caller", caller).map_err(CommitError::Validation)?;
+                let op_id = validate_client_op_id(raw_id).map_err(CommitError::Validation)?;
+                let req_hash = match meta.request_hash.as_deref() {
+                    Some(h) => validate_request_hash(h).map_err(CommitError::Validation)?,
+                    None => compute_commit_request_hash(pre, ops, None),
+                };
+                Some((c_id.to_owned(), op_id, req_hash))
+            }
+            None => None,
+        };
         validate_commit_inputs(pre, ops)?;
         let now = (self.clock)();
         let res = {
             let mut st = lock_or_recover(&self.state);
+            if let Some((ref c_id, ref op_id, ref req_hash)) = dedupe_key {
+                if let Some(existing) = st.op_dedupe.get(&(c_id.clone(), op_id.clone())) {
+                    return existing.eval_commit(op_id, req_hash);
+                }
+            }
             let mut next = st.clone();
             for p in pre {
                 next.check_pre(p)?;
             }
+            next.active_client_op_id = dedupe_key.as_ref().map(|(_, id, _)| id.clone());
             let mut r = CommitResult::default();
             for op in ops {
-                next.apply_op(op, now, &mut r)?;
+                next.apply_op(op, pre, now, &mut r)?;
             }
-            r.head_seq =
-                r.events.last().map_or_else(|| next.events.last().map_or(0, |e| e.seq), |e| e.seq);
+            next.active_client_op_id = None;
+            r.head_seq = r.events.last().map_or_else(|| next.head_seq(), |e| e.seq);
+            if let Some((c_id, op_id, req_hash)) = dedupe_key {
+                r.client_op_id = Some(op_id.clone());
+                next.prune_op_dedupe_before_insert(now);
+                let outcome_json = Some(encode_bounded_commit_outcome(&r));
+                next.op_dedupe.insert(
+                    (c_id, op_id),
+                    MemDedupeEntry {
+                        request_hash: req_hash,
+                        status: OpStatusKind::Committed,
+                        seq: Some(r.head_seq),
+                        outcome_json,
+                        error: None,
+                        boot_id: String::new(),
+                        created_at: now,
+                        updated_at: now,
+                    },
+                );
+            }
             *st = next;
             r
         };
-        if !res.events.is_empty() {
+        if !res.deduped && !res.events.is_empty() {
             notify_events(&self.hub, res.head_seq, &res.events);
         }
         Ok(res)
     }
 
+    fn lookup_commit_dedupe(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        request_hash: &str,
+    ) -> Result<Option<CommitResult>, CommitError> {
+        let caller = validate_id("caller", caller).map_err(CommitError::Validation)?;
+        let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
+        let req_hash = validate_request_hash(request_hash).map_err(CommitError::Validation)?;
+        let st = lock_or_recover(&self.state);
+        st.op_dedupe
+            .get(&(caller.to_owned(), op_id.clone()))
+            .map(|e| e.eval_commit(&op_id, &req_hash))
+            .transpose()
+    }
+
+    fn reserve_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+        request_hash: &str,
+    ) -> Result<OpReserveResult, CommitError> {
+        let caller = validate_id("caller", caller).map_err(CommitError::Validation)?;
+        let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
+        let boot_id = validate_boot_id(boot_id).map_err(CommitError::Validation)?;
+        let req_hash = validate_request_hash(request_hash).map_err(CommitError::Validation)?;
+        let now = (self.clock)();
+        let mut st = lock_or_recover(&self.state);
+        let key = (caller.to_owned(), op_id.clone());
+        if let Some(existing) = st.op_dedupe.get_mut(&key) {
+            if existing.boot_id.is_empty() {
+                return Err(CommitError::IdempotencyConflict(format!(
+                    "client_op_id '{op_id}' was already used for a store commit"
+                )));
+            }
+            if existing.request_hash != req_hash {
+                return Err(CommitError::IdempotencyConflict(format!(
+                    "client_op_id '{op_id}' was already used with a different request payload"
+                )));
+            }
+            let resolved = resolve_op_status(existing.status, &existing.boot_id, &boot_id);
+            if existing.status == OpStatusKind::Pending && resolved == OpStatusKind::Unknown {
+                existing.status = OpStatusKind::Unknown;
+                existing.updated_at = now;
+            }
+            return Ok(OpReserveResult::Existing {
+                record: existing.to_status_record(&op_id, &boot_id),
+            });
+        }
+        st.prune_op_dedupe_before_insert(now);
+        st.op_dedupe.insert(
+            key,
+            MemDedupeEntry {
+                request_hash: req_hash,
+                status: OpStatusKind::Pending,
+                seq: None,
+                outcome_json: None,
+                error: None,
+                boot_id,
+                created_at: now,
+                updated_at: now,
+            },
+        );
+        Ok(OpReserveResult::Reserved)
+    }
+
+    fn complete_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+        completion: OpCompletion,
+    ) -> Result<OpStatusRecord, CommitError> {
+        let caller = validate_id("caller", caller).map_err(CommitError::Validation)?;
+        let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
+        let boot_id = validate_boot_id(boot_id).map_err(CommitError::Validation)?;
+        let now = (self.clock)();
+        let mut st = lock_or_recover(&self.state);
+        let existing = st.op_dedupe.get_mut(&(caller.to_owned(), op_id.clone())).ok_or_else(|| {
+            CommitError::PreconditionFailed(format!("operation '{op_id}' is not reserved"))
+        })?;
+        if existing.status != OpStatusKind::Pending || existing.boot_id != boot_id {
+            return Err(CommitError::IdempotencyConflict(format!(
+                "operation '{op_id}' cannot be finalized (status={}, boot mismatch={})",
+                existing.status.as_str(),
+                existing.boot_id != boot_id
+            )));
+        }
+        match completion {
+            OpCompletion::Committed { seq, outcome } => {
+                existing.status = OpStatusKind::Committed;
+                existing.seq = seq;
+                existing.outcome_json = Some(encode_bounded_op_outcome(&outcome));
+                existing.error = None;
+            }
+            OpCompletion::Rejected { error, outcome } => {
+                existing.status = OpStatusKind::Rejected;
+                existing.seq = None;
+                existing.outcome_json = outcome.as_ref().map(encode_bounded_op_outcome);
+                existing.error = Some(error.chars().take(2048).collect());
+            }
+        }
+        existing.updated_at = now;
+        Ok(existing.to_status_record(&op_id, &boot_id))
+    }
+
+    fn fail_op_unknown(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, CommitError> {
+        let caller = validate_id("caller", caller).map_err(CommitError::Validation)?;
+        let op_id = validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
+        let boot_id = validate_boot_id(boot_id).map_err(CommitError::Validation)?;
+        let now = (self.clock)();
+        let mut st = lock_or_recover(&self.state);
+        let Some(existing) = st.op_dedupe.get_mut(&(caller.to_owned(), op_id.clone())) else {
+            return Ok(None);
+        };
+        if existing.status != OpStatusKind::Pending || existing.boot_id != boot_id {
+            return Ok(None);
+        }
+        existing.status = OpStatusKind::Unknown;
+        existing.updated_at = now;
+        Ok(Some(existing.to_status_record(&op_id, &boot_id)))
+    }
+
+    fn op_status(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        current_boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, String> {
+        let caller = validate_id("caller", caller)?;
+        let op_id = validate_client_op_id(client_op_id)?;
+        if !current_boot_id.is_empty() {
+            validate_boot_id(current_boot_id)?;
+        }
+        let st = lock_or_recover(&self.state);
+        Ok(st
+            .op_dedupe
+            .get(&(caller.to_owned(), op_id.clone()))
+            .map(|e| e.to_status_record(&op_id, current_boot_id)))
+    }
+
+    fn prune_events_through(&self, through_seq: u64) -> Result<u64, String> {
+        let mut st = lock_or_recover(&self.state);
+        let target_floor = through_seq.min(st.head_seq());
+        let before = st.events.len();
+        st.events.retain(|e| e.seq > target_floor);
+        if target_floor > st.events_floor_seq {
+            st.events_floor_seq = target_floor;
+        }
+        Ok((before - st.events.len()) as u64)
+    }
+
     fn read(&self, req: StoreRead) -> Result<StoreReadResult, String> {
-        use StoreReadResult as R;
         let st = lock_or_recover(&self.state);
         match req {
-            StoreRead::Node { id } => {
-                let id = validate_id("node id", &id)?;
-                Ok(R::Node(st.nodes.get(id).filter(|n| !n.deleted).cloned()))
-            }
-            StoreRead::Nodes { owner, tags, any_tags, exclude_tags, limit } => {
-                let owner = opt_trimmed_str(owner.as_deref());
-                let req_tags = normalize_tag_filter(&tags)?;
-                let any_tags = normalize_tag_filter(&any_tags)?;
-                let excl_tags = normalize_tag_filter(&exclude_tags)?;
-                let mut nodes: Vec<Node> = st
-                    .nodes
-                    .values()
-                    .filter(|n| {
-                        !n.deleted
-                            && owner.is_none_or(|o| n.owner == o)
-                            && node_matches_tag_filters(&n.tags, &req_tags, &any_tags, &excl_tags)
-                    })
-                    .cloned()
-                    .collect();
-                nodes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
-                nodes.truncate(limit.unwrap_or(100).clamp(1, 500));
-                Ok(R::Nodes(nodes))
-            }
-            StoreRead::TagCounts { prefix } => {
-                let pfx = opt_trimmed_str(prefix.as_deref()).map(str::to_ascii_lowercase);
-                let mut counts: BTreeMap<String, (usize, i64)> = BTreeMap::new();
-                for ((tag, nid), (_, created_at)) in &st.node_tag_index {
-                    if pfx.as_deref().is_some_and(|p| !tag.starts_with(p)) {
-                        continue;
-                    }
-                    if st.nodes.get(nid).is_some_and(|n| !n.deleted) {
-                        let slot = counts.entry(tag.clone()).or_insert((0, *created_at));
-                        slot.0 += 1;
-                        if *created_at < slot.1 {
-                            slot.1 = *created_at;
-                        }
-                    }
+            StoreRead::Snapshot { reads } => {
+                validate_snapshot_reads(&reads)?;
+                let meta = st.sync_meta();
+                let mut results = Vec::with_capacity(reads.len());
+                for sub in reads {
+                    results.push(read_mem_single(&st, sub)?);
                 }
-                let mut out: Vec<TagCount> = counts
-                    .into_iter()
-                    .map(|(tag, (count, created_at))| TagCount { tag, count, created_at })
-                    .collect();
-                out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
-                Ok(R::TagCounts(out))
+                Ok(StoreReadResult::Snapshot(StoreSnapshot {
+                    store_uid: meta.store_uid,
+                    schema_version: meta.schema_version,
+                    seq: meta.head_seq,
+                    events_floor_seq: meta.events_floor_seq,
+                    results,
+                }))
             }
-            StoreRead::NodeTagEntries { id, tag, before_ts, before_id, limit } => {
-                let id_f = opt_trimmed_str(id.as_deref());
-                let tag_f = opt_trimmed_str(tag.as_deref()).map(str::to_ascii_lowercase);
-                let bid_f = opt_trimmed_str(before_id.as_deref());
-                let mut out: Vec<NodeTagEntry> = st
-                    .node_tag_index
-                    .iter()
-                    .filter_map(|((t, nid), (source, created_at))| {
-                        if id_f.is_some_and(|want| nid != want) {
-                            return None;
-                        }
-                        if tag_f.as_deref().is_some_and(|want| t != want) {
-                            return None;
-                        }
-                        if let Some(bts) = before_ts {
-                            let ok = *created_at < bts
-                                || (*created_at == bts
-                                    && bid_f.is_some_and(|bid| nid.as_str() < bid));
-                            if !ok {
-                                return None;
-                            }
-                        }
-                        if st.nodes.get(nid).is_none_or(|n| n.deleted) {
-                            return None;
-                        }
-                        Some(NodeTagEntry {
-                            tag: t.clone(),
-                            node_id: nid.clone(),
-                            source: source.clone(),
-                            created_at: *created_at,
-                        })
-                    })
-                    .collect();
-                out.sort_by(|a, b| {
-                    b.created_at
-                        .cmp(&a.created_at)
-                        .then_with(|| b.node_id.cmp(&a.node_id))
-                        .then_with(|| a.tag.cmp(&b.tag))
-                });
-                out.truncate(limit.unwrap_or(200).clamp(1, 5000));
-                Ok(R::NodeTagEntries(out))
-            }
-            StoreRead::Edges { src, dst, kind } => {
-                let src = opt_trimmed_str(src.as_deref());
-                let dst = opt_trimmed_str(dst.as_deref());
-                let kind_filter =
-                    kind.as_deref().map(|k| validate_edge_kind(Some(k))).transpose()?;
-                let mut edges: Vec<Edge> = st
-                    .edges
-                    .values()
-                    .filter(|e| {
-                        src.is_none_or(|s| e.src == s)
-                            && dst.is_none_or(|d| e.dst == d)
-                            && kind_filter.as_deref().is_none_or(|k| e.kind == k)
-                    })
-                    .cloned()
-                    .collect();
-                edges.sort_by(|a, b| {
-                    a.created_at
-                        .cmp(&b.created_at)
-                        .then_with(|| a.src.cmp(&b.src))
-                        .then_with(|| a.dst.cmp(&b.dst))
-                        .then_with(|| a.kind.cmp(&b.kind))
-                });
-                Ok(R::Edges(edges))
-            }
-            StoreRead::EventsSince { since_seq, limit } => {
-                let lim = limit.unwrap_or(500).clamp(1, 5000);
-                let start = st.events.partition_point(|e| e.seq <= since_seq);
-                let end = (start + lim).min(st.events.len());
-                Ok(R::Events(st.events[start..end].to_vec()))
-            }
-            StoreRead::HeadSeq => Ok(R::HeadSeq(st.events.last().map_or(0, |e| e.seq))),
-            StoreRead::AfterCursor => Ok(R::AfterCursor(st.after_cursor)),
-            StoreRead::TableGet { table, pk } => {
-                let tbl = st.tables.get(&table).ok_or_else(|| {
-                    format!("table '{table}' is not registered; call ensure_table first")
-                })?;
-                tbl.get(&tbl.spec, pk).map(R::TableRow)
-            }
-            StoreRead::TableQuery { table, query } => {
-                let tbl = st.tables.get(&table).ok_or_else(|| {
-                    format!("table '{table}' is not registered; call ensure_table first")
-                })?;
-                tbl.query(&tbl.spec, &query).map(R::TableRows)
-            }
+            single => read_mem_single(&st, single),
         }
     }
 
@@ -1130,7 +1445,148 @@ impl StoreBackend for MemoryBackend {
     fn drop_table(&self, table: &str) -> Result<bool, String> {
         let clean = crate::backend::validate_droppable_table(table)?;
         let mut st = lock_or_recover(&self.state);
-        Ok(st.tables.remove(&clean).is_some())
+        let removed = st.tables.remove(&clean).is_some();
+        if removed {
+            st.schema_version = st.schema_version.saturating_add(1);
+        }
+        Ok(removed)
+    }
+}
+
+fn read_mem_single(st: &MemoryState, req: StoreRead) -> Result<StoreReadResult, String> {
+    use StoreReadResult as R;
+    match req {
+        StoreRead::Node { id } => {
+            let id = validate_id("node id", &id)?;
+            Ok(R::Node(st.nodes.get(id).filter(|n| !n.deleted).cloned()))
+        }
+        StoreRead::Nodes { owner, tags, any_tags, exclude_tags, limit } => {
+            let owner = opt_trimmed_str(owner.as_deref());
+            let req_tags = normalize_tag_filter(&tags)?;
+            let any_tags = normalize_tag_filter(&any_tags)?;
+            let excl_tags = normalize_tag_filter(&exclude_tags)?;
+            let mut nodes: Vec<Node> = st
+                .nodes
+                .values()
+                .filter(|n| {
+                    !n.deleted
+                        && owner.is_none_or(|o| n.owner == o)
+                        && node_matches_tag_filters(&n.tags, &req_tags, &any_tags, &excl_tags)
+                })
+                .cloned()
+                .collect();
+            nodes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+            nodes.truncate(limit.unwrap_or(100).clamp(1, 500));
+            Ok(R::Nodes(nodes))
+        }
+        StoreRead::TagCounts { prefix } => {
+            let pfx = opt_trimmed_str(prefix.as_deref()).map(str::to_ascii_lowercase);
+            let mut counts: BTreeMap<String, (usize, i64)> = BTreeMap::new();
+            for ((tag, nid), (_, created_at)) in &st.node_tag_index {
+                if pfx.as_deref().is_some_and(|p| !tag.starts_with(p)) {
+                    continue;
+                }
+                if st.nodes.get(nid).is_some_and(|n| !n.deleted) {
+                    let slot = counts.entry(tag.clone()).or_insert((0, *created_at));
+                    slot.0 += 1;
+                    if *created_at < slot.1 {
+                        slot.1 = *created_at;
+                    }
+                }
+            }
+            let mut out: Vec<TagCount> = counts
+                .into_iter()
+                .map(|(tag, (count, created_at))| TagCount { tag, count, created_at })
+                .collect();
+            out.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
+            Ok(R::TagCounts(out))
+        }
+        StoreRead::NodeTagEntries { id, tag, before_ts, before_id, limit } => {
+            let id_f = opt_trimmed_str(id.as_deref());
+            let tag_f = opt_trimmed_str(tag.as_deref()).map(str::to_ascii_lowercase);
+            let bid_f = opt_trimmed_str(before_id.as_deref());
+            let mut out: Vec<NodeTagEntry> = st
+                .node_tag_index
+                .iter()
+                .filter_map(|((t, nid), (source, created_at))| {
+                    if id_f.is_some_and(|want| nid != want) {
+                        return None;
+                    }
+                    if tag_f.as_deref().is_some_and(|want| t != want) {
+                        return None;
+                    }
+                    if let Some(bts) = before_ts {
+                        let ok = *created_at < bts
+                            || (*created_at == bts && bid_f.is_some_and(|bid| nid.as_str() < bid));
+                        if !ok {
+                            return None;
+                        }
+                    }
+                    if st.nodes.get(nid).is_none_or(|n| n.deleted) {
+                        return None;
+                    }
+                    Some(NodeTagEntry {
+                        tag: t.clone(),
+                        node_id: nid.clone(),
+                        source: source.clone(),
+                        created_at: *created_at,
+                    })
+                })
+                .collect();
+            out.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| b.node_id.cmp(&a.node_id))
+                    .then_with(|| a.tag.cmp(&b.tag))
+            });
+            out.truncate(limit.unwrap_or(200).clamp(1, 5000));
+            Ok(R::NodeTagEntries(out))
+        }
+        StoreRead::Edges { src, dst, kind } => {
+            let src = opt_trimmed_str(src.as_deref());
+            let dst = opt_trimmed_str(dst.as_deref());
+            let kind_filter = kind.as_deref().map(|k| validate_edge_kind(Some(k))).transpose()?;
+            let mut edges: Vec<Edge> = st
+                .edges
+                .values()
+                .filter(|e| {
+                    src.is_none_or(|s| e.src == s)
+                        && dst.is_none_or(|d| e.dst == d)
+                        && kind_filter.as_deref().is_none_or(|k| e.kind == k)
+                })
+                .cloned()
+                .collect();
+            edges.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.src.cmp(&b.src))
+                    .then_with(|| a.dst.cmp(&b.dst))
+                    .then_with(|| a.kind.cmp(&b.kind))
+            });
+            Ok(R::Edges(edges))
+        }
+        StoreRead::EventsSince { since_seq, limit } => {
+            let lim = limit.unwrap_or(500).clamp(1, 5000);
+            let start = st.events.partition_point(|e| e.seq <= since_seq);
+            let end = (start + lim).min(st.events.len());
+            Ok(R::Events(st.events[start..end].to_vec()))
+        }
+        StoreRead::HeadSeq => Ok(R::HeadSeq(st.head_seq())),
+        StoreRead::AfterCursor => Ok(R::AfterCursor(st.after_cursor)),
+        StoreRead::SyncMeta => Ok(R::SyncMeta(st.sync_meta())),
+        StoreRead::Snapshot { .. } => Err("nested StoreRead::Snapshot is not allowed".into()),
+        StoreRead::TableGet { table, pk } => {
+            let tbl = st.tables.get(&table).ok_or_else(|| {
+                format!("table '{table}' is not registered; call ensure_table first")
+            })?;
+            tbl.get(&tbl.spec, pk).map(R::TableRow)
+        }
+        StoreRead::TableQuery { table, query } => {
+            let tbl = st.tables.get(&table).ok_or_else(|| {
+                format!("table '{table}' is not registered; call ensure_table first")
+            })?;
+            tbl.query(&tbl.spec, &query).map(R::TableRows)
+        }
     }
 }
 

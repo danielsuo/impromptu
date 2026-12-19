@@ -5,8 +5,9 @@
 //! runtimes.
 
 use crate::backend::{
-    validate_sibling_filename, CommitError, CommitOp, CommitResult, Handle, Precondition,
-    StoreBackend, StoreEvent, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult,
+    validate_sibling_filename, CommitError, CommitMeta, CommitOp, CommitResult, Handle,
+    OpCompletion, OpReserveResult, OpStatusRecord, Precondition, StoreBackend, StoreEvent,
+    StoreFileAction, StoreFileResult, StoreRead, StoreReadResult,
 };
 use crate::daemon::active_shared_socket_for_db;
 pub use crate::daemon::{
@@ -23,13 +24,16 @@ use crate::policy::{
 use crate::pubsub::{PublishHub, StoreSubscription};
 use crate::rpc::{
     rpc_error_to_commit, StoreCloseParams, StoreCloseResult, StoreCommitParams,
-    StoreDropTableParams, StoreDropTableResult, StoreEnsureTableParams, StoreFileActionParams,
+    StoreCompleteOpParams, StoreDropTableParams, StoreDropTableResult, StoreEnsureTableParams,
+    StoreFailOpUnknownParams, StoreFileActionParams, StoreOpStatusParams, StoreOpStatusResult,
     StoreOpenParams, StoreOpenResult, StoreOpenSiblingParams, StoreOpenSiblingResult,
-    StoreReadParams, StoreSimulateScratchParams, StoreTryReadTableParams, StoreTryReadTableResult,
-    StoreWatchEnded, StoreWatchParams, METHOD_STORE_CLOSE, METHOD_STORE_COMMIT,
-    METHOD_STORE_DROP_TABLE, METHOD_STORE_ENSURE_TABLE, METHOD_STORE_FILE_ACTION,
-    METHOD_STORE_OPEN, METHOD_STORE_OPEN_SIBLING, METHOD_STORE_READ, METHOD_STORE_SIMULATE_SCRATCH,
-    METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH, RPC_VERSION,
+    StorePruneEventsParams, StorePruneEventsResult, StoreReadParams, StoreReserveOpParams,
+    StoreSimulateScratchParams, StoreTryReadTableParams, StoreTryReadTableResult, StoreWatchEnded,
+    StoreWatchParams, METHOD_STORE_CLOSE, METHOD_STORE_COMMIT, METHOD_STORE_COMPLETE_OP,
+    METHOD_STORE_DROP_TABLE, METHOD_STORE_ENSURE_TABLE, METHOD_STORE_FAIL_OP_UNKNOWN,
+    METHOD_STORE_FILE_ACTION, METHOD_STORE_OPEN, METHOD_STORE_OPEN_SIBLING, METHOD_STORE_OP_STATUS,
+    METHOD_STORE_PRUNE_EVENTS, METHOD_STORE_READ, METHOD_STORE_RESERVE_OP,
+    METHOD_STORE_SIMULATE_SCRATCH, METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH, RPC_VERSION,
 };
 use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
 use crate::store::{Store, StoreOpener, StoreTarget};
@@ -110,6 +114,26 @@ enum DriverCmd {
     DropTable {
         params: StoreDropTableParams,
         reply: std_mpsc::SyncSender<Result<bool, String>>,
+    },
+    ReserveOp {
+        params: StoreReserveOpParams,
+        reply: std_mpsc::SyncSender<Result<OpReserveResult, CommitError>>,
+    },
+    CompleteOp {
+        params: StoreCompleteOpParams,
+        reply: std_mpsc::SyncSender<Result<OpStatusRecord, CommitError>>,
+    },
+    FailOpUnknown {
+        params: StoreFailOpUnknownParams,
+        reply: std_mpsc::SyncSender<Result<Option<OpStatusRecord>, CommitError>>,
+    },
+    OpStatus {
+        params: StoreOpStatusParams,
+        reply: std_mpsc::SyncSender<Result<StoreOpStatusResult, CommitError>>,
+    },
+    PruneEvents {
+        params: StorePruneEventsParams,
+        reply: std_mpsc::SyncSender<Result<u64, String>>,
     },
     Shutdown,
 }
@@ -944,6 +968,34 @@ impl StoreBackend for RpcStoreBackend {
             caller: None,
             delegated_tags: Vec::new(),
             isolated_edge_kinds: self.hub.isolated_edge_kinds(),
+            client_op_id: None,
+            request_hash: None,
+        };
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        self.driver
+            .tx
+            .send(DriverCmd::Commit { params, reply: tx })
+            .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
+        rx.recv()
+            .map_err(|_| CommitError::Backend("store rpc driver dropped reply".into()))?
+    }
+
+    fn commit_with_meta(
+        &self,
+        caller: &str,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+        meta: &CommitMeta,
+    ) -> Result<CommitResult, CommitError> {
+        let params = StoreCommitParams {
+            store_id: self.store_id.clone(),
+            preconditions: preconditions.to_vec(),
+            ops: ops.to_vec(),
+            caller: Some(caller.to_string()),
+            delegated_tags: meta.delegated_tags.clone(),
+            isolated_edge_kinds: self.hub.isolated_edge_kinds(),
+            client_op_id: meta.client_op_id.clone(),
+            request_hash: meta.request_hash.clone(),
         };
         let (tx, rx) = std_mpsc::sync_channel(1);
         self.driver
@@ -961,21 +1013,134 @@ impl StoreBackend for RpcStoreBackend {
         ops: &[CommitOp],
         delegated_tags: &[String],
     ) -> Result<CommitResult, CommitError> {
-        let params = StoreCommitParams {
+        self.commit_with_meta(
+            caller,
+            preconditions,
+            ops,
+            &CommitMeta {
+                delegated_tags: delegated_tags.to_vec(),
+                ..Default::default()
+            },
+        )
+    }
+
+    fn reserve_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+        request_hash: &str,
+    ) -> Result<OpReserveResult, CommitError> {
+        let params = StoreReserveOpParams {
             store_id: self.store_id.clone(),
-            preconditions: preconditions.to_vec(),
-            ops: ops.to_vec(),
-            caller: Some(caller.to_string()),
-            delegated_tags: delegated_tags.to_vec(),
-            isolated_edge_kinds: self.hub.isolated_edge_kinds(),
+            caller: caller.to_string(),
+            client_op_id: client_op_id.to_string(),
+            boot_id: boot_id.to_string(),
+            request_hash: request_hash.to_string(),
         };
         let (tx, rx) = std_mpsc::sync_channel(1);
         self.driver
             .tx
-            .send(DriverCmd::Commit { params, reply: tx })
+            .send(DriverCmd::ReserveOp { params, reply: tx })
             .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
         rx.recv()
             .map_err(|_| CommitError::Backend("store rpc driver dropped reply".into()))?
+    }
+
+    fn complete_op(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+        completion: OpCompletion,
+    ) -> Result<OpStatusRecord, CommitError> {
+        let params = StoreCompleteOpParams {
+            store_id: self.store_id.clone(),
+            caller: caller.to_string(),
+            client_op_id: client_op_id.to_string(),
+            boot_id: boot_id.to_string(),
+            completion,
+        };
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        self.driver
+            .tx
+            .send(DriverCmd::CompleteOp { params, reply: tx })
+            .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
+        rx.recv()
+            .map_err(|_| CommitError::Backend("store rpc driver dropped reply".into()))?
+    }
+
+    fn fail_op_unknown(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, CommitError> {
+        let params = StoreFailOpUnknownParams {
+            store_id: self.store_id.clone(),
+            caller: caller.to_string(),
+            client_op_id: client_op_id.to_string(),
+            boot_id: boot_id.to_string(),
+        };
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        self.driver
+            .tx
+            .send(DriverCmd::FailOpUnknown { params, reply: tx })
+            .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
+        rx.recv()
+            .map_err(|_| CommitError::Backend("store rpc driver dropped reply".into()))?
+    }
+
+    fn lookup_commit_dedupe(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        request_hash: &str,
+    ) -> Result<Option<CommitResult>, CommitError> {
+        let params = StoreOpStatusParams {
+            store_id: self.store_id.clone(),
+            caller: caller.to_string(),
+            client_op_id: client_op_id.to_string(),
+            current_boot_id: String::new(),
+            expected_request_hash: Some(request_hash.to_string()),
+        };
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        self.driver
+            .tx
+            .send(DriverCmd::OpStatus { params, reply: tx })
+            .map_err(|_| CommitError::Backend("store rpc driver closed".into()))?;
+        rx.recv()
+            .map_err(|_| CommitError::Backend("store rpc driver dropped reply".into()))?
+            .map(|r| r.commit)
+    }
+
+    fn op_status(
+        &self,
+        caller: &str,
+        client_op_id: &str,
+        current_boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, String> {
+        let params = StoreOpStatusParams {
+            store_id: self.store_id.clone(),
+            caller: caller.to_string(),
+            client_op_id: client_op_id.to_string(),
+            current_boot_id: current_boot_id.to_string(),
+            expected_request_hash: None,
+        };
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        self.driver
+            .tx
+            .send(DriverCmd::OpStatus { params, reply: tx })
+            .map_err(|_| "store rpc driver closed".to_string())?;
+        rx.recv()
+            .map_err(|_| "store rpc driver dropped reply".to_string())?
+            .map(|r| r.record)
+            .map_err(|e| e.to_string())
+    }
+
+    fn prune_events_through(&self, through_seq: u64) -> Result<u64, String> {
+        let params = StorePruneEventsParams { store_id: self.store_id.clone(), through_seq };
+        self.roundtrip(|reply| DriverCmd::PruneEvents { params, reply })
     }
 
     fn is_remote_rpc(&self) -> bool {
@@ -1803,6 +1968,8 @@ async fn driver_loop(
                                         caller: caller.clone(),
                                         delegated_tags: delegated_tags.clone(),
                                         isolated_edge_kinds: params.isolated_edge_kinds.clone(),
+                                        client_op_id: params.client_op_id.clone(),
+                                        request_hash: params.request_hash.clone(),
                                     }
                                 })
                                 .await;
@@ -1864,6 +2031,94 @@ async fn driver_loop(
                             )
                             .await;
                             let _ = reply.send(res.map_err(|e| e.message));
+                        });
+                    }
+                    DriverCmd::ReserveOp { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        let lid = params.store_id.clone();
+                        tokio::spawn(async move {
+                            let res: Result<OpReserveResult, RpcError> = call_store_with_reconnect(
+                                &c,
+                                &lid,
+                                METHOD_STORE_RESERVE_OP,
+                                |rid| StoreReserveOpParams {
+                                    store_id: rid.to_string(),
+                                    ..params.clone()
+                                },
+                            )
+                            .await;
+                            let _ = reply.send(res.map_err(rpc_error_to_commit));
+                        });
+                    }
+                    DriverCmd::CompleteOp { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        let lid = params.store_id.clone();
+                        tokio::spawn(async move {
+                            let res: Result<OpStatusRecord, RpcError> = call_store_with_reconnect(
+                                &c,
+                                &lid,
+                                METHOD_STORE_COMPLETE_OP,
+                                |rid| StoreCompleteOpParams {
+                                    store_id: rid.to_string(),
+                                    ..params.clone()
+                                },
+                            )
+                            .await;
+                            let _ = reply.send(res.map_err(rpc_error_to_commit));
+                        });
+                    }
+                    DriverCmd::FailOpUnknown { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        let lid = params.store_id.clone();
+                        tokio::spawn(async move {
+                            let res: Result<StoreOpStatusResult, RpcError> =
+                                call_store_with_reconnect(
+                                    &c,
+                                    &lid,
+                                    METHOD_STORE_FAIL_OP_UNKNOWN,
+                                    |rid| StoreFailOpUnknownParams {
+                                        store_id: rid.to_string(),
+                                        ..params.clone()
+                                    },
+                                )
+                                .await;
+                            let _ = reply.send(res.map(|r| r.record).map_err(rpc_error_to_commit));
+                        });
+                    }
+                    DriverCmd::OpStatus { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        let lid = params.store_id.clone();
+                        tokio::spawn(async move {
+                            let res: Result<StoreOpStatusResult, RpcError> =
+                                call_store_with_reconnect(
+                                    &c,
+                                    &lid,
+                                    METHOD_STORE_OP_STATUS,
+                                    |rid| StoreOpStatusParams {
+                                        store_id: rid.to_string(),
+                                        ..params.clone()
+                                    },
+                                )
+                                .await;
+                            let _ = reply.send(res.map_err(rpc_error_to_commit));
+                        });
+                    }
+                    DriverCmd::PruneEvents { params, reply } => {
+                        let c = Arc::clone(&conn);
+                        let lid = params.store_id.clone();
+                        tokio::spawn(async move {
+                            let res: Result<StorePruneEventsResult, RpcError> =
+                                call_store_with_reconnect(
+                                    &c,
+                                    &lid,
+                                    METHOD_STORE_PRUNE_EVENTS,
+                                    |rid| StorePruneEventsParams {
+                                        store_id: rid.to_string(),
+                                        through_seq: params.through_seq,
+                                    },
+                                )
+                                .await;
+                            let _ = reply.send(res.map(|r| r.deleted).map_err(|e| e.message));
                         });
                     }
                     DriverCmd::DropTable { params, reply } => {

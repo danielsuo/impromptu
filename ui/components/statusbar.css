@@ -1,0 +1,116 @@
+/* <imp-statusbar> — compact priority-slotted passive status strip (ui/SPEC.md §7.2.5, §7.3 #79) */
+@layer components {
+  @scope (imp-statusbar) {
+    :scope {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-block-size: var(--imp-control-sm);
+      min-inline-size: 0;
+      padding-inline: var(--imp-space-2);
+      background: var(--imp-surface-1);
+      color: var(--imp-fg-muted);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-control);
+      font-variant-numeric: tabular-nums lining-nums;
+      overflow-x: clip;
+    }
+    :scope[compact]:not([compact='false']) {
+      min-block-size: var(--imp-control-xs);
+      padding-inline: var(--imp-space-1);
+      gap: var(--imp-space-1);
+    }
+    :scope[hidden] { display: none; }
+    :scope > [data-part='start'],
+    :scope > [data-part='center'],
+    :scope > [data-part='end'],
+    :scope > [data-slot='start'],
+    :scope > [data-slot='center'],
+    :scope > [data-slot='end'] {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      min-inline-size: 0;
+    }
+    :scope > [data-part='start'], :scope > [data-slot='start'] { order: 1; }
+    :scope > [data-part='center'], :scope > [data-slot='center'] { order: 2; margin-inline: auto; }
+    :scope > [data-part='end'], :scope > [data-slot='end'] { order: 3; margin-inline-start: auto; flex: 0 0 auto; }
+    :scope > [data-part='start']:empty,
+    :scope > [data-part='center']:empty,
+    :scope > [data-part='end']:empty { display: none; }
+
+    [data-part='item'] {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--imp-space-1);
+      min-block-size: var(--imp-control-xs);
+      min-inline-size: 0;
+      padding-block: 0;
+      padding-inline: var(--imp-space-1);
+      border: var(--imp-border-width) solid transparent;
+      border-radius: var(--imp-radius-full);
+      background: transparent;
+      color: var(--imp-fg-muted);
+      font: inherit;
+      white-space: nowrap;
+    }
+    [data-part='item'][data-icon-only] {
+      min-inline-size: var(--imp-control-xs);
+      padding-inline: var(--imp-space-0h);
+      color: var(--imp-fg);
+    }
+    [data-part='item'][data-tone='accent'] { background: var(--imp-accent-soft); color: var(--imp-on-accent-soft); }
+    [data-part='item'][data-tone='ok'] { background: var(--imp-ok-soft); color: var(--imp-on-ok-soft); }
+    [data-part='item'][data-tone='warn'] { background: var(--imp-warn-soft); color: var(--imp-on-warn-soft); }
+    [data-part='item'][data-tone='danger'] { background: var(--imp-danger-soft); color: var(--imp-on-danger-soft); }
+    [data-part='item'][data-tone='info'] { background: var(--imp-info-soft); color: var(--imp-on-info-soft); }
+    button[data-part='item'] {
+      cursor: pointer;
+      touch-action: manipulation;
+      transition: transform var(--imp-duration-fast) var(--imp-ease-spring), opacity var(--imp-duration-fast) var(--imp-ease-standard);
+    }
+    @media (hover: hover) {
+      button[data-part='item'][data-tone='neutral']:hover { background: var(--imp-state-hover); color: var(--imp-fg); }
+    }
+    button[data-part='item'][data-pressed] { transform: scale(var(--imp-scale-press)); }
+    button[data-part='item']:focus-visible { outline: 2px solid var(--imp-focus-ring); outline-offset: 2px; }
+    [data-part='icon'] { display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; line-height: 1; }
+    [data-part='text'] { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    [data-part='live'] {
+      position: fixed;
+      inline-size: 1px;
+      block-size: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+    :scope[data-measuring] > [data-part],
+    :scope[data-measuring] > [data-slot],
+    :scope[data-measuring] [data-part='item'] { flex: 0 0 auto; }
+    :scope[data-measuring] [data-part='text'] { overflow: visible; text-overflow: clip; }
+    :scope[hidden],
+    :scope > [data-slot][hidden],
+    :scope > [data-part][hidden],
+    [data-part='item'][hidden],
+    [hidden] { display: none; }
+
+    @media (any-pointer: coarse) {
+      button[data-part='item'] {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      button[data-part='item'] { transition-duration: 0ms; transform: none; }
+    }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope button[data-part='item'] { transition-duration: 0ms; transform: none; }
+    @media (forced-colors: active) {
+      :scope { background: Canvas; color: CanvasText; }
+      [data-part='item'] { background: Canvas; color: CanvasText; border-color: ButtonBorder; }
+      button[data-part='item'] { color: ButtonText; }
+      button[data-part='item']:focus-visible { outline: 2px solid Highlight; }
+    }
+  }
+}

@@ -4,10 +4,10 @@ use crate::backend::{
     table_event_payload, table_event_target, CommitError, CommitResult, StoreEventKind,
 };
 use crate::orm::{
-    validate_sql_ident, ColSpec, ColType, FilterOp, RowData, SqlVal, TableQuery, TableRowResult,
+    ColSpec, ColType, FilterOp, RowData, SqlVal, TableQuery, TableRowResult,
     TableSpec,
 };
-use crate::sqlite::{csq, push_ev, u64_col};
+use crate::sqlite::{bump_schema_version_conn, csq, push_ev, u64_col, EventStamp};
 use crate::sqlite_util::sq;
 use rusqlite::{
     params, params_from_iter, types::Value as Sv, types::ValueRef, Connection, OptionalExtension,
@@ -118,6 +118,7 @@ pub(crate) fn sqlite_ensure_table_tx(
     conn: &mut Connection,
     spec: &TableSpec,
 ) -> Result<(), String> {
+    crate::backend::validate_noncore_table(&spec.name)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sq("ensure_table tx"))?;
@@ -133,6 +134,7 @@ pub(crate) fn sqlite_ensure_table_tx(
             existing.insert(name, ty.to_ascii_uppercase());
         }
     }
+    let mut ddl_changed = false;
     if existing.is_empty() {
         let mut defs: Vec<String> = spec
             .columns
@@ -149,6 +151,7 @@ pub(crate) fn sqlite_ensure_table_tx(
         defs.push(format!("PRIMARY KEY ({})", spec.primary_key));
         let ddl = format!("CREATE TABLE IF NOT EXISTS {} ({});", spec.name, defs.join(", "));
         tx.execute_batch(&ddl).map_err(sq("create table"))?;
+        ddl_changed = true;
     } else {
         let mut expected: Vec<(&str, ColType, bool, &str)> = spec
             .columns
@@ -180,6 +183,7 @@ pub(crate) fn sqlite_ensure_table_tx(
                     ty.sqlite_affinity()
                 );
                 tx.execute_batch(&alt).map_err(sq("alter table"))?;
+                ddl_changed = true;
             }
         }
     }
@@ -192,6 +196,9 @@ pub(crate) fn sqlite_ensure_table_tx(
             idx.columns.join(", ")
         );
         tx.execute_batch(&sql).map_err(sq("create index"))?;
+    }
+    if ddl_changed {
+        bump_schema_version_conn(&tx)?;
     }
     tx.commit().map_err(sq("ensure_table commit"))
 }
@@ -315,7 +322,7 @@ pub(crate) fn apply_table_put(
     spec: &TableSpec,
     pk: &SqlVal,
     values: &BTreeMap<String, SqlVal>,
-    (actor, silent, now): (&str, bool, i64),
+    (actor, silent, now, client_op_id): (&str, bool, i64, Option<&str>),
     r: &mut CommitResult,
 ) -> Result<(), CommitError> {
     let pk = spec.validate_pk(pk.clone()).map_err(CommitError::Validation)?;
@@ -384,14 +391,18 @@ pub(crate) fn apply_table_put(
         .ok_or_else(|| CommitError::Backend(format!("missing row after table_put on '{}'", spec.name)))?;
     if !silent {
         let pl = table_event_payload(&spec.name, &pk, row.version, None);
+        let target = table_event_target(&spec.name, &pk);
         push_ev(
             tx,
             r,
-            StoreEventKind::TablePut.as_str(),
-            actor.trim(),
-            &table_event_target(&spec.name, &pk),
-            &pl,
-            now,
+            EventStamp {
+                kind: StoreEventKind::TablePut.as_str(),
+                actor: actor.trim(),
+                target: &target,
+                payload: &pl,
+                now,
+                client_op_id,
+            },
         )?;
     }
     r.table_rows.push(TableRowResult { table: spec.name.clone(), row });
@@ -403,7 +414,7 @@ pub(crate) fn apply_table_patch(
     spec: &TableSpec,
     pk: &SqlVal,
     fields: &BTreeMap<String, SqlVal>,
-    (actor, silent, now): (&str, bool, i64),
+    (actor, silent, now, client_op_id): (&str, bool, i64, Option<&str>),
     r: &mut CommitResult,
 ) -> Result<(), CommitError> {
     let pk = spec.validate_pk(pk.clone()).map_err(CommitError::Validation)?;
@@ -452,14 +463,18 @@ pub(crate) fn apply_table_patch(
         .ok_or_else(|| CommitError::Backend(format!("missing row after table_patch on '{}'", spec.name)))?;
     if !silent {
         let pl = table_event_payload(&spec.name, &pk, row.version, Some(&patched_names));
+        let target = table_event_target(&spec.name, &pk);
         push_ev(
             tx,
             r,
-            StoreEventKind::TablePatch.as_str(),
-            actor.trim(),
-            &table_event_target(&spec.name, &pk),
-            &pl,
-            now,
+            EventStamp {
+                kind: StoreEventKind::TablePatch.as_str(),
+                actor: actor.trim(),
+                target: &target,
+                payload: &pl,
+                now,
+                client_op_id,
+            },
         )?;
     }
     r.table_rows.push(TableRowResult { table: spec.name.clone(), row });
@@ -470,7 +485,7 @@ pub(crate) fn sqlite_introspect_table(
     conn: &Connection,
     table: &str,
 ) -> Result<Option<TableSpec>, String> {
-    validate_sql_ident("table", table)?;
+    crate::backend::validate_noncore_table(table)?;
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(sq("pragma table_info"))?;

@@ -1,0 +1,121 @@
+name = "speech2text"
+version = "0.1.0"
+rpc_version = 1
+description = "Configurable streaming Speech-to-Text dictation for the Omnibox with non-clobbering live edits, stop-on-Send, and MediaRecorder server fallback."
+cmd = ["impromptu-speech2text"]
+handshake = true
+handshake_timeout_ms = 5000
+
+[capabilities]
+allow = []
+allow_in_subagent = false
+
+[[groups]]
+name = "speech2text"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "Omnibox Speech-to-Text streaming dictation and audio transcription fallback."
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.speech2text"
+"x-category" = "appearance"
+"x-title" = "Speech to Text"
+"x-description" = "Streaming dictation provider, language, streaming mode, duration cap, and server transcription endpoint."
+"x-order" = 25
+
+[groups.config_schema.properties.enabled]
+type = "boolean"
+default = true
+title = "Enable Speech to Text"
+description = "Show the Omnibox microphone toggle and allow voice dictation."
+"x-reload" = "hot"
+
+[groups.config_schema.properties.provider]
+type = "string"
+enum = ["auto", "web_speech", "gemini", "openai", "server"]
+default = "auto"
+title = "Transcription provider"
+description = "auto streams via Web Speech API and falls back to server transcription when configured."
+"x-reload" = "hot"
+
+[groups.config_schema.properties.language]
+type = "string"
+default = ""
+title = "Recognition language"
+description = "BCP-47 language tag (empty uses browser navigator.language, e.g. en-US)."
+"x-reload" = "hot"
+
+[groups.config_schema.properties.model]
+type = ["string", "null"]
+title = "Transcription model"
+description = "Optional server-side transcription model override."
+"x-reload" = "hot"
+
+[groups.config_schema.properties.endpoint]
+type = ["string", "null"]
+title = "Transcription endpoint"
+description = "Optional HTTPS endpoint override for openai or gemini server transcription."
+"x-reload" = "hot"
+"x-advanced" = true
+
+[groups.config_schema.properties.api_key_env]
+type = ["string", "null"]
+title = "API key env var"
+description = "Environment variable holding the server transcription API key."
+"x-reload" = "hot"
+"x-advanced" = true
+
+[groups.config_schema.properties.api_key]
+type = ["string", "null"]
+title = "API key"
+description = "Optional API key for OSS Gemini or OpenAI server transcription."
+"x-secret" = true
+"x-door" = "one-way"
+"x-reload" = "hot"
+"x-advanced" = true
+
+[groups.config_schema.properties.continuous]
+type = "boolean"
+default = true
+title = "Continuous dictation"
+description = "Keep listening across pauses until stopped or submitted."
+"x-reload" = "hot"
+
+[groups.config_schema.properties.interim_results]
+type = "boolean"
+default = true
+title = "Stream interim results"
+description = "Insert live interim speech hypotheses as you speak."
+"x-reload" = "hot"
+
+[groups.config_schema.properties.max_duration_secs]
+type = "integer"
+minimum = 5
+maximum = 300
+default = 60
+title = "Max recording seconds"
+description = "Maximum duration of a single dictation or recording session."
+"x-reload" = "hot"
+"x-advanced" = true
+
+[ui]
+entry = "ui/dist/index.js"
+styles = ["ui/speech2text.css"]
+widgets = ["speech2text.mic"]
+
+[ui.capabilities]
+capabilities = [
+  "ui.read",
+  "state.read:config",
+]
+reads = ["config"]
+
+[[ui.commands]]
+id = "speech2text.toggle"
+title = "Dictate"
+description = "Toggle Speech-to-Text dictation in the Omnibox."
+door = "two-way"
+aliases = ["dictate", "/dictate", "voice", "/voice"]

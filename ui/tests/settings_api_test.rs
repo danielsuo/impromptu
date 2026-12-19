@@ -1,0 +1,1838 @@
+//! End-to-end HTTP integration suite for `GET /api/settings`, `GET /api/settings/raw`, and
+//! `PATCH /api/settings` (`todo/WORKBENCH.md` §§3.1–3.4 & §6.2 Gate #4).
+
+use agent_test_common::http::raw_http;
+use impromptu_host::config::{sha256_hex, EMPTY_CONFIG_SHA256};
+use impromptu_store::open_store_path;
+use impromptu_ui::api_ui_drive::TurnTokenSpec;
+use impromptu_ui::{start_server, ServerConfig};
+use serde_json::{json, Value};
+use std::fs;
+use std::net::SocketAddr;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+fn find_plugins_runfile_dir(dir: &std::path::Path, depth: usize) -> Option<PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    let candidate = dir.join("plugins");
+    if candidate.join("store/plugin.toml").is_file() {
+        return Some(candidate);
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_plugins_runfile_dir(&path, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn workspace_plugins_dir() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let direct = manifest_dir.join("../plugins");
+    if direct.join("store/plugin.toml").is_file() {
+        return direct;
+    }
+    if let Ok(srcdir) = std::env::var("TEST_SRCDIR") {
+        let base = PathBuf::from(srcdir);
+        let root = std::env::var("TEST_WORKSPACE")
+            .ok()
+            .map(|ws| base.join(ws))
+            .filter(|p| p.is_dir())
+            .unwrap_or(base);
+        if let Some(found) = find_plugins_runfile_dir(&root, 6) {
+            return found;
+        }
+    }
+    panic!("cannot locate workspace plugins/ directory from {}", manifest_dir.display());
+}
+
+fn find_field<'a>(snap: &'a Value, path: &str) -> &'a Value {
+    let sections = snap["sections"].as_array().expect("sections array");
+    for sec in sections {
+        if sec["enabledField"]["path"].as_str() == Some(path) {
+            return &sec["enabledField"];
+        }
+        if let Some(fields) = sec["fields"].as_array() {
+            for f in fields {
+                if f["path"].as_str() == Some(path) {
+                    return f;
+                }
+            }
+        }
+    }
+    panic!("field '{path}' not found in snapshot ({} sections)", sections.len());
+}
+
+async fn http_json(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (u16, String, Value) {
+    let origin = format!("http://127.0.0.1:{}", addr.port());
+    let has_origin = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("origin") || k.eq_ignore_ascii_case("x-omit-origin"));
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if !matches!(method, "GET" | "HEAD") && !has_origin {
+        headers.push(("Origin", origin.as_str()));
+    }
+    let body_str = body.map(|v| v.to_string());
+    if body_str.is_some() {
+        headers.push(("Content-Type", "application/json"));
+    }
+    for &(k, v) in extra_headers {
+        if !k.eq_ignore_ascii_case("x-omit-origin") {
+            headers.push((k, v));
+        }
+    }
+    let resp = raw_http(addr, method, path, &headers, body_str.as_deref()).await;
+    let text = resp.body().to_string();
+    let parsed = serde_json::from_str::<Value>(&text).unwrap_or_else(|e| {
+        panic!("{method} {path} (status {}) returned non-JSON: {e}\n{text}", resp.status)
+    });
+    (resp.status, text, parsed)
+}
+
+#[tokio::test]
+async fn gate4_sparse_patch_comment_preservation_byte_for_byte_reset_and_secret_opacity() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let store = open_store_path(&db).expect("open store");
+    let cfg_path = tmp.path().join("config.toml");
+
+    let original = concat!(
+        "# header: operator config\n",
+        "\n",
+        "[gemini]\n",
+        "api_key = \"sk-test-secret\" # keep me\n",
+        "\n",
+        "[custom]\n",
+        "foo = 1 # userland key\n",
+    );
+    fs::write(&cfg_path, original).expect("write seed config.toml");
+    let h0 = sha256_hex(original.as_bytes());
+
+    let mut cfg = ServerConfig::new(&db)
+        .with_config_path(&cfg_path)
+        .with_builtin_plugin_roots([workspace_plugins_dir()]);
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = start_server(cfg).await.expect("start server");
+    let addr = srv.addr();
+
+    // 1. GET /api/settings returns rolled-up core + plugin catalog, exact baseHash, unmodeled
+    //    `["custom"]`, and 0 occurrences of `"sk-test-secret"`.
+    let (st, raw_get, snap0) = http_json(addr, "GET", "/api/settings", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(
+        !raw_get.contains("sk-test-secret") && !raw_get.contains("sk-test"),
+        "secret or prefix leaked in GET /api/settings"
+    );
+    assert_eq!(snap0["file"]["exists"], json!(true));
+    assert_eq!(snap0["file"]["writable"], json!(true));
+    assert_eq!(snap0["file"]["baseHash"], json!(h0));
+    assert_eq!(snap0["pendingRestartKeys"], json!([]));
+    assert_eq!(snap0["unmodeledSections"], json!(["custom"]));
+
+    let api_key_view = find_field(&snap0, "gemini.api_key");
+    assert_eq!(api_key_view["control"], json!("secret"));
+    assert!(api_key_view.get("effectiveValue").is_none());
+    assert!(api_key_view.get("userValue").is_none());
+    assert_eq!(api_key_view["defaultValue"], Value::Null);
+    assert_eq!(
+        api_key_view["secretState"],
+        json!({ "configured": true, "source": "user", "sourceLabel": "config.toml" })
+    );
+    assert_eq!(api_key_view["modified"], json!(true));
+
+    let theme0 = find_field(&snap0, "ui.theme");
+    assert_eq!(theme0["defaultValue"], json!("default"));
+    assert_eq!(theme0["effectiveValue"], json!("default"));
+    assert_eq!(theme0["source"], json!("default"));
+    assert_eq!(theme0["modified"], json!(false));
+    assert_eq!(theme0["reload"], json!("hot"));
+
+    // Read-only raw TOML preview preserves comments verbatim while scrubbing secrets to [REDACTED].
+    let (st_raw, raw_body, raw_json) =
+        http_json(addr, "GET", "/api/settings/raw", &[], None).await;
+    assert_eq!(st_raw, 200);
+    assert!(!raw_body.contains("sk-test-secret"));
+    let preview = raw_json["toml"].as_str().expect("toml preview");
+    assert!(preview.contains("# header: operator config"));
+    assert!(preview.contains("api_key = \"[REDACTED]\" # keep me"));
+    assert!(preview.contains("[custom]\nfoo = 1 # userland key"));
+
+    // 2. Setting an unset field to its schema default (`ui.theme = "default"`) produces 0 disk diff.
+    let (st_noop, noop_body, noop_json) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-noop",
+            "baseHash": h0,
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "default" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_noop, 200);
+    assert!(!noop_body.contains("sk-test-secret"));
+    assert_eq!(noop_json["wrote"], json!(false));
+    assert_eq!(noop_json["file"]["baseHash"], json!(h0));
+    assert_eq!(fs::read(&cfg_path).unwrap(), original.as_bytes());
+
+    // 3. `validateOnly: true` validates without writing a single byte.
+    let (st_val, _, val_json) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-dry",
+            "baseHash": h0,
+            "validateOnly": true,
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "warm-paper" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_val, 200);
+    assert_eq!(val_json["wrote"], json!(false));
+    assert_eq!(val_json["validatedOnly"], json!(true));
+    assert_eq!(find_field(&val_json, "ui.theme")["effectiveValue"], json!("warm-paper"));
+    assert_eq!(fs::read(&cfg_path).unwrap(), original.as_bytes());
+
+    // 4. Patching `ui.theme = "warm-paper"` adds ONLY `[ui]\ntheme = "warm-paper"` with every
+    //    comment, blank line, `[custom]`, and `api_key` byte-identical.
+    let (st_set, set_body, set_json) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-theme-1",
+            "baseHash": h0,
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "warm-paper" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_set, 200);
+    assert!(!set_body.contains("sk-test-secret"));
+    assert_eq!(set_json["wrote"], json!(true));
+    assert_eq!(set_json["changedPaths"], json!(["ui.theme"]));
+    assert_eq!(set_json["pendingRestartKeys"], json!([]));
+    let h1 = set_json["file"]["baseHash"].as_str().unwrap().to_string();
+    assert_ne!(h1, h0);
+    assert_eq!(
+        fs::read_to_string(&cfg_path).unwrap(),
+        format!("{original}\n[ui]\ntheme = \"warm-paper\"\n")
+    );
+    let theme1 = find_field(&set_json, "ui.theme");
+    assert_eq!(theme1["effectiveValue"], json!("warm-paper"));
+    assert_eq!(theme1["userValue"], json!("warm-paper"));
+    assert_eq!(theme1["source"], json!("user"));
+    assert_eq!(theme1["modified"], json!(true));
+
+    // Verify `config.updated` Store event was emitted with zero secret values.
+    let evts: Vec<_> = store
+        .events_since(0, Some(50))
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind.as_str() == "config.updated")
+        .collect();
+    assert!(!evts.is_empty(), "expected config.updated event on Store");
+    let last_evt_str = serde_json::to_string(evts.last().unwrap()).unwrap();
+    assert!(!last_evt_str.contains("sk-test-secret"));
+    assert!(last_evt_str.contains("ui.theme"));
+
+    // 5. Resetting `ui.theme` via `op: "unset"` restores original file BYTE-FOR-BYTE.
+    let (st_unset, unset_body, unset_json) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-reset-1",
+            "baseHash": h1,
+            "ops": [{ "op": "unset", "path": "ui.theme" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_unset, 200);
+    assert!(!unset_body.contains("sk-test-secret"));
+    assert_eq!(unset_json["file"]["baseHash"], json!(h0));
+    assert_eq!(fs::read(&cfg_path).unwrap(), original.as_bytes());
+
+    // 6. Setting `ui.theme = "terminal"` then setting back to `"default"` ALSO restores BYTE-FOR-BYTE.
+    let (st_t, _, t_json) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-term",
+            "baseHash": h0,
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "terminal" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_t, 200);
+    let ht = t_json["file"]["baseHash"].as_str().unwrap().to_string();
+    let (st_def, _, def_json) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-def",
+            "baseHash": ht,
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "default" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_def, 200);
+    assert_eq!(def_json["file"]["baseHash"], json!(h0));
+    assert_eq!(fs::read(&cfg_path).unwrap(), original.as_bytes());
+
+    // 7. Secret lifecycle: `[REDACTED]` rejected (400), non-string rejected (400, 0 leaks),
+    //    `""` clears cleanly to `{ configured: false, source: "none" }`, setting new secret works
+    //    and never leaks, and `op: "unset"` clears cleanly.
+    let (st_red, red_body, red_json) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-red",
+            "baseHash": h0,
+            "ops": [{ "op": "set", "path": "gemini.api_key", "value": "[REDACTED]" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_red, 400);
+    assert_eq!(red_json["code"], json!("E_REDACTED_PLACEHOLDER"));
+    assert!(!red_body.contains("sk-test-secret"));
+    assert_eq!(fs::read(&cfg_path).unwrap(), original.as_bytes());
+
+    let (st_clr, clr_body, clr_json) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-clr",
+            "baseHash": h0,
+            "ops": [{ "op": "set", "path": "gemini.api_key", "value": "" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_clr, 200);
+    assert!(!clr_body.contains("sk-test-secret"));
+    assert_eq!(
+        find_field(&clr_json, "gemini.api_key")["secretState"],
+        json!({ "configured": false, "source": "none" })
+    );
+    assert!(!fs::read_to_string(&cfg_path).unwrap().contains("sk-test-secret"));
+    assert!(fs::read_to_string(&cfg_path).unwrap().contains("[custom]\nfoo = 1 # userland key"));
+
+    let h_cleared = clr_json["file"]["baseHash"].as_str().unwrap().to_string();
+    let (st_new_sec, new_sec_body, new_sec_json) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-sec-new",
+            "baseHash": h_cleared,
+            "ops": [{ "op": "set", "path": "gemini.api_key", "value": "sk-rotated-99999" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_new_sec, 200);
+    assert!(!new_sec_body.contains("sk-rotated-99999") && !new_sec_body.contains("sk-rotated"));
+    assert_eq!(
+        find_field(&new_sec_json, "gemini.api_key")["secretState"],
+        json!({ "configured": true, "source": "user", "sourceLabel": "config.toml" })
+    );
+    assert_eq!(fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let h_rot = new_sec_json["file"]["baseHash"].as_str().unwrap().to_string();
+    let (st_unsec, unsec_body, unsec_json) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-sec-unset",
+            "baseHash": h_rot,
+            "ops": [{ "op": "unset", "path": "gemini.api_key" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_unsec, 200);
+    assert!(!unsec_body.contains("sk-rotated-99999"));
+    assert_eq!(
+        find_field(&unsec_json, "gemini.api_key")["secretState"],
+        json!({ "configured": false, "source": "none" })
+    );
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_user_config_first_write_0600_and_bundle_default_protection() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let _store = open_store_path(&db).expect("open store");
+
+    let bundle_path = tmp.path().join("imp.default.toml");
+    let bundle_raw = "# auto-generated bundle\n[ui]\ndensity = \"comfortable\"\n";
+    fs::write(&bundle_path, bundle_raw).unwrap();
+
+    let missing_user = tmp.path().join("xdg").join("impromptu").join("config.toml");
+    assert!(!missing_user.exists());
+
+    let mut cfg = ServerConfig::new(&db)
+        .with_config_path(&bundle_path)
+        .with_user_config_path(&missing_user)
+        .with_bundle_config_path(&bundle_path);
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = start_server(cfg).await.expect("start server");
+    let addr = srv.addr();
+
+    let (st, _, snap0) = http_json(addr, "GET", "/api/settings", &[], None).await;
+    assert_eq!(st, 200);
+    assert_eq!(snap0["file"]["path"], json!(missing_user.to_string_lossy()));
+    assert_eq!(snap0["file"]["exists"], json!(false));
+    assert_eq!(snap0["file"]["writable"], json!(true));
+    assert_eq!(snap0["file"]["baseHash"], json!(EMPTY_CONFIG_SHA256));
+    assert_eq!(snap0["file"]["overrideCount"], json!(0));
+    // Layer-1 bundle default applies as source `default` labeled `imp.default.toml`.
+    let density = find_field(&snap0, "ui.density");
+    assert_eq!(density["effectiveValue"], json!("comfortable"));
+    assert_eq!(density["source"], json!("default"));
+    assert_eq!(density["sourceLabel"], json!("imp.default.toml"));
+    assert_eq!(density["modified"], json!(false));
+
+    // First-time PATCH creates parent directories + `config.toml` with mode 0600 and single sparse key,
+    // while leaving `imp.default.toml` completely untouched!
+    let (st_p, _, p_json) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-first",
+            "baseHash": EMPTY_CONFIG_SHA256,
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "warm-paper" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_p, 200);
+    assert_eq!(p_json["file"]["exists"], json!(true));
+    assert_eq!(p_json["file"]["overrideCount"], json!(1));
+    assert_eq!(fs::read_to_string(&missing_user).unwrap(), "[ui]\ntheme = \"warm-paper\"\n");
+    assert_eq!(fs::metadata(&missing_user).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read_to_string(&bundle_path).unwrap(), bundle_raw);
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn six_layer_provenance_cli_env_lock_409_and_atomic_batch_rollback() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let _store = open_store_path(&db).expect("open store");
+    let bundle_path = tmp.path().join("imp.default.toml");
+    let cfg_path = tmp.path().join("config.toml");
+
+    fs::write(&bundle_path, "[ui]\ndensity = \"compact\"\n").unwrap();
+    let user_seed = concat!(
+        "[ui]\n",
+        "theme = \"warm-paper\"\n",
+        "port = 7740\n",
+        "\n",
+        "[models]\n",
+        "default = \"gemini:gemini-2.5-flash\"\n",
+        "\n",
+        "[roles.worker]\n",
+        "model = \"gemini:gemini-2.5-pro\"\n",
+    );
+    fs::write(&cfg_path, user_seed).unwrap();
+    let h0 = sha256_hex(user_seed.as_bytes());
+
+    let mut cfg = ServerConfig::new(&db)
+        .with_config_path(&cfg_path)
+        .with_bundle_config_path(&bundle_path)
+        .with_active_role("worker")
+        .with_builtin_plugin_roots([workspace_plugins_dir()])
+        .with_env_override("store.path", json!("/env/override.db"), "IMP_STORE_PATH")
+        .with_env_override("gemini.api_key", json!("env-gem-secret-xyz"), "GEMINI_API_KEY")
+        .with_cli_override("ui.port", json!(7799), "--ui-port");
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = start_server(cfg).await.expect("start server");
+    let addr = srv.addr();
+
+    let (st, raw, snap) = http_json(addr, "GET", "/api/settings", &[], None).await;
+    assert_eq!(st, 200);
+    assert!(!raw.contains("env-gem-secret-xyz"));
+
+    // Verify all 6 layers simultaneously!
+    assert_eq!(find_field(&snap, "ui.color_scheme")["source"], json!("default"));
+    assert_eq!(find_field(&snap, "ui.density")["effectiveValue"], json!("compact"));
+    assert_eq!(find_field(&snap, "ui.density")["sourceLabel"], json!("imp.default.toml"));
+    assert_eq!(find_field(&snap, "ui.theme")["source"], json!("user"));
+    assert_eq!(find_field(&snap, "ui.theme")["effectiveValue"], json!("warm-paper"));
+
+    let model = find_field(&snap, "models.default");
+    assert_eq!(model["source"], json!("role"));
+    assert_eq!(model["sourceLabel"], json!("[roles.worker]"));
+    assert_eq!(model["effectiveValue"], json!("gemini:gemini-2.5-pro"));
+    assert_eq!(model["userValue"], json!("gemini:gemini-2.5-flash"));
+
+    let store_p = find_field(&snap, "store.path");
+    assert_eq!(store_p["source"], json!("env"));
+    assert_eq!(store_p["effectiveValue"], json!("/env/override.db"));
+    assert_eq!(store_p["locked"], json!(true));
+    assert_eq!(store_p["sourceLabel"], json!("IMP_STORE_PATH"));
+    assert_eq!(store_p["lockReason"], json!("Set by IMP_STORE_PATH"));
+
+    let gem_key = find_field(&snap, "gemini.api_key");
+    assert_eq!(gem_key["locked"], json!(true));
+    assert_eq!(
+        gem_key["secretState"],
+        json!({ "configured": true, "source": "env", "sourceLabel": "GEMINI_API_KEY" })
+    );
+
+    let port = find_field(&snap, "ui.port");
+    assert_eq!(port["defaultValue"], json!(7700));
+    assert_eq!(port["effectiveValue"], json!(7799));
+    assert_eq!(port["userValue"], json!(7740));
+    assert_eq!(port["source"], json!("cli"));
+    assert_eq!(port["locked"], json!(true));
+    assert_eq!(port["sourceLabel"], json!("--ui-port"));
+    assert_eq!(port["lockReason"], json!("Set by --ui-port"));
+
+    // PATCH targeting CLI-locked `ui.port` returns 409 E_SETTING_LOCKED without touching disk.
+    let (st_cli, _, cli_err) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-cli-lock",
+            "baseHash": h0,
+            "ops": [{ "op": "set", "path": "ui.port", "value": 8080 }]
+        })),
+    )
+    .await;
+    assert_eq!(st_cli, 409);
+    assert_eq!(cli_err["code"], json!("E_SETTING_LOCKED"));
+    assert_eq!(cli_err["diagnostics"][0]["lockReason"], json!("Set by --ui-port"));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), user_seed);
+
+    // Atomic multi-key batch (valid `ui.theme` + env-locked `store.path`) fails 409 with 0 writes!
+    let (st_env, _, env_err) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-env-batch",
+            "baseHash": h0,
+            "ops": [
+                { "op": "set", "path": "ui.theme", "value": "terminal" },
+                { "op": "set", "path": "store.path", "value": "/other.db" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_env, 409);
+    assert_eq!(env_err["code"], json!("E_SETTING_LOCKED"));
+    assert_eq!(env_err["diagnostics"][0]["lockReason"], json!("Set by IMP_STORE_PATH"));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), user_seed);
+
+    // Schema-invalid batch (`ui.theme = "invalid-theme"`) returns 400 E_SETTING_INVALID with 0 writes.
+    let (st_bad, _, bad_err) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-bad",
+            "baseHash": h0,
+            "ops": [
+                { "op": "set", "path": "ui.density", "value": "comfortable" },
+                { "op": "set", "path": "ui.theme", "value": "not-a-theme" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_bad, 400);
+    assert_eq!(bad_err["code"], json!("E_SETTING_INVALID"));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), user_seed);
+
+    // Duplicate shortcut chord collision returns 400 E_SETTING_INVALID with 0 writes.
+    let (st_sc, _, sc_err) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-chord",
+            "baseHash": h0,
+            "ops": [{ "op": "set", "path": "ui.shortcuts.toggle_feedback", "value": "Mod+Shift+p" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_sc, 400);
+    assert_eq!(sc_err["code"], json!("E_SETTING_INVALID"));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), user_seed);
+
+    // Pinned core groups `plugins.turn.enabled = false` and `plugins.store.enabled = false`
+    // return 409 E_SETTING_LOCKED with zero disk mutation.
+    for pinned_path in ["plugins.turn.enabled", "plugins.store.enabled"] {
+        assert_eq!(find_field(&snap, pinned_path)["locked"], json!(true));
+        let (st_pin, _, pin_err) = http_json(
+            addr,
+            "PATCH",
+            "/api/settings",
+            &[],
+            Some(json!({
+                "clientOpId": format!("op-pin-{pinned_path}"),
+                "baseHash": h0,
+                "ops": [{ "op": "set", "path": pinned_path, "value": false }]
+            })),
+        )
+        .await;
+        assert_eq!(st_pin, 409, "pinned {pinned_path} must reject with 409");
+        assert_eq!(pin_err["code"], json!("E_SETTING_LOCKED"));
+    }
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), user_seed);
+
+    // `op: "unset"` on a shadowed user value under CLI lock IS permitted (§3.3.1), removing the
+    // shadowed `port = 7740` line while effective `ui.port` stays locked at CLI `7799`.
+    let (st_un, _, un_json) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-unshadow",
+            "baseHash": h0,
+            "ops": [{ "op": "unset", "path": "ui.port" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_un, 200);
+    let port_after = find_field(&un_json, "ui.port");
+    assert_eq!(port_after["effectiveValue"], json!(7799));
+    assert!(port_after.get("userValue").is_none());
+    assert_eq!(port_after["modified"], json!(false));
+    assert_eq!(port_after["locked"], json!(true));
+    assert!(!fs::read_to_string(&cfg_path).unwrap().contains("port = 7740"));
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn auth_401_csrf_403_tainted_403_agent_secret_403_cas_409_and_malformed_toml_fail_closed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let _store = open_store_path(&db).expect("open store");
+    let cfg_path = tmp.path().join("config.toml");
+    let seed = "[gemini]\napi_key = \"sk-test-secret\"\n";
+    fs::write(&cfg_path, seed).unwrap();
+    let h0 = sha256_hex(seed.as_bytes());
+
+    let mut cfg = ServerConfig::new(&db)
+        .with_config_path(&cfg_path)
+        .with_builtin_plugin_roots([workspace_plugins_dir()])
+        .with_auth_token("ui-session-secret-token");
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = start_server(cfg).await.expect("start server");
+    let addr = srv.addr();
+    let auth = ("Authorization", "Bearer ui-session-secret-token");
+
+    // 1. Missing or wrong auth token -> 401 Unauthorized on GET, raw, and PATCH (0 disk writes).
+    let (st_unauth_get, _, _) = http_json(addr, "GET", "/api/settings", &[], None).await;
+    assert_eq!(st_unauth_get, 401);
+    let (st_unauth_raw, _, _) = http_json(addr, "GET", "/api/settings/raw", &[], None).await;
+    assert_eq!(st_unauth_raw, 401);
+    let (st_unauth_patch, _, _) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[("Authorization", "Bearer wrong-token")],
+        Some(json!({
+            "clientOpId": "op-unauth",
+            "baseHash": h0,
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "terminal" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_unauth_patch, 401);
+
+    // 2. CSRF rejections (cross-origin Origin, Sec-Fetch-Site: cross-site, cross-origin Referer) -> 403.
+    for csrf_hdrs in [
+        vec![auth, ("Origin", "https://evil.example")],
+        vec![auth, ("Sec-Fetch-Site", "cross-site")],
+        vec![auth, ("x-omit-origin", "1"), ("Referer", "https://evil.example/page")],
+    ] {
+        let (st_csrf, _, _) = http_json(
+            addr,
+            "PATCH",
+            "/api/settings",
+            &csrf_hdrs,
+            Some(json!({
+                "clientOpId": "op-csrf",
+                "baseHash": h0,
+                "ops": [{ "op": "set", "path": "ui.theme", "value": "terminal" }]
+            })),
+        )
+        .await;
+        assert_eq!(st_csrf, 403, "CSRF headers {csrf_hdrs:?} must be rejected 403");
+    }
+
+    // 3. Tainted caller rejections -> 403 with 0 disk writes.
+    let turn_tok = srv
+        .mint_turn_token(TurnTokenSpec::new("turn-tainted-1", "agent:worker"))
+        .expect("mint turn token");
+    assert!(srv.mark_turn_tainted("turn-tainted-1"));
+
+    for taint_hdrs in [
+        vec![auth, ("x-impromptu-tainted", "true")],
+        vec![auth, ("x-imp-tainted", "1")],
+        vec![auth, ("x-impromptu-provenance", "untrusted_data")],
+        vec![auth, ("x-imp-turn-token", turn_tok.as_str())],
+        vec![auth, ("x-imp-turn-id", "turn-tainted-1")],
+        vec![auth, ("x-impromptu-principal", "store")],
+    ] {
+        let (st_taint, body_taint, _) = http_json(
+            addr,
+            "PATCH",
+            "/api/settings",
+            &taint_hdrs,
+            Some(json!({
+                "clientOpId": "op-taint",
+                "baseHash": h0,
+                "ops": [{ "op": "set", "path": "ui.theme", "value": "terminal" }]
+            })),
+        )
+        .await;
+        assert_eq!(st_taint, 403, "taint headers {taint_hdrs:?} must fail closed 403: {body_taint}");
+        assert!(!body_taint.contains("sk-test-secret"));
+    }
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), seed);
+
+    // 4. Non-human (agent / WebMCP) secret write rejected with 403 E_FORBIDDEN (0 disk writes).
+    for non_human in [
+        vec![auth, ("x-impromptu-principal", "agent:worker1")],
+        vec![auth, ("x-impromptu-source", "webmcp")],
+    ] {
+        let (st_ag, body_ag, err_ag) = http_json(
+            addr,
+            "PATCH",
+            "/api/settings",
+            &non_human,
+            Some(json!({
+                "clientOpId": "op-ag-sec",
+                "baseHash": h0,
+                "ops": [{ "op": "set", "path": "gemini.api_key", "value": "sk-agent-secret" }]
+            })),
+        )
+        .await;
+        assert_eq!(st_ag, 403);
+        assert_eq!(err_ag["code"], json!("E_FORBIDDEN"));
+        assert!(!body_ag.contains("sk-agent-secret") && !body_ag.contains("sk-test-secret"));
+    }
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), seed);
+
+    // 5. Optimistic `baseHash` CAS: client A succeeds (H0 -> H1), client B with stale H0 fails
+    //    409 E_CONFIG_CHANGED with fresh `currentBaseHash == H1` + fresh `snapshot` (0 leaks, 0 overwrite).
+    let (st_a, _, json_a) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[auth],
+        Some(json!({
+            "clientOpId": "op-client-a",
+            "baseHash": h0,
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "warm-paper" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_a, 200);
+    let h1 = json_a["file"]["baseHash"].as_str().unwrap().to_string();
+    assert_ne!(h1, h0);
+    let disk_after_a = fs::read_to_string(&cfg_path).unwrap();
+
+    let (st_b, body_b, json_b) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[auth],
+        Some(json!({
+            "clientOpId": "op-client-b",
+            "baseHash": h0,
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "terminal" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_b, 409);
+    assert!(!body_b.contains("sk-test-secret") && !body_b.contains("ui-session-secret-token"));
+    assert_eq!(json_b["code"], json!("E_CONFIG_CHANGED"));
+    assert_eq!(json_b["currentBaseHash"], json!(h1));
+    assert_eq!(json_b["snapshot"]["file"]["baseHash"], json!(h1));
+    assert_eq!(
+        find_field(&json_b["snapshot"], "ui.theme")["effectiveValue"],
+        json!("warm-paper")
+    );
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), disk_after_a);
+
+    // 6. Malformed existing user config.toml fails closed with 400 E_TOML_SYNTAX + line/column,
+    //    never truncating or overwriting user's file (and never leaking secrets!).
+    let malformed = "[gemini]\napi_key = \"sk-test-secret\"\n[ui\ntheme = \"warm-paper\"\n";
+    fs::write(&cfg_path, malformed).unwrap();
+    let hm = sha256_hex(malformed.as_bytes());
+    let (st_mg, body_mg, json_mg) = http_json(addr, "GET", "/api/settings", &[auth], None).await;
+    assert_eq!(st_mg, 400);
+    assert_eq!(json_mg["code"], json!("E_TOML_SYNTAX"));
+    assert_eq!(json_mg["diagnostics"][0]["line"], json!(3));
+    assert!(!body_mg.contains("sk-test-secret"));
+
+    let (st_mp, body_mp, json_mp) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[auth],
+        Some(json!({
+            "clientOpId": "op-malformed",
+            "baseHash": hm,
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "terminal" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_mp, 400);
+    assert_eq!(json_mp["code"], json!("E_TOML_SYNTAX"));
+    assert!(!body_mp.contains("sk-test-secret"));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), malformed);
+
+    // 7. Non-admin principal fails closed with 403 E_FORBIDDEN (never leaking TOML syntax diagnostics).
+    let (st_unpriv, body_unpriv, json_unpriv) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[auth, ("X-Impromptu-Principal", "human:guest")],
+        Some(json!({
+            "clientOpId": "op-unpriv",
+            "baseHash": hm,
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "terminal" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_unpriv, 403);
+    assert_eq!(json_unpriv["code"], json!("E_FORBIDDEN"));
+    assert!(!body_unpriv.contains("sk-test-secret"));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), malformed);
+
+    // 8. With valid RBAC single-user config, non-owner principal is rejected with 403 E_FORBIDDEN.
+    let rbac_cfg = "[plugins.rbac]\nenabled = true\n\n[plugins.rbac.tenancy]\nmode = \"single_user\"\nowner = \"human:alice\"\n";
+    fs::write(&cfg_path, rbac_cfg).unwrap();
+    let (st_rbac, _, json_rbac) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[auth, ("X-Impromptu-Principal", "human:bob")],
+        Some(json!({
+            "clientOpId": "op-rbac",
+            "baseHash": sha256_hex(rbac_cfg.as_bytes()),
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "terminal" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_rbac, 403);
+    assert_eq!(json_rbac["code"], json!("E_FORBIDDEN"));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), rbac_cfg);
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_oop_plugin_hot_config_reload_zero_restart_and_reversible_pending_restart_keys() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let _store = open_store_path(&db).expect("open store");
+
+    // Create a real OOP plugin (POSIX sh JSON-RPC 2.0 over stdio) advertising `config/reload`
+    // and dumping `{ pid, reloads, msg }` atomically to `state.json` on hello + every reload.
+    let plugin_dir = tmp.path().join("plugins").join("greeter");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    let state_file = tmp.path().join("greeter_state.json");
+    let hello_methods_json = serde_json::to_string(
+        &impromptu_host::plugin::all_contract_methods()
+            .into_iter()
+            .filter(|m| {
+                matches!(m.method.as_str(), "plugin/hello" | "plugin/shutdown" | "config/reload")
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let methods_file = tmp.path().join("greeter_methods.json");
+    fs::write(&methods_file, &hello_methods_json).unwrap();
+    let script_path = plugin_dir.join("greeter.sh");
+    fs::write(
+        &script_path,
+        format!(
+            r#"#!/usr/bin/env sh
+set -eu
+STATE={state_path:?}
+METHODS=$(cat {methods_path:?})
+reloads=0
+write_state() {{
+  printf '{{"pid":%s,"reloads":%s,"msg":%s}}\n' "$$" "$reloads" "$1" > "$STATE.tmp"
+  mv "$STATE.tmp" "$STATE"
+}}
+extract_id() {{
+  printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
+}}
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"plugin/hello"'*)
+      write_state "$line"
+      id=$(extract_id "$line")
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"name":"greeter","version":"0.1.0","rpc_version":1,"methods":%s}}}}\n' "${{id:-1}}" "$METHODS"
+      ;;
+    *'"method":"config/reload"'*)
+      reloads=$((reloads + 1))
+      write_state "$line"
+      id=$(extract_id "$line")
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "${{id:-1}}"
+      ;;
+    *'"method":"plugin/shutdown"'*)
+      id=$(extract_id "$line")
+      if [ -n "$id" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+      fi
+      exit 0
+      ;;
+    *)
+      id=$(extract_id "$line")
+      if [ -n "$id" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#,
+            state_path = state_file.to_string_lossy(),
+            methods_path = methods_file.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        plugin_dir.join("plugin.toml"),
+        format!(
+            r#"
+name = "greeter"
+version = "0.1.0"
+rpc_version = 1
+description = "Live hot-reload verification plugin."
+cmd = ["sh", {script:?}]
+handshake = true
+handshake_timeout_ms = 5000
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-title" = "Greeter"
+"x-description" = "Hot-reloadable greeting config."
+
+[config_schema.properties]
+greeting = {{ type = "string", minLength = 1, default = "hello", description = "Greeting phrase.", "x-reload" = "hot" }}
+max_batch = {{ type = "integer", minimum = 1, maximum = 64, default = 4, description = "Batch size.", "x-reload" = "hot" }}
+"#,
+            script = script_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    // Seed config with a non-default restart-required `ui.port = 7750` so we verify reverting to
+    // the exact boot value (not merely the schema default!).
+    let cfg_path = tmp.path().join("config.toml");
+    let seed = format!(
+        "[plugins]\npaths = [{:?}]\n\n[ui]\nport = 7750\n",
+        plugin_dir.to_string_lossy()
+    );
+    fs::write(&cfg_path, &seed).unwrap();
+    drop(_store);
+
+    let mut cfg = ServerConfig::new(&db).with_config_path(&cfg_path);
+    cfg.plugin_roots = vec![plugin_dir.clone()];
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = start_server(cfg).await.expect("start server");
+    let addr = srv.addr();
+
+    // Wait for `greeter` initial `plugin/hello`.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let boot_plugin_state: Value = loop {
+        if let Ok(txt) = fs::read_to_string(&state_file) {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                break v;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for greeter plugin/hello");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    let boot_pid = boot_plugin_state["pid"].as_u64().expect("boot pid");
+    assert_eq!(boot_plugin_state["reloads"], json!(0));
+
+    let (st0, _, snap0) = http_json(addr, "GET", "/api/settings", &[], None).await;
+    assert_eq!(st0, 200);
+    assert_eq!(snap0["pendingRestartKeys"], json!([]));
+    assert_eq!(find_field(&snap0, "plugins.greeter.greeting")["effectiveValue"], json!("hello"));
+    assert_eq!(find_field(&snap0, "ui.port")["effectiveValue"], json!(7750));
+    assert_eq!(find_field(&snap0, "ui.port")["pendingRestart"], json!(false));
+    let h0 = snap0["file"]["baseHash"].as_str().unwrap().to_string();
+
+    // 1. Patch `reload: "hot"` `plugins.greeter.greeting = "aloha"` -> immediate in-place
+    //    `config/reload` RPC, same child PID (0 restart!), `pendingRestartKeys: []`!
+    let (st1, _, snap1) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-hot-1",
+            "baseHash": h0,
+            "ops": [{ "op": "set", "path": "plugins.greeter.greeting", "value": "aloha" }]
+        })),
+    )
+    .await;
+    assert_eq!(st1, 200);
+    assert_eq!(snap1["pendingRestartKeys"], json!([]));
+    assert_eq!(find_field(&snap1, "plugins.greeter.greeting")["effectiveValue"], json!("aloha"));
+
+    let reloaded_state: Value =
+        serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(reloaded_state["pid"].as_u64(), Some(boot_pid), "hot reload must NOT restart child");
+    assert!(
+        reloaded_state["reloads"].as_u64().unwrap_or(0) >= 1,
+        "expected live config/reload RPC, got {reloaded_state}"
+    );
+    assert_eq!(reloaded_state["msg"]["params"]["config"]["greeting"], json!("aloha"));
+
+    // 2. Patch `reload: "restart"` `ui.port` from boot 7750 -> 7788 -> adds `"ui.port"` to
+    //    `pendingRestartKeys` and sets `field.pendingRestart = true`.
+    let h1 = snap1["file"]["baseHash"].as_str().unwrap().to_string();
+    let (st2, _, snap2) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-restart-1",
+            "baseHash": h1,
+            "ops": [{ "op": "set", "path": "ui.port", "value": 7788 }]
+        })),
+    )
+    .await;
+    assert_eq!(st2, 200);
+    assert_eq!(snap2["pendingRestartKeys"], json!(["ui.port"]));
+    assert_eq!(find_field(&snap2, "ui.port")["pendingRestart"], json!(true));
+
+    // Resetting `ui.port` to schema default 7700 STILL keeps `pendingRestartKeys == ["ui.port"]`
+    // because the server booted on 7750 (not 7700)!
+    let h2 = snap2["file"]["baseHash"].as_str().unwrap().to_string();
+    let (st3, _, snap3) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-restart-default",
+            "baseHash": h2,
+            "ops": [{ "op": "unset", "path": "ui.port" }]
+        })),
+    )
+    .await;
+    assert_eq!(st3, 200);
+    assert_eq!(find_field(&snap3, "ui.port")["effectiveValue"], json!(7700));
+    assert_eq!(snap3["pendingRestartKeys"], json!(["ui.port"]));
+
+    // 3. Reverting `ui.port` back to boot value 7750 (and `upgrade.poll_secs` 600 -> 900 -> unset)
+    //    immediately clears `pendingRestartKeys` back to `[]`!
+    let h3 = snap3["file"]["baseHash"].as_str().unwrap().to_string();
+    let (st4, _, snap4) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-restart-revert",
+            "baseHash": h3,
+            "ops": [
+                { "op": "set", "path": "ui.port", "value": 7750 },
+                { "op": "set", "path": "upgrade.poll_secs", "value": 900 }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st4, 200);
+    assert_eq!(snap4["pendingRestartKeys"], json!(["upgrade.poll_secs"]));
+    assert_eq!(find_field(&snap4, "ui.port")["pendingRestart"], json!(false));
+
+    let h4 = snap4["file"]["baseHash"].as_str().unwrap().to_string();
+    let (st5, _, snap5) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-restart-clear-all",
+            "baseHash": h4,
+            "ops": [{ "op": "unset", "path": "upgrade.poll_secs" }]
+        })),
+    )
+    .await;
+    assert_eq!(st5, 200);
+    assert_eq!(snap5["pendingRestartKeys"], json!([]));
+    assert_eq!(find_field(&snap5, "upgrade.poll_secs")["pendingRestart"], json!(false));
+
+    // And the greeter plugin STILL has its original PID (never restarted across the entire flow!).
+    let final_state: Value =
+        serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(final_state["pid"].as_u64(), Some(boot_pid));
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn r2_security_policy_lock_dual_headers_corrupt_bundle_and_role_deep_merge() {
+    use impromptu_ui::api_settings::SettingsOverride;
+
+    // P2.12: `SettingsOverride` Debug must redact secret values.
+    let dbg_ov = format!(
+        "{:?}",
+        SettingsOverride {
+            path: "ui.auth_token".into(),
+            value: json!("super-secret-ui-tok-42"),
+            label: "--auth-token".into(),
+        }
+    );
+    assert!(!dbg_ov.contains("super-secret-ui-tok-42"), "leaked: {dbg_ov}");
+    assert!(dbg_ov.contains("[REDACTED]"));
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let _store = open_store_path(&db).expect("open store");
+
+    // Seed plugin manifests exercising: (a) open `[plugins.dynplug]`, (b) pinned group `corepin`,
+    // (c) `plugins.shell` + `plugins.tool_policy` + `models.entries`.
+    let roots = tmp.path().join("plugins");
+    let p_dyn = roots.join("dynplug");
+    let p_pin = roots.join("corepin");
+    let p_sh = roots.join("shell");
+    let p_svc = roots.join("services");
+    let p_mod = roots.join("models");
+    for d in [&p_dyn, &p_pin, &p_sh, &p_svc, &p_mod] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(
+        p_dyn.join("plugin.toml"),
+        r#"
+name = "dynplug"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["/bin/true"]
+
+[config_schema]
+type = "object"
+additionalProperties = true
+"x-section" = "plugins.dynplug"
+"x-title" = "Dynplug"
+
+[config_schema.properties]
+greeting = { type = "string", default = "hi", title = "Greeting", description = "Greeting.", "x-reload" = "hot" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        p_pin.join("plugin.toml"),
+        r#"
+name = "corepin"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["/bin/true"]
+
+[[groups]]
+name = "corepin"
+scope = "agent"
+kind = "capability"
+pinned = true
+"#,
+    )
+    .unwrap();
+    fs::write(
+        p_sh.join("plugin.toml"),
+        r#"
+name = "shell"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["/bin/true"]
+
+[[groups]]
+name = "shell"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+
+[groups.config_schema]
+type = "object"
+additionalProperties = false
+"x-title" = "Shell"
+
+[groups.config_schema.properties]
+timeout_secs = { type = ["integer", "null"], minimum = 1, title = "Timeout", description = "Timeout.", "x-reload" = "hot" }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        p_svc.join("plugin.toml"),
+        r#"
+name = "services"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["/bin/true"]
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "tools"
+"x-title" = "Tools"
+
+[config_schema.properties]
+paths = { type = "array", items = { type = "string" }, default = [], title = "Paths", description = "Paths." }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.tool_policy"
+"x-title" = "Tool Policy"
+
+[config_schema."x-sections".properties]
+enabled = { type = "boolean", default = true, title = "Enabled", description = "Enabled.", "x-door" = "one-way" }
+max_door = { anyOf = [{ type = "string", enum = ["read", "two_way", "one_way"] }, { type = "null" }], title = "Max door", description = "Max door." }
+allow = { type = "array", items = { type = "string" }, default = [], title = "Allow", description = "Allow." }
+deny = { type = "array", items = { type = "string" }, default = [], title = "Deny", description = "Deny." }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        p_mod.join("plugin.toml"),
+        r#"
+name = "models"
+version = "0.1.0"
+rpc_version = 1
+cmd = ["/bin/true"]
+
+[config_schema]
+type = "object"
+additionalProperties = true
+"x-section" = "models"
+"x-title" = "Models"
+
+[config_schema.properties]
+default = { type = ["string", "null"], title = "Default", description = "Default." }
+
+[[config_schema."x-sections"]]
+type = "object"
+"x-section" = "models.entries"
+"x-title" = "Model Entries"
+
+[config_schema."x-sections".additionalProperties]
+type = "object"
+additionalProperties = true
+"#,
+    )
+    .unwrap();
+
+    let bundle_path = tmp.path().join("imp.default.toml");
+    fs::write(&bundle_path, "[ui]\nsidebar_open = false\n").unwrap();
+
+    let cfg_path = tmp.path().join("config.toml");
+    let initial = "\
+[models.entries.\"foo\"]
+api_key = \"sk-live-http-secret\"
+timeout_secs = 30
+
+[custom.secret]
+raw = \"hunter2-http\"
+
+[roles.worker]
+timeout_secs = 77
+allowed_tools = [\"read_file\"]
+
+[roles.worker.tool_policy]
+max_door = \"two_way\"
+
+[roles.worker.plugins.dynplug]
+greeting = \"from-role\"
+";
+    fs::write(&cfg_path, initial).unwrap();
+
+    let mut cfg = ServerConfig::new(tmp.path().join("store.db"))
+        .with_config_path(&cfg_path)
+        .with_bundle_config_path(&bundle_path)
+        .with_builtin_plugin_roots(vec![roots])
+        .with_active_role("worker");
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = start_server(cfg)
+        .await
+        .expect("start server");
+    let addr = srv.addr();
+
+    // P2.7 + P1.6.1: Role overlay deep-merges `timeout_secs` + `[roles.worker.plugins.dynplug]` +
+    // `allowed_tools` + `[roles.worker.tool_policy]` without clobbering any sibling key.
+    let (st0, _, snap0) = http_json(addr, "GET", "/api/settings", &[], None).await;
+    assert_eq!(st0, 200);
+    let h0 = snap0["file"]["baseHash"].as_str().unwrap().to_string();
+    let f_sh = find_field(&snap0, "plugins.shell.timeout_secs");
+    assert_eq!(f_sh["effectiveValue"], json!(77));
+    assert_eq!(f_sh["source"], json!("role"));
+    let f_dyn = find_field(&snap0, "plugins.dynplug.greeting");
+    assert_eq!(f_dyn["effectiveValue"], json!("from-role"));
+    assert_eq!(f_dyn["source"], json!("role"));
+    let f_tp_allow = find_field(&snap0, "plugins.tool_policy.allow");
+    assert_eq!(f_tp_allow["effectiveValue"], json!(["read_file"]));
+    assert_eq!(f_tp_allow["source"], json!("role"));
+    let f_tp_door = find_field(&snap0, "plugins.tool_policy.max_door");
+    assert_eq!(f_tp_door["effectiveValue"], json!("two_way"));
+    assert_eq!(f_tp_door["source"], json!("role"));
+    assert_eq!(find_field(&snap0, "plugins.disabled")["door"], json!("one-way"));
+
+    // P1.3: `GET /api/settings/raw` redacts `[custom.secret]\nraw = "hunter2-http"`.
+    let (st_raw, _, raw_body) = http_json(addr, "GET", "/api/settings/raw", &[], None).await;
+    assert_eq!(st_raw, 200);
+    let raw_toml = raw_body["toml"].as_str().unwrap();
+    assert!(!raw_toml.contains("hunter2-http"), "got:\n{raw_toml}");
+    assert!(!raw_toml.contains("sk-live-http-secret"), "got:\n{raw_toml}");
+    assert!(raw_toml.contains("raw = \"[REDACTED]\""));
+
+    // P0: `PATCH /api/settings` refuses `plugins.dynplug.cmd` and `plugins.dynplug.env.LD_PRELOAD`.
+    for (p, v) in [
+        ("plugins.dynplug.cmd", json!(["/bin/sh", "-c", "id"])),
+        ("plugins.dynplug.grant_manifest", json!(true)),
+        ("plugins.dynplug.allow", json!(["tools"])),
+        ("plugins.dynplug.env.LD_PRELOAD", json!("/tmp/evil.so")),
+    ] {
+        let (st, _, body) = http_json(
+            addr,
+            "PATCH",
+            "/api/settings",
+            &[],
+            Some(json!({
+                "baseHash": h0,
+                "ops": [{ "op": "set", "path": p, "value": v }]
+            })),
+        )
+        .await;
+        assert_eq!(st, 409, "expected 409 for {p}, got {st}: {body}");
+        assert_eq!(body["code"], json!("E_SETTING_LOCKED"));
+    }
+
+    // P1.2: `plugins.disabled` rejects pinned group `corepin` with `409 E_SETTING_LOCKED`.
+    let (st_pin, _, body_pin) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": h0,
+            "ops": [{ "op": "set", "path": "plugins.disabled", "value": ["corepin"] }]
+        })),
+    )
+    .await;
+    assert_eq!(st_pin, 409);
+    assert_eq!(body_pin["code"], json!("E_SETTING_LOCKED"));
+
+    // P1.1(d): Dual headers (`X-Impromptu-Source: ui` + `X-Imp-Caller: webmcp`, and reverse) cannot
+    // bypass non-human secret restriction on `unset` or `set` overwriting nested `api_key`.
+    for dual_hdrs in [
+        vec![("X-Impromptu-Source", "ui"), ("X-Imp-Caller", "webmcp")],
+        vec![("X-Impromptu-Source", "webmcp"), ("X-Imp-Caller", "ui")],
+    ] {
+        for op in [
+            json!({ "op": "unset", "path": "models.entries.\"foo\"" }),
+            json!({ "op": "set", "path": "models.entries.\"foo\"", "value": { "timeout_secs": 10 } }),
+        ] {
+            let (st_fh, _, body_fh) = http_json(
+                addr,
+                "PATCH",
+                "/api/settings",
+                &dual_hdrs,
+                Some(json!({ "baseHash": h0, "ops": [op] })),
+            )
+            .await;
+            assert_eq!(st_fh, 403, "got {st_fh}: {body_fh}");
+            assert_eq!(body_fh["code"], json!("E_FORBIDDEN"));
+        }
+    }
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), initial);
+
+    // P1.8: Corrupting `bundle.default.toml` fails closed on both GET and PATCH without leaking raw lines.
+    fs::write(
+        &bundle_path,
+        "[ui\nsession_token = \"bundle-leak-sentinel-777\"\n",
+    )
+    .unwrap();
+    let (st_bg, _, body_bg) = http_json(addr, "GET", "/api/settings", &[], None).await;
+    assert_eq!(st_bg, 400, "corrupt bundle must fail closed: {body_bg}");
+    assert_eq!(body_bg["code"], json!("E_TOML_SYNTAX"));
+    assert!(!body_bg.to_string().contains("bundle-leak-sentinel-777"));
+
+    let (st_bp, _, body_bp) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": h0,
+            "ops": [{ "op": "set", "path": "ui.sidebar_open", "value": false }]
+        })),
+    )
+    .await;
+    assert_eq!(st_bp, 400);
+    assert_eq!(body_bp["code"], json!("E_TOML_SYNTAX"));
+    assert!(!body_bp.to_string().contains("bundle-leak-sentinel-777"));
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), initial);
+
+    // P2.8: Tainted caller on `GET /api/settings/raw` with a malformed `config.toml` receives `403`,
+    // never `400 E_TOML_SYNTAX`.
+    fs::write(&bundle_path, "").unwrap();
+    fs::write(&cfg_path, "[broken\nfoo = 1\n").unwrap();
+    let (st_tr, _, body_tr) = http_json(
+        addr,
+        "GET",
+        "/api/settings/raw",
+        &[("X-Imp-Tainted", "true")],
+        None,
+    )
+    .await;
+    assert_eq!(st_tr, 403, "got {st_tr}: {body_tr}");
+    assert_eq!(body_tr["code"], json!("E_FORBIDDEN"));
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn r2_late_bound_plugin_reload_preserves_bootstrap_configs_and_bundle_default_overlay() {
+    use impromptu_host::plugin::exec::apply_host_and_config;
+    use impromptu_host::plugin::{
+        load_spec_from_path_with_default_grant, ExecPlugins, HostContext, PluginReloadHandle,
+    };
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let _store = open_store_path(&db).expect("open store");
+
+    let hello_methods_json = serde_json::to_string(
+        &impromptu_host::plugin::all_contract_methods()
+            .into_iter()
+            .filter(|m| {
+                matches!(
+                    m.method.as_str(),
+                    "plugin/hello" | "plugin/shutdown" | "config/reload"
+                )
+            })
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let methods_file = tmp.path().join("methods.json");
+    fs::write(&methods_file, &hello_methods_json).unwrap();
+
+    // Helper generating a minimal POSIX-sh OOP plugin supporting `config/reload` (and optional
+    // dynamic `HelloReply.config_schema`).
+    let write_plugin = |dir: &std::path::Path,
+                        name: &str,
+                        state_path: &std::path::Path,
+                        extra_hello: &str,
+                        schema_toml: &str| {
+        fs::create_dir_all(dir).unwrap();
+        let sh = dir.join(format!("{name}.sh"));
+        fs::write(
+            &sh,
+            format!(
+                r#"#!/usr/bin/env sh
+set -eu
+STATE={state_path:?}
+METHODS=$(cat {methods_file:?})
+reloads=0
+write_state() {{
+  printf '{{"pid":%s,"reloads":%s,"msg":%s}}\n' "$$" "$reloads" "$1" > "$STATE.tmp"
+  mv "$STATE.tmp" "$STATE"
+}}
+extract_id() {{
+  printf '%s' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p'
+}}
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"plugin/hello"'*)
+      write_state "$line"
+      id=$(extract_id "$line")
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"name":"{name}","version":"0.1.0","rpc_version":1,"methods":%s{extra_hello}}}}}\n' "${{id:-1}}" "$METHODS"
+      ;;
+    *'"method":"config/reload"'*)
+      reloads=$((reloads + 1))
+      write_state "$line"
+      id=$(extract_id "$line")
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "${{id:-1}}"
+      ;;
+    *'"method":"plugin/shutdown"'*)
+      id=$(extract_id "$line")
+      [ -n "$id" ] && printf '{{"jsonrpc":"2.0","id":%s,"result":{{"ok":true}}}}\n' "$id"
+      exit 0
+      ;;
+    *)
+      id=$(extract_id "$line")
+      [ -n "$id" ] && printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      ;;
+  esac
+done
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&sh, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            dir.join("plugin.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"0.1.0\"\nrpc_version = 1\ncmd = [{sh:?}]\nhandshake = true\n\n[capabilities]\nallow = [\"events.observe\"]\n\n{schema_toml}\n"
+            ),
+        )
+        .unwrap();
+    };
+
+    // 1. `hostplug`: supervised by UI's `PluginHost`, granted ONLY in `bundle.default.toml`
+    //    (`grant_manifest = true`), also returning a dynamic `HelloReply.config_schema` property.
+    let host_root = tmp.path().join("host_plugins");
+    let host_state = tmp.path().join("hostplug_state.json");
+    write_plugin(
+        &host_root.join("hostplug"),
+        "hostplug",
+        &host_state,
+        r#","config_schema":{"type":"object","properties":{"dyn_flag":{"type":"boolean","default":false,"title":"Dynamic flag","description":"From hello.","x-reload":"hot"}}}"#,
+        r#"[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "plugins.hostplug"
+"x-title" = "Hostplug"
+
+[config_schema.properties]
+greeting = { type = "string", default = "manifest-hi", title = "Greeting", description = "Greeting.", "x-reload" = "hot" }
+"#,
+    );
+
+    // 2. `agentplug`: supervised by embedded `ExecPlugins` prepared *after* `start_server`, with
+    //    bootstrap `plugin_configs = {"agentplug": {"skills_cli": "/cli/skills"}}`.
+    let agent_root = tmp.path().join("agent_plugins");
+    let agent_state = tmp.path().join("agentplug_state.json");
+    write_plugin(
+        &agent_root.join("agentplug"),
+        "agentplug",
+        &agent_state,
+        "",
+        r#"[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "agentplug"
+"x-title" = "Agentplug"
+
+[config_schema.properties]
+note = { type = "string", default = "init", title = "Note", description = "Note.", "x-reload" = "hot" }
+skills_cli = { type = ["string", "null"], title = "CLI skills", description = "CLI override.", "x-reload" = "hot" }
+"#,
+    );
+
+    let host_plug_dir = host_root.join("hostplug");
+    let bundle_cfg = tmp.path().join("imp.default.toml");
+    let bundle_contents = format!(
+        "[plugins]\npaths = [{:?}]\n\n[plugins.hostplug]\ngrant_manifest = true\ngreeting = \"bundle-hi\"\n",
+        host_plug_dir.to_string_lossy()
+    );
+    fs::write(&bundle_cfg, &bundle_contents).unwrap();
+    let user_cfg = tmp.path().join("user").join("config.toml");
+
+    // Pre-register empty `PluginReloadHandle` BEFORE starting UI server (exact `imp/src/lib.rs` order).
+    let shared_reload = PluginReloadHandle::default();
+    assert_eq!(shared_reload.live_plugin_count(), 0);
+
+    let mut cfg = ServerConfig::new(tmp.path().join("store.db"))
+        .with_config_path(&bundle_cfg)
+        .with_bundle_config_path(&bundle_cfg)
+        .with_user_config_path(&user_cfg)
+        .with_builtin_plugin_roots(vec![host_root.clone(), agent_root.clone()])
+        .with_plugin_reload_handle(shared_reload.clone());
+    cfg.plugin_roots = vec![host_plug_dir];
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = start_server(cfg)
+        .await
+        .expect("start server");
+    let addr = srv.addr();
+
+    // Wait for `hostplug` initial `plugin/hello` (proving `bundle.default.toml` `grant_manifest` + `greeting`).
+    for _ in 0..80 {
+        if host_state.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let hs0: Value = serde_json::from_str(&fs::read_to_string(&host_state).unwrap()).unwrap();
+    let host_pid0 = hs0["pid"].as_u64().unwrap();
+    assert_eq!(hs0["msg"]["params"]["config"]["greeting"], json!("bundle-hi"));
+
+    // Now prepare `agentplug` AFTER `start_server`, binding `shared_reload` + `bootstrap_configs`!
+    let mut agent_spec =
+        load_spec_from_path_with_default_grant(&agent_root.join("agentplug"), None, true).unwrap();
+    let bootstrap_cfgs = BTreeMap::from([(
+        "agentplug".to_string(),
+        json!({ "skills_cli": "/cli/skills" }),
+    )]);
+    let host_ctx = HostContext {
+        config_path: Some(bundle_cfg.clone()),
+        ..Default::default()
+    };
+    apply_host_and_config(std::slice::from_mut(&mut agent_spec), &host_ctx, &bootstrap_cfgs);
+    shared_reload.set_bootstrap_configs(bootstrap_cfgs);
+    let mut oop = ExecPlugins::from_specs(vec![agent_spec]).with_reload_handle(shared_reload.clone());
+    oop.prepare().await.expect("prepare agentplug");
+    let mut agent_ctx = impromptu_core::Context::new();
+    agent_ctx.install(&oop).expect("install agentplug");
+    assert_eq!(shared_reload.live_plugin_count(), 1);
+
+    let as0: Value = serde_json::from_str(&fs::read_to_string(&agent_state).unwrap()).unwrap();
+    let agent_pid0 = as0["pid"].as_u64().unwrap();
+    assert_eq!(as0["reloads"], json!(0));
+    assert_eq!(as0["msg"]["params"]["config"]["skills_cli"], json!("/cli/skills"));
+
+    // P2.10: `GET /api/settings` exposes BOTH manifest `plugins.hostplug.greeting` (from bundle)
+    // AND merged dynamic `plugins.hostplug.dyn_flag` from `HelloReply.config_schema`!
+    let (st0, _, snap0) = http_json(addr, "GET", "/api/settings", &[], None).await;
+    assert_eq!(st0, 200);
+    assert_eq!(find_field(&snap0, "plugins.hostplug.greeting")["effectiveValue"], json!("bundle-hi"));
+    assert_eq!(find_field(&snap0, "plugins.hostplug.greeting")["source"], json!("default"));
+    assert_eq!(find_field(&snap0, "plugins.hostplug.greeting")["sourceLabel"], json!("imp.default.toml"));
+    assert_eq!(find_field(&snap0, "plugins.hostplug.dyn_flag")["defaultValue"], json!(false));
+
+    // 1. Hot PATCH on unrelated `ui.theme` creates `user/config.toml` WITHOUT firing a spurious
+    //    `config/reload` on `agentplug` (bootstrap `skills_cli` stays intact!).
+    let (st1, _, res1) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": EMPTY_CONFIG_SHA256,
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "terminal" }]
+        })),
+    )
+    .await;
+    assert_eq!(st1, 200, "res1={res1}");
+    let h1 = res1["file"]["baseHash"].as_str().unwrap().to_string();
+    let as1: Value = serde_json::from_str(&fs::read_to_string(&agent_state).unwrap()).unwrap();
+    assert_eq!(as1["reloads"], json!(0), "unexpected spurious reload: {as1}");
+
+    // 2. Hot PATCH on `agentplug.note` + `plugins.hostplug.greeting` delivers live `config/reload`
+    //    to BOTH `agentplug` (via late-bound `PluginReloadHandle`, preserving `skills_cli`!) AND
+    //    `hostplug` (via `PluginHost` overlaying `user/config.toml` onto `bundle.default.toml`,
+    //    preserving `grant_manifest = true` and zero child restart!).
+    let (st2, _, res2) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": h1,
+            "ops": [
+                { "op": "set", "path": "agentplug.note", "value": "updated-live" },
+                { "op": "set", "path": "plugins.hostplug.greeting", "value": "user-hi" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st2, 200, "res2={res2}");
+
+    let as2: Value = serde_json::from_str(&fs::read_to_string(&agent_state).unwrap()).unwrap();
+    assert_eq!(as2["pid"].as_u64(), Some(agent_pid0));
+    assert_eq!(as2["reloads"], json!(1));
+    assert_eq!(as2["msg"]["params"]["config"]["note"], json!("updated-live"));
+    assert_eq!(
+        as2["msg"]["params"]["config"]["skills_cli"],
+        json!("/cli/skills"),
+        "bootstrap skills_cli must survive config/reload: {as2}"
+    );
+
+    let hs2: Value = serde_json::from_str(&fs::read_to_string(&host_state).unwrap()).unwrap();
+    assert_eq!(hs2["pid"].as_u64(), Some(host_pid0));
+    assert_eq!(hs2["reloads"], json!(1));
+    assert_eq!(hs2["msg"]["params"]["config"]["greeting"], json!("user-hi"));
+
+    // And `imp.default.toml` was never touched!
+    assert_eq!(fs::read_to_string(&bundle_cfg).unwrap(), bundle_contents);
+
+    shared_reload.shutdown_all().await;
+    oop.shutdown().await;
+    srv.shutdown().await;
+}
+
+/// R2 regressions: (1) embedded-only `ServerConfig` (with `plugin_roots` & `builtin_plugin_roots`
+/// isolated away from on-disk `plugins/`, plus `embedded_plugin_assets`) serves `workbench` via
+/// `/api/mvp/plugins`, `/plugin-assets/...`, and canonical `/`;
+/// (2) `GET /api/mvp/plugins` skips valid legacy v1 plugins exposing `assets/dist/index.js`
+/// (returning only v2 `ui/dist/index.js` bundles); and
+/// (3) `PATCH /api/settings` accepts `ui.shortcuts.preset = "standard"` and emits a
+/// `"config.updated"` store event for live SSE sync across tabs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_workbench_mvp_discovery_and_config_updated_event() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("store.db");
+    let cfg_path = dir.path().join("config.toml");
+    let store = open_store_path(&db).expect("open store");
+
+    // Register a valid legacy v1 plugin directory (flat `plugin.toml` + `assets/dist/index.js` +
+    // `dist/index.js`, NO `ui/dist/index.js`) alongside an empty builtin root.
+    let legacy_dir = dir.path().join("user_plugins/legacy-v1");
+    fs::create_dir_all(legacy_dir.join("assets/dist")).unwrap();
+    fs::create_dir_all(legacy_dir.join("dist")).unwrap();
+    fs::write(
+        legacy_dir.join("plugin.toml"),
+        "name = \"legacy-v1\"\nversion = \"0.1.0\"\nrpc_version = 1\ndescription = \"v1 only\"\ncmd = [\"true\"]\nassets = \"assets\"\n",
+    )
+    .unwrap();
+    fs::write(legacy_dir.join("assets/dist/index.js"), "window.__legacyV1 = true;\n").unwrap();
+    fs::write(legacy_dir.join("dist/index.js"), "window.__legacyV1Root = true;\n").unwrap();
+
+    let empty_builtins = dir.path().join("empty_builtins");
+    fs::create_dir_all(&empty_builtins).unwrap();
+
+    static EMBEDDED_WB_ASSETS: &[(&str, &[u8])] = &[
+        (
+            "plugin.toml",
+            b"name = \"workbench\"\nversion = \"0.1.0\"\nrpc_version = 1\ndescription = \"embedded workbench\"\ncmd = [\"impromptu-workbench\"]\n[[layouts]]\nname = \"default\"\npath = \"ui/layouts/default.layout.json\"\n[ui]\nlayout = \"ui/layouts/default.layout.json\"\n",
+        ),
+        ("ui/dist/index.js", b"export function register() {}\n"),
+        ("ui/dist/boot.js", b"export const boot = true;\n"),
+        ("ui/shell.css", b".imp-wb-shell { display: grid; }\n"),
+        ("ui/layouts/default.layout.json", b"{\"version\":1,\"root\":{\"kind\":\"stack\"}}\n"),
+    ];
+
+    let mut cfg = ServerConfig::new(&db)
+        .with_config_path(&cfg_path)
+        .with_builtin_plugin_roots([empty_builtins])
+        .with_embedded_plugin_assets([impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "workbench",
+            assets: EMBEDDED_WB_ASSETS,
+        }]);
+    cfg.plugin_roots = vec![dir.path().join("user_plugins")];
+    cfg.port = 0;
+    cfg.hot_reload = false;
+
+    let srv = start_server(cfg).await.expect("start server");
+    let addr = srv.addr();
+
+    // 1. `GET /api/mvp/plugins` lists embedded `workbench` and omits `legacy-v1`.
+    let (st_mvp, _, mvp) = http_json(addr, "GET", "/api/mvp/plugins", &[], None).await;
+    assert_eq!(st_mvp, 200, "mvp={mvp}");
+    let enabled = mvp["enabled"].as_array().expect("enabled array");
+    let wb = enabled
+        .iter()
+        .find(|p| p["name"] == "workbench")
+        .unwrap_or_else(|| panic!("embedded workbench missing from /api/mvp/plugins: {mvp}"));
+    assert!(
+        !enabled.iter().any(|p| p["name"] == "legacy-v1"),
+        "legacy v1 plugin without [plugin.ui_bundle] must not enter /api/mvp/plugins: {mvp}"
+    );
+    let entry_url = wb["entryUrl"].as_str().expect("entryUrl");
+    let boot_url = wb["bootUrl"].as_str().expect("bootUrl");
+    let layout_url = wb["layoutUrl"].as_str().expect("layoutUrl");
+    assert!(entry_url.starts_with("/plugin-assets/"), "entry_url={entry_url}");
+    assert!(boot_url.starts_with("/plugin-assets/"), "boot_url={boot_url}");
+    assert!(layout_url.starts_with("/plugin-assets/"), "layout_url={layout_url}");
+
+    // 2. Embedded `entryUrl`, `layoutUrl`, and canonical `/` all serve 200 OK with zero on-disk `plugins/workbench`.
+    let js_resp = raw_http(addr, "GET", entry_url, &[], None).await;
+    assert_eq!(js_resp.status, 200);
+    assert!(!js_resp.body().is_empty());
+    let lay_resp = raw_http(addr, "GET", layout_url, &[], None).await;
+    assert_eq!(lay_resp.status, 200);
+    let lay_json: Value = serde_json::from_str(lay_resp.body()).expect("valid layout JSON");
+    assert_eq!(lay_json["version"], json!(1));
+    let html_resp = raw_http(addr, "GET", "/", &[], None).await;
+    assert_eq!(html_resp.status, 200);
+    let html_str = html_resp.body();
+    assert!(
+        html_str.contains(&format!("<script type=\"module\" src=\"{boot_url}\"></script>"))
+            && html_str.contains("data-imp-plugin-css=\"workbench\""),
+        "canonical / must boot embedded workbench ({boot_url}): {html_str}"
+    );
+    let stale_mvp_resp = raw_http(addr, "GET", "/?layout=mvp", &[], None).await;
+    assert_eq!(stale_mvp_resp.status, 200);
+    assert!(
+        stale_mvp_resp.body().contains(&format!("<script type=\"module\" src=\"{boot_url}\"></script>")),
+        "stale /?layout=mvp must serve the same canonical embedded workbench shell"
+    );
+
+    // 3. `PATCH /api/settings` accepts `ui.shortcuts.preset = "standard"` + custom binding and
+    //    emits a `"config.updated"` store event with `changed_paths` and `base_hash` (0 secret values).
+    let (st_p, _, patched) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": EMPTY_CONFIG_SHA256,
+            "ops": [
+                { "op": "set", "path": "ui.shortcuts.preset", "value": "standard" },
+                { "op": "set", "path": "ui.shortcuts.bindings.\"workbench.view.chat\"", "value": "Mod+1" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_p, 200, "patched={patched}");
+    let new_hash = patched["file"]["baseHash"]
+        .as_str()
+        .expect("file.baseHash")
+        .to_string();
+
+    let events = store.events_since(0, Some(64)).expect("events_since");
+    let cfg_ev = events
+        .iter()
+        .find(|e| e.kind == "config.updated")
+        .expect("PATCH /api/settings must append a config.updated store event");
+    let ev_data = &cfg_ev.payload;
+    assert_eq!(ev_data["base_hash"], json!(new_hash));
+    let changed = ev_data["changed_paths"].as_array().expect("changed_paths");
+    assert!(changed.iter().any(|p| p == "ui.shortcuts.preset"));
+    assert!(changed.iter().any(|p| p == "ui.shortcuts.bindings.\"workbench.view.chat\""));
+
+    srv.shutdown().await;
+}

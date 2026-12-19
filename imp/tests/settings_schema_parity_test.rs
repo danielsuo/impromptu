@@ -1,0 +1,802 @@
+//! Schema-default parity test across core (`host`/`ui`/`imp`) and all 18 built-in `plugins/*/plugin.toml`
+//! manifests + `[[groups]]` (`todo/WORKBENCH.md` §3.2, §4.1, §6.1 `W0`/`W1`).
+//!
+//! Proves mechanically that every declared setting's `defaultValue` in the rolled-up
+//! `SettingsCatalog` matches the actual Rust `Default` / `serde` default of the owning config
+//! struct, so sparse default omission in `patch_user_config_toml()` is always exact.
+
+use impromptu_codemode::CodeModeConfig;
+use impromptu_compaction::CompactionConfig;
+use impromptu_feedback::{FeedbackConfig, FeedbackFlywheelConfig};
+use impromptu_fs::{FsWatchConfig, SafeFs};
+use impromptu_host::config::{
+    build_config_provenance, is_secret_setting_key, patch_user_config_toml, sha256_hex,
+    try_load_config_section, PatchOptions, ProvenanceLayerKind, ReloadMode, SettingControlKind,
+    SettingDoor, SettingsCatalog, SettingsLayerInput, SettingsPatchOp, SettingsPatchRequest,
+    EMPTY_CONFIG_SHA256,
+};
+use impromptu_host::plugin::{load_specs_from_paths, PluginSpec, PluginsConfig};
+use impromptu_host::rpc::validate_json_schema;
+use impromptu_knowledge::KnowledgeConfig;
+use impromptu_mcp::{McpConfig, McpReconnectConfig};
+use impromptu_models::gemini::{GeminiConfig, GeminiGroupConfig};
+use impromptu_models::QuotaGuard;
+use impromptu_net::{NetPluginConfig, SafeNet};
+use impromptu_services::auto_update::UpgradeConfig;
+use impromptu_services::elevations::ElevationsConfig;
+use impromptu_services::policy::ToolPolicyConfig;
+use impromptu_services::rbac::RbacConfig;
+use impromptu_shell::contract::ShellPluginConfig;
+use impromptu_shell::loop_breaker::LoopBreaker;
+use impromptu_shell::policy::SafeShell;
+use impromptu_skills::{SkillGuards, SkillsPluginConfig};
+use impromptu_speech2text::Speech2TextConfig;
+use impromptu_store::{StoreConfig, StoreWatchFilter};
+use impromptu_swarm::spawn::SpawnFileConfig;
+use impromptu_tape::{stdio_plugin::TapeHelloConfig, Lightbulb, TapeRetentionConfig};
+use impromptu_telemetry::contract::TelemetryPluginConfig;
+use impromptu_turn::{TurnConfig, TurnRetry};
+use impromptu_ui::api_settings::build_core_settings_catalog;
+use impromptu_ui::settings::UiConfig;
+use impromptu_ui::upgrade::DevConfig;
+use impromptu_ui::ShortcutsConfig;
+use impromptu_workbench::WorkbenchConfig;
+use impromptu_workspace::WorkspaceConfig;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+
+const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
+    "codemode",
+    "compaction",
+    "cron",
+    "feedback",
+    "fs",
+    "knowledge",
+    "mcp",
+    "models",
+    "net",
+    "services",
+    "shell",
+    "skills",
+    "speech2text",
+    "store",
+    "swarm",
+    "tape",
+    "telemetry",
+    "turn",
+    "workbench",
+    "workspace",
+];
+
+fn find_plugins_runfile_dir(dir: &std::path::Path, depth: usize) -> Option<PathBuf> {
+    if depth == 0 {
+        return None;
+    }
+    let candidate = dir.join("plugins");
+    if candidate.join("store/plugin.toml").is_file() {
+        return Some(candidate);
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_plugins_runfile_dir(&path, depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn workspace_plugins_dir() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let direct = manifest_dir.join("../plugins");
+    if direct.join("store/plugin.toml").is_file() {
+        return direct;
+    }
+    if let Ok(srcdir) = std::env::var("TEST_SRCDIR") {
+        let base = PathBuf::from(srcdir);
+        let root = std::env::var("TEST_WORKSPACE")
+            .ok()
+            .map(|ws| base.join(ws))
+            .filter(|p| p.is_dir())
+            .unwrap_or(base);
+        if let Some(found) = find_plugins_runfile_dir(&root, 6) {
+            return found;
+        }
+    }
+    panic!("cannot locate workspace plugins/ dir from {}", manifest_dir.display());
+}
+
+fn load_all_builtin_specs() -> Vec<PluginSpec> {
+    let root = workspace_plugins_dir();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&root).expect("read plugins/") {
+        let entry = entry.expect("dir entry");
+        let p = entry.path();
+        if p.is_dir() && p.join("plugin.toml").is_file() {
+            dirs.push(p);
+        }
+    }
+    dirs.sort();
+    let discovered_names: Vec<String> = dirs
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    let expected_names: Vec<String> =
+        ALL_18_BUILTIN_PLUGIN_DIRS.iter().map(|s| (*s).to_string()).collect();
+    assert_eq!(
+        discovered_names, expected_names,
+        "built-in plugins/ directory set changed; keep schema parity test exhaustive"
+    );
+
+    let specs = load_specs_from_paths(&dirs, None).expect("parse all 18 builtin plugin.toml");
+    assert_eq!(specs.len(), ALL_18_BUILTIN_PLUGIN_DIRS.len());
+    specs
+}
+
+fn check_default(errs: &mut Vec<String>, catalog: &SettingsCatalog, path: &str, expected: Value) {
+    match catalog.field(path) {
+        Some(field) => {
+            if field.default_value != expected {
+                errs.push(format!(
+                    "drift '{path}': schema={} vs rust={expected}",
+                    field.default_value
+                ));
+            }
+        }
+        None => errs.push(format!("missing '{path}' (rust={expected})")),
+    }
+}
+
+/// Checks that every key produced by `serde_json::from_str::<T>("{}")` (and `rust_default` for
+/// symmetry, excluding `skip` keys) exists under `section_prefix.<key>` in `catalog` and has the
+/// exact same `defaultValue` (`todo/WORKBENCH.md` §3.2).
+fn check_serde_and_struct_defaults<T: Serialize + DeserializeOwned>(
+    errs: &mut Vec<String>,
+    catalog: &SettingsCatalog,
+    section_prefix: &str,
+    rust_default: &T,
+    skip: &[&str],
+) {
+    let serde_def: T = match serde_json::from_str("{}") {
+        Ok(v) => v,
+        Err(e) => {
+            errs.push(format!(
+                "{section_prefix}: serde_json::from_str::<{}>(\"{{}}\") failed: {e}",
+                std::any::type_name::<T>()
+            ));
+            return;
+        }
+    };
+    let serde_val = serde_json::to_value(&serde_def).expect("serialize serde default");
+    let rust_val = serde_json::to_value(rust_default).expect("serialize Rust Default");
+    let serde_obj = serde_val
+        .as_object()
+        .expect("config struct must serialize to JSON object");
+    let rust_obj = rust_val
+        .as_object()
+        .expect("config struct must serialize to JSON object");
+    for (k, sv) in serde_obj {
+        if skip.contains(&k.as_str()) {
+            continue;
+        }
+        if let Some(rv) = rust_obj.get(k) {
+            if rv != sv {
+                errs.push(format!(
+                    "{section_prefix}.{k}: serde `{{}}` default ({sv}) != Default::default() ({rv})"
+                ));
+            }
+        }
+        check_default(errs, catalog, &format!("{section_prefix}.{k}"), sv.clone());
+    }
+}
+
+fn check_struct_defaults<T: Serialize + DeserializeOwned>(
+    errs: &mut Vec<String>,
+    catalog: &SettingsCatalog,
+    section_prefix: &str,
+    rust_default: &T,
+    skip: &[&str],
+) {
+    check_serde_and_struct_defaults(errs, catalog, section_prefix, rust_default, skip);
+}
+
+#[test]
+fn all_19_builtin_plugins_and_groups_export_valid_self_describing_config_schema() {
+    let specs = load_all_builtin_specs();
+
+    // Every single built-in plugin manifest must export either top-level `[config_schema]` or
+    // per-group `[groups.config_schema]` covering its configurable surface.
+    for spec in &specs {
+        let has_top = spec.config_schema.is_some();
+        let has_group = spec.groups.iter().any(|g| g.config_schema.is_some());
+        assert!(
+            has_top || has_group,
+            "builtin plugin '{}' exports neither [config_schema] nor [groups.config_schema]",
+            spec.name
+        );
+    }
+
+    let catalog = build_core_settings_catalog(&specs);
+    let mut seen_sections = BTreeSet::new();
+    let mut seen_paths = BTreeSet::new();
+    let mut total_fields = 0usize;
+
+    for sec in catalog.sections() {
+        assert!(
+            seen_sections.insert(sec.id.clone()),
+            "duplicate section id '{}' in SettingsCatalog",
+            sec.id
+        );
+        assert!(!sec.title.trim().is_empty(), "section '{}' has empty title", sec.id);
+
+        if let Some(ref toggle) = sec.enabled_field {
+            assert!(
+                seen_paths.insert(toggle.path.clone()),
+                "duplicate toggle path '{}'",
+                toggle.path
+            );
+            assert_eq!(toggle.control, SettingControlKind::Boolean);
+            assert!(toggle.default_value.is_boolean());
+            total_fields += 1;
+        }
+
+        for field in &sec.fields {
+            assert!(
+                seen_paths.insert(field.path.clone()),
+                "duplicate field path '{}' in section '{}'",
+                field.path,
+                sec.id
+            );
+            assert!(
+                !field.title.trim().is_empty(),
+                "field '{}' has empty title",
+                field.path
+            );
+            assert!(
+                !field.description.trim().is_empty(),
+                "field '{}' has empty description",
+                field.path
+            );
+            assert!(matches!(field.reload, ReloadMode::Hot | ReloadMode::Restart));
+            assert!(matches!(field.door, SettingDoor::TwoWay | SettingDoor::OneWay));
+
+            // Every secret field (and every sensitive key name) must use `Secret` control and null
+            // default (never a hardcoded secret).
+            if field.control == SettingControlKind::Secret || is_secret_setting_key(&field.key) {
+                assert_eq!(
+                    field.control,
+                    SettingControlKind::Secret,
+                    "sensitive/secret field '{}' must use Secret control",
+                    field.path
+                );
+                assert!(
+                    field.default_value.is_null(),
+                    "secret field '{}' must never declare a non-null default",
+                    field.path
+                );
+            }
+
+            // Every non-null `defaultValue` must validate against its own field JSON Schema!
+            if !field.default_value.is_null() {
+                if let Err(err) = validate_json_schema(&field.schema, &field.default_value) {
+                    panic!(
+                        "field '{}' defaultValue {} violates its own JSON Schema {}: {err}",
+                        field.path, field.default_value, field.schema
+                    );
+                }
+            }
+            total_fields += 1;
+        }
+    }
+
+    assert!(
+        total_fields >= 120,
+        "expected comprehensive core + 20-plugin catalog (>= 120 fields), got {total_fields}"
+    );
+}
+
+#[test]
+fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
+    let specs = load_all_builtin_specs();
+    let catalog = build_core_settings_catalog(&specs);
+    let mut errs: Vec<String> = Vec::new();
+
+    // ── Core `ui`, `ui.shortcuts`, `ui.feedback`, `plugins`, `upgrade`, `dev` ──
+    let ui_def = UiConfig::default();
+    check_default(&mut errs, &catalog, "ui.bind", json!("127.0.0.1"));
+    check_default(&mut errs, &catalog, "ui.port", json!(7700));
+    check_default(&mut errs, &catalog, "ui.theme", json!("default"));
+    check_default(&mut errs, &catalog, "ui.density", json!("default"));
+    check_default(&mut errs, &catalog, "ui.color_scheme", json!("system"));
+    check_default(&mut errs, &catalog, "ui.contrast", json!("system"));
+    check_default(&mut errs, &catalog, "ui.enabled", json!(ui_def.enabled));
+    check_default(&mut errs, &catalog, "ui.allow_remote", json!(ui_def.allow_remote.unwrap_or(false)));
+    check_default(&mut errs, 
+        &catalog,
+        "ui.allow_unauthenticated",
+        json!(ui_def.allow_unauthenticated.unwrap_or(false)),
+    );
+    check_default(&mut errs, &catalog, "ui.auth_token", Value::Null);
+    assert_eq!(catalog.field("ui.auth_token").unwrap().control, SettingControlKind::Secret);
+    assert_eq!(catalog.field("ui.port").unwrap().reload, ReloadMode::Restart);
+    assert_eq!(catalog.field("ui.bind").unwrap().reload, ReloadMode::Restart);
+    assert_eq!(catalog.field("ui.theme").unwrap().reload, ReloadMode::Hot);
+    assert_eq!(catalog.field("ui.density").unwrap().reload, ReloadMode::Hot);
+
+    let sc_def = ShortcutsConfig::default();
+    check_default(&mut errs, 
+        &catalog,
+        "ui.shortcuts.toggle_omni",
+        json!(sc_def.toggle_omni),
+    );
+    check_default(&mut errs, 
+        &catalog,
+        "ui.shortcuts.toggle_feedback",
+        json!(sc_def.toggle_feedback),
+    );
+    check_default(&mut errs, &catalog, "ui.shortcuts.custom", json!(sc_def.custom));
+
+    check_default(&mut errs, &catalog, "ui.feedback.script", Value::Null);
+    check_default(&mut errs, &catalog, "ui.feedback.timeout_secs", json!(30));
+    check_default(&mut errs, &catalog, "ui.feedback.args", json!([]));
+
+    let plugins_def = PluginsConfig::default();
+    check_default(&mut errs, &catalog, "plugins.paths", json!(plugins_def.paths));
+
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "upgrade",
+        &UpgradeConfig::default(),
+        &["detector", "updater", "autoreload"],
+    );
+    check_struct_defaults(&mut errs, &catalog, "dev", &DevConfig::default(), &[]);
+
+    // ── 1. `codemode` ──
+    check_struct_defaults(&mut errs, &catalog, "plugins.codemode", &CodeModeConfig::default(), &[]);
+
+    // ── 2. `compaction` ──
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.compaction",
+        &CompactionConfig::default(),
+        &[],
+    );
+
+    // ── 3. `cron` ──
+    check_default(&mut errs, &catalog, "plugins.cron.enabled", json!(true));
+
+    // ── 4. `feedback` + `feedback_flywheel` ──
+    check_struct_defaults(&mut errs, &catalog, "plugins.feedback", &FeedbackConfig::default(), &[]);
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.feedback_flywheel",
+        &FeedbackFlywheelConfig::default(),
+        &["enabled"],
+    );
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.feedback_flywheel.enabled",
+        json!(serde_json::from_str::<FeedbackFlywheelConfig>("{}").unwrap().enabled),
+    );
+
+    // ── 5. `fs` + `safe_fs` ──
+    let fs_def: FsWatchConfig = serde_json::from_str("{}").unwrap();
+    let safe_fs_def: SafeFs = serde_json::from_str("{}").unwrap();
+    check_default(&mut errs, &catalog, "fs.hot_reload", json!(false));
+    check_default(&mut errs, &catalog, "fs.debounce_ms", json!(fs_def.debounce_ms));
+    check_default(&mut errs, &catalog, "plugins.safe_fs.enabled", json!(true));
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.safe_fs",
+        &safe_fs_def,
+        &["search_scope"],
+    );
+
+    // ── 6. `gemini` (capability group inside `plugins/models`) ──
+    let gem_def = GeminiConfig::default();
+    let gem_plug_def: GeminiGroupConfig = serde_json::from_str("{}").unwrap();
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "gemini",
+        &gem_plug_def,
+        &["allow_unauthenticated", "api_key"],
+    );
+    check_default(
+        &mut errs,
+        &catalog,
+        "gemini.allow_unauthenticated",
+        json!(gem_def.allow_unauthenticated),
+    );
+    check_default(&mut errs, &catalog, "gemini.api_key", Value::Null);
+    assert_eq!(catalog.field("gemini.api_key").unwrap().control, SettingControlKind::Secret);
+    check_default(&mut errs, &catalog, "gemini.google_search", json!(gem_plug_def.google_search));
+    check_default(&mut errs, &catalog, "gemini.url_context", json!(gem_plug_def.url_context));
+
+    // ── 7. `knowledge` ──
+    check_struct_defaults(&mut errs, &catalog, "plugins.knowledge", &KnowledgeConfig::default(), &[]);
+
+    // ── 8. `mcp` + `mcp.reconnect` ──
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.mcp",
+        &McpConfig::default(),
+        &["reconnect"],
+    );
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.mcp.reconnect",
+        &McpReconnectConfig::default(),
+        &[],
+    );
+
+    // ── 9. `models` + `quota_guard` ──
+    let qg_def: QuotaGuard = serde_json::from_str("{}").unwrap();
+    check_default(&mut errs, &catalog, "models.default", Value::Null);
+    check_default(&mut errs, &catalog, "models.fallbacks", json!([]));
+    check_default(&mut errs, &catalog, "models.cmd", Value::Null);
+    check_default(&mut errs, &catalog, "models.timeout_secs", Value::Null);
+    check_default(&mut errs, &catalog, "models.stream", Value::Null);
+    check_default(&mut errs, &catalog, "models.quota_dial", Value::Null);
+    check_default(&mut errs, &catalog, "models.policy.allowed_providers", json!([]));
+    check_default(&mut errs, &catalog, "models.policy.blocked_providers", json!([]));
+    check_default(&mut errs, &catalog, "models.policy.require_https", json!(false));
+    check_default(&mut errs, &catalog, "models.retry.max_retries_per_target", json!(0));
+    check_default(&mut errs, &catalog, "models.retry.retry_backoff_ms", json!(50));
+    check_default(&mut errs, &catalog, "models.retry.failover_on_429", json!(true));
+    check_default(&mut errs, &catalog, "models.retry.failover_on_5xx", json!(true));
+    check_default(&mut errs, &catalog, "models.retry.failover_on_4xx", json!(false));
+    check_default(&mut errs, &catalog, "models.retry.failover_on_transport_error", json!(true));
+    check_default(&mut errs, &catalog, "plugins.quota_guard.enabled", json!(true));
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.quota_guard",
+        &qg_def,
+        &["enabled"],
+    );
+
+    // ── 10. `net` + `safe_net` + `listener` ──
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.net",
+        &NetPluginConfig::default(),
+        &["outbound_bearer_token"],
+    );
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.net.outbound_bearer_token",
+        Value::Null,
+    );
+    assert_eq!(
+        catalog.field("plugins.net.outbound_bearer_token").unwrap().control,
+        SettingControlKind::Secret
+    );
+    check_default(&mut errs, &catalog, "plugins.safe_net.enabled", json!(true));
+    check_struct_defaults(&mut errs, &catalog, "plugins.safe_net", &SafeNet::default(), &[]);
+
+    // ── 11. `services` (`tools`, `plugins.tool_policy`, `rbac`, `elevations`) ──
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.tool_policy",
+        &ToolPolicyConfig::default(),
+        &[],
+    );
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.rbac",
+        &RbacConfig::default(),
+        &["enabled"],
+    );
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.elevations",
+        &ElevationsConfig::default(),
+        &["enabled"],
+    );
+
+    // ── 12. `shell` + `safe_shell` + `loop_breaker` ──
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.shell",
+        &ShellPluginConfig::default(),
+        &[],
+    );
+    let ss_def: SafeShell = serde_json::from_str("{}").unwrap();
+    check_default(&mut errs, &catalog, "plugins.safe_shell.enabled", json!(true));
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.safe_shell.workspace_jail",
+        json!(ss_def.workspace_jail),
+    );
+    check_default(&mut errs, &catalog, "plugins.safe_shell.kill_guard", json!(ss_def.kill_guard));
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.safe_shell.deny_credentials",
+        json!(ss_def.deny_credentials),
+    );
+    let lb_def = LoopBreaker::default();
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.loop_breaker.max_streak",
+        json!(lb_def.max_streak),
+    );
+
+    // ── 13. `skills` + `skill_guards` ──
+    check_struct_defaults(&mut errs, &catalog, "skills", &SkillsPluginConfig::default(), &[]);
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.skill_guards.enabled",
+        json!(serde_json::from_str::<SkillGuards>("{}").unwrap().enabled),
+    );
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.skill_guards",
+        &SkillGuards::default(),
+        &["enabled"],
+    );
+
+    // ── 14. `store` + `store_client` (pinned) ──
+    let st_def: StoreConfig = serde_json::from_str("{}").unwrap();
+    let wf_def: StoreWatchFilter = serde_json::from_str("{}").unwrap();
+    check_default(&mut errs, &catalog, "plugins.store.enabled", json!(true));
+    assert!(catalog.field("plugins.store.enabled").unwrap().owner.is_pinned());
+    check_default(&mut errs, &catalog, "plugins.store_client.enabled", json!(true));
+    assert!(catalog.field("plugins.store_client.enabled").unwrap().owner.is_pinned());
+    check_default(&mut errs, &catalog, "store.path", json!(st_def.path));
+    check_default(&mut errs, &catalog, "store.watch", json!(false));
+    check_default(&mut errs, &catalog, "store.watch_targets", json!(wf_def.targets));
+    check_default(&mut errs, &catalog, "store.watch_kinds", json!(wf_def.kinds));
+    check_default(&mut errs, &catalog, "store.watch_mentions", json!(wf_def.mentions));
+    check_default(&mut errs, &catalog, "store.exclude_self", json!(true));
+
+    // ── 15. `swarm` + `spawn` (`[spawn]`) + decoupled policy groups ──
+    let spawn_def = SpawnFileConfig::default();
+    check_struct_defaults(&mut errs, &catalog, "spawn", &spawn_def, &["inproc"]);
+    check_struct_defaults(&mut errs, &catalog, "spawn.inproc", &spawn_def.inproc, &[]);
+    assert!(
+        catalog.section("plugins.spawn").is_none(),
+        "spawn config lives at top-level [spawn], not [plugins.spawn]"
+    );
+    check_default(&mut errs, &catalog, "swarm.count", json!(3));
+    check_default(&mut errs, &catalog, "plugins.actor_liveness.ttl_ms", json!(300_000));
+    check_default(&mut errs, &catalog, "plugins.task_dag.unblocked_status", json!("status:todo"));
+    check_default(&mut errs, &catalog, "plugins.path_locks.default_ttl_ms", json!(900_000));
+    check_default(&mut errs, &catalog, "plugins.review_gate.block_self_approve", json!(true));
+    check_default(&mut errs, &catalog, "plugins.wake_router.default_agent_mentions_only", json!(true));
+    check_default(&mut errs, &catalog, "plugins.wake_router.default_human_mentions_only", json!(false));
+
+    // ── 16. `tape` + `lightbulb` ──
+    check_struct_defaults(&mut errs, &catalog, "tape", &TapeRetentionConfig::default(), &[]);
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.lightbulb",
+        &Lightbulb::default(),
+        &["enabled"],
+    );
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.lightbulb.enabled",
+        json!(serde_json::from_str::<Lightbulb>("{}").unwrap().enabled),
+    );
+
+    // ── 17. `telemetry` ──
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "telemetry",
+        &TelemetryPluginConfig::default(),
+        &[],
+    );
+    check_default(&mut errs, &catalog, "plugins.telemetry.enabled", json!(true));
+
+    // ── 18. `turn` (pinned) + `turn_retry` ──
+    check_default(&mut errs, &catalog, "plugins.turn.enabled", json!(true));
+    assert!(catalog.field("plugins.turn.enabled").unwrap().owner.is_pinned());
+    check_struct_defaults(&mut errs, &catalog, "plugins.turn", &TurnConfig::default(), &[]);
+    check_struct_defaults(&mut errs, &catalog, "plugins.turn_retry", &TurnRetry::default(), &[]);
+
+    // ── 19. `workbench` ──
+    let wb_def: WorkbenchConfig = serde_json::from_str("{}").unwrap();
+    check_default(&mut errs, &catalog, "plugins.workbench.enabled", json!(true));
+    check_struct_defaults(&mut errs, &catalog, "plugins.workbench", &wb_def, &[]);
+
+    // ── 20. `speech2text` ──
+    let s2t_def: Speech2TextConfig = serde_json::from_str("{}").unwrap();
+    check_default(&mut errs, &catalog, "plugins.speech2text.enabled", json!(true));
+    check_struct_defaults(&mut errs, &catalog, "plugins.speech2text", &s2t_def, &[]);
+
+    // ── 21. `workspace` ──
+    let ws_def: WorkspaceConfig = serde_json::from_str("{}").unwrap();
+    check_default(&mut errs, &catalog, "plugins.workspace.root_dir", Value::Null);
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.workspace.command_timeout_ms",
+        json!(ws_def.command_timeout_ms),
+    );
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.workspace.max_copy_bytes",
+        json!(ws_def.max_copy_bytes),
+    );
+
+    // Verify `ui.{bind,port,frontend_dir}` have zero phantom `x-env` declarations, and
+    // `plugins.disabled` carries `door: OneWay`.
+    for ui_path in ["ui.bind", "ui.port", "ui.frontend_dir"] {
+        let f = catalog.field(ui_path).unwrap();
+        assert!(f.schema.get("x-env").is_none(), "{ui_path} must not advertise unread x-env: {:?}", f.schema);
+    }
+    assert_eq!(catalog.field("plugins.disabled").unwrap().door, SettingDoor::OneWay);
+    for restart_path in [
+        "gemini.default_model",
+        "plugins.mcp.connect_timeout_ms",
+        "plugins.mcp.reconnect.max_retries",
+        "telemetry.verbose",
+    ] {
+        assert_eq!(
+            catalog.field(restart_path).unwrap().reload,
+            ReloadMode::Restart,
+            "{restart_path} belongs to a plugin without on_config_reload and must report ReloadMode::Restart"
+        );
+    }
+
+    assert!(
+        errs.is_empty(),
+        "found {} schema-default parity mismatches:\n  - {}",
+        errs.len(),
+        errs.join("\n  - ")
+    );
+}
+
+#[test]
+fn runtime_round_trip_tool_policy_spawn_tape_retention_deny_unknown_fields_and_custom_store_backend() {
+    let specs = load_all_builtin_specs();
+    let catalog = build_core_settings_catalog(&specs);
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg = tmp.path().join("config.toml");
+
+    let prov = build_config_provenance(vec![SettingsLayerInput::new(
+        ProvenanceLayerKind::Default,
+        catalog.default_values_object(),
+    )]);
+
+    // Patch `[plugins.tool_policy]`, `[spawn]`, `[tape]` retention keys, and custom `store.backend`
+    // in one atomic batch, then load each directly via its real runtime `deny_unknown_fields` reader!
+    let outcome = patch_user_config_toml(
+        &cfg,
+        &catalog,
+        &prov,
+        &SettingsPatchRequest {
+            base_hash: EMPTY_CONFIG_SHA256.to_string(),
+            client_op_id: None,
+            validate_only: false,
+            ops: vec![
+                SettingsPatchOp::Set {
+                    path: "plugins.tool_policy.max_door".into(),
+                    value: json!("two_way"),
+                },
+                SettingsPatchOp::Set {
+                    path: "plugins.tool_policy.allow".into(),
+                    value: json!(["read_file", "run_shell_command"]),
+                },
+                SettingsPatchOp::Set {
+                    path: "plugins.tool_policy.deny".into(),
+                    value: json!(["edit_file"]),
+                },
+                SettingsPatchOp::Set {
+                    path: "spawn.allow_custom_cmd".into(),
+                    value: json!(true),
+                },
+                SettingsPatchOp::Set {
+                    path: "tape.max_age_secs".into(),
+                    value: json!(86_400),
+                },
+                SettingsPatchOp::Set {
+                    path: "tape.max_trajectories_bytes".into(),
+                    value: json!(1_048_576),
+                },
+                SettingsPatchOp::Set {
+                    path: "tape.max_blobs_bytes".into(),
+                    value: json!(2_097_152),
+                },
+                SettingsPatchOp::Set {
+                    path: "tape.prune_on_start".into(),
+                    value: json!(false),
+                },
+                SettingsPatchOp::Set {
+                    path: "store.backend".into(),
+                    value: json!("spanner_custom"),
+                },
+            ],
+        },
+        &PatchOptions::human_default(),
+    )
+    .expect("patch tool_policy + spawn + tape + store.backend");
+    assert!(outcome.wrote);
+
+    // 1. `ToolPolicyConfig` reads `[plugins.tool_policy]` (`deny_unknown_fields`).
+    let tp: ToolPolicyConfig =
+        try_load_config_section(&cfg, "plugins.tool_policy").expect("load [plugins.tool_policy]");
+    assert_eq!(tp.allow, vec!["read_file", "run_shell_command"]);
+    assert_eq!(tp.deny, vec!["edit_file"]);
+    assert!(tp.max_door.is_some());
+
+    // 2. `SpawnFileConfig` reads top-level `[spawn]` (`deny_unknown_fields`).
+    let sp: SpawnFileConfig = try_load_config_section(&cfg, "spawn").expect("load [spawn]");
+    assert!(sp.allow_custom_cmd);
+
+    // 3. Both `TapeRetentionConfig` AND `TapeHelloConfig` (`deny_unknown_fields`) deserialize `[tape]`!
+    let ret: TapeRetentionConfig =
+        try_load_config_section(&cfg, "tape").expect("load [tape] retention");
+    assert_eq!(ret.max_age_secs, 86_400);
+    assert_eq!(ret.max_trajectories_bytes, 1_048_576);
+    assert_eq!(ret.max_blobs_bytes, 2_097_152);
+    assert!(!ret.prune_on_start);
+    let hello_cfg: TapeHelloConfig =
+        try_load_config_section(&cfg, "tape").expect("load [tape] into TapeHelloConfig");
+    assert_eq!(hello_cfg.max_age_secs, Some(86_400));
+    assert_eq!(hello_cfg.prune_on_start, Some(false));
+
+    // 4. `StoreConfig` accepts custom plugin backend names (`StoreBackendKind::Plugin`).
+    let sc: StoreConfig = try_load_config_section(&cfg, "store").expect("load [store]");
+    assert_eq!(
+        serde_json::to_value(&sc.backend).unwrap(),
+        json!("spanner_custom")
+    );
+
+    // 5. Strict `deny_unknown_fields` sections (`gemini`, `plugins.tool_policy`, `plugins.rbac`)
+    //    must reject unknown sub-keys in `patch_user_config_toml`.
+    let raw = fs::read_to_string(&cfg).unwrap();
+    let base = sha256_hex(raw.as_bytes());
+    for bogus in [
+        "gemini.bogus_field",
+        "plugins.tool_policy.bogus_field",
+        "plugins.rbac.bogus_field",
+    ] {
+        let err = patch_user_config_toml(
+            &cfg,
+            &catalog,
+            &prov,
+            &SettingsPatchRequest {
+                base_hash: base.clone(),
+                client_op_id: None,
+                validate_only: false,
+                ops: vec![SettingsPatchOp::Set {
+                    path: bogus.into(),
+                    value: json!(123),
+                }],
+            },
+            &PatchOptions::human_default(),
+        )
+        .expect_err(&format!("{bogus} must be rejected"));
+        assert_eq!(err.code.as_str(), "E_SETTING_UNKNOWN", "failed on {bogus}");
+    }
+}

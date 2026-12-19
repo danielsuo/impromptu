@@ -1,0 +1,183 @@
+/* <imp-menu> — Top-Layer menu w/ concentric radii, unclipped focus & 44px coarse hit boxes (ui/SPEC.md §§2.5, 7.3 #95). */
+@layer components {
+  @scope (imp-menu) {
+    :scope {
+      position: fixed;
+      inset: auto;
+      margin: 0;
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-0h);
+      min-inline-size: 11rem;
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-1);
+      background-color: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-lg);
+      box-shadow: var(--imp-shadow-2);
+      overflow-y: auto;
+      overflow-x: hidden;
+      overscroll-behavior: contain;
+      transform-origin: var(--imp-transform-origin);
+      transition-property: opacity, transform;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope[data-state='closed'],
+    :scope[data-state='exiting'] {
+      opacity: 0;
+      transform: scale(var(--imp-scale-overlay-enter));
+      pointer-events: none;
+      transition-duration: var(--imp-duration-exit);
+      transition-timing-function: var(--imp-ease-exit);
+    }
+
+    :scope[data-state='entering'],
+    :scope[data-state='open'] {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    .imp-menu-item {
+      display: grid;
+      grid-template-columns: var(--imp-space-4) minmax(0, 1fr) auto;
+      align-items: center;
+      gap: var(--imp-space-2);
+      inline-size: 100%;
+      min-block-size: var(--imp-control-sm);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+      border: 0;
+      border-radius: var(--imp-radius-sm);
+      background-color: transparent;
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-sm);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      text-align: start;
+      cursor: pointer;
+      user-select: none;
+      touch-action: manipulation;
+      transition-property: transform, opacity;
+      transition-duration: var(--imp-duration-fast);
+      transition-timing-function: var(--imp-ease-standard);
+    }
+
+    .imp-menu-item:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: -2px;
+      background-color: var(--imp-state-hover);
+    }
+
+    .imp-menu-item[data-tone='danger'] {
+      color: var(--imp-on-danger-soft);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .imp-menu-item:not(:disabled):hover {
+        background-color: var(--imp-state-hover);
+      }
+
+      .imp-menu-item[data-tone='danger']:not(:disabled):hover {
+        background-color: var(--imp-danger-soft);
+        color: var(--imp-on-danger-soft);
+      }
+    }
+
+    .imp-menu-item[data-pressed]:not(:disabled) {
+      background-color: var(--imp-state-press);
+      transform: scale(var(--imp-scale-press-wide));
+      transition-duration: var(--imp-duration-instant);
+    }
+
+    .imp-menu-item[aria-checked='true'] {
+      background-color: var(--imp-state-selected);
+    }
+
+    .imp-menu-item:disabled {
+      opacity: 0.46;
+      cursor: not-allowed;
+      pointer-events: none;
+    }
+
+    .imp-menu-mark {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      inline-size: var(--imp-space-4);
+      color: var(--imp-accent-text);
+      font-size: var(--imp-fs-xs);
+    }
+
+    .imp-menu-item[role='menuitemcheckbox'][aria-checked='true'] > .imp-menu-mark::before {
+      content: '✓';
+    }
+
+    .imp-menu-item[role='menuitemradio'][aria-checked='true'] > .imp-menu-mark::before {
+      content: '•';
+    }
+
+    .imp-menu-label {
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .imp-menu-trail {
+      color: var(--imp-fg-muted);
+      font-family: var(--imp-font-mono);
+      font-size: var(--imp-fs-xs);
+      font-variant-numeric: tabular-nums lining-nums;
+      white-space: nowrap;
+    }
+
+    .imp-menu-trail[data-submenu='true']:dir(rtl) {
+      transform: scaleX(-1);
+    }
+
+    .imp-menu-sep {
+      block-size: var(--imp-border-width);
+      margin-block: var(--imp-space-1);
+      margin-inline: var(--imp-space-2);
+      background-color: var(--imp-border-subtle);
+    }
+
+    .imp-menu-empty {
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-sm);
+      text-align: center;
+    }
+
+    @media (any-pointer: coarse) {
+      .imp-menu-item {
+        min-block-size: max(var(--imp-control-md), var(--imp-touch-min));
+        min-inline-size: var(--imp-touch-min);
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :is(:scope, .imp-menu-item) { transform: none !important; transition-property: opacity; transition-duration: var(--imp-duration-fade); }
+    }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :is(:scope, .imp-menu-item) { transform: none !important; transition-property: opacity; transition-duration: var(--imp-duration-fade); }
+
+    @media (forced-colors: active) {
+      :scope {
+        border-color: CanvasText;
+      }
+
+      .imp-menu-item[aria-checked='true'] {
+        outline: 1px solid Highlight;
+      }
+    }
+  }
+}

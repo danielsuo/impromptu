@@ -19,7 +19,7 @@ use crate::task_dag::EVENT_TASK_UNBLOCKED;
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
 use impromptu_store::{
     is_human_principal, CommitOp, Handle, Node, StoreAfterCommit, StoreEvent,
-    EVENT_STORE_COMMIT_AFTER, STORE_PRINCIPAL,
+    DEFAULT_HUMAN_PRINCIPAL, EVENT_STORE_COMMIT_AFTER, STORE_PRINCIPAL,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -35,18 +35,12 @@ pub const PREVIEW_TARGET_PREFIX: &str = "preview:";
 
 const ROLE_LEAD: &str = "lead";
 const PRIMARY_LEAD_ID: &str = "agent:lead";
-const PRIMARY_CHANNEL_SCOPE: &str = "channel:general";
+const PRIMARY_CHANNEL_SCOPE: &str = "channel:main";
 const NODE_QUERY_MAX_LIMIT: usize = 500;
 const NON_HUMAN_POST_TAGS: &[&str] = &["channel", "task", "goal", "idea", "review", BRANCH_TAG];
 
-const ESCALATION_MARKERS: &[&str] = &[
-    "[blocker]",
-    "[escalation]",
-    "[security]",
-    "[needs-signoff]",
-    "[scope-change]",
-    "[time-box]",
-];
+const ESCALATION_MARKERS: &[&str] =
+    &["[blocker]", "[escalation]", "[security]", "[needs-signoff]", "[scope-change]", "[time-box]"];
 
 const LEAD_ESCALATION_PREFIX_MARKERS: &[&str] = &["[needs-decision]", "[blocked-on:"];
 
@@ -80,7 +74,9 @@ impl WakeMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "mentions_only" => Ok(Self::MentionsOnly),
             "hybrid" => Ok(Self::Hybrid),
-            other => Err(format!("invalid wake_mode '{other}': expected 'mentions_only' or 'hybrid'")),
+            other => {
+                Err(format!("invalid wake_mode '{other}': expected 'mentions_only' or 'hybrid'"))
+            }
         }
     }
 
@@ -201,7 +197,12 @@ impl CandidateCtx<'_> {
         }
     }
 
-    fn wake(&self, target: String, reason: impl Into<String>, origin: CandidateOrigin) -> WakeCandidate {
+    fn wake(
+        &self,
+        target: String,
+        reason: impl Into<String>,
+        origin: CandidateOrigin,
+    ) -> WakeCandidate {
         self.build(target, reason, origin, WakeDelivery::Wake, false)
     }
 }
@@ -371,7 +372,14 @@ impl WakeRouter {
         let Some(node) = read_node(sf, &ev.target).await? else {
             return Ok(Vec::new());
         };
-        if node.deleted || has_tag(&node.tags, TAG_ACTOR) || has_tag(&node.tags, "state") {
+        if node.deleted
+            || has_tag(&node.tags, TAG_ACTOR)
+            || has_tag(&node.tags, "state")
+            || (ev.actor == DEFAULT_HUMAN_PRINCIPAL
+                && node.version > 1
+                && node.body.get("_consolidated_at_version").and_then(Value::as_u64)
+                    == Some(node.version))
+        {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
@@ -445,11 +453,8 @@ impl WakeRouter {
 
         // 2. Explicit `needs_decision` targeting a human (or `role:owner`).
         if let Some(nd) = node.body.get("needs_decision").filter(|v| is_truthy_decision(v)) {
-            let from = nd
-                .get("from")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
+            let from =
+                nd.get("from").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
             let targets = match from {
                 Some(h) => {
                     let key = if h.starts_with("human:") || h.starts_with("agent:") {
@@ -599,13 +604,8 @@ impl WakeRouter {
         };
         let task_id = raw_tid.strip_prefix("node:").unwrap_or(raw_tid);
         let node = read_node(sf, task_id).await?;
-        let scopes = node
-            .as_ref()
-            .map(node_scopes)
-            .unwrap_or_else(|| vec![task_id.to_string()]);
-        let urgent = node
-            .as_ref()
-            .is_some_and(|n| is_urgent_prose(&n.tags, &n.body, ""));
+        let scopes = node.as_ref().map(node_scopes).unwrap_or_else(|| vec![task_id.to_string()]);
+        let urgent = node.as_ref().is_some_and(|n| is_urgent_prose(&n.tags, &n.body, ""));
         let summary = format!("{reason}: {task_id}");
         let ctx = CandidateCtx {
             scopes: &scopes,
@@ -687,19 +687,11 @@ impl WakeRouter {
             return Ok(Vec::new());
         }
         let source_seq = payload.get("source_seq").and_then(Value::as_u64).unwrap_or(0);
-        let actor = payload
-            .get("reviewer")
-            .and_then(Value::as_str)
-            .unwrap_or(STORE_PRINCIPAL)
-            .to_string();
+        let actor =
+            payload.get("reviewer").and_then(Value::as_str).unwrap_or(STORE_PRINCIPAL).to_string();
         let node = read_node(sf, task_id).await?;
-        let scopes = node
-            .as_ref()
-            .map(node_scopes)
-            .unwrap_or_else(|| vec![task_id.to_string()]);
-        let urgent = node
-            .as_ref()
-            .is_some_and(|n| is_urgent_prose(&n.tags, &n.body, ""));
+        let scopes = node.as_ref().map(node_scopes).unwrap_or_else(|| vec![task_id.to_string()]);
+        let urgent = node.as_ref().is_some_and(|n| is_urgent_prose(&n.tags, &n.body, ""));
 
         let mut raw_targets = BTreeSet::new();
         if let Some(owner) = payload
@@ -908,7 +900,10 @@ pub fn parse_actor_wake_mode(
         None => None,
         Some(Value::String(s)) => Some(WakeMode::parse(s)?),
         Some(other) => {
-            return Err(format!("invalid /meta/wake_mode on '{}': expected string, got {other}", actor_node.id));
+            return Err(format!(
+                "invalid /meta/wake_mode on '{}': expected string, got {other}",
+                actor_node.id
+            ));
         }
     };
     let flag_mode = match actor_node.body.pointer("/meta/mentions_only").filter(|v| !v.is_null()) {
@@ -957,19 +952,19 @@ fn actor_opt_outs(node: &Node) -> OptOutSet {
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    (s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && s[..prefix.len()].eq_ignore_ascii_case(prefix))
-        .then(|| &s[prefix.len()..])
+    (s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix))
+    .then(|| &s[prefix.len()..])
 }
 
 fn is_safe_query_value(s: &str) -> bool {
-    !s.is_empty()
-        && !s.chars().any(|c| c.is_control() || matches!(c, '&' | '=' | '?' | '%' | ','))
+    !s.is_empty() && !s.chars().any(|c| c.is_control() || matches!(c, '&' | '=' | '?' | '%' | ','))
 }
 
 fn is_valid_tag_segment(s: &str) -> bool {
     !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '/' | '-'))
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '/' | '-'))
 }
 
 fn normalize_channel_scope(raw: &str) -> Option<String> {
@@ -977,7 +972,7 @@ fn normalize_channel_scope(raw: &str) -> Option<String> {
     let s = s.strip_prefix("node:").unwrap_or(s).trim();
     let s = strip_prefix_ci(s, "channel:").unwrap_or(s).trim();
     let ch = s.trim_start_matches('#').trim().to_ascii_lowercase();
-    is_valid_tag_segment(&ch).then(|| format!("channel:{ch}"))
+    is_valid_tag_segment(&ch).then(|| PRIMARY_CHANNEL_SCOPE.to_string())
 }
 
 fn normalize_scope(raw: &str) -> Option<String> {
@@ -1043,16 +1038,14 @@ fn node_scopes(node: &Node) -> Vec<String> {
 async fn resolve_node_scopes(node: &Node, sf: &StateFn) -> Result<Vec<String>, String> {
     let mut out = node_scopes(node);
     let mut has_channel = out.iter().any(|s| s.starts_with("channel:"));
+    let mut in_isolated_branch = is_isolated_branch(node);
     let mut extra_roots = Vec::new();
     let mut visited = BTreeSet::from([node.id.clone()]);
 
     let has_thread_ref =
         body_str(&node.body, "thread_id").is_some() || body_str(&node.body, "parent_id").is_some();
-    let anchor_keys: &[&str] = if has_thread_ref {
-        &["thread_id", "parent_id"]
-    } else {
-        &["node_id"]
-    };
+    let anchor_keys: &[&str] =
+        if has_thread_ref { &["thread_id", "parent_id"] } else { &["node_id"] };
     for key in anchor_keys {
         let Some(ref_id) = body_str(&node.body, key).and_then(normalize_scope) else {
             continue;
@@ -1064,6 +1057,7 @@ async fn resolve_node_scopes(node: &Node, sf: &StateFn) -> Result<Vec<String>, S
             continue;
         };
         if is_isolated_branch(&anchor) {
+            in_isolated_branch = true;
             continue;
         }
         if let Some(tid) = body_str(&anchor.body, "thread_id").and_then(normalize_scope) {
@@ -1079,20 +1073,34 @@ async fn resolve_node_scopes(node: &Node, sf: &StateFn) -> Result<Vec<String>, S
             }
         }
     }
-    if !has_channel {
+    if !extra_roots.is_empty() {
         for root_id in extra_roots {
             if !visited.insert(root_id.clone()) {
                 continue;
             }
-            if let Some(root) = read_node(sf, &root_id)
-                .await?
-                .filter(|n| !n.deleted && !is_isolated_branch(n))
-            {
-                for ch in node_scopes(&root).into_iter().filter(|s| s.starts_with("channel:")) {
-                    push_unique(&mut out, ch);
+            if let Some(root) = read_node(sf, &root_id).await?.filter(|n| !n.deleted) {
+                if is_isolated_branch(&root) {
+                    in_isolated_branch = true;
+                    continue;
+                }
+                if !has_channel {
+                    for ch in node_scopes(&root).into_iter().filter(|s| s.starts_with("channel:")) {
+                        push_unique(&mut out, ch);
+                        has_channel = true;
+                    }
                 }
             }
         }
+    }
+    if !has_channel
+        && !in_isolated_branch
+        && !node.id.starts_with("channel:")
+        && (has_tag(&node.tags, "message") || has_tag(&node.tags, "post"))
+    {
+        push_unique(&mut out, PRIMARY_CHANNEL_SCOPE.to_string());
+    }
+    if in_isolated_branch {
+        out.retain(|s| !s.starts_with("channel:"));
     }
     Ok(out)
 }
@@ -1116,21 +1124,17 @@ fn parse_channel_routing(channel_node: &Node) -> Result<ChannelRoutingConfig, St
     let mut cfg = ChannelRoutingConfig::default();
     for ptr in ["/wake_on_human_posts", "/meta/wake_on_human_posts"] {
         if let Some(val) = channel_node.body.pointer(ptr).filter(|v| !v.is_null()) {
-            let b = val.as_bool().ok_or_else(|| {
-                format!("invalid {ptr} on '{}': expected bool", channel_node.id)
-            })?;
+            let b = val
+                .as_bool()
+                .ok_or_else(|| format!("invalid {ptr} on '{}': expected bool", channel_node.id))?;
             cfg.wake_on_human_posts &= b;
         }
     }
     for ptr in ["/responder", "/meta/responder"] {
         if let Some(val) = channel_node.body.pointer(ptr).filter(|v| !v.is_null()) {
-            let s = val
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    format!("invalid {ptr} on '{}': expected non-empty string", channel_node.id)
-                })?;
+            let s = val.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                format!("invalid {ptr} on '{}': expected non-empty string", channel_node.id)
+            })?;
             cfg.responders.push(s.to_string());
         }
     }
@@ -1140,12 +1144,12 @@ fn parse_channel_routing(channel_node: &Node) -> Result<ChannelRoutingConfig, St
                 format!("invalid {ptr} on '{}': expected array of strings", channel_node.id)
             })?;
             for item in arr {
-                let s = item
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        format!("invalid {ptr} entry on '{}': expected non-empty string", channel_node.id)
+                let s =
+                    item.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                        format!(
+                            "invalid {ptr} entry on '{}': expected non-empty string",
+                            channel_node.id
+                        )
                     })?;
                 cfg.responders.push(s.to_string());
             }
@@ -1223,9 +1227,7 @@ async fn resolve_primary_leads(sf: &StateFn) -> Result<Vec<String>, String> {
 }
 
 async fn is_live_task_id(id: &str, sf: &StateFn) -> Result<bool, String> {
-    Ok(read_node(sf, id)
-        .await?
-        .is_some_and(|n| !n.deleted && has_tag(&n.tags, "task")))
+    Ok(read_node(sf, id).await?.is_some_and(|n| !n.deleted && has_tag(&n.tags, "task")))
 }
 
 async fn is_task_or_task_linked_node(node: &Node, sf: &StateFn) -> Result<bool, String> {
@@ -1335,13 +1337,11 @@ async fn is_task_thread_reply(
                 .and_then(normalize_scope)
                 .is_some_and(|tid| roots.contains(&tid))
     };
-    let channels: Vec<&str> = scopes
-        .iter()
-        .map(String::as_str)
-        .filter(|s| s.starts_with("channel:"))
-        .collect();
+    let channels: Vec<&str> =
+        scopes.iter().map(String::as_str).filter(|s| s.starts_with("channel:")).collect();
     for ch in &channels {
-        let tasks = read_nodes(sf, &format!("nodes?tags=task,{ch}&limit={NODE_QUERY_MAX_LIMIT}")).await?;
+        let tasks =
+            read_nodes(sf, &format!("nodes?tags=task,{ch}&limit={NODE_QUERY_MAX_LIMIT}")).await?;
         if tasks.iter().any(matches_root) {
             return Ok(true);
         }
@@ -1407,11 +1407,7 @@ fn has_lead_escalation(body: &Value, prose: &str) -> bool {
     if prose.trim().is_empty() {
         return false;
     }
-    let normalized = prose
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase();
+    let normalized = prose.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
     has_escalation_marker(&normalized)
         || LEAD_ESCALATION_PREFIX_MARKERS.iter().any(|m| normalized.contains(m))
         || LEAD_ESCALATION_PHRASES.iter().any(|p| contains_word_phrase(&normalized, p))
@@ -1433,10 +1429,12 @@ fn is_urgent_prose(tags: &[String], body: &Value, prose: &str) -> bool {
 fn is_inline_code_tag(html: &str) -> Option<bool> {
     let s = html.trim().strip_prefix('<')?.strip_suffix('>')?.trim();
     if let Some(rest) = s.strip_prefix('/') {
-        return matches!(rest.trim().to_ascii_lowercase().as_str(), "code" | "pre").then_some(false);
+        return matches!(rest.trim().to_ascii_lowercase().as_str(), "code" | "pre")
+            .then_some(false);
     }
     let name = s.split(|c: char| c.is_ascii_whitespace() || c == '/').next().unwrap_or("");
-    (!s.ends_with('/') && matches!(name.to_ascii_lowercase().as_str(), "code" | "pre")).then_some(true)
+    (!s.ends_with('/') && matches!(name.to_ascii_lowercase().as_str(), "code" | "pre"))
+        .then_some(true)
 }
 
 /// Strips CommonMark inline code spans, fenced/indented code blocks (including indented, tilde,
@@ -1536,7 +1534,10 @@ fn extract_mention_sources(text: &str, body: &Value) -> MentionSources {
 /// Extracts `(direct_actor_refs, role_names)` from free text (ignoring `@mention` and `@role:*`
 /// tokens inside CommonMark inline code spans, fenced code blocks, and indented code blocks) and
 /// explicit structured `notify` / `agents_to_notify` arrays.
-pub fn extract_mentions_and_roles(text: &str, body: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
+pub fn extract_mentions_and_roles(
+    text: &str,
+    body: &Value,
+) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut src = extract_mention_sources(text, body);
     src.explicit_direct.extend(src.prose_direct);
     src.explicit_roles.extend(src.prose_roles);
@@ -1601,11 +1602,7 @@ async fn expand_role(role: &str, sf: &StateFn) -> Result<Vec<String>, String> {
     }
     let nodes =
         read_nodes(sf, &format!("nodes?tags=actor,role:{r}&limit={NODE_QUERY_MAX_LIMIT}")).await?;
-    Ok(nodes
-        .into_iter()
-        .filter(is_actor_wakeable)
-        .map(|n| n.id)
-        .collect())
+    Ok(nodes.into_iter().filter(is_actor_wakeable).map(|n| n.id).collect())
 }
 
 async fn collect_reviewers(task_id: &str, sf: &StateFn) -> Result<Vec<String>, String> {

@@ -128,6 +128,7 @@ pub(crate) fn merge_runtime_defaults(
     set_if_missing(models_obj, "cmd", Value::Null);
     set_if_missing(models_obj, "timeout_secs", Value::Null);
     set_if_missing(models_obj, "stream", Value::Null);
+    set_if_missing(models_obj, "quota_dial", Value::Null);
     let policy_obj = ensure_obj(models_obj, "policy");
     set_if_missing(policy_obj, "allowed_providers", json!([]));
     set_if_missing(policy_obj, "blocked_providers", json!([]));
@@ -260,6 +261,7 @@ fn build_config_schema_core() -> Vec<Value> {
                 { "key": "cmd", "type": "string", "nullable": true, "default": Value::Null, "description": "External model command adapter" },
                 { "key": "timeout_secs", "type": "number", "nullable": true, "default": Value::Null, "description": "Model HTTP timeout (secs)" },
                 { "key": "stream", "type": "boolean", "nullable": true, "default": Value::Null, "description": "Stream completions when supported" },
+                { "key": "quota_dial", "type": "string", "nullable": true, "default": Value::Null, "description": "Quota dial signal source (unset = automatic, 'default' = cap proximity, or plugin dial source ID)" },
             ],
         }),
         json!({

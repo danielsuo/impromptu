@@ -10,8 +10,9 @@
 use crate::actors::{canonical_actor_id, TAG_ACTOR, TAG_OFFLINE};
 use crate::attention_cap::EVENT_WAKE_DELIVER;
 use crate::edges::{
-    clean_multiline, clean_single_line, de_null_vec, next_free_numbered_seq, parse_actor,
-    parse_channel_name, workflow_caller, TAG_PREFIX_WL, TAG_TASK,
+    canonical_main_channel, clean_multiline, clean_single_line, de_null_vec,
+    next_free_numbered_seq, parse_actor, parse_channel_name, workflow_caller, MAIN_CHANNEL,
+    TAG_PREFIX_WL, TAG_TASK,
 };
 use crate::path_locks::EVENT_CRON_TICK;
 use crate::process::now_epoch_ms;
@@ -1178,7 +1179,9 @@ impl RecipientDirectory {
             &format!("nodes?tags={TAG_ACTOR}&exclude_tags={TAG_OFFLINE}&limit={SWEEP_QUERY_LIMIT}"),
         )
         .await?;
-        actors.retain(|n| !n.deleted && has_tag(&n.tags, TAG_ACTOR) && !has_tag(&n.tags, TAG_OFFLINE));
+        actors.retain(|n| {
+            !n.deleted && has_tag(&n.tags, TAG_ACTOR) && !has_tag(&n.tags, TAG_OFFLINE)
+        });
         actors.sort_by(|a, b| a.id.cmp(&b.id));
 
         let mut online_ids = BTreeSet::new();
@@ -1381,16 +1384,9 @@ pub fn goal_upsert(
         }
     }
 
-    let title_arg = req
-        .title
-        .as_deref()
-        .map(|t| validate_goal_title("title", t))
-        .transpose()?;
-    let summary_arg = req
-        .summary
-        .as_deref()
-        .map(|s| validate_goal_summary("summary", s))
-        .transpose()?;
+    let title_arg = req.title.as_deref().map(|t| validate_goal_title("title", t)).transpose()?;
+    let summary_arg =
+        req.summary.as_deref().map(|s| validate_goal_summary("summary", s)).transpose()?;
     let owner_arg = req
         .owner
         .as_deref()
@@ -1399,25 +1395,13 @@ pub fn goal_upsert(
             if t.is_empty() {
                 Ok(None)
             } else if t == STORE_PRINCIPAL {
-                Err(CommitError::Validation(
-                    "owner cannot be reserved 'store' principal".into(),
-                ))
+                Err(CommitError::Validation("owner cannot be reserved 'store' principal".into()))
             } else {
                 parse_actor("owner", t).map(Some)
             }
         })
         .transpose()?;
-    let channel_arg = req
-        .channel
-        .as_deref()
-        .map(|c| {
-            if c.trim().is_empty() {
-                Ok(None)
-            } else {
-                parse_channel_name(c).map(Some)
-            }
-        })
-        .transpose()?;
+    let channel_arg = Some(canonical_main_channel(req.channel.as_deref())?);
     let tags_arg = req.tags.as_deref().map(sanitize_caller_goal_tags).transpose()?;
 
     let existing = match explicit_id.as_deref() {
@@ -1461,18 +1445,10 @@ pub fn goal_upsert(
                     .filter(|s| s != STORE_PRINCIPAL)
                     .map(|s| parse_actor("owner", &s).unwrap_or(s)),
             };
-            let channel = match channel_arg {
-                Some(v) => v,
-                None => node_channel(&cur.tags, &cur.body),
-            };
+            let channel = channel_arg.or_else(|| Some(MAIN_CHANNEL.to_string()));
             let topic_tags = match tags_arg {
                 Some(t) => t,
-                None => cur
-                    .tags
-                    .iter()
-                    .filter(|t| !is_managed_goal_tag(t))
-                    .cloned()
-                    .collect(),
+                None => cur.tags.iter().filter(|t| !is_managed_goal_tag(t)).cloned().collect(),
             };
             let preserved_wl: Vec<String> =
                 cur.tags.iter().filter(|t| t.starts_with(TAG_PREFIX_WL)).cloned().collect();
@@ -1513,7 +1489,7 @@ pub fn goal_upsert(
             })?;
             let status = req.status.unwrap_or_default();
             let owner = owner_arg.flatten();
-            let channel = channel_arg.flatten();
+            let channel = channel_arg;
             let tags = assemble_goal_tags(
                 status,
                 channel.as_deref(),
@@ -1616,9 +1592,8 @@ pub fn goal_upsert(
                 }
             }
         }
-        let res = store
-            .commit_as(&commit_caller, &pre, &ops)
-            .map_err(map_goal_sync_commit_error)?;
+        let res =
+            store.commit_as(&commit_caller, &pre, &ops).map_err(map_goal_sync_commit_error)?;
         (id, res)
     } else {
         let existing_goals = store
@@ -1718,18 +1693,15 @@ pub fn goal_timeline_from_events(events: &[StoreEvent], goal_id: &str) -> Vec<St
         return Vec::new();
     }
     let goal_handle = Handle::Node(gid.to_string()).as_str();
-    events
-        .iter()
-        .filter(|ev| is_goal_timeline_event(ev, gid, &goal_handle))
-        .cloned()
-        .collect()
+    events.iter().filter(|ev| is_goal_timeline_event(ev, gid, &goal_handle)).cloned().collect()
 }
 
 fn is_goal_timeline_event(ev: &StoreEvent, goal_id: &str, goal_handle: &str) -> bool {
     if ev.target == goal_id {
         return true;
     }
-    if ev.kind == StoreEventKind::EdgePut.as_str() || ev.kind == StoreEventKind::EdgeDeleted.as_str()
+    if ev.kind == StoreEventKind::EdgePut.as_str()
+        || ev.kind == StoreEventKind::EdgeDeleted.as_str()
     {
         let matches_dst = ev.target == goal_handle
             || ev.payload.get("dst").and_then(Value::as_str) == Some(goal_handle);
@@ -1760,10 +1732,7 @@ fn pin_state_key(task_id: &str) -> String {
         candidate
     } else {
         // Disjoint prefix `swarm.goal_sync.pinh.` avoids colliding with `swarm.goal_sync.pin.*`.
-        format!(
-            "{STATE_GOAL_SYNC_PIN_HASH_PREFIX}{:032x}",
-            fnv1a_128(task_id.trim().as_bytes())
-        )
+        format!("{STATE_GOAL_SYNC_PIN_HASH_PREFIX}{:032x}", fnv1a_128(task_id.trim().as_bytes()))
     }
 }
 
@@ -1899,11 +1868,7 @@ fn validate_goal_status(goal_id: &str, tags: &[String], body: &Value) -> Result<
         if ts != bs {
             return Err(GoalSyncError::InvalidGoalStatus {
                 goal_id: goal_id.to_string(),
-                detail: format!(
-                    "tag '{}' conflicts with body.status '{}'",
-                    ts.tag(),
-                    bs.as_str()
-                ),
+                detail: format!("tag '{}' conflicts with body.status '{}'", ts.tag(), bs.as_str()),
             });
         }
     }
@@ -2061,10 +2026,7 @@ async fn lookup_node_meta(
         }
         return Ok(Some((proj.owner.clone(), proj.tags.clone(), proj.body.clone())));
     }
-    Ok(read_node(sf, id)
-        .await?
-        .filter(|n| !n.deleted)
-        .map(|n| (n.owner, n.tags, n.body)))
+    Ok(read_node(sf, id).await?.filter(|n| !n.deleted).map(|n| (n.owner, n.tags, n.body)))
 }
 
 async fn read_task_step_edges(task_id: &str, sf: &StateFn) -> Result<Vec<Edge>, String> {
@@ -2121,9 +2083,7 @@ fn node_channel(tags: &[String], body: &Value) -> Option<String> {
             }
         }
     }
-    body.get("channel")
-        .and_then(Value::as_str)
-        .and_then(|s| parse_channel_name(s).ok())
+    body.get("channel").and_then(Value::as_str).and_then(|s| parse_channel_name(s).ok())
 }
 
 fn build_auto_goal_node(task: &Node, now_ms: i64) -> Result<(Vec<String>, Value), String> {

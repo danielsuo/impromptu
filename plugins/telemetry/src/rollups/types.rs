@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct RollupBundle {
     pub slot_rollups: Vec<Value>,
     pub endpoint_rollups: Vec<Value>,
+    pub quota_bucket_rollups: Vec<Value>,
     pub mine_usage_summary: Value,
 }
 
@@ -32,7 +33,8 @@ impl Counts {
         let e429 = get_u("errors_429");
         let untracked_429 = reqs > 0
             && e429 == 0
-            && obj.get("errors_429_tracked").and_then(Value::as_bool) == Some(false);
+            && (obj.get("errors_429_tracked").and_then(Value::as_bool) == Some(false)
+                || obj.get("errors429Tracked").and_then(Value::as_bool) == Some(false));
         let tin = get_u("tokens_in");
         let tc = get_u("tokens_cached").min(tin);
         let tout = get_u("tokens_out");
@@ -196,6 +198,10 @@ pub(super) struct SlotAcc {
     pub variants_rows: BTreeMap<String, (Counts, Counts, AggTotals)>,
     pub source_links: Vec<Value>,
     pub source_seen: BTreeSet<String>,
+    pub pool_kind: Option<String>,
+    pub stale_after_ms: Option<i64>,
+    pub errors_429_tracked: Option<bool>,
+    pub guardrail: Option<Value>,
     pub guardrail_bounds: Option<Value>,
     pub slot_telemetry: Option<Value>,
 }

@@ -69,7 +69,7 @@ fn callback_matches(act: &Value, rec_input: &Value, turn_cwd: Option<&Value>) ->
             };
         }
         for m in [&mut *ap, &mut *rp] {
-            strip_keys(Some(m), &["runtime_id", "ms", "ttft_ms"]);
+            strip_keys(Some(m), &["runtime_id", "ms", "ttft_ms", "now"]);
             strip_keys(m.get_mut("reply").and_then(Value::as_object_mut), &["ms", "ttft_ms"]);
         }
         for k in OPT_CB_KEYS.split(',').filter(|&k| !ap.contains_key(k)) {

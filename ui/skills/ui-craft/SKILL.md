@@ -8,7 +8,7 @@ description: >-
   styling static layouts, typography, palettes, borders, cards, or themes.
   Don't use for overall direction/a11y/forms (web-ui-design), widget-type
   patterns (ui-widgets), stateful interaction mechanics (ui-interactions),
-  motion/transitions (ui-animations), or Impromptu .tmux/widget wiring
+  motion/transitions (ui-animations), or Impromptu .layout.json/widget wiring
   (create-layout).
 license: Apache-2.0 AND MIT
 tags:
@@ -43,8 +43,8 @@ Static visual craft rules synthesized from **`pbakaus/impeccable`** (`layout`,
         -> **`ui-interactions`**.
     -   Motion, easing curves, springs, `@starting-style`, GPU performance, or
         `prefers-reduced-motion` -> **`ui-animations`**.
-    -   Impromptu `.tmux` layouts, `W[kind]`, `[[widgets]]`, or `Store` windows
-        -> **`create-layout`**.
+    -   Impromptu `.layout.json` layouts, Workbench panes, `[[widgets]]`, or
+        `Store` views -> **`create-layout`**.
 
 --------------------------------------------------------------------------------
 

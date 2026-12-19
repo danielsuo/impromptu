@@ -1,0 +1,126 @@
+/* <imp-toolbar> — single-row RTL-aware roving toolbar with overflow popover (ui/SPEC.md §7.2.5, §7.3 #78) */
+@layer components {
+  @scope (imp-toolbar) {
+    :scope {
+      display: flex;
+      align-items: center;
+      flex-wrap: nowrap;
+      gap: var(--_gap, var(--imp-space-1));
+      min-inline-size: 0;
+      min-block-size: var(--imp-control-md);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      overflow: clip;
+      overflow-clip-margin: padding-box var(--imp-space-1);
+    }
+    :scope > :not([data-part='overflow-popover']) { flex: 0 0 auto; white-space: nowrap; }
+    :scope > [data-slot='spacer'] { flex: 1 1 auto; min-inline-size: 0; }
+
+    /* Even-distribution mode for 4-icon mobile bottom action bars (>= 44x44px coarse targets). */
+    :scope[distribute='even'] {
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: minmax(0, 1fr);
+      align-items: center;
+      justify-items: stretch;
+    }
+    :scope[hidden] { display: none; }
+    :scope[distribute='even'] > :not([data-part]) {
+      inline-size: 100%;
+      min-inline-size: 0;
+      justify-content: center;
+    }
+
+    :scope > [data-part='overflow-trigger'] {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-inline-start: auto;
+      min-inline-size: var(--imp-control-sm);
+      min-block-size: var(--imp-control-sm);
+      padding-block: 0;
+      padding-inline: var(--imp-space-2);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-sm);
+      background: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font-size: var(--imp-fs-sm);
+      font-weight: var(--imp-fw-semibold);
+      line-height: 1;
+      cursor: pointer;
+      touch-action: manipulation;
+      transition: transform var(--imp-duration-fast) var(--imp-ease-standard);
+    }
+    @media (hover: hover) {
+      :scope > [data-part='overflow-trigger']:hover { background: var(--imp-state-hover); }
+    }
+    :scope > [data-part='overflow-trigger'][data-pressed] {
+      background: var(--imp-state-press);
+      transform: scale(var(--imp-scale-press));
+    }
+    :scope > [data-part='overflow-trigger']:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
+    }
+    :scope > [data-part='overflow-trigger'][hidden] { display: none; }
+
+    :scope > [data-part='overflow-popover'] {
+      position: fixed;
+      margin-block: 0;
+      margin-inline: 0;
+      display: grid;
+      gap: var(--imp-space-0h);
+      min-inline-size: calc(var(--imp-space-16) * 2);
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-1);
+      border: var(--imp-border-width) solid var(--imp-border-strong);
+      border-radius: var(--imp-radius-md);
+      background: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      box-shadow: var(--imp-shadow-2);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      transform-origin: var(--imp-transform-origin, center);
+      opacity: 1;
+      transform: scale(1);
+      transition: opacity var(--imp-duration-fast) var(--imp-ease-standard), transform var(--imp-duration-fast) var(--imp-ease-standard);
+    }
+    :scope > [data-part='overflow-popover'][data-state='closed'],
+    :scope > [data-part='overflow-popover'][data-state='exiting'] {
+      opacity: 0;
+      transform: scale(var(--imp-scale-overlay-enter));
+      transition-duration: var(--imp-duration-exit);
+      transition-timing-function: var(--imp-ease-exit);
+    }
+    :scope > [data-part='overflow-popover'][hidden] { display: none; }
+    :scope > [data-part='overflow-popover'] > * {
+      inline-size: 100%;
+      justify-content: flex-start;
+      text-align: start;
+    }
+
+    @media (any-pointer: coarse) {
+      :scope { min-block-size: var(--imp-touch-min); }
+      :scope > [data-part='overflow-trigger'],
+      :scope > :is(button, [href], [role='button'], [data-toolbar-item]),
+      :scope > [data-part='overflow-popover'] > :is(button, [href], [role='button'], [data-toolbar-item]) {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      :scope > [data-part='overflow-trigger'],
+      :scope > [data-part='overflow-popover'] { transition-duration: 0ms; transform: none; }
+    }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope > [data-part='overflow-trigger'],
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope > [data-part='overflow-popover'] {
+      transition-duration: 0ms;
+      transform: none;
+    }
+    @media (forced-colors: active) {
+      :scope > [data-part='overflow-trigger'] { background: ButtonFace; color: ButtonText; border-color: ButtonBorder; }
+      :scope > [data-part='overflow-popover'] { background: Canvas; color: CanvasText; border-color: ButtonBorder; }
+      :scope > [data-part='overflow-trigger']:focus-visible { outline: 2px solid Highlight; }
+    }
+  }
+}

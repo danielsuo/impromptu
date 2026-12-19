@@ -211,8 +211,16 @@ pub fn cdp_python_bin() -> Option<String> {
 }
 
 #[allow(dead_code)]
+pub fn cdp_node_bin() -> String {
+    std::env::var("NODE_BIN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "node".to_string())
+}
+
+#[allow(dead_code)]
 pub fn cdp_node_has_websocket() -> bool {
-    let ok = std::process::Command::new("node")
+    let ok = std::process::Command::new(cdp_node_bin())
         .args(["-e", "process.exit(typeof WebSocket === 'function' ? 0 : 1)"])
         .status()
         .is_ok_and(|s| s.success());

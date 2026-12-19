@@ -37,8 +37,8 @@ unless both the closed control and picker rules are configured cleanly:
 
 ## 3. Recursive Collapsible Trees with Search Auto-Expand
 
-When rendering hierarchical config, file, or schema trees (modeled on
-`ui/assets/settings_widget.ts`):
+When rendering hierarchical config or schema trees (modeled on
+`plugins/workbench/ui/settings.ts`):
 
 -   **Separate user collapse state from search state**:
     -   Maintain `expandedNodes: Set<string>` for normal browsing.

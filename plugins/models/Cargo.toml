@@ -19,12 +19,21 @@ path = "tests/models_test.rs"
 name = "quota_test"
 path = "tests/quota_test.rs"
 
+[[test]]
+name = "gemini_test"
+path = "tests/gemini_test.rs"
+
+[[test]]
+name = "rpc_contract_test"
+path = "tests/rpc_contract_test.rs"
+
 [dependencies]
 arc-swap.workspace = true
 async-trait.workspace = true
 impromptu_core.workspace = true
 impromptu_host.workspace = true
 impromptu_store.workspace = true
+reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -32,7 +41,9 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+agent_test_common.workspace = true
 impromptu_tape.workspace = true
 impromptu_turn.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["full"] }
+toml.workspace = true

@@ -83,25 +83,10 @@ check_tmp_orphans() {
 }
 
 FULL_UI_CDP_TESTS=(
-  ui_cdp_core_test
-  ui_cdp_feedback_test
-  ui_cdp_layout_test
-  impromptu_ui_test
-  models_widget_test
-  model_detail_widget_test
   models_reconciliation_cdp_test
-  agent_manager_test
-  components_wave1c_test
-  wave1b_ui_test
-  pet_widget_test
-  motion_library_test
-  construction_mode_test
-  settings_widget_test
-  sdk_esm_test
   view_spec_and_widget_frame_test
-  workspace_p3e_p4_test
-  usage_quota_test
-  full_ui_cdp_sweep_test
+  plugin_disable_modularity_test
+  ui_cdp_core_test
 )
 
 # All CDP targets are active and fail-closed under IMP_REQUIRE_CDP=1 (quarantine emptied).
@@ -243,7 +228,7 @@ for rel in files:
         has_code = True
         root_manifest = True
         continue
-    if rel.endswith(code_exts) or rel.startswith("ui/") or "/assets/" in rel:
+    if rel.endswith(code_exts) or rel.startswith("ui/") or "/ui/" in rel:
         has_code = True
     p = (root / rel)
     cur = p if p.is_dir() else p.parent
@@ -330,7 +315,7 @@ import sys
 files = [l.strip().lstrip("./") for l in sys.argv[1].splitlines() if l.strip()]
 ui_files = [
     f for f in files
-    if f.startswith("ui/") or (f.startswith("plugins/") and "/assets/" in f)
+    if f.startswith("ui/") or (f.startswith("plugins/") and "/ui/" in f)
 ]
 if not ui_files:
     print("none")
@@ -338,48 +323,19 @@ if not ui_files:
 
 major_prefixes = (
     "ui/core/",
-    "ui/sdk/",
     "ui/components/",
-    "ui/layouts/",
-    "ui/tmux/",
-    "ui/assets/",
-    "ui/presets/",
+    "ui/theme/",
+    "ui/static/",
 )
 major_exact = {
-    "ui/src/tmux_ui/",
-    "ui/src/tmux_ui/mod.rs",
-    "ui/src/tmux_ui/assets.rs",
-    "ui/src/tmux_ui/layouts.rs",
-    "ui/src/tmux_ui/sync.rs",
     "ui/src/server.rs",
-    "ui/src/api_windows.rs",
     "ui/src/surface_verify.rs",
+    "ui/src/asset_pack.rs",
     "ui/Cargo.toml",
 }
 if len(ui_files) >= 4 or any(f.startswith(major_prefixes) or f in major_exact for f in ui_files):
     print("full")
     sys.exit(0)
-
-widget_map = {
-    "agents": ["agent_manager_test"],
-    "bar": ["ui_cdp_layout_test", "impromptu_ui_test", "wave1b_ui_test"],
-    "aux": ["aux_artifacts_test"],
-    "branches": ["thread_forking_test"],
-    "channels": ["ui_cdp_layout_test"],
-    "construction": ["construction_mode_test"],
-    "feedback": ["ui_cdp_feedback_test"],
-    "friction": ["friction_ui_test"],
-    "impromptu": ["ui_cdp_core_test", "ui_cdp_layout_test", "impromptu_ui_test"],
-    "inbox": ["inbox_input_test"],
-    "models": ["models_widget_test", "model_detail_widget_test", "models_reconciliation_cdp_test"],
-    "onboarding": ["onboarding_ui_test"],
-    "palette": ["ui_cdp_core_test", "impromptu_ui_test"],
-    "plugin_graph": ["ui_cdp_core_test", "agent_manager_test", "sdk_esm_test"],
-    "projects": ["ui_cdp_core_test", "ui_cdp_layout_test"],
-    "settings": ["settings_widget_test", "ui_cdp_feedback_test"],
-    "store": ["workspace_3win_test", "tmux_ui_cdp_nav_test"],
-    "usage": ["usage_quota_test"],
-}
 
 targets = []
 def add(t):
@@ -387,23 +343,19 @@ def add(t):
         targets.append(t)
 
 for f in ui_files:
-    if f.startswith("ui/widgets/"):
-        parts = f.split("/")
-        if len(parts) >= 3 and parts[2] in widget_map:
-            for t in widget_map[parts[2]]:
-                add(t)
-        else:
-            print("full")
-            sys.exit(0)
+    if f.startswith("plugins/models/ui/"):
+        add("models_reconciliation_cdp_test")
+        add("ui_cdp_core_test")
+    elif f.startswith("plugins/") and "/ui/" in f:
+        add("ui_cdp_core_test")
+        add("view_spec_and_widget_frame_test")
     elif f.startswith("ui/tests/") and f.endswith("_test.rs"):
         stem = f.rsplit("/", 1)[-1][:-3]
         if stem in {
-            "ui_cdp_core_test", "ui_cdp_feedback_test", "ui_cdp_layout_test", "impromptu_ui_test",
-            "models_widget_test", "model_detail_widget_test", "models_reconciliation_cdp_test",
-            "agent_manager_test", "components_wave1c_test", "wave1b_ui_test", "pet_widget_test",
-            "motion_library_test", "construction_mode_test", "settings_widget_test", "sdk_esm_test",
-            "view_spec_and_widget_frame_test", "workspace_p3e_p4_test", "usage_quota_test",
-            "full_ui_cdp_sweep_test",
+            "models_reconciliation_cdp_test",
+            "view_spec_and_widget_frame_test",
+            "plugin_disable_modularity_test",
+            "ui_cdp_core_test",
         }:
             add(stem)
         else:
@@ -411,9 +363,34 @@ for f in ui_files:
     else:
         add("ui_cdp_core_test")
 
-add("full_ui_cdp_sweep_test")
+add("ui_cdp_core_test")
 print("feature:" + ",".join(targets))
 PY
+}
+
+run_node_ui_suites() {
+  local node_bin="${NODE_BIN:-$(command -v node || true)}"
+  if [[ -z "${node_bin}" ]]; then
+    if [[ "${IMP_REQUIRE_CDP:-0}" == "1" ]]; then
+      echo "  ✗ node not found in PATH while IMP_REQUIRE_CDP=1 (set NODE_BIN to run *.test.ts)" >&2
+      return 1
+    fi
+    echo "  ⚠ node not found in PATH; skipping Node UI tests (set NODE_BIN to run *.test.ts)"
+    return 0
+  fi
+  local ts_tests=()
+  local f
+  for f in "$@"; do
+    [[ -f "${ROOT}/${f}" ]] && ts_tests+=("${f}")
+  done
+  if [[ "${#ts_tests[@]}" -eq 0 ]]; then
+    return 0
+  fi
+  echo "  ▶ Running ${#ts_tests[@]} Node UI test file(s) with IMP_REQUIRE_CDP=${IMP_REQUIRE_CDP:-0}"
+  local f
+  for f in "${ts_tests[@]}"; do
+    (cd "${ROOT}" && "${node_bin}" --experimental-strip-types --no-warnings "${f}")
+  done
 }
 
 run_full_ui_cdp_suite() {
@@ -443,6 +420,13 @@ run_full_ui_cdp_suite() {
     sep_args=(-- "${extra_args[@]}")
   fi
   cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui "${test_flags[@]}" "${sep_args[@]}"
+  if [[ "${#extra_args[@]}" -eq 0 ]]; then
+    local all_ts=()
+    while IFS= read -r tf; do
+      all_ts+=("${tf#${ROOT}/}")
+    done < <(find "${ROOT}/ui/tests" "${ROOT}/plugins" -path "*/tests/*.test.ts" | sort)
+    run_node_ui_suites "${all_ts[@]}"
+  fi
   echo "  ✓ Full-UI headless Chrome CDP suite passed (${#active_targets[@]} target(s) verified, 0 skipped)"
 }
 
@@ -479,6 +463,25 @@ run_feature_ui_cdp_suite() {
   fi
   echo "=== [Stage 2: Feature Headless Chrome CDP Suite] IMP_REQUIRE_CDP=1 targets=${active_csv[*]} ==="
   cargo test "${OFFLINE_FLAG[@]}" -p impromptu_ui "${test_flags[@]}" "${sep_args[@]}"
+  if [[ "${#extra_args[@]}" -eq 0 ]]; then
+    local feat_ts=()
+    while IFS= read -r cf; do
+      if [[ "${cf}" == plugins/*/ui/* ]]; then
+        local plug_dir="${cf%%/ui/*}/ui/tests"
+        if [[ -d "${ROOT}/${plug_dir}" ]]; then
+          while IFS= read -r tf; do
+            feat_ts+=("${tf#${ROOT}/}")
+          done < <(find "${ROOT}/${plug_dir}" -maxdepth 2 -name "*.test.ts" | sort)
+        fi
+      elif [[ "${cf}" == ui/tests/*.test.ts ]]; then
+        feat_ts+=("${cf}")
+      fi
+    done <<< "${CHANGED_LIST:-}"
+    if [[ "${#feat_ts[@]}" -gt 0 ]]; then
+      mapfile -t feat_ts < <(printf '%s\n' "${feat_ts[@]}" | sort -u)
+      run_node_ui_suites "${feat_ts[@]}"
+    fi
+  fi
   echo "  ✓ Feature headless Chrome CDP suite passed (IMP_REQUIRE_CDP=1)"
 }
 
@@ -589,7 +592,7 @@ if [[ "${MODE}" == "ui" ]]; then
   elif [[ "${UI_CLASS}" == feature:* ]]; then
     run_feature_ui_cdp_suite "${UI_CLASS#feature:}" "${POSITIONAL[@]}"
   else
-    run_feature_ui_cdp_suite "ui_cdp_core_test,ui_cdp_feedback_test,ui_cdp_layout_test,full_ui_cdp_sweep_test" "${POSITIONAL[@]}"
+    run_feature_ui_cdp_suite "ui_cdp_core_test,ui_cdp_feedback_test,ui_cdp_layout_test" "${POSITIONAL[@]}"
   fi
   check_tmp_orphans "${TMP_BEFORE_SNAP}" /tmp
   exit 0
@@ -743,7 +746,7 @@ elif [[ "${REQUIRE_CDP_EXPLICIT}" == "1" ]]; then
   export IMP_REQUIRE_CDP=1
   echo "  ✓ CDP explicitly required (IMP_REQUIRE_CDP=1)"
 else
-  echo "  ✓ UI unchanged (UI_CLASS=none): skipping 19 headless Chrome CDP suites (pass --ui or --full-ui to run)"
+  echo "  ✓ UI unchanged (UI_CLASS=none): skipping headless Chrome CDP suites (pass --ui or --full-ui to run)"
 fi
 
 cd "${ROOT}"
@@ -753,10 +756,30 @@ cargo build "${OFFLINE_FLAG[@]}" -p impromptu_swarm --features store --bin impro
 cargo test "${OFFLINE_FLAG[@]}" --workspace --exclude impromptu_ui
 cargo test "${OFFLINE_FLAG[@]}" -p impromptu_swarm --features store
 
-UI_STAGE_FLAGS=(--lib --bins --test ui_test --test health_probes_test)
+UI_STAGE_FLAGS=(
+  --lib --bins
+  --test ui_test
+  --test health_probes_test
+  --test ui_cdp_feedback_test
+  --test ui_cdp_layout_test
+  --test impromptu_ui_test
+  --test models_widget_test
+  --test construction_mode_test
+  --test usage_quota_test
+  --test aux_artifacts_test
+  --test inbox_input_test
+  --test thread_forking_test
+  --test sse_mux_presence_test
+  --test friction_ui_test
+  --test onboarding_ui_test
+  --test settings_api_test
+  --test api_latency_cache_test
+  --test inspector_test
+  --test theme_plugins_test
+)
 if [[ "${UI_CLASS}" == feature:* && "${INCLUDE_QUARANTINED}" != "1" ]]; then
-  # When only a specific UI feature changed, run its mapped CDP targets + full_ui_cdp_sweep_test
-  # rather than skipping UI verification; full refactors still run all 19 targets.
+  # When only a specific UI feature changed, run its mapped CDP targets + ui_test
+  # rather than skipping UI verification; full refactors run all FULL_UI_CDP_TESTS.
   IFS=',' read -r -a feat_arr <<< "${UI_CLASS#feature:}"
   for t in "${FULL_UI_CDP_TESTS[@]}"; do
     for ft in "${feat_arr[@]}"; do

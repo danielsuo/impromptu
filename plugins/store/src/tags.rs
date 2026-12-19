@@ -50,7 +50,9 @@ impl From<TagOpError> for String {
 impl From<CommitError> for TagOpError {
     fn from(e: CommitError) -> Self {
         match e {
-            CommitError::PreconditionFailed(m) => Self::Conflict(m),
+            CommitError::PreconditionFailed(m) | CommitError::IdempotencyConflict(m) => {
+                Self::Conflict(m)
+            }
             CommitError::PermissionDenied(m) => Self::PermissionDenied(m),
             CommitError::Vetoed { func, reason } => {
                 Self::PermissionDenied(format!("commit vetoed by '{func}': {reason}"))

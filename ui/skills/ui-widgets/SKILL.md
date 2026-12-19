@@ -5,7 +5,7 @@ description: >-
   reconciled tables (scoped rollups, explicit units, tabular-nums, sort/filter
   cues), multi-segment SVG charts (ResizeObserver rAF guard, reset splits),
   forms/theme-matched selects/collapsible trees (preserveDom), and split
-  synchronized detail panes. Don't use for .tmux/[[widgets]] plumbing
+  synchronized detail panes. Don't use for .layout.json/[[widgets]] plumbing
   (create-layout), stateful interaction loops (ui-interactions), overall
   aesthetic/a11y briefs (web-ui-design), static CSS craft (ui-craft), or motion
   curves/springs (ui-animations).
@@ -23,7 +23,11 @@ tags:
 
 Reusable widget-type blueprints distilled from Impromptu's operational views.
 Each archetype pairs strict data honesty with zero-flicker DOM patching and
-theme/responsive resilience.
+theme/responsive resilience. For exact auto-generated v2 `<imp-*>` Light-DOM
+element contracts (attributes/properties, typed `imp-*` events, slots, CSS
+layers, and WebMCP drivable commands), consult `GET /llms.txt` and
+`GET /custom-elements.json` (`ui/dist/{llms.txt,custom-elements.json}`, CEM
+`2.1.0`).
 
 ## MECE Boundary
 
@@ -32,8 +36,8 @@ theme/responsive resilience.
     **Forms/Selects/Trees**, and **Synchronized Detail Panes** inside a pane or
     widget.
 -   **Don't use `ui-widgets` for**:
-    -   `.tmux` windows, `W[kind]`, OOP `plugin.toml` `[[widgets]]`,
-        `/widget_frame`, `pane.select` transport, or `<=768px` tab collapse ->
+    -   `.layout.json` layouts, Workbench panes, OOP `plugin.toml` `[[widgets]]`,
+        `/widget_frame`, cross-pane selection sync, or `<=768px` tab collapse ->
         **`create-layout`**.
     -   Stateful interaction mechanics (latched pull-to-refresh, `0ms`
         optimistic dismiss, command palette, URL state, scroll-anchor/drag
@@ -65,16 +69,15 @@ Widget Archetype             | Reference Guide                                  
 
 1.  **Store-first data ingress (no polling/DOM-wipe flicker)**: Ingest and
     persist external/connector data into `Store` first (`Nodes` or plugin
-    `[[tables]]`), and drive widgets reactively from `@imp/store` (`read` +
-    `subscribe`, or `ViewSpec` `sources` with `read: { Nodes: ... }`). Never
+    `[[tables]]`), and drive widgets reactively from `@imp/core` Store/SSE
+    subscriptions (or `ViewSpec` `sources` with `read: { Nodes: ... }`, or
+    `window.IMP_WIDGET.onUpdate` in `/widget_frame`). Never
     build ephemeral client-side polling loops that repopulate data and wipe DOM
     on every tick.
-2.  **Zero-flicker reconciliation**: Deduplicate unchanged source snapshots
-    before re-rendering, set `preserveDom: true`, and patch existing DOM nodes
-    using keyed reconciliation (`reconcileConstructionTree` from
-    `ui/components/construction.ts` / `@imp/motion`) and cell signatures
-    (`data-cell-sig`, `data-row-sig`) rather than `container.innerHTML = ''` on
-    every SSE `store_changed` tick.
+    2.  **Zero-flicker reconciliation**: Deduplicate unchanged source snapshots
+    before re-rendering, and patch existing DOM nodes cleanly via `@imp/core`
+    reactive signals (`ui/core/reactive.ts`, `ui/core/state.ts`) rather than
+    wiping containers on every SSE `store_changed` tick.
 3.  **Data honesty over fake zeros**: Distinguish `0` observed events from
     missing instrumentation (`— (untracked)`), shared-pool rollups
     (`— (shared pool)`), or unconfigured telemetry (`— (no telemetry)`). Never
@@ -98,37 +101,36 @@ Widget Archetype             | Reference Guide                                  
     text-box composers, tables, kanban boards, filter bars, or modal wrappers
     when an `@imp/components` primitive exists (see full contract table in
     `ui/components/README.md` and `create-layout/SKILL.md`):
-    -   **Message / activity feeds**: `createFeed` (`<imp-feed>`,
-        `ui/components/feed.ts`), `createFeedComposer` (`<imp-feed-composer>`,
-        `ui/components/feed_composer.ts` — grouped vertical feed + top- or
-        bottom-docked rich composer column), `createMessageFeed`
-        (`<imp-message-feed>`, `ui/components/message_feed.ts` — Store-free
-        composite combining `<imp-pull-to-refresh>`, anchored bidirectional
-        scroll/pagination, Jump-to-latest pill, unread divider, pinned header,
-        `<imp-feed>`, and `<imp-feed-composer>`), `renderPostMarkdown` /
-        `renderPostAttachments` (`ui/components/post_markdown.ts` +
-        `ui/components/highlight_worker.ts` — pure safe
-        Markdown + code-copy + collapsible previews), `createStreamLog`
-        (`stream_log.ts`), `createList` (`list.ts`), `createItemRow`
-        (`item_row.ts`).
-    -   **Composers & inputs**: `createComposer` (`composer.ts`,
-        `composer_helpers.ts`, `composer_rich.ts`, `composer_rich_md.ts`),
-        `emoji_picker.ts` / `emoji_data.ts`, `createField` (`field.ts`),
-        `createFilterBar` (`filter_bar.ts`), `createButton` (`button.ts`),
-        `createTabs` / `createChip` (`tabs.ts`), `createToolbar` (`toolbar.ts`).
-    -   **Tables, boards & charts**: `createTable` (`table.ts`), `createBoard`
-        (`board.ts`), `createSparkline` (`sparkline.ts`),
-        `createTimeseriesChart` (`timeseries_chart.ts`).
-    -   **Status, detail & doors**: `createKpiStrip` / `createStateCard` /
-        `createSkeleton` / `createSection` (`state.ts`), `createDetailKV`
-        (`detail_kv.ts`), `createBadge` / `createStatusDot` (`badge.ts`),
-        `createCard` (`card.ts`), `createBanner` (`banner.ts`), `createMenu`
-        (`menu.ts`), `createPopup` (`popup.ts`), `createIcon` (`icon.ts`),
-        `createFab` (`fab.ts`), `showToast` (`toast.ts`), `createProposalBar`
-        (`proposal_bar.ts`), `createConfirmGate` (`confirm_gate.ts`),
-        `createFeedbackFab` (`feedback_fab.ts`), `createFeedbackModal`
-        (`feedback_modal.ts`, `feedback_canvas.ts`), `attachPullToRefresh`
-        (`pull_to_refresh.ts`), `IMP_MOTION` (`motion.ts`),
-        `createDrawerHost` (`drawer.ts`), formatting & node-text helpers +
-        `buildStoreQuery` (`format.ts`), `resolveQuotaRegime` (`quota_norm.ts`),
-        and `reconcileConstructionTree` (`construction.ts`).
+    -   **Message / activity feeds**: `<imp-feed>` (`ui/components/feed.ts`),
+        `<imp-message>` (`ui/components/message.ts`), `<imp-markdown>`
+        (`ui/components/markdown.ts`), `<imp-code-block>`
+        (`ui/components/code_block.ts`), `<imp-list>` (`list.ts`), `<imp-row>`
+        (`row.ts`).
+    -   **Composers & inputs**: `<imp-omnibox>` (`omnibox.ts`, `omnibox_helpers.ts`, `omnibox_markdown.ts`), `<imp-composer>`
+        (`composer.ts`), v2.0 Light-DOM forms on `element.ts` (`button.ts`,
+        `input.ts`, `textarea.ts`, `checkbox.ts`, `switch.ts`, `field.ts`,
+        `form.ts`), `<imp-tabs>` (`tabs.ts`), `<imp-toolbar>` (`toolbar.ts`),
+        `<imp-frame>` (`frame.ts`, `frame.css`), `<imp-canvas-annotator>`
+        (`canvas_annotator.ts`, `canvas_annotator.css`).
+    -   **Layout & workspace shell**: `<imp-shell>` (`shell.ts`),
+        `<imp-split>` (`split.ts`), `<imp-pane>` (`pane.ts`),
+        `<imp-stack>` (`stack.ts`), `<imp-grid>` (`grid.ts`),
+        `<imp-scroll>` (`scroll.ts`, `scroll_bounce.ts`), `<imp-toolbar>` (`toolbar.ts`),
+        `<imp-statusbar>` (`statusbar.ts`), `<imp-section>` (`section.ts`),
+        `<imp-nav-stack>` (`nav_stack.ts`).
+    -   **Tables & charts**: `<imp-table>` (`table.ts`),
+        `<imp-plot>` (`plot.ts` + `ui/core/plot_math.ts`),
+        `<imp-sparkline>` (`sparkline.ts`), `<imp-kpi>` (`kpi.ts`).
+    -   **Status, detail & doors**: `<imp-meter>` (`meter.ts`),
+        `<imp-progress>` (`progress.ts`), `<imp-spinner>` (`spinner.ts`),
+        `<imp-skeleton>` (`skeleton.ts`), `<imp-badge>` (`badge.ts`),
+        `<imp-chip>` (`chip.ts`), `<imp-icon>` (`icon.ts`), `<imp-avatar>`
+        (`avatar.ts`), `<imp-kbd>` (`kbd.ts`), `<imp-callout>` (`callout.ts`),
+        `<imp-state-card>` (`state_card.ts`), `<imp-error-boundary>`
+        (`error_boundary.ts`), `<imp-confirm-gate>` (`confirm_gate.ts`),
+        Top-Layer overlays `<imp-select>` (`select.ts`), `<imp-menu>`
+        (`menu.ts`), `<imp-popover>` (`popover.ts`), `<imp-tooltip>`
+        (`tooltip.ts`), `<imp-dialog>` (`dialog.ts`), `<imp-sheet>`
+        (`sheet.ts`), `<imp-drawer>` (`drawer.ts`), `<imp-toast>` (`toast.ts`),
+        formatting helpers (`ui/core/format.ts`), and `@imp/core` motion
+        (`ui/core/motion.ts`).

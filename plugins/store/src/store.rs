@@ -3,10 +3,11 @@
 use crate::backend::{
     canonical_caller_principal, epoch_now_ms, is_actor_principal, next_node_id, normalize_tags,
     opt_trimmed, resolve_put_node_owner, stamp_ops_for_caller, validate_commit_inputs,
-    validate_edge_kind, validate_id, Caller, ClockFn, CommitError, CommitOp,
-    CommitResult, Edge, Handle, Node, NodePutReq, NodeQuery, NodeTagEntry, Precondition,
-    StoreBackend, StoreEvent, StoreFileAction, StoreFileResult, StoreRead, StoreReadResult,
-    StoreSubscription, TagCount, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, STORE_PRINCIPAL,
+    validate_edge_kind, validate_id, validate_snapshot_reads, Caller, ClockFn, CommitError,
+    CommitMeta, CommitOp, CommitResult, Edge, Handle, Node, NodePutReq, NodeQuery, NodeTagEntry,
+    OpCompletion, OpReserveResult, OpStatusRecord, Precondition, StoreBackend, StoreEvent,
+    StoreFileAction, StoreFileResult, StoreRead, StoreReadResult, StoreSnapshot, StoreSubscription,
+    StoreSyncMeta, TagCount, DEFAULT_HUMAN_PRINCIPAL, OMITTED_ACTOR, STORE_PRINCIPAL,
 };
 use crate::hooks::{
     current_commit_meta, store_read_state_fn, store_write_state_fn, StoreHooks,
@@ -383,7 +384,8 @@ impl Store {
         for op in ops {
             let raw = match op {
                 CommitOp::PutNode { owner, .. } => owner.as_str(),
-                CommitOp::DeleteNode { actor, .. }
+                CommitOp::PatchNode { actor, .. }
+                | CommitOp::DeleteNode { actor, .. }
                 | CommitOp::AddTags { actor, .. }
                 | CommitOp::RemoveTags { actor, .. }
                 | CommitOp::PutEdge { actor, .. }
@@ -419,34 +421,67 @@ impl Store {
         }
         seen.map(Caller::raw).unwrap_or_else(|| self.default_caller.clone())
     }
+    /// Pre-flight caller-scoped `op_dedupe` lookup using the exact canonical commit request hash
+    /// (allowing HTTP/RPC policy gates to replay an already-committed idempotent retry verbatim
+    /// and surface payload-hash conflicts before re-evaluating stateful one-shot policies).
+    pub fn lookup_commit_dedupe(
+        &self,
+        caller: &Caller,
+        client_op_id: &str,
+        pre: &[Precondition],
+        ops: &[CommitOp],
+    ) -> Result<Option<CommitResult>, CommitError> {
+        let caller_canon =
+            canonical_caller_principal(&caller.principal).map_err(CommitError::Validation)?;
+        let op_id =
+            crate::backend::validate_client_op_id(client_op_id).map_err(CommitError::Validation)?;
+        let stamped = stamp_ops_for_caller(&caller_canon, ops);
+        let req_hash = crate::backend::compute_commit_request_hash(pre, &stamped, None);
+        self.backend.lookup_commit_dedupe(&caller_canon, &op_id, &req_hash)
+    }
     fn commit_direct(
         &self,
         caller: &Caller,
         pre: &[Precondition],
         ops: &[CommitOp],
-        delegated_tags: &[String],
+        meta: &CommitMeta,
     ) -> Result<CommitResult, CommitError> {
         if self.backend.is_remote_rpc() {
-            return self.backend.commit_as_caller(
-                &caller.principal,
-                pre,
-                ops,
-                delegated_tags,
-            );
+            return self.backend.commit_with_meta(&caller.principal, pre, ops, meta);
         }
-        let stamped = stamp_ops_for_caller(&caller.principal, ops);
+        let caller_canon = if meta.client_op_id.is_some() {
+            canonical_caller_principal(&caller.principal).map_err(CommitError::Validation)?
+        } else {
+            caller.principal.clone()
+        };
+        let stamped = stamp_ops_for_caller(&caller_canon, ops);
+        let pre_owner_hash = if meta.client_op_id.is_some() && meta.request_hash.is_none() {
+            Some(crate::backend::compute_commit_request_hash(pre, &stamped, None))
+        } else {
+            None
+        };
         let finalized: Vec<CommitOp> = stamped
             .into_iter()
             .map(|op| match op {
                 CommitOp::PutNode { id, tags, owner, body } if owner == OMITTED_ACTOR => {
                     let resolved =
-                        resolve_put_node_owner(&owner, &caller.principal, None).to_string();
+                        resolve_put_node_owner(&owner, &caller_canon, None).to_string();
                     CommitOp::PutNode { id, tags, owner: resolved, body }
                 }
                 other => other,
             })
             .collect();
-        self.backend.commit(pre, &finalized)
+        if meta.client_op_id.is_some() {
+            if let Some(h) = pre_owner_hash {
+                let mut m = meta.clone();
+                m.request_hash = Some(h);
+                self.backend.commit_with_meta(&caller_canon, pre, &finalized, &m)
+            } else {
+                self.backend.commit_with_meta(&caller_canon, pre, &finalized, meta)
+            }
+        } else {
+            self.backend.commit(pre, &finalized)
+        }
     }
     /// Primary asynchronous commit entry point (executes `store.commit.before`, atomic
     /// `backend.commit`, and ordered `store.commit.after` drain).
@@ -456,7 +491,29 @@ impl Store {
         preconditions: &[Precondition],
         ops: &[CommitOp],
     ) -> Result<CommitResult, CommitError> {
-        self.commit_async_with_delegated_tags(caller, preconditions, ops, Vec::new()).await
+        self.commit_async_with_meta(caller, preconditions, ops, CommitMeta::default()).await
+    }
+    /// Asynchronous commit with optional [`CommitMeta`] (`client_op_id` idempotency +
+    /// host-verified initial non-privileged `role:*` `delegated_tags`).
+    pub async fn commit_async_with_meta(
+        &self,
+        caller: &Caller,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+        commit_meta: CommitMeta,
+    ) -> Result<CommitResult, CommitError> {
+        match &self.hooks {
+            Some(hooks) => {
+                let mut meta = current_commit_meta();
+                if !commit_meta.delegated_tags.is_empty() {
+                    meta.delegated_tags.extend(commit_meta.delegated_tags);
+                }
+                meta.client_op_id = commit_meta.client_op_id;
+                meta.request_hash = commit_meta.request_hash;
+                hooks.commit_async(&self.backend, caller, preconditions, ops, meta).await
+            }
+            None => self.commit_direct(caller, preconditions, ops, &commit_meta),
+        }
     }
     /// Asynchronous commit with optional host-verified initial non-privileged `role:*` tags.
     pub async fn commit_async_with_delegated_tags(
@@ -466,16 +523,13 @@ impl Store {
         ops: &[CommitOp],
         delegated_tags: Vec<String>,
     ) -> Result<CommitResult, CommitError> {
-        match &self.hooks {
-            Some(hooks) => {
-                let mut meta = current_commit_meta();
-                if !delegated_tags.is_empty() {
-                    meta.delegated_tags.extend(delegated_tags);
-                }
-                hooks.commit_async(&self.backend, caller, preconditions, ops, meta).await
-            }
-            None => self.commit_direct(caller, preconditions, ops, &delegated_tags),
-        }
+        self.commit_async_with_meta(
+            caller,
+            preconditions,
+            ops,
+            CommitMeta { delegated_tags, ..Default::default() },
+        )
+        .await
     }
     pub async fn commit_async(
         &self,
@@ -494,9 +548,20 @@ impl Store {
         preconditions: &[Precondition],
         ops: &[CommitOp],
     ) -> Result<CommitResult, CommitError> {
+        self.commit_with_meta(caller, preconditions, ops, CommitMeta::default())
+    }
+    /// Synchronous commit bound to `caller` with [`CommitMeta`] (`client_op_id` deduplication +
+    /// optional `delegated_tags`).
+    pub fn commit_with_meta(
+        &self,
+        caller: &Caller,
+        preconditions: &[Precondition],
+        ops: &[CommitOp],
+        meta: CommitMeta,
+    ) -> Result<CommitResult, CommitError> {
         match &self.hooks {
-            Some(hooks) => hooks.commit_sync(&self.backend, caller, preconditions, ops, Vec::new()),
-            None => self.commit_direct(caller, preconditions, ops, &[]),
+            Some(hooks) => hooks.commit_sync(&self.backend, caller, preconditions, ops, meta),
+            None => self.commit_direct(caller, preconditions, ops, &meta),
         }
     }
     pub fn commit_with_delegated_tags(
@@ -506,12 +571,12 @@ impl Store {
         ops: &[CommitOp],
         delegated_tags: Vec<String>,
     ) -> Result<CommitResult, CommitError> {
-        match &self.hooks {
-            Some(hooks) => {
-                hooks.commit_sync(&self.backend, caller, preconditions, ops, delegated_tags)
-            }
-            None => self.commit_direct(caller, preconditions, ops, &delegated_tags),
-        }
+        self.commit_with_meta(
+            caller,
+            preconditions,
+            ops,
+            CommitMeta { delegated_tags, ..Default::default() },
+        )
     }
     pub fn commit(&self, p: &[Precondition], o: &[CommitOp]) -> Result<CommitResult, CommitError> {
         let caller = self.infer_default_caller(o);
@@ -563,6 +628,76 @@ impl Store {
     }
     rd_fn!(Events, events_since(since_seq: u64, limit: Option<usize>) -> Vec<StoreEvent> => StoreRead::EventsSince { since_seq, limit });
     rd_fn!(HeadSeq, head_seq() -> u64 => StoreRead::HeadSeq);
+    rd_fn!(SyncMeta, sync_meta() -> StoreSyncMeta => StoreRead::SyncMeta);
+    rd_fn!(Snapshot, read_snapshot(reads: Vec<StoreRead>) -> StoreSnapshot => StoreRead::Snapshot { reads });
+    /// Applies an RFC 7396 JSON Merge Patch to `id`'s body with optional `NodeVersion` CAS
+    /// (`Some(0)` for create-if-absent, `Some(v)` for optimistic CAS, `None` for existing node).
+    pub fn node_patch(
+        &self,
+        c: &Caller,
+        id: &str,
+        patch: Value,
+        expected_version: Option<u64>,
+    ) -> Result<Node, CommitError> {
+        let actor = self.actor(c).map_err(CommitError::Validation)?;
+        let id = validate_id("node id", id).map_err(CommitError::Validation)?.to_string();
+        let pre =
+            expected_version.map(|expected| Precondition::NodeVersion { id: id.clone(), expected });
+        let caller = Caller::raw(actor.clone());
+        let res = self.commit_as(
+            &caller,
+            pre.as_slice(),
+            &[CommitOp::PatchNode { id, patch, actor }],
+        )?;
+        first_of(res.nodes, "node").map_err(CommitError::Backend)
+    }
+    /// Reserves a 2-phase `boot_id`-leased operation for `caller` (`at-most-once` `one-way`).
+    pub fn reserve_op(
+        &self,
+        c: &Caller,
+        client_op_id: &str,
+        boot_id: &str,
+        request_hash: &str,
+    ) -> Result<OpReserveResult, CommitError> {
+        let caller = self.actor(c).map_err(CommitError::Validation)?;
+        self.backend.reserve_op(&caller, client_op_id, boot_id, request_hash)
+    }
+    /// Finalizes a 2-phase `boot_id`-leased operation (`pending -> committed | rejected`).
+    pub fn complete_op(
+        &self,
+        c: &Caller,
+        client_op_id: &str,
+        boot_id: &str,
+        completion: OpCompletion,
+    ) -> Result<OpStatusRecord, CommitError> {
+        let caller = self.actor(c).map_err(CommitError::Validation)?;
+        self.backend.complete_op(&caller, client_op_id, boot_id, completion)
+    }
+    /// Marks a same-boot `pending` reservation `unknown` when execution ended indeterminately.
+    pub fn fail_op_unknown(
+        &self,
+        c: &Caller,
+        client_op_id: &str,
+        boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, CommitError> {
+        let caller = self.actor(c).map_err(CommitError::Validation)?;
+        self.backend.fail_op_unknown(&caller, client_op_id, boot_id)
+    }
+    /// Queries caller-scoped operation status, resolving prior-boot `pending` rows to `unknown`.
+    pub fn op_status(
+        &self,
+        c: &Caller,
+        client_op_id: &str,
+        current_boot_id: &str,
+    ) -> Result<Option<OpStatusRecord>, String> {
+        let caller = self.actor(c)?;
+        self.backend.op_status(&caller, client_op_id, current_boot_id)
+    }
+    /// Atomically prunes `events` with `seq <= min(through_seq, head_seq)` and advances
+    /// `events_floor_seq` in the same transaction.
+    pub fn prune_events_through(&self, through_seq: u64) -> Result<u64, String> {
+        self.backend.prune_events_through(through_seq)
+    }
     pub fn node_put(&self, c: &Caller, r: NodePutReq) -> Result<Node, String> {
         let (actor, now) = (self.actor(c)?, self.backend.now_ms());
         let (id, pre, is_explicit_id) = match (&r.id, r.expected_version) {
@@ -1455,6 +1590,26 @@ impl StoreBackend for NoopBackend {
             StoreRead::TableGet { .. } => R::TableRow(None),
             StoreRead::TableQuery { .. } => R::TableRows(Vec::new()),
             StoreRead::AfterCursor => R::AfterCursor(0),
+            StoreRead::SyncMeta => R::SyncMeta(StoreSyncMeta {
+                store_uid: "00000000000000000000000000000000".into(),
+                schema_version: 1,
+                head_seq: 0,
+                events_floor_seq: 0,
+            }),
+            StoreRead::Snapshot { reads } => {
+                validate_snapshot_reads(&reads)?;
+                let mut results = Vec::with_capacity(reads.len());
+                for sub in reads {
+                    results.push(self.read(sub)?);
+                }
+                R::Snapshot(StoreSnapshot {
+                    store_uid: "00000000000000000000000000000000".into(),
+                    schema_version: 1,
+                    seq: 0,
+                    events_floor_seq: 0,
+                    results,
+                })
+            }
         })
     }
 

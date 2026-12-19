@@ -1,0 +1,163 @@
+/* <imp-avatar> — Deterministic OKLCH tonal initials & non-color-shaped presence indicator (ui/SPEC.md §§2.2, 7.3 #30). */
+@layer components {
+  @scope (imp-avatar) {
+    :scope {
+      --_size: 2rem;
+      --_fs: var(--imp-fs-xs);
+      --_dot-size: 0.5625rem;
+      --_bg: var(--imp-surface-3);
+      --_fg: var(--imp-fg);
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      inline-size: var(--_size);
+      block-size: var(--_size);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--_bg);
+      color: var(--_fg);
+      border: var(--imp-border-width) solid var(--imp-border-subtle);
+      font-family: var(--imp-font-sans);
+      font-size: var(--_fs);
+      font-weight: var(--imp-fw-semibold);
+      line-height: 1;
+      user-select: none;
+      vertical-align: middle;
+    }
+
+    :scope[hidden] {
+      display: none;
+    }
+
+    :scope[size='sm'] {
+      --_size: 1.5rem;
+      --_fs: var(--imp-fs-2xs);
+      --_dot-size: 0.5rem;
+    }
+
+    :scope[size='lg'] {
+      --_size: 2.5rem;
+      --_fs: var(--imp-fs-sm);
+      --_dot-size: 0.6875rem;
+    }
+
+    /* Six perceptually balanced OKLCH semantic tonal slots (AA across all themes, AAA in data-contrast='more'). */
+    :scope[data-palette='1'] {
+      --_bg: var(--imp-accent-soft);
+      --_fg: var(--imp-on-accent-soft);
+    }
+
+    :scope[data-palette='2'] {
+      --_bg: var(--imp-info-soft);
+      --_fg: var(--imp-on-info-soft);
+    }
+
+    :scope[data-palette='3'] {
+      --_bg: var(--imp-ok-soft);
+      --_fg: var(--imp-on-ok-soft);
+    }
+
+    :scope[data-palette='4'] {
+      --_bg: var(--imp-warn-soft);
+      --_fg: var(--imp-on-warn-soft);
+    }
+
+    :scope[data-palette='5'] {
+      --_bg: var(--imp-danger-soft);
+      --_fg: var(--imp-on-danger-soft);
+    }
+
+    .imp-avatar-initials {
+      letter-spacing: var(--imp-track-caps);
+    }
+
+    .imp-avatar-initials[hidden],
+    .imp-avatar-img[hidden],
+    .imp-avatar-status[hidden] {
+      display: none;
+    }
+
+    .imp-avatar-img {
+      position: absolute;
+      inset: 0;
+      inline-size: 100%;
+      block-size: 100%;
+      border-radius: inherit;
+      object-fit: cover;
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    :scope[data-loaded] .imp-avatar-img {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    /* Non-color presence shapes: circle (online), minus-bar square (busy), diamond (idle), hollow ring (offline). */
+    .imp-avatar-status {
+      position: absolute;
+      inset-inline-end: -1px;
+      inset-block-end: -1px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      inline-size: var(--_dot-size);
+      block-size: var(--_dot-size);
+      border-radius: var(--imp-radius-full);
+      background-color: var(--imp-ok);
+      box-shadow: 0 0 0 2px var(--imp-surface-2);
+    }
+
+    .imp-avatar-status[data-status='busy'] {
+      border-radius: 2px;
+      background-color: var(--imp-danger);
+    }
+
+    .imp-avatar-status[data-status='busy']::after {
+      content: '';
+      inline-size: 60%;
+      block-size: 1.5px;
+      background-color: var(--imp-danger-fg);
+    }
+
+    .imp-avatar-status[data-status='idle'] {
+      border-radius: 2px;
+      background-color: var(--imp-warn);
+      transform: rotate(45deg) scale(0.86);
+    }
+
+    .imp-avatar-status[data-status='offline'] {
+      background-color: var(--imp-surface-2);
+      border: 2px solid var(--imp-border-strong);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :scope {
+        transition: none;
+      }
+    }
+
+    @media (forced-colors: active) {
+      :scope {
+        border-color: CanvasText;
+        background-color: Canvas;
+        color: CanvasText;
+      }
+
+      .imp-avatar-status {
+        background-color: CanvasText;
+        border: 1px solid Canvas;
+      }
+
+      .imp-avatar-status[data-status='offline'] {
+        background-color: Canvas;
+        border: 2px solid CanvasText;
+      }
+
+      .imp-avatar-status[data-status='busy']::after {
+        background-color: Canvas;
+      }
+    }
+  }
+}

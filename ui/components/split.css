@@ -1,0 +1,142 @@
+/* <imp-split> — 1px hairline separator with >=8px pointer & >=44px coarse hit halo (ui/SPEC.md §§6.2, 6.4, 7.3 #72) */
+@layer components {
+  @scope (imp-split) {
+    :scope {
+      position: relative;
+      display: grid;
+      inline-size: 100%;
+      block-size: 100%;
+      min-inline-size: 0;
+      min-block-size: 0;
+      overflow: clip;
+    }
+    :scope[hidden] { display: none; }
+    :scope[data-dragging] { user-select: none; }
+
+    :scope > :not([data-part]) {
+      min-inline-size: 0;
+      min-block-size: 0;
+    }
+    :scope > [data-collapsed],
+    :scope > [data-offscreen] {
+      overflow: hidden;
+      visibility: hidden;
+      pointer-events: none;
+    }
+
+    /* Edge-peek overlay: keeps pane in place in DOM (0 reparent), floats over split. */
+    :scope > [data-peeking] {
+      position: absolute;
+      inset-block: 0;
+      inset-inline-start: 0;
+      inline-size: var(--_peek-w, 280px);
+      z-index: var(--imp-z-float);
+      background: var(--imp-surface-overlay);
+      border-inline-end: var(--imp-border-width) solid var(--imp-border);
+      box-shadow: var(--imp-shadow-2);
+    }
+    :scope > [data-peeking][data-peek-side='end'] {
+      inset-inline-start: auto;
+      inset-inline-end: 0;
+      border-inline-end: 0;
+      border-inline-start: var(--imp-border-width) solid var(--imp-border);
+    }
+
+    /* 1px hairline separator with invisible >=12px fine & >=44px coarse hit halo. */
+    :scope > [data-part='separator'] {
+      position: relative;
+      z-index: var(--imp-z-raised);
+      background: var(--imp-border-subtle);
+      cursor: col-resize;
+      touch-action: none;
+      user-select: none;
+    }
+    :scope[orientation='vertical'] > [data-part='separator'] { cursor: row-resize; }
+    :scope > [data-part='separator'][hidden] { display: none; }
+
+    :scope > [data-part='separator']::before {
+      content: '';
+      position: absolute;
+      inset-block: 0;
+      inset-inline: calc((var(--imp-space-3) - var(--imp-border-width)) / -2);
+    }
+    :scope[orientation='vertical'] > [data-part='separator']::before {
+      inset-inline: 0;
+      inset-block: calc((var(--imp-space-3) - var(--imp-border-width)) / -2);
+    }
+    :scope > [data-part='separator']:is(:hover, [data-active]) { background: var(--imp-accent); }
+    :scope > [data-part='separator']:focus-visible {
+      background: var(--imp-accent);
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 1px;
+    }
+
+    /* 8px collapsed-pane edge-peek trigger strip. */
+    :scope > [data-part='peek-edge'] {
+      position: absolute;
+      inset-block: 0;
+      inset-inline-start: 0;
+      inline-size: var(--imp-space-2);
+      padding: 0;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+      z-index: var(--imp-z-raised);
+    }
+    :scope > [data-part='peek-edge'][data-side='end'] {
+      inset-inline-start: auto;
+      inset-inline-end: 0;
+    }
+    :scope > [data-part='peek-edge']:hover { background: var(--imp-accent-soft); }
+    :scope > [data-part='peek-edge'][hidden] { display: none; }
+
+    /* Compact single-pane zoom exit chip. */
+    :scope > [data-part='zoom-chip'] {
+      position: absolute;
+      inset-block-start: var(--imp-space-2);
+      inset-inline-end: var(--imp-space-2);
+      z-index: var(--imp-z-float);
+      display: inline-flex;
+      align-items: center;
+      min-block-size: var(--imp-control-xs);
+      padding-block: 0;
+      padding-inline: var(--imp-space-2);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-full);
+      background: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      font: inherit;
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      box-shadow: var(--imp-shadow-1);
+      cursor: pointer;
+    }
+    :scope > [data-part='zoom-chip']:hover { background: var(--imp-surface-3); }
+    :scope > [data-part='zoom-chip']:focus-visible { outline: 2px solid var(--imp-focus-ring); outline-offset: 2px; }
+    :scope > [data-part='zoom-chip'][hidden] { display: none; }
+
+    @media (any-pointer: coarse) {
+      :scope > [data-part='separator']::before {
+        inset-block: 0;
+        inset-inline: calc(var(--imp-touch-min) / -2);
+      }
+      :scope[orientation='vertical'] > [data-part='separator']::before {
+        inset-inline: 0;
+        inset-block: calc(var(--imp-touch-min) / -2);
+      }
+      :scope > [data-part='zoom-chip'] {
+        min-inline-size: var(--imp-touch-min);
+        min-block-size: var(--imp-touch-min);
+      }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      :scope > [data-part='separator'] { transition: none; }
+    }
+    @media (forced-colors: active) {
+      :scope > [data-part='separator'] { background: CanvasText; }
+      :scope > [data-part='separator']:is(:hover, :focus-visible, [data-active]) { background: Highlight; outline-color: Highlight; }
+      :scope > [data-part='zoom-chip'],
+      :scope > [data-peeking] { background: Canvas; color: CanvasText; border-color: CanvasText; }
+    }
+  }
+}

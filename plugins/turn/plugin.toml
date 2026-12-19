@@ -100,13 +100,13 @@ type = "object"
 additionalProperties = false
 
 [groups.config_schema.properties]
-max_model_retries = { type = "integer", minimum = 0, default = 3, description = "Maximum transient model retries per step." }
-error_cooldown_ms = { type = "integer", minimum = 0, default = 2000, description = "Cooldown window in ms after terminal turn errors." }
-error_backoff_ms = { type = "integer", minimum = 0, default = 1000, description = "Base exponential backoff in ms across consecutive errors." }
-max_error_backoff_ms = { type = "integer", minimum = 0, default = 30000, description = "Maximum error backoff cap in ms." }
-retry_base_delay_ms = { type = "integer", minimum = 0, default = 250, description = "Base retry delay in ms between transient model attempts." }
-retry_max_delay_ms = { type = "integer", minimum = 0, default = 5000, description = "Maximum retry delay cap in ms." }
-auto_retry_transient = { type = "boolean", default = true, description = "Automatically retry transient 429/5xx model errors." }
+max_model_retries = { type = "integer", minimum = 0, default = 2, description = "Maximum transient model retries per step.", "x-reload" = "hot" }
+error_cooldown_ms = { type = "integer", minimum = 0, default = 5000, description = "Cooldown window in ms after terminal turn errors.", "x-reload" = "hot" }
+error_backoff_ms = { type = "integer", minimum = 0, default = 50, description = "Base exponential backoff in ms across consecutive errors.", "x-reload" = "hot" }
+max_error_backoff_ms = { type = "integer", minimum = 0, default = 2000, description = "Maximum error backoff cap in ms.", "x-reload" = "hot" }
+retry_base_delay_ms = { type = "integer", minimum = 0, default = 100, description = "Base retry delay in ms between transient model attempts.", "x-reload" = "hot" }
+retry_max_delay_ms = { type = "integer", minimum = 0, default = 5000, description = "Maximum retry delay cap in ms.", "x-reload" = "hot" }
+auto_retry_transient = { type = "boolean", default = true, description = "Automatically retry transient 429/5xx model errors.", "x-reload" = "hot" }
 
 [[callbacks]]
 pattern = "turn.start"

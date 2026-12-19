@@ -1,0 +1,63 @@
+/* <imp-meter> — threshold/quota gauge with tabular-nums (ui/SPEC.md §7.3 #40) */
+@layer components {
+  @scope (imp-meter) {
+    :scope {
+      display: grid;
+      gap: var(--imp-space-1);
+      min-inline-size: 0;
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-heading);
+      font-variant-numeric: tabular-nums lining-nums;
+      --_bar: var(--imp-accent);
+    }
+    :scope[data-status='neutral'] { --_bar: var(--imp-fg-muted); }
+    :scope[data-status='ok'] { --_bar: var(--imp-ok); }
+    :scope[data-status='warn'] { --_bar: var(--imp-warn); }
+    :scope[data-status='danger'], :scope[aria-invalid='true'] { --_bar: var(--imp-danger); }
+    :scope[data-status='info'] { --_bar: var(--imp-info); }
+    :scope[disabled], :scope[aria-disabled='true'] { opacity: 0.46; pointer-events: none; }
+    :scope:focus-visible { outline: 2px solid var(--imp-focus-ring); outline-offset: 2px; border-radius: var(--imp-radius-xs); }
+
+    [data-part='header'] { display: flex; align-items: baseline; justify-content: space-between; gap: var(--imp-space-2); min-block-size: var(--imp-fs-sm); }
+    [data-part='label'] { color: var(--imp-fg-muted); font-weight: var(--imp-fw-medium); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    [data-part='value'] { color: var(--imp-fg); font-weight: var(--imp-fw-semibold); white-space: nowrap; flex-shrink: 0; }
+
+    [data-part='track'] {
+      position: relative;
+      block-size: var(--imp-space-2);
+      border-radius: var(--imp-radius-full);
+      background: var(--imp-surface-3);
+      border: var(--imp-border-width) solid var(--imp-border);
+      overflow: hidden;
+      contain: layout style paint;
+    }
+    [data-part='fill'] {
+      position: absolute;
+      inset: 0;
+      background: var(--_bar);
+      transform-origin: 0 50%;
+      transform: scaleX(var(--_ratio, 0));
+      transition: transform var(--imp-duration-fast) var(--imp-ease-standard);
+    }
+    :scope:dir(rtl) [data-part='fill'] { transform-origin: 100% 50%; }
+    [data-part='warn-tick'], [data-part='danger-tick'] {
+      position: absolute;
+      inset-block: 0;
+      inset-inline-start: var(--_at, 0%);
+      inline-size: var(--imp-border-width);
+      background: var(--imp-border-strong);
+      pointer-events: none;
+    }
+    [hidden] { display: none; }
+
+    @media (prefers-reduced-motion: reduce) { :root:not([data-motion='full']) :scope [data-part='fill'] { transition-duration: 0ms; } }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope [data-part='fill'] { transition-duration: 0ms; }
+    @media (forced-colors: active) {
+      [data-part='track'] { background: Canvas; border-color: ButtonBorder; }
+      [data-part='fill'] { background: Highlight; }
+      :scope:focus-visible { outline: 2px solid Highlight; }
+    }
+  }
+}

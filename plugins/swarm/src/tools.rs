@@ -65,9 +65,7 @@ pub struct NodeMergeToolArgs {
 }
 
 fn reject_store_principal(c: &Caller) -> Result<(), String> {
-    workflow_caller(c)
-        .map(|_| ())
-        .map_err(format_workflow_error)
+    workflow_caller(c).map(|_| ()).map_err(format_workflow_error)
 }
 
 fn format_workflow_error(err: CommitError) -> String {
@@ -117,8 +115,8 @@ pub fn swarm_domain_tool_door(name: &str) -> Option<DoorClass> {
 fn swarm_domain_tool_description(name: &'static str) -> &'static str {
     match name {
         "node_readiness" => "Compute dependency readiness for a Store graph node",
-        "store_reply" => "Post a message reply to a Store channel or thread",
-        "store_conversation" => "Read messages from a Store channel or thread conversation",
+        "store_reply" => "Post a message reply to the Store main channel or a thread",
+        "store_conversation" => "Read messages from the Store main channel or a thread conversation",
         "store_fork" => {
             "Fork a lightweight thread branch anchored to a parent node with optional BranchSummary and isolated wake routing"
         }
@@ -145,10 +143,10 @@ fn swarm_domain_tool_description(name: &'static str) -> &'static str {
             "Create or update a typed goal node and its task --step_of--> node:<goal> edges over the Store graph with CAS"
         }
         "channel_subscribe" => {
-            "Subscribe the caller to a channel or thread via a subscribes edge and clear any sticky opt-out"
+            "Subscribe the caller to the main channel or a thread via a subscribes edge and clear any sticky opt-out"
         }
         "channel_unsubscribe" => {
-            "Unsubscribe the caller from a channel or thread by retracting subscribes and recording a sticky opt-out"
+            "Unsubscribe the caller from the main channel or a thread by retracting subscribes and recording a sticky opt-out"
         }
         _ => name,
     }
@@ -538,8 +536,6 @@ pub fn attach_oop_swarm_domain_tools(
         };
         let mut live = Context::new();
         register_swarm_domain_tools(&mut live, &tools);
-        live.funcs
-            .into_iter()
-            .find(|h| h.is_tool() && h.name == name)
+        live.funcs.into_iter().find(|h| h.is_tool() && h.name == name)
     })
 }
