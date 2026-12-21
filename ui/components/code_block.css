@@ -111,7 +111,11 @@
 
     :scope[data-virtualized] .imp-cb-scroll {
       max-block-size: 24rem;
-      scrollbar-gutter: stable;
+      scrollbar-width: none;
+    }
+
+    :scope[data-virtualized] .imp-cb-scroll::-webkit-scrollbar {
+      display: none;
     }
 
     .imp-cb-spacer {

@@ -1210,8 +1210,8 @@ export = "createSwarmMentionsProvider"
 
 [[ui.omnibox_providers]]
 id = "swarm.omnibox.store"
-trigger = "#"
-title = "Channels, threads, tasks, and agents"
+trigger = "?"
+title = "Channels, threads, tasks, goals, and agents"
 entry = "ui/dist/index.js"
 export = "createSwarmOmniboxProvider"
 

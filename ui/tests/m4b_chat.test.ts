@@ -169,16 +169,38 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     clearOmniboxPersistence();
   });
 
-  it('parses leading /, > and caret-local @, # (and optional inline /) without false-positives in URLs/emails', () => {
-    const all = new Set(['/', '>', '@', '#'] as const);
+  it('parses strictly leading ?, / and caret-local @ (and optional inline /) while keeping prose, #, :, > quiet', () => {
+    const all = new Set(['?', '/', '@'] as const);
+    assert.deepEqual(matchTrigger('?', 1, all), { trigger: '?', query: '', start: 0, end: 1 });
+    assert.deepEqual(matchTrigger('?quota', 6, all), { trigger: '?', query: 'quota', start: 0, end: 6 });
+    assert.deepEqual(matchTrigger('?  agent row', 12, all), { trigger: '?', query: 'agent row', start: 0, end: 12 });
     assert.deepEqual(matchTrigger('/th', 3, all), { trigger: '/', query: 'th', start: 0, end: 3 });
-    assert.deepEqual(matchTrigger('>  open', 7, all), { trigger: '>', query: 'open', start: 0, end: 7 });
+    assert.deepEqual(matchTrigger('@mi', 3, all), { trigger: '@', query: 'mi', start: 0, end: 3 });
     assert.deepEqual(matchTrigger('ping @mira now', 10, all), { trigger: '@', query: 'mira', start: 5, end: 10 });
-    assert.deepEqual(matchTrigger('see #spec', 9, all), { trigger: '#', query: 'spec', start: 4, end: 9 });
-    assert.equal(matchTrigger('user@example.com', 16, all), null);
-    assert.equal(matchTrigger('https://example.com/th', 22, all), null);
-    assert.equal(matchTrigger('/line1\nline2', 12, all), null);
-    assert.equal(matchTrigger('hi /sum', 7, all, false), null);
+    for (const quiet of [
+      '',
+      'hello world',
+      'how are you?',
+      'foo ?bar',
+      ' ?leading-space',
+      '?line1\nline2',
+      '#',
+      '#foo',
+      '# heading',
+      'see #spec',
+      ':foo',
+      ':split',
+      '>',
+      '>  open',
+      '> quote',
+      'user@example.com',
+      'https://example.com/th',
+      'http://x:8080',
+      '/line1\nline2',
+      'hi /sum',
+    ]) {
+      assert.equal(matchTrigger(quiet, quiet.length, all, false), null, `expected quiet for ${JSON.stringify(quiet)}`);
+    }
     assert.deepEqual(matchTrigger('hi /sum', 7, all, true), { trigger: '/', query: 'sum', start: 3, end: 7 });
     // Leading '/' with inlineSlash=true is token-delimited so picked '/summarize ' closes & allows '@mira'.
     assert.deepEqual(matchTrigger('/', 1, all, true), { trigger: '/', query: '', start: 0, end: 1 });
@@ -242,12 +264,16 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     assert.deepEqual(normalizeMessageTime(Number.POSITIVE_INFINITY), { iso: '', label: '' });
   });
 
-  it('supports : layout trigger, multi-token scoring, match spans, category grouping & versioned cache (task-6240)', () => {
-    const allowed = new Set(['/', '>', '@', '#', ':'] as const);
-    const colon = matchOmniboxTrigger(':split', 6, allowed);
-    assert.deepEqual(colon, { trigger: ':', query: 'split', start: 0, end: 6 });
-    assert.equal(matchOmniboxTrigger('http://x:8080', 13, allowed), null);
-    assert.ok(OMNIBOX_FILTER_PILLS.some((p) => p.trig === ':' && p.label.includes('Jump')));
+  it('supports ? general-search trigger, 3 filter pills, multi-token scoring, match spans, category grouping & versioned cache', () => {
+    const allowed = new Set(['?', '/', '@'] as const);
+    assert.deepEqual(matchOmniboxTrigger('?split dual', 11, allowed), { trigger: '?', query: 'split dual', start: 0, end: 11 });
+    // Even if an untyped caller passes legacy triggers in the allowed set, they stay inert.
+    const legacyAllowed = new Set(['?', '/', '@', '#', ':', '>', '']) as unknown as ReadonlySet<'?' | '/' | '@'>;
+    for (const s of [':split', '#spec', '>open', 'plain search', 'http://x:8080']) {
+      assert.equal(matchOmniboxTrigger(s, s.length, legacyAllowed), null, `legacy trigger must stay inert: ${s}`);
+    }
+    assert.deepEqual(OMNIBOX_FILTER_PILLS.map((p) => p.trig), ['?', '/', '@']);
+    assert.deepEqual(OMNIBOX_FILTER_PILLS.map((p) => p.label), ['? Search', '/ Commands', '@ Mentions']);
 
     const scored = scoreOmniboxCandidate(
       'split dual',
@@ -458,5 +484,31 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     }
     const wbOmni = readFileSync(join(ROOT_DIR, 'plugins/workbench/ui/omnibox.ts'), 'utf8');
     assert.ok(wbOmni.includes('resolveEnterKeyAction('), 'workbench/ui/omnibox.ts must gate attachment/slash Enter via resolveEnterKeyAction');
+  });
+
+  it('task-39: preserves ordered-list start numbers, rejects leading-zero/oversized/mid-line triggers, and keeps list markers inside scrollbox', () => {
+    assert.deepEqual(matchBlockMarkdownTrigger('1. ', { allowQuote: true }), { kind: 'ol', raw: '1. ', start: 1 });
+    assert.deepEqual(matchBlockMarkdownTrigger('2. ', { allowQuote: true }), { kind: 'ol', raw: '2. ', start: 2 });
+    assert.deepEqual(matchBlockMarkdownTrigger('10. ', { allowQuote: true }), { kind: 'ol', raw: '10. ', start: 10 });
+    assert.deepEqual(matchBlockMarkdownTrigger('0. ', { allowQuote: true }), { kind: 'ol', raw: '0. ', start: 0 });
+    assert.equal(matchBlockMarkdownTrigger('01. ', { allowQuote: true }), null);
+    assert.equal(matchBlockMarkdownTrigger('1234567890. ', { allowQuote: true }), null);
+    assert.equal(matchBlockMarkdownTrigger('see 1. ', { allowQuote: true }), null);
+
+    assert.deepEqual(parseMarkdownBlocks('1. foo\n2. bar'), [
+      { kind: 'ol', items: [[{ kind: 'text', text: 'foo' }], [{ kind: 'text', text: 'bar' }]] },
+    ]);
+    assert.deepEqual(parseMarkdownBlocks('10. foo\n11. bar'), [
+      { kind: 'ol', start: 10, items: [[{ kind: 'text', text: 'foo' }], [{ kind: 'text', text: 'bar' }]] },
+    ]);
+    assert.deepEqual(parseMarkdownBlocks('1. foo\n5. bar\n01. baz'), [
+      { kind: 'ol', items: [[{ kind: 'text', text: 'foo' }]] },
+      { kind: 'ol', start: 5, items: [[{ kind: 'text', text: 'bar' }]] },
+      { kind: 'p', inlines: [{ kind: 'text', text: '01. baz' }] },
+    ]);
+
+    const omniCss = readFileSync(join(UI_DIR, 'components', 'omnibox.css'), 'utf8');
+    assert.match(omniCss, /\.imp-omnibox-input\s*>\s*ul\s*\{\s*list-style:\s*disc inside;/);
+    assert.match(omniCss, /\.imp-omnibox-input\s*>\s*ol\s*\{\s*list-style:\s*decimal inside;/);
   });
 });

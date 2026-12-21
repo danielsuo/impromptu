@@ -42,6 +42,7 @@ import {
   type QuotaTone,
   type QuotaWindowId,
   type UsageRowInput,
+  alignBucketsToSlotWindow,
   boolOf,
   buildQuotaTarget,
   cleanNonNegCount,
@@ -83,6 +84,7 @@ import {
 import { parseModelEndpointMeta } from './quota_endpoints';
 import {
   collectModelSlotsAndSynthesizeBuckets,
+  evaluateSlotMetrics,
   isSlotUserTelemetryKnown,
   resolveBucketSlotDetail,
 } from './quota_slots';
@@ -337,7 +339,7 @@ function classifyBucketHealth(args: {
 // Precedence: (1) explicit `models.quota_dial` (`'default'` or plugin `dial.source`/provider),
 // (2) active default model's plugin `dial` wiring when present, (3) max `used / cap` across active metered pools.
 function resolveQuotaPillState(
-  buckets: readonly ProjectedBucket[],
+  rawBuckets: readonly ProjectedBucket[],
   opts: {
     readonly models: readonly ProjectedModel[];
     readonly defaultModel: string | null;
@@ -345,9 +347,11 @@ function resolveQuotaPillState(
     readonly suppressedKeys: ReadonlySet<string>;
     readonly disabledBucketKeys: ReadonlySet<string>;
     readonly usage5mErrByBucket: ReadonlyMap<string, { readonly req: number; readonly err: number }>;
+    readonly windowId: QuotaWindowId;
     readonly nowMs: number;
   },
 ): QuotaPillState {
+  const buckets = alignBucketsToSlotWindow(rawBuckets, opts.windowId, opts.nowMs, evaluateSlotMetrics);
   const allNonHidden = buckets.filter((b) => !b.hidden && b.providerEnabled);
   const totalBuckets = allNonHidden.length;
   const isActive = (b: ProjectedBucket): boolean =>
@@ -1526,6 +1530,7 @@ export function evaluateQuotaRisk(
       suppressedKeys,
       disabledBucketKeys,
       usage5mErrByBucket,
+      windowId,
       nowMs,
     }),
     kpi: buildKpiSummary(visibleBuckets),

@@ -154,8 +154,8 @@ function humanNodeRef(id: string): string {
 }
 
 /**
- * Creates the opt-in `swarm.omnibox.store` provider (`#`, `:`, `''`), incrementally indexing
- * curated Store node kinds (`channel`, root `message` threads, `task`, `agent`) and excluding
+ * Creates the opt-in `swarm.omnibox.store` provider (`?`), incrementally indexing
+ * curated Store node kinds (`channel`, root `message` threads, `task`, `goal`, `agent`) and excluding
  * noisy/internal nodes declared in `[ui.omnibox]`.
  */
 export function createSwarmOmniboxProvider(
@@ -169,7 +169,7 @@ export function createSwarmOmniboxProvider(
 ): OmniboxProvider {
   const cfg = opts.omniboxConfig;
   if (cfg?.enabled !== true) {
-    return { id: 'swarm.omnibox.store', triggers: ['#', ':'], query: () => [] };
+    return { id: 'swarm.omnibox.store', triggers: ['?'], query: () => [] };
   }
   const includeTags = cfg.nodeTags?.length ? cfg.nodeTags : DEFAULT_STORE_INCLUDE_TAGS;
   const includeSet = new Set(includeTags);
@@ -412,7 +412,7 @@ export function createSwarmOmniboxProvider(
 
   return {
     id: 'swarm.omnibox.store',
-    triggers: ['#', '>', ':', ''],
+    triggers: ['?'],
     query: ({ signal }) => (signal.aborted || opts.signal.aborted ? [] : getCached()),
   };
 }

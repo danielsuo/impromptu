@@ -16,7 +16,7 @@ import { defineBadge } from './badge.js';
 import { defineIcon } from './icon.js';
 import { defineKbd } from './kbd.js';
 export { scoreFuzzyQuery };
-const DEFAULT_PLACEHOLDER = 'Message \u00b7 / \u00b7 @ \u00b7 # \u00b7 :';
+const DEFAULT_PLACEHOLDER = 'Message \u00b7 ? \u00b7 / \u00b7 @';
 const DRAFTS_KEY = 'imp.omnibox.drafts.v2';
 const ROW_PX = 48;
 const MAX_INPUT_PX = 168;
@@ -66,7 +66,7 @@ export function bindOmniboxHost(opts) {
     return restore;
 }
 export { ENTER_NEWLINE_MEDIA, clearOmniboxPersistence, emitImp, getOmniboxFrecency, hidePopoverSafe, isImeComposing, loadTargetDraft, makeEl, makeIcon, prefersEnterNewline, recordOmniboxFrecency, resolveEnterKeyAction, resolveEnterKeyHint, saveTargetDraft, setComboboxAria, showPopoverSafe, syncAutoGrow, syncTargetPill, upgradeProps, watchEnterNewline };
-export const matchTrigger = (text, caret, allowed, inlineSlash = false) => matchOmniboxTrigger(text, caret, allowed, inlineSlash, false);
+export const matchTrigger = (text, caret, allowed, inlineSlash = false) => matchOmniboxTrigger(text, caret, allowed, inlineSlash);
 export const isOmniboxFocusStroke = (stroke, mac = detectPlatform() === 'mac') => stroke === (mac ? 'Shift+Meta+p' : 'Ctrl+Shift+p');
 const PRESET_CHORDS = (() => {
     const m = new Map();
@@ -106,7 +106,6 @@ export class ImpOmnibox extends HTMLElement {
     _qSeq = 0;
     _composing = false;
     _explicit = false;
-    _browseAll = false;
     _ac = null;
     _qAc = null;
     _floatAc = null;
@@ -153,7 +152,7 @@ export class ImpOmnibox extends HTMLElement {
         this._drivable?.bumpEpoch();
     }
     get providers() { return this._providers; }
-    set providers(v) { this._providers = Array.isArray(v) ? [...v] : []; this._syncFilterChips(); if (this._ac && (this._match || this._browseAll))
+    set providers(v) { this._providers = Array.isArray(v) ? [...v] : []; this._syncFilterChips(); if (this._ac && this._match)
         this._evalTrigger(); this._drivable?.bumpEpoch(); }
     get mode() { return this.getAttribute('mode') === 'modal' ? 'modal' : 'dock'; }
     set mode(v) { this.setAttribute('mode', v === 'modal' ? 'modal' : 'dock'); }
@@ -165,19 +164,20 @@ export class ImpOmnibox extends HTMLElement {
     openAndFocus(opts) { if (!this._input)
         return; if (this.mode === 'modal')
         this._setModal(true); this._input.focus({ preventScroll: opts?.preventScroll ?? true }); }
-    openBrowse(trig = '') {
+    openBrowse(trig = '?') {
         if (!this._input)
             return;
         this._dismissed = null;
-        this._browseAll = trig === '';
-        if (trig && !this._value.startsWith(trig)) {
+        this.openAndFocus();
+        if (!this._value.startsWith(trig)) {
             if (!this._isCmd(this._value))
                 this._preCmd = this._value;
-            this._setValue(`${trig}${this._value.replace(/^[/ >:@#]+/, '')}`, true, false);
+            this._setValue(`${trig}${this._value.replace(/^[?/@ ]+/, '')}`, true, false);
         }
         else
             this._evalTrigger();
-        this.openAndFocus();
+        const end = this._value.length;
+        this._input.setSelectionRange(end, end);
     }
     closeModal() { this._closePopup(); if (this.mode === 'modal')
         this._setModal(false); }
@@ -212,7 +212,7 @@ export class ImpOmnibox extends HTMLElement {
             commands: [
                 { ...cmd, id: 'omnibox.set_value', title: 'Set omnibox text', description: 'Sets omnibox text and evaluates triggers.',
                     argsSchema: { type: 'object', required: ['value'], properties: { value: { type: 'string' } }, additionalProperties: false },
-                    run: (a) => { const p = this._value; this._dismissed = null; this._browseAll = false; this._setValue(typeof a['value'] === 'string' ? a['value'] : '', true, true); return { value: this._value, undo: () => this._setValue(p, true, true) }; } },
+                    run: (a) => { const p = this._value; this._dismissed = null; this._setValue(typeof a['value'] === 'string' ? a['value'] : '', true, true); return { value: this._value, undo: () => this._setValue(p, true, true) }; } },
                 { ...cmd, id: 'omnibox.submit', title: 'Submit omnibox', description: 'Submits current or supplied text to active target.',
                     argsSchema: { type: 'object', properties: { value: { type: 'string' } }, additionalProperties: false },
                     run: (a) => { if (typeof a['value'] === 'string')
@@ -269,8 +269,7 @@ export class ImpOmnibox extends HTMLElement {
             this._syncLoading();
         this._drivable?.bumpEpoch();
     }
-    _inBlockquote() { return this._input?.firstElementChild?.tagName === 'BLOCKQUOTE'; }
-    _isCmd(s) { return (s.startsWith('/') || (s.startsWith('>') && !this._inBlockquote()) || s.startsWith(':')) && !s.includes('\n'); }
+    _isCmd(s) { return (s.startsWith('?') || s.startsWith('/')) && !s.includes('\n'); }
     _ensureDom(sig) {
         const doc = this.ownerDocument, listId = `imp-omnibox-list-${this._uid}`;
         if (!this._frame) {
@@ -281,7 +280,7 @@ export class ImpOmnibox extends HTMLElement {
             pClr.appendChild(makeIcon(doc, 'x'));
             pill.append(pTxt, pClr);
             const actions = makeEl(doc, 'div', 'imp-omnibox-actions', 'actions'), inpEl = makeEl(doc, 'div', 'imp-omnibox-input', 'input');
-            const md = attachOmniboxMarkdownEditor(inpEl, { allowQuote: () => this.mode !== 'modal' && !this._browseAll, isMac: () => detectPlatform() === 'mac', onChange: () => { }, onUserEdit: () => { this._dismissed = null; } });
+            const md = attachOmniboxMarkdownEditor(inpEl, { allowQuote: () => this.mode !== 'modal', isMac: () => detectPlatform() === 'mac', onChange: () => { }, onUserEdit: () => { this._dismissed = null; } });
             const inp = md.element;
             inp.placeholder = this.placeholder;
             setComboboxAria(inp, listId);
@@ -321,12 +320,16 @@ export class ImpOmnibox extends HTMLElement {
             const btn = ev.target?.closest('[data-trig]');
             if (!btn || btn.hidden)
                 return;
-            const trig = (btn.dataset['trig'] ?? ''), curQ = this._match?.query ?? '';
-            this._browseAll = trig === '';
+            const trig = btn.dataset['trig'];
+            if (trig !== '?' && trig !== '/' && trig !== '@')
+                return;
+            const curQ = this._match?.query ?? '';
             this._dismissed = null;
-            const nextQ = trig === '@' || trig === '#' ? curQ.trim().replace(/\s+/g, '') : curQ;
-            this._setValue(trig ? `${trig}${nextQ}` : curQ, true, false);
+            const nextQ = trig === '@' ? curQ.trim().replace(/\s+/g, '') : curQ;
+            const next = `${trig}${nextQ}`;
+            this._setValue(next, true, false);
             this._input?.focus({ preventScroll: true });
+            this._input?.setSelectionRange(next.length, next.length);
         }, { signal: sig });
         const inp = this._input, list = this._list, rowIdx = (ev) => Number(ev.target?.closest('[data-index]')?.dataset['index'] ?? -1);
         inp.addEventListener('compositionstart', () => { this._composing = true; }, { signal: sig });
@@ -334,7 +337,6 @@ export class ImpOmnibox extends HTMLElement {
         inp.addEventListener('input', () => {
             this._dismissed = null;
             const was = this._isCmd(this._value), now = this._isCmd(inp.value);
-            this._browseAll = this._browseAll && Boolean(inp.value) && !inp.value.includes('\n') && !now && !inp.value.startsWith('@') && !inp.value.startsWith('#');
             if (!was && now)
                 this._preCmd = this._value;
             else if (!now)
@@ -374,7 +376,7 @@ export class ImpOmnibox extends HTMLElement {
                 if (primaryOmnibox(doc) === this) {
                     ev.preventDefault();
                     if (!this._value)
-                        this.openBrowse('');
+                        this.openBrowse('?');
                     else
                         this.openAndFocus();
                 }
@@ -461,7 +463,7 @@ export class ImpOmnibox extends HTMLElement {
     }
     _syncLoading() { const b = String(this.loading); this._bar?.setAttribute('aria-busy', b); this._sendBtn?.setAttribute('aria-busy', b); this._syncSend(); }
     _enterNewline() { return prefersEnterNewline(this.ownerDocument?.defaultView); }
-    _canSend() { return this._value.trim().length > 0 && (!this._popOpen.peek() || (!this._isCmd(this._value) && !this._browseAll && this._activeIdx < 0)); }
+    _canSend() { return this._value.trim().length > 0 && (!this._popOpen.peek() || (!this._isCmd(this._value) && this._activeIdx < 0)); }
     _syncSend() {
         const hasText = this._value.trim().length > 0, can = this._canSend(), off = this.loading || !can, enterNewline = this._enterNewline();
         const hasActive = this._activeIdx >= 0 && !this._results[this._activeIdx]?.item.disabled;
@@ -483,24 +485,15 @@ export class ImpOmnibox extends HTMLElement {
     _evalTrigger() {
         if (!this._input || !this.isConnected || this._composing)
             return;
-        const allowed = new Set(['/', '>', ':']);
-        let hasLiveProvider = false;
-        if (this._browseAll)
-            allowed.add('');
+        const allowed = new Set(['?', '/']);
         for (const p of this._providers)
-            for (const t of p.triggers ?? ['/', '>']) {
+            for (const t of p.triggers ?? ['?', '/'])
                 allowed.add(t);
-                if (t === '')
-                    hasLiveProvider = true;
-            }
-        if (this._inBlockquote())
-            allowed.delete('>');
-        const m = matchOmniboxTrigger(this._value, this._input.selectionStart ?? this._value.length, allowed, false, this._browseAll, hasLiveProvider);
+        const m = matchOmniboxTrigger(this._value, this._input.selectionStart ?? this._value.length, allowed, false);
         if (!m || mKey(m) === this._dismissed) {
             this._closePopup();
             return;
         }
-        const isPassiveLive = (m.trigger === '' && !this._browseAll) || (m.start > 0 && m.trigger === '#');
         this._match = m;
         this._qAc?.abort();
         this._pendingAsync = 0;
@@ -574,10 +567,10 @@ export class ImpOmnibox extends HTMLElement {
                 out.push({ item: it, score: res.score, spans: res.spans });
             }
         };
-        const catMax = m.trigger === '@' ? 40 : m.trigger === '>' ? 12 : 6;
+        const catMax = m.trigger === '@' ? 40 : m.trigger === '?' ? 12 : 6;
         const ctx = { trigger: m.trigger, query: m.query, target: this._target, signal: qac.signal };
         for (const prov of this._providers) {
-            if (!(prov.triggers ?? ['/', '>']).includes(m.trigger))
+            if (!(prov.triggers ?? ['?', '/']).includes(m.trigger))
                 continue;
             let res;
             try {
@@ -618,35 +611,25 @@ export class ImpOmnibox extends HTMLElement {
                     else {
                         const base = this._results.filter((r) => !arrIds.has(r.item.id) && !arrKeys.has(dedupKeyOf(r.item)));
                         this._results = [...groupAndCapOmniboxResults([...base, ...arr], { maxPerCategory: catMax, maxTotal: 40 })];
-                        this._activeIdx = isPassiveLive ? -1 : this._stepFrom(0, 1);
+                        this._activeIdx = this._stepFrom(0, 1);
                     }
-                }
-                if (isPassiveLive && !this._results.length && this._pendingAsync === 0) {
-                    this._closePopup();
-                    return;
                 }
                 this._openPopup();
                 this._renderList();
+                this._syncSend();
                 this._floatUp?.();
                 this._drivable?.bumpEpoch();
             }, () => { if (!qac.signal.aborted && token === this._qSeq) {
                 this._pendingAsync = Math.max(0, this._pendingAsync - 1);
-                if (isPassiveLive && !this._results.length && this._pendingAsync === 0)
-                    this._closePopup();
-                else
-                    this._renderList();
+                this._renderList();
             } });
         }
-        if (m.trigger === '/' || m.trigger === '>' || m.trigger === '') {
+        if (m.trigger === '?' || m.trigger === '/') {
             ingest(host.dispatcher.listCommands(this).filter((c) => c.expose?.omnibox !== false && !seenCmds.has(c.id)).map(cmdItem), syncHits, syncDedup);
         }
         const grouped = groupAndCapOmniboxResults(syncHits, { maxPerCategory: catMax, maxTotal: 40 });
         this._results = [...grouped];
-        if (isPassiveLive && !this._results.length && this._pendingAsync === 0) {
-            this._closePopup();
-            return;
-        }
-        this._activeIdx = isPassiveLive ? -1 : this._stepFrom(0, 1);
+        this._activeIdx = this._stepFrom(0, 1);
         this._openPopup();
         if (this._list)
             this._list.scrollTop = 0;
@@ -684,7 +667,6 @@ export class ImpOmnibox extends HTMLElement {
         this._match = null;
         this._results = [];
         this._activeIdx = -1;
-        this._browseAll = false;
         this._floatAc?.abort();
         this._floatAc = null;
         this._floatUp = null;
@@ -701,9 +683,9 @@ export class ImpOmnibox extends HTMLElement {
         if (!list || !spTop || !spBot || !empty || !virt)
             return;
         const total = this._results.length, doc = this.ownerDocument, active = this._results[this._activeIdx]?.item ?? null;
-        syncOmniboxActiveFilterBar(this._filtersEl, this._match?.start ?? 0, this._browseAll, this._match?.trigger ?? '', this._value.includes(' '));
+        syncOmniboxActiveFilterBar(this._filtersEl, this._match?.start ?? 0, this._match?.trigger ?? '', this._value.includes(' '));
         list.setAttribute('aria-busy', String(this._pendingAsync > 0));
-        empty.textContent = this._pendingAsync > 0 ? 'Searching…' : 'No matches — try /, @, #, or :';
+        empty.textContent = this._pendingAsync > 0 ? 'Searching…' : 'No matches — try ?, /, or @';
         empty.hidden = total > 0;
         list.hidden = !total;
         if (!total) {
@@ -810,7 +792,7 @@ export class ImpOmnibox extends HTMLElement {
                 const cleanFill = rawFill?.trimEnd();
                 const curSlice = m ? this._value.slice(m.start, m.end).trimEnd() : this._value.trimEnd();
                 if (cleanFill && curSlice !== cleanFill) {
-                    const isInline = Boolean(m && (m.trigger === '@' || m.trigger === '#'));
+                    const isInline = Boolean(m && m.trigger === '@');
                     const needsTrailingSpace = isInline || Boolean(rawFill && /\s$/.test(rawFill));
                     const tok = needsTrailingSpace ? `${cleanFill} ` : cleanFill;
                     const next = isInline && m ? `${this._value.slice(0, m.start)}${tok}${this._value.slice(m.end)}` : tok;
@@ -855,7 +837,7 @@ export class ImpOmnibox extends HTMLElement {
             return false;
         const m = this._match, bump = () => { recordOmniboxFrecency(it.id); if (it.commandId && it.id !== `cmd:${it.commandId}`)
             recordOmniboxFrecency(`cmd:${it.commandId}`); };
-        if (m && (m.trigger === '@' || m.trigger === '#') && !it.commandId && !it.onSelect) {
+        if (m && m.trigger === '@' && !it.commandId && !it.onSelect) {
             const rawTok = it.insertText ?? (it.label.startsWith(m.trigger) ? it.label : `${m.trigger}${it.label}`);
             const tok = `${rawTok.trimEnd()} `;
             const pos = m.start + tok.length;

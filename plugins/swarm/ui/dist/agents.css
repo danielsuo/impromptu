@@ -18,7 +18,7 @@
     }
 
     .swarm-agents-bar,
-    .swarm-agents-pills,
+    .swarm-agents-tools,
     .swarm-agent-detail header {
       display: flex;
       flex-wrap: wrap;
@@ -28,26 +28,14 @@
       max-inline-size: 100%;
     }
 
-    .swarm-agents-bar {
-      justify-content: space-between;
-    }
-
-    .swarm-agents-pills {
+    .swarm-agents-tools {
+      flex: 1 1 100%;
       gap: var(--imp-space-1);
-    }
-
-    .swarm-agents-pill-count {
-      margin-inline-start: var(--imp-space-1);
-      color: var(--imp-fg-muted);
     }
 
     .swarm-agents-search {
       flex: 1 1 12rem;
       min-inline-size: 0;
-    }
-
-    :scope[data-in-shell='true'] .swarm-agents-tools {
-      flex: 1 1 100%;
     }
 
     .swarm-agents-list,
@@ -323,10 +311,6 @@
 
       :scope[data-mode='detail'] {
         padding-block-start: var(--imp-space-2);
-      }
-
-      .swarm-agents-pills {
-        flex: 1 1 100%;
       }
 
       .swarm-agent-row {

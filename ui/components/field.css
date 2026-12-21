@@ -46,6 +46,14 @@
       inline-size: 100%;
     }
 
+    :scope > textarea {
+      scrollbar-width: none;
+    }
+
+    :scope > textarea::-webkit-scrollbar {
+      display: none;
+    }
+
     /* Reserved 1-line description track shared by hint & error for 0px error swap. */
     :scope > [data-part='hint'],
     :scope > [data-part='error'] {

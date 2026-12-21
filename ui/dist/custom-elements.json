@@ -7637,7 +7637,7 @@
                   "type": {
                     "text": "OmniboxTrigger"
                   },
-                  "default": "''",
+                  "default": "'?'",
                   "optional": true
                 }
               ],

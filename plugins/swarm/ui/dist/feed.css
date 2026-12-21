@@ -166,12 +166,17 @@
       opacity: 0.82;
     }
 
+    /* Match full <imp-message> edges (space-3 inner pad + 1.5rem sm avatar + space-3 gap). */
     :scope[data-compact='true'] {
       display: grid;
-      grid-template-columns: var(--imp-space-8) minmax(0, 1fr) auto;
-      column-gap: var(--imp-space-2);
-      align-items: baseline;
-      padding-block: var(--imp-space-0h);
+      grid-template-columns: calc(var(--imp-space-3) + 1.5rem) minmax(0, 1fr) auto;
+      gap: var(--imp-space-1) var(--imp-space-3);
+      align-items: start;
+      padding-inline-end: calc(var(--imp-space-4) + var(--imp-space-3));
+    }
+
+    :scope[data-compact='true']:not([data-has-actions='true'], [data-has-activity='true']) > .swarm-msg-body {
+      grid-column: 2 / -1;
     }
 
     .swarm-compact-time,
@@ -184,12 +189,12 @@
     }
 
     .swarm-compact-time {
-      line-height: var(--imp-lh-row);
+      line-height: var(--imp-lh-prose);
       color: var(--imp-fg-subtle);
       opacity: 0;
     }
 
-    :scope[data-compact='true']:is(:hover, :focus-within) .swarm-compact-time {
+    :scope:is(:hover, :focus-within) .swarm-compact-time {
       opacity: 1;
     }
 
@@ -224,7 +229,6 @@
       border-radius: var(--imp-radius-sm);
       background: var(--imp-accent-soft);
       color: var(--imp-on-accent-soft);
-      font-family: inherit;
       font-size: var(--imp-fs-sm);
       font-weight: var(--imp-fw-medium);
       line-height: var(--imp-lh-row);
@@ -242,8 +246,6 @@
     }
 
     .swarm-aux-chip {
-      display: inline-flex;
-      vertical-align: middle;
       margin-inline: var(--imp-space-0h);
       max-inline-size: min(100%, 36ch);
     }
@@ -283,7 +285,6 @@
     }
 
     .swarm-att-thumb > img {
-      display: block;
       inline-size: 100%;
       block-size: 100%;
       object-fit: cover;
@@ -302,6 +303,8 @@
       display: inline-flex;
       align-items: center;
       gap: 0;
+      min-inline-size: 0;
+      max-inline-size: 100%;
       padding: 0;
       border: var(--imp-border-width) solid var(--imp-border-subtle);
       border-radius: var(--imp-radius-md);
@@ -321,7 +324,6 @@
     :scope[data-compact='true'] > .swarm-entry-actions {
       grid-row: 1;
       align-self: start;
-      margin-inline-end: var(--imp-space-3);
     }
 
     @media (any-pointer: coarse) {
@@ -329,15 +331,9 @@
         opacity: 1;
         pointer-events: auto;
       }
-
-      .swarm-mention-chip,
-      .swarm-link-chip {
-        min-inline-size: var(--imp-touch-min);
-        min-block-size: var(--imp-touch-min);
-      }
     }
 
-    /* Mobile (< 768px): keep the inline reply pill on the header row so prose keeps full width. */
+    /* Mobile (< 768px): keep reply/activity pills off the prose column so messages keep full width. */
     @media (max-width: 47.99rem) {
       .swarm-entry-actions {
         grid-row: 1;
@@ -348,8 +344,15 @@
         row-gap: 0;
       }
 
-      :scope > .swarm-imp-message > :is(.imp-message-body, .swarm-msg-body) {
+      :scope > .swarm-imp-message > :is(.imp-message-body, .swarm-msg-body),
+      :scope[data-compact='true'][data-has-actions='true']:is([data-has-replies='true'], [data-has-activity='true']) > .swarm-msg-body {
         grid-column: 2 / -1;
+      }
+
+      :scope[data-compact='true']:is([data-has-replies='true'], [data-has-activity='true']) > .swarm-entry-actions {
+        grid-column: 2 / -1;
+        grid-row: 2;
+        margin-inline-start: auto;
       }
     }
 
@@ -372,10 +375,10 @@
       grid-column: 3;
       grid-row: 1;
       max-inline-size: 20ch;
-      margin-inline-end: var(--imp-space-3);
     }
 
     .swarm-entry-actions > imp-button {
+      flex: 0 0 auto;
       border-radius: 0;
       outline-offset: -2px;
     }
@@ -385,7 +388,6 @@
     }
 
     .swarm-reply-bar {
-      flex: 0 0 auto;
       color: var(--imp-fg-muted);
       font-size: var(--imp-fs-xs);
       font-variant-numeric: tabular-nums lining-nums;
@@ -396,7 +398,7 @@
       font-weight: var(--imp-fw-semibold);
     }
 
-    .swarm-entry-actions > .swarm-entry-status:not([hidden]) + .swarm-reply-bar {
+    .swarm-entry-actions > .swarm-entry-status:not([hidden]) + imp-button {
       border-inline-start: var(--imp-border-width) solid var(--imp-border-subtle);
     }
 
@@ -409,11 +411,6 @@
       margin-inline-start: var(--imp-space-10);
       font-size: var(--imp-fs-xs);
       color: var(--imp-danger);
-    }
-
-    :scope[data-compact='true'] .swarm-fail-bar {
-      grid-column: 2 / -1;
-      margin-inline-start: 0;
     }
   }
 
@@ -461,12 +458,6 @@
       color: var(--imp-fg-subtle);
       font-variant-numeric: tabular-nums lining-nums;
     }
-
-    @media (pointer: coarse) {
-      :scope.swarm-audit-cluster {
-        min-block-size: var(--imp-touch-min);
-      }
-    }
   }
 
   @scope (.swarm-aux-popover-body) {
@@ -507,18 +498,15 @@
       max-block-size: 70dvh;
       overflow: hidden auto;
       overscroll-behavior: contain;
-      -webkit-overflow-scrolling: touch;
       touch-action: pan-y;
     }
 
     .swarm-aux-missing {
-      margin: 0;
       color: var(--imp-fg-muted);
       font-size: var(--imp-fs-sm);
     }
 
     .swarm-aux-pre {
-      margin: 0;
       padding: var(--imp-space-3);
       border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-md);
@@ -530,8 +518,6 @@
     }
 
     .swarm-aux-image {
-      display: block;
-      max-inline-size: 100%;
       border-radius: var(--imp-radius-md);
     }
   }

@@ -30,6 +30,20 @@ export const EDGE_PRODUCES = 'produces';
 export const EDGE_WORKING_ON = 'working_on';
 
 export const AUTHOR_GROUP_WINDOW_MS = 5 * 60_000;
+/** Max trimmed character length (~1 desktop measure line) eligible to drop the author header in a grouped non-human run. */
+export const COMPACT_GROUP_MAX_CHARS = 80;
+
+const COMPACT_BLOCK_MD_RE = /^(?:#{1,6}(?:\s|$)|>|`{3}|~{3}|(?:[-*+]|\d{1,9}[.)])\s|(?:-\s*){3,}$|(?:\*\s*){3,}$|(?:_\s*){3,}$|\|.+\|$)|<html-(?:inline|widget)\b|<br\s*\/?>|!\[[^\]]*\]\([^)]+\)/i;
+
+function isCompactGroupable(msg: GraphMessage): boolean {
+  // Always keep full author headers on human messages so follow-ups never drop the user's username.
+  if (msg.authorKind === 'human' || msg.attachments.length > 0 || msg.tainted) return false;
+  const text = msg.body.trim();
+  if (text.length === 0 || text.length > COMPACT_GROUP_MAX_CHARS || text.includes('\n') || text.includes('\r')) {
+    return false;
+  }
+  return !COMPACT_BLOCK_MD_RE.test(text);
+}
 
 const SHA256_RE = /^[0-9a-f]{64}$/i;
 const KNOWLEDGE_KINDS = new Set(['doc', 'report', 'plot', 'dataset', 'snapshot', 'decision', 'runbook', 'note', 'artifact', 'knowledge']);
@@ -395,7 +409,7 @@ export function projectStoreGraph(
       continue;
     }
 
-    const rawAuthor = pickRawAuthor(asStr(b['author']), node.owner, 'human');
+    const rawAuthor = pickRawAuthor(asStr(b['author']) || asStr(b['from']), node.owner, 'human');
     const norm = normalizePrincipal(rawAuthor, selfId);
     const createdAt = asNum(b['created_at'] ?? b['createdAt'] ?? b['created_ms'] ?? b['createdMs']) ?? node.updated_at;
     const explicitSeq = asNum(b['seq']);
@@ -844,7 +858,7 @@ export function filterOmniMessages(
   return out;
 }
 
-/** Builds Fenwick-virtualizable rows with 5-min consecutive-author grouping, audit clustering & frozen unread divider. */
+/** Builds Fenwick-virtualizable rows with 5-min consecutive non-human author grouping, audit clustering & frozen unread divider. */
 export function buildOmniRows(messages: readonly GraphMessage[], opts: OmniRowBuildOptions = {}): OmniRowBuildResult {
   const n = messages.length;
   if (n === 0) return { rows: [], unreadAfterKey: null, unreadCount: 0, unreadMentionCount: 0 };
@@ -921,7 +935,9 @@ export function buildOmniRows(messages: readonly GraphMessage[], opts: OmniRowBu
       && msg.status !== 'failed'
       && day === prevDay
       && msg.createdAt >= prevMsg.createdAt
-      && msg.createdAt - prevMsg.createdAt <= winMs;
+      && msg.createdAt - prevMsg.createdAt <= winMs
+      && isCompactGroupable(prevMsg)
+      && isCompactGroupable(msg);
 
     rows.push({ kind: 'message', key: msg.id, message: msg, compact });
     prevMsg = msg;

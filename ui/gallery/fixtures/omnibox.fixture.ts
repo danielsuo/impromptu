@@ -5,7 +5,7 @@ import type { ComponentFixture } from './plot.fixture';
 const DEMO_PROVIDERS: readonly OmniboxProvider[] = [
   {
     id: 'commands',
-    triggers: ['/', '>'],
+    triggers: ['?', '/'],
     query: () => [
       { id: 'theme.toggle', label: 'Toggle Theme', description: 'Switch light and dark scheme', category: 'View', icon: 'sun', chords: ['Mod+k t'] },
       { id: 'view.search', label: 'Search Stream', description: 'Filter visible messages', category: 'Navigate', icon: 'search' },
@@ -13,11 +13,17 @@ const DEMO_PROVIDERS: readonly OmniboxProvider[] = [
     ],
   },
   {
+    id: 'items',
+    triggers: ['?'],
+    query: () => [{ id: 'release', label: 'release-notes', description: 'Document', category: 'Items' }],
+  },
+  {
     id: 'mentions',
-    triggers: ['@', '#'],
-    query: ({ trigger }) => trigger === '@'
-      ? [{ id: 'assistant', label: 'assistant', description: 'Primary collaborator' }, { id: 'reviewer', label: 'reviewer', description: 'Diff audit' }]
-      : [{ id: 'release', label: 'release-notes', description: 'Document' }],
+    triggers: ['@'],
+    query: () => [
+      { id: 'assistant', label: 'assistant', description: 'Primary collaborator' },
+      { id: 'reviewer', label: 'reviewer', description: 'Diff audit' },
+    ],
   },
 ];
 
@@ -29,7 +35,7 @@ export const omniboxFixture: ComponentFixture = {
   scenarios: [
     {
       id: 'dock-root',
-      label: 'Bottom-bar dock at root with /, >, @, # providers',
+      label: 'Bottom-bar dock at root with ?, /, @ providers',
       render(host) {
         defineOmnibox();
         const el = host.ownerDocument.createElement('imp-omnibox') as ImpOmnibox;

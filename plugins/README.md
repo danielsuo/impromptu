@@ -117,6 +117,12 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 -   **`net`** (`plugins/net/`): Non-native `impromptu-net` (`plugin.toml`,
     `src/bin/net.rs`) inbound `/events` source + `NetEvents` (`wire_client`,
     `EventRouter`).
+-   **`pulse`** (`plugins/pulse/`): Standalone, opt-in in-process `Pulse`
+    plugin (`impromptu_pulse`, `enabled = false` cadence by default) providing
+    zero-coupling optional inter-plugin pull (`pulse.collect.<source>`) and push
+    (`pulse.signal`) signal aggregation, `(source, dedup_key)` deduplication,
+    `urgent`/`digest`/`silent` filtering, `pulse_{sources,check,run,dismiss}`
+    tools, and optional `Store`-backed cursor and dismissal persistence.
 -   **`skills`** (`plugins/skills/`): Non-native `impromptu-skills`
     (`plugin.toml`) + `Skills` discovery (`SKILL.md` / `[skills].paths`),
     `BundledSkills`, `SkillsSyncState`, `allowed_tools`, and `Store` sync

@@ -508,30 +508,23 @@ export function collectAgentDetailEdges(
 }
 
 /** Dependencies for syncing `swarm.agents` roster controls into the workbench shell topbar. */
-export interface AgentsTopbarSyncOptions<S extends string> {
+export interface AgentsTopbarSyncOptions {
   readonly wrap: HTMLElement;
   readonly bar: HTMLElement;
-  readonly pills: HTMLElement;
   readonly tools: HTMLElement;
   readonly addBtn: HTMLElement;
   readonly filterInput: HTMLElement & { value: string; readonly inputElement?: HTMLElement | null };
-  readonly statusPills: ReadonlyArray<{ readonly id: S; readonly label: string }>;
   readonly signal: AbortSignal;
   readonly getQuery: () => string;
   readonly onAdd: () => void;
-  readonly onStatusChange: (status: S) => void;
 }
 
-/** Syncs `swarm.agents` inline topbar actions/tabs when hosted inside `workbench.shell` (standalone stays unchanged). */
-export function createAgentsTopbarSync<S extends string>(opts: AgentsTopbarSyncOptions<S>): {
+/** Syncs `swarm.agents` inline topbar actions when hosted inside `workbench.shell` (standalone keeps inline search + add). */
+export function createAgentsTopbarSync(opts: AgentsTopbarSyncOptions): {
   readonly syncDetail: () => void;
-  readonly syncRoster: (
-    q: string,
-    status: S,
-    counts: Readonly<Record<S, number>>,
-  ) => void;
+  readonly syncRoster: (q: string) => void;
 } {
-  const { wrap, bar, pills, tools, addBtn, filterInput, statusPills, signal: sig } = opts;
+  const { wrap, bar, tools, addBtn, filterInput, signal: sig } = opts;
   const filterOpen = signal(false);
   let filterTriggerEl: HTMLButtonElement | null = null;
   let lastSig = '';
@@ -539,6 +532,15 @@ export function createAgentsTopbarSync<S extends string>(opts: AgentsTopbarSyncO
   const focusFilter = (): void => {
     (filterInput.inputElement ?? filterInput).focus();
   };
+
+  // Keep an auto-expanded search row open once focused or edited so clearing a deep-linked filter
+  // (via × or first Escape, including when the window lacks OS focus and `focusin` does not fire)
+  // preserves focus until the user dismisses it with Escape or the toggle.
+  const latchFilterOpen = (): void => {
+    if (wrap.dataset['inShell'] === 'true' && !filterOpen.peek()) filterOpen.value = true;
+  };
+  filterInput.addEventListener('focusin', latchFilterOpen, { signal: sig });
+  filterInput.addEventListener('imp-input', latchFilterOpen, { capture: true, signal: sig });
 
   filterInput.addEventListener('keydown', (e: KeyboardEvent) => {
     if (e.key !== 'Escape' || wrap.dataset['inShell'] !== 'true') return;
@@ -565,10 +567,6 @@ export function createAgentsTopbarSync<S extends string>(opts: AgentsTopbarSyncO
   const onFilterTriggerChange = (el: HTMLButtonElement | null): void => {
     filterTriggerEl = el;
   };
-  const onTabChange = (id: string): void => {
-    const match = statusPills.find((p) => p.id === id);
-    if (match) opts.onStatusChange(match.id);
-  };
 
   const detectInShell = (): boolean => {
     const inShell = Boolean(wrap.closest('[data-widget="workbench.shell"]'));
@@ -587,7 +585,7 @@ export function createAgentsTopbarSync<S extends string>(opts: AgentsTopbarSyncO
       if (!detectInShell()) return;
       dispatch('D', { view: 'agents', signal: sig, actions: [], tabs: null });
     },
-    syncRoster(q, status, counts): void {
+    syncRoster(q): void {
       const inShell = detectInShell();
       const wantFilterOpen = filterOpen.value;
       const hasQuery = q.trim().length > 0;
@@ -595,11 +593,10 @@ export function createAgentsTopbarSync<S extends string>(opts: AgentsTopbarSyncO
       addBtn.hidden = inShell;
       if (inShell) delete addBtn.dataset['action'];
       else addBtn.dataset['action'] = 'add-agent';
-      pills.hidden = inShell;
       tools.hidden = !showFilter;
-      bar.hidden = pills.hidden && tools.hidden;
+      bar.hidden = !showFilter;
       if (!inShell) return;
-      const sigKey = `R:${showFilter ? 1 : 0}:${hasQuery ? 1 : 0}:${status}:${statusPills.map((p) => counts[p.id]).join(',')}`;
+      const sigKey = `R:${showFilter ? 1 : 0}:${hasQuery ? 1 : 0}`;
       dispatch(sigKey, {
         view: 'agents',
         signal: sig,
@@ -626,12 +623,7 @@ export function createAgentsTopbarSync<S extends string>(opts: AgentsTopbarSyncO
             onActivate: opts.onAdd,
           },
         ],
-        tabs: {
-          ariaLabel: 'Filter by agent status',
-          value: status,
-          items: statusPills.map((p) => ({ id: p.id, label: p.label, count: String(counts[p.id]) })),
-          onChange: onTabChange,
-        },
+        tabs: null,
       });
     },
   };

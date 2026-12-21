@@ -48,7 +48,13 @@
       overflow-x: hidden;
       overflow-y: hidden;
       overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
       outline: none;
+    }
+
+    [data-part='control']::-webkit-scrollbar {
+      display: none;
     }
 
     :scope[auto-resize='false'] [data-part='control'] {

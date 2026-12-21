@@ -445,15 +445,24 @@ export function collectAgentDetailEdges(state, base, ids, taskNodes) {
     }
     return extra;
 }
-/** Syncs `swarm.agents` inline topbar actions/tabs when hosted inside `workbench.shell` (standalone stays unchanged). */
+/** Syncs `swarm.agents` inline topbar actions when hosted inside `workbench.shell` (standalone keeps inline search + add). */
 export function createAgentsTopbarSync(opts) {
-    const { wrap, bar, pills, tools, addBtn, filterInput, statusPills, signal: sig } = opts;
+    const { wrap, bar, tools, addBtn, filterInput, signal: sig } = opts;
     const filterOpen = signal(false);
     let filterTriggerEl = null;
     let lastSig = '';
     const focusFilter = () => {
         (filterInput.inputElement ?? filterInput).focus();
     };
+    // Keep an auto-expanded search row open once focused or edited so clearing a deep-linked filter
+    // (via × or first Escape, including when the window lacks OS focus and `focusin` does not fire)
+    // preserves focus until the user dismisses it with Escape or the toggle.
+    const latchFilterOpen = () => {
+        if (wrap.dataset['inShell'] === 'true' && !filterOpen.peek())
+            filterOpen.value = true;
+    };
+    filterInput.addEventListener('focusin', latchFilterOpen, { signal: sig });
+    filterInput.addEventListener('imp-input', latchFilterOpen, { capture: true, signal: sig });
     filterInput.addEventListener('keydown', (e) => {
         if (e.key !== 'Escape' || wrap.dataset['inShell'] !== 'true')
             return;
@@ -481,11 +490,6 @@ export function createAgentsTopbarSync(opts) {
     const onFilterTriggerChange = (el) => {
         filterTriggerEl = el;
     };
-    const onTabChange = (id) => {
-        const match = statusPills.find((p) => p.id === id);
-        if (match)
-            opts.onStatusChange(match.id);
-    };
     const detectInShell = () => {
         const inShell = Boolean(wrap.closest('[data-widget="workbench.shell"]'));
         wrap.dataset['inShell'] = inShell ? 'true' : 'false';
@@ -503,7 +507,7 @@ export function createAgentsTopbarSync(opts) {
                 return;
             dispatch('D', { view: 'agents', signal: sig, actions: [], tabs: null });
         },
-        syncRoster(q, status, counts) {
+        syncRoster(q) {
             const inShell = detectInShell();
             const wantFilterOpen = filterOpen.value;
             const hasQuery = q.trim().length > 0;
@@ -513,12 +517,11 @@ export function createAgentsTopbarSync(opts) {
                 delete addBtn.dataset['action'];
             else
                 addBtn.dataset['action'] = 'add-agent';
-            pills.hidden = inShell;
             tools.hidden = !showFilter;
-            bar.hidden = pills.hidden && tools.hidden;
+            bar.hidden = !showFilter;
             if (!inShell)
                 return;
-            const sigKey = `R:${showFilter ? 1 : 0}:${hasQuery ? 1 : 0}:${status}:${statusPills.map((p) => counts[p.id]).join(',')}`;
+            const sigKey = `R:${showFilter ? 1 : 0}:${hasQuery ? 1 : 0}`;
             dispatch(sigKey, {
                 view: 'agents',
                 signal: sig,
@@ -545,12 +548,7 @@ export function createAgentsTopbarSync(opts) {
                         onActivate: opts.onAdd,
                     },
                 ],
-                tabs: {
-                    ariaLabel: 'Filter by agent status',
-                    value: status,
-                    items: statusPills.map((p) => ({ id: p.id, label: p.label, count: String(counts[p.id]) })),
-                    onChange: onTabChange,
-                },
+                tabs: null,
             });
         },
     };

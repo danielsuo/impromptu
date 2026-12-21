@@ -89,6 +89,7 @@ const {
   MODELS_QUOTA_VIEW_ID,
   MODELS_QUOTA_VIEW_MANIFEST,
   createModelsQuotaController,
+  formatDialPctNumber,
   formatQuotaRoute,
   parseQuotaParams,
   parseQuotaRoute,
@@ -797,16 +798,18 @@ describe('Edge case 10: omnibox ranking, search tokens, conditional plot, hash r
 
     const provider = createModelsOmniboxProvider(() => mixedSnap);
     assert.equal(provider.id, MODELS_OMNIBOX_PROVIDER_ID);
+    assert.deepEqual(provider.triggers, ['?', '/']);
     const ac = new AbortController();
     const slashItems = provider.query({ trigger: '/', query: '', signal: ac.signal });
     assert.ok(slashItems.some((i) => i.label === '/quota'));
     assert.ok(slashItems.some((i) => i.label === '/refresh'));
     assert.ok(slashItems.some((i) => i.label === '/model alpha:healthy-m'));
+    assert.equal(slashItems.some((i) => i.id.startsWith('models.bucket:')), false, '/ stays command-only (buckets fold into ?)');
 
     const modelOnly = provider.query({ trigger: '/', query: 'model alpha', signal: ac.signal });
     assert.ok(modelOnly.every((i) => i.label.startsWith('/model alpha:')));
 
-    const paletteAll = provider.query({ trigger: '>', query: '', signal: ac.signal });
+    const paletteAll = provider.query({ trigger: '?', query: '', signal: ac.signal });
     assert.ok(paletteAll.some((i) => i.id === 'models.cmd:guardrails'));
     assert.ok(paletteAll.some((i) => i.id === 'models.cmd:quota'));
     assert.ok(paletteAll.some((i) => i.id.startsWith('models.bucket:')));
@@ -1979,7 +1982,7 @@ describe('Trailing 5m usage-as-%-of-level & live topbar gauge (task-6176)', () =
           },
         ],
       },
-      { nowMs: NOW },
+      { nowMs: NOW, window: '5m' },
     );
 
     assert.equal(ownerSnap.pill.capProximityPct, 10);
@@ -4138,5 +4141,181 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     const gridIdx = guardrailsTs.indexOf('wrap.append(grid);');
     assert.ok(barIdx > 0 && gridIdx > barIdx, 'slot-window-tabs topBar must be appended before slot-grid');
     assert.doesNotMatch(quotaTs, /id:\s*'(?:all|per-user|guardrails)',\s*label:\s*'(?:All|User|Rules)'/);
+  });
+
+  it('task-36: aligns quota dial to active window peak displayed slot metric and handles boundary cases', () => {
+    const mkWindowedSlot = (
+      id: string,
+      opts: {
+        readonly dial5mRatio: number | null;
+        readonly w24hInPct?: number;
+        readonly w24hQpsPct?: number;
+        readonly w1hInPct?: number;
+        readonly share?: number;
+        readonly minFloorIn?: number;
+        readonly updatedMs?: number;
+        readonly withDial?: boolean;
+        readonly includeW24h?: boolean;
+      },
+    ) => {
+      const share = opts.share ?? 0.25;
+      const minFloorIn = opts.minFloorIn ?? 25_000;
+      const poolIn = 4_000_000; // 25% ceiling = 1_000_000 tok/s
+      const ceilIn = Math.max(minFloorIn, share * poolIn);
+      const poolQps = 20; // 25% ceiling = 5 req/s
+      const ceilQps = Math.max(share === 0 && minFloorIn === 0 ? 0 : 1, share * poolQps);
+      const upd = opts.updatedMs ?? NOW - MIN;
+      const mkWin = (hrs: number, inPct: number, qpsPct: number) => ({
+        observedHours: hrs,
+        totalHours: hrs,
+        mineRequests: (qpsPct / 100) * ceilQps * hrs * 3600,
+        poolRequests: poolQps * hrs * 3600,
+        mineTokensIn: (inPct / 100) * ceilIn * hrs * 3600,
+        poolTokensIn: poolIn * hrs * 3600,
+        mineTokensOut: 0,
+        poolTokensOut: 40_000 * hrs * 3600,
+      });
+      return {
+        bucket_key: `slot:${id}`,
+        bucket_id: id,
+        display_name: `Shared ${id}`,
+        provider: 'router',
+        sharing_scope: 'shared_pool',
+        updated_ms: upd,
+        meta: {
+          poolKind: 'slot',
+          regime: 'shared_guardrail',
+          guardrail: {
+            slotId: id,
+            updatedMs: upd,
+            sampleTsMs: upd,
+            requireOverload: true,
+            endpointOverloaded: false,
+            volumeFloorMet: true,
+            wouldTrigger: false,
+            dims: {
+              qps: { mine: (opts.dial5mRatio ?? 0) * ceilQps, pool: poolQps, minFloor: share === 0 && minFloorIn === 0 ? 0 : 1, shareFraction: share, effectiveCeiling: ceilQps, proximity: opts.dial5mRatio ?? 0 },
+              input_tps: { mine: 0, pool: poolIn, minFloor: minFloorIn, shareFraction: share, effectiveCeiling: ceilIn, proximity: 0 },
+              output_tps: { mine: 0, pool: 40_000, minFloor: share === 0 && minFloorIn === 0 ? 0 : 500, shareFraction: share, effectiveCeiling: Math.max(share === 0 && minFloorIn === 0 ? 0 : 500, share * 40_000), proximity: 0 },
+            },
+            windows: {
+              ...(opts.w1hInPct !== undefined ? { w1h: mkWin(1, opts.w1hInPct, 0) } : {}),
+              ...(opts.includeW24h !== false ? { w24h: mkWin(24, opts.w24hInPct ?? 0, opts.w24hQpsPct ?? 0) } : {}),
+            },
+          },
+          ...(opts.withDial !== false
+            ? {
+                dial: {
+                  source: 'slot-max',
+                  ratio: opts.dial5mRatio,
+                  label: 'QPS',
+                  unit: 'req/s',
+                  window: '5m',
+                  tsMs: upd,
+                  staleAfterMs: DEFAULT_QUOTA_STALE_AFTER_MS,
+                },
+              }
+            : {}),
+        },
+      };
+    };
+
+    // Repro: 5m plugin dial is 1.18% (rounds to 1%), while default 24h displayed peak is 8.9% Input (uncached missing).
+    const input = {
+      buckets: [
+        mkWindowedSlot('s1', { dial5mRatio: 0, w24hInPct: 0.5, w24hQpsPct: 0.3, w1hInPct: 0.4 }),
+        mkWindowedSlot('s2', { dial5mRatio: 0, w24hInPct: 0, w24hQpsPct: 0, w1hInPct: 0 }),
+        mkWindowedSlot('s3', { dial5mRatio: 0.0118, w24hInPct: 8.9, w24hQpsPct: 7.2, w1hInPct: 2.8 }),
+        mkWindowedSlot('s4', { dial5mRatio: 0.003, w24hInPct: 1.2, w24hQpsPct: 1.2, w1hInPct: 0.1 }),
+      ],
+      routing: { quotaDial: 'slot-max' },
+    };
+    const snap24 = evaluateQuotaRisk(input, { nowMs: NOW, window: '24h' });
+    assert.equal(snap24.pill.dialMode, 'plugin');
+    assert.equal(snap24.pill.capProximityPct, 8.9);
+    assert.equal(snap24.pill.gaugeFraction, 0.089);
+    assert.equal(formatDialPctNumber(snap24.pill.capProximityPct), '9');
+    assert.equal(snap24.pill.metricLabel, 'Input tok/s');
+    assert.equal(snap24.pill.windowLabel, '24h');
+    assert.equal(snap24.pill.governingBucket?.bucketKey, 'slot:s3');
+    assert.equal(snap24.pill.tone, 'ok');
+    assert.match(snap24.pill.tooltip, /8\.9% of cap.*Shared s3 · Input tok\/s \(24h\)/);
+    assert.match(snap24.pill.ariaLabel, /8\.9% of cap.*Shared s3 · Input tok\/s \(24h\), healthy/);
+    assert.equal(snap24.pill.popoverBuckets[0]?.dial?.proximityPct, 8.9);
+
+    // Switching window to 1h or 5m tracks that window's peak metric (and preserves 5m plugin dial on 5m).
+    const snap1h = evaluateQuotaRisk(input, { nowMs: NOW, window: '1h' });
+    assert.equal(snap1h.pill.capProximityPct, 2.8);
+    assert.equal(snap1h.pill.windowLabel, '1h');
+    assert.equal(snap1h.pill.targetUrl, '?view=quota&tab=slots&window=1h');
+    const snap5m = evaluateQuotaRisk(input, { nowMs: NOW, window: '5m' });
+    assert.equal(snap5m.pill.capProximityPct, 1.18);
+    assert.equal(snap5m.pill.windowLabel, '5m');
+    assert.equal(formatDialPctNumber(snap5m.pill.capProximityPct), '1');
+
+    // Generic default mode (no plugin dial) also aligns shared-slot cap proximity to the active window.
+    const defSnap = evaluateQuotaRisk(
+      { buckets: [mkWindowedSlot('s3', { dial5mRatio: 0.01, w24hInPct: 8.9, withDial: false })] },
+      { nowMs: NOW, window: '24h' },
+    );
+    assert.equal(defSnap.pill.dialMode, 'default');
+    assert.equal(defSnap.pill.capProximityPct, 8.9);
+    assert.equal(defSnap.pill.windowLabel, '24h');
+
+    // Boundary cases: 0%, sub-1% non-zero, warn/danger thresholds, 100%, >100% clamped arc, 0% blocked cap,
+    // sibling missing 24h window (must not hijack with 5m), stale 24h, and empty state.
+    const zeroSnap = evaluateQuotaRisk({ buckets: [mkWindowedSlot('z', { dial5mRatio: 0, w24hInPct: 0 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '24h' });
+    assert.equal(zeroSnap.pill.capProximityPct, 0);
+    assert.equal(zeroSnap.pill.gaugeFraction, 0);
+    assert.equal(formatDialPctNumber(0), '0');
+
+    const sub1Snap = evaluateQuotaRisk({ buckets: [mkWindowedSlot('sub', { dial5mRatio: 0, w24hInPct: 0.3 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '24h' });
+    assert.equal(sub1Snap.pill.capProximityPct, 0.3);
+    assert.equal(sub1Snap.pill.gaugeFraction, 0.003);
+    assert.equal(formatDialPctNumber(0.3), '<1');
+    assert.equal(formatDialPctNumber(0.01), '<1');
+    assert.equal(formatDialPctNumber(0.8), '1');
+
+    const warnSnap = evaluateQuotaRisk({ buckets: [mkWindowedSlot('w', { dial5mRatio: 0.01, w24hInPct: 80 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '24h' });
+    assert.equal(warnSnap.pill.tone, 'warn');
+    assert.equal(warnSnap.pill.marker, 'triangle');
+
+    const fullSnap = evaluateQuotaRisk({ buckets: [mkWindowedSlot('f', { dial5mRatio: 0.01, w24hInPct: 100 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '24h' });
+    assert.equal(fullSnap.pill.capProximityPct, 100);
+    assert.equal(fullSnap.pill.gaugeFraction, 1);
+    assert.equal(fullSnap.pill.tone, 'danger');
+    assert.equal(formatDialPctNumber(100), '100');
+
+    const overSnap = evaluateQuotaRisk({ buckets: [mkWindowedSlot('o', { dial5mRatio: 0.01, w24hInPct: 125 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '24h' });
+    assert.equal(overSnap.pill.capProximityPct, 125);
+    assert.equal(overSnap.pill.gaugeFraction, 1);
+    assert.equal(overSnap.pill.tone, 'danger');
+    assert.equal(formatDialPctNumber(125), '125');
+
+    const blkSnap = evaluateQuotaRisk({ buckets: [mkWindowedSlot('b', { dial5mRatio: 0, w24hInPct: 0, share: 0, minFloorIn: 0 })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '24h' });
+    assert.equal(blkSnap.pill.health, 'blocked');
+    assert.equal(blkSnap.pill.gaugeFraction, 1);
+    assert.equal(formatDialPctNumber(50, true), '100');
+
+    const mixedSnap = evaluateQuotaRisk({
+      buckets: [
+        mkWindowedSlot('s-ok', { dial5mRatio: 0.01, w24hInPct: 8.9 }),
+        mkWindowedSlot('s-no24', { dial5mRatio: 0.5, includeW24h: false }),
+        mkWindowedSlot('s-stale', { dial5mRatio: 0.9, w24hInPct: 95, updatedMs: NOW - 20 * MIN }),
+      ],
+      routing: { quotaDial: 'slot-max' },
+    }, { nowMs: NOW, window: '24h' });
+    assert.equal(mixedSnap.pill.capProximityPct, 8.9);
+    assert.equal(mixedSnap.pill.hasStale, true);
+
+    const staleOnly = evaluateQuotaRisk({ buckets: [mkWindowedSlot('st', { dial5mRatio: 0.5, w24hInPct: 50, updatedMs: NOW - 20 * MIN })], routing: { quotaDial: 'slot-max' } }, { nowMs: NOW, window: '24h' });
+    assert.equal(staleOnly.pill.health, 'stale');
+    assert.equal(staleOnly.pill.gaugeFraction, null);
+
+    const emptySnap = evaluateQuotaRisk({}, { nowMs: NOW, window: '24h' });
+    assert.equal(emptySnap.pill.gaugeFraction, null);
+    assert.equal(formatDialPctNumber(null), null);
+    assert.equal(formatDialPctNumber(Number.NaN), null);
+    assert.equal(formatDialPctNumber(Number.POSITIVE_INFINITY), null);
   });
 });

@@ -77,6 +77,10 @@ internal hosts, paths, or proprietary references.
 :                                      : `scorers`, multi-candidate SxS        :
 :                                      : matrix, and trajectory-mined bundle   :
 :                                      : hygiene.                              :
+| [`COMMANDS.md`](COMMANDS.md)         | Slash (`/`) commands across the       |
+:                                      : omnibox and CLI sessions, starting    :
+:                                      : with the `/btw` side-question / aside :
+:                                      : command.                              :
 
 ## Priority Legend
 

@@ -3566,7 +3566,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           Math.abs(m.taHeight - rootMeas.taHeight) <= 2 && Math.abs(m.barHeight - rootMeas.barHeight) <= 2,
           `${vp.width}x${vp.height} ${vp.theme}: thread composer resting height (${m.barHeight}/${m.taHeight}px) must stay single-line matching root chat (${rootMeas.barHeight}/${rootMeas.taHeight}px)`,
         );
-        assert.equal(m.placeholder, 'Reply \u00b7 / \u00b7 @ \u00b7 # \u00b7 :', `${vp.width}x${vp.height} ${vp.theme}: succinct single-line thread trigger placeholder`);
+        assert.equal(m.placeholder, 'Reply \u00b7 ? \u00b7 / \u00b7 @', `${vp.width}x${vp.height} ${vp.theme}: succinct single-line thread trigger placeholder`);
         assert.equal(m.headerHidden, true, `${vp.width}x${vp.height} ${vp.theme}: redundant mobile .swarm-thread-header must be hidden (replaced by topbar breadcrumb)`);
         assert.equal(m.titleText, 'Thread', `${vp.width}x${vp.height} ${vp.theme}: clean 'Thread' breadcrumb without raw #id`);
         assert.doesNotMatch(m.headerText, /#\d+/, `${vp.width}x${vp.height} ${vp.theme}: thread breadcrumb must not leak raw #<digits> node ID`);
@@ -3728,7 +3728,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(desktopOpen.chipHidden, true, 'desktop 1440x900 split view must not render redundant Thread #id chip');
       assert.ok(desktopOpen.taRatio >= 0.7, `desktop textarea ratio must be >=0.7 (got ${desktopOpen.taRatio})`);
       assert.ok(Math.abs(desktopOpen.barHeight - desktopRoot.barHeight) <= 2, 'desktop thread composer must match root single-line height');
-      assert.equal(desktopOpen.placeholder, 'Reply \u00b7 / \u00b7 @ \u00b7 # \u00b7 :');
+      assert.equal(desktopOpen.placeholder, 'Reply \u00b7 ? \u00b7 / \u00b7 @');
       assert.equal(desktopOpen.titleText, 'Thread');
       assert.doesNotMatch(desktopOpen.headerText, /#\d+/);
       assert.equal(desktopOpen.countText, '1 reply');
@@ -5181,41 +5181,32 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         await setVp(vp.w, vp.h, vp.mobile);
         const pfx = `${vp.w}x${vp.h}`;
 
-        // 1. Agents roster: +, filter toggle, and all 5 status tabs inline in topbar on mobile & desktop.
+        // 1. Agents roster: filter toggle + add-agent inline in topbar, zero top status tabs on mobile & desktop.
         await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents`);
         await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]'))`, 6_000, `${pfx} agents topbar ready`);
         const gAgents = await measureTopbar();
         assert.deepEqual(gAgents.actionIds, ['filter', 'add-agent'], `${pfx} agents topbar actions`);
         assertInlineGeo(gAgents, `${pfx} agents`, vp.mobile);
-        const agentsBody = await evalJs<{ addCount: number; toolsH: number; barH: number; pillsVisible: boolean; tabsOverflowX: string; fadeEnd: boolean }>(cdp, `(() => {
+        const agentsBody = await evalJs<{ addCount: number; toolsH: number; barH: number; hasPills: boolean; hasTabsAttr: boolean }>(cdp, `(() => {
           const wrap = document.querySelector('.swarm-agents');
           const bar = wrap.querySelector('.swarm-agents-bar');
           const tools = wrap.querySelector('.swarm-agents-tools');
-          const pills = wrap.querySelector('.swarm-agents-pills');
-          const tabs = document.querySelector('#pane-topbar [data-part="view-tabs"]');
+          const topbar = document.querySelector('#pane-topbar .imp-wb-topbar');
           return {
             addCount: document.querySelectorAll('[data-action="add-agent"]').length,
             toolsH: Math.round(tools.getBoundingClientRect().height),
             barH: Math.round(bar.getBoundingClientRect().height),
-            pillsVisible: !pills.hidden && pills.getBoundingClientRect().height > 0,
-            tabsOverflowX: tabs ? getComputedStyle(tabs).overflowX : '',
-            fadeEnd: Boolean(tabs?.hasAttribute('data-fade-end')),
+            hasPills: Boolean(wrap.querySelector('.swarm-agents-pills, [data-status-filter]')),
+            hasTabsAttr: topbar?.dataset?.hasTabs === 'true',
           };
         })()`);
         assert.equal(agentsBody.addCount, 1, `${pfx} agents: single [data-action="add-agent"] in DOM`);
         assert.equal(agentsBody.toolsH, 0, `${pfx} agents: filter row collapsed by default to reclaim vertical space`);
-        assert.deepEqual(gAgents.tabIds, ['all', 'attention', 'working', 'idle', 'offline'], `${pfx} agents: 5 status tabs inline in topbar`);
-        assert.equal(agentsBody.pillsVisible, false, `${pfx} agents: duplicate in-body status pills hidden`);
+        assert.deepEqual(gAgents.tabIds, [], `${pfx} agents: zero top status tabs`);
+        assert.equal(gAgents.tabsRect, null, `${pfx} agents: inline view-tabs detached`);
+        assert.equal(agentsBody.hasTabsAttr, false, `${pfx} agents: no leftover data-has-tabs divider`);
+        assert.equal(agentsBody.hasPills, false, `${pfx} agents: in-body status pills removed`);
         assert.equal(agentsBody.barH, 0, `${pfx} agents: entire in-body .swarm-agents-bar reclaimed`);
-        assert.ok(gAgents.tabsRect, `${pfx} agents: inline view-tabs visible`);
-        if (vp.mobile) {
-          assert.equal(agentsBody.tabsOverflowX, 'auto', `${pfx} agents mobile: inline tab strip scrolls horizontally`);
-          if (gAgents.tabsRect.scrollW > gAgents.tabsRect.clientW + 1) {
-            assert.equal(agentsBody.fadeEnd, true, `${pfx} agents mobile: trailing fade indicates scrollable tabs`);
-          }
-        } else {
-          assert.ok(gAgents.tabsRect.scrollW <= gAgents.tabsRect.clientW + 1, `${pfx} agents desktop: tabs unclipped`);
-        }
         const fbAnchorLeft = gAgents.fbRect!.left;
 
         // 2. SPA -> Quota (models) -> Quota (slots): refresh + two scope-tabs inline; empty titlebar reclaimed on slots.
@@ -5290,11 +5281,12 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         const tomlCount = await evalJs<number>(cdp, `document.querySelectorAll('[data-action="view-toml"]').length`);
         assert.equal(tomlCount, 1, `${pfx} settings: single [data-action="view-toml"] in DOM`);
 
-        // 5. SPA -> Agents (kept-alive): immediately restores Agents actions & tabs with zero leak.
+        // 5. SPA -> Agents (kept-alive): immediately restores Agents actions with zero tabs or leak.
         await evalJs(cdp, `window.__impWorkbench.navigateView('agents')`);
         await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]'))`, 4_000, `${pfx} agents restored`);
         const gAgentsBack = await measureTopbar();
         assert.deepEqual(gAgentsBack.actionIds, ['filter', 'add-agent'], `${pfx} agents restored actions`);
+        assert.deepEqual(gAgentsBack.tabIds, [], `${pfx} agents restored with zero tabs`);
         assertInlineGeo(gAgentsBack, `${pfx} agents-back`, vp.mobile);
 
         // 6. Surface update-ready state on always-visible refresh button -> zero overlap & 0px feedback shift on Agents & Quota.
@@ -5332,57 +5324,46 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       await evalJs(cdp, `document.querySelector('imp-dialog[data-part="agent-form-dialog"]').close?.() ?? (document.querySelector('imp-dialog[data-part="agent-form-dialog"]').open = false)`);
       await waitFor(cdp, `!document.querySelector('imp-dialog[data-part="agent-form-dialog"]')?.open`, 4_000, 'Add agent dialog closed');
 
-      // ?q= auto-expands filter bar (keeping pills hidden); inline tab keyboard nav + URL sync + 375x812/1440x900 terminal check; detail clears actions & tabs.
+      // Deep-linked ?status=attention surfaces in the search input and clears via Escape; terminal theme geometry + ?q= auto-expand + detail clear.
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents&status=attention`);
+      await waitFor(
+        cdp,
+        `!document.querySelector('.swarm-agents-tools')?.hidden && document.querySelector('.swarm-agents-search')?.value === 'status:attention' && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`,
+        6_000,
+        'deep-linked ?status=attention auto-expands and pre-fills search input without tabs',
+      );
       await evalJs(cdp, `(() => {
-        const allTab = document.querySelector('#pane-topbar [data-part="view-tabs"] [data-tab-id="all"]');
-        allTab.focus();
-        allTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
+        const inp = document.querySelector('.swarm-agents-search').inputElement;
+        inp.focus();
+        inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
       })()`);
       await waitFor(
         cdp,
-        `(() => {
-          const tabs = document.querySelector('#pane-topbar [data-part="view-tabs"]');
-          const off = tabs?.querySelector('[data-tab-id="offline"]');
-          if (!tabs || !off || document.activeElement !== off) return false;
-          const tr = tabs.getBoundingClientRect(), or = off.getBoundingClientRect();
-          return or.left >= tr.left - 1 && or.right <= tr.right + 1 && !tabs.hasAttribute('data-fade-end');
-        })()`,
+        `!location.search.includes('status=') && !location.search.includes('q=') && document.querySelector('.swarm-agents-search')?.value === '' && !document.querySelector('.swarm-agents-tools')?.hidden`,
         4_000,
-        'End key focuses and scrolls last inline Agents tab fully into view',
+        'first Escape clears pre-filled status:attention and removes ?status= from URL',
       );
-      await evalJs(cdp, `document.activeElement.click()`);
+      await evalJs(cdp, `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
       await waitFor(
         cdp,
-        `location.search.includes('status=offline') && document.querySelector('#pane-topbar [data-part="view-tabs"] [data-tab-id="offline"]')?.getAttribute('aria-selected') === 'true'`,
+        `Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && document.activeElement === document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')`,
         4_000,
-        'activating inline Agents tab syncs ?status=offline URL and aria-selected',
+        'second Escape collapses cleared filter and restores focus to topbar search button',
       );
-      await evalJs(cdp, `(() => {
-        const off = document.querySelector('#pane-topbar [data-part="view-tabs"] [data-tab-id="offline"]');
-        off.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
-      })()`);
-      await waitFor(
-        cdp,
-        `document.activeElement?.dataset?.tabId === 'all' && !document.querySelector('#pane-topbar [data-part="view-tabs"]')?.hasAttribute('data-fade-start')`,
-        4_000,
-        'ArrowRight wraps to first inline Agents tab and clears start fade',
-      );
-      await evalJs(cdp, `document.activeElement.click()`);
-      await waitFor(cdp, `!location.search.includes('status=offline')`, 4_000, 'returning to All clears status=offline');
       for (const scheme of ['light', 'dark'] as const) {
         await evalJs(cdp, `document.documentElement.setAttribute('data-theme', 'terminal'); document.documentElement.setAttribute('data-scheme', '${scheme}');`);
         for (const tvp of [{ w: 375, h: 812, mobile: true }, { w: 443, h: 862, mobile: true }, { w: 1440, h: 900, mobile: false }]) {
           await setVp(tvp.w, tvp.h, tvp.mobile);
           const tg = await measureTopbar();
-          assert.equal(tg.tabIds.length, 5, `terminal-${scheme} ${tvp.w}x${tvp.h} agents: 5 inline tabs`);
+          assert.equal(tg.tabIds.length, 0, `terminal-${scheme} ${tvp.w}x${tvp.h} agents: zero inline tabs`);
+          assert.equal(tg.tabsRect, null, `terminal-${scheme} ${tvp.w}x${tvp.h} agents: no tab strip`);
           assertInlineGeo(tg, `terminal-${scheme} ${tvp.w}x${tvp.h} agents`, tvp.mobile);
-          if (!tvp.mobile) assert.ok(tg.tabsRect && tg.tabsRect.scrollW <= tg.tabsRect.clientW + 1, `terminal-${scheme} 1440x900 agents: tabs unclipped`);
         }
       }
       await evalJs(cdp, `document.documentElement.removeAttribute('data-theme'); document.documentElement.removeAttribute('data-scheme');`);
       await setVp(443, 862, true);
       await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'agents', q: 'builder', replace: true })`);
-      await waitFor(cdp, `!document.querySelector('.swarm-agents-tools')?.hidden && Boolean(document.querySelector('.swarm-agents-pills')?.hidden)`, 4_000, 'non-empty ?q= auto-expands filter input without showing duplicate pills');
+      await waitFor(cdp, `!document.querySelector('.swarm-agents-tools')?.hidden && !document.querySelector('.swarm-agents-pills')`, 4_000, 'non-empty ?q= auto-expands filter input without status pills');
       await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'agents', q: '', agent: 'builder', replace: true })`);
       await waitFor(cdp, `!document.querySelector('#pane-topbar [data-part="view-actions"]') && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`, 4_000, 'agent detail clears roster topbar actions and tabs');
 

@@ -28,9 +28,9 @@ export const MAX_DRAFT_BYTES = 64 * 1024;
 /** Matches `POST /api/blobs` server-side `DEFAULT_MAX_BLOB_BYTES` (`2 MiB`). */
 export const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024;
 /** Default root chat omnibox placeholder advertising live trigger sigils. */
-export const OMNI_PLACEHOLDER = 'Message \u00b7 / \u00b7 @ \u00b7 # \u00b7 :';
+export const OMNI_PLACEHOLDER = 'Message \u00b7 ? \u00b7 / \u00b7 @';
 /** Thread-reply omnibox placeholder advertising live trigger sigils. */
-export const THREAD_PLACEHOLDER = 'Reply \u00b7 / \u00b7 @ \u00b7 # \u00b7 :';
+export const THREAD_PLACEHOLDER = 'Reply \u00b7 ? \u00b7 / \u00b7 @';
 const OMNI_TARGET = Object.freeze({ kind: 'omni' });
 const EMPTY_DRAFT = Object.freeze({
     text: '',
@@ -1031,17 +1031,19 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             updatedMs: Date.now(),
         });
     };
+    const isTransientCommand = (val) => parseSlashCommand(val) !== null || (val.startsWith('?') && !val.includes('\n'));
     const currentProseText = () => {
         const val = box.value;
-        if (parseSlashCommand(val) !== null)
+        if (isTransientCommand(val))
             return preSlashText ?? '';
         return val;
     };
     const saveCurrentDraft = () => {
         const inp = box.inputElement;
         const text = currentProseText();
-        const selStart = parseSlashCommand(box.value) ? savedSel[0] : (inp?.selectionStart ?? text.length);
-        const selEnd = parseSlashCommand(box.value) ? savedSel[1] : (inp?.selectionEnd ?? selStart);
+        const transient = isTransientCommand(box.value);
+        const selStart = transient ? savedSel[0] : (inp?.selectionStart ?? text.length);
+        const selEnd = transient ? savedSel[1] : (inp?.selectionEnd ?? selStart);
         savedSel = [selStart, selEnd];
         if (text.length === 0 && attachments.length === 0) {
             opts.drafts.clear(activeKey);
@@ -1109,7 +1111,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
     ];
     const slashProvider = {
         id: 'workbench.omnibox.slash',
-        triggers: ['/', '>', ''],
+        triggers: ['?', '/'],
         query: ({ trigger, query }) => {
             const trimmed = query.trim();
             const hasSpace = /\s/.test(query);
@@ -1117,7 +1119,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             const head = (sp < 0 ? trimmed : trimmed.slice(0, sp)).toLowerCase();
             const arg = sp < 0 ? '' : trimmed.slice(sp + 1).trim();
             const items = [];
-            if ((trigger === '/' || trigger === '>') && hasSpace && head === 'theme') {
+            if (trigger === '/' && hasSpace && head === 'theme') {
                 const aq = arg.toLowerCase();
                 for (const ch of THEME_STEP_CHOICES) {
                     if (aq && !ch.value.includes(aq) && !ch.desc.toLowerCase().includes(aq))
@@ -1135,7 +1137,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
                 }
                 return items;
             }
-            if ((trigger === '/' || trigger === '>') && hasSpace && head === 'focus') {
+            if (trigger === '/' && hasSpace && head === 'focus') {
                 const aq = arg.toLowerCase();
                 for (const ch of FOCUS_STEP_CHOICES) {
                     if (aq && !ch.target.includes(aq) && !ch.desc.toLowerCase().includes(aq))
@@ -1153,7 +1155,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
                 }
                 return items;
             }
-            if ((trigger === '/' || trigger === '>') && hasSpace && head === 'motion') {
+            if (trigger === '/' && hasSpace && head === 'motion') {
                 const aq = arg.toLowerCase();
                 for (const ch of MOTION_STEP_CHOICES) {
                     if (aq && !ch.value.includes(aq) && !ch.desc.toLowerCase().includes(aq))
@@ -1171,7 +1173,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
                 }
                 return items;
             }
-            const exactSlashMode = trigger === '/' || trigger === '>';
+            const exactSlashMode = trigger === '/';
             for (const spec of opts.slashAliases) {
                 if (spec.requiresPlugin && opts.isPluginDisabled?.(spec.requiresPlugin))
                     continue;
@@ -1182,7 +1184,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
                     continue;
                 if (exactSlashMode && arg && parsed === null)
                     continue;
-                if (!arg && (spec.slash === 'theme' || spec.slash === 'focus' || spec.slash === 'motion')) {
+                if ((!exactSlashMode || !arg) && (spec.slash === 'theme' || spec.slash === 'focus' || spec.slash === 'motion')) {
                     items.push({
                         id: `slash:${spec.slash}`,
                         label: `/${spec.slash}`,
@@ -1365,8 +1367,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         if (syncingTarget)
             return;
         const val = box.value;
-        const slash = parseSlashCommand(val);
-        if (slash !== null) {
+        if (isTransientCommand(val)) {
             if (preSlashText === null)
                 preSlashText = opts.drafts.get(activeKey).text;
             wrap.dataset['commandMode'] = 'true';
@@ -1377,6 +1378,14 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         wrap.dataset['commandMode'] = 'false';
         setHint('');
         saveCurrentDraft();
+    }, { signal: opts.signal });
+    box.addEventListener('imp-select', (ev) => {
+        const trig = ev.detail?.trigger;
+        if (trig === '?' || trig === '/') {
+            preSlashText = null;
+            wrap.dataset['commandMode'] = 'false';
+            setHint('');
+        }
     }, { signal: opts.signal });
     const runDirectSlash = async (slash) => {
         if (!slash.name)
@@ -1415,7 +1424,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
     const inp = box.inputElement;
     if (inp) {
         inp.addEventListener('select', () => {
-            if (parseSlashCommand(box.value) === null) {
+            if (!isTransientCommand(box.value)) {
                 savedSel = [inp.selectionStart ?? 0, inp.selectionEnd ?? 0];
             }
         }, { signal: opts.signal });

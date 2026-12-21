@@ -3766,9 +3766,9 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         ));
       }
       const rOld = mkMsg('t3-old', 'agent:lead', 'Earlier unrelated reply.', base - 400_000, 20, 't3-root');
-      const rA = mkMsg('t3-ra', 'human:jdoe', 'Check reply A @lead', base - 60_000, 21, 't3-root');
-      // Same author within 5 min -> compact consecutive thread row.
-      const rB = mkMsg('t3-rb', 'human:jdoe', 'Quick follow-up B @lead', base - 30_000, 22, 't3-root');
+      const rA = mkMsg('t3-ra', 'agent:reviewer', 'Check reply A @lead', base - 60_000, 21, 't3-root');
+      // Same non-human author within 5 min -> compact consecutive thread row (human rows always keep author headers).
+      const rB = mkMsg('t3-rb', 'agent:reviewer', 'Quick follow-up B @lead', base - 30_000, 22, 't3-root');
       const rC = mkMsg('t3-rc', 'human:alice', 'Also inspect reply C @worker1', base - 10_000, 23, 't3-root');
       const allMsgs = [rootMsg, ...filler, rOld, rA, rB, rC];
 
@@ -4064,8 +4064,8 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         const nodes = [
           mkMsg('g-root', 'human:jdoe', 'Thread activity and sticky first-in channel slot.', now - 600_000, 1),
           mkMsg('g-old', 'agent:lead', 'On it — checking the projection now.', now - 500_000, 2, 'g-root'),
-          mkMsg('g-ra', 'human:jdoe', 'Please also verify full reply rows @lead', now - 120_000, 3, 'g-root'),
-          mkMsg('g-rb', 'human:jdoe', 'And compact follow-up replies with longer prose so wrapping stays tidy @lead', now - 60_000, 4, 'g-root'),
+          mkMsg('g-ra', 'agent:reviewer', 'Please also verify full reply rows @lead', now - 120_000, 3, 'g-root'),
+          mkMsg('g-rb', 'agent:reviewer', 'And compact follow-up replies with longer prose so wrapping stays tidy @lead', now - 60_000, 4, 'g-root'),
           mkMsg('g-rc', 'human:alice', 'Long worker handle truncation check.', now - 30_000, 5, 'g-root'),
           mkA('lead', 'lead', { active_turn: true, active_phase: 'working', active_thread: 'g-root', active_node: 'g-ra', active_turn_started_ms: now - 1_000, active_since_ms: now - 1_000 }),
           mkA(longHandle, 'worker', { active_turn: true, active_phase: 'working', active_thread: 'g-root', active_node: 'g-rc', active_turn_started_ms: now - 500, active_since_ms: now - 500 }),
@@ -4198,8 +4198,8 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       const png1x1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
       const nodes = [
         { id: 'rx-m1', version: 1, updated_at: now - 60_000, owner: 'agent:lead', deleted: false, tags: ['message'], body: { seq: 1, author: 'agent:lead', body: 'Ready to ship the new message reactions flow today! See [docs](https://example.com/docs) for notes.', created_at: now - 60_000 } },
-        { id: 'rx-m2', version: 1, updated_at: now - 25_000, owner: 'human:alice', deleted: false, tags: ['message'], body: { seq: 2, author: 'human:alice', body: 'Second message for multi-reaction wrapping and viewport edge checks.', created_at: now - 25_000 } },
-        { id: 'rx-m1c', version: 1, updated_at: now - 15_000, owner: 'human:alice', deleted: false, tags: ['message'], body: { seq: 3, author: 'human:alice', body: 'Follow-up compact message in the same author window.', created_at: now - 15_000 } },
+        { id: 'rx-m2', version: 1, updated_at: now - 25_000, owner: 'agent:worker2', deleted: false, tags: ['message'], body: { seq: 2, author: 'agent:worker2', body: 'Second message for multi-reaction wrapping and viewport edge checks.', created_at: now - 25_000 } },
+        { id: 'rx-m1c', version: 1, updated_at: now - 15_000, owner: 'agent:worker2', deleted: false, tags: ['message'], body: { seq: 3, author: 'agent:worker2', body: 'Follow-up compact message in the same author window.', created_at: now - 15_000 } },
         { id: 'rx-r1', version: 1, updated_at: now - 10_000, owner: 'agent:worker1', deleted: false, tags: ['message'], body: { seq: 4, author: 'agent:worker1', body: 'Thread reply verifying live sync.', created_at: now - 10_000 } },
       ];
       const edges = [
@@ -5546,8 +5546,9 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         workerText: string;
         proverText: string;
         traceAttr: string;
-        allPill: string;
-        attnPill: string;
+        pillCount: number;
+        drvTotal: number;
+        drvAttention: number;
         hasMentionBtn: boolean;
         workerMenuIds: string[];
         proverMenuIds: string[];
@@ -5580,8 +5581,11 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
           return [aria, row?.textContent || '', 'work=' + workText, workTitle].join(' | ').replace(/\\s+/g, ' ').trim();
         };
         const traceAttr = host.querySelector('[data-trace-id]')?.getAttribute('data-trace-id') || '';
-        const allPill = (host.querySelector('[data-status-filter="all"] .swarm-agents-pill-count')?.textContent || '').trim();
-        const attnPill = (host.querySelector('[data-status-filter="attention"] .swarm-agents-pill-count')?.textContent || '').trim();
+        const pillCount = host.querySelectorAll('.swarm-agents-pills, [data-status-filter]').length;
+        const { enumerateDrivables } = await import('@imp/core/drivable.js');
+        const drvState = enumerateDrivables({ key: 'swarm.agents' }).find((d) => d.kind === 'swarm.agents')?.state;
+        const drvTotal = typeof drvState?.total === 'number' ? drvState.total : -1;
+        const drvAttention = typeof drvState?.attention === 'number' ? drvState.attention : -1;
         const hasMentionBtn = !!host.querySelector('[data-action="mention-agent"][data-agent-id="worker"]');
         const menu = host.querySelector('imp-menu[data-part="agent-row-menu"]');
         host.querySelector('[data-action="agent-menu"][data-pool-role="worker"]').click();
@@ -5606,7 +5610,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
           workerText: rowText('worker'),
           proverText: rowText('prover'),
           traceAttr,
-          allPill, attnPill, hasMentionBtn,
+          pillCount, drvTotal, drvAttention, hasMentionBtn,
           workerMenuIds, proverMenuIds,
           proverDisabled: !!pSel.disabled,
           proverPlaceholder: pSel.placeholder,
@@ -5624,8 +5628,9 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       assert.match(desktop.proverText, /Idle · 0\/2/);
       assert.match(desktop.proverText, /work=Idle\b/);
       assert.equal(desktop.traceAttr, 'tr-w-task-42-r1-9999');
-      assert.match(desktop.allPill, /\b1\b/, `All pill must not count synthetic pool rows: ${desktop.allPill}`);
-      assert.match(desktop.attnPill, /\b0\b/, `Attention pill must stay 0: ${desktop.attnPill}`);
+      assert.equal(desktop.pillCount, 0, 'top status filter pills must be removed');
+      assert.equal(desktop.drvTotal, 1, 'total agent count must not count synthetic pool rows');
+      assert.equal(desktop.drvAttention, 0, 'attention count must stay 0');
       assert.equal(desktop.hasMentionBtn, false);
       assert.deepEqual(desktop.workerMenuIds, ['inspect', 'model', 'quota']);
       assert.deepEqual(desktop.proverMenuIds, ['inspect']);

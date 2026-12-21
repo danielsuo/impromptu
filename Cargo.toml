@@ -33,6 +33,7 @@ impromptu_knowledge = { path = "plugins/knowledge" }
 impromptu_mcp = { path = "plugins/mcp" }
 impromptu_models = { path = "plugins/models" }
 impromptu_net = { path = "plugins/net" }
+impromptu_pulse = { path = "plugins/pulse" }
 impromptu_services = { path = "plugins/services" }
 impromptu_skills = { path = "plugins/skills" }
 impromptu_speech2text = { path = "plugins/speech2text" }

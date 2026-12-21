@@ -7,11 +7,11 @@ import { toast } from '@imp/components/toast.js';
 import { IMP_MODELS_QUOTA_DRAWER_TAG, ImpModelsQuotaDrawer, defineModelsQuotaDrawer, } from './quota_drawer.js';
 import { evaluateQuotaRisk, hasSharedSlotDefault, isLegacyQuotaTab, isRecord, isSafeRecordKey, normalizeScopeFilter, normalizeWindowId, } from './quota_model.js';
 import { createModelsOmniboxProvider } from './quota_query.js';
-import { IMP_MODELS_QUOTA_PILL_TAG, ImpModelsQuotaPill, buildQuotaViewUrl, defineModelsQuotaPill, } from './quota_pill.js';
+import { IMP_MODELS_QUOTA_PILL_TAG, ImpModelsQuotaPill, buildQuotaViewUrl, defineModelsQuotaPill, formatDialPctNumber, } from './quota_pill.js';
 import { IMP_MODELS_QUOTA_VIEW_TAG, ImpModelsQuotaView, defineModelsQuotaView, formatQuotaRoute, parseQuotaParams, parseQuotaRoute, } from './quota.js';
 export * from './quota_model.js';
 export * from './quota_query.js';
-export { IMP_MODELS_QUOTA_DRAWER_TAG, IMP_MODELS_QUOTA_PILL_TAG, IMP_MODELS_QUOTA_VIEW_TAG, ImpModelsQuotaDrawer, ImpModelsQuotaPill, ImpModelsQuotaView, buildQuotaViewUrl, defineModelsQuotaDrawer, defineModelsQuotaPill, defineModelsQuotaView, formatQuotaRoute, parseQuotaParams, parseQuotaRoute, };
+export { IMP_MODELS_QUOTA_DRAWER_TAG, IMP_MODELS_QUOTA_PILL_TAG, IMP_MODELS_QUOTA_VIEW_TAG, ImpModelsQuotaDrawer, ImpModelsQuotaPill, ImpModelsQuotaView, buildQuotaViewUrl, defineModelsQuotaDrawer, defineModelsQuotaPill, defineModelsQuotaView, formatDialPctNumber, formatQuotaRoute, parseQuotaParams, parseQuotaRoute, };
 export const MODELS_QUOTA_PILL_ID = 'models.quota_pill';
 export const MODELS_QUOTA_VIEW_ID = 'models.quota';
 export const MODELS_QUOTA_TICK_MS = 30_000;
@@ -617,11 +617,18 @@ export function registerModelsWidgets(registry, opts) {
         order: 10,
         factory(root, ctx) {
             defineModelsQuotaPill();
+            const initWin = parseQuotaParams(ctx.params.value).window;
             const feed = createStateFeed(ctx.state, ctx.signal, {
                 now,
                 tickMs,
+                ...(initWin ? { initialWindow: initWin } : {}),
                 ...(opts?.getRouting ? { getRouting: opts.getRouting } : {}),
                 ...(opts?.routingVersion ? { routingVersion: opts.routingVersion } : {}),
+            });
+            const unsubParams = ctx.params.subscribe((params) => {
+                const nextWin = parseQuotaParams(params).window ?? '24h';
+                if (nextWin !== feed.window.value)
+                    feed.window.value = nextWin;
             });
             const refreshing = signal(false);
             const taint = watchRootTaint(root, Boolean(opts?.readOnly), ctx.signal);
@@ -632,6 +639,7 @@ export function registerModelsWidgets(registry, opts) {
                 pill.refreshing = refreshing.value;
             });
             ctx.signal.addEventListener('abort', () => {
+                unsubParams();
                 stop();
                 pill.closePopover();
                 root.replaceChildren();

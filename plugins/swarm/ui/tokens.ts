@@ -132,7 +132,7 @@ export function normalizePrincipal(
     return { id: !handle || isGenericHumanHandle(handle) ? viewer : handle, kind: 'human' };
   }
   const lower = s.toLowerCase();
-  if (lower === 'human' || lower === 'owner' || lower === 'user' || lower === 'you') {
+  if (isGenericHumanHandle(lower)) {
     return { id: viewer, kind: 'human' };
   }
   if (s.includes('@') && !/\s/.test(s)) {

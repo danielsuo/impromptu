@@ -108,3 +108,7 @@ while keeping `core/`, `host/`, `plugins/`, `imp/`, `ui/`, `eval/`, `skills/`,
 :                                                : `gates` vs. `scorers`,              :
 :                                                : multi-candidate SxS matrix, and     :
 :                                                : trajectory-mined bundle curation.   :
+| [`todo/COMMANDS.md`](todo/COMMANDS.md)         | Slash (`/`) commands across the     |
+:                                                : omnibox and CLI sessions, starting  :
+:                                                : with the `/btw` side-question /     :
+:                                                : aside command.                      :

@@ -201,7 +201,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(wb.targetKey(t42), 'thread:msg-42');
     assert.equal(wb.formatThreadShortId('post-000042'), '42');
     assert.equal(wb.formatThreadShortId('msg-99'), '99');
-    assert.equal(wb.THREAD_PLACEHOLDER, 'Reply \u00b7 / \u00b7 @ \u00b7 # \u00b7 :');
+    assert.equal(wb.THREAD_PLACEHOLDER, 'Reply \u00b7 ? \u00b7 / \u00b7 @');
     assert.ok(wb.THREAD_PLACEHOLDER.length <= 32 && !wb.THREAD_PLACEHOLDER.includes('\n'), 'thread placeholder must stay succinct single-line');
 
     // Backing persistence simulating localStorage across F5 reload.
@@ -1007,14 +1007,17 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     }
   });
 
-  it('9. enforces omnibox opt-in gating, layout label/route hygiene, iconful slash aliases & concise single-line placeholders (task-6240 R1, task-6264)', () => {
-    assert.equal(wb.OMNI_PLACEHOLDER, 'Message \u00b7 / \u00b7 @ \u00b7 # \u00b7 :');
+  it('9. enforces omnibox opt-in gating, layout label/route hygiene, iconful slash aliases & concise single-line placeholders (task-6240 R1, task-6264, task-40)', () => {
+    assert.equal(wb.OMNI_PLACEHOLDER, 'Message \u00b7 ? \u00b7 / \u00b7 @');
     assert.ok(wb.OMNI_PLACEHOLDER.length <= 32 && !wb.OMNI_PLACEHOLDER.includes('\n'), 'omni placeholder must stay succinct single-line');
-    assert.equal(wb.OMNI_PLACEHOLDER.includes('>'), false, 'omni placeholder must not advertise > prompt');
-    assert.equal(wb.THREAD_PLACEHOLDER, 'Reply \u00b7 / \u00b7 @ \u00b7 # \u00b7 :');
-    for (const sym of ['/', '@', '#', ':']) {
+    assert.equal(wb.THREAD_PLACEHOLDER, 'Reply \u00b7 ? \u00b7 / \u00b7 @');
+    for (const sym of ['?', '/', '@']) {
       assert.ok(wb.OMNI_PLACEHOLDER.includes(sym), `omni placeholder must reveal ${sym}`);
       assert.ok(wb.THREAD_PLACEHOLDER.includes(sym), `thread placeholder must reveal ${sym}`);
+    }
+    for (const removed of ['>', '#', ':']) {
+      assert.equal(wb.OMNI_PLACEHOLDER.includes(removed), false, `omni placeholder must not advertise ${removed}`);
+      assert.equal(wb.THREAD_PLACEHOLDER.includes(removed), false, `thread placeholder must not advertise ${removed}`);
     }
 
     const shellSrc = readFileSync(resolve(WB_UI, 'shell.ts'), 'utf8');
@@ -1035,11 +1038,13 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.ok(shellSrc.includes('omnibox: false'), 'shell.ts must clamp expose.omnibox=false for non-opted-in plugin commands');
     assert.ok(shellSrc.includes("badge: 'Layout'"), 'layout items must use clean Layout badge');
     assert.equal(/label:\s*`Layout:\s*\$\{title\}`/.test(shellSrc), false, 'layout labels must not duplicate "Layout: " prefix');
-    assert.ok(shellSrc.includes("triggerLabels: { ':': ': Layouts' }"), 'layout provider must label the : jump filter');
+    assert.ok(shellSrc.includes("id: 'workbench.omnibox.layouts',\n    triggers: ['?'],"), 'layout provider must fold into ? general search only');
+    assert.equal(shellSrc.includes("triggerLabels: { ':':"), false, 'layout provider must not register legacy : jump label');
+    assert.ok(shellSrc.includes("omnibox.element.openBrowse('?')"), 'workbench.omnibox.focus must open ? browse on empty draft');
     assert.ok(shellSrc.includes("'workbench.motion.set'"), 'shell.ts must register workbench.motion.set');
 
-    // Slash provider exposes aliases in empty All browse, filters disabled plugins, and avoids multi-alias args leakage.
-    assert.ok(omniSrc.includes("triggers: ['/', '>', '']"), 'slashProvider must include empty All trigger');
+    // Slash provider exposes aliases in ? search and / commands, filters disabled plugins, and avoids multi-alias args leakage.
+    assert.ok(omniSrc.includes("triggers: ['?', '/']"), 'slashProvider must register strictly ? and / triggers');
     assert.ok(omniSrc.includes('if (exactSlashMode && hasSpace && spec.slash !== head) continue;'), 'slash args must only match their head command');
     assert.ok(omniSrc.includes('box.openAndFocus();'), 'openCommandStep must reopen/focus modal palette');
   });

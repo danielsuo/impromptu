@@ -682,7 +682,7 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
           assert.equal(m.coarse, vp.mobile, `${tag}: pointer media`);
           assert.ok(m.barH <= 52, `${tag}: resting omnibox height must be <= 52px, got ${m.barH}`);
           assert.equal(m.hasFmtChrome, false, `${tag}: zero formatting button/palette`);
-          assert.equal(m.placeholder, 'Message \u00b7 / \u00b7 @ \u00b7 # \u00b7 :', `${tag}: succinct trigger placeholder with zero >`);
+          assert.equal(m.placeholder, 'Message \u00b7 ? \u00b7 / \u00b7 @', `${tag}: succinct trigger placeholder with zero >`);
           assert.equal(m.placeholder.includes('>'), false, `${tag}: zero > in placeholder`);
           assert.ok(m.docOverflow <= 1, `${tag}: zero horizontal overflow, got ${m.docOverflow}`);
           assert.ok(m.inpW >= (vp.w === 360 ? 200 : vp.w === 390 ? 230 : 270), `${tag}: input width, got ${m.inpW}`);
@@ -871,7 +871,7 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
       await h.evalJs(`document.querySelector('imp-omnibox [data-part="mic"]').click()`);
     }
 
-    // Thread reply mode (?thread=<id>) resting height <= 52px, [Mic] [Send disabled], & 'Reply · / · @ · # · :' placeholder.
+    // Thread reply mode (?thread=<id>) resting height <= 52px, [Mic] [Send disabled], & 'Reply · ? · / · @' placeholder.
     await h.cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 443,
       height: 862,
@@ -894,7 +894,7 @@ describe('Speech-to-Text Omnibox Dictation (CDP, task-6244)', () => {
     })()`);
     const threadM = await measureOmnibox();
     assert.ok(threadM.barH <= 52, `thread resting omnibox must be <= 52px, got ${threadM.barH}`);
-    assert.equal(threadM.placeholder, 'Reply \u00b7 / \u00b7 @ \u00b7 # \u00b7 :');
+    assert.equal(threadM.placeholder, 'Reply \u00b7 ? \u00b7 / \u00b7 @');
     assert.notEqual(threadM.mic.display, 'none');
     assert.notEqual(threadM.send.display, 'none');
     assert.equal(threadM.send.disabled, true);

@@ -1355,6 +1355,72 @@ export function compareBucketsByRisk(a, b) {
         return a.isStale ? -1 : 1;
     return a.displayName.localeCompare(b.displayName) || a.bucketKey.localeCompare(b.bucketKey);
 }
+const isZeroBlockedEval = (e) => e.mineRate !== null && e.shareFraction === 0 && (e.minFloor ?? 0) <= 0;
+/** Aligns shared-slot dial/cap projections to the active non-5m window's peak displayed metric. */
+export function alignBucketsToSlotWindow(buckets, windowId, nowMs, evalSlot) {
+    if (windowId === '5m')
+        return buckets;
+    const peaks = new Map();
+    const sources = new Set();
+    const rank = (e) => (e.state === 'available' ? 2 : 0) + (isZeroBlockedEval(e) ? 1 : 0);
+    let any = false;
+    for (const b of buckets) {
+        if (b.hidden || !b.providerEnabled || b.regime === 'unmetered' || b.regime === 'unknown')
+            continue;
+        if (b.poolKind !== 'slot' && b.regime !== 'shared_guardrail' && !b.guardrail && !b.slotDetail)
+            continue;
+        let best = null;
+        for (const e of evalSlot(b, windowId)) {
+            if (e.state === 'unavailable' || e.pctOfLevel === null || !Number.isFinite(e.pctOfLevel))
+                continue;
+            if (!best || rank(e) > rank(best) || (rank(e) === rank(best) && e.pctOfLevel > best.pctOfLevel))
+                best = e;
+        }
+        peaks.set(b.bucketKey, best);
+        if (best) {
+            any = true;
+            if (b.dial)
+                sources.add(b.dial.source.toLowerCase());
+        }
+    }
+    if (!any)
+        return buckets;
+    const targetRoute = windowId === '24h' ? null : `?view=quota&tab=slots&window=${windowId}`;
+    return buckets.map((b) => {
+        const peak = peaks.get(b.bucketKey);
+        if (peak === undefined)
+            return b;
+        const d = b.dial;
+        const setDial = d !== null && d.window !== windowId && (peak !== null || sources.has(d.source.toLowerCase()));
+        const setCap = b.regime === 'shared_guardrail' && b.capWindowLabel !== windowId;
+        if (!setDial && !setCap)
+            return b;
+        const blk = peak !== null && peak.state === 'available' && isZeroBlockedEval(peak);
+        const sig = projectQuotaDialSignal({
+            source: setDial ? d.source : '',
+            value: peak?.mineRate ?? null,
+            cap: blk ? 0 : (peak?.effectiveCeiling ?? null),
+            ratio: peak && !blk ? peak.pctOfLevel / 100 : null,
+            unit: peak?.unit ?? null,
+            label: peak?.label ?? null,
+            window: windowId,
+            targetPool: setDial ? d.targetPool : null,
+            targetRoute,
+            warnPct: setDial ? d.warnPct : null,
+            dangerPct: setDial ? d.dangerPct : null,
+        }, { ...b, window: windowId, nowMs });
+        const dial = setDial ? sig : d;
+        if (!setCap)
+            return { ...b, dial };
+        return {
+            ...b, dial,
+            capProximityPct: sig.proximityPct, capProximityFraction: sig.clampedFraction,
+            capUsagePairText: sig.usagePairText, capSummaryText: sig.proximityPct !== null ? sig.summaryText : null,
+            capMetricLabel: sig.label, capWindowLabel: sig.window,
+            ...(blk ? { health: 'blocked', severity: 'danger', tone: 'danger' } : {}),
+        };
+    });
+}
 export function resolveConfiguredPillOverride(buckets, allNonHidden, isActive, models, defaultModel, quotaDial, nowMs) {
     const totalBuckets = allNonHidden.length;
     const explicit = quotaDial?.trim() || null;

@@ -4751,7 +4751,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       capabilities: [],
       run: () => {
         if (!omnibox.getDraftValue().trim()) {
-          omnibox.element.openBrowse('');
+          omnibox.element.openBrowse('?');
         } else {
           omnibox.focus(true);
         }
@@ -5812,8 +5812,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   }
   const layoutOmniboxProvider: OmniboxProvider = {
     id: 'workbench.omnibox.layouts',
-    triggers: ['/', '>', ':', ''],
-    triggerLabels: { ':': ': Layouts' },
+    triggers: ['?'],
     query: () => layoutIndexItems.value,
   };
   extraProviders.value = Object.freeze([layoutOmniboxProvider, ...extraProviders.peek()]);

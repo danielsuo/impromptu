@@ -46,6 +46,7 @@ import {
   type QuotaRefreshDetail,
   buildQuotaViewUrl,
   defineModelsQuotaPill,
+  formatDialPctNumber,
 } from './quota_pill';
 import {
   IMP_MODELS_QUOTA_VIEW_TAG,
@@ -71,6 +72,7 @@ export {
   defineModelsQuotaDrawer,
   defineModelsQuotaPill,
   defineModelsQuotaView,
+  formatDialPctNumber,
   formatQuotaRoute,
   parseQuotaParams,
   parseQuotaRoute,
@@ -855,11 +857,17 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
     order: 10,
     factory(root, ctx) {
       defineModelsQuotaPill();
+      const initWin = parseQuotaParams(ctx.params.value).window;
       const feed = createStateFeed(ctx.state, ctx.signal, {
         now,
         tickMs,
+        ...(initWin ? { initialWindow: initWin } : {}),
         ...(opts?.getRouting ? { getRouting: opts.getRouting } : {}),
         ...(opts?.routingVersion ? { routingVersion: opts.routingVersion } : {}),
+      });
+      const unsubParams = ctx.params.subscribe((params) => {
+        const nextWin = parseQuotaParams(params).window ?? '24h';
+        if (nextWin !== feed.window.value) feed.window.value = nextWin;
       });
       const refreshing = signal(false);
       const taint = watchRootTaint(root, Boolean(opts?.readOnly), ctx.signal);
@@ -874,6 +882,7 @@ export function registerModelsWidgets(registry: WidgetRegistry, opts?: RegisterM
       ctx.signal.addEventListener(
         'abort',
         () => {
+          unsubParams();
           stop();
           pill.closePopover();
           root.replaceChildren();

@@ -1786,7 +1786,7 @@ describe(
         'desktop agent detail reflects task review approval live',
       );
 
-      // Check live goal-50 (shipped) & task-101 (in_review) in desktop omnibox popup (via `#` single-token trigger and `>`).
+      // Check live goal-50 (shipped) & task-101 (in_review) in desktop omnibox popup (via leading `?` search trigger).
       const queryOmnibox = async (q: string): Promise<{open: boolean; text: string; providerIds: string[]}> => {
         await desktop.eval(`(async () => {
           const el = window.__t9.wb.omnibox.element;
@@ -1806,11 +1806,11 @@ describe(
             : '';
           const prov = el.providers.find((p) => p.id === 'swarm.omnibox.store');
           const ac = new AbortController();
-          const items = prov ? await prov.query({ trigger: '#', query: '', target: null, signal: ac.signal }) : [];
+          const items = prov ? await prov.query({ trigger: '?', query: '', target: null, signal: ac.signal }) : [];
           return { open, text, providerIds: items.map((i) => i.id + ':' + (i.badge ?? '')) };
         })()`);
       };
-      const goalPopup = await queryOmnibox('#goal-50');
+      const goalPopup = await queryOmnibox('?goal-50');
       assert.ok(
         goalPopup.open && goalPopup.text.includes('Live Goal Alpha') && goalPopup.text.includes('shipped'),
         `expected shipped goal-50 in omnibox popup, got: ${JSON.stringify(goalPopup)}`,
@@ -1832,7 +1832,7 @@ describe(
         `!document.querySelector('.swarm-agent-detail')?.textContent.includes('Sync task alpha v2')`,
         'desktop agent detail removes deleted task-101 live',
       );
-      const goalAfterDel = await queryOmnibox('#goal-50');
+      const goalAfterDel = await queryOmnibox('?goal-50');
       assert.equal(goalAfterDel.text.includes('Live Goal Alpha'), false, `deleted goal-50 must vanish from omnibox popup, got: ${JSON.stringify(goalAfterDel)}`);
       assert.equal(goalAfterDel.providerIds.some((x) => x.startsWith('swarm.store:goal-50:')), false, 'deleted goal-50 removed from provider');
       assert.equal(goalAfterDel.providerIds.some((x) => x.startsWith('swarm.store:task-101:')), false, 'deleted task-101 removed from provider');
@@ -1878,7 +1878,7 @@ describe(
       );
       const hasMissedGoal = await desktop.eval<boolean>(`(async () => {
         const prov = window.__t9.wb.omnibox.element.providers.find((p) => p.id === 'swarm.omnibox.store');
-        const items = prov ? await prov.query({ trigger: '#', query: '', target: null, signal: new AbortController().signal }) : [];
+        const items = prov ? await prov.query({ trigger: '?', query: '', target: null, signal: new AbortController().signal }) : [];
         return items.some((i) => i.id === 'swarm.store:goal-51' && i.label === 'Missed Goal Beta' && i.badge === 'active');
       })()`);
       assert.equal(hasMissedGoal, true, 'desktop reconciles missed goal-51 on visibilitychange resume');

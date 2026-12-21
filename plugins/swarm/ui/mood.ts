@@ -980,7 +980,7 @@ export function compareRosterRows(a: ClassifiedAgent, b: ClassifiedAgent): numbe
 /**
  * Projects one synthetic `@<role>` pool row for a configured non-standing `[swarm.pools.<role>]`
  * entry. Kept separate from `projectAgents` and `classifyAgentsMood` so pool rows never inflate
- * the rail active-agent badge, status-pill counts, or `@` omnibox autocomplete.
+ * the rail active-agent badge, agent status counts, or `@` omnibox autocomplete.
  */
 export function projectRolePoolRow(
   pool: RolePoolSnapshot | null | undefined,
@@ -1101,11 +1101,21 @@ export function projectRolePoolRows(
   return out;
 }
 
-/** Filters & priority-sorts classified agents by status pill and tokenized query (`status:`, `role:`, `model:`, `tag:`, `host:`, `@id`, free text). */
+/** Surfaces a non-`all` status filter as a visible `status:<bucket>` token inside the search query without duplicating it. */
+export function resolveAgentFilterQuery(status: AgentStatusFilter, rawQuery: string): string {
+  if (status === 'all') return rawQuery;
+  const token = `status:${status}`;
+  if (rawQuery.trim().toLowerCase().split(/\s+/).includes(token)) return rawQuery;
+  const trimmed = rawQuery.trim();
+  return trimmed ? `${token} ${trimmed}` : token;
+}
+
+/** Filters & priority-sorts classified agents by status bucket and tokenized query (`status:`, `role:`, `model:`, `tag:`, `host:`, `@id`, free text). */
 export function filterAgents(
   agents: readonly ClassifiedAgent[],
   statusFilter: AgentStatusFilter = 'all',
   rawQuery = '',
+  extraText?: (agent: ClassifiedAgent) => string,
 ): readonly ClassifiedAgent[] {
   const tokens = rawQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const out = agents.filter((a) => {
@@ -1133,12 +1143,19 @@ export function filterAgents(
           || a.role.toLowerCase().includes(tok)
           || a.model.toLowerCase().includes(tok)
           || a.host.toLowerCase().includes(tok)
+          || a.state.includes(tok)
           || a.stateLabel.toLowerCase().includes(tok)
+          || (tok !== 'all' && matchesStatusBucket(a, tok))
+          || (a.attention && tok.length >= 3 && 'attention'.startsWith(tok))
           || a.attentionReason.toLowerCase().includes(tok)
+          || a.activeForm.toLowerCase().includes(tok)
+          || a.workingOn.toLowerCase().includes(tok)
           || a.activitySummary.toLowerCase().includes(tok)
+          || (formatAgentRowTag(a)?.label.toLowerCase().includes(tok) ?? false)
           || (a.poolCommand?.toLowerCase().includes(tok) ?? false)
           || (a.poolTraceId?.toLowerCase().includes(tok) ?? false)
           || (a.forkOf?.toLowerCase().includes(tok) ?? false)
+          || (extraText ? extraText(a).toLowerCase().includes(tok) : false)
           || a.tags.some((t) => t.toLowerCase().includes(tok));
         if (!hit) return false;
       }

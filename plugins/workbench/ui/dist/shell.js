@@ -4269,7 +4269,7 @@ export function mountWorkbench(root, options = {}) {
             capabilities: [],
             run: () => {
                 if (!omnibox.getDraftValue().trim()) {
-                    omnibox.element.openBrowse('');
+                    omnibox.element.openBrowse('?');
                 }
                 else {
                     omnibox.focus(true);
@@ -5344,8 +5344,7 @@ export function mountWorkbench(root, options = {}) {
     }
     const layoutOmniboxProvider = {
         id: 'workbench.omnibox.layouts',
-        triggers: ['/', '>', ':', ''],
-        triggerLabels: { ':': ': Layouts' },
+        triggers: ['?'],
         query: () => layoutIndexItems.value,
     };
     extraProviders.value = Object.freeze([layoutOmniboxProvider, ...extraProviders.peek()]);

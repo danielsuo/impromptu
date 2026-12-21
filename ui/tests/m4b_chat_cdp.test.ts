@@ -349,10 +349,11 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       // Async provider: assert AbortSignal cancel on superseded query AND cursor-stable no-jump.
       const signals = [];
       let resolveSlow = null;
+      omni.value = '';
       omni.providers = [
         {
           id: 'async-search',
-          triggers: ['/', '>'],
+          triggers: ['?', '/'],
           query: ({ query, signal }) => {
             signals.push({ query, signal });
             return new Promise((r) => { resolveSlow = r; });
@@ -360,10 +361,8 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
         },
         {
           id: 'mentions',
-          triggers: ['@', '#'],
-          query: ({ trigger }) => trigger === '@'
-            ? [{ id: 'm-mira', label: 'mira', description: 'Collaborator' }]
-            : [{ id: 'h-spec', label: 'spec', description: 'Doc' }],
+          triggers: ['@'],
+          query: () => [{ id: 'm-mira', label: 'mira', description: 'Collaborator' }],
         },
       ];
 
@@ -502,7 +501,7 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       };
     })()`);
 
-    assert.equal(res['rootPlaceholder'], 'Message · / · @ · # · :');
+    assert.equal(res['rootPlaceholder'], 'Message · ? · / · @');
     assert.equal(res['blurredAfterSend'], true, 'successful Enter submit must blur omnibox input');
     assert.equal((res['rootPlaceholder'] as string).includes('>'), false, 'zero > terminal prompt in placeholder');
     assert.equal(res['rootPillHidden'], true);
@@ -787,7 +786,7 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     }
   });
 
-  it('Edge 2b: <imp-omnibox> placeholder fits unclipped across 320-1440px widths with all 4 sigils, and hides on first char / block markdown', async () => {
+  it('Edge 2b: <imp-omnibox> placeholder fits unclipped across 320-1440px widths with all 3 sigils, and hides on first char / block markdown', async () => {
     const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
       const stage = document.getElementById('stage');
       stage.replaceChildren();
@@ -854,8 +853,8 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       assert.equal(m['textOverflow'], 'ellipsis', `${w}px: placeholder ::before must ellipsis-truncate`);
       assert.equal(m['inputWhiteSpace'], 'pre-wrap', `${w}px: typed editor content must keep pre-wrap`);
       assert.equal(m['emptyAttr'], true, `${w}px: empty resting input must carry data-empty`);
-      for (const sym of ['/', '@', '#', ':']) assert.ok(ph.includes(sym), `${w}px: placeholder missing ${sym}`);
-      assert.equal(ph.includes('>'), false, `${w}px: zero > prompt in placeholder`);
+      for (const sym of ['?', '/', '@']) assert.ok(ph.includes(sym), `${w}px: placeholder missing ${sym}`);
+      for (const removed of ['>', '#', ':']) assert.equal(ph.includes(removed), false, `${w}px: zero ${removed} in placeholder`);
       assert.ok((m['textW'] as number) <= (m['inpW'] as number), `${w}px must fit full placeholder (textW=${m['textW']} > inpW=${m['inpW']})`);
     }
     assert.equal(res['emptyBefore'], true);
@@ -1810,7 +1809,7 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       window.__mods.omnibox.clearOmniboxPersistence();
       const omni = document.createElement('imp-omnibox');
       omni.providers = [
-        { id: 'cmds', triggers: ['/', '>'], query: () => [{ id: 'cmd:demo', label: 'Demo Command', category: 'Commands' }] },
+        { id: 'cmds', triggers: ['?', '/'], query: () => [{ id: 'cmd:demo', label: 'Demo Command', category: 'Commands' }] },
         { id: 'mentions', triggers: ['@'], query: () => [{ id: 'm:mira', label: 'mira', description: 'Agent' }] },
       ];
       stage.appendChild(omni);
@@ -1976,7 +1975,10 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
 
     await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
     await typeChars('>de');
-    assert.equal(await cdp.eval<boolean>(`window.__t6264.omni.popupOpen`), true, '>de must open > command palette');
+    assert.equal(await cdp.eval<boolean>(`window.__t6264.omni.popupOpen`), false, '>de must stay quiet plain text');
+    await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
+    await typeChars('?de');
+    assert.equal(await cdp.eval<boolean>(`window.__t6264.omni.popupOpen`), true, '?de must open ? search palette');
     await cdp.eval(`(() => { window.__t6264.omni.value = ''; window.__t6264.inp.focus(); })()`);
     await typeChars('> quoted');
     const bqCheck = await cdp.eval<{ text: string | null; val: string; pop: boolean }>(`({ text: window.__t6264.inp.querySelector('blockquote')?.textContent ?? null, val: window.__t6264.inp.value, pop: window.__t6264.omni.popupOpen })`);
@@ -2444,5 +2446,150 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     assert.equal((r['afterViewportGrow'] as { beforeGrowUnread: number }).beforeGrowUnread, 1);
     assert.deepEqual(r['plainUp'], { unread: 1, hidden: false });
     assert.deepEqual(r['plainAfterSyncBot'], { unread: 0, hidden: true, atBottom: true });
+  });
+
+  it('task-39: <imp-omnibox> & <imp-composer> keep <number>. markers unclipped, preserve start indices, and recover literal prefix on Backspace', async (t) => {
+    if (!cdp) return t.skip('Chrome unavailable');
+    const typeChars = async (txt: string): Promise<void> => {
+      for (const ch of txt) await cdp.send('Input.insertText', { text: ch });
+    };
+    const pressKey = async (key: string, code: string, modifiers = 0): Promise<void> => {
+      const windowsVirtualKeyCode = key === 'Backspace' ? 8 : key === 'Enter' ? 13 : 0;
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, modifiers, windowsVirtualKeyCode });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, modifiers, windowsVirtualKeyCode });
+    };
+    const reset = () => cdp.eval(`(() => { const { omni, inp } = window.__t39; omni.value = ''; inp.focus(); })()`);
+    const read = () => cdp.eval<{ val: string; sel: number; olStart: string | null; blocks: string[]; listPos: string | null; pad: string | null }>(`(() => {
+      const { inp } = window.__t39;
+      const list = inp.querySelector('ol, ul');
+      const cs = list ? getComputedStyle(list) : null;
+      return {
+        val: inp.value,
+        sel: inp.selectionStart,
+        olStart: inp.querySelector('ol')?.getAttribute('start') ?? null,
+        blocks: [...inp.children].map((e) => e.tagName),
+        listPos: cs?.listStylePosition ?? null,
+        pad: cs?.paddingInlineStart ?? null,
+      };
+    })()`);
+
+    await cdp.eval(`(() => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      window.__mods.omnibox.clearOmniboxPersistence();
+      const omni = document.createElement('imp-omnibox');
+      omni.providers = [{ id: 'mentions', triggers: ['@'], query: () => [{ id: 'm:mira', label: 'mira' }] }];
+      const comp = document.createElement('imp-composer');
+      stage.append(omni, comp);
+      const submits = [];
+      omni.addEventListener('imp-action', (e) => { if (e.detail.id === 'submit') submits.push(e.detail.value); });
+      window.__t39 = { omni, inp: omni.inputElement, comp, submits };
+    })()`);
+
+    // 1. Immediate Backspace after block auto-format restores exact literal prefix minus space.
+    for (const [typed, expected] of [['1. ', '1.'], ['2. ', '2.'], ['10. ', '10.'], ['- ', '-'], ['* ', '*'], ['> ', '>'], ['# ', '#'], ['## ', '##']] as const) {
+      await reset();
+      await typeChars(typed);
+      const afterType = await read();
+      if (typed === '1. ' || typed === '10. ' || typed === '- ') {
+        assert.equal(afterType.listPos, 'inside', `${typed} marker must render inside scrollbox (unclipped)`);
+        assert.equal(afterType.pad, '0px', `${typed} list must align flush with input edge`);
+      }
+      if (typed === '10. ') {
+        assert.equal(afterType.val, '10. ');
+        assert.equal(afterType.olStart, '10');
+      }
+      await pressKey('Backspace', 'Backspace');
+      const afterBs = await read();
+      assert.equal(afterBs.val, expected, `Backspace after ${JSON.stringify(typed)} must restore ${JSON.stringify(expected)}`);
+      assert.equal(afterBs.sel, expected.length, `caret must sit at end of restored ${JSON.stringify(expected)}`);
+      assert.deepEqual(afterBs.blocks, ['P']);
+    }
+
+    // 2. Soft-keyboard beforeinput(deleteContentBackward) without Backspace keydown also restores '10.'.
+    await reset();
+    await typeChars('10. ');
+    const prevented = await cdp.eval<boolean>(`(() => {
+      const ev = new InputEvent('beforeinput', { inputType: 'deleteContentBackward', bubbles: true, cancelable: true });
+      window.__t39.inp.dispatchEvent(ev);
+      return ev.defaultPrevented;
+    })()`);
+    assert.equal(prevented, true);
+    assert.equal((await read()).val, '10.');
+
+    // 3. Typing 10. a then Backspace leaves '10. ' (no stray trailing newline from browser <br>), and @mention stays aligned.
+    await reset();
+    await typeChars('10. a');
+    await pressKey('Backspace', 'Backspace');
+    assert.equal((await read()).val, '10. ');
+    await typeChars('@mi');
+    assert.equal(await cdp.eval<boolean>(`window.__t39.omni.popupOpen`), true);
+    await pressKey('Enter', 'Enter');
+    assert.equal((await read()).val, '10. @mira ');
+
+    // 4. Multi-line 1. foo\n2. bar, post-newline 10. x\n11. y, non-consecutive 5. z, mid-line & leading-zero submit verbatim.
+    await reset();
+    await typeChars('1. foo');
+    await pressKey('Enter', 'Enter', 8);
+    await typeChars('bar');
+    assert.equal((await read()).val, '1. foo\n2. bar');
+    await pressKey('Enter', 'Enter', 8);
+    await pressKey('Enter', 'Enter', 8);
+    await typeChars('5. baz');
+    assert.equal((await read()).val, '1. foo\n2. bar\n5. baz');
+    await pressKey('Enter', 'Enter');
+
+    await reset();
+    await typeChars('intro');
+    await pressKey('Enter', 'Enter', 8);
+    await typeChars('10. ten');
+    await pressKey('Enter', 'Enter', 8);
+    await typeChars('eleven');
+    assert.equal((await read()).val, 'intro\n10. ten\n11. eleven');
+    await pressKey('Enter', 'Enter');
+
+    await reset();
+    await typeChars('see 1. mid');
+    await pressKey('Enter', 'Enter', 8);
+    await typeChars('01. keep');
+    assert.deepEqual((await read()).blocks, ['P', 'P']);
+    assert.equal((await read()).val, 'see 1. mid\n01. keep');
+
+    // 5. Deleting back to '1. ' on pasted literal text does not spuriously auto-format; <ol start> rejects invalid values.
+    await reset();
+    await cdp.eval(`(() => {
+      const dt = new DataTransfer(); dt.setData('text/plain', '1. x');
+      window.__t39.inp.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    })()`);
+    await pressKey('Backspace', 'Backspace');
+    assert.deepEqual((await read()).blocks, ['P']);
+    assert.equal((await read()).val, '1. ');
+    await pressKey('Backspace', 'Backspace');
+    assert.equal((await read()).val, '1.');
+
+    const tail = await cdp.eval<{ submits: string[]; badStart: string | null; goodStart: string | null; compVal: string }>(`(() => {
+      const { inp, comp, submits } = window.__t39;
+      const bad = document.createElement('ol'); bad.setAttribute('start', '1;evil');
+      const good = document.createElement('ol'); good.setAttribute('start', '12');
+      bad.appendChild(document.createElement('li')).textContent = 'a';
+      good.appendChild(document.createElement('li')).textContent = 'b';
+      inp.replaceChildren(bad, good);
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      const ols = inp.querySelectorAll('ol');
+      comp.inputElement.focus();
+      return { submits, badStart: ols[0].getAttribute('start'), goodStart: ols[1].getAttribute('start'), compVal: '' };
+    })()`);
+    await typeChars('10. ');
+    await pressKey('Backspace', 'Backspace');
+    const compAfter = await cdp.eval<string>(`(() => {
+      const v = window.__t39.comp.value;
+      document.getElementById('stage').replaceChildren();
+      delete window.__t39;
+      return v;
+    })()`);
+    assert.deepEqual(tail.submits, ['1. foo\n2. bar\n5. baz', 'intro\n10. ten\n11. eleven']);
+    assert.equal(tail.badStart, null);
+    assert.equal(tail.goodStart, '12');
+    assert.equal(compAfter, '10.');
   });
 });

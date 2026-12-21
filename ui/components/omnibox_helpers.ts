@@ -4,7 +4,7 @@
  */
 import type { JsonValue, UiState } from '../core/state';
 
-export type OmniboxTrigger = '/' | '>' | '@' | '#' | ':' | '';
+export type OmniboxTrigger = '?' | '/' | '@';
 
 export interface OmniboxMatchSpan {
   readonly start: number;
@@ -207,23 +207,19 @@ export function scoreFuzzyQuery(query: string, cand: OmniboxCandidate, frecency 
   return scoreOmniboxCandidate(query, cand, frecency)?.score ?? null;
 }
 
-/** Detects `/`, `>`, `:`, inline `@`/`#` (or `/`), browse-all, or passive live (`''`) triggers at the active caret. */
+/** Detects leading single-line `?`/`/` and inline `@` (or optional inline `/`) triggers at the active caret. */
 export function matchOmniboxTrigger(
   text: string,
   caret: number,
   allowed: ReadonlySet<OmniboxTrigger>,
   inlineSlash = false,
-  browseAll = false,
-  liveSearch = false,
 ): OmniboxTriggerMatch | null {
-  if (!text) {
-    return browseAll && allowed.has('') ? { trigger: '', query: '', start: 0, end: 0 } : null;
-  }
-  const c0 = text[0] as OmniboxTrigger;
-  if (!inlineSlash && (c0 === '/' || c0 === '>' || c0 === ':') && allowed.has(c0) && !text.includes('\n')) {
+  if (!text) return null;
+  const c0 = text[0];
+  if (!inlineSlash && (c0 === '?' || c0 === '/') && allowed.has(c0) && !text.includes('\n')) {
     return {
       trigger: c0,
-      query: c0 === '>' || c0 === ':' ? text.slice(1).trimStart() : text.slice(1),
+      query: c0 === '?' ? text.slice(1).trimStart() : text.slice(1),
       start: 0,
       end: text.length,
     };
@@ -232,15 +228,9 @@ export function matchOmniboxTrigger(
   let i = end - 1;
   while (i >= 0 && !/\s/.test(text[i]!)) i--;
   const start = i + 1;
-  const trig = text[start] as OmniboxTrigger | undefined;
-  if (start < end && trig && (trig === '@' || trig === '#' || (inlineSlash && trig === '/')) && allowed.has(trig)) {
+  const trig = text[start];
+  if (start < end && (trig === '@' || (inlineSlash && trig === '/')) && allowed.has(trig)) {
     return { trigger: trig, query: text.slice(start + 1, end), start, end };
-  }
-  if (browseAll && allowed.has('') && !text.includes('\n')) {
-    return { trigger: '', query: text, start: 0, end: text.length };
-  }
-  if (liveSearch && allowed.has('') && !text.includes('\n') && text.trim().length >= 2) {
-    return { trigger: '', query: text.trim(), start: 0, end: text.length };
   }
   return null;
 }
@@ -310,11 +300,9 @@ export function splitOmniboxLabelSpans(
 }
 
 export const OMNIBOX_FILTER_PILLS: readonly { readonly trig: OmniboxTrigger; readonly label: string }[] = [
-  { trig: '', label: 'All' },
+  { trig: '?', label: '? Search' },
   { trig: '/', label: '/ Commands' },
   { trig: '@', label: '@ Mentions' },
-  { trig: '#', label: '# Items' },
-  { trig: ':', label: ': Jump' },
 ];
 
 const DRAFTS_KEY = 'imp.omnibox.drafts.v2', FRECENCY_KEY = 'imp.omnibox.frecency.v2';
@@ -560,10 +548,10 @@ export function syncOmniboxFilterChips(
   providers: readonly { readonly triggers?: readonly OmniboxTrigger[]; readonly triggerLabels?: Partial<Readonly<Record<OmniboxTrigger, string>>> }[],
 ): void {
   if (!flt) return;
-  const activeTrigs = new Set<OmniboxTrigger>(['', '/']);
+  const activeTrigs = new Set<OmniboxTrigger>(['?', '/']);
   const labels = new Map<OmniboxTrigger, string>();
   for (const p of providers) {
-    for (const t of p.triggers ?? ['/', '>']) activeTrigs.add(t);
+    for (const t of p.triggers ?? ['?', '/']) activeTrigs.add(t);
     if (p.triggerLabels) {
       for (const [k, v] of Object.entries(p.triggerLabels)) {
         if (v) labels.set(k as OmniboxTrigger, v);
@@ -649,17 +637,15 @@ export function renderOmniboxOptionRow(
 export function syncOmniboxActiveFilterBar(
   flt: HTMLElement | null,
   start: number,
-  browseAll: boolean,
   curTrig: string,
   hasSpace: boolean,
 ): void {
   if (!flt) return;
-  const show = start === 0 && (browseAll || curTrig === '>' || curTrig === ':' || curTrig === '/' || curTrig === '#' || (curTrig === '@' && !hasSpace));
+  const show = start === 0 && (curTrig === '?' || curTrig === '/' || (curTrig === '@' && !hasSpace));
   flt.hidden = !show;
-  const activeTrig = curTrig === '>' ? '' : curTrig;
   if (show) {
     for (const b of flt.querySelectorAll<HTMLButtonElement>('[data-trig]')) {
-      b.toggleAttribute('data-active', (b.dataset['trig'] ?? '') === activeTrig);
+      b.toggleAttribute('data-active', (b.dataset['trig'] ?? '') === curTrig);
     }
   }
 }

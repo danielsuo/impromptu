@@ -1069,7 +1069,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
 
     assert.equal(step1.initialKind, 'omni');
     assert.equal(step1.chipHiddenInChatThread, true, 'open thread in Chat must drop redundant inline Thread #id chip');
-    assert.equal(step1.placeholderInChatThread, 'Reply \u00b7 / \u00b7 @ \u00b7 # \u00b7 :', 'thread composer must use succinct single-line trigger placeholder');
+    assert.equal(step1.placeholderInChatThread, 'Reply \u00b7 ? \u00b7 / \u00b7 @', 'thread composer must use succinct single-line trigger placeholder');
     assert.equal(step1.preservedAcrossViews, true, 'thread target and draft "B" must persist across Quota/Agents/Settings');
     assert.equal(step1.chipHiddenAcrossViews, true, 'omnibox must NEVER show thread chip across Quota/Agents/Settings');
     assert.ok(step1.maxBarHeightAcrossViews <= 52, `omnibox bar must stay 1-row <=52px across views (got ${step1.maxBarHeightAcrossViews}px)`);
@@ -3210,7 +3210,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           let omniboxExcludesDisabledPlugins = false;
           if (om && omInp) {
             omInp.focus();
-            omInp.value = '>';
+            omInp.value = '?';
             omInp.selectionStart = 1;
             omInp.selectionEnd = 1;
             omInp.dispatchEvent(new Event('input', { bubbles: true }));
@@ -4206,8 +4206,9 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.deepEqual(chrome.badHttp, [], `Oracle #8 badHttp: ${JSON.stringify(chrome.badHttp)}`);
   });
 
-  it('Oracle #9: Omnibox >, /, :, @, # triggers, Mod+Shift+P, Tab, Arrow/Enter, sync+async dedup, filter pills, group headers & mobile VK scroll', async () => {
+  it('Oracle #9: Omnibox quiet plain typing, ?, /, @ triggers, Mod+Shift+P, Tab, Arrow/Enter, sync+async dedup, filter pills, group headers & mobile VK scroll', async () => {
     const { cdp } = chrome;
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
     await setViewport(cdp, 1440, 900, false);
     await navigateMvp(cdp, `${srv.baseUrl}/`);
     assert.deepEqual(chrome.pageErrors, [], `Oracle #9 pre-run pageErrors: ${chrome.pageErrors.join(' | ')}`);
@@ -4217,24 +4218,34 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     const probe = await evalJs<{
       paletteOpen: boolean;
       pillCount: number;
+      quietViolations: string[];
+      pillTrigs: string[];
+      pillSwitchValues: string[];
       headerCount: number;
       firstHeaderNoBorder: boolean;
       declaredLayoutHits: number;
       modShiftPOpen: boolean;
+      modShiftPValue: string;
       modShiftPOneCharOpen: boolean;
-      colonOpen: boolean;
-      colonHasQuota: boolean;
-      colonHasModelMutator: boolean;
+      removeQuestionCloses: boolean;
+      removeSlashCloses: boolean;
+      searchOpen: boolean;
+      searchHasQuota: boolean;
       markCount: number;
       fuzzyGuardrailsOk: boolean;
+      multiWordSearchOk: boolean;
       themeStep2Open: boolean;
       themeStep2Count: number;
       focusStep2Open: boolean;
       tabSecondMention: string;
-      midMsgFilterHidden: boolean;
-      midMsgValueAfterSelect: string;
+      midMentionFilterHidden: boolean;
       navigatedSettings: boolean;
+      restoredPreCmd: string;
       navigatedBackChat: boolean;
+      searchLeakedSubmit: boolean;
+      noMatchBlockedSubmit: boolean;
+      verbatimSubmits: string[];
+      threadQuietViolations: string[];
       asyncDedupOk: boolean;
       gatedPluginExcluded: boolean;
     }>(
@@ -4251,11 +4262,28 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           input.dispatchEvent(new Event('input', { bubbles: true }));
           await waitMs(120);
         };
+        const submitted = [];
+        const onAction = (e) => { if (e.detail?.id === 'submit') submitted.push(e.detail.value); };
+        om.addEventListener('imp-action', onAction);
 
-        // 1. '>' opens palette with visible group headers ([data-first] no top border) & all declared layouts
-        await typeVal('>');
+        // 0. Plain focus and plain typing (including #, :, >, and mid-sentence ? / /) stay completely quiet
+        const quietSamples = ['hello world from chat', 'how are you?', 'foo ?bar', 'hi /sum', '#', '#foo', '# heading', ':foo', ':quot', '>', '> quote', '> grdrl'];
+        const quietViolations = [];
+        input.focus();
+        await waitMs(60);
+        if (om.popupOpen) quietViolations.push('<focus>');
+        for (const s of quietSamples) {
+          await typeVal(s);
+          if (om.popupOpen) quietViolations.push(s);
+        }
+        await typeVal('');
+
+        // 1. '?' opens general-search palette with visible group headers ([data-first] no top border), 3 pills & all declared layouts
+        await typeVal('?');
         const paletteOpen = Boolean(om.popupOpen);
-        const pillCount = om.querySelectorAll('[data-part="filters"] [data-trig]:not([hidden])').length;
+        const visiblePills = Array.from(om.querySelectorAll('[data-part="filters"] [data-trig]:not([hidden])'));
+        const pillCount = visiblePills.length;
+        const pillTrigs = visiblePills.map((b) => b.dataset.trig || '');
         const headers = Array.from(om.querySelectorAll('[data-part="group-header"]'));
         const headerCount = headers.length;
         const firstHeaderNoBorder = Boolean(headers[0] && headers[0].hasAttribute('data-first') && getComputedStyle(headers[0]).borderTopWidth === '0px');
@@ -4263,7 +4291,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         const expectedLayouts = ['Default layout', 'Chat', 'Quota', 'Guardrails', 'Agents', 'Settings'];
         const declaredLayoutHits = expectedLayouts.filter((name) => allLabels.includes(name)).length;
 
-        // 2. Mod+Shift+P opens browse palette & stays open on 1-char typing
+        // 2. Mod+Shift+P opens '?' browse palette & stays open on 1-char typing; removing leading '?' or '/' closes it
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
         await waitMs(60);
         await typeVal('');
@@ -4271,25 +4299,39 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'P', shiftKey: true, metaKey: isMac, ctrlKey: !isMac, bubbles: true, cancelable: true }));
         await waitMs(120);
         const modShiftPOpen = Boolean(om.popupOpen);
-        input.value = 'q';
-        input.selectionStart = 1;
-        input.selectionEnd = 1;
+        const modShiftPValue = input.value;
+        input.value = modShiftPValue + 'q';
+        input.selectionStart = input.value.length;
+        input.selectionEnd = input.value.length;
         input.dispatchEvent(new Event('input', { bubbles: true }));
         await waitMs(120);
         const modShiftPOneCharOpen = Boolean(om.popupOpen) && om.querySelectorAll('[data-part="option"]').length > 0;
+        await typeVal('q');
+        const removeQuestionCloses = !om.popupOpen;
+        await typeVal('/q');
+        await typeVal('q');
+        const removeSlashCloses = !om.popupOpen;
 
-        // 3. ':' jump-only shows Quota & <mark> highlights, excludes mutating /model
-        await typeVal(':quot');
-        const colonOpen = Boolean(om.popupOpen);
-        const colonLabels = Array.from(om.querySelectorAll('.imp-omnibox-option-label')).map((e) => e.textContent || '');
-        const colonHasQuota = colonLabels.some((t) => t === 'Quota');
-        const colonHasModelMutator = colonLabels.some((t) => t.startsWith('/model '));
+        // 3. '?quot' shows Quota & <mark> highlights; clicking filter pills switches cleanly among ?, /, @
+        await typeVal('?quot');
+        const searchOpen = Boolean(om.popupOpen);
+        const searchLabels = Array.from(om.querySelectorAll('.imp-omnibox-option-label')).map((e) => e.textContent || '');
+        const searchHasQuota = searchLabels.some((t) => t === 'Quota');
         const markCount = om.querySelectorAll('.imp-omnibox-option-label mark').length;
+        const pillSwitchValues = [];
+        for (const t of ['/', '@', '?']) {
+          om.querySelector('[data-part="filters"] [data-trig="' + t + '"]')?.click();
+          await waitMs(80);
+          pillSwitchValues.push(input.value);
+        }
 
-        // 4. Fuzzy/multi-token match ('> grdrl') hits Guardrails
-        await typeVal('> grdrl');
+        // 4. Fuzzy & multi-word match ('? grdrl', '?quota slots')
+        await typeVal('? grdrl');
         const fuzzyLabels = Array.from(om.querySelectorAll('.imp-omnibox-option-label')).map((e) => e.textContent || '');
         const fuzzyGuardrailsOk = fuzzyLabels.some((t) => /Guardrail/i.test(t));
+        await typeVal('?quota slots');
+        const multiLabels = Array.from(om.querySelectorAll('.imp-omnibox-option-label')).map((e) => e.textContent || '');
+        const multiWordSearchOk = Boolean(om.popupOpen) && multiLabels.some((t) => /Quota: Slots/i.test(t));
 
         // 5. 2-step /theme & /focus pickers
         await typeVal('/theme');
@@ -4309,7 +4351,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         await waitMs(120);
         const focusStep2Open = Boolean(om.popupOpen);
 
-        // 6. '@' mention Tab completion including 2nd mention in the same draft
+        // 6. '@' mention Tab completion including 2nd mention in the same draft (filter bar hidden mid-message)
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
         await waitMs(60);
         window.__impWorkbench.setMentionCandidates([
@@ -4317,37 +4359,65 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           { id: 'planner1', role: 'planner', online: true },
         ]);
         await typeVal('@worker1 hello @plan');
+        const midMentionFilterHidden = Boolean(om.querySelector('[data-part="filters"]')?.hidden);
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
         await waitMs(80);
         const tabSecondMention = input.value;
 
-        // 7. '#' mid-message passive trigger preserves draft prefix & hides filter bar
-        const midProviders = [
-          ...om.providers,
-          {
-            id: 'test.hashtags',
-            triggers: ['#'],
-            query: () => [{ id: 'tag:general', label: '#general', insertText: '#general', category: 'Channels' }],
-          },
-        ];
-        om.providers = midProviders;
-        await typeVal('please check #gen');
-        const midMsgFilterHidden = Boolean(om.querySelector('[data-part="filters"]')?.hidden);
-        om.querySelector('[data-part="option"]')?.click();
+        // 7. No-match '?' query does not submit as a chat message on Enter while popup is open
+        const beforeNoMatch = submitted.length;
+        await typeVal('?zzzz-no-such-item-999');
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
         await waitMs(80);
-        const midMsgValueAfterSelect = input.value;
+        const noMatchBlockedSubmit = submitted.length === beforeNoMatch;
 
-        // 8. ArrowDown + Enter navigation to Settings and back to Chat
-        await typeVal(':set');
+        // 8. ArrowDown + Enter navigation to Settings and back to Chat restores pre-command draft without submitting '?...'
+        const beforeNav = submitted.length;
+        await typeVal('keep my draft');
+        await typeVal('?set');
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
         await waitMs(120);
         const navigatedSettings = document.querySelector('[data-widget="workbench.shell"]')?.dataset.view === 'settings';
-        await typeVal(':chat');
+        const restoredPreCmd = input.value;
+        await typeVal('');
+        await typeVal('?chat');
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
         await waitMs(120);
         const navigatedBackChat = document.querySelector('[data-widget="workbench.shell"]')?.dataset.view === 'chat';
+        const searchLeakedSubmit = submitted.length !== beforeNav;
+
+        // 8b. Submitting plain prose with #, :, >, and mid-sentence ? / / sends verbatim (cancel actual network send)
+        const verbatimSubmits = [];
+        const captureVerbatim = (e) => {
+          if (e.detail?.id === 'submit') {
+            verbatimSubmits.push(e.detail.value);
+            e.preventDefault();
+            e.stopImmediatePropagation();
+          }
+        };
+        om.addEventListener('imp-action', captureVerbatim, { capture: true });
+        for (const msg of ['how are you?', 'foo ?bar /baz', '#foo', '# heading', ':foo', '> quote']) {
+          await typeVal(msg);
+          input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+          await waitMs(40);
+        }
+        om.removeEventListener('imp-action', captureVerbatim, { capture: true });
+        await typeVal('');
+
+        // 8c. Thread reply target also stays quiet on plain focus/typing
+        await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: 'msg-42' });
+        await waitMs(100);
+        const threadQuietViolations = [];
+        for (const s of ['reply prose?', '#foo', ':foo', '> quote']) {
+          await typeVal(s);
+          if (om.popupOpen) threadQuietViolations.push(s);
+        }
+        await typeVal('');
+        await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'chat', thread: '' });
+        await waitMs(100);
+        om.removeEventListener('imp-action', onAction);
 
         // 9. P1-B sync + async duplicate '/' item dedup never throws & keeps highest score
         const origProvs = om.providers;
@@ -4384,55 +4454,76 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         return {
           paletteOpen,
           pillCount,
+          quietViolations,
+          pillTrigs,
+          pillSwitchValues,
           headerCount,
           firstHeaderNoBorder,
           declaredLayoutHits,
           modShiftPOpen,
+          modShiftPValue,
           modShiftPOneCharOpen,
-          colonOpen,
-          colonHasQuota,
-          colonHasModelMutator,
+          removeQuestionCloses,
+          removeSlashCloses,
+          searchOpen,
+          searchHasQuota,
           markCount,
           fuzzyGuardrailsOk,
+          multiWordSearchOk,
           themeStep2Open,
           themeStep2Count,
           focusStep2Open,
           tabSecondMention,
-          midMsgFilterHidden,
-          midMsgValueAfterSelect,
+          midMentionFilterHidden,
           navigatedSettings,
+          restoredPreCmd,
           navigatedBackChat,
+          searchLeakedSubmit,
+          noMatchBlockedSubmit,
+          verbatimSubmits,
+          threadQuietViolations,
           asyncDedupOk,
           gatedPluginExcluded,
         };
       })()`,
     );
 
-    assert.equal(probe.paletteOpen, true, '> must open omnibox command palette');
-    assert.ok(probe.pillCount >= 4, `expected >= 4 visible filter pills, got ${probe.pillCount}`);
+    assert.deepEqual(probe.quietViolations, [], `plain focus/typing must stay quiet: ${probe.quietViolations.join(', ')}`);
+    assert.deepEqual(probe.threadQuietViolations, [], `thread reply plain typing must stay quiet: ${probe.threadQuietViolations.join(', ')}`);
+    assert.equal(probe.paletteOpen, true, '? must open omnibox search palette');
+    assert.equal(probe.pillCount, 3, `expected strictly 3 visible filter pills, got ${probe.pillCount}`);
+    assert.deepEqual(probe.pillTrigs, ['?', '/', '@'], 'filter pills must be strictly ?, /, @');
+    assert.deepEqual(probe.pillSwitchValues, ['/quot', '@quot', '?quot'], 'clicking filter pills must switch cleanly among /, @, ?');
     assert.ok(probe.headerCount >= 1, `expected >= 1 visible [data-part="group-header"], got ${probe.headerCount}`);
     assert.equal(probe.firstHeaderNoBorder, true, 'first visible group header must have data-first and 0px top border');
-    assert.equal(probe.declaredLayoutHits, 6, `> palette must include all 6 declared layouts (got ${probe.declaredLayoutHits}/6)`);
+    assert.equal(probe.declaredLayoutHits, 6, `? palette must include all 6 declared layouts (got ${probe.declaredLayoutHits}/6)`);
     assert.equal(probe.modShiftPOpen, true, 'Mod+Shift+P must open browse palette');
+    assert.equal(probe.modShiftPValue, '?', 'Mod+Shift+P on empty draft must prefill ?');
     assert.equal(probe.modShiftPOneCharOpen, true, 'Mod+Shift+P followed by 1 char must keep browse palette open');
-    assert.equal(probe.colonOpen, true, ':quot must open omnibox popup');
-    assert.equal(probe.colonHasQuota, true, ':quot must surface Quota layout');
-    assert.equal(probe.colonHasModelMutator, false, ': must never leak mutating /model items');
+    assert.equal(probe.removeQuestionCloses, true, 'removing leading ? must close popup');
+    assert.equal(probe.removeSlashCloses, true, 'removing leading / must close popup');
+    assert.equal(probe.searchOpen, true, '?quot must open omnibox popup');
+    assert.equal(probe.searchHasQuota, true, '?quot must surface Quota layout');
     assert.ok(probe.markCount >= 1, 'query match must highlight <mark> spans');
-    assert.equal(probe.fuzzyGuardrailsOk, true, 'fuzzy query > grdrl must match Guardrails');
+    assert.equal(probe.fuzzyGuardrailsOk, true, 'fuzzy query ? grdrl must match Guardrails');
+    assert.equal(probe.multiWordSearchOk, true, 'multi-word query ?quota slots must match Quota: Slots');
     assert.equal(probe.themeStep2Open, true, 'selecting /theme must stay open in step-2 picker');
     assert.ok(probe.themeStep2Count >= 5, `expected >= 5 theme/scheme choices, got ${probe.themeStep2Count}`);
     assert.equal(probe.focusStep2Open, true, 'selecting /focus must stay open in step-2 picker');
     assert.equal(probe.tabSecondMention, '@worker1 hello @planner1 ', 'Tab must complete 2nd @mention with single trailing space');
-    assert.equal(probe.midMsgFilterHidden, true, 'filter bar must hide on mid-message # trigger');
-    assert.equal(probe.midMsgValueAfterSelect, 'please check #general ', 'selecting mid-message # item must preserve draft prefix');
-    assert.equal(probe.navigatedSettings, true, 'ArrowDown/Up + Enter on :set must navigate to settings');
-    assert.equal(probe.navigatedBackChat, true, 'Enter on :chat must navigate back to chat');
+    assert.equal(probe.midMentionFilterHidden, true, 'filter bar must hide on mid-message @ trigger');
+    assert.equal(probe.noMatchBlockedSubmit, true, 'Enter on unmatched ? query must not send chat message while popup is open');
+    assert.equal(probe.navigatedSettings, true, 'ArrowDown/Up + Enter on ?set must navigate to settings');
+    assert.equal(probe.restoredPreCmd, 'keep my draft', 'selecting ? result must restore pre-command draft');
+    assert.equal(probe.navigatedBackChat, true, 'Enter on ?chat must navigate back to chat');
+    assert.equal(probe.searchLeakedSubmit, false, 'selecting ? result must never submit ?query as a chat message');
+    assert.deepEqual(probe.verbatimSubmits, ['how are you?', 'foo ?bar /baz', '#foo', '# heading', ':foo', '> quote'], 'plain prose must submit verbatim');
     assert.equal(probe.asyncDedupOk, true, 'sync + async duplicate /-prefixed items must dedup safely without TypeError');
     assert.equal(probe.gatedPluginExcluded, true, 'non-opted-in plugins must remain excluded');
 
     // Verify mobile 443x862 dark-mode omnibox popup, >=44px coarse filter chips & clear button, and shrunk visualViewport (keyboard-up) scrolling
     await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'dark' }] });
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
     await setViewport(cdp, 443, 862, true);
     const mobileProbe = await evalJs<{
       overflow: number;
@@ -4447,7 +4538,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
         const input = om.querySelector('[data-part="input"], textarea, input');
         input.focus();
-        input.value = '>';
+        input.value = '?';
         input.selectionStart = 1;
         input.selectionEnd = 1;
         input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -4502,6 +4593,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.equal(vkProbe.canScrollList, true, 'suggestion list must scroll cleanly on shrunk viewport');
 
     await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: 'light' }] });
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
     await setViewport(cdp, 1440, 900, false);
     await evalJs<void>(
       cdp,
@@ -4520,7 +4612,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.deepEqual(chrome.badHttp, [], `Oracle #9 badHttp: ${JSON.stringify(chrome.badHttp)}`);
   });
 
-  it('Oracle #10 (task-6311): 4-viewport (360/443/851/1440) unclipped "Message · / · @ · # · :" placeholder, 0 thread chips across ?thread=... views, and keyboard dismiss on send', async () => {
+  it('Oracle #10 (task-6311): 4-viewport (360/443/851/1440) unclipped "Message · ? · / · @" placeholder, 0 thread chips across ?thread=... views, and keyboard dismiss on send', async () => {
     const { cdp } = chrome;
     const viewports: Array<{ width: number; height: number; mobile: boolean; path: string }> = [
       { width: 360, height: 800, mobile: true, path: '/?view=quota&thread=msg-42' },
@@ -4566,7 +4658,8 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           const ctx = canvas.getContext('2d');
           const is = getComputedStyle(inp);
           ctx.font = is.fontWeight + ' ' + is.fontSize + ' ' + is.fontFamily;
-          const textW = ctx.measureText(inp.placeholder).width;
+          const initialPlaceholder = inp.placeholder;
+          const textW = ctx.measureText(initialPlaceholder).width;
           const inpW = inp.getBoundingClientRect().width;
           const barH = Math.round(bar.getBoundingClientRect().height);
           const chipCount = document.querySelectorAll('.imp-wb-target-chip, .imp-wb-omni-chip').length;
@@ -4618,7 +4711,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           }
 
           return {
-            placeholder: inp.placeholder,
+            placeholder: initialPlaceholder,
             textW,
             inpW,
             barH,
@@ -4637,7 +4730,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         })()`,
       );
 
-      const expectedPh = vp.path.includes('thread=') ? 'Reply \u00b7 / \u00b7 @ \u00b7 # \u00b7 :' : 'Message \u00b7 / \u00b7 @ \u00b7 # \u00b7 :';
+      const expectedPh = vp.path.includes('thread=') ? 'Reply \u00b7 ? \u00b7 / \u00b7 @' : 'Message \u00b7 ? \u00b7 / \u00b7 @';
       assert.equal(m.placeholder, expectedPh, `${vp.width}x${vp.height} ${vp.path}: placeholder mismatch`);
       assert.ok(m.textW <= m.inpW, `${vp.width}x${vp.height} ${vp.path}: placeholder clipped (${m.textW} > ${m.inpW})`);
       assert.ok(m.barH <= 52, `${vp.width}x${vp.height} ${vp.path}: omnibox must stay 1-row <=52px (got ${m.barH}px)`);

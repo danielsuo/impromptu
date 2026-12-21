@@ -174,7 +174,14 @@
       white-space: pre-wrap;
       overflow-wrap: anywhere;
       overflow-y: hidden;
+      overscroll-behavior-y: contain;
+      -webkit-overflow-scrolling: touch;
+      scrollbar-width: none;
       outline: none;
+    }
+
+    .imp-omnibox-input::-webkit-scrollbar {
+      display: none;
     }
 
     .imp-omnibox-input[data-empty]::before {
@@ -263,15 +270,15 @@
 
     .imp-omnibox-input > ul,
     .imp-omnibox-input > ol {
-      padding-inline-start: var(--imp-space-4);
+      padding-inline-start: 0;
     }
 
     .imp-omnibox-input > ul {
-      list-style: disc;
+      list-style: disc inside;
     }
 
     .imp-omnibox-input > ol {
-      list-style: decimal;
+      list-style: decimal inside;
     }
 
     .imp-omnibox-input > pre {

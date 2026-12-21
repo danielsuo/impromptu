@@ -1,8 +1,4 @@
-// Live rich-markdown editor engine for <imp-omnibox> (post-126074):
-// strictly-sanitized contenteditable surface with inline & block auto-formatting,
-// Backspace-to-unformat (immediate revert + inline/block unwrap), plain-text-only paste,
-// IME composition guard, Mod+B/I/E/Shift+X toggles, undo/redo, and exact canonical Markdown
-// round-tripping + selection offset bridging. Pure DOM APIs only, zero domain symbols.
+// Sanitized live rich-markdown contenteditable editor for <imp-omnibox> (post-126074).
 
 export type InlineMdTag = 'strong' | 'em' | 's' | 'code' | 'a';
 export type BlockMdKind = 'p' | 'h1' | 'h2' | 'h3' | 'blockquote' | 'ul' | 'ol' | 'pre';
@@ -18,6 +14,7 @@ export interface InlineTriggerMatch {
 export interface BlockTriggerMatch {
   readonly kind: 'h1' | 'h2' | 'h3' | 'blockquote' | 'ul' | 'ol';
   readonly raw: string;
+  readonly start?: number;
 }
 
 export interface ParsedInlineNode {
@@ -28,6 +25,7 @@ export interface ParsedInlineNode {
 
 export interface ParsedBlock {
   readonly kind: BlockMdKind;
+  readonly start?: number;
   readonly items?: readonly (readonly ParsedInlineNode[])[];
   readonly inlines?: readonly ParsedInlineNode[];
   readonly code?: string;
@@ -60,6 +58,14 @@ const ZWS = '\u200B';
 const INLINE_TAGS = new Set(['STRONG', 'EM', 'S', 'CODE', 'A']);
 const BLOCK_TAGS = new Set(['P', 'H1', 'H2', 'H3', 'BLOCKQUOTE', 'UL', 'OL', 'PRE']);
 const MAX_UNDO = 60;
+const OL_NUM_RE = /^(0|[1-9]\d{0,8})$/;
+const OL_PREFIX_RE = /^(0|[1-9]\d{0,8})\. /;
+const olStart = (el: Element): number => {
+  const s = el.getAttribute('start');
+  return s !== null && OL_NUM_RE.test(s) ? Number(s) : 1;
+};
+const isSentinelBr = (el: HTMLElement): boolean =>
+  el.hasAttribute('data-sentinel') || (!el.nextSibling && !INLINE_TAGS.has(el.parentElement?.tagName ?? ''));
 
 export function isSafeMarkdownUrl(raw: string): boolean {
   const u = raw.trim();
@@ -131,7 +137,8 @@ export function matchBlockMarkdownTrigger(
   opts: { readonly allowQuote: boolean },
 ): BlockTriggerMatch | null {
   if (beforeCaret === '- ' || beforeCaret === '* ') return { kind: 'ul', raw: beforeCaret };
-  if (/^\d+\. $/.test(beforeCaret)) return { kind: 'ol', raw: beforeCaret };
+  const om = beforeCaret.match(OL_PREFIX_RE);
+  if (om && om[0].length === beforeCaret.length) return { kind: 'ol', raw: beforeCaret, start: Number(om[1]) };
   const h = beforeCaret.match(/^(#{1,3}) $/);
   if (h) {
     const len = h[1]!.length;
@@ -303,13 +310,17 @@ export function parseMarkdownBlocks(md: string, opts?: { readonly allowQuote?: b
       continue;
     }
     // Numbered list 1.
-    if (/^\d+\. /.test(line)) {
+    const om = line.match(OL_PREFIX_RE);
+    if (om) {
+      const start = Number(om[1]);
       const items: ParsedInlineNode[][] = [];
-      while (i < lines.length && /^\d+\. /.test(lines[i]!)) {
-        items.push(parseInlineMarkdown(lines[i]!.replace(/^\d+\. /, '')));
+      while (i < lines.length) {
+        const m = lines[i]!.match(OL_PREFIX_RE);
+        if (!m || Number(m[1]) !== start + items.length) break;
+        items.push(parseInlineMarkdown(lines[i]!.slice(m[0].length)));
         i++;
       }
-      blocks.push({ kind: 'ol', items });
+      blocks.push(start === 1 ? { kind: 'ol', items } : { kind: 'ol', start, items });
       continue;
     }
     // Plain paragraph line
@@ -332,7 +343,7 @@ function serializeInlineNode(node: Node): string {
   if (node.nodeType !== 1) return '';
   const el = node as HTMLElement;
   const tag = el.tagName;
-  if (tag === 'BR') return el.hasAttribute('data-sentinel') ? '' : '\n';
+  if (tag === 'BR') return isSentinelBr(el) ? '' : '\n';
   let inner = '';
   for (const child of Array.from(el.childNodes)) inner += serializeInlineNode(child);
   if (!inner) return '';
@@ -390,7 +401,7 @@ export function serializeOmniboxDom(root: HTMLElement): string {
         if (li.tagName === 'LI') lines.push(`- ${serializeInlineContainer(li as HTMLElement)}`);
       }
     } else if (tag === 'OL') {
-      let idx = 1;
+      let idx = olStart(el);
       for (const li of Array.from(el.children)) {
         if (li.tagName === 'LI') lines.push(`${idx++}. ${serializeInlineContainer(li as HTMLElement)}`);
       }
@@ -455,6 +466,7 @@ export function renderMarkdownToOmniboxDom(
   for (const b of blocks) {
     if (b.kind === 'ul' || b.kind === 'ol') {
       const list = doc.createElement(b.kind);
+      if (b.start !== undefined && b.start !== 1) list.setAttribute('start', String(b.start));
       for (const item of b.items ?? []) {
         const li = doc.createElement('li');
         appendInlines(doc, li, item);
@@ -502,7 +514,7 @@ function collectMarkdownMap(root: HTMLElement): { readonly spans: TextSpanMap[];
     if (node.nodeType !== 1) return;
     const el = node as HTMLElement;
     const tag = el.tagName;
-    if (tag === 'BR') { if (!el.hasAttribute('data-sentinel')) pos += 1; return; }
+    if (tag === 'BR') { if (!isSentinelBr(el)) pos += 1; return; }
     const innerText = cleanText(el.textContent ?? '');
     if (!innerText) return;
     let pre = '', suf = '';
@@ -532,7 +544,7 @@ function collectMarkdownMap(root: HTMLElement): { readonly spans: TextSpanMap[];
     const tag = el.tagName;
     if (!BLOCK_TAGS.has(tag) && tag !== 'DIV') { walkInline(el); continue; }
     if (tag === 'UL' || tag === 'OL') {
-      let liNum = 1;
+      let liNum = tag === 'OL' ? olStart(el) : 1;
       for (const li of Array.from(el.children)) {
         if (li.tagName !== 'LI') continue;
         sep();
@@ -669,6 +681,7 @@ function closestInlineSpan(root: HTMLElement, node: Node | null): HTMLElement | 
 
 function isCaretAtBlockStart(block: HTMLElement, range: Range): boolean {
   const container = block.tagName === 'PRE' ? (block.querySelector('code') ?? block) : block;
+  if (!container.contains(range.startContainer)) return range.startContainer === block && range.startOffset === 0;
   const pre = block.ownerDocument.createRange();
   pre.selectNodeContents(container);
   pre.setEnd(range.startContainer, range.startOffset);
@@ -681,6 +694,7 @@ function stripDisallowedAttrs(el: HTMLElement): void {
     if (tag === 'A' && (name === 'data-href' || name === 'tabindex')) continue;
     if (tag === 'BR' && name === 'data-sentinel') continue;
     if (tag === 'PRE' && name === 'data-lang') continue;
+    if (tag === 'OL' && name === 'start' && OL_NUM_RE.test(el.getAttribute(name) ?? '')) continue;
     el.removeAttribute(name);
   }
 }
@@ -1096,6 +1110,7 @@ export function attachOmniboxMarkdownEditor(
   });
   inp.addEventListener('beforeinput', (e) => {
     if (e.inputType === 'insertFromDrop') e.preventDefault();
+    else if (e.inputType === 'deleteContentBackward' && e.cancelable && !disabled && !composing && !e.isComposing) handleBackspace(e);
   });
 
   // Live auto-formatting on user input (skipped during IME composition).
@@ -1106,20 +1121,16 @@ export function attachOmniboxMarkdownEditor(
       opts.onChange(currentMd());
       return;
     }
-    const isUserInsert = e.isTrusted || (typeof InputEvent !== 'undefined' && e instanceof InputEvent && e.inputType === 'insertText');
-    if (!isUserInsert) {
-      sanitizeDomInPlace(doc, inp);
-      syncEmptyAttr();
-      opts.onChange(currentMd());
-      return;
-    }
-    lastAuto = null;
+    const it = (e as InputEvent).inputType;
+    const isIns = it === 'insertText';
+    const isUser = e.isTrusted || isIns;
+    if (isUser) lastAuto = null;
     sanitizeDomInPlace(doc, inp);
-    stripStaleZws(doc, inp);
+    if (isUser) stripStaleZws(doc, inp);
     syncEmptyAttr();
 
     const sel = doc.defaultView?.getSelection();
-    if (sel && sel.rangeCount > 0 && sel.isCollapsed && inp.contains(sel.anchorNode)) {
+    if (isIns && sel && sel.rangeCount > 0 && sel.isCollapsed && inp.contains(sel.anchorNode)) {
       const r = sel.getRangeAt(0);
       if (r.startContainer.nodeType === 3) {
         const tn = r.startContainer as Text;
@@ -1147,11 +1158,12 @@ export function attachOmniboxMarkdownEditor(
               li.appendChild(restFrag);
               if (!cleanText(li.textContent ?? '')) li.replaceChildren(makeSentinelBr(doc));
               const prev = block.previousElementSibling;
-              if (prev && prev.tagName === bMatch.kind.toUpperCase()) {
+              if (prev?.tagName === bMatch.kind.toUpperCase() && (bMatch.kind === 'ul' || bMatch.start === olStart(prev) + prev.children.length)) {
                 prev.appendChild(li);
                 block.remove();
               } else {
                 const list = doc.createElement(bMatch.kind);
+                if (bMatch.start !== undefined && bMatch.start !== 1) list.setAttribute('start', String(bMatch.start));
                 list.appendChild(li);
                 inp.replaceChild(list, block);
               }
@@ -1264,7 +1276,7 @@ export function attachOmniboxMarkdownEditor(
     return true;
   };
 
-  const handleBackspace = (e: KeyboardEvent): boolean => {
+  const handleBackspace = (e: Event): boolean => {
     const sel = doc.defaultView?.getSelection();
     if (!sel || sel.rangeCount === 0 || !sel.isCollapsed || !inp.contains(sel.anchorNode)) return false;
     const r = sel.getRangeAt(0);
@@ -1293,7 +1305,10 @@ export function attachOmniboxMarkdownEditor(
       } else if (auto.kind === 'block' && isCaretAtBlockStart(auto.node, r)) {
         e.preventDefault();
         const p = unwrapFormattedBlockToP(doc, inp, auto.node);
-        setDomCaret(doc, p, 0);
+        const rawTn = doc.createTextNode(auto.rawMinusLast);
+        if (!cleanText(p.textContent ?? '')) p.replaceChildren(rawTn);
+        else p.insertBefore(rawTn, p.firstChild);
+        setDomCaret(doc, rawTn, rawTn.data.length);
         notifyMutation();
         return true;
       }

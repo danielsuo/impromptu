@@ -5,6 +5,9 @@ an LLM-free event and plugin substrate (`core/`), decoupled plugins (`plugins/*`
 in `base` with `[[stack]]` layer overrides), durable `Store` coordination,
 replayable `Tape`s, and out-of-process UI and eval tooling.
 
+**Agents** are who does the work, **plugins** are what they can see and do, and
+**skills** are how they know to do it.
+
 ## The Bar
 
 -   **Does what you meant:** Understands intent rather than executing literally

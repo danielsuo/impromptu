@@ -12,20 +12,13 @@ import { defineList } from '@imp/components/list.js';
 import { defineRow } from '@imp/components/row.js';
 import { defineStateCard } from '@imp/components/state_card.js';
 import { showToast } from '@imp/components/toast.js';
-import { ROLE_POOL_KEY_PREFIX, classifyAgentsMood, compareRosterRows, filterAgents, projectAgents, projectRolePoolRows, projectStoreGraph, resolveViewerHandle, } from './graph.js';
+import { ROLE_POOL_KEY_PREFIX, classifyAgentsMood, compareRosterRows, filterAgents, projectAgents, projectRolePoolRows, projectStoreGraph, resolveAgentFilterQuery, resolveViewerHandle, } from './graph.js';
 import { createAgentCrudController, createHttpAgentsApi, createInlineModelSelect, } from './agent_crud.js';
 import { actorNodeKey, collectAgentDetailEdges, createAgentsSyncController, createAgentsTopbarSync } from './agent_sync.js';
 import { createAgentDetailView, normalizeAgentKey, projectAgentDetail, stripAgentId, } from './agent_detail.js';
 import { applyPoolDataset, createAgentRow, findRosterFocusTarget, indexAgentTasks, mergeRolePoolMutation, parsePoolDetailKey, patchAgentRow, resolveAgentTaskWork, resolveRosterRow, } from './role_pool.js';
 import { acquireSwarmBus, collectGraphEdges, makeIconEl, navigateSwarm, observeParams, queryNodes, readRouteParam, } from './message_body.js';
 export const SWARM_AGENTS_KIND = 'swarm.agents';
-const STATUS_PILLS = Object.freeze([
-    { id: 'all', label: 'All' },
-    { id: 'attention', label: 'Attention' },
-    { id: 'working', label: 'Working' },
-    { id: 'idle', label: 'Idle' },
-    { id: 'offline', label: 'Offline' },
-]);
 const VALID_STATUS = new Set(['all', 'attention', 'working', 'idle', 'offline']);
 function parseStatusFilter(raw) {
     const clean = raw.trim().toLowerCase();
@@ -160,27 +153,10 @@ export function createSwarmAgentsFactory(mountOpts = {}) {
         wrap.className = 'swarm-agents';
         wrap.dataset['surface'] = SWARM_AGENTS_KIND;
         wrap.setAttribute('aria-label', 'Agents');
-        // Header filter bar: status <imp-button> pills (All / Attention / Working / Idle / Offline) + trailing <imp-input> (param.q).
+        // Search filter bar: expandable in workbench.shell (toggled by the topbar search button or active query),
+        // always visible with inline Add agent button when mounted standalone.
         const bar = doc.createElement('div');
         bar.className = 'swarm-agents-bar';
-        const pills = doc.createElement('div');
-        pills.className = 'swarm-agents-pills';
-        pills.setAttribute('role', 'group');
-        pills.setAttribute('aria-label', 'Filter by agent status');
-        const pillButtons = new Map();
-        for (const p of STATUS_PILLS) {
-            const btn = doc.createElement('imp-button');
-            btn.className = 'swarm-agents-pill';
-            btn.variant = p.id === 'all' ? 'secondary' : 'ghost';
-            btn.size = 'sm';
-            btn.dataset['statusFilter'] = p.id;
-            btn.setAttribute('aria-pressed', p.id === 'all' ? 'true' : 'false');
-            const lbl = Object.assign(doc.createElement('span'), { textContent: p.label });
-            const cnt = Object.assign(doc.createElement('span'), { className: 'swarm-agents-pill-count', textContent: '0' });
-            btn.append(lbl, cnt);
-            pills.appendChild(btn);
-            pillButtons.set(p.id, { btn, count: cnt });
-        }
         const filterInput = doc.createElement('imp-input');
         filterInput.className = 'swarm-agents-search';
         filterInput.type = 'search';
@@ -198,9 +174,9 @@ export function createSwarmAgentsFactory(mountOpts = {}) {
         addBtn.title = 'Add agent';
         addBtn.appendChild(makeIconEl(doc, 'plus'));
         const tools = doc.createElement('div');
-        tools.className = 'swarm-agents-pills swarm-agents-tools';
+        tools.className = 'swarm-agents-tools';
         tools.append(filterInput, addBtn);
-        bar.append(pills, tools);
+        bar.appendChild(tools);
         // Honest <imp-state-card> empty/offline states (hidden while initial snapshot hydrates).
         const stateCard = doc.createElement('imp-state-card');
         stateCard.className = 'swarm-agents-state';
@@ -224,11 +200,9 @@ export function createSwarmAgentsFactory(mountOpts = {}) {
                 || (activeView === 'agents' ? readRouteParam(params, route, 'focus', '') : '');
             return normalizeAgentKey(raw) || stripAgentId(raw).toLowerCase();
         };
-        const setStatusFilter = (next) => {
-            navigateSwarm(doc, bus, ctx, { view: 'agents', status: next }, { replace: true });
-        };
+        // Editing or clearing the search input folds any deep-linked `?status=` filter into `q` (or clears both).
         const setQueryFilter = (next) => {
-            navigateSwarm(doc, bus, ctx, { view: 'agents', q: next }, { replace: true });
+            navigateSwarm(doc, bus, ctx, { view: 'agents', status: 'all', q: next }, { replace: true });
         };
         const openModelQuota = (model) => {
             const slug = model.trim();
@@ -291,9 +265,6 @@ export function createSwarmAgentsFactory(mountOpts = {}) {
             pendingRosterFocus = true;
             navigateSwarm(doc, bus, ctx, { view: 'agents', agent: '', focus: '' });
         };
-        for (const [id, entry] of pillButtons) {
-            entry.btn.addEventListener('click', () => setStatusFilter(id), { signal: sig });
-        }
         const onInputEvent = (e) => {
             const d = e.detail;
             const val = typeof d?.value === 'string' ? d.value : filterInput.value;
@@ -540,11 +511,20 @@ export function createSwarmAgentsFactory(mountOpts = {}) {
             }
             const poolRows = projectRolePoolRows(rolePools, all, { actorsComplete, knownActorIds });
             const roster = poolRows.length > 0 ? [...all, ...poolRows] : all;
-            const status = parseStatusFilter(readRouteParam(params, route, 'status', 'all'));
-            const q = readRouteParam(params, route, 'q', '');
-            const matched = filterAgents(roster, status, q);
-            const filtered = poolRows.length > 0 ? [...matched].sort(compareRosterRows) : matched;
             const taskIndex = indexAgentTasks(actorNodes, tq.items);
+            const status = parseStatusFilter(readRouteParam(params, route, 'status', 'all'));
+            const rawQ = readRouteParam(params, route, 'q', '');
+            const q = resolveAgentFilterQuery(status, rawQ);
+            const workText = (row) => {
+                if (row.state === 'offline')
+                    return '';
+                const tw = resolveAgentTaskWork(row, taskIndex);
+                if (!tw)
+                    return '';
+                return row.state === 'working' || row.attention || row.workingOn === tw.taskId ? tw.label : '';
+            };
+            const matched = filterAgents(roster, 'all', q, workText);
+            const filtered = poolRows.length > 0 ? [...matched].sort(compareRosterRows) : matched;
             const activeView = readRouteParam(params, route, 'view', 'agents');
             const detailRequested = (readRouteParam(params, route, 'agent', '')
                 || (activeView === 'agents' ? readRouteParam(params, route, 'focus', '') : '')).trim();
@@ -578,7 +558,7 @@ export function createSwarmAgentsFactory(mountOpts = {}) {
                     knownActorIds,
                 });
             }
-            return { all, poolRows, actorNodes, mood, status, q, filtered, taskIndex, detail, completeness: aq.completeness, nowMs };
+            return { all, poolRows, actorNodes, mood, status, rawQ, q, filtered, taskIndex, detail, completeness: aq.completeness, nowMs };
         });
         const drv = attachDrivable(wrap, {
             kind: SWARM_AGENTS_KIND,
@@ -620,13 +600,12 @@ export function createSwarmAgentsFactory(mountOpts = {}) {
             }));
         };
         const topbarSync = createAgentsTopbarSync({
-            wrap, bar, pills, tools, addBtn, filterInput,
-            statusPills: STATUS_PILLS,
+            wrap, bar, tools, addBtn, filterInput,
             signal: sig,
             getQuery: () => viewModel.peek().q,
             onAdd: () => { crud.openCreate(); },
-            onStatusChange: setStatusFilter,
         });
+        let lastRouteQ = '';
         effect(() => {
             const vm = viewModel.value;
             const mobile = isMobile.value;
@@ -634,20 +613,15 @@ export function createSwarmAgentsFactory(mountOpts = {}) {
             const cat = catalogSig.value;
             const syncPhase = ctx.state.sync?.value.phase ?? 'live';
             const offline = syncPhase === 'offline';
-            const c = vm.mood.counts;
             const offlineEmpty = vm.all.length === 0 && vm.poolRows.length === 0 && (offline || vm.completeness === 'stale-offline');
             const loading = vm.all.length === 0 && vm.poolRows.length === 0 && vm.completeness !== 'complete' && !offlineEmpty;
-            const countsByPill = {
-                all: c.total, attention: c.attention, working: c.working, idle: c.idle, offline: c.offline,
-            };
-            for (const [id, entry] of pillButtons) {
-                const active = vm.status === id;
-                entry.btn.variant = active ? 'secondary' : 'ghost';
-                entry.btn.setAttribute('aria-pressed', active ? 'true' : 'false');
-                entry.count.textContent = String(countsByPill[id]);
-            }
-            if (filterInput.value !== vm.q && doc.activeElement !== filterInput.inputElement) {
-                filterInput.value = vm.q;
+            // Only push route query updates when `vm.q` changes so an unfocused clear click
+            // is not clobbered before the async `workbench.navigate` microtask updates `ctx.params`.
+            if (vm.q !== lastRouteQ) {
+                lastRouteQ = vm.q;
+                if (filterInput.value !== vm.q && doc.activeElement !== filterInput.inputElement) {
+                    filterInput.value = vm.q;
+                }
             }
             if (vm.detail) {
                 wrap.dataset['mode'] = 'detail';
@@ -668,7 +642,7 @@ export function createSwarmAgentsFactory(mountOpts = {}) {
             }
             emitDetailCrumb('', '');
             wrap.dataset['mode'] = 'roster';
-            topbarSync.syncRoster(vm.q, vm.status, countsByPill);
+            topbarSync.syncRoster(vm.q);
             if (!detailView.element.hidden) {
                 detailView.element.hidden = true;
                 detailView.reset();
@@ -791,11 +765,11 @@ export function createSwarmAgentsFactory(mountOpts = {}) {
             run: (args) => {
                 const vm = viewModel.peek();
                 const prevStatus = vm.status;
-                const prevQ = vm.q;
+                const prevQ = vm.rawQ;
                 const nextStatus = typeof args['status'] === 'string' ? parseStatusFilter(args['status']) : prevStatus;
                 const nextQ = typeof args['q'] === 'string' ? args['q'] : prevQ;
                 const apply = (s, q) => {
-                    filterInput.value = q;
+                    filterInput.value = resolveAgentFilterQuery(s, q);
                     navigateSwarm(doc, bus, ctx, { view: 'agents', status: s, q }, { replace: true });
                 };
                 apply(nextStatus, nextQ);

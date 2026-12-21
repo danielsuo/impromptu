@@ -162,16 +162,15 @@ export function scoreOmniboxCandidate(query, cand, frecency = 0, nowMs = 0) {
 export function scoreFuzzyQuery(query, cand, frecency = 0) {
     return scoreOmniboxCandidate(query, cand, frecency)?.score ?? null;
 }
-/** Detects `/`, `>`, `:`, inline `@`/`#` (or `/`), browse-all, or passive live (`''`) triggers at the active caret. */
-export function matchOmniboxTrigger(text, caret, allowed, inlineSlash = false, browseAll = false, liveSearch = false) {
-    if (!text) {
-        return browseAll && allowed.has('') ? { trigger: '', query: '', start: 0, end: 0 } : null;
-    }
+/** Detects leading single-line `?`/`/` and inline `@` (or optional inline `/`) triggers at the active caret. */
+export function matchOmniboxTrigger(text, caret, allowed, inlineSlash = false) {
+    if (!text)
+        return null;
     const c0 = text[0];
-    if (!inlineSlash && (c0 === '/' || c0 === '>' || c0 === ':') && allowed.has(c0) && !text.includes('\n')) {
+    if (!inlineSlash && (c0 === '?' || c0 === '/') && allowed.has(c0) && !text.includes('\n')) {
         return {
             trigger: c0,
-            query: c0 === '>' || c0 === ':' ? text.slice(1).trimStart() : text.slice(1),
+            query: c0 === '?' ? text.slice(1).trimStart() : text.slice(1),
             start: 0,
             end: text.length,
         };
@@ -182,14 +181,8 @@ export function matchOmniboxTrigger(text, caret, allowed, inlineSlash = false, b
         i--;
     const start = i + 1;
     const trig = text[start];
-    if (start < end && trig && (trig === '@' || trig === '#' || (inlineSlash && trig === '/')) && allowed.has(trig)) {
+    if (start < end && (trig === '@' || (inlineSlash && trig === '/')) && allowed.has(trig)) {
         return { trigger: trig, query: text.slice(start + 1, end), start, end };
-    }
-    if (browseAll && allowed.has('') && !text.includes('\n')) {
-        return { trigger: '', query: text, start: 0, end: text.length };
-    }
-    if (liveSearch && allowed.has('') && !text.includes('\n') && text.trim().length >= 2) {
-        return { trigger: '', query: text.trim(), start: 0, end: text.length };
     }
     return null;
 }
@@ -249,11 +242,9 @@ export function splitOmniboxLabelSpans(label, spans) {
     return out;
 }
 export const OMNIBOX_FILTER_PILLS = [
-    { trig: '', label: 'All' },
+    { trig: '?', label: '? Search' },
     { trig: '/', label: '/ Commands' },
     { trig: '@', label: '@ Mentions' },
-    { trig: '#', label: '# Items' },
-    { trig: ':', label: ': Jump' },
 ];
 const DRAFTS_KEY = 'imp.omnibox.drafts.v2', FRECENCY_KEY = 'imp.omnibox.frecency.v2';
 const MAX_STORED = 64, BAD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -465,10 +456,10 @@ export function renderOmniboxLabelSpans(doc, label, spans) {
 export function syncOmniboxFilterChips(flt, providers) {
     if (!flt)
         return;
-    const activeTrigs = new Set(['', '/']);
+    const activeTrigs = new Set(['?', '/']);
     const labels = new Map();
     for (const p of providers) {
-        for (const t of p.triggers ?? ['/', '>'])
+        for (const t of p.triggers ?? ['?', '/'])
             activeTrigs.add(t);
         if (p.triggerLabels) {
             for (const [k, v] of Object.entries(p.triggerLabels)) {
@@ -545,15 +536,14 @@ export function renderOmniboxOptionRow(doc, row, opt) {
         kids.push(trail);
     row.replaceChildren(...kids);
 }
-export function syncOmniboxActiveFilterBar(flt, start, browseAll, curTrig, hasSpace) {
+export function syncOmniboxActiveFilterBar(flt, start, curTrig, hasSpace) {
     if (!flt)
         return;
-    const show = start === 0 && (browseAll || curTrig === '>' || curTrig === ':' || curTrig === '/' || curTrig === '#' || (curTrig === '@' && !hasSpace));
+    const show = start === 0 && (curTrig === '?' || curTrig === '/' || (curTrig === '@' && !hasSpace));
     flt.hidden = !show;
-    const activeTrig = curTrig === '>' ? '' : curTrig;
     if (show) {
         for (const b of flt.querySelectorAll('[data-trig]')) {
-            b.toggleAttribute('data-active', (b.dataset['trig'] ?? '') === activeTrig);
+            b.toggleAttribute('data-active', (b.dataset['trig'] ?? '') === curTrig);
         }
     }
 }

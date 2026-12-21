@@ -2,9 +2,9 @@
 // @generated
 // Pure capability-driven quota risk, hysteresis, topbar pill & KPI projection (todo/WORKBENCH.md §§4.2-4.4).
 import { MISSING_VALUE, formatDate, formatNumber, formatPercent, formatSI } from '@imp/core/format.js';
-import { ACTIVE_AGENT_STATUSES, BURN_WINDOW_MS, DEFAULT_DIAL_DANGER_PCT, DEFAULT_DIAL_WARN_PCT, DEFAULT_QUOTA_STALE_AFTER_MS, DIM_KEYS, DIM_LABELS, HEALTH_RANK, RESET_PASSED_LABEL, UNAVAILABLE_STATUSES, USAGE_5M_DANGER_PCT, USAGE_5M_WARN_PCT, WINDOW_5M_MS, WINDOW_5M_SKEW_MS, WINDOW_15M_MS, WINDOW_24H_MS, WINDOW_MS, boolOf, buildQuotaTarget, cleanNonNegCount, cleanPercent, cleanUnitFraction, compareBucketsByRisk, computeBurnPctPerHr1h, finiteNum, formatAgeText, formatCompactPct, formatPct1, formatShortDuration, isBetterMetric5m, isRecord, isSafeRecordKey, makePillState, nonNegNum, normalizeWindowId, parseGuardrail, parseJsonRecord, parseMetrics5m, parseQuotaDialSignal, pillMarkers, posTimestamp, projectBucketCapProximity, projectBucketMetrics5m, projectQuotaDialSignal, providerBucketIdKey, resolveConfiguredPillOverride, resolvePoolKind, resolveQuotaRegime, resolveSharingScope, round2, round4, sanitizeHttpUrl, sanitizeSourceLinks, strOf, } from './quota_schema.js';
+import { ACTIVE_AGENT_STATUSES, BURN_WINDOW_MS, DEFAULT_DIAL_DANGER_PCT, DEFAULT_DIAL_WARN_PCT, DEFAULT_QUOTA_STALE_AFTER_MS, DIM_KEYS, DIM_LABELS, HEALTH_RANK, RESET_PASSED_LABEL, UNAVAILABLE_STATUSES, USAGE_5M_DANGER_PCT, USAGE_5M_WARN_PCT, WINDOW_5M_MS, WINDOW_5M_SKEW_MS, WINDOW_15M_MS, WINDOW_24H_MS, WINDOW_MS, alignBucketsToSlotWindow, boolOf, buildQuotaTarget, cleanNonNegCount, cleanPercent, cleanUnitFraction, compareBucketsByRisk, computeBurnPctPerHr1h, finiteNum, formatAgeText, formatCompactPct, formatPct1, formatShortDuration, isBetterMetric5m, isRecord, isSafeRecordKey, makePillState, nonNegNum, normalizeWindowId, parseGuardrail, parseJsonRecord, parseMetrics5m, parseQuotaDialSignal, pillMarkers, posTimestamp, projectBucketCapProximity, projectBucketMetrics5m, projectQuotaDialSignal, providerBucketIdKey, resolveConfiguredPillOverride, resolvePoolKind, resolveQuotaRegime, resolveSharingScope, round2, round4, sanitizeHttpUrl, sanitizeSourceLinks, strOf, } from './quota_schema.js';
 import { parseModelEndpointMeta } from './quota_endpoints.js';
-import { collectModelSlotsAndSynthesizeBuckets, isSlotUserTelemetryKnown, resolveBucketSlotDetail, } from './quota_slots.js';
+import { collectModelSlotsAndSynthesizeBuckets, evaluateSlotMetrics, isSlotUserTelemetryKnown, resolveBucketSlotDetail, } from './quota_slots.js';
 export * from './quota_schema.js';
 export * from './quota_slots.js';
 export * from './quota_endpoints.js';
@@ -211,7 +211,8 @@ function classifyBucketHealth(args) {
 }
 // Precedence: (1) explicit `models.quota_dial` (`'default'` or plugin `dial.source`/provider),
 // (2) active default model's plugin `dial` wiring when present, (3) max `used / cap` across active metered pools.
-function resolveQuotaPillState(buckets, opts) {
+function resolveQuotaPillState(rawBuckets, opts) {
+    const buckets = alignBucketsToSlotWindow(rawBuckets, opts.windowId, opts.nowMs, evaluateSlotMetrics);
     const allNonHidden = buckets.filter((b) => !b.hidden && b.providerEnabled);
     const totalBuckets = allNonHidden.length;
     const isActive = (b) => !opts.suppressedKeys.has(b.bucketKey) && !opts.disabledBucketKeys.has(b.bucketKey);
@@ -1341,6 +1342,7 @@ export function evaluateQuotaRisk(input, opts) {
             suppressedKeys,
             disabledBucketKeys,
             usage5mErrByBucket,
+            windowId,
             nowMs,
         }),
         kpi: buildKpiSummary(visibleBuckets),

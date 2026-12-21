@@ -645,87 +645,84 @@ export function rankOmniboxModels(snapshot, rawQuery = '', onSelectModel, readOn
 export function createModelsOmniboxProvider(getSnapshot, opts) {
     return {
         id: MODELS_OMNIBOX_PROVIDER_ID,
-        triggers: ['/', '>', ':', ''],
+        triggers: ['?', '/'],
         query(ctx) {
             if (ctx.signal.aborted)
                 return [];
             const snap = getSnapshot();
             const readOnly = Boolean(opts?.isReadOnly?.());
             const q = ctx.query.trim().toLowerCase();
-            const isJumpOnly = ctx.trigger === ':';
             const isModelOnly = /^models?(?:\s|$)/.test(q);
             const navItems = [];
             if (!isModelOnly) {
                 const cmds = [];
-                if (!isJumpOnly) {
-                    const quotaItem = {
-                        id: 'models.cmd:quota',
-                        label: '/quota',
-                        description: `Open model & slot quota view (${snap.pill.tooltip})`,
+                const quotaItem = {
+                    id: 'models.cmd:quota',
+                    label: '/quota',
+                    description: `Open model & slot quota view (${snap.pill.tooltip})`,
+                    category: 'Navigation',
+                    icon: 'gauge',
+                    keywords: ['quota', 'models', 'pools', 'slots', 'limits', 'usage', '429'],
+                    door: 'read',
+                    scoreBoost: 90,
+                    ...(opts?.onOpenQuota
+                        ? { onSelect: () => opts.onOpenQuota() }
+                        : { commandId: 'models.quota.open' }),
+                };
+                const refreshItem = {
+                    id: 'models.cmd:refresh',
+                    label: '/refresh',
+                    description: 'Refresh model catalog and quota telemetry',
+                    category: 'Models',
+                    icon: 'refresh-cw',
+                    keywords: ['refresh', 'quota', 'models', 'reload', 'poll'],
+                    door: 'two-way',
+                    scoreBoost: 70,
+                    ...(opts?.onRefresh
+                        ? { onSelect: () => opts.onRefresh() }
+                        : { commandId: 'models.refresh' }),
+                };
+                cmds.push(quotaItem);
+                const hasGuardrails = (snap.scopes.guardrails ?? 0) > 0 || snap.scopes.sharedSlot > 0;
+                if (hasGuardrails || q.startsWith('guardrail')) {
+                    cmds.push({
+                        id: 'models.cmd:guardrails',
+                        label: '/guardrails',
+                        description: `Open shared-slot guardrails, policy bounds & 5-metric telemetry (${formatNumber(snap.scopes.sharedSlot)} slots)`,
                         category: 'Navigation',
                         icon: 'gauge',
-                        keywords: ['quota', 'models', 'pools', 'slots', 'limits', 'usage', '429'],
+                        keywords: ['guardrails', 'guardrail', 'slots', 'shared', 'ceiling', 'throttle', 'quota'],
                         door: 'read',
-                        scoreBoost: 90,
+                        scoreBoost: 88,
                         ...(opts?.onOpenQuota
-                            ? { onSelect: () => opts.onOpenQuota() }
-                            : { commandId: 'models.quota.open' }),
-                    };
-                    const refreshItem = {
-                        id: 'models.cmd:refresh',
-                        label: '/refresh',
-                        description: 'Refresh model catalog and quota telemetry',
-                        category: 'Models',
-                        icon: 'refresh-cw',
-                        keywords: ['refresh', 'quota', 'models', 'reload', 'poll'],
-                        door: 'two-way',
-                        scoreBoost: 70,
-                        ...(opts?.onRefresh
-                            ? { onSelect: () => opts.onRefresh() }
-                            : { commandId: 'models.refresh' }),
-                    };
-                    cmds.push(quotaItem);
-                    const hasGuardrails = (snap.scopes.guardrails ?? 0) > 0 || snap.scopes.sharedSlot > 0;
-                    if (hasGuardrails || q.startsWith('guardrail')) {
+                            ? { onSelect: () => opts.onOpenQuota('shared-slot') }
+                            : { commandId: 'models.guardrails.open' }),
+                    });
+                }
+                cmds.push(refreshItem);
+                if (ctx.trigger === '?') {
+                    for (const b of snap.buckets) {
+                        if (b.hidden)
+                            continue;
+                        const scope = b.scopeCategory === 'shared-slot' ? 'shared-slot' : 'models';
+                        const badge = b.guardrail ? 'Guardrail' : b.sharingScope === 'shared_pool' ? 'Slot' : 'Pool';
+                        const statusTxt = b.remainingPct !== null ? `${formatPct1(b.remainingPct)} left` : b.freshnessText;
                         cmds.push({
-                            id: 'models.cmd:guardrails',
-                            label: '/guardrails',
-                            description: `Open shared-slot guardrails, policy bounds & 5-metric telemetry (${formatNumber(snap.scopes.sharedSlot)} slots)`,
-                            category: 'Navigation',
+                            id: `models.bucket:${b.bucketKey}`,
+                            label: b.displayName || b.bucketId,
+                            description: [b.provider, statusTxt, b.regime].filter(Boolean).join(' · '),
+                            category: b.guardrail ? 'Guardrails' : 'Quota Pools',
                             icon: 'gauge',
-                            keywords: ['guardrails', 'guardrail', 'slots', 'shared', 'ceiling', 'throttle', 'quota'],
+                            badge,
+                            keywords: [b.bucketId, b.bucketKey, b.provider, b.displayName, scope, 'quota', 'slot', 'pool'],
                             door: 'read',
-                            scoreBoost: 88,
-                            ...(opts?.onOpenQuota
-                                ? { onSelect: () => opts.onOpenQuota('shared-slot') }
-                                : { commandId: 'models.guardrails.open' }),
+                            scoreBoost: b.severity === 'danger' ? 75 : b.severity === 'warn' ? 65 : 45,
+                            ...(opts?.onOpenQuota ? { onSelect: () => opts.onOpenQuota(scope, b.bucketKey || b.bucketId) } : { commandId: 'models.quota.open' }),
                         });
                     }
-                    cmds.push(refreshItem);
-                }
-                for (const b of snap.buckets) {
-                    if (b.hidden)
-                        continue;
-                    const scope = b.scopeCategory === 'shared-slot' ? 'shared-slot' : 'models';
-                    const badge = b.guardrail ? 'Guardrail' : b.sharingScope === 'shared_pool' ? 'Slot' : 'Pool';
-                    const statusTxt = b.remainingPct !== null ? `${formatPct1(b.remainingPct)} left` : b.freshnessText;
-                    cmds.push({
-                        id: `models.bucket:${b.bucketKey}`,
-                        label: b.displayName || b.bucketId,
-                        description: [b.provider, statusTxt, b.regime].filter(Boolean).join(' · '),
-                        category: b.guardrail ? 'Guardrails' : 'Quota Pools',
-                        icon: 'gauge',
-                        badge,
-                        keywords: [b.bucketId, b.bucketKey, b.provider, b.displayName, scope, 'quota', 'slot', 'pool'],
-                        door: 'read',
-                        scoreBoost: b.severity === 'danger' ? 75 : b.severity === 'warn' ? 65 : 45,
-                        ...(opts?.onOpenQuota ? { onSelect: () => opts.onOpenQuota(scope, b.bucketKey || b.bucketId) } : { commandId: 'models.quota.open' }),
-                    });
                 }
                 navItems.push(...cmds);
             }
-            if (isJumpOnly)
-                return navItems;
             const modelItems = rankOmniboxModels(snap, q, opts?.onSelectModel, readOnly).map((r) => r.item);
             return isModelOnly ? modelItems : [...modelItems, ...navItems];
         },

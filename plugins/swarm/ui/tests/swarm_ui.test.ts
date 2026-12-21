@@ -742,11 +742,24 @@ describe('W4 4-mood classifyAgentsMood(), >= 1.5 s hysteresis, reason formatting
     assert.equal(agents[0]!.poolRisk, 'warn');
 
     assert.deepEqual(filterAgents(agents, 'all', 'status:attention').map((a) => a.id), ['worker2']);
+    assert.deepEqual(filterAgents(agents, 'all', 'attention').map((a) => a.id), ['worker2']);
+    assert.deepEqual(filterAgents(agents, 'all', 'working').map((a) => a.id), ['worker1']);
+    assert.deepEqual(filterAgents(agents, 'all', 'idle').map((a) => a.id), ['lead']);
+    assert.deepEqual(filterAgents(agents, 'all', 'offline').map((a) => a.id), ['reviewer']);
+    assert.deepEqual(filterAgents(agents, 'all', 'all').map((a) => a.id), []);
+    assert.deepEqual(
+      filterAgents(agents, 'all', 'task-35', (a) => (a.id === 'worker1' ? 'task-35 · Remove tabs' : '')).map((a) => a.id),
+      ['worker1'],
+    );
     assert.deepEqual(filterAgents(agents, 'all', 'model:model-alpha').map((a) => a.id), ['worker2', 'worker1']);
     assert.deepEqual(filterAgents(agents, 'all', 'role:reviewer').map((a) => a.id), ['reviewer']);
     assert.deepEqual(filterAgents(agents, 'working', 'cdp').map((a) => a.id), ['worker1']);
     assert.deepEqual(filterAgents(agents, 'all', '#rust').map((a) => a.id), ['worker2']);
     assert.deepEqual(filterAgents(agents, 'all', '@lead').map((a) => a.id), ['lead']);
+    assert.equal(swarm.resolveAgentFilterQuery('all', 'lead'), 'lead');
+    assert.equal(swarm.resolveAgentFilterQuery('attention', ''), 'status:attention');
+    assert.equal(swarm.resolveAgentFilterQuery('attention', 'lead'), 'status:attention lead');
+    assert.equal(swarm.resolveAgentFilterQuery('attention', 'status:attention lead'), 'status:attention lead');
   });
 });
 
@@ -1558,8 +1571,9 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
     const disabledProv = createSwarmOmniboxProvider(mockState, { signal: ac.signal, omniboxConfig: { enabled: false } });
     const omittedProv = createSwarmOmniboxProvider(mockState, { signal: ac.signal });
     const reqAc = new AbortController();
-    assert.deepEqual(await disabledProv.query({ trigger: '', query: '', signal: reqAc.signal }), []);
-    assert.deepEqual(await omittedProv.query({ trigger: '', query: '', signal: reqAc.signal }), []);
+    assert.deepEqual(disabledProv.triggers, ['?']);
+    assert.deepEqual(await disabledProv.query({ trigger: '?', query: '', signal: reqAc.signal }), []);
+    assert.deepEqual(await omittedProv.query({ trigger: '?', query: '', signal: reqAc.signal }), []);
 
     const navEvents: Array<Readonly<Record<string, unknown>>> = [];
     const storeProvider = createSwarmOmniboxProvider(mockState, {
@@ -1568,8 +1582,8 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
       navigate: (next) => navEvents.push(next),
     });
     assert.equal(storeProvider.id, 'swarm.omnibox.store');
-    assert.deepEqual(storeProvider.triggers, ['#', '>', ':', '']);
-    const items = await storeProvider.query({ trigger: '', query: '', signal: reqAc.signal });
+    assert.deepEqual(storeProvider.triggers, ['?']);
+    const items = await storeProvider.query({ trigger: '?', query: '', signal: reqAc.signal });
     const ids = items.map((i) => i.id);
     assert.ok(ids.includes('swarm.store:agent:worker7'));
     assert.ok(ids.includes('swarm.store:channel:general'));
@@ -1600,11 +1614,11 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
       total: nodes.length + 1,
       loading: false,
     };
-    const updatedItems = await storeProvider.query({ trigger: '#', query: '', signal: reqAc.signal });
+    const updatedItems = await storeProvider.query({ trigger: '?', query: '', signal: reqAc.signal });
     assert.ok(updatedItems.some((i) => i.id === 'swarm.store:channel:ops'), 'reactive Store update must refresh cached index');
 
     reqAc.abort();
-    assert.deepEqual(await storeProvider.query({ trigger: '#', query: 'worker', signal: reqAc.signal }), []);
+    assert.deepEqual(await storeProvider.query({ trigger: '?', query: 'worker', signal: reqAc.signal }), []);
     ac.abort();
   });
 
@@ -2006,6 +2020,7 @@ describe('Viewer username / LDAP principal rendering, initials & commits (task-6
     assert.deepEqual(normalizePrincipal('human:owner', 'jdoe'), { id: 'jdoe', kind: 'human' });
     assert.deepEqual(normalizePrincipal('human:human', 'jdoe'), { id: 'jdoe', kind: 'human' });
     assert.deepEqual(normalizePrincipal('owner', 'jdoe'), { id: 'jdoe', kind: 'human' });
+    assert.deepEqual(normalizePrincipal('local', 'jdoe'), { id: 'jdoe', kind: 'human' });
     assert.deepEqual(normalizePrincipal('user', 'jdoe'), { id: 'jdoe', kind: 'human' });
 
     // Multi-user human author is preserved (NOT overwritten by viewer 'jdoe').
@@ -2095,8 +2110,10 @@ describe('Viewer username / LDAP principal rendering, initials & commits (task-6
 
     assert.equal(byId.get('m-leg-1')!.message.author, 'jdoe');
     assert.equal(byId.get('m-leg-1')!.message.authorKind, 'human');
+    assert.equal(byId.get('m-leg-1')!.compact, false);
     assert.equal(byId.get('m-leg-2')!.message.author, 'jdoe');
     assert.equal(byId.get('m-leg-2')!.message.authorKind, 'human');
+    assert.equal(byId.get('m-leg-2')!.compact, false, 'consecutive human messages must keep author header');
     assert.equal(byId.get('m-alice')!.message.author, 'alice');
     assert.equal(byId.get('m-alice')!.message.authorKind, 'human');
     assert.equal(byId.get('m-lead')!.message.author, 'lead');
@@ -2871,6 +2888,135 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
     const sr2 = stabKn.stabilize([{ ...pmRow }], refGraph.knowledgeById);
     assert.notEqual(sr2[0], sr1[0], 'hydrating a knowledge doc referenced via about must refresh the row');
 
+    // task-41: initial & subsequent short human messages always keep their full <imp-message> username header
+    // across feeds and threads (optimistic send -> SSE reconcile -> reload), while short consecutive agent rows stay grouped.
+    const t41 = Date.UTC(2026, 11, 21, 15, 0, 0);
+    const t41Root: NodeRecord = {
+      id: 'msg-t41-root', tags: ['message'], owner: 'human:owner',
+      body: { body: 'The omnibox is a bit too aggressive when typing a normal message.', author: 'human:jdoe', created_at: t41, client_op_id: 'op-t41-root' },
+      version: 1, updated_at: t41,
+    };
+    const t41Feed1: NodeRecord = {
+      id: 'msg-t41-f1', tags: ['message'], owner: 'human:owner',
+      body: { body: 'Quick follow-up in main feed', author: 'human:jdoe', created_at: t41 + 20_000, client_op_id: 'op-t41-f1' },
+      version: 1, updated_at: t41 + 20_000,
+    };
+    const t41Lead1: NodeRecord = {
+      id: 'node-t41-l1', tags: ['channel:main', 'message'], owner: 'agent:lead',
+      body: { body: 'Agreed — keep plain typing quiet.', created_at: t41 + 60_000, thread_id: 'msg-t41-root' },
+      version: 1, updated_at: t41 + 60_000,
+    };
+    const t41Lead2: NodeRecord = {
+      id: 'node-t41-l2', tags: ['channel:main', 'message'], owner: 'agent:lead',
+      body: { body: 'Using ? for general search.', created_at: t41 + 75_000, thread_id: 'msg-t41-root' },
+      version: 1, updated_at: t41 + 75_000,
+    };
+    const t41Reply1: NodeRecord = {
+      id: 'msg-t41-r1', tags: ['message'], owner: 'human:owner',
+      body: { body: 'Perfect', author: 'human:jdoe', created_at: t41 + 120_000, thread_id: 'msg-t41-root', reply_to: 'msg-t41-root' },
+      version: 1, updated_at: t41 + 120_000,
+    };
+    const t41Lead3: NodeRecord = {
+      id: 'node-t41-l3', tags: ['channel:main', 'message'], owner: 'agent:lead',
+      body: { body: 'On it — queuing the update now.', created_at: t41 + 150_000, thread_id: 'msg-t41-root' },
+      version: 1, updated_at: t41 + 150_000,
+    };
+    // Exact 74-char and 52-char consecutive human replies 31.5s apart (both <= COMPACT_GROUP_MAX_CHARS = 80).
+    const t41Reply2: NodeRecord = {
+      id: 'msg-t41-r2', tags: ['message'], owner: 'human:owner',
+      body: { body: 'Why do we need items and jump? How are they different from general search?', author: 'human:jdoe', created_at: t41 + 165_000, thread_id: 'msg-t41-root', reply_to: 'msg-t41-root' },
+      version: 1, updated_at: t41 + 165_000,
+    };
+    const t41Alice1: NodeRecord = {
+      id: 'msg-t41-a1', tags: ['message'], owner: 'human:owner',
+      body: { body: 'Plus one on keeping it quiet.', from: 'human:alice', created_at: t41 + 210_000, thread_id: 'msg-t41-root', reply_to: 'msg-t41-root' },
+      version: 1, updated_at: t41 + 210_000,
+    };
+    const t41Alice2: NodeRecord = {
+      id: 'msg-t41-a2', tags: ['message'], owner: 'human:alice',
+      body: { body: 'Same for mobile.', author: 'human:alice', created_at: t41 + 225_000, thread_id: 'msg-t41-root', reply_to: 'msg-t41-root' },
+      version: 1, updated_at: t41 + 225_000,
+    };
+    const t41Sys: NodeRecord = {
+      id: 'node-t41-sys', tags: ['message'], owner: 'system',
+      body: { body: 'thread synced', created_at: t41 + 240_000, thread_id: 'msg-t41-root' },
+      version: 1, updated_at: t41 + 240_000,
+    };
+    const t41Reply3Ops = pureGraph.buildSendMessageOps({
+      id: 'msg-t41-r3', clientOpId: 'op-t41-r3',
+      text: 'Add a btw command to my to-do list under commands.md',
+      author: pureGraph.formatHumanPrincipal(undefined, 'jdoe'),
+      replyTo: 'msg-t41-root', createdAt: t41 + 196_500,
+    });
+    const t41Feed2Ops = pureGraph.buildSendMessageOps({
+      id: 'msg-t41-f2', clientOpId: 'op-t41-f2',
+      text: 'Second short feed follow-up',
+      author: pureGraph.formatHumanPrincipal(undefined, 'jdoe'),
+      createdAt: t41 + 40_000,
+    });
+    const t41Outbox: OutboxEntry[] = [
+      { clientOpId: 'op-t41-r3', ops: t41Reply3Ops, baseSeq: 1, enqueuedAt: t41 + 196_500, attempts: 1, status: 'inflight' },
+      { clientOpId: 'op-t41-f2', ops: t41Feed2Ops, baseSeq: 1, enqueuedAt: t41 + 40_000, attempts: 1, status: 'queued' },
+    ];
+    const assertFullAuthorRow = (row: Extract<ReturnType<typeof pureGraph.buildThreadRows>[number], { kind: 'message' }>, wantAuthor: string, inThread: boolean, prev?: FakeEl): FakeEl => {
+      assert.equal(row.compact, false, `${row.message.id} must not compact-group`);
+      assert.equal(row.message.author, wantAuthor, `${row.message.id} author`);
+      const el = msgBody.renderStreamRow(doc as unknown as Document, row, hooks, { inThread, nowMs: t41 + 300_000, ...(prev ? { prev: prev as unknown as HTMLElement } : {}) }) as unknown as FakeEl;
+      assert.equal(el.dataset['compact'], undefined, `${row.message.id} must omit data-compact`);
+      const im = el.querySelector(':scope > imp-message') as unknown as Record<string, unknown> | null;
+      assert.ok(im, `${row.message.id} must render full <imp-message>`);
+      assert.equal(im['author'], wantAuthor, `${row.message.id} <imp-message>.author`);
+      return el;
+    };
+    const t41Base = [t41Root, t41Feed1, t41Lead1, t41Lead2, t41Reply1, t41Lead3, t41Reply2];
+    const t41ConfirmedReply3: NodeRecord = {
+      id: 'msg-t41-r3', tags: ['message'], owner: 'human:owner',
+      body: { body: 'Add a btw command to my to-do list under commands.md', author: 'human:jdoe', created_at: t41 + 196_500, client_op_id: 'op-t41-r3', thread_id: 'msg-t41-root', reply_to: 'msg-t41-root' },
+      version: 1, updated_at: t41 + 196_500,
+    };
+    // Server echo omitting body.author (only owner: human:owner) with a server-assigned ID still resolves to viewer 'jdoe'.
+    const t41ConfirmedFeed2: NodeRecord = {
+      id: 'msg-t41-f2-srv', tags: ['message'], owner: 'human:owner',
+      body: { body: 'Second short feed follow-up', created_at: t41 + 40_000, client_op_id: 'op-t41-f2' },
+      version: 1, updated_at: t41 + 40_000,
+    };
+    const t41Phases: Array<{ label: string; nodes: NodeRecord[]; outbox: OutboxEntry[]; feed2Id: string; extra: boolean }> = [
+      { label: 'optimistic', nodes: t41Base, outbox: t41Outbox, feed2Id: 'msg-t41-f2', extra: false },
+      { label: 'sse-reconcile', nodes: [...t41Base, t41ConfirmedReply3, t41ConfirmedFeed2], outbox: t41Outbox, feed2Id: 'msg-t41-f2-srv', extra: false },
+      { label: 'reload', nodes: [...t41Base, t41ConfirmedReply3, t41ConfirmedFeed2, t41Alice1, t41Alice2, t41Sys], outbox: [], feed2Id: 'msg-t41-f2-srv', extra: true },
+    ];
+    let prevR2El: FakeEl | undefined;
+    for (const ph of t41Phases) {
+      const g41 = pureGraph.projectStoreGraph(ph.nodes, [], { outbox: ph.outbox, selfId: 'jdoe' });
+      const fRows = pureGraph.buildOmniRows(g41.omniMessages, { selfId: 'jdoe' }).rows
+        .filter((r): r is Extract<typeof r, { kind: 'message' }> => r.kind === 'message');
+      assert.deepEqual(fRows.map((r) => r.message.id), ['msg-t41-root', 'msg-t41-f1', ph.feed2Id], `${ph.label}: feed dedup`);
+      for (const r of fRows) assertFullAuthorRow(r, 'jdoe', false);
+
+      const tRows = pureGraph.buildThreadRows(g41.messagesById.get('msg-t41-root')!, g41.repliesByRoot.get('msg-t41-root')!)
+        .filter((r): r is Extract<typeof r, { kind: 'message' }> => r.kind === 'message');
+      const byId41 = new Map(tRows.map((r) => [r.message.id, r]));
+      assert.equal(tRows.filter((r) => r.message.id === 'msg-t41-r3').length, 1, `${ph.label}: no duplicate reply`);
+      for (const id of ['msg-t41-root', 'msg-t41-r1', 'msg-t41-r2', 'msg-t41-r3']) {
+        const el = assertFullAuthorRow(byId41.get(id)!, 'jdoe', true, id === 'msg-t41-r2' ? prevR2El : undefined);
+        if (id === 'msg-t41-r2') {
+          if (prevR2El) assert.equal(el, prevR2El, `${ph.label}: unchanged human row preserves DOM`);
+          prevR2El = el;
+        }
+      }
+      assert.equal(byId41.get('node-t41-l1')!.message.author, 'lead');
+      assert.equal(byId41.get('node-t41-l1')!.compact, false);
+      assert.equal(byId41.get('node-t41-l2')!.message.author, 'lead');
+      assert.equal(byId41.get('node-t41-l2')!.compact, true, `${ph.label}: short consecutive agent rows stay compact`);
+      assert.equal(byId41.get('node-t41-l3')!.compact, false);
+      if (ph.extra) {
+        assertFullAuthorRow(byId41.get('msg-t41-a1')!, 'alice', true);
+        assertFullAuthorRow(byId41.get('msg-t41-a2')!, 'alice', true);
+        assert.equal(g41.messagesById.get('node-t41-sys')!.author, 'system');
+        assert.equal(g41.messagesById.get('node-t41-sys')!.authorKind, 'system');
+      }
+    }
+
     ac.abort();
   });
 
@@ -3020,7 +3166,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
         omniboxConfig: { enabled: true },
         navigate: (next) => navs.push(next),
       });
-      const visItems = await prov.query({ trigger: '', query: '', signal: ac.signal });
+      const visItems = await prov.query({ trigger: '?', query: '', signal: ac.signal });
       assert.ok(visItems.some((i) => i.id === 'swarm.store:fw-root-1'));
       await visItems.find((i) => i.id === 'swarm.store:fw-root-1')?.onSelect?.();
       await visItems.find((i) => i.id === 'swarm.store:task-det')?.onSelect?.();
@@ -3037,7 +3183,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
           total: 4,
           loading: false,
         };
-        const hidItems = await prov.query({ trigger: '', query: '', signal: ac.signal });
+        const hidItems = await prov.query({ trigger: '?', query: '', signal: ac.signal });
         assert.equal(hidItems.some((i) => i.id === 'swarm.store:fw-root-1'), false, 'hidden plugin-channel thread must be omitted');
         assert.equal(hidItems.some((i) => i.id === 'swarm.store:channel:imp::flywheel'), false);
         assert.ok(hidItems.some((i) => i.id === 'swarm.store:m-human'));
@@ -4706,7 +4852,7 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
       navigate: (n) => navs.push(n),
     });
     assert.equal(liveChOpens, 1, 'omnibox provider must share the CHANNEL_QUERY_TAGS query slot');
-    const items = await prov.query({ trigger: '', query: '', signal: ac.signal });
+    const items = await prov.query({ trigger: '?', query: '', signal: ac.signal });
     assert.equal(items.find((i) => i.id === 'swarm.store:task-91')?.badge, 'in_review');
     const goalItem = items.find((i) => i.id === 'swarm.store:goal-7');
     assert.equal(goalItem?.category, 'Goals');
@@ -4726,7 +4872,7 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
         { id: 'goal-7', tags: ['goal', 'status:shipped'], owner: 'store', body: { title: 'Ship live sync', status: 'shipped' }, version: 2, updated_at: 40 },
       ],
     };
-    const next = await prov.query({ trigger: '', query: '', signal: ac.signal });
+    const next = await prov.query({ trigger: '?', query: '', signal: ac.signal });
     assert.deepEqual(next.map((i) => [i.id, i.badge]), [['swarm.store:goal-7', 'shipped']]);
     ac.abort();
   });
@@ -4754,107 +4900,140 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     assert.deepEqual(out.map((e) => e.kind), ['assigned_to', 'review_by', 'approves']);
   });
 
-  it('createAgentsTopbarSync publishes inline status tabs in shell across all viewports and keeps standalone intact (task-19)', async () => {
+  it('createAgentsTopbarSync publishes tab-free search/add actions in shell and keeps standalone search intact (task-35)', async () => {
     const { createAgentsTopbarSync } = await import('../agent_sync.ts');
     const mkEl = (inShell = false) => {
       const events: Array<Record<string, unknown>> = [];
+      const listeners = new Map<string, Array<(ev: unknown) => void>>();
+      let focused = 0;
       return {
         hidden: false,
         value: '',
         dataset: {} as Record<string, string>,
         events,
+        get focused() { return focused; },
         closest: (sel: string) => (inShell && sel === '[data-widget="workbench.shell"]' ? {} : null),
-        addEventListener: () => {},
+        addEventListener: (type: string, fn: (ev: unknown) => void) => {
+          const list = listeners.get(type) ?? [];
+          list.push(fn);
+          listeners.set(type, list);
+        },
+        fire: (type: string, ev: unknown = {}) => {
+          for (const fn of listeners.get(type) ?? []) fn(ev);
+        },
         dispatchEvent: (ev: Event) => {
           events.push((ev as CustomEvent<Record<string, unknown>>).detail);
           return true;
         },
-        focus: () => {},
+        focus: () => { focused += 1; },
       };
     };
-    const statusPills = [
-      { id: 'all', label: 'All' },
-      { id: 'attention', label: 'Attention' },
-      { id: 'working', label: 'Working' },
-      { id: 'idle', label: 'Idle' },
-      { id: 'offline', label: 'Offline' },
-    ] as const;
-    const counts = { all: 3, attention: 0, working: 3, idle: 0, offline: 0 };
 
-    // In-shell: hides in-body pills + empty bar, publishes all 5 tabs + counts, dedups identical state, clears on detail.
+    // In-shell: collapses empty bar, publishes filter + add-agent actions with tabs: null, dedups identical state, clears on detail.
     const ac = new AbortController();
     const wrap = mkEl(true);
     const bar = mkEl();
-    const pills = mkEl();
     const tools = mkEl();
     const addBtn = mkEl();
     addBtn.dataset['action'] = 'add-agent';
     const filterInput = mkEl();
-    const picked: string[] = [];
+    const triggerBtn = mkEl();
+    let currentQ = '';
     const sync = createAgentsTopbarSync({
       wrap: wrap as never,
       bar: bar as never,
-      pills: pills as never,
       tools: tools as never,
       addBtn: addBtn as never,
       filterInput: filterInput as never,
-      statusPills,
       signal: ac.signal,
-      getQuery: () => '',
+      getQuery: () => currentQ,
       onAdd: () => {},
-      onStatusChange: (s) => picked.push(s),
     });
 
-    sync.syncRoster('', 'all', counts);
+    sync.syncRoster('');
     assert.equal(wrap.dataset['inShell'], 'true');
-    assert.equal(pills.hidden, true, 'in-body status pills stay hidden in shell');
     assert.equal(tools.hidden, true, 'filter row collapses when query is empty');
-    assert.equal(bar.hidden, true, 'entire in-body bar collapses when pills and tools are hidden');
+    assert.equal(bar.hidden, true, 'entire in-body bar collapses when filter is closed');
     assert.equal(addBtn.hidden, true);
     assert.equal(addBtn.dataset['action'], undefined);
     assert.equal(wrap.events.length, 1);
-    const tabs = wrap.events[0]!['tabs'] as { value: string; items: Array<{ id: string; label: string; count: string }>; onChange: (id: string) => void };
-    assert.equal(tabs.value, 'all');
-    assert.deepEqual(tabs.items.map((t) => `${t.id}:${t.count}`), ['all:3', 'attention:0', 'working:3', 'idle:0', 'offline:0']);
-    tabs.onChange('working');
-    assert.deepEqual(picked, ['working']);
+    assert.equal(wrap.events[0]!['tabs'], null, 'no top status tabs published in shell');
+    const actions0 = wrap.events[0]!['actions'] as Array<{
+      id: string;
+      pressed?: boolean;
+      indicator?: boolean;
+      onTriggerChange?: (el: unknown) => void;
+    }>;
+    assert.deepEqual(actions0.map((a) => a.id), ['filter', 'add-agent']);
+    assert.equal(actions0[0]!.pressed, false);
+    assert.equal(actions0[0]!.indicator, false);
+    actions0[0]!.onTriggerChange?.(triggerBtn);
 
-    sync.syncRoster('', 'all', counts);
+    sync.syncRoster('');
     assert.equal(wrap.events.length, 1, 'identical roster state does not re-dispatch');
 
-    sync.syncRoster('lead', 'working', { ...counts, idle: 1, all: 4 });
-    assert.equal(pills.hidden, true, 'pills remain hidden when filter input expands');
+    // Deep-linked / active query auto-expands the filter row and sets the active indicator without tabs.
+    currentQ = 'status:attention';
+    filterInput.value = currentQ;
+    sync.syncRoster(currentQ);
     assert.equal(tools.hidden, false);
     assert.equal(bar.hidden, false);
     assert.equal(wrap.events.length, 2);
+    assert.equal(wrap.events[1]!['tabs'], null);
+    const actions1 = wrap.events[1]!['actions'] as Array<{ pressed?: boolean; indicator?: boolean }>;
+    assert.equal(actions1[0]!.pressed, true);
+    assert.equal(actions1[0]!.indicator, true);
+
+    // Clearing an auto-expanded input via imp-input (even without a prior focusin, e.g. unfocused × click
+    // or headless Escape) keeps it open until a second Escape dismisses it back to the toggle.
+    currentQ = '';
+    filterInput.value = '';
+    filterInput.fire('imp-input', { detail: { value: '' } });
+    sync.syncRoster('');
+    assert.equal(tools.hidden, false, 'search stays open after clearing query via imp-input');
+    let stopped = false;
+    filterInput.fire('keydown', { key: 'Escape', stopPropagation: () => { stopped = true; } });
+    assert.equal(stopped, true);
+    assert.equal(triggerBtn.focused, 1, 'Escape on empty search restores focus to topbar trigger');
+    sync.syncRoster('');
+    assert.equal(tools.hidden, true);
+    assert.equal(bar.hidden, true);
+
+    // Focusing an auto-expanded input also latches it open across query clear.
+    currentQ = 'status:working';
+    filterInput.value = currentQ;
+    sync.syncRoster(currentQ);
+    filterInput.fire('focusin');
+    currentQ = '';
+    filterInput.value = '';
+    sync.syncRoster('');
+    assert.equal(tools.hidden, false, 'focused search stays open after clearing query');
+    filterInput.fire('keydown', { key: 'Escape', stopPropagation: () => {} });
+    sync.syncRoster('');
+    assert.equal(tools.hidden, true);
 
     sync.syncDetail();
-    assert.equal(wrap.events.length, 3);
-    assert.equal(wrap.events[2]!['tabs'], null);
-    assert.deepEqual(wrap.events[2]!['actions'], []);
+    const last = wrap.events[wrap.events.length - 1]!;
+    assert.equal(last['tabs'], null);
+    assert.deepEqual(last['actions'], []);
 
-    // Standalone: keeps in-body pills, filter, and add button visible with zero topbar events.
+    // Standalone: keeps in-body search filter and add button visible with zero topbar events.
     const sWrap = mkEl(false);
     const sBar = mkEl();
-    const sPills = mkEl();
     const sTools = mkEl();
     const sAdd = mkEl();
     const sSync = createAgentsTopbarSync({
       wrap: sWrap as never,
       bar: sBar as never,
-      pills: sPills as never,
       tools: sTools as never,
       addBtn: sAdd as never,
       filterInput: mkEl() as never,
-      statusPills,
       signal: ac.signal,
       getQuery: () => '',
       onAdd: () => {},
-      onStatusChange: () => {},
     });
-    sSync.syncRoster('', 'all', counts);
+    sSync.syncRoster('');
     assert.equal(sWrap.dataset['inShell'], 'false');
-    assert.equal(sPills.hidden, false);
     assert.equal(sTools.hidden, false);
     assert.equal(sBar.hidden, false);
     assert.equal(sAdd.hidden, false);

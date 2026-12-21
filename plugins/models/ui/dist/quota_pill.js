@@ -42,6 +42,18 @@ export function buildQuotaViewUrl(params) {
     }
     return `?${sp.toString()}`;
 }
+/** Formats the compact numeric label centered inside the 32x32 dial (without `%`), keeping non-zero `<0.5%` distinct from `0%`. */
+export function formatDialPctNumber(pct, blocked = false) {
+    if (blocked)
+        return '100';
+    if (pct === null || !Number.isFinite(pct))
+        return null;
+    const clean = Math.max(0, pct);
+    if (clean === 0)
+        return '0';
+    const rounded = Math.round(clean);
+    return rounded === 0 ? '<1' : String(rounded);
+}
 function usePluginDial(b, pill) {
     return (pill.dialMode === 'plugin' &&
         b.dial !== null &&
@@ -133,7 +145,7 @@ function popoverRowSubtitle(b, pill) {
             parts.push(b.window);
         return parts.join(' · ') || b.reasonText;
     }
-    if (b.maxMetric5m !== null) {
+    if (b.maxMetric5m !== null && (b.capWindowLabel === null || b.capWindowLabel === '5m')) {
         const m = b.maxMetric5m;
         const base = m.state === 'blocked'
             ? `${m.label} · ${m.levelText}`
@@ -144,6 +156,9 @@ function popoverRowSubtitle(b, pill) {
             return `${b.reasonText} · ${base}`;
         }
         return base;
+    }
+    if (b.capMetricLabel && b.capUsagePairText) {
+        return b.capWindowLabel ? `${b.capMetricLabel} · ${b.capUsagePairText} · ${b.capWindowLabel}` : `${b.capMetricLabel} · ${b.capUsagePairText}`;
     }
     if (b.capUsagePairText)
         return b.capUsagePairText;
@@ -664,12 +679,11 @@ export class ImpModelsQuotaPill extends ImpElement {
             }
             else {
                 const clamped = Math.min(1, Math.max(0, pill.gaugeFraction));
-                const fillPct = Math.round(clamped * 1000) / 10;
                 const rawPct = pill.capProximityPct !== null && Number.isFinite(pill.capProximityPct)
                     ? Math.max(0, pill.capProximityPct)
                     : clamped * 100;
-                const roundedPct = pill.health === 'blocked' ? 100 : Math.round(rawPct);
-                const numStr = String(roundedPct);
+                const fillPct = rawPct > 0 ? Math.max(0.1, Math.round(clamped * 1000) / 10) : Math.round(clamped * 1000) / 10;
+                const numStr = formatDialPctNumber(rawPct, pill.health === 'blocked') ?? MISSING_VALUE;
                 dial.setAttribute('data-gauge', String(clamped));
                 dial.setAttribute('data-fill-pct', String(fillPct));
                 if (fillPct > 0) {
