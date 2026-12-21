@@ -28,7 +28,7 @@ emits = [
     "trace.goal_nudge",
 ]
 requires = ["store"]
-isolated_edge_kinds = ["forked_from"]
+isolated_edge_kinds = ["forked_from", "claims"]
 
 [config_schema]
 type = "object"

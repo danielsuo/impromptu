@@ -1941,10 +1941,14 @@ async fn whitespace_padded_edges_and_disabled_actor_liveness_cannot_bypass_swarm
         }
         let s = hooked_store();
         s.install_hook_plugin(&sw).unwrap();
-        // In-proc `install_hook_plugin(&Swarm)` also isolates `forked_from` immediately.
+        // In-proc `install_hook_plugin(&Swarm)` isolates `forked_from` and `claims` immediately.
         assert!(
             s.isolated_edge_kinds().contains(&"forked_from".to_string()),
             "{mode}: Swarm install must isolate forked_from"
+        );
+        assert!(
+            s.isolated_edge_kinds().contains(&"claims".to_string()),
+            "{mode}: Swarm install must isolate claims"
         );
         put_node(
             &s,

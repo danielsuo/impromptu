@@ -10,7 +10,7 @@
     font-weight: var(--imp-fw-regular);
     line-height: var(--imp-lh-prose);
     letter-spacing: var(--imp-track-body);
-    overscroll-behavior-block: none;
+    overscroll-behavior-block: contain;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
     text-rendering: optimizeLegibility;
@@ -28,7 +28,7 @@
     color: var(--imp-fg);
     font-size: var(--imp-fs-base);
     line-height: var(--imp-lh-prose);
-    overscroll-behavior-block: none;
+    overscroll-behavior-block: contain;
   }
 
   /* Native OS controls, pickers, scrollbars, and Top-Layer roots inherit scheme cleanly. */

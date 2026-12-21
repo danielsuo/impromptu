@@ -246,5 +246,17 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       assert.match(css, /overscroll-behavior(?:-[xy])?\s*:\s*contain\s*;/, `${rel} missing overscroll-behavior(-y/-x): contain`);
       assert.match(css, /touch-action\s*:\s*pan-(?:y|x|x\s+pan-y)\s*;/, `${rel} missing clean pan-* touch-action`);
     }
+
+    // Root html/body and <imp-shell> must use `contain` (not `none`): Chromium propagates root
+    // `overscroll-behavior: none` into non-root scrollers and suppresses native elastic overscroll.
+    for (const rel of ['ui/theme/base.css', 'ui/components/shell.css']) {
+      const css = stripComments(readFileSync(join(rootDir, rel), 'utf8'));
+      assert.doesNotMatch(css, /overscroll-behavior(?:-y|-block)?\s*:\s*none\b/, `${rel} must not set overscroll-behavior: none`);
+      assert.match(css, /overscroll-behavior(?:-y|-block)?\s*:\s*contain\s*;/, `${rel} must set overscroll-behavior: contain`);
+    }
+    const scrollCss = stripComments(readFileSync(join(COMP_DIR, 'scroll.css'), 'utf8'));
+    assert.match(scrollCss, /:scope\[bounce='false'\]\s*\{\s*overscroll-behavior\s*:\s*none\s*;\s*\}/);
+    assert.match(scrollCss, /:root:not\(\[data-motion='full'\]\)\s+:scope\s*\{\s*overscroll-behavior\s*:\s*none\s*;\s*\}/);
+    assert.match(scrollCss, /:root:is\(\[data-motion='reduce'\],\s*\[data-motion='reduced'\]\)\s+:scope\s*\{\s*overscroll-behavior\s*:\s*none\s*;\s*\}/);
   });
 });

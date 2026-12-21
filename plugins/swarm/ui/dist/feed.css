@@ -107,6 +107,7 @@
       min-block-size: 0;
       overflow: hidden auto;
       overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
     }
 
     .swarm-channel-group-label {
@@ -498,6 +499,7 @@
       max-block-size: 70dvh;
       overflow: hidden auto;
       overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
       touch-action: pan-y;
     }
 

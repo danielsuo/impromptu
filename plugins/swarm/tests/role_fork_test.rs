@@ -6,7 +6,7 @@ use agent_test_common as common;
 use async_trait::async_trait;
 use common::{reply_text, write_executable, write_file};
 use impromptu_core::{CancellationToken, Context, Event, EventQueue, Plugin};
-use impromptu_store::backend::{CommitError, CommitOp, NodeQuery, StoreEvent};
+use impromptu_store::backend::{CommitError, CommitOp, Handle, NodeQuery, StoreEvent};
 use impromptu_store::{
     in_memory_store, open_store_path, Caller, NodePutReq, ProtectedWrites, Store,
 };
@@ -23,8 +23,9 @@ use impromptu_swarm::{
     ActorUpsertReq, AgentStopArgs, AttentionCap, ForkReceipt, ForkReceiptStatus, ForkSkipReason,
     ReplyReq, RoleForkConfig, RoleForkPolicy, Spawn, SpawnConfig, SpawnHandle, SpawnLimits,
     StoreAgentSpec, StoreWiringOpts, TurnCheckpoint,
-    WakeForkDecision, WakeRouter, DEFAULT_MAX_TAIL_RECEIPTS, ENV_FORK_OF, ENV_FORK_ORIGIN_NODE,
-    ENV_FORK_ORIGIN_THREAD, ENV_FORK_TURN_ID, EVENT_WAKE_DELIVER, FORK_FOLLOWUP_SOURCE,
+    WakeForkDecision, WakeRouter, DEFAULT_MAX_TAIL_RECEIPTS, EDGE_KIND_APPROVES, EDGE_KIND_CLAIMS,
+    ENV_FORK_OF, ENV_FORK_ORIGIN_NODE, ENV_FORK_ORIGIN_THREAD, ENV_FORK_TURN_ID,
+    EVENT_TASK_APPROVED, EVENT_TASK_PROMOTED, EVENT_WAKE_DELIVER, FORK_FOLLOWUP_SOURCE,
     FORK_RECEIPT_PREFIX, FORK_RECOVERY_SOURCE, FORK_WAKE_PREFIX, MAX_RECEIPT_SUMMARY_CHARS,
     META_FORKED_FROM_TURN_ID, META_FORK_OF, META_FORK_ORIGIN_NODE, META_FORK_ORIGIN_THREAD,
     META_LAST_COMMITTED_TAPE_PATH, META_LAST_COMMITTED_TURN_ID, META_LAST_TURN_STATUS,
@@ -158,6 +159,17 @@ fn emit_wake(store: &Store, target_bare: &str, payload: Value) -> StoreEvent {
     }
     store
         .emit_event(&Caller::human("alice").unwrap(), EVENT_WAKE_DELIVER, &target, Some(pl))
+        .expect("emit wake.deliver")
+}
+
+fn emit_system_wake(store: &Store, target_bare: &str, payload: Value) -> StoreEvent {
+    let target = format!("agent:{target_bare}");
+    let mut pl = payload;
+    if let Some(obj) = pl.as_object_mut() {
+        obj.entry("target").or_insert_with(|| json!(target));
+    }
+    store
+        .emit_event(&Caller::raw("store"), EVENT_WAKE_DELIVER, &target, Some(pl))
         .expect("emit wake.deliver")
 }
 
@@ -2479,4 +2491,986 @@ fn large_tape_turn_done_doubling_scan_and_verified_only_checkpoint() {
         actor_get(&store, "cold").unwrap().unwrap().meta[META_LAST_COMMITTED_TURN_ID],
         json!("sess-mem:turn-4")
     );
+}
+
+#[tokio::test]
+async fn claims_edge_isolation_and_correlated_scope_mutual_exclusion() {
+    let tmp = TempDir::new().unwrap();
+    let store = new_store();
+    store.install_hook_plugin(&WakeRouter::default()).unwrap();
+    let alice = Caller::human("alice").unwrap();
+    let triage_caller = Caller::agent("triage").unwrap();
+
+    // Create task-42 on thread t-42, a lock node lock-task-42, and a linked review node review-42.
+    put_post(&store, "t1", &alice, "unrelated thread", &[]);
+    put_post(&store, "t-42", &alice, "task thread", &[]);
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("task-42".into()),
+                tags: vec!["task".into(), "status:approved".into()],
+                body: json!({
+                    "title": "Fix fork overlap",
+                    "thread_id": "t-42",
+                    "status": "approved",
+                }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("review-42".into()),
+                tags: vec!["review".into()],
+                body: json!({ "task_id": "task-42" }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+    store
+        .edge_put_kind(&alice, "review-42", &Handle::Node("task-42".into()), EDGE_KIND_APPROVES)
+        .unwrap();
+
+    // Configure standing trunk + RoleFork harness.
+    upsert_standing_trunk(&store, "triage", "triage", Some("lock-task-42"), Some("sess-t:turn-3"), None, &[]);
+    let gate = tmp.path().join("gate");
+    let bin = write_gated_fake_imp(tmp.path(), &gate, true, 0);
+    let cfg = RoleForkConfig::default().with_role("triage", RoleForkPolicy::with_max_forks(3));
+    let h = build_harness(store.clone(), "triage", bin, tmp.path().join("state"), cfg, 8);
+
+    // 1. Claims edge isolation: adding & deleting `claims` edge + mutating `lock-task-42`
+    //    must NOT match `Handle::Agent("triage")` or emit `wake.dispatch` / `wake.deliver`.
+    let seq_before = store.events_since(0, None).unwrap().last().map(|e| e.seq).unwrap_or(0);
+    store
+        .node_put(
+            &triage_caller,
+            NodePutReq {
+                id: Some("lock-task-42".into()),
+                tags: vec!["lock".into()],
+                body: json!({ "task_id": "task-42", "holder": "agent:triage" }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+    store
+        .edge_put_kind(
+            &triage_caller,
+            "agent:triage",
+            &Handle::Node("lock-task-42".into()),
+            EDGE_KIND_CLAIMS,
+        )
+        .unwrap();
+    store
+        .edge_delete_kind(
+            &triage_caller,
+            "agent:triage",
+            &Handle::Node("lock-task-42".into()),
+            EDGE_KIND_CLAIMS,
+        )
+        .unwrap();
+
+    let handles = [Handle::Agent("triage".into())];
+    let claim_events = store.events_since(seq_before, None).unwrap();
+    for ev in &claim_events {
+        assert!(
+            !store.event_matches_handles(ev, &handles),
+            "claims/lock event {ev:?} must NOT match agent:triage handle"
+        );
+        assert!(
+            ev.kind != EVENT_WAKE_DELIVER && ev.kind != "wake.dispatch",
+            "claims/lock mutation must NOT emit wake event: {ev:?}"
+        );
+    }
+
+    // 2. Trunk is active on `lock-task-42` (correlated to `task-42` / `t-42`).
+    //    A `task_approved` wake for `task-42` MUST route to trunk (SameThreadAsTrunk), NOT fork!
+    let w_approved_while_trunk_on_lock = emit_wake(
+        &store,
+        "triage",
+        json!({
+            "node_id": "task-42",
+            "thread_id": "t-42",
+            "reason": EVENT_TASK_APPROVED,
+        }),
+    );
+    let d_lock_overlap = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:triage", &w_approved_while_trunk_on_lock, None, store.now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        d_lock_overlap,
+        WakeForkDecision::DeliverToTrunk(ForkSkipReason::SameThreadAsTrunk)
+    );
+
+    // 3. Move trunk onto unrelated `t1`, then spawn fork F1 for `task_approved` on `task-42`.
+    upsert_standing_trunk(&store, "triage", "triage", Some("t1"), Some("sess-t:turn-4"), None, &[]);
+    let w_spawn = emit_wake(
+        &store,
+        "triage",
+        json!({
+            "node_id": "task-42",
+            "thread_id": "t-42",
+            "reason": EVENT_TASK_APPROVED,
+        }),
+    );
+    let d_spawn = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:triage", &w_spawn, None, store.now_ms())
+        .await
+        .unwrap();
+    let WakeForkDecision::Forked { fork_principal: f1, .. } = d_spawn else {
+        panic!("expected Forked, got {d_spawn:?}");
+    };
+    wait_until("f1 started", Duration::from_secs(5), || gate.join("started-t-42").exists()).await;
+
+    // 4. While F1 is active, correlated wakes for `t-42`, `review-42`, `lock-task-42`, and a
+    //    coalesced multi-thread wake `[t-42, t-99]` MUST ALL queue on F1 (no sibling fork).
+    for (label, payload) in [
+        ("thread root t-42", json!({ "node_id": "t-42" })),
+        ("linked review-42", json!({ "node_id": "review-42" })),
+        ("lock node lock-task-42", json!({ "node_id": "lock-task-42" })),
+        (
+            "coalesced multi-thread [t-42, t-99]",
+            json!({
+                "node_id": "t-99",
+                "reason": "coalesced",
+                "items": [
+                    { "node_id": "t-42", "thread_id": "t-42" },
+                    { "node_id": "t-99", "thread_id": "t-99" },
+                ],
+            }),
+        ),
+    ] {
+        let w = emit_wake(&store, "triage", payload);
+        let d = h
+            .bridge
+            .role_fork()
+            .route_wake(&store, &h.spawn, "agent:triage", &w, None, store.now_ms())
+            .await
+            .unwrap();
+        assert!(
+            matches!(d, WakeForkDecision::QueuedOnFork { ref fork_principal, .. } if fork_principal == &f1),
+            "{label} must queue on active fork {f1}, got {d:?}"
+        );
+    }
+    assert_eq!(h.bridge.role_fork().active_fork_count("triage", &h.spawn), 1);
+
+    fs::write(gate.join("release"), "ok").unwrap();
+    wait_until("f1 exits", Duration::from_secs(5), || {
+        h.bridge.role_fork().active_fork_count("triage", &h.spawn) == 0
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn completed_task_fork_absorbs_redundant_lifecycle_wakes_and_preserves_round2_reopen() {
+    let tmp = TempDir::new().unwrap();
+    let store = new_store();
+    let alice = Caller::human("alice").unwrap();
+    put_post(&store, "t1", &alice, "trunk thread", &[]);
+    put_post(&store, "t-42", &alice, "task thread", &[]);
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("task-42".into()),
+                tags: vec!["task".into(), "status:approved".into()],
+                body: json!({
+                    "title": "Ship fix",
+                    "thread_id": "t-42",
+                    "status": "approved",
+                }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+
+    upsert_standing_trunk(
+        &store,
+        "coordinator",
+        "coordinator",
+        Some("t1"),
+        Some("sess-t:turn-2"),
+        None,
+        &[],
+    );
+    let gate = tmp.path().join("gate");
+    let bin = write_gated_fake_imp(tmp.path(), &gate, true, 0);
+    let cfg = RoleForkConfig::default().with_role("coordinator", RoleForkPolicy::with_max_forks(2));
+    let h = build_harness(store.clone(), "coordinator", bin, tmp.path().join("state"), cfg, 8);
+
+    // 1. Spawn fork F1 for `task_approved` on `task-42`.
+    let w_approved = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": "task-42",
+            "thread_id": "t-42",
+            "reason": EVENT_TASK_APPROVED,
+        }),
+    );
+    let d_spawn = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:coordinator", &w_approved, None, store.now_ms())
+        .await
+        .unwrap();
+    let WakeForkDecision::Forked { fork_principal: f1, .. } = d_spawn else {
+        panic!("expected Forked, got {d_spawn:?}");
+    };
+    wait_until("f1 started", Duration::from_secs(5), || gate.join("started-t-42").exists()).await;
+
+    // 2. While F1 is running, queue 3 redundant task-lifecycle wakes + 1 genuine human reply.
+    let human_reply = reply_in_store(
+        &store,
+        &alice,
+        ReplyReq {
+            node_id: Some("t-42".into()),
+            body: "please also double check metrics".into(),
+            ..ReplyReq::default()
+        },
+    )
+    .unwrap();
+    let w_sub_done = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": "task-42",
+            "thread_id": "t-42",
+            "reason": "subscription",
+            "event_kind": "node.put",
+        }),
+    );
+    let w_promoted = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": "task-42",
+            "thread_id": "t-42",
+            "reason": EVENT_TASK_PROMOTED,
+        }),
+    );
+    let w_dup_approved = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": "task-42",
+            "thread_id": "t-42",
+            "reason": EVENT_TASK_APPROVED,
+        }),
+    );
+    let w_human = emit_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": human_reply.message.id,
+            "thread_id": "t-42",
+            "reason": "mention",
+            "event_kind": "node.put",
+        }),
+    );
+    for w in [&w_sub_done, &w_promoted, &w_dup_approved, &w_human] {
+        let d = h
+            .bridge
+            .role_fork()
+            .route_wake(&store, &h.spawn, "agent:coordinator", w, None, store.now_ms())
+            .await
+            .unwrap();
+        assert!(
+            matches!(d, WakeForkDecision::QueuedOnFork { ref fork_principal, .. } if fork_principal == &f1),
+            "expected QueuedOnFork on {f1}, got {d:?}"
+        );
+    }
+
+    // 3. F1 marks `task-42` done and exits cleanly.
+    store
+        .node_put(
+            &Caller::agent(&f1).unwrap(),
+            NodePutReq {
+                id: Some("task-42".into()),
+                tags: vec!["task".into(), "status:done".into()],
+                body: json!({
+                    "title": "Ship fix",
+                    "thread_id": "t-42",
+                    "status": "done",
+                }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+    fs::write(gate.join("release"), "ok").unwrap();
+
+    // Only the genuine human reply drains to trunk; the 3 task-lifecycle wakes are absorbed.
+    let mut delivered = Vec::new();
+    wait_until("f1 completes and drains human followup", Duration::from_secs(5), || {
+        delivered.extend(drain_queue(&h.sink));
+        h.bridge.role_fork().active_fork_count("coordinator", &h.spawn) == 0
+            && !delivered.is_empty()
+    })
+    .await;
+    tokio::task::yield_now().await;
+    delivered.extend(drain_queue(&h.sink));
+    assert_eq!(delivered.len(), 1, "expected only 1 human followup, got {delivered:?}");
+    assert_eq!(delivered[0].payload[PAYLOAD_FORK_FOLLOWUP], json!(true));
+    assert_eq!(delivered[0].payload["node_id"], json!(human_reply.message.id));
+
+    // 4. Late post-completion `subscription` (`status:done`), `task_promoted`, and duplicate
+    //    `task_approved` MUST be suppressed (`AlreadyHandledByFork`), even if trunk is idle!
+    for (label, reason) in [
+        ("late subscription done", "subscription"),
+        ("late task_promoted", EVENT_TASK_PROMOTED),
+        ("late duplicate task_approved", EVENT_TASK_APPROVED),
+    ] {
+        let w_late = emit_system_wake(
+            &store,
+            "coordinator",
+            json!({
+                "node_id": "task-42",
+                "thread_id": "t-42",
+                "reason": reason,
+            }),
+        );
+        let d_late = h
+            .bridge
+            .role_fork()
+            .route_wake(&store, &h.spawn, "agent:coordinator", &w_late, Some(false), store.now_ms())
+            .await
+            .unwrap();
+        assert_eq!(
+            d_late,
+            WakeForkDecision::AlreadyHandledByFork {
+                fork_principal: f1.clone(),
+                origin_thread: "t-42".into(),
+            },
+            "{label} must be suppressed as AlreadyHandledByFork"
+        );
+    }
+
+    // 5. New human reply on `t-42` MUST NOT be suppressed!
+    let human_reply_2 = reply_in_store(
+        &store,
+        &alice,
+        ReplyReq {
+            node_id: Some("t-42".into()),
+            body: "one more human question".into(),
+            ..ReplyReq::default()
+        },
+    )
+    .unwrap();
+    let w_human_2 = emit_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": human_reply_2.message.id,
+            "thread_id": "t-42",
+            "reason": "mention",
+        }),
+    );
+    let d_human_2 = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:coordinator", &w_human_2, Some(false), store.now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        d_human_2,
+        WakeForkDecision::DeliverToTrunk(ForkSkipReason::TrunkIdle),
+        "new human message must NOT be suppressed"
+    );
+
+    // 6. Round-2 reopen: `task-42` moves back to `in_progress` -> `approved` -> new `task_approved`
+    //    (with source_seq > task_done_seq). Must NOT be suppressed!
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("task-42".into()),
+                tags: vec!["task".into(), "status:in_progress".into()],
+                body: json!({
+                    "title": "Ship fix",
+                    "thread_id": "t-42",
+                    "status": "in_progress",
+                }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("task-42".into()),
+                tags: vec!["task".into(), "status:approved".into()],
+                body: json!({
+                    "title": "Ship fix",
+                    "thread_id": "t-42",
+                    "status": "approved",
+                }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+    let w_round2 = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": "task-42",
+            "thread_id": "t-42",
+            "reason": EVENT_TASK_APPROVED,
+        }),
+    );
+    let d_round2 = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:coordinator", &w_round2, Some(false), store.now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        d_round2,
+        WakeForkDecision::DeliverToTrunk(ForkSkipReason::TrunkIdle),
+        "round-2 reopened task_approved must NOT be suppressed"
+    );
+}
+
+#[tokio::test]
+async fn failed_fork_recovery_never_absorbs_queued_task_lifecycle_wakes() {
+    let tmp = TempDir::new().unwrap();
+    let store = new_store();
+    let alice = Caller::human("alice").unwrap();
+    put_post(&store, "t1", &alice, "trunk thread", &[]);
+    put_post(&store, "t-43", &alice, "task thread", &[]);
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("task-43".into()),
+                tags: vec!["task".into(), "status:approved".into()],
+                body: json!({
+                    "title": "Crash test",
+                    "thread_id": "t-43",
+                    "status": "approved",
+                }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+
+    upsert_standing_trunk(&store, "triage", "triage", Some("t1"), Some("sess-t:turn-2"), None, &[]);
+    let gate = tmp.path().join("gate");
+    // Unacted crash: exit_code=1 with no posts/tool actions.
+    let bin = write_gated_fake_imp(tmp.path(), &gate, true, 1);
+    let cfg = RoleForkConfig::default().with_role("triage", RoleForkPolicy::with_max_forks(3));
+    let h = build_harness(store.clone(), "triage", bin, tmp.path().join("state"), cfg, 8);
+
+    let w_approved = emit_system_wake(
+        &store,
+        "triage",
+        json!({
+            "node_id": "task-43",
+            "thread_id": "t-43",
+            "reason": EVENT_TASK_APPROVED,
+        }),
+    );
+    let d_spawn = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:triage", &w_approved, None, store.now_ms())
+        .await
+        .unwrap();
+    let WakeForkDecision::Forked { fork_principal: f1, .. } = d_spawn else {
+        panic!("expected Forked, got {d_spawn:?}");
+    };
+    wait_until("f1 started", Duration::from_secs(5), || gate.join("started-t-43").exists()).await;
+
+    let w_sub_done = emit_system_wake(
+        &store,
+        "triage",
+        json!({
+            "node_id": "task-43",
+            "thread_id": "t-43",
+            "reason": "subscription",
+        }),
+    );
+    let d_q = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:triage", &w_sub_done, None, store.now_ms())
+        .await
+        .unwrap();
+    assert!(matches!(d_q, WakeForkDecision::QueuedOnFork { .. }));
+
+    // Even if task-43 moved to done externally, crashing fork must NOT absorb wakes.
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("task-43".into()),
+                tags: vec!["task".into(), "status:done".into()],
+                body: json!({
+                    "title": "Crash test",
+                    "thread_id": "t-43",
+                    "status": "done",
+                }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+    fs::write(gate.join("release"), "ok").unwrap();
+
+    let mut delivered = Vec::new();
+    wait_until("recovery + queued followup delivered", Duration::from_secs(5), || {
+        delivered.extend(drain_queue(&h.sink));
+        delivered.len() >= 2
+    })
+    .await;
+    assert_eq!(delivered.len(), 2, "expected recovery + queued wakeup, got {delivered:?}");
+    assert_eq!(delivered[0].payload[PAYLOAD_FORK_RECOVERY], json!(true));
+    assert_eq!(delivered[0].payload["source"], json!(FORK_RECOVERY_SOURCE));
+    assert_eq!(delivered[1].payload[PAYLOAD_FORK_FOLLOWUP], json!(true));
+
+    // Subsequent task_approved after crash must NOT be suppressed (`AlreadyHandledByFork`).
+    let w_retry = emit_system_wake(
+        &store,
+        "triage",
+        json!({
+            "node_id": "task-43",
+            "thread_id": "t-43",
+            "reason": EVENT_TASK_APPROVED,
+        }),
+    );
+    let d_retry = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:triage", &w_retry, Some(false), store.now_ms())
+        .await
+        .unwrap();
+    assert_eq!(
+        d_retry,
+        WakeForkDecision::DeliverToTrunk(ForkSkipReason::TrunkIdle),
+        "failed fork {f1} must NOT suppress subsequent wakes"
+    );
+}
+
+#[tokio::test]
+async fn non_terminal_fork_never_poisons_first_approval_or_reopen_via_blocked_body_or_scan_cap() {
+    let tmp = TempDir::new().unwrap();
+    let store = new_store();
+    let alice = Caller::human("alice").unwrap();
+    put_post(&store, "t1", &alice, "trunk thread", &[]);
+    for (tid, th) in [("task-50", "t-50"), ("task-51", "t-51"), ("task-52", "t-52"), ("task-53", "t-53")] {
+        put_post(&store, th, &alice, "task thread", &[]);
+        store
+            .node_put(
+                &alice,
+                NodePutReq {
+                    id: Some(tid.into()),
+                    tags: vec![
+                        "task".into(),
+                        if tid == "task-50" { "status:in_review".into() } else { "status:approved".into() },
+                    ],
+                    body: json!({
+                        "title": format!("Work {tid}"),
+                        "thread_id": th,
+                        "status": if tid == "task-50" { "in_review" } else { "approved" },
+                    }),
+                    ..NodePutReq::default()
+                },
+            )
+            .unwrap();
+    }
+
+    upsert_standing_trunk(
+        &store,
+        "coordinator",
+        "coordinator",
+        Some("t1"),
+        Some("sess-t:turn-2"),
+        None,
+        &[],
+    );
+    let gate = tmp.path().join("gate");
+    let bin = write_gated_fake_imp(tmp.path(), &gate, true, 0);
+    let cfg = RoleForkConfig::default().with_role("coordinator", RoleForkPolicy::with_max_forks(2));
+    let h = build_harness(store.clone(), "coordinator", bin, tmp.path().join("state"), cfg, 8);
+
+    // Part A: Non-terminal `role:coordinator` ping on `task-50` (`status:in_review`) spawns F1.
+    let w_ping = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": "task-50",
+            "thread_id": "t-50",
+            "reason": "role:coordinator",
+        }),
+    );
+    let d_f1 = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:coordinator", &w_ping, None, store.now_ms())
+        .await
+        .unwrap();
+    let WakeForkDecision::Forked { fork_principal: f1, .. } = d_f1 else {
+        panic!("expected Forked, got {d_f1:?}");
+    };
+    wait_until("f1 started", Duration::from_secs(5), || gate.join("started-t-50").exists()).await;
+
+    // While F1 is running, reviewer approves `task-50` -> `task_approved` queues on F1.
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("task-50".into()),
+                tags: vec!["task".into(), "status:approved".into()],
+                body: json!({
+                    "title": "Work task-50",
+                    "thread_id": "t-50",
+                    "status": "approved",
+                }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+    let w_app_concurrent = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": "task-50",
+            "thread_id": "t-50",
+            "reason": EVENT_TASK_APPROVED,
+        }),
+    );
+    let d_q = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:coordinator", &w_app_concurrent, None, store.now_ms())
+        .await
+        .unwrap();
+    assert!(matches!(d_q, WakeForkDecision::QueuedOnFork { ref fork_principal, .. } if fork_principal == &f1));
+
+    // Release F1 (exits cleanly without approving/promoting/completing task-50).
+    // The concurrent first `task_approved` MUST survive and drain to trunk!
+    fs::write(gate.join("release"), "ok").unwrap();
+    let mut delivered = Vec::new();
+    wait_until("f1 exits and delivers first task_approved", Duration::from_secs(5), || {
+        delivered.extend(drain_queue(&h.sink));
+        h.bridge.role_fork().active_fork_count("coordinator", &h.spawn) == 0
+            && !delivered.is_empty()
+    })
+    .await;
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].payload[PAYLOAD_FORK_FOLLOWUP], json!(true));
+    assert_eq!(delivered[0].payload["node_id"], json!("task-50"));
+
+    // Post-exit `task_approved` for `task-50` MUST also NOT be suppressed by non-terminal F1.
+    let w_app_post = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": "task-50",
+            "thread_id": "t-50",
+            "reason": EVENT_TASK_APPROVED,
+        }),
+    );
+    let d_post = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:coordinator", &w_app_post, Some(false), store.now_ms())
+        .await
+        .unwrap();
+    assert_eq!(d_post, WakeForkDecision::DeliverToTrunk(ForkSkipReason::TrunkIdle));
+
+    // Part B: Reopen via `status:blocked`, body-only `"status": "in_progress"`, and scan-cap > 1024.
+    for batch in [&[("task-51", "t-51"), ("task-52", "t-52")][..], &[("task-53", "t-53")][..]] {
+        fs::remove_file(gate.join("release")).unwrap();
+        for &(tid, th) in batch {
+            let w = emit_system_wake(
+                &store,
+                "coordinator",
+                json!({
+                    "node_id": tid,
+                    "thread_id": th,
+                    "reason": EVENT_TASK_APPROVED,
+                }),
+            );
+            let d = h
+                .bridge
+                .role_fork()
+                .route_wake(&store, &h.spawn, "agent:coordinator", &w, Some(true), store.now_ms())
+                .await
+                .unwrap();
+            assert!(matches!(d, WakeForkDecision::Forked { .. }), "expected fork for {tid}: {d:?}");
+            wait_until(&format!("{tid} started"), Duration::from_secs(5), || {
+                gate.join(format!("started-{th}")).exists()
+            })
+            .await;
+        }
+        fs::write(gate.join("release"), "ok").unwrap();
+        wait_until("batch forks exit", Duration::from_secs(5), || {
+            h.bridge.role_fork().active_fork_count("coordinator", &h.spawn) == 0
+        })
+        .await;
+    }
+
+    // 1) Reopen task-51 via `status:blocked` -> `status:approved`.
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("task-51".into()),
+                tags: vec!["task".into(), "status:blocked".into()],
+                body: json!({ "title": "Work task-51", "thread_id": "t-51", "status": "blocked" }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("task-51".into()),
+                tags: vec!["task".into(), "status:approved".into()],
+                body: json!({ "title": "Work task-51", "thread_id": "t-51", "status": "approved" }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+    let w_51 = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({ "node_id": "task-51", "thread_id": "t-51", "reason": EVENT_TASK_APPROVED }),
+    );
+    assert_eq!(
+        h.bridge
+            .role_fork()
+            .route_wake(&store, &h.spawn, "agent:coordinator", &w_51, Some(false), store.now_ms())
+            .await
+            .unwrap(),
+        WakeForkDecision::DeliverToTrunk(ForkSkipReason::TrunkIdle)
+    );
+
+    // 2) Reopen task-52 via body-only `"status": "in_progress"` (no status:* tag) -> `status:approved`.
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("task-52".into()),
+                tags: vec!["task".into()],
+                body: json!({ "title": "Work task-52", "thread_id": "t-52", "status": "in_progress" }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &alice,
+            NodePutReq {
+                id: Some("task-52".into()),
+                tags: vec!["task".into(), "status:approved".into()],
+                body: json!({ "title": "Work task-52", "thread_id": "t-52", "status": "approved" }),
+                ..NodePutReq::default()
+            },
+        )
+        .unwrap();
+    let w_52 = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({ "node_id": "task-52", "thread_id": "t-52", "reason": EVENT_TASK_APPROVED }),
+    );
+    assert_eq!(
+        h.bridge
+            .role_fork()
+            .route_wake(&store, &h.spawn, "agent:coordinator", &w_52, Some(false), store.now_ms())
+            .await
+            .unwrap(),
+        WakeForkDecision::DeliverToTrunk(ForkSkipReason::TrunkIdle)
+    );
+
+    // 3) Advance log > 1024 events past task-53's fork so scan truncates -> fail-open (TrunkIdle).
+    for i in 0..1030 {
+        store.emit_event(&alice, "trace.noop", "store", Some(json!({ "i": i }))).unwrap();
+    }
+    let w_53 = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({ "node_id": "task-53", "thread_id": "t-53", "reason": EVENT_TASK_APPROVED }),
+    );
+    assert_eq!(
+        h.bridge
+            .role_fork()
+            .route_wake(&store, &h.spawn, "agent:coordinator", &w_53, Some(false), store.now_ms())
+            .await
+            .unwrap(),
+        WakeForkDecision::DeliverToTrunk(ForkSkipReason::TrunkIdle)
+    );
+}
+
+#[tokio::test]
+async fn multi_item_wake_never_partially_drops_human_or_unhandled_task() {
+    let tmp = TempDir::new().unwrap();
+    let store = new_store();
+    let alice = Caller::human("alice").unwrap();
+    put_post(&store, "t1", &alice, "trunk thread", &[]);
+    put_post(&store, "t-42", &alice, "handled thread", &[]);
+    put_post(&store, "t-99", &alice, "unhandled thread", &[]);
+    let human_msg_99 = reply_in_store(
+        &store,
+        &alice,
+        ReplyReq { node_id: Some("t-99".into()), body: "human on t-99".into(), ..ReplyReq::default() },
+    )
+    .unwrap();
+    let human_msg_42 = reply_in_store(
+        &store,
+        &alice,
+        ReplyReq { node_id: Some("t-42".into()), body: "human on t-42".into(), ..ReplyReq::default() },
+    )
+    .unwrap();
+    for (tid, th) in [("task-42", "t-42"), ("task-99", "t-42")] {
+        store
+            .node_put(
+                &alice,
+                NodePutReq {
+                    id: Some(tid.into()),
+                    tags: vec!["task".into(), "status:approved".into()],
+                    body: json!({ "title": tid, "thread_id": th, "status": "approved" }),
+                    ..NodePutReq::default()
+                },
+            )
+            .unwrap();
+    }
+
+    upsert_standing_trunk(
+        &store,
+        "coordinator",
+        "coordinator",
+        Some("t1"),
+        Some("sess-t:turn-2"),
+        None,
+        &[],
+    );
+    let gate = tmp.path().join("gate");
+    let bin = write_gated_fake_imp(tmp.path(), &gate, true, 0);
+    let cfg = RoleForkConfig::default().with_role("coordinator", RoleForkPolicy::with_max_forks(2));
+    let h = build_harness(store.clone(), "coordinator", bin, tmp.path().join("state"), cfg, 8);
+
+    // Spawn F1 on task-42 ONLY.
+    let w_42 = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": "task-42",
+            "thread_id": "t-42",
+            "reason": EVENT_TASK_APPROVED,
+        }),
+    );
+    let d_f1 = h
+        .bridge
+        .role_fork()
+        .route_wake(&store, &h.spawn, "agent:coordinator", &w_42, None, store.now_ms())
+        .await
+        .unwrap();
+    let WakeForkDecision::Forked { fork_principal: f1, .. } = d_f1 else {
+        panic!("expected Forked, got {d_f1:?}");
+    };
+    wait_until("f1 started", Duration::from_secs(5), || gate.join("started-t-42").exists()).await;
+
+    // While F1 is active, queue two mixed multi-item wakes:
+    // (a) [task-42 (handled), human_msg_99 on t-99]
+    // (b) [task-42 (handled), task-99 (unhandled, also on t-42)]
+    let w_mix_human = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": "task-42",
+            "thread_id": "t-42",
+            "reason": "subscription",
+            "items": [
+                { "node_id": "task-42", "thread_id": "t-42", "reason": "subscription" },
+                { "node_id": human_msg_99.message.id, "thread_id": "t-99", "reason": "human_post", "actor": "human:alice" },
+            ],
+        }),
+    );
+    let w_mix_task = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": "task-42",
+            "thread_id": "t-42",
+            "reason": EVENT_TASK_APPROVED,
+            "items": [
+                { "node_id": "task-42", "thread_id": "t-42", "reason": EVENT_TASK_APPROVED },
+                { "node_id": "task-99", "thread_id": "t-42", "reason": EVENT_TASK_APPROVED },
+            ],
+        }),
+    );
+    for w in [&w_mix_human, &w_mix_task] {
+        let d = h
+            .bridge
+            .role_fork()
+            .route_wake(&store, &h.spawn, "agent:coordinator", w, None, store.now_ms())
+            .await
+            .unwrap();
+        assert!(matches!(d, WakeForkDecision::QueuedOnFork { ref fork_principal, .. } if fork_principal == &f1));
+    }
+
+    // Complete F1 -> BOTH mixed batches MUST survive and drain to trunk!
+    fs::write(gate.join("release"), "ok").unwrap();
+    let mut delivered = Vec::new();
+    wait_until("both mixed followups survive", Duration::from_secs(5), || {
+        delivered.extend(drain_queue(&h.sink));
+        h.bridge.role_fork().active_fork_count("coordinator", &h.spawn) == 0
+            && delivered.len() >= 2
+    })
+    .await;
+    assert_eq!(delivered.len(), 2, "expected both mixed batches to survive: {delivered:?}");
+    assert_eq!(delivered[0].payload["payload"]["original_wake_seq"], json!(w_mix_human.seq));
+    assert_eq!(delivered[1].payload["payload"]["original_wake_seq"], json!(w_mix_task.seq));
+
+    // Post-exit mixed batches sharing `origin_thread = "t-42"` (`multi_thread == false`):
+    // Neither `[task-42 (handled), task-99 (unhandled)]` nor `[task-42, human_msg_42]` may be
+    // suppressed as `AlreadyHandledByFork`!
+    let w_post_mix_task = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": "task-42",
+            "thread_id": "t-42",
+            "reason": EVENT_TASK_APPROVED,
+            "items": [
+                { "node_id": "task-42", "thread_id": "t-42", "reason": EVENT_TASK_APPROVED },
+                { "node_id": "task-99", "thread_id": "t-42", "reason": EVENT_TASK_APPROVED },
+            ],
+        }),
+    );
+    let w_post_mix_human = emit_system_wake(
+        &store,
+        "coordinator",
+        json!({
+            "node_id": "task-42",
+            "thread_id": "t-42",
+            "reason": "subscription",
+            "items": [
+                { "node_id": "task-42", "thread_id": "t-42", "reason": "subscription" },
+                { "node_id": human_msg_42.message.id, "thread_id": "t-42", "reason": "mention", "actor": "human:alice" },
+            ],
+        }),
+    );
+    for (label, w) in [("post mix task-99", &w_post_mix_task), ("post mix human_msg_42", &w_post_mix_human)] {
+        let d = h
+            .bridge
+            .role_fork()
+            .route_wake(&store, &h.spawn, "agent:coordinator", w, Some(false), store.now_ms())
+            .await
+            .unwrap();
+        assert_eq!(
+            d,
+            WakeForkDecision::DeliverToTrunk(ForkSkipReason::TrunkIdle),
+            "{label} must NOT be suppressed as AlreadyHandledByFork"
+        );
+    }
 }

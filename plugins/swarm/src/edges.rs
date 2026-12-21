@@ -161,10 +161,11 @@ pub fn with_swarm_watcher_defaults(mut cfg: StoreWatcherConfig) -> StoreWatcherC
     cfg
 }
 
-/// Registers Swarm's pub/sub-isolated provenance edge kinds (`forked_from`) and ensures Swarm's
-/// typed reaction tables exist on writable stores.
+/// Registers Swarm's pub/sub-isolated provenance and lock edge kinds (`forked_from`, `claims`) and
+/// ensures Swarm's typed reaction tables exist on writable stores.
 pub fn configure_swarm_store(store: &Store) {
     store.isolate_edge_kind(EDGE_KIND_FORKED_FROM);
+    store.isolate_edge_kind(EDGE_KIND_CLAIMS);
     let _ = crate::reactions::ensure_reaction_tables(store);
 }
 

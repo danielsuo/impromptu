@@ -1009,8 +1009,8 @@ async fn oop_swarm_store_pre_isolates_forked_from_before_any_admin_commit() {
         .unwrap();
     assert_eq!(
         admin_store.isolated_edge_kinds(),
-        vec!["forked_from".to_string()],
-        "StoreOpenResult must propagate OOP store plugin isolated_edge_kinds before any commit"
+        vec!["claims".to_string(), "forked_from".to_string()],
+        "StoreOpenResult must propagate OOP store plugin isolated_edge_kinds (claims + forked_from) before any commit"
     );
     let mut parent_sub = admin_store.subscribe(&[Handle::Node("root-conv".into())]).unwrap();
     // Drain any buffered initial notification from seeding `root-conv` (seq 1).
@@ -1019,8 +1019,8 @@ async fn oop_swarm_store_pre_isolates_forked_from_before_any_admin_commit() {
     {}
 
     // First `fork_conversation` comes from non-admin `SessionIdentity::Principal("agent:w1")`;
-    // OOP `swarm` plugin manifest's `isolated_edge_kinds = ["forked_from"]` must already suppress
-    // destination fan-out on `node:root-conv`.
+    // OOP `swarm` plugin manifest's `isolated_edge_kinds = ["forked_from", "claims"]` must
+    // already suppress destination fan-out on `node:root-conv` and on `claims` targets.
     let w1_store = Store::from_backend_unhooked(Arc::new(
         connect_in_process_authenticated_for_test(
             opener,
@@ -1042,6 +1042,29 @@ async fn oop_swarm_store_pre_isolates_forked_from_before_any_admin_commit() {
     assert!(
         unexpected.is_err(),
         "forked_from edge from non-admin first fork must NOT wake node:root-conv: {unexpected:?}"
+    );
+
+    // Non-admin `claims` edge put/delete must also be isolated before any admin commit.
+    w1_store
+        .edge_put_kind(
+            &Caller::new("agent:w1"),
+            "agent:w1",
+            &Handle::Node("root-conv".into()),
+            impromptu_swarm::EDGE_KIND_CLAIMS,
+        )
+        .expect("non-admin claims edge put");
+    w1_store
+        .edge_delete_kind(
+            &Caller::new("agent:w1"),
+            "agent:w1",
+            &Handle::Node("root-conv".into()),
+            impromptu_swarm::EDGE_KIND_CLAIMS,
+        )
+        .expect("non-admin claims edge delete");
+    let unexpected_claims = tokio::time::timeout(Duration::from_millis(250), parent_sub.recv()).await;
+    assert!(
+        unexpected_claims.is_err(),
+        "claims edge put/delete from non-admin client must NOT wake node:root-conv: {unexpected_claims:?}"
     );
 
     // Ordinary `replies_to` edge still wakes `node:root-conv`.

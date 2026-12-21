@@ -14,7 +14,7 @@
       min-inline-size: 0;
       min-block-size: 0;
       overflow: clip;
-      overscroll-behavior: none;
+      overscroll-behavior: contain;
       background: var(--imp-surface-1);
       color: var(--imp-fg);
       font-family: var(--imp-font-sans);

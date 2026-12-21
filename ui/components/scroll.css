@@ -27,6 +27,9 @@
       overflow: auto;
       touch-action: pan-x pan-y;
     }
+    :scope[bounce='false'] {
+      overscroll-behavior: none;
+    }
     :scope[hidden] { display: none; }
     :scope:focus-visible {
       outline: 2px solid var(--imp-focus-ring);
@@ -175,8 +178,12 @@
       }
     }
     @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope { overscroll-behavior: none; }
       :scope > [data-part='jump-anchor'] > [data-part='jump'] { transition-duration: 0ms; transform: none; }
       :scope > [data-part='load-more'] .imp-scroll-more-spinner { animation: none; }
+    }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope {
+      overscroll-behavior: none;
     }
     :root:is([data-motion='reduce'], [data-motion='reduced']) :scope > [data-part='jump-anchor'] > [data-part='jump'] {
       transition-duration: 0ms;

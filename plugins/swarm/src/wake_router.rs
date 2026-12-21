@@ -46,6 +46,7 @@ const ROLE_LEAD: &str = "lead";
 const PRIMARY_LEAD_ID: &str = "agent:lead";
 const PRIMARY_CHANNEL_SCOPE: &str = "channel:main";
 const TAG_FEEDBACK: &str = "feedback";
+const TAG_LOCK: &str = "lock";
 const TAG_SOURCE_HUMAN_FEEDBACK: &str = "source:human_feedback";
 const SOURCE_AUTO_AUDIT: &str = "auto_audit";
 const NODE_QUERY_MAX_LIMIT: usize = 500;
@@ -402,6 +403,7 @@ impl WakeRouter {
         if node.deleted
             || has_tag(&node.tags, TAG_ACTOR)
             || has_tag(&node.tags, "state")
+            || has_tag(&node.tags, TAG_LOCK)
             || ((is_store_principal(&ev.actor) || is_human_principal(&ev.actor))
                 && node.version > 1
                 && node.body.get("_consolidated_at_version").and_then(Value::as_u64)

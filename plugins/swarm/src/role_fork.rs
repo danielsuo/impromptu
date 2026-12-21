@@ -10,7 +10,7 @@
 
 use crate::activity::{
     clear_active_turn_meta, normalize_node_ref, resolve_thread_root_id, ActivityPhase,
-    META_ACTIVE_NODE, META_ACTIVE_PHASE, META_ACTIVE_THREAD, META_ACTIVE_TURN,
+    META_ACTIVE_NODE, META_ACTIVE_NODES, META_ACTIVE_PHASE, META_ACTIVE_THREAD, META_ACTIVE_TURN,
     META_ACTIVE_TURN_STARTED_MS, META_ACTIVE_WAKE_SEQ,
 };
 use crate::actors::{
@@ -29,11 +29,12 @@ use crate::spawn::{
     parse_emit_scheme, AgentSpawnArgs, ChildExitInfo, ChildSpec, SpawnHandle, PROC_SCHEME,
     STDIO_SCHEME,
 };
+use crate::store_util::status_of;
 use impromptu_core::config::{load_config_json, match_role_iter, state_dir, trace_id};
 use impromptu_core::{lock_or_recover, Context, Event};
 use impromptu_store::backend::{
-    canonical_caller_principal, Caller, CommitError, CommitOp, Node, NodeQuery, Precondition,
-    StoreEvent, StoreEventKind,
+    canonical_caller_principal, is_human_principal, Caller, CommitError, CommitOp, Node, NodeQuery,
+    Precondition, StoreEvent, StoreEventKind,
 };
 use impromptu_store::watcher::truncate_preview_chars;
 use impromptu_store::{format_state_node_id, Store, STORE_PRINCIPAL};
@@ -107,6 +108,8 @@ pub const MAX_FORK_PRINCIPAL_LEN: usize = 64;
 
 const MAX_DECISION_CACHE: usize = 512;
 const MAX_DISPATCH_DEDUP: usize = 256;
+const MAX_RECENT_COMPLETED: usize = 256;
+const MAX_CORRELATED_EDGES_SCAN: usize = 32;
 const MAX_QUEUED_FOLLOWUPS_PER_THREAD: usize = 64;
 const MAX_FORK_EVENT_SCAN: usize = 1024;
 const MAX_RECEIPT_QUERY_LIMIT: usize = 500;
@@ -401,15 +404,24 @@ pub enum WakeForkDecision {
         origin_thread: String,
         queued_len: usize,
     },
+    /// Already handled cleanly by a recently completed fork for the same task/scope; suppress
+    /// duplicate trunk delivery without spawning another fork.
+    AlreadyHandledByFork {
+        fork_principal: String,
+        origin_thread: String,
+    },
     /// Deliver normally to the standing trunk.
     DeliverToTrunk(ForkSkipReason),
 }
 
 impl WakeForkDecision {
-    /// Returns `true` when the wake was claimed by a fork (spawned or queued behind one) and must
-    /// not be delivered to the standing trunk right now.
+    /// Returns `true` when the wake was claimed by a fork (spawned, queued behind one, or already
+    /// handled cleanly by a completed fork) and must not be delivered to the standing trunk.
     pub const fn suppresses_trunk_delivery(&self) -> bool {
-        matches!(self, Self::Forked { .. } | Self::QueuedOnFork { .. })
+        matches!(
+            self,
+            Self::Forked { .. } | Self::QueuedOnFork { .. } | Self::AlreadyHandledByFork { .. }
+        )
     }
 }
 
@@ -441,6 +453,8 @@ struct ActiveFork {
     trunk_bare: String,
     origin_thread: String,
     origin_node: Option<String>,
+    scopes: BTreeSet<String>,
+    terminal_eligible_tasks: BTreeSet<String>,
     forked_from_turn_id: String,
     start_seq: u64,
     original_wake: StoreEvent,
@@ -448,13 +462,28 @@ struct ActiveFork {
     queued_followups: VecDeque<StoreEvent>,
 }
 
+/// Bounded record of a fork that completed cleanly so immediate duplicate/corollary task-lifecycle
+/// wakes (`status:done`, `task.promoted`, duplicate `task.approved`) do not re-wake trunk.
+#[derive(Clone, Debug)]
+struct CompletedForkEntry {
+    trunk_canonical: String,
+    fork_principal: String,
+    origin_thread: String,
+    handled_tasks: BTreeSet<String>,
+    source_wake_seq: u64,
+    orig_source_seq: u64,
+    start_seq: u64,
+}
+
 #[derive(Default)]
 struct ForkState {
     next_counter: u64,
     /// `fork_principal` (bare) -> active fork record.
     active_by_principal: BTreeMap<String, ActiveFork>,
-    /// `(trunk_canonical, origin_thread)` -> `fork_principal` (bare).
-    active_by_thread: BTreeMap<(String, String), String>,
+    /// `(trunk_canonical, correlated_scope_id)` -> `fork_principal` (bare).
+    active_by_scope: BTreeMap<(String, String), String>,
+    /// Bounded recent completed-fork index for suppressing post-exit duplicate task wakes.
+    recent_completed: VecDeque<CompletedForkEntry>,
     /// Host-only CLI args/env staged for `ActorBridge::before_spawn`.
     pending_launches: BTreeMap<String, PendingForkLaunch>,
     /// Bounded cache of routing decisions keyed by `(trunk_canonical, wake_seq)` so a trunk's
@@ -465,12 +494,58 @@ struct ForkState {
     /// `StoreWatcher` wrapper skips the mirrored durable Store `wake.deliver`.
     pushed_dispatch_ids: BTreeSet<String>,
     pushed_dispatch_order: VecDeque<String>,
-    /// All local active root threads observed on `turn.start` (including coalesced `items[]`),
-    /// supplementing single-valued Store `meta.active_thread`.
+    /// All local active root threads & correlated scopes observed on `turn.start` (including
+    /// coalesced `items[]`), supplementing single-valued Store `meta.active_thread`.
     local_active_threads: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl ForkState {
+    fn insert_active_fork(&mut self, active: ActiveFork) {
+        let fp = active.fork_principal.clone();
+        let trunk = active.trunk_canonical.clone();
+        self.active_by_scope.insert((trunk.clone(), active.origin_thread.clone()), fp.clone());
+        for scope in &active.scopes {
+            self.active_by_scope.insert((trunk.clone(), scope.clone()), fp.clone());
+        }
+        self.active_by_principal.insert(fp, active);
+    }
+
+    fn remove_active_fork(&mut self, fork_bare: &str) -> Option<ActiveFork> {
+        let removed = self.active_by_principal.remove(fork_bare)?;
+        self.active_by_scope.retain(|(t, _), owner| {
+            !(t == &removed.trunk_canonical && owner == fork_bare)
+        });
+        Some(removed)
+    }
+
+    fn find_live_fork_for_scopes(
+        &self,
+        trunk_canonical: &str,
+        scopes: &BTreeSet<String>,
+        spawn: &SpawnHandle,
+    ) -> Option<String> {
+        for scope in scopes {
+            let key = (trunk_canonical.to_string(), scope.clone());
+            if let Some(owner) = self.active_by_scope.get(&key) {
+                let still_live = self
+                    .active_by_principal
+                    .get(owner)
+                    .is_some_and(|f| f.spawning || spawn.is_running(&f.fork_principal));
+                if still_live {
+                    return Some(owner.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn record_completed_fork(&mut self, entry: CompletedForkEntry) {
+        self.recent_completed.push_back(entry);
+        while self.recent_completed.len() > MAX_RECENT_COMPLETED {
+            self.recent_completed.pop_front();
+        }
+    }
+
     fn record_decision(&mut self, key: (String, u64), decision: WakeForkDecision) {
         if key.1 == 0 {
             return;
@@ -690,36 +765,80 @@ impl RoleForkCoordinator {
         if inspected.is_audit_noise {
             return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::AuditNoise));
         }
-        if inspected.multi_thread {
-            return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::MultiThreadCoalesced));
-        }
-        let Some(origin_thread) = inspected.origin_thread else {
-            return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::NoThread));
-        };
 
-        // Serialize same-thread follow-ups behind an active fork even if the trunk just went idle,
-        // preventing concurrent double-replies on `origin_thread`.
-        let thread_key = (trunk_canonical.to_string(), origin_thread.clone());
+        // Serialize same-thread and same-task/correlated-scope follow-ups behind any active fork
+        // (even before checking `MultiThreadCoalesced` or if trunk just went idle), preventing
+        // sibling-fork or trunk/fork concurrent double-handling across correlated IDs (`task-*`,
+        // `lock-*`, `review-*`, thread root).
         {
             let mut st_guard = lock_or_recover(&self.state);
-            if let Some(owner) = st_guard.active_by_thread.get(&thread_key).cloned() {
-                let still_live = st_guard
-                    .active_by_principal
-                    .get(&owner)
-                    .is_some_and(|f| f.spawning || spawn.is_running(&f.fork_principal));
-                if still_live {
-                    if let Some(entry) = st_guard.active_by_principal.get_mut(&owner) {
-                        if entry.queued_followups.len() >= MAX_QUEUED_FOLLOWUPS_PER_THREAD {
-                            return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::QueueFull));
-                        }
-                        entry.queued_followups.push_back(ev.clone());
+            if let Some(owner) =
+                st_guard.find_live_fork_for_scopes(trunk_canonical, &inspected.scopes, spawn)
+            {
+                if let Some(entry) = st_guard.active_by_principal.get_mut(&owner) {
+                    let owner_thread = entry.origin_thread.clone();
+                    let already_tracked = ev.seq > 0
+                        && (entry.original_wake.seq == ev.seq
+                            || entry.queued_followups.iter().any(|q| q.seq == ev.seq));
+                    if already_tracked {
                         return Ok(WakeForkDecision::QueuedOnFork {
                             fork_principal: owner,
-                            origin_thread,
+                            origin_thread: owner_thread,
                             queued_len: entry.queued_followups.len(),
                         });
                     }
+                    if entry.queued_followups.len() >= MAX_QUEUED_FOLLOWUPS_PER_THREAD {
+                        return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::QueueFull));
+                    }
+                    entry.queued_followups.push_back(ev.clone());
+                    return Ok(WakeForkDecision::QueuedOnFork {
+                        fork_principal: owner,
+                        origin_thread: owner_thread,
+                        queued_len: entry.queued_followups.len(),
+                    });
                 }
+            }
+        }
+
+        if inspected.multi_thread {
+            return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::MultiThreadCoalesced));
+        }
+        let Some(origin_thread) = inspected.origin_thread.clone() else {
+            return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::NoThread));
+        };
+
+        let completed_match = {
+            let st_guard = lock_or_recover(&self.state);
+            find_already_handled_completed_fork(
+                &st_guard,
+                trunk_canonical,
+                inspected.pure_lifecycle_tasks.as_ref(),
+                ev,
+            )
+        };
+        if let Some((fork_principal, handled_thread, start_seq, check_tasks)) = completed_match {
+            let st_chk = store.clone();
+            let ev_chk = ev.clone();
+            let still_redundant = tokio::task::spawn_blocking(move || {
+                confirm_completed_task_wake_redundant(&st_chk, start_seq, &check_tasks, &ev_chk)
+            })
+            .await
+            .map_err(|e| format!("role_fork completed check join: {e}"))?;
+            if still_redundant {
+                let st_ack = store.clone();
+                let tb_ack = trunk_bare.clone();
+                let ev_seq = ev.seq;
+                let ev_pl = ev.payload.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::activity::record_fork_consumed_wake(
+                        &st_ack, &tb_ack, ev_seq, &ev_pl,
+                    );
+                })
+                .await;
+                return Ok(WakeForkDecision::AlreadyHandledByFork {
+                    fork_principal,
+                    origin_thread: handled_thread,
+                });
             }
         }
 
@@ -730,8 +849,12 @@ impl RoleForkCoordinator {
         let same_as_local = lock_or_recover(&self.state)
             .local_active_threads
             .get(trunk_canonical)
-            .is_some_and(|threads| threads.contains(&origin_thread));
-        if inspected.trunk_active_thread.as_deref() == Some(origin_thread.as_str()) || same_as_local
+            .is_some_and(|threads| {
+                threads.contains(&origin_thread) || !inspected.scopes.is_disjoint(threads)
+            });
+        if inspected.trunk_active_thread.as_deref() == Some(origin_thread.as_str())
+            || !inspected.scopes.is_disjoint(&inspected.trunk_active_scopes)
+            || same_as_local
         {
             return Ok(WakeForkDecision::DeliverToTrunk(ForkSkipReason::SameThreadAsTrunk));
         }
@@ -792,6 +915,8 @@ impl RoleForkCoordinator {
             trunk_bare: trunk_bare.clone(),
             origin_thread: origin_thread.clone(),
             origin_node: inspected.origin_node.clone(),
+            scopes: inspected.scopes,
+            terminal_eligible_tasks: inspected.terminal_eligible_tasks,
             forked_from_turn_id: turn_id.clone(),
             start_seq: inspected.head_seq,
             original_wake: ev.clone(),
@@ -801,8 +926,7 @@ impl RoleForkCoordinator {
         {
             let mut st_guard = lock_or_recover(&self.state);
             st_guard.pending_launches.insert(fork_principal.clone(), pending);
-            st_guard.active_by_thread.insert(thread_key.clone(), fork_principal.clone());
-            st_guard.active_by_principal.insert(fork_principal.clone(), active);
+            st_guard.insert_active_fork(active);
         }
 
         match spawn.tool_spawn(args).await {
@@ -822,12 +946,7 @@ impl RoleForkCoordinator {
                 {
                     let mut st_guard = lock_or_recover(&self.state);
                     st_guard.pending_launches.remove(&fork_principal);
-                    st_guard.active_by_principal.remove(&fork_principal);
-                    if st_guard.active_by_thread.get(&thread_key).map(String::as_str)
-                        == Some(fork_principal.as_str())
-                    {
-                        st_guard.active_by_thread.remove(&thread_key);
-                    }
+                    st_guard.remove_active_fork(&fork_principal);
                 }
                 if !is_capacity_limit_error(&err) {
                     let receipt = ForkReceipt {
@@ -877,14 +996,7 @@ impl RoleForkCoordinator {
         let tracked = {
             let mut st_guard = lock_or_recover(&self.state);
             st_guard.pending_launches.remove(&bare);
-            let removed = st_guard.active_by_principal.remove(&bare);
-            if let Some(ref f) = removed {
-                let key = (f.trunk_canonical.clone(), f.origin_thread.clone());
-                if st_guard.active_by_thread.get(&key).map(String::as_str) == Some(bare.as_str()) {
-                    st_guard.active_by_thread.remove(&key);
-                }
-            }
-            removed
+            st_guard.remove_active_fork(&bare)
         };
 
         let Some(active) = tracked else {
@@ -905,9 +1017,8 @@ impl RoleForkCoordinator {
             });
         };
 
-        let (touched_nodes, touched_tasks) =
-            collect_fork_touched_nodes(store, &bare, active.start_seq);
-        let acted = !touched_nodes.is_empty() || !touched_tasks.is_empty();
+        let touched = collect_fork_touched_nodes(store, &bare, active.start_seq);
+        let acted = !touched.nodes.is_empty() || !touched.tasks.is_empty();
         let meta = fork_actor.map(|a| &a.meta);
         let session_id = meta.and_then(|m| opt_trimmed(m.get(META_SESSION_ID).and_then(Value::as_str)));
         let fork_trace_id =
@@ -932,12 +1043,48 @@ impl RoleForkCoordinator {
         let handled = status == ForkReceiptStatus::Completed || acted;
         let needs_recovery = status != ForkReceiptStatus::Completed && !handled;
 
+        let mut terminal_handled_tasks = active.terminal_eligible_tasks.clone();
+        terminal_handled_tasks.extend(touched.terminal_tasks);
+        let check_since_seq = active.start_seq.max(touched.last_terminal_seq);
+        let orig_source_seq =
+            active.original_wake.payload.get("source_seq").and_then(Value::as_u64).unwrap_or(0);
+        let mut surviving_followups = Vec::with_capacity(active.queued_followups.len());
+        let mut absorbed_followups = Vec::new();
+        for fu in active.queued_followups {
+            if status == ForkReceiptStatus::Completed
+                && is_redundant_completed_task_followup(
+                    store,
+                    check_since_seq,
+                    active.original_wake.seq,
+                    orig_source_seq,
+                    &terminal_handled_tasks,
+                    &fu,
+                )
+            {
+                absorbed_followups.push(fu);
+            } else {
+                surviving_followups.push(fu);
+            }
+        }
+        if status == ForkReceiptStatus::Completed {
+            let entry = CompletedForkEntry {
+                trunk_canonical: active.trunk_canonical.clone(),
+                fork_principal: bare.clone(),
+                origin_thread: active.origin_thread.clone(),
+                handled_tasks: terminal_handled_tasks,
+                source_wake_seq: active.original_wake.seq,
+                orig_source_seq,
+                start_seq: check_since_seq,
+            };
+            lock_or_recover(&self.state).record_completed_fork(entry);
+        }
+
         let summary = build_receipt_summary(
             status,
             &info.summary,
             last_turn_summary.as_deref(),
-            touched_nodes.len(),
-            touched_tasks.len(),
+            touched.nodes.len(),
+            touched.tasks.len(),
         );
         let now_ms = store.now_ms();
         let receipt = ForkReceipt {
@@ -953,8 +1100,8 @@ impl RoleForkCoordinator {
             status,
             exit_code: info.exit_code,
             handled,
-            touched_nodes,
-            touched_tasks,
+            touched_nodes: touched.nodes,
+            touched_tasks: touched.tasks,
             summary,
             source_wake_seq: active.original_wake.seq,
             created_at_ms: now_ms,
@@ -979,6 +1126,14 @@ impl RoleForkCoordinator {
                     active.original_wake.seq, active.trunk_bare
                 );
             }
+            for absorbed in &absorbed_followups {
+                let _ = crate::activity::record_fork_consumed_wake(
+                    store,
+                    &active.trunk_bare,
+                    absorbed.seq,
+                    &absorbed.payload,
+                );
+            }
         }
 
         Some(ForkExitPlan {
@@ -987,7 +1142,7 @@ impl RoleForkCoordinator {
             fork_principal: bare,
             receipt: Some(receipt),
             recovery_wake: needs_recovery.then_some(active.original_wake),
-            queued_followups: active.queued_followups.into_iter().collect(),
+            queued_followups: surviving_followups,
         })
     }
 }
@@ -995,8 +1150,12 @@ impl RoleForkCoordinator {
 struct WakeInspection {
     trunk_actor: Option<Actor>,
     trunk_active_thread: Option<String>,
+    trunk_active_scopes: BTreeSet<String>,
     origin_node: Option<String>,
     origin_thread: Option<String>,
+    scopes: BTreeSet<String>,
+    pure_lifecycle_tasks: Option<BTreeSet<String>>,
+    terminal_eligible_tasks: BTreeSet<String>,
     is_audit_noise: bool,
     multi_thread: bool,
     head_seq: u64,
@@ -1009,7 +1168,29 @@ fn inspect_wake(
 ) -> Result<WakeInspection, String> {
     let head_seq = store.head_seq().unwrap_or(0);
     let trunk_actor = actor_get(store, trunk_canonical)?;
+    let mut trunk_active_scopes = BTreeSet::new();
     let trunk_active_thread = trunk_actor.as_ref().and_then(|a| {
+        if let Some(th) = a
+            .meta
+            .get(META_ACTIVE_THREAD)
+            .and_then(Value::as_str)
+            .and_then(normalize_node_ref)
+        {
+            collect_correlated_scopes(store, &th, &mut trunk_active_scopes);
+        }
+        if let Some(nid) =
+            a.meta.get(META_ACTIVE_NODE).and_then(Value::as_str).and_then(normalize_node_ref)
+        {
+            collect_correlated_scopes(store, &nid, &mut trunk_active_scopes);
+        }
+        if let Some(arr) = a.meta.get(META_ACTIVE_NODES).and_then(Value::as_array) {
+            for nid in arr.iter().filter_map(Value::as_str).filter_map(normalize_node_ref) {
+                collect_correlated_scopes(store, &nid, &mut trunk_active_scopes);
+            }
+        }
+        if let Some(wo) = a.working_on.as_deref().and_then(normalize_node_ref) {
+            collect_correlated_scopes(store, &wo, &mut trunk_active_scopes);
+        }
         a.meta
             .get(META_ACTIVE_THREAD)
             .and_then(Value::as_str)
@@ -1018,13 +1199,16 @@ fn inspect_wake(
                 a.meta
                     .get(META_ACTIVE_NODE)
                     .and_then(Value::as_str)
-                    .and_then(|nid| resolve_thread_root_id(store, nid))
+                    .and_then(|nid| resolve_correlated_thread_root(store, nid))
             })
-            .or_else(|| a.working_on.as_deref().and_then(|nid| resolve_thread_root_id(store, nid)))
+            .or_else(|| {
+                a.working_on.as_deref().and_then(|nid| resolve_correlated_thread_root(store, nid))
+            })
     });
 
     let items = ev.payload.get("items").and_then(Value::as_array);
     let mut threads = BTreeSet::new();
+    let mut scopes = BTreeSet::new();
     let mut first_node: Option<String> = None;
     let mut any_non_audit = false;
     let mut saw_item = false;
@@ -1032,7 +1216,7 @@ fn inspect_wake(
     if let Some(arr) = items.filter(|a| !a.is_empty()) {
         for item in arr {
             saw_item = true;
-            let (nid, tid, audit) = inspect_wake_item(store, item);
+            let (nid, tid, audit) = inspect_wake_item_with_scopes(store, item, &mut scopes);
             if !audit {
                 any_non_audit = true;
             }
@@ -1045,14 +1229,14 @@ fn inspect_wake(
         }
     }
     if !saw_item {
-        let (nid, tid, audit) = inspect_wake_item(store, &ev.payload);
+        let (nid, tid, audit) = inspect_wake_item_with_scopes(store, &ev.payload, &mut scopes);
         any_non_audit = !audit;
         first_node = nid;
         if let Some(t) = tid {
             threads.insert(t);
         }
     } else if first_node.is_none() || threads.is_empty() {
-        let (nid, tid, _) = inspect_wake_item(store, &ev.payload);
+        let (nid, tid, _) = inspect_wake_item_with_scopes(store, &ev.payload, &mut scopes);
         if first_node.is_none() {
             first_node = nid;
         }
@@ -1061,13 +1245,35 @@ fn inspect_wake(
         }
     }
 
+    let pure_lifecycle_tasks = extract_pure_lifecycle_tasks(store, ev);
+    let mut terminal_eligible_tasks = BTreeSet::new();
+    if let Some(ref lifecycle_tasks) = pure_lifecycle_tasks {
+        for tid in lifecycle_tasks {
+            let is_terminal_at_spawn = store
+                .node_get(tid)
+                .ok()
+                .flatten()
+                .filter(|n| !n.deleted)
+                .is_some_and(|n| {
+                    n.has_tag(TAG_TASK)
+                        && matches!(status_of(&n.tags, &n.body).as_deref(), Some("approved" | "done"))
+                });
+            if is_terminal_at_spawn {
+                terminal_eligible_tasks.insert(tid.clone());
+            }
+        }
+    }
     let multi_thread = threads.len() > 1;
     let origin_thread = if threads.len() == 1 { threads.into_iter().next() } else { None };
     Ok(WakeInspection {
         trunk_actor,
         trunk_active_thread,
+        trunk_active_scopes,
         origin_node: first_node,
         origin_thread,
+        scopes,
+        pure_lifecycle_tasks,
+        terminal_eligible_tasks,
         is_audit_noise: !any_non_audit,
         multi_thread,
         head_seq,
@@ -1076,8 +1282,9 @@ fn inspect_wake(
 
 /// Collects every root thread referenced by a `turn.start` payload — covering top-level fields,
 /// nested `payload`/`event` objects, all coalesced `items[]` entries, and `[store...] <json>` (or
-/// raw JSON / `[fork_recovery]` / `[fork_followup]`) `user_input` strings — so mid-turn follow-ups
-/// on secondary threads of a coalesced wake serialize onto the trunk instead of double-forking.
+/// raw JSON / `[fork_recovery]` / `[fork_followup]`) `user_input` strings — plus correlated task,
+/// lock, review, and thread scopes so mid-turn follow-ups serialize onto the trunk instead of
+/// double-forking.
 pub(crate) fn extract_turn_active_threads(store: &Store, payload: &Value) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     collect_threads_from_value(store, payload, &mut out, 0);
@@ -1089,8 +1296,7 @@ pub(crate) fn extract_turn_active_threads(store: &Store, payload: &Value) -> BTr
         }
     }
     if let Some(raw_ref) = crate::activity::extract_explicit_trigger_node(payload) {
-        let resolved = resolve_thread_root_id(store, &raw_ref).unwrap_or(raw_ref);
-        out.insert(resolved);
+        collect_correlated_scopes(store, &raw_ref, &mut out);
     }
     out
 }
@@ -1133,29 +1339,30 @@ fn collect_threads_from_value(
     if depth > MAX_TURN_THREAD_NESTING || !val.is_object() {
         return;
     }
-    let (_, tid, _) = inspect_wake_item(store, val);
+    let (_, tid, _) = inspect_wake_item_with_scopes(store, val, out);
     if let Some(t) = tid {
         out.insert(t);
     }
-    for key in ["task_id", "src", "id"] {
-        if let Some(id) = val.get(key).and_then(Value::as_str).and_then(normalize_node_ref) {
-            if let Some(root) = resolve_thread_root_id(store, &id) {
-                out.insert(root);
-            } else if key == "task_id" {
-                out.insert(id);
+    for key in ["task_id", "src", "dst", "id"] {
+        if let Some(raw) = val.get(key).and_then(Value::as_str) {
+            if key == "dst" && !raw.trim().starts_with("node:") {
+                continue;
+            }
+            if let Some(id) = normalize_node_ref(raw) {
+                collect_correlated_scopes(store, &id, out);
             }
         }
     }
     if let Some(items) = val.get("items").and_then(Value::as_array) {
         for item in items {
-            let (_, item_tid, _) = inspect_wake_item(store, item);
+            let (_, item_tid, _) = inspect_wake_item_with_scopes(store, item, out);
             if let Some(t) = item_tid {
                 out.insert(t);
             }
             if let Some(task_id) =
                 item.get("task_id").and_then(Value::as_str).and_then(normalize_node_ref)
             {
-                out.insert(resolve_thread_root_id(store, &task_id).unwrap_or(task_id));
+                collect_correlated_scopes(store, &task_id, out);
             }
         }
     }
@@ -1166,23 +1373,441 @@ fn collect_threads_from_value(
     }
 }
 
-fn inspect_wake_item(store: &Store, val: &Value) -> (Option<String>, Option<String>, bool) {
-    let raw_node = ["node_id", "post_id", "message_id"]
+fn resolve_correlated_thread_root(store: &Store, raw_ref: &str) -> Option<String> {
+    let id = normalize_node_ref(raw_ref)?;
+    if let Some(tid) = id.strip_prefix("lock-") {
+        if let Some(lock_node) = store.node_get(&id).ok().flatten().filter(|n| !n.deleted) {
+            if let Some(body_tid) =
+                lock_node.body.get("task_id").and_then(Value::as_str).and_then(normalize_node_ref)
+            {
+                return resolve_thread_root_id(store, &body_tid).or(Some(body_tid));
+            }
+        }
+        if tid.starts_with("task-")
+            || store.node_get(tid).ok().flatten().is_some_and(|n| !n.deleted)
+        {
+            return resolve_thread_root_id(store, tid).or_else(|| Some(tid.to_string()));
+        }
+    }
+    if let Some(node) = store.node_get(&id).ok().flatten().filter(|n| !n.deleted) {
+        if node.has_tag("review") || id.starts_with("review-") {
+            if let Some(tid) =
+                node.body.get("task_id").and_then(Value::as_str).and_then(normalize_node_ref)
+            {
+                return resolve_thread_root_id(store, &tid).or(Some(tid));
+            }
+        }
+    }
+    resolve_thread_root_id(store, &id)
+}
+
+fn collect_correlated_scopes(store: &Store, raw_ref: &str, out: &mut BTreeSet<String>) {
+    let Some(id) = normalize_node_ref(raw_ref) else {
+        return;
+    };
+    out.insert(id.clone());
+    if let Some(tid) = id.strip_prefix("lock-") {
+        if tid.starts_with("task-")
+            || store.node_get(tid).ok().flatten().is_some_and(|n| !n.deleted)
+        {
+            out.insert(tid.to_string());
+            if let Some(root) = resolve_thread_root_id(store, tid) {
+                out.insert(root);
+            }
+        }
+    }
+    let Some(node) = store.node_get(&id).ok().flatten().filter(|n| !n.deleted) else {
+        return;
+    };
+    if let Some(root) = resolve_thread_root_id(store, &id) {
+        out.insert(root);
+    }
+    if let Some(tid) =
+        node.body.get("task_id").and_then(Value::as_str).and_then(normalize_node_ref)
+    {
+        out.insert(tid.clone());
+        if let Some(root) = resolve_thread_root_id(store, &tid) {
+            out.insert(root);
+        }
+    }
+    if let Some(th) =
+        node.body.get("thread_id").and_then(Value::as_str).and_then(normalize_node_ref)
+    {
+        out.insert(th.clone());
+        if let Some(root) = resolve_thread_root_id(store, &th) {
+            out.insert(root);
+        }
+    }
+    if node.has_tag("review") || id.starts_with("review-") {
+        if let Ok(edges) = store.edge_list_kind(Some(&id), None, None) {
+            for e in edges.into_iter().take(MAX_CORRELATED_EDGES_SCAN) {
+                if let Some(target_id) = normalize_node_ref(e.dst.as_str()) {
+                    let is_task = target_id.starts_with("task-")
+                        || store
+                            .node_get(&target_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|n| !n.deleted && n.has_tag(TAG_TASK));
+                    if is_task {
+                        out.insert(target_id.clone());
+                        if let Some(root) = resolve_thread_root_id(store, &target_id) {
+                            out.insert(root);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_task_ids_from_scopes(store: &Store, scopes: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut tasks = BTreeSet::new();
+    for s in scopes {
+        let is_task = store
+            .node_get(s)
+            .ok()
+            .flatten()
+            .is_some_and(|n| !n.deleted && n.has_tag(TAG_TASK));
+        if is_task {
+            tasks.insert(s.clone());
+        }
+    }
+    tasks
+}
+
+fn is_task_lifecycle_reason(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "task_approved"
+            | "task.approved"
+            | "task_promoted"
+            | "task.promoted"
+            | "task_done"
+            | "task.done"
+            | "subscription"
+            | "audit"
+            | "task_audit"
+    )
+}
+
+fn extract_item_node_and_reason(val: &Value) -> (Option<String>, Option<String>) {
+    let node_id = ["node_id", "post_id", "message_id", "task_id"]
+        .into_iter()
+        .find_map(|k| val.get(k).and_then(Value::as_str).and_then(normalize_node_ref));
+    let reason =
+        opt_trimmed(val.get("reason").and_then(Value::as_str)).map(|s| s.to_ascii_lowercase());
+    (node_id, reason)
+}
+
+fn item_is_urgent(val: &Value) -> bool {
+    val.get("urgent").and_then(Value::as_bool).unwrap_or(false)
+        || val
+            .get("priority")
+            .and_then(Value::as_str)
+            .is_some_and(|p| matches!(p.trim().to_ascii_lowercase().as_str(), "urgent" | "high"))
+        || val.get("needs_decision").and_then(Value::as_bool).unwrap_or(false)
+        || val.get("escalated").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn is_human_or_message_item(store: &Store, val: &Value, wake_actor: &str) -> bool {
+    if is_human_principal(wake_actor) || item_is_urgent(val) {
+        return true;
+    }
+    if val.get("actor").and_then(Value::as_str).is_some_and(is_human_principal) {
+        return true;
+    }
+    let (node_id, reason) = extract_item_node_and_reason(val);
+    if matches!(
+        reason.as_deref(),
+        Some("human_post" | "needs_decision" | "changes_requested" | "task_unblocked")
+    ) {
+        return true;
+    }
+    if let Some(ref nid) = node_id {
+        if let Some(node) = store.node_get(nid).ok().flatten().filter(|n| !n.deleted) {
+            let task_lifecycle_on_task_node = (node.has_tag(TAG_TASK) || node.has_tag("review"))
+                && reason.as_deref().is_some_and(is_task_lifecycle_reason);
+            if !task_lifecycle_on_task_node
+                && !is_non_post_node(&node)
+                && !is_audit_noise_item(val, Some(&node))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_human_or_message_wake(store: &Store, ev: &StoreEvent) -> bool {
+    if is_urgent_event(ev) || is_human_principal(&ev.actor) {
+        return true;
+    }
+    if is_human_or_message_item(store, &ev.payload, &ev.actor) {
+        return true;
+    }
+    if let Some(arr) = ev.payload.get("items").and_then(Value::as_array) {
+        for item in arr {
+            if is_human_or_message_item(store, item, &ev.actor) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `Some(task_ids)` iff `val` represents a pure non-human task-lifecycle wake item
+/// (zero human/urgent flags, `is_task_lifecycle_reason`, no non-task post/message node, and at
+/// least one resolved `task` node with no unrelated `thread_id`).
+fn pure_task_lifecycle_item_tasks(
+    store: &Store,
+    val: &Value,
+    wake_actor: &str,
+) -> Option<BTreeSet<String>> {
+    if is_human_or_message_item(store, val, wake_actor) {
+        return None;
+    }
+    let (_, reason) = extract_item_node_and_reason(val);
+    if !reason.as_deref().is_some_and(is_task_lifecycle_reason) {
+        return None;
+    }
+    let mut item_scopes = BTreeSet::new();
+    let (raw_node, resolved_thread, audit) =
+        inspect_wake_item_with_scopes(store, val, &mut item_scopes);
+    if audit {
+        return None;
+    }
+    if let Some(ref nid) = raw_node {
+        if let Some(node) = store.node_get(nid).ok().flatten().filter(|n| !n.deleted) {
+            if !node.has_tag(TAG_TASK) && !node.has_tag("review") && !is_non_post_node(&node) {
+                return None;
+            }
+        }
+    }
+    let tasks = collect_task_ids_from_scopes(store, &item_scopes);
+    if tasks.is_empty() {
+        return None;
+    }
+    if let Some(ref th) = resolved_thread {
+        let matches_task_thread = tasks.iter().any(|tid| {
+            tid == th || resolve_thread_root_id(store, tid).as_deref() == Some(th.as_str())
+        });
+        if !matches_task_thread {
+            return None;
+        }
+    }
+    Some(tasks)
+}
+
+/// Returns `Some(all_tasks)` iff the entire `wake.deliver` event (including EVERY entry in
+/// `items[]` when non-empty) consists solely of pure task-lifecycle items targeting task nodes.
+/// Any mixed batch containing a human post, non-lifecycle ping, or non-task message returns
+/// `None` so partial batches are never dropped.
+fn extract_pure_lifecycle_tasks(store: &Store, ev: &StoreEvent) -> Option<BTreeSet<String>> {
+    if is_urgent_event(ev) || is_human_principal(&ev.actor) {
+        return None;
+    }
+    if let Some(arr) = ev.payload.get("items").and_then(Value::as_array).filter(|a| !a.is_empty()) {
+        let mut all_tasks = BTreeSet::new();
+        for item in arr {
+            let item_tasks = pure_task_lifecycle_item_tasks(store, item, &ev.actor)?;
+            all_tasks.extend(item_tasks);
+        }
+        return (!all_tasks.is_empty()).then_some(all_tasks);
+    }
+    pure_task_lifecycle_item_tasks(store, &ev.payload, &ev.actor)
+}
+
+fn event_has_non_terminal_task_status(payload: &Value) -> bool {
+    let is_non_terminal = |s: &str| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "todo" | "in_progress" | "in_review" | "blocked"
+        )
+    };
+    if payload.get("tags").and_then(Value::as_array).is_some_and(|tags| {
+        tags.iter().filter_map(Value::as_str).any(|t| {
+            t.trim()
+                .strip_prefix("status:")
+                .is_some_and(is_non_terminal)
+        })
+    }) {
+        return true;
+    }
+    for slot in [payload.get("status"), payload.get("body").and_then(|b| b.get("status"))] {
+        if slot.and_then(Value::as_str).is_some_and(is_non_terminal) {
+            return true;
+        }
+    }
+    false
+}
+
+fn task_reopened_since(store: &Store, start_seq: u64, task_ids: &[String]) -> bool {
+    if task_ids.is_empty() {
+        return false;
+    }
+    let task_set: BTreeSet<&str> = task_ids.iter().map(String::as_str).collect();
+    for tid in task_ids {
+        let Some(node) = store.node_get(tid).ok().flatten().filter(|n| !n.deleted) else {
+            return true;
+        };
+        if !matches!(status_of(&node.tags, &node.body).as_deref(), Some("approved" | "done")) {
+            return true;
+        }
+    }
+    let Ok(evs) = store.events_since(start_seq, Some(MAX_FORK_EVENT_SCAN)) else {
+        // Fail-open if event log scan errors: never drop a wake on uncertainty.
+        return true;
+    };
+    if evs.len() >= MAX_FORK_EVENT_SCAN {
+        // Fail-open on scan truncation so old entries never suppress future R2 approvals.
+        return true;
+    }
+    for e in evs {
+        if matches!(e.kind.as_str(), "review.changes_requested" | "task.unblocked")
+            && normalize_node_ref(&e.target).is_some_and(|t| task_set.contains(t.as_str()))
+        {
+            return true;
+        }
+        if matches!(e.kind.as_str(), "node.put" | "node.tags_added")
+            && normalize_node_ref(&e.target).is_some_and(|t| task_set.contains(t.as_str()))
+            && event_has_non_terminal_task_status(&e.payload)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_redundant_completed_task_followup(
+    store: &Store,
+    start_seq: u64,
+    orig_wake_seq: u64,
+    orig_source_seq: u64,
+    handled_tasks: &BTreeSet<String>,
+    fu: &StoreEvent,
+) -> bool {
+    if fu.seq > 0 && orig_wake_seq > 0 && fu.seq == orig_wake_seq && !is_human_principal(&fu.actor)
+    {
+        return true;
+    }
+    let Some(fu_tasks) = extract_pure_lifecycle_tasks(store, fu) else {
+        return false;
+    };
+    if handled_tasks.is_empty() || !fu_tasks.iter().all(|t| handled_tasks.contains(t)) {
+        return false;
+    }
+    let fu_source_seq = fu.payload.get("source_seq").and_then(Value::as_u64).unwrap_or(0);
+    let single_item =
+        fu.payload.get("items").and_then(Value::as_array).is_none_or(|a| a.is_empty());
+    if single_item && orig_source_seq > 0 && fu_source_seq == orig_source_seq {
+        return true;
+    }
+    let check_list: Vec<String> = fu_tasks.into_iter().collect();
+    !task_reopened_since(store, start_seq, &check_list)
+}
+
+fn find_already_handled_completed_fork(
+    state: &ForkState,
+    trunk_canonical: &str,
+    pure_lifecycle_tasks: Option<&BTreeSet<String>>,
+    ev: &StoreEvent,
+) -> Option<(String, String, u64, Vec<String>)> {
+    if is_urgent_event(ev) || is_human_principal(&ev.actor) {
+        return None;
+    }
+    if ev.payload.get("actor").and_then(Value::as_str).is_some_and(is_human_principal) {
+        return None;
+    }
+    let ev_source_seq = ev.payload.get("source_seq").and_then(Value::as_u64).unwrap_or(0);
+    let single_item =
+        ev.payload.get("items").and_then(Value::as_array).is_none_or(|a| a.is_empty());
+    for entry in state.recent_completed.iter().rev() {
+        if entry.trunk_canonical != trunk_canonical {
+            continue;
+        }
+        if ev.seq > 0 && entry.source_wake_seq > 0 && ev.seq == entry.source_wake_seq {
+            return Some((
+                entry.fork_principal.clone(),
+                entry.origin_thread.clone(),
+                entry.start_seq,
+                Vec::new(),
+            ));
+        }
+        let Some(wake_tasks) = pure_lifecycle_tasks else {
+            continue;
+        };
+        if wake_tasks.is_empty()
+            || entry.handled_tasks.is_empty()
+            || !wake_tasks.iter().all(|t| entry.handled_tasks.contains(t))
+        {
+            continue;
+        }
+        if single_item && ev_source_seq > 0 && entry.orig_source_seq == ev_source_seq {
+            return Some((
+                entry.fork_principal.clone(),
+                entry.origin_thread.clone(),
+                entry.start_seq,
+                Vec::new(),
+            ));
+        }
+        let check_list: Vec<String> = wake_tasks.iter().cloned().collect();
+        return Some((
+            entry.fork_principal.clone(),
+            entry.origin_thread.clone(),
+            entry.start_seq,
+            check_list,
+        ));
+    }
+    None
+}
+
+fn confirm_completed_task_wake_redundant(
+    store: &Store,
+    start_seq: u64,
+    check_tasks: &[String],
+    ev: &StoreEvent,
+) -> bool {
+    if check_tasks.is_empty() {
+        return !is_human_principal(&ev.actor)
+            && !ev.payload.get("actor").and_then(Value::as_str).is_some_and(is_human_principal);
+    }
+    if is_human_or_message_wake(store, ev) {
+        return false;
+    }
+    !task_reopened_since(store, start_seq, check_tasks)
+}
+
+fn inspect_wake_item_with_scopes(
+    store: &Store,
+    val: &Value,
+    scopes: &mut BTreeSet<String>,
+) -> (Option<String>, Option<String>, bool) {
+    let raw_node = ["node_id", "post_id", "message_id", "task_id"]
         .into_iter()
         .find_map(|k| val.get(k).and_then(Value::as_str).and_then(normalize_node_ref));
     let raw_thread = ["thread_id", "threadId", "root_id"]
         .into_iter()
         .find_map(|k| val.get(k).and_then(Value::as_str).and_then(normalize_node_ref));
+    let raw_task = val.get("task_id").and_then(Value::as_str).and_then(normalize_node_ref);
+    if let Some(ref rn) = raw_node {
+        collect_correlated_scopes(store, rn, scopes);
+    }
+    if let Some(ref rt) = raw_thread {
+        collect_correlated_scopes(store, rt, scopes);
+    }
+    if let Some(ref rk) = raw_task {
+        collect_correlated_scopes(store, rk, scopes);
+    }
     let node = raw_node
         .as_deref()
         .and_then(|id| store.node_get(id).ok().flatten().filter(|n| !n.deleted));
     let resolved_thread = raw_node
         .as_deref()
-        .and_then(|id| resolve_thread_root_id(store, id))
+        .and_then(|id| resolve_correlated_thread_root(store, id))
         .or_else(|| {
             raw_thread
                 .as_deref()
-                .and_then(|id| resolve_thread_root_id(store, id).or_else(|| Some(id.to_string())))
+                .and_then(|id| resolve_correlated_thread_root(store, id).or_else(|| Some(id.to_string())))
         })
         .or_else(|| raw_node.clone());
     let audit = is_audit_noise_item(val, node.as_ref());
@@ -1837,19 +2462,53 @@ pub fn retire_fork_actor(
     Err(format!("retire_fork_actor CAS contention exceeded for '{aid}'"))
 }
 
+#[derive(Default)]
+struct ForkTouchedSummary {
+    nodes: Vec<String>,
+    tasks: Vec<String>,
+    terminal_tasks: BTreeSet<String>,
+    last_terminal_seq: u64,
+}
+
+fn event_has_terminal_task_status(payload: &Value) -> bool {
+    let is_terminal = |s: &str| matches!(s.trim().to_ascii_lowercase().as_str(), "approved" | "done");
+    if payload.get("tags").and_then(Value::as_array).is_some_and(|tags| {
+        tags.iter()
+            .filter_map(Value::as_str)
+            .any(|t| t.trim().strip_prefix("status:").is_some_and(is_terminal))
+    }) {
+        return true;
+    }
+    for slot in [payload.get("status"), payload.get("body").and_then(|b| b.get("status"))] {
+        if slot.and_then(Value::as_str).is_some_and(is_terminal) {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_fork_touched_nodes(
     store: &Store,
     fork_bare: &str,
     start_seq: u64,
-) -> (Vec<String>, Vec<String>) {
+) -> ForkTouchedSummary {
     let fork_canonical = format!("agent:{fork_bare}");
     let Ok(events) = store.events_since(start_seq, Some(MAX_FORK_EVENT_SCAN)) else {
-        return (Vec::new(), Vec::new());
+        return ForkTouchedSummary::default();
     };
     let mut candidate_ids = BTreeSet::new();
+    let mut terminal_candidates = BTreeSet::new();
+    let mut last_terminal_seq = 0u64;
     for ev in events {
         let actor = ev.actor.trim();
         if actor != fork_canonical && actor != fork_bare {
+            continue;
+        }
+        if matches!(ev.kind.as_str(), "task.approved" | "task.promoted" | "task.done") {
+            if let Some(id) = normalize_node_ref(&ev.target) {
+                terminal_candidates.insert(id);
+                last_terminal_seq = last_terminal_seq.max(ev.seq);
+            }
             continue;
         }
         if !matches!(
@@ -1874,12 +2533,19 @@ fn collect_fork_touched_nodes(
                 && !id.starts_with("state:")
                 && !id.starts_with("fork-receipt:")
             {
+                if matches!(
+                    StoreEventKind::parse(&ev.kind),
+                    Some(StoreEventKind::NodePut | StoreEventKind::NodeTagsAdded)
+                ) && event_has_terminal_task_status(&ev.payload)
+                {
+                    terminal_candidates.insert(id.clone());
+                    last_terminal_seq = last_terminal_seq.max(ev.seq);
+                }
                 candidate_ids.insert(id);
             }
         }
     }
-    let mut nodes = Vec::new();
-    let mut tasks = Vec::new();
+    let mut summary = ForkTouchedSummary { last_terminal_seq, ..ForkTouchedSummary::default() };
     for id in candidate_ids {
         let Some(node) = store.node_get(&id).ok().flatten().filter(|n| !n.deleted) else {
             continue;
@@ -1887,14 +2553,31 @@ fn collect_fork_touched_nodes(
         if is_non_post_node(&node) || node.has_tag(TAG_FORK_RECEIPT) {
             continue;
         }
-        if node.has_tag(TAG_TASK) && tasks.len() < MAX_RECEIPT_NODES {
-            tasks.push(id.clone());
+        if node.has_tag(TAG_TASK) {
+            if terminal_candidates.contains(&id) {
+                summary.terminal_tasks.insert(id.clone());
+            }
+            if summary.tasks.len() < MAX_RECEIPT_NODES {
+                summary.tasks.push(id.clone());
+            }
         }
-        if nodes.len() < MAX_RECEIPT_NODES {
-            nodes.push(id);
+        if summary.nodes.len() < MAX_RECEIPT_NODES {
+            summary.nodes.push(id);
         }
     }
-    (nodes, tasks)
+    for id in terminal_candidates {
+        if !summary.terminal_tasks.contains(&id)
+            && store
+                .node_get(&id)
+                .ok()
+                .flatten()
+                .filter(|n| !n.deleted)
+                .is_some_and(|n| n.has_tag(TAG_TASK))
+        {
+            summary.terminal_tasks.insert(id);
+        }
+    }
+    summary
 }
 
 fn build_receipt_summary(
@@ -2145,7 +2828,7 @@ fn transition_receipt_tag(
 pub fn format_tail_receipts_message(batch: &ConsumedForkReceipts) -> String {
     let mut lines = Vec::with_capacity(batch.receipts.len() + 2);
     lines.push(format!(
-        "{FORK_RECEIPT_PREFIX} {} prefix-fork outcome(s) since your last turn (full trajectories remain queryable in Store by trace_id/session_id):",
+        "{FORK_RECEIPT_PREFIX} {} prefix-fork outcome(s) since your last turn (already handled by the listed fork(s) — informational context only, do not re-reply or re-act on status=completed; full trajectories remain queryable in Store by trace_id/session_id):",
         batch.receipts.len()
     ));
     for r in &batch.receipts {

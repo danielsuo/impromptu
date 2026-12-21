@@ -487,7 +487,7 @@ impl impromptu_core::Plugin for Swarm {
             )
             .with_meta_field(
                 "isolated_edge_kinds",
-                serde_json::json!([conversation::EDGE_KIND_FORKED_FROM]),
+                serde_json::json!([conversation::EDGE_KIND_FORKED_FROM, edges::EDGE_KIND_CLAIMS]),
             ),
         );
         let groups: [&dyn impromptu_core::Plugin; 10] = [
