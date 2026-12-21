@@ -1759,7 +1759,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
   it('4. drives 4-mood icon-only cat pet (hysteresis, reduced-motion, tooltip/popover, click->Agents) & live swarm.agents cross-links + Back', async () => {
     await setViewport(cdp!, 1280, 800);
     const r = await cdp!.eval<{
-      moods: { mood: string; aria: string; text: string; tone: string; glyph: string }[];
+      moods: { mood: string; aria: string; text: string; badgeText: string; badgeHidden: boolean; badgeCorner: string; badgeTopRight: boolean; badgeCount: number; tone: string; glyph: string }[];
       svgSize: { w: number; h: number };
       hysteresisHeld: boolean;
       hysteresisSettled: boolean;
@@ -1801,12 +1801,19 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         const clone = b.cloneNode(true);
         for (const el of clone.querySelectorAll('[data-part="count"]')) el.remove();
         const badge = b.querySelector('[data-part="count"]');
+        const stageEl = b.querySelector('.swarm-cat-stage');
+        const br = badge && !badge.hidden ? badge.getBoundingClientRect() : null;
+        const sr = stageEl ? stageEl.getBoundingClientRect() : null;
+        const badgeTopRight = Boolean(br && sr && br.top < sr.top && br.right > sr.right && (br.top + br.bottom) / 2 < (sr.top + sr.bottom) / 2);
         return {
           mood: root.dataset.mood || b.dataset.mood || '',
           aria: b.getAttribute('aria-label') || '',
           text: (clone.textContent || '').trim(),
           badgeText: badge ? (badge.textContent || '').trim() : '',
           badgeHidden: badge ? badge.hidden : true,
+          badgeCorner: badge ? (badge.dataset.corner || '') : '',
+          badgeTopRight,
+          badgeCount: b.querySelectorAll('[data-part="count"]').length,
           tone: root.dataset.tone || b.dataset.tone || '',
           glyph: root.dataset.glyph || b.dataset.glyph || '',
         };
@@ -1902,8 +1909,8 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       await frames();
 
       const kpiCount = agentsHost.querySelectorAll('imp-kpi').length;
-      const countAgentRows = () => Array.from(agentsHost.querySelectorAll('imp-table [role="row"]'))
-        .filter((el) => !el.hidden && el.querySelector('[role="gridcell"], [role="cell"]')).length;
+      const countAgentRows = () => Array.from(agentsHost.querySelectorAll('.swarm-agents-list .swarm-agent-row'))
+        .filter((el) => !el.hidden).length;
       const totalRows = countAgentRows();
       const reasonText = agentsHost.textContent || '';
       const { enumerateDrivables } = await import('@imp/core/drivable.js');
@@ -1994,6 +2001,9 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
     assert.equal(r.moods[1]!.badgeText, '1');
     assert.equal(r.moods[2]!.badgeHidden, false);
     assert.equal(r.moods[2]!.badgeText, '4');
+    assert.equal(r.moods[2]!.badgeCorner, 'top-end');
+    assert.equal(r.moods[2]!.badgeTopRight, true, 'pet count badge must sit at upper-right corner of the cat stage');
+    assert.equal(r.moods[2]!.badgeCount, 1, 'pet button must render exactly one count badge');
     assert.equal(r.moods[2]!.aria, 'Agents: 3 working, 1 idle (4 online)');
     assert.equal(r.capSnap.badgeHidden, false);
     assert.equal(r.capSnap.badgeText, '99+');
@@ -2644,7 +2654,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       await frames();
 
       // 1. Single-tap @worker1 row on mobile -> /?view=agents&status=working&agent=worker1
-      const w1Row = host.querySelector('.swarm-agents-mobile-row[data-agent-id="worker1"]');
+      const w1Row = host.querySelector('.swarm-agent-row[data-agent-id="worker1"]');
       w1Row.click();
       await wait(60);
       await frames();
@@ -2707,7 +2717,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
 
       // 6. Keyboard Enter & Space on mobile list row + browser Back
       const list = host.querySelector('.swarm-agents-list');
-      const row2 = host.querySelector('.swarm-agents-mobile-row[data-agent-id="worker1"]');
+      const row2 = host.querySelector('.swarm-agent-row[data-agent-id="worker1"]');
       row2.focus();
       list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
       await wait(60);
@@ -2717,7 +2727,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       await frames();
       const browserBackUrl = window.location.search;
 
-      const row3 = host.querySelector('.swarm-agents-mobile-row[data-agent-id="worker1"]');
+      const row3 = host.querySelector('.swarm-agent-row[data-agent-id="worker1"]');
       row3.focus();
       list.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
       await wait(60);
@@ -2872,7 +2882,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       assert.deepEqual(check.emptyPanels, [], `visible empty panel box at ${w}x${h}`);
     }
 
-    // Desktop 1440x900 table row click + roving ArrowDown + Enter/Space check & cleanup.
+    // Desktop 1440x900 unified 2-line roster row click + roving ArrowDown + Enter/Space check & cleanup.
     const desktopRes = await cdp!.eval<{ clickUrl: string; backMode: string; enterUrl: string; spaceUrl: string }>(`(async () => {
       const { h, coldM, mAc, host } = window.__ad6315;
       const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -2881,33 +2891,33 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       window.dispatchEvent(new PopStateEvent('popstate'));
       await wait(60);
       await frames();
-      const tbl = host.querySelector('imp-table');
-      const cell = Array.from(tbl.querySelectorAll('[role="gridcell"]')).find((c) => (c.textContent || '').includes('@worker1'));
-      cell.click();
+      const list = host.querySelector('imp-list.swarm-agents-list');
+      const w1Row = list.querySelector('.swarm-agent-row[data-agent-id="worker1"]');
+      w1Row.click();
       await wait(60);
       const clickUrl = window.location.search;
       host.querySelector('.swarm-agent-detail nav [data-action="back-to-agents"]').click();
       await wait(60);
       await frames();
       const backMode = host.querySelector('.swarm-agents').dataset.mode || '';
-      // Roving focus in <imp-table>: move from @worker1 (row 1) down twice to @reviewer (row 3) and press Enter.
-      const activeCell = tbl.querySelector('[role="gridcell"][tabindex="0"]') || cell;
-      activeCell.focus();
-      activeCell.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      // Roving focus in <imp-list>: move from @worker1 down twice to @reviewer/@chat and press Enter.
+      const activeRow = list.querySelector('.swarm-agent-row[tabindex="0"]') || w1Row;
+      activeRow.focus();
+      activeRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
       await frames();
-      const midCell = tbl.querySelector('[role="gridcell"][tabindex="0"]') || activeCell;
-      midCell.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      const midRow = list.querySelector('.swarm-agent-row[tabindex="0"]') || activeRow;
+      midRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
       await frames();
-      const revCell = tbl.querySelector('[role="gridcell"][tabindex="0"]') || midCell;
-      revCell.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      const revRow = list.querySelector('.swarm-agent-row[tabindex="0"]') || midRow;
+      revRow.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
       await wait(60);
       const enterUrl = window.location.search;
       window.history.back();
       await wait(80);
       await frames();
-      const spaceCell = tbl.querySelector('[role="gridcell"][tabindex="0"]') || revCell;
-      spaceCell.focus();
-      spaceCell.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+      const spaceRow = list.querySelector('.swarm-agent-row[tabindex="0"]') || revRow;
+      spaceRow.focus();
+      spaceRow.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
       await wait(60);
       const spaceUrl = window.location.search;
       coldM.unmount();
@@ -4750,7 +4760,8 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       { name: '851x785-fine-rail0', w: 851, h: 785, dpr: 2.44, coarse: false, rail: 0, mobile: false },
       { name: '768x1024-coarse-rail56', w: 768, h: 1024, dpr: 2, coarse: true, rail: 56, mobile: true },
       { name: '1280x800-fine-rail56', w: 1280, h: 800, dpr: 1, coarse: false, rail: 56, mobile: false, shot: true },
-      { name: '1440x900-fine-rail220', w: 1440, h: 900, dpr: 1, coarse: false, rail: 220, mobile: false },
+      { name: '1440x900-fine-rail220', w: 1440, h: 900, dpr: 1, coarse: false, rail: 220, mobile: false, shot: true },
+      { name: '443x862-coarse-mobile', w: 443, h: 862, dpr: 2, coarse: true, rail: 0, mobile: true, shot: true },
       { name: '375x812-coarse-mobile', w: 375, h: 812, dpr: 2, coarse: true, rail: 0, mobile: true, shot: true },
     ];
 
@@ -4773,15 +4784,12 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
           isCoarseMatch: boolean;
           docOverflow: number;
           wrapOverflow: number;
-          tableHidden: boolean;
           listHidden: boolean;
-          tableOverflow: number;
-          vpOverflow: number;
-          vpClientW: number;
-          vpScrollW: number;
+          listOverflow: number;
+          hasTable: boolean;
           rowCount: number;
           clipped: string[];
-          overlaps: string[];
+          layoutIssues: string[];
           minBtnW: number;
           minBtnH: number;
           addBtnW: number;
@@ -4790,8 +4798,11 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
           addBtnLabel: string;
           addBtnTitle: string;
           addBtnIconOnly: boolean;
-          minMobileRowH: number;
-          tabularNums: boolean;
+          minRowH: number;
+          reviewerWork: string;
+          reviewerIdle: string;
+          offlineWork: string;
+          leadAria: string;
           errors: string[];
         }>(`(async () => {
           if (!window.__w4Errors) {
@@ -4843,16 +4854,12 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
           await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
           const wrap = host.querySelector('.swarm-agents');
-          const table = host.querySelector('imp-table.swarm-agents-table');
           const list = host.querySelector('imp-list.swarm-agents-list');
-          const vp = table.querySelector('[data-part="viewport"]');
           const clipped = [];
-          const overlaps = [];
+          const layoutIssues = [];
           let minBtnW = Infinity;
           let minBtnH = Infinity;
-          let minMobileRowH = Infinity;
-          let rowCount = 0;
-          let tabularNums = false;
+          let minRowH = Infinity;
           const addBtn = host.querySelector('[data-action="add-agent"]');
           let addBtnW = 0;
           let addBtnH = 0;
@@ -4871,73 +4878,73 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
               }
             }
           }
-          if (!table.hidden && vp) {
-            const vpR = vp.getBoundingClientRect();
-            const laHdr = table.querySelector('[role="columnheader"][data-col-id="lastActive"] [data-part="header-label"]');
-            if (laHdr && vp.clientWidth >= 560 && laHdr.scrollWidth > laHdr.clientWidth + 1) {
-              clipped.push('lastActive-header-truncated:' + laHdr.scrollWidth + '>' + laHdr.clientWidth);
+          const listR = list.getBoundingClientRect();
+          const rows = Array.from(list.querySelectorAll('.swarm-agent-row'));
+          for (const row of rows) {
+            const id = row.dataset.agentId || '?';
+            const r = row.getBoundingClientRect();
+            minRowH = Math.min(minRowH, r.height);
+            if (r.right > listR.right + 0.5 || r.right > window.innerWidth + 0.5) clipped.push(id + ':row>vw');
+            // Strict 3-column, 2-line geometry: avatar | (attrs + work) | single ⋯ button; zero status pills.
+            const visibleCols = Array.from(row.children).filter((c) => getComputedStyle(c).display !== 'none');
+            if (visibleCols.length !== 3) layoutIssues.push(id + ':cols=' + visibleCols.length);
+            if (row.querySelector('.swarm-agent-state, imp-badge[variant="dot"]')) layoutIssues.push(id + ':status-pill');
+            const av = row.querySelector('.swarm-agent-avatar');
+            const main = row.querySelector('.swarm-agent-main');
+            const attrs = row.querySelector('.swarm-agent-attrs');
+            const work = row.querySelector('.swarm-agent-work');
+            const trail = row.querySelector('.swarm-agent-row-actions');
+            if (!av || av.children.length !== 1 || av.firstElementChild.tagName !== 'IMP-AVATAR') layoutIssues.push(id + ':left-slot');
+            if (!av?.getAttribute('aria-label')) layoutIssues.push(id + ':missing-status-aria');
+            if (!trail || trail.children.length !== 1 || trail.firstElementChild.dataset.action !== 'agent-menu') layoutIssues.push(id + ':right-slot');
+            const avR = av.getBoundingClientRect();
+            const mR = main.getBoundingClientRect();
+            const aR = attrs.getBoundingClientRect();
+            const wR = work.getBoundingClientRect();
+            const tR = trail.getBoundingClientRect();
+            if (avR.right > mR.left + 0.5 || mR.right > tR.left + 0.5) layoutIssues.push(id + ':col-overlap');
+            // Avatar and ⋯ straddle/center vertically across both stacked lines.
+            const mainMid = mR.top + mR.height / 2;
+            if (Math.abs((avR.top + avR.height / 2) - mainMid) > 2) layoutIssues.push(id + ':avatar-not-centered');
+            if (Math.abs((tR.top + tR.height / 2) - mainMid) > 2) layoutIssues.push(id + ':menu-not-centered');
+            if (wR.top < aR.bottom - 1) layoutIssues.push(id + ':lines-overlap');
+            if (Math.abs(wR.width - mR.width) > 1.5) layoutIssues.push(id + ':work-not-full-width:' + wR.width + 'vs' + mR.width);
+            if (aR.height > 32 || wR.height > 28) layoutIssues.push(id + ':line-wrapped:' + aR.height + '/' + wR.height);
+            // Line 1 order: name, type, model (single line, no wrapping).
+            const attrKids = Array.from(attrs.children).filter((c) => getComputedStyle(c).display !== 'none');
+            const attrClasses = attrKids.map((c) => c.className).join(',');
+            if (attrClasses !== 'swarm-agent-id,swarm-agent-type,swarm-agent-model') layoutIssues.push(id + ':attr-order=' + attrClasses);
+            for (let i = 1; i < attrKids.length; i++) {
+              const prev = attrKids[i - 1].getBoundingClientRect();
+              const cur = attrKids[i].getBoundingClientRect();
+              if (cur.left < prev.right - 0.5) layoutIssues.push(id + ':attr-overlap');
+              if (Math.abs((cur.top + cur.height / 2) - (prev.top + prev.height / 2)) > 4) layoutIssues.push(id + ':attr-wrap');
             }
-            const rows = Array.from(table.querySelectorAll('[data-part="body"] [role="row"], [role="row"]')).filter((r) => r.querySelector('[role="gridcell"]'));
-            rowCount = rows.length;
-            for (const row of rows) {
-              const la = row.querySelector('[data-col-id="lastActive"]');
-              const ac = row.querySelector('[data-col-id="actions"]');
-              if (la) {
-                const lr = la.getBoundingClientRect();
-                if (lr.right > vpR.right + 0.5) clipped.push('lastActive>vp');
-                const num = la.querySelector('.swarm-agent-num');
-                if (num) {
-                  tabularNums = getComputedStyle(num).fontVariantNumeric.includes('tabular-nums');
-                  const nr = num.getBoundingClientRect();
-                  if (nr.left < lr.left - 0.5 || nr.right > lr.right + 0.5) clipped.push('lastActive-num');
-                }
-              }
-              if (ac) {
-                const acr = ac.getBoundingClientRect();
-                if (acr.right > vpR.right + 0.5 || acr.right > window.innerWidth + 0.5) {
-                  clipped.push('actions-cell>vp:' + acr.right.toFixed(1) + '>' + vpR.right.toFixed(1));
-                }
-                if (la && la.getBoundingClientRect().right > acr.left + 0.5) {
-                  overlaps.push('lastActive-overlaps-actions');
-                }
-                for (const b of ac.querySelectorAll('imp-button')) {
-                  const br = b.getBoundingClientRect();
-                  minBtnW = Math.min(minBtnW, br.width);
-                  minBtnH = Math.min(minBtnH, br.height);
-                  if (br.left < acr.left - 0.5 || br.right > acr.right + 0.5 || br.right > vpR.right + 0.5) {
-                    clipped.push(b.dataset.action + ':' + br.left.toFixed(1) + '..' + br.right.toFixed(1) + ' vs cell ' + acr.left.toFixed(1) + '..' + acr.right.toFixed(1));
-                  }
-                }
-              }
+            for (const b of trail.querySelectorAll('imp-button')) {
+              const br = b.getBoundingClientRect();
+              minBtnW = Math.min(minBtnW, br.width);
+              minBtnH = Math.min(minBtnH, br.height);
+              if (br.right > r.right + 0.5 || br.right > listR.right + 0.5) clipped.push(id + ':menu>row');
             }
-          } else if (!list.hidden) {
-            const mrows = Array.from(list.querySelectorAll('.swarm-agents-mobile-row'));
-            rowCount = mrows.length;
-            for (const mr of mrows) {
-              const r = mr.getBoundingClientRect();
-              minMobileRowH = Math.min(minMobileRowH, r.height);
-              if (r.right > window.innerWidth + 0.5) clipped.push('mobile-row>vw');
-              for (const b of mr.querySelectorAll('imp-button')) {
-                const br = b.getBoundingClientRect();
-                minBtnW = Math.min(minBtnW, br.width);
-                minBtnH = Math.min(minBtnH, br.height);
-                if (br.right > r.right + 0.5) clipped.push('mobile-btn>row');
-              }
+            const qBtn = row.querySelector('[data-action="open-model-quota"]');
+            if (qBtn) {
+              const qr = qBtn.getBoundingClientRect();
+              if (qr.right > mR.right + 0.5) clipped.push(id + ':quota>main');
             }
           }
+          const revWorkEl = list.querySelector('.swarm-agent-row[data-agent-id="reviewer"] .swarm-agent-work');
+          const offWorkEl = list.querySelector('.swarm-agent-row[data-agent-id="worker-old"] .swarm-agent-work');
+          const leadAv = list.querySelector('.swarm-agent-row[data-agent-id="lead"] .swarm-agent-avatar');
           return {
             isCoarseMatch: window.matchMedia('(any-pointer: coarse), (pointer: coarse)').matches,
             docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
             wrapOverflow: wrap.scrollWidth - wrap.clientWidth,
-            tableHidden: table.hidden,
             listHidden: list.hidden,
-            tableOverflow: table.hidden ? 0 : table.scrollWidth - table.clientWidth,
-            vpOverflow: (!table.hidden && vp) ? vp.scrollWidth - vp.clientWidth : 0,
-            vpClientW: vp ? vp.clientWidth : 0,
-            vpScrollW: vp ? vp.scrollWidth : 0,
-            rowCount,
+            listOverflow: list.scrollWidth - list.clientWidth,
+            hasTable: Boolean(host.querySelector('imp-table')),
+            rowCount: rows.length,
             clipped,
-            overlaps,
+            layoutIssues,
             minBtnW: Number.isFinite(minBtnW) ? minBtnW : 0,
             minBtnH: Number.isFinite(minBtnH) ? minBtnH : 0,
             addBtnW,
@@ -4946,8 +4953,11 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
             addBtnLabel: addBtn?.getAttribute('aria-label') || '',
             addBtnTitle: addBtn?.getAttribute('title') || '',
             addBtnIconOnly: Boolean(addBtn?.hasAttribute('icon-only')),
-            minMobileRowH: Number.isFinite(minMobileRowH) ? minMobileRowH : 0,
-            tabularNums,
+            minRowH: Number.isFinite(minRowH) ? minRowH : 0,
+            reviewerWork: (revWorkEl?.textContent || '').trim(),
+            reviewerIdle: revWorkEl?.dataset.idle || '',
+            offlineWork: (offWorkEl?.textContent || '').trim(),
+            leadAria: leadAv?.getAttribute('aria-label') || '',
             errors: [...window.__w4Errors],
           };
         })()`);
@@ -4959,27 +4969,25 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         assert.equal(res.isCoarseMatch, tc.coarse, `${tc.name}: coarse media query match`);
         assert.ok(res.docOverflow <= 0, `${tc.name}: docOverflow=${res.docOverflow}`);
         assert.ok(res.wrapOverflow <= 0, `${tc.name}: wrapOverflow=${res.wrapOverflow}`);
+        assert.equal(res.hasTable, false, `${tc.name}: legacy imp-table removed`);
+        assert.equal(res.listHidden, false, `${tc.name}: unified 2-line list visible`);
+        assert.ok(res.listOverflow <= 0, `${tc.name}: listOverflow=${res.listOverflow}`);
         assert.equal(res.rowCount, 4, `${tc.name}: expected 4 rows`);
+        assert.ok(res.minRowH >= 44, `${tc.name}: row height ${res.minRowH} < 44`);
         assert.deepEqual(res.clipped, [], `${tc.name}: clipped elements`);
-        assert.deepEqual(res.overlaps, [], `${tc.name}: overlapping elements`);
-        if (tc.w < 768) {
-          assert.equal(res.tableHidden, true, `${tc.name}: table hidden on mobile`);
-          assert.equal(res.listHidden, false, `${tc.name}: stacked list visible on mobile`);
-          assert.ok(res.minMobileRowH >= 44, `${tc.name}: mobile row height ${res.minMobileRowH} < 44`);
-        } else {
-          assert.equal(res.tableHidden, false, `${tc.name}: table visible at >=768px`);
-          assert.ok(res.tableOverflow <= 0, `${tc.name}: tableOverflow=${res.tableOverflow}`);
-          assert.ok(res.vpOverflow <= 0, `${tc.name}: vpOverflow=${res.vpOverflow} (scrollW=${res.vpScrollW}, clientW=${res.vpClientW})`);
-          assert.equal(res.tabularNums, true, `${tc.name}: Last active must use tabular-nums`);
-        }
+        assert.deepEqual(res.layoutIssues, [], `${tc.name}: 3-col 2-line layout issues`);
+        assert.equal(res.reviewerWork, 'Idle', `${tc.name}: idle agent shows Idle`);
+        assert.equal(res.reviewerIdle, 'true', `${tc.name}: idle work line marked data-idle=true`);
+        assert.equal(res.offlineWork, 'Idle', `${tc.name}: offline agent with no work shows Idle`);
+        assert.equal(res.leadAria, '@lead, Working', `${tc.name}: avatar carries accessible status label`);
         assert.equal(res.addBtnIconOnly, true, `${tc.name}: add-agent must be icon-only`);
         assert.equal(res.addBtnText, '', `${tc.name}: add-agent must have zero visible text`);
         assert.equal(res.addBtnLabel, 'Add agent', `${tc.name}: add-agent aria-label`);
         assert.equal(res.addBtnTitle, 'Add agent', `${tc.name}: add-agent title`);
         assert.ok(res.addBtnW > 0 && Math.abs(res.addBtnW - res.addBtnH) <= 1, `${tc.name}: add-agent must be square (${res.addBtnW}x${res.addBtnH})`);
-        if (tc.coarse) {
-          assert.ok(res.minBtnW >= 43.5 && res.minBtnH >= 43.5, `${tc.name}: coarse touch target ${res.minBtnW}x${res.minBtnH} < 44x44`);
-          assert.ok(res.addBtnW >= 43.5 && res.addBtnH >= 43.5, `${tc.name}: add-agent coarse touch target ${res.addBtnW}x${res.addBtnH} < 44x44`);
+        if (tc.coarse || tc.w < 768) {
+          assert.ok(res.minBtnW >= 43.5 && res.minBtnH >= 43.5, `${tc.name}: touch target ${res.minBtnW}x${res.minBtnH} < 44x44`);
+          assert.ok(res.addBtnW >= 43.5 && res.addBtnH >= 43.5, `${tc.name}: add-agent touch target ${res.addBtnW}x${res.addBtnH} < 44x44`);
         }
       }
     } finally {
@@ -5064,8 +5072,22 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         window.__t6338 = { h, m, host };
         await wait(120);
 
-        // Inline model picker has deduped options from both plugins.
+        // Live SSE update preserves row, ⋯ button, focus, and open inline model select (preserveDom).
+        const w1RowBefore = host.querySelector('.swarm-agent-row[data-agent-id="worker1"]');
+        const w1MenuBefore = w1RowBefore.querySelector('[data-action="agent-menu"]');
         const sel = host.querySelector('imp-select[data-action="change-agent-model"][data-agent-id="worker1"]');
+        sel.show();
+        await wait(30);
+        h.state.patchNodeBody('agent:worker1', { meta: { status: 'working', active_turn: true, active_form: 'Running SSE check' } });
+        await wait(60);
+        if (host.querySelector('.swarm-agent-row[data-agent-id="worker1"]') !== w1RowBefore) throw new Error('row remounted on SSE');
+        if (w1RowBefore.querySelector('[data-action="agent-menu"]') !== w1MenuBefore) throw new Error('menu btn remounted on SSE');
+        if (!sel.open || host.querySelector('imp-select[data-agent-id="worker1"]') !== sel) throw new Error('open model select lost on SSE');
+        if ((w1RowBefore.querySelector('.swarm-agent-work')?.textContent || '').trim() !== 'Running SSE check') throw new Error('work line not patched in place');
+        sel.hide();
+        await wait(30);
+
+        // Inline model picker has deduped options from both plugins.
         const optionValues = Array.from(sel.querySelectorAll('[role="option"]')).map((o) => o.dataset.value);
 
         // Inline switch worker1 -> m-ext.
@@ -5248,7 +5270,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         await wait(120);
         const wNewRemoved = !delDlg.open
           && !host.querySelector('[data-action="agent-menu"][data-agent-id="worker-new"]')
-          && host.querySelector('imp-table.swarm-agents-table').hidden
+          && host.querySelector('imp-list.swarm-agents-list').hidden
           && !host.querySelector('imp-state-card.swarm-agents-state').hidden;
         return {
           selDisabled, selEmptyAttr, selLabel, createPlaceholder, createDisabled,
@@ -5548,8 +5570,15 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         const m = await h.mountWidget('swarm.agents', host, { view: 'agents' });
         window.__t6370 = { h, m, host };
         await wait(140);
-        const rowOrder = [...host.querySelectorAll('.swarm-agents-table .swarm-agent-id')].map((el) => (el.textContent || '').trim());
-        const rowText = (role) => (host.querySelector('.swarm-agent-cell[data-pool-role="' + role + '"]')?.closest('[role="row"], tr')?.textContent || '').replace(/\\s+/g, ' ').trim();
+        const rowOrder = [...host.querySelectorAll('.swarm-agents-list .swarm-agent-id')].map((el) => (el.textContent || '').trim());
+        const rowText = (role) => {
+          const row = host.querySelector('.swarm-agent-row[data-pool-role="' + role + '"]');
+          const aria = row?.querySelector('.swarm-agent-avatar')?.getAttribute('aria-label') || '';
+          const workEl = row?.querySelector('.swarm-agent-work');
+          const workTitle = workEl?.firstElementChild?.getAttribute('title') || '';
+          const workText = (workEl?.textContent || '').trim();
+          return [aria, row?.textContent || '', 'work=' + workText, workTitle].join(' | ').replace(/\\s+/g, ' ').trim();
+        };
         const traceAttr = host.querySelector('[data-trace-id]')?.getAttribute('data-trace-id') || '';
         const allPill = (host.querySelector('[data-status-filter="all"] .swarm-agents-pill-count')?.textContent || '').trim();
         const attnPill = (host.querySelector('[data-status-filter="attention"] .swarm-agents-pill-count')?.textContent || '').trim();
@@ -5589,9 +5618,11 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       })()`);
       assert.deepEqual(desktop.rowOrder, ['@lead', '@prover', '@reviewer', '@worker']);
       assert.match(desktop.workerText, /Idle · 0\/4/);
+      assert.match(desktop.workerText, /work=Idle\b/);
       assert.match(desktop.workerText, /Last: Tighten layout/);
       assert.match(desktop.proverText, /oneshot · cmd/);
       assert.match(desktop.proverText, /Idle · 0\/2/);
+      assert.match(desktop.proverText, /work=Idle\b/);
       assert.equal(desktop.traceAttr, 'tr-w-task-42-r1-9999');
       assert.match(desktop.allPill, /\b1\b/, `All pill must not count synthetic pool rows: ${desktop.allPill}`);
       assert.match(desktop.attnPill, /\b0\b/, `Attention pill must stay 0: ${desktop.attnPill}`);
@@ -5647,16 +5678,20 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       }>(`(async () => {
         const wait = (ms) => new Promise((r) => setTimeout(r, ms));
         const { h, host } = window.__t6370;
-        const rowText = (role) => (host.querySelector('.swarm-agent-cell[data-pool-role="' + role + '"]')?.closest('[role="row"], tr')?.textContent || '').replace(/\\s+/g, ' ');
+        const rowText = (role) => {
+          const row = host.querySelector('.swarm-agent-row[data-pool-role="' + role + '"]');
+          const aria = row?.querySelector('.swarm-agent-avatar')?.getAttribute('aria-label') || '';
+          return [aria, row?.textContent || ''].join(' | ').replace(/\\s+/g, ' ');
+        };
         h.state.setNodes(${JSON.stringify(withLive)});
         await wait(120);
-        const order = [...host.querySelectorAll('.swarm-agents-table .swarm-agent-id')].map((el) => (el.textContent || '').trim());
+        const order = [...host.querySelectorAll('.swarm-agents-list .swarm-agent-id')].map((el) => (el.textContent || '').trim());
         const workerActive = rowText('worker');
         const reviewerActive = rowText('reviewer');
-        const forkText = (host.querySelector('.swarm-agent-cell[data-fork-of="lead"]')?.textContent || '').replace(/\\s+/g, ' ');
+        const forkText = (host.querySelector('.swarm-agent-row[data-fork-of="lead"]')?.textContent || '').replace(/\\s+/g, ' ');
         h.state.setNodes(${JSON.stringify(retiredAll)});
         await wait(120);
-        const remainingIds = [...host.querySelectorAll('.swarm-agents-table .swarm-agent-id')].map((el) => (el.textContent || '').trim());
+        const remainingIds = [...host.querySelectorAll('.swarm-agents-list .swarm-agent-id')].map((el) => (el.textContent || '').trim());
         return {
           order, workerActive, reviewerActive, forkText,
           workerAfter: rowText('worker'),
@@ -5706,7 +5741,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         const m = await h.mountWidget('swarm.agents', host, { view: 'agents' });
         window.__t6370 = { h, m, host };
         await wait(140);
-        const rowText = (host.querySelector('.swarm-agent-cell[data-pool-role="worker"]')?.closest('[role="row"], tr')?.textContent || '').replace(/\\s+/g, ' ');
+        const rowText = (host.querySelector('.swarm-agent-row[data-pool-role="worker"]')?.textContent || '').replace(/\\s+/g, ' ');
         const persistedWorker = host.querySelector('imp-select[data-pool-role="worker"]').value;
         const persistedReviewer = host.querySelector('imp-select[data-pool-role="reviewer"]').value;
         m.paramsSig.set({ view: 'agents', agent: 'pool:worker' });
@@ -5752,7 +5787,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
             const { m, host } = window.__t6370;
             m.paramsSig.set({ view: 'agents', agent: '' });
             await wait(120);
-            const poolRoles = [...host.querySelectorAll('.swarm-agents-mobile-row[data-pool="true"]')].map((r) => r.dataset.poolRole || '');
+            const poolRoles = [...host.querySelectorAll('.swarm-agent-row[data-pool="true"]')].map((r) => r.dataset.poolRole || '');
             const wrap = host.querySelector('.swarm-agents');
             const listOverflow = Math.max(0, (wrap?.scrollWidth || 0) - (wrap?.clientWidth || 0), document.documentElement.scrollWidth - window.innerWidth);
             m.paramsSig.set({ view: 'agents', agent: 'pool:worker' });
@@ -5801,7 +5836,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
         const m = await h.mountWidget('swarm.agents', host, { view: 'agents' });
         window.__t6370 = { h, m, host };
         await wait(120);
-        return [...host.querySelectorAll('.swarm-agents-mobile-row[data-pool="true"]')].map((r) => r.dataset.poolRole || '');
+        return [...host.querySelectorAll('.swarm-agent-row[data-pool="true"]')].map((r) => r.dataset.poolRole || '');
       })()`);
       assert.deepEqual(afterRemove, ['reviewer', 'worker']);
     } finally {

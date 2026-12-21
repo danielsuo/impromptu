@@ -2561,3 +2561,126 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
     assert!(!login_page.body().contains("__IMP_LOGO_V__"));
     auth_srv.shutdown().await;
 }
+
+#[tokio::test]
+async fn user_channels_http_crud_feed_isolation_and_restart_persistence() {
+    use impromptu_store::{Caller, NodePutReq};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let store = open_store_path(&db).expect("open store");
+    let cfg_path = tmp.path().join("config.toml");
+    fs::write(&cfg_path, "").expect("write config.toml");
+
+    let mk_cfg = || {
+        let mut c = ServerConfig::new(&db).with_config_path(&cfg_path);
+        c.port = 0;
+        c.hot_reload = false;
+        c
+    };
+    let srv = start_server(mk_cfg()).await.expect("start server");
+    let addr = srv.addr();
+
+    // Validation, reserved/protected channels, agent caller, and untrusted provenance rejections.
+    for payload in [json!({"name": "   "}), json!({"name": "-bad"}), json!({"name": "ok", "description": "a\nb"}), json!({"name": "ok", "extra": 1})] {
+        let (st, _, body) = http_json(addr, "POST", "/api/channels", &[], Some(payload)).await;
+        assert_eq!(st, 400, "{body}");
+    }
+    for payload in [json!({"name": "main"}), json!({"name": "imp::custom"})] {
+        let (st, _, body) = http_json(addr, "POST", "/api/channels", &[], Some(payload)).await;
+        assert_eq!(st, 403, "{body}");
+    }
+    let (st_ag, _, _) = http_json(addr, "POST", "/api/channels", &[("x-impromptu-principal", "agent:w1")], Some(json!({"name": "design"}))).await;
+    assert_eq!(st_ag, 403);
+    let (st_ut, _, _) = http_json(addr, "POST", "/api/channels", &[("x-impromptu-provenance", "untrusted_data")], Some(json!({"name": "design"}))).await;
+    assert_eq!(st_ut, 403);
+    assert_eq!(http_json(addr, "PATCH", "/api/channels/main", &[], Some(json!({"name": "home"}))).await.0, 403);
+    assert_eq!(http_json(addr, "DELETE", "/api/channels/main", &[], None).await.0, 403);
+    assert_eq!(http_json(addr, "DELETE", "/api/channels/imp%3A%3Aflywheel", &[], None).await.0, 403);
+    assert_eq!(http_json(addr, "GET", "/api/channels/missing", &[], None).await.0, 404);
+
+    // Create empty channel (normalized) and reject duplicate post-normalization.
+    let (st_cr, _, created) = http_json(
+        addr,
+        "POST",
+        "/api/channels",
+        &[],
+        Some(json!({"name": " #Design ", "description": "UI notes"})),
+    )
+    .await;
+    assert_eq!(st_cr, 201, "{created}");
+    assert_eq!(created["channel"]["id"], "design");
+    assert_eq!(created["channel"]["editable"], true);
+    assert_eq!(created["channel"]["message_count"], 0);
+    let ver1 = created["channel"]["version"].as_u64().expect("version");
+
+    let (st_dup, _, _) = http_json(addr, "POST", "/api/channels", &[], Some(json!({"name": "channel:DESIGN"}))).await;
+    assert_eq!(st_dup, 409);
+
+    // Restart against the same SQLite DB: empty user channel persists in GET /api/channels.
+    srv.shutdown().await;
+    let srv = start_server(mk_cfg()).await.expect("restart server");
+    let addr = srv.addr();
+    let (st_list, _, list) = http_json(addr, "GET", "/api/channels", &[], None).await;
+    assert_eq!(st_list, 200, "{list}");
+    assert_eq!(list["channels"], json!(["main", "design"]));
+    let (st_main, _, main_ch) = http_json(addr, "GET", "/api/channels/main", &[], None).await;
+    assert_eq!(st_main, 200);
+    assert_eq!(main_ch["channel"]["editable"], false);
+
+    // Feed isolation + live message_count on GET /api/channels/{id}.
+    let human = Caller::human("alice").unwrap();
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("msg-design-1".into()),
+                tags: vec!["message".into(), "channel:design".into()],
+                body: json!({"author": "human:alice", "body": "Hello design", "channel": "design"}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let (_, _, d_info) = http_json(addr, "GET", "/api/channels/design", &[], None).await;
+    assert_eq!(d_info["channel"]["message_count"], 1);
+    let (_, _, f_design) = http_json(addr, "GET", "/api/feed?channel=design", &[], None).await;
+    assert_eq!(f_design["channel"], "design");
+    assert_eq!(f_design["posts"].as_array().unwrap().len(), 1);
+    let (_, _, f_main) = http_json(addr, "GET", "/api/feed?channel=main", &[], None).await;
+    assert_eq!(f_main["posts"].as_array().unwrap().len(), 0);
+
+    // Rename + topic update, stale CAS check, and migrated feed.
+    let (st_stale, _, _) = http_json(addr, "PATCH", "/api/channels/design", &[], Some(json!({"description": "x", "expected_version": ver1 + 99}))).await;
+    assert_eq!(st_stale, 409);
+    let (st_ren, _, ren) = http_json(
+        addr,
+        "PATCH",
+        "/api/channels/design",
+        &[],
+        Some(json!({"name": "product-ux", "description": "Product UX", "expected_version": ver1})),
+    )
+    .await;
+    assert_eq!(st_ren, 200, "{ren}");
+    assert_eq!(ren["renamed"], true);
+    assert_eq!(ren["migrated_messages"], 1);
+    assert_eq!(ren["channel"]["id"], "product-ux");
+    assert_eq!(http_json(addr, "GET", "/api/channels/design", &[], None).await.0, 404);
+    let (_, _, f_ux) = http_json(addr, "GET", "/api/feed?channel=product-ux", &[], None).await;
+    assert_eq!(f_ux["posts"].as_array().unwrap().len(), 1);
+
+    // Idempotent delete moves message back to main; recreate starts empty.
+    let (st_del, _, del) = http_json(addr, "DELETE", "/api/channels/product-ux", &[], None).await;
+    assert_eq!(st_del, 200, "{del}");
+    assert_eq!(del["deleted"], true);
+    assert_eq!(del["moved_messages"], 1);
+    let (st_del2, _, del2) = http_json(addr, "DELETE", "/api/channels/product-ux", &[], None).await;
+    assert_eq!(st_del2, 200, "{del2}");
+    assert_eq!(del2["deleted"], false);
+    let (_, _, f_main_after) = http_json(addr, "GET", "/api/feed?channel=main", &[], None).await;
+    assert_eq!(f_main_after["posts"].as_array().unwrap().len(), 1);
+    let (st_re, _, re) = http_json(addr, "POST", "/api/channels", &[], Some(json!({"name": "product-ux"}))).await;
+    assert_eq!(st_re, 201, "{re}");
+    assert_eq!(re["channel"]["message_count"], 0);
+
+    srv.shutdown().await;
+}

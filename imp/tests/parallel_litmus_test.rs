@@ -275,13 +275,15 @@ fn doctor_gates_reject_seeded_vendor_url_missing_door_and_hot_full_state() {
     let bin_dir = root.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let cargo_stub = bin_dir.join("cargo");
-    std::fs::write(&cargo_stub, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    let cargo_tmp = bin_dir.join(format!(".cargo.tmp.{}", std::process::id()));
+    std::fs::write(&cargo_tmp, "#!/usr/bin/env bash\nexit 0\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cargo_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&cargo_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(&scratch_doctor, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    std::fs::rename(&cargo_tmp, &cargo_stub).unwrap();
     std::fs::create_dir_all(root.join("core/src")).unwrap();
     std::fs::write(
         root.join("core/README.md"),

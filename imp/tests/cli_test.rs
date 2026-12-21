@@ -531,29 +531,30 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
     let watched = watch_dir.join("watched-imp");
     let _ = impromptu_store::open_store_path(&watch_db).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-    std::fs::copy(&bin, &watched).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&watched, PermissionsExt::from_mode(0o755)).unwrap();
-    }
-    let mut watch_cmd = Command::new(&watched);
-    watch_cmd
-        .current_dir(&watch_dir)
-        .env("IMP_PLUGIN_BIN_DIR", bin.parent().unwrap())
-        .args([
-            "--store",
-            &watch_db.to_string_lossy(),
-            "ui",
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            &port.to_string(),
-            "--hot-reload",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let watch_guard = common::ChildProcessGroup::spawn(watch_cmd, true).unwrap();
+    common::copy_executable(&bin, &watched);
+    let watch_guard = common::spawn_group_retry_etxtbsy(
+        || {
+            let mut watch_cmd = Command::new(&watched);
+            watch_cmd
+                .current_dir(&watch_dir)
+                .env("IMP_PLUGIN_BIN_DIR", bin.parent().unwrap())
+                .args([
+                    "--store",
+                    &watch_db.to_string_lossy(),
+                    "ui",
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    &port.to_string(),
+                    "--hot-reload",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            watch_cmd
+        },
+        true,
+    )
+    .unwrap();
     let orig_pid = watch_guard.id();
     let watch_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let boot1 = poll_ui_boot(watch_addr, None, "initial").await;
@@ -1406,7 +1407,6 @@ fn imp_repl_real_pty_master_hangup_exits_cleanly() {
 
 #[test]
 fn imp_upgrade_cli_check_sync_and_rollback() {
-    use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1415,20 +1415,13 @@ fn imp_upgrade_cli_check_sync_and_rollback() {
     std::fs::create_dir_all(&stage_dir).unwrap();
     std::fs::create_dir_all(&bin_dir).unwrap();
 
-    let old_bin = bin_dir.join("demo-tool");
-    let new_bin = stage_dir.join("demo-tool");
-    std::fs::write(&old_bin, "#!/bin/sh\necho old\n").unwrap();
-    std::fs::write(&new_bin, "#!/bin/sh\necho new\n").unwrap();
-    std::fs::set_permissions(&old_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::set_permissions(&new_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let old_bin = common::write_executable(&bin_dir.join("demo-tool"), "#!/bin/sh\necho old\n");
+    let _new_bin = common::write_executable(&stage_dir.join("demo-tool"), "#!/bin/sh\necho new\n");
 
-    let check_script = tmp.path().join("check.sh");
-    std::fs::write(
-        &check_script,
+    let check_script = common::write_executable(
+        &tmp.path().join("check.sh"),
         "#!/bin/sh\necho '{\"available\":true,\"current\":\"v1\",\"latest\":\"v2\"}'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&check_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let cfg = tmp.path().join("config.toml");
     std::fs::write(
@@ -1440,7 +1433,7 @@ enabled = true
 
 [upgrade.detector]
 kind = "command"
-argv = ["{}"]
+argv = ["/bin/sh", "{}"]
 poll_secs = 60
 
 [upgrade.updater]
@@ -2094,4 +2087,40 @@ async fn wiring_rbac_disabled_config_allows_tier3_tools() {
     let visible = seen.lock().unwrap().clone().expect("filtered tools");
     assert!(visible.iter().any(|n| n == "agent_spawn"), "rbac disabled must expose Tier-3 tools: {visible:?}");
     assert!(visible.iter().any(|n| n == "model_swap"), "rbac disabled must expose Tier-3 tools: {visible:?}");
+}
+
+#[test]
+fn retry_etxtbsy_recovers_transient_busy_and_propagates_non_busy_or_exhausted() {
+    use std::io::{Error, ErrorKind};
+
+    let mut attempts = 0usize;
+    let val = common::retry_etxtbsy(|| {
+        attempts += 1;
+        if attempts < 3 {
+            Err(Error::from(ErrorKind::ExecutableFileBusy))
+        } else {
+            Ok(42usize)
+        }
+    })
+    .unwrap();
+    assert_eq!(val, 42);
+    assert_eq!(attempts, 3);
+
+    let mut non_busy_attempts = 0usize;
+    let non_busy = common::retry_etxtbsy::<()>(|| {
+        non_busy_attempts += 1;
+        Err(Error::from(ErrorKind::NotFound))
+    })
+    .unwrap_err();
+    assert_eq!(non_busy.kind(), ErrorKind::NotFound);
+    assert_eq!(non_busy_attempts, 1, "non-ETXTBSY errors must not retry");
+
+    let mut exhausted_attempts = 0usize;
+    let exhausted = common::retry_etxtbsy::<()>(|| {
+        exhausted_attempts += 1;
+        Err(Error::from(ErrorKind::ExecutableFileBusy))
+    })
+    .unwrap_err();
+    assert_eq!(exhausted.kind(), ErrorKind::ExecutableFileBusy);
+    assert!(exhausted_attempts > 1, "ETXTBSY should retry until bounded budget");
 }

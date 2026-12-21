@@ -7,7 +7,7 @@ import { attachFloating } from '../core/floating.js';
 import { getActiveModalRoot, isElementInert, pushFocusScope, registerEscapePreemptor } from '../core/focus.js';
 import { DEFAULT_CHORD_TIMEOUT_MS, detectPlatform, eventToStroke, getPresetBindings } from '../core/key.js';
 import { presence } from '../core/motion.js';
-import { buildOmniboxFilterBar, clearOmniboxPersistence, emitImp, getOmniboxFrecency, groupAndCapOmniboxResults, hidePopoverSafe, loadTargetDraft, makeEl, makeIcon, matchOmniboxTrigger, recordOmniboxFrecency, renderOmniboxOptionRow, saveTargetDraft, scoreFuzzyQuery, scoreOmniboxCandidate, setComboboxAria, setOmniboxPersistenceHost, showPopoverSafe, snapshotOmniboxFrecency, syncAutoGrow, syncOmniboxActiveFilterBar, syncOmniboxFilterChips, syncOmniboxGroupHeader, syncTargetPill, upgradeProps } from './omnibox_helpers.js';
+import { ENTER_NEWLINE_MEDIA, buildOmniboxFilterBar, clearOmniboxPersistence, emitImp, getOmniboxFrecency, groupAndCapOmniboxResults, hidePopoverSafe, isImeComposing, loadTargetDraft, makeEl, makeIcon, matchOmniboxTrigger, prefersEnterNewline, recordOmniboxFrecency, renderOmniboxOptionRow, resolveEnterKeyAction, resolveEnterKeyHint, saveTargetDraft, scoreFuzzyQuery, scoreOmniboxCandidate, scrollSelectionIntoView, setComboboxAria, setOmniboxPersistenceHost, showPopoverSafe, snapshotOmniboxFrecency, syncAutoGrow, syncOmniboxActiveFilterBar, syncOmniboxFilterChips, syncOmniboxGroupHeader, syncTargetPill, upgradeProps, watchEnterNewline } from './omnibox_helpers.js';
 import { attachOmniboxMarkdownEditor } from './omnibox_markdown.js';
 import { attachPress } from '../core/press.js';
 import { effect, signal } from '../core/reactive.js';
@@ -65,8 +65,7 @@ export function bindOmniboxHost(opts) {
     opts.signal?.addEventListener('abort', restore, { once: true });
     return restore;
 }
-export { clearOmniboxPersistence, emitImp, getOmniboxFrecency, hidePopoverSafe, loadTargetDraft, makeEl, makeIcon, recordOmniboxFrecency, saveTargetDraft, setComboboxAria, showPopoverSafe, syncAutoGrow, syncTargetPill, upgradeProps };
-export const isImeComposing = (ev, active = false) => active || ev.isComposing || ev.keyCode === 229 || ev.key === 'Process';
+export { ENTER_NEWLINE_MEDIA, clearOmniboxPersistence, emitImp, getOmniboxFrecency, hidePopoverSafe, isImeComposing, loadTargetDraft, makeEl, makeIcon, prefersEnterNewline, recordOmniboxFrecency, resolveEnterKeyAction, resolveEnterKeyHint, saveTargetDraft, setComboboxAria, showPopoverSafe, syncAutoGrow, syncTargetPill, upgradeProps, watchEnterNewline };
 export const matchTrigger = (text, caret, allowed, inlineSlash = false) => matchOmniboxTrigger(text, caret, allowed, inlineSlash, false);
 export const isOmniboxFocusStroke = (stroke, mac = detectPlatform() === 'mac') => stroke === (mac ? 'Shift+Meta+p' : 'Ctrl+Shift+p');
 const PRESET_CHORDS = (() => {
@@ -286,7 +285,7 @@ export class ImpOmnibox extends HTMLElement {
             const inp = md.element;
             inp.placeholder = this.placeholder;
             setComboboxAria(inp, listId);
-            inp.setAttribute('enterkeyhint', 'send');
+            inp.setAttribute('enterkeyhint', resolveEnterKeyHint({ enterNewline: this._enterNewline() }));
             inp.setAttribute('aria-multiline', 'true');
             const send = Object.assign(makeEl(doc, 'button', 'imp-omnibox-send', 'send'), { type: 'button' }), spin = makeEl(doc, 'span', 'imp-omnibox-spinner');
             send.setAttribute('aria-label', 'Send');
@@ -343,6 +342,8 @@ export class ImpOmnibox extends HTMLElement {
             this._setValue(inp.value, true, true);
         }, { signal: sig });
         inp.addEventListener('keydown', (ev) => this._onKeyDown(ev), { signal: sig });
+        inp.addEventListener('focus', () => this._syncSend(), { signal: sig });
+        watchEnterNewline(doc.defaultView, () => this._syncSend(), sig);
         list.addEventListener('scroll', () => this._renderList(), { passive: true, signal: sig });
         this._popup.addEventListener('pointerdown', (ev) => ev.preventDefault(), { signal: sig });
         list.addEventListener('pointerover', (ev) => { const i = rowIdx(ev); if (i >= 0 && i < this._results.length && !this._results[i].item.disabled && i !== this._activeIdx) {
@@ -459,11 +460,18 @@ export class ImpOmnibox extends HTMLElement {
         this._input?.focus({ preventScroll: true });
     }
     _syncLoading() { const b = String(this.loading); this._bar?.setAttribute('aria-busy', b); this._sendBtn?.setAttribute('aria-busy', b); this._syncSend(); }
+    _enterNewline() { return prefersEnterNewline(this.ownerDocument?.defaultView); }
     _canSend() { return this._value.trim().length > 0 && (!this._popOpen.peek() || (!this._isCmd(this._value) && !this._browseAll && this._activeIdx < 0)); }
-    _syncSend() { const hasText = this._value.trim().length > 0, off = this.loading || !this._canSend(); this.toggleAttribute('data-has-text', hasText); this._input?.setAttribute('enterkeyhint', this._popOpen.peek() && !this._canSend() ? 'go' : 'send'); if (this._sendBtn) {
-        this._sendBtn.disabled = off;
-        this._sendBtn.toggleAttribute('data-ready', !off);
-    } }
+    _syncSend() {
+        const hasText = this._value.trim().length > 0, can = this._canSend(), off = this.loading || !can, enterNewline = this._enterNewline();
+        const hasActive = this._activeIdx >= 0 && !this._results[this._activeIdx]?.item.disabled;
+        this.toggleAttribute('data-has-text', hasText);
+        this._input?.setAttribute('enterkeyhint', resolveEnterKeyHint({ enterNewline, popupAction: this._popOpen.peek() && !can && (!enterNewline || hasActive) }));
+        if (this._sendBtn) {
+            this._sendBtn.disabled = off;
+            this._sendBtn.toggleAttribute('data-ready', !off);
+        }
+    }
     _syncFilterChips() { syncOmniboxFilterChips(this._filtersEl, this._providers); }
     _clearStep() { const b = this._isCmd(this._value) ? this._preCmd : ''; this._preCmd = ''; this._setValue(b, true, true); }
     _setValue(next, emit, persist) { this._value = next; this._syncInput(); if (persist && this._ac)
@@ -825,12 +833,21 @@ export class ImpOmnibox extends HTMLElement {
                 return;
             }
         }
-        if (ev.key === 'Enter' && plain && !ev.shiftKey) {
+        const act = resolveEnterKeyAction(ev, { enterNewline: this._enterNewline(), composing: this._composing });
+        if (act === 'submit') {
             ev.preventDefault();
-            if (this._md?.handleEnterKey(pop))
+            if (plain && this._md?.handleEnterKey(pop))
                 return;
             if (this._canSend())
                 this._submit();
+        }
+        else if (act === 'newline') {
+            if (!ev.shiftKey && !ev.defaultPrevented) {
+                ev.preventDefault();
+                if (!this._md?.handleEnterKey(pop))
+                    this._md?.insertNewline(ev);
+            }
+            scrollSelectionIntoView(this._input);
         }
     }
     async _activate(it, ctx, args) {

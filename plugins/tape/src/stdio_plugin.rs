@@ -53,6 +53,8 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle as ThreadJoinHandle;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 pub const TAPE_PLUGIN_TOML: &str = include_str!("../plugin.toml");
@@ -369,12 +371,9 @@ impl TapeEnvConfig {
         Ok(())
     }
 
-    fn resolve_target(
-        &self,
-        agent_id: &str,
-    ) -> Result<(Option<TapeTargetSpec>, Option<BranchResume>), String> {
+    fn resolve_target(&self, agent_id: &str) -> Result<ResolvedTarget, String> {
         if self.disabled {
-            return Ok((None, None));
+            return Ok(ResolvedTarget::default());
         }
         if let Some(p) = &self.tape_path {
             let branch_summary = match (self.branch_summary, &self.parent_tape) {
@@ -388,8 +387,8 @@ impl TapeEnvConfig {
                 }
                 _ => None,
             };
-            return Ok((
-                Some(TapeTargetSpec {
+            return Ok(ResolvedTarget {
+                target: Some(TapeTargetSpec {
                     path: p.clone(),
                     is_append: self.append,
                     parent_tape: self.parent_tape.clone(),
@@ -397,11 +396,12 @@ impl TapeEnvConfig {
                     restore_on_turn_start: self.restore_on_turn_start,
                     branch_summary,
                 }),
-                None,
-            ));
+                branch: None,
+                pending_prune: None,
+            });
         }
         let Some(dir) = &self.state_dir else {
-            return Ok((None, None));
+            return Ok(ResolvedTarget::default());
         };
         let bm = crate::BranchMode::resolve_with_summary(
             dir,
@@ -411,23 +411,70 @@ impl TapeEnvConfig {
         )?;
         let session = self.session.as_deref().or_else(|| non_empty(agent_id)).unwrap_or("agent");
         let target = bm.prepare_tape_target(dir, session)?;
-        let resolved_branch = match bm {
+        let (branch, pending_prune) = match bm {
             crate::BranchMode::Fresh => {
-                if self.prune {
-                    // Run retention pruning off the `plugin/hello` critical path so scanning a
-                    // large cold `blobs/` directory never blocks a tokio worker or trips
-                    // `handshake_timeout_ms`.
-                    let prune_dir = dir.clone();
-                    let prune_cfg = self.cfg_path.clone();
-                    spawn_startup_prune_with(dir, move || {
-                        crate::prune_tapes_on_startup("tape", &prune_dir, prune_cfg.as_deref());
-                    });
-                }
-                None
+                // Defer retention pruning until `app.start` finishes preparing its reply so
+                // scanning a large `blobs/` directory never contends with `plugin/hello` or the
+                // blocking `app.start` RPC.
+                let prune = self.prune.then(|| (dir.clone(), self.cfg_path.clone()));
+                (None, prune)
             }
-            crate::BranchMode::Resume(br) | crate::BranchMode::Fork(br) => Some(br),
+            crate::BranchMode::Resume(br) | crate::BranchMode::Fork(br) => (Some(br), None),
         };
-        Ok((Some(target), resolved_branch))
+        Ok(ResolvedTarget { target: Some(target), branch, pending_prune })
+    }
+}
+
+#[derive(Default)]
+struct ResolvedTarget {
+    target: Option<TapeTargetSpec>,
+    branch: Option<BranchResume>,
+    pending_prune: Option<(PathBuf, Option<PathBuf>)>,
+}
+
+#[derive(Clone)]
+pub(crate) enum TrajectoryInitState {
+    Pending,
+    Ready(Option<TrajectoryRecorder>),
+}
+
+pub(crate) struct TrajectoryInit {
+    pub(crate) rx: watch::Receiver<TrajectoryInitState>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+pub(crate) async fn wait_trajectory_init(
+    mut rx: watch::Receiver<TrajectoryInitState>,
+) -> Option<TrajectoryRecorder> {
+    loop {
+        if let TrajectoryInitState::Ready(ref traj) = *rx.borrow_and_update() {
+            return traj.clone();
+        }
+        if rx.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
+async fn open_trajectory(
+    store_path: PathBuf,
+    agent_id: String,
+    stop: CancellationToken,
+) -> Option<TrajectoryRecorder> {
+    if stop.is_cancelled() {
+        return None;
+    }
+    let db_path = traces_db_path_for_store(&store_path);
+    match tokio::task::spawn_blocking(move || TraceDb::open(db_path)).await {
+        Ok(Ok(db)) => Some(TrajectoryRecorder::new(db, agent_id, stop)),
+        Ok(Err(e)) => {
+            eprintln!("[tape] traces.db {}: {e}", store_path.display());
+            None
+        }
+        Err(e) => {
+            eprintln!("[tape] traces.db {}: {e}", store_path.display());
+            None
+        }
     }
 }
 
@@ -436,13 +483,17 @@ fn startup_prune_in_flight() -> &'static Mutex<BTreeSet<PathBuf>> {
     IN_FLIGHT.get_or_init(|| Mutex::new(BTreeSet::new()))
 }
 
-fn spawn_startup_prune_with<F>(state_dir: &Path, work: F) -> bool
+fn prune_dir_key(state_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf())
+}
+
+fn spawn_startup_prune_with<F>(state_dir: &Path, work: F) -> Option<ThreadJoinHandle<()>>
 where
     F: FnOnce() + Send + 'static,
 {
-    let key = state_dir.to_path_buf();
+    let key = prune_dir_key(state_dir);
     if !impromptu_core::lock_or_recover(startup_prune_in_flight()).insert(key.clone()) {
-        return false;
+        return None;
     }
     struct InFlightGuard(PathBuf);
     impl Drop for InFlightGuard {
@@ -455,10 +506,10 @@ where
         let _guard = guard;
         work();
     }) {
-        Ok(_) => true,
+        Ok(handle) => Some(handle),
         Err(e) => {
             eprintln!("[tape] failed to spawn startup prune thread: {e}");
-            false
+            None
         }
     }
 }
@@ -467,6 +518,7 @@ pub struct TapePluginRuntime {
     pub(crate) recorder: Option<TapeRecorder>,
     pub(crate) tape_path: Option<PathBuf>,
     pub(crate) trajectory: Option<TrajectoryRecorder>,
+    pub(crate) trajectory_init: Option<TrajectoryInit>,
     pub(crate) pending_trajectory: Option<(PathBuf, String)>,
     pub(crate) pending_restore_messages: Option<Vec<Message>>,
     pub(crate) pending_branch_meta: Option<crate::TapeBranchMeta>,
@@ -480,6 +532,17 @@ pub struct TapePluginRuntime {
     pub(crate) store_path: Option<PathBuf>,
     pub(crate) attached_store: Option<Store>,
     pub(crate) agent_id: String,
+    pending_startup_prune: Option<(PathBuf, Option<PathBuf>)>,
+    startup_prune_handle: Option<ThreadJoinHandle<()>>,
+}
+
+impl Drop for TapePluginRuntime {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        if let Some(init) = self.trajectory_init.take() {
+            init.handle.abort();
+        }
+    }
 }
 
 impl TapePluginRuntime {
@@ -499,13 +562,14 @@ impl TapePluginRuntime {
         }
         let stop = CancellationToken::new();
         let mut init_error = None;
-        let (target, resolved_branch) = match cfg.resolve_target(hello_agent_id) {
-            Ok(pair) => pair,
-            Err(e) => {
-                init_error = Some(e);
-                (None, None)
-            }
-        };
+        let ResolvedTarget { target, branch: resolved_branch, pending_prune: pending_startup_prune } =
+            match cfg.resolve_target(hello_agent_id) {
+                Ok(resolved) => resolved,
+                Err(e) => {
+                    init_error = Some(e);
+                    ResolvedTarget::default()
+                }
+            };
         let tape_path = target.as_ref().map(|t| t.path.clone());
         let mut branch_summary = target.as_ref().and_then(|t| t.branch_summary.clone());
         let mut pending_restore_messages = None;
@@ -548,8 +612,8 @@ impl TapePluginRuntime {
             .or_else(|| non_empty(hello_agent_id))
             .map(str::to_owned);
         // Defer `TraceDb::open` (which runs `PRAGMA busy_timeout=5000` + WAL/schema init under
-        // `retry_sqlite_busy`) off the synchronous `plugin/hello` path onto the first trajectory
-        // event via `spawn_blocking`, so a contended `traces.db` cannot trip `handshake_timeout_ms`.
+        // `retry_sqlite_busy`) off `plugin/hello` and the blocking `app.start` RPC onto a
+        // background task so a contended or checkpointing `traces.db` cannot fail startup.
         let pending_trajectory = if tape_enabled {
             cfg.store_path.clone().zip(traj_id)
         } else {
@@ -570,6 +634,7 @@ impl TapePluginRuntime {
             recorder,
             tape_path,
             trajectory: None,
+            trajectory_init: None,
             pending_trajectory,
             pending_restore_messages,
             pending_branch_meta: None,
@@ -583,6 +648,8 @@ impl TapePluginRuntime {
             store_path,
             attached_store: None,
             agent_id,
+            pending_startup_prune,
+            startup_prune_handle: None,
         }
     }
 
@@ -629,21 +696,85 @@ impl TapePluginRuntime {
         Ok(())
     }
 
+    fn schedule_app_start_trajectory(&mut self, turn: u64, payload: Value, state: &State) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+        let prev_rx = self.trajectory_init.as_ref().map(|i| i.rx.clone());
+        let existing = if prev_rx.is_none() { self.trajectory.clone() } else { None };
+        let pending = if existing.is_none() && prev_rx.is_none() {
+            self.pending_trajectory.take()
+        } else {
+            None
+        };
+        if existing.is_none() && prev_rx.is_none() && pending.is_none() {
+            return;
+        }
+        let stop = self.stop.clone();
+        let state = state.clone();
+        let (tx, rx) = watch::channel(TrajectoryInitState::Pending);
+        let handle = tokio::spawn(async move {
+            let traj = if let Some(rec) = existing {
+                Some(rec)
+            } else if let Some(prev) = prev_rx {
+                wait_trajectory_init(prev).await
+            } else if let Some((sp, id)) = pending {
+                open_trajectory(sp, id, stop.clone()).await
+            } else {
+                None
+            };
+            if let Some(ref rec) = traj {
+                if !stop.is_cancelled() {
+                    rec.handle(EVENT_APP_START, turn, payload, &state).await;
+                }
+            }
+            let _ = tx.send(TrajectoryInitState::Ready(traj));
+        });
+        self.trajectory_init = Some(TrajectoryInit { rx, handle });
+    }
+
+    fn schedule_startup_prune(&mut self) {
+        if !self.tape_enabled || self.stop.is_cancelled() {
+            return;
+        }
+        let Some((prune_dir, prune_cfg)) = self.pending_startup_prune.take() else {
+            return;
+        };
+        let cancel = self.stop.child_token();
+        let key_dir = prune_dir.clone();
+        self.startup_prune_handle = spawn_startup_prune_with(&key_dir, move || {
+            crate::retention::prune_tapes_on_startup_with_cancel(
+                PLUGIN_NAME,
+                &prune_dir,
+                prune_cfg.as_deref(),
+                &cancel,
+            );
+        });
+    }
+
+    /// Waits for an in-flight background startup prune to finish without cancelling it.
+    pub async fn wait_for_startup_prune(&mut self) {
+        if let Some(handle) = self.startup_prune_handle.take() {
+            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+        }
+    }
+
     async fn ensure_trajectory(&mut self) {
+        if let Some(rx) = self.trajectory_init.as_ref().map(|i| i.rx.clone()) {
+            let resolved = wait_trajectory_init(rx).await;
+            self.trajectory_init = None;
+            if resolved.is_some() {
+                self.trajectory = resolved;
+            }
+            return;
+        }
         if self.trajectory.is_some() {
             return;
         }
         let Some((sp, id)) = self.pending_trajectory.take() else {
             return;
         };
-        let db_path = traces_db_path_for_store(&sp);
-        match tokio::task::spawn_blocking(move || TraceDb::open(db_path)).await {
-            Ok(Ok(db)) => {
-                self.trajectory = Some(TrajectoryRecorder::new(db, id, self.stop.clone()));
-            }
-            Ok(Err(e)) => eprintln!("[tape] traces.db {}: {e}", sp.display()),
-            Err(e) => eprintln!("[tape] traces.db {}: {e}", sp.display()),
-        }
+        self.trajectory = open_trajectory(sp, id, self.stop.clone()).await;
     }
 
     async fn ensure_lightbulb_store(&mut self) {
@@ -800,6 +931,13 @@ impl TapePluginRuntime {
                 }
             }
         }
+        if kind == EVENT_APP_START {
+            // Keep `TraceDb::open` + `app.start` insert (and any WAL autocheckpoint or SQLite
+            // `busy_timeout` wait) off the fatal blocking `app.start` RPC; subsequent trajectory
+            // events and `tape/*` queries await `trajectory_init` to preserve ordering.
+            self.schedule_app_start_trajectory(turn, payload, state);
+            return;
+        }
         if TAPE_TRAJECTORY_EVENTS.contains(&kind) {
             self.ensure_trajectory().await;
         }
@@ -889,6 +1027,9 @@ impl TapePluginRuntime {
             self.eval_lightbulb_event(kind, turn, &payload, &state, is_rpc).await;
         self.record_tape_event(kind, turn, payload, &state).await;
         if !is_rpc {
+            if kind == EVENT_APP_START {
+                self.schedule_startup_prune();
+            }
             return Ok(EventHandleResult::default());
         }
         if let Some(err) = self
@@ -899,74 +1040,168 @@ impl TapePluginRuntime {
             return Err(RpcError::new(RpcErrorCode::InternalError, err));
         }
         let patch = self.compute_event_patch(kind, &state, state_meta);
+        if kind == EVENT_APP_START {
+            self.schedule_startup_prune();
+        }
         Ok(EventHandleResult { patch, state_patch: lb_state_patch, emit: lb_emit, ..Default::default() })
     }
 
     pub(crate) async fn shutdown(&mut self) {
+        self.stop.cancel();
+        if let Some(init) = self.trajectory_init.take() {
+            if init.handle.is_finished() {
+                if let TrajectoryInitState::Ready(Some(traj)) = init.rx.borrow().clone() {
+                    self.trajectory = Some(traj);
+                }
+            } else {
+                init.handle.abort();
+            }
+        }
         if let Some(traj) = &self.trajectory {
             traj.flush_all().await;
         }
         if let Some(rec) = &mut self.recorder {
             let _ = rec.flush();
         }
-        self.stop.cancel();
+        self.wait_for_startup_prune().await;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::spawn_startup_prune_with;
+    use super::{spawn_startup_prune_with, TapeEnvConfig, TapePluginRuntime, EVENT_APP_START};
+    use serde_json::json;
+    use std::fs;
     use std::path::PathBuf;
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant, SystemTime};
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "impromptu-tape-{label}-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn spawn_startup_prune_is_nonblocking_and_deduplicates_per_state_dir() {
-        let dir_a = PathBuf::from("/tmp/impromptu-tape-prune-test-a");
-        let dir_b = PathBuf::from("/tmp/impromptu-tape-prune-test-b");
+        let dir_a = unique_temp_dir("prune-test-a");
+        let dir_b = unique_temp_dir("prune-test-b");
+        let dir_a_alias = dir_a.join(".");
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let (done_tx, done_rx) = mpsc::channel();
 
         let t0 = Instant::now();
-        assert!(spawn_startup_prune_with(&dir_a, move || {
+        let first = spawn_startup_prune_with(&dir_a, move || {
             let _ = started_tx.send(());
             let _ = release_rx.recv();
-            let _ = done_tx.send(());
-        }));
+        })
+        .expect("first prune spawned");
         assert!(
             t0.elapsed() < Duration::from_secs(1),
             "startup prune must return without waiting for work"
         );
         started_rx.recv_timeout(Duration::from_secs(2)).expect("worker started");
 
-        // Concurrent prune for the same state_dir is skipped while in flight.
-        assert!(!spawn_startup_prune_with(&dir_a, || panic!("duplicate prune should not run")));
+        // Concurrent prune for the same state_dir (including non-canonical spelling) is skipped.
+        assert!(
+            spawn_startup_prune_with(&dir_a, || panic!("duplicate prune should not run")).is_none()
+        );
+        assert!(
+            spawn_startup_prune_with(&dir_a_alias, || panic!("alias prune should not run"))
+                .is_none()
+        );
 
         // Distinct state_dir runs concurrently without blocking.
         let (b_tx, b_rx) = mpsc::channel();
-        assert!(spawn_startup_prune_with(&dir_b, move || {
+        let other = spawn_startup_prune_with(&dir_b, move || {
             let _ = b_tx.send(());
-        }));
+        })
+        .expect("distinct dir spawned");
         b_rx.recv_timeout(Duration::from_secs(2)).expect("distinct dir ran");
+        other.join().unwrap();
 
         // Once the first prune finishes, the same state_dir can be pruned again.
         release_tx.send(()).unwrap();
-        done_rx.recv_timeout(Duration::from_secs(2)).expect("first prune finished");
-        let deadline = Instant::now() + Duration::from_secs(2);
+        first.join().unwrap();
         let (again_tx, again_rx) = mpsc::channel();
-        let mut scheduled = false;
-        while Instant::now() < deadline {
-            let tx = again_tx.clone();
-            if spawn_startup_prune_with(&dir_a, move || {
-                let _ = tx.send(());
-            }) {
-                scheduled = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(scheduled, "in-flight guard should clear after completion");
+        let second = spawn_startup_prune_with(&dir_a, move || {
+            let _ = again_tx.send(());
+        })
+        .expect("in-flight guard should clear after completion");
         again_rx.recv_timeout(Duration::from_secs(2)).expect("second prune finished");
+        second.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn app_start_defers_prune_until_start_dedups_and_shutdown_cancels_and_joins() {
+        let dir = unique_temp_dir("prune-lifecycle");
+        let cfg = TapeEnvConfig {
+            state_dir: Some(dir.clone()),
+            session: Some("s1".into()),
+            prune: true,
+            ..Default::default()
+        };
+        let mut rt = TapePluginRuntime::from_config(cfg, "lead");
+        assert!(rt.pending_startup_prune.is_some(), "prune must stay deferred after from_config");
+        assert!(rt.startup_prune_handle.is_none(), "prune must not spawn during plugin/hello");
+
+        // Hold the single-flight slot to confirm two rapid app.start calls never overlap or block.
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = spawn_startup_prune_with(&dir, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        })
+        .expect("holder spawned");
+        started_rx.recv_timeout(Duration::from_secs(2)).expect("holder started");
+
+        rt.handle_event(EVENT_APP_START, 0, json!({"runtime_id": 1}), None, None, true)
+            .await
+            .unwrap();
+        assert!(rt.pending_startup_prune.is_none());
+        assert!(rt.startup_prune_handle.is_none(), "overlapping prune must be skipped");
+
+        // Release holder; a second rapid app.start on the same runtime must not re-schedule.
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        rt.handle_event(EVENT_APP_START, 0, json!({"runtime_id": 1}), None, None, true)
+            .await
+            .unwrap();
+        assert!(rt.startup_prune_handle.is_none(), "duplicate app.start must not re-spawn prune");
+
+        // Attach a background prune thread observing `rt.stop` and confirm shutdown cancels+joins.
+        let cancel = rt.stop.child_token();
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let observed_w = Arc::clone(&observed_cancel);
+        let (w_started_tx, w_started_rx) = mpsc::channel();
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let cancel_wait = cancel.clone();
+        tokio::spawn(async move {
+            cancel_wait.cancelled().await;
+            let _ = wake_tx.send(());
+        });
+        rt.startup_prune_handle = spawn_startup_prune_with(&dir, move || {
+            let _ = w_started_tx.send(());
+            let _ = wake_rx.recv_timeout(Duration::from_secs(5));
+            observed_w.store(cancel.is_cancelled(), Ordering::SeqCst);
+        });
+        w_started_rx.recv_timeout(Duration::from_secs(2)).expect("prune worker started");
+
+        rt.shutdown().await;
+        assert!(observed_cancel.load(Ordering::SeqCst), "shutdown must cancel and join prune");
+        assert!(rt.startup_prune_handle.is_none());
+        // Single-flight slot is released once shutdown finishes joining.
+        let after = spawn_startup_prune_with(&dir, || {}).expect("slot released after shutdown");
+        after.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

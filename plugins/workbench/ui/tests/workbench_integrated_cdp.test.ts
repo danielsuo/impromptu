@@ -3634,7 +3634,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         ta.value = ${JSON.stringify(mobileReplyText)};
         ta.dispatchEvent(new Event('input', { bubbles: true }));
         if (om.popupOpen) ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-        ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        om.querySelector('[data-part="send"]').click();
       })()`);
       await waitFor(
         cdp,
@@ -5045,6 +5045,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       readonly tabHeights: number[];
       readonly actionIds: string[];
       readonly actionRects: Array<{ id: string; left: number; right: number; top: number; bottom: number; w: number; h: number }>;
+      readonly visibleRefreshCount: number;
       readonly reloadRect: { left: number; right: number; top: number; bottom: number } | null;
       readonly reloadBeforeFb: boolean;
       readonly fbRect: { left: number; right: number; top: number; bottom: number } | null;
@@ -5062,6 +5063,9 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       const actBtns = [...bar.querySelectorAll('[data-part="view-actions"] button')];
       const reload = bar.querySelector('button[data-action="reload-ui"]');
       const fb = bar.querySelector('#imp-wb-feedback-btn');
+      const visibleRefreshBtns = [...bar.querySelectorAll('button')].filter(
+        (b) => !b.hidden && getComputedStyle(b).display !== 'none' && b.querySelector('imp-icon')?.getAttribute('name') === 'refresh-cw',
+      );
       const rOf = (el) => {
         if (!el || el.hidden || getComputedStyle(el).display === 'none') return null;
         const r = el.getBoundingClientRect();
@@ -5102,6 +5106,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         tabHeights: tabBtns.map((b) => Math.round(b.getBoundingClientRect().height)),
         actionIds: actBtns.map((b) => b.dataset.viewActionId || ''),
         actionRects,
+        visibleRefreshCount: visibleRefreshBtns.length,
         reloadRect: rr,
         reloadBeforeFb: Boolean(reload && fb && reload.nextElementSibling === fb),
         fbRect: fbr,
@@ -5110,17 +5115,33 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       };
     })()`);
 
-    const assertInlineGeo = (g: TopbarGeo, tag: string, mobile: boolean, allowTitleEllipsis = false): void => {
+    const assertInlineGeo = (
+      g: TopbarGeo,
+      tag: string,
+      mobile: boolean,
+      allowTitleEllipsis = false,
+      expectReloadBtn = true,
+    ): void => {
       assert.equal(g.overflowX, 0, `${tag}: zero horizontal page overflow`);
       assert.equal(g.overlap, null, `${tag}: zero topbar overlap (${g.overlap})`);
       assert.ok(g.barHeight <= 56, `${tag}: single-row compact topbar (${g.barHeight}px)`);
       assert.equal(g.fbIsLast, true, `${tag}: feedback button stays anchored rightmost`);
       assert.ok(g.fbRect, `${tag}: feedback button visible`);
-      assert.ok(g.reloadRect, `${tag}: refresh button always visible`);
-      assert.equal(g.reloadBeforeFb, true, `${tag}: refresh button immediately left of feedback`);
-      assert.ok(g.reloadRect.right <= g.fbRect.left + 0.5, `${tag}: refresh button left of feedback`);
-      if (mobile) {
-        assert.ok(g.reloadRect.right - g.reloadRect.left >= 44 && g.reloadRect.bottom - g.reloadRect.top >= 44, `${tag}: refresh tap target >=44x44`);
+      if (expectReloadBtn) {
+        assert.ok(g.reloadRect, `${tag}: refresh button always visible`);
+        assert.equal(g.reloadBeforeFb, true, `${tag}: refresh button immediately left of feedback`);
+        assert.ok(g.reloadRect.right <= g.fbRect.left + 0.5, `${tag}: refresh button left of feedback`);
+        assert.equal(
+          g.visibleRefreshCount,
+          g.actionIds.includes('refresh') ? 2 : 1,
+          `${tag}: expected exact visible refresh button count`,
+        );
+        if (mobile) {
+          assert.ok(g.reloadRect.right - g.reloadRect.left >= 44 && g.reloadRect.bottom - g.reloadRect.top >= 44, `${tag}: refresh tap target >=44x44`);
+        }
+      } else {
+        assert.equal(g.reloadRect, null, `${tag}: redundant shell reload-ui hidden when view owns refresh`);
+        assert.equal(g.visibleRefreshCount, 1, `${tag}: strictly ONE visible refresh button (no duplicate ↻ ↻)`);
       }
       if (!allowTitleEllipsis) {
         assert.equal(g.titleClipped, false, `${tag}: title "${g.titleText}" must not clip`);
@@ -5208,7 +5229,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         const gQuotaAll = await measureTopbar();
         assert.deepEqual(gQuotaAll.actionIds, ['refresh'], `${pfx} quota: only refresh action (zero stale agent buttons)`);
         assert.deepEqual(gQuotaAll.tabIds, ['shared-slot', 'models'], `${pfx} quota: only Slots + Models tabs inline in topbar`);
-        assertInlineGeo(gQuotaAll, `${pfx} quota-all`, vp.mobile);
+        assertInlineGeo(gQuotaAll, `${pfx} quota-all`, vp.mobile, false, false);
         assert.ok(Math.abs(gQuotaAll.fbRect!.left - fbAnchorLeft) <= 0.5, `${pfx} quota: feedback button 0px shift`);
         if (gQuotaAll.tabsRect) {
           assert.ok(
@@ -5236,7 +5257,17 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           );
           const slotsBarH = await evalJs<number>(cdp, `Math.round(document.querySelector('#quota imp-models-quota-view [data-part="titlebar"]').getBoundingClientRect().height)`);
           assert.equal(slotsBarH, 0, `${pfx} quota-slots: entire second titlebar row reclaimed (0px)`);
-          assertInlineGeo(await measureTopbar(), `${pfx} quota-slots`, vp.mobile);
+          assertInlineGeo(await measureTopbar(), `${pfx} quota-slots`, vp.mobile, false, false);
+          if (vp.w === 443 || vp.w === 1280) {
+            const slotsRefreshFired = await evalJs<boolean>(cdp, `(() => {
+              let fired = false;
+              const v = document.querySelector('#quota imp-models-quota-view');
+              v.addEventListener('imp-quota-refresh', () => { fired = true; }, { once: true });
+              document.querySelector('#pane-topbar [data-action="refresh-quota"]').click();
+              return fired;
+            })()`);
+            assert.equal(slotsRefreshFired, true, `${pfx} quota-slots: single topbar refresh button triggers imp-quota-refresh`);
+          }
         }
 
         // 3. SPA -> Chat (and thread pane): zero leaked actions or tabs.
@@ -5358,6 +5389,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       // Quota refresh click dispatches imp-quota-refresh; drawer depth=2 hides inline tabs while keeping refresh.
       await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota&tab=models`);
       await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="refresh-quota"]')) && Boolean(document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]'))`, 6_000, 'quota interactive ready');
+      assertInlineGeo(await measureTopbar(), '443x862 quota-models', true, false, false);
       const refreshFired = await evalJs<boolean>(cdp, `(() => {
         let fired = false;
         const v = document.querySelector('#quota imp-models-quota-view');
@@ -5374,7 +5406,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         'quota detail drawer hides inline view-tabs at depth=2',
       );
       assert.equal(await evalJs<boolean>(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="refresh-quota"]'))`), true, 'quota detail keeps refresh button');
-      assertInlineGeo(await measureTopbar(), '443x862 quota-detail', true, true);
+      assertInlineGeo(await measureTopbar(), '443x862 quota-detail', true, true, false);
 
       // Settings View TOML opens dialog and restores focus to topbar button on close.
       await evalJs(cdp, `window.__impWorkbench.navigateView('settings')`);

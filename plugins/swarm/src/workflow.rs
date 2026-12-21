@@ -42,7 +42,13 @@ pub const TAG_PREFIX_WL_MODEL: &str = "wl:model:";
 pub const MAIN_CHANNEL: &str = "main";
 pub const MAIN_CHANNEL_TAG: &str = "channel:main";
 pub const TAG_PLUGIN_CHANNEL: &str = "plugin_channel";
+pub const TAG_USER_CHANNEL: &str = "user_channel";
 pub const PLUGIN_CHANNEL_PREFIX: &str = "imp::";
+pub const MAX_CHANNEL_DESCRIPTION_CHARS: usize = 240;
+pub const EVENT_CHANNEL_CREATED: &str = "channel.created";
+pub const EVENT_CHANNEL_UPDATED: &str = "channel.updated";
+pub const EVENT_CHANNEL_RENAMED: &str = "channel.renamed";
+pub const EVENT_CHANNEL_DELETED: &str = "channel.deleted";
 pub const SELF_CLAIM_GRACE_MS: i64 = 60_000;
 pub const STALLED_OWNER_STEAL_MS: i64 = 600_000;
 const MAX_ACTIVE_FORM_CHARS: usize = 160;
@@ -422,6 +428,132 @@ pub fn is_valid_channel_name(name: &str) -> bool {
         && (is_valid_channel_ident(name) || is_valid_plugin_channel_name(name))
 }
 
+/// Returns `true` when `name` is a canonical user-created channel ID (`1..=64` bytes,
+/// `[a-z0-9]` leading/trailing so `normalize_tag("channel:<name>")` never trims `-`,
+/// `[a-z0-9_-]` interior, excluding reserved `main` and `imp::*`).
+pub fn is_valid_user_channel_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > MAX_CHANNEL_LEN
+        || name == MAIN_CHANNEL
+        || name.starts_with(PLUGIN_CHANNEL_PREFIX)
+        || !is_valid_channel_ident(name)
+    {
+        return false;
+    }
+    let bytes = name.as_bytes();
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && (last.is_ascii_lowercase() || last.is_ascii_digit())
+}
+
+/// Validated Store projection of a user-created `channel:<name>` node tagged `channel` + `user_channel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredUserChannel {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub version: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_at: Option<i64>,
+}
+
+/// Live content/subscription counts for a channel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelUsageCounts {
+    pub message_count: usize,
+    pub task_count: usize,
+    pub subscription_count: usize,
+}
+
+/// Request payload for [`channel_create`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelCreateReq {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+/// Request payload for [`channel_update`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelUpdateReq {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub expected_version: Option<u64>,
+}
+
+/// Outcome returned by [`channel_update`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelUpdateOutcome {
+    pub channel: RegisteredUserChannel,
+    pub previous_id: String,
+    pub renamed: bool,
+    pub changed: bool,
+    pub migrated_messages: usize,
+    pub migrated_tasks: usize,
+    pub migrated_subscriptions: usize,
+}
+
+/// Outcome returned by [`channel_delete`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelDeleteOutcome {
+    pub id: String,
+    pub deleted: bool,
+    pub moved_messages: usize,
+    pub moved_tasks: usize,
+    pub removed_subscriptions: usize,
+}
+
+/// Typed error returned by user-channel CRUD primitives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelCrudError {
+    Invalid(String),
+    Protected(String),
+    PermissionDenied(String),
+    NotFound(String),
+    Conflict(String),
+    Store(String),
+}
+
+impl std::fmt::Display for ChannelCrudError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(m)
+            | Self::Protected(m)
+            | Self::PermissionDenied(m)
+            | Self::NotFound(m)
+            | Self::Conflict(m)
+            | Self::Store(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for ChannelCrudError {}
+
+impl From<CommitError> for ChannelCrudError {
+    fn from(err: CommitError) -> Self {
+        match err {
+            CommitError::Validation(m) => Self::Invalid(m),
+            CommitError::PermissionDenied(m) => Self::PermissionDenied(m),
+            CommitError::Vetoed { .. } => Self::PermissionDenied(err.to_string()),
+            CommitError::PreconditionFailed(m) | CommitError::IdempotencyConflict(m) => {
+                Self::Conflict(m)
+            }
+            CommitError::DepthExceeded { .. } => Self::Store(err.to_string()),
+            CommitError::Backend(m) => Self::Store(m),
+        }
+    }
+}
+
 /// Validated Store projection of a plugin-contributed `imp::<plugin>` channel node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisteredPluginChannel {
@@ -569,14 +701,120 @@ pub fn resolve_about_tag_plugin_channel(
         .map(|rc| rc.id.clone())
 }
 
-pub(crate) fn parse_channel_name(raw: &str) -> Result<String, CommitError> {
-    let t = raw.trim();
-    let stripped = t
+/// Parses and validates a Store `channel:<name>` node tagged `channel` + `user_channel`.
+pub fn parse_user_channel_node(node: &Node) -> Option<RegisteredUserChannel> {
+    if node.deleted
+        || !node.has_tag(TAG_CHANNEL)
+        || !node.has_tag(TAG_USER_CHANNEL)
+        || node.has_tag(TAG_PLUGIN_CHANNEL)
+    {
+        return None;
+    }
+    let id = node.id.strip_prefix("channel:")?;
+    if !is_valid_user_channel_name(id) {
+        return None;
+    }
+    if node.body.get("source").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let label = node
+        .body
+        .get("label")
+        .or_else(|| node.body.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_string();
+    let description = node
+        .body
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let created_at = node
+        .body
+        .get("created_at")
+        .and_then(Value::as_i64)
+        .unwrap_or(node.updated_at);
+    let updated_at = node
+        .body
+        .get("updated_at")
+        .and_then(Value::as_i64)
+        .unwrap_or(node.updated_at);
+    let created_by = opt_trimmed(node.body.get("created_by").and_then(Value::as_str));
+    let renamed_from = opt_trimmed(node.body.get("renamed_from").and_then(Value::as_str))
+        .filter(|s| is_valid_user_channel_name(s));
+    let renamed_at = node.body.get("renamed_at").and_then(Value::as_i64);
+    Some(RegisteredUserChannel {
+        id: id.to_string(),
+        label,
+        description,
+        version: node.version,
+        created_at,
+        updated_at,
+        created_by,
+        renamed_from,
+        renamed_at,
+    })
+}
+
+/// Lists all valid user-created channels currently stored in `store`, ordered by `id`.
+pub fn list_registered_user_channels(
+    store: &Store,
+) -> Result<Vec<RegisteredUserChannel>, String> {
+    let mut nodes = BTreeMap::new();
+    collect_nodes_with_tag(store, TAG_USER_CHANNEL, &mut nodes).map_err(|e| e.to_string())?;
+    let mut out: Vec<RegisteredUserChannel> =
+        nodes.values().filter_map(parse_user_channel_node).collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(out)
+}
+
+/// Returns the matching registered plugin or user channel ID on `node` (checking `channel:*` tags
+/// and `body.channel`). Plugin channels (including hidden ones) take precedence.
+pub fn resolve_node_channel(
+    node: &Node,
+    registered: &[RegisteredPluginChannel],
+    user_channels: &[RegisteredUserChannel],
+) -> Option<String> {
+    if let Some(pc) = resolve_node_plugin_channel(node, registered) {
+        return Some(pc);
+    }
+    if user_channels.is_empty() {
+        return None;
+    }
+    for raw in node.tag_values("channel:") {
+        if let Ok(name) = parse_channel_name(raw) {
+            if user_channels.iter().any(|uc| uc.id == name) {
+                return Some(name);
+            }
+        }
+    }
+    if let Some(raw) = node.body.get("channel").and_then(Value::as_str) {
+        if let Ok(name) = parse_channel_name(raw) {
+            if user_channels.iter().any(|uc| uc.id == name) {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+fn strip_channel_prefix(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower
         .strip_prefix("channel:")
-        .or_else(|| t.strip_prefix('#'))
-        .unwrap_or(t)
+        .or_else(|| lower.strip_prefix('#'))
+        .unwrap_or(&lower)
         .trim()
-        .to_ascii_lowercase();
+        .to_string()
+}
+
+/// Normalizes and validates a channel name (`main`, `[a-z0-9_-]+`, or `imp::<plugin>`).
+pub fn parse_channel_name(raw: &str) -> Result<String, CommitError> {
+    let stripped = strip_channel_prefix(raw);
     if stripped.is_empty() || stripped.len() > MAX_CHANNEL_LEN {
         return Err(CommitError::Validation(format!(
             "channel name '{raw}' must be 1..={MAX_CHANNEL_LEN} characters"
@@ -590,19 +828,69 @@ pub(crate) fn parse_channel_name(raw: &str) -> Result<String, CommitError> {
     Ok(stripped)
 }
 
-/// Resolves `raw` to an enabled registered `imp::<plugin>` channel in `store`, folding `main`,
-/// disabled plugin channels, and every other legacy/unregistered channel name (including
-/// `imp::unknown`) to `main` so new writes never disappear into a disabled channel.
+/// Normalizes and validates a user-created channel name, rejecting empty, malformed,
+/// built-in `main`, and reserved `imp::*` names with user-facing messages.
+pub fn parse_user_channel_name(raw: &str) -> Result<String, ChannelCrudError> {
+    let stripped = strip_channel_prefix(raw);
+    if stripped.is_empty() {
+        return Err(ChannelCrudError::Invalid("channel name is required".into()));
+    }
+    if stripped == MAIN_CHANNEL {
+        return Err(ChannelCrudError::Protected(
+            "'main' is the built-in default channel and cannot be created or overwritten".into(),
+        ));
+    }
+    if stripped.starts_with(PLUGIN_CHANNEL_PREFIX) {
+        return Err(ChannelCrudError::Protected(
+            "the 'imp::' prefix is reserved for plugin-managed channels".into(),
+        ));
+    }
+    if stripped.len() > MAX_CHANNEL_LEN {
+        return Err(ChannelCrudError::Invalid(format!(
+            "channel name must be at most {MAX_CHANNEL_LEN} characters"
+        )));
+    }
+    if !is_valid_user_channel_name(&stripped) {
+        return Err(ChannelCrudError::Invalid(
+            "channel name must start and end with a letter or number and contain only lowercase letters, numbers, '-', or '_'".into(),
+        ));
+    }
+    Ok(stripped)
+}
+
+fn validate_channel_description(raw: &str) -> Result<String, ChannelCrudError> {
+    let clean = raw.trim();
+    if clean.chars().any(char::is_control) {
+        return Err(ChannelCrudError::Invalid(
+            "channel topic must be a single line without control characters".into(),
+        ));
+    }
+    let count = clean.chars().count();
+    if count > MAX_CHANNEL_DESCRIPTION_CHARS {
+        return Err(ChannelCrudError::Invalid(format!(
+            "channel topic must be at most {MAX_CHANNEL_DESCRIPTION_CHARS} characters (got {count})"
+        )));
+    }
+    Ok(clean.to_string())
+}
+
+/// Resolves `raw` to an enabled registered `imp::<plugin>` channel or a registered user channel
+/// in `store`, folding `main`, disabled plugin channels, and every other legacy/unregistered
+/// channel name (including `imp::unknown`) to `main` so new writes never disappear.
 pub fn canonical_channel_for_store(
     store: &Store,
     raw: Option<&str>,
 ) -> Result<String, CommitError> {
     if let Some(ch) = opt_trimmed(raw) {
         let parsed = parse_channel_name(&ch)?;
-        if is_valid_plugin_channel_name(&parsed) {
+        if parsed != MAIN_CHANNEL {
             let node_id = format!("channel:{parsed}");
             if let Some(node) = store.node_get(&node_id).map_err(CommitError::Backend)? {
-                if parse_plugin_channel_node(&node).is_some_and(|rc| rc.enabled) {
+                if is_valid_plugin_channel_name(&parsed) {
+                    if parse_plugin_channel_node(&node).is_some_and(|rc| rc.enabled) {
+                        return Ok(parsed);
+                    }
+                } else if parse_user_channel_node(&node).is_some() {
                     return Ok(parsed);
                 }
             }
@@ -1375,9 +1663,10 @@ pub fn task_create(
     let mut resolved_channel = canonical_channel_for_store(store, req.channel.as_deref())?;
     if resolved_channel == MAIN_CHANNEL {
         let registered = list_registered_plugin_channels(store).map_err(CommitError::Backend)?;
+        let user_channels = list_registered_user_channels(store).map_err(CommitError::Backend)?;
         if let Some(ref pt) = parent_thread {
-            if let Some(pc) = resolve_node_plugin_channel(pt, &registered) {
-                resolved_channel = pc;
+            if let Some(ch) = resolve_node_channel(pt, &registered, &user_channels) {
+                resolved_channel = ch;
             }
         }
         if resolved_channel == MAIN_CHANNEL && parent_thread.is_none() {
@@ -2374,6 +2663,7 @@ fn should_defer_auto_approve_to_hook(err: &CommitError, task_id: &str) -> bool {
 }
 
 fn parse_subscription_target(
+    store: &Store,
     req: &ChannelSubReq,
 ) -> Result<(SubscriptionTargetKind, String, String), CommitError> {
     let ch = opt_trimmed(req.channel.as_deref());
@@ -2386,8 +2676,9 @@ fn parse_subscription_target(
             Err(CommitError::Validation("either channel or thread_id is required".into()))
         }
         (Some(raw_ch), None) => {
-            let name = canonical_main_channel(Some(&raw_ch))?;
-            Ok((SubscriptionTargetKind::Channel, name, MAIN_CHANNEL_TAG.to_string()))
+            let name = canonical_channel_for_store(store, Some(&raw_ch))?;
+            let scope = format!("channel:{name}");
+            Ok((SubscriptionTargetKind::Channel, name, scope))
         }
         (None, Some(raw_tid)) => {
             let id =
@@ -2403,6 +2694,7 @@ fn parse_subscription_target(
 }
 
 fn patch_opt_out_body(
+    store: &Store,
     existing: Option<&Node>,
     scope: &str,
     alt_hash: Option<&str>,
@@ -2433,7 +2725,8 @@ fn patch_opt_out_body(
                 || alt_hash.is_some_and(|h| s == h)
                 || (scope == MAIN_CHANNEL_TAG
                     && (s.starts_with("channel:") || s.starts_with('#'))
-                    && canonical_main_channel(Some(s)).is_ok())
+                    && canonical_channel_for_store(store, Some(s))
+                        .is_ok_and(|c| c == MAIN_CHANNEL))
         };
         set.retain(|s| !matches_target(s));
         if let Some(arr) = meta.get("unsubscribed").and_then(Value::as_array) {
@@ -2475,7 +2768,7 @@ fn mutate_subscription(
     subscribe: bool,
 ) -> Result<ChannelSubOutcome, CommitError> {
     let actor = workflow_caller(caller)?;
-    let (target_type, target_id, scope) = parse_subscription_target(&req)?;
+    let (target_type, target_id, scope) = parse_subscription_target(store, &req)?;
     let alt_hash =
         (target_type == SubscriptionTargetKind::Channel).then(|| format!("#{target_id}"));
     let dst = Handle::Node(scope.clone());
@@ -2490,7 +2783,7 @@ fn mutate_subscription(
         let actor_node =
             store.node_get(&actor).map_err(CommitError::Backend)?.filter(|n| !n.deleted);
         let body_patch =
-            patch_opt_out_body(actor_node.as_ref(), &scope, alt_hash.as_deref(), !subscribe);
+            patch_opt_out_body(store, actor_node.as_ref(), &scope, alt_hash.as_deref(), !subscribe);
 
         let mut pre = Vec::new();
         let mut ops = Vec::new();
@@ -2580,6 +2873,710 @@ pub fn channel_unsubscribe(
     mutate_subscription(store, caller, req, false)
 }
 
+fn require_human_channel_caller(caller: &Caller) -> Result<String, ChannelCrudError> {
+    let actor = workflow_caller(caller)?;
+    if !is_human_principal(&actor) {
+        return Err(ChannelCrudError::PermissionDenied(format!(
+            "permission denied: caller '{actor}' cannot manage channels (requires human caller)"
+        )));
+    }
+    Ok(actor)
+}
+
+fn parse_mutable_user_channel_id(raw: &str, action: &str) -> Result<String, ChannelCrudError> {
+    let stripped = strip_channel_prefix(raw);
+    if stripped.is_empty() {
+        return Err(ChannelCrudError::Invalid("channel name is required".into()));
+    }
+    if stripped == MAIN_CHANNEL {
+        return Err(ChannelCrudError::Protected(format!(
+            "'main' is the built-in default channel and cannot be {action}"
+        )));
+    }
+    if stripped.starts_with(PLUGIN_CHANNEL_PREFIX) {
+        return Err(ChannelCrudError::Protected(format!(
+            "plugin-managed channel '{stripped}' cannot be {action}"
+        )));
+    }
+    parse_user_channel_name(&stripped)
+}
+
+fn matches_channel_ref(raw: &str, channel_id: &str) -> bool {
+    let t = raw.trim();
+    let without_node = t.strip_prefix("node:").unwrap_or(t);
+    strip_channel_prefix(without_node) == channel_id
+}
+
+fn is_channel_opt_out_for(raw: &str, channel_id: &str) -> bool {
+    let t = raw.trim();
+    (t.starts_with("channel:") || t.starts_with('#') || t.starts_with("node:channel:"))
+        && matches_channel_ref(t, channel_id)
+}
+
+fn rewrite_opt_out_for_channel(
+    arr: &[Value],
+    old_id: &str,
+    new_id: Option<&str>,
+) -> (Vec<String>, bool) {
+    let mut out = BTreeSet::new();
+    let mut changed = false;
+    for item in arr {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if is_channel_opt_out_for(t, old_id) {
+            changed = true;
+            if let Some(next) = new_id {
+                out.insert(format!("channel:{next}"));
+            }
+            continue;
+        }
+        out.insert(t.to_string());
+    }
+    (out.into_iter().collect(), changed)
+}
+
+/// Counts live messages, tasks, and `subscribes` edges currently bound to `channel_id`.
+pub fn channel_usage_counts(
+    store: &Store,
+    channel_id: &str,
+) -> Result<ChannelUsageCounts, String> {
+    let tag = format!("channel:{channel_id}");
+    let mut nodes = BTreeMap::new();
+    collect_nodes_with_tag(store, &tag, &mut nodes).map_err(|e| e.to_string())?;
+    let mut counts = ChannelUsageCounts::default();
+    for node in nodes.values() {
+        if node.id == tag || node.has_tag(TAG_CHANNEL) {
+            continue;
+        }
+        if is_chat_post_candidate(node) {
+            counts.message_count += 1;
+        } else if node.has_tag(TAG_TASK) {
+            counts.task_count += 1;
+        }
+    }
+    let dst = format!("node:{tag}");
+    counts.subscription_count =
+        store.edge_list_kind(None, Some(&dst), Some(EDGE_KIND_SUBSCRIBES))?.len();
+    Ok(counts)
+}
+
+struct ChannelMigrationPlan {
+    pre: Vec<Precondition>,
+    ops: Vec<CommitOp>,
+    deferred_actor_tags: Vec<(String, String)>,
+    other_edge_ops: Vec<(String, &'static str, CommitOp)>,
+    messages: usize,
+    tasks: usize,
+    subscriptions: usize,
+}
+
+fn plan_channel_member_migration(
+    store: &Store,
+    actor: &str,
+    old_id: &str,
+    target_id: &str,
+    repoint_edges: bool,
+) -> Result<ChannelMigrationPlan, CommitError> {
+    let old_tag = format!("channel:{old_id}");
+    let target_tag = format!("channel:{target_id}");
+    let mut nodes = BTreeMap::new();
+    for tag in [old_tag.as_str(), MESSAGE_TAG, "post", TAG_TASK, TAG_GOAL, TAG_REVIEW, TAG_ACTOR] {
+        collect_nodes_with_tag(store, tag, &mut nodes)?;
+    }
+
+    let mut plan = ChannelMigrationPlan {
+        pre: Vec::new(),
+        ops: Vec::new(),
+        deferred_actor_tags: Vec::new(),
+        other_edge_ops: Vec::new(),
+        messages: 0,
+        tasks: 0,
+        subscriptions: 0,
+    };
+
+    for node in nodes.values() {
+        if node.id == old_tag || node.has_tag(TAG_CHANNEL) {
+            continue;
+        }
+        let has_old_tag = node.has_tag(&old_tag);
+        let has_old_body = node
+            .body
+            .get("channel")
+            .and_then(Value::as_str)
+            .is_some_and(|s| matches_channel_ref(s, old_id));
+        let is_actor = node.has_tag(TAG_ACTOR);
+        let has_old_meta_ch = is_actor
+            && node
+                .body
+                .get("meta")
+                .and_then(|m| m.get("channel"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| matches_channel_ref(s, old_id));
+        let has_old_opt_out = is_actor
+            && ["opt_out", "unsubscribed"].iter().any(|key| {
+                node.body
+                    .get("meta")
+                    .and_then(|m| m.get(*key))
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .any(|s| is_channel_opt_out_for(s, old_id))
+                    })
+            });
+        if !has_old_tag && !has_old_body && !has_old_meta_ch && !has_old_opt_out {
+            continue;
+        }
+
+        let mut next_tags: Vec<String> =
+            node.tags.iter().filter(|t| t.as_str() != old_tag).cloned().collect();
+        let is_post = is_chat_post_candidate(node);
+        let is_work = node.has_tag(TAG_TASK) || node.has_tag(TAG_GOAL) || node.has_tag(TAG_REVIEW);
+        let needs_target_tag = (has_old_tag || (has_old_body && (is_post || is_work)))
+            && !next_tags.iter().any(|t| t == &target_tag);
+        let is_self_owned_agent =
+            is_actor && node.id.starts_with("agent:") && node.owner == node.id;
+        if needs_target_tag {
+            if is_self_owned_agent {
+                plan.deferred_actor_tags.push((node.id.clone(), target_tag.clone()));
+            } else {
+                next_tags.push(target_tag.clone());
+            }
+        }
+        let next_tags = normalize_tags(&next_tags).map_err(CommitError::Validation)?;
+        let mut next_body = node.body.clone();
+        if let Some(obj) = next_body.as_object_mut() {
+            if is_post || is_work {
+                preserve_created_at(node, obj);
+                if has_old_body || has_old_tag {
+                    obj.insert("channel".into(), json!(target_id));
+                }
+                obj.insert("_consolidated_at_version".into(), json!(node.version + 1));
+            } else if has_old_body {
+                obj.insert("channel".into(), json!(target_id));
+            }
+            if is_actor && (has_old_meta_ch || has_old_opt_out) {
+                if let Some(meta) = obj.get_mut("meta").and_then(Value::as_object_mut) {
+                    if has_old_meta_ch {
+                        meta.insert("channel".into(), json!(target_id));
+                    }
+                    if has_old_opt_out {
+                        let next_opt = repoint_edges.then_some(target_id);
+                        for key in ["opt_out", "unsubscribed"] {
+                            if let Some(arr) = meta.get(key).and_then(Value::as_array) {
+                                let (rewritten, changed) =
+                                    rewrite_opt_out_for_channel(arr, old_id, next_opt);
+                                if changed {
+                                    if rewritten.is_empty() {
+                                        meta.remove(key);
+                                    } else {
+                                        meta.insert(key.into(), json!(rewritten));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        plan.pre.push(Precondition::NodeVersion { id: node.id.clone(), expected: node.version });
+        plan.ops.push(CommitOp::PutNode {
+            id: Some(node.id.clone()),
+            tags: next_tags,
+            owner: node.owner.clone(),
+            body: next_body,
+        });
+        if is_post {
+            plan.messages += 1;
+        } else if node.has_tag(TAG_TASK) {
+            plan.tasks += 1;
+        }
+    }
+
+    let old_dst = Handle::Node(old_tag);
+    let old_dst_str = old_dst.as_str();
+    let new_dst = Handle::Node(target_tag);
+    let new_dst_str = new_dst.as_str();
+    for kind in [EDGE_KIND_SUBSCRIBES, "leads"] {
+        let edges =
+            store.edge_list_kind(None, Some(&old_dst_str), Some(kind)).map_err(CommitError::Backend)?;
+        if edges.is_empty() {
+            continue;
+        }
+        let existing_new: HashSet<String> = if repoint_edges {
+            store
+                .edge_list_kind(None, Some(&new_dst_str), Some(kind))
+                .map_err(CommitError::Backend)?
+                .into_iter()
+                .map(|e| e.src)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        for e in edges {
+            let same_actor = e.src == actor && kind == EDGE_KIND_SUBSCRIBES;
+            if repoint_edges && !existing_new.contains(&e.src) {
+                let put = CommitOp::PutEdge {
+                    actor: e.src.clone(),
+                    src: e.src.clone(),
+                    dst: new_dst.clone(),
+                    kind: Some(kind.into()),
+                };
+                if same_actor {
+                    plan.ops.push(put);
+                } else {
+                    plan.other_edge_ops.push((e.src.clone(), kind, put));
+                }
+            }
+            let del = CommitOp::DeleteEdge {
+                actor: e.src.clone(),
+                src: e.src.clone(),
+                dst: old_dst.clone(),
+                kind: Some(kind.into()),
+            };
+            if same_actor {
+                plan.ops.push(del);
+            } else {
+                plan.other_edge_ops.push((e.src.clone(), kind, del));
+            }
+            if kind == EDGE_KIND_SUBSCRIBES {
+                plan.subscriptions += 1;
+            }
+        }
+    }
+    Ok(plan)
+}
+
+fn apply_channel_migration_followups(
+    store: &Store,
+    human_actor: &Caller,
+    deferred_actor_tags: Vec<(String, String)>,
+    other_edge_ops: Vec<(String, &'static str, CommitOp)>,
+) -> Result<(), CommitError> {
+    for (actor_id, tag) in deferred_actor_tags {
+        let self_op = CommitOp::AddTags {
+            id: actor_id.clone(),
+            tags: vec![tag.clone()],
+            actor: actor_id.clone(),
+        };
+        match store.commit_as(&Caller::new(&actor_id), &[], &[self_op]) {
+            Ok(_) => {}
+            Err(CommitError::PermissionDenied(_)) => {
+                let fallback = CommitOp::AddTags {
+                    id: actor_id,
+                    tags: vec![tag],
+                    actor: human_actor.principal.clone(),
+                };
+                store.commit_as(human_actor, &[], &[fallback])?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if !other_edge_ops.is_empty() {
+        let all_ops: Vec<CommitOp> = other_edge_ops.iter().map(|(_, _, op)| op.clone()).collect();
+        match store.commit_as(&Caller::store(), &[], &all_ops) {
+            Ok(_) => {}
+            Err(CommitError::PermissionDenied(_)) => {
+                let mut by_src: BTreeMap<String, Vec<CommitOp>> = BTreeMap::new();
+                for (src, kind, op) in other_edge_ops {
+                    if kind == EDGE_KIND_SUBSCRIBES
+                        && (src.starts_with("agent:") || src.starts_with("human:"))
+                    {
+                        by_src.entry(src).or_default().push(op);
+                    }
+                }
+                for (src, ops) in by_src {
+                    store.commit_as(&Caller::new(&src), &[], &ops)?;
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Creates a new persisted user channel (`channel:<name>`) tagged `channel` + `user_channel`.
+pub fn channel_create(
+    store: &Store,
+    caller: &Caller,
+    req: ChannelCreateReq,
+) -> Result<RegisteredUserChannel, ChannelCrudError> {
+    let actor = require_human_channel_caller(caller)?;
+    let id = parse_user_channel_name(&req.name)?;
+    let description = validate_channel_description(req.description.as_deref().unwrap_or(""))?;
+    let node_id = format!("channel:{id}");
+    if let Some(existing) = store.node_get(&node_id).map_err(ChannelCrudError::Store)? {
+        if !existing.deleted {
+            return Err(ChannelCrudError::Conflict(format!("channel '#{id}' already exists")));
+        }
+    }
+    let now_ms = store.now_ms();
+    let tags = normalize_tags([TAG_CHANNEL, TAG_USER_CHANNEL, node_id.as_str()])
+        .map_err(ChannelCrudError::Invalid)?;
+    let body = json!({
+        "name": id,
+        "label": id,
+        "description": description,
+        "source": "user",
+        "created_by": actor,
+        "created_at": now_ms,
+        "updated_at": now_ms,
+    });
+    let commit_caller = Caller::new(&actor);
+    let pre = [Precondition::NodeVersion { id: node_id.clone(), expected: 0 }];
+    let ops = [
+        CommitOp::PutNode { id: Some(node_id.clone()), tags, owner: actor.clone(), body },
+        CommitOp::EmitEvent {
+            actor,
+            kind: EVENT_CHANNEL_CREATED.into(),
+            target: format!("node:{node_id}"),
+            payload: json!({ "channel": id, "description": description }),
+        },
+    ];
+    match store.commit_as(&commit_caller, &pre, &ops) {
+        Ok(_) => {}
+        Err(CommitError::PreconditionFailed(_)) => {
+            return Err(ChannelCrudError::Conflict(format!("channel '#{id}' already exists")));
+        }
+        Err(err) => return Err(err.into()),
+    }
+    let saved = store
+        .node_get(&node_id)
+        .map_err(ChannelCrudError::Store)?
+        .and_then(|n| parse_user_channel_node(&n))
+        .ok_or_else(|| ChannelCrudError::Store(format!("created channel '{id}' missing")))?;
+    Ok(saved)
+}
+
+/// Atomically updates a user channel's topic/description and/or renames it while migrating all
+/// member messages, tasks, goals, reviews, actor channel refs/opt-outs, and subscriptions.
+pub fn channel_update(
+    store: &Store,
+    caller: &Caller,
+    raw_id: &str,
+    req: ChannelUpdateReq,
+) -> Result<ChannelUpdateOutcome, ChannelCrudError> {
+    let actor = require_human_channel_caller(caller)?;
+    let old_id = parse_mutable_user_channel_id(raw_id, "renamed or edited")?;
+    let next_id = match req.name.as_deref() {
+        Some(raw) => parse_user_channel_name(raw)?,
+        None => old_id.clone(),
+    };
+    let next_desc_opt = req.description.as_deref().map(validate_channel_description).transpose()?;
+    let old_node_id = format!("channel:{old_id}");
+    let next_node_id = format!("channel:{next_id}");
+    let commit_caller = Caller::new(&actor);
+
+    for attempt in 0..4 {
+        let Some(old_node) = store
+            .node_get(&old_node_id)
+            .map_err(ChannelCrudError::Store)?
+            .filter(|n| !n.deleted)
+        else {
+            // Idempotent retry: if `old_id` was already renamed to `next_id` with matching topic.
+            if next_id != old_id && req.expected_version.is_none() {
+                if let Some(existing_next) = store
+                    .node_get(&next_node_id)
+                    .map_err(ChannelCrudError::Store)?
+                    .and_then(|n| parse_user_channel_node(&n))
+                {
+                    if existing_next.renamed_from.as_deref() == Some(old_id.as_str())
+                        && next_desc_opt
+                            .as_deref()
+                            .is_none_or(|d| d == existing_next.description)
+                    {
+                        return Ok(ChannelUpdateOutcome {
+                            channel: existing_next,
+                            previous_id: old_id,
+                            renamed: false,
+                            changed: false,
+                            migrated_messages: 0,
+                            migrated_tasks: 0,
+                            migrated_subscriptions: 0,
+                        });
+                    }
+                }
+            }
+            return Err(ChannelCrudError::NotFound(format!("channel '#{old_id}' not found")));
+        };
+        if old_node.has_tag(TAG_PLUGIN_CHANNEL) {
+            return Err(ChannelCrudError::Protected(format!(
+                "plugin-managed channel '{old_id}' cannot be renamed or edited"
+            )));
+        }
+        let Some(cur) = parse_user_channel_node(&old_node) else {
+            return Err(ChannelCrudError::NotFound(format!("channel '#{old_id}' not found")));
+        };
+        if let Some(expected) = req.expected_version {
+            if old_node.version != expected {
+                return Err(ChannelCrudError::Conflict(format!(
+                    "channel '#{old_id}' was modified (expected version {expected}, got {})",
+                    old_node.version
+                )));
+            }
+        }
+        let next_desc = next_desc_opt.clone().unwrap_or_else(|| cur.description.clone());
+        let renaming = next_id != old_id;
+        if !renaming && next_desc == cur.description {
+            return Ok(ChannelUpdateOutcome {
+                channel: cur,
+                previous_id: old_id,
+                renamed: false,
+                changed: false,
+                migrated_messages: 0,
+                migrated_tasks: 0,
+                migrated_subscriptions: 0,
+            });
+        }
+        let now_ms = store.now_ms();
+        let mut next_body = old_node.body.as_object().cloned().unwrap_or_default();
+        next_body.insert("name".into(), json!(next_id));
+        next_body.insert("label".into(), json!(next_id));
+        next_body.insert("description".into(), json!(next_desc));
+        next_body.insert("source".into(), json!("user"));
+        next_body.entry("created_at").or_insert_with(|| json!(cur.created_at));
+        next_body.insert("updated_at".into(), json!(now_ms));
+
+        if !renaming {
+            let pre = [Precondition::NodeVersion {
+                id: old_node_id.clone(),
+                expected: old_node.version,
+            }];
+            let ops = [
+                CommitOp::PutNode {
+                    id: Some(old_node_id.clone()),
+                    tags: old_node.tags.clone(),
+                    owner: old_node.owner.clone(),
+                    body: Value::Object(next_body),
+                },
+                CommitOp::EmitEvent {
+                    actor: actor.clone(),
+                    kind: EVENT_CHANNEL_UPDATED.into(),
+                    target: format!("node:{old_node_id}"),
+                    payload: json!({ "channel": old_id, "description": next_desc }),
+                },
+            ];
+            match store.commit_as(&commit_caller, &pre, &ops) {
+                Ok(_) => {
+                    let saved = store
+                        .node_get(&old_node_id)
+                        .map_err(ChannelCrudError::Store)?
+                        .and_then(|n| parse_user_channel_node(&n))
+                        .ok_or_else(|| {
+                            ChannelCrudError::Store(format!("updated channel '{old_id}' missing"))
+                        })?;
+                    return Ok(ChannelUpdateOutcome {
+                        channel: saved,
+                        previous_id: old_id,
+                        renamed: false,
+                        changed: true,
+                        migrated_messages: 0,
+                        migrated_tasks: 0,
+                        migrated_subscriptions: 0,
+                    });
+                }
+                Err(CommitError::PreconditionFailed(_))
+                    if req.expected_version.is_none() && attempt < 3 =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        if let Some(conflict) = store.node_get(&next_node_id).map_err(ChannelCrudError::Store)? {
+            if !conflict.deleted {
+                return Err(ChannelCrudError::Conflict(format!(
+                    "channel '#{next_id}' already exists"
+                )));
+            }
+        }
+        next_body.insert("renamed_from".into(), json!(old_id));
+        next_body.insert("renamed_at".into(), json!(now_ms));
+        let mut next_tags: Vec<String> =
+            old_node.tags.iter().filter(|t| t.as_str() != old_node_id).cloned().collect();
+        for req_tag in [TAG_CHANNEL, TAG_USER_CHANNEL, next_node_id.as_str()] {
+            if !next_tags.iter().any(|t| t == req_tag) {
+                next_tags.push(req_tag.to_string());
+            }
+        }
+        let next_tags = normalize_tags(&next_tags).map_err(ChannelCrudError::Invalid)?;
+        let plan = plan_channel_member_migration(store, &actor, &old_id, &next_id, true)?;
+
+        let mut pre = Vec::with_capacity(plan.pre.len() + 2);
+        pre.push(Precondition::NodeVersion { id: old_node_id.clone(), expected: old_node.version });
+        pre.push(Precondition::NodeVersion { id: next_node_id.clone(), expected: 0 });
+        pre.extend(plan.pre);
+
+        let mut ops = Vec::with_capacity(plan.ops.len() + 3);
+        ops.push(CommitOp::PutNode {
+            id: Some(next_node_id.clone()),
+            tags: next_tags,
+            owner: actor.clone(),
+            body: Value::Object(next_body),
+        });
+        ops.extend(plan.ops);
+        ops.push(CommitOp::DeleteNode { id: old_node_id.clone(), actor: actor.clone() });
+        ops.push(CommitOp::EmitEvent {
+            actor: actor.clone(),
+            kind: EVENT_CHANNEL_RENAMED.into(),
+            target: format!("node:{next_node_id}"),
+            payload: json!({
+                "from": old_id,
+                "channel": next_id,
+                "description": next_desc,
+                "migrated_messages": plan.messages,
+                "migrated_tasks": plan.tasks,
+                "migrated_subscriptions": plan.subscriptions,
+            }),
+        });
+
+        match store.commit_as(&commit_caller, &pre, &ops) {
+            Ok(_) => {
+                apply_channel_migration_followups(
+                    store,
+                    &commit_caller,
+                    plan.deferred_actor_tags,
+                    plan.other_edge_ops,
+                )?;
+                let saved = store
+                    .node_get(&next_node_id)
+                    .map_err(ChannelCrudError::Store)?
+                    .and_then(|n| parse_user_channel_node(&n))
+                    .ok_or_else(|| {
+                        ChannelCrudError::Store(format!("renamed channel '{next_id}' missing"))
+                    })?;
+                return Ok(ChannelUpdateOutcome {
+                    channel: saved,
+                    previous_id: old_id,
+                    renamed: true,
+                    changed: true,
+                    migrated_messages: plan.messages,
+                    migrated_tasks: plan.tasks,
+                    migrated_subscriptions: plan.subscriptions,
+                });
+            }
+            Err(CommitError::PreconditionFailed(_)) if attempt < 3 => {
+                if store
+                    .node_get(&next_node_id)
+                    .map_err(ChannelCrudError::Store)?
+                    .is_some_and(|n| !n.deleted)
+                {
+                    return Err(ChannelCrudError::Conflict(format!(
+                        "channel '#{next_id}' already exists"
+                    )));
+                }
+                if req.expected_version.is_some() {
+                    let cur_ver = store
+                        .node_get(&old_node_id)
+                        .map_err(ChannelCrudError::Store)?
+                        .filter(|n| !n.deleted)
+                        .map(|n| n.version);
+                    if cur_ver != req.expected_version {
+                        return Err(ChannelCrudError::Conflict(format!(
+                            "channel '#{old_id}' was modified concurrently"
+                        )));
+                    }
+                }
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(ChannelCrudError::Conflict(format!(
+        "channel '#{old_id}' update exceeded CAS retry limit"
+    )))
+}
+
+/// Idempotently deletes a user channel, moving any existing messages/tasks/goals/reviews back to
+/// `main` (so nothing is lost and recreating the same name starts empty) and removing its
+/// channel-scoped subscriptions and opt-outs.
+pub fn channel_delete(
+    store: &Store,
+    caller: &Caller,
+    raw_id: &str,
+) -> Result<ChannelDeleteOutcome, ChannelCrudError> {
+    let actor = require_human_channel_caller(caller)?;
+    let id = parse_mutable_user_channel_id(raw_id, "deleted")?;
+    let node_id = format!("channel:{id}");
+    let commit_caller = Caller::new(&actor);
+
+    for attempt in 0..4 {
+        let Some(node) =
+            store.node_get(&node_id).map_err(ChannelCrudError::Store)?.filter(|n| !n.deleted)
+        else {
+            return Ok(ChannelDeleteOutcome {
+                id,
+                deleted: false,
+                moved_messages: 0,
+                moved_tasks: 0,
+                removed_subscriptions: 0,
+            });
+        };
+        if node.has_tag(TAG_PLUGIN_CHANNEL) {
+            return Err(ChannelCrudError::Protected(format!(
+                "plugin-managed channel '{id}' cannot be deleted"
+            )));
+        }
+        if parse_user_channel_node(&node).is_none() {
+            return Ok(ChannelDeleteOutcome {
+                id,
+                deleted: false,
+                moved_messages: 0,
+                moved_tasks: 0,
+                removed_subscriptions: 0,
+            });
+        }
+        let plan = plan_channel_member_migration(store, &actor, &id, MAIN_CHANNEL, false)?;
+        let mut pre = Vec::with_capacity(plan.pre.len() + 1);
+        pre.push(Precondition::NodeVersion { id: node_id.clone(), expected: node.version });
+        pre.extend(plan.pre);
+
+        let mut ops = Vec::with_capacity(plan.ops.len() + 2);
+        ops.extend(plan.ops);
+        ops.push(CommitOp::DeleteNode { id: node_id.clone(), actor: actor.clone() });
+        ops.push(CommitOp::EmitEvent {
+            actor: actor.clone(),
+            kind: EVENT_CHANNEL_DELETED.into(),
+            target: format!("node:{node_id}"),
+            payload: json!({
+                "channel": id,
+                "moved_messages": plan.messages,
+                "moved_tasks": plan.tasks,
+                "removed_subscriptions": plan.subscriptions,
+            }),
+        });
+
+        match store.commit_as(&commit_caller, &pre, &ops) {
+            Ok(_) => {
+                apply_channel_migration_followups(
+                    store,
+                    &commit_caller,
+                    plan.deferred_actor_tags,
+                    plan.other_edge_ops,
+                )?;
+                return Ok(ChannelDeleteOutcome {
+                    id,
+                    deleted: true,
+                    moved_messages: plan.messages,
+                    moved_tasks: plan.tasks,
+                    removed_subscriptions: plan.subscriptions,
+                });
+            }
+            Err(CommitError::PreconditionFailed(_)) if attempt < 3 => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Err(ChannelCrudError::Conflict(format!(
+        "channel '#{id}' delete exceeded CAS retry limit"
+    )))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConsolidateMainChannelReport {
     pub deleted_channel_nodes: usize,
@@ -2642,14 +3639,17 @@ fn preserve_created_at(node: &Node, obj: &mut serde_json::Map<String, Value>) {
     obj.insert("created_at".into(), json!(orig_ts));
 }
 
-fn is_legacy_non_main_channel_opt_out(raw: &str) -> bool {
+fn is_legacy_non_main_channel_opt_out(raw: &str, preserved: &BTreeSet<String>) -> bool {
     let t = raw.trim();
-    (t.starts_with("channel:") && t != MAIN_CHANNEL_TAG)
-        || (t.starts_with('#') && !t.eq_ignore_ascii_case("#main"))
-        || (t.starts_with("node:channel:") && t != "node:channel:main")
+    let is_ch = t.starts_with("channel:") || t.starts_with('#') || t.starts_with("node:channel:");
+    if !is_ch {
+        return false;
+    }
+    let bare = strip_channel_prefix(t.strip_prefix("node:").unwrap_or(t));
+    bare != MAIN_CHANNEL && !preserved.contains(&bare)
 }
 
-fn clean_opt_out_array(arr: &[Value]) -> (Vec<String>, bool) {
+fn clean_opt_out_array(arr: &[Value], preserved: &BTreeSet<String>) -> (Vec<String>, bool) {
     let mut cleaned = BTreeSet::new();
     let mut dropped_legacy = false;
     for item in arr {
@@ -2660,7 +3660,7 @@ fn clean_opt_out_array(arr: &[Value]) -> (Vec<String>, bool) {
         if t.is_empty() {
             continue;
         }
-        if is_legacy_non_main_channel_opt_out(t) {
+        if is_legacy_non_main_channel_opt_out(t, preserved) {
             dropped_legacy = true;
             continue;
         }
@@ -2732,15 +3732,19 @@ fn consolidate_main_channel_pass(
 
     let human = human_caller();
 
-    // Phase 1: Preserve valid plugin-contributed `channel:imp::<plugin>` directory nodes and
-    // soft-delete all legacy `channel` directory nodes (`channel:main` is a tag/scope rather than
-    // a `TAG_CHANNEL` node).
-    let mut registered_plugin_channels: BTreeSet<String> = BTreeSet::new();
+    // Phase 1: Preserve valid plugin-contributed `channel:imp::<plugin>` and user-created
+    // `user_channel` directory nodes, and soft-delete all legacy `channel` directory nodes
+    // (`channel:main` is a tag/scope rather than a `TAG_CHANNEL` node).
+    let mut preserved_channels: BTreeSet<String> = BTreeSet::new();
     let mut channel_deletes: Vec<(Precondition, CommitOp)> = Vec::new();
     for node in nodes.values() {
         if node.has_tag(TAG_CHANNEL) {
             if let Some(pc) = parse_plugin_channel_node(node) {
-                registered_plugin_channels.insert(pc.id);
+                preserved_channels.insert(pc.id);
+                continue;
+            }
+            if let Some(uc) = parse_user_channel_node(node) {
+                preserved_channels.insert(uc.id);
                 continue;
             }
             channel_deletes.push((
@@ -2749,7 +3753,7 @@ fn consolidate_main_channel_pass(
             ));
         }
     }
-    let is_preserved_channel = |ch: &str| registered_plugin_channels.contains(ch);
+    let is_preserved_channel = |ch: &str| preserved_channels.contains(ch);
     let pick_preserved_channel = |node: &Node, body_ch: Option<&str>| -> Option<String> {
         for raw in node.tag_values("channel:") {
             if is_preserved_channel(raw) {
@@ -2919,7 +3923,7 @@ fn consolidate_main_channel_pass(
                     .is_some_and(|arr| {
                         arr.iter()
                             .filter_map(Value::as_str)
-                            .any(is_legacy_non_main_channel_opt_out)
+                            .any(|s| is_legacy_non_main_channel_opt_out(s, &preserved_channels))
                     })
             });
             if has_other_ch_tag || has_other_body || has_legacy_opt_out {
@@ -2953,7 +3957,8 @@ fn consolidate_main_channel_pass(
                         if let Some(meta) = obj.get_mut("meta").and_then(Value::as_object_mut) {
                             for key in ["opt_out", "unsubscribed"] {
                                 if let Some(arr) = meta.get(key).and_then(Value::as_array) {
-                                    let (cleaned, dropped) = clean_opt_out_array(arr);
+                                    let (cleaned, dropped) =
+                                        clean_opt_out_array(arr, &preserved_channels);
                                     if dropped {
                                         meta.insert(key.into(), json!(cleaned));
                                     }

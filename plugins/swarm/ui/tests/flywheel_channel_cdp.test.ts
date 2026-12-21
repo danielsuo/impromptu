@@ -449,6 +449,7 @@ ${swCss}
     window.__t6346 = {
       pageToken,
       wb,
+      reg,
       memState,
       transport,
       fwState,
@@ -1121,7 +1122,7 @@ describe(
       );
       await waitFor(
         cdp,
-        '!document.querySelector(".swarm-channel-list") && !document.querySelector(\'#pane-topbar button[data-view-action="true"]\') && window.__t6346.wb.params.peek().channel === "" && document.querySelector(\'.swarm-feed article.swarm-entry[data-message-id="msg-main-1"]\')',
+        '!document.querySelector(".swarm-channel-list") && document.querySelector(\'#pane-topbar button[data-view-action="true"]\')?.getAttribute("aria-expanded") === "false" && window.__t6346.wb.params.peek().channel === "" && document.querySelector(\'.swarm-feed article.swarm-entry[data-message-id="msg-main-1"]\')',
         'collapsed to single-channel main after show_in_chat=false',
       );
       assert.equal(
@@ -1171,7 +1172,7 @@ describe(
       );
       await waitFor(
         cdp,
-        '!document.querySelector(".swarm-channel-list") && !document.querySelector(".swarm-channel-trigger") && !document.querySelector(\'#pane-topbar button[data-view-action="true"]\') && !document.querySelector(".swarm-channel-drawer") && window.__t6346.wb.params.peek().channel === "" && window.__t6346.wb.params.peek().thread === "" && document.querySelector(\'.swarm-feed article.swarm-entry[data-message-id="msg-main-1"]\')',
+        '!document.querySelector(".swarm-channel-list") && !document.querySelector(".swarm-channel-trigger") && !document.querySelector(".swarm-channel-drawer") && document.querySelector(\'#pane-topbar button[data-view-action="true"]\')?.getAttribute("aria-expanded") === "false" && window.__t6346.wb.params.peek().channel === "" && window.__t6346.wb.params.peek().thread === "" && document.querySelector(\'.swarm-feed article.swarm-entry[data-message-id="msg-main-1"]\')',
         'live plugin disable returned active viewer from imp::flywheel thread to main',
       );
 
@@ -1223,10 +1224,10 @@ describe(
         if (q.includes('seed_')) {
           assert.equal(
             await cdp.eval<boolean>(
-              'Boolean(document.querySelector(".swarm-channel-list") || document.querySelector(\'#pane-topbar button[data-view-action="true"]\'))',
+              'Boolean(document.querySelector(".swarm-channel-list") || document.querySelector(".swarm-channel-drawer"))',
             ),
             false,
-            `${q} must hide channel list and drawer trigger`,
+            `${q} must keep channel drawer unmounted in single-channel mode until opened`,
           );
         }
       }
@@ -1525,7 +1526,7 @@ describe(
             overlapsReplyPill: overlaps(pr, rr),
             replyText: reply?.textContent?.trim() ?? '',
             indicatorWidth: ind ? ind.getBoundingClientRect().width : 0,
-            channelElCount: (feedWrap ? feedWrap.querySelectorAll('[class*="channel"], [data-channel]').length : 0) + document.querySelectorAll('.swarm-channel-drawer, #pane-topbar button[data-view-action="true"]').length,
+            channelElCount: (feedWrap ? feedWrap.querySelectorAll('[class*="channel"], [data-channel]').length : 0) + document.querySelectorAll('.swarm-channel-drawer').length,
             pillBg: pillCs?.backgroundColor ?? '',
             pillFg: pillCs?.color ?? '',
             barBorderColor: barCs?.borderBlockEndColor ?? '',
@@ -2138,8 +2139,8 @@ describe(
       await clickCenter(cdp, trigSel);
       await waitFor(cdp, 'Boolean(document.querySelector(".swarm-channel-drawer[open]"))', 'open before collapse');
       await cdp.eval(`(async () => { window.__t6346.fwState.showInChat = false; await window.__t6346.projectFlywheelChannel(); })()`);
-      await waitFor(cdp, `!document.querySelector(".swarm-channel-drawer") && !document.querySelector(".swarm-channel-trigger") && !document.querySelector(${JSON.stringify(trigSel)}) && document.querySelectorAll(".imp-drawer-scrim").length === 0`, 'collapse while open detaches drawer, trigger action & scrim');
-      assert.equal(await cdp.eval<string>('document.querySelector(\'#pane-topbar [data-part="breadcrumb-current"]\')?.tagName || ""'), 'SPAN', 'single-channel Chat reverts to plain title span');
+      await waitFor(cdp, `!document.querySelector(".swarm-channel-drawer") && !document.querySelector(".swarm-channel-trigger") && document.querySelector(${JSON.stringify(trigSel)})?.getAttribute("aria-expanded") === "false" && document.querySelectorAll(".imp-drawer-scrim").length === 0`, 'collapse while open detaches drawer & scrim while keeping Chat trigger for creating channels');
+      assert.equal(await cdp.eval<string>('document.querySelector(\'#pane-topbar [data-part="breadcrumb-current"]\')?.textContent?.trim() || ""'), 'Chat', 'single-channel Chat collapses back to single Chat root crumb');
       assert.equal(await cdp.eval<string>('document.documentElement.style.overflow'), initialOverflow, 'scroll lock released on collapse while open');
 
       assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
@@ -2462,6 +2463,418 @@ describe(
       })()`);
       assert.equal(depth1.padStart, 0, 'depth=1 root title keeps 0px padding-inline-start');
       assert.ok(Math.abs(depth1.textLeft - longClosed.chatTextLeft) <= 0.1, `depth=1 root aligns with Chat (${depth1.textLeft} vs ${longClosed.chatTextLeft})`);
+
+      assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
+      assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+    });
+
+    it('aligns upper-right Chat unread and Agents live-count badges and tracks unread across view/scroll/SSE (task-29)', async () => {
+      assert.ok(cdp);
+      errors.length = 0;
+      await setViewport(cdp, 1440, 900, false);
+      await loadPage('/');
+
+      // Mount swarm.agents_pet into the unified bottom-nav slot and seed 3 live agents + enough main messages to scroll.
+      await cdp.eval(`(async () => {
+        const { wb, reg, transport } = window.__t6346;
+        wb.registerChromeSlot({
+          id: 'swarm.agents_pet',
+          plugin: 'swarm',
+          region: 'bottom-nav',
+          order: 20,
+          icon: 'cat',
+          ariaLabel: 'Agents',
+          action: { kind: 'view', viewId: 'agents' },
+          mountWidget(host, sig) {
+            let mw = null;
+            void reg.mount({ kind: 'swarm.agents_pet', paneId: 'chrome:swarm.agents_pet', root: host, signal: sig, params: { ...wb.params.peek() } })
+              .then((m) => { if (sig.aborted) m.unmount(); else mw = m; });
+            return () => { mw?.unmount(); mw = null; };
+          },
+        });
+        const now = Date.now();
+        const ops = [
+          { PutNode: { id: 'agent:lead', tags: ['actor', 'agent'], body: { name: 'lead', role: 'lead', status: 'working', updated_at: now } } },
+          { PutNode: { id: 'agent:w1', tags: ['actor', 'agent'], body: { name: 'w1', role: 'worker', status: 'idle', updated_at: now } } },
+          { PutNode: { id: 'agent:w2', tags: ['actor', 'agent'], body: { name: 'w2', role: 'worker', status: 'blocked', reason: 'Waiting on review', updated_at: now } } },
+        ];
+        for (let i = 0; i < 24; i++) {
+          ops.push({ PutNode: { id: 'msg-fill-' + i, tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'History line ' + i + ' keeping the chat feed scrollable.', seq: 20 + i, created_at: now - (30 - i) * 600_000, channel: 'main' } } });
+        }
+        await transport.commit({ storeId: 'default', clientOpId: 't29-seed', preconditions: [], ops }, new AbortController().signal);
+      })()`);
+      await waitFor(
+        cdp,
+        `document.querySelector('button[data-slot-id="swarm.agents_pet"] [data-part="count"]')?.textContent === '3' && document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.hidden === true`,
+        'agents badge shows 3 while pinned Chat badge stays hidden at 0',
+      );
+      await waitFrames(cdp, 3);
+
+      // Pinned arrival on active Chat must not increment unread; capture badge DOM refs for preserveDom check.
+      await cdp.eval(`(async () => {
+        window.__t29ChatBadge = document.querySelector('#imp-wb-btn-chat [data-part="count"]');
+        window.__t29PetBadge = document.querySelector('button[data-slot-id="swarm.agents_pet"] [data-part="count"]');
+        await window.__t6346.transport.commit({
+          storeId: 'default', clientOpId: 't29-pinned', preconditions: [],
+          ops: [{ PutNode: { id: 'msg-t29-pin', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'Auto-followed while pinned', seq: 60, created_at: Date.now(), channel: 'main' } } }],
+        }, new AbortController().signal);
+      })()`);
+      await waitFrames(cdp, 4);
+      assert.equal(await cdp.eval<boolean>(`document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.hidden === true`), true, 'pinned arrival stays read');
+
+      // Navigate away to Settings; commit 2 agent msgs + 1 own msg + 1 other-channel msg + 1 replay of msg-t29-u1.
+      await cdp.eval(`window.__t6346.wb.dispatcher.dispatch('workbench.navigate', { view: 'settings' })`);
+      await waitFor(cdp, `window.__t6346.wb.params.peek().view === 'settings'`, 'switched to settings');
+      await cdp.eval(`(async () => {
+        const now = Date.now();
+        await window.__t6346.transport.commit({
+          storeId: 'default', clientOpId: 't29-away-1', preconditions: [],
+          ops: [
+            { PutNode: { id: 'msg-t29-u1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'Unread one', seq: 61, created_at: now, channel: 'main' } } },
+            { PutNode: { id: 'msg-t29-self', tags: ['message', 'channel:main'], body: { author: 'human:alex', text: 'My own post', seq: 62, created_at: now + 1, channel: 'main' } } },
+            { PutNode: { id: 'msg-t29-fw', tags: ['message', 'channel:imp::flywheel'], body: { author: 'agent:w1', text: 'Other channel', seq: 63, created_at: now + 2, channel: 'imp::flywheel' } } },
+            { PutNode: { id: 'msg-t29-u2', tags: ['message', 'channel:main'], body: { author: 'agent:w1', text: 'Unread two', seq: 64, created_at: now + 3, channel: 'main' } } },
+          ],
+        }, new AbortController().signal);
+        await window.__t6346.transport.commit({
+          storeId: 'default', clientOpId: 't29-away-dup', preconditions: [],
+          ops: [{ PutNode: { id: 'msg-t29-u1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'Unread one (replay)', seq: 61, created_at: now, channel: 'main' } } }],
+        }, new AbortController().signal);
+      })()`);
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '2'`, 'Chat badge increments to 2');
+      await waitFrames(cdp, 2);
+
+      const measureBadges = () => cdp!.eval<{
+        chatText: string; chatAria: string; chatSame: boolean; chatCount: number;
+        petText: string; petAria: string; petSame: boolean; petCount: number;
+        dTop: number; dRight: number; dW: number; dH: number;
+        chatTopRight: boolean; petTopRight: boolean;
+        chatClipped: boolean; petClipped: boolean;
+        chatBtn: { w: number; h: number }; petBtn: { w: number; h: number };
+        overflowX: number;
+      }>(`(() => {
+        const nav = document.querySelector('[data-widget="workbench.nav"]');
+        const cb = document.getElementById('imp-wb-btn-chat');
+        const pb = document.querySelector('button[data-slot-id="swarm.agents_pet"]');
+        const cw = cb.querySelector('.imp-wb-icon-wrap').getBoundingClientRect();
+        const pw = pb.querySelector('.swarm-agents-pet-wrap').getBoundingClientRect();
+        const cBadge = cb.querySelector('[data-part="count"]');
+        const pBadge = pb.querySelector('[data-part="count"]');
+        const cr = cBadge.getBoundingClientRect();
+        const pr = pBadge.getBoundingClientRect();
+        const nr = nav.getBoundingClientRect();
+        const cbr = cb.getBoundingClientRect();
+        const pbr = pb.getBoundingClientRect();
+        const clipped = (r) => r.left < nr.left - 0.5 || r.right > nr.right + 0.5 || r.top < nr.top - 0.5 || r.bottom > nr.bottom + 0.5;
+        return {
+          chatText: cBadge.textContent || '', chatAria: cb.getAttribute('aria-label') || '',
+          chatSame: cBadge === window.__t29ChatBadge, chatCount: cb.querySelectorAll('[data-part="count"]').length,
+          petText: pBadge.textContent || '', petAria: pb.getAttribute('aria-label') || '',
+          petSame: pBadge === window.__t29PetBadge, petCount: pb.querySelectorAll('[data-part="count"]').length,
+          dTop: Math.abs((cr.top - cbr.top) - (pr.top - pbr.top)),
+          dRight: Math.abs((cbr.right - cr.right) - (pbr.right - pr.right)),
+          dW: Math.abs(cr.width - pr.width), dH: Math.abs(cr.height - pr.height),
+          chatTopRight: cr.top < cw.top && cr.right > cw.right,
+          petTopRight: pr.top < pw.top && pr.right > pw.right,
+          chatClipped: clipped(cr), petClipped: clipped(pr),
+          chatBtn: { w: cbr.width, h: cbr.height }, petBtn: { w: pbr.width, h: pbr.height },
+          overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        };
+      })()`);
+
+      const desk = await measureBadges();
+      assert.equal(desk.chatAria, 'Chat \u00b7 2 unread messages');
+      assert.match(desk.petAria, /\(3 online\)/);
+      assert.ok(desk.chatSame && desk.petSame && desk.chatCount === 1 && desk.petCount === 1, `preserveDom/single badge: ${JSON.stringify(desk)}`);
+      assert.ok(desk.chatTopRight && desk.petTopRight && desk.dTop <= 0.5 && desk.dRight <= 0.5 && desk.dW <= 0.5 && desk.dH <= 0.5, `1440x900 matching upper-right placement: ${JSON.stringify(desk)}`);
+      assert.ok(!desk.chatClipped && !desk.petClipped && desk.overflowX <= 0, `1440x900 no clipping/overflow: ${JSON.stringify(desk)}`);
+      await maybeShot(cdp, 'task29_badges_1440x900');
+
+      await setViewport(cdp, 443, 862, true);
+      await waitFrames(cdp, 3);
+      const mob = await measureBadges();
+      assert.ok(mob.chatSame && mob.petSame && mob.chatTopRight && mob.petTopRight, `443x862 preserveDom/top-right: ${JSON.stringify(mob)}`);
+      assert.ok(mob.dTop <= 0.5 && mob.dRight <= 0.5 && !mob.chatClipped && !mob.petClipped && mob.overflowX <= 0, `443x862 matching placement & no clip: ${JSON.stringify(mob)}`);
+      assert.ok(mob.chatBtn.w >= 44 && mob.chatBtn.h >= 44 && mob.petBtn.w >= 44 && mob.petBtn.h >= 44, `443x862 >=44px touch targets: ${JSON.stringify(mob)}`);
+      await maybeShot(cdp, 'task29_badges_443x862');
+
+      // Return to Chat (pinned at bottom) -> clears promptly to 0.
+      await setViewport(cdp, 1440, 900, false);
+      await clickCenter(cdp, '#imp-wb-btn-chat');
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.hidden === true && document.getElementById('imp-wb-btn-chat')?.getAttribute('aria-label') === 'Chat'`, 'returning to pinned Chat clears badge');
+      await waitFrames(cdp, 3);
+
+      // Scroll up on Chat -> incoming message increments badge (and 99+ cap stays unclipped); jumping to bottom clears it.
+      const scrolledUp = await cdp.eval<boolean>(`(() => {
+        const f = document.querySelector('imp-feed.swarm-feed-stream');
+        const sc = f?.scrollerElement;
+        if (!sc || sc.scrollHeight <= sc.clientHeight + 100) return false;
+        sc.scrollTop = 0;
+        sc.dispatchEvent(new Event('scroll'));
+        return true;
+      })()`);
+      assert.equal(scrolledUp, true, 'feed must be scrollable for scrolled-up unread check');
+      await waitFor(cdp, `document.querySelector('imp-feed.swarm-feed-stream')?.pinned?.peek() === false`, 'feed unpinned after scroll up');
+      await cdp.eval(`(async () => {
+        const now = Date.now();
+        await window.__t6346.transport.commit({
+          storeId: 'default', clientOpId: 't29-scroll-1', preconditions: [],
+          ops: [{ PutNode: { id: 'msg-t29-s1', tags: ['message', 'channel:main'], body: { author: 'agent:lead', text: 'Arrived while scrolled up', seq: 70, created_at: now, channel: 'main' } } }],
+        }, new AbortController().signal);
+      })()`);
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '1'`, 'scrolled-up arrival shows badge 1');
+
+      await cdp.eval(`(async () => {
+        const now = Date.now();
+        const ops = Array.from({ length: 100 }, (_, i) => ({
+          PutNode: { id: 'msg-t29-cap-' + i, tags: ['message', 'channel:main'], body: { author: 'agent:w1', text: 'Burst ' + i, seq: 71 + i, created_at: now + i, channel: 'main' } },
+        }));
+        await window.__t6346.transport.commit({ storeId: 'default', clientOpId: 't29-cap', preconditions: [], ops }, new AbortController().signal);
+      })()`);
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.textContent === '99+'`, 'badge caps at 99+');
+      const capDesk = await measureBadges();
+      assert.ok(!capDesk.chatClipped && capDesk.overflowX <= 0, `99+ badge unclipped in 1440x900 rail: ${JSON.stringify(capDesk)}`);
+      await maybeShot(cdp, 'task29_badges_99plus_1440x900');
+
+      await cdp.eval(`document.querySelector('imp-feed.swarm-feed-stream').jumpToLatest()`);
+      await waitFor(cdp, `document.querySelector('#imp-wb-btn-chat [data-part="count"]')?.hidden === true`, 'reaching bottom clears Chat badge');
+
+      assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
+      assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);
+    });
+
+    it('supports lightweight user-channel CRUD (create, validate, rename, live SSE rename, delete) with URL sync & >=44px mobile targets (task-24)', async () => {
+      assert.ok(cdp);
+      errors.length = 0;
+      const trigSel = '#pane-topbar button[data-view-action="true"]';
+      const setField = async (sel: string, value: string): Promise<void> => {
+        await cdp!.eval(`(() => {
+          const host = document.querySelector(${JSON.stringify(sel)});
+          const inp = host?.querySelector('input');
+          if (!host || !inp) throw new Error('missing input ' + ${JSON.stringify(sel)});
+          inp.focus();
+          inp.value = ${JSON.stringify(value)};
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.dispatchEvent(new Event('change', { bubbles: true }));
+        })()`);
+      };
+      const installChannelsFetch = async (): Promise<void> => {
+        await cdp!.eval(`(() => {
+          const origFetch = window.fetch.bind(window);
+          let seq = 0;
+          const recs = new Map();
+          const jsonRes = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+          const commit = (ops) => window.__t6346.transport.commit({ storeId: 'default', clientOpId: 'crud-' + (++seq), preconditions: [], ops }, new AbortController().signal);
+          const countMsgs = async (id) => {
+            const r = await window.__t6346.transport.read('default', { kind: 'nodes', tags: ['message'], limit: 200 }, new AbortController().signal);
+            return (r.items ?? []).filter((n) => !n.deleted && n.tags.includes('channel:' + id)).length;
+          };
+          const moveMsgs = async (from, to) => {
+            const r = await window.__t6346.transport.read('default', { kind: 'nodes', tags: ['message'], limit: 200 }, new AbortController().signal);
+            const ops = [];
+            for (const n of r.items ?? []) {
+              if (n.deleted || !n.tags.includes('channel:' + from)) continue;
+              const tags = [...n.tags.filter((t) => t !== 'channel:' + from), 'channel:' + to];
+              ops.push({ PutNode: { id: n.id, tags, body: { ...n.body, channel: to } } });
+            }
+            return ops;
+          };
+          window.__crudCalls = [];
+          window.fetch = async (input, init) => {
+            const u = new URL(typeof input === 'string' ? input : input.url, window.location.origin);
+            if (!u.pathname.startsWith('/api/channels')) return origFetch(input, init);
+            const method = (init?.method || 'GET').toUpperCase();
+            const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {};
+            window.__crudCalls.push({ method, path: u.pathname, body });
+            const now = Date.now() + seq;
+            if (u.pathname === '/api/channels' && method === 'POST') {
+              const id = String(body.name || '').trim().toLowerCase();
+              if (recs.has(id)) return jsonRes(409, { error: "channel '#" + id + "' already exists" });
+              const rec = { id, label: id, description: body.description || '', source: 'user', editable: true, version: 1, created_at: now, updated_at: now, message_count: 0, task_count: 0, subscription_count: 0 };
+              recs.set(id, rec);
+              await commit([{ PutNode: { id: 'channel:' + id, tags: ['channel', 'user_channel', 'channel:' + id], body: { name: id, label: id, description: rec.description, source: 'user', created_at: now, updated_at: now } } }]);
+              return jsonRes(201, { ok: true, channel: rec });
+            }
+            const id = decodeURIComponent(u.pathname.slice('/api/channels/'.length));
+            if (method === 'GET') {
+              const rec = recs.get(id);
+              if (!rec) return jsonRes(404, { error: 'not found' });
+              return jsonRes(200, { ok: true, channel: { ...rec, message_count: await countMsgs(id) } });
+            }
+            if (method === 'PATCH') {
+              const cur = recs.get(id);
+              if (!cur) return jsonRes(404, { error: 'not found' });
+              const nextId = body.name ? String(body.name).trim().toLowerCase() : id;
+              const desc = body.description !== undefined ? body.description : cur.description;
+              const renamed = nextId !== id;
+              const rec = { ...cur, id: nextId, label: nextId, description: desc, version: renamed ? 1 : cur.version + 1, updated_at: now, ...(renamed ? { renamed_from: id, renamed_at: now } : {}) };
+              const ops = [{ PutNode: { id: 'channel:' + nextId, tags: ['channel', 'user_channel', 'channel:' + nextId], body: { name: nextId, label: nextId, description: desc, source: 'user', created_at: cur.created_at, updated_at: now, ...(renamed ? { renamed_from: id, renamed_at: now } : {}) } } }];
+              let migrated = 0;
+              if (renamed) {
+                const mOps = await moveMsgs(id, nextId);
+                migrated = mOps.length;
+                ops.push(...mOps, { DeleteNode: { id: 'channel:' + id } });
+                recs.delete(id);
+              }
+              recs.set(nextId, rec);
+              await commit(ops);
+              return jsonRes(200, { ok: true, channel: rec, previous_id: id, renamed, changed: true, migrated_messages: migrated, migrated_tasks: 0, migrated_subscriptions: 0 });
+            }
+            if (method === 'DELETE') {
+              const cur = recs.get(id);
+              if (!cur) return jsonRes(200, { ok: true, id, deleted: false, moved_messages: 0, moved_tasks: 0, removed_subscriptions: 0 });
+              const mOps = await moveMsgs(id, 'main');
+              recs.delete(id);
+              await commit([...mOps, { DeleteNode: { id: 'channel:' + id } }]);
+              return jsonRes(200, { ok: true, id, deleted: true, moved_messages: mOps.length, moved_tasks: 0, removed_subscriptions: 0 });
+            }
+            return jsonRes(405, { error: 'unsupported' });
+          };
+          window.__crudRecs = recs;
+        })()`);
+      };
+
+      // 1. Single-channel mode keeps drawer unmounted until clicked, then allows creating the first user channel.
+      await setViewport(cdp, 1440, 900, false);
+      await loadPage('/?seed_show=0');
+      await installChannelsFetch();
+      assert.equal(await cdp.eval<boolean>('Boolean(document.querySelector(".swarm-channel-drawer"))'), false);
+      await clickCenter(cdp, trigSel);
+      await waitFor(cdp, 'Boolean(document.querySelector(".swarm-channel-drawer[open] [data-action=\\"new-channel\\"]"))', 'single-channel drawer opens with + button');
+      assert.equal(await cdp.eval<number>('document.querySelectorAll(".swarm-channel-more").length'), 0, 'main has no edit/delete menu');
+
+      // 2. Open Create dialog, check inline validation with zero HTTP writes, then create #design.
+      await clickCenter(cdp, '.swarm-channel-drawer [data-action="new-channel"]');
+      await waitFor(cdp, 'Boolean(document.querySelector("imp-dialog[data-part=\\"channel-form-dialog\\"][open]"))', 'create dialog open');
+      await clickCenter(cdp, '[data-action="submit-channel-form"]');
+      await waitFor(cdp, 'Boolean(document.querySelector("[data-part=\\"channel-name-field\\"]")?.error)', 'empty name rejected inline');
+      await setField('[data-field="channel-name"]', '#MAIN');
+      await clickCenter(cdp, '[data-action="submit-channel-form"]');
+      await waitFor(cdp, 'String(document.querySelector("[data-part=\\"channel-name-field\\"]")?.error || "").includes("main")', 'main rejected inline');
+      assert.equal(await cdp.eval<number>('window.__crudCalls.length'), 0, 'invalid submits send zero requests');
+      await setField('[data-field="channel-name"]', ' #Design ');
+      await setField('[data-field="channel-description"]', 'UI critiques');
+      await maybeShot(cdp, 'task24_desktop_create_dialog');
+      await clickCenter(cdp, '[data-action="submit-channel-form"]');
+      await waitFor(
+        cdp,
+        'window.__t6346.wb.params.peek().channel === "design" && new URLSearchParams(location.search).get("channel") === "design" && !document.querySelector("imp-dialog[data-part=\\"channel-form-dialog\\"][open]") && !document.querySelector(".swarm-channel-drawer[open]") && document.querySelector(".swarm-feed imp-state-card")?.title === "No messages in design"',
+        'created empty channel selected with ?channel=design URL sync',
+      );
+      assert.equal(
+        await cdp.eval<string>('document.querySelector(".swarm-feed imp-state-card")?.description || ""'),
+        'UI critiques',
+      );
+
+      // 3. Re-enable plugin channel so main + design + imp::flywheel coexist; seed a message in #design.
+      await cdp.eval(`(async () => {
+        window.__t6346.fwState.showInChat = true;
+        await window.__t6346.projectFlywheelChannel();
+        await window.__t6346.transport.commit({
+          storeId: 'default', clientOpId: 'seed-design-msg', preconditions: [],
+          ops: [{ PutNode: { id: 'msg-design-1', tags: ['message', 'channel:design'], body: { author: 'human:alex', body: 'Hello design', channel: 'design', created_at: Date.now() } } }],
+        }, new AbortController().signal);
+      })()`);
+      await waitFor(cdp, 'Boolean(document.querySelector(".swarm-feed article.swarm-entry[data-message-id=\\"msg-design-1\\"]"))', 'design message visible');
+
+      // 4. Open drawer -> verify only user channel has options menu -> duplicate check -> rename design -> ux.
+      await clickCenter(cdp, trigSel);
+      await waitFor(cdp, 'document.querySelectorAll(".swarm-channel-drawer[open] .swarm-channel-row").length === 3', '3 channels listed');
+      assert.deepEqual(
+        await cdp.eval<string[]>('[...document.querySelectorAll(".swarm-channel-more")].map((b) => b.dataset.channelMenu)'),
+        ['design'],
+        'only user channel exposes edit/delete menu',
+      );
+      assert.equal(await cdp.eval<number>('document.documentElement.scrollWidth - document.documentElement.clientWidth'), 0);
+      await maybeShot(cdp, 'task24_desktop_drawer');
+      await clickCenter(cdp, '[data-channel-menu="design"]');
+      await waitFor(cdp, 'Boolean(document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open]"))', 'row menu open');
+      await clickCenter(cdp, 'imp-menu[data-part="channel-row-menu"] [data-item-id="edit"]');
+      await waitFor(cdp, 'Boolean(document.querySelector("imp-dialog[data-part=\\"channel-form-dialog\\"][open]"))', 'edit dialog open');
+      await setField('[data-field="channel-name"]', 'ux');
+      await setField('[data-field="channel-description"]', 'UX reviews');
+      await clickCenter(cdp, '[data-action="submit-channel-form"]');
+      await waitFor(
+        cdp,
+        'window.__t6346.wb.params.peek().channel === "ux" && new URLSearchParams(location.search).get("channel") === "ux" && Boolean(document.querySelector(".swarm-channel-row[data-channel=\\"ux\\"]")) && !document.querySelector(".swarm-channel-row[data-channel=\\"design\\"]") && Boolean(document.querySelector(".swarm-feed article.swarm-entry[data-message-id=\\"msg-design-1\\"]"))',
+        'renamed channel migrates active URL and preserves message',
+      );
+
+      // 4b. Duplicate check on create + remote live SSE rename (ux -> ux-live) keeps active ?channel= synced.
+      await clickCenter(cdp, '.swarm-channel-drawer [data-action="new-channel"]');
+      await waitFor(cdp, 'Boolean(document.querySelector("imp-dialog[data-part=\\"channel-form-dialog\\"][open]"))', 'dup dialog open');
+      const callsBeforeDup = await cdp.eval<number>('window.__crudCalls.length');
+      await setField('[data-field="channel-name"]', 'channel:UX');
+      await clickCenter(cdp, '[data-action="submit-channel-form"]');
+      await waitFor(cdp, 'String(document.querySelector("[data-part=\\"channel-name-field\\"]")?.error || "").includes("already exists")', 'duplicate rejected inline');
+      assert.equal(await cdp.eval<number>('window.__crudCalls.length'), callsBeforeDup, 'duplicate submit sends zero requests');
+      await clickCenter(cdp, '[data-action="cancel-channel-form"]');
+      await waitFor(cdp, '!document.querySelector("imp-dialog[data-part=\\"channel-form-dialog\\"][open]")', 'dup dialog closed');
+      await cdp.eval(`(async () => {
+        const now = Date.now() + 5000;
+        const cur = window.__crudRecs.get('ux');
+        const next = { ...cur, id: 'ux-live', label: 'ux-live', version: 1, updated_at: now, renamed_from: 'ux', renamed_at: now };
+        window.__crudRecs.delete('ux');
+        window.__crudRecs.set('ux-live', next);
+        await window.__t6346.transport.commit({
+          storeId: 'default', clientOpId: 'sse-rename-ux', preconditions: [],
+          ops: [
+            { PutNode: { id: 'channel:ux-live', tags: ['channel', 'user_channel', 'channel:ux-live'], body: { name: 'ux-live', label: 'ux-live', description: cur.description, source: 'user', created_at: cur.created_at, updated_at: now, renamed_from: 'ux', renamed_at: now } } },
+            { PutNode: { id: 'msg-design-1', tags: ['message', 'channel:ux-live'], body: { author: 'human:alex', body: 'Hello design', channel: 'ux-live', created_at: now } } },
+            { DeleteNode: { id: 'channel:ux' } },
+          ],
+        }, new AbortController().signal);
+      })()`);
+      await waitFor(
+        cdp,
+        'window.__t6346.wb.params.peek().channel === "ux-live" && new URLSearchParams(location.search).get("channel") === "ux-live" && Boolean(document.querySelector(".swarm-channel-row[data-channel=\\"ux-live\\"]"))',
+        'remote SSE rename follows active ?channel=ux-live without reload',
+      );
+
+      // 5. Mobile 375x812: verify >=44px touch targets & 0px overflow on drawer, menu, and delete confirmation dialog.
+      await setViewport(cdp, 375, 812, true);
+      await waitFrames(cdp, 3);
+      const mobDrawer = await cdp.eval<{overflow: number; drawerOverflow: number; sizes: Array<{k: string; w: number; h: number}>}>(`(() => {
+        const d = document.querySelector('.swarm-channel-drawer');
+        const pick = [
+          ['add', d.querySelector('[data-action="new-channel"]')],
+          ['more', d.querySelector('[data-channel-menu="ux-live"]')],
+          ['row', d.querySelector('.swarm-channel-row[data-channel="ux-live"]')],
+        ];
+        return {
+          overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          drawerOverflow: d.scrollWidth - d.clientWidth,
+          sizes: pick.map(([k, el]) => { const r = el.getBoundingClientRect(); return { k, w: r.width, h: r.height }; }),
+        };
+      })()`);
+      assert.equal(mobDrawer.overflow, 0, 'mobile 0px doc overflow');
+      assert.equal(mobDrawer.drawerOverflow, 0, 'mobile 0px drawer overflow');
+      for (const s of mobDrawer.sizes) {
+        assert.ok(s.w >= 44 && s.h >= 44, `mobile ${s.k} target ${s.w}x${s.h} < 44px`);
+      }
+      await maybeShot(cdp, 'task24_mobile_drawer');
+
+      await clickCenter(cdp, '[data-channel-menu="ux-live"]');
+      await waitFor(cdp, 'Boolean(document.querySelector("imp-menu[data-part=\\"channel-row-menu\\"][open]"))', 'mobile row menu open');
+      const menuMinH = await cdp.eval<number>('Math.min(...[...document.querySelectorAll("imp-menu[data-part=\\"channel-row-menu\\"] [role=\\"menuitem\\"]")].map((e) => e.getBoundingClientRect().height))');
+      assert.ok(menuMinH >= 44, `mobile menuitem height ${menuMinH} < 44px`);
+      await clickCenter(cdp, 'imp-menu[data-part="channel-row-menu"] [data-item-id="delete"]');
+      await waitFor(
+        cdp,
+        'Boolean(document.querySelector("imp-dialog[data-part=\\"channel-delete-dialog\\"][open]")) && (document.querySelector("[data-part=\\"delete-impact\\"]")?.textContent || "").includes("1 message will move to #main")',
+        'delete dialog shows message impact',
+      );
+      const delBtnsOk = await cdp.eval<boolean>('[...document.querySelectorAll("imp-dialog[data-part=\\"channel-delete-dialog\\"] imp-button")].every((b) => { const r = b.getBoundingClientRect(); return r.width >= 44 && r.height >= 44; })');
+      assert.equal(delBtnsOk, true, 'mobile delete dialog buttons >= 44px');
+      await maybeShot(cdp, 'task24_mobile_delete_dialog');
+
+      // 6. Confirm delete -> active view & ?channel= reset cleanly to main, moved message remains visible.
+      await clickCenter(cdp, '[data-action="confirm-delete-channel"]');
+      await waitFor(
+        cdp,
+        'window.__t6346.wb.params.peek().channel === "" && !new URLSearchParams(location.search).has("channel") && !document.querySelector("imp-dialog[data-part=\\"channel-delete-dialog\\"][open]") && !document.querySelector(".swarm-channel-drawer[open]") && Boolean(document.querySelector(".swarm-feed article.swarm-entry[data-message-id=\\"msg-design-1\\"]"))',
+        'deleting active channel resets to main and preserves moved message',
+      );
 
       assert.deepEqual(await cdp.eval<string[]>('window.__t6346.widgetErrors'), []);
       assert.deepEqual(errors, [], `unexpected browser errors: ${errors.join('; ')}`);

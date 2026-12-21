@@ -757,6 +757,10 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const byQuery = wb.filterSettingsSections(sections, 'ui.port', false);
     assert.deepEqual(byQuery[0]?.fields.map((f) => f.path), ['ui.port']);
     assert.deepEqual(wb.extractEnumOptions(sections[0]!.fields[0]!.schema), ['default', 'warm-paper', 'terminal', 'terminal-one-dark']);
+    assert.equal(wb.formatThemeOptionLabel('terminal-one-dark'), 'Terminal One Dark (Atom)');
+    assert.equal(wb.formatThemeOptionLabel('terminal'), 'Terminal (Phosphor)');
+    assert.notEqual(wb.formatThemeOptionLabel('terminal-one-dark'), wb.formatThemeOptionLabel('terminal'));
+    assert.equal(wb.formatThemeOptionLabel('custom-theme'), 'custom-theme');
 
     // Provenance badges cover user, cli, env, role, bundle_default, and default cleanly.
     assert.ok(wb.provenanceBadgeSpec(sections[0]!.fields[0]!) !== null);
@@ -2570,6 +2574,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const breadcrumbs = signal<ReadonlyArray<{ label: string }>>([{ label: 'Quota' }]);
     const viewActions = signal<readonly TopbarViewAction[]>([]);
     const viewTabs = signal<TopbarViewTabs | null>(null);
+    const updateAvailable = signal<string | null>(null);
     const fbEnabled = signal(false);
     const ac = new AbortController();
 
@@ -2578,6 +2583,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       breadcrumbs,
       viewActions,
       viewTabs,
+      updateAvailable,
       slots: signal([]),
       navigateView: () => {},
       dispatcher: { dispatch: async () => ({ ok: true }) } as unknown as Dispatcher,
@@ -2610,6 +2616,12 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       ['view-actions', 'top-status', 'reload-ui', 'feedback-trigger'],
       'view-actions mounts left of status, reload-ui, and fixed trailing feedback trigger',
     );
+    const reloadBtn = right.children[2]!;
+    assert.equal(reloadBtn.hidden, true, 'redundant shell reload-ui hides when view supplies refresh and no update is pending');
+    updateAvailable.value = 'cafe1234';
+    assert.equal(reloadBtn.hidden, false, 'shell reload-ui unhides when updateAvailable is set so user can reload to update');
+    updateAvailable.value = null;
+    assert.equal(reloadBtn.hidden, true, 'shell reload-ui hides again once updateAvailable clears');
     const actionsEl = right.children[0]!;
     const btn1 = actionsEl.children[0]!;
     assert.equal(btn1.getAttribute('data-action'), 'refresh-quota');
@@ -2743,13 +2755,269 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.notEqual(btn2, btn1);
     assert.equal(triggers.includes(null), true);
 
+    // Non-refresh view action (e.g. Settings View TOML) keeps shell reload-ui visible.
+    view.value = 'settings';
+    viewActions.value = [{
+      id: 'view-toml',
+      icon: 'file',
+      action: 'view-toml',
+      ariaLabel: 'View TOML',
+      onActivate,
+    }];
+    assert.equal(reloadBtn.hidden, false, 'non-refresh view actions keep shell reload-ui visible');
+
     // Clearing actions with feedback disabled keeps right cluster visible for reload-ui; abort cleans up triggers.
     fbEnabled.value = false;
     viewActions.value = [];
     viewTabs.value = null;
+    assert.equal(reloadBtn.hidden, false);
     assert.equal(right.children.length, 2);
     assert.equal(right.hidden, false);
     assert.equal(bar.children.length, 2);
     ac.abort();
+  });
+
+  it('20. renders shared upper-right Chat unread count badge (0-hide, 99+ cap, preserveDom, aria-label) and deduplicates shell unread tracking (task-29)', async () => {
+    const { signal } = await import('@imp/core/reactive');
+    assert.equal(wb.WORKBENCH_VIEW_UNREAD_EVENT, 'imp-workbench-view-unread');
+    assert.equal(wb.WORKBENCH_MARK_READ_EVENT, 'imp-workbench-mark-read');
+    assert.equal(wb.formatNavBadgeCount(0), '');
+    assert.equal(wb.formatNavBadgeCount(-3), '');
+    assert.equal(wb.formatNavBadgeCount(Number.NaN), '');
+    assert.equal(wb.formatNavBadgeCount(0.9), '');
+    assert.equal(wb.formatNavBadgeCount(1), '1');
+    assert.equal(wb.formatNavBadgeCount(99), '99');
+    assert.equal(wb.formatNavBadgeCount(100), '99+');
+    assert.equal(wb.parseWorkbenchViewUnreadCount(null), null);
+    assert.equal(wb.parseWorkbenchViewUnreadCount(undefined), null);
+    assert.equal(wb.parseWorkbenchViewUnreadCount(4.8), 4);
+    assert.equal(wb.parseWorkbenchViewUnreadCount(-1), undefined);
+    assert.equal(wb.parseWorkbenchViewUnreadCount(Number.POSITIVE_INFINITY), undefined);
+    assert.equal(wb.parseWorkbenchViewUnreadCount('3'), undefined);
+
+    // Shell-level fallback unread tracker: dedupes replays/edits, ignores own/outbound/pinned/other-channel posts, clears cleanly.
+    const tracker = wb.createShellUnreadTracker();
+    const away = { activeChannel: '', viewerUserName: 'alex', isReadingAtBottom: false };
+    const pinned = { activeChannel: '', viewerUserName: 'alex', isReadingAtBottom: true };
+    type UnreadNode = import('../index.ts').ShellUnreadNodeInput;
+    const mkMsg = (id: string, body: Record<string, unknown>, extra: Partial<UnreadNode> = {}): UnreadNode => ({
+      id, tags: ['message'], body, version: 1, ...extra,
+    });
+    assert.equal(tracker.observe(mkMsg('m1', { author: 'agent:lead', text: 'hi' }), pinned), 0, 'pinned at bottom is read');
+    assert.equal(tracker.observe(mkMsg('m1', { author: 'agent:lead', text: 'hi' }), away), 0, 'replay of seen message ignored');
+    assert.equal(tracker.observe(mkMsg('m2', { author: 'agent:lead', text: 'new 1' }), away), 1);
+    assert.equal(tracker.observe(mkMsg('m2', { author: 'agent:lead', text: 'new 1 edit' }, { version: 2 }), away), 1, 'duplicate/edit not double-counted');
+    assert.equal(tracker.observe(mkMsg('m-old', { author: 'agent:lead', text: 'edited' }, { version: 2 }), away), 1, 'pre-existing edit ignored');
+    assert.equal(tracker.observe(mkMsg('m-self', { author: 'human:alex', text: 'mine' }), away), 1, 'own author ignored');
+    assert.equal(tracker.observe(mkMsg('m-owner', { author: 'human:owner', text: 'mine' }), away), 1, 'generic human owner ignored');
+    tracker.noteOutbound('op-1');
+    assert.equal(tracker.observe(mkMsg('m-op', { author: 'agent:relay', text: 'echo', client_op_id: 'op-1' }), away), 1, 'own outbound clientOpId ignored');
+    assert.equal(tracker.observe(mkMsg('m-fw', { author: 'agent:worker', text: 'audit', channel: 'imp::flywheel' }, { tags: ['message', 'channel:imp::flywheel'] }), away), 1, 'inactive plugin channel ignored');
+    assert.equal(tracker.observe(mkMsg('m-empty', { author: 'agent:lead', text: '   ' }), away), 1, 'empty message ignored');
+    assert.equal(tracker.observe(mkMsg('m-pend', { author: 'agent:lead', text: 'wait', pending: true }), away), 1, 'pending message ignored');
+    assert.equal(tracker.observe(mkMsg('m3', { author: 'agent:worker', text: 'new 2' }), away), 2);
+    assert.equal(tracker.observe(mkMsg('m3', { author: 'agent:worker', text: 'new 2' }, { deleted: true }), away), 1, 'deleted message removed');
+    assert.equal(tracker.clear(), 0);
+    assert.equal(tracker.observe(mkMsg('m2', { author: 'agent:lead', text: 'new 1' }), away), 0, 'cleared message stays deduped');
+
+    // Bottombar DOM contract across mobile bottom row (<600px) and desktop rail (>=600px).
+    type Listener = (ev: unknown) => void;
+    class FakeEl {
+      readonly tagName: string;
+      readonly ownerDocument: FakeDoc;
+      readonly dataset: Record<string, string> = {};
+      readonly attrs = new Map<string, string>();
+      readonly listeners = new Map<string, Set<Listener>>();
+      children: FakeEl[] = [];
+      parentNode: FakeEl | null = null;
+      className = '';
+      id = '';
+      type = '';
+      name = '';
+      size = '';
+      variant = '';
+      tone = '';
+      textContent = '';
+      hidden = false;
+      disabled = false;
+      inert = false;
+      tabIndex = 0;
+      constructor(tag: string, doc: FakeDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, String(v)); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      append(...nodes: FakeEl[]): void {
+        for (const n of nodes) {
+          if (n.parentNode) n.remove();
+          n.parentNode = this;
+          this.children.push(n);
+        }
+      }
+      replaceChildren(...nodes: FakeEl[]): void {
+        for (const c of this.children) c.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+      }
+      remove(): void {
+        if (!this.parentNode) return;
+        this.parentNode.children = this.parentNode.children.filter((c) => c !== this);
+        this.parentNode = null;
+      }
+      addEventListener(type: string, fn: Listener, opts?: { signal?: AbortSignal }): void {
+        if (opts?.signal?.aborted) return;
+        let set = this.listeners.get(type);
+        if (!set) { set = new Set(); this.listeners.set(type, set); }
+        set.add(fn);
+        opts?.signal?.addEventListener('abort', () => set?.delete(fn), { once: true });
+      }
+    }
+    class FakeDoc {
+      readonly documentElement = { dir: 'ltr' };
+      readonly defaultView = {
+        innerWidth: 1440,
+        listeners: new Map<string, Set<Listener>>(),
+        addEventListener(type: string, fn: Listener): void {
+          let set = this.listeners.get(type);
+          if (!set) { set = new Set(); this.listeners.set(type, set); }
+          set.add(fn);
+        },
+      };
+      activeElement: FakeEl | null = null;
+      createElement(tag: string): FakeEl { return new FakeEl(tag, this); }
+    }
+
+    const doc = new FakeDoc();
+    const root = doc.createElement('div');
+    const rail = doc.createElement('div');
+    const view = signal('agents');
+    const canGoBack = signal(false);
+    const unreadMention = signal(false);
+    const unreadCount = signal(0);
+    const pendingRestartCount = signal(0);
+    const keyboardOpen = signal(false);
+    const ac = new AbortController();
+
+    const mounted = wb.mountWorkbenchBottombar(root as unknown as HTMLElement, {
+      view,
+      canGoBack,
+      unreadMention,
+      unreadCount,
+      pendingRestartCount,
+      keyboardOpen,
+      navigateView: () => {},
+      dispatcher: { dispatch: async () => ({ ok: true, value: undefined }) } as unknown as Parameters<typeof wb.mountWorkbenchBottombar>[1]['dispatcher'],
+      signal: ac.signal,
+      railRoot: rail as unknown as HTMLElement,
+    });
+
+    const chatBtn = mounted.buttons.chat as unknown as FakeEl;
+    const wrap = chatBtn.children[0]!;
+    const pip = chatBtn.children[1]!;
+    const badge = wrap.children[1]!;
+    assert.equal(wrap.className, 'imp-wb-icon-wrap');
+    assert.equal(badge.tagName, 'IMP-BADGE');
+    assert.equal(badge.variant, 'solid');
+    assert.equal(badge.tone, 'accent');
+    assert.equal(badge.size, 'sm');
+    assert.equal(badge.dataset['corner'], 'top-end');
+    assert.equal(badge.dataset['part'], 'count');
+    assert.equal(badge.getAttribute('aria-hidden'), 'true');
+    assert.equal(badge.hidden, true);
+    assert.equal(badge.textContent, '');
+    assert.equal(chatBtn.getAttribute('aria-label'), 'Chat');
+    assert.equal((mounted.navElement as unknown as FakeEl).parentNode, rail, 'desktop >=600px hosts unified nav in rail');
+
+    unreadMention.value = true;
+    unreadCount.value = 1;
+    assert.equal(badge.hidden, false);
+    assert.equal(badge.textContent, '1');
+    assert.equal(pip.hidden, true, 'mention pip stays hidden when numeric unread badge is shown');
+    assert.equal(chatBtn.getAttribute('aria-label'), 'Chat \u00b7 1 unread message');
+    assert.equal(wrap.children[1], badge, 'badge DOM node preserved in place');
+
+    // Remains visible while on Chat if scrolled up (unreadCount > 0), and caps at 99+.
+    view.value = 'chat';
+    unreadCount.value = 142;
+    assert.equal(badge.hidden, false);
+    assert.equal(badge.textContent, '99+');
+    assert.equal(chatBtn.getAttribute('aria-label'), 'Chat \u00b7 142 unread messages');
+
+    // Resize to mobile bottom bar preserves the exact same badge node & position contract.
+    doc.defaultView.innerWidth = 443;
+    for (const fn of doc.defaultView.listeners.get('resize') ?? []) fn({});
+    assert.equal((mounted.navElement as unknown as FakeEl).parentNode, mounted.element as unknown as FakeEl);
+    assert.equal(wrap.children[1], badge);
+
+    unreadCount.value = 0;
+    assert.equal(badge.hidden, true);
+    assert.equal(badge.textContent, '');
+    assert.equal(chatBtn.getAttribute('aria-label'), 'Chat');
+    ac.abort();
+
+    // Shared upper-right badge contract across ui/components/badge.css, bottombar.css, and swarm agents_pet.
+    const badgeCss = readFileSync(resolve(REPO_ROOT, 'ui/components/badge.css'), 'utf8');
+    const petCss = readFileSync(resolve(REPO_ROOT, 'plugins/swarm/ui/agents_pet.css'), 'utf8');
+    const petTs = readFileSync(resolve(REPO_ROOT, 'plugins/swarm/ui/agents_pet.ts'), 'utf8');
+    assert.match(badgeCss, /:scope\[data-corner='top-end'\]\s*\{[\s\S]*?inset-block-start:\s*calc\(0px - var\(--imp-space-1\) - var\(--imp-space-0h\)\);[\s\S]*?inset-inline-end:\s*calc\(0px - var\(--imp-space-2\) - var\(--imp-space-0h\)\);/);
+    assert.match(petTs, /countBadge\.dataset\['corner'\]\s*=\s*'top-end'/);
+    assert.doesNotMatch(petCss, /inset-block-end:\s*-0\.25rem/, 'legacy bottom-right agents badge rule removed');
+  });
+
+  it('createWorkbenchLocalStateStorage persists state.local(persisted) across reloads and drops invalid/proto keys', async () => {
+    const backing = new Map<string, string>();
+    const fakeStorage = {
+      getItem: (k: string) => backing.get(k) ?? null,
+      setItem: (k: string, v: string) => { backing.set(k, v); },
+      removeItem: (k: string) => { backing.delete(k); },
+    };
+    const { createState } = await import('../../../../ui/core/state.ts');
+    const { createMemoryTransport } = await import('../../../../ui/core/transports/memory.ts');
+    const transport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-local-1' });
+
+    const s1 = createState({
+      storeId: 'default',
+      transport,
+      storage: wb.createWorkbenchLocalStateStorage(fakeStorage),
+      channelFactory: null,
+      url: null,
+    });
+    await s1.ready;
+    const key = 'widget:swarm.feed:swarm.thread.read';
+    const payload = { v: 1, sid: 'default', b: 10, bh: ['m10'], t: { m1: { s: 12, h: ['r12'] } } };
+    s1.local('persisted', key, null).value = payload;
+    // Written synchronously inside saveLocal before any reload.
+    assert.ok(backing.has(wb.WORKBENCH_LOCAL_STORAGE_KEY));
+    s1.dispose();
+
+    // Simulated F5 reload restores persisted widget state before transport connects, without remote cache rows.
+    const s2 = createState({
+      storeId: 'default',
+      transport,
+      storage: wb.createWorkbenchLocalStateStorage(fakeStorage),
+      channelFactory: null,
+      url: null,
+    });
+    const restored = s2.local('persisted', key, null);
+    await s2.ready;
+    assert.deepEqual(restored.peek(), payload);
+    // Resetting back to fallback removes the key and cleans up empty storage entry.
+    restored.value = null;
+    assert.equal(backing.has(wb.WORKBENCH_LOCAL_STORAGE_KEY), false);
+    s2.dispose();
+
+    // Malformed JSON, proto keys, close(), and purge() behave safely.
+    backing.set(wb.WORKBENCH_LOCAL_STORAGE_KEY, '{not-json');
+    const adapter = wb.createWorkbenchLocalStateStorage(fakeStorage);
+    assert.deepEqual((await adapter.load()).localPersisted, {});
+    backing.set(wb.WORKBENCH_LOCAL_STORAGE_KEY, '{"__proto__":{"polluted":1},"constructor":2,"ok":42}');
+    const loaded = (await adapter.load()).localPersisted;
+    assert.deepEqual(Object.keys(loaded), ['ok']);
+    assert.equal(loaded['ok'], 42);
+    await adapter.saveLocal('__proto__', 99);
+    await adapter.purge();
+    assert.equal(backing.has(wb.WORKBENCH_LOCAL_STORAGE_KEY), false);
+    adapter.close();
+    await adapter.saveLocal('afterClose', 1);
+    assert.equal(backing.has(wb.WORKBENCH_LOCAL_STORAGE_KEY), false);
   });
 });

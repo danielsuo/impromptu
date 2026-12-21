@@ -3,12 +3,11 @@
 import { type CommandSpec, type JsonSchema } from '@imp/core/dispatch.js';
 import type { Capability } from '@imp/core/doors.js';
 import { attachDrivable } from '@imp/core/drivable.js';
-import { MISSING_VALUE, formatDate, formatRelativeTime } from '@imp/core/format.js';
 import { computed, effect, signal } from '@imp/core/reactive.js';
 import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
 import type { WidgetContext, WidgetFactory, WidgetManifest } from '@imp/core/widgets.js';
 import { type AvatarStatus, defineAvatar } from '@imp/components/avatar.js';
-import { type BadgeTone, type ImpBadge, defineBadge } from '@imp/components/badge.js';
+import { defineBadge } from '@imp/components/badge.js';
 import { type ImpButton, defineButton } from '@imp/components/button.js';
 import { type IconName, defineIcon } from '@imp/components/icon.js';
 import { type ImpInput, type InputValueDetail, defineInput } from '@imp/components/input.js';
@@ -17,38 +16,24 @@ import { defineRow } from '@imp/components/row.js';
 import { type ImpStateCard, defineStateCard } from '@imp/components/state_card.js';
 import { showToast } from '@imp/components/toast.js';
 import {
-  type ImpTable,
-  type TableActivateDetail,
-  type TableColumn,
-  type TableSelectDetail,
-  type TableSortDetail,
-  type TableSortKey,
-  defineTable,
-} from '@imp/components/table.js';
-import {
   type AgentState,
   type AgentStatusFilter,
   type ClassifiedAgent,
   type ClassifyAgentOptions,
   ROLE_POOL_KEY_PREFIX,
   classifyAgentsMood,
-  compareClassifiedAgents,
   compareRosterRows,
   filterAgents,
   projectAgents,
   projectRolePoolRows,
   projectStoreGraph,
   resolveViewerHandle,
-  shortMessageId,
 } from './graph.js';
 import {
-  type AgentColumnId,
-  type AgentColumnPlan,
   type AgentMutationPayload,
   type AgentsApiClient,
   type ModelCatalogSnapshot,
   type RolePoolMutationPayload,
-  computeAgentColumnPlan,
   createAgentCrudController,
   createHttpAgentsApi,
   createInlineModelSelect,
@@ -62,12 +47,16 @@ import {
   stripAgentId,
 } from './agent_detail.js';
 import {
+  type AgentRowHandle,
+  type AgentTaskWork,
   applyPoolDataset,
-  buildAgentIdentityCell,
-  buildAgentMobileRow,
+  createAgentRow,
   findRosterFocusTarget,
+  indexAgentTasks,
   mergeRolePoolMutation,
   parsePoolDetailKey,
+  patchAgentRow,
+  resolveAgentTaskWork,
   resolveRosterRow,
 } from './role_pool.js';
 import {
@@ -131,64 +120,24 @@ export const SWARM_AGENTS_MANIFEST: WidgetManifest = Object.freeze({
   }),
 });
 
-const STATE_TONE: Readonly<Record<AgentState, BadgeTone>> = {
-  error: 'danger', throttled: 'danger', blocked: 'warn', stale: 'warn',
-  working: 'ok', idle: 'neutral', offline: 'neutral',
-};
-
 const AVATAR_STATUS: Readonly<Record<AgentState, AvatarStatus>> = {
   error: 'busy', throttled: 'busy', blocked: 'busy', stale: 'idle',
   working: 'online', idle: 'idle', offline: 'offline',
 };
 
-const STATE_RANK: Readonly<Record<AgentState, number>> = {
-  error: 0, throttled: 1, blocked: 2, stale: 3, working: 4, idle: 5, offline: 6,
-};
-
-function makeStateCell(doc: Document, agent: ClassifiedAgent): HTMLElement {
-  const wrap = doc.createElement('span');
-  wrap.className = 'swarm-agent-state';
-  wrap.dataset['state'] = agent.state;
-
-  const badge = doc.createElement('imp-badge') as ImpBadge;
-  badge.variant = 'dot';
-  badge.size = 'sm';
-  badge.tone = STATE_TONE[agent.state];
-  badge.textContent = agent.stateLabel;
-  wrap.appendChild(badge);
-
-  if (agent.attention && agent.attentionReason) {
-    if (agent.isPool) {
-      wrap.title = agent.attentionReason;
-    } else {
-      wrap.appendChild(Object.assign(doc.createElement('span'), {
-        className: 'swarm-agent-reason',
-        textContent: agent.attentionReason,
-      }));
-    }
-  }
-  return wrap;
+interface RosterToken {
+  readonly nodeId: string;
 }
 
-function sortAgents(rows: readonly ClassifiedAgent[], sort: readonly TableSortKey[]): readonly ClassifiedAgent[] {
-  const top = sort[0];
-  if (!top) return rows;
-  const dir = top.dir === 'desc' ? -1 : 1;
-  const copy = [...rows];
-  copy.sort((a, b) => {
-    let cmp = 0;
-    switch (top.id) {
-      case 'agent': cmp = a.id.localeCompare(b.id); break;
-      case 'role': cmp = (a.role || '\uffff').localeCompare(b.role || '\uffff'); break;
-      case 'state': cmp = STATE_RANK[a.state] - STATE_RANK[b.state]; break;
-      case 'model': cmp = (a.model || '\uffff').localeCompare(b.model || '\uffff'); break;
-      case 'activity': cmp = (a.activeForm || a.activitySummary || '\uffff').localeCompare(b.activeForm || b.activitySummary || '\uffff'); break;
-      case 'lastActive': cmp = (a.lastActiveMs ?? -1) - (b.lastActiveMs ?? -1); break;
-      default: break;
-    }
-    return cmp !== 0 ? cmp * dir : compareClassifiedAgents(a, b);
-  });
-  return copy;
+interface RosterEntry {
+  readonly token: RosterToken;
+  row: ClassifiedAgent;
+  taskWork: AgentTaskWork | null;
+  handle: AgentRowHandle | null;
+}
+
+function catalogDigest(cat: ModelCatalogSnapshot): string {
+  return `${cat.loaded ? 1 : 0}:${cat.models.map((m) => `${m.id}\x01${m.label}\x01${m.source_plugin}`).join('\x02')}`;
 }
 
 export interface SwarmAgentsMountOptions extends ClassifyAgentOptions {
@@ -203,7 +152,7 @@ export interface SwarmAgentsMountOptions extends ClassifyAgentOptions {
 
 export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}): WidgetFactory {
   return (root: HTMLElement, ctx: WidgetContext): void => {
-    defineInput(); defineTable(); defineList(); defineRow();
+    defineInput(); defineList(); defineRow();
     defineAvatar(); defineBadge(); defineButton(); defineIcon();
     defineStateCard();
 
@@ -251,7 +200,6 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
       : null;
     const isCoarse = signal<boolean>(Boolean(coarseMql?.matches));
     coarseMql?.addEventListener?.('change', (e) => { isCoarse.value = e.matches; }, { signal: sig });
-    const tableWidth = signal<number>(Math.max(320, (win?.innerWidth ?? 1280) - 64));
 
     const api = mountOpts.api ?? createHttpAgentsApi({
       getStoreId: () => {
@@ -349,7 +297,6 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
     clearBtn.hidden = true;
     stateCard.appendChild(clearBtn);
 
-    const sortKeys = signal<readonly TableSortKey[]>([]);
     let lastRosterFocus: HTMLElement | null = null;
     let lastOpenedAgentId = '';
     let pendingDetailFocus = false;
@@ -517,197 +464,76 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
       return b;
     };
 
-    const makeMenuBtn = (row: ClassifiedAgent): ImpButton => {
-      const b = mkIconBtn('agent-menu', row.id, 'more-horizontal', `Actions for @${row.id}`, (btn, ev) => {
+    const makeMenuBtn = (entry: RosterEntry): ImpButton => {
+      const init = entry.row;
+      const b = mkIconBtn('agent-menu', init.id, 'more-horizontal', `Actions for @${init.id}`, (btn, ev) => {
         ev.stopImmediatePropagation();
-        crud.openRowMenu(btn, findAgentById(row.nodeId) ?? row, row.isPool ? null : findRawActorNode(row.id));
+        const cur = findAgentById(entry.token.nodeId) ?? entry.row;
+        crud.openRowMenu(btn, cur, cur.isPool ? null : findRawActorNode(cur.id));
       });
-      applyPoolDataset(b, row);
+      applyPoolDataset(b, init);
       b.setAttribute('aria-haspopup', 'menu');
       return b;
     };
 
-    // Desktop / foldable virtualized <imp-table> (WORKBENCH.md §5.6) with responsive zero-h-scroll sizing.
-    // Key by `nodeId` (`agent:<id>` vs `pool:<role>`) so a pool row never collides with a same-named actor.
-    const table = doc.createElement('imp-table') as ImpTable<ClassifiedAgent>;
-    table.className = 'swarm-agents-table';
-    table.rowKey = 'nodeId';
-    table.selection = 'single';
-    table.rowHeight = 44;
-
-    const buildColumns = (plan: AgentColumnPlan, cat: ModelCatalogSnapshot): ReadonlyArray<TableColumn<ClassifiedAgent>> => {
-      const defs: Record<AgentColumnId, Omit<TableColumn<ClassifiedAgent>, 'width' | 'minWidth'>> = {
-        agent: {
-          id: 'agent',
-          header: 'Agent',
-          pin: 'start',
-          sortable: true,
-          cell: (row) => buildAgentIdentityCell(doc, row, plan.showRoleInAgent, AVATAR_STATUS),
-        },
-        role: {
-          id: 'role',
-          header: 'Role',
-          sortable: true,
-          cell: (row) => {
-            if (!row.role) {
-              return Object.assign(doc.createElement('span'), { className: 'swarm-agent-missing', textContent: MISSING_VALUE });
-            }
-            const b = doc.createElement('imp-badge') as ImpBadge;
-            b.size = 'sm';
-            b.tone = 'neutral';
-            b.textContent = row.role;
-            if (row.isPool) b.title = `${row.role} (ephemeral)`;
-            return b;
-          },
-        },
-        state: {
-          id: 'state',
-          header: 'State',
-          sortable: true,
-          cell: (row) => makeStateCell(doc, row),
-        },
-        model: {
-          id: 'model',
-          header: 'Model',
-          sortable: true,
-          cell: (row) => {
-            const box = doc.createElement('div');
-            box.className = 'swarm-agent-cell swarm-agent-model';
-            box.appendChild(createInlineModelSelect(
-              doc, sig, row, cat, api,
-              () => (findAgentById(row.nodeId) ?? row).model,
-              (data) => applyUpsert(data, 'model'),
-              applyPoolUpdate,
-            ));
-            if (plan.showQuotaButton && row.model) {
-              const qBtn = mkIconBtn('open-model-quota', row.id, 'gauge', `View quota for ${row.model}`, () => openModelQuota(row.model));
-              qBtn.className = 'swarm-agent-model-link';
-              qBtn.dataset['model'] = row.model;
-              if (row.poolRisk) qBtn.tone = row.poolRisk;
-              box.appendChild(qBtn);
-            }
-            return box;
-          },
-        },
-        activity: {
-          id: 'activity',
-          header: 'Activity',
-          sortable: true,
-          cell: (row) => {
-            const summary = row.activeForm || row.workingOn || row.activitySummary;
-            const hasLink = Boolean(row.activeThreadId || row.activeMessageId);
-            if (!summary && !hasLink) {
-              return Object.assign(doc.createElement('span'), { className: 'swarm-agent-missing', textContent: MISSING_VALUE });
-            }
-            const cell = doc.createElement('div');
-            cell.className = 'swarm-agent-activity';
-            const fullTitle = (base: string): string => (
-              row.poolTraceId && !base.includes(row.poolTraceId)
-                ? `${base} (trace_id: ${row.poolTraceId})`
-                : base
-            );
-            if (hasLink) {
-              const link = doc.createElement('button');
-              link.type = 'button';
-              link.className = 'swarm-agent-link swarm-agent-activity-link';
-              link.dataset['action'] = 'jump-agent-chat';
-              link.dataset['agentId'] = row.id;
-              if (row.poolTraceId) link.dataset['traceId'] = row.poolTraceId;
-              const threadTag = row.activeThreadId ? `#${shortMessageId(row.activeThreadId)}` : '';
-              const text = summary && threadTag ? `${summary} · ${threadTag}` : (summary || threadTag);
-              link.textContent = text;
-              link.title = fullTitle(text);
-              link.addEventListener('click', (ev) => { ev.stopPropagation(); jumpToAgentChat(row); }, { signal: sig });
-              cell.appendChild(link);
-            } else {
-              const span = Object.assign(doc.createElement('span'), {
-                className: 'swarm-agent-activity-text',
-                textContent: summary,
-                title: fullTitle(summary),
-              });
-              if (row.poolTraceId) span.dataset['traceId'] = row.poolTraceId;
-              cell.appendChild(span);
-            }
-            return cell;
-          },
-        },
-        lastActive: {
-          id: 'lastActive',
-          header: 'Last active',
-          align: 'end',
-          sortable: true,
-          resizable: false,
-          cell: (row) => {
-            if (row.lastActiveMs === null) {
-              return Object.assign(doc.createElement('span'), { className: 'swarm-agent-missing', textContent: MISSING_VALUE });
-            }
-            return Object.assign(doc.createElement('span'), {
-              className: 'swarm-agent-num',
-              textContent: formatRelativeTime(row.lastActiveMs, { now: nowSig.peek(), style: 'short' }),
-              title: formatDate(row.lastActiveMs),
-            });
-          },
-        },
-        actions: {
-          id: 'actions',
-          header: '',
-          align: 'end',
-          resizable: false,
-          cell: (row) => {
-            const box = doc.createElement('div');
-            box.className = 'swarm-agent-row-actions';
-            if (plan.actionMode !== 'menu-only' && !row.isPool) {
-              box.appendChild(mkIconBtn('mention-agent', row.id, 'send', `Mention @${row.id}`, () => mentionAgent(row.id)));
-            }
-            if (plan.actionMode === 'full') {
-              const iBtn = mkIconBtn('inspect-agent', row.id, 'info', `Inspect @${row.id}`, () => openAgentDetail(row.nodeId));
-              applyPoolDataset(iBtn, row);
-              box.appendChild(iBtn);
-            }
-            box.appendChild(makeMenuBtn(row));
-            return box;
-          },
-        },
-      };
-      return plan.columns.map((c) => ({ ...defs[c.id], width: c.width, minWidth: c.minWidth }));
-    };
-
-    let lastColSig = '';
-    const measureTableWidth = (): number => {
-      const vp = table.querySelector<HTMLElement>('[data-part="viewport"]');
-      if (vp && vp.clientWidth > 0) return vp.clientWidth;
-      if (table.clientWidth > 0) return Math.max(0, table.clientWidth - 2);
-      if (wrap.clientWidth > 0) {
-        const cs = win?.getComputedStyle?.(wrap);
-        const px = (v: string | undefined): number => Number((v ?? '0').replace(/px$/, '')) || 0;
-        const pad = px(cs?.paddingLeft) + px(cs?.paddingRight);
-        return Math.max(0, wrap.clientWidth - pad - 2);
+    const buildModelControls = (row: ClassifiedAgent, cat: ModelCatalogSnapshot): readonly HTMLElement[] => {
+      const out: HTMLElement[] = [
+        createInlineModelSelect(
+          doc, sig, row, cat, api,
+          () => (findAgentById(row.nodeId) ?? row).model,
+          (data) => applyUpsert(data, 'model'),
+          applyPoolUpdate,
+        ),
+      ];
+      if (row.model) {
+        const qBtn = mkIconBtn('open-model-quota', row.id, 'gauge', `View quota for ${row.model}`, () => openModelQuota(row.model));
+        qBtn.className = 'swarm-agent-model-link';
+        qBtn.dataset['model'] = row.model;
+        if (row.poolRisk) qBtn.tone = row.poolRisk;
+        out.push(qBtn);
       }
-      return tableWidth.peek();
+      return out;
     };
-    const syncTableWidth = (): void => {
-      const next = Math.floor(measureTableWidth());
-      if (next > 0 && next !== tableWidth.peek()) tableWidth.value = next;
-    };
-    const applyColumns = (avail: number, coarse: boolean, cat: ModelCatalogSnapshot): void => {
-      const plan = computeAgentColumnPlan(avail, coarse);
-      const catKey = `${cat.loaded ? 1 : 0}:${cat.models.map((m) => `${m.id}\x01${m.label}\x01${m.source_plugin}`).join('\x02')}`;
-      const colSig = `${plan.key}|${catKey}`;
-      if (colSig === lastColSig) return;
-      lastColSig = colSig;
-      table.dataset['density'] = plan.compactDensity ? 'compact' : 'default';
-      table.rowHeight = plan.rowHeight;
-      table.columns = buildColumns(plan, cat);
-    };
-    applyColumns(tableWidth.peek(), isCoarse.peek(), catalogSig.peek());
 
-    // Mobile (< 768px) stacked <imp-list> of <imp-row> — 0px horizontal scroll down to 320px, >= 44px touch targets.
-    const mobileList = doc.createElement('imp-list') as ImpList<ClassifiedAgent>;
-    mobileList.className = 'swarm-agents-list';
-    mobileList.selection = 'single';
-    mobileList.setAttribute('aria-label', 'Agents');
-    mobileList.itemKey = (row) => row.nodeId;
-    mobileList.renderItem = (row) => buildAgentMobileRow(doc, row, nowSig.peek(), AVATAR_STATUS, STATE_TONE, makeMenuBtn(row));
+    // Unified virtualized <imp-list> of 3-column, 2-line <imp-row> entries across mobile & desktop.
+    // Key by `nodeId` (`agent:<id>` vs `pool:<role>`) with stable token identity so live SSE updates
+    // patch mounted rows in place without detaching focus, open menus, or open model selects.
+    const rowEntries = new Map<string, RosterEntry>();
+    let lastOrderSig = '';
+    const syncEntryRow = (entry: RosterEntry, interactive: boolean, cat: ModelCatalogSnapshot, catKey: string): void => {
+      if (!entry.handle) return;
+      patchAgentRow(entry.handle, entry.row, {
+        avatarStatus: AVATAR_STATUS,
+        interactive,
+        catalogKey: catKey,
+        taskWork: entry.taskWork,
+        signal: sig,
+        buildModelControls: (r) => buildModelControls(r, cat),
+        onDeferredModelSync: () => {
+          const curCat = catalogSig.peek();
+          syncEntryRow(entry, !isMobile.peek() && !isCoarse.peek(), curCat, catalogDigest(curCat));
+        },
+      });
+    };
+
+    const rosterList = doc.createElement('imp-list') as ImpList<RosterToken>;
+    rosterList.className = 'swarm-agents-list';
+    rosterList.selection = 'single';
+    rosterList.estimateSize = 56;
+    rosterList.setAttribute('aria-label', 'Agents');
+    rosterList.itemKey = (token) => token.nodeId;
+    rosterList.renderItem = (token) => {
+      const entry = rowEntries.get(token.nodeId);
+      if (!entry) return doc.createElement('imp-row');
+      if (!entry.handle) {
+        entry.handle = createAgentRow(doc, sig, makeMenuBtn(entry), () => {
+          jumpToAgentChat(findAgentById(entry.token.nodeId) ?? entry.row);
+        });
+      }
+      const cat = catalogSig.peek();
+      syncEntryRow(entry, !isMobile.peek() && !isCoarse.peek(), cat, catalogDigest(cat));
+      return entry.handle.el;
+    };
 
     // Deep-linkable full-page Agent Detail view (`/?view=agents&agent=<name>`).
     const detailView = createAgentDetailView(doc, sig, {
@@ -731,51 +557,33 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
       },
     });
 
-    wrap.append(bar, stateCard, table, mobileList, detailView.element, ...crud.elements);
+    wrap.append(bar, stateCard, rosterList, detailView.element, ...crud.elements);
     root.replaceChildren(wrap);
 
     const checkPaneVisibility = (): void => syncCtrl.checkPaneVisibility(root, wrap);
     const onResize = (): void => {
       isMobile.value = (win?.innerWidth || 1280) < 768;
       if (coarseMql) isCoarse.value = coarseMql.matches;
-      syncTableWidth();
       checkPaneVisibility();
     };
     win?.addEventListener('resize', onResize, { passive: true, signal: sig });
     doc.addEventListener('visibilitychange', checkPaneVisibility, { signal: sig });
     if (typeof ResizeObserver === 'function') {
       const ro = new ResizeObserver(() => {
-        if (sig.aborted) return;
-        syncTableWidth();
-        checkPaneVisibility();
+        if (!sig.aborted) checkPaneVisibility();
       });
       ro.observe(wrap);
-      ro.observe(table);
-      const vp = table.querySelector<HTMLElement>('[data-part="viewport"]');
-      if (vp) ro.observe(vp);
       sig.addEventListener('abort', () => ro.disconnect(), { once: true });
     }
-    syncTableWidth();
     checkPaneVisibility();
 
-    table.addEventListener('imp-sort', (e: Event) => {
-      sortKeys.value = (e as CustomEvent<TableSortDetail>).detail.sort;
-    }, { signal: sig });
-    table.addEventListener('imp-select', (e: Event) => {
-      const id = (e as CustomEvent<TableSelectDetail>).detail.keys[0];
-      if (id) openAgentDetail(id);
-    }, { signal: sig });
-    table.addEventListener('imp-action', (e: Event) => {
-      const d = (e as CustomEvent<TableActivateDetail>).detail;
-      if (d.id === 'activate' && d.itemKey) openAgentDetail(d.itemKey);
-    }, { signal: sig });
-    mobileList.addEventListener('imp-select', (e: Event) => {
-      const d = (e as CustomEvent<ListSelectDetail<ClassifiedAgent>>).detail;
+    rosterList.addEventListener('imp-select', (e: Event) => {
+      const d = (e as CustomEvent<ListSelectDetail<RosterToken>>).detail;
       const id = d.key ?? d.selectedKeys[0];
       if (id) openAgentDetail(id);
     }, { signal: sig });
-    mobileList.addEventListener('imp-activate', (e: Event) => {
-      const d = (e as CustomEvent<ListActivateDetail<ClassifiedAgent>>).detail;
+    rosterList.addEventListener('imp-activate', (e: Event) => {
+      const d = (e as CustomEvent<ListActivateDetail<RosterToken>>).detail;
       if (d.key) openAgentDetail(d.key);
     }, { signal: sig });
 
@@ -829,10 +637,8 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
       const status = parseStatusFilter(readRouteParam(params, route, 'status', 'all'));
       const q = readRouteParam(params, route, 'q', '');
       const matched = filterAgents(roster, status, q);
-      const activeSort = sortKeys.value;
-      const filtered = activeSort.length > 0
-        ? sortAgents(matched, activeSort)
-        : (poolRows.length > 0 ? [...matched].sort(compareRosterRows) : matched);
+      const filtered = poolRows.length > 0 ? [...matched].sort(compareRosterRows) : matched;
+      const taskIndex = indexAgentTasks(actorNodes, tq.items);
 
       const activeView = readRouteParam(params, route, 'view', 'agents');
       const detailRequested = (
@@ -876,7 +682,7 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
         });
       }
 
-      return { all, poolRows, actorNodes, mood, status, q, filtered, detail, completeness: aq.completeness, nowMs };
+      return { all, poolRows, actorNodes, mood, status, q, filtered, taskIndex, detail, completeness: aq.completeness, nowMs };
     });
 
     const drv = attachDrivable(wrap, {
@@ -932,7 +738,6 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
       const vm = viewModel.value;
       const mobile = isMobile.value;
       const coarse = isCoarse.value;
-      const availW = tableWidth.value;
       const cat = catalogSig.value;
       const syncPhase = ctx.state.sync?.value.phase ?? 'live';
       const offline = syncPhase === 'offline';
@@ -957,8 +762,7 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
         wrap.dataset['mode'] = 'detail';
         bar.hidden = true;
         stateCard.hidden = true;
-        table.hidden = true;
-        mobileList.hidden = true;
+        rosterList.hidden = true;
         detailView.element.hidden = false;
         detailView.update(vm.detail, vm.nowMs);
         emitDetailCrumb(vm.detail.id, vm.detail.key);
@@ -983,21 +787,23 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
       const filtered = vm.status !== 'all' || vm.q.trim().length > 0;
       const empty = !loading && !offlineEmpty && vm.filtered.length === 0;
 
+      const wasHidden = rosterList.hidden;
       stateCard.hidden = !offlineEmpty && !empty;
-      table.hidden = loading || offlineEmpty || empty || mobile;
-      mobileList.hidden = loading || offlineEmpty || empty || !mobile;
+      rosterList.hidden = loading || offlineEmpty || empty;
 
       if (offlineEmpty) {
-        table.rows = [];
-        mobileList.items = [];
+        rowEntries.clear();
+        lastOrderSig = '';
+        rosterList.items = [];
         stateCard.kind = 'offline';
         stateCard.icon = 'wifi-off';
         stateCard.setAttribute('title', 'Offline');
         stateCard.description = 'Live agent status resumes automatically when the connection returns.';
         clearBtn.hidden = true;
       } else if (empty) {
-        table.rows = [];
-        mobileList.items = [];
+        rowEntries.clear();
+        lastOrderSig = '';
+        rosterList.items = [];
         stateCard.kind = 'empty';
         stateCard.icon = 'bot';
         if (filtered) {
@@ -1010,15 +816,33 @@ export function createSwarmAgentsFactory(mountOpts: SwarmAgentsMountOptions = {}
           clearBtn.hidden = true;
         }
       } else if (!loading) {
-        if (mobile) {
-          mobileList.items = vm.filtered;
-          mobileList.selectedKeys = [];
-        } else {
-          const measured = Math.floor(measureTableWidth());
-          applyColumns(measured > 0 ? measured : availW, coarse, cat);
-          table.rows = vm.filtered;
-          table.selectedKeys = [];
+        const interactive = !mobile && !coarse;
+        const catKey = interactive ? catalogDigest(cat) : '';
+        const keep = new Set<string>();
+        const nextTokens: RosterToken[] = [];
+        for (const row of vm.filtered) {
+          keep.add(row.nodeId);
+          const taskWork = resolveAgentTaskWork(row, vm.taskIndex);
+          let entry = rowEntries.get(row.nodeId);
+          if (!entry) {
+            entry = { token: { nodeId: row.nodeId }, row, taskWork, handle: null };
+            rowEntries.set(row.nodeId, entry);
+          } else {
+            entry.row = row;
+            entry.taskWork = taskWork;
+            syncEntryRow(entry, interactive, cat, catKey);
+          }
+          nextTokens.push(entry.token);
         }
+        for (const key of rowEntries.keys()) {
+          if (!keep.has(key)) rowEntries.delete(key);
+        }
+        const orderSig = vm.filtered.map((r) => r.nodeId).join('\0');
+        if (orderSig !== lastOrderSig || wasHidden) {
+          lastOrderSig = orderSig;
+          rosterList.items = nextTokens;
+        }
+        if (rosterList.selectedKeys.length > 0) rosterList.selectedKeys = [];
       }
 
       if (pendingRosterFocus) {

@@ -86,17 +86,8 @@
       pointer-events: none;
     }
 
-    .swarm-agents-pet-badge {
-      position: absolute;
-      inset-block-end: -0.25rem;
-      inset-inline-end: -0.5rem;
-      min-inline-size: 0.95rem;
-      block-size: 0.95rem;
-      padding-inline: var(--imp-space-0h);
-      justify-content: center;
-      border-color: var(--imp-surface-1);
-      line-height: 1;
-      box-sizing: border-box;
+    :scope:dir(rtl) .swarm-cat-cue-layer {
+      transform: scaleX(-1);
     }
 
     .swarm-cat-stage {

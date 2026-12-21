@@ -587,6 +587,13 @@ export function mountWorkbenchTopbar(root, opts) {
         notifyRootTrigger(undefined, null);
     };
     let mountedActions = [];
+    let currentHasUpdate = false;
+    const syncReloadVisibility = () => {
+        const hasViewRefresh = mountedActions.some((entry) => entry.spec.icon === 'refresh-cw' || entry.spec.id === 'refresh');
+        // Avoid rendering two adjacent `refresh-cw` icons (view-local refresh + shell reload-ui)
+        // when the active view owns its refresh action and no UI update is waiting to reload.
+        reloadBtn.hidden = hasViewRefresh && !currentHasUpdate;
+    };
     const syncActionsRoving = attachBarRoving(actionsEl, () => mountedActions.map((m) => m.btn), opts.signal);
     const notifyActionTrigger = (entry, cb, el) => {
         const prevCb = entry.lastCb;
@@ -610,6 +617,7 @@ export function mountWorkbenchTopbar(root, opts) {
         mountedActions = [];
         if (actionsEl.parentNode === rightEl)
             actionsEl.remove();
+        syncReloadVisibility();
     };
     const renderViewActions = (viewId, list) => {
         if (list.length === 0) {
@@ -700,6 +708,7 @@ export function mountWorkbenchTopbar(root, opts) {
         const orderChanged = nextEntries.length !== mountedActions.length
             || nextEntries.some((e, i) => mountedActions[i] !== e);
         mountedActions = nextEntries;
+        syncReloadVisibility();
         if (orderChanged) {
             actionsEl.replaceChildren(...nextEntries.map((e) => e.btn));
         }
@@ -907,6 +916,7 @@ export function mountWorkbenchTopbar(root, opts) {
     // Isolated from stopTitle so reactive update-ready state changes never rebuild breadcrumbs or disturb focus.
     const stopUpdate = effect(() => {
         const hasUpdate = Boolean(opts.updateAvailable?.value?.trim());
+        currentHasUpdate = hasUpdate;
         const label = hasUpdate ? 'Reload to update' : 'Refresh';
         syncAttr(reloadBtn, 'aria-label', label);
         if (reloadBtn.title !== label)
@@ -918,6 +928,7 @@ export function mountWorkbenchTopbar(root, opts) {
         else {
             delete reloadBtn.dataset['updateReady'];
         }
+        syncReloadVisibility();
     });
     // Fixed trailing feedback trigger: stays anchored rightmost immediately after reloadBtn,
     // and detaches cleanly when feedback is disabled or unconfigured.

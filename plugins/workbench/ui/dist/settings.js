@@ -559,6 +559,24 @@ const GROUP_KIND_LABELS = Object.freeze({
     adapter: 'Adapter',
     observer: 'Observer',
 });
+const THEME_OPTION_LABELS = Object.freeze({
+    'terminal-one-dark': 'Terminal One Dark (Atom)',
+    terminal: 'Terminal (Phosphor)',
+    default: 'Default (Editorial)',
+    'warm-paper': 'Warm Paper',
+});
+const THEME_PALETTE_SWATCHES = Object.freeze([
+    { hue: 'accent', oneDarkHue: 'Blue', role: 'navigation, focus & links' },
+    { hue: 'info', oneDarkHue: 'Cyan', role: 'keys, review & metadata' },
+    { hue: 'ok', oneDarkHue: 'Green', role: 'active, healthy & live' },
+    { hue: 'warn', oneDarkHue: 'Yellow', role: 'caution & pending' },
+    { hue: 'literal', oneDarkHue: 'Orange', role: 'inline code & values' },
+    { hue: 'syntax', oneDarkHue: 'Purple', role: 'syntax, kbd & roles' },
+    { hue: 'danger', oneDarkHue: 'Red', role: 'errors, blocks & 429s' },
+]);
+export function formatThemeOptionLabel(themeId) {
+    return THEME_OPTION_LABELS[themeId] ?? themeId;
+}
 export function mountWorkbenchSettings(root, opts) {
     defineInput();
     defineButton();
@@ -612,7 +630,11 @@ export function mountWorkbenchSettings(root, opts) {
     const filePathEl = doc.createElement('span');
     filePathEl.className = 'imp-wb-settings-path';
     filePathEl.dataset['part'] = 'file-caption';
-    fileRow.append(filePathEl);
+    const fileOverridesEl = doc.createElement('span');
+    fileOverridesEl.className = 'imp-wb-settings-overrides';
+    fileOverridesEl.dataset['part'] = 'override-caption';
+    fileOverridesEl.hidden = true;
+    fileRow.append(filePathEl, fileOverridesEl);
     headInner.append(bar, fileRow);
     head.append(headInner);
     const body = doc.createElement('div');
@@ -960,9 +982,10 @@ export function mountWorkbenchSettings(root, opts) {
             const sel = doc.createElement('imp-select');
             const enumVals = extractEnumOptions(field.schema);
             const nullable = isSchemaNullable(field.schema);
+            const isThemeField = field.path === 'ui.theme';
             sel.options = [
                 ...(nullable ? [{ value: '', label: 'None' }] : []),
-                ...enumVals.map((v) => ({ value: v, label: v })),
+                ...enumVals.map((v) => ({ value: v, label: isThemeField ? formatThemeOptionLabel(v) : v })),
             ];
             const optimisticVal = isAppearanceSettingPath(field.path) && pendingAppearanceValues.has(field.path)
                 ? pendingAppearanceValues.get(field.path)
@@ -1298,6 +1321,27 @@ export function mountWorkbenchSettings(root, opts) {
         }
         if (line.childNodes.length > 0)
             wrap.append(line);
+        if (field.path === 'ui.theme') {
+            const strip = doc.createElement('div');
+            strip.className = 'imp-wb-theme-palette';
+            strip.dataset['part'] = 'theme-palette';
+            strip.setAttribute('role', 'img');
+            const curTheme = typeof field.effectiveValue === 'string' ? field.effectiveValue : '';
+            strip.setAttribute('aria-label', `Active semantic palette swatches for ${formatThemeOptionLabel(curTheme)}`);
+            const isOneDark = curTheme === 'terminal-one-dark';
+            for (const sw of THEME_PALETTE_SWATCHES) {
+                const dot = doc.createElement('span');
+                dot.className = 'imp-wb-theme-swatch';
+                dot.dataset['hue'] = sw.hue;
+                dot.title = isOneDark ? `${sw.oneDarkHue} — ${sw.role}` : `${sw.hue} — ${sw.role}`;
+                strip.append(dot);
+            }
+            const tag = doc.createElement('span');
+            tag.className = 'imp-wb-theme-palette-label';
+            tag.textContent = isOneDark ? '6-hue One Dark' : 'semantic';
+            strip.append(tag);
+            wrap.append(strip);
+        }
         return wrap;
     };
     const buildLogoRow = (fgField, bgField, snap) => {
@@ -1560,6 +1604,8 @@ export function mountWorkbenchSettings(root, opts) {
             const b = doc.createElement('imp-badge');
             b.size = 'sm';
             b.tone = prov.tone;
+            if (field.source === 'role' && !field.locked)
+                b.classList.add('imp-wb-setting-badge-syntax');
             b.dataset['part'] = 'provenance';
             b.textContent = prov.label;
             titleLine.append(b);
@@ -1576,6 +1622,7 @@ export function mountWorkbenchSettings(root, opts) {
             const rb = doc.createElement('imp-badge');
             rb.size = 'sm';
             rb.tone = 'neutral';
+            rb.classList.add('imp-wb-setting-badge-literal');
             rb.dataset['part'] = 'reload-mode';
             rb.textContent = 'On restart';
             titleLine.append(rb);
@@ -1583,8 +1630,11 @@ export function mountWorkbenchSettings(root, opts) {
         if (field.owner.groupKind) {
             const gb = doc.createElement('imp-badge');
             gb.size = 'sm';
-            gb.tone = field.owner.groupKind === 'policy' ? 'warn' : 'neutral';
-            gb.textContent = GROUP_KIND_LABELS[field.owner.groupKind] ?? field.owner.groupKind;
+            const gk = field.owner.groupKind;
+            gb.tone = gk === 'policy' ? 'warn' : (gk === 'adapter' ? 'info' : (gk === 'capability' ? 'ok' : 'neutral'));
+            if (gk === 'observer')
+                gb.classList.add('imp-wb-setting-badge-syntax');
+            gb.textContent = GROUP_KIND_LABELS[gk] ?? gk;
             titleLine.append(gb);
         }
         if (field.owner.pinned) {
@@ -1641,6 +1691,7 @@ export function mountWorkbenchSettings(root, opts) {
         modBtn.setAttribute('aria-pressed', modOnly ? 'true' : 'false');
         if (!snap) {
             filePathEl.textContent = loadError ? 'Unable to load settings' : 'Loading settings\u2026';
+            fileOverridesEl.hidden = true;
             conflictBanner.hidden = true;
             restartBanner.hidden = true;
             content.replaceChildren();
@@ -1662,7 +1713,9 @@ export function mountWorkbenchSettings(root, opts) {
         const overrides = snap.file.overrideCount;
         const modCount = countModifiedFields(snap);
         modBtnLabel.data = `Modified (${modCount})`;
-        filePathEl.textContent = `${snap.file.path || 'config.toml'} \u00b7 ${overrides} ${overrides === 1 ? 'override' : 'overrides'}`;
+        filePathEl.textContent = snap.file.path || 'config.toml';
+        fileOverridesEl.textContent = `${overrides} ${overrides === 1 ? 'override' : 'overrides'}`;
+        fileOverridesEl.hidden = false;
         if (conflictState) {
             const cs = conflictState;
             conflictBanner.hidden = false;

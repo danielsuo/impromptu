@@ -4530,6 +4530,10 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       { width: 1440, height: 900, mobile: false, path: '/?thread=msg-42' },
     ];
     for (const vp of viewports) {
+      await cdp.send('Emulation.setTouchEmulationEnabled', {
+        enabled: vp.mobile,
+        ...(vp.mobile ? { maxTouchPoints: 5 } : {}),
+      });
       await setViewport(cdp, vp.width, vp.height, vp.mobile);
       await navigateMvp(cdp, `${srv.baseUrl}${vp.path}`);
       const m = await evalJs<{
@@ -4542,6 +4546,8 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         sendRect: { x: number; y: number; w: number; h: number };
         activeAfterClickSend: string;
         activeAfterEnterSend: string;
+        valueAfterEnter: string;
+        enterKeyHint: string;
         micShiftPx: number;
         sendShiftPx: number;
         activeAfterEmptySend: string;
@@ -4597,13 +4603,19 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           const r1m = mic ? mic.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
           const r1s = send.getBoundingClientRect();
 
-          // Pressing Enter with text must also blur input (dismiss keyboard).
+          // Bare Enter sends & blurs on desktop; on mobile it inserts a newline and keeps focus.
           inp.focus();
           inp.value = 'hello enter send';
           inp.dispatchEvent(new Event('input', { bubbles: true }));
+          const enterKeyHint = inp.getAttribute('enterkeyhint') ?? '';
           inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
           await raf2();
           const activeAfterEnterSend = document.activeElement === inp ? 'input' : (document.activeElement?.tagName ?? 'none');
+          const valueAfterEnter = inp.value;
+          if (inp.value) {
+            inp.value = '';
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+          }
 
           return {
             placeholder: inp.placeholder,
@@ -4615,6 +4627,8 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
             sendRect: { x: r0s.x, y: r0s.y, w: r0s.width, h: r0s.height },
             activeAfterClickSend,
             activeAfterEnterSend,
+            valueAfterEnter,
+            enterKeyHint,
             micShiftPx: Math.max(Math.abs(r1m.x - r0m.x), Math.abs(r1m.y - r0m.y)),
             sendShiftPx: Math.max(Math.abs(r1s.x - r0s.x), Math.abs(r1s.y - r0s.y)),
             activeAfterEmptySend,
@@ -4629,7 +4643,14 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       assert.ok(m.barH <= 52, `${vp.width}x${vp.height} ${vp.path}: omnibox must stay 1-row <=52px (got ${m.barH}px)`);
       assert.equal(m.chipCount, 0, `${vp.width}x${vp.height} ${vp.path}: 0 thread chips allowed in omnibox`);
       assert.notEqual(m.activeAfterClickSend, 'input', `${vp.width}x${vp.height} ${vp.path}: clicking Send must blur input`);
-      assert.notEqual(m.activeAfterEnterSend, 'input', `${vp.width}x${vp.height} ${vp.path}: pressing Enter must blur input`);
+      if (vp.mobile) {
+        assert.equal(m.enterKeyHint, 'enter', `${vp.width}x${vp.height} ${vp.path}: mobile enterkeyhint must be enter`);
+        assert.equal(m.activeAfterEnterSend, 'input', `${vp.width}x${vp.height} ${vp.path}: mobile bare Enter must keep focus`);
+        assert.equal(m.valueAfterEnter, 'hello enter send\n', `${vp.width}x${vp.height} ${vp.path}: mobile bare Enter must insert newline`);
+      } else {
+        assert.equal(m.enterKeyHint, 'send', `${vp.width}x${vp.height} ${vp.path}: desktop enterkeyhint must be send`);
+        assert.notEqual(m.activeAfterEnterSend, 'input', `${vp.width}x${vp.height} ${vp.path}: pressing Enter must blur input`);
+      }
       assert.ok(m.micShiftPx <= 0.5 && m.sendShiftPx <= 0.5, `${vp.width}x${vp.height} ${vp.path}: [Mic]/[Send] shifted on send`);
       assert.equal(m.activeAfterEmptySend, 'input', `${vp.width}x${vp.height} ${vp.path}: empty send must keep focus`);
       assert.equal(m.activeAfterCompletion, 'input', `${vp.width}x${vp.height} ${vp.path}: picking completion must NOT dismiss keyboard`);
@@ -4641,6 +4662,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         writeFileSync(process.env['IMP_SCREENSHOT_OUT'], Buffer.from(shot.data, 'base64'));
       }
     }
+    await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
     await setViewport(cdp, 1440, 900, false);
     assert.deepEqual(chrome.pageErrors, [], `Oracle #10 pageErrors: ${chrome.pageErrors.join(' | ')}`);
     assert.deepEqual(chrome.consoleErrors, [], `Oracle #10 consoleErrors: ${chrome.consoleErrors.join(' | ')}`);

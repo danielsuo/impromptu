@@ -2,7 +2,7 @@
 // @generated
 // Pure Store graph projection, single Omni-Chat / Thread row builder & idempotent send ops (WORKBENCH.md §§2.3, 5.2, 5.4).
 // Zero channels in MVP, zero DOM dependencies, zero I/O, zero cross-plugin imports.
-import { extractAuxRefs, extractMentions, formatHumanPrincipal, humanizeAuxFallback, isGenericHumanHandle, normalizePrincipal, normalizeUserHandle, resolveViewerHandle, shortMessageId, } from './tokens.js';
+import { RAW_INTERNAL_ID_RE, extractAuxRefs, extractMentions, formatHumanPrincipal, humanizeAuxFallback, isGenericHumanHandle, normalizePrincipal, normalizeUserHandle, resolveViewerHandle, shortMessageId, } from './tokens.js';
 export * from './tokens.js';
 export * from './mood.js';
 export const EDGE_REPLY_TO = 'reply_to';
@@ -311,6 +311,8 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
         }
         for (const r of extractAuxRefs(rawBody))
             addUniq(cites, r.id);
+        const parentRef = asStr(b['parent_id'] ?? b['parentId']).replace(/^node:/, '');
+        const threadRef = asStr(b['thread_id'] ?? b['threadId']).replace(/^node:/, '');
         const explicitReply = asStr(b['reply_to'] ?? b['replyTo'] ?? b['parent_id'] ?? b['parentId'] ?? b['thread_id'] ?? b['threadId']).replace(/^node:/, '');
         const streaming = asBool(b['streaming']);
         const edited = asBool(b['edited']) || asNum(b['edited_at']) !== null;
@@ -351,6 +353,8 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
             tags: mergedTags,
             channel: asStr(b['channel']),
             replyTo: explicitReply && explicitReply !== node.id ? explicitReply : null,
+            threadRef,
+            parentRef,
             mentions,
             about,
             cites,
@@ -391,6 +395,8 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
                 continue;
             const norm = normalizePrincipal(asStr(pn.body['author']) || selfId, selfId);
             const createdAt = asNum(pn.body['created_at'] ?? pn.body['createdAt']) ?? entry.createdAt;
+            const parentRef = asStr(pn.body['parent_id'] ?? pn.body['parentId']).replace(/^node:/, '');
+            const threadRef = asStr(pn.body['thread_id'] ?? pn.body['threadId']).replace(/^node:/, '');
             const replyRef = asStr(pn.body['reply_to'] ?? pn.body['replyTo'] ?? pn.body['thread_id'] ?? pn.body['threadId']).replace(/^node:/, '');
             const isFailed = entry.status === 'failed' || entry.status === 'conflict';
             const mentions = [];
@@ -434,6 +440,8 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
                 tags: pendingTags,
                 channel: asStr(pn.body['channel']),
                 replyTo: replyRef && replyRef !== id ? replyRef : null,
+                threadRef,
+                parentRef,
                 mentions,
                 about,
                 cites,
@@ -566,7 +574,14 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
             replyTo: d.replyTo,
             rootId,
             mentions: d.mentions,
-            about: d.about,
+            about: d.about.length === 0
+                ? d.about
+                : d.about.filter((aid) => (aid !== d.id
+                    && aid !== d.replyTo
+                    && aid !== rootId
+                    && aid !== d.threadRef
+                    && aid !== d.parentRef
+                    && !drafts.has(aid))),
             cites: d.cites,
             attachments: d.attachments,
             replyCount,
@@ -646,6 +661,23 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
         });
     }
     return { messagesById, omniMessages, repliesByRoot, knowledgeById, agentActivityById, headSeq };
+}
+/** Returns `msg.about` refs eligible for trailing entity chips, hiding self, parent/thread, raw message/node IDs, and inline `about:` duplicates. */
+export function visibleAboutRefs(msg, knowledge) {
+    if (msg.about.length === 0)
+        return [];
+    const out = [];
+    for (const raw of msg.about) {
+        const aid = raw.trim().replace(/^node:/i, '');
+        if (!aid || aid === msg.id || aid === msg.replyTo || aid === msg.rootId)
+            continue;
+        if (RAW_INTERNAL_ID_RE.test(aid) && !knowledge?.has(aid))
+            continue;
+        if (msg.body.includes(`about:${aid}`) || out.includes(aid))
+            continue;
+        out.push(aid);
+    }
+    return out;
 }
 function messageMatchesToken(msg, tok) {
     if (tok.startsWith('@')) {

@@ -22,8 +22,9 @@ if (typeof globalThis.HTMLElement === 'undefined') {
   (globalThis as Record<string, unknown>)['HTMLElement'] = class HTMLElement {};
 }
 const {
-  clearOmniboxPersistence, getOmniboxFrecency, isImeComposing, isOmniboxFocusStroke, loadTargetDraft,
-  matchTrigger, recordOmniboxFrecency, saveTargetDraft, scoreFuzzyQuery,
+  ENTER_NEWLINE_MEDIA, clearOmniboxPersistence, getOmniboxFrecency, isImeComposing, isOmniboxFocusStroke,
+  loadTargetDraft, matchTrigger, prefersEnterNewline, recordOmniboxFrecency, resolveEnterKeyAction,
+  resolveEnterKeyHint, saveTargetDraft, scoreFuzzyQuery, watchEnterNewline,
 } = await import('../components/omnibox.ts');
 const {
   OMNIBOX_FILTER_PILLS, createOmniboxVersionedCache,
@@ -370,5 +371,92 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     assert.equal(/imp-feed-clip|imp-feed-bounce|overscrollClip|overscrollTarget|cancelOverscroll/.test(feedTs), false);
     assert.equal(/imp-feed-clip|imp-feed-bounce/.test(feedCss), false);
     assert.equal(/passive\s*:\s*false/.test(feedTs), false);
+  });
+
+  it('task-31: resolves mobile/coarse-pointer Enter to newline + enterkeyhint="enter", preserves desktop/Mod+Enter/IME & dynamic media changes', () => {
+    const base = {
+      key: 'Enter', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false, isComposing: false, keyCode: 13,
+    };
+    // Desktop fine-pointer: bare Enter submits, Shift+Enter inserts newline, Cmd/Ctrl+Enter submits.
+    assert.equal(resolveEnterKeyAction(base, { enterNewline: false }), 'submit');
+    assert.equal(resolveEnterKeyAction({ ...base, shiftKey: true }, { enterNewline: false }), 'newline');
+    assert.equal(resolveEnterKeyAction({ ...base, metaKey: true }, { enterNewline: false }), 'submit');
+    assert.equal(resolveEnterKeyAction({ ...base, ctrlKey: true }, { enterNewline: false }), 'submit');
+    assert.equal(resolveEnterKeyAction({ ...base, metaKey: true, ctrlKey: true }, { enterNewline: false }), 'none');
+    assert.equal(resolveEnterKeyAction({ ...base, metaKey: true, shiftKey: true }, { enterNewline: false }), 'none');
+    assert.equal(resolveEnterKeyAction({ ...base, altKey: true }, { enterNewline: false }), 'none');
+    assert.equal(resolveEnterKeyAction({ ...base, key: 'a' }, { enterNewline: false }), 'none');
+
+    // Mobile / coarse-pointer (or submit-key="mod-enter"): bare Enter & Shift+Enter insert newline; Cmd/Ctrl+Enter submits.
+    assert.equal(resolveEnterKeyAction(base, { enterNewline: true }), 'newline');
+    assert.equal(resolveEnterKeyAction({ ...base, shiftKey: true }, { enterNewline: true }), 'newline');
+    assert.equal(resolveEnterKeyAction({ ...base, metaKey: true }, { enterNewline: true }), 'submit');
+    assert.equal(resolveEnterKeyAction({ ...base, ctrlKey: true }, { enterNewline: true }), 'submit');
+    assert.equal(resolveEnterKeyAction({ ...base, metaKey: true, ctrlKey: true }, { enterNewline: true }), 'none');
+    assert.equal(resolveEnterKeyAction({ ...base, ctrlKey: true, shiftKey: true }, { enterNewline: true }), 'none');
+    assert.equal(resolveEnterKeyAction({ ...base, altKey: true }, { enterNewline: true }), 'none');
+
+    // IME composition (isComposing, keyCode 229, Process, active session) never submits or inserts synthetic newline on any device.
+    for (const enterNewline of [false, true]) {
+      for (const mods of [{}, { ctrlKey: true }, { metaKey: true }]) {
+        assert.equal(resolveEnterKeyAction({ ...base, ...mods, isComposing: true }, { enterNewline }), 'none');
+        assert.equal(resolveEnterKeyAction({ ...base, ...mods, keyCode: 229 }, { enterNewline }), 'none');
+        assert.equal(resolveEnterKeyAction({ ...base, ...mods, key: 'Process' }, { enterNewline }), 'none');
+        assert.equal(resolveEnterKeyAction({ ...base, ...mods }, { enterNewline, composing: true }), 'none');
+      }
+    }
+
+    // enterkeyhint mapping: never 'send' when bare Enter inserts newline.
+    assert.equal(resolveEnterKeyHint({ enterNewline: false }), 'send');
+    assert.equal(resolveEnterKeyHint({ enterNewline: true }), 'enter');
+    assert.equal(resolveEnterKeyHint({ enterNewline: false, popupAction: true }), 'go');
+    assert.equal(resolveEnterKeyHint({ enterNewline: true, popupAction: true }), 'go');
+    assert.equal(resolveEnterKeyHint({ enterNewline: true, popupAction: false }), 'enter');
+
+    // Media query contract covers coarse primary pointer, no-hover touch, and compact (<768px) touch without matching desktop touch laptops.
+    assert.ok(ENTER_NEWLINE_MEDIA.includes('(pointer: coarse)'));
+    assert.ok(ENTER_NEWLINE_MEDIA.includes('(hover: none) and (any-pointer: coarse)'));
+    assert.ok(ENTER_NEWLINE_MEDIA.includes('(max-width: 767.98px) and (any-pointer: coarse)'));
+    assert.equal(ENTER_NEWLINE_MEDIA.split(',').map((s) => s.trim()).includes('(any-pointer: coarse)'), false);
+
+    // prefersEnterNewline & watchEnterNewline handle missing matchMedia, live flips, and AbortSignal teardown.
+    assert.equal(prefersEnterNewline(null), false);
+    assert.equal(prefersEnterNewline({}), false);
+    let matches = false;
+    const seenQueries: string[] = [];
+    const listeners = new Set<() => void>();
+    const fakeView = {
+      matchMedia: (q: string) => {
+        seenQueries.push(q);
+        return {
+          matches,
+          addEventListener: (_type: 'change', fn: () => void, opts?: AddEventListenerOptions) => {
+            listeners.add(fn);
+            opts?.signal?.addEventListener('abort', () => listeners.delete(fn), { once: true });
+          },
+        };
+      },
+    };
+    const ac = new AbortController();
+    let flips = 0;
+    watchEnterNewline(fakeView, () => { flips++; }, ac.signal);
+    assert.equal(prefersEnterNewline(fakeView), false);
+    matches = true;
+    for (const fn of listeners) fn();
+    assert.equal(prefersEnterNewline(fakeView), true);
+    assert.equal(flips, 1);
+    ac.abort();
+    assert.equal(listeners.size, 0);
+    assert.ok(seenQueries.every((q) => q === ENTER_NEWLINE_MEDIA));
+
+    // All message composer surfaces share the helper (no hardcoded enterkeyhint="send" or unguarded bare-Enter submit).
+    for (const rel of ['components/omnibox.ts', 'components/composer.ts']) {
+      const src = readFileSync(join(UI_DIR, rel), 'utf8');
+      assert.equal(/setAttribute\(\s*['"]enterkeyhint['"]\s*,\s*['"]send['"]/.test(src), false, `${rel} hardcodes enterkeyhint="send"`);
+      assert.ok(src.includes('resolveEnterKeyAction('), `${rel} must use resolveEnterKeyAction`);
+      assert.ok(src.includes('watchEnterNewline('), `${rel} must watch dynamic media changes`);
+    }
+    const wbOmni = readFileSync(join(ROOT_DIR, 'plugins/workbench/ui/omnibox.ts'), 'utf8');
+    assert.ok(wbOmni.includes('resolveEnterKeyAction('), 'workbench/ui/omnibox.ts must gate attachment/slash Enter via resolveEnterKeyAction');
   });
 });

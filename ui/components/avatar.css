@@ -43,29 +43,40 @@
     }
 
     /* Six perceptually balanced OKLCH semantic tonal slots (AA across all themes, AAA in data-contrast='more'). */
+    :scope[data-palette='0'] {
+      --_bg: var(--imp-syntax-soft);
+      --_fg: var(--imp-on-syntax-soft);
+      border-color: color-mix(in oklab, var(--imp-syntax) 28%, var(--imp-border-subtle));
+    }
+
     :scope[data-palette='1'] {
       --_bg: var(--imp-accent-soft);
       --_fg: var(--imp-on-accent-soft);
+      border-color: color-mix(in oklab, var(--imp-accent) 28%, var(--imp-border-subtle));
     }
 
     :scope[data-palette='2'] {
       --_bg: var(--imp-info-soft);
       --_fg: var(--imp-on-info-soft);
+      border-color: color-mix(in oklab, var(--imp-info) 28%, var(--imp-border-subtle));
     }
 
     :scope[data-palette='3'] {
       --_bg: var(--imp-ok-soft);
       --_fg: var(--imp-on-ok-soft);
+      border-color: color-mix(in oklab, var(--imp-ok) 28%, var(--imp-border-subtle));
     }
 
     :scope[data-palette='4'] {
       --_bg: var(--imp-warn-soft);
       --_fg: var(--imp-on-warn-soft);
+      border-color: color-mix(in oklab, var(--imp-warn) 28%, var(--imp-border-subtle));
     }
 
     :scope[data-palette='5'] {
       --_bg: var(--imp-danger-soft);
       --_fg: var(--imp-on-danger-soft);
+      border-color: color-mix(in oklab, var(--imp-danger) 28%, var(--imp-border-subtle));
     }
 
     .imp-avatar-initials {

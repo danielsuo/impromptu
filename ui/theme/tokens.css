@@ -164,6 +164,24 @@
       color-mix(in oklab, var(--imp-fg) var(--_scale-on-soft-dark), var(--imp-info))
     );
     --imp-info-fg: var(--_scale-status-fg);
+    --imp-syntax: color-mix(in oklab, var(--imp-chart-4) 58%, var(--imp-chart-6));
+    --imp-syntax-soft: light-dark(
+      color-mix(in oklab, var(--imp-syntax) var(--_scale-soft-light), var(--imp-surface-2)),
+      color-mix(in oklab, var(--imp-syntax) var(--_scale-soft-dark), var(--imp-surface-2))
+    );
+    --imp-on-syntax-soft: light-dark(
+      color-mix(in oklab, var(--imp-fg) var(--_scale-on-soft-light), var(--imp-syntax)),
+      color-mix(in oklab, var(--imp-fg) var(--_scale-on-soft-dark), var(--imp-syntax))
+    );
+    --imp-literal: var(--imp-chart-div-pos);
+    --imp-literal-soft: light-dark(
+      color-mix(in oklab, var(--imp-literal) var(--_scale-soft-light), var(--imp-surface-2)),
+      color-mix(in oklab, var(--imp-literal) var(--_scale-soft-dark), var(--imp-surface-2))
+    );
+    --imp-on-literal-soft: light-dark(
+      color-mix(in oklab, var(--imp-fg) var(--_scale-on-soft-light), var(--imp-literal)),
+      color-mix(in oklab, var(--imp-fg) var(--_scale-on-soft-dark), var(--imp-literal))
+    );
 
     /* Chart neutral midpoint, quiet gridlines, selection, and threshold breach fills */
     --imp-chart-div-zero: light-dark(

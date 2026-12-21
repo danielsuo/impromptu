@@ -30,9 +30,11 @@ use impromptu_swarm::{
     ChildSpec, DispatchLedger, GateError, PoolBinding, PoolScope, PoolSpawnRequest,
     PromotionReceipt, RemoteHandle, RemoteTransport, RoleLifecycle, RolePoolConfig,
     RolePoolConfigError, RoleSlotState, RunOutcome, Spawn, SpawnConfig, SpawnWorkspace, Swarm,
-    TaskDispatchConfig, TaskDispatchRecord, TaskDispatcher, WorkspaceMode, EDGE_APPROVES,
+    TaskDispatchConfig, TaskDispatchRecord, TaskDispatcher, WorkspaceMode,
+    DEFAULT_MAX_ORPHAN_REVIEW_REWAKES, DEFAULT_ORPHAN_REVIEW_GRACE_MS, EDGE_APPROVES,
     EDGE_REQUESTS_CHANGES, EDGE_REVIEW_BY, EVENT_ROLE_COMPLETED, EVENT_ROLE_ESCALATED,
-    STATE_TASK_DISPATCH_PAUSE, TAG_OFFLINE, TAG_RETIRED,
+    STATE_TASK_DISPATCH_PAUSE, STATE_TASK_DISPATCH_STATE, TAG_CIRCUIT_OPEN, TAG_OFFLINE,
+    TAG_RETIRED,
 };
 use impromptu_workspace::{Workspace, WorkspaceConfig};
 use serde_json::{json, Value};
@@ -2655,5 +2657,689 @@ model = "r-m"
 
     fs::remove_file(&hold_old).unwrap();
     wait_until_stopped(&spawn, "worker-old").await;
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn post_rebase_in_review_reentry_rewakes_non_retired_approved_seat_and_retracts_stale_approval()
+{
+    let root = TempDir::new().unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let cfg_path = root.path().join("swarm.toml");
+    // Use a custom pool name (`critic`) to verify zero hardcoded `reviewer` special-casing.
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+max_consecutive_failures = 3
+canary_retry_backoff_ms = 60000
+submit_cmd = ["/bin/sh", "-c", "echo '3-way merge conflict in markdown.css' >&2; exit 1"]
+
+[swarm.pools.critic]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 4
+model = "critic-m"
+"#,
+    )
+    .unwrap();
+    let store = open_store_with_swarm(Some(&cfg_path));
+    let (spawn, _bridge, _ctx) =
+        build_proc_supervisor(store.clone(), &root, fake_imp, Some(cfg_path.clone()), false);
+    let cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    // 1. Exact R1-approve -> submit-conflict -> in_progress (before reviewer exit reconciled) ->
+    //    actor node deleted -> R2 in_review race.
+    let hold = log_dir.join("hold-critic-t23");
+    fs::write(&hold, "1").unwrap();
+    put_task(&store, "t23", "in_review", 1, &["ui"], json!({ "pending_cl": "1001" }));
+    let s1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s1.role_dispatched.len(), 1, "s1={s1:?}");
+    assert_eq!(s1.role_dispatched[0].principal, "critic-t23");
+
+    task_review(
+        &store,
+        &Caller::new("critic-t23"),
+        TaskReviewReq {
+            task_id: "t23".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("R1 LGTM".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(task_status(&store, "t23"), "approved");
+
+    // While `critic-t23` is still running, submit fails and reverts `t23` to `in_progress`.
+    let s_sub = dispatcher.run_once().await.unwrap();
+    assert_eq!(s_sub.failed, vec!["t23"], "s_sub={s_sub:?}");
+    assert_eq!(task_status(&store, "t23"), "in_progress");
+    assert!(
+        store
+            .edge_list_kind(Some("agent:critic-t23"), Some("node:t23"), Some(EDGE_APPROVES))
+            .unwrap()
+            .is_empty(),
+        "submit failure reverting approved -> in_progress must retract stale pool approves edge"
+    );
+
+    // Reviewer exits after `t23` is already `in_progress` (non-terminal -> `retired == false`).
+    fs::remove_file(&hold).unwrap();
+    wait_until_stopped(&spawn, "critic-t23").await;
+    let s_exit = dispatcher.run_once().await.unwrap();
+    assert!(s_exit.role_dispatched.is_empty(), "s_exit={s_exit:?}");
+    assert!(s_exit.role_failed.is_empty(), "R1 approval must not count as failure: {s_exit:?}");
+    let slot_after_exit =
+        dispatcher.load_ledger().unwrap().tasks["t23"].role_slots["critic#1"].clone();
+    assert_eq!(slot_after_exit.last_outcome, Some(RunOutcome::Approved));
+    assert!(!slot_after_exit.retired);
+    assert!(slot_after_exit.resumable);
+
+    // Simulate watchdog deleting the offline ephemeral actor node while rework is in flight.
+    store
+        .commit_as(
+            &Caller::new("agent:critic-t23"),
+            &[],
+            &[CommitOp::DeleteNode {
+                actor: "agent:critic-t23".into(),
+                id: "agent:critic-t23".into(),
+            }],
+        )
+        .unwrap();
+
+    // Worker rebases and flips `t23` back to `in_review` -> `critic-t23` must re-wake for R2.
+    set_task_status(&store, "lead", "t23", "in_review");
+    let s_r2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s_r2.role_dispatched.len(), 1, "expected R2 critic dispatch: {s_r2:?}");
+    assert_eq!(s_r2.role_dispatched[0].principal, "critic-t23");
+    assert_eq!(s_r2.role_dispatched[0].round, 2);
+    assert!(s_r2.role_dispatched[0].resumed);
+    wait_until_stopped(&spawn, "critic-t23").await;
+
+    task_review(
+        &store,
+        &Caller::new("critic-t23"),
+        TaskReviewReq {
+            task_id: "t23".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("R2 LGTM after rebase".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(task_status(&store, "t23"), "approved");
+    set_task_status(&store, "lead", "t23", "cancelled");
+
+    // 2. Between-sweep `in_review -> approved -> in_progress -> in_review` (manual reopen without
+    //    `FailureKind::Submit`, leaving the stale R1 `approves` edge live): must still re-wake and
+    //    retract the stale R1 `approves` edge on same-principal resume.
+    put_task(&store, "t23b", "in_review", 1, &["ui"], json!({ "pending_cl": "1002" }));
+    let b1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(b1.role_dispatched[0].principal, "critic-t23b");
+    wait_until_stopped(&spawn, "critic-t23b").await;
+    task_review(
+        &store,
+        &Caller::new("critic-t23b"),
+        TaskReviewReq {
+            task_id: "t23b".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("R1 ok".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    set_task_status(&store, "lead", "t23b", "in_progress");
+    set_task_status(&store, "lead", "t23b", "in_review");
+    let b2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(b2.role_dispatched.len(), 1, "expected between-sweep R2 dispatch: {b2:?}");
+    assert_eq!(b2.role_dispatched[0].principal, "critic-t23b");
+    assert_eq!(b2.role_dispatched[0].round, 2);
+    assert!(
+        store
+            .edge_list_kind(Some("agent:critic-t23b"), Some("node:t23b"), Some(EDGE_APPROVES))
+            .unwrap()
+            .is_empty(),
+        "same-principal R2 resume must retract stale R1 approves edge"
+    );
+    wait_until_stopped(&spawn, "critic-t23b").await;
+    set_task_status(&store, "lead", "t23b", "cancelled");
+
+    // 3. Pre-existing stuck slot (`active=false, retired=false, last_outcome=Approved,
+    //    last_status_seen=in_review`, stale `approves` edge still live, actor deleted).
+    put_task(&store, "t23c", "in_review", 1, &["ui"], json!({ "pending_cl": "1003" }));
+    let c1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(c1.role_dispatched[0].principal, "critic-t23c");
+    wait_until_stopped(&spawn, "critic-t23c").await;
+    task_review(
+        &store,
+        &Caller::new("critic-t23c"),
+        TaskReviewReq {
+            task_id: "t23c".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("R1 ok".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    set_task_status(&store, "lead", "t23c", "in_progress");
+    let _ = dispatcher.run_once().await.unwrap();
+    store
+        .commit_as(
+            &Caller::new("agent:critic-t23c"),
+            &[],
+            &[CommitOp::DeleteNode {
+                actor: "agent:critic-t23c".into(),
+                id: "agent:critic-t23c".into(),
+            }],
+        )
+        .unwrap();
+    set_task_status(&store, "lead", "t23c", "in_review");
+    let sid = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
+    let mut led = dispatcher.load_ledger().unwrap();
+    let c_slot = led.tasks.get_mut("t23c").unwrap().role_slots.get_mut("critic#1").unwrap();
+    c_slot.last_status_seen = Some("in_review".into());
+    c_slot.pending_resume = false;
+    store
+        .node_put(
+            &Caller::new("agent:lead"),
+            NodePutReq {
+                id: Some(sid),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&led).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let c2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(c2.role_dispatched.len(), 1, "expected stuck R2 recovery: {c2:?}");
+    assert_eq!(c2.role_dispatched[0].principal, "critic-t23c");
+    assert!(
+        store
+            .edge_list_kind(Some("agent:critic-t23c"), Some("node:t23c"), Some(EDGE_APPROVES))
+            .unwrap()
+            .is_empty(),
+        "stale R1 approves edge must be retracted when recovering stuck slot"
+    );
+    wait_until_stopped(&spawn, "critic-t23c").await;
+    set_task_status(&store, "lead", "t23c", "cancelled");
+
+    // 4. Multi-seat scoped task: seat 1 approval stays valid across metadata edits while the task
+    //    never leaves `in_review`, and IS re-run (with stale edge retracted) after seat 2 requests
+    //    changes and the task cycles `in_progress -> in_review`.
+    let hold_ms2 = log_dir.join("hold-critic-ms2-2");
+    fs::write(&hold_ms2, "1").unwrap();
+    put_task(&store, "ms2", "in_review", 1, &["ui"], json!({ "required_approvals": 2 }));
+    let m1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(m1.role_dispatched.len(), 2, "m1={m1:?}");
+    wait_until_stopped(&spawn, "critic-ms2-1").await;
+    task_review(
+        &store,
+        &Caller::new("critic-ms2-1"),
+        TaskReviewReq {
+            task_id: "ms2".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("seat 1 R1 ok".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    // Metadata-only update while still `in_review` must NOT re-dispatch seat 1.
+    set_task_status(&store, "lead", "ms2", "in_review");
+    let m2 = dispatcher.run_once().await.unwrap();
+    assert!(m2.role_dispatched.is_empty(), "seat 1 must not re-run while still in_review: {m2:?}");
+
+    fs::remove_file(&hold_ms2).unwrap();
+    wait_until_stopped(&spawn, "critic-ms2-2").await;
+    task_review(
+        &store,
+        &Caller::new("critic-ms2-2"),
+        TaskReviewReq {
+            task_id: "ms2".into(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("seat 2 wants fix".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(task_status(&store, "ms2"), "in_progress");
+    let _ = dispatcher.run_once().await.unwrap();
+    set_task_status(&store, "lead", "ms2", "in_review");
+    let m3 = dispatcher.run_once().await.unwrap();
+    let mut m3_ids: Vec<&str> = m3.role_dispatched.iter().map(|d| d.principal.as_str()).collect();
+    m3_ids.sort();
+    assert_eq!(m3_ids, vec!["critic-ms2-1", "critic-ms2-2"], "m3={m3:?}");
+    wait_until_stopped(&spawn, "critic-ms2-1").await;
+    wait_until_stopped(&spawn, "critic-ms2-2").await;
+    // Seat 2 approving alone must NOT satisfy 2/2 using seat 1's stale R1 approval.
+    task_review(
+        &store,
+        &Caller::new("critic-ms2-2"),
+        TaskReviewReq {
+            task_id: "ms2".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("seat 2 R2 ok".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(task_status(&store, "ms2"), "in_review");
+    task_review(
+        &store,
+        &Caller::new("critic-ms2-1"),
+        TaskReviewReq {
+            task_id: "ms2".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("seat 1 R2 ok".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(task_status(&store, "ms2"), "approved");
+
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn orphaned_in_review_rewakes_after_grace_respects_live_and_caps_retries() {
+    // Rollback serde safety: default `RoleSlotState` omits the new orphan-tracking fields.
+    let default_slot_json = serde_json::to_value(RoleSlotState::default()).unwrap();
+    assert!(default_slot_json.get("orphan_rewake_key").is_none());
+    assert!(default_slot_json.get("orphan_rewakes").is_none());
+
+    let root = TempDir::new().unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+max_concurrent_tasks = 8
+max_consecutive_failures = 5
+escalation_target = "agent:lead"
+
+[swarm.pools.critic]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 8
+max_consecutive_failures = 5
+model = "critic-m"
+"#,
+    )
+    .unwrap();
+    let store = open_store_with_swarm(Some(&cfg_path));
+    let (spawn, _bridge, _ctx) = build_proc_supervisor(
+        store.clone(),
+        &root,
+        fake_imp.clone(),
+        Some(cfg_path.clone()),
+        false,
+    );
+    let cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let grace = DEFAULT_ORPHAN_REVIEW_GRACE_MS;
+    assert_eq!(grace, 180_000);
+    assert_eq!(DEFAULT_MAX_ORPHAN_REVIEW_REWAKES, 2);
+
+    let save_ledger = |led: &DispatchLedger| {
+        let sid = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap();
+        store
+            .node_put(
+                &Caller::new("agent:lead"),
+                NodePutReq {
+                    id: Some(sid),
+                    tags: vec!["state".into()],
+                    body: serde_json::to_value(led).unwrap(),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+    let count_escalations = |task_id: &str| -> usize {
+        let mut cursor = 0u64;
+        let mut count = 0usize;
+        loop {
+            let batch = store.events_since(cursor, Some(1024)).unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            for ev in &batch {
+                cursor = cursor.max(ev.seq);
+                if ev.kind == EVENT_ROLE_ESCALATED
+                    && ev.payload.get("task_id").and_then(Value::as_str) == Some(task_id)
+                {
+                    count += 1;
+                }
+            }
+            if batch.len() < 1024 {
+                break;
+            }
+        }
+        count
+    };
+
+    // Anchor deterministic sweep clock strictly ahead of real wall-clock `node.updated_at`.
+    let wall_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let t0 = wall_ms + 60_000;
+
+    // (a) Consumed initial wake cursor + reviewer exited without calling `task_review`.
+    put_task(
+        &store,
+        "orph",
+        "in_review",
+        1,
+        &[],
+        json!({ "pending_cl": "2001", "updated_at_ms": t0 }),
+    );
+    // (b1) Single-seat live running review process -> must NEVER double-wake.
+    let hold_live = log_dir.join("hold-critic-live");
+    fs::write(&hold_live, "1").unwrap();
+    put_task(&store, "live", "in_review", 1, &[], json!({ "updated_at_ms": t0 }));
+    // (b2) Two-seat task with seat 1 orphaned and seat 2 still live -> must NOT orphan-rewake seat 1.
+    let hold_pair2 = log_dir.join("hold-critic-pair-2");
+    fs::write(&hold_pair2, "1").unwrap();
+    put_task(
+        &store,
+        "pair",
+        "in_review",
+        1,
+        &[],
+        json!({ "required_approvals": 2, "updated_at_ms": t0 }),
+    );
+    // (c1) Already-approved task (1/1) -> must NOT re-wake.
+    put_task(&store, "done-app", "in_review", 1, &[], json!({ "updated_at_ms": t0 }));
+    // (c2) Partially approved task (1/2, pinned human reviewer pending) -> pool seat 1 stays put.
+    put_task(
+        &store,
+        "part-app",
+        "in_review",
+        1,
+        &[],
+        json!({ "required_approvals": 2, "reviewers": ["human:alice"], "updated_at_ms": t0 }),
+    );
+    // (c3) Blocked and circuit-open (tag + body flag) -> never dispatch.
+    put_task(&store, "blk", "blocked", 1, &[], json!({ "updated_at_ms": t0 }));
+    put_task(&store, "co-tag", "in_review", 1, &[TAG_CIRCUIT_OPEN], json!({ "updated_at_ms": t0 }));
+    put_task(
+        &store,
+        "co-body",
+        "in_review",
+        1,
+        &[],
+        json!({ "circuit_open": true, "updated_at_ms": t0 }),
+    );
+
+    let init = dispatcher.run_once_at(t0 - 5_000).await.unwrap();
+    let mut init_ids: Vec<&str> =
+        init.role_dispatched.iter().map(|d| d.principal.as_str()).collect();
+    init_ids.sort();
+    assert_eq!(
+        init_ids,
+        vec![
+            "critic-done-app",
+            "critic-live",
+            "critic-orph",
+            "critic-pair-1",
+            "critic-pair-2",
+            "critic-part-app",
+        ],
+        "init={init:?}"
+    );
+
+    for p in ["critic-orph", "critic-pair-1", "critic-done-app", "critic-part-app"] {
+        wait_until_stopped(&spawn, p).await;
+    }
+    for (tid, actor) in [("done-app", "critic-done-app"), ("part-app", "critic-part-app")] {
+        task_review(
+            &store,
+            &Caller::new(actor),
+            TaskReviewReq {
+                task_id: tid.into(),
+                verdict: ReviewVerdict::Approve,
+                comment: Some("LGTM".into()),
+                store: None,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(task_status(&store, "done-app"), "approved");
+    assert_eq!(task_status(&store, "part-app"), "in_review");
+
+    // Simulate `orph` and `pair#1` having consumed their initial wake cursor and exited without
+    // calling `task_review` (inactive, `pending_resume = false`, `last_status_seen = in_review`).
+    {
+        let mut led = dispatcher.load_ledger().unwrap();
+        for tid in ["orph", "pair"] {
+            let slot = led.tasks.get_mut(tid).unwrap().role_slots.get_mut("critic#1").unwrap();
+            slot.active = false;
+            slot.pid = None;
+            slot.resumable = false;
+            slot.pending_resume = false;
+            slot.retired = true;
+            slot.last_outcome = Some(RunOutcome::Retired);
+            slot.last_status_seen = Some("in_review".into());
+            slot.completed_at_ms = Some(t0);
+        }
+        save_ledger(&led);
+    }
+
+    // Before grace window elapses: zero re-wakes.
+    let s_early = dispatcher.run_once_at(t0 + grace - 1).await.unwrap();
+    assert!(s_early.role_dispatched.is_empty(), "must wait full grace window: {s_early:?}");
+
+    // At exact grace boundary: ONLY `orph` re-wakes (not `live`, `pair`, `done-app`, `part-app`,
+    // `blk`, `co-tag`, or `co-body`).
+    let t1 = t0 + grace;
+    let s_rw1 = dispatcher.run_once_at(t1).await.unwrap();
+    assert_eq!(s_rw1.role_dispatched.len(), 1, "s_rw1={s_rw1:?}");
+    assert_eq!(s_rw1.role_dispatched[0].scope_id, "orph");
+    let rw1_principal = s_rw1.role_dispatched[0].principal.clone();
+    assert_eq!(
+        dispatcher.load_ledger().unwrap().tasks["orph"].role_slots["critic#1"].orphan_rewakes,
+        1
+    );
+
+    // Re-wake #1 exits without recording a verdict -> cooldown of `grace` applies (no spin-loop).
+    wait_until_stopped(&spawn, &rw1_principal).await;
+    let t1_exit = t1 + 1_000;
+    let s_fail1 = dispatcher.run_once_at(t1_exit).await.unwrap();
+    assert_eq!(s_fail1.role_failed, vec!["critic:orph"], "s_fail1={s_fail1:?}");
+    assert!(s_fail1.role_dispatched.is_empty(), "cooldown must block immediate retry: {s_fail1:?}");
+    let s_cool1 = dispatcher.run_once_at(t1_exit + grace - 1).await.unwrap();
+    assert!(s_cool1.role_dispatched.is_empty(), "cooldown still active: {s_cool1:?}");
+
+    // Re-wake #2 fires once cooldown elapses.
+    let t2 = t1_exit + grace;
+    let s_rw2 = dispatcher.run_once_at(t2).await.unwrap();
+    assert_eq!(s_rw2.role_dispatched.len(), 1, "s_rw2={s_rw2:?}");
+    assert_eq!(s_rw2.role_dispatched[0].scope_id, "orph");
+    let rw2_principal = s_rw2.role_dispatched[0].principal.clone();
+    assert_eq!(
+        dispatcher.load_ledger().unwrap().tasks["orph"].role_slots["critic#1"].orphan_rewakes,
+        2
+    );
+
+    // Re-wake #2 also exits without a verdict -> after cooldown, slot parks and escalates ONCE
+    // even though `max_consecutive_failures = 5 > DEFAULT_MAX_ORPHAN_REVIEW_REWAKES (2)`.
+    wait_until_stopped(&spawn, &rw2_principal).await;
+    let t2_exit = t2 + 1_000;
+    let s_fail2 = dispatcher.run_once_at(t2_exit).await.unwrap();
+    assert_eq!(s_fail2.role_failed, vec!["critic:orph"], "s_fail2={s_fail2:?}");
+    assert!(s_fail2.role_dispatched.is_empty(), "s_fail2={s_fail2:?}");
+
+    let t_cap = t2_exit + grace;
+    let s_cap = dispatcher.run_once_at(t_cap).await.unwrap();
+    assert!(s_cap.role_dispatched.is_empty(), "must not exceed orphan re-wake cap: {s_cap:?}");
+    assert_eq!(s_cap.role_escalated, vec!["critic:orph"], "s_cap={s_cap:?}");
+    assert!(dispatcher.load_ledger().unwrap().tasks["orph"].role_slots["critic#1"].parked);
+    assert_eq!(count_escalations("orph"), 1);
+
+    // Subsequent sweeps well past grace stay completely quiet (no loop, no duplicate escalation,
+    // and live processes still never double-wake).
+    let s_quiet = dispatcher.run_once_at(t_cap + 5 * grace).await.unwrap();
+    assert!(s_quiet.role_dispatched.is_empty(), "s_quiet={s_quiet:?}");
+    assert!(s_quiet.role_escalated.is_empty(), "s_quiet={s_quiet:?}");
+    assert_eq!(count_escalations("orph"), 1);
+
+    // A new revision (`pending_cl` / `updated_at_ms`) unparks and resets the orphan cap, still
+    // honoring the grace window before re-waking.
+    let t3 = t_cap + 6 * grace;
+    put_task(
+        &store,
+        "orph",
+        "in_review",
+        1,
+        &[],
+        json!({ "pending_cl": "2002", "updated_at_ms": t3 }),
+    );
+    let s_new_rev_early = dispatcher.run_once_at(t3 + grace - 1).await.unwrap();
+    assert!(s_new_rev_early.role_dispatched.is_empty(), "s_new_rev_early={s_new_rev_early:?}");
+    let orph_slot = dispatcher.load_ledger().unwrap().tasks["orph"].role_slots["critic#1"].clone();
+    assert!(!orph_slot.parked);
+    assert_eq!(orph_slot.orphan_rewakes, 0);
+    let s_new_rev = dispatcher.run_once_at(t3 + grace).await.unwrap();
+    assert_eq!(s_new_rev.role_dispatched.len(), 1, "s_new_rev={s_new_rev:?}");
+    assert_eq!(s_new_rev.role_dispatched[0].scope_id, "orph");
+    wait_until_stopped(&spawn, &s_new_rev.role_dispatched[0].principal).await;
+    set_task_status(&store, "lead", "orph", "cancelled");
+
+    // (d) Stale `approves` quorum whose `in_progress` transition fell strictly inside the gap
+    //     between the 8,192-event primary and tail scan windows recovers after grace and retracts
+    //     the stale `approves` edge.
+    let emit_noise = || {
+        let lead = Caller::new("lead");
+        for _ in 0..17 {
+            let ops: Vec<CommitOp> = (0..500)
+                .map(|_| CommitOp::EmitEvent {
+                    kind: "noise.tick".into(),
+                    target: "node:noise".into(),
+                    actor: "agent:lead".into(),
+                    payload: json!({}),
+                })
+                .collect();
+            store.commit_as(&lead, &[], &ops).unwrap();
+        }
+    };
+    let t4 = t3 + 2 * grace;
+    put_task(
+        &store,
+        "trunc",
+        "in_review",
+        1,
+        &[],
+        json!({ "pending_cl": "3001", "updated_at_ms": t4 }),
+    );
+    let st0 = dispatcher.run_once_at(t4).await.unwrap();
+    assert_eq!(st0.role_dispatched.len(), 1, "st0={st0:?}");
+    assert_eq!(st0.role_dispatched[0].principal, "critic-trunc");
+    wait_until_stopped(&spawn, "critic-trunc").await;
+
+    emit_noise();
+    task_review(
+        &store,
+        &Caller::new("critic-trunc"),
+        TaskReviewReq {
+            task_id: "trunc".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("R1 ok".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    set_task_status(&store, "lead", "trunc", "in_progress");
+    emit_noise();
+
+    let t5 = t4 + 10_000;
+    put_task(
+        &store,
+        "trunc",
+        "in_review",
+        1,
+        &[],
+        json!({ "pending_cl": "3001", "updated_at_ms": t5 }),
+    );
+    {
+        let mut led = dispatcher.load_ledger().unwrap();
+        let slot = led.tasks.get_mut("trunc").unwrap().role_slots.get_mut("critic#1").unwrap();
+        slot.active = false;
+        slot.pid = None;
+        slot.resumable = true;
+        slot.pending_resume = false;
+        slot.retired = false;
+        slot.last_outcome = Some(RunOutcome::Approved);
+        slot.last_status_seen = Some("in_review".into());
+        slot.completed_at_ms = Some(t4 + 1_000);
+        save_ledger(&led);
+    }
+    let st_early = dispatcher.run_once_at(t5 + grace - 1).await.unwrap();
+    assert!(
+        st_early.role_dispatched.is_empty(),
+        "truncated stale approval must wait for grace window: {st_early:?}"
+    );
+    let st_rw = dispatcher.run_once_at(t5 + grace).await.unwrap();
+    assert_eq!(st_rw.role_dispatched.len(), 1, "st_rw={st_rw:?}");
+    assert_eq!(st_rw.role_dispatched[0].principal, "critic-trunc");
+    assert!(
+        store
+            .edge_list_kind(Some("agent:critic-trunc"), Some("node:trunc"), Some(EDGE_APPROVES))
+            .unwrap()
+            .is_empty(),
+        "stale approves edge must be retracted on orphan re-wake"
+    );
+    wait_until_stopped(&spawn, "critic-trunc").await;
+
+    // (e) Ungated store checks: `in_review` with `body.fast_track_approval` present (which
+    //     `ReviewGate` normally restricts to `in_review -> approved`) and `in_review` with a fresh
+    //     `approves` edge (`created_at >= task_updated_ms`) must both stay untouched past grace.
+    let raw_root = TempDir::new().unwrap();
+    let raw_store = in_memory_store();
+    let (raw_spawn, _raw_bridge, _raw_ctx) =
+        build_proc_supervisor(raw_store.clone(), &raw_root, fake_imp, Some(cfg_path.clone()), false);
+    let raw_cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let raw_disp = TaskDispatcher::new(raw_store.clone(), raw_spawn.handle(), raw_cfg).unwrap();
+    put_task(
+        &raw_store,
+        "ft",
+        "in_review",
+        1,
+        &[],
+        json!({ "fast_track_approval": { "change_id": "2005" } }),
+    );
+    put_task(&raw_store, "fresh-app", "in_review", 1, &[], json!({}));
+    let r_init = raw_disp.run_once_at(wall_ms).await.unwrap();
+    assert_eq!(r_init.role_dispatched.len(), 1, "r_init={r_init:?}");
+    assert_eq!(r_init.role_dispatched[0].principal, "critic-fresh-app");
+    wait_until_stopped(&raw_spawn, "critic-fresh-app").await;
+    raw_store
+        .commit_as(
+            &Caller::new("agent:critic-fresh-app"),
+            &[],
+            &[CommitOp::PutEdge {
+                actor: "agent:critic-fresh-app".into(),
+                src: "agent:critic-fresh-app".into(),
+                dst: Handle::parse("node:fresh-app").unwrap(),
+                kind: Some(EDGE_APPROVES.into()),
+            }],
+        )
+        .unwrap();
+    assert_eq!(task_status(&raw_store, "fresh-app"), "in_review");
+    let r_rec = raw_disp.run_once_at(wall_ms + 1_000).await.unwrap();
+    assert!(r_rec.role_dispatched.is_empty(), "r_rec={r_rec:?}");
+    let r_late = raw_disp.run_once_at(wall_ms + 10 * grace).await.unwrap();
+    assert!(
+        r_late.role_dispatched.is_empty(),
+        "fast-track and freshly approved in_review tasks must not re-wake: {r_late:?}"
+    );
+    assert!(r_late.role_escalated.is_empty(), "r_late={r_late:?}");
+    raw_spawn.handle().shutdown_all().await;
+
+    let _ = fs::remove_file(&hold_live);
+    let _ = fs::remove_file(&hold_pair2);
     spawn.handle().shutdown_all().await;
 }

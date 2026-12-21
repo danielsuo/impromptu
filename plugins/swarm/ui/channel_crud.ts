@@ -1,0 +1,1274 @@
+// Lightweight user-channel CRUD validation, HTTP client, optimistic overlay, and
+// `<imp-dialog>` / `<imp-menu>` controls for `swarm.feed`'s channel drawer.
+
+import '@imp/components/dialog.js';
+import '@imp/components/menu.js';
+
+import {defineButton, type ImpButton} from '@imp/components/button.js';
+import {defineCallout, type ImpCallout} from '@imp/components/callout.js';
+import type {ImpDialog} from '@imp/components/dialog.js';
+import {defineField, type ImpField} from '@imp/components/field.js';
+import {defineInput, type ImpInput} from '@imp/components/input.js';
+import type {ImpMenu, MenuItem} from '@imp/components/menu.js';
+import {defineStack, type ImpStack} from '@imp/components/stack.js';
+import {isElementVisible} from '@imp/core/focus.js';
+import type {JsonObject, QueryResult} from '@imp/core/mount.js';
+import {type ReadonlySignal, computed, effect} from '@imp/core/reactive.js';
+import type {JsonValue, NodeRecord} from '@imp/core/state.js';
+import type {WidgetContext} from '@imp/core/widgets.js';
+
+import {type SwarmSharedBus, navigateSwarm, queryNodes, readRouteParam} from './bus.js';
+import {
+  CHANNEL_QUERY_TAGS,
+  CHANNEL_TAG_PREFIX,
+  type ChannelActivityMessage,
+  type ChatChannelItem,
+  MAIN_CHANNEL,
+  PLUGIN_CHANNEL_PREFIX,
+  type PluginChannelDescriptor,
+  USER_CHANNEL_TAG,
+  type UserChannelDescriptor,
+  buildChatBreadcrumbSegments,
+  buildRoutedAboutIndex,
+  buildVisibleChannels,
+  createChannelListController,
+  filterMessagesForChannel,
+  isValidUserChannelId,
+  normalizeChannelParam,
+  projectPluginChannels,
+  projectUserChannels,
+  resolveActiveChannel,
+  resolveHiddenChannelFallback,
+  resolveMessageChannel,
+  resolveNodeChannel,
+  resolveSendChannel,
+} from './channels.js';
+import type {GraphMessage} from './graph.js';
+
+/** Maximum byte/character length for a canonical user channel name (matches backend `MAX_CHANNEL_LEN`). */
+export const MAX_USER_CHANNEL_LEN = 64;
+/** Maximum Unicode scalar length for an optional user channel topic/description. */
+export const MAX_CHANNEL_DESCRIPTION_CHARS = 240;
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
+
+/** Live content and subscription counts reported for a user channel. */
+export interface ChannelUsageCounts {
+  readonly messageCount: number;
+  readonly taskCount: number;
+  readonly subscriptionCount: number;
+}
+
+/** Wire record returned by `/api/channels` and `/api/channels/{id}`. */
+export interface ChannelApiRecord {
+  readonly id: string;
+  readonly label: string;
+  readonly description: string;
+  readonly source: 'builtin' | 'user' | 'plugin';
+  readonly editable?: boolean;
+  readonly version?: number;
+  readonly created_at?: number;
+  readonly updated_at?: number;
+  readonly created_by?: string;
+  readonly renamed_from?: string;
+  readonly renamed_at?: number;
+  readonly message_count?: number;
+  readonly task_count?: number;
+  readonly subscription_count?: number;
+}
+
+/** Payload for `POST /api/channels`. */
+export interface ChannelCreateInput {
+  readonly name: string;
+  readonly description?: string;
+}
+
+/** Payload for `PATCH /api/channels/{id}`. */
+export interface ChannelUpdateInput {
+  readonly name?: string;
+  readonly description?: string;
+  readonly expected_version?: number;
+}
+
+/** Response payload for `PATCH /api/channels/{id}`. */
+export interface ChannelUpdatePayload {
+  readonly channel: ChannelApiRecord;
+  readonly previous_id: string;
+  readonly renamed: boolean;
+  readonly changed: boolean;
+  readonly migrated_messages: number;
+  readonly migrated_tasks: number;
+  readonly migrated_subscriptions: number;
+}
+
+/** Response payload for `DELETE /api/channels/{id}`. */
+export interface ChannelDeletePayload {
+  readonly id: string;
+  readonly deleted: boolean;
+  readonly moved_messages: number;
+  readonly moved_tasks: number;
+  readonly removed_subscriptions: number;
+}
+
+/** Discriminated HTTP result returned by `ChannelsApiClient`. */
+export type ChannelsApiResult<T> =
+  | { readonly ok: true; readonly status: number; readonly data: T }
+  | { readonly ok: false; readonly status: number; readonly error: string };
+
+/** Transport interface for user-channel CRUD endpoints. */
+export interface ChannelsApiClient {
+  getChannel(id: string, signal?: AbortSignal): Promise<ChannelsApiResult<ChannelApiRecord>>;
+  createChannel(input: ChannelCreateInput, signal?: AbortSignal): Promise<ChannelsApiResult<ChannelApiRecord>>;
+  updateChannel(id: string, patch: ChannelUpdateInput, signal?: AbortSignal): Promise<ChannelsApiResult<ChannelUpdatePayload>>;
+  deleteChannel(id: string, signal?: AbortSignal): Promise<ChannelsApiResult<ChannelDeletePayload>>;
+}
+
+/** Validation outcome for channel form fields. */
+export type ChannelFieldValidation =
+  | { readonly ok: true; readonly value: string }
+  | { readonly ok: false; readonly error: string };
+
+/** Validates and normalizes a user channel name identically to backend `parse_user_channel_name`. */
+export function validateUserChannelName(
+  raw: string,
+  opts?: { readonly existingIds?: Iterable<string>; readonly currentId?: string | null },
+): ChannelFieldValidation {
+  const norm = normalizeChannelParam(raw);
+  if (!norm) {
+    return { ok: false, error: 'Channel name is required.' };
+  }
+  if (norm === MAIN_CHANNEL) {
+    return { ok: false, error: "'main' is the built-in default channel and cannot be used." };
+  }
+  if (norm.startsWith(PLUGIN_CHANNEL_PREFIX)) {
+    return { ok: false, error: "The 'imp::' prefix is reserved for plugin-managed channels." };
+  }
+  if (norm.length > MAX_USER_CHANNEL_LEN) {
+    return { ok: false, error: `Channel name must be at most ${MAX_USER_CHANNEL_LEN} characters.` };
+  }
+  if (!isValidUserChannelId(norm)) {
+    return {
+      ok: false,
+      error: "Start and end with a letter or number; use only lowercase letters, numbers, '-', or '_'.",
+    };
+  }
+  const current = opts?.currentId ? normalizeChannelParam(opts.currentId) : '';
+  if (opts?.existingIds && norm !== current) {
+    for (const existing of opts.existingIds) {
+      if (normalizeChannelParam(existing) === norm) {
+        return { ok: false, error: `Channel #${norm} already exists.` };
+      }
+    }
+  }
+  return { ok: true, value: norm };
+}
+
+/** Validates an optional single-line channel topic/description (`<= 240` Unicode scalar values). */
+export function validateChannelDescription(raw: string): ChannelFieldValidation {
+  const clean = raw.trim();
+  if (CONTROL_CHAR_RE.test(clean)) {
+    return { ok: false, error: 'Topic must be a single line without control characters.' };
+  }
+  const len = [...clean].length;
+  if (len > MAX_CHANNEL_DESCRIPTION_CHARS) {
+    return { ok: false, error: `Topic must be at most ${MAX_CHANNEL_DESCRIPTION_CHARS} characters (got ${len}).` };
+  }
+  return { ok: true, value: clean };
+}
+
+function plural(count: number, singular: string, pluralWord = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : pluralWord}`;
+}
+
+/** Formats the confirmation-dialog impact summary for deleting a user channel. */
+export function formatChannelDeleteImpact(counts: ChannelUsageCounts): string {
+  const msgs = Math.max(0, Math.floor(counts.messageCount));
+  const tasks = Math.max(0, Math.floor(counts.taskCount));
+  const subs = Math.max(0, Math.floor(counts.subscriptionCount));
+  if (msgs === 0 && tasks === 0 && subs === 0) {
+    return 'This channel is empty. Deleting it removes it from the channel list.';
+  }
+  const moved: string[] = [];
+  if (msgs > 0) moved.push(plural(msgs, 'message'));
+  if (tasks > 0) moved.push(plural(tasks, 'task'));
+  const sentences: string[] = [];
+  if (moved.length > 0) {
+    sentences.push(`${moved.join(' and ')} will move to #main so no history is lost.`);
+  }
+  if (subs > 0) {
+    sentences.push(`${plural(subs, 'subscription')} will be removed.`);
+  }
+  return sentences.join(' ');
+}
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function asNum(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function asStr(v: unknown): string {
+  return typeof v === 'string' ? v.trim() : '';
+}
+
+function parseChannelRecord(raw: unknown): ChannelApiRecord | null {
+  if (!isObj(raw)) return null;
+  const id = normalizeChannelParam(asStr(raw['id']));
+  if (!id) return null;
+  const srcRaw = raw['source'];
+  const source: ChannelApiRecord['source'] =
+    srcRaw === 'builtin' || srcRaw === 'plugin' || srcRaw === 'user' ? srcRaw : 'user';
+  const createdBy = asStr(raw['created_by']);
+  const renamedFrom = asStr(raw['renamed_from']);
+  return {
+    id,
+    label: asStr(raw['label']) || id,
+    description: asStr(raw['description']),
+    source,
+    ...(typeof raw['editable'] === 'boolean' ? { editable: raw['editable'] } : {}),
+    ...(typeof raw['version'] === 'number' && Number.isFinite(raw['version']) ? { version: raw['version'] } : {}),
+    ...(typeof raw['created_at'] === 'number' && Number.isFinite(raw['created_at']) ? { created_at: raw['created_at'] } : {}),
+    ...(typeof raw['updated_at'] === 'number' && Number.isFinite(raw['updated_at']) ? { updated_at: raw['updated_at'] } : {}),
+    ...(createdBy ? { created_by: createdBy } : {}),
+    ...(renamedFrom ? { renamed_from: renamedFrom } : {}),
+    ...(typeof raw['renamed_at'] === 'number' && Number.isFinite(raw['renamed_at']) ? { renamed_at: raw['renamed_at'] } : {}),
+    ...(typeof raw['message_count'] === 'number' && Number.isFinite(raw['message_count']) ? { message_count: raw['message_count'] } : {}),
+    ...(typeof raw['task_count'] === 'number' && Number.isFinite(raw['task_count']) ? { task_count: raw['task_count'] } : {}),
+    ...(typeof raw['subscription_count'] === 'number' && Number.isFinite(raw['subscription_count']) ? { subscription_count: raw['subscription_count'] } : {}),
+  };
+}
+
+/** Creates the default `fetch`-backed client for `/api/channels` and `/api/channels/{id}`. */
+export function createChannelsApiClient(opts?: {
+  readonly fetchFn?: typeof fetch;
+  readonly getStoreId?: () => string | null | undefined;
+}): ChannelsApiClient {
+  const buildUrl = (path: string): string => {
+    const sid = (opts?.getStoreId?.() ?? '').trim();
+    if (!sid || sid === 'default') return path;
+    return `${path}?store_id=${encodeURIComponent(sid)}`;
+  };
+
+  const request = async (
+    method: 'GET' | 'POST' | 'PATCH' | 'DELETE',
+    path: string,
+    body?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<ChannelsApiResult<Record<string, unknown>>> => {
+    const fn = opts?.fetchFn ?? (typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null);
+    if (!fn) return { ok: false, status: 0, error: 'Network client unavailable.' };
+    let res: Response;
+    try {
+      res = await fn(buildUrl(path), {
+        method,
+        credentials: 'same-origin',
+        cache: 'no-store',
+        headers: body ? { 'content-type': 'application/json', accept: 'application/json' } : { accept: 'application/json' },
+        ...(body ? { body: JSON.stringify(body) } : {}),
+        ...(signal ? { signal } : {}),
+      });
+    } catch (err) {
+      const msg = err instanceof Error && err.name === 'AbortError'
+        ? 'Request cancelled.'
+        : (err instanceof Error && err.message ? err.message : 'Network request failed.');
+      return { ok: false, status: 0, error: msg };
+    }
+    let text = '';
+    let parsed: unknown = null;
+    try {
+      text = await res.text();
+      if (text) parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok) {
+      const errMsg = (isObj(parsed) && (asStr(parsed['error']) || asStr(parsed['message'])))
+        || text.trim()
+        || `Request failed (${res.status}).`;
+      return { ok: false, status: res.status, error: errMsg };
+    }
+    return { ok: true, status: res.status, data: isObj(parsed) ? parsed : {} };
+  };
+
+  return {
+    async getChannel(id, signal) {
+      const r = await request('GET', `/api/channels/${encodeURIComponent(id)}`, undefined, signal);
+      if (!r.ok) return r;
+      const ch = parseChannelRecord(r.data['channel']);
+      if (!ch) return { ok: false, status: r.status, error: 'Malformed channel response.' };
+      return { ok: true, status: r.status, data: ch };
+    },
+    async createChannel(input, signal) {
+      const body: Record<string, unknown> = { name: input.name };
+      if (input.description !== undefined) body['description'] = input.description;
+      const r = await request('POST', '/api/channels', body, signal);
+      if (!r.ok) return r;
+      const ch = parseChannelRecord(r.data['channel']);
+      if (!ch) return { ok: false, status: r.status, error: 'Malformed channel response.' };
+      return { ok: true, status: r.status, data: ch };
+    },
+    async updateChannel(id, patch, signal) {
+      const body: Record<string, unknown> = {};
+      if (patch.name !== undefined) body['name'] = patch.name;
+      if (patch.description !== undefined) body['description'] = patch.description;
+      if (patch.expected_version !== undefined) body['expected_version'] = patch.expected_version;
+      const r = await request('PATCH', `/api/channels/${encodeURIComponent(id)}`, body, signal);
+      if (!r.ok) return r;
+      const ch = parseChannelRecord(r.data['channel']);
+      if (!ch) return { ok: false, status: r.status, error: 'Malformed channel response.' };
+      return {
+        ok: true,
+        status: r.status,
+        data: {
+          channel: ch,
+          previous_id: normalizeChannelParam(asStr(r.data['previous_id'])) || normalizeChannelParam(id),
+          renamed: r.data['renamed'] === true,
+          changed: r.data['changed'] === true,
+          migrated_messages: asNum(r.data['migrated_messages'], 0),
+          migrated_tasks: asNum(r.data['migrated_tasks'], 0),
+          migrated_subscriptions: asNum(r.data['migrated_subscriptions'], 0),
+        },
+      };
+    },
+    async deleteChannel(id, signal) {
+      const r = await request('DELETE', `/api/channels/${encodeURIComponent(id)}`, undefined, signal);
+      if (!r.ok) return r;
+      return {
+        ok: true,
+        status: r.status,
+        data: {
+          id: normalizeChannelParam(asStr(r.data['id'])) || normalizeChannelParam(id),
+          deleted: r.data['deleted'] === true,
+          moved_messages: asNum(r.data['moved_messages'], 0),
+          moved_tasks: asNum(r.data['moved_tasks'], 0),
+          removed_subscriptions: asNum(r.data['removed_subscriptions'], 0),
+        },
+      };
+    },
+  };
+}
+
+/** Converts a server-acknowledged user channel record into a `NodeRecord` for pre-SSE overlay sync. */
+export function channelRecordToNode(rec: ChannelApiRecord): NodeRecord | null {
+  if (rec.source !== 'user') return null;
+  const id = normalizeChannelParam(rec.id);
+  if (!isValidUserChannelId(id)) return null;
+  const nodeId = `${CHANNEL_TAG_PREFIX}${id}`;
+  const now = Date.now();
+  const createdAt = rec.created_at ?? now;
+  const updatedAt = rec.updated_at ?? now;
+  const body: Record<string, JsonValue> = {
+    name: id,
+    label: rec.label || id,
+    description: rec.description,
+    source: 'user',
+    created_at: createdAt,
+    updated_at: updatedAt,
+  };
+  if (rec.created_by) body['created_by'] = rec.created_by;
+  if (rec.renamed_from) body['renamed_from'] = rec.renamed_from;
+  if (rec.renamed_at !== undefined) body['renamed_at'] = rec.renamed_at;
+  return {
+    id: nodeId,
+    tags: ['channel', nodeId, USER_CHANNEL_TAG],
+    owner: rec.created_by || 'human:owner',
+    body,
+    version: rec.version ?? 1,
+    updated_at: updatedAt,
+  };
+}
+
+/** Tombstone metadata kept until the live Store query reflects a deleted user channel. */
+export interface ChannelDeleteMark {
+  readonly version: number;
+  readonly updatedAt: number;
+}
+
+/** Shared pre-SSE overlay state for server-confirmed user-channel mutations. */
+export interface ChannelOverlayState {
+  readonly upserts: ReadonlyMap<string, NodeRecord>;
+  readonly deletes: ReadonlyMap<string, ChannelDeleteMark>;
+}
+
+/** Empty immutable channel overlay. */
+export const EMPTY_CHANNEL_OVERLAY: ChannelOverlayState = Object.freeze({
+  upserts: new Map<string, NodeRecord>(),
+  deletes: new Map<string, ChannelDeleteMark>(),
+});
+
+function nodeUpdatedAt(n: NodeRecord): number {
+  const b = n.body && typeof n.body === 'object' && !Array.isArray(n.body) ? n.body['updated_at'] : undefined;
+  return typeof b === 'number' && Number.isFinite(b) ? Math.max(n.updated_at, b) : n.updated_at;
+}
+
+/** Prunes confirmed user-channel overlay entries once the live Store query catches up. */
+export function reconcileChannelOverlay(
+  items: readonly NodeRecord[],
+  overlay: ChannelOverlayState,
+  complete: boolean,
+): ChannelOverlayState {
+  if (overlay.upserts.size === 0 && overlay.deletes.size === 0) return overlay;
+  const byId = new Map<string, NodeRecord>();
+  const renamedFromAt = new Map<string, number>();
+  for (const n of items) {
+    if (n.deleted) continue;
+    byId.set(n.id, n);
+    const b = n.body && typeof n.body === 'object' && !Array.isArray(n.body) ? n.body : null;
+    const from = typeof b?.['renamed_from'] === 'string' ? b['renamed_from'].trim() : '';
+    if (from) {
+      const at = typeof b?.['renamed_at'] === 'number' && Number.isFinite(b['renamed_at'])
+        ? b['renamed_at']
+        : nodeUpdatedAt(n);
+      const key = `${CHANNEL_TAG_PREFIX}${from}`;
+      if (at > (renamedFromAt.get(key) ?? -Infinity)) renamedFromAt.set(key, at);
+    }
+  }
+  let nextUp: Map<string, NodeRecord> | null = null;
+  for (const [id, up] of overlay.upserts) {
+    const cur = byId.get(id);
+    const upAt = nodeUpdatedAt(up);
+    const caughtUp = Boolean(cur && (cur.version > up.version || (cur.version === up.version && nodeUpdatedAt(cur) >= upAt)));
+    const renamedAway = !cur && (renamedFromAt.get(id) ?? -Infinity) >= upAt;
+    if (caughtUp || renamedAway) {
+      if (!nextUp) nextUp = new Map(overlay.upserts);
+      nextUp.delete(id);
+    }
+  }
+  let nextDel: Map<string, ChannelDeleteMark> | null = null;
+  for (const [id, mark] of overlay.deletes) {
+    const cur = byId.get(id);
+    const recreated = Boolean(cur && (cur.version > mark.version || nodeUpdatedAt(cur) > mark.updatedAt));
+    if (recreated || (!cur && complete)) {
+      if (!nextDel) nextDel = new Map(overlay.deletes);
+      nextDel.delete(id);
+    }
+  }
+  if (!nextUp && !nextDel) return overlay;
+  const upserts = nextUp ?? overlay.upserts;
+  const deletes = nextDel ?? overlay.deletes;
+  return upserts.size === 0 && deletes.size === 0 ? EMPTY_CHANNEL_OVERLAY : { upserts, deletes };
+}
+
+/** Merges server-confirmed channel overlay upserts/deletes onto live Store channel nodes. */
+export function mergeChannelNodes(
+  items: readonly NodeRecord[],
+  overlay: ChannelOverlayState,
+): readonly NodeRecord[] {
+  if (overlay.upserts.size === 0 && overlay.deletes.size === 0) return items;
+  const out: NodeRecord[] = [];
+  const seen = new Set<string>();
+  for (const n of items) {
+    const nAt = nodeUpdatedAt(n);
+    const del = overlay.deletes.get(n.id);
+    if (del && n.version <= del.version && nAt <= del.updatedAt) continue;
+    const up = overlay.upserts.get(n.id);
+    if (up && (up.version > n.version || (up.version === n.version && nodeUpdatedAt(up) > nAt))) {
+      out.push(up);
+      seen.add(n.id);
+      continue;
+    }
+    out.push(n);
+    seen.add(n.id);
+  }
+  for (const [id, up] of overlay.upserts) {
+    if (!seen.has(id)) out.push(up);
+  }
+  return out;
+}
+
+/** Dependencies wired into `createChannelCrudController`. */
+export interface ChannelCrudDeps {
+  readonly api: ChannelsApiClient;
+  readonly getExistingIds: () => readonly string[];
+  readonly getLocalCounts: (channelId: string) => ChannelUsageCounts;
+  readonly onCreated: (channel: ChannelApiRecord) => void;
+  readonly onUpdated: (payload: ChannelUpdatePayload, previous: ChatChannelItem) => void;
+  readonly onDeleted: (payload: ChannelDeletePayload, previous: ChatChannelItem) => void;
+  readonly portalHost?: HTMLElement;
+}
+
+/** Imperative handle for opening channel create, edit, delete, and row-menu overlays. */
+export interface ChannelCrudController {
+  openCreate(trigger?: HTMLElement | null): void;
+  openEdit(channel: ChatChannelItem, trigger?: HTMLElement | null): void;
+  openDelete(channel: ChatChannelItem, trigger?: HTMLElement | null): void;
+  openRowMenu(anchor: HTMLElement, channel: ChatChannelItem): void;
+  closeMenu(): void;
+  closeAll(): void;
+}
+
+function isEditableUserChannel(ch: ChatChannelItem): boolean {
+  return ch.source === 'user' && isValidUserChannelId(ch.id);
+}
+
+function focusInput(el: ImpInput): void {
+  const inner = el.querySelector<HTMLInputElement>('input');
+  (inner ?? el).focus({ preventScroll: true });
+}
+
+/**
+ * Lazily mounts compact `<imp-dialog>` (create/edit & delete-confirm) and `<imp-menu>`
+ * (per-row Edit/Delete) overlays for user-created channels. Zero DOM is attached until first use.
+ */
+export function createChannelCrudController(
+  doc: Document,
+  sig: AbortSignal,
+  deps: ChannelCrudDeps,
+): ChannelCrudController {
+  let mounted = false;
+  let formDlg: ImpDialog | null = null;
+  let formErr: ImpCallout | null = null;
+  let formErrText: HTMLSpanElement | null = null;
+  let nameField: ImpField | null = null;
+  let nameInput: ImpInput | null = null;
+  let descField: ImpField | null = null;
+  let descInput: ImpInput | null = null;
+  let submitBtn: ImpButton | null = null;
+  let submitLabel: HTMLSpanElement | null = null;
+  let cancelBtn: ImpButton | null = null;
+
+  let delDlg: ImpDialog | null = null;
+  let delImpact: ImpCallout | null = null;
+  let delImpactText: HTMLSpanElement | null = null;
+  let delErr: ImpCallout | null = null;
+  let delErrText: HTMLSpanElement | null = null;
+  let delConfirmBtn: ImpButton | null = null;
+  let delCancelBtn: ImpButton | null = null;
+
+  let rowMenu: ImpMenu | null = null;
+
+  let formMode: 'create' | 'edit' = 'create';
+  let editTarget: ChatChannelItem | null = null;
+  let formBusy = false;
+  let formReturnFocus: HTMLElement | null = null;
+
+  let delTarget: ChatChannelItem | null = null;
+  let delBusy = false;
+  let delReqSeq = 0;
+  let delReturnFocus: HTMLElement | null = null;
+
+  const restoreFocus = (el: HTMLElement | null): void => {
+    if (!el || sig.aborted || !el.isConnected || !isElementVisible(el)) return;
+    el.focus({ preventScroll: true });
+  };
+
+  const setFormBusy = (busy: boolean): void => {
+    formBusy = busy;
+    if (formDlg) formDlg.dismissible = !busy;
+    if (nameInput) nameInput.disabled = busy;
+    if (descInput) descInput.disabled = busy;
+    if (cancelBtn) cancelBtn.disabled = busy;
+    if (submitBtn) {
+      submitBtn.loading = busy;
+      submitBtn.disabled = busy;
+    }
+  };
+
+  const setFormError = (msg: string): void => {
+    if (!formErr || !formErrText) return;
+    formErrText.textContent = msg;
+    formErr.hidden = !msg;
+  };
+
+  const setDelBusy = (busy: boolean): void => {
+    delBusy = busy;
+    if (delDlg) delDlg.dismissible = !busy;
+    if (delCancelBtn) delCancelBtn.disabled = busy;
+    if (delConfirmBtn) {
+      delConfirmBtn.loading = busy;
+      delConfirmBtn.disabled = busy;
+    }
+  };
+
+  const setDelError = (msg: string): void => {
+    if (!delErr || !delErrText) return;
+    delErrText.textContent = msg;
+    delErr.hidden = !msg;
+  };
+
+  const applyDeleteImpact = (counts: ChannelUsageCounts): void => {
+    if (!delImpact || !delImpactText) return;
+    const hasContent = counts.messageCount > 0 || counts.taskCount > 0 || counts.subscriptionCount > 0;
+    delImpact.tone = hasContent ? 'warning' : 'info';
+    delImpactText.textContent = formatChannelDeleteImpact(counts);
+  };
+
+  const submitForm = async (): Promise<void> => {
+    if (sig.aborted || formBusy || !formDlg || !nameField || !nameInput || !descField || !descInput) return;
+    nameField.error = '';
+    descField.error = '';
+    setFormError('');
+
+    const current = formMode === 'edit' ? editTarget : null;
+    if (formMode === 'edit' && (!current || !isEditableUserChannel(current))) {
+      setFormError('This channel cannot be edited.');
+      return;
+    }
+
+    const nameCheck = validateUserChannelName(nameInput.value, {
+      existingIds: deps.getExistingIds(),
+      currentId: current?.id ?? null,
+    });
+    if (!nameCheck.ok) {
+      nameField.error = nameCheck.error;
+      focusInput(nameInput);
+      return;
+    }
+    const descCheck = validateChannelDescription(descInput.value);
+    if (!descCheck.ok) {
+      descField.error = descCheck.error;
+      focusInput(descInput);
+      return;
+    }
+
+    setFormBusy(true);
+    if (formMode === 'create') {
+      const res = await deps.api.createChannel(
+        { name: nameCheck.value, description: descCheck.value },
+        sig,
+      );
+      if (sig.aborted) return;
+      setFormBusy(false);
+      if (!res.ok) {
+        if (res.status === 409 || (res.status === 400 && /name/i.test(res.error))) {
+          nameField.error = res.error;
+          focusInput(nameInput);
+        } else if (res.status === 400 && /topic/i.test(res.error)) {
+          descField.error = res.error;
+          focusInput(descInput);
+        } else {
+          setFormError(res.error);
+        }
+        return;
+      }
+      formReturnFocus = null;
+      formDlg.close('programmatic');
+      deps.onCreated(res.data);
+      return;
+    }
+
+    const prev = current!;
+    const res = await deps.api.updateChannel(
+      prev.id,
+      {
+        name: nameCheck.value,
+        description: descCheck.value,
+        ...(typeof prev.version === 'number' ? { expected_version: prev.version } : {}),
+      },
+      sig,
+    );
+    if (sig.aborted) return;
+    setFormBusy(false);
+    if (!res.ok) {
+      if (res.status === 409 && /already exists/i.test(res.error)) {
+        nameField.error = res.error;
+        focusInput(nameInput);
+      } else if (res.status === 400 && /name/i.test(res.error)) {
+        nameField.error = res.error;
+        focusInput(nameInput);
+      } else if (res.status === 400 && /topic/i.test(res.error)) {
+        descField.error = res.error;
+        focusInput(descInput);
+      } else {
+        setFormError(res.error);
+      }
+      return;
+    }
+    if (res.data.renamed) formReturnFocus = null;
+    formDlg.close('programmatic');
+    deps.onUpdated(res.data, prev);
+  };
+
+  const confirmDelete = async (): Promise<void> => {
+    if (sig.aborted || delBusy || !delDlg || !delTarget) return;
+    const target = delTarget;
+    setDelError('');
+    setDelBusy(true);
+    const res = await deps.api.deleteChannel(target.id, sig);
+    if (sig.aborted) return;
+    setDelBusy(false);
+    if (!res.ok) {
+      setDelError(res.error);
+      return;
+    }
+    delReturnFocus = null;
+    delDlg.close('programmatic');
+    deps.onDeleted(res.data, target);
+  };
+
+  const ensureMounted = (): void => {
+    if (mounted || sig.aborted) return;
+    mounted = true;
+    defineButton();
+    defineCallout();
+    defineField();
+    defineInput();
+    defineStack();
+
+    const portal = deps.portalHost ?? doc.body;
+
+    // --- Create / Edit dialog ---
+    const fd = doc.createElement('imp-dialog') as ImpDialog;
+    fd.className = 'swarm-channel-dialog swarm-channel-ui';
+    fd.dataset['part'] = 'channel-form-dialog';
+    fd.size = 'sm';
+
+    const form = doc.createElement('form');
+    form.noValidate = true;
+    const stack = doc.createElement('imp-stack') as ImpStack;
+    stack.gap = '3';
+
+    const fe = doc.createElement('imp-callout') as ImpCallout;
+    fe.tone = 'danger';
+    fe.dataset['part'] = 'form-error';
+    fe.hidden = true;
+    const feText = doc.createElement('span');
+    fe.appendChild(feText);
+
+    const ni = doc.createElement('imp-input') as ImpInput;
+    ni.name = 'name';
+    ni.placeholder = 'e.g. design';
+    ni.dataset['field'] = 'channel-name';
+    ni.setAttribute('autocomplete', 'off');
+    const nf = doc.createElement('imp-field') as ImpField;
+    nf.label = 'Name';
+    nf.hint = "Lowercase letters, numbers, '-' or '_' (max 64).";
+    nf.required = true;
+    nf.dataset['part'] = 'channel-name-field';
+    nf.appendChild(ni);
+
+    const di = doc.createElement('imp-input') as ImpInput;
+    di.name = 'description';
+    di.placeholder = 'Optional short topic';
+    di.dataset['field'] = 'channel-description';
+    const df = doc.createElement('imp-field') as ImpField;
+    df.label = 'Topic';
+    df.hint = `Optional, up to ${MAX_CHANNEL_DESCRIPTION_CHARS} characters.`;
+    df.dataset['part'] = 'channel-description-field';
+    df.appendChild(di);
+
+    const cb = doc.createElement('imp-button') as ImpButton;
+    cb.variant = 'ghost';
+    cb.type = 'button';
+    cb.dataset['action'] = 'cancel-channel-form';
+    cb.textContent = 'Cancel';
+
+    const sb = doc.createElement('imp-button') as ImpButton;
+    sb.variant = 'primary';
+    sb.type = 'submit';
+    sb.dataset['action'] = 'submit-channel-form';
+    const sbLabel = doc.createElement('span');
+    sbLabel.textContent = 'Create channel';
+    sb.appendChild(sbLabel);
+
+    const actions = doc.createElement('imp-stack') as ImpStack;
+    actions.direction = 'row';
+    actions.gap = '2';
+    actions.justify = 'end';
+    actions.wrap = true;
+    actions.append(cb, sb);
+
+    stack.append(fe, nf, df, actions);
+    form.appendChild(stack);
+    fd.appendChild(form);
+
+    ni.addEventListener('imp-input', () => {
+      if (nf.error) nf.error = '';
+      if (!fe.hidden) setFormError('');
+    }, { signal: sig });
+    di.addEventListener('imp-input', () => {
+      if (df.error) df.error = '';
+      if (!fe.hidden) setFormError('');
+    }, { signal: sig });
+    const onFieldKeyDown = (ev: KeyboardEvent): void => {
+      if (ev.key === 'Enter' && !ev.isComposing && !ev.shiftKey && !ev.metaKey && !ev.ctrlKey && !ev.altKey) {
+        ev.preventDefault();
+        void submitForm();
+      }
+    };
+    ni.addEventListener('keydown', onFieldKeyDown, { signal: sig });
+    di.addEventListener('keydown', onFieldKeyDown, { signal: sig });
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      void submitForm();
+    }, { signal: sig });
+    sb.addEventListener('imp-action', () => {
+      if (typeof form.requestSubmit !== 'function') void submitForm();
+    }, { signal: sig });
+    cb.addEventListener('imp-action', () => {
+      if (!formBusy) fd.close('programmatic');
+    }, { signal: sig });
+    fd.addEventListener('imp-close', () => {
+      const target = formReturnFocus;
+      formReturnFocus = null;
+      restoreFocus(target);
+    }, { signal: sig });
+
+    // --- Delete confirmation dialog ---
+    const dd = doc.createElement('imp-dialog') as ImpDialog;
+    dd.className = 'swarm-channel-dialog swarm-channel-ui';
+    dd.dataset['part'] = 'channel-delete-dialog';
+    dd.size = 'sm';
+
+    const dStack = doc.createElement('imp-stack') as ImpStack;
+    dStack.gap = '3';
+
+    const dImp = doc.createElement('imp-callout') as ImpCallout;
+    dImp.tone = 'info';
+    dImp.dataset['part'] = 'delete-impact';
+    const dImpText = doc.createElement('span');
+    dImp.appendChild(dImpText);
+
+    const dErr = doc.createElement('imp-callout') as ImpCallout;
+    dErr.tone = 'danger';
+    dErr.dataset['part'] = 'delete-error';
+    dErr.hidden = true;
+    const dErrText = doc.createElement('span');
+    dErr.appendChild(dErrText);
+
+    const dCancel = doc.createElement('imp-button') as ImpButton;
+    dCancel.variant = 'ghost';
+    dCancel.type = 'button';
+    dCancel.dataset['action'] = 'cancel-delete-channel';
+    dCancel.textContent = 'Cancel';
+
+    const dConfirm = doc.createElement('imp-button') as ImpButton;
+    dConfirm.variant = 'danger';
+    dConfirm.type = 'button';
+    dConfirm.dataset['action'] = 'confirm-delete-channel';
+    dConfirm.textContent = 'Delete channel';
+
+    const dActions = doc.createElement('imp-stack') as ImpStack;
+    dActions.direction = 'row';
+    dActions.gap = '2';
+    dActions.justify = 'end';
+    dActions.wrap = true;
+    dActions.append(dCancel, dConfirm);
+
+    dStack.append(dImp, dErr, dActions);
+    dd.appendChild(dStack);
+
+    dCancel.addEventListener('imp-action', () => {
+      if (!delBusy) dd.close('programmatic');
+    }, { signal: sig });
+    dConfirm.addEventListener('imp-action', () => {
+      void confirmDelete();
+    }, { signal: sig });
+    dd.addEventListener('imp-close', () => {
+      delReqSeq += 1;
+      const target = delReturnFocus;
+      delReturnFocus = null;
+      restoreFocus(target);
+    }, { signal: sig });
+
+    // --- Shared row actions menu ---
+    const menu = doc.createElement('imp-menu') as ImpMenu;
+    menu.className = 'swarm-channel-menu swarm-channel-ui';
+    menu.dataset['part'] = 'channel-row-menu';
+    menu.placement = 'bottom-end';
+    menu.addEventListener('imp-close', () => { menu.anchor = null; }, { signal: sig });
+
+    portal.append(fd, dd, menu);
+
+    formDlg = fd;
+    formErr = fe;
+    formErrText = feText;
+    nameField = nf;
+    nameInput = ni;
+    descField = df;
+    descInput = di;
+    submitBtn = sb;
+    submitLabel = sbLabel;
+    cancelBtn = cb;
+    delDlg = dd;
+    delImpact = dImp;
+    delImpactText = dImpText;
+    delErr = dErr;
+    delErrText = dErrText;
+    delConfirmBtn = dConfirm;
+    delCancelBtn = dCancel;
+    rowMenu = menu;
+  };
+
+  const openForm = (mode: 'create' | 'edit', channel: ChatChannelItem | null, trigger?: HTMLElement | null): void => {
+    if (sig.aborted) return;
+    if (mode === 'edit' && (!channel || !isEditableUserChannel(channel))) return;
+    ensureMounted();
+    if (!formDlg || !nameField || !nameInput || !descField || !descInput || !submitBtn || !submitLabel) return;
+    if (rowMenu?.open) rowMenu.hide();
+    formMode = mode;
+    editTarget = mode === 'edit' ? channel : null;
+    formReturnFocus = trigger ?? (doc.activeElement instanceof HTMLElement ? doc.activeElement : null);
+    nameField.error = '';
+    descField.error = '';
+    setFormError('');
+    setFormBusy(false);
+    if (mode === 'create') {
+      formDlg.title = 'New channel';
+      formDlg.description = 'Create a channel for a focused conversation.';
+      nameInput.value = '';
+      descInput.value = '';
+      submitLabel.textContent = 'Create channel';
+    } else {
+      const ch = channel!;
+      formDlg.title = `Edit #${ch.label}`;
+      formDlg.description = 'Renaming moves existing messages, tasks, and subscriptions automatically.';
+      nameInput.value = ch.id;
+      descInput.value = ch.description;
+      submitLabel.textContent = 'Save changes';
+    }
+    formDlg.show();
+    queueMicrotask(() => {
+      if (!sig.aborted && formDlg?.open && nameInput) focusInput(nameInput);
+    });
+  };
+
+  const openDelete = (channel: ChatChannelItem, trigger?: HTMLElement | null): void => {
+    if (sig.aborted || !isEditableUserChannel(channel)) return;
+    ensureMounted();
+    if (!delDlg || !delCancelBtn) return;
+    if (rowMenu?.open) rowMenu.hide();
+    delTarget = channel;
+    delReturnFocus = trigger ?? (doc.activeElement instanceof HTMLElement ? doc.activeElement : null);
+    setDelError('');
+    setDelBusy(false);
+    delDlg.title = `Delete #${channel.label}?`;
+    delDlg.description = 'The channel will be removed for everyone.';
+    const localCounts = deps.getLocalCounts(channel.id);
+    applyDeleteImpact(localCounts);
+    delDlg.show();
+    queueMicrotask(() => {
+      if (!sig.aborted && delDlg?.open && delCancelBtn) delCancelBtn.focus({ preventScroll: true });
+    });
+    const reqId = ++delReqSeq;
+    void deps.api.getChannel(channel.id, sig).then((res) => {
+      if (sig.aborted || reqId !== delReqSeq || !delDlg?.open || !res.ok) return;
+      applyDeleteImpact({
+        messageCount: res.data.message_count ?? localCounts.messageCount,
+        taskCount: res.data.task_count ?? localCounts.taskCount,
+        subscriptionCount: res.data.subscription_count ?? localCounts.subscriptionCount,
+      });
+    });
+  };
+
+  const closeMenu = (): void => {
+    if (rowMenu?.open) rowMenu.hide();
+  };
+
+  const closeAll = (): void => {
+    delReqSeq += 1;
+    formReturnFocus = null;
+    delReturnFocus = null;
+    closeMenu();
+    if (formDlg?.open) formDlg.open = false;
+    if (delDlg?.open) delDlg.open = false;
+  };
+
+  sig.addEventListener('abort', () => {
+    closeAll();
+    formDlg?.remove();
+    delDlg?.remove();
+    rowMenu?.remove();
+    formDlg = null;
+    delDlg = null;
+    rowMenu = null;
+    mounted = false;
+  }, { once: true });
+
+  return {
+    openCreate: (trigger) => openForm('create', null, trigger),
+    openEdit: (channel, trigger) => openForm('edit', channel, trigger),
+    openDelete,
+    openRowMenu: (anchor, channel) => {
+      if (sig.aborted || !isEditableUserChannel(channel)) return;
+      ensureMounted();
+      if (!rowMenu) return;
+      if (rowMenu.open && rowMenu.anchor === anchor) {
+        rowMenu.hide();
+        return;
+      }
+      const items: MenuItem[] = [
+        { id: 'edit', label: 'Edit channel\u2026', onSelect: () => openForm('edit', channel, anchor) },
+        { id: 'delete', label: 'Delete channel\u2026', tone: 'danger', onSelect: () => openDelete(channel, anchor) },
+      ];
+      rowMenu.items = items;
+      rowMenu.show(anchor);
+    },
+    closeMenu,
+    closeAll,
+  };
+}
+
+/** Dependencies for `bindFeedChannels`. */
+export interface BindFeedChannelsOpts {
+  readonly doc: Document;
+  readonly host: HTMLElement;
+  readonly ctx: Pick<WidgetContext, 'state' | 'dispatch' | 'signal' | 'owner'>;
+  readonly bus: SwarmSharedBus;
+  readonly paramsSig: ReadonlySignal<JsonObject>;
+  readonly inChatSig: ReadonlySignal<boolean>;
+  readonly activeThreadSig: ReadonlySignal<string>;
+  readonly taskQuery: ReadonlySignal<QueryResult<NodeRecord>>;
+  readonly pinnedSig?: ReadonlySignal<boolean>;
+  readonly getScroller?: () => HTMLElement | null;
+  readonly api?: ChannelsApiClient;
+  readonly getStoreId?: () => string;
+}
+
+/** Reactive channel state, drawer, CRUD overlays, and URL/breadcrumb sync bound to `swarm.feed`. */
+export interface FeedChannelsBinding {
+  readonly registered: ReadonlySignal<readonly PluginChannelDescriptor[]>;
+  readonly userChannels: ReadonlySignal<readonly UserChannelDescriptor[]>;
+  readonly visible: ReadonlySignal<readonly ChatChannelItem[]>;
+  readonly active: ReadonlySignal<string>;
+  readonly routedAbout: ReadonlySignal<ReadonlyMap<string, string>>;
+  filter(messages: readonly GraphMessage[]): readonly GraphMessage[];
+  emptyDescription(channelId: string): string;
+  resolveSend(replyTo: string | null, explicitChannel: string | null): string;
+  syncUnread(
+    graph: { readonly messagesById: ReadonlyMap<string, ChannelActivityMessage>; readonly headSeq: number },
+    complete: boolean,
+    watermark: number | null,
+    selfId: string,
+    atBottom?: boolean,
+  ): void;
+  start(getMessagesById: (track: boolean) => ReadonlyMap<string, GraphMessage>): void;
+}
+
+/**
+ * Wires the shared channel query, pre-SSE overlay reconciliation, slide-over channel drawer,
+ * lightweight CRUD controller, live rename/delete URL fallback, and Chat breadcrumb for `swarm.feed`.
+ */
+export function bindFeedChannels(opts: BindFeedChannelsOpts): FeedChannelsBinding {
+  const { doc, host, ctx, bus, paramsSig, inChatSig, activeThreadSig, taskQuery } = opts;
+  const sig = ctx.signal;
+  const chQuery = queryNodes(ctx.state, undefined, sig, CHANNEL_QUERY_TAGS);
+  const requested = computed(() => readRouteParam(paramsSig.value, bus.route.value, 'channel', ''));
+  const nodes = computed(() => mergeChannelNodes(chQuery.value.items, bus.channelOverlay.value));
+  const registered = computed(() => projectPluginChannels(nodes.value));
+  const userChannels = computed(() => projectUserChannels(nodes.value));
+  const visible = computed(() => buildVisibleChannels(registered.value, userChannels.value));
+  const active = computed(() => resolveActiveChannel(requested.value, visible.value));
+  const routedAbout = computed(() => buildRoutedAboutIndex(taskQuery.value.items, registered.value, userChannels.value));
+
+  const api = opts.api ?? createChannelsApiClient({
+    getStoreId: () => {
+      const fromOpt = opts.getStoreId?.().trim();
+      if (fromOpt) return fromOpt;
+      const p = paramsSig.peek()['store_id'];
+      return typeof p === 'string' ? p.trim() : '';
+    },
+  });
+
+  const emptyMsgs: ReadonlyMap<string, GraphMessage> = new Map();
+  let readMessages: (track: boolean) => ReadonlyMap<string, GraphMessage> = () => emptyMsgs;
+  let prevUserChannels: Map<string, UserChannelDescriptor> | undefined;
+  let pendingRename: { readonly from: string; readonly to: string } | null = null;
+  let menuActiveId = '';
+  let lastFallbackReq = '';
+  let lastCrumbSig = '';
+
+  const applyOverlay = (
+    upsert: ChannelApiRecord | null,
+    remove?: { readonly id: string; readonly version?: number; readonly updatedAt?: number },
+  ): void => {
+    const cur = bus.channelOverlay.peek();
+    const upserts = new Map(cur.upserts);
+    const deletes = new Map(cur.deletes);
+    if (remove) {
+      const nid = `${CHANNEL_TAG_PREFIX}${remove.id}`;
+      upserts.delete(nid);
+      deletes.set(nid, { version: remove.version ?? 1, updatedAt: remove.updatedAt ?? 0 });
+    }
+    if (upsert) {
+      const node = channelRecordToNode(upsert);
+      if (node) {
+        deletes.delete(node.id);
+        upserts.set(node.id, node);
+      }
+    }
+    const cq = chQuery.peek();
+    const nextOverlay = reconcileChannelOverlay(
+      cq.items,
+      { upserts, deletes },
+      cq.completeness === 'complete',
+    );
+    if (nextOverlay !== cur) bus.channelOverlay.value = nextOverlay;
+  };
+
+  const crud = createChannelCrudController(doc, sig, {
+    api,
+    getExistingIds: () => visible.peek().map((c) => c.id),
+    getLocalCounts: (channelId) => {
+      const reg = registered.peek();
+      const users = userChannels.peek();
+      const routed = routedAbout.peek();
+      let messageCount = 0;
+      for (const msg of readMessages(false).values()) {
+        if (msg.pending || msg.status === 'failed') continue;
+        if (resolveMessageChannel(msg, reg, routed, users) === channelId) messageCount += 1;
+      }
+      let taskCount = 0;
+      for (const t of taskQuery.peek().items) {
+        if (t.deleted) continue;
+        const b = t.body && typeof t.body === 'object' && !Array.isArray(t.body) ? t.body : null;
+        const bch = typeof b?.['channel'] === 'string' ? b['channel'] : undefined;
+        if (resolveNodeChannel(t.tags, bch, reg, users) === channelId) taskCount += 1;
+      }
+      return { messageCount, taskCount, subscriptionCount: 0 };
+    },
+    onCreated: (rec) => {
+      applyOverlay(rec);
+      list.close('programmatic');
+      navigateSwarm(doc, bus, ctx, { view: 'chat', channel: rec.id, thread: '' });
+    },
+    onUpdated: (payload, prev) => {
+      const nextId = payload.channel.id;
+      const renamed = nextId !== prev.id;
+      const wasViewing = renamed && (
+        active.peek() === prev.id || normalizeChannelParam(requested.peek()) === prev.id
+      );
+      if (wasViewing) pendingRename = { from: prev.id, to: nextId };
+      applyOverlay(payload.channel, renamed ? prev : undefined);
+      if (wasViewing && bus.route.peek().channel !== nextId) {
+        navigateSwarm(doc, bus, ctx, { view: 'chat', channel: nextId }, { replace: true });
+      }
+      if (renamed && list.isOpen) {
+        queueMicrotask(() => { if (!sig.aborted) list.focusChannel(nextId); });
+      }
+    },
+    onDeleted: (_payload, prev) => {
+      const wasViewing = active.peek() === prev.id
+        || normalizeChannelParam(requested.peek()) === prev.id;
+      const sseAlreadyReset = !wasViewing && menuActiveId === prev.id && active.peek() === MAIN_CHANNEL;
+      if (menuActiveId === prev.id) menuActiveId = '';
+      if (pendingRename?.from === prev.id || pendingRename?.to === prev.id) pendingRename = null;
+      prevUserChannels?.delete(prev.id);
+      applyOverlay(null, prev);
+      if (wasViewing || sseAlreadyReset) {
+        list.close('programmatic');
+        if (wasViewing) {
+          navigateSwarm(doc, bus, ctx, { view: 'chat', channel: '', thread: '' }, { replace: true });
+        }
+      } else if (list.isOpen) {
+        queueMicrotask(() => { if (!sig.aborted) list.focusChannel(active.peek()); });
+      }
+    },
+  });
+
+  const list = createChannelListController(doc, host, {
+    signal: sig,
+    ...(opts.getScroller ? { getScroller: opts.getScroller } : {}),
+    onSelect: (nextId) => {
+      navigateSwarm(doc, bus, ctx, {
+        view: 'chat',
+        channel: nextId === MAIN_CHANNEL ? '' : nextId,
+        thread: '',
+      });
+    },
+    onCreate: (trigger) => crud.openCreate(trigger),
+    onRowMenu: (anchor, channel) => {
+      menuActiveId = active.peek() === channel.id ? channel.id : '';
+      crud.openRowMenu(anchor, channel);
+    },
+    onClose: () => crud.closeMenu(),
+  });
+
+  return {
+    registered,
+    userChannels,
+    visible,
+    active,
+    routedAbout,
+    filter: (messages) => filterMessagesForChannel(
+      messages, active.value, registered.value, routedAbout.value, userChannels.value,
+    ),
+    emptyDescription: (channelId) => {
+      const item = visible.value.find((c) => c.id === channelId);
+      return item?.source === 'user'
+        ? (item.description || 'Send a message in the omnibox below to start the conversation.')
+        : `Activity routed to ${channelId} will appear here.`;
+    },
+    resolveSend: (replyTo, explicitChannel) => resolveSendChannel({
+      replyTo,
+      explicitChannel,
+      activeChannel: active.peek(),
+      registered: registered.peek(),
+      userChannels: userChannels.peek(),
+      visible: visible.peek(),
+      lookupMessage: (id) => readMessages(false).get(id),
+      routedAboutIds: routedAbout.peek(),
+    }),
+    syncUnread: (graph, complete, watermark, selfId, atBottom) => {
+      list.syncUnread(
+        graph, complete, watermark, selfId, registered.peek(), routedAbout.peek(), atBottom, userChannels.peek(),
+      );
+    },
+    start(getMessagesById) {
+      readMessages = getMessagesById;
+      effect(() => {
+        const cq = chQuery.value;
+        const cur = bus.channelOverlay.peek();
+        const next = reconcileChannelOverlay(cq.items, cur, cq.completeness === 'complete');
+        if (next !== cur) bus.channelOverlay.value = next;
+      }, { signal: sig, owner: ctx.owner });
+
+      effect(() => {
+        const vis = visible.value;
+        const reg = registered.value;
+        const users = userChannels.value;
+        const req = requested.value;
+        const reqNorm = normalizeChannelParam(req);
+        const act = active.value;
+        const openThreadId = activeThreadSig.value.trim();
+        const chComplete = chQuery.value.completeness === 'complete';
+
+        if (bus.activeChannel.peek() !== act) bus.activeChannel.value = act;
+        const inChat = inChatSig.value;
+        if (!inChat) crud.closeAll();
+        list.update(vis, act, inChat, opts.pinnedSig?.value, Boolean(openThreadId));
+
+        if (pendingRename && (reqNorm !== pendingRename.from || !vis.some((c) => c.id === pendingRename!.to))) {
+          pendingRename = null;
+        }
+        const trackThread = Boolean(openThreadId && (reg.length > 0 || users.length > 0));
+        const fb = pendingRename
+          ? { key: `${pendingRename.from}->${pendingRename.to}\0${openThreadId}`, patch: { channel: pendingRename.to } }
+          : resolveHiddenChannelFallback(
+            req, act, openThreadId, vis, reg,
+            readMessages(trackThread),
+            trackThread ? routedAbout.value : routedAbout.peek(),
+            users,
+            prevUserChannels,
+          );
+        if (chComplete) prevUserChannels = new Map(users.map((uc) => [uc.id, uc]));
+        if (chComplete && fb) {
+          if (fb.patch.channel) pendingRename = { from: reqNorm, to: fb.patch.channel };
+          if (lastFallbackReq !== fb.key) {
+            lastFallbackReq = fb.key;
+            navigateSwarm(doc, bus, ctx, fb.patch, { replace: true });
+          }
+        } else if (!fb) {
+          lastFallbackReq = '';
+        }
+
+        if (openThreadId) {
+          lastCrumbSig = '';
+        } else {
+          const activeLabel = vis.find((c) => c.id === act)?.label ?? act;
+          const segs = buildChatBreadcrumbSegments(act, vis.length, null, activeLabel);
+          const crumbSig = `${vis.length > 1 ? 1 : 0}\0${act}\0${activeLabel}`;
+          if (crumbSig !== lastCrumbSig) {
+            lastCrumbSig = crumbSig;
+            host.dispatchEvent(new CustomEvent('imp-workbench-detail', {
+              bubbles: true,
+              detail: { view: 'chat', keys: [`channel:${act}`], segments: segs },
+            }));
+          }
+        }
+      }, { signal: sig, owner: ctx.owner });
+    },
+  };
+}

@@ -3511,3 +3511,245 @@ fn consolidate_main_channel_preserves_plugin_channel_actors_and_heals_human_pinn
     assert!(disabled.has_tag("channel:main") && !disabled.has_tag("channel:ops"));
     assert!(actor_delete(&store, &Caller::new("w-disabled"), "w-disabled").is_err());
 }
+
+#[test]
+fn user_channel_crud_validation_migration_idempotency_and_consolidation() {
+    use impromptu_store::{CommitOp, ProtectedWrites};
+    use impromptu_swarm::{
+        canonical_channel_for_store, channel_create, channel_delete, channel_update,
+        channel_usage_counts, consolidate_main_channel, list_registered_user_channels,
+        swarm_protected_writes_rules, ChannelCreateReq, ChannelCrudError, ChannelUpdateReq,
+        TAG_PLUGIN_CHANNEL, TAG_USER_CHANNEL,
+    };
+
+    let clock = Arc::new(AtomicI64::new(10_000));
+    let clk = Arc::clone(&clock);
+    let mut pw = ProtectedWrites::default();
+    pw.extend_rules(swarm_protected_writes_rules());
+    let store = Store::from_backend(Arc::new(
+        MemoryBackend::new().with_clock(Arc::new(move || clk.load(Ordering::SeqCst))),
+    ))
+    .with_protected_writes(pw);
+    configure_swarm_store(&store);
+    store.install_hook_plugin(&Swarm::default()).unwrap();
+
+    let owner = Caller::new("human:owner");
+    let alice = Caller::new("human:alice");
+    let w1 = Caller::new("agent:w1");
+    let w2 = Caller::new("agent:w2");
+
+    // Seed a plugin-managed channel and two agent actors.
+    store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("channel:imp::ops".into()),
+                tags: vec!["channel".into(), TAG_PLUGIN_CHANNEL.into(), "channel:imp::ops".into()],
+                body: json!({
+                    "name": "imp::ops", "label": "imp::ops", "plugin": "ops",
+                    "source": "plugin", "enabled": true, "visible": true,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    for id in ["w1", "w2"] {
+        actor_upsert(
+            &store,
+            &owner,
+            ActorUpsertReq {
+                id: Some(format!("agent:{id}")),
+                tags: vec!["role:worker".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    // 1. Validation, reserved names, and non-human rejection produce zero partial writes.
+    let seq0 = store.head_seq().unwrap();
+    for bad in ["", "   ", "#", "-bad", "bad-", "_bad", "bad_", "has space", "a/b", "##x", &"a".repeat(65)] {
+        let err = channel_create(&store, &owner, ChannelCreateReq { name: bad.into(), description: None }).unwrap_err();
+        assert!(matches!(err, ChannelCrudError::Invalid(_)), "bad={bad:?} got {err:?}");
+    }
+    assert!(matches!(
+        channel_create(&store, &owner, ChannelCreateReq { name: "ok".into(), description: Some("a\nb".into()) }),
+        Err(ChannelCrudError::Invalid(_))
+    ));
+    assert!(matches!(
+        channel_create(&store, &owner, ChannelCreateReq { name: "ok".into(), description: Some("x".repeat(241)) }),
+        Err(ChannelCrudError::Invalid(_))
+    ));
+    for reserved in ["main", "#MAIN", "channel:main", "imp::ops", "IMP::new"] {
+        assert!(matches!(
+            channel_create(&store, &owner, ChannelCreateReq { name: reserved.into(), description: None }),
+            Err(ChannelCrudError::Protected(_))
+        ));
+        assert!(matches!(
+            channel_update(&store, &owner, reserved, ChannelUpdateReq { name: Some("other".into()), ..Default::default() }),
+            Err(ChannelCrudError::Protected(_))
+        ));
+        assert!(matches!(channel_delete(&store, &owner, reserved), Err(ChannelCrudError::Protected(_))));
+    }
+    assert!(matches!(
+        channel_create(&store, &w1, ChannelCreateReq { name: "design".into(), description: None }),
+        Err(ChannelCrudError::PermissionDenied(_))
+    ));
+    let direct_err = store
+        .commit_as(
+            &w1,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("channel:spoof".into()),
+                tags: vec!["channel".into(), TAG_USER_CHANNEL.into()],
+                owner: w1.principal.clone(),
+                body: json!({ "name": "spoof", "source": "user" }),
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(direct_err, CommitError::PermissionDenied(_)), "{direct_err:?}");
+    assert_eq!(store.head_seq().unwrap(), seq0, "rejected creates must emit zero writes");
+
+    // 2. Create empty channels (normalized), reject post-normalization duplicates, preserve across consolidation.
+    let design = channel_create(
+        &store,
+        &owner,
+        ChannelCreateReq { name: "  #Design  ".into(), description: Some(" UI critiques ".into()) },
+    )
+    .unwrap();
+    assert_eq!(design.id, "design");
+    assert_eq!(design.description, "UI critiques");
+    let seq_after_create = store.head_seq().unwrap();
+    assert!(matches!(
+        channel_create(&store, &alice, ChannelCreateReq { name: "channel:DESIGN".into(), description: None }),
+        Err(ChannelCrudError::Conflict(_))
+    ));
+    assert_eq!(store.head_seq().unwrap(), seq_after_create);
+    let _docs = channel_create(&store, &alice, ChannelCreateReq { name: "docs".into(), description: None }).unwrap();
+    assert_eq!(canonical_channel_for_store(&store, Some("#DESIGN")).unwrap(), "design");
+    assert_eq!(canonical_channel_for_store(&store, Some("unknown")).unwrap(), "main");
+    assert_eq!(
+        list_registered_user_channels(&store).unwrap().into_iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec!["design", "docs"]
+    );
+    let rep = consolidate_main_channel(&store).unwrap();
+    assert_eq!(rep.deleted_channel_nodes, 0);
+    assert_eq!(list_registered_user_channels(&store).unwrap().len(), 2);
+
+    // 3. Populate messages (root + reply inheriting channel), task, subscriptions, and opt-out.
+    let root = reply_in_store(
+        &store,
+        &w1,
+        ReplyReq { body: "First draft".into(), channel: Some("design".into()), ..Default::default() },
+    )
+    .unwrap();
+    let reply = reply_in_store(
+        &store,
+        &alice,
+        ReplyReq { body: "Looks crisp".into(), thread_id: Some(root.message.id.clone()), ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(reply.message.body["channel"], json!("design"));
+    let task = task_create(
+        &store,
+        &owner,
+        TaskCreateReq { title: "Polish drawer".into(), channel: Some("design".into()), ..Default::default() },
+    )
+    .unwrap();
+    channel_subscribe(&store, &alice, ChannelSubReq { channel: Some("design".into()), ..Default::default() }).unwrap();
+    channel_subscribe(&store, &w1, ChannelSubReq { channel: Some("design".into()), ..Default::default() }).unwrap();
+    channel_unsubscribe(&store, &w2, ChannelSubReq { channel: Some("design".into()), ..Default::default() }).unwrap();
+
+    let counts = channel_usage_counts(&store, "design").unwrap();
+    assert!(counts.message_count >= 2, "counts={counts:?}");
+    assert_eq!(counts.task_count, 1);
+    assert_eq!(counts.subscription_count, 2);
+    let conv_design = query_conversation(&store, ConversationQuery { channel: Some("design".into()), ..Default::default() }).unwrap();
+    assert!(conv_design.iter().any(|m| m.id == root.message.id));
+    let conv_main = query_conversation(&store, ConversationQuery { channel: Some("main".into()), ..Default::default() }).unwrap();
+    assert!(!conv_main.iter().any(|m| m.id == root.message.id));
+
+    // 4. Topic update, idempotent no-op, stale CAS conflict, and duplicate-name rename rejection.
+    clock.store(11_000, Ordering::SeqCst);
+    let noop = channel_update(&store, &alice, "design", ChannelUpdateReq { description: Some("UI critiques".into()), ..Default::default() }).unwrap();
+    assert!(!noop.changed && !noop.renamed);
+    let edited = channel_update(
+        &store,
+        &alice,
+        "design",
+        ChannelUpdateReq { description: Some("Design reviews".into()), expected_version: Some(design.version), ..Default::default() },
+    )
+    .unwrap();
+    assert!(edited.changed && !edited.renamed);
+    assert_eq!(edited.channel.description, "Design reviews");
+    assert!(matches!(
+        channel_update(&store, &alice, "design", ChannelUpdateReq { description: Some("stale".into()), expected_version: Some(design.version), ..Default::default() }),
+        Err(ChannelCrudError::Conflict(_))
+    ));
+    let seq_before_dup = store.head_seq().unwrap();
+    assert!(matches!(
+        channel_update(&store, &alice, "design", ChannelUpdateReq { name: Some("#DOCS".into()), ..Default::default() }),
+        Err(ChannelCrudError::Conflict(_))
+    ));
+    assert_eq!(store.head_seq().unwrap(), seq_before_dup);
+
+    // 5. Rename `design` -> `ux` migrates messages, task, subscriptions, and opt-out atomically; retry is idempotent.
+    clock.store(12_000, Ordering::SeqCst);
+    let renamed = channel_update(
+        &store,
+        &alice,
+        "design",
+        ChannelUpdateReq { name: Some("#UX".into()), description: Some("UX reviews".into()), expected_version: Some(edited.channel.version) },
+    )
+    .unwrap();
+    assert!(renamed.renamed && renamed.changed);
+    assert_eq!(renamed.channel.id, "ux");
+    assert_eq!(renamed.channel.renamed_from.as_deref(), Some("design"));
+    assert_eq!(renamed.migrated_tasks, 1);
+    assert_eq!(renamed.migrated_subscriptions, 2);
+    assert!(renamed.migrated_messages >= 2);
+    assert!(store.node_get("channel:design").unwrap().is_none_or(|n| n.deleted));
+    for nid in [&root.message.id, &reply.message.id, &task.task.id] {
+        let n = store.node_get(nid).unwrap().unwrap();
+        assert!(n.has_tag("channel:ux") && !n.has_tag("channel:design"), "{nid}: {:?}", n.tags);
+        assert_eq!(n.body["channel"], json!("ux"));
+    }
+    assert_eq!(store.edge_list_kind(None, Some("node:channel:design"), Some(EDGE_KIND_SUBSCRIBES)).unwrap().len(), 0);
+    assert_eq!(store.edge_list_kind(None, Some("node:channel:ux"), Some(EDGE_KIND_SUBSCRIBES)).unwrap().len(), 2);
+    let w2_node = store.node_get("agent:w2").unwrap().unwrap();
+    let opt_out = w2_node.body["meta"]["opt_out"].as_array().cloned().unwrap_or_default();
+    assert!(opt_out.contains(&json!("channel:ux")) && !opt_out.contains(&json!("channel:design")), "{opt_out:?}");
+
+    let retry = channel_update(&store, &alice, "design", ChannelUpdateReq { name: Some("ux".into()), description: Some("UX reviews".into()), expected_version: None }).unwrap();
+    assert!(!retry.changed && !retry.renamed && retry.channel.id == "ux");
+
+    // 6. Consolidation still preserves populated user channel + subscriptions.
+    let rep2 = consolidate_main_channel(&store).unwrap();
+    assert_eq!(rep2.deleted_channel_nodes, 0);
+    assert_eq!(rep2.migrated_messages, 0);
+    assert_eq!(store.edge_list_kind(None, Some("node:channel:ux"), Some(EDGE_KIND_SUBSCRIBES)).unwrap().len(), 2);
+
+    // 7. Delete `ux` moves content to `main`, drops subscriptions/opt-out, is idempotent, and recreate starts empty.
+    clock.store(13_000, Ordering::SeqCst);
+    let del = channel_delete(&store, &alice, "ux").unwrap();
+    assert!(del.deleted);
+    assert_eq!(del.moved_tasks, 1);
+    assert_eq!(del.removed_subscriptions, 2);
+    assert!(del.moved_messages >= 2);
+    for nid in [&root.message.id, &reply.message.id, &task.task.id] {
+        let n = store.node_get(nid).unwrap().unwrap();
+        assert!(n.has_tag("channel:main") && !n.has_tag("channel:ux"), "{nid}: {:?}", n.tags);
+        assert_eq!(n.body["channel"], json!("main"));
+    }
+    assert_eq!(store.edge_list_kind(None, Some("node:channel:ux"), Some(EDGE_KIND_SUBSCRIBES)).unwrap().len(), 0);
+    let w2_after = store.node_get("agent:w2").unwrap().unwrap();
+    assert!(w2_after.body["meta"].get("opt_out").is_none(), "{:?}", w2_after.body["meta"]);
+
+    let del2 = channel_delete(&store, &alice, "ux").unwrap();
+    assert!(!del2.deleted && del2.moved_messages == 0);
+
+    clock.store(14_000, Ordering::SeqCst);
+    let recreated = channel_create(&store, &owner, ChannelCreateReq { name: "ux".into(), description: None }).unwrap();
+    assert_eq!(recreated.id, "ux");
+    assert_eq!(channel_usage_counts(&store, "ux").unwrap(), Default::default());
+}

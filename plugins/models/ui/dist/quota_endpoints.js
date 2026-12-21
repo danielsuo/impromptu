@@ -746,7 +746,9 @@ function renderEndpointRow(doc, row, opts) {
     if (m.isDefault)
         identTop.append(badge(doc, 'Default', 'accent'));
     if (m.isFallback) {
-        identTop.append(badge(doc, 'Fallback', 'neutral', { outline: true }));
+        const fbBadge = badge(doc, 'Fallback', 'neutral');
+        fbBadge.dataset['part'] = 'ep-badge-syntax';
+        identTop.append(fbBadge);
     }
     if (row.staleInConfig) {
         identTop.append(badge(doc, 'In config', 'danger', {
@@ -755,10 +757,11 @@ function renderEndpointRow(doc, row, opts) {
         }));
     }
     else if (m.inConfig && !m.isDefault) {
-        identTop.append(badge(doc, 'Config', 'neutral', {
-            outline: true,
+        const cfgBadge = badge(doc, 'Config', 'neutral', {
             title: 'Configured in allowed/routing models',
-        }));
+        });
+        cfgBadge.dataset['part'] = 'ep-badge-info';
+        identTop.append(cfgBadge);
     }
     ident.append(identTop);
     const sub = el(doc, 'div', 'ep-sub');

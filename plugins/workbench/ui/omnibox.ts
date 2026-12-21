@@ -14,6 +14,8 @@ import {
   defineOmnibox,
   hidePopoverSafe,
   isImeComposing,
+  prefersEnterNewline,
+  resolveEnterKeyAction,
   showPopoverSafe,
 } from '@imp/components/omnibox';
 import { toast } from '@imp/components/toast';
@@ -1626,7 +1628,8 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       const res = await opts.dispatcher.dispatch(slash.name, undefined, { source: 'omnibox', target: box });
       return res.ok;
     }
-    setHint(`Unknown command ${slash.raw} \u2014 Shift+Enter for newline or leading space to send literally`);
+    const nlHint = prefersEnterNewline(doc.defaultView) ? 'Enter' : 'Shift+Enter';
+    setHint(`Unknown command ${slash.raw} \u2014 ${nlHint} for newline or leading space to send literally`);
     return false;
   };
 
@@ -1639,23 +1642,27 @@ export function mountWorkbenchOmnibox(hostEl: HTMLElement, opts: WorkbenchOmnibo
       }
     }, { signal: opts.signal });
 
+    let inpComposing = false;
+    inp.addEventListener('compositionstart', () => { inpComposing = true; }, { signal: opts.signal });
+    inp.addEventListener('compositionend', () => { inpComposing = false; }, { signal: opts.signal });
     inp.addEventListener('keydown', (ev: KeyboardEvent) => {
-      if (isImeComposing(ev)) return;
+      if (isImeComposing(ev, inpComposing)) return;
       const plain = !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey;
-      if (ev.key === 'Enter' && plain) {
+      const action = resolveEnterKeyAction(ev, { enterNewline: prefersEnterNewline(doc.defaultView), composing: inpComposing });
+      if (ev.key === 'Enter' && (plain || action === 'submit')) {
         const slash = parseSlashCommand(inp.value);
         if (slash !== null) {
           const spec = aliasMap.get(slash.name);
           const hasExactWithArg = Boolean(spec && slash.arg && spec.parseArgs && spec.parseArgs(slash.arg) !== null);
           const hasSelectedOption = box.popupOpen && inp.hasAttribute('aria-activedescendant');
-          if (hasExactWithArg || !hasSelectedOption) {
+          if ((hasExactWithArg && (action === 'submit' || box.popupOpen)) || (action === 'submit' && !hasSelectedOption)) {
             ev.preventDefault();
             ev.stopImmediatePropagation();
             void runDirectSlash(slash);
           }
           return;
         }
-        if (inp.value.trim().length === 0 && attachments.length > 0 && !box.popupOpen) {
+        if (action === 'submit' && !box.loading && inp.value.trim().length === 0 && attachments.length > 0 && !box.popupOpen) {
           ev.preventDefault();
           ev.stopImmediatePropagation();
           submitMessage('');

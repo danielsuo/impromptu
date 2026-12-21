@@ -4,6 +4,10 @@
 import { mintClientOpId } from '@imp/core/dispatch.js';
 import { computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import { buildSendMessageOps, extractAuxRefs, resolveAuxRef, } from './graph.js';
+export const EMPTY_SWARM_CHANNEL_OVERLAY = Object.freeze({
+    upserts: new Map(),
+    deletes: new Map(),
+});
 const ROUTE_DEFAULTS = Object.freeze({
     view: 'chat', channel: '', thread: '', q: '', status: 'all', focus: '', agent: '', tab: 'models',
 });
@@ -39,6 +43,7 @@ export function acquireSwarmBus(doc, sig) {
         const bus = {
             route,
             activeChannel: signal('main'),
+            channelOverlay: signal(EMPTY_SWARM_CHANNEL_OVERLAY),
             pendingSends: signal([]),
             restoreFocusTo: signal(null),
             threadOpenIntent: signal(null),
@@ -727,6 +732,10 @@ function sameResolvedKnowledge(msg, prevKn, nextKn) {
             && p.doc?.body === n.doc?.body && p.doc?.blobId === n.doc?.blobId
             && p.doc?.mime === n.doc?.mime;
     };
+    for (const aid of msg.about) {
+        if (prevKn.has(aid) !== nextKn.has(aid))
+            return false;
+    }
     for (const cid of msg.cites) {
         if (!check(HEX64_CITE_RE.test(cid) ? 'artifact' : 'aux', cid))
             return false;

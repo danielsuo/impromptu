@@ -1190,56 +1190,62 @@ async fn imp_telemetry_config_and_env_precedence_and_missing_binary_diagnostic()
     );
     let imp_src = agent_cmd(h, &st).get_program().to_owned();
     let imp_iso = iso_dir.join("imp");
-    std::fs::copy(&imp_src, &imp_iso).unwrap();
-    let inproc_ok = std::process::Command::new(&imp_iso)
-        .env("HOME", h)
-        .env("XDG_STATE_HOME", h.join("st_iso_inproc"))
-        .env("PATH", "/bin:/usr/bin")
-        .env_remove("TEST_SRCDIR")
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("IMP_PLUGIN_BIN_DIR")
-        .args(["--config", &iso_inproc_cfg.display().to_string(), "run", "-p", "hi"])
-        .output()
-        .unwrap();
+    common::copy_executable(Path::new(&imp_src), &imp_iso);
+    let inproc_ok = common::retry_etxtbsy(|| {
+        std::process::Command::new(&imp_iso)
+            .env("HOME", h)
+            .env("XDG_STATE_HOME", h.join("st_iso_inproc"))
+            .env("PATH", "/bin:/usr/bin")
+            .env_remove("TEST_SRCDIR")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("IMP_PLUGIN_BIN_DIR")
+            .args(["--config", &iso_inproc_cfg.display().to_string(), "run", "-p", "hi"])
+            .output()
+    })
+    .unwrap();
     assert!(
         inproc_ok.status.success(),
         "isolated imp should run built-in telemetry in-process: {}",
         String::from_utf8_lossy(&inproc_ok.stderr)
     );
-    let missing_text = std::process::Command::new(&imp_iso)
-        .env("HOME", h)
-        .env("XDG_STATE_HOME", h.join("st_iso"))
-        .env("PATH", "/bin:/usr/bin")
-        .env_remove("TEST_SRCDIR")
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("IMP_PLUGIN_BIN_DIR")
-        .args(["--config", &iso_cfg.display().to_string(), "run", "-p", "hi"])
-        .output()
-        .unwrap();
+    let missing_text = common::retry_etxtbsy(|| {
+        std::process::Command::new(&imp_iso)
+            .env("HOME", h)
+            .env("XDG_STATE_HOME", h.join("st_iso"))
+            .env("PATH", "/bin:/usr/bin")
+            .env_remove("TEST_SRCDIR")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("IMP_PLUGIN_BIN_DIR")
+            .args(["--config", &iso_cfg.display().to_string(), "run", "-p", "hi"])
+            .output()
+    })
+    .unwrap();
     assert!(!missing_text.status.success());
     assert!(
         String::from_utf8_lossy(&missing_text.stderr).contains("telemetry"),
         "expected error on stderr: {}",
         String::from_utf8_lossy(&missing_text.stderr)
     );
-    let missing_jsonl = std::process::Command::new(&imp_iso)
-        .env("HOME", h)
-        .env("XDG_STATE_HOME", h.join("st_iso"))
-        .env("PATH", "/bin:/usr/bin")
-        .env_remove("TEST_SRCDIR")
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("IMP_PLUGIN_BIN_DIR")
-        .args([
-            "--config",
-            &iso_cfg.display().to_string(),
-            "--output-format",
-            "jsonl",
-            "run",
-            "-p",
-            "hi",
-        ])
-        .output()
-        .unwrap();
+    let missing_jsonl = common::retry_etxtbsy(|| {
+        std::process::Command::new(&imp_iso)
+            .env("HOME", h)
+            .env("XDG_STATE_HOME", h.join("st_iso"))
+            .env("PATH", "/bin:/usr/bin")
+            .env_remove("TEST_SRCDIR")
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("IMP_PLUGIN_BIN_DIR")
+            .args([
+                "--config",
+                &iso_cfg.display().to_string(),
+                "--output-format",
+                "jsonl",
+                "run",
+                "-p",
+                "hi",
+            ])
+            .output()
+    })
+    .unwrap();
     assert!(!missing_jsonl.status.success());
     assert!(
         String::from_utf8_lossy(&missing_jsonl.stderr).contains("telemetry"),

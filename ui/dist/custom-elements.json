@@ -7742,6 +7742,14 @@
       "exports": [
         {
           "kind": "js",
+          "name": "ENTER_NEWLINE_MEDIA",
+          "declaration": {
+            "name": "ENTER_NEWLINE_MEDIA",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
           "name": "ImpOmnibox",
           "declaration": {
             "name": "ImpOmnibox",
@@ -7846,9 +7854,33 @@
         },
         {
           "kind": "js",
+          "name": "prefersEnterNewline",
+          "declaration": {
+            "name": "prefersEnterNewline",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
           "name": "recordOmniboxFrecency",
           "declaration": {
             "name": "recordOmniboxFrecency",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "resolveEnterKeyAction",
+          "declaration": {
+            "name": "resolveEnterKeyAction",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "resolveEnterKeyHint",
+          "declaration": {
+            "name": "resolveEnterKeyHint",
             "module": "ui/components/omnibox.js"
           }
         },
@@ -7905,6 +7937,14 @@
           "name": "upgradeProps",
           "declaration": {
             "name": "upgradeProps",
+            "module": "ui/components/omnibox.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "watchEnterNewline",
+          "declaration": {
+            "name": "watchEnterNewline",
             "module": "ui/components/omnibox.js"
           }
         },

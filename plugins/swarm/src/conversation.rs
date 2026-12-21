@@ -2,8 +2,8 @@
 
 use crate::edges::{
     canonical_channel_for_store, is_non_post_node, list_registered_plugin_channels,
-    resolve_about_tag_plugin_channel, resolve_node_plugin_channel, EVENT_KIND_MESSAGE,
-    MAIN_CHANNEL,
+    list_registered_user_channels, resolve_about_tag_plugin_channel, resolve_node_channel,
+    EVENT_KIND_MESSAGE, MAIN_CHANNEL,
 };
 use impromptu_turn::JsonSchema;
 use impromptu_store::backend::{
@@ -362,15 +362,16 @@ pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutco
         None
     } else {
         let registered = list_registered_plugin_channels(s).map_err(StoreError::Internal)?;
+        let user_channels = list_registered_user_channels(s).map_err(StoreError::Internal)?;
         let inherited = thread_node
             .as_ref()
             .and_then(|tn| {
-                resolve_node_plugin_channel(tn, &registered)
+                resolve_node_channel(tn, &registered, &user_channels)
                     .or_else(|| resolve_about_tag_plugin_channel(tn, &registered, true))
             })
             .or_else(|| {
                 target_node.as_ref().and_then(|nn| {
-                    resolve_node_plugin_channel(nn, &registered)
+                    resolve_node_channel(nn, &registered, &user_channels)
                         .or_else(|| resolve_about_tag_plugin_channel(nn, &registered, true))
                 })
             });
@@ -893,6 +894,7 @@ pub fn query_conversation(
             canonical_channel_for_store(s, Some(&raw))
                 .map_err(|e| StoreError::BadRequest(e.to_string()))?,
             list_registered_plugin_channels(s).map_err(StoreError::Internal)?,
+            list_registered_user_channels(s).map_err(StoreError::Internal)?,
         )),
         None => None,
     };
@@ -902,8 +904,8 @@ pub fn query_conversation(
         if !filter.tags.is_empty() && !filter.tags.matches(&node.tags) {
             continue;
         }
-        if let Some((ref want_ch, ref registered)) = channel_filter {
-            let node_ch = resolve_node_plugin_channel(node, registered)
+        if let Some((ref want_ch, ref registered, ref user_channels)) = channel_filter {
+            let node_ch = resolve_node_channel(node, registered, user_channels)
                 .unwrap_or_else(|| MAIN_CHANNEL.to_string());
             if &node_ch != want_ch {
                 continue;

@@ -353,32 +353,28 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
     const distCss = readFileSync(join(SWARM_UI_ROOT, 'dist', 'agents.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
     assert.equal(distCss, agentsCss, 'dist/agents.css must stay synced with agents.css');
 
-    // Suppress native mobile tap-highlight flash across roster list, mobile rows, and table rows.
+    // Suppress native mobile tap-highlight flash across roster list and unified 2-line rows.
     assert.match(
       agentsCss,
-      /\.swarm-agents-list,\s*\.swarm-agents-mobile-row,\s*\.swarm-agents-table \[data-part='row'\]\s*\{\s*-webkit-tap-highlight-color:\s*transparent;\s*\}/,
+      /\.swarm-agents-list,\s*\.swarm-agent-row\s*\{\s*-webkit-tap-highlight-color:\s*transparent;\s*\}/,
     );
-    // Keep tactile :active feedback when pressing a mobile row outside the ⋯ trigger
+    // Keep tactile :active feedback when pressing a row outside the ⋯ trigger
     // (excludes :hover so sticky touch :hover on ⋯ never blocks subsequent row taps).
     assert.match(
       agentsCss,
-      /\.swarm-agents-mobile-row:not\(\[disabled\],\s*\[selected\],\s*\[data-selected\]\):active:not\(\s*:has\(\[data-action='agent-menu'\]:is\(:active,\s*\[data-pressed\],\s*\[aria-expanded='true'\]\)\)\s*\)\s*\{\s*background-color:\s*var\(--imp-state-press\);\s*\}/,
+      /\.swarm-agent-row:not\(\[disabled\],\s*\[selected\],\s*\[data-selected\]\):active:not\(\s*:has\(\[data-action='agent-menu'\]:is\(:active,\s*\[data-pressed\],\s*\[aria-expanded='true'\]\)\)\s*\)\s*\{\s*background-color:\s*var\(--imp-state-press\);\s*\}/,
     );
-    // Clear parent mobile row and desktop table row/gridcell highlights while ⋯ is active/pressed/open/focused.
+    // Clear parent row highlights while ⋯ is active/pressed/open/focused.
     const menuGuard =
       String.raw`:is\(\s*:has\(\[data-action='agent-menu'\]:is\(:active,\s*\[data-pressed\],\s*\[aria-expanded='true'\]\)\),\s*:not\(:hover,\s*:active\):has\(\[data-action='agent-menu'\]:focus-within\)\s*\)`;
     assert.match(
       agentsCss,
-      new RegExp(String.raw`\.swarm-agents-mobile-row:not\(\[selected\],\s*\[data-selected\]\)${menuGuard}\s*\{\s*background-color:\s*transparent;\s*border-color:\s*transparent;\s*transform:\s*none;\s*\}`),
+      new RegExp(String.raw`\.swarm-agent-row:not\(\[selected\],\s*\[data-selected\]\)${menuGuard}\s*\{\s*background-color:\s*transparent;\s*border-color:\s*transparent;\s*transform:\s*none;\s*\}`),
     );
+    // Gate :hover suppression on true fine-pointer hover (matching row.css).
     assert.match(
       agentsCss,
-      new RegExp(String.raw`\.swarm-agents-table \[data-part='row'\]:not\(\[aria-selected='true'\]\)${menuGuard},\s*\.swarm-agents-table \[data-part='row'\]:not\(\[aria-selected='true'\]\)${menuGuard}\s*>\s*\[role='gridcell'\]:not\(\[data-nan\]\)\s*\{\s*background-color:\s*var\(--imp-surface-1\);\s*\}`),
-    );
-    // Gate :hover suppression on true fine-pointer hover (matching row.css / table.css).
-    assert.match(
-      agentsCss,
-      /@media\s*\(forced-colors:\s*none\)\s*and\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.swarm-agents-mobile-row:not\(\[selected\],\s*\[data-selected\]\):has\(\[data-action='agent-menu'\]:hover\)\s*\{\s*background-color:\s*transparent;\s*border-color:\s*transparent;\s*\}[\s\S]*?\.swarm-agents-table \[data-part='row'\]:not\(\[aria-selected='true'\]\):has\(\[data-action='agent-menu'\]:hover\)\s*>\s*\[role='gridcell'\]:not\(\[data-nan\]\)\s*\{\s*background-color:\s*var\(--imp-surface-1\);\s*\}/,
+      /@media\s*\(forced-colors:\s*none\)\s*and\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.swarm-agent-row:not\(\[selected\],\s*\[data-selected\]\):has\(\[data-action='agent-menu'\]:hover\)\s*\{\s*background-color:\s*transparent;\s*border-color:\s*transparent;\s*\}/,
     );
     // Give the ⋯ trigger its own visible open state and unclipped keyboard focus ring.
     assert.match(
@@ -2556,11 +2552,13 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
       hidden = false;
       isConnected = true;
       dataset: Record<string, string> = {};
+      style: Record<string, string> = {};
       parentElement: FakeEl | null = null;
       children: FakeEl[] = [];
       private attrs = new Map<string, string>();
       private listeners = new Map<string, Array<(ev: { stopPropagation(): void }) => void>>();
       constructor(tag: string, doc: FakeDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      get childNodes(): FakeEl[] { return this.children; }
       get firstChild(): FakeEl | null { return this.children[0] ?? null; }
       get lastElementChild(): FakeEl | null { return this.children[this.children.length - 1] ?? null; }
       get nextElementSibling(): FakeEl | null {
@@ -2591,6 +2589,11 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
         if (idx >= 0) this.children.splice(idx, 0, child);
         else this.children.push(child);
         return child;
+      }
+      remove(): void {
+        if (!this.parentElement) return;
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
       }
       hasClass(cls: string): boolean { return this.className.split(/\s+/).includes(cls); }
       findAll(cls: string): FakeEl[] {
@@ -2720,7 +2723,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
     assert.equal(im1['status'], 'sent');
     assert.equal(row2.dataset['status'], 'sent');
 
-    // Compact row patches its <imp-markdown> in place; replyCount or failed-status change rebuilds.
+    // Compact row patches its <imp-markdown> in place; replyCount swaps the reply control in place; failed-status rebuilds.
     const c1 = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: s1, compact: true }, hooks, { nowMs: now }) as unknown as FakeEl;
     const md1 = c1.querySelector('.swarm-msg-md') as unknown as Record<string, unknown>;
     const c2 = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: s2, compact: true }, hooks, { nowMs: now, prev: c1 as unknown as HTMLElement }) as unknown as FakeEl;
@@ -2731,7 +2734,142 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
     const failedRow = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: { ...s2, status: 'failed' }, compact: false }, hooks, { nowMs: now, prev: row2 as unknown as HTMLElement }) as unknown as FakeEl;
     assert.notEqual(failedRow, row2, 'failed transition must rebuild to mount retry controls');
     const repliedRow = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: { ...s2, replyCount: 1 }, compact: false }, hooks, { nowMs: now, prev: row2 as unknown as HTMLElement }) as unknown as FakeEl;
-    assert.notEqual(repliedRow, row2, 'replyCount change must rebuild reply bar');
+    assert.equal(repliedRow, row2, 'replyCount change should preserve the mounted article row');
+    assert.equal(repliedRow.dataset['hasReplies'], 'true');
+    assert.equal(repliedRow.findAll('swarm-reply-action').length, 0);
+    assert.equal(repliedRow.findAll('swarm-reply-bar').length, 1);
+    assert.equal(repliedRow.findAll('swarm-reply-count')[0]?.textContent, '1 reply');
+
+    // task-34: suppress spurious msg-*/node-*/post-*/thread-* and self/parent/thread/message-node about chips
+    // in both feed and thread views while keeping genuine entity, aux://, link, and blob attachments intact.
+    const rootUuid = 'msg-01a29855-eabf-7cd7-95ad-6f27d406d02e';
+    const knDocNode: NodeRecord = {
+      id: 'kn-0042',
+      tags: ['knowledge', 'doc'],
+      body: { id: 'kn-0042', kind: 'doc', format: 'markdown', title: 'Agent Types RFC', body: '# RFC', version: 1 },
+      version: 1,
+      updated_at: now - 9_000,
+    };
+    const knPostNode: NodeRecord = {
+      id: 'post-mortem-7',
+      tags: ['knowledge', 'report'],
+      body: { id: 'post-mortem-7', kind: 'report', format: 'markdown', title: 'Incident 7', body: 'ok', version: 1 },
+      version: 1,
+      updated_at: now - 8_500,
+    };
+    const refNodes: NodeRecord[] = [
+      knDocNode,
+      knPostNode,
+      msgNode(rootUuid, 10, 'human:alice', 'Root prompt', now - 8_000, { node_id: rootUuid, thread_id: rootUuid }),
+      msgNode('node-1797853477183-4', 11, 'agent:lead', 'Reply with parent node_id', now - 7_000, {
+        thread_id: rootUuid,
+        node_id: rootUuid,
+      }),
+      msgNode('node-1797853477184-5', 12, 'agent:lead', 'Historical unloaded raw refs', now - 6_000, {
+        node_id: 'node-1797745092608-1',
+        about: ['msg-01a20000-0000-7000-8000-000000000001', 'post-100', 'thread-9', 'node:msg-legacy'],
+      }),
+      msgNode('custom-msg-root', 13, 'human:bob', 'Custom id message', now - 5_000),
+      msgNode('custom-reply', 14, 'agent:lead', 'Reply referencing unloaded thread & loaded msg', now - 4_000, {
+        reply_to: 'unloaded-parent',
+        thread_id: 'unloaded-thread',
+        parent_id: 'unloaded-grandparent',
+        node_id: 'unloaded-thread',
+        about: ['unloaded-parent', 'unloaded-grandparent', 'custom-msg-root', 'custom-reply'],
+      }),
+      msgNode('node-1797853477185-6', 15, 'agent:lead', 'See https://example.com and about:note-inline', now - 3_000, {
+        thread_id: rootUuid,
+        node_id: rootUuid,
+        task_id: 'task-34',
+        about: ['goal-7', 'note-77', 'note-inline', 'post-mortem-7', 'node-999-1'],
+        cites: ['kn-0042'],
+        attachments: [
+          { blob_id: 'a'.repeat(64), filename: 'shot.png', mime_type: 'image/png', width: 400, height: 300 },
+          { blob_id: 'b'.repeat(64), filename: 'notes.txt', mime_type: 'text/plain', size_bytes: 12 },
+        ],
+      }),
+    ];
+    const refGraph = pureGraph.projectStoreGraph(refNodes, [
+      edge('node-1797853477183-4', EDGE_ABOUT, `node:${rootUuid}`),
+      edge('node-1797853477185-6', EDGE_ABOUT, 'node:kn-0099'),
+    ]);
+    // Thread association stays intact; unloaded non-message node-* remains in `about` for channel routing.
+    assert.deepEqual(
+      (refGraph.repliesByRoot.get(rootUuid) ?? []).map((m) => m.id),
+      ['node-1797853477183-4', 'node-1797853477185-6'],
+    );
+    assert.ok(refGraph.messagesById.get('node-1797853477184-5')!.about.includes('node-1797745092608-1'));
+    const filtered: string[] = [];
+    const openedAux: string[] = [];
+    const zoomed: string[] = [];
+    const refHooks = {
+      getKnowledge: () => refGraph.knowledgeById,
+      onOpenThread: () => {},
+      onFilter: (q: string) => { filtered.push(q); },
+      onOpenAux: (r: { id: string }) => { openedAux.push(r.id); },
+      onHoverAux: () => {},
+      onZoomImage: (a: { name: string }) => { zoomed.push(a.name); },
+      signal: ac.signal,
+    } as unknown as Parameters<typeof msgBody.renderStreamRow>[2];
+    const renderRef = (id: string, compact: boolean, inThread: boolean): FakeEl => msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: id, message: refGraph.messagesById.get(id)!, compact },
+      refHooks,
+      { inThread, nowMs: now },
+    ) as unknown as FakeEl;
+
+    for (const id of [rootUuid, 'node-1797853477183-4', 'node-1797853477184-5', 'custom-reply']) {
+      for (const inThread of [false, true]) {
+        for (const compact of [false, true]) {
+          const el = renderRef(id, compact, inThread);
+          assert.equal(el.findAll('swarm-msg-refs').length, 0, `${id} inThread=${inThread} compact=${compact} must omit empty .swarm-msg-refs`);
+          assert.equal(el.findAll('swarm-link-chip').length, 0, `${id} inThread=${inThread} compact=${compact} must omit spurious chip`);
+          assert.equal(el.findAll('swarm-msg-attachments').length, 0);
+        }
+      }
+    }
+    // Genuine entity refs, cited aux:// doc, external link text, and image/file blob attachments remain rendered & interactive.
+    for (const inThread of [false, true]) {
+      const rich = renderRef('node-1797853477185-6', false, inThread);
+      assert.equal(rich.findAll('swarm-msg-refs').length, 1);
+      const chips = rich.findAll('swarm-link-chip');
+      assert.deepEqual(chips.map((c) => c.dataset['about']), ['task-34', 'goal-7', 'note-77', 'post-mortem-7', 'kn-0099']);
+      const auxChips = rich.findAll('swarm-aux-chip');
+      assert.deepEqual(auxChips.map((c) => c.dataset['auxId']), ['kn-0042']);
+      const attGrid = rich.findAll('swarm-msg-attachments');
+      assert.equal(attGrid.length, 1);
+      assert.equal(attGrid[0]!.children.length, 2);
+      assert.equal(rich.findAll('swarm-att-thumb').length, 1);
+      const md = rich.querySelector('.swarm-msg-md') as unknown as Record<string, unknown>;
+      assert.match(String(md['src']), /https:\/\/example\.com/);
+      if (!inThread) {
+        chips[0]!.emit('click');
+        auxChips[0]!.emit('click');
+        rich.findAll('swarm-att-thumb')[0]!.emit('click');
+      }
+    }
+    assert.deepEqual(filtered, ['about:task-34']);
+    assert.deepEqual(openedAux, ['kn-0042']);
+    assert.deepEqual(zoomed, ['shot.png']);
+
+    // SSE preserveDom: hidden raw msg-* about ref patches in place; dropping a visible custom ref when replyTo/message arrives rebuilds cleanly.
+    const sseBase = { ...baseMsg, about: [] as readonly string[] };
+    const sse1 = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: sseBase, compact: false }, refHooks, { nowMs: now }) as unknown as FakeEl;
+    const sse2 = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: { ...sseBase, body: 'Updated', about: [rootUuid] }, compact: false }, refHooks, { nowMs: now, prev: sse1 as unknown as HTMLElement }) as unknown as FakeEl;
+    assert.equal(sse2, sse1, 'suppressed msg-* about ref must preserve row DOM on SSE update');
+    assert.equal(sse2.findAll('swarm-msg-refs').length, 0);
+    const pendingRef = { ...baseMsg, body: 'Ping @lead', about: ['late-parent'] };
+    const p1 = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: pendingRef, compact: false }, refHooks, { inThread: true, nowMs: now }) as unknown as FakeEl;
+    assert.deepEqual(p1.findAll('swarm-link-chip').map((c) => c.dataset['about']), ['late-parent']);
+    const p2 = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: { ...pendingRef, replyTo: 'late-parent', rootId: 'late-parent' }, compact: false }, refHooks, { inThread: true, nowMs: now, prev: p1 as unknown as HTMLElement }) as unknown as FakeEl;
+    assert.notEqual(p2, p1, 'row must rebuild when replyTo hides a previously visible about chip');
+    assert.equal(p2.findAll('swarm-msg-refs').length, 0);
+    // StreamRowStabilizer refreshes when a knowledge doc matching RAW_INTERNAL_ID_RE hydrates.
+    const stabKn = msgBody.createStreamRowStabilizer();
+    const pmRow = { kind: 'message' as const, key: 'pm', message: { ...baseMsg, about: ['post-mortem-7'] }, compact: false };
+    const sr1 = stabKn.stabilize([pmRow], new Map());
+    const sr2 = stabKn.stabilize([{ ...pmRow }], refGraph.knowledgeById);
+    assert.notEqual(sr2[0], sr1[0], 'hydrating a knowledge doc referenced via about must refresh the row');
 
     ac.abort();
   });
@@ -2742,7 +2880,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
     const idxMod = await import(new URL('../dist/index.js', import.meta.url).href);
 
     // Zero hardcoded plugin name coupling in swarm/ui/channels.ts, feed.ts, thread.ts, index.ts, or graph.ts.
-    for (const f of ['channels.ts', 'feed.ts', 'thread.ts', 'index.ts', 'graph.ts', 'bus.ts']) {
+    for (const f of ['channels.ts', 'channel_crud.ts', 'feed.ts', 'thread.ts', 'index.ts', 'graph.ts', 'bus.ts']) {
       const src = readFileSync(join(SWARM_UI_ROOT, f), 'utf8');
       assert.doesNotMatch(src, /flywheel/i, `${f} must stay generic with zero flywheel coupling`);
     }
@@ -3047,6 +3185,21 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
     actMap.set('a8', mkAct('a8', 8, 'lead', { channel: 'main', tags: ['message', 'channel:main'] }));
     const uAway = wmTracker.update({ messagesById: actMap, headSeq: 8, complete: true, watermark: 1, selfId: 'alex', registered: reg }, vis, 'main', false);
     assert.equal(uAway.get('main'), 1);
+
+    // Single-channel mode also tracks unread when away or scrolled up (inChat=false), including same-seq arrivals,
+    // ignores self/pending/failed/replays, and clears promptly once read at bottom (inChat=true).
+    const soloTracker = ch.createChannelUnreadTracker();
+    const soloMap = new Map([['s1', mkAct('s1', 100, 'lead')]]);
+    assert.equal(soloTracker.update({ messagesById: soloMap, headSeq: 100, complete: true, watermark: null, selfId: 'alex', registered: [] }, disabledVis, 'main', true).size, 0);
+    soloMap.set('s2', mkAct('s2', 100, 'worker1')); // same-ms arrival while scrolled up / away
+    soloMap.set('s3', mkAct('s3', 101, 'alex')); // own outbound post
+    soloMap.set('s4', mkAct('s4', 102, 'worker1', { status: 'failed' }));
+    soloMap.set('s5', mkAct('s5', 103, 'lead'));
+    const soloSnap = { messagesById: soloMap, headSeq: 103, complete: true, watermark: null, selfId: 'alex', registered: [] };
+    assert.equal(soloTracker.update(soloSnap, disabledVis, 'main', false).get('main'), 2);
+    assert.equal(soloTracker.update(soloSnap, disabledVis, 'main', false).get('main'), 2, 'replay does not double-count');
+    assert.equal(soloTracker.update(soloSnap, disabledVis, 'main', true).size, 0, 'reaching bottom clears unread');
+    assert.equal(soloTracker.update(soloSnap, disabledVis, 'main', false).size, 0, 'scrolling up again keeps read items clear');
 
     // Hidden-channel fallback helper covers hidden requested channel & hidden open thread.
     assert.equal(ch.resolveHiddenChannelFallback('imp::flywheel', 'imp::flywheel', '', vis, reg, byId), null);
@@ -3482,26 +3635,120 @@ describe('Agents CRUD, plugin model catalog & responsive column planner (task-63
     assert.ok(flatVals.includes('m-beta') && flatVals.includes('m-shared'));
   });
 
-  it('computes integer column widths <= availWidth - 2 across foldable/tablet/desktop for fine & coarse pointers', () => {
-    for (const coarse of [false, true]) {
-      for (const w of [360, 480, 560, 580, 620, 720, 740, 768, 800, 851, 960, 1120, 1280, 1440]) {
-        const plan = swarm.computeAgentColumnPlan(w, coarse);
-        assert.ok(plan.totalWidth <= w - 2, `w=${w} coarse=${coarse}: totalWidth=${plan.totalWidth} > ${w - 2}`);
-        assert.equal(plan.totalWidth, plan.columns.reduce((s, c) => s + c.width, 0));
-        for (const c of plan.columns) {
-          assert.ok(Number.isInteger(c.width) && c.width >= c.minWidth, `w=${w} col=${c.id}: ${c.width} < ${c.minWidth}`);
-        }
-        const act = plan.columns.find((c) => c.id === 'actions')!;
-        if (coarse) {
-          assert.ok(act.width >= (plan.actionMode === 'menu-only' ? 60 : 108), `coarse actions too narrow at w=${w}: ${act.width}`);
-          assert.ok(plan.rowHeight >= 48, `coarse rowHeight must fit 44px touch targets: ${plan.rowHeight}`);
-        } else {
-          assert.ok(act.width >= (plan.actionMode === 'full' ? 120 : 84), `fine actions too narrow at w=${w}: ${act.width}`);
-        }
-        assert.ok(plan.columns.some((c) => c.id === 'lastActive'), `lastActive kept at w=${w}`);
-        assert.ok(plan.columns.some((c) => c.id === 'model'), `model kept at w=${w}`);
-      }
-    }
+  it('formats 2-line agent row type, accessible status label, and work/Idle line across live, task-bound, offline, and pool rows (task-30)', async () => {
+    const rolePoolMod = await import('../role_pool.ts');
+    const now = 1_000_000;
+    const mkActor = (id: string, tags: string[], body: Record<string, unknown>): NodeRecord => ({
+      id: `agent:${id}`,
+      tags: ['actor', 'agent', ...tags],
+      owner: 'human:owner',
+      body: { heartbeat_ms: now - 1_000, ...body } as NodeRecord['body'],
+      version: 1,
+      updated_at: now - 1_000,
+      deleted: false,
+    });
+    const actors = [
+      mkActor('lead', ['role:lead'], { spec: { role: 'lead', model: 'm-a' }, meta: { status: 'idle' } }),
+      mkActor('worker-task-30', ['role:worker', 'ephemeral', 'ephemeral_for:task-30'], {
+        spec: { role: 'worker', model: 'm-b' },
+        meta: { status: 'working', active_turn: true, task_id: 'task-30' },
+      }),
+      mkActor('lead-f-1', ['role:lead', 'ephemeral', 'fork_of:lead'], {
+        spec: { role: 'lead', model: 'm-a' },
+        meta: { status: 'working', active_turn: true, active_form: 'Summarizing diff' },
+      }),
+      mkActor('w-err', ['role:worker'], {
+        spec: { role: 'worker', model: 'm-b' },
+        meta: { status: 'blocked', error: 'Awaiting approval', working_on: 'task-30' },
+      }),
+      mkActor('w-off', ['role:worker', 'offline'], {
+        spec: { role: 'worker', model: 'm-b' },
+        meta: { status: 'offline', active_form: 'Stale work' },
+        heartbeat_ms: now - 3_600_000,
+      }),
+      mkActor('bare', [], { meta: { status: 'idle' } }),
+    ];
+    const tasks: NodeRecord[] = [
+      {
+        id: 'task-30',
+        tags: ['task', 'status:in_progress'],
+        owner: 'agent:lead', // creator must NOT become assignee
+        body: { title: 'Two-line agent row', status: 'in_progress', active_form: 'Editing agents.css', dispatched_worker: 'worker-task-30' },
+        version: 2,
+        updated_at: now - 500,
+        deleted: false,
+      },
+    ];
+    const activityById = new Map([
+      ['lead', {
+        agentId: 'lead',
+        lastMessageId: 'msg-1',
+        lastThreadId: 'msg-1',
+        lastMessageAt: now - 5_000,
+        lastPreview: 'Old idle chat message',
+        recentMessageIds: ['msg-1'],
+        linkedNodeIds: [],
+      }],
+    ]);
+    const projected = swarm.projectAgents(actors, [], now, { activityById });
+    const byId = new Map(projected.map((a) => [a.id, a]));
+    const taskIndex = rolePoolMod.indexAgentTasks(actors, tasks);
+
+    // Idle standing agent ignores old chat messages and creator-only node.owner -> concise Idle.
+    const lead = byId.get('lead')!;
+    assert.equal(lead.activitySummary, 'Old idle chat message');
+    assert.deepEqual(rolePoolMod.formatAgentType(lead), { label: 'lead', title: 'lead' });
+    assert.equal(rolePoolMod.formatAgentStatusAria(lead).ariaLabel, '@lead, Idle');
+    assert.equal(rolePoolMod.resolveAgentTaskWork(lead, taskIndex), null);
+    assert.deepEqual(rolePoolMod.formatAgentWorkLine(lead, null), {
+      text: 'Idle', title: 'Idle', idle: true, hasLink: false, attention: false,
+    });
+
+    // Dispatched ephemeral worker resolves active task active_form onto line 2.
+    const w30 = byId.get('worker-task-30')!;
+    const w30Work = rolePoolMod.formatAgentWorkLine(w30, rolePoolMod.resolveAgentTaskWork(w30, taskIndex));
+    assert.equal(w30Work.text, 'task-30 · Editing agents.css');
+    assert.equal(w30Work.idle, false);
+
+    // Fork collapses redundant role matching forkOf; explicit active_form wins.
+    const fork = byId.get('lead-f-1')!;
+    assert.equal(rolePoolMod.formatAgentType(fork)?.label, 'fork · @lead');
+    assert.equal(rolePoolMod.formatAgentWorkLine(fork, null).text, 'Summarizing diff');
+
+    // Attention agent carries reason in both avatar aria-label and line 2 alongside matched task.
+    const wErr = byId.get('w-err')!;
+    assert.match(rolePoolMod.formatAgentStatusAria(wErr).ariaLabel, /^@w-err, .+ — Awaiting approval$/);
+    const wErrWork = rolePoolMod.formatAgentWorkLine(wErr, rolePoolMod.resolveAgentTaskWork(wErr, taskIndex));
+    assert.equal(wErrWork.text, 'Awaiting approval · task-30 · Editing agents.css');
+    assert.equal(wErrWork.attention, true);
+
+    // Offline agent suppresses stale active_form -> Idle; empty-role row omits type badge.
+    assert.equal(rolePoolMod.formatAgentWorkLine(byId.get('w-off')!, null).idle, true);
+    assert.equal(rolePoolMod.formatAgentType({ ...byId.get('bare')!, role: '' }), null);
+
+    // Idle vs active vs paused role pools.
+    const basePool = {
+      role: 'worker', lifecycle: 'scoped' as const, scope: 'task' as const, binding: 'task_claim' as const,
+      activeCount: 0, maxConcurrent: 4, activePrincipals: [], effectiveModel: 'm-b', command: '',
+      skills: [], tools: [], stack: [], plugins: [], sandbox: 'dev', workspaceMode: 'none',
+      readOnly: false, paused: false, pauseReason: '', latestRun: null, traceId: 'tr-1',
+      configWritable: true, configWritableReason: '', modelEditable: true, modelReadonlyReason: '',
+    };
+    const idlePool = swarm.projectRolePoolRow(basePool, [])!;
+    assert.equal(rolePoolMod.formatAgentType(idlePool)?.label, 'pool');
+    assert.equal(rolePoolMod.formatAgentStatusAria(idlePool).ariaLabel, '@worker, Idle · 0/4');
+    const idlePoolWork = rolePoolMod.formatAgentWorkLine(idlePool);
+    assert.equal(idlePoolWork.text, 'Idle');
+    assert.equal(idlePoolWork.idle, true);
+    assert.match(idlePoolWork.title, /Idle · 0\/4/);
+
+    const activePool = swarm.projectRolePoolRow(basePool, [w30])!;
+    assert.match(rolePoolMod.formatAgentWorkLine(activePool).text, /^1\/4 active/);
+    assert.equal(rolePoolMod.formatAgentStatusAria(activePool).ariaLabel, '@worker, Working · 1/4');
+
+    const pausedPool = swarm.projectRolePoolRow({ ...basePool, paused: true, pauseReason: 'circuit open' }, [])!;
+    assert.equal(rolePoolMod.formatAgentWorkLine(pausedPool).text, 'Paused · 0/4 · circuit open');
+    assert.equal(rolePoolMod.formatAgentWorkLine(pausedPool).attention, true);
   });
 
   it('prefers configured spec.model and spec.role over stale runtime meta in roster & detail projections', () => {
@@ -4422,38 +4669,43 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
 
   it('createSwarmOmniboxProvider indexes live goals, reads status:* tag fallback, filters deleted nodes, and shares plugin_channel query key', async () => {
     const { signal: mkSig } = await import('@imp/core/reactive.js');
-    const { createSwarmOmniboxProvider } = await import('../dist/index.js');
+    const { CHANNEL_QUERY_TAGS, createSwarmOmniboxProvider } = await import('../dist/index.js');
     const { queryNodes } = await import('../dist/bus.js');
     const ac = new AbortController();
     const nodesSig = mkSig({
       items: [
         { id: 'task-91', tags: ['task', 'status:in_review'], owner: 'agent:lead', body: { title: 'Review sync' }, version: 1, updated_at: 10 },
         { id: 'goal-7', tags: ['goal', 'status:waiting_on_human', 'channel:imp::ops'], owner: 'store', body: { title: 'Ship live sync' }, version: 1, updated_at: 20 },
+        { id: 'channel:design', tags: ['channel', 'user_channel', 'channel:design'], owner: 'human:owner', body: { name: 'design', label: 'design', description: 'UI polish', source: 'user' }, version: 1, updated_at: 25 },
         { id: 'goal-gone', tags: ['goal', 'status:active'], owner: 'store', body: { title: 'Deleted goal' }, version: 2, updated_at: 30, deleted: true },
         { id: 'task-gone', tags: ['task', 'status:todo'], owner: 'store', body: { title: 'Deleted task' }, version: 2, updated_at: 30, deleted: true },
       ] as NodeRecord[],
-      completeness: 'complete', totalKnown: 4, totalExact: 4, hasMore: false, asOfSeq: 1, nextCursor: null, loadMore: async () => undefined,
+      completeness: 'complete', totalKnown: 5, totalExact: 5, hasMore: false, asOfSeq: 1, nextCursor: null, loadMore: async () => undefined,
     });
     const chSig = mkSig({
-      items: [{ id: 'channel:imp::ops', tags: ['channel', 'plugin_channel'], owner: 'store', body: { name: 'imp::ops', plugin: 'ops', enabled: true, show_in_chat: true, label: 'ops' }, version: 1, updated_at: 1 }] as NodeRecord[],
-      completeness: 'complete', totalKnown: 1, totalExact: 1, hasMore: false, asOfSeq: 1, nextCursor: null, loadMore: async () => undefined,
+      items: [
+        { id: 'channel:imp::ops', tags: ['channel', 'plugin_channel'], owner: 'store', body: { name: 'imp::ops', plugin: 'ops', enabled: true, show_in_chat: true, label: 'ops' }, version: 1, updated_at: 1 },
+        { id: 'channel:design', tags: ['channel', 'user_channel', 'channel:design'], owner: 'human:owner', body: { name: 'design', label: 'design', description: 'UI polish', source: 'user' }, version: 1, updated_at: 25 },
+      ] as NodeRecord[],
+      completeness: 'complete', totalKnown: 2, totalExact: 2, hasMore: false, asOfSeq: 1, nextCursor: null, loadMore: async () => undefined,
     });
     let liveChOpens = 0;
     const state = {
       query: (spec: { anyTags?: string[]; tags?: string[] }, opts: { signal: AbortSignal }) => {
-        const isCh = spec.anyTags?.length === 1 && spec.anyTags[0] === 'plugin_channel';
+        const isCh = spec.anyTags?.length === CHANNEL_QUERY_TAGS.length
+          && CHANNEL_QUERY_TAGS.every((t: string) => spec.anyTags!.includes(t));
         if (isCh && !opts.signal.aborted) liveChOpens += 1;
         return isCh ? chSig : nodesSig;
       },
     };
-    queryNodes(state as never, undefined, ac.signal, ['plugin_channel']);
+    queryNodes(state as never, undefined, ac.signal, CHANNEL_QUERY_TAGS);
     const navs: Array<Readonly<Record<string, unknown>>> = [];
     const prov = createSwarmOmniboxProvider(state as never, {
       signal: ac.signal,
       omniboxConfig: { enabled: true },
       navigate: (n) => navs.push(n),
     });
-    assert.equal(liveChOpens, 1, 'omnibox provider must share the anyTags:[plugin_channel] query slot');
+    assert.equal(liveChOpens, 1, 'omnibox provider must share the CHANNEL_QUERY_TAGS query slot');
     const items = await prov.query({ trigger: '', query: '', signal: ac.signal });
     assert.equal(items.find((i) => i.id === 'swarm.store:task-91')?.badge, 'in_review');
     const goalItem = items.find((i) => i.id === 'swarm.store:goal-7');
@@ -4461,7 +4713,11 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     assert.equal(goalItem?.badge, 'waiting_on_human');
     assert.equal(items.some((i) => i.id === 'swarm.store:goal-gone' || i.id === 'swarm.store:task-gone'), false);
     await goalItem?.onSelect?.();
-    assert.deepEqual(navs, [{ view: 'chat', channel: 'imp::ops', q: 'about:goal-7' }]);
+    await items.find((i) => i.id === 'swarm.store:channel:design')?.onSelect?.();
+    assert.deepEqual(navs, [
+      { view: 'chat', channel: 'imp::ops', q: 'about:goal-7' },
+      { view: 'chat', channel: 'design', thread: '' },
+    ]);
 
     // Live goal update + task deletion refresh the cached index immediately.
     nodesSig.value = {
@@ -4605,5 +4861,442 @@ describe('Cross-session live sync, optimistic reconciliation & resume (task-9)',
     assert.equal(sAdd.dataset['action'], 'add-agent');
     assert.equal(sWrap.events.length, 0);
     ac.abort();
+  });
+});
+
+describe('Thread unread vs. total reply count, watermarks & DOM preservation (task-32)', () => {
+  it('seeds baseline on first complete snapshot, counts unread vs. total accurately, excludes self/pending/failed/replays, and handles same-seq ties', () => {
+    const store = msgStatus.createThreadReadStore();
+    const mk = (id: string, seq: number, author: string, extra: Partial<{ pending: boolean; status: 'sent' | 'failed' | 'sending'; authorKind: 'human' | 'agent' | 'system' }> = {}) => ({
+      id, seq, author, pending: extra.pending ?? false, ...(extra.status ? { status: extra.status } : {}), ...(extra.authorKind ? { authorKind: extra.authorKind } : {}),
+    });
+    const m1 = mk('m1', 1000, 'jdoe', { authorKind: 'human' });
+    const r1 = mk('r1', 1000, 'lead', { authorKind: 'agent' });
+    const initial = new Map([['m1', m1], ['r1', r1]]);
+
+    // Incomplete snapshot must not seed or flash historical replies as unread.
+    assert.equal(store.seed({ storeId: 'default', messagesById: initial, headSeq: 1000, complete: false }), false);
+    assert.equal(store.state.peek(), null);
+    assert.equal(msgStatus.countUnreadThreadReplies([r1], store.cursorFor('m1'), 'jdoe'), 0);
+
+    // First complete snapshot seeds baseline with head IDs at seq=1000 -> historical r1 is read.
+    assert.equal(store.seed({ storeId: 'default', messagesById: initial, headSeq: 1000, complete: true }), true);
+    assert.equal(msgStatus.countUnreadThreadReplies([r1], store.cursorFor('m1'), 'jdoe'), 0);
+
+    // Same-ms arrival from another actor IS unread; own replies, generic human handles, pending, failed, and SSE replays are excluded.
+    const rSameMs = mk('r2', 1000, 'worker', { authorKind: 'agent' });
+    const rNext = mk('r3', 1005, 'reviewer', { authorKind: 'agent' });
+    const rSelf = mk('r4', 1006, 'jdoe', { authorKind: 'human' });
+    const rSelfPrefix = mk('r5', 1007, 'human:jdoe', { authorKind: 'human' });
+    const rSelfGeneric = mk('r6', 1008, 'human:owner', { authorKind: 'human' });
+    const rOtherHuman = mk('r7', 1009, 'human:alice', { authorKind: 'human' });
+    const rAgentSameName = mk('r8', 1010, 'jdoe', { authorKind: 'agent' });
+    const rPending = mk('r9', 1011, 'lead', { pending: true, status: 'sending', authorKind: 'agent' });
+    const rFailed = mk('r10', 1012, 'lead', { status: 'failed', authorKind: 'agent' });
+    const replies = [r1, rSameMs, rSameMs, rNext, rSelf, rSelfPrefix, rSelfGeneric, rOtherHuman, rAgentSameName, rPending, rFailed];
+    assert.equal(msgStatus.countUnreadThreadReplies(replies, store.cursorFor('m1'), 'jdoe'), 4);
+
+    // Marking m1 read clears m1 (including same-ms tie) without affecting sibling thread m2.
+    const m2Reply = mk('m2-r1', 1002, 'lead', { authorKind: 'agent' });
+    assert.equal(store.markThreadRead('m1', [r1, rSameMs]), true);
+    assert.equal(msgStatus.countUnreadThreadReplies([r1, rSameMs], store.cursorFor('m1'), 'jdoe'), 0);
+    assert.equal(msgStatus.countUnreadThreadReplies([r1, rSameMs, rNext], store.cursorFor('m1'), 'jdoe'), 1);
+    assert.equal(msgStatus.countUnreadThreadReplies([m2Reply], store.cursorFor('m2'), 'jdoe'), 1);
+    // Re-marking the same replies is a no-op.
+    assert.equal(store.markThreadRead('m1', [r1, rSameMs]), false);
+  });
+
+  it('persists per-thread watermarks across simulated reload, supports markAllRead undo/redo, evicts cleanly, and resets on store/seq-space mismatch', async () => {
+    const { signal } = await import('../../../../ui/core/reactive.ts');
+    const ac1 = new AbortController();
+    const persisted = signal<import('../../../../ui/core/state.ts').JsonValue>(null);
+    const s1 = msgStatus.createThreadReadStore();
+    s1.bind(persisted, ac1.signal);
+    const baseMsgs = new Map([
+      ['m1', { id: 'm1', seq: 10, author: 'jdoe', pending: false }],
+      ['m2', { id: 'm2', seq: 10, author: 'jdoe', pending: false }],
+    ]);
+    s1.seed({ storeId: 'default', messagesById: baseMsgs, headSeq: 10, complete: true });
+    const r1 = { id: 'r1', seq: 11, author: 'lead', pending: false };
+    const r2 = { id: 'r2', seq: 12, author: 'lead', pending: false };
+    s1.markThreadRead('m1', [r1]);
+    const serialized = JSON.parse(JSON.stringify(persisted.peek()));
+    ac1.abort();
+
+    // Reload with async-hydrated persisted signal: m1 stays read, m2 stays unread.
+    const ac2 = new AbortController();
+    const persisted2 = signal<import('../../../../ui/core/state.ts').JsonValue>(null);
+    const s2 = msgStatus.createThreadReadStore();
+    s2.bind(persisted2, ac2.signal);
+    persisted2.value = serialized;
+    const afterMsgs = new Map([...baseMsgs, ['r1', r1], ['r2', r2]]);
+    assert.equal(s2.seed({ storeId: 'default', messagesById: afterMsgs, headSeq: 12, complete: true }), false);
+    assert.equal(msgStatus.countUnreadThreadReplies([r1], s2.cursorFor('m1'), 'jdoe'), 0);
+    assert.equal(msgStatus.countUnreadThreadReplies([r2], s2.cursorFor('m2'), 'jdoe'), 1);
+
+    // markAllRead clears m2 and restore() cleanly undoes it.
+    const snap = s2.markAllRead(afterMsgs, 12, 'default');
+    assert.equal(msgStatus.countUnreadThreadReplies([r2], s2.cursorFor('m2'), 'jdoe'), 0);
+    s2.restore(snap);
+    assert.equal(msgStatus.countUnreadThreadReplies([r2], s2.cursorFor('m2'), 'jdoe'), 1);
+
+    // Seq-space mismatch (monotonic -> epoch-ms) resets baseline instead of flooding old messages.
+    const epochMsg = { id: 'e1', seq: 1_797_000_000_000, author: 'lead', pending: false };
+    assert.equal(s2.seed({ storeId: 'default', messagesById: new Map([['e1', epochMsg]]), headSeq: epochMsg.seq, complete: true }), true);
+    assert.equal(msgStatus.countUnreadThreadReplies([epochMsg], s2.cursorFor('m1'), 'jdoe'), 0);
+    ac2.abort();
+
+    // Ahead-on-boot (e.g. reset DB with lower headSeq) re-seeds cleanly.
+    const ac3 = new AbortController();
+    const s3 = msgStatus.createThreadReadStore();
+    s3.bind(signal(serialized), ac3.signal);
+    const low = { id: 'l1', seq: 3, author: 'lead', pending: false };
+    assert.equal(s3.seed({ storeId: 'default', messagesById: new Map([['l1', low]]), headSeq: 3, complete: true }), true);
+    assert.equal(s3.state.peek()?.b, 3);
+    assert.equal(msgStatus.countUnreadThreadReplies([{ id: 'l2', seq: 4, author: 'lead', pending: false }], s3.cursorFor('m1'), 'jdoe'), 1);
+    ac3.abort();
+
+    // Eviction above MAX_TRACKED_THREADS raises the baseline floor so evicted read threads never resurrect.
+    const s4 = msgStatus.createThreadReadStore();
+    s4.seed({ storeId: 'default', messagesById: new Map(), headSeq: 0, complete: true });
+    for (let i = 1; i <= msgStatus.MAX_TRACKED_THREADS + 2; i++) {
+      s4.markThreadRead(`t-${i}`, [{ id: `r-${i}`, seq: i, author: 'lead', pending: false }]);
+    }
+    const st4 = s4.state.peek()!;
+    assert.ok(Object.keys(st4.t).length <= msgStatus.MAX_TRACKED_THREADS);
+    assert.equal(st4.b, 2);
+    assert.equal(st4.bf, true);
+    assert.equal(msgStatus.countUnreadThreadReplies([{ id: 'r-1', seq: 1, author: 'lead', pending: false }], s4.cursorFor('t-1'), 'jdoe'), 0);
+    assert.equal(msgStatus.parsePersistedThreadReadState({ v: 2, b: 1 }), null);
+    assert.equal(msgStatus.parsePersistedThreadReadState({ v: 1, b: -1 }), null);
+  });
+
+  it('locates thread unread divider boundary for partial-unread, all-unread, and fully-read threads', () => {
+    const now = 1_797_000_000_000;
+    const graph = projectStoreGraph([
+      msgNode('root', 1, 'human:jdoe', 'Root post', now),
+      msgNode('r1', 2, 'agent:lead', 'First reply', now + 1_000, { reply_to: 'root' }),
+      msgNode('r2', 3, 'human:jdoe', 'Own reply', now + 2_000, { reply_to: 'root' }),
+      msgNode('r3', 4, 'agent:worker', 'Unread reply', now + 3_000, { reply_to: 'root' }),
+    ], [], { selfId: 'jdoe' });
+    const rows = buildThreadRows(graph.messagesById.get('root')!, graph.repliesByRoot.get('root')!);
+
+    // All replies unread -> divider sits right after `divider:root`.
+    assert.deepEqual(
+      msgStatus.findThreadUnreadBoundary(rows, { s: 1, f: true }, 'jdoe'),
+      { unreadAfterKey: 'divider:root', firstUnreadKey: 'r1' },
+    );
+    // Partial unread (skipping own reply r2) -> divider sits right after `r2`, before `r3`.
+    assert.deepEqual(
+      msgStatus.findThreadUnreadBoundary(rows, { s: 2, f: true }, 'jdoe'),
+      { unreadAfterKey: 'r2', firstUnreadKey: 'r3' },
+    );
+    // Fully read -> null.
+    assert.equal(msgStatus.findThreadUnreadBoundary(rows, { s: 4, f: true }, 'jdoe'), null);
+  });
+
+  it('formats and patches reply-bar unread vs. total in place (preserveDom), suppresses pinned-open thread, and survives channel switches', async () => {
+    const { signal } = await import('../../../../ui/core/reactive.ts');
+    class FakeEl {
+      readonly tagName: string;
+      readonly ownerDocument: FakeDoc;
+      className = '';
+      textContent = '';
+      title = '';
+      hidden = false;
+      isConnected = true;
+      tone = '';
+      variant = '';
+      size = '';
+      iconOnly = false;
+      dataset: Record<string, string> = {};
+      parentElement: FakeEl | null = null;
+      children: FakeEl[] = [];
+      private attrs = new Map<string, string>();
+      constructor(tag: string, doc: FakeDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      addEventListener(): void {}
+      appendChild(child: FakeEl): FakeEl {
+        if (child.parentElement) child.remove();
+        child.parentElement = this;
+        this.children.push(child);
+        return child;
+      }
+      append(...nodes: FakeEl[]): void { for (const n of nodes) this.appendChild(n); }
+      remove(): void {
+        if (!this.parentElement) return;
+        this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
+        this.parentElement = null;
+      }
+      hasClass(cls: string): boolean { return this.className.split(/\s+/).includes(cls); }
+      findAll(cls: string): FakeEl[] {
+        const out: FakeEl[] = [];
+        for (const c of this.children) {
+          if (c.hasClass(cls)) out.push(c);
+          out.push(...c.findAll(cls));
+        }
+        return out;
+      }
+      querySelector(sel: string): FakeEl | null {
+        const attrMatch = /^article\.swarm-entry\[data-message-id="(.+)"\]$/.exec(sel.trim());
+        if (attrMatch) {
+          const id = attrMatch[1]!.replace(/\\(["\\])/g, '$1');
+          return this.findAll('swarm-entry').find((e) => e.dataset['messageId'] === id) ?? null;
+        }
+        if (sel.startsWith(':scope > ')) {
+          const rest = sel.slice(':scope > '.length).trim();
+          return this.children.find((c) => rest.startsWith('.') ? c.hasClass(rest.slice(1)) : c.tagName === rest.toUpperCase()) ?? null;
+        }
+        if (sel.startsWith('.')) return this.findAll(sel.slice(1))[0] ?? null;
+        return null;
+      }
+    }
+    class FakeDoc {
+      private listeners = new Map<string, Array<(ev: unknown) => void>>();
+      createElement(tag: string): FakeEl { return new FakeEl(tag, this); }
+      createTextNode(text: string): FakeEl { const n = new FakeEl('#text', this); n.textContent = text; return n; }
+      addEventListener(type: string, fn: (ev: unknown) => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      emit(type: string, detail: unknown): void {
+        for (const fn of this.listeners.get(type) ?? []) fn({ detail });
+      }
+    }
+
+    const now = 1_797_000_000_000;
+    const fmtRead = msgBody.formatReplyBarMeta({ replyCount: 3, replyAuthors: ['lead'], lastReplyAt: now - 60_000 }, 0, now);
+    assert.equal(fmtRead.countLabel, '3 replies');
+    assert.equal(fmtRead.badgeText, '');
+    assert.doesNotMatch(fmtRead.ariaLabel, /unread/);
+    const fmtUnread = msgBody.formatReplyBarMeta({ replyCount: 150, replyAuthors: ['lead'], lastReplyAt: now - 60_000 }, 120, now);
+    assert.equal(fmtUnread.countLabel, '150 replies');
+    assert.equal(fmtUnread.badgeText, '99+ new');
+    assert.match(fmtUnread.ariaLabel, /^Open thread, 150 replies, 120 unread, from lead,/);
+    const fmtClamped = msgBody.formatReplyBarMeta({ replyCount: 2, replyAuthors: [], lastReplyAt: null }, 9, now);
+    assert.equal(fmtClamped.unread, 2);
+    assert.equal(fmtClamped.badgeText, '2 new');
+
+    const doc = new FakeDoc();
+    const feedEl = doc.createElement('div');
+    const ac = new AbortController();
+    const bus = {};
+    const persisted = signal<import('../../../../ui/core/state.ts').JsonValue>(null);
+    const mkGraph = (extra: NodeRecord[]) => projectStoreGraph([
+      msgNode('m1', 1, 'human:jdoe', 'Parent', now),
+      msgNode('r1', 2, 'agent:lead', 'Old reply', now + 1_000, { reply_to: 'm1' }),
+      ...extra,
+    ], [], { selfId: 'jdoe' });
+    const projection = signal({ graph: mkGraph([]), completeness: 'complete', selfId: 'jdoe' });
+    const activeChannel = signal('main');
+    const registered = signal<readonly import('../channels.js').PluginChannelDescriptor[]>([]);
+    const ctx = {
+      signal: ac.signal,
+      owner: undefined,
+      state: {
+        local: () => persisted,
+        sync: { peek: () => ({ storeId: 'default' }) },
+      },
+    } as unknown as Parameters<typeof msgBody.attachFeedThreadUnread>[0]['ctx'];
+
+    const handle = msgBody.attachFeedThreadUnread({
+      ctx,
+      bus,
+      feed: feedEl as unknown as ParentNode,
+      projection,
+      activeChannel,
+      registered,
+      getSeedWatermark: () => null,
+      now: () => now + 10_000,
+      onChange: () => {},
+    });
+    const hooks = {
+      getKnowledge: () => new Map(),
+      getUnreadReplies: (id: string) => handle.get(id),
+      onOpenThread: () => {},
+      signal: ac.signal,
+    } as unknown as Parameters<typeof msgBody.renderStreamRow>[2];
+
+    const art = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: 'm1', message: projection.peek().graph.messagesById.get('m1')!, compact: false },
+      hooks,
+      { inThread: false, nowMs: now + 10_000 },
+    ) as unknown as FakeEl;
+    feedEl.appendChild(art);
+    const bar = art.findAll('swarm-reply-bar')[0]!;
+    assert.equal(art.dataset['hasUnread'], undefined);
+    assert.equal(bar.dataset['unreadCount'], '0');
+    assert.equal(bar.findAll('swarm-reply-unread').length, 0);
+
+    // Live reply from another actor + own reply: total=3, unread=1; exact same article & bar DOM nodes preserved.
+    const r2 = msgNode('r2', 3, 'agent:worker', 'New reply', now + 2_000, { reply_to: 'm1' });
+    const r3 = msgNode('r3', 4, 'human:jdoe', 'My reply', now + 3_000, { reply_to: 'm1' });
+    projection.value = { graph: mkGraph([r2, r3]), completeness: 'complete', selfId: 'jdoe' };
+    const patched = msgBody.renderStreamRow(
+      doc as unknown as Document,
+      { kind: 'message', key: 'm1', message: projection.peek().graph.messagesById.get('m1')!, compact: false },
+      hooks,
+      { inThread: false, nowMs: now + 10_000, prev: art as unknown as HTMLElement },
+    ) as unknown as FakeEl;
+    assert.equal(patched, art, 'article DOM node preserved on live reply update');
+    assert.equal(art.findAll('swarm-reply-bar')[0], bar, 'reply bar DOM node preserved');
+    assert.equal(bar.findAll('swarm-reply-count')[0]!.textContent, '3 replies');
+    const badge = bar.findAll('swarm-reply-unread')[0]!;
+    assert.equal(badge.hidden, false);
+    assert.equal(badge.textContent, '1 new');
+    assert.equal(badge.getAttribute('aria-hidden'), 'true');
+    assert.equal(art.dataset['hasUnread'], 'true');
+    assert.equal(bar.dataset['hasUnread'], 'true');
+    assert.match(bar.getAttribute('aria-label') ?? '', /^Open thread, 3 replies, 1 unread,/);
+
+    // Channel switch keeps unread count intact on return.
+    activeChannel.value = 'imp::flywheel';
+    activeChannel.value = 'main';
+    assert.equal(handle.get('m1'), 1);
+
+    // While thread pane is open and pinned at bottom, unread stays 0; unpinning before markThreadRead exposes new arrivals.
+    const store = msgStatus.acquireThreadReadStore(bus);
+    const pinOwner = {};
+    store.setPinnedOpen(pinOwner, 'm1');
+    assert.equal(handle.get('m1'), 0);
+    assert.equal(badge.hidden, true);
+    assert.equal(art.dataset['hasUnread'], undefined);
+    store.markThreadRead('m1', projection.peek().graph.repliesByRoot.get('m1')!);
+    store.setPinnedOpen(pinOwner, '');
+    assert.equal(handle.get('m1'), 0);
+
+    // Another reply arrives while scrolled up/closed -> reuses same badge node; CHAT_MARK_READ_EVENT clears it.
+    const r4 = msgNode('r4', 5, 'agent:reviewer', 'Follow-up', now + 4_000, { reply_to: 'm1' });
+    projection.value = { graph: mkGraph([r2, r3, r4]), completeness: 'complete', selfId: 'jdoe' };
+    assert.equal(handle.get('m1'), 1);
+    assert.equal(bar.findAll('swarm-reply-unread')[0], badge, 'badge DOM node preserved across 1 -> 0 -> 1');
+    assert.equal(badge.hidden, false);
+    doc.emit('imp-workbench-mark-read', { view: 'chat' });
+    assert.equal(handle.get('m1'), 0);
+    assert.equal(badge.hidden, true);
+    assert.equal(bar.dataset['hasUnread'], undefined);
+    ac.abort();
+  });
+});
+
+describe('User channel CRUD validation, projection, overlay & HTTP client (task-24)', () => {
+  it('validates canonical user channel names/topics, formats delete impact, and projects user channels', async () => {
+    const ch = await import('../dist/channels.js');
+    const crud = await import('../dist/channel_crud.js');
+
+    assert.deepEqual(crud.validateUserChannelName('  #Design_2 '), { ok: true, value: 'design_2' });
+    assert.deepEqual(crud.validateUserChannelName('channel:UX-Lab'), { ok: true, value: 'ux-lab' });
+    assert.deepEqual(crud.validateUserChannelName('a'), { ok: true, value: 'a' });
+    for (const bad of ['', '   ', '#', 'main', '#MAIN', 'channel:main', 'imp::ops', 'IMP::x', '-lead', 'trail-', '_u', 'u_', 'has space', 'a/b', '##dup', 'a'.repeat(65)]) {
+      assert.equal(crud.validateUserChannelName(bad).ok, false, `expected reject for ${JSON.stringify(bad)}`);
+    }
+    assert.equal(crud.validateUserChannelName('#DESIGN', { existingIds: ['main', 'design'] }).ok, false);
+    assert.deepEqual(crud.validateUserChannelName('#DESIGN', { existingIds: ['main', 'design'], currentId: 'design' }), { ok: true, value: 'design' });
+
+    assert.deepEqual(crud.validateChannelDescription('  Short topic  '), { ok: true, value: 'Short topic' });
+    assert.equal(crud.validateChannelDescription('line1\nline2').ok, false);
+    assert.equal(crud.validateChannelDescription('x'.repeat(241)).ok, false);
+    assert.equal(crud.validateChannelDescription('😀'.repeat(240)).ok, true);
+
+    assert.match(crud.formatChannelDeleteImpact({ messageCount: 0, taskCount: 0, subscriptionCount: 0 }), /empty/i);
+    assert.equal(
+      crud.formatChannelDeleteImpact({ messageCount: 1, taskCount: 2, subscriptionCount: 1 }),
+      '1 message and 2 tasks will move to #main so no history is lost. 1 subscription will be removed.',
+    );
+
+    const nodes: NodeRecord[] = [
+      { id: 'channel:zeta', tags: ['channel', 'user_channel', 'channel:zeta'], owner: 'human:owner', body: { name: 'zeta', source: 'user', description: 'Z', created_at: 10, updated_at: 10 }, version: 1, updated_at: 10 },
+      { id: 'channel:alpha', tags: ['channel', 'user_channel', 'channel:alpha'], owner: 'human:owner', body: { name: 'alpha', source: 'user', description: '', created_at: 10, updated_at: 20 }, version: 2, updated_at: 20 },
+      { id: 'channel:main', tags: ['channel', 'user_channel'], owner: 'human:owner', body: { name: 'main', source: 'user' }, version: 1, updated_at: 10 },
+      { id: 'channel:spoof', tags: ['channel', 'user_channel'], owner: 'human:owner', body: { name: 'spoof', source: 'plugin' }, version: 1, updated_at: 10 },
+      { id: 'channel:imp::ops', tags: ['channel', 'plugin_channel', 'channel:imp::ops'], owner: 'store', body: { name: 'imp::ops', plugin: 'ops', source: 'plugin', enabled: true, show_in_chat: true, route_about_tags: ['task'] }, version: 1, updated_at: 5 },
+    ];
+    const reg = ch.projectPluginChannels(nodes);
+    const users = ch.projectUserChannels(nodes);
+    assert.deepEqual(users.map((u: { id: string }) => u.id), ['alpha', 'zeta']);
+    const visible = ch.buildVisibleChannels(reg, users);
+    assert.deepEqual(visible.map((c: { id: string; source: string }) => [c.id, c.source]), [
+      ['main', 'builtin'], ['alpha', 'user'], ['zeta', 'user'], ['imp::ops', 'plugin'],
+    ]);
+
+    // Task explicitly on a user channel stays routed to that user channel despite plugin route_about_tags.
+    const routed = ch.buildRoutedAboutIndex([
+      { id: 'task-1', tags: ['task', 'channel:alpha'], owner: 'human:owner', body: { channel: 'alpha' }, version: 1, updated_at: 1 },
+      { id: 'task-2', tags: ['task', 'channel:main'], owner: 'human:owner', body: { channel: 'main' }, version: 1, updated_at: 1 },
+    ], reg, users);
+    assert.equal(routed.get('task-1'), 'alpha');
+    assert.equal(routed.get('task-2'), 'imp::ops');
+    assert.equal(ch.resolveSendChannel({
+      replyTo: 'm1', activeChannel: 'main', registered: reg, userChannels: users, visible,
+      lookupMessage: () => ({ tags: ['message', 'channel:alpha'], channel: 'alpha', about: [], rootId: 'm1' }),
+    }), 'alpha');
+
+    // Live SSE rename redirects active viewer; delete falls back to main.
+    const prevMap = new Map(users.map((u: { id: string }) => [u.id, u]));
+    const renamedUsers = ch.projectUserChannels([
+      { id: 'channel:beta', tags: ['channel', 'user_channel', 'channel:beta'], owner: 'human:owner', body: { name: 'beta', source: 'user', created_at: 10, updated_at: 30, renamed_from: 'alpha', renamed_at: 30 }, version: 1, updated_at: 30 },
+    ]);
+    const renamedVis = ch.buildVisibleChannels(reg, renamedUsers);
+    assert.deepEqual(
+      ch.resolveHiddenChannelFallback('alpha', 'main', '', renamedVis, reg, new Map(), undefined, renamedUsers, prevMap)?.patch,
+      { channel: 'beta' },
+    );
+    assert.deepEqual(
+      ch.resolveHiddenChannelFallback('zeta', 'main', '', renamedVis, reg, new Map(), undefined, renamedUsers, prevMap)?.patch,
+      { channel: '' },
+    );
+  });
+
+  it('reconciles pre-SSE channel overlays and encodes createChannelsApiClient requests', async () => {
+    const crud = await import('../dist/channel_crud.js');
+    const up = crud.channelRecordToNode({ id: 'design', label: 'design', description: 'UI', source: 'user', version: 2, updated_at: 50 })!;
+    assert.equal(crud.channelRecordToNode({ id: 'main', label: 'main', description: '', source: 'builtin' }), null);
+    const ov = {
+      upserts: new Map([[up.id, up]]),
+      deletes: new Map([['channel:old', { version: 1, updatedAt: 10 }]]),
+    };
+    const stale: NodeRecord[] = [
+      { id: 'channel:old', tags: ['channel', 'user_channel'], owner: 'human:owner', body: { source: 'user' }, version: 1, updated_at: 10 },
+      { ...up, version: 1, updated_at: 40 },
+    ];
+    const merged = crud.mergeChannelNodes(stale, ov);
+    assert.deepEqual(merged.map((n: NodeRecord) => [n.id, n.version]), [['channel:design', 2]]);
+    assert.equal(crud.reconcileChannelOverlay([up], ov, false).deletes.size, 1);
+    assert.equal(crud.reconcileChannelOverlay([up], ov, true), crud.EMPTY_CHANNEL_OVERLAY);
+
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const api = crud.createChannelsApiClient({
+      getStoreId: () => 'team-a',
+      fetchFn: (async (url: string, init?: RequestInit) => {
+        calls.push({ url, method: init?.method ?? 'GET', ...(typeof init?.body === 'string' ? { body: init.body } : {}) });
+        if (init?.method === 'POST') {
+          return new Response(JSON.stringify({ ok: true, channel: { id: 'design', label: 'design', description: 'UI', source: 'user', version: 1 } }), { status: 201 });
+        }
+        if (init?.method === 'PATCH') {
+          return new Response(JSON.stringify({ error: "channel '#ux' already exists" }), { status: 409 });
+        }
+        if (init?.method === 'DELETE') {
+          return new Response(JSON.stringify({ ok: true, id: 'design', deleted: true, moved_messages: 2, moved_tasks: 0, removed_subscriptions: 1 }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true, channel: { id: 'imp::ops', label: 'imp::ops', description: '', source: 'plugin', editable: false } }), { status: 200 });
+      }) as typeof fetch,
+    });
+    assert.equal((await api.getChannel('imp::ops')).ok, true);
+    assert.equal((await api.createChannel({ name: 'design', description: 'UI' })).ok, true);
+    const conflict = await api.updateChannel('design', { name: 'ux', expected_version: 1 });
+    assert.deepEqual(conflict, { ok: false, status: 409, error: "channel '#ux' already exists" });
+    const del = await api.deleteChannel('design');
+    assert.equal(del.ok && del.data.moved_messages, 2);
+    assert.deepEqual(calls.map((c) => `${c.method} ${c.url}`), [
+      'GET /api/channels/imp%3A%3Aops?store_id=team-a',
+      'POST /api/channels?store_id=team-a',
+      'PATCH /api/channels/design?store_id=team-a',
+      'DELETE /api/channels/design?store_id=team-a',
+    ]);
   });
 });

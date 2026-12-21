@@ -32,6 +32,18 @@ import { mountWorkbenchTopbar, } from './topbar.js';
 export const WORKBENCH_VIEW_ACTION_EVENT = 'imp-workbench-view-action';
 /** Bubbling CustomEvent name allowing a mounted view widget to publish inline `#pane-topbar` actions and depth-1 tabs. */
 export const WORKBENCH_VIEW_ACTIONS_EVENT = 'imp-workbench-view-actions';
+/** Bubbling CustomEvent name allowing a mounted view widget to publish its unread item count for navigation chrome. */
+export const WORKBENCH_VIEW_UNREAD_EVENT = 'imp-workbench-view-unread';
+/** Document-level CustomEvent name emitted by `workbench.chat.mark_read` so mounted view widgets clear unread badges. */
+export const WORKBENCH_MARK_READ_EVENT = 'imp-workbench-mark-read';
+/** Validates an untrusted `imp-workbench-view-unread` `count` (`number` >= 0 floored, `null` to clear, `undefined` if invalid). */
+export function parseWorkbenchViewUnreadCount(raw) {
+    if (raw === null || raw === undefined)
+        return null;
+    if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0)
+        return undefined;
+    return Math.floor(raw);
+}
 export const WORKBENCH_VIEW_IDS = Object.freeze(['chat', 'quota', 'agents', 'settings']);
 export const DEFAULT_WORKBENCH_PARAMS = Object.freeze({
     view: 'chat',
@@ -703,6 +715,72 @@ function removeStorageKey(storage, key) {
         // Ignore private-mode / sandboxed storage errors.
     }
 }
+export const WORKBENCH_LOCAL_STORAGE_KEY = 'imp.wb.local.v1';
+const LOCAL_STORAGE_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+/**
+ * Lightweight `StateStorage` adapter persisting only `state.local('persisted', ...)` entries
+ * (such as widget read watermarks and UI preferences) to synchronous Web Storage across reloads,
+ * without caching remote Store snapshots or outbox rows.
+ */
+export function createWorkbenchLocalStateStorage(storage, storageKey = WORKBENCH_LOCAL_STORAGE_KEY) {
+    const readMap = () => {
+        const out = {};
+        const raw = readStorageKey(storage, storageKey);
+        if (!raw)
+            return out;
+        try {
+            const parsed = JSON.parse(raw);
+            if (!isRecord(parsed))
+                return out;
+            for (const k of Object.keys(parsed)) {
+                if (!k || LOCAL_STORAGE_PROTO_KEYS.has(k))
+                    continue;
+                const v = parsed[k];
+                if (v !== undefined)
+                    out[k] = v;
+            }
+        }
+        catch {
+            // Ignore malformed persisted JSON and start clean.
+        }
+        return out;
+    };
+    let closed = false;
+    return {
+        async load() {
+            return {
+                meta: null,
+                nodes: [],
+                rows: [],
+                edges: [],
+                outbox: [],
+                localPersisted: closed ? {} : readMap(),
+            };
+        },
+        async saveCheckpoint() { },
+        async saveOutbox() { },
+        async saveLocal(key, value) {
+            if (closed || !key || LOCAL_STORAGE_PROTO_KEYS.has(key))
+                return;
+            const next = readMap();
+            if (value === undefined)
+                delete next[key];
+            else
+                next[key] = value;
+            if (Object.keys(next).length === 0)
+                removeStorageKey(storage, storageKey);
+            else
+                writeStorageKey(storage, storageKey, JSON.stringify(next));
+        },
+        async clearRemoteCache() { },
+        async purge() {
+            removeStorageKey(storage, storageKey);
+        },
+        close() {
+            closed = true;
+        },
+    };
+}
 /**
  * Swaps same-origin `<link rel="stylesheet">` tags in `doc.head` in-place with a cache-busting
  * `?v=<cssBuildId>` query parameter, removing the superseded `<link>` after load (or 500ms fallback)
@@ -1158,6 +1236,128 @@ export function parseFeedMessage(raw, viewerUserName) {
     if (resolved.isGenericHuman)
         genericHumanFeedMessages.add(item);
     return item;
+}
+const MAX_TRACKED_UNREAD_IDS = 2048;
+function addBoundedId(set, id) {
+    if (!id || set.has(id))
+        return;
+    if (set.size >= MAX_TRACKED_UNREAD_IDS) {
+        const oldest = set.values().next().value;
+        if (oldest !== undefined)
+            set.delete(oldest);
+    }
+    set.add(id);
+}
+function isOwnUnreadAuthor(rawAuthor, viewerUserName) {
+    const trimmed = rawAuthor.trim();
+    if (/^(?:agent|system|store):/i.test(trimmed))
+        return false;
+    const resolved = resolveFeedMessageAuthor(trimmed, viewerUserName);
+    if (resolved.isGenericHuman)
+        return true;
+    return resolved.author.toLowerCase() === resolveViewerAuthorFallback(viewerUserName).toLowerCase();
+}
+function matchesUnreadChannel(tags, body, activeChannel) {
+    const want = activeChannel.trim().toLowerCase() || 'main';
+    let tagCh = '';
+    for (const t of tags) {
+        if (!t.toLowerCase().startsWith('channel:'))
+            continue;
+        const name = t.slice('channel:'.length).trim().toLowerCase();
+        if (name.startsWith('imp::')) {
+            tagCh = name;
+            break;
+        }
+        if (!tagCh && name)
+            tagCh = name;
+    }
+    const bodyCh = typeof body['channel'] === 'string' ? body['channel'].trim().toLowerCase() : '';
+    const ch = tagCh.startsWith('imp::') ? tagCh : (bodyCh.startsWith('imp::') ? bodyCh : (tagCh || bodyCh));
+    return want === 'main' ? !ch.startsWith('imp::') : ch === want;
+}
+/** Creates a deduplicating, bounded unread message tracker for live SSE arrivals outside a mounted Chat widget. */
+export function createShellUnreadTracker() {
+    const unread = new Set();
+    const seen = new Set();
+    const ownIds = new Set();
+    const ownOps = new Set();
+    return {
+        get count() { return unread.size; },
+        noteOutbound(clientOpId, messageId) {
+            if (clientOpId)
+                addBoundedId(ownOps, clientOpId);
+            if (messageId) {
+                addBoundedId(ownIds, messageId);
+                addBoundedId(seen, messageId);
+                unread.delete(messageId);
+            }
+            return unread.size;
+        },
+        observe(node, ctx) {
+            const id = node.id.trim();
+            if (!id)
+                return unread.size;
+            const isMsg = node.tags.includes('message') || node.tags.includes('post');
+            if (node.deleted || !isMsg) {
+                unread.delete(id);
+                return unread.size;
+            }
+            if (seen.has(id) || ownIds.has(id) || ctx.alreadyExisted) {
+                addBoundedId(seen, id);
+                return unread.size;
+            }
+            if (typeof node.version === 'number' && node.version > 1) {
+                addBoundedId(seen, id);
+                return unread.size;
+            }
+            const body = isRecord(node.body) ? node.body : {};
+            const status = typeof body['status'] === 'string' ? body['status'] : '';
+            if (status === 'failed' || body['pending'] === true)
+                return unread.size;
+            const text = (typeof body['body'] === 'string' && body['body']) ||
+                (typeof body['text'] === 'string' && body['text']) ||
+                (typeof body['content'] === 'string' && body['content']) ||
+                '';
+            const hasAttachments = Array.isArray(body['attachments']) && body['attachments'].length > 0;
+            if (!text.trim() && !hasAttachments)
+                return unread.size;
+            const opId = (typeof body['client_op_id'] === 'string' && body['client_op_id'].trim()) ||
+                (typeof body['clientOpId'] === 'string' && body['clientOpId'].trim()) ||
+                '';
+            if (opId && ownOps.has(opId)) {
+                addBoundedId(ownIds, id);
+                addBoundedId(seen, id);
+                return unread.size;
+            }
+            const rawAuthor = (typeof body['from'] === 'string' && body['from'].trim()) ||
+                (typeof body['author'] === 'string' && body['author'].trim()) ||
+                (typeof node.owner === 'string' && node.owner.trim()) ||
+                'user';
+            addBoundedId(seen, id);
+            if (isOwnUnreadAuthor(rawAuthor, ctx.viewerUserName))
+                return unread.size;
+            if (!matchesUnreadChannel(node.tags, body, ctx.activeChannel))
+                return unread.size;
+            if (ctx.isReadingAtBottom)
+                return unread.size;
+            addBoundedId(unread, id);
+            return unread.size;
+        },
+        remove(id) {
+            if (id)
+                unread.delete(id);
+            return unread.size;
+        },
+        clear() {
+            unread.clear();
+            return 0;
+        },
+        reset() {
+            unread.clear();
+            seen.clear();
+            return 0;
+        },
+    };
 }
 export function createHttpWorkbenchBackend(fetchImpl = globalThis.fetch.bind(globalThis)) {
     const settings = {
@@ -1793,6 +1993,29 @@ export function mountWorkbench(root, options = {}) {
     const canGoBack = computed(() => navStack.value.length > 0 || hasDetailRoute(params.value));
     const chipDismissed = signal(false);
     const unreadMention = signal(false);
+    const shellUnread = createShellUnreadTracker();
+    const shellUnreadCount = signal(0);
+    const pluginChatUnread = signal(null);
+    const chatUnreadCount = computed(() => (disabledPlugins.value.includes('swarm') ? 0 : (pluginChatUnread.value ?? shellUnreadCount.value)));
+    let fallbackFeedScroll = null;
+    let fallbackFeedAtBottom = true;
+    const isFallbackFeedAtBottom = () => {
+        const sc = fallbackFeedScroll;
+        if (!sc || !sc.isConnected)
+            return true;
+        if (sc.clientHeight <= 0)
+            return fallbackFeedAtBottom;
+        return sc.scrollHeight - sc.clientHeight - sc.scrollTop <= 24;
+    };
+    const syncShellUnread = (next) => {
+        if (shellUnreadCount.peek() !== next)
+            shellUnreadCount.value = next;
+    };
+    const clearShellUnreadIfReading = (targetView) => {
+        if (targetView === 'chat' && isFallbackFeedAtBottom()) {
+            syncShellUnread(shellUnread.clear());
+        }
+    };
     const feedbackEnabled = signal(true);
     const feedbackIncludeShot = signal(true);
     const pendingRestartKeys = signal([]);
@@ -2030,11 +2253,22 @@ export function mountWorkbench(root, options = {}) {
         if (!sameMentions(cur, next))
             mentionCandidates.value = next;
     };
-    const applyNodeToShellSignals = (node) => {
+    const applyNodeToShellSignals = (node, liveOpts) => {
         if (node.deleted) {
             removeFeedMessage(node.id);
             removeAgentMention(node.id);
+            syncShellUnread(shellUnread.remove(node.id));
             return;
+        }
+        if (liveOpts?.isLive && pluginChatUnread.peek() === null && !disabledPlugins.peek().includes('swarm')) {
+            const p = params.peek();
+            const viewer = viewerUserName.peek();
+            syncShellUnread(shellUnread.observe(node, {
+                activeChannel: p.channel,
+                ...(viewer ? { viewerUserName: viewer } : {}),
+                isReadingAtBottom: p.view === 'chat' && isFallbackFeedAtBottom(),
+                ...(liveOpts.alreadyExisted !== undefined ? { alreadyExisted: liveOpts.alreadyExisted } : {}),
+            }));
         }
         if (node.tags.includes('message')) {
             if (!hasSwarmPlugin())
@@ -2042,6 +2276,8 @@ export function mountWorkbench(root, options = {}) {
         }
         else {
             removeFeedMessage(node.id);
+            if (!node.tags.includes('post'))
+                syncShellUnread(shellUnread.remove(node.id));
         }
         if (node.tags.includes('actor') && node.tags.includes('agent')) {
             if (!explicitMentions.peek()) {
@@ -2423,8 +2659,10 @@ export function mountWorkbench(root, options = {}) {
                         const uidRotated = Boolean(ev.storeUid && edgeStoreUid && ev.storeUid !== edgeStoreUid);
                         if (initialHeadSeq === null || uidRotated)
                             initialHeadSeq = ev.headSeq;
-                        if (uidRotated)
+                        if (uidRotated) {
                             resetEdgeSeqWatermark();
+                            syncShellUnread(shellUnread.reset());
+                        }
                         if (ev.storeUid)
                             edgeStoreUid = ev.storeUid;
                         const isFirstHello = bootHelloState === 'pending';
@@ -2536,8 +2774,10 @@ export function mountWorkbench(root, options = {}) {
                     else if (ev.kind === 'resync') {
                         const uidRotated = Boolean(ev.storeUid && edgeStoreUid && ev.storeUid !== edgeStoreUid);
                         const resetWatermark = uidRotated || ev.reason === 'store_changed' || ev.reason === 'cursor_ahead';
-                        if (resetWatermark)
+                        if (resetWatermark) {
                             resetEdgeSeqWatermark();
+                            syncShellUnread(shellUnread.reset());
+                        }
                         if (uidRotated && typeof ev.headSeq === 'number')
                             initialHeadSeq = ev.headSeq;
                         if (ev.storeUid) {
@@ -2626,13 +2866,21 @@ export function mountWorkbench(root, options = {}) {
                         if (syncPhase.peek() !== 'live')
                             syncPhase.value = 'live';
                         let edgeTouched = false;
+                        const isLiveDelta = initialHeadSeq !== null && ev.lastSeq > initialHeadSeq;
                         for (const op of ev.ops) {
                             if (op.kind === 'put_node') {
-                                applyNodeToShellSignals(op.node);
+                                const checkUnread = isLiveDelta &&
+                                    pluginChatUnread.peek() === null &&
+                                    (op.node.tags.includes('message') || op.node.tags.includes('post'));
+                                const prevCached = checkUnread ? state.node(op.node.id).peek() : null;
+                                applyNodeToShellSignals(op.node, checkUnread ? { isLive: true, alreadyExisted: Boolean(prevCached && !prevCached.deleted) } : undefined);
                             }
                             else if (op.kind === 'set_tags') {
-                                if (!op.tags.includes('message'))
+                                if (!op.tags.includes('message')) {
                                     removeFeedMessage(op.id);
+                                    if (!op.tags.includes('post'))
+                                        syncShellUnread(shellUnread.remove(op.id));
+                                }
                                 const isAgent = op.tags.includes('actor') && op.tags.includes('agent');
                                 if (!isAgent && (agentMentionNodeIds.has(op.id) || op.id.startsWith('agent:'))) {
                                     removeAgentMention(op.id);
@@ -2653,6 +2901,7 @@ export function mountWorkbench(root, options = {}) {
                                 if (delSnapEdge(nid))
                                     edgeTouched = true;
                                 removeFeedMessage(nid);
+                                syncShellUnread(shellUnread.remove(nid));
                                 removeAgentMention(nid);
                                 notifyThreadRemoved(nid);
                             }
@@ -2714,9 +2963,20 @@ export function mountWorkbench(root, options = {}) {
             },
         };
     };
+    const stateLocalStorage = (() => {
+        if (!liveSync || !win)
+            return null;
+        try {
+            return win.localStorage ? createWorkbenchLocalStateStorage(win.localStorage) : null;
+        }
+        catch {
+            return null;
+        }
+    })();
     const state = createState({
         storeId: 'default',
         transport: liveSync ? createLiveSyncTransport() : createPassiveSyncTransport(),
+        ...(stateLocalStorage ? { storage: stateLocalStorage, checkpointDebounceMs: 60_000 } : {}),
     });
     const QUOTA_REFRESH_ACK_MS = 4_000;
     const QUOTA_REFRESH_TIMEOUT_MS = 180_000;
@@ -3113,8 +3373,10 @@ export function mountWorkbench(root, options = {}) {
             if (next.thread !== prev.thread || next.view !== prev.view)
                 chipDismissed.value = false;
             params.value = next;
-            if (next.view === 'chat')
+            if (next.view === 'chat') {
                 unreadMention.value = false;
+                clearShellUnreadIfReading('chat');
+            }
         });
         keyEngine.setContext('view.id', next.view);
         urlDriver.write(serializeWorkbenchParams(urlDriver.read(), next), mode);
@@ -3197,8 +3459,10 @@ export function mountWorkbench(root, options = {}) {
                 if (prev.thread !== cur.thread)
                     chipDismissed.value = false;
                 params.value = prev;
-                if (prev.view === 'chat')
+                if (prev.view === 'chat') {
                     unreadMention.value = false;
+                    clearShellUnreadIfReading('chat');
+                }
             });
             keyEngine.setContext('view.id', prev.view);
             urlDriver.write(serializeWorkbenchParams(urlDriver.read(), prev), 'push');
@@ -3289,8 +3553,10 @@ export function mountWorkbench(root, options = {}) {
             if (parsed.thread !== prev.thread)
                 chipDismissed.value = false;
             params.value = parsed;
-            if (parsed.view === 'chat')
+            if (parsed.view === 'chat') {
                 unreadMention.value = false;
+                clearShellUnreadIfReading('chat');
+            }
         });
         keyEngine.setContext('view.id', parsed.view);
         syncMountedWidgetParams(parsed);
@@ -3304,6 +3570,7 @@ export function mountWorkbench(root, options = {}) {
     const outbox = createMessageOutbox({
         persistence: options.outboxPersistence ?? createBrowserOutboxPersistence(),
         commit: async (rec) => {
+            syncShellUnread(shellUnread.noteOutbound(rec.clientOpId));
             const res = await backend.commitReply({
                 clientOpId: rec.clientOpId,
                 target: rec.target,
@@ -3312,6 +3579,7 @@ export function mountWorkbench(root, options = {}) {
                 attachments: rec.attachments,
             });
             if (res.ok) {
+                syncShellUnread(shellUnread.noteOutbound(rec.clientOpId, res.messageId));
                 const tid = rec.target.kind === 'thread' ? rec.target.threadId : '';
                 const existing = feedMessages.peek();
                 if (!existing.some((m) => m.id === res.messageId || m.clientOpId === rec.clientOpId)) {
@@ -3776,6 +4044,52 @@ export function mountWorkbench(root, options = {}) {
             return;
         setViewToolbar(targetView, parsed, regSignal);
     }, { signal: ac.signal });
+    let chatUnreadReg = null;
+    const clearChatUnreadReg = () => {
+        if (!chatUnreadReg)
+            return;
+        chatUnreadReg.signal.removeEventListener('abort', chatUnreadReg.onAbort);
+        chatUnreadReg = null;
+    };
+    const setPluginChatUnread = (next, regSignal) => {
+        if (next !== null && regSignal?.aborted)
+            return;
+        if (next === null) {
+            if (regSignal && chatUnreadReg && chatUnreadReg.signal !== regSignal)
+                return;
+            clearChatUnreadReg();
+            if (pluginChatUnread.peek() !== null)
+                pluginChatUnread.value = null;
+            return;
+        }
+        if (chatUnreadReg?.signal !== regSignal) {
+            clearChatUnreadReg();
+            if (regSignal) {
+                const onAbort = () => {
+                    if (chatUnreadReg?.signal !== regSignal)
+                        return;
+                    setPluginChatUnread(null);
+                };
+                chatUnreadReg = { signal: regSignal, onAbort };
+                regSignal.addEventListener('abort', onAbort, { once: true });
+            }
+        }
+        if (shellUnreadCount.peek() !== 0)
+            syncShellUnread(shellUnread.clear());
+        if (pluginChatUnread.peek() !== next)
+            pluginChatUnread.value = next;
+    };
+    ac.signal.addEventListener('abort', clearChatUnreadReg, { once: true });
+    viewsEl.addEventListener(WORKBENCH_VIEW_UNREAD_EVENT, (ev) => {
+        const raw = ev.detail;
+        if (!isRecord(raw) || raw['view'] !== 'chat')
+            return;
+        const parsed = parseWorkbenchViewUnreadCount(raw['count']);
+        if (parsed === undefined)
+            return;
+        const regSignal = raw['signal'] instanceof AbortSignal ? raw['signal'] : undefined;
+        setPluginChatUnread(parsed, regSignal);
+    }, { signal: ac.signal });
     const activeViewActions = computed(() => viewToolbars.value[view.value]?.actions ?? EMPTY_VIEW_ACTIONS);
     const activeViewTabs = computed(() => viewToolbars.value[view.value]?.tabs ?? null);
     mountWorkbenchTopbar(topbarPane, {
@@ -3807,6 +4121,7 @@ export function mountWorkbench(root, options = {}) {
         view,
         canGoBack,
         unreadMention,
+        unreadCount: chatUnreadCount,
         pendingRestartCount,
         keyboardOpen,
         slots: chromeSlots,
@@ -4173,11 +4488,15 @@ export function mountWorkbench(root, options = {}) {
         {
             id: 'workbench.chat.mark_read',
             title: 'Mark Chat as read',
-            description: 'Clear unread mention indicator.',
+            description: 'Clear unread Chat indicator.',
             category: 'Chat',
             door: 'two-way',
             capabilities: [],
-            run: () => { unreadMention.value = false; },
+            run: () => {
+                unreadMention.value = false;
+                syncShellUnread(shellUnread.clear());
+                doc.dispatchEvent(new CustomEvent(WORKBENCH_MARK_READ_EVENT, { detail: { view: 'chat' } }));
+            },
         },
         {
             id: 'swarm.message.send',
@@ -4618,6 +4937,16 @@ export function mountWorkbench(root, options = {}) {
         stream.dataset['part'] = 'omni-feed';
         scroll.append(stream);
         host.replaceChildren(scroll);
+        fallbackFeedScroll = scroll;
+        fallbackFeedAtBottom = true;
+        scroll.addEventListener('scroll', () => {
+            if (scroll.clientHeight <= 0)
+                return;
+            fallbackFeedAtBottom = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24;
+            if (fallbackFeedAtBottom && params.peek().view === 'chat') {
+                syncShellUnread(shellUnread.clear());
+            }
+        }, { passive: true, signal: sig });
         const stop = effect(() => {
             const isSwarmDisabled = disabledPlugins.value.includes('swarm');
             const q = (params.value.view === 'chat' ? params.value.q : '').trim().toLowerCase();
@@ -4760,10 +5089,20 @@ export function mountWorkbench(root, options = {}) {
                 else if (prevTop > 0 && scroll.scrollTop !== prevTop) {
                     scroll.scrollTop = prevTop;
                 }
+                if (scroll.clientHeight > 0) {
+                    fallbackFeedAtBottom = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24;
+                }
             });
         });
-        sig.addEventListener('abort', stop, { once: true });
-        return stop;
+        const cleanup = () => {
+            stop();
+            if (fallbackFeedScroll === scroll) {
+                fallbackFeedScroll = null;
+                fallbackFeedAtBottom = true;
+            }
+        };
+        sig.addEventListener('abort', cleanup, { once: true });
+        return cleanup;
     };
     const mountFallbackThread = (host, sig) => {
         const wrap = doc.createElement('div');
@@ -5993,12 +6332,14 @@ export function mountWorkbench(root, options = {}) {
                         ? evt.payload['tags'].filter((t) => typeof t === 'string')
                         : [];
                     if (id && isRecord(evt.payload['body'])) {
+                        const isLive = bootstrapSettled.peek();
                         applyNodeToShellSignals({
                             id,
                             tags,
                             body: evt.payload['body'],
                             ...(typeof evt.payload['owner'] === 'string' ? { owner: evt.payload['owner'] } : {}),
-                        });
+                            ...(typeof evt.payload['version'] === 'number' ? { version: evt.payload['version'] } : {}),
+                        }, isLive ? { isLive: true, alreadyExisted: feedMessages.peek().some((m) => m.id === id) } : undefined);
                     }
                     else if ((!hasSwarmPlugin() && tags.includes('message')) ||
                         (!explicitMentions.peek() && tags.includes('actor') && tags.includes('agent'))) {
@@ -6010,8 +6351,11 @@ export function mountWorkbench(root, options = {}) {
                     const tags = Array.isArray(evt.payload['tags'])
                         ? evt.payload['tags'].filter((t) => typeof t === 'string')
                         : [];
-                    if (id && !tags.includes('message'))
+                    if (id && !tags.includes('message')) {
                         removeFeedMessage(id);
+                        if (!tags.includes('post'))
+                            syncShellUnread(shellUnread.remove(id));
+                    }
                     const isAgent = tags.includes('actor') && tags.includes('agent');
                     if (id && !isAgent && (agentMentionNodeIds.has(id) || id.startsWith('agent:'))) {
                         removeAgentMention(id);
@@ -6026,6 +6370,7 @@ export function mountWorkbench(root, options = {}) {
                         : (typeof evt.target === 'string' ? evt.target : '');
                     if (deletedId) {
                         removeFeedMessage(deletedId);
+                        syncShellUnread(shellUnread.remove(deletedId));
                         removeAgentMention(deletedId);
                         notifyThreadRemoved(deletedId);
                     }

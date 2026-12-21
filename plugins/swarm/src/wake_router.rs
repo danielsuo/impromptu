@@ -25,7 +25,7 @@ use crate::task_dispatch::{TaskDispatchConfig, TAG_PARKED};
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
 use impromptu_store::{
     is_human_principal, is_store_principal, CommitOp, Handle, Node, StoreAfterCommit, StoreEvent,
-    DEFAULT_HUMAN_PRINCIPAL, EVENT_STORE_COMMIT_AFTER, STORE_PRINCIPAL,
+    EVENT_STORE_COMMIT_AFTER, STORE_PRINCIPAL,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -402,7 +402,7 @@ impl WakeRouter {
         if node.deleted
             || has_tag(&node.tags, TAG_ACTOR)
             || has_tag(&node.tags, "state")
-            || ((is_store_principal(&ev.actor) || ev.actor == DEFAULT_HUMAN_PRINCIPAL)
+            || ((is_store_principal(&ev.actor) || is_human_principal(&ev.actor))
                 && node.version > 1
                 && node.body.get("_consolidated_at_version").and_then(Value::as_u64)
                     == Some(node.version))
@@ -1408,6 +1408,8 @@ fn is_auto_audit_feedback(node: &Node) -> bool {
 
 fn suppresses_prose_mentions(node: &Node, actor: &str) -> bool {
     has_tag(&node.tags, TAG_FEEDBACK)
+        || node.id.starts_with("channel:")
+        || has_tag(&node.tags, "channel")
         || is_human_feedback_task(node)
         || (actor == STORE_PRINCIPAL
             && has_tag(&node.tags, "goal")

@@ -260,10 +260,54 @@ pub fn write_file(path: &Path, body: &str) -> PathBuf {
     path.to_path_buf()
 }
 
+fn temp_sibling_path(path: &Path) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("tmp");
+    path.with_file_name(format!(".{name}.tmp.{}.{n}", std::process::id()))
+}
+
 pub fn write_executable(path: &Path, body: &str) -> PathBuf {
-    write_file(path, body);
-    fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path.parent().map(fs::create_dir_all).transpose().unwrap();
+    let tmp = temp_sibling_path(path);
+    fs::write(&tmp, body).unwrap();
+    fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&tmp, path).unwrap();
     path.to_path_buf()
+}
+
+pub fn copy_executable(src: &Path, dst: &Path) -> PathBuf {
+    dst.parent().map(fs::create_dir_all).transpose().unwrap();
+    let tmp = temp_sibling_path(dst);
+    fs::copy(src, &tmp).unwrap();
+    fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&tmp, dst).unwrap();
+    dst.to_path_buf()
+}
+
+/// Retries transient Linux `ETXTBSY` (errno 26) when a sibling test thread's `fork()` briefly
+/// inherits a freshly written executable's `O_WRONLY | O_CLOEXEC` fd before `execve()`.
+pub fn retry_etxtbsy<T>(mut f: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut backoff = std::time::Duration::from_millis(10);
+    loop {
+        match f() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && backoff <= std::time::Duration::from_millis(640) =>
+            {
+                std::thread::sleep(backoff);
+                backoff *= 2;
+            }
+            res => return res,
+        }
+    }
+}
+
+pub fn spawn_group_retry_etxtbsy(
+    mut make_cmd: impl FnMut() -> Command,
+    kill_on_drop: bool,
+) -> std::io::Result<ChildProcessGroup> {
+    retry_etxtbsy(|| ChildProcessGroup::spawn(make_cmd(), kill_on_drop))
 }
 
 #[derive(Debug, Clone, Default)]

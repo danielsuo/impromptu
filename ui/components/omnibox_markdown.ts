@@ -50,6 +50,7 @@ export interface OmniboxMarkdownController {
   getValue(): string;
   setValue(next: string, preserveSelection?: boolean): void;
   handleEnterKey(popupOpen: boolean): boolean;
+  insertNewline(e: KeyboardEvent): void;
   syncPlaceholder(text: string): void;
   clearHistory(): void;
   bindSignal(sig: AbortSignal): void;
@@ -1534,6 +1535,7 @@ export function attachOmniboxMarkdownEditor(
     getValue: currentMd,
     setValue,
     handleEnterKey,
+    insertNewline: handleShiftEnter,
     syncPlaceholder: (text: string) => { inp.placeholder = text; },
     clearHistory: () => { undoStack.length = 0; redoStack.length = 0; lastAuto = null; },
     bindSignal,

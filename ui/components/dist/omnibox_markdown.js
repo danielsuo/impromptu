@@ -1609,6 +1609,7 @@ export function attachOmniboxMarkdownEditor(el, opts) {
         getValue: currentMd,
         setValue,
         handleEnterKey,
+        insertNewline: handleShiftEnter,
         syncPlaceholder: (text) => { inp.placeholder = text; },
         clearHistory: () => { undoStack.length = 0; redoStack.length = 0; lastAuto = null; },
         bindSignal,

@@ -6,7 +6,7 @@ import { attachFloating } from '../core/floating';
 import { getActiveModalRoot, isElementInert, pushFocusScope, registerEscapePreemptor } from '../core/focus';
 import { DEFAULT_CHORD_TIMEOUT_MS, type KeyEngine, detectPlatform, eventToStroke, getPresetBindings } from '../core/key';
 import { presence } from '../core/motion';
-import { type OmniboxRankedRow, type OmniboxTrigger, type OmniboxTriggerMatch, buildOmniboxFilterBar, clearOmniboxPersistence, emitImp, getOmniboxFrecency, groupAndCapOmniboxResults, hidePopoverSafe, loadTargetDraft, makeEl, makeIcon, matchOmniboxTrigger, recordOmniboxFrecency, renderOmniboxOptionRow, saveTargetDraft, scoreFuzzyQuery, scoreOmniboxCandidate, setComboboxAria, setOmniboxPersistenceHost, showPopoverSafe, snapshotOmniboxFrecency, syncAutoGrow, syncOmniboxActiveFilterBar, syncOmniboxFilterChips, syncOmniboxGroupHeader, syncTargetPill, upgradeProps } from './omnibox_helpers';
+import { ENTER_NEWLINE_MEDIA, type EnterKeyAction, type EnterKeyEventLike, type MediaQueryViewLike, type OmniboxRankedRow, type OmniboxTrigger, type OmniboxTriggerMatch, buildOmniboxFilterBar, clearOmniboxPersistence, emitImp, getOmniboxFrecency, groupAndCapOmniboxResults, hidePopoverSafe, isImeComposing, loadTargetDraft, makeEl, makeIcon, matchOmniboxTrigger, prefersEnterNewline, recordOmniboxFrecency, renderOmniboxOptionRow, resolveEnterKeyAction, resolveEnterKeyHint, saveTargetDraft, scoreFuzzyQuery, scoreOmniboxCandidate, scrollSelectionIntoView, setComboboxAria, setOmniboxPersistenceHost, showPopoverSafe, snapshotOmniboxFrecency, syncAutoGrow, syncOmniboxActiveFilterBar, syncOmniboxFilterChips, syncOmniboxGroupHeader, syncTargetPill, upgradeProps, watchEnterNewline } from './omnibox_helpers';
 import { type OmniboxInputElement, type OmniboxMarkdownController, attachOmniboxMarkdownEditor } from './omnibox_markdown';
 import { attachPress } from '../core/press';
 import { type Signal, effect, signal } from '../core/reactive';
@@ -17,7 +17,7 @@ import { defineIcon } from './icon';
 import { defineKbd } from './kbd';
 
 export type OmniboxMode = 'dock' | 'modal';
-export type { OmniboxInputElement, OmniboxTrigger };
+export type { EnterKeyAction, EnterKeyEventLike, MediaQueryViewLike, OmniboxInputElement, OmniboxTrigger };
 export { scoreFuzzyQuery };
 export interface OmniboxTarget { readonly id: string; readonly label: string; readonly clearable?: boolean; }
 export interface OmniboxItem {
@@ -67,8 +67,7 @@ export function bindOmniboxHost(opts: OmniboxHostBinding): () => void {
   opts.signal?.addEventListener('abort', restore, { once: true });
   return restore;
 }
-export { clearOmniboxPersistence, emitImp, getOmniboxFrecency, hidePopoverSafe, loadTargetDraft, makeEl, makeIcon, recordOmniboxFrecency, saveTargetDraft, setComboboxAria, showPopoverSafe, syncAutoGrow, syncTargetPill, upgradeProps };
-export const isImeComposing = (ev: KeyboardEvent, active = false): boolean => active || ev.isComposing || ev.keyCode === 229 || ev.key === 'Process';
+export { ENTER_NEWLINE_MEDIA, clearOmniboxPersistence, emitImp, getOmniboxFrecency, hidePopoverSafe, isImeComposing, loadTargetDraft, makeEl, makeIcon, prefersEnterNewline, recordOmniboxFrecency, resolveEnterKeyAction, resolveEnterKeyHint, saveTargetDraft, setComboboxAria, showPopoverSafe, syncAutoGrow, syncTargetPill, upgradeProps, watchEnterNewline };
 export const matchTrigger = (text: string, caret: number, allowed: ReadonlySet<OmniboxTrigger>, inlineSlash = false): TriggerMatch | null => matchOmniboxTrigger(text, caret, allowed, inlineSlash, false);
 export const isOmniboxFocusStroke = (stroke: string, mac = detectPlatform() === 'mac'): boolean => stroke === (mac ? 'Shift+Meta+p' : 'Ctrl+Shift+p');
 const PRESET_CHORDS: ReadonlyMap<string, readonly string[]> = (() => {
@@ -198,7 +197,7 @@ export class ImpOmnibox extends HTMLElement {
       pill.hidden = true; pClr.appendChild(makeIcon(doc, 'x')); pill.append(pTxt, pClr);
       const actions = makeEl(doc, 'div', 'imp-omnibox-actions', 'actions'), inpEl = makeEl(doc, 'div', 'imp-omnibox-input', 'input');
       const md = attachOmniboxMarkdownEditor(inpEl, { allowQuote: () => this.mode !== 'modal' && !this._browseAll, isMac: () => detectPlatform() === 'mac', onChange: () => {}, onUserEdit: () => { this._dismissed = null; } });
-      const inp = md.element; inp.placeholder = this.placeholder; setComboboxAria(inp, listId); inp.setAttribute('enterkeyhint', 'send'); inp.setAttribute('aria-multiline', 'true');
+      const inp = md.element; inp.placeholder = this.placeholder; setComboboxAria(inp, listId); inp.setAttribute('enterkeyhint', resolveEnterKeyHint({ enterNewline: this._enterNewline() })); inp.setAttribute('aria-multiline', 'true');
       const send = Object.assign(makeEl(doc, 'button', 'imp-omnibox-send', 'send'), { type: 'button' as const }), spin = makeEl(doc, 'span', 'imp-omnibox-spinner');
       send.setAttribute('aria-label', 'Send'); spin.setAttribute('aria-hidden', 'true'); send.append(makeIcon(doc, 'arrow-up', 'md'), spin);
       actions.append(send); bar.append(pill, inp, actions);
@@ -236,6 +235,8 @@ export class ImpOmnibox extends HTMLElement {
       this._setValue(inp.value, true, true);
     }, { signal: sig });
     inp.addEventListener('keydown', (ev) => this._onKeyDown(ev), { signal: sig });
+    inp.addEventListener('focus', () => this._syncSend(), { signal: sig });
+    watchEnterNewline(doc.defaultView, () => this._syncSend(), sig);
     list.addEventListener('scroll', () => this._renderList(), { passive: true, signal: sig });
     this._popup!.addEventListener('pointerdown', (ev) => ev.preventDefault(), { signal: sig });
     list.addEventListener('pointerover', (ev) => { const i = rowIdx(ev); if (i >= 0 && i < this._results.length && !this._results[i]!.item.disabled && i !== this._activeIdx) { this._activeIdx = i; this._renderList(); } }, { signal: sig });
@@ -291,8 +292,15 @@ export class ImpOmnibox extends HTMLElement {
     this._input?.focus({ preventScroll: true });
   }
   private _syncLoading(): void { const b = String(this.loading); this._bar?.setAttribute('aria-busy', b); this._sendBtn?.setAttribute('aria-busy', b); this._syncSend(); }
+  private _enterNewline(): boolean { return prefersEnterNewline(this.ownerDocument?.defaultView); }
   private _canSend(): boolean { return this._value.trim().length > 0 && (!this._popOpen.peek() || (!this._isCmd(this._value) && !this._browseAll && this._activeIdx < 0)); }
-  private _syncSend(): void { const hasText = this._value.trim().length > 0, off = this.loading || !this._canSend(); this.toggleAttribute('data-has-text', hasText); this._input?.setAttribute('enterkeyhint', this._popOpen.peek() && !this._canSend() ? 'go' : 'send'); if (this._sendBtn) { this._sendBtn.disabled = off; this._sendBtn.toggleAttribute('data-ready', !off); } }
+  private _syncSend(): void {
+    const hasText = this._value.trim().length > 0, can = this._canSend(), off = this.loading || !can, enterNewline = this._enterNewline();
+    const hasActive = this._activeIdx >= 0 && !this._results[this._activeIdx]?.item.disabled;
+    this.toggleAttribute('data-has-text', hasText);
+    this._input?.setAttribute('enterkeyhint', resolveEnterKeyHint({ enterNewline, popupAction: this._popOpen.peek() && !can && (!enterNewline || hasActive) }));
+    if (this._sendBtn) { this._sendBtn.disabled = off; this._sendBtn.toggleAttribute('data-ready', !off); }
+  }
   private _syncFilterChips(): void { syncOmniboxFilterChips(this._filtersEl, this._providers); }
   private _clearStep(): void { const b = this._isCmd(this._value) ? this._preCmd : ''; this._preCmd = ''; this._setValue(b, true, true); }
   private _setValue(next: string, emit: boolean, persist: boolean): void { this._value = next; this._syncInput(); if (persist && this._ac) saveTargetDraft(DRAFTS_KEY, `${this._scope}:${this._target?.id ?? ''}`, this._isCmd(next) ? this._preCmd : next); this._evalTrigger(); this._syncSend(); this._drivable?.bumpEpoch(); if (emit) emitImp(this, 'imp-input', { value: next }); }
@@ -503,7 +511,12 @@ export class ImpOmnibox extends HTMLElement {
       const h = this._results[this._activeIdx]?.item;
       if (ev.key === 'Enter' && !ev.shiftKey && h && !h.disabled) { ev.preventDefault(); void this._activate(h); return; }
     }
-    if (ev.key === 'Enter' && plain && !ev.shiftKey) { ev.preventDefault(); if (this._md?.handleEnterKey(pop)) return; if (this._canSend()) this._submit(); }
+    const act = resolveEnterKeyAction(ev, { enterNewline: this._enterNewline(), composing: this._composing });
+    if (act === 'submit') { ev.preventDefault(); if (plain && this._md?.handleEnterKey(pop)) return; if (this._canSend()) this._submit(); }
+    else if (act === 'newline') {
+      if (!ev.shiftKey && !ev.defaultPrevented) { ev.preventDefault(); if (!this._md?.handleEnterKey(pop)) this._md?.insertNewline(ev); }
+      scrollSelectionIntoView(this._input);
+    }
   }
   private async _activate(it: OmniboxItem, ctx?: CommandContext, args?: Readonly<Record<string, unknown>>): Promise<boolean> {
     if (!it.commandId && it.door === 'one-way' && ctx) return false;

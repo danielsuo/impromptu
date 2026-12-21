@@ -226,8 +226,8 @@
       padding-block: 0.05em;
       padding-inline: var(--imp-space-1);
       border-radius: var(--imp-radius-xs);
-      background-color: var(--imp-surface-3);
-      color: var(--imp-fg);
+      background-color: var(--imp-literal-soft);
+      color: var(--imp-on-literal-soft);
     }
 
     .imp-omnibox-input a[data-href] {

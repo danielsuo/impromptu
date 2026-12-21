@@ -85,8 +85,9 @@
     }
 
     a {
-      color: var(--imp-on-accent-soft);
+      color: var(--imp-accent-text);
       text-decoration-line: underline;
+      text-decoration-color: color-mix(in oklab, var(--imp-accent) 62%, transparent);
       text-decoration-thickness: var(--imp-border-width);
       text-underline-offset: 0.18em;
       border-radius: var(--imp-radius-xs);
@@ -95,6 +96,11 @@
 
     a > code {
       color: inherit;
+    }
+
+    a:hover {
+      color: var(--imp-on-accent-soft);
+      text-decoration-color: currentColor;
     }
 
     a:focus-visible,
@@ -106,10 +112,10 @@
     :not(pre) > code {
       padding-block: var(--imp-space-0h);
       padding-inline: var(--imp-space-1);
-      border: var(--imp-border-width) solid var(--imp-border-subtle);
+      border: var(--imp-border-width) solid color-mix(in oklab, var(--imp-literal) 24%, var(--imp-border-subtle));
       border-radius: var(--imp-radius-xs);
-      background-color: var(--imp-surface-3);
-      color: var(--imp-fg);
+      background-color: var(--imp-literal-soft);
+      color: var(--imp-on-literal-soft);
       font-family: var(--imp-font-mono);
       font-size: var(--imp-fs-xs);
       overflow-wrap: anywhere;
@@ -125,7 +131,7 @@
       min-inline-size: 0;
       padding-block: var(--imp-space-1);
       padding-inline: var(--imp-space-3);
-      border-inline-start: 3px solid var(--imp-accent);
+      border-inline-start: 3px solid color-mix(in oklab, var(--imp-info) 68%, var(--imp-border-strong));
       border-start-end-radius: var(--imp-radius-sm);
       border-end-end-radius: var(--imp-radius-sm);
       background-color: var(--imp-surface-1);

@@ -464,6 +464,74 @@ export function syncAutoGrow(ta: HTMLTextAreaElement, maxPx: number): void {
   ta.style.overflowY = sc > cap ? 'auto' : 'hidden';
 }
 
+/** Media query matching coarse-pointer and mobile/compact touch keyboards where bare Enter inserts a newline. */
+export const ENTER_NEWLINE_MEDIA =
+  '(pointer: coarse), (hover: none) and (any-pointer: coarse), (max-width: 767.98px) and (any-pointer: coarse)';
+
+export type EnterKeyAction = 'none' | 'newline' | 'submit';
+export type ImeKeyEventLike = Pick<KeyboardEvent, 'key' | 'isComposing' | 'keyCode'>;
+export type EnterKeyEventLike = Pick<
+  KeyboardEvent,
+  'key' | 'shiftKey' | 'metaKey' | 'ctrlKey' | 'altKey' | 'isComposing' | 'keyCode'
+>;
+export interface MediaQueryViewLike {
+  readonly matchMedia?: (query: string) => {
+    readonly matches: boolean;
+    readonly addEventListener?: (type: 'change', listener: () => void, options?: AddEventListenerOptions) => void;
+  };
+}
+
+export const isImeComposing = (ev: ImeKeyEventLike, active = false): boolean =>
+  active || ev.isComposing || ev.keyCode === 229 || ev.key === 'Process';
+
+/** Returns true when bare Enter should insert a newline instead of submitting (mobile / coarse-pointer keyboards). */
+export function prefersEnterNewline(view?: MediaQueryViewLike | null): boolean {
+  return typeof view?.matchMedia === 'function' ? Boolean(view.matchMedia(ENTER_NEWLINE_MEDIA).matches) : false;
+}
+
+/** Subscribes to dynamic pointer/hover/viewport changes affecting {@link prefersEnterNewline}. */
+export function watchEnterNewline(
+  view: MediaQueryViewLike | null | undefined,
+  onChange: () => void,
+  signal: AbortSignal,
+): void {
+  if (typeof view?.matchMedia !== 'function') return;
+  view.matchMedia(ENTER_NEWLINE_MEDIA).addEventListener?.('change', onChange, { signal });
+}
+
+/** Resolves an Enter keydown after any active completion-popup selection check. */
+export function resolveEnterKeyAction(
+  ev: EnterKeyEventLike,
+  opts: { readonly enterNewline: boolean; readonly composing?: boolean },
+): EnterKeyAction {
+  if (isImeComposing(ev, opts.composing) || ev.key !== 'Enter' || ev.altKey) return 'none';
+  const hasMeta = Boolean(ev.metaKey), hasCtrl = Boolean(ev.ctrlKey);
+  if (hasMeta || hasCtrl) return hasMeta !== hasCtrl && !ev.shiftKey ? 'submit' : 'none';
+  return ev.shiftKey || opts.enterNewline ? 'newline' : 'submit';
+}
+
+/** Resolves `enterkeyhint` so soft keyboards show a return key whenever bare Enter inserts a newline. */
+export function resolveEnterKeyHint(opts: {
+  readonly enterNewline: boolean;
+  readonly popupAction?: boolean;
+}): 'enter' | 'send' | 'go' {
+  return opts.popupAction ? 'go' : opts.enterNewline ? 'enter' : 'send';
+}
+
+/** Keeps the active caret visible inside an overflowing contenteditable input without scrolling ancestors. */
+export function scrollSelectionIntoView(inp: HTMLElement | null): void {
+  if (!inp || inp.scrollHeight <= inp.clientHeight) return;
+  const sel = inp.ownerDocument?.defaultView?.getSelection?.();
+  if (!sel || !sel.rangeCount || !sel.anchorNode || !inp.contains(sel.anchorNode)) return;
+  const rect = sel.getRangeAt(0).getClientRects?.()[0];
+  const el = sel.anchorNode.nodeType === 1 ? (sel.anchorNode as HTMLElement) : sel.anchorNode.parentElement;
+  const cr = rect && rect.height > 0 ? rect : el?.getBoundingClientRect?.();
+  const ir = inp.getBoundingClientRect?.();
+  if (!cr || !ir) return;
+  if (cr.bottom > ir.bottom) inp.scrollTop += cr.bottom - ir.bottom;
+  else if (cr.top < ir.top) inp.scrollTop -= ir.top - cr.top;
+}
+
 export function syncTargetPill(
   pill: HTMLElement | null,
   txt: HTMLElement | null,

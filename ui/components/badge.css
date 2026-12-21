@@ -45,6 +45,7 @@
     :scope[data-tone='accent'] {
       --_bg: var(--imp-accent-soft);
       --_fg: var(--imp-on-accent-soft);
+      --_bd: color-mix(in oklab, var(--imp-accent) 34%, var(--imp-border-subtle));
       --_dot: var(--imp-accent);
       --_solid-bg: var(--imp-accent);
       --_solid-fg: var(--imp-accent-fg);
@@ -53,6 +54,7 @@
     :scope[data-tone='ok'] {
       --_bg: var(--imp-ok-soft);
       --_fg: var(--imp-on-ok-soft);
+      --_bd: color-mix(in oklab, var(--imp-ok) 34%, var(--imp-border-subtle));
       --_dot: var(--imp-ok);
       --_solid-bg: var(--imp-ok);
       --_solid-fg: var(--imp-ok-fg);
@@ -61,6 +63,7 @@
     :scope[data-tone='warn'] {
       --_bg: var(--imp-warn-soft);
       --_fg: var(--imp-on-warn-soft);
+      --_bd: color-mix(in oklab, var(--imp-warn) 34%, var(--imp-border-subtle));
       --_dot: var(--imp-warn);
       --_solid-bg: var(--imp-warn);
       --_solid-fg: var(--imp-warn-fg);
@@ -69,6 +72,7 @@
     :scope[data-tone='danger'] {
       --_bg: var(--imp-danger-soft);
       --_fg: var(--imp-on-danger-soft);
+      --_bd: color-mix(in oklab, var(--imp-danger) 34%, var(--imp-border-subtle));
       --_dot: var(--imp-danger);
       --_solid-bg: var(--imp-danger);
       --_solid-fg: var(--imp-danger-fg);
@@ -77,6 +81,7 @@
     :scope[data-tone='info'] {
       --_bg: var(--imp-info-soft);
       --_fg: var(--imp-on-info-soft);
+      --_bd: color-mix(in oklab, var(--imp-info) 34%, var(--imp-border-subtle));
       --_dot: var(--imp-info);
       --_solid-bg: var(--imp-info);
       --_solid-fg: var(--imp-info-fg);
@@ -135,6 +140,23 @@
       border-color: var(--_dot);
     }
 
+    /* Shared compact upper-right (block-start / inline-end) corner count badge anchored to a relative icon box. */
+    :scope[data-corner='top-end'] {
+      position: absolute;
+      inset-block-start: calc(0px - var(--imp-space-1) - var(--imp-space-0h));
+      inset-inline-end: calc(0px - var(--imp-space-2) - var(--imp-space-0h));
+      min-inline-size: max(var(--imp-space-4), calc(var(--imp-fs-2xs) + var(--imp-space-1)));
+      block-size: max(var(--imp-space-4), calc(var(--imp-fs-2xs) + var(--imp-space-1)));
+      padding-block: 0;
+      padding-inline: var(--imp-space-0h);
+      justify-content: center;
+      border-color: var(--imp-surface-1);
+      font-weight: var(--imp-fw-semibold);
+      line-height: 1;
+      box-sizing: border-box;
+      pointer-events: none;
+    }
+
     @media (prefers-reduced-motion: reduce) {
       :scope {
         transition: none;
@@ -142,7 +164,8 @@
     }
 
     @media (forced-colors: active) {
-      :scope {
+      :scope,
+      :scope[data-corner='top-end'] {
         border-color: CanvasText;
         background-color: Canvas;
         color: CanvasText;

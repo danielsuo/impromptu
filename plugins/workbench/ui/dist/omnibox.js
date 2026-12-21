@@ -6,7 +6,7 @@ import { attachFloating } from '@imp/core/floating.js';
 import { batch, computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import { defineBadge } from '@imp/components/badge.js';
 import { defineIcon, hasIcon } from '@imp/components/icon.js';
-import { bindOmniboxHost, defineOmnibox, hidePopoverSafe, isImeComposing, showPopoverSafe, } from '@imp/components/omnibox.js';
+import { bindOmniboxHost, defineOmnibox, hidePopoverSafe, isImeComposing, prefersEnterNewline, resolveEnterKeyAction, showPopoverSafe, } from '@imp/components/omnibox.js';
 import { toast } from '@imp/components/toast.js';
 /** Typed error surfaced when listing, attaching, or uploading from an attachment source fails. */
 export class AttachmentSourceError extends Error {
@@ -1407,7 +1407,8 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             const res = await opts.dispatcher.dispatch(slash.name, undefined, { source: 'omnibox', target: box });
             return res.ok;
         }
-        setHint(`Unknown command ${slash.raw} \u2014 Shift+Enter for newline or leading space to send literally`);
+        const nlHint = prefersEnterNewline(doc.defaultView) ? 'Enter' : 'Shift+Enter';
+        setHint(`Unknown command ${slash.raw} \u2014 ${nlHint} for newline or leading space to send literally`);
         return false;
     };
     // Capture Enter on unrecognized /command (leak guard) and attachment-only submit.
@@ -1418,24 +1419,28 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
                 savedSel = [inp.selectionStart ?? 0, inp.selectionEnd ?? 0];
             }
         }, { signal: opts.signal });
+        let inpComposing = false;
+        inp.addEventListener('compositionstart', () => { inpComposing = true; }, { signal: opts.signal });
+        inp.addEventListener('compositionend', () => { inpComposing = false; }, { signal: opts.signal });
         inp.addEventListener('keydown', (ev) => {
-            if (isImeComposing(ev))
+            if (isImeComposing(ev, inpComposing))
                 return;
             const plain = !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey;
-            if (ev.key === 'Enter' && plain) {
+            const action = resolveEnterKeyAction(ev, { enterNewline: prefersEnterNewline(doc.defaultView), composing: inpComposing });
+            if (ev.key === 'Enter' && (plain || action === 'submit')) {
                 const slash = parseSlashCommand(inp.value);
                 if (slash !== null) {
                     const spec = aliasMap.get(slash.name);
                     const hasExactWithArg = Boolean(spec && slash.arg && spec.parseArgs && spec.parseArgs(slash.arg) !== null);
                     const hasSelectedOption = box.popupOpen && inp.hasAttribute('aria-activedescendant');
-                    if (hasExactWithArg || !hasSelectedOption) {
+                    if ((hasExactWithArg && (action === 'submit' || box.popupOpen)) || (action === 'submit' && !hasSelectedOption)) {
                         ev.preventDefault();
                         ev.stopImmediatePropagation();
                         void runDirectSlash(slash);
                     }
                     return;
                 }
-                if (inp.value.trim().length === 0 && attachments.length > 0 && !box.popupOpen) {
+                if (action === 'submit' && !box.loading && inp.value.trim().length === 0 && attachments.length > 0 && !box.popupOpen) {
                     ev.preventDefault();
                     ev.stopImmediatePropagation();
                     submitMessage('');

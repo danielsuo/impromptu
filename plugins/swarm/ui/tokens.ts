@@ -86,6 +86,8 @@ export type InlineToken =
 
 const AUX_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const SHA256_RE = /^[0-9a-f]{64}$/i;
+/** Matches raw internal message, post, thread, or Store node IDs hidden from thread titles and footer ref chips. */
+export const RAW_INTERNAL_ID_RE = /^(?:node|msg|post|thread)[-_][a-z0-9._-]+$/i;
 const STYLE_ATTR_RE = /\sstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
 const ON_ATTR_RE = /\son[a-z][a-z0-9_-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi;
 

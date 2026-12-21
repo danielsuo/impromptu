@@ -98,7 +98,7 @@
     }
 
     [role='tab'][aria-selected='true'] {
-      color: var(--imp-fg);
+      color: var(--imp-on-accent-soft);
     }
 
     [role='tab'][aria-disabled='true'] {

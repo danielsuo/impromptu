@@ -150,30 +150,6 @@ export interface AgentsApiClient {
   setRolePoolModel?(role: string, model: string, signal?: AbortSignal): Promise<AgentsApiResult<RolePoolMutationPayload>>;
 }
 
-/** Column identifiers rendered by the responsive `swarm.agents` table. */
-export type AgentColumnId = 'agent' | 'role' | 'state' | 'model' | 'activity' | 'lastActive' | 'actions';
-/** Action-column density mode chosen from available width and pointer type. */
-export type AgentRowActionMode = 'full' | 'compact' | 'menu-only';
-
-/** Computed pixel width and minimum width for one table column. */
-export interface AgentColumnSpec {
-  readonly id: AgentColumnId;
-  readonly width: number;
-  readonly minWidth: number;
-}
-
-/** Responsive column layout, row height, and action density for `swarm.agents`. */
-export interface AgentColumnPlan {
-  readonly columns: readonly AgentColumnSpec[];
-  readonly totalWidth: number;
-  readonly rowHeight: number;
-  readonly showRoleInAgent: boolean;
-  readonly showQuotaButton: boolean;
-  readonly compactDensity: boolean;
-  readonly actionMode: AgentRowActionMode;
-  readonly key: string;
-}
-
 /** Grouped `<imp-select>` entries and unregistered-current-model metadata. */
 export interface ModelSelectBuild {
   readonly entries: readonly SelectEntry[];
@@ -363,104 +339,6 @@ export function buildModelSelectEntries(
     emptyCatalog: deduped.length === 0,
     selectableCount: deduped.length,
   };
-}
-
-function makeCol(id: AgentColumnId, width: number): AgentColumnSpec {
-  const w = Math.max(28, Math.floor(width));
-  return { id, width: w, minWidth: Math.max(28, Math.min(w, 48)) };
-}
-
-/**
- * Computes exact integer `<imp-table>` column widths summing to `<= availWidth - 2` (guarding
- * subpixel rounding at fractional DPR such as `2.44`) so `scrollWidth <= clientWidth` across
- * foldable (`851x785`), tablet (`768px`), and desktop (`1280px`/`1440px`) viewports for both
- * fine and coarse (`>= 44px` icon-button) pointers.
- */
-export function computeAgentColumnPlan(availWidth: number, coarse: boolean): AgentColumnPlan {
-  const budget = Math.max(240, Math.floor(Number.isFinite(availWidth) ? availWidth : 1024) - 2);
-  let columns: AgentColumnSpec[];
-  let showRoleInAgent = false;
-  let showQuotaButton = false;
-  let actionMode: AgentRowActionMode;
-
-  if (budget >= 960) {
-    actionMode = coarse ? 'compact' : 'full';
-    const actions = coarse ? 112 : 124;
-    const lastActive = 120;
-    const role = 96;
-    const state = budget >= 1120 ? 176 : 140;
-    const baseAgent = 148;
-    const baseModel = 188;
-    const baseAct = 160;
-    const extra = Math.max(0, budget - (actions + lastActive + role + state + baseAgent + baseModel + baseAct));
-    const addAgent = Math.min(64, Math.floor(extra * 0.18));
-    const addModel = Math.min(96, Math.floor(extra * 0.27));
-    const agent = baseAgent + addAgent;
-    const model = baseModel + addModel;
-    const activity = budget - (actions + lastActive + role + state + agent + model);
-    showQuotaButton = !coarse;
-    columns = [
-      makeCol('agent', agent),
-      makeCol('role', role),
-      makeCol('state', state),
-      makeCol('model', model),
-      makeCol('activity', activity),
-      makeCol('lastActive', lastActive),
-      makeCol('actions', actions),
-    ];
-  } else if (budget >= 720) {
-    showRoleInAgent = true;
-    actionMode = 'compact';
-    const actions = coarse ? 112 : 88;
-    const lastActive = 120;
-    const state = budget >= 820 ? 124 : 100;
-    const rem = budget - (actions + lastActive + state);
-    const agent = Math.max(128, Math.floor(rem * 0.31));
-    const model = Math.max(148, Math.floor(rem * 0.37));
-    const activity = rem - agent - model;
-    showQuotaButton = !coarse && model >= 176;
-    columns = [
-      makeCol('agent', agent),
-      makeCol('state', state),
-      makeCol('model', model),
-      makeCol('activity', activity),
-      makeCol('lastActive', lastActive),
-      makeCol('actions', actions),
-    ];
-  } else {
-    showRoleInAgent = true;
-    actionMode = coarse && budget < 620 ? 'menu-only' : 'compact';
-    const actions = actionMode === 'menu-only' ? 64 : (coarse ? 112 : 88);
-    const lastActive = budget >= 560 ? 118 : (budget >= 480 ? 96 : 76);
-    const state = budget >= 540 ? 104 : 84;
-    const rem = Math.max(120, budget - (actions + lastActive + state));
-    const agent = Math.floor(rem * 0.45);
-    const model = rem - agent;
-    columns = [
-      makeCol('agent', agent),
-      makeCol('state', state),
-      makeCol('model', model),
-      makeCol('lastActive', lastActive),
-      makeCol('actions', actions),
-    ];
-    // If very narrow (< 420px), proportionally clamp non-action columns so total <= budget.
-    const sum = columns.reduce((n, c) => n + c.width, 0);
-    if (sum > budget) {
-      let over = sum - budget;
-      columns = columns.map((c) => {
-        if (c.id === 'actions' || over <= 0) return c;
-        const cut = Math.min(over, Math.max(0, c.width - 36));
-        over -= cut;
-        return makeCol(c.id, c.width - cut);
-      });
-    }
-  }
-
-  const totalWidth = columns.reduce((n, c) => n + c.width, 0);
-  const compactDensity = budget < 960;
-  const rowHeight = coarse ? 54 : (showRoleInAgent ? 48 : 44);
-  const key = `${coarse ? 'c' : 'f'}:${actionMode}:${showQuotaButton ? 1 : 0}:${rowHeight}:${columns.map((c) => `${c.id}=${c.width}`).join(',')}`;
-  return { columns, totalWidth, rowHeight, showRoleInAgent, showQuotaButton, compactDensity, actionMode, key };
 }
 
 /** Clamps a dialog's selected model ID to selectable catalog entries (plus `preservedModel` when editing). */

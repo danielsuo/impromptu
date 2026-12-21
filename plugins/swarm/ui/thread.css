@@ -73,6 +73,10 @@
       white-space: nowrap;
     }
 
+    .swarm-thread-unread {
+      flex: 0 0 auto;
+    }
+
     .swarm-thread-stream {
       flex: 1 1 auto;
       inline-size: 100%;

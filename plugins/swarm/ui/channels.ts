@@ -1,11 +1,13 @@
-// Generic plugin-contributed channel projection & slide-over `<imp-drawer>` channel panel.
-// Renders strictly when > 1 channel is visible (zero DOM chrome in single-channel `main` mode).
-// Zero hardcoded plugin names, zero I/O, zero `split(':')` on `imp::<plugin>` identifiers.
+// Channel projection (builtin, user, plugin) & slide-over `<imp-drawer>` panel.
+// Zero hardcoded plugin names, zero I/O, zero `split(':')` on `imp::<plugin>` IDs.
 
 import {type ImpBadge, defineBadge} from '@imp/components/badge.js';
+import {type ImpButton, defineButton} from '@imp/components/button.js';
 import '@imp/components/drawer.js';
 import type {DrawerCloseReason, ImpDrawer} from '@imp/components/drawer.js';
+import {type ImpIcon, defineIcon} from '@imp/components/icon.js';
 import {type ImpRow, defineRow} from '@imp/components/row.js';
+import {type ImpStack, defineStack} from '@imp/components/stack.js';
 import {attachRovingFocus, getTopFocusLayer, isElementVisible} from '@imp/core/focus.js';
 import {attachDrag, projectSnap} from '@imp/core/gesture.js';
 import {getMotionScale} from '@imp/core/motion.js';
@@ -13,18 +15,27 @@ import type {NodeRecord} from '@imp/core/state.js';
 
 import type {GraphMessage} from './graph.js';
 
-/** Canonical default channel containing direct and legacy-folded chat conversations. */
+/** Default channel. */
 export const MAIN_CHANNEL = 'main' as const;
-/** Store tag marking declarative plugin-contributed `channel:imp::<plugin>` nodes. */
+/** Tag for plugin-contributed channel nodes. */
 export const PLUGIN_CHANNEL_TAG = 'plugin_channel' as const;
-/** Reserved namespace prefix for plugin-contributed channels (`imp::<plugin>`). */
+/** Tag for user-created channel nodes. */
+export const USER_CHANNEL_TAG = 'user_channel' as const;
+/** Shared `anyTags` filter for channel directory nodes. */
+export const CHANNEL_QUERY_TAGS: readonly string[] = Object.freeze([PLUGIN_CHANNEL_TAG, USER_CHANNEL_TAG]);
+/** Reserved prefix for plugin channels. */
 export const PLUGIN_CHANNEL_PREFIX = 'imp::' as const;
-/** Store tag prefix binding a node or message to a channel name. */
+/** Tag prefix binding a node to a channel. */
 export const CHANNEL_TAG_PREFIX = 'channel:' as const;
-/** Generic bubbling CustomEvent binding the host shell's root Chat title control to the channel drawer. */
+/** Event binding the host Chat title control to the drawer. */
 export const CHAT_VIEW_ACTION_EVENT = 'imp-workbench-view-action' as const;
+/** Event publishing active Chat unread count to the host. */
+export const CHAT_VIEW_UNREAD_EVENT = 'imp-workbench-view-unread' as const;
+/** Event emitted by the host to mark the active Chat channel read. */
+export const CHAT_MARK_READ_EVENT = 'imp-workbench-mark-read' as const;
 
 const PLUGIN_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,58}$/;
+const USER_CHANNEL_RE = /^[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?$/;
 const MAX_CHANNEL_LEN = 64;
 
 /** Validated Store projection of a plugin-contributed `imp::<plugin>` channel. */
@@ -40,14 +51,31 @@ export interface PluginChannelDescriptor {
   readonly order: number;
 }
 
+/** Validated Store projection of a user-created `channel:<name>` node. */
+export interface UserChannelDescriptor {
+  readonly id: string;
+  readonly label: string;
+  readonly description: string;
+  readonly version: number;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly createdBy?: string;
+  readonly renamedFrom?: string;
+  readonly renamedAt?: number;
+}
+
 /** Visible channel entry rendered by the collapsible Chat channel list. */
 export interface ChatChannelItem {
   readonly id: string;
   readonly label: string;
   readonly description: string;
-  readonly source: 'builtin' | 'plugin';
+  readonly source: 'builtin' | 'user' | 'plugin';
   readonly plugin?: string;
   readonly order: number;
+  readonly version?: number;
+  readonly updatedAt?: number;
+  readonly renamedFrom?: string;
+  readonly renamedAt?: number;
 }
 
 /** Breadcrumb tail segment emitted via `imp-workbench-detail` for Chat routes. */
@@ -88,69 +116,117 @@ export function isValidPluginChannelId(id: string): boolean {
   return PLUGIN_SLUG_RE.test(id.slice(PLUGIN_CHANNEL_PREFIX.length));
 }
 
-/** Parses a Store `channel:imp::<plugin>` node tagged `plugin_channel` (fail-closed on non-bool flags). */
-export function parsePluginChannelNode(node: NodeRecord): PluginChannelDescriptor | null {
-  if (node.deleted || !node.tags.includes(PLUGIN_CHANNEL_TAG)) return null;
-  const b = node.body;
-  if (!b || typeof b !== 'object' || Array.isArray(b)) return null;
-  const rawName = typeof b['name'] === 'string' && b['name'].trim() ? b['name'] : node.id;
-  const id = normalizeChannelParam(rawName);
-  if (!isValidPluginChannelId(id)) return null;
-  const expectedSlug = id.slice(PLUGIN_CHANNEL_PREFIX.length);
-  const plugin = typeof b['plugin'] === 'string' ? b['plugin'].trim().toLowerCase() : '';
-  if (!plugin || plugin !== expectedSlug) return null;
-  if (b['source'] !== undefined && b['source'] !== 'plugin') return null;
+const trimStr = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+const finNum = (v: unknown, fb: number): number => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 
-  // Fail closed when visibility/enablement fields are present with non-boolean values.
+function projectBy<T extends { readonly id: string }>(
+  nodes: readonly NodeRecord[],
+  parse: (n: NodeRecord) => T | null,
+  cmp: (a: T, b: T) => number,
+): readonly T[] {
+  if (!nodes.length) return [];
+  const byId = new Map<string, T>();
+  for (const n of nodes) {
+    const p = parse(n);
+    if (p) byId.set(p.id, p);
+  }
+  return byId.size ? Object.freeze([...byId.values()].sort(cmp)) : [];
+}
+
+/** Validates canonical user-created channel IDs. */
+export function isValidUserChannelId(id: string): boolean {
+  return Boolean(id) && id.length <= MAX_CHANNEL_LEN && id !== MAIN_CHANNEL
+    && !id.startsWith(PLUGIN_CHANNEL_PREFIX) && USER_CHANNEL_RE.test(id);
+}
+
+/** Parses a `channel:<name>` user channel node. */
+export function parseUserChannelNode(node: NodeRecord): UserChannelDescriptor | null {
+  if (
+    node.deleted || !node.tags.includes('channel') || !node.tags.includes(USER_CHANNEL_TAG)
+    || node.tags.includes(PLUGIN_CHANNEL_TAG) || !node.id.startsWith(CHANNEL_TAG_PREFIX)
+  ) return null;
+  const id = node.id.slice(CHANNEL_TAG_PREFIX.length);
+  const b = node.body;
+  if (!isValidUserChannelId(id) || !isObj(b) || b['source'] !== 'user') return null;
+  const nodeUpdated = finNum(node.updated_at, 0);
+  const createdBy = trimStr(b['created_by']);
+  const rawFrom = trimStr(b['renamed_from']);
+  const renamedAt = typeof b['renamed_at'] === 'number' && Number.isFinite(b['renamed_at']) ? b['renamed_at'] : undefined;
+  return Object.freeze({
+    id,
+    label: trimStr(b['label']) || trimStr(b['name']) || id,
+    description: trimStr(b['description']),
+    version: finNum(node.version, 1),
+    createdAt: finNum(b['created_at'], nodeUpdated),
+    updatedAt: Math.max(nodeUpdated, finNum(b['updated_at'], nodeUpdated)),
+    ...(createdBy ? { createdBy } : {}),
+    ...(isValidUserChannelId(rawFrom) ? { renamedFrom: rawFrom } : {}),
+    ...(renamedAt !== undefined ? { renamedAt } : {}),
+  });
+}
+
+/** Projects valid user channels sorted by ID. */
+export function projectUserChannels(nodes: readonly NodeRecord[]): readonly UserChannelDescriptor[] {
+  return projectBy(nodes, parseUserChannelNode, (a, b) => (a.id < b.id ? -1 : (a.id > b.id ? 1 : 0)));
+}
+
+/** Parses a `channel:imp::<plugin>` node (fail-closed on non-boolean flags). */
+export function parsePluginChannelNode(node: NodeRecord): PluginChannelDescriptor | null {
+  const b = node.body;
+  if (node.deleted || !node.tags.includes(PLUGIN_CHANNEL_TAG) || !isObj(b)) return null;
+  const id = normalizeChannelParam(trimStr(b['name']) || node.id);
+  if (!isValidPluginChannelId(id)) return null;
+  const plugin = trimStr(b['plugin']).toLowerCase();
+  if (!plugin || plugin !== id.slice(PLUGIN_CHANNEL_PREFIX.length)) return null;
+  if (b['source'] !== undefined && b['source'] !== 'plugin') return null;
   const enabled = b['enabled'] === true;
   const showInChat = b['show_in_chat'] === undefined ? true : b['show_in_chat'] === true;
-  const visible = b['visible'] === undefined
-    ? (enabled && showInChat)
-    : (b['visible'] === true && enabled && showInChat);
-
-  const label = typeof b['label'] === 'string' && b['label'].trim() ? b['label'].trim() : id;
-  const description = typeof b['description'] === 'string' ? b['description'].trim() : '';
+  const visible = (b['visible'] === undefined || b['visible'] === true) && enabled && showInChat;
   const routeAboutTags: string[] = [];
   if (Array.isArray(b['route_about_tags'])) {
     for (const item of b['route_about_tags']) {
-      if (typeof item !== 'string') continue;
-      const clean = item.trim().toLowerCase();
+      const clean = trimStr(item).toLowerCase();
       if (clean && !routeAboutTags.includes(clean)) routeAboutTags.push(clean);
     }
   }
-  const order = typeof b['order'] === 'number' && Number.isFinite(b['order']) ? b['order'] : 100;
   return Object.freeze({
     id,
-    label,
-    description,
+    label: trimStr(b['label']) || id,
+    description: trimStr(b['description']),
     plugin,
     enabled,
     showInChat,
     visible,
     routeAboutTags: Object.freeze(routeAboutTags),
-    order,
+    order: finNum(b['order'], 100),
   });
 }
 
-/** Projects all registered plugin channels (including hidden ones for `main` isolation). */
+/** Projects registered plugin channels (including hidden ones). */
 export function projectPluginChannels(nodes: readonly NodeRecord[]): readonly PluginChannelDescriptor[] {
-  if (nodes.length === 0) return [];
-  const byId = new Map<string, PluginChannelDescriptor>();
-  for (const node of nodes) {
-    const parsed = parsePluginChannelNode(node);
-    if (parsed) byId.set(parsed.id, parsed);
-  }
-  if (byId.size === 0) return [];
-  return Object.freeze(
-    [...byId.values()].sort((a, b) => (a.order - b.order) || a.id.localeCompare(b.id)),
-  );
+  return projectBy(nodes, parsePluginChannelNode, (a, b) => (a.order - b.order) || a.id.localeCompare(b.id));
 }
 
-/** Returns `['main', ...visible plugin channels]`; legacy/unregistered names never create channels. */
+/** Returns `['main', ...user channels, ...visible plugin channels]`; legacy/unregistered names never create channels. */
 export function buildVisibleChannels(
   registered: readonly PluginChannelDescriptor[],
+  userChannels: readonly UserChannelDescriptor[] = [],
 ): readonly ChatChannelItem[] {
   const extras: ChatChannelItem[] = [];
+  for (const uc of userChannels) {
+    extras.push(Object.freeze({
+      id: uc.id,
+      label: uc.label,
+      description: uc.description,
+      source: 'user',
+      order: 50,
+      version: uc.version,
+      updatedAt: uc.updatedAt,
+      ...(uc.renamedFrom ? { renamedFrom: uc.renamedFrom } : {}),
+      ...(uc.renamedAt !== undefined ? { renamedAt: uc.renamedAt } : {}),
+    }));
+  }
   for (const rc of registered) {
     if (!rc.visible) continue;
     extras.push(Object.freeze({
@@ -184,22 +260,25 @@ export function resolveActiveChannel(
 export function buildRoutedAboutIndex(
   nodes: readonly NodeRecord[],
   registered: readonly PluginChannelDescriptor[],
+  userChannels: readonly UserChannelDescriptor[] = [],
 ): ReadonlyMap<string, string> {
   const out = new Map<string, string>();
-  if (nodes.length === 0 || !registered.some((rc) => rc.routeAboutTags.length > 0)) return out;
+  const hasRoutes = registered.some((rc) => rc.routeAboutTags.length > 0);
+  if (nodes.length === 0 || (!hasRoutes && userChannels.length === 0)) return out;
   for (const node of nodes) {
     if (node.deleted) continue;
-    const matchesAnyRoute = registered.some((rc) => rc.routeAboutTags.some((tag) => node.tags.includes(tag)));
-    if (!matchesAnyRoute) continue;
+    const matchesAnyRoute = hasRoutes && registered.some((rc) => rc.routeAboutTags.some((tag) => node.tags.includes(tag)));
+    if (!matchesAnyRoute && userChannels.length === 0) continue;
     const body = node.body && typeof node.body === 'object' && !Array.isArray(node.body)
       ? node.body
       : null;
     const bodyCh = typeof body?.['channel'] === 'string' ? body['channel'] : undefined;
-    const explicit = resolveNodePluginChannel(node.tags, bodyCh, registered);
+    const explicit = resolveNodeChannel(node.tags, bodyCh, matchesAnyRoute ? registered : [], userChannels);
     if (explicit) {
       out.set(node.id, explicit);
       continue;
     }
+    if (!matchesAnyRoute) continue;
     for (const rc of registered) {
       if (rc.enabled && rc.routeAboutTags.some((tag) => node.tags.includes(tag))) {
         out.set(node.id, rc.id);
@@ -210,36 +289,52 @@ export function buildRoutedAboutIndex(
   return out;
 }
 
-/**
- * Resolves an explicit registered plugin channel from `channel:*` tags or `body.channel`,
- * including currently hidden channels so hidden plugin-channel traffic never leaks into `main`.
- */
+function matchChannelId(
+  tags: readonly string[],
+  bodyChannel: string | undefined,
+  list: readonly { readonly id: string }[],
+): string | null {
+  if (!list.length) return null;
+  for (const raw of tags) {
+    if (!raw.startsWith(CHANNEL_TAG_PREFIX)) continue;
+    const name = normalizeChannelParam(raw);
+    if (list.some((c) => c.id === name)) return name;
+  }
+  if (bodyChannel) {
+    const name = normalizeChannelParam(bodyChannel);
+    if (list.some((c) => c.id === name)) return name;
+  }
+  return null;
+}
+
+/** Resolves an explicit registered plugin channel (including hidden ones). */
 export function resolveNodePluginChannel(
   tags: readonly string[],
   bodyChannel: string | undefined,
   registered: readonly PluginChannelDescriptor[],
 ): string | null {
-  if (registered.length === 0) return null;
-  for (const raw of tags) {
-    if (!raw.startsWith(CHANNEL_TAG_PREFIX)) continue;
-    const name = normalizeChannelParam(raw);
-    if (registered.some((rc) => rc.id === name)) return name;
-  }
-  if (bodyChannel) {
-    const name = normalizeChannelParam(bodyChannel);
-    if (registered.some((rc) => rc.id === name)) return name;
-  }
-  return null;
+  return matchChannelId(tags, bodyChannel, registered);
 }
 
-/** Resolves a projected message's owning channel (`imp::<plugin>` or `main`). */
+/** Resolves an explicit plugin (preferred) or user channel from tags or `body.channel`. */
+export function resolveNodeChannel(
+  tags: readonly string[],
+  bodyChannel: string | undefined,
+  registered: readonly PluginChannelDescriptor[],
+  userChannels: readonly UserChannelDescriptor[] = [],
+): string | null {
+  return matchChannelId(tags, bodyChannel, registered) ?? matchChannelId(tags, bodyChannel, userChannels);
+}
+
+/** Resolves a projected message's owning channel (`imp::<plugin>`, user channel, or `main`). */
 export function resolveMessageChannel(
   msg: Pick<GraphMessage, 'tags' | 'channel' | 'about'>,
   registered: readonly PluginChannelDescriptor[],
   routedAboutIds?: ReadonlyMap<string, string>,
+  userChannels: readonly UserChannelDescriptor[] = [],
 ): string {
-  if (registered.length === 0) return MAIN_CHANNEL;
-  const direct = resolveNodePluginChannel(msg.tags, msg.channel, registered);
+  if (registered.length === 0 && userChannels.length === 0) return MAIN_CHANNEL;
+  const direct = resolveNodeChannel(msg.tags, msg.channel, registered, userChannels);
   if (direct) return direct;
   if (routedAboutIds && routedAboutIds.size > 0) {
     for (const ref of msg.about) {
@@ -250,15 +345,16 @@ export function resolveMessageChannel(
   return MAIN_CHANNEL;
 }
 
-/** Filters root messages to `activeChannel` (zero-copy fast path when no plugin channel is registered). */
+/** Filters root messages to `activeChannel` (zero-copy fast path when no extra channel is registered). */
 export function filterMessagesForChannel(
   messages: readonly GraphMessage[],
   activeChannel: string,
   registered: readonly PluginChannelDescriptor[],
   routedAboutIds?: ReadonlyMap<string, string>,
+  userChannels: readonly UserChannelDescriptor[] = [],
 ): readonly GraphMessage[] {
-  if (registered.length === 0) return messages;
-  return messages.filter((m) => resolveMessageChannel(m, registered, routedAboutIds) === activeChannel);
+  if (registered.length === 0 && userChannels.length === 0) return messages;
+  return messages.filter((m) => resolveMessageChannel(m, registered, routedAboutIds, userChannels) === activeChannel);
 }
 
 /** Keeps plugin-channel replies out of `main` root threads when a plugin channel is registered. */
@@ -299,6 +395,7 @@ export function resolveSendChannel(opts: {
   readonly explicitChannel?: string | null;
   readonly activeChannel: string;
   readonly registered: readonly PluginChannelDescriptor[];
+  readonly userChannels?: readonly UserChannelDescriptor[];
   readonly visible: readonly ChatChannelItem[];
   readonly lookupMessage?: (id: string) => Pick<GraphMessage, 'tags' | 'channel' | 'about' | 'rootId'> | undefined;
   readonly routedAboutIds?: ReadonlyMap<string, string>;
@@ -307,7 +404,7 @@ export function resolveSendChannel(opts: {
     const parent = opts.lookupMessage(opts.replyTo);
     const anchor = parent?.rootId ? (opts.lookupMessage(parent.rootId) ?? parent) : parent;
     if (anchor) {
-      return resolveMessageChannel(anchor, opts.registered, opts.routedAboutIds);
+      return resolveMessageChannel(anchor, opts.registered, opts.routedAboutIds, opts.userChannels);
     }
   }
   if (typeof opts.explicitChannel === 'string' && opts.explicitChannel.trim()) {
@@ -330,6 +427,7 @@ export interface ChannelActivitySnapshot {
   readonly watermark: number | null;
   readonly selfId: string;
   readonly registered: readonly PluginChannelDescriptor[];
+  readonly userChannels?: readonly UserChannelDescriptor[];
   readonly routedAboutIds?: ReadonlyMap<string, string>;
 }
 
@@ -365,12 +463,15 @@ export function formatUnreadCount(count: number): string {
 export function createChannelUnreadTracker(): ChannelUnreadTracker {
   let hydrated = false;
   let baselineSeq = 0;
+  let baselineHeadIds = new Set<string>();
+  let wmFloor = -Infinity;
   let lastWatermark: number | null = null;
   const seenByChannel = new Map<string, number>();
+  const seenHeadIdsByChannel = new Map<string, Set<string>>();
 
   return {
     update(snapshot, visible, activeChannel, inChat) {
-      if (visible.length <= 1) return EMPTY_UNREAD;
+      if (visible.length === 0) return EMPTY_UNREAD;
       const wm = typeof snapshot.watermark === 'number' && Number.isFinite(snapshot.watermark)
         ? snapshot.watermark
         : null;
@@ -379,11 +480,28 @@ export function createChannelUnreadTracker(): ChannelUnreadTracker {
         hydrated = true;
         baselineSeq = wm ?? snapshot.headSeq;
         lastWatermark = wm;
+        if (wm !== null) {
+          wmFloor = wm;
+        } else {
+          baselineHeadIds = new Set<string>();
+          for (const msg of snapshot.messagesById.values()) {
+            if (!msg.pending && msg.status !== 'failed' && msg.seq === baselineSeq) {
+              baselineHeadIds.add(msg.id);
+            }
+          }
+        }
       } else if (wm !== null) {
         if (lastWatermark === null || wm > lastWatermark) {
-          if (wm > baselineSeq) baselineSeq = wm;
+          if (wm > wmFloor) wmFloor = wm;
+          if (wm > baselineSeq) {
+            baselineSeq = wm;
+            baselineHeadIds = new Set<string>();
+          }
           for (const [id, seq] of seenByChannel) {
-            if (seq < wm) seenByChannel.set(id, wm);
+            if (seq < wm) {
+              seenByChannel.set(id, wm);
+              seenHeadIdsByChannel.delete(id);
+            }
           }
         }
         lastWatermark = wm;
@@ -393,7 +511,10 @@ export function createChannelUnreadTracker(): ChannelUnreadTracker {
       for (const c of visible) visibleIds.add(c.id);
       if (seenByChannel.size > MAX_SEEN_CHANNELS) {
         for (const id of seenByChannel.keys()) {
-          if (!visibleIds.has(id)) seenByChannel.delete(id);
+          if (!visibleIds.has(id)) {
+            seenByChannel.delete(id);
+            seenHeadIdsByChannel.delete(id);
+          }
         }
       }
 
@@ -401,31 +522,65 @@ export function createChannelUnreadTracker(): ChannelUnreadTracker {
       const selfLower = snapshot.selfId.trim().toLowerCase();
       const trackActive = inChat && visibleIds.has(activeChannel);
       let activeMax = seenByChannel.get(activeChannel) ?? baselineSeq;
+      let activeHeadIds = trackActive
+        ? (seenHeadIdsByChannel.get(activeChannel) ?? new Set<string>(activeMax === baselineSeq ? baselineHeadIds : []))
+        : null;
       for (const msg of snapshot.messagesById.values()) {
         if (msg.pending || msg.status === 'failed') continue;
-        let ch = resolveNodePluginChannel(msg.tags, msg.channel, snapshot.registered);
+        let ch = resolveNodeChannel(msg.tags, msg.channel, snapshot.registered, snapshot.userChannels);
         if (!ch) {
           const anchor = msg.rootId && msg.rootId !== msg.id
             ? (snapshot.messagesById.get(msg.rootId) ?? msg)
             : msg;
-          ch = resolveMessageChannel(anchor, snapshot.registered, snapshot.routedAboutIds);
+          ch = resolveMessageChannel(anchor, snapshot.registered, snapshot.routedAboutIds, snapshot.userChannels);
         }
         if (!visibleIds.has(ch)) continue;
         if (trackActive && ch === activeChannel) {
-          if (msg.seq > activeMax) activeMax = msg.seq;
+          if (msg.seq > activeMax) {
+            activeMax = msg.seq;
+            activeHeadIds = new Set<string>([msg.id]);
+          } else if (msg.seq === activeMax && activeHeadIds) {
+            activeHeadIds.add(msg.id);
+          }
           continue;
         }
         if (selfLower && msg.author.toLowerCase() === selfLower) continue;
         const seen = seenByChannel.get(ch) ?? baselineSeq;
-        if (msg.seq > seen) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+        if (msg.seq > seen) {
+          counts.set(ch, (counts.get(ch) ?? 0) + 1);
+        } else if (msg.seq === seen && seen > wmFloor) {
+          const headIds = seenHeadIdsByChannel.get(ch) ?? (seen === baselineSeq ? baselineHeadIds : undefined);
+          if (!headIds?.has(msg.id)) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+        }
       }
-      if (trackActive) seenByChannel.set(activeChannel, activeMax);
+      if (trackActive) {
+        seenByChannel.set(activeChannel, activeMax);
+        if (activeHeadIds) seenHeadIdsByChannel.set(activeChannel, activeHeadIds);
+      }
       return counts.size > 0 ? counts : EMPTY_UNREAD;
     },
   };
 }
 
-/** Resolves a route fallback patch when the requested channel or open thread belongs to a hidden channel. */
+/** Detects when a previously visible user channel was just renamed to another user channel via live SSE. */
+export function resolveRenamedChannelTarget(
+  missingId: string,
+  prevUsers: ReadonlyMap<string, UserChannelDescriptor> | undefined,
+  nextUsers: readonly UserChannelDescriptor[],
+): string | null {
+  const prevMissing = missingId ? prevUsers?.get(missingId) : undefined;
+  if (!prevMissing || nextUsers.length === 0) return null;
+  let best: UserChannelDescriptor | null = null;
+  for (const uc of nextUsers) {
+    if (uc.renamedFrom !== missingId || uc.id === missingId) continue;
+    const renamedAt = uc.renamedAt ?? uc.updatedAt;
+    if (renamedAt < prevMissing.createdAt || renamedAt < prevMissing.updatedAt) continue;
+    if (!best || renamedAt >= (best.renamedAt ?? best.updatedAt)) best = uc;
+  }
+  return best?.id ?? null;
+}
+
+/** Resolves a route fallback patch when the requested channel or open thread is hidden, deleted, or renamed. */
 export function resolveHiddenChannelFallback(
   requested: string,
   activeChannel: string,
@@ -434,12 +589,21 @@ export function resolveHiddenChannelFallback(
   registered: readonly PluginChannelDescriptor[],
   messagesById: ReadonlyMap<string, Pick<GraphMessage, 'tags' | 'channel' | 'about' | 'rootId'>>,
   routedAboutIds?: ReadonlyMap<string, string>,
-): { readonly key: string; readonly patch: { readonly channel?: ''; readonly thread?: '' } } | null {
+  userChannels: readonly UserChannelDescriptor[] = [],
+  prevUserChannels?: ReadonlyMap<string, UserChannelDescriptor>,
+): { readonly key: string; readonly patch: { readonly channel?: string; readonly thread?: '' } } | null {
   const reqNorm = normalizeChannelParam(requested);
+  const reqHidden = Boolean(reqNorm && reqNorm !== activeChannel);
+  if (reqHidden) {
+    const renamedTo = resolveRenamedChannelTarget(reqNorm, prevUserChannels, userChannels);
+    if (renamedTo && visible.some((c) => c.id === renamedTo)) {
+      return { key: `${reqNorm}->${renamedTo}\0${openThreadId}`, patch: { channel: renamedTo } };
+    }
+  }
   const openMsg = openThreadId ? messagesById.get(openThreadId) : undefined;
   const openRoot = openMsg?.rootId ? (messagesById.get(openMsg.rootId) ?? openMsg) : openMsg;
   const openRootChannel = openRoot
-    ? resolveMessageChannel(openRoot, registered, routedAboutIds)
+    ? resolveMessageChannel(openRoot, registered, routedAboutIds, userChannels)
     : MAIN_CHANNEL;
   const openThreadHidden = Boolean(
     openThreadId
@@ -447,14 +611,13 @@ export function resolveHiddenChannelFallback(
     && openRootChannel !== MAIN_CHANNEL
     && !visible.some((c) => c.id === openRootChannel),
   );
-  const reqHidden = Boolean(reqNorm && reqNorm !== activeChannel);
   if (!reqHidden && !openThreadHidden) return null;
   const closeThread = Boolean(
     openThreadHidden || (reqHidden && openThreadId && (!openRoot || openRootChannel !== MAIN_CHANNEL)),
   );
   return {
     key: `${reqNorm}\0${openThreadId}`,
-    patch: { ...(reqHidden ? { channel: '' as const } : {}), ...(closeThread ? { thread: '' as const } : {}) },
+    patch: { ...(reqHidden ? { channel: '' } : {}), ...(closeThread ? { thread: '' as const } : {}) },
   };
 }
 
@@ -462,7 +625,7 @@ export function resolveHiddenChannelFallback(
 export interface ChannelViewActionMeta {
   readonly hasPopup: 'dialog';
   readonly expanded: boolean;
-  readonly controls: string;
+  readonly controls?: string;
   readonly ariaLabel: string;
   readonly title: string;
   readonly indicator: boolean;
@@ -488,7 +651,7 @@ export function buildChannelViewActionMeta(
   return Object.freeze({
     hasPopup: 'dialog' as const,
     expanded: isOpen,
-    controls: drawerId,
+    ...(drawerId ? { controls: drawerId } : {}),
     ariaLabel,
     title,
     indicator: unread > 0 && !isOpen,
@@ -499,7 +662,13 @@ export function buildChannelViewActionMeta(
 
 /** Handle for updating or inspecting the slide-over `<imp-drawer>` channel panel and its host trigger. */
 export interface ChannelListController {
-  update(channels: readonly ChatChannelItem[], activeChannel: string, inChat?: boolean): void;
+  update(
+    channels: readonly ChatChannelItem[],
+    activeChannel: string,
+    inChat?: boolean,
+    atBottom?: boolean,
+    hasOpenThread?: boolean,
+  ): void;
   syncUnread(
     graph: { readonly messagesById: ReadonlyMap<string, ChannelActivityMessage>; readonly headSeq: number },
     complete: boolean,
@@ -507,19 +676,25 @@ export interface ChannelListController {
     selfId: string,
     registered: readonly PluginChannelDescriptor[],
     routedAboutIds?: ReadonlyMap<string, string>,
+    atBottom?: boolean,
+    userChannels?: readonly UserChannelDescriptor[],
   ): void;
   open(trigger?: HTMLElement): void;
   close(reason?: DrawerCloseReason): void;
   toggle(trigger?: HTMLElement): void;
+  focusChannel(channelId: string): void;
   readonly isOpen: boolean;
   readonly element: HTMLElement | null;
   readonly drawerElement: HTMLElement | null;
 }
 
 interface ChannelRowEntry {
+  readonly container: HTMLElement;
   readonly row: ImpRow;
   readonly trailing: HTMLSpanElement;
   readonly badge: ImpBadge;
+  readonly moreBtn: ImpButton | null;
+  item: ChatChannelItem;
   label: string;
   description: string;
   active: boolean;
@@ -528,8 +703,8 @@ interface ChannelRowEntry {
 }
 
 interface ChannelGroupEntry {
-  readonly wrap: HTMLDivElement;
-  readonly items: HTMLDivElement;
+  readonly wrap: ImpStack;
+  readonly items: ImpStack;
 }
 
 function isRtlEl(doc: Document, el: HTMLElement): boolean {
@@ -547,25 +722,23 @@ function syncDrawerMotionCap(doc: Document, drawer: HTMLElement): void {
   }
 }
 
-/**
- * Mounts a leading-edge modal `<imp-drawer side="start" size="sm">` channel panel strictly when
- * `channels.length > 1` and binds the host shell's top-left `Chat` control via the generic bubbling
- * `imp-workbench-view-action` event (zero inline feed row, zero cross-plugin imports). Detaches the
- * drawer and clears the host action cleanly (releasing scrim, focus scope, and scroll lock) when
- * collapsed back to single-channel `main`. Reconciles channel rows in place by ID so live SSE
- * updates preserve open state, DOM identity, focus, and scroll position.
- */
+/** Mounts the slide-over `<imp-drawer>` channel panel and binds the host Chat trigger. */
 export function createChannelListController(
   doc: Document,
   host: HTMLElement,
   opts: {
     readonly onSelect: (channelId: string) => void;
+    readonly onCreate?: (trigger: HTMLElement) => void;
+    readonly onRowMenu?: (anchor: HTMLElement, channel: ChatChannelItem) => void;
+    readonly onClose?: () => void;
     readonly signal: AbortSignal;
     readonly drawerHost?: HTMLElement;
+    readonly getScroller?: () => HTMLElement | null;
   },
 ): ChannelListController {
   let externalTrigger: HTMLElement | null = null;
   let drawer: ImpDrawer | null = null;
+  let addBtn: ImpButton | null = null;
   let nav: HTMLElement | null = null;
   let builtinGroup: ChannelGroupEntry | null = null;
   let pluginGroup: ChannelGroupEntry | null = null;
@@ -575,12 +748,19 @@ export function createChannelListController(
   let lastChannels: readonly ChatChannelItem[] = MAIN_ONLY_LIST;
   let lastActive: string = MAIN_CHANNEL;
   let lastInChat = true;
+  let lastAtBottom = true;
+  let lastHasOpenThread = false;
   let lastActivity: ChannelActivitySnapshot | null = null;
   let lastUnread: ReadonlyMap<string, number> = EMPTY_UNREAD;
+  let lastPublishedUnread = -1;
+  let unreadPublished = false;
   let lastActionSig = '';
   let actionPublished = false;
   let restoreFocusOnClose = true;
   let suppressSelect = false;
+  const canCreate = typeof opts.onCreate === 'function';
+  const wantsTrigger = (): boolean =>
+    lastChannels.length > 1 || (canCreate && !lastHasOpenThread);
 
   const clearTranslate = (): void => {
     if (drawer && drawer.style.translate) drawer.style.translate = '';
@@ -610,9 +790,10 @@ export function createChannelListController(
     syncAnchorOwner(el);
   };
 
-  const focusActiveRow = (): void => {
+  const focusRow = (channelId: string): void => {
     if (!drawer?.open) return;
-    const target = rowsById.get(lastActive)?.row
+    const target = rowsById.get(channelId)?.row
+      ?? rowsById.get(lastActive)?.row
       ?? (lastChannels[0] ? rowsById.get(lastChannels[0].id)?.row : undefined);
     if (!target) return;
     for (const entry of rowsById.values()) {
@@ -623,9 +804,16 @@ export function createChannelListController(
     target.scrollIntoView?.({ block: 'nearest' });
   };
 
+  const focusActiveRow = (): void => focusRow(lastActive);
+
   const openDrawer = (triggerEl?: HTMLElement): void => {
-    if (opts.signal.aborted || !drawer || !drawer.isConnected || !lastInChat) return;
-    if (drawer.open) return;
+    if (opts.signal.aborted || !lastInChat || !wantsTrigger()) return;
+    if (!drawer || !drawer.isConnected) {
+      ensureMounted();
+      reconcileRows();
+      syncTrigger();
+    }
+    if (!drawer || !drawer.isConnected || drawer.open) return;
     const trig = (triggerEl && isElementVisible(triggerEl) ? triggerEl : null)
       ?? (externalTrigger && isElementVisible(externalTrigger) ? externalTrigger : null);
     if (trig) {
@@ -659,10 +847,12 @@ export function createChannelListController(
   };
 
   const syncTrigger = (): void => {
-    if (!drawer || opts.signal.aborted) return;
+    if (opts.signal.aborted || !wantsTrigger()) return;
     const activeItem = lastChannels.find((c) => c.id === lastActive) ?? lastChannels[0] ?? MAIN_CHANNEL_ITEM;
-    const meta = buildChannelViewActionMeta(activeItem, drawer.id, Boolean(drawer.open), countOtherUnread());
-    const sig = `${meta.controls}\0${meta.expanded ? 1 : 0}\0${meta.indicator ? 1 : 0}\0${meta.indicatorCount}\0${meta.ariaLabel}\0${meta.title}`;
+    const mountedId = drawer?.isConnected ? drawer.id : '';
+    const isOpen = Boolean(drawer?.isConnected && drawer.open);
+    const meta = buildChannelViewActionMeta(activeItem, mountedId, isOpen, countOtherUnread());
+    const sig = `${meta.controls ?? ''}\0${meta.expanded ? 1 : 0}\0${meta.indicator ? 1 : 0}\0${meta.indicatorCount}\0${meta.ariaLabel}\0${meta.title}`;
     if (sig === lastActionSig) return;
     lastActionSig = sig;
     actionPublished = true;
@@ -681,8 +871,9 @@ export function createChannelListController(
   };
 
   const makeGroup = (kind: 'builtin' | 'plugin', heading: string | null, idPrefix: string): ChannelGroupEntry => {
-    const wrap = doc.createElement('div');
+    const wrap = doc.createElement('imp-stack') as ImpStack;
     wrap.className = 'swarm-channel-group';
+    wrap.gap = '0h';
     wrap.dataset['group'] = kind;
     wrap.setAttribute('role', 'group');
     if (heading) {
@@ -695,8 +886,9 @@ export function createChannelListController(
     } else {
       wrap.setAttribute('aria-label', 'Primary channels');
     }
-    const items = doc.createElement('div');
+    const items = doc.createElement('imp-stack') as ImpStack;
     items.className = 'swarm-channel-group';
+    items.gap = '0h';
     wrap.appendChild(items);
     return { wrap, items };
   };
@@ -740,14 +932,68 @@ export function createChannelListController(
       opts.onSelect(next);
     }, { signal: opts.signal });
 
-    return { row, trailing, badge, label: '', description: '', active: false, unread: -1, ariaLabel: '' };
+    let container: HTMLElement = row;
+    let moreBtn: ImpButton | null = null;
+    const entry: ChannelRowEntry = {
+      container,
+      row,
+      trailing,
+      badge,
+      moreBtn,
+      item,
+      label: '',
+      description: '',
+      active: false,
+      unread: -1,
+      ariaLabel: '',
+    };
+    if (item.source === 'user' && opts.onRowMenu) {
+      const wrap = doc.createElement('imp-stack') as ImpStack;
+      wrap.className = 'swarm-channel-item';
+      wrap.direction = 'row';
+      wrap.align = 'center';
+      wrap.gap = '0';
+      const btn = doc.createElement('imp-button') as ImpButton;
+      btn.className = 'swarm-channel-more';
+      btn.variant = 'ghost';
+      btn.size = 'sm';
+      btn.iconOnly = true;
+      btn.dataset['action'] = 'channel-menu';
+      btn.dataset['channelMenu'] = item.id;
+      btn.setAttribute('aria-haspopup', 'menu');
+      btn.setAttribute('aria-expanded', 'false');
+      btn.setAttribute('aria-label', `Channel options for #${item.label}`);
+      btn.title = `Channel options for #${item.label}`;
+      const ico = doc.createElement('imp-icon') as ImpIcon;
+      ico.name = 'more-horizontal';
+      ico.size = 'sm';
+      ico.setAttribute('aria-hidden', 'true');
+      btn.appendChild(ico);
+      btn.addEventListener('imp-action', () => {
+        if (suppressSelect || opts.signal.aborted) return;
+        opts.onRowMenu?.(btn, entry.item);
+      }, { signal: opts.signal });
+      wrap.append(row, btn);
+      container = wrap;
+      moreBtn = btn;
+      (entry as { container: HTMLElement; moreBtn: ImpButton | null }).container = container;
+      (entry as { container: HTMLElement; moreBtn: ImpButton | null }).moreBtn = moreBtn;
+    }
+
+    return entry;
   };
 
   const syncRowEntry = (entry: ChannelRowEntry, item: ChatChannelItem, isActive: boolean, unread: number): void => {
+    entry.item = item;
     const metaChanged = entry.label !== item.label || entry.description !== item.description;
     if (entry.label !== item.label) {
       entry.label = item.label;
       entry.row.title = item.label;
+      if (entry.moreBtn) {
+        const lbl = `Channel options for #${item.label}`;
+        entry.moreBtn.setAttribute('aria-label', lbl);
+        entry.moreBtn.title = lbl;
+      }
     }
     if (metaChanged) {
       entry.description = item.description;
@@ -788,8 +1034,8 @@ export function createChannelListController(
         rowsById.set(item.id, entry);
       }
       const cur = group.items.children[i] ?? null;
-      if (cur !== entry.row) {
-        group.items.insertBefore(entry.row, cur);
+      if (cur !== entry.container) {
+        group.items.insertBefore(entry.container, cur);
       }
       const isActive = item.id === lastActive;
       const unread = isActive ? 0 : (lastUnread.get(item.id) ?? 0);
@@ -811,8 +1057,8 @@ export function createChannelListController(
     const ae = doc.activeElement;
     for (const [id, entry] of rowsById) {
       if (nextIds.has(id)) continue;
-      if (ae && (ae === entry.row || entry.row.contains(ae))) removedFocused = true;
-      entry.row.remove();
+      if (ae && (ae === entry.container || entry.container.contains(ae))) removedFocused = true;
+      entry.container.remove();
       rowsById.delete(id);
     }
     reconcileGroup(builtinGroup, builtins);
@@ -841,13 +1087,13 @@ export function createChannelListController(
 
   const ensureMounted = (): void => {
     if (!drawer || !nav) {
-      defineBadge(); defineRow();
+      defineBadge(); defineButton(); defineIcon(); defineRow(); defineStack();
       const idNum = ++channelPanelSeq;
       const drwId = `swarm-ch-drawer-${idNum}`;
 
       const d = doc.createElement('imp-drawer') as ImpDrawer;
       d.id = drwId;
-      d.className = 'swarm-channel-drawer';
+      d.className = 'swarm-channel-drawer swarm-channel-ui';
       d.side = 'start';
       d.size = 'sm';
       d.modal = true;
@@ -873,19 +1119,29 @@ export function createChannelListController(
 
       d.addEventListener('imp-open-change', (ev: Event) => {
         const isOpen = Boolean((ev as CustomEvent<{ open?: boolean }>).detail?.open);
+        if (!isOpen) opts.onClose?.();
         syncTrigger();
         if (isOpen) {
           clearTranslate();
           focusActiveRow();
           return;
         }
+        const finishClose = (): void => {
+          queueMicrotask(() => {
+            if (d.open) return;
+            clearTranslate();
+            if (lastChannels.length <= 1 && d.parentNode) {
+              d.removeAttribute('data-anchor-owner');
+              d.remove();
+              syncTrigger();
+            }
+          });
+        };
         const anims = typeof d.getAnimations === 'function' ? d.getAnimations() : [];
         if (anims.length === 0) {
-          clearTranslate();
+          finishClose();
         } else {
-          void Promise.allSettled(anims.map((a) => a.finished)).then(() => {
-            if (!d.open) clearTranslate();
-          });
+          void Promise.allSettled(anims.map((a) => a.finished)).then(finishClose);
         }
       }, { signal: opts.signal });
 
@@ -955,19 +1211,55 @@ export function createChannelListController(
     if (drawer.parentNode !== portal) {
       drawer.hidden = true;
       portal.appendChild(drawer);
+      syncAnchorOwner(externalTrigger);
+    }
+    if (canCreate && !addBtn) {
+      const btn = doc.createElement('imp-button') as ImpButton;
+      btn.className = 'swarm-channel-add';
+      btn.variant = 'ghost';
+      btn.size = 'sm';
+      btn.iconOnly = true;
+      btn.dataset['action'] = 'new-channel';
+      btn.setAttribute('aria-label', 'New channel');
+      btn.title = 'New channel';
+      const ico = doc.createElement('imp-icon') as ImpIcon;
+      ico.name = 'plus';
+      ico.size = 'sm';
+      ico.setAttribute('aria-hidden', 'true');
+      btn.appendChild(ico);
+      btn.addEventListener('imp-action', () => {
+        if (!opts.signal.aborted) opts.onCreate?.(btn);
+      }, { signal: opts.signal });
+      addBtn = btn;
+    }
+    if (addBtn && !drawer.contains(addBtn)) {
+      const head = drawer.querySelector<HTMLElement>(':scope > .imp-drawer-head');
+      const closeEl = head?.querySelector<HTMLElement>(':scope > .imp-drawer-close') ?? null;
+      if (head) head.insertBefore(addBtn, closeEl);
+      else drawer.insertBefore(addBtn, nav);
     }
   };
 
-  const detach = (): void => {
-    if (drawer) {
-      restoreFocusOnClose = false;
-      if (drawer.open) drawer.open = false;
-      clearTranslate();
-      drawer.hidden = true;
-      drawer.removeAttribute('data-anchor-owner');
-      if (drawer.parentNode) drawer.remove();
-      restoreFocusOnClose = true;
+  const unmountDrawer = (restoreFocus: boolean): void => {
+    if (!drawer) return;
+    const wasOpen = Boolean(drawer.open);
+    if (wasOpen) opts.onClose?.();
+    restoreFocusOnClose = false;
+    if (drawer.open) drawer.open = false;
+    clearTranslate();
+    drawer.hidden = true;
+    drawer.removeAttribute('data-anchor-owner');
+    if (drawer.parentNode) drawer.remove();
+    restoreFocusOnClose = true;
+    if (wasOpen && restoreFocus && externalTrigger && isElementVisible(externalTrigger)) {
+      const ae = doc.activeElement;
+      if (!ae || ae === doc.body || drawer.contains(ae)) {
+        externalTrigger.focus({ preventScroll: true });
+      }
     }
+  };
+
+  const clearTrigger = (): void => {
     externalTrigger = null;
     lastActionSig = '';
     if (actionPublished) {
@@ -977,18 +1269,72 @@ export function createChannelListController(
         detail: { view: 'chat', signal: opts.signal, action: null },
       }));
     }
+  };
+
+  const detach = (): void => {
+    unmountDrawer(false);
+    clearTrigger();
     lastChannels = MAIN_ONLY_LIST;
     lastActive = MAIN_CHANNEL;
     lastUnread = EMPTY_UNREAD;
   };
 
-  const refreshUnread = (): void => {
-    if (!lastActivity) return;
-    if (lastChannels.length > 1 && lastActivity.registered.length === 0) return;
-    lastUnread = unreadTracker.update(lastActivity, lastChannels, lastActive, lastInChat);
+  const isActiveRead = (): boolean => {
+    if (!lastInChat) return false;
+    if (lastAtBottom) return true;
+    const sc = opts.getScroller?.();
+    return Boolean(sc && sc.clientHeight > 0 && sc.scrollHeight - sc.clientHeight - sc.scrollTop <= 24);
   };
 
-  opts.signal.addEventListener('abort', detach, { once: true });
+  const missingChannelMeta = (): boolean => (
+    lastChannels.length > 1
+    && lastActivity !== null
+    && lastActivity.registered.length === 0
+    && (lastActivity.userChannels?.length ?? 0) === 0
+  );
+
+  const refreshUnread = (): void => {
+    if (!lastActivity || missingChannelMeta()) return;
+    lastUnread = unreadTracker.update(lastActivity, lastChannels, lastActive, isActiveRead());
+  };
+
+  const publishUnread = (): void => {
+    if (opts.signal.aborted || !lastActivity) return;
+    const hasWm = typeof lastActivity.watermark === 'number' && Number.isFinite(lastActivity.watermark);
+    if (!lastActivity.complete && !hasWm && !unreadPublished) return;
+    const count = lastUnread.get(lastActive) ?? 0;
+    if (count === lastPublishedUnread) return;
+    lastPublishedUnread = count;
+    unreadPublished = true;
+    host.dispatchEvent(new CustomEvent(CHAT_VIEW_UNREAD_EVENT, {
+      bubbles: true,
+      detail: { view: 'chat', count, signal: opts.signal },
+    }));
+  };
+
+  doc.addEventListener(CHAT_MARK_READ_EVENT, (ev) => {
+    const d = (ev as CustomEvent<{ readonly view?: string } | null>).detail;
+    if (opts.signal.aborted || !lastActivity || (d?.view && d.view !== 'chat')) return;
+    if (missingChannelMeta()) return;
+    lastUnread = unreadTracker.update(lastActivity, lastChannels, lastActive, true);
+    publishUnread();
+    if (lastChannels.length > 1 && drawer?.parentNode) {
+      reconcileRows();
+      syncTrigger();
+    }
+  }, { signal: opts.signal });
+
+  opts.signal.addEventListener('abort', () => {
+    detach();
+    if (unreadPublished) {
+      unreadPublished = false;
+      lastPublishedUnread = -1;
+      host.dispatchEvent(new CustomEvent(CHAT_VIEW_UNREAD_EVENT, {
+        bubbles: true,
+        detail: { view: 'chat', count: null, signal: opts.signal },
+      }));
+    }
+  }, { once: true });
 
   return {
     get isOpen() {
@@ -1003,24 +1349,49 @@ export function createChannelListController(
     open: openDrawer,
     close: (reason = 'programmatic') => closeDrawer(reason, undefined, true),
     toggle: toggleDrawer,
-    update(channels, activeChannel, inChat = true) {
+    focusChannel: focusRow,
+    update(channels, activeChannel, inChat = true, atBottom, hasOpenThread = false) {
+      const prevCount = lastChannels.length;
       lastInChat = inChat;
-      if (opts.signal.aborted || channels.length <= 1) {
+      if (atBottom !== undefined) lastAtBottom = atBottom;
+      lastHasOpenThread = hasOpenThread;
+      if (opts.signal.aborted) {
         detach();
+        return;
+      }
+      lastChannels = channels.length > 0 ? channels : MAIN_ONLY_LIST;
+      lastActive = resolveActiveChannel(activeChannel, lastChannels);
+      if (lastChannels.length <= 1) {
+        if (!wantsTrigger()) {
+          detach();
+          refreshUnread();
+          publishUnread();
+          return;
+        }
+        refreshUnread();
+        publishUnread();
+        // Collapse an open multi-channel drawer cleanly when shrinking back to `main`, and keep
+        // single-channel DOM free of `[data-channel]` rows until the user explicitly opens it.
+        if (prevCount > 1 || !inChat || !drawer?.open) {
+          unmountDrawer(prevCount > 1 && inChat);
+        } else {
+          reconcileRows();
+        }
+        syncTrigger();
         return;
       }
       if (!inChat && drawer?.open) {
         closeDrawer('programmatic', undefined, false);
       }
       ensureMounted();
-      lastChannels = channels;
-      lastActive = resolveActiveChannel(activeChannel, channels);
       refreshUnread();
+      publishUnread();
       reconcileRows();
       syncTrigger();
     },
-    syncUnread(graph, complete, watermark, selfId, registered, routedAboutIds) {
+    syncUnread(graph, complete, watermark, selfId, registered, routedAboutIds, atBottom, userChannels) {
       if (opts.signal.aborted) return;
+      if (atBottom !== undefined) lastAtBottom = atBottom;
       lastActivity = {
         messagesById: graph.messagesById,
         headSeq: graph.headSeq,
@@ -1028,10 +1399,12 @@ export function createChannelListController(
         watermark,
         selfId,
         registered,
+        ...(userChannels ? { userChannels } : {}),
         ...(routedAboutIds ? { routedAboutIds } : {}),
       };
-      if (lastChannels.length <= 1 || !drawer?.parentNode) return;
       refreshUnread();
+      publishUnread();
+      if (lastChannels.length <= 1 || !drawer?.parentNode) return;
       reconcileRows();
       syncTrigger();
     },

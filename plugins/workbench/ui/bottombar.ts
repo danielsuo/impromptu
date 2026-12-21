@@ -1,6 +1,7 @@
 // workbench.bottombar — Unified icon-only navigation (vertical start rail >=600px, mobile grid <600px) + standalone Omnibox bar.
 import type { Dispatcher } from '@imp/core/dispatch';
 import { type ReadonlySignal, effect, untrack } from '@imp/core/reactive';
+import { type ImpBadge, defineBadge } from '@imp/components/badge';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
 import '@imp/components/tooltip';
 import type { ImpTooltip } from '@imp/components/tooltip';
@@ -8,6 +9,13 @@ import { type ChromeSlotContribution, attachBarRoving } from './topbar';
 
 /** Viewport width threshold where navigation promotes from phone bottom row to a vertical start rail. */
 export const RAIL_BREAKPOINT_PX = 600;
+
+/** Formats a non-negative navigation badge count (`''` when `< 1`, capped at `'99+'`). */
+export function formatNavBadgeCount(count: number): string {
+  if (!Number.isFinite(count) || count < 1) return '';
+  const n = Math.floor(count);
+  return n > 99 ? '99+' : String(n);
+}
 
 const BUILTIN_NAV_IDS: ReadonlySet<string> = new Set(['back', 'chat', 'settings']);
 
@@ -22,6 +30,7 @@ export interface WorkbenchBottombarOptions {
   readonly view: ReadonlySignal<string>;
   readonly canGoBack: ReadonlySignal<boolean>;
   readonly unreadMention: ReadonlySignal<boolean>;
+  readonly unreadCount?: ReadonlySignal<number>;
   readonly pendingRestartCount: ReadonlySignal<number>;
   readonly keyboardOpen: ReadonlySignal<boolean>;
   readonly slots?: ReadonlySignal<readonly ChromeSlotContribution[]>;
@@ -45,6 +54,7 @@ interface BottomButtonHandle {
   readonly button: HTMLButtonElement;
   readonly tooltip: ImpTooltip;
   readonly pip: HTMLSpanElement;
+  readonly badge: ImpBadge | null;
 }
 
 function makeIconSlot(
@@ -72,14 +82,31 @@ function makeIconSlot(
   pip.setAttribute('aria-hidden', 'true');
   pip.hidden = true;
 
-  button.append(icon, pip);
+  let badge: ImpBadge | null = null;
+  if (id === 'chat') {
+    const wrap = doc.createElement('span');
+    wrap.className = 'imp-wb-icon-wrap';
+    badge = doc.createElement('imp-badge') as ImpBadge;
+    badge.className = 'imp-wb-nav-badge';
+    badge.variant = 'solid';
+    badge.tone = 'accent';
+    badge.size = 'sm';
+    badge.dataset['corner'] = 'top-end';
+    badge.dataset['part'] = 'count';
+    badge.setAttribute('aria-hidden', 'true');
+    badge.hidden = true;
+    wrap.append(icon, badge);
+    button.append(wrap, pip);
+  } else {
+    button.append(icon, pip);
+  }
 
   const tooltip = doc.createElement('imp-tooltip') as ImpTooltip;
   tooltip.setAttribute('anchor', button.id);
   tooltip.setAttribute('placement', 'top');
   tooltip.setAttribute('text', label);
 
-  return { button, tooltip, pip };
+  return { button, tooltip, pip, badge };
 }
 
 function moveChildPreservingFocus(parent: HTMLElement, child: HTMLElement, doc: Document): void {
@@ -106,6 +133,7 @@ export function mountWorkbenchBottombar(
   root: HTMLElement,
   opts: WorkbenchBottombarOptions,
 ): MountedWorkbenchBottombar {
+  defineBadge();
   defineIcon();
 
   const doc = root.ownerDocument;
@@ -410,6 +438,8 @@ export function mountWorkbenchBottombar(
     const v = opts.view.value;
     const canBack = opts.canGoBack.value;
     const unread = opts.unreadMention.value;
+    const rawUnreadCount = opts.unreadCount?.value ?? 0;
+    const unreadCount = Number.isFinite(rawUnreadCount) && rawUnreadCount >= 1 ? Math.floor(rawUnreadCount) : 0;
     const restartCount = opts.pendingRestartCount.value;
     const kbOpen = opts.keyboardOpen.value;
 
@@ -422,7 +452,18 @@ export function mountWorkbenchBottombar(
     chat.button.dataset['active'] = onChat ? 'true' : 'false';
     if (onChat) chat.button.setAttribute('aria-current', 'page');
     else chat.button.removeAttribute('aria-current');
-    chat.pip.hidden = onChat || !unread;
+    const chatLabel = unreadCount > 0
+      ? `Chat \u00b7 ${unreadCount} unread ${unreadCount === 1 ? 'message' : 'messages'}`
+      : 'Chat';
+    if (chat.button.getAttribute('aria-label') !== chatLabel) chat.button.setAttribute('aria-label', chatLabel);
+    if (chat.tooltip.getAttribute('text') !== chatLabel) chat.tooltip.setAttribute('text', chatLabel);
+    if (chat.badge) {
+      const badgeText = formatNavBadgeCount(unreadCount);
+      const hideBadge = badgeText === '';
+      if (chat.badge.hidden !== hideBadge) chat.badge.hidden = hideBadge;
+      if (chat.badge.textContent !== badgeText) chat.badge.textContent = badgeText;
+    }
+    chat.pip.hidden = onChat || !unread || unreadCount > 0;
     chat.pip.dataset['tone'] = 'accent';
 
     const onSettings = v === 'settings';

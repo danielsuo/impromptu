@@ -6,9 +6,9 @@ use crate::friction::{
 };
 use crate::lightbulb::{EVENT_TURN_ERROR, LIGHTBULB_EVENTS, LIGHTBULB_NAME};
 use crate::stdio_plugin::{
-    is_tape_group_enabled, parse_lightbulb_group, tape_callback_decls, TapeEnvConfig,
-    TapeHelloConfig, TapePluginRuntime, METHOD_TAPE_BRANCH_SUMMARY, METHOD_TAPE_REWIND,
-    PLUGIN_NAME, PLUGIN_VERSION,
+    is_tape_group_enabled, parse_lightbulb_group, tape_callback_decls, wait_trajectory_init,
+    TapeEnvConfig, TapeHelloConfig, TapePluginRuntime, METHOD_TAPE_BRANCH_SUMMARY,
+    METHOD_TAPE_REWIND, PLUGIN_NAME, PLUGIN_VERSION,
 };
 use crate::trace_db::{
     traces_db_path_for_store, SkillUsageRecord, SkillUsageSummary, TraceDb, TraceEntry,
@@ -468,6 +468,27 @@ pub async fn run_stdio_plugin() -> Result<(), String> {
     run_plugin_io(tokio::io::stdin(), tokio::io::stdout(), cfg).await
 }
 
+async fn active_trajectory_db(
+    runtime: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
+    cfg: &TapeEnvConfig,
+) -> (Option<TraceDb>, Option<PathBuf>) {
+    let (init_rx, existing_db, store_path) = {
+        let g = runtime.lock().await;
+        let init_rx = g.as_ref().and_then(|r| r.trajectory_init.as_ref()).map(|i| i.rx.clone());
+        let existing_db =
+            g.as_ref().and_then(|r| r.trajectory.as_ref()).map(|traj| traj.db().clone());
+        let store_path =
+            g.as_ref().and_then(|r| r.store_path.clone()).or_else(|| cfg.store_path.clone());
+        (init_rx, existing_db, store_path)
+    };
+    if let Some(rx) = init_rx {
+        if let Some(traj) = wait_trajectory_init(rx).await {
+            return (Some(traj.db().clone()), store_path);
+        }
+    }
+    (existing_db, store_path)
+}
+
 async fn resolve_query_db(
     runtime: &Arc<AsyncMutex<Option<TapePluginRuntime>>>,
     cfg: &TapeEnvConfig,
@@ -478,14 +499,16 @@ async fn resolve_query_db(
         if !p.exists() {
             return Ok(None);
         }
-        return TraceDb::open(p).map(Some).map_err(|e| RpcError::new(RpcErrorCode::InternalError, e));
+        return tokio::task::spawn_blocking(move || TraceDb::open(p))
+            .await
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+            .map(Some)
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e));
     }
-    let g = runtime.lock().await;
-    if let Some(traj) = g.as_ref().and_then(|r| r.trajectory.as_ref()) {
-        return Ok(Some(traj.db().clone()));
+    let (active_db, sp) = active_trajectory_db(runtime, cfg).await;
+    if let Some(db) = active_db {
+        return Ok(Some(db));
     }
-    let sp = g.as_ref().and_then(|r| r.store_path.clone()).or_else(|| cfg.store_path.clone());
-    drop(g);
     if let Some(sp) = sp.as_deref() {
         let p = traces_db_path_for_store(sp);
         if p.exists() {
@@ -511,14 +534,15 @@ async fn resolve_readonly_db(
         } else {
             traces_db_path_for_store(raw)
         };
-        return TraceDb::open_readonly(p).map_err(|e| RpcError::new(RpcErrorCode::InternalError, e));
+        return tokio::task::spawn_blocking(move || TraceDb::open_readonly(p))
+            .await
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e));
     }
-    let g = runtime.lock().await;
-    if let Some(traj) = g.as_ref().and_then(|r| r.trajectory.as_ref()) {
-        return Ok(Some(traj.db().clone()));
+    let (active_db, sp) = active_trajectory_db(runtime, cfg).await;
+    if let Some(db) = active_db {
+        return Ok(Some(db));
     }
-    let sp = g.as_ref().and_then(|r| r.store_path.clone()).or_else(|| cfg.store_path.clone());
-    drop(g);
     if let Some(sp) = sp.as_deref() {
         let p = traces_db_path_for_store(sp);
         return tokio::task::spawn_blocking(move || TraceDb::open_readonly(p))

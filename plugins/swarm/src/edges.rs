@@ -211,6 +211,7 @@ pub fn swarm_protected_writes_rules() -> ProtectedWritesRules {
         protected_node_tags: [
             "status:suspended".to_string(),
             workflow::TAG_PLUGIN_CHANNEL.to_string(),
+            workflow::TAG_USER_CHANNEL.to_string(),
         ]
         .into_iter()
         .collect(),

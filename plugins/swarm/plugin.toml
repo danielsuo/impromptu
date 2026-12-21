@@ -1089,6 +1089,7 @@ assets = [
     "ui/dist/mood.js",
     "ui/dist/graph.js",
     "ui/dist/channels.js",
+    "ui/dist/channel_crud.js",
     "ui/dist/bus.js",
     "ui/dist/emoji_catalog.js",
     "ui/dist/reactions.js",

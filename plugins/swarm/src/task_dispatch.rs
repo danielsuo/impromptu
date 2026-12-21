@@ -124,6 +124,13 @@ pub const DEFAULT_CANARY_RETRY_BACKOFF_MS: i64 = 30_000;
 pub const DEFAULT_GATE_CMD_TIMEOUT_SECS: u64 = 120;
 /// Hard upper bound (seconds) for best-effort `stage_cleanup_cmd` invocations.
 pub const DEFAULT_STAGE_CLEANUP_TIMEOUT_SECS: u64 = 60;
+/// Minimum idle grace window and retry cooldown (ms) before re-waking an orphaned
+/// `status:in_review` task's `PoolBinding::TaskReview` seat when zero review-bound pool processes
+/// are live for that task.
+pub const DEFAULT_ORPHAN_REVIEW_GRACE_MS: i64 = 180_000;
+/// Maximum grace-window orphan `in_review` re-wakes per `(task_id, updated_at_ms, pending_cl)`
+/// before parking the review slot and emitting `EVENT_ROLE_ESCALATED`.
+pub const DEFAULT_MAX_ORPHAN_REVIEW_REWAKES: u32 = 2;
 const STAGE_CLEANUP_TASK_ID_PLACEHOLDER: &str = "{task_id}";
 
 fn default_max_concurrent_tasks() -> usize {
@@ -1412,6 +1419,19 @@ fn task_created_ms(node: &Node) -> i64 {
     node.body.get("created_ms").and_then(Value::as_i64).unwrap_or(node.updated_at)
 }
 
+fn task_updated_ms(node: &Node) -> i64 {
+    node.body
+        .get("updated_at_ms")
+        .and_then(Value::as_i64)
+        .filter(|&ts| ts > 0)
+        .map_or(node.updated_at, |ts| ts.max(node.updated_at))
+}
+
+fn orphan_review_rev_key(node: &Node, updated_ms: i64) -> String {
+    let pending = task_pending_cl(&node.body);
+    format!("{updated_ms}:{}", pending.as_deref().unwrap_or(""))
+}
+
 pub fn lock_node_id_for_task(task_id: &str) -> String {
     format!("lock-{}", sanitize_state_segment(task_id))
 }
@@ -2588,7 +2608,112 @@ struct RoleSlotDispatchReq<'a> {
     model: Option<String>,
     forbidden_actors: &'a BTreeSet<String>,
     spawn_state_dir: Option<&'a Path>,
+    orphan_rewake_key: Option<&'a str>,
     now_ms: i64,
+}
+
+struct OrphanEscalationCtx<'a> {
+    caller: &'a Caller,
+    escalation_target: &'a str,
+    role: &'a str,
+    task_id: &'a str,
+    seat: u32,
+    rev_key: &'a str,
+    attempts: u32,
+}
+
+struct TaskReviewContext {
+    pinned_standing: usize,
+    approvers: BTreeMap<String, i64>,
+    changes_by: BTreeMap<String, i64>,
+    forbidden: BTreeSet<String>,
+}
+
+struct ReviewSeatCheck<'a> {
+    slot: Option<&'a RoleSlotState>,
+    running: &'a HashSet<String>,
+    review_ctx: &'a TaskReviewContext,
+    desired_approvals: usize,
+    has_live_review_process: bool,
+    task_updated_ms: i64,
+    rev_key: &'a str,
+    now_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReviewSeatDecision {
+    Skip,
+    Dispatch { orphan_rewake: bool },
+    EscalateOrphanCap { attempts: u32 },
+}
+
+fn decide_review_seat_dispatch(chk: &ReviewSeatCheck<'_>) -> ReviewSeatDecision {
+    let Some(s) = chk.slot else {
+        return ReviewSeatDecision::Dispatch { orphan_rewake: false };
+    };
+    if s.active
+        || chk.running.contains(&s.principal)
+        || s.parked
+        || s.next_retry_at_ms.is_some_and(|t| chk.now_ms < t)
+    {
+        return ReviewSeatDecision::Skip;
+    }
+    if s.pending_resume {
+        return ReviewSeatDecision::Dispatch { orphan_rewake: false };
+    }
+    let actor_id = norm_actor_id(&s.principal);
+    let last_activity_ms = chk
+        .task_updated_ms
+        .max(s.dispatched_at_ms.unwrap_or(0))
+        .max(s.completed_at_ms.unwrap_or(0));
+    let past_grace = chk.now_ms.saturating_sub(last_activity_ms) >= DEFAULT_ORPHAN_REVIEW_GRACE_MS;
+    let same_rev_orphan_attempts =
+        if s.orphan_rewake_key.as_deref() == Some(chk.rev_key) { s.orphan_rewakes } else { 0 };
+    let orphan_decision = || {
+        if chk.has_live_review_process || !past_grace {
+            ReviewSeatDecision::Skip
+        } else if same_rev_orphan_attempts >= DEFAULT_MAX_ORPHAN_REVIEW_REWAKES {
+            ReviewSeatDecision::EscalateOrphanCap { attempts: same_rev_orphan_attempts }
+        } else {
+            ReviewSeatDecision::Dispatch { orphan_rewake: true }
+        }
+    };
+
+    if let Some(&approved_at) = chk.review_ctx.approvers.get(&actor_id) {
+        // If every required approval is present with no outstanding changes yet the task is still
+        // `in_review` and this approval predates `task_updated_ms` (e.g. a post-rebase re-entry
+        // whose `in_progress` transition fell outside the bounded event window), recover it as an
+        // orphan after the grace window.
+        let stale_quorum = chk.review_ctx.approvers.len() >= chk.desired_approvals
+            && chk.review_ctx.changes_by.is_empty()
+            && approved_at < chk.task_updated_ms;
+        return if stale_quorum { orphan_decision() } else { ReviewSeatDecision::Skip };
+    }
+
+    if same_rev_orphan_attempts > 0
+        && matches!(s.last_outcome, Some(RunOutcome::Failed | RunOutcome::Interrupted))
+    {
+        return orphan_decision();
+    }
+    if matches!(
+        s.last_outcome,
+        Some(RunOutcome::Failed | RunOutcome::Interrupted | RunOutcome::Approved)
+    ) {
+        return ReviewSeatDecision::Dispatch { orphan_rewake: false };
+    }
+
+    let approvals_fulfilled_fresh = chk.review_ctx.approvers.len() >= chk.desired_approvals
+        && chk.review_ctx.changes_by.is_empty()
+        && chk.review_ctx.approvers.values().all(|&ts| ts >= chk.task_updated_ms);
+    if approvals_fulfilled_fresh {
+        return ReviewSeatDecision::Skip;
+    }
+    if s.last_outcome == Some(RunOutcome::ChangesRequested)
+        && chk.review_ctx.changes_by.get(&actor_id).is_some_and(|&ts| ts >= chk.task_updated_ms)
+    {
+        return ReviewSeatDecision::Skip;
+    }
+    orphan_decision()
 }
 
 const MAX_RECONCILE_EVENTS: usize = 8_192;
@@ -2640,6 +2765,50 @@ fn event_has_in_review_status(ev: &StoreEvent) -> bool {
         .and_then(|b| b.get("status"))
         .and_then(Value::as_str)
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("in_review"))
+}
+
+fn tags_have_only_non_in_review_status(tags: &[Value]) -> Option<bool> {
+    let mut saw_status = false;
+    for tag in tags.iter().filter_map(Value::as_str) {
+        let t = tag.trim();
+        if t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("status:")) {
+            if t.eq_ignore_ascii_case(TAG_STATUS_IN_REVIEW) {
+                return Some(false);
+            }
+            saw_status = true;
+        }
+    }
+    saw_status.then_some(true)
+}
+
+fn event_has_non_in_review_status(ev: &StoreEvent) -> bool {
+    if !matches!(ev.kind.as_str(), "node.put" | "node.tags_added") {
+        return false;
+    }
+    if ev.kind == "node.tags_added" {
+        if let Some(res) = ev
+            .payload
+            .get("delta")
+            .and_then(Value::as_array)
+            .and_then(|d| tags_have_only_non_in_review_status(d))
+        {
+            return res;
+        }
+    }
+    if let Some(res) = ev
+        .payload
+        .get("tags")
+        .and_then(Value::as_array)
+        .and_then(|t| tags_have_only_non_in_review_status(t))
+    {
+        return res;
+    }
+    ev.payload
+        .get("status")
+        .or_else(|| ev.payload.get("body").and_then(|b| b.get("status")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("in_review"))
 }
 
 fn find_verdict_in_events(
@@ -2695,6 +2864,18 @@ fn has_in_review_after_seq(events: &[StoreEvent], task_id: &str, after_seq: u64)
         ev.seq > after_seq
             && ev.target.strip_prefix("node:").unwrap_or(&ev.target) == task_id
             && event_has_in_review_status(ev)
+    })
+}
+
+fn has_non_in_review_status_after_seq(
+    events: &[StoreEvent],
+    task_id: &str,
+    after_seq: u64,
+) -> bool {
+    events.iter().any(|ev| {
+        ev.seq > after_seq
+            && ev.target.strip_prefix("node:").unwrap_or(&ev.target) == task_id
+            && event_has_non_in_review_status(ev)
     })
 }
 
@@ -2821,6 +3002,13 @@ impl<'a> ReconcileEventCache<'a> {
         self.with_events_since(after_seq, |primary, tail, _| {
             has_in_review_after_seq(primary, task_id, after_seq)
                 || has_in_review_after_seq(tail, task_id, after_seq)
+        })
+    }
+
+    fn has_non_in_review_status_after(&mut self, task_id: &str, after_seq: u64) -> bool {
+        self.with_events_since(after_seq, |primary, tail, _| {
+            has_non_in_review_status_after_seq(primary, task_id, after_seq)
+                || has_non_in_review_status_after_seq(tail, task_id, after_seq)
         })
     }
 }
@@ -3495,6 +3683,21 @@ impl TaskDispatcher {
                         );
                     } else {
                         return Err(err);
+                    }
+                } else if is_submit_failure && !trip_circuit {
+                    // Reverting `approved -> in_progress` for rework/rebase invalidates prior
+                    // review-pool `approves` edges so the next `in_review` round cannot be masked
+                    // by a stale pre-rebase approval.
+                    let review_principals: Vec<String> = ledger
+                        .tasks
+                        .get(task_id)
+                        .into_iter()
+                        .flat_map(|r| r.role_slots.values())
+                        .filter(|s| s.binding == PoolBinding::TaskReview)
+                        .map(|s| norm_actor_id(&s.principal))
+                        .collect();
+                    for actor_id in review_principals {
+                        self.retract_actor_verdict_edges(task_id, &actor_id, &[EDGE_APPROVES]);
                     }
                 }
             }
@@ -4188,8 +4391,8 @@ impl TaskDispatcher {
             if has_review_slot {
                 continue;
             }
-            let (pinned_standing, approvers, _) = self.collect_task_review_context(task, rec)?;
-            if pinned_standing > 0 || !approvers.is_empty() {
+            let review_ctx = self.collect_task_review_context(task, rec)?;
+            if review_ctx.pinned_standing > 0 || !review_ctx.approvers.is_empty() {
                 continue;
             }
             let task_dst = format!("node:{}", task.id);
@@ -4535,11 +4738,19 @@ impl TaskDispatcher {
 
     /// Runs one bounded dispatch & promotion sweep.
     pub async fn run_once(&self) -> Result<DispatchSweepReport, String> {
-        self.run_sweep(false).await
+        self.run_sweep(false, now_epoch_ms()).await
     }
 
-    async fn run_sweep(&self, spawn_bg_promotions: bool) -> Result<DispatchSweepReport, String> {
-        let now_ms = now_epoch_ms();
+    /// Runs one bounded dispatch & promotion sweep evaluated at an explicit epoch-ms clock.
+    pub async fn run_once_at(&self, now_ms: i64) -> Result<DispatchSweepReport, String> {
+        self.run_sweep(false, now_ms).await
+    }
+
+    async fn run_sweep(
+        &self,
+        spawn_bg_promotions: bool,
+        now_ms: i64,
+    ) -> Result<DispatchSweepReport, String> {
         let caller = self.caller();
         let eff_cfg = self.effective_config();
         let (
@@ -5362,6 +5573,8 @@ impl TaskDispatcher {
                                 last_error: None,
                                 next_retry_at_ms: None,
                                 completed_at_ms: None,
+                                orphan_rewake_key: None,
+                                orphan_rewakes: 0,
                             },
                         );
                         push_bounded_receipt(&mut rec.runs, receipt.clone());
@@ -6316,12 +6529,18 @@ impl TaskDispatcher {
                                 slot.resumable =
                                     slot.lifecycle == RoleLifecycle::Scoped && !had_error;
                                 slot.consecutive_failures = 0;
+                                slot.orphan_rewake_key = None;
+                                slot.orphan_rewakes = 0;
                                 slot.last_outcome = Some(verdict);
                                 slot.last_error = err_msg.clone();
-                                slot.pending_resume = verdict == RunOutcome::ChangesRequested
-                                    && cur_status.as_deref() == Some("in_review")
-                                    && verdict_seq.is_some_and(|vs| {
-                                        event_cache.has_in_review_after(&task_id, vs)
+                                slot.pending_resume = cur_status.as_deref() == Some("in_review")
+                                    && verdict_seq.is_some_and(|vs| match verdict {
+                                        RunOutcome::ChangesRequested => {
+                                            event_cache.has_in_review_after(&task_id, vs)
+                                        }
+                                        RunOutcome::Approved => event_cache
+                                            .has_non_in_review_status_after(&task_id, vs),
+                                        _ => false,
                                     });
                                 if slot.lifecycle == RoleLifecycle::Oneshot {
                                     slot.retired = true;
@@ -6350,6 +6569,15 @@ impl TaskDispatcher {
                                 );
                                 self.retire_ephemeral_actor(&slot.principal, "round_done", report);
                             } else {
+                                let orphan_backoff = (slot.orphan_rewakes > 0
+                                    && node.as_ref().is_some_and(|n| {
+                                        slot.orphan_rewake_key.as_deref()
+                                            == Some(
+                                                orphan_review_rev_key(n, task_updated_ms(n))
+                                                    .as_str(),
+                                            )
+                                    }))
+                                .then_some(DEFAULT_ORPHAN_REVIEW_GRACE_MS);
                                 match self.evaluate_slot_checkpoint(
                                     state_dir.as_deref(),
                                     &mut slot,
@@ -6381,7 +6609,7 @@ impl TaskDispatcher {
                                                 scope_id: &task_id,
                                                 max_failures,
                                                 reason: &reason,
-                                                backoff_ms: None,
+                                                backoff_ms: orphan_backoff,
                                                 now_ms,
                                             },
                                             &mut slot,
@@ -6398,6 +6626,8 @@ impl TaskDispatcher {
                                         slot.resumable = false;
                                         slot.consecutive_checkpoint_resumes = 0;
                                         slot.last_outcome = Some(RunOutcome::Interrupted);
+                                        slot.next_retry_at_ms =
+                                            orphan_backoff.map(|b| now_ms.saturating_add(b));
                                         finalize_receipt(
                                             &mut rec.runs,
                                             &mut ledger.latest_runs,
@@ -6436,7 +6666,7 @@ impl TaskDispatcher {
                                                 scope_id: &task_id,
                                                 max_failures,
                                                 reason: &reason,
-                                                backoff_ms: None,
+                                                backoff_ms: orphan_backoff,
                                                 now_ms,
                                             },
                                             &mut slot,
@@ -6599,16 +6829,36 @@ impl TaskDispatcher {
                                             .is_some_and(|(_, vs)| {
                                                 event_cache.has_in_review_after(&task_id, vs)
                                             }));
-                                // Re-run a retired reviewer seat when a previously terminal task
-                                // (e.g. `approved -> in_progress -> in_review` after human changes)
-                                // re-enters `in_review`.
-                                let reopened_after_terminal = slot.retired
-                                    && slot.last_status_seen.as_deref() != Some("in_review")
-                                    && matches!(
-                                        slot.last_outcome,
-                                        Some(RunOutcome::Approved | RunOutcome::Retired)
-                                    );
-                                if reentered_after_changes || reopened_after_terminal {
+                                // Re-run an approved or retired review seat whenever the task left
+                                // `in_review` and re-entered (including `retired == false` when a
+                                // submit failure reverted `approved -> in_progress` before the R1
+                                // process exit was reconciled, and between-sweep transitions).
+                                let reentered_after_approval_or_retire = match slot.last_outcome {
+                                    Some(RunOutcome::Approved) => {
+                                        slot.last_status_seen.as_deref() != Some("in_review")
+                                            || event_cache
+                                                .find_verdict_in_window(
+                                                    &task_id,
+                                                    &slot.principal,
+                                                    slot.dispatch_seq,
+                                                )
+                                                .0
+                                                .is_some_and(|(_, vs)| {
+                                                    event_cache.has_non_in_review_status_after(
+                                                        &task_id, vs,
+                                                    )
+                                                })
+                                    }
+                                    Some(RunOutcome::Retired) => {
+                                        slot.last_status_seen.as_deref() != Some("in_review")
+                                            || event_cache.has_non_in_review_status_after(
+                                                &task_id,
+                                                slot.dispatch_seq,
+                                            )
+                                    }
+                                    _ => false,
+                                };
+                                if reentered_after_changes || reentered_after_approval_or_retire {
                                     slot.pending_resume = true;
                                 }
                             }
@@ -6626,6 +6876,29 @@ impl TaskDispatcher {
                             }
                         }
                         PoolBinding::TaskClaim | PoolBinding::Role => {}
+                    }
+                } else if slot.binding == PoolBinding::TaskReview
+                    && cur_status.as_deref() == Some("in_review")
+                {
+                    let reentered =
+                        slot.last_status_seen.as_deref().is_some_and(|prev| prev != "in_review");
+                    let cur_rev_key =
+                        node.as_ref().map(|n| orphan_review_rev_key(n, task_updated_ms(n)));
+                    let orphan_cap_new_rev = slot.orphan_rewakes
+                        >= DEFAULT_MAX_ORPHAN_REVIEW_REWAKES
+                        && cur_rev_key.is_some()
+                        && cur_rev_key.as_deref() != slot.orphan_rewake_key.as_deref();
+                    if reentered || orphan_cap_new_rev {
+                        slot.parked = false;
+                        slot.consecutive_failures = 0;
+                        slot.orphan_rewakes = 0;
+                        slot.orphan_rewake_key = None;
+                        slot.next_retry_at_ms = None;
+                        if reentered {
+                            slot.pending_resume = true;
+                        } else {
+                            slot.last_outcome = Some(RunOutcome::Retired);
+                        }
                     }
                 }
                 slot.last_status_seen = cur_status.clone();
@@ -6887,6 +7160,7 @@ impl TaskDispatcher {
                     slot.retired = true;
                     self.retire_ephemeral_actor(&slot.principal, "scope_terminal", report);
                 }
+                slot.last_status_seen = cur_status.clone();
             }
         }
     }
@@ -6895,7 +7169,7 @@ impl TaskDispatcher {
         &self,
         task: &Node,
         rec: Option<&TaskDispatchRecord>,
-    ) -> Result<(usize, BTreeSet<String>, BTreeSet<String>), String> {
+    ) -> Result<TaskReviewContext, String> {
         let mut forbidden = BTreeSet::new();
         let add_actor = |set: &mut BTreeSet<String>, raw: &str| {
             let t = raw.trim();
@@ -6957,20 +7231,115 @@ impl TaskDispatcher {
             }
         }
 
-        let changes_by: HashSet<String> = self
-            .store
-            .edge_list_kind(None, Some(&task_dst), Some(EDGE_REQUESTS_CHANGES))?
-            .into_iter()
-            .map(|e| norm_actor_id(&e.src))
-            .collect();
-        let mut approvers = BTreeSet::new();
+        let mut changes_by: BTreeMap<String, i64> = BTreeMap::new();
+        for e in self.store.edge_list_kind(None, Some(&task_dst), Some(EDGE_REQUESTS_CHANGES))? {
+            let a = norm_actor_id(&e.src);
+            changes_by.entry(a).and_modify(|ts| *ts = (*ts).max(e.created_at)).or_insert(e.created_at);
+        }
+        let mut approvers: BTreeMap<String, i64> = BTreeMap::new();
         for e in self.store.edge_list_kind(None, Some(&task_dst), Some(EDGE_APPROVES))? {
             let a = norm_actor_id(&e.src);
-            if !forbidden.contains(&a) && !changes_by.contains(&a) {
-                approvers.insert(a);
+            if !forbidden.contains(&a) && !changes_by.contains_key(&a) {
+                approvers
+                    .entry(a)
+                    .and_modify(|ts| *ts = (*ts).max(e.created_at))
+                    .or_insert(e.created_at);
             }
         }
-        Ok((pinned_standing, approvers, forbidden))
+        Ok(TaskReviewContext { pinned_standing, approvers, changes_by, forbidden })
+    }
+
+    /// Retracts live actor-subject verdict edges (`requests_changes` / `approves`) owned by
+    /// `actor_id` on `task_id`. Both kinds are in `ACTOR_SUBJECT_EDGE_KINDS`, so `ProtectedWrites`
+    /// requires committing as `actor_id` itself.
+    fn retract_actor_verdict_edges(&self, task_id: &str, actor_id: &str, kinds: &[&str]) {
+        let task_dst = format!("node:{task_id}");
+        let Ok(dst_handle) = Handle::parse(&task_dst) else {
+            return;
+        };
+        let mut retract_ops = Vec::new();
+        for &kind in kinds {
+            let has_edge = self
+                .store
+                .edge_list_kind(Some(actor_id), Some(&task_dst), Some(kind))
+                .is_ok_and(|edges| !edges.is_empty());
+            if has_edge {
+                retract_ops.push(CommitOp::DeleteEdge {
+                    actor: actor_id.to_string(),
+                    src: actor_id.to_string(),
+                    dst: dst_handle.clone(),
+                    kind: Some(kind.into()),
+                });
+            }
+        }
+        if !retract_ops.is_empty() {
+            if let Err(err) = self.store.commit_as(&Caller::new(actor_id), &[], &retract_ops) {
+                eprintln!(
+                    "[task_dispatch] failed to retract stale verdict edge(s) for '{actor_id}' on '{task_id}': {err}"
+                );
+            }
+        }
+    }
+
+    fn escalate_orphan_review_slot(
+        &self,
+        ctx: OrphanEscalationCtx<'_>,
+        report: &mut DispatchSweepReport,
+    ) -> Result<(), String> {
+        let slot_key = role_slot_key(ctx.role, ctx.seat);
+        let reason = format!(
+            "orphaned in_review re-wake cap reached ({}/{}) for revision '{}'",
+            ctx.attempts, DEFAULT_MAX_ORPHAN_REVIEW_REWAKES, ctx.rev_key
+        );
+        let text = format!(
+            "[role_pool] '{}' for task `{}` hit orphan in_review re-wake cap ({}/{}) and was parked: {reason}",
+            ctx.role, ctx.task_id, ctx.attempts, DEFAULT_MAX_ORPHAN_REVIEW_REWAKES
+        );
+        let (principal, consecutive_failures, trace_id) = {
+            let _lg = lock_or_recover(&self.ledger_lock);
+            let mut ledger = self.load_ledger()?;
+            let mut snap = Some(ledger.clone());
+            let Some(slot) =
+                ledger.tasks.get_mut(ctx.task_id).and_then(|r| r.role_slots.get_mut(&slot_key))
+            else {
+                return Ok(());
+            };
+            if slot.parked {
+                return Ok(());
+            }
+            slot.parked = true;
+            slot.retired = true;
+            slot.resumable = false;
+            slot.pending_resume = false;
+            slot.last_outcome = Some(RunOutcome::Retired);
+            slot.last_error = Some(reason.clone());
+            let meta = (slot.principal.clone(), slot.consecutive_failures, slot.trace_id.clone());
+            self.save_ledger_if_dirty(&ledger, &mut snap)?;
+            meta
+        };
+        eprintln!("[task_dispatch] {text}");
+        report.role_escalated.push(format!("{}:{}", ctx.role, ctx.task_id));
+        let _ = self.store.emit_event(
+            ctx.caller,
+            EVENT_ROLE_ESCALATED,
+            ctx.escalation_target,
+            Some(json!({
+                "role": ctx.role,
+                "scope_kind": PoolScope::Task.as_str(),
+                "scope_id": ctx.task_id,
+                "task_id": ctx.task_id,
+                "seat": ctx.seat,
+                "principal": principal,
+                "consecutive_failures": consecutive_failures,
+                "orphan_rewakes": ctx.attempts,
+                "max_orphan_rewakes": DEFAULT_MAX_ORPHAN_REVIEW_REWAKES,
+                "revision_key": ctx.rev_key,
+                "trace_id": trace_id,
+                "reason": reason,
+                "text": text,
+            })),
+        );
+        Ok(())
     }
 
     fn set_review_by_edge(
@@ -7010,33 +7379,11 @@ impl TaskDispatcher {
         // double-counts a multi-seat requirement. Both kinds are in `ACTOR_SUBJECT_EDGE_KINDS`, so
         // `ProtectedWrites` requires committing as the superseded principal itself.
         if let Some(old_id) = superseded_id {
-            let task_dst = format!("node:{task_id}");
-            if let Ok(dst_handle) = Handle::parse(&task_dst) {
-                let mut retract_ops = Vec::new();
-                for kind in [EDGE_REQUESTS_CHANGES, EDGE_APPROVES] {
-                    let has_edge = self
-                        .store
-                        .edge_list_kind(Some(&old_id), Some(&task_dst), Some(kind))
-                        .is_ok_and(|edges| !edges.is_empty());
-                    if has_edge {
-                        retract_ops.push(CommitOp::DeleteEdge {
-                            actor: old_id.clone(),
-                            src: old_id.clone(),
-                            dst: dst_handle.clone(),
-                            kind: Some(kind.into()),
-                        });
-                    }
-                }
-                if !retract_ops.is_empty() {
-                    if let Err(err) =
-                        self.store.commit_as(&Caller::new(&old_id), &[], &retract_ops)
-                    {
-                        eprintln!(
-                            "[task_dispatch] failed to retract superseded verdict edge(s) for '{old_id}' on '{task_id}': {err}"
-                        );
-                    }
-                }
-            }
+            self.retract_actor_verdict_edges(
+                task_id,
+                &old_id,
+                &[EDGE_REQUESTS_CHANGES, EDGE_APPROVES],
+            );
         }
     }
 
@@ -7223,6 +7570,35 @@ impl TaskDispatcher {
             extra_tags: &forwarded_tags,
         });
 
+        // Retract a stale `approves` edge before spawning a same-principal `TaskReview` resume so
+        // a fast child's new verdict can never be deleted after spawn and a prior-round approval
+        // cannot satisfy the new round.
+        if spec_res.is_ok()
+            && req.pool.binding == PoolBinding::TaskReview
+            && prior_slot
+                .as_ref()
+                .is_some_and(|s| norm_actor_id(&s.principal) == norm_actor_id(&principal))
+        {
+            self.retract_actor_verdict_edges(
+                req.scope_id,
+                &norm_actor_id(&principal),
+                &[EDGE_APPROVES],
+            );
+        }
+        let (next_orphan_key, next_orphan_count) = match req.orphan_rewake_key {
+            Some(key) => {
+                let prev = prior_slot
+                    .as_ref()
+                    .filter(|s| s.orphan_rewake_key.as_deref() == Some(key))
+                    .map_or(0, |s| s.orphan_rewakes);
+                (Some(key.to_string()), prev.saturating_add(1))
+            }
+            None if resume_ckpt.is_some() => prior_slot
+                .as_ref()
+                .map_or((None, 0), |s| (s.orphan_rewake_key.clone(), s.orphan_rewakes)),
+            None => (None, 0),
+        };
+
         let pre_spawn_seq = self.store.head_seq().unwrap_or(0);
         let (spawn_res, newly_collided) = match spec_res {
             Ok(spec) => {
@@ -7331,6 +7707,8 @@ impl TaskDispatcher {
                     last_error: None,
                     next_retry_at_ms: None,
                     completed_at_ms: None,
+                    orphan_rewake_key: next_orphan_key,
+                    orphan_rewakes: next_orphan_count,
                 };
                 {
                     let _lg = lock_or_recover(&self.ledger_lock);
@@ -7426,6 +7804,13 @@ impl TaskDispatcher {
                 // subsequent retry still retracts its `review_by` and verdict edges.
                 slot.attempt = attempt;
                 slot.round = round;
+                let backoff_ms = if req.orphan_rewake_key.is_some() {
+                    slot.orphan_rewake_key = next_orphan_key;
+                    slot.orphan_rewakes = next_orphan_count;
+                    req.cfg.canary_retry_backoff_ms.max(DEFAULT_ORPHAN_REVIEW_GRACE_MS)
+                } else {
+                    req.cfg.canary_retry_backoff_ms
+                };
                 let fail_ctx = SlotFailureCtx {
                     caller: req.caller,
                     escalation_target: &req.cfg.escalation_target,
@@ -7433,7 +7818,7 @@ impl TaskDispatcher {
                     scope_id: req.scope_id,
                     max_failures: req.pool.max_consecutive_failures,
                     reason: &reason,
-                    backoff_ms: Some(req.cfg.canary_retry_backoff_ms),
+                    backoff_ms: Some(backoff_ms),
                     now_ms: req.now_ms,
                 };
                 match req.scope_kind {
@@ -7524,7 +7909,11 @@ impl TaskDispatcher {
                 PoolBinding::TaskClaim => {}
                 PoolBinding::TaskReview => {
                     for task in &tasks {
-                        if has_tag(&task.tags, TAG_MANUAL) || task_is_parked(task, &ledger) {
+                        if has_tag(&task.tags, TAG_MANUAL)
+                            || task_is_parked(task, &ledger)
+                            || task.body.get("circuit_open").and_then(Value::as_bool) == Some(true)
+                            || task.body.get(BODY_FAST_TRACK_APPROVAL).is_some_and(|v| !v.is_null())
+                        {
                             continue;
                         }
                         if status_of(&task.tags, &task.body).as_deref() != Some("in_review") {
@@ -7540,40 +7929,50 @@ impl TaskDispatcher {
                         }
                         let desired = explicit_req.unwrap_or(cfg.default_required_approvals).max(1);
                         let rec = ledger.tasks.get(&task.id);
-                        let (pinned_standing, approvers, forbidden) =
-                            self.collect_task_review_context(task, rec)?;
-                        let needed_seats = desired.saturating_sub(pinned_standing) as u32;
+                        let review_ctx = self.collect_task_review_context(task, rec)?;
+                        let needed_seats = desired.saturating_sub(review_ctx.pinned_standing) as u32;
                         if needed_seats == 0 {
                             continue;
                         }
+                        let has_live_review_process = rec.is_some_and(|r| {
+                            r.role_slots.values().any(|s| {
+                                s.binding == PoolBinding::TaskReview
+                                    && (s.active || running.contains(&s.principal))
+                            })
+                        });
+                        let updated_ms = task_updated_ms(task);
+                        let rev_key = orphan_review_rev_key(task, updated_ms);
                         for seat in 1..=needed_seats {
-                            let slot = rec.and_then(|r| r.role_slots.get(&role_slot_key(&pool.role, seat)));
-                            if let Some(s) = slot {
-                                if s.active
-                                    || running.contains(&s.principal)
-                                    || s.parked
-                                    || s.next_retry_at_ms.is_some_and(|t| now_ms < t)
-                                {
+                            let slot =
+                                rec.and_then(|r| r.role_slots.get(&role_slot_key(&pool.role, seat)));
+                            let orphan_rewake = match decide_review_seat_dispatch(&ReviewSeatCheck {
+                                slot,
+                                running: &running,
+                                review_ctx: &review_ctx,
+                                desired_approvals: desired,
+                                has_live_review_process,
+                                task_updated_ms: updated_ms,
+                                rev_key: &rev_key,
+                                now_ms,
+                            }) {
+                                ReviewSeatDecision::Skip => continue,
+                                ReviewSeatDecision::EscalateOrphanCap { attempts } => {
+                                    self.escalate_orphan_review_slot(
+                                        OrphanEscalationCtx {
+                                            caller,
+                                            escalation_target: &cfg.escalation_target,
+                                            role: &pool.role,
+                                            task_id: &task.id,
+                                            seat,
+                                            rev_key: &rev_key,
+                                            attempts,
+                                        },
+                                        report,
+                                    )?;
                                     continue;
                                 }
-                                if !s.pending_resume
-                                    && approvers.contains(&norm_actor_id(&s.principal))
-                                {
-                                    continue;
-                                }
-                                let should_run = s.pending_resume
-                                    || matches!(
-                                        s.last_outcome,
-                                        Some(
-                                            RunOutcome::Failed
-                                                | RunOutcome::Interrupted
-                                                | RunOutcome::Approved
-                                        )
-                                    );
-                                if !should_run {
-                                    continue;
-                                }
-                            }
+                                ReviewSeatDecision::Dispatch { orphan_rewake } => orphan_rewake,
+                            };
                             let model = pool.resolve_model_for_node(task, cfg);
                             if !pool.is_custom_cmd()
                                 && model
@@ -7600,8 +7999,10 @@ impl TaskDispatcher {
                                         total_seats: needed_seats,
                                         trigger_seq: 0,
                                         model,
-                                        forbidden_actors: &forbidden,
+                                        forbidden_actors: &review_ctx.forbidden,
                                         spawn_state_dir: spawn_state_dir.as_deref(),
+                                        orphan_rewake_key: orphan_rewake
+                                            .then_some(rev_key.as_str()),
                                         now_ms,
                                     },
                                     report,
@@ -7686,6 +8087,7 @@ impl TaskDispatcher {
                                     model,
                                     forbidden_actors: &empty_forbidden,
                                     spawn_state_dir: spawn_state_dir.as_deref(),
+                                    orphan_rewake_key: None,
                                     now_ms,
                                 },
                                 report,
@@ -7800,6 +8202,7 @@ impl TaskDispatcher {
                                     model,
                                     forbidden_actors: &empty_forbidden,
                                     spawn_state_dir: spawn_state_dir.as_deref(),
+                                    orphan_rewake_key: None,
                                     now_ms,
                                 },
                                 report,
@@ -8319,7 +8722,7 @@ impl TaskDispatcher {
                 }
             }
             if wake || last_sweep.elapsed() >= reconcile_every {
-                match self.run_sweep(true).await {
+                match self.run_sweep(true, now_epoch_ms()).await {
                     Ok(rep) => {
                         let circuit_state = (
                             rep.global_circuit_open,

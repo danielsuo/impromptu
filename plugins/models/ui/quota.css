@@ -680,8 +680,8 @@
       flex: 0 0 auto;
       padding-inline: var(--imp-space-1);
       border-radius: var(--imp-radius-full);
-      background-color: var(--imp-surface-2);
-      color: var(--imp-fg-muted);
+      background-color: var(--imp-info-soft);
+      color: var(--imp-on-info-soft);
       font-size: var(--imp-fs-2xs);
       font-weight: var(--imp-fw-medium);
       line-height: 1.5;
@@ -842,9 +842,21 @@
     }
 
     [data-part='ep-fallback'] {
-      color: var(--imp-on-warn-soft);
+      color: var(--imp-on-literal-soft);
       font-family: var(--imp-font-mono);
       font-weight: var(--imp-fw-medium);
+    }
+
+    [data-part='ep-badge-syntax'][data-tone='neutral'] {
+      background-color: var(--imp-syntax-soft);
+      color: var(--imp-on-syntax-soft);
+      border-color: color-mix(in oklab, var(--imp-syntax) 34%, var(--imp-border-subtle));
+    }
+
+    [data-part='ep-badge-info'][data-tone='neutral'] {
+      background-color: var(--imp-info-soft);
+      color: var(--imp-on-info-soft);
+      border-color: color-mix(in oklab, var(--imp-info) 34%, var(--imp-border-subtle));
     }
 
     [data-part='ep-dropped-from'] {
@@ -1249,6 +1261,10 @@
       font-weight: var(--imp-fw-regular);
     }
 
+    [data-part='slot-compact-pct'][data-tone='ok'] {
+      color: var(--imp-on-ok-soft);
+    }
+
     [data-part='slot-compact-pct'][data-tone='warn'] {
       color: var(--imp-on-warn-soft);
     }
@@ -1260,7 +1276,11 @@
     [data-part='slot-metric-row'][data-compact][data-limiting] [data-part='slot-compact-lbl'],
     [data-part='slot-metric-row'][data-compact][data-limiting] [data-part='slot-compact-pct'] {
       font-weight: var(--imp-fw-semibold);
-      color: var(--imp-fg);
+    }
+
+    [data-part='slot-metric-row'][data-compact][data-limiting] [data-part='slot-compact-lbl'],
+    [data-part='slot-metric-row'][data-compact][data-limiting] [data-part='slot-compact-pct']:not([data-tone='warn'], [data-tone='danger']) {
+      color: var(--imp-on-accent-soft);
     }
 
     [data-part='slot-compact-bar'] {

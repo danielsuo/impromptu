@@ -2,23 +2,30 @@
 //! `Store` `node_tag_index` and typed `Edge.kind` relations (zero `tags`/`node_tags`/`edge_tags`
 //! ORM tables).
 
-use crate::api::run_json_for_store;
-use crate::server::{ApiErr, AppState};
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use crate::api::{require_ui_roster_admin, run_json_for_store};
+use crate::auth::{is_http_untrusted, resolve_http_caller};
+use crate::multistore::{extract_and_strip_store_id, extract_store_id_param};
+use crate::server::{parse_req_json, ApiErr, AppState};
+use axum::body::Bytes;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use impromptu_store::{list_tag_summaries, Edge, Node, NodeTagEntry, Store};
 #[cfg(test)]
 use impromptu_swarm::DEFAULT_STALE_AFTER_SECS;
 use impromptu_swarm::{
+    channel_create, channel_delete, channel_update, channel_usage_counts,
     collect_activity_snapshot, collect_thread_activity, is_excluded_chat_post_node,
-    is_non_post_node, list_registered_plugin_channels, resolve_about_tag_plugin_channel,
-    resolve_node_plugin_channel, RegisteredPluginChannel, ThreadActivity, ThreadActivityOpts,
-    EDGE_KIND_FORKED_FROM, MAIN_CHANNEL, MESSAGE_TAG,
+    is_non_post_node, list_registered_plugin_channels, list_registered_user_channels,
+    parse_channel_name, parse_plugin_channel_node, parse_user_channel_node,
+    resolve_about_tag_plugin_channel, resolve_node_channel, resolve_node_plugin_channel,
+    ChannelCreateReq, ChannelCrudError, ChannelUpdateReq, RegisteredPluginChannel,
+    RegisteredUserChannel, ThreadActivity, ThreadActivityOpts, EDGE_KIND_FORKED_FROM, MAIN_CHANNEL,
+    MESSAGE_TAG,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 const DEFAULT_CHANNEL_LIMIT: usize = 30;
 const DEFAULT_THREAD_LIMIT: usize = 50;
@@ -110,16 +117,25 @@ fn is_thread_parent_node(node: &Node) -> bool {
 }
 
 fn normalize_requested_channel(raw: &str) -> String {
-    let t = raw.trim();
-    t.strip_prefix("channel:")
-        .or_else(|| t.strip_prefix('#'))
-        .unwrap_or(t)
+    let lower = raw.trim().to_ascii_lowercase();
+    lower
+        .strip_prefix("channel:")
+        .or_else(|| lower.strip_prefix('#'))
+        .unwrap_or(&lower)
         .trim()
-        .to_ascii_lowercase()
+        .to_string()
 }
 
-fn visible_channel_ids(registered: &[RegisteredPluginChannel]) -> Vec<String> {
+fn visible_channel_ids(
+    registered: &[RegisteredPluginChannel],
+    user_channels: &[RegisteredUserChannel],
+) -> Vec<String> {
     let mut out = vec![MAIN_CHANNEL.to_string()];
+    for uc in user_channels {
+        if !out.contains(&uc.id) {
+            out.push(uc.id.clone());
+        }
+    }
     for rc in registered {
         if rc.visible && !out.contains(&rc.id) {
             out.push(rc.id.clone());
@@ -128,10 +144,17 @@ fn visible_channel_ids(registered: &[RegisteredPluginChannel]) -> Vec<String> {
     out
 }
 
-fn resolve_effective_feed_channel(raw: &str, registered: &[RegisteredPluginChannel]) -> String {
+fn resolve_effective_feed_channel(
+    raw: &str,
+    registered: &[RegisteredPluginChannel],
+    user_channels: &[RegisteredUserChannel],
+) -> String {
     let norm = normalize_requested_channel(raw);
     if let Some(rc) = registered.iter().find(|rc| rc.visible && rc.id == norm) {
         return rc.id.clone();
+    }
+    if let Some(uc) = user_channels.iter().find(|uc| uc.id == norm) {
+        return uc.id.clone();
     }
     MAIN_CHANNEL.to_string()
 }
@@ -140,16 +163,17 @@ fn resolve_feed_node_channel(
     store: &Store,
     node: &Node,
     registered: &[RegisteredPluginChannel],
+    user_channels: &[RegisteredUserChannel],
     stats: &mut FeedQueryStats,
 ) -> Result<String, ApiErr> {
-    if registered.is_empty() {
+    if registered.is_empty() && user_channels.is_empty() {
         return Ok(MAIN_CHANNEL.to_string());
     }
-    if let Some(pc) = resolve_node_plugin_channel(node, registered) {
-        return Ok(pc);
+    if let Some(ch) = resolve_node_channel(node, registered, user_channels) {
+        return Ok(ch);
     }
     let has_about_routes = registered.iter().any(|rc| !rc.route_about_tags.is_empty());
-    if has_about_routes {
+    if has_about_routes || !user_channels.is_empty() {
         for key in ["node_id", "nodeId", "task_id", "taskId", "about"] {
             if let Some(raw) = node.body.get(key).and_then(Value::as_str) {
                 let id = raw.trim().strip_prefix("node:").unwrap_or(raw.trim()).trim();
@@ -161,10 +185,10 @@ fn resolve_feed_node_channel(
                     .node_get(id)
                     .map_err(|err| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err))?
                 {
-                    if let Some(pc) = resolve_node_plugin_channel(&target, registered)
+                    if let Some(ch) = resolve_node_channel(&target, registered, user_channels)
                         .or_else(|| resolve_about_tag_plugin_channel(&target, registered, true))
                     {
-                        return Ok(pc);
+                        return Ok(ch);
                     }
                 }
             }
@@ -181,10 +205,10 @@ fn resolve_feed_node_channel(
                     .node_get(id)
                     .map_err(|err| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err))?
                 {
-                    if let Some(pc) = resolve_node_plugin_channel(&target, registered)
+                    if let Some(ch) = resolve_node_channel(&target, registered, user_channels)
                         .or_else(|| resolve_about_tag_plugin_channel(&target, registered, true))
                     {
-                        return Ok(pc);
+                        return Ok(ch);
                     }
                 }
             }
@@ -387,8 +411,10 @@ pub(crate) fn query_channel_feed_with_opts(
     let limit = q.limit.unwrap_or(DEFAULT_CHANNEL_LIMIT).clamp(1, MAX_FEED_LIMIT);
     let registered = list_registered_plugin_channels(store)
         .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let effective_channel = resolve_effective_feed_channel(channel, &registered);
-    let channels = visible_channel_ids(&registered);
+    let user_channels = list_registered_user_channels(store)
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let effective_channel = resolve_effective_feed_channel(channel, &registered, &user_channels);
+    let channels = visible_channel_ids(&registered, &user_channels);
     let all_tags = list_tag_summaries(store, None)
         .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
@@ -492,7 +518,8 @@ pub(crate) fn query_channel_feed_with_opts(
             if is_reply {
                 continue;
             }
-            let node_channel = resolve_feed_node_channel(store, &node, &registered, &mut stats)?;
+            let node_channel =
+                resolve_feed_node_channel(store, &node, &registered, &user_channels, &mut stats)?;
             if node_channel != effective_channel {
                 continue;
             }
@@ -582,7 +609,10 @@ fn query_thread_feed(
 
     let registered = list_registered_plugin_channels(store)
         .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let root_channel = resolve_feed_node_channel(store, &root, &registered, &mut stats)?;
+    let user_channels = list_registered_user_channels(store)
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let root_channel =
+        resolve_feed_node_channel(store, &root, &registered, &user_channels, &mut stats)?;
 
     let exclude_channels: &[RegisteredPluginChannel] =
         if root_channel == MAIN_CHANNEL { &registered } else { &[] };
@@ -664,18 +694,85 @@ pub(crate) struct ChannelsQueryParams {
     store_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateChannelBody {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateChannelBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    expected_version: Option<u64>,
+}
+
+fn map_channel_crud_err(err: ChannelCrudError) -> ApiErr {
+    match err {
+        ChannelCrudError::Invalid(m) => ApiErr::bad(m),
+        ChannelCrudError::Protected(m) | ChannelCrudError::PermissionDenied(m) => {
+            ApiErr(StatusCode::FORBIDDEN, m)
+        }
+        ChannelCrudError::NotFound(m) => ApiErr::not_found(m),
+        ChannelCrudError::Conflict(m) => ApiErr(StatusCode::CONFLICT, m),
+        ChannelCrudError::Store(m) => ApiErr(StatusCode::INTERNAL_SERVER_ERROR, m),
+    }
+}
+
+fn user_channel_json(store: &Store, uc: &RegisteredUserChannel) -> Result<Value, ApiErr> {
+    let counts = channel_usage_counts(store, &uc.id)
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let mut val = json!({
+        "id": uc.id,
+        "label": uc.label,
+        "description": uc.description,
+        "source": "user",
+        "editable": true,
+        "visible": true,
+        "order": 50,
+        "version": uc.version,
+        "created_at": uc.created_at,
+        "updated_at": uc.updated_at,
+        "message_count": counts.message_count,
+        "task_count": counts.task_count,
+        "subscription_count": counts.subscription_count,
+    });
+    if let Some(ref by) = uc.created_by {
+        val["created_by"] = json!(by);
+    }
+    if let Some(ref prev) = uc.renamed_from {
+        val["renamed_from"] = json!(prev);
+    }
+    if let Some(at) = uc.renamed_at {
+        val["renamed_at"] = json!(at);
+    }
+    Ok(val)
+}
+
 pub(crate) fn query_channels(store: &Store) -> Result<(StatusCode, Value), ApiErr> {
     let registered = list_registered_plugin_channels(store)
         .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let channels = visible_channel_ids(&registered);
+    let user_channels = list_registered_user_channels(store)
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let channels = visible_channel_ids(&registered, &user_channels);
     let mut items = vec![json!({
         "id": MAIN_CHANNEL,
         "label": MAIN_CHANNEL,
         "description": "Direct and team conversations.",
         "source": "builtin",
+        "editable": false,
         "visible": true,
         "order": 0,
     })];
+    for uc in &user_channels {
+        items.push(user_channel_json(store, uc)?);
+    }
     for rc in registered.iter().filter(|rc| rc.visible) {
         items.push(json!({
             "id": rc.id,
@@ -683,6 +780,7 @@ pub(crate) fn query_channels(store: &Store) -> Result<(StatusCode, Value), ApiEr
             "description": rc.description,
             "plugin": rc.plugin,
             "source": "plugin",
+            "editable": false,
             "visible": true,
             "order": rc.order,
         }));
@@ -696,6 +794,172 @@ pub(crate) fn query_channels(store: &Store) -> Result<(StatusCode, Value), ApiEr
             "items": items,
         }),
     ))
+}
+
+pub(crate) async fn handle_get_channel(
+    State(st): State<AppState>,
+    Path(raw_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiErr> {
+    let sid = extract_store_id_param(&query, None)?;
+    let id = parse_channel_name(&raw_id).map_err(|e| ApiErr::bad(e.to_string()))?;
+    run_json_for_store(&st, sid.as_deref(), move |_, target| {
+        let store = &target.store;
+        if id == MAIN_CHANNEL {
+            return Ok((
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "store_id": target.store_id,
+                    "channel": {
+                        "id": MAIN_CHANNEL,
+                        "label": MAIN_CHANNEL,
+                        "description": "Direct and team conversations.",
+                        "source": "builtin",
+                        "editable": false,
+                        "visible": true,
+                        "order": 0,
+                    },
+                }),
+            ));
+        }
+        let node = store
+            .node_get(&format!("channel:{id}"))
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
+            .filter(|n| !n.deleted)
+            .ok_or_else(|| ApiErr::not_found(format!("channel '#{id}' not found")))?;
+        if let Some(uc) = parse_user_channel_node(&node) {
+            let item = user_channel_json(store, &uc)?;
+            return Ok((
+                StatusCode::OK,
+                json!({ "ok": true, "store_id": target.store_id, "channel": item }),
+            ));
+        }
+        if let Some(rc) = parse_plugin_channel_node(&node).filter(|rc| rc.visible) {
+            return Ok((
+                StatusCode::OK,
+                json!({
+                    "ok": true,
+                    "store_id": target.store_id,
+                    "channel": {
+                        "id": rc.id,
+                        "label": rc.label,
+                        "description": rc.description,
+                        "plugin": rc.plugin,
+                        "source": "plugin",
+                        "editable": false,
+                        "visible": true,
+                        "order": rc.order,
+                    },
+                }),
+            ));
+        }
+        Err(ApiErr::not_found(format!("channel '#{id}' not found")))
+    })
+    .await
+}
+
+pub(crate) async fn handle_post_channels(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = is_http_untrusted(&headers);
+    let mut raw: Value = parse_req_json(&body, "channel")?;
+    let sid = extract_and_strip_store_id(&query, &mut raw)?;
+    let req: CreateChannelBody = serde_json::from_value(raw)
+        .map_err(|e| ApiErr::bad(format!("invalid channel payload: {e}")))?;
+    run_json_for_store(&st, sid.as_deref(), move |cfg, target| {
+        require_ui_roster_admin(cfg, &target.store, untrusted, &caller)?;
+        let created = channel_create(
+            &target.store,
+            &caller,
+            ChannelCreateReq { name: req.name, description: req.description },
+        )
+        .map_err(map_channel_crud_err)?;
+        let item = user_channel_json(&target.store, &created)?;
+        Ok((
+            StatusCode::CREATED,
+            json!({ "ok": true, "store_id": target.store_id, "channel": item }),
+        ))
+    })
+    .await
+}
+
+pub(crate) async fn handle_patch_channel(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    body: Bytes,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = is_http_untrusted(&headers);
+    let mut raw: Value = parse_req_json(&body, "channel update")?;
+    let sid = extract_and_strip_store_id(&query, &mut raw)?;
+    let req: UpdateChannelBody = serde_json::from_value(raw)
+        .map_err(|e| ApiErr::bad(format!("invalid channel update payload: {e}")))?;
+    run_json_for_store(&st, sid.as_deref(), move |cfg, target| {
+        require_ui_roster_admin(cfg, &target.store, untrusted, &caller)?;
+        let outcome = channel_update(
+            &target.store,
+            &caller,
+            &raw_id,
+            ChannelUpdateReq {
+                name: req.name,
+                description: req.description,
+                expected_version: req.expected_version,
+            },
+        )
+        .map_err(map_channel_crud_err)?;
+        let item = user_channel_json(&target.store, &outcome.channel)?;
+        Ok((
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "store_id": target.store_id,
+                "channel": item,
+                "previous_id": outcome.previous_id,
+                "renamed": outcome.renamed,
+                "changed": outcome.changed,
+                "migrated_messages": outcome.migrated_messages,
+                "migrated_tasks": outcome.migrated_tasks,
+                "migrated_subscriptions": outcome.migrated_subscriptions,
+            }),
+        ))
+    })
+    .await
+}
+
+pub(crate) async fn handle_delete_channel(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(raw_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Response, ApiErr> {
+    let caller = resolve_http_caller(&headers)?;
+    let untrusted = is_http_untrusted(&headers);
+    let sid = extract_store_id_param(&query, None)?;
+    run_json_for_store(&st, sid.as_deref(), move |cfg, target| {
+        require_ui_roster_admin(cfg, &target.store, untrusted, &caller)?;
+        let outcome =
+            channel_delete(&target.store, &caller, &raw_id).map_err(map_channel_crud_err)?;
+        Ok((
+            StatusCode::OK,
+            json!({
+                "ok": true,
+                "store_id": target.store_id,
+                "id": outcome.id,
+                "deleted": outcome.deleted,
+                "moved_messages": outcome.moved_messages,
+                "moved_tasks": outcome.moved_tasks,
+                "removed_subscriptions": outcome.removed_subscriptions,
+            }),
+        ))
+    })
+    .await
 }
 
 pub(crate) async fn handle_get_channels(

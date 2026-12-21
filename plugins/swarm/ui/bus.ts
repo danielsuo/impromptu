@@ -63,9 +63,25 @@ export interface RestoredDraftPayload {
 
 export type RestoreDraftHandler = (draft: RestoredDraftPayload) => boolean | void | Promise<boolean | void>;
 
+export interface SwarmChannelDeleteMark {
+  readonly version: number;
+  readonly updatedAt: number;
+}
+
+export interface SwarmChannelOverlay {
+  readonly upserts: ReadonlyMap<string, NodeRecord>;
+  readonly deletes: ReadonlyMap<string, SwarmChannelDeleteMark>;
+}
+
+export const EMPTY_SWARM_CHANNEL_OVERLAY: SwarmChannelOverlay = Object.freeze({
+  upserts: new Map<string, NodeRecord>(),
+  deletes: new Map<string, SwarmChannelDeleteMark>(),
+});
+
 export interface SwarmSharedBus {
   readonly route: Signal<SwarmRouteSnapshot>;
   readonly activeChannel: Signal<string>;
+  readonly channelOverlay: Signal<SwarmChannelOverlay>;
   readonly pendingSends: Signal<readonly PendingSendRecord[]>;
   readonly restoreFocusTo: Signal<string | null>;
   readonly threadOpenIntent: Signal<'reply' | 'inspect' | null>;
@@ -112,6 +128,7 @@ export function acquireSwarmBus(doc: Document, sig: AbortSignal): SwarmSharedBus
     const bus: SwarmSharedBus = {
       route,
       activeChannel: signal<string>('main'),
+      channelOverlay: signal<SwarmChannelOverlay>(EMPTY_SWARM_CHANNEL_OVERLAY),
       pendingSends: signal<readonly PendingSendRecord[]>([]),
       restoreFocusTo: signal<string | null>(null),
       threadOpenIntent: signal<'reply' | 'inspect' | null>(null),
@@ -849,6 +866,9 @@ function sameResolvedKnowledge(
       && p.doc?.body === n.doc?.body && p.doc?.blobId === n.doc?.blobId
       && p.doc?.mime === n.doc?.mime;
   };
+  for (const aid of msg.about) {
+    if (prevKn.has(aid) !== nextKn.has(aid)) return false;
+  }
   for (const cid of msg.cites) {
     if (!check(HEX64_CITE_RE.test(cid) ? 'artifact' : 'aux', cid)) return false;
   }

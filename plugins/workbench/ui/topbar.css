@@ -294,13 +294,13 @@
   }
 
   .imp-wb-topbar-tab[data-active='true'] {
-    color: var(--imp-fg);
+    color: var(--imp-on-accent-soft);
     font-weight: var(--imp-fw-semibold);
   }
 
   .imp-wb-topbar-tab[data-active='true']::before {
     background: var(--imp-state-selected);
-    border-color: var(--imp-border-subtle);
+    border-color: color-mix(in oklab, var(--imp-accent) 42%, var(--imp-border-subtle));
   }
 
   .imp-wb-topbar-tab:focus-visible {
@@ -376,7 +376,8 @@
 
   .imp-wb-slot-host[data-active='true'] button[data-slot-id] {
     background: var(--imp-state-selected);
-    color: var(--imp-fg);
+    color: var(--imp-accent-text);
+    box-shadow: inset 0 -2px 0 var(--imp-accent);
   }
 
   .imp-wb-icon-btn {
@@ -421,7 +422,8 @@
 
   .imp-wb-icon-btn[data-active='true'] {
     background: var(--imp-state-selected);
-    color: var(--imp-fg);
+    color: var(--imp-accent-text);
+    box-shadow: inset 0 -2px 0 var(--imp-accent);
   }
 
   .imp-wb-icon-btn:disabled {

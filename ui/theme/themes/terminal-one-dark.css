@@ -3,7 +3,8 @@
    Dark anchors: bg #21252b, surface-1 #282c34 (shell canvas & theme-color), surface-2 #2c313c,
    surface-3 #343944, surface-4 #3c414d, border #424854, border-strong #a9b0bb (~#abb2bf),
    blue #67b5f4 (from #61afef), green #98c379, yellow #e5bd79 (from #e5c07b),
-   red #f79491 (from #e06c75), cyan #5ebfca (from #56b6c2); ink & solid-status lightness are
+   red #f79491 (from #e06c75), cyan #5ebfca (from #56b6c2), orange #e0a36f (from #d19a66),
+   purple #d798e0 (from #c678dd); ink & solid-status lightness are
    calibrated inside the One Dark hue family to satisfy ui/SPEC.md §2.4 WCAG + APCA + CVD gates.
    Pure variable-only assignments; zero element selectors; zero user-owned a11y keys. */
 @layer tokens {
@@ -35,6 +36,8 @@
     --imp-chart-6: light-dark(oklch(0.598 0.148 294), oklch(0.821 0.087 276));
     --imp-chart-7: light-dark(oklch(0.330 0.082 144), oklch(0.914 0.156 145));
     --imp-chart-8: light-dark(oklch(0.440 0.008 265), oklch(0.955 0.019 267));
+    --imp-chart-div-neg: light-dark(oklch(0.465 0.138 258), oklch(0.748 0.120 245));
+    --imp-chart-div-pos: light-dark(oklch(0.505 0.118 52), oklch(0.758 0.100 62));
     --imp-font-sans: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --imp-font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     --imp-measure: 72ch;

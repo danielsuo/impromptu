@@ -163,6 +163,7 @@ function buildHtml(origin: string): string {
   <title>task-6342 feed reply &amp; thread CDP</title>
   <link rel="stylesheet" href="${uiBase}/theme.css">
   <link rel="stylesheet" href="${uiBase}/theme/themes/warm-paper.css">
+  <link rel="stylesheet" href="${uiBase}/theme/themes/terminal-one-dark.css">
   <link rel="stylesheet" href="${uiBase}/boot.css">
 ${compCss}
 ${wbCss}
@@ -180,11 +181,15 @@ ${swCss}
     import { createMemoryTransport } from '@imp/core/transports/memory.js';
     import { createWidgetRegistry } from '@imp/core/widgets.js';
     import { getResolvedTheme } from '@imp/theme';
-    import { mountWorkbench, createMemoryUrlDriver } from '@plugin/workbench/index.js';
+    import { mountWorkbench, createMemoryUrlDriver, createWorkbenchLocalStateStorage } from '@plugin/workbench/index.js';
     import * as swarm from '@plugin/swarm/index.js';
 
+    const qp = new URLSearchParams(location.search);
+    const usePersist = qp.get('persist') === '1';
+    const seedExtra = qp.get('extra') === '1';
     const transport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-6342' });
-    const memState = createState({ storeId: 'default', transport, storage: null, channelFactory: null, url: null });
+    const storage = usePersist ? createWorkbenchLocalStateStorage(window.localStorage) : null;
+    const memState = createState({ storeId: 'default', transport, storage, channelFactory: null, url: null });
     await memState.ready;
 
     const baseTs = Date.UTC(2026, 11, 20, 4, 30, 0);
@@ -223,6 +228,14 @@ ${swCss}
     addMsg('reply-1-of-compact', 'worker1', 'Ack on compact follow-up', 22 * 60_000 + 5_000, 'msg-compact-one');
     for (let i = 1; i <= 128; i++) {
       addMsg('reply-many-' + i, i % 2 === 0 ? 'worker1' : 'reviewer', 'Reply #' + i, 30 * 60_000 + i * 1_000, 'msg-many');
+    }
+    if (seedExtra) {
+      for (let i = 129; i <= 145; i++) {
+        addMsg('reply-many-' + i, i % 2 === 0 ? 'worker1' : 'reviewer', 'Unread follow-up #' + i + ' with enough context to verify scrolling.', 35 * 60_000 + i * 1_000, 'msg-many');
+      }
+      addMsg('reply-2-of-one', 'worker1', 'New reply on msg-one', 36 * 60_000, 'msg-one');
+      addMsg('reply-3-of-one', 'human:jdoe', 'Own reply on msg-one', 36 * 60_000 + 1_000, 'msg-one');
+      addMsg('reply-2-of-compact', 'reviewer', 'Unread reply on compact row', 36 * 60_000 + 2_000, 'msg-compact-one');
     }
 
     const pageAc = new AbortController();
@@ -1523,9 +1536,12 @@ describe(
       // 0 -> 1 via live store commit while .swarm-reply-action is focused.
       const toOne = await cdp!.eval<{
         hasReplies: string | null;
+        hasUnread: string | null;
         btnCount: number;
         barCount: number;
         barText: string;
+        countText: string;
+        unreadText: string;
         focusedOnBar: boolean;
         sameSibling: boolean;
       }>(`(async () => {
@@ -1545,18 +1561,24 @@ describe(
         const bar = art.querySelector('.swarm-reply-bar');
         return {
           hasReplies: art.getAttribute('data-has-replies'),
+          hasUnread: art.getAttribute('data-has-unread'),
           btnCount: art.querySelectorAll('.swarm-reply-action').length,
           barCount: art.querySelectorAll('.swarm-reply-bar').length,
           barText: bar?.textContent?.trim() ?? '',
+          countText: bar?.querySelector('.swarm-reply-count')?.textContent?.trim() ?? '',
+          unreadText: bar?.querySelector('.swarm-reply-unread')?.textContent?.trim() ?? '',
           focusedOnBar: document.activeElement === bar,
           sameSibling: document.querySelector('#pane-feed [data-message-id="msg-many"]') === window.__manyRef,
         };
       })()`);
       assert.deepEqual(toOne, {
         hasReplies: 'true',
+        hasUnread: 'true',
         btnCount: 0,
         barCount: 1,
-        barText: '1 reply',
+        barText: '1 reply 1 new',
+        countText: '1 reply',
+        unreadText: '1 new',
         focusedOnBar: true,
         sameSibling: true,
       });
@@ -1683,6 +1705,237 @@ describe(
         [],
         `page/console errors: ${JSON.stringify(errors)}`,
       );
+    });
+
+    it('distinguishes unread vs. total thread replies, clears on view/scroll-to-bottom, meets WCAG AA, and persists across reload (task-32)', async () => {
+      const waitMounted = async (): Promise<void> => {
+        const deadline = Date.now() + 15_000;
+        while (Date.now() < deadline) {
+          const ok = await cdp!
+            .eval<boolean>('Boolean(window.__t6342 && document.querySelector(\'[data-message-id="msg-many"] .swarm-reply-bar\'))')
+            .catch(() => false);
+          if (ok) return;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        assert.fail(`timed out waiting for mount; errors=${JSON.stringify(errors)}`);
+      };
+      const settle = async (): Promise<void> => {
+        await new Promise((r) => setTimeout(r, 40));
+        await waitFrames(cdp!, 5);
+      };
+
+      await setViewport(cdp!, 1440, 900, false);
+      await cdp!.eval('localStorage.clear()');
+      await cdp!.send('Page.navigate', {url: `${origin}/?persist=1`});
+      await waitMounted();
+      await settle();
+
+      // 1. First load seeds baseline without flooding historical threads as unread; capture DOM refs for preserveDom.
+      const initial = await cdp!.eval<{unreadBars: number; zeroBar: boolean; hasStored: boolean}>(`(() => {
+        window.__refs32 = {
+          oneArt: document.querySelector('#pane-feed [data-message-id="msg-one"]'),
+          oneBar: document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar'),
+          manyArt: document.querySelector('#pane-feed [data-message-id="msg-many"]'),
+          manyBar: document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar'),
+        };
+        return {
+          unreadBars: document.querySelectorAll('#pane-feed [data-has-unread]').length,
+          zeroBar: Boolean(document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-bar')),
+          hasStored: Boolean(localStorage.getItem('imp.wb.local.v1')),
+        };
+      })()`);
+      assert.deepEqual(initial, {unreadBars: 0, zeroBar: false, hasStored: true});
+
+      // 2. Live arrivals (15 on msg-many, 1 other + replay + 1 own on msg-one, 1 on compact row).
+      const afterLive = await cdp!.eval<{
+        one: {count: string; unread: string; aria: string; sameArt: boolean; sameBar: boolean};
+        many: {count: string; unread: string; sameArt: boolean; sameBar: boolean};
+        compact: {count: string; unread: string};
+      }>(`(async () => {
+        const { transport, pageAc } = window.__t6342;
+        const baseTs = Date.UTC(2026, 11, 20, 4, 30, 0);
+        const ops = [];
+        const push = (id, seq, author, text, ts, replyTo) => {
+          ops.push({ PutNode: { id, tags: ['message'], body: { author, text, seq, created_at: ts, reply_to: replyTo } } });
+          ops.push({ PutEdge: { src: id, kind: 'reply_to', dst: replyTo } });
+        };
+        for (let i = 129; i <= 143; i++) {
+          push('reply-many-' + i, 135 + (i - 128), i % 2 === 0 ? 'worker1' : 'reviewer', 'Unread follow-up #' + i + ' with enough context to verify scrolling.', baseTs + 35 * 60_000 + i * 1_000, 'msg-many');
+        }
+        push('reply-2-of-one', 153, 'worker1', 'New reply on msg-one', baseTs + 36 * 60_000, 'msg-one');
+        push('reply-3-of-one', 154, 'human:jdoe', 'Own reply on msg-one', baseTs + 36 * 60_000 + 1_000, 'msg-one');
+        push('reply-2-of-compact', 155, 'reviewer', 'Unread reply on compact row', baseTs + 36 * 60_000 + 2_000, 'msg-compact-one');
+        await transport.commit({ storeId: 'default', clientOpId: 't32-live-1', preconditions: [], ops }, pageAc.signal);
+        // Replay reply-2-of-one to ensure zero double-counting.
+        await transport.commit({ storeId: 'default', clientOpId: 't32-replay', preconditions: [], ops: [
+          { PutNode: { id: 'reply-2-of-one', tags: ['message'], body: { author: 'worker1', text: 'New reply on msg-one', seq: 153, created_at: baseTs + 36 * 60_000, reply_to: 'msg-one' } } },
+        ] }, pageAc.signal);
+        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const read = (id) => {
+          const art = document.querySelector('#pane-feed [data-message-id="' + id + '"]');
+          const bar = art.querySelector('.swarm-reply-bar');
+          return {
+            art, bar,
+            count: bar.querySelector('.swarm-reply-count')?.textContent ?? '',
+            unread: bar.querySelector('.swarm-reply-unread:not([hidden])')?.textContent ?? '',
+            aria: bar.getAttribute('aria-label') ?? '',
+          };
+        };
+        const o = read('msg-one'), m = read('msg-many'), c = read('msg-compact-one');
+        return {
+          one: { count: o.count, unread: o.unread, aria: o.aria, sameArt: o.art === window.__refs32.oneArt, sameBar: o.bar === window.__refs32.oneBar },
+          many: { count: m.count, unread: m.unread, sameArt: m.art === window.__refs32.manyArt, sameBar: m.bar === window.__refs32.manyBar },
+          compact: { count: c.count, unread: c.unread },
+        };
+      })()`);
+      assert.equal(afterLive.one.count, '3 replies');
+      assert.equal(afterLive.one.unread, '1 new');
+      assert.match(afterLive.one.aria, /^Open thread, 3 replies, 1 unread,/);
+      assert.equal(afterLive.one.sameArt && afterLive.one.sameBar, true, 'msg-one DOM preserved');
+      assert.equal(afterLive.many.count, '143 replies');
+      assert.equal(afterLive.many.unread, '15 new');
+      assert.equal(afterLive.many.sameArt && afterLive.many.sameBar, true, 'msg-many DOM preserved');
+      assert.deepEqual(afterLive.compact, {count: '2 replies', unread: '1 new'});
+
+      // 3. Open short thread msg-one -> immediately clears to calm `3 replies` while showing `New` divider for this visit.
+      await cdp!.eval(`document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-unread').click()`);
+      await settle();
+      const shortOpen = await cdp!.eval<{feedUnread: boolean; feedText: string; divider: boolean; hdrUnreadHidden: boolean}>(`(() => {
+        const bar = document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar');
+        return {
+          feedUnread: bar.hasAttribute('data-has-unread'),
+          feedText: bar.textContent.trim(),
+          divider: Boolean(document.querySelector('#pane-thread .imp-feed-unread')),
+          hdrUnreadHidden: Boolean(document.querySelector('#pane-thread .swarm-thread-unread')?.hidden),
+        };
+      })()`);
+      assert.deepEqual(shortOpen, {feedUnread: false, feedText: '3 replies', divider: true, hdrUnreadHidden: true});
+
+      // 4. Check WCAG AA contrast in light (warm-paper) & dark (terminal-one-dark) and inspect 1440x900 + 443x862 overflow.
+      const checkContrast = async (theme: string, scheme: string) => {
+        return cdp!.eval<{badge: number; unreadBar: number; readBar: number}>(`(() => {
+          document.documentElement.dataset.theme = ${JSON.stringify(theme)};
+          document.documentElement.dataset.scheme = ${JSON.stringify(scheme)};
+          const cv = document.createElement('canvas'); cv.width = cv.height = 1;
+          const ctx = cv.getContext('2d', { willReadFrequently: true });
+          const lum = (css) => {
+            ctx.clearRect(0, 0, 1, 1); ctx.fillStyle = css; ctx.fillRect(0, 0, 1, 1);
+            const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+            const f = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+            return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+          };
+          const cr = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
+          const uBar = document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar');
+          const badge = uBar.querySelector('.swarm-reply-unread');
+          const rBar = document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar');
+          const actBg = getComputedStyle(uBar.closest('.swarm-entry-actions')).backgroundColor;
+          return {
+            badge: cr(getComputedStyle(badge).color, getComputedStyle(badge).backgroundColor),
+            unreadBar: cr(getComputedStyle(uBar).color, actBg),
+            readBar: cr(getComputedStyle(rBar).color, actBg),
+          };
+        })()`);
+      };
+      for (const [th, sc] of [['warm-paper', 'light'], ['terminal-one-dark', 'dark']] as const) {
+        const c = await checkContrast(th, sc);
+        assert.ok(c.badge >= 4.5 && c.unreadBar >= 4.5 && c.readBar >= 4.5, `${th}/${sc} contrast below AA: ${JSON.stringify(c)}`);
+      }
+
+      // 5. Open long unread thread msg-many -> lands on first unread with `New` divider & keeps `15 new` until scrolled to bottom.
+      await cdp!.eval(`document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar').click()`);
+      await settle();
+      const checkOverflow = () => cdp!.eval<{doc: number; clipped: string[]}>(`(() => {
+        const clipped = [];
+        for (const bar of document.querySelectorAll('#pane-feed .swarm-reply-bar')) {
+          const art = bar.closest('article.swarm-entry');
+          if (!art || art.getBoundingClientRect().width === 0) continue;
+          const br = bar.getBoundingClientRect(), ar = art.getBoundingClientRect();
+          if (br.right > ar.right + 1 || bar.scrollWidth > bar.clientWidth + 1) clipped.push(art.dataset.messageId);
+        }
+        return { doc: document.documentElement.scrollWidth - document.documentElement.clientWidth, clipped };
+      })()`);
+      const longOpen = await cdp!.eval<{hdrCount: string; hdrUnread: string; feedUnread: string; afterKey: string | null; divider: boolean; pinned: boolean}>(`(() => {
+        const tf = document.querySelector('#pane-thread imp-feed');
+        return {
+          hdrCount: document.querySelector('#pane-thread .swarm-thread-count')?.textContent ?? '',
+          hdrUnread: document.querySelector('#pane-thread .swarm-thread-unread:not([hidden])')?.textContent ?? '',
+          feedUnread: document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-unread:not([hidden])')?.textContent ?? '',
+          afterKey: tf?.unreadAfterKey ?? null,
+          divider: Boolean(document.querySelector('#pane-thread .imp-feed-unread')),
+          pinned: Boolean(tf?.pinned?.peek()),
+        };
+      })()`);
+      assert.deepEqual(longOpen, {hdrCount: '143 replies', hdrUnread: '15 new', feedUnread: '15 new', afterKey: 'reply-many-128', divider: true, pinned: false});
+      assert.deepEqual(await checkOverflow(), {doc: 0, clipped: []});
+      await maybeShot(cdp!, 'unread-thread-1440x900');
+
+      // Mobile 443x862: inspect open unread thread & closed feed overflow/clipping.
+      await setViewport(cdp!, 443, 862, true);
+      await settle();
+      assert.equal((await checkOverflow()).doc, 0);
+      await maybeShot(cdp!, 'unread-thread-443x862');
+      await cdp!.eval(`window.__t6342.wb.dispatcher.dispatch('swarm.thread.close')`);
+      await settle();
+      assert.deepEqual(await checkOverflow(), {doc: 0, clipped: []});
+      await maybeShot(cdp!, 'unread-feed-443x862');
+
+      // Back to desktop: reopen msg-many, scroll to bottom -> clears; live reply while pinned stays 0; while scrolled up -> 1 new -> clears on bottom.
+      await setViewport(cdp!, 1440, 900, false);
+      await cdp!.eval(`document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar').click()`);
+      await settle();
+      const scrollFlow = await cdp!.eval<{
+        afterBottom: {hdrHidden: boolean; feedUnread: boolean};
+        whilePinned: {count: string; feedUnread: boolean};
+        whileScrolledUp: {hdrUnread: string; feedUnread: string};
+        afterRebottom: {hdrHidden: boolean; feedUnread: boolean};
+      }>(`(async () => {
+        const { transport, pageAc } = window.__t6342;
+        const baseTs = Date.UTC(2026, 11, 20, 4, 30, 0);
+        const wait = async () => { await new Promise((r) => setTimeout(r, 40)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); };
+        const tf = document.querySelector('#pane-thread imp-feed');
+        const sc = tf.scrollerElement;
+        const bar = () => document.querySelector('#pane-feed [data-message-id="msg-many"] .swarm-reply-bar');
+        const hdr = () => document.querySelector('#pane-thread .swarm-thread-unread');
+        for (let i = 0; i < 4; i++) { sc.scrollTop = sc.scrollHeight; sc.dispatchEvent(new Event('scroll')); await wait(); }
+        const afterBottom = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread') };
+
+        const addMany = (i, seq) => transport.commit({ storeId: 'default', clientOpId: 't32-m-' + i, preconditions: [], ops: [
+          { PutNode: { id: 'reply-many-' + i, tags: ['message'], body: { author: 'worker1', text: 'Unread follow-up #' + i + ' with enough context to verify scrolling.', seq, created_at: baseTs + 35 * 60_000 + i * 1_000, reply_to: 'msg-many' } } },
+          { PutEdge: { src: 'reply-many-' + i, kind: 'reply_to', dst: 'msg-many' } },
+        ] }, pageAc.signal);
+        await addMany(144, 151);
+        await wait();
+        const whilePinned = { count: bar().querySelector('.swarm-reply-count').textContent, feedUnread: bar().hasAttribute('data-has-unread') };
+
+        sc.scrollTop = 0; sc.dispatchEvent(new Event('scroll'));
+        await wait();
+        await addMany(145, 152);
+        await wait();
+        const whileScrolledUp = { hdrUnread: hdr().hidden ? '' : hdr().textContent, feedUnread: bar().querySelector('.swarm-reply-unread:not([hidden])')?.textContent ?? '' };
+
+        tf.jumpToLatest();
+        await wait();
+        const afterRebottom = { hdrHidden: hdr().hidden, feedUnread: bar().hasAttribute('data-has-unread') };
+        return { afterBottom, whilePinned, whileScrolledUp, afterRebottom };
+      })()`);
+      assert.deepEqual(scrollFlow, {
+        afterBottom: {hdrHidden: true, feedUnread: false},
+        whilePinned: {count: '144 replies', feedUnread: false},
+        whileScrolledUp: {hdrUnread: '1 new', feedUnread: '1 new'},
+        afterRebottom: {hdrHidden: true, feedUnread: false},
+      });
+
+      // 6. Full page reload persists read state for msg-one & msg-many while keeping msg-compact-one unread.
+      await cdp!.send('Page.navigate', {url: `${origin}/?persist=1&extra=1`});
+      await waitMounted();
+      await settle();
+      const reloaded = await cdp!.eval<{one: string; many: string; compact: string; widgetErrors: string[]}>(`(() => {
+        const u = (id) => document.querySelector('#pane-feed [data-message-id="' + id + '"] .swarm-reply-unread:not([hidden])')?.textContent ?? '';
+        return { one: u('msg-one'), many: u('msg-many'), compact: u('msg-compact-one'), widgetErrors: window.__t6342.widgetErrors };
+      })()`);
+      assert.deepEqual(reloaded, {one: '', many: '', compact: '1 new', widgetErrors: []});
+      assert.deepEqual(errors, [], `page/console errors: ${JSON.stringify(errors)}`);
     });
   },
 );

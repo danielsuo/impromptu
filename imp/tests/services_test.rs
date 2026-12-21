@@ -177,8 +177,6 @@ async fn agent_without_ui_backend_errors_cleanly_on_ui_command() {
 
 #[tokio::test]
 async fn agent_wiring_passes_imp_config_and_store_path_to_oop_plugins() {
-    use std::os::unix::fs::PermissionsExt;
-
     let _g = ENV_LOCK.lock().await;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -186,17 +184,14 @@ async fn agent_wiring_passes_imp_config_and_store_path_to_oop_plugins() {
     std::fs::create_dir_all(&pdir).unwrap();
     let seen = tmp.path().join("oop_env.txt");
     let seen_hello = tmp.path().join("oop_hello.json");
-    let script = pdir.join("probe.sh");
-    std::fs::write(
-        &script,
-        format!(
+    let script = agent_test_common::write_executable(
+        &pdir.join("probe.sh"),
+        &format!(
             "#!/usr/bin/env sh\nset -eu\nprintf 'IMP_CONFIG_PATH=%s\\nIMP_STORE_PATH=%s\\nIMP_TAPE_SESSION=%s\\n' \"${{IMP_CONFIG_PATH:-}}\" \"${{IMP_STORE_PATH:-}}\" \"${{IMP_TAPE_SESSION:-}}\" > \"{}\"\nwhile IFS= read -r line; do\n  case \"$line\" in\n    *'\"method\":\"plugin/hello\"'*) printf '%s\\n' \"$line\" > \"{}\" ; id=$(printf '%s' \"$line\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p') ; printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{{\"rpc_version\":1,\"name\":\"env_probe\"}}}}\\n' \"${{id:-1}}\" ;;\n    *'\"method\":\"plugin/shutdown\"'*) exit 0 ;;\n  esac\ndone\n",
             seen.display(),
             seen_hello.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     std::fs::write(
         pdir.join("plugin.toml"),
         format!(

@@ -666,6 +666,127 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     assert.equal(res['modDidSend'], true);
   });
 
+  it('Edge 2a (task-31): mobile/coarse-pointer bare Enter inserts newline + enterkeyhint="enter", preserves Send/Mod+Enter/IME/popup & dynamic flip', async () => {
+    const pressRealEnter = async (): Promise<void> => {
+      await cdp!.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+      await cdp!.send('Input.dispatchKeyEvent', { type: 'char', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' });
+      await cdp!.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 });
+    };
+    const setCoarse = async (coarse: boolean): Promise<void> => {
+      await cdp!.send('Emulation.setTouchEmulationEnabled', coarse ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+      await cdp!.send('Emulation.setEmulatedMedia', {
+        features: coarse
+          ? [{ name: 'pointer', value: 'coarse' }, { name: 'any-pointer', value: 'coarse' }, { name: 'hover', value: 'none' }]
+          : [{ name: 'pointer', value: 'fine' }, { name: 'any-pointer', value: 'fine' }, { name: 'hover', value: 'hover' }],
+      });
+    };
+    try {
+      await setCoarse(false);
+      await cdp!.eval(`(() => {
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        window.__mods.omnibox.clearOmniboxPersistence();
+        const om = document.createElement('imp-omnibox');
+        om.id = 't31-om';
+        om.providers = [{ id: 'm', triggers: ['@'], query: () => [{ id: 'mira', label: 'mira', insertText: '@mira' }] }];
+        const cp = document.createElement('imp-composer');
+        cp.id = 't31-cp';
+        cp.mentions = [{ id: 'mira', label: 'mira', trigger: '@' }];
+        window.__t31 = { om: [], cp: [] };
+        om.addEventListener('imp-action', (e) => { if (e.detail.id === 'submit') window.__t31.om.push(e.detail.value); });
+        cp.addEventListener('imp-action', (e) => { if (e.detail.id === 'submit') window.__t31.cp.push(e.detail.value); });
+        stage.append(om, cp);
+      })()`);
+      const desktopHints = await cdp!.eval<string[]>(`['t31-om', 't31-cp'].map((id) => document.getElementById(id).inputElement.getAttribute('enterkeyhint'))`);
+      assert.deepEqual(desktopHints, ['send', 'send']);
+
+      // Dynamic switch to coarse pointer flips enterkeyhint to "enter" without remounting.
+      await setCoarse(true);
+      const mobileHints = await cdp!.eval<{ coarse: boolean; hints: string[] }>(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        return {
+          coarse: matchMedia(window.__mods.omnibox.ENTER_NEWLINE_MEDIA).matches,
+          hints: ['t31-om', 't31-cp'].map((id) => document.getElementById(id).inputElement.getAttribute('enterkeyhint')),
+        };
+      })()`);
+      assert.equal(mobileHints.coarse, true, 'expected emulated coarse pointer to match ENTER_NEWLINE_MEDIA');
+      assert.deepEqual(mobileHints.hints, ['enter', 'enter']);
+
+      for (const [id, key, btnPart] of [['t31-om', 'om', 'send'], ['t31-cp', 'cp', 'submit']] as const) {
+        const h1 = await cdp!.eval<number>(`(() => {
+          const el = document.getElementById('${id}'), inp = el.inputElement;
+          inp.focus(); inp.value = 'line 1'; inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.setSelectionRange(6, 6);
+          return inp.getBoundingClientRect().height;
+        })()`);
+        await pressRealEnter();
+        await cdp!.send('Input.insertText', { text: 'line 2' });
+        const afterNl = await cdp!.eval<{ val: string; sent: number; h2: number; hint: string }>(`(() => {
+          const el = document.getElementById('${id}'), inp = el.inputElement;
+          return { val: el.value, sent: window.__t31.${key}.length, h2: inp.getBoundingClientRect().height, hint: inp.getAttribute('enterkeyhint') };
+        })()`);
+        assert.equal(afterNl.sent, 0, `${id}: mobile bare Enter must not submit`);
+        assert.equal(afterNl.val, 'line 1\nline 2', `${id}: mobile bare Enter must insert newline`);
+        assert.ok(afterNl.h2 > h1 || (id === 't31-cp' && afterNl.h2 >= h1), `${id}: input must grow on newline (${h1} -> ${afterNl.h2})`);
+        assert.equal(afterNl.hint, 'enter', `${id}: enterkeyhint stays enter`);
+
+        // IME composition (isComposing & keyCode 229) must never submit even with Ctrl/Cmd+Enter.
+        // Autocomplete popup Enter still selects @mira; Send button and Cmd/Ctrl+Enter submit & clear.
+        const flow = await cdp!.eval<Record<string, unknown>>(`(() => {
+          const el = document.getElementById('${id}'), inp = el.inputElement;
+          inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, isComposing: true, bubbles: true, cancelable: true }));
+          const k229 = new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true, cancelable: true });
+          Object.defineProperty(k229, 'keyCode', { value: 229 });
+          inp.dispatchEvent(k229);
+          const imeSent = window.__t31.${key}.length;
+
+          el.querySelector('[data-part="${btnPart}"]').click();
+          const afterBtn = { sent: [...window.__t31.${key}], val: el.value };
+
+          inp.focus(); inp.value = 'hi @mi'; inp.setSelectionRange(6, 6);
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          const popHint = inp.getAttribute('enterkeyhint');
+          inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+          const afterPick = { val: el.value, sent: window.__t31.${key}.length };
+
+          inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true }));
+          const afterCtrl = { sent: window.__t31.${key}.length, val: el.value };
+
+          inp.focus(); inp.value = 'via meta'; inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
+          const afterMeta = { sent: window.__t31.${key}.length, val: el.value };
+          return { imeSent, afterBtn, popHint, afterPick, afterCtrl, afterMeta };
+        })()`);
+        assert.equal(flow['imeSent'], 0, `${id}: IME must block submit`);
+        assert.deepEqual(flow['afterBtn'], { sent: ['line 1\nline 2'], val: '' }, `${id}: Send button must submit & clear`);
+        assert.notEqual(flow['popHint'], 'send', `${id}: popup enterkeyhint must not be send on mobile`);
+        assert.deepEqual(flow['afterPick'], { val: 'hi @mira ', sent: 1 }, `${id}: popup Enter must pick @mira`);
+        assert.deepEqual(flow['afterCtrl'], { sent: 2, val: '' }, `${id}: Ctrl+Enter must submit & clear`);
+        assert.deepEqual(flow['afterMeta'], { sent: 3, val: '' }, `${id}: Cmd+Enter must submit & clear`);
+      }
+
+      // Dynamic flip back to desktop fine pointer restores enterkeyhint="send" and bare Enter submit.
+      await setCoarse(false);
+      const back = await cdp!.eval<{ hints: string[]; sent: number[] }>(`(async () => {
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const hints = [];
+        for (const id of ['t31-om', 't31-cp']) {
+          const el = document.getElementById(id), inp = el.inputElement;
+          hints.push(inp.getAttribute('enterkeyhint'));
+          inp.focus(); inp.value = 'desktop'; inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        }
+        return { hints, sent: [window.__t31.om.length, window.__t31.cp.length] };
+      })()`);
+      assert.deepEqual(back.hints, ['send', 'send']);
+      assert.deepEqual(back.sent, [4, 4]);
+    } finally {
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false }).catch(() => {});
+      await cdp!.send('Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
+      await cdp!.eval(`document.getElementById('stage')?.replaceChildren(); delete window.__t31; window.__mods.omnibox.clearOmniboxPersistence();`).catch(() => {});
+    }
+  });
+
   it('Edge 2b: <imp-omnibox> placeholder fits unclipped across 320-1440px widths with all 4 sigils, and hides on first char / block markdown', async () => {
     const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
       const stage = document.getElementById('stage');

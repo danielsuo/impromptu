@@ -9,7 +9,7 @@ import { presence } from '../core/motion.js';
 import { attachPress } from '../core/press.js';
 import { effect, signal } from '../core/reactive.js';
 import { defineIcon } from './icon.js';
-import { emitImp, hidePopoverSafe, isImeComposing, loadTargetDraft, makeEl, makeIcon, matchTrigger, saveTargetDraft, scoreFuzzyQuery, setComboboxAria, showPopoverSafe, syncAutoGrow, syncTargetPill, upgradeProps, } from './omnibox.js';
+import { emitImp, hidePopoverSafe, isImeComposing, loadTargetDraft, makeEl, makeIcon, matchTrigger, prefersEnterNewline, resolveEnterKeyAction, resolveEnterKeyHint, saveTargetDraft, scoreFuzzyQuery, setComboboxAria, showPopoverSafe, syncAutoGrow, syncTargetPill, upgradeProps, watchEnterNewline, } from './omnibox.js';
 const DRAFTS_KEY = 'imp.composer.drafts.v2', DEFAULT_PLACEHOLDER = 'Write a reply…';
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024, MAX_HEIGHT_PX = 200;
 const TRIGGERS = new Set(['@', '/']);
@@ -246,6 +246,8 @@ export class ImpComposer extends HTMLElement {
         ta.addEventListener('compositionend', () => { this._composing = false; this._evalTrigger(); }, { signal: sig });
         ta.addEventListener('input', () => { this._dismissed = null; this._setValue(ta.value, true, true); }, { signal: sig });
         ta.addEventListener('keydown', (ev) => this._onKeyDown(ev), { signal: sig });
+        ta.addEventListener('focus', () => this._syncEnterHint(), { signal: sig });
+        watchEnterNewline(doc.defaultView, () => this._syncEnterHint(), sig);
         ta.addEventListener('paste', (ev) => { const fs = Array.from(ev.clipboardData?.files ?? []); if (fs.length) {
             ev.preventDefault();
             this.addFiles(fs);
@@ -290,6 +292,8 @@ export class ImpComposer extends HTMLElement {
             this.target = null;
         this._input?.focus({ preventScroll: true });
     }
+    _enterNewline() { return this.submitKey === 'mod-enter' || prefersEnterNewline(this.ownerDocument?.defaultView); }
+    _syncEnterHint() { this._input?.setAttribute('enterkeyhint', resolveEnterKeyHint({ enterNewline: this._enterNewline() })); }
     _syncInput() {
         const ta = this._input;
         if (!ta)
@@ -298,7 +302,7 @@ export class ImpComposer extends HTMLElement {
             ta.value = this._value;
         ta.placeholder = this.placeholder;
         ta.setAttribute('aria-label', this.getAttribute('aria-label') ?? this.placeholder);
-        ta.setAttribute('enterkeyhint', this.submitKey === 'mod-enter' ? 'enter' : 'send');
+        this._syncEnterHint();
         syncAutoGrow(ta, MAX_HEIGHT_PX);
     }
     _syncState() {
@@ -468,7 +472,7 @@ export class ImpComposer extends HTMLElement {
                 return;
             }
         }
-        if (ev.key === 'Enter' && (this.submitKey === 'mod-enter' ? mod && !ev.shiftKey && !ev.altKey : !ev.shiftKey && !mod && !ev.altKey)) {
+        if (resolveEnterKeyAction(ev, { enterNewline: this._enterNewline(), composing: this._composing }) === 'submit') {
             ev.preventDefault();
             this.submit();
         }

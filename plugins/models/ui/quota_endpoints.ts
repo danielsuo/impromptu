@@ -959,7 +959,9 @@ function renderEndpointRow(
   }
   if (m.isDefault) identTop.append(badge(doc, 'Default', 'accent'));
   if (m.isFallback) {
-    identTop.append(badge(doc, 'Fallback', 'neutral', {outline: true}));
+    const fbBadge = badge(doc, 'Fallback', 'neutral');
+    fbBadge.dataset['part'] = 'ep-badge-syntax';
+    identTop.append(fbBadge);
   }
   if (row.staleInConfig) {
     identTop.append(
@@ -969,12 +971,11 @@ function renderEndpointRow(
       }),
     );
   } else if (m.inConfig && !m.isDefault) {
-    identTop.append(
-      badge(doc, 'Config', 'neutral', {
-        outline: true,
-        title: 'Configured in allowed/routing models',
-      }),
-    );
+    const cfgBadge = badge(doc, 'Config', 'neutral', {
+      title: 'Configured in allowed/routing models',
+    });
+    cfgBadge.dataset['part'] = 'ep-badge-info';
+    identTop.append(cfgBadge);
   }
   ident.append(identTop);
 

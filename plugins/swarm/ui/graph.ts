@@ -6,6 +6,7 @@ import {
   type KnowledgeDoc,
   type KnowledgeFormat,
   type KnowledgeKind,
+  RAW_INTERNAL_ID_RE,
   extractAuxRefs,
   extractMentions,
   formatHumanPrincipal,
@@ -250,6 +251,8 @@ interface RawMsgDraft {
   tags: readonly string[];
   channel: string;
   replyTo: string | null;
+  threadRef: string;
+  parentRef: string;
   mentions: string[];
   about: string[];
   cites: string[];
@@ -433,6 +436,8 @@ export function projectStoreGraph(
     }
     for (const r of extractAuxRefs(rawBody)) addUniq(cites, r.id);
 
+    const parentRef = asStr(b['parent_id'] ?? b['parentId']).replace(/^node:/, '');
+    const threadRef = asStr(b['thread_id'] ?? b['threadId']).replace(/^node:/, '');
     const explicitReply = asStr(
       b['reply_to'] ?? b['replyTo'] ?? b['parent_id'] ?? b['parentId'] ?? b['thread_id'] ?? b['threadId'],
     ).replace(/^node:/, '');
@@ -476,6 +481,8 @@ export function projectStoreGraph(
       tags: mergedTags,
       channel: asStr(b['channel']),
       replyTo: explicitReply && explicitReply !== node.id ? explicitReply : null,
+      threadRef,
+      parentRef,
       mentions,
       about,
       cites,
@@ -511,6 +518,8 @@ export function projectStoreGraph(
       if (!rawBody.trim() && attachments.length === 0) continue;
       const norm = normalizePrincipal(asStr(pn.body['author']) || selfId, selfId);
       const createdAt = asNum(pn.body['created_at'] ?? pn.body['createdAt']) ?? entry.createdAt;
+      const parentRef = asStr(pn.body['parent_id'] ?? pn.body['parentId']).replace(/^node:/, '');
+      const threadRef = asStr(pn.body['thread_id'] ?? pn.body['threadId']).replace(/^node:/, '');
       const replyRef = asStr(pn.body['reply_to'] ?? pn.body['replyTo'] ?? pn.body['thread_id'] ?? pn.body['threadId']).replace(/^node:/, '');
       const isFailed = entry.status === 'failed' || entry.status === 'conflict';
       const mentions: string[] = [];
@@ -549,6 +558,8 @@ export function projectStoreGraph(
         tags: pendingTags,
         channel: asStr(pn.body['channel']),
         replyTo: replyRef && replyRef !== id ? replyRef : null,
+        threadRef,
+        parentRef,
         mentions,
         about,
         cites,
@@ -673,7 +684,16 @@ export function projectStoreGraph(
       replyTo: d.replyTo,
       rootId,
       mentions: d.mentions,
-      about: d.about,
+      about: d.about.length === 0
+        ? d.about
+        : d.about.filter((aid) => (
+            aid !== d.id
+            && aid !== d.replyTo
+            && aid !== rootId
+            && aid !== d.threadRef
+            && aid !== d.parentRef
+            && !drafts.has(aid)
+          )),
       cites: d.cites,
       attachments: d.attachments,
       replyCount,
@@ -749,6 +769,23 @@ export function projectStoreGraph(
   }
 
   return { messagesById, omniMessages, repliesByRoot, knowledgeById, agentActivityById, headSeq };
+}
+
+/** Returns `msg.about` refs eligible for trailing entity chips, hiding self, parent/thread, raw message/node IDs, and inline `about:` duplicates. */
+export function visibleAboutRefs(
+  msg: Pick<GraphMessage, 'id' | 'body' | 'replyTo' | 'rootId' | 'about'>,
+  knowledge?: ReadonlyMap<string, KnowledgeDoc>,
+): readonly string[] {
+  if (msg.about.length === 0) return [];
+  const out: string[] = [];
+  for (const raw of msg.about) {
+    const aid = raw.trim().replace(/^node:/i, '');
+    if (!aid || aid === msg.id || aid === msg.replyTo || aid === msg.rootId) continue;
+    if (RAW_INTERNAL_ID_RE.test(aid) && !knowledge?.has(aid)) continue;
+    if (msg.body.includes(`about:${aid}`) || out.includes(aid)) continue;
+    out.push(aid);
+  }
+  return out;
 }
 
 function messageMatchesToken(msg: GraphMessage, tok: string): boolean {

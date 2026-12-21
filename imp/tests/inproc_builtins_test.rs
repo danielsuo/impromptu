@@ -2,7 +2,7 @@
 //! hosting store-scoped `rbac`/`swarm`/`feedback` with zero plugin child processes, and
 //! external 3P OOP + explicit `cmd` override spawning over stdio JSON-RPC.
 
-use agent_test_common::find_runfile;
+use agent_test_common::{copy_executable, find_runfile, retry_etxtbsy, write_executable};
 use impromptu::{register_oss_builtins, OSS_BUILTIN_PLUGIN_NAMES};
 use impromptu_core::plugin::lookup_builtin_plugin;
 use impromptu_feedback::{promoted_task_id_for_feedback, FEEDBACK_NODE_KIND};
@@ -75,12 +75,7 @@ done
 "#,
         marker = marker.display()
     );
-    fs::write(path, body).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_executable(path, &body);
 }
 
 #[tokio::test] // allow_core_test
@@ -219,7 +214,7 @@ async fn imp_store_listen_hosts_rbac_swarm_and_feedback_in_process_with_zero_plu
 
     // Copy `imp` alone into an isolated directory so no standalone `impromptu-*` binaries exist.
     let imp_iso = iso_dir.join("imp");
-    fs::copy(find_runfile("imp"), &imp_iso).unwrap();
+    copy_executable(&find_runfile("imp"), &imp_iso);
 
     let cfg_path = tmp.path().join("live_like.toml");
     fs::write(
@@ -261,7 +256,9 @@ grant_manifest = true
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let daemon = KillOnDrop(cmd.spawn().expect("spawn isolated `imp store --listen`"));
+    let daemon = KillOnDrop(
+        retry_etxtbsy(|| cmd.spawn()).expect("spawn isolated `imp store --listen`"),
+    );
     let daemon_pid = daemon.0.id();
 
     let deadline = Instant::now() + Duration::from_secs(10);

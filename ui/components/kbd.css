@@ -22,11 +22,11 @@
       min-inline-size: 1.375rem;
       padding-block: var(--imp-space-0h);
       padding-inline: var(--imp-space-1);
-      border: var(--imp-border-width) solid var(--imp-border);
+      border: var(--imp-border-width) solid color-mix(in oklab, var(--imp-syntax) 26%, var(--imp-border));
       border-radius: var(--imp-radius-xs);
-      background-color: var(--imp-surface-3);
+      background-color: var(--imp-syntax-soft);
       box-shadow: var(--imp-shadow-1);
-      color: var(--imp-fg);
+      color: var(--imp-on-syntax-soft);
       font-family: var(--imp-font-mono);
       font-size: var(--imp-fs-2xs);
       font-weight: var(--imp-fw-medium);

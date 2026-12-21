@@ -1904,16 +1904,67 @@ describe('@imp/theme — (e) ThemeManifest strict validator, runtime API & zero-
     assert.equal(manifest.background_color, expectedPairs['terminal-one-dark']![1]);
     assert.equal(manifest.theme_color, expectedPairs['terminal-one-dark']![1]);
 
-    // Verify terminal-one-dark code-block syntax roles (purple kw mix & amber div-pos) clear WCAG AA on surface-2.
+    // Verify terminal-one-dark full 6-hue Atom One Dark semantic layer (blue accent, cyan info, green ok,
+    // yellow warn, orange literal/div-pos, purple syntax, red danger) + derived soft/on-soft tokens clear
+    // WCAG AA (>= 4.5:1 text/badge, >= 3:1 UI indicator/focus) across both schemes and all built-in themes.
     for (const scheme of ['light', 'dark'] as const) {
       const tod = setTheme({theme: 'terminal-one-dark', scheme, contrast: 'normal'});
       const lab = (k: ThemeColorToken): V3 =>
         lchToLab(tod.oklch[k].l, tod.oklch[k].c, tod.oklch[k].h);
+      const s1 = labToLin(lab('--imp-surface-1'));
       const s2 = labToLin(lab('--imp-surface-2'));
-      const kw = labToLin(mixLab(lab('--imp-chart-4'), 0.65, lab('--imp-chart-6')));
-      assert.ok(wcag(kw, s2) >= 4.5, `terminal-one-dark/${scheme} kw/surface-2 WCAG >= 4.5`);
-      for (const tok of ['--imp-ok', '--imp-warn', '--imp-danger', '--imp-info', '--imp-accent-text', '--imp-chart-div-pos'] as const) {
-        assert.ok(wcag(labToLin(lab(tok)), s2) >= 4.5, `terminal-one-dark/${scheme} ${tok}/surface-2 WCAG >= 4.5`);
+      const s3 = labToLin(lab('--imp-surface-3'));
+      const syntaxLab = mixLab(lab('--imp-chart-4'), 0.58, lab('--imp-chart-6'));
+      const literalLab = lab('--imp-chart-div-pos');
+      for (const [name, roleLab] of [
+        ['syntax(purple)', syntaxLab],
+        ['literal(orange)', literalLab],
+        ['accent-text(blue)', lab('--imp-accent-text')],
+        ['info(cyan)', lab('--imp-info')],
+        ['ok(green)', lab('--imp-ok')],
+        ['warn(yellow)', lab('--imp-warn')],
+        ['danger(red)', lab('--imp-danger')],
+      ] as const) {
+        const lin = labToLin(roleLab);
+        assert.ok(wcag(lin, s1) >= 4.5, `terminal-one-dark/${scheme} ${name}/surface-1 WCAG >= 4.5`);
+        assert.ok(wcag(lin, s2) >= 4.5, `terminal-one-dark/${scheme} ${name}/surface-2 WCAG >= 4.5`);
+        assert.ok(wcag(lin, s3) >= 4.5, `terminal-one-dark/${scheme} ${name}/surface-3 WCAG >= 4.5`);
+      }
+      // Also verify non-text UI indicator contrast (>= 3:1) for --imp-accent across surface-1..3.
+      const accentLin = labToLin(lab('--imp-accent'));
+      assert.ok(wcag(accentLin, s1) >= 3 && wcag(accentLin, s3) >= 3, `terminal-one-dark/${scheme} accent >= 3:1`);
+    }
+    // Verify derived --imp-syntax-soft/--imp-on-syntax-soft and --imp-literal-soft/--imp-on-literal-soft
+    // meet AA (>= 4.5:1) in normal and AAA (>= 7:1) in high-contrast across all 4 built-in themes.
+    for (const id of BUILTIN_THEME_IDS) {
+      for (const scheme of ['light', 'dark'] as const) {
+        for (const contrast of ['normal', 'more'] as const) {
+          const res = setTheme({theme: id, scheme, contrast});
+          const lab = (k: ThemeColorToken): V3 =>
+            lchToLab(res.oklch[k].l, res.oklch[k].c, res.oklch[k].h);
+          const fgLab = lab('--imp-fg');
+          const s2Lab = lab('--imp-surface-2');
+          const softW = scheme === 'light' ? 0.09 : 0.15;
+          const onW = contrast === 'more' ? (scheme === 'light' ? 0.72 : 0.7) : (scheme === 'light' ? 0.62 : 0.6);
+          const minRatio = contrast === 'more' ? 7 : 4.5;
+          for (const [role, rLab] of [
+            ['syntax', mixLab(lab('--imp-chart-4'), 0.58, lab('--imp-chart-6'))],
+            ['literal', lab('--imp-chart-div-pos')],
+          ] as const) {
+            const softLin = labToLin(mixLab(rLab, softW, s2Lab));
+            const onLin = labToLin(mixLab(fgLab, onW, rLab));
+            assert.ok(
+              wcag(onLin, softLin) >= minRatio,
+              `${id}/${scheme}/${contrast} on-${role}-soft/${role}-soft WCAG >= ${minRatio}`,
+            );
+            for (const surf of ['--imp-bg', '--imp-surface-1', '--imp-surface-2', '--imp-surface-3'] as const) {
+              assert.ok(
+                wcag(onLin, labToLin(lab(surf))) >= minRatio,
+                `${id}/${scheme}/${contrast} on-${role}-soft/${surf} WCAG >= ${minRatio}`,
+              );
+            }
+          }
+        }
       }
     }
 

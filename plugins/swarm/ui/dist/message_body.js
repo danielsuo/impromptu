@@ -2,6 +2,7 @@
 // @generated
 // Editorial message renderer, nonced <imp-frame> sandbox host & aux:// reader dialog (WORKBENCH.md §§5.1-5.4).
 import { formatDate, formatRelativeTime } from '@imp/core/format.js';
+import { effect } from '@imp/core/reactive.js';
 import { defineAvatar } from '@imp/components/avatar.js';
 import { defineBadge } from '@imp/components/badge.js';
 import { defineButton } from '@imp/components/button.js';
@@ -9,7 +10,9 @@ import { DEFAULT_FRAME_CAPABILITIES } from '@imp/components/frame.js';
 import { defineIcon } from '@imp/components/icon.js';
 import { defineMarkdown } from '@imp/components/markdown.js';
 import { defineMessage } from '@imp/components/message.js';
-import { MAX_INLINE_FRAME_PX, buildSandboxFramePayload, extractAuxRefs, maskCodeSpans, parseRichMessageBody, resolveAuxRef, tokenizeSwarmInline, } from './graph.js';
+import { MAX_INLINE_FRAME_PX, buildSandboxFramePayload, extractAuxRefs, maskCodeSpans, parseRichMessageBody, resolveAuxRef, tokenizeSwarmInline, visibleAboutRefs, } from './graph.js';
+import { CHAT_MARK_READ_EVENT, filterRepliesForRoot, formatUnreadCount } from './channels.js';
+import { THREAD_READ_STORAGE_KEY, acquireThreadReadStore, countUnreadThreadReplies, } from './message_status.js';
 export * from './bus.js';
 const KIND_ICON = {
     doc: 'file', report: 'file', plot: 'gauge', dataset: 'folder', snapshot: 'eye',
@@ -279,19 +282,18 @@ export function renderRichBody(doc, msg, hooks) {
             wrap.appendChild(createSandboxedEmbedFrame(doc, seg.kind, seg.html, seg.title, hooks));
         }
     }
-    // Render cited `aux://` docs linked via Store `cites`/`produces` edges even when not repeated verbatim in prose.
+    // Render cited `aux://` docs and non-message entity `about` refs when not repeated verbatim in prose.
     const kn = hooks.getKnowledge();
     const extraCites = msg.cites.filter((cid) => !msg.body.includes(`aux://${cid}`) && !msg.body.includes(`artifact://${cid}`));
-    if (extraCites.length > 0 || msg.about.length > 0) {
+    const aboutRefs = visibleAboutRefs(msg, kn);
+    if (extraCites.length > 0 || aboutRefs.length > 0) {
         const refs = doc.createElement('div');
         refs.className = 'swarm-msg-refs';
         for (const cid of extraCites) {
             const scheme = /^[0-9a-f]{64}$/i.test(cid) ? 'artifact' : 'aux';
             refs.appendChild(makeAuxChip(doc, resolveAuxRef(scheme, cid, kn), undefined, hooks));
         }
-        for (const aid of msg.about) {
-            if (msg.body.includes(`about:${aid}`))
-                continue;
+        for (const aid of aboutRefs) {
             const chip = doc.createElement('button');
             chip.type = 'button';
             chip.className = 'swarm-link-chip';
@@ -361,7 +363,291 @@ function queueEnhance(md, src, hooks, _seen) {
         }
     });
 }
+const EMPTY_ABOUT = Object.freeze([]);
 const mountedMessageMeta = new WeakMap();
+/** Formats total vs. unread reply counts for `.swarm-reply-bar` (clamping `unread` to `[0, replyCount]`). */
+export function formatReplyBarMeta(msg, unreadCount, nowMs) {
+    const count = Number.isFinite(msg.replyCount) && msg.replyCount > 0 ? Math.floor(msg.replyCount) : 0;
+    const unread = count > 0 && Number.isFinite(unreadCount) && unreadCount > 0
+        ? Math.min(count, Math.floor(unreadCount))
+        : 0;
+    const countLabel = count === 1 ? '1 reply' : `${count} replies`;
+    const badgeText = unread > 0 ? `${formatUnreadCount(unread)} new` : '';
+    const lastRel = msg.lastReplyAt !== null
+        ? formatRelativeTime(msg.lastReplyAt, { now: nowMs, style: 'short' })
+        : '';
+    const metaParts = [
+        ...(unread > 0 ? [`${unread} unread`] : []),
+        ...(msg.replyAuthors.length > 0 ? [`from ${msg.replyAuthors.slice(0, 3).join(', ')}`] : []),
+        ...(lastRel ? [`last reply ${lastRel}`] : []),
+    ];
+    return {
+        count,
+        unread,
+        countLabel,
+        badgeText,
+        ariaLabel: metaParts.length > 0 ? `Open thread, ${countLabel}, ${metaParts.join(', ')}` : `Open thread, ${countLabel}`,
+        title: metaParts.length > 0 ? `${countLabel} · ${metaParts.join(' · ')}` : '',
+    };
+}
+function bindReplyTrigger(btn, article, messageId, hooks) {
+    // Guard on `hooks.signal.aborted` instead of binding `{ signal }` so 50k virtual-scroll
+    // row recycling does not retain abort listeners on the long-lived widget signal.
+    const openThread = hooks.onOpenThread;
+    if (!openThread)
+        return;
+    btn.addEventListener('imp-action', (ev) => {
+        ev.stopPropagation();
+        if (!hooks.signal.aborted)
+            openThread(messageId, 'reply', article);
+    });
+    btn.addEventListener('click', (ev) => { ev.stopPropagation(); });
+}
+function createReplyBarEl(doc, article, messageId, hooks) {
+    const bar = doc.createElement('imp-button');
+    bar.className = 'swarm-reply-bar';
+    bar.variant = 'ghost';
+    bar.size = 'sm';
+    bar.dataset['action'] = 'open-replies';
+    bar.appendChild(Object.assign(doc.createElement('span'), { className: 'swarm-reply-count' }));
+    bindReplyTrigger(bar, article, messageId, hooks);
+    return bar;
+}
+function createReplyActionEl(doc, article, messageId, hooks) {
+    const replyIcon = doc.createElement('imp-button');
+    replyIcon.className = 'swarm-reply-action';
+    replyIcon.variant = 'ghost';
+    replyIcon.size = 'sm';
+    replyIcon.iconOnly = true;
+    replyIcon.dataset['action'] = 'reply';
+    replyIcon.setAttribute('aria-label', 'Reply in thread');
+    replyIcon.appendChild(makeIconEl(doc, 'message-circle'));
+    bindReplyTrigger(replyIcon, article, messageId, hooks);
+    return replyIcon;
+}
+function updateReplyBarEl(article, bar, msg, unreadCount, nowMs) {
+    const fmt = formatReplyBarMeta(msg, unreadCount, nowMs);
+    let changed = false;
+    const countStr = String(fmt.count);
+    const unreadStr = String(fmt.unread);
+    if (bar.dataset['replyCount'] !== countStr) {
+        bar.dataset['replyCount'] = countStr;
+        changed = true;
+    }
+    if (bar.dataset['unreadCount'] !== unreadStr) {
+        bar.dataset['unreadCount'] = unreadStr;
+        changed = true;
+    }
+    if (fmt.unread > 0) {
+        if (article.dataset['hasUnread'] !== 'true') {
+            article.dataset['hasUnread'] = 'true';
+            changed = true;
+        }
+        if (bar.dataset['hasUnread'] !== 'true') {
+            bar.dataset['hasUnread'] = 'true';
+            changed = true;
+        }
+    }
+    else {
+        if ('hasUnread' in article.dataset) {
+            delete article.dataset['hasUnread'];
+            changed = true;
+        }
+        if ('hasUnread' in bar.dataset) {
+            delete bar.dataset['hasUnread'];
+            changed = true;
+        }
+    }
+    const countSpan = bar.querySelector(':scope > .swarm-reply-count');
+    if (countSpan && countSpan.textContent !== fmt.countLabel) {
+        countSpan.textContent = fmt.countLabel;
+        changed = true;
+    }
+    let badge = bar.querySelector(':scope > .swarm-reply-unread');
+    if (fmt.unread > 0) {
+        if (!badge) {
+            defineBadge();
+            badge = bar.ownerDocument.createElement('imp-badge');
+            badge.className = 'swarm-reply-unread';
+            badge.tone = 'accent';
+            badge.variant = 'solid';
+            badge.size = 'sm';
+            badge.dataset['part'] = 'reply-unread';
+            badge.setAttribute('aria-hidden', 'true');
+            bar.append(bar.ownerDocument.createTextNode(' '), badge);
+            changed = true;
+        }
+        if (badge.textContent !== fmt.badgeText) {
+            badge.textContent = fmt.badgeText;
+            changed = true;
+        }
+        if (badge.hidden) {
+            badge.hidden = false;
+            changed = true;
+        }
+    }
+    else if (badge) {
+        if (!badge.hidden) {
+            badge.hidden = true;
+            changed = true;
+        }
+        if (badge.textContent !== '') {
+            badge.textContent = '';
+            changed = true;
+        }
+    }
+    if (bar.getAttribute('aria-label') !== fmt.ariaLabel) {
+        bar.setAttribute('aria-label', fmt.ariaLabel);
+        changed = true;
+    }
+    if (fmt.title) {
+        if (bar.title !== fmt.title) {
+            bar.title = fmt.title;
+            changed = true;
+        }
+    }
+    else if (bar.title || bar.hasAttribute('title')) {
+        bar.title = '';
+        bar.removeAttribute('title');
+        changed = true;
+    }
+    return changed;
+}
+function syncEntryReplyControl(article, msg, unreadCount, nowMs, hooks) {
+    if (!hooks.onOpenThread || msg.pending || msg.status === 'failed')
+        return true;
+    const actions = article.querySelector('.swarm-entry-actions');
+    if (!actions)
+        return false;
+    const doc = article.ownerDocument;
+    if (msg.replyCount > 0) {
+        article.dataset['hasReplies'] = 'true';
+        let bar = actions.querySelector(':scope > .swarm-reply-bar');
+        if (!bar) {
+            actions.querySelector(':scope > .swarm-reply-action')?.remove();
+            bar = createReplyBarEl(doc, article, msg.id, hooks);
+            actions.appendChild(bar);
+        }
+        updateReplyBarEl(article, bar, msg, unreadCount, nowMs);
+        return true;
+    }
+    delete article.dataset['hasReplies'];
+    delete article.dataset['hasUnread'];
+    actions.querySelector(':scope > .swarm-reply-bar')?.remove();
+    if (!actions.querySelector(':scope > .swarm-reply-action')) {
+        actions.appendChild(createReplyActionEl(doc, article, msg.id, hooks));
+    }
+    return true;
+}
+/** Patches a mounted feed `.swarm-entry` row's unread reply badge/labels in place (zero row remount). */
+export function applyEntryReplyUnread(article, unreadCount, nowMs = Date.now()) {
+    const meta = mountedMessageMeta.get(article);
+    if (!meta || meta.inThread)
+        return false;
+    const clamped = meta.msg.replyCount > 0 && Number.isFinite(unreadCount) && unreadCount > 0
+        ? Math.min(meta.msg.replyCount, Math.floor(unreadCount))
+        : 0;
+    if (meta.unreadCount === clamped)
+        return false;
+    const bar = article.querySelector('.swarm-reply-bar');
+    if (!bar) {
+        meta.unreadCount = 0;
+        if ('hasUnread' in article.dataset) {
+            delete article.dataset['hasUnread'];
+            return true;
+        }
+        return false;
+    }
+    meta.unreadCount = clamped;
+    return updateReplyBarEl(article, bar, meta.msg, clamped, nowMs);
+}
+function escapeMsgAttr(raw) {
+    return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(raw)
+        : raw.replace(/["\\]/g, '\\$&');
+}
+/** Updates only mounted `.swarm-entry` rows referenced by `prev` or `next` unread reply maps. */
+export function syncMountedFeedUnread(container, prev, next, nowMs = Date.now()) {
+    if (prev.size === 0 && next.size === 0)
+        return false;
+    let changed = false;
+    const syncId = (id, count) => {
+        const article = container.querySelector(`article.swarm-entry[data-message-id="${escapeMsgAttr(id)}"]`);
+        if (article && applyEntryReplyUnread(article, count, nowMs))
+            changed = true;
+    };
+    for (const [id, count] of next)
+        syncId(id, count);
+    for (const id of prev.keys())
+        if (!next.has(id))
+            syncId(id, 0);
+    return changed;
+}
+const EMPTY_THREAD_UNREAD = new Map();
+/** Binds persisted per-thread read watermarks to `swarm.feed` and syncs mounted reply pills in place. */
+export function attachFeedThreadUnread(opts) {
+    const { ctx, feed, projection, activeChannel, registered, getSeedWatermark, now, onChange } = opts;
+    const store = acquireThreadReadStore(opts.bus);
+    const persisted = ctx.state.local('persisted', THREAD_READ_STORAGE_KEY, null);
+    store.bind(persisted, ctx.signal);
+    let latest = EMPTY_THREAD_UNREAD;
+    effect(() => {
+        const { graph, completeness, selfId } = projection.value;
+        const ch = activeChannel.value;
+        const reg = registered.value;
+        const storeId = ctx.state.sync?.peek().storeId ?? 'default';
+        const seedWm = getSeedWatermark();
+        store.seed({
+            storeId,
+            messagesById: graph.messagesById,
+            headSeq: graph.headSeq,
+            complete: completeness === 'complete',
+            watermark: seedWm,
+        });
+        const st = store.state.value;
+        const pinned = store.pinnedThread.value;
+        let next = null;
+        if ((st !== null || seedWm !== null) && graph.repliesByRoot.size > 0) {
+            for (const [rootId, rawReplies] of graph.repliesByRoot) {
+                if (rootId === pinned || rawReplies.length === 0)
+                    continue;
+                const replies = filterRepliesForRoot(ch, rawReplies, reg);
+                const n = countUnreadThreadReplies(replies, store.cursorFor(rootId, seedWm), selfId);
+                if (n > 0) {
+                    if (!next)
+                        next = new Map();
+                    next.set(rootId, n);
+                }
+            }
+        }
+        const prev = latest;
+        latest = next ?? EMPTY_THREAD_UNREAD;
+        if (syncMountedFeedUnread(feed, prev, latest, now()))
+            onChange();
+    }, { signal: ctx.signal, owner: ctx.owner });
+    const markAll = () => {
+        const { graph } = projection.peek();
+        const storeId = ctx.state.sync?.peek().storeId ?? 'default';
+        const prev = store.markAllRead(graph.messagesById, graph.headSeq, storeId);
+        const after = store.state.peek();
+        return {
+            undo: () => store.restore(prev),
+            redo: () => store.restore(after),
+        };
+    };
+    const doc = feed.ownerDocument;
+    doc?.addEventListener?.(CHAT_MARK_READ_EVENT, (ev) => {
+        const d = ev.detail;
+        if (ctx.signal.aborted || (d?.view && d.view !== 'chat'))
+            return;
+        if (store.state.peek() !== null || projection.peek().completeness === 'complete')
+            markAll();
+    }, { signal: ctx.signal });
+    return {
+        get: (rootId) => latest.get(rootId) ?? 0,
+        markAll,
+    };
+}
 function sameList(a, b) {
     if (a.length !== b.length)
         return false;
@@ -394,12 +680,15 @@ function computeAuxSig(msg, kn) {
         push(ref.scheme, ref.id);
     return parts.join('\x1f');
 }
-/** Patches an existing message row in place when only `body`/`status` changed (preserving selection & `<imp-markdown>` blocks). */
-function tryPatchMessageRow(prev, nextMeta, hooks) {
+/** Patches an existing message row in place when only `body`/`status`/reply summary changed (preserving DOM & selection). */
+function tryPatchMessageRow(prev, nextMeta, hooks, nowMs) {
     const pm = mountedMessageMeta.get(prev);
-    if (!pm || pm.hasEmbed || nextMeta.hasEmbed)
+    if (!pm)
         return false;
     const a = pm.msg, b = nextMeta.msg;
+    const bodySame = a.body === b.body && a.status === b.status;
+    if ((pm.hasEmbed || nextMeta.hasEmbed) && !bodySame)
+        return false;
     if (a.id !== b.id
         || pm.compact !== nextMeta.compact
         || pm.isRoot !== nextMeta.isRoot
@@ -414,13 +703,20 @@ function tryPatchMessageRow(prev, nextMeta, hooks) {
         || a.tainted !== b.tainted
         || a.status === 'failed'
         || b.status === 'failed'
-        || a.replyCount !== b.replyCount
-        || a.lastReplyAt !== b.lastReplyAt
-        || !sameList(a.replyAuthors, b.replyAuthors)
         || !sameList(a.cites, b.cites)
-        || !sameList(a.about, b.about)
+        || !sameList(pm.visibleAbout, nextMeta.visibleAbout)
         || !sameAtts(a.attachments, b.attachments))
         return false;
+    const replyChanged = !nextMeta.inThread && (a.replyCount !== b.replyCount
+        || a.lastReplyAt !== b.lastReplyAt
+        || pm.unreadCount !== nextMeta.unreadCount
+        || !sameList(a.replyAuthors, b.replyAuthors));
+    if (replyChanged && !syncEntryReplyControl(prev, b, nextMeta.unreadCount, nowMs, hooks))
+        return false;
+    if (bodySame) {
+        mountedMessageMeta.set(prev, nextMeta);
+        return true;
+    }
     if (!nextMeta.compact && !nextMeta.hasSpecial) {
         const im = prev.querySelector(':scope > imp-message');
         if (!im)
@@ -459,11 +755,19 @@ export function renderStreamRow(doc, row, hooks, opts = {}) {
     ensureMessageComponents();
     const nowMs = opts.nowMs ?? Date.now();
     if (row.kind === 'replies-divider') {
+        const lbl = row.count === 0 ? 'No replies yet' : row.count === 1 ? '1 reply' : `${row.count} replies`;
+        const prevSpan = opts.prev?.className === 'swarm-replies-divider'
+            ? opts.prev.querySelector(':scope > .swarm-replies-count')
+            : null;
+        if (opts.prev && prevSpan) {
+            if (prevSpan.textContent !== lbl)
+                prevSpan.textContent = lbl;
+            return opts.prev;
+        }
         const div = doc.createElement('div');
         div.className = 'swarm-replies-divider';
         div.dataset['part'] = 'replies-divider';
         div.setAttribute('role', 'separator');
-        const lbl = row.count === 0 ? 'No replies yet' : row.count === 1 ? '1 reply' : `${row.count} replies`;
         div.appendChild(Object.assign(doc.createElement('span'), { className: 'swarm-replies-count', textContent: lbl }));
         return div;
     }
@@ -502,14 +806,18 @@ export function renderStreamRow(doc, row, hooks, opts = {}) {
     const msg = row.message;
     const bodyLower = msg.body.toLowerCase();
     const hasEmbed = bodyLower.includes('<html-inline') || bodyLower.includes('<html-widget');
+    const hasAuxText = bodyLower.includes('aux://') || bodyLower.includes('artifact://');
+    const kn = msg.about.length > 0 || msg.cites.length > 0 || hasAuxText ? hooks.getKnowledge() : undefined;
+    const visibleAbout = msg.about.length > 0 ? visibleAboutRefs(msg, kn) : EMPTY_ABOUT;
     const hasSpecialBody = hasEmbed
-        || bodyLower.includes('aux://')
-        || bodyLower.includes('artifact://')
+        || hasAuxText
         || msg.body.includes('@')
         || msg.body.includes('about:')
         || msg.cites.length > 0
-        || msg.about.length > 0
+        || visibleAbout.length > 0
         || msg.attachments.length > 0;
+    const rawUnread = !opts.inThread && msg.replyCount > 0 ? (hooks.getUnreadReplies?.(msg.id) ?? 0) : 0;
+    const unreadCount = Number.isFinite(rawUnread) && rawUnread > 0 ? Math.min(msg.replyCount, Math.floor(rawUnread)) : 0;
     const meta = {
         msg,
         compact: Boolean(row.compact),
@@ -517,9 +825,11 @@ export function renderStreamRow(doc, row, hooks, opts = {}) {
         inThread: Boolean(opts.inThread),
         hasSpecial: hasSpecialBody,
         hasEmbed,
-        auxSig: hasSpecialBody ? computeAuxSig(msg, hooks.getKnowledge()) : '',
+        auxSig: hasSpecialBody && kn ? computeAuxSig(msg, kn) : '',
+        visibleAbout,
+        unreadCount,
     };
-    if (opts.prev && tryPatchMessageRow(opts.prev, meta, hooks)) {
+    if (opts.prev && tryPatchMessageRow(opts.prev, meta, hooks, nowMs)) {
         return opts.prev;
     }
     const article = doc.createElement('article');
@@ -622,54 +932,17 @@ export function renderStreamRow(doc, row, hooks, opts = {}) {
     // Optional reply thread affordance (top-level Omni-Chat messages only):
     // single inline pill showing `N replies` when replied, or the chat-bubble starter at 0 replies.
     if (!opts.inThread && hooks.onOpenThread && !msg.pending && msg.status !== 'failed') {
-        const openThread = hooks.onOpenThread;
         article.dataset['hasActions'] = 'true';
         const actions = doc.createElement('div');
         actions.className = 'swarm-entry-actions';
-        // Guard on `hooks.signal.aborted` instead of binding `{ signal }` so 50k virtual-scroll
-        // row recycling does not retain abort listeners on the long-lived widget signal.
-        const bindReply = (btn) => {
-            btn.addEventListener('imp-action', (ev) => {
-                ev.stopPropagation();
-                if (!hooks.signal.aborted)
-                    openThread(msg.id, 'reply', article);
-            });
-            btn.addEventListener('click', (ev) => { ev.stopPropagation(); });
-        };
         if (msg.replyCount > 0) {
             article.dataset['hasReplies'] = 'true';
-            const bar = doc.createElement('imp-button');
-            bar.className = 'swarm-reply-bar';
-            bar.variant = 'ghost';
-            bar.size = 'sm';
-            bar.dataset['action'] = 'open-replies';
-            bar.dataset['replyCount'] = String(msg.replyCount);
-            const countLbl = msg.replyCount === 1 ? '1 reply' : `${msg.replyCount} replies`;
-            const lastRel = msg.lastReplyAt !== null
-                ? formatRelativeTime(msg.lastReplyAt, { now: nowMs, style: 'short' })
-                : '';
-            const metaParts = [
-                ...(msg.replyAuthors.length > 0 ? [`from ${msg.replyAuthors.slice(0, 3).join(', ')}`] : []),
-                ...(lastRel ? [`last reply ${lastRel}`] : []),
-            ];
-            bar.setAttribute('aria-label', metaParts.length > 0 ? `Open thread, ${countLbl}, ${metaParts.join(', ')}` : `Open thread, ${countLbl}`);
-            if (metaParts.length > 0)
-                bar.title = `${countLbl} · ${metaParts.join(' · ')}`;
-            bar.appendChild(Object.assign(doc.createElement('span'), { className: 'swarm-reply-count', textContent: countLbl }));
-            bindReply(bar);
+            const bar = createReplyBarEl(doc, article, msg.id, hooks);
+            updateReplyBarEl(article, bar, msg, unreadCount, nowMs);
             actions.appendChild(bar);
         }
         else {
-            const replyIcon = doc.createElement('imp-button');
-            replyIcon.className = 'swarm-reply-action';
-            replyIcon.variant = 'ghost';
-            replyIcon.size = 'sm';
-            replyIcon.iconOnly = true;
-            replyIcon.dataset['action'] = 'reply';
-            replyIcon.setAttribute('aria-label', 'Reply in thread');
-            replyIcon.appendChild(makeIconEl(doc, 'message-circle'));
-            bindReply(replyIcon);
-            actions.appendChild(replyIcon);
+            actions.appendChild(createReplyActionEl(doc, article, msg.id, hooks));
         }
         if (impMsg) {
             actions.dataset['slot'] = 'actions';

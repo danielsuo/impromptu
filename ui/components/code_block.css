@@ -30,7 +30,7 @@
     }
 
     .imp-cb-lang {
-      color: var(--imp-fg-subtle);
+      color: var(--imp-on-syntax-soft);
       font-family: var(--imp-font-mono);
       font-size: var(--imp-fs-2xs);
       font-weight: var(--imp-fw-medium);
@@ -196,11 +196,11 @@
       font-style: italic;
     }
 
-    /* Atom One Dark/Light syntax role mapping (purple kw, green str, amber num/attr,
+    /* Atom One Dark/Light syntax role mapping (purple kw, green str, orange num/attr,
        yellow type, blue fn, cyan meta, red del) using strictly --imp-* tokens (AA >= 4.5:1). */
     @media not (prefers-contrast: more) {
       html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope .imp-tok-kw {
-        color: color-mix(in oklab, var(--imp-chart-4) 65%, var(--imp-chart-6));
+        color: var(--imp-syntax);
       }
 
       html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope :is(.imp-tok-str, .imp-tok-add) {
@@ -208,7 +208,7 @@
       }
 
       html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope :is(.imp-tok-num, .imp-tok-attr) {
-        color: var(--imp-chart-div-pos);
+        color: var(--imp-literal);
       }
 
       html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope .imp-tok-type {

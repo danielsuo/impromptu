@@ -59,11 +59,23 @@
 
   .imp-wb-settings-path {
     font-family: var(--imp-font-mono);
+    color: var(--imp-fg-muted);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     max-inline-size: 100%;
     min-inline-size: 0;
+  }
+
+  .imp-wb-settings-overrides {
+    flex: 0 0 auto;
+    color: var(--imp-on-literal-soft);
+  }
+
+  .imp-wb-settings-bar > [data-action='toggle-modified'][aria-pressed='true'] {
+    border-color: var(--imp-accent);
+    background: var(--imp-accent-soft);
+    color: var(--imp-on-accent-soft);
   }
 
   .imp-wb-settings-body {
@@ -87,10 +99,32 @@
   }
 
   .imp-wb-settings-cat {
+    --_cat-accent: var(--imp-accent);
+    --_cat-label: var(--imp-on-accent-soft);
     display: flex;
     flex-direction: column;
     gap: var(--imp-space-4);
     min-inline-size: 0;
+  }
+
+  .imp-wb-settings-cat[data-category='general'] {
+    --_cat-accent: var(--imp-info);
+    --_cat-label: var(--imp-on-info-soft);
+  }
+
+  .imp-wb-settings-cat[data-category='models'] {
+    --_cat-accent: var(--imp-syntax);
+    --_cat-label: var(--imp-on-syntax-soft);
+  }
+
+  .imp-wb-settings-cat[data-category='swarm'] {
+    --_cat-accent: var(--imp-ok);
+    --_cat-label: var(--imp-on-ok-soft);
+  }
+
+  .imp-wb-settings-cat[data-category='plugins'] {
+    --_cat-accent: var(--imp-warn);
+    --_cat-label: var(--imp-on-warn-soft);
   }
 
   section.imp-wb-settings-cat {
@@ -99,12 +133,24 @@
   }
 
   .imp-wb-settings-cat-title {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--imp-space-2);
     margin: 0;
     font-size: var(--imp-fs-xs);
     font-weight: var(--imp-fw-semibold);
     letter-spacing: var(--imp-track-caps);
     text-transform: uppercase;
-    color: var(--imp-fg-subtle);
+    color: var(--_cat-label);
+  }
+
+  .imp-wb-settings-cat-title::before {
+    content: '';
+    flex: 0 0 auto;
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: var(--imp-radius-xs);
+    background: var(--_cat-accent);
   }
 
   .imp-wb-settings-sec {
@@ -188,14 +234,16 @@
     background: transparent;
     font-family: var(--imp-font-mono);
     font-size: var(--imp-fs-2xs);
-    color: var(--imp-fg-subtle);
+    color: var(--imp-on-info-soft);
     cursor: pointer;
     text-align: start;
     overflow-wrap: anywhere;
   }
 
   .imp-wb-setting-key:hover {
-    color: var(--imp-fg-muted);
+    color: var(--imp-accent-text);
+    text-decoration: underline;
+    text-underline-offset: 2px;
   }
 
   .imp-wb-setting-key:focus-visible {
@@ -215,7 +263,58 @@
   .imp-wb-setting-default {
     font-family: var(--imp-font-mono);
     font-size: var(--imp-fs-2xs);
+    color: var(--imp-on-literal-soft);
+  }
+
+  .imp-wb-theme-palette {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--imp-space-1);
+    align-self: flex-end;
+    min-inline-size: 0;
+  }
+
+  .imp-wb-theme-swatch {
+    inline-size: 10px;
+    block-size: 10px;
+    border-radius: var(--imp-radius-xs);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    background: var(--_swatch, var(--imp-accent));
+    box-sizing: border-box;
+  }
+
+  .imp-wb-theme-swatch[data-hue='accent'] { --_swatch: var(--imp-accent); }
+  .imp-wb-theme-swatch[data-hue='info'] { --_swatch: var(--imp-info); }
+  .imp-wb-theme-swatch[data-hue='ok'] { --_swatch: var(--imp-ok); }
+  .imp-wb-theme-swatch[data-hue='warn'] { --_swatch: var(--imp-warn); }
+  .imp-wb-theme-swatch[data-hue='literal'] { --_swatch: var(--imp-literal); }
+  .imp-wb-theme-swatch[data-hue='syntax'] { --_swatch: var(--imp-syntax); }
+  .imp-wb-theme-swatch[data-hue='danger'] { --_swatch: var(--imp-danger); }
+
+  .imp-wb-theme-palette-label {
+    font-family: var(--imp-font-mono);
+    font-size: var(--imp-fs-2xs);
     color: var(--imp-fg-subtle);
+    margin-inline-start: var(--imp-space-0h);
+  }
+
+  @media (max-width: 767.98px) {
+    .imp-wb-theme-palette {
+      align-self: flex-start;
+    }
+  }
+
+  .imp-wb-setting-badge-syntax[data-tone='neutral'] {
+    background-color: var(--imp-syntax-soft);
+    color: var(--imp-on-syntax-soft);
+    border-color: color-mix(in oklab, var(--imp-syntax) 34%, var(--imp-border-subtle));
+  }
+
+  .imp-wb-setting-badge-literal[data-tone='neutral'] {
+    background-color: var(--imp-literal-soft);
+    color: var(--imp-on-literal-soft);
+    border-color: color-mix(in oklab, var(--imp-literal) 34%, var(--imp-border-subtle));
   }
 
   .imp-wb-setting-err {

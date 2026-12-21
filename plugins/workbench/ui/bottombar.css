@@ -89,6 +89,17 @@
     min-inline-size: 0;
   }
 
+  /* Matches the 20x20 (1.25rem) companion icon stage so corner count badges align identically across nav items. */
+  .imp-wb-icon-wrap {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 1.25rem;
+    block-size: 1.25rem;
+    pointer-events: none;
+  }
+
   .imp-wb-nav[data-orientation='vertical'] {
     flex-direction: column;
     gap: var(--imp-space-1);
@@ -105,6 +116,11 @@
 
   .imp-wb-nav[data-orientation='vertical']::-webkit-scrollbar {
     display: none;
+  }
+
+  .imp-wb-nav[data-orientation='vertical'] > .imp-wb-icon-btn[data-active='true'],
+  .imp-wb-nav[data-orientation='vertical'] > .imp-wb-slot-host[data-active='true'] button[data-slot-id] {
+    box-shadow: inset 2px 0 0 var(--imp-accent);
   }
 
   .imp-wb-nav[data-orientation='vertical'] > :is(.imp-wb-icon-btn, .imp-wb-slot-host),

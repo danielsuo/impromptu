@@ -846,6 +846,8 @@ const BUILTIN_MAP = new Map([
                 '--imp-warn': 'oklch(0.490 0.104 70)',
                 '--imp-danger': 'oklch(0.480 0.168 26)',
                 '--imp-info': 'oklch(0.470 0.098 236)',
+                '--imp-chart-div-neg': 'oklch(0.465 0.138 258)',
+                '--imp-chart-div-pos': 'oklch(0.505 0.118 52)',
             },
             dark: {
                 ...DEFAULT_DARK,
@@ -876,6 +878,8 @@ const BUILTIN_MAP = new Map([
                 '--imp-chart-6': 'oklch(0.821 0.087 276)',
                 '--imp-chart-7': 'oklch(0.914 0.156 145)',
                 '--imp-chart-8': 'oklch(0.955 0.019 267)',
+                '--imp-chart-div-neg': 'oklch(0.748 0.120 245)',
+                '--imp-chart-div-pos': 'oklch(0.758 0.100 62)',
             },
             hcLightAccent: {
                 '--imp-accent': 'oklch(0.355 0.125 260)',

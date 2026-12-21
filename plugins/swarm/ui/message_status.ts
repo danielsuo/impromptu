@@ -2,7 +2,10 @@
 // sync for swarm.feed and swarm.thread. Mirrors plugins/swarm/src/activity.rs (typed phases,
 // deterministic sticky first-in ordering, TTL/liveness parity).
 
-import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
+import { type ReadonlySignal, type Signal, effect, signal, untrack } from '@imp/core/reactive.js';
+import type { EdgeRecord, JsonObject, JsonValue, NodeRecord } from '@imp/core/state.js';
+import type { GraphMessage, StreamRow } from './graph.js';
+import { isGenericHumanHandle, normalizeUserHandle } from './tokens.js';
 
 /** Tag applied (alongside `state`) to projected per-agent pending-wake nodes in Store. */
 export const TAG_SWARM_WAKE = 'swarm_wake' as const;
@@ -716,4 +719,543 @@ export function syncMountedFeedActivity(
     if (!next.has(id)) syncId(id, null);
   }
   return changed;
+}
+
+// ---------------------------------------------------------------------------
+// Per-thread read watermarks & unread reply counting (pure, zero DOM globals)
+// ---------------------------------------------------------------------------
+
+/** Persisted `ctx.state.local('persisted', ...)` key for per-thread read watermarks. */
+export const THREAD_READ_STORAGE_KEY = 'swarm.thread.read' as const;
+
+/** Upper bound on distinct per-thread cursors stored above the baseline watermark. */
+export const MAX_TRACKED_THREADS = 512;
+
+/** Upper bound on same-`seq` message IDs retained per cursor before promoting to a floor. */
+export const MAX_THREAD_HEAD_IDS = 32;
+
+// Matches `graph.ts` `MONOTONIC_SEQ_MAX` to distinguish monotonic `body.seq` from epoch-ms timestamps.
+const THREAD_MONOTONIC_SEQ_MAX = 1e11;
+const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** Minimal reply shape needed for per-thread unread tracking. */
+export type ThreadReadMessage = Pick<GraphMessage, 'id' | 'seq' | 'author' | 'pending'> & {
+  readonly status?: GraphMessage['status'];
+  readonly authorKind?: GraphMessage['authorKind'];
+};
+
+/** Monotonic read watermark cursor with optional same-`seq` head IDs or inclusive floor flag. */
+export interface ThreadReadCursor {
+  readonly s: number;
+  readonly h?: readonly string[];
+  readonly f?: true;
+}
+
+/** Versioned, JSON-serializable per-thread read state persisted via `ctx.state.local('persisted', ...)`. */
+export interface PersistedThreadReadState {
+  readonly v: 1;
+  readonly sid: string;
+  readonly b: number;
+  readonly bh?: readonly string[];
+  readonly bf?: true;
+  readonly t: Readonly<Record<string, ThreadReadCursor>>;
+}
+
+/** Input passed to `ThreadReadStore.seed` once messages hydrate. */
+export interface ThreadReadSeedInput {
+  readonly storeId: string;
+  readonly messagesById: ReadonlyMap<string, ThreadReadMessage>;
+  readonly headSeq: number;
+  readonly complete: boolean;
+  readonly watermark?: number | null;
+}
+
+/** Boundary keys locating the first unread reply row inside a `swarm.thread` row list. */
+export interface ThreadUnreadBoundary {
+  readonly unreadAfterKey: string;
+  readonly firstUnreadKey: string;
+}
+
+/** Shared reactive per-thread read watermark store scoped to a `SwarmSharedBus`. */
+export interface ThreadReadStore {
+  readonly state: ReadonlySignal<PersistedThreadReadState | null>;
+  readonly pinnedThread: ReadonlySignal<string>;
+  bind(persisted: Signal<JsonValue>, abortSignal: AbortSignal): void;
+  seed(input: ThreadReadSeedInput): boolean;
+  cursorFor(rootId: string, fallbackWatermark?: number | null): ThreadReadCursor | null;
+  markThreadRead(rootId: string, replies: readonly ThreadReadMessage[]): boolean;
+  markAllRead(
+    messagesById: ReadonlyMap<string, ThreadReadMessage>,
+    headSeq: number,
+    storeId?: string,
+  ): PersistedThreadReadState | null;
+  restore(snapshot: PersistedThreadReadState | null): void;
+  setPinnedOpen(owner: object, rootId: string): void;
+  isPinnedOpen(rootId: string): boolean;
+}
+
+const isSafeKey = (k: string): boolean => k.length > 0 && !PROTO_KEYS.has(k);
+const isValidSeq = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+const isPlainRec = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+const isCommittedMsg = (m: ThreadReadMessage): boolean => !m.pending && m.status !== 'failed' && isValidSeq(m.seq);
+
+function normalizeHeadIds(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || !item || out.includes(item)) continue;
+    out.push(item);
+    if (out.length >= MAX_THREAD_HEAD_IDS) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function makeCursor(s: number, ids?: readonly string[], floor?: boolean): ThreadReadCursor {
+  if (floor || (ids && ids.length > MAX_THREAD_HEAD_IDS)) return { s, f: true };
+  if (ids && ids.length > 0) return { s, h: ids };
+  return { s };
+}
+
+function parseCursor(raw: unknown): ThreadReadCursor | null {
+  if (!isPlainRec(raw) || !isValidSeq(raw['s'])) return null;
+  if (raw['f'] === true) return { s: raw['s'], f: true };
+  const h = normalizeHeadIds(raw['h']);
+  return h ? { s: raw['s'], h } : { s: raw['s'] };
+}
+
+function baseCursorOf(st: PersistedThreadReadState): ThreadReadCursor {
+  return makeCursor(st.b, st.bh, st.bf === true);
+}
+
+function cursorEquals(a: ThreadReadCursor, b: ThreadReadCursor): boolean {
+  if (a.s !== b.s || Boolean(a.f) !== Boolean(b.f)) return false;
+  const ah = a.h ?? [];
+  const bh = b.h ?? [];
+  if (ah.length !== bh.length) return false;
+  for (let i = 0; i < ah.length; i++) if (ah[i] !== bh[i]) return false;
+  return true;
+}
+
+function isCursorCovered(cur: ThreadReadCursor, base: ThreadReadCursor): boolean {
+  if (cur.s < base.s) return true;
+  if (cur.s > base.s) return false;
+  if (base.f) return true;
+  if (cur.f) return false;
+  const ch = cur.h;
+  if (!ch || ch.length === 0) return true;
+  const bh = base.h;
+  if (!bh || bh.length === 0) return false;
+  for (let i = 0; i < ch.length; i++) if (!bh.includes(ch[i]!)) return false;
+  return true;
+}
+
+function mergeCursor(a: ThreadReadCursor, b: ThreadReadCursor): ThreadReadCursor {
+  if (a.s > b.s) return a;
+  if (b.s > a.s) return b;
+  if (a.f || b.f) return { s: a.s, f: true };
+  const ah = a.h ?? [];
+  const bh = b.h ?? [];
+  if (bh.length === 0) return a;
+  if (ah.length === 0) return b;
+  const out = ah.slice();
+  for (let i = 0; i < bh.length; i++) {
+    const id = bh[i]!;
+    if (!out.includes(id)) {
+      out.push(id);
+      if (out.length > MAX_THREAD_HEAD_IDS) return { s: a.s, f: true };
+    }
+  }
+  return out.length === ah.length ? a : { s: a.s, h: out };
+}
+
+function advanceCursor(start: ThreadReadCursor | null, msgs: Iterable<ThreadReadMessage>): ThreadReadCursor | null {
+  let s = start ? start.s : -1;
+  let floor = Boolean(start?.f);
+  let ids: string[] | null = start?.h ? start.h.slice() : null;
+  let changed = false;
+  for (const m of msgs) {
+    if (!isCommittedMsg(m)) continue;
+    if (m.seq > s) {
+      s = m.seq;
+      floor = false;
+      ids = m.id ? [m.id] : [];
+      changed = true;
+    } else if (m.seq === s && !floor && m.id) {
+      if (!ids) ids = [];
+      if (!ids.includes(m.id)) {
+        ids.push(m.id);
+        changed = true;
+        if (ids.length > MAX_THREAD_HEAD_IDS) {
+          floor = true;
+          ids = null;
+        }
+      }
+    }
+  }
+  if (s < 0) return start;
+  if (!changed && start) return start;
+  return makeCursor(s, ids ?? undefined, floor);
+}
+
+function buildHeadCursor(headSeq: number, msgs: Iterable<ThreadReadMessage>): ThreadReadCursor {
+  const s = isValidSeq(headSeq) ? headSeq : 0;
+  const ids: string[] = [];
+  for (const m of msgs) {
+    if (!isCommittedMsg(m) || m.seq !== s || !m.id || ids.includes(m.id)) continue;
+    ids.push(m.id);
+    if (ids.length > MAX_THREAD_HEAD_IDS) return { s, f: true };
+  }
+  return makeCursor(s, ids, false);
+}
+
+function finalizeReadState(
+  sid: string,
+  baseIn: ThreadReadCursor,
+  entries: Iterable<readonly [string, ThreadReadCursor]>,
+): PersistedThreadReadState {
+  let base = baseIn;
+  const kept: Array<[string, ThreadReadCursor]> = [];
+  for (const [id, cur] of entries) {
+    if (!isSafeKey(id) || isCursorCovered(cur, base)) continue;
+    kept.push([id, cur]);
+  }
+  if (kept.length > MAX_TRACKED_THREADS) {
+    // Evict the oldest cursors and raise the baseline floor so already-read threads never resurrect as unread.
+    kept.sort((a, b) => a[1].s - b[1].s || a[0].localeCompare(b[0]));
+    const dropCount = kept.length - MAX_TRACKED_THREADS;
+    const evictedMax = kept[dropCount - 1]![1].s;
+    base = mergeCursor(base, { s: evictedMax, f: true });
+    kept.splice(0, dropCount);
+  }
+  const t: Record<string, ThreadReadCursor> = {};
+  for (const [id, cur] of kept) {
+    if (!isCursorCovered(cur, base)) t[id] = cur;
+  }
+  return {
+    v: 1,
+    sid: sid || 'default',
+    b: base.s,
+    ...(base.f ? { bf: true as const } : (base.h && base.h.length > 0 ? { bh: base.h } : {})),
+    t,
+  };
+}
+
+function readStateEquals(a: PersistedThreadReadState | null, b: PersistedThreadReadState | null): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.sid !== b.sid) return false;
+  if (!cursorEquals(baseCursorOf(a), baseCursorOf(b))) return false;
+  const ak = Object.keys(a.t);
+  const bk = Object.keys(b.t);
+  if (ak.length !== bk.length) return false;
+  for (let i = 0; i < ak.length; i++) {
+    const k = ak[i]!;
+    if (!Object.prototype.hasOwnProperty.call(b.t, k)) return false;
+    if (!cursorEquals(a.t[k]!, b.t[k]!)) return false;
+  }
+  return true;
+}
+
+function mergeReadStates(a: PersistedThreadReadState, b: PersistedThreadReadState): PersistedThreadReadState {
+  if (a.sid !== b.sid) return b;
+  const base = mergeCursor(baseCursorOf(a), baseCursorOf(b));
+  const map = new Map<string, ThreadReadCursor>();
+  for (const k of Object.keys(a.t)) {
+    if (isSafeKey(k)) map.set(k, a.t[k]!);
+  }
+  for (const k of Object.keys(b.t)) {
+    if (!isSafeKey(k)) continue;
+    const prev = map.get(k);
+    map.set(k, prev ? mergeCursor(prev, b.t[k]!) : b.t[k]!);
+  }
+  return finalizeReadState(a.sid, base, map);
+}
+
+function toJsonState(st: PersistedThreadReadState | null): JsonValue {
+  if (!st) return null;
+  const t: Record<string, JsonValue> = {};
+  for (const k of Object.keys(st.t)) {
+    if (!isSafeKey(k)) continue;
+    const c = st.t[k]!;
+    t[k] = c.f ? { s: c.s, f: true } : (c.h?.length ? { s: c.s, h: [...c.h] } : { s: c.s });
+  }
+  const out: Record<string, JsonValue> = { v: 1, sid: st.sid, b: st.b, t };
+  if (st.bf) out['bf'] = true;
+  else if (st.bh?.length) out['bh'] = [...st.bh];
+  return out as JsonObject;
+}
+
+/** Validates and normalizes a raw persisted `swarm.thread.read` JSON value (returns `null` if invalid). */
+export function parsePersistedThreadReadState(raw: unknown): PersistedThreadReadState | null {
+  if (!isPlainRec(raw) || raw['v'] !== 1 || !isValidSeq(raw['b'])) return null;
+  const sid = typeof raw['sid'] === 'string' && raw['sid'].trim() ? raw['sid'].trim() : 'default';
+  const base = raw['bf'] === true
+    ? makeCursor(raw['b'], undefined, true)
+    : makeCursor(raw['b'], normalizeHeadIds(raw['bh']), false);
+  const rawT = raw['t'];
+  const entries: Array<[string, ThreadReadCursor]> = [];
+  if (isPlainRec(rawT)) {
+    for (const k of Object.keys(rawT)) {
+      if (!isSafeKey(k)) continue;
+      const cur = parseCursor(rawT[k]);
+      if (cur) entries.push([k, cur]);
+    }
+  }
+  return finalizeReadState(sid, base, entries);
+}
+
+function isSelfReplyAuthor(reply: ThreadReadMessage, selfLower: string): boolean {
+  if (reply.authorKind === 'agent' || reply.authorKind === 'system') return false;
+  const a = reply.author.trim().toLowerCase();
+  if (!a) return false;
+  if (a === selfLower || isGenericHumanHandle(a)) return true;
+  if (a.startsWith('human:')) {
+    const h = normalizeUserHandle(a);
+    return h === selfLower || isGenericHumanHandle(h);
+  }
+  return false;
+}
+
+/** Returns `true` when `reply` is a committed reply from another actor strictly after `cursor`. */
+export function isThreadReplyUnread(
+  reply: ThreadReadMessage,
+  cursor: ThreadReadCursor | null | undefined,
+  selfId: string,
+): boolean {
+  if (!cursor || !isCommittedMsg(reply)) return false;
+  if (reply.seq < cursor.s) return false;
+  if (reply.seq === cursor.s && (cursor.f || (cursor.h?.includes(reply.id) ?? false))) return false;
+  const selfLower = normalizeUserHandle(selfId) || 'user';
+  return !isSelfReplyAuthor(reply, selfLower);
+}
+
+/** Counts unique unread replies in `replies` against `cursor`, excluding self, pending, failed, and duplicates. */
+export function countUnreadThreadReplies(
+  replies: readonly ThreadReadMessage[],
+  cursor: ThreadReadCursor | null | undefined,
+  selfId: string,
+): number {
+  if (!cursor || replies.length === 0) return 0;
+  const selfLower = normalizeUserHandle(selfId) || 'user';
+  let count = 0;
+  let seen: Set<string> | null = null;
+  for (let i = 0; i < replies.length; i++) {
+    const r = replies[i]!;
+    if (!isCommittedMsg(r) || r.seq < cursor.s) continue;
+    if (r.seq === cursor.s && (cursor.f || (cursor.h?.includes(r.id) ?? false))) continue;
+    if (isSelfReplyAuthor(r, selfLower)) continue;
+    if (replies.length > 1 && r.id) {
+      if (!seen) seen = new Set<string>();
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+    }
+    count++;
+  }
+  return count;
+}
+
+/** Locates the row key preceding the first unread reply (for `<imp-feed>.unreadAfterKey`) and the first unread row key. */
+export function findThreadUnreadBoundary(
+  rows: readonly StreamRow[],
+  cursor: ThreadReadCursor | null | undefined,
+  selfId: string,
+): ThreadUnreadBoundary | null {
+  if (!cursor || rows.length === 0) return null;
+  let prevKey: string | null = null;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]!;
+    const hit = row.kind === 'message'
+      ? (!row.isRoot && isThreadReplyUnread(row.message, cursor, selfId))
+      : row.kind === 'audit'
+      ? isThreadReplyUnread(row.message, cursor, selfId)
+      : row.kind === 'audit-cluster'
+      ? row.messages.some((m) => isThreadReplyUnread(m, cursor, selfId))
+      : false;
+    if (hit) return prevKey !== null ? { unreadAfterKey: prevKey, firstUnreadKey: row.key } : null;
+    prevKey = row.key;
+  }
+  return null;
+}
+
+/** Creates an isolated, reactive `ThreadReadStore` with optional `ctx.state.local('persisted', ...)` binding. */
+export function createThreadReadStore(): ThreadReadStore {
+  const stateSig = signal<PersistedThreadReadState | null>(null);
+  const pinnedSig = signal<string>('');
+  const bound = new Set<Signal<JsonValue>>();
+  const pendingReads = new Map<string, ThreadReadCursor>();
+  let pinOwner: object | null = null;
+  let verifiedInitial = false;
+  let writing = false;
+
+  const flush = (next: PersistedThreadReadState | null, skip?: Signal<JsonValue>): void => {
+    if (bound.size === 0) return;
+    const payload = toJsonState(next);
+    writing = true;
+    try {
+      for (const s of bound) {
+        if (s === skip) continue;
+        try { s.value = payload; } catch { /* tainted widget */ }
+      }
+    } finally {
+      writing = false;
+    }
+  };
+
+  const applyPending = (st: PersistedThreadReadState): PersistedThreadReadState => {
+    if (pendingReads.size === 0) return st;
+    const map = new Map<string, ThreadReadCursor>();
+    for (const k of Object.keys(st.t)) map.set(k, st.t[k]!);
+    for (const [k, cur] of pendingReads) {
+      const prev = map.get(k);
+      map.set(k, prev ? mergeCursor(prev, cur) : cur);
+    }
+    pendingReads.clear();
+    return finalizeReadState(st.sid, baseCursorOf(st), map);
+  };
+
+  const commit = (next: PersistedThreadReadState | null, persist = true, skip?: Signal<JsonValue>): boolean => {
+    const cur = stateSig.peek();
+    if (readStateEquals(cur, next)) return false;
+    stateSig.value = next;
+    if (persist) flush(next, skip);
+    return true;
+  };
+
+  const lookupCursor = (st: PersistedThreadReadState | null, rootId: string, fbWm?: number | null): ThreadReadCursor | null => {
+    const clean = rootId.trim();
+    if (st) {
+      const base = baseCursorOf(st);
+      if (isSafeKey(clean) && Object.prototype.hasOwnProperty.call(st.t, clean)) {
+        return mergeCursor(base, st.t[clean]!);
+      }
+      return base;
+    }
+    const pend = isSafeKey(clean) ? pendingReads.get(clean) : undefined;
+    const fb = isValidSeq(fbWm) ? ({ s: fbWm, f: true as const }) : null;
+    if (pend && fb) return mergeCursor(fb, pend);
+    return pend ?? fb;
+  };
+
+  return {
+    state: stateSig,
+    pinnedThread: pinnedSig,
+    bind(persisted, abortSignal) {
+      if (abortSignal.aborted) return;
+      bound.add(persisted);
+      abortSignal.addEventListener('abort', () => { bound.delete(persisted); }, { once: true });
+      let initialized = false;
+      effect(() => {
+        const raw = persisted.value;
+        if (writing) return;
+        untrack(() => {
+          const incoming = parsePersistedThreadReadState(raw);
+          const cur = stateSig.peek();
+          if (incoming) {
+            const merged = applyPending(cur ? mergeReadStates(cur, incoming) : incoming);
+            const changed = commit(merged, false);
+            if (changed || !readStateEquals(merged, incoming)) {
+              flush(merged, readStateEquals(merged, incoming) ? persisted : undefined);
+            }
+          } else if (!initialized && cur !== null) {
+            flush(cur);
+          } else if (initialized && raw === null && cur !== null) {
+            verifiedInitial = false;
+            pendingReads.clear();
+            commit(null, false);
+          }
+          initialized = true;
+        });
+      }, { signal: abortSignal });
+    },
+    seed(input) {
+      if (!input.complete) return false;
+      const sid = input.storeId.trim() || 'default';
+      const headSeq = isValidSeq(input.headSeq) ? input.headSeq : 0;
+      const cur = stateSig.peek();
+      if (cur !== null) {
+        const spaceMismatch = headSeq > 0 && cur.b > 0
+          && (cur.b >= THREAD_MONOTONIC_SEQ_MAX) !== (headSeq >= THREAD_MONOTONIC_SEQ_MAX);
+        const aheadOnBoot = !verifiedInitial && cur.b > headSeq;
+        verifiedInitial = true;
+        if (cur.sid !== sid || spaceMismatch || aheadOnBoot) {
+          const next = applyPending(finalizeReadState(sid, buildHeadCursor(headSeq, input.messagesById.values()), []));
+          return commit(next, true);
+        }
+        if (pendingReads.size > 0) return commit(applyPending(cur), true);
+        return false;
+      }
+      verifiedInitial = true;
+      const wm = input.watermark;
+      const wmValid = isValidSeq(wm)
+        && (headSeq === 0 || (wm <= headSeq && (wm === 0 || (wm >= THREAD_MONOTONIC_SEQ_MAX) === (headSeq >= THREAD_MONOTONIC_SEQ_MAX))));
+      const base = wmValid
+        ? ({ s: wm, f: true as const })
+        : buildHeadCursor(headSeq, input.messagesById.values());
+      return commit(applyPending(finalizeReadState(sid, base, [])), true);
+    },
+    cursorFor(rootId, fallbackWatermark) {
+      return lookupCursor(stateSig.peek(), rootId, fallbackWatermark);
+    },
+    markThreadRead(rootId, replies) {
+      const clean = rootId.trim();
+      if (!isSafeKey(clean) || replies.length === 0) return false;
+      const cur = stateSig.peek();
+      if (!cur) {
+        const prev = pendingReads.get(clean) ?? null;
+        const nextCur = advanceCursor(prev, replies);
+        if (!nextCur || (prev && cursorEquals(prev, nextCur))) return false;
+        pendingReads.set(clean, nextCur);
+        return true;
+      }
+      const prevEff = lookupCursor(cur, clean)!;
+      const nextCur = advanceCursor(prevEff, replies);
+      if (!nextCur || isCursorCovered(nextCur, prevEff)) return false;
+      const map = new Map<string, ThreadReadCursor>();
+      for (const k of Object.keys(cur.t)) map.set(k, cur.t[k]!);
+      map.set(clean, nextCur);
+      return commit(finalizeReadState(cur.sid, baseCursorOf(cur), map), true);
+    },
+    markAllRead(messagesById, headSeq, storeId) {
+      const prev = stateSig.peek();
+      const sid = (storeId?.trim() || prev?.sid || 'default');
+      const head = buildHeadCursor(headSeq, messagesById.values());
+      const base = prev && prev.sid === sid ? mergeCursor(baseCursorOf(prev), head) : head;
+      const entries = prev && prev.sid === sid ? Object.entries(prev.t) : [];
+      pendingReads.clear();
+      verifiedInitial = true;
+      commit(finalizeReadState(sid, base, entries), true);
+      return prev;
+    },
+    restore(snapshot) {
+      pendingReads.clear();
+      verifiedInitial = snapshot !== null;
+      commit(snapshot, true);
+    },
+    setPinnedOpen(owner, rootId) {
+      const clean = rootId.trim();
+      if (clean) {
+        pinOwner = owner;
+        if (pinnedSig.peek() !== clean) pinnedSig.value = clean;
+      } else if (pinOwner === owner || pinOwner === null) {
+        pinOwner = null;
+        if (pinnedSig.peek() !== '') pinnedSig.value = '';
+      }
+    },
+    isPinnedOpen(rootId) {
+      const clean = rootId.trim();
+      return clean.length > 0 && pinnedSig.peek() === clean;
+    },
+  };
+}
+
+const busThreadReadStores = new WeakMap<object, ThreadReadStore>();
+
+/** Returns the shared `ThreadReadStore` attached to a `SwarmSharedBus` instance. */
+export function acquireThreadReadStore(bus: object): ThreadReadStore {
+  let store = busThreadReadStores.get(bus);
+  if (!store) {
+    store = createThreadReadStore();
+    busThreadReadStores.set(bus, store);
+  }
+  return store;
 }

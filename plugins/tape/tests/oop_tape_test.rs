@@ -1247,3 +1247,181 @@ async fn oop_tape_fork_hello_skips_superseded_blobs_and_contended_traces_db() {
     let entries = TraceDb::open(&traces_path).unwrap().tail("lead-f-test", 20).unwrap();
     assert!(!entries.is_empty(), "expected deferred TraceDb to record lead-f-test events");
 }
+
+#[tokio::test] // allow_core_test
+async fn oop_tape_app_start_does_not_block_on_locked_traces_db_and_preserves_order() {
+    use impromptu_core::plugin::{
+        EventParams, HelloParams, HelloReply, ShutdownParams, CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    };
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_tape::stdio_plugin::run_plugin_io;
+    use impromptu_tape::{TapeEnvConfig, TapeSinceSeqResult};
+    use impromptu_turn::plugin::EventHandleResult;
+    use std::time::{Duration, Instant};
+    use tokio::io::BufReader;
+
+    let tmp = td();
+    let store_path = tmp.path().join("store.db");
+    let traces_path = traces_db_path_for_store(&store_path);
+    drop(TraceDb::open(&traces_path).unwrap());
+
+    // Hold an EXCLUSIVE SQLite write lock across both `plugin/hello` and `app.start`
+    // (TraceDb uses `busy_timeout=5000` under `retry_sqlite_busy`).
+    let lock_conn = rusqlite::Connection::open(&traces_path).unwrap();
+    lock_conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+    let cfg = TapeEnvConfig {
+        state_dir: Some(tmp.path().to_path_buf()),
+        store_path: Some(store_path.clone()),
+        session: Some("lead-nonblock".into()),
+        prune: true,
+        ..Default::default()
+    };
+    let (ci, pi) = tokio::io::duplex(64 * 1024);
+    let (po, co) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(async move { run_plugin_io(pi, po, cfg).await });
+    let peer = RpcPeer::spawn(BufReader::new(co), ci, RpcRegistry::new());
+
+    let _: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                agent_id: "lead-nonblock".into(),
+                runtime_id: 1,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let t0 = Instant::now();
+    let start_res: EventHandleResult = tokio::time::timeout(
+        Duration::from_secs(1),
+        peer.call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "app.start".into(),
+                turn: 0,
+                payload: json!({
+                    "runtime_id": 1,
+                    "base_tools": [{"name": "emit_event", "description": "x".repeat(4096)}],
+                }),
+                ..Default::default()
+            },
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("app.start must not block on contended traces.db")
+    .unwrap();
+    assert!(start_res.patch.is_some());
+    assert!(t0.elapsed() < Duration::from_secs(1), "app.start took {:?}", t0.elapsed());
+
+    // Release the lock; `turn.start` and `tape/since_seq` wait on background init and observe
+    // `app.start` strictly before `turn.start`.
+    lock_conn.execute_batch("COMMIT;").unwrap();
+    let _: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "turn.start".into(),
+                turn: 1,
+                payload: json!({"user_input": "hi"}),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let since: TapeSinceSeqResult = peer
+        .call_typed(
+            impromptu_tape::rpc::METHOD_TAPE_SINCE_SEQ,
+            &impromptu_tape::rpc::TapeSinceSeqParams {
+                agent_id: Some("lead-nonblock".into()),
+                limit: 20,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let kinds: Vec<&str> = since.entries.iter().map(|e| e.kind.as_str()).collect();
+    assert_eq!(kinds, vec!["app.start", "turn.start"]);
+
+    peer.notify(
+        METHOD_PLUGIN_SHUTDOWN,
+        serde_json::to_value(ShutdownParams { reason: "test_done".into() }).unwrap(),
+    )
+    .await
+    .unwrap();
+    drop(peer);
+    task.await.unwrap().unwrap();
+
+    // Also verify `plugin/shutdown` exits promptly if `traces.db` stays locked after `app.start`.
+    lock_conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    let cfg2 = TapeEnvConfig {
+        state_dir: Some(tmp.path().to_path_buf()),
+        store_path: Some(store_path),
+        session: Some("lead-shutdown-locked".into()),
+        prune: true,
+        ..Default::default()
+    };
+    let (ci2, pi2) = tokio::io::duplex(64 * 1024);
+    let (po2, co2) = tokio::io::duplex(64 * 1024);
+    let task2 = tokio::spawn(async move { run_plugin_io(pi2, po2, cfg2).await });
+    let peer2 = RpcPeer::spawn(BufReader::new(co2), ci2, RpcRegistry::new());
+    let _: HelloReply = peer2
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                agent_id: "lead-shutdown-locked".into(),
+                runtime_id: 2,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let _: EventHandleResult = tokio::time::timeout(
+        Duration::from_secs(1),
+        peer2.call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "app.start".into(),
+                turn: 0,
+                payload: json!({"runtime_id": 2}),
+                ..Default::default()
+            },
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("second app.start must not block on locked traces.db")
+    .unwrap();
+    peer2
+        .notify(
+            METHOD_PLUGIN_SHUTDOWN,
+            serde_json::to_value(ShutdownParams { reason: "abort_locked".into() }).unwrap(),
+        )
+        .await
+        .unwrap();
+    drop(peer2);
+    tokio::time::timeout(Duration::from_secs(2), task2)
+        .await
+        .expect("shutdown must not hang on in-flight locked traces.db init")
+        .unwrap()
+        .unwrap();
+    // Release lock so any detached `spawn_blocking` SQLite open finishes immediately.
+    lock_conn.execute_batch("COMMIT;").unwrap();
+    drop(lock_conn);
+}

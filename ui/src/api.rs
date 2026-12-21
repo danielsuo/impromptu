@@ -36,7 +36,10 @@ use crate::api_settings::{handle_get_settings, handle_get_settings_raw, handle_p
 use crate::api_inspect::{
     handle_get_inspect, handle_post_inspect_dry_run, handle_post_inspect_scratch,
 };
-use crate::api_feed::{handle_get_channels, handle_get_feed};
+use crate::api_feed::{
+    handle_delete_channel, handle_get_channel, handle_get_channels, handle_get_feed,
+    handle_patch_channel, handle_post_channels,
+};
 use crate::api_observatory::{
     collect_quota_history_bytes_swr, get_or_refresh_observatory_snapshot_swr,
     OwnedQuotaHistoryParams, UsageGroupBy,
@@ -450,7 +453,13 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/commit", post(handle_post_commit))
         .route("/api/read", post(handle_post_read))
         .route("/api/ops/{client_op_id}", get(handle_get_op_status))
-        .route("/api/channels", get(handle_get_channels))
+        .route("/api/channels", get(handle_get_channels).post(handle_post_channels))
+        .route(
+            "/api/channels/{id}",
+            get(handle_get_channel)
+                .patch(handle_patch_channel)
+                .delete(handle_delete_channel),
+        )
         .route("/api/feed", get(handle_get_feed))
         .route("/api/reply", post(handle_post_reply_route))
         .route("/api/steer", post(handle_post_steer_route))

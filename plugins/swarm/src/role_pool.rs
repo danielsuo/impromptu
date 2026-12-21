@@ -938,6 +938,13 @@ pub struct RoleSlotState {
     pub next_retry_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_at_ms: Option<i64>,
+    /// Revision key (`"<updated_at_ms>:<pending_cl>"`) scoping [`Self::orphan_rewakes`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orphan_rewake_key: Option<String>,
+    /// Number of grace-window orphan `in_review` re-wakes dispatched for
+    /// [`Self::orphan_rewake_key`].
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub orphan_rewakes: u32,
 }
 
 fn default_one_u32() -> u32 {

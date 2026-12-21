@@ -111,7 +111,7 @@ function buildCatPetStage(doc, sizePx = 20) {
     }));
     bob.append(tailSvg, faceSvg, idleEyesSvg, sparkSvg);
     const cueSvg = makeCatLayerSvg(doc, 'swarm-cat-layer swarm-cat-cue-layer', sizePx);
-    cueSvg.append(svgEl(doc, 'circle', { class: 'swarm-cat-cue swarm-cat-cue-dot', cx: '16.9', cy: '3.4', r: '2.2' }), svgEl(doc, 'path', { class: 'swarm-cat-cue swarm-cat-cue-triangle', d: 'M16.9 1.2 L19.3 5.4 H14.5 Z', 'stroke-linejoin': 'round' }));
+    cueSvg.append(svgEl(doc, 'circle', { class: 'swarm-cat-cue swarm-cat-cue-dot', cx: '3.1', cy: '3.4', r: '2.2' }), svgEl(doc, 'path', { class: 'swarm-cat-cue swarm-cat-cue-triangle', d: 'M3.1 1.2 L5.5 5.4 H0.7 Z', 'stroke-linejoin': 'round' }));
     stage.append(bob, cueSvg);
     return stage;
 }
@@ -195,6 +195,7 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
         countBadge.variant = 'solid';
         countBadge.tone = 'accent';
         countBadge.size = 'sm';
+        countBadge.dataset['corner'] = 'top-end';
         countBadge.dataset['part'] = 'count';
         countBadge.setAttribute('aria-hidden', 'true');
         countBadge.hidden = true;
