@@ -1,14 +1,14 @@
 //! Behavioral tests for [`StoreAdapter`], [`StoreRouter`], and [`StoreWatcher`].
 
-use impromptu_host::ContextTurnExt;
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::ContextTurnExt;
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod common;
 
 use common::{
     reply_calls as mr_calls, reply_text as mr_text, run_turn, tc, with_test_turn_driver, MockModel,
 };
 use impromptu_core::{Context, Event, Output};
-use impromptu_host::ModelReply;
+use impromptu_turn::ModelReply;
 #[cfg(feature = "sqlite")]
 use impromptu_store::resolve_configured_store_path;
 use impromptu_store::{

@@ -1,11 +1,18 @@
 use crate::policy::ToolPolicy;
 use impromptu_core::matches_event_pattern;
-use impromptu_host::rpc::MethodSpec;
-use impromptu_host::plugin::{
-    CallbackDelivery, CallbackMode, ModelDecl, OnTimeout, PluginManifest, PluginRuntimeStatus,
-    PluginSpec, StateView, ToolDecl,
+use impromptu_core::rpc::MethodSpec;
+use crate::plugin_host::PluginRuntimeStatus;
+use impromptu_core::plugin::{
+    CallbackDelivery,
+    CallbackMode,
+    ModelDecl,
+    OnTimeout,
+    PluginManifest,
+    PluginSpec,
+    StateView,
+    ToolDecl,
 };
-use impromptu_host::DoorClass;
+use impromptu_turn::DoorClass;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -23,7 +30,7 @@ pub fn try_load_manifest_models(root_dir: &Path) -> Result<Vec<ModelDecl>, Strin
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("failed to read '{}': {e}", path.display())),
     };
-    impromptu_host::config::parse_toml_str::<PluginManifest>(&raw)
+    impromptu_core::config::parse_toml_str::<PluginManifest>(&raw)
         .map(|m| m.models)
         .map_err(|e| format!("failed to parse '{}': {e}", path.display()))
 }
@@ -137,7 +144,7 @@ pub fn collect_imp_env_layer(extra_vars: &[(&str, &str)]) -> Value {
     for &(env_k, cfg_k) in [
         ("IMP_HEADLESS", "headless"),
         (
-            impromptu_host::plugin::supervisor::PLUGIN_BIN_DIR_ENV,
+            impromptu_core::plugin::supervisor::PLUGIN_BIN_DIR_ENV,
             "plugin_bin_dir",
         ),
         ("IMP_REPO_ROOT", "repo_root"),

@@ -4,7 +4,7 @@
     :scope {
       display: block;
       min-inline-size: 0;
-      max-inline-size: var(--imp-measure);
+      max-inline-size: min(100%, var(--imp-measure));
       color: var(--imp-fg);
       font-family: var(--imp-font-sans);
       font-size: var(--imp-fs-base);
@@ -125,8 +125,12 @@
     }
 
     .imp-md-table-wrap {
+      min-inline-size: 0;
+      max-inline-size: 100%;
       overflow-x: auto;
-      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior-x: contain;
+      overscroll-behavior-y: auto;
       touch-action: pan-x pan-y;
       border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-md);

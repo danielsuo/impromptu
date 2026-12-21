@@ -1,9 +1,8 @@
 use clap::Parser;
 use impromptu::{Agent, AgentCli, AgentServices, AgentServicesInitOpts, DiagnosticSeverity};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 struct EnvRestore(&'static str, Option<std::ffi::OsString>);
 impl EnvRestore {
@@ -21,18 +20,29 @@ impl Drop for EnvRestore {
     }
 }
 
-fn env_lock() -> MutexGuard<'static, ()> {
-    ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 fn write_file(path: &Path, body: &str) -> PathBuf {
     std::fs::write(path, body).unwrap();
     path.to_path_buf()
 }
 
+/// Stamps `mtime` on `db` and any existing SQLite `-wal`/`-shm` sidecars without unlinking them
+/// (deleting an uncheckpointed WAL sidecar corrupts the database on reopen).
+fn set_mtime_with_wal_sidecars(db: &Path, mtime: std::time::SystemTime) {
+    std::fs::OpenOptions::new().write(true).open(db).unwrap().set_modified(mtime).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match std::fs::OpenOptions::new().write(true).open(&sidecar) {
+            Ok(file) => file.set_modified(mtime).unwrap(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("open sidecar {}: {e}", Path::new(&sidecar).display()),
+        }
+    }
+}
+
 #[test]
 fn agent_services_init_opens_canonical_store_db_and_collects_non_fatal_diagnostics() {
-    let _g = env_lock();
+    let _g = ENV_LOCK.blocking_lock();
     let _prev_state = EnvRestore::capture("XDG_STATE_HOME");
     let _prev_cfg = EnvRestore::capture("IMP_CONFIG");
     let tmp = tempfile::tempdir().unwrap();
@@ -51,11 +61,8 @@ fn agent_services_init_opens_canonical_store_db_and_collects_non_fatal_diagnosti
         let _stale = impromptu_store::open_store_path(&canonical_db).unwrap();
         let _live = impromptu_store::open_store_path(&legacy_swarm).unwrap();
     }
-    for sidecar in ["store.db-wal", "store.db-shm", "swarm.db-wal", "swarm.db-shm"] {
-        let _ = std::fs::remove_file(state_dir.join(sidecar));
-    }
-    std::fs::OpenOptions::new().write(true).open(&canonical_db).unwrap().set_modified(t_old).unwrap();
-    std::fs::OpenOptions::new().write(true).open(&legacy_swarm).unwrap().set_modified(t_new).unwrap();
+    set_mtime_with_wal_sidecars(&canonical_db, t_old);
+    set_mtime_with_wal_sidecars(&legacy_swarm, t_new);
 
     // One valid plugin + one invalid plugin.toml + missing skill path + invalid [gemini] + missing bashrc.
     let valid_plug = tmp.path().join("valid_ops");
@@ -119,9 +126,6 @@ fn agent_services_init_opens_canonical_store_db_and_collects_non_fatal_diagnosti
 
     // Explicit store_override still opens the requested database path cleanly.
     drop(services);
-    for sidecar in ["swarm.db-wal", "swarm.db-shm"] {
-        let _ = std::fs::remove_file(state_dir.join(sidecar));
-    }
     let explicit_legacy = AgentServices::init(AgentServicesInitOpts {
         cfg_path: Some(cfg.clone()),
         store_override: Some(legacy_swarm.clone()),
@@ -165,6 +169,7 @@ fn agent_services_init_opens_canonical_store_db_and_collects_non_fatal_diagnosti
 
 #[tokio::test]
 async fn agent_without_ui_backend_errors_cleanly_on_ui_command() {
+    let _g = ENV_LOCK.lock().await;
     let cli = AgentCli::try_parse_from(["agent", "ui", "--port", "0"]).unwrap();
     let err = Agent::new().with_cli(cli).run().await.unwrap_err();
     assert!(err.contains("UI backend is not attached"), "unexpected err: {err}");
@@ -173,6 +178,8 @@ async fn agent_without_ui_backend_errors_cleanly_on_ui_command() {
 #[tokio::test]
 async fn agent_wiring_passes_imp_config_and_store_path_to_oop_plugins() {
     use std::os::unix::fs::PermissionsExt;
+
+    let _g = ENV_LOCK.lock().await;
 
     let tmp = tempfile::tempdir().unwrap();
     let pdir = tmp.path().join("env_probe");

@@ -11,8 +11,8 @@ name = "impromptu-workbench"
 path = "src/bin/workbench.rs"
 
 [dependencies]
+impromptu_turn.workspace = true
 impromptu_core.workspace = true
-impromptu_host.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

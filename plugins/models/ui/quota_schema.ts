@@ -37,7 +37,8 @@ export type QuotaHealth = 'blocked' | 'exhausted' | 'danger' | 'warn' | 'stale' 
 export type QuotaMarker = 'none' | 'ring' | 'triangle' | 'dot' | 'blocked';
 export type QuotaChromeGlyph = 'dot' | 'triangle' | 'ring';
 export type QuotaTone = 'neutral' | 'ok' | 'warn' | 'danger';
-export type QuotaScopeFilter = 'all' | 'per-user' | 'shared-slot' | 'guardrails';
+/** Active scope tab in the simplified two-tab Quota view (`Slots` or `Models`). */
+export type QuotaScopeFilter = 'shared-slot' | 'models';
 export type QuotaWindowId = '5m' | '1h' | '6h' | '24h' | '7d';
 export type GuardrailDimKey = 'qps' | 'input_tps' | 'output_tps';
 export type SlotWindowKey = 'w5m' | 'w1h' | 'w6h' | 'w24h' | 'w7d' | 'peak_hour';
@@ -274,6 +275,26 @@ export interface PriorBucketState {
 
 export type QuotaHysteresisMap = Readonly<Record<string, PriorBucketState>>;
 
+/** Normalized endpoint, serving-path, rate, and fallback metadata parsed from a `models` row. */
+export interface ProjectedModelEndpoint {
+  readonly surfaces: readonly string[];
+  readonly endpointSurfaces: readonly string[];
+  readonly endpointCount: number;
+  readonly bucketDisplayName: string | null;
+  readonly metering: string | null;
+  readonly probeDetail: string | null;
+  readonly rewrites: readonly string[];
+  readonly droppedFrom: readonly string[];
+  readonly fallbackTarget: string | null;
+  readonly isDropped: boolean;
+  readonly servingPath: string | null;
+  readonly backingModel: string | null;
+  readonly transport: string | null;
+  readonly aggregateRpm: number | null;
+  readonly aggregateThrottlePct: number | null;
+  readonly sheddable: boolean;
+}
+
 export interface ProjectedModel {
   readonly id: string;
   readonly provider: string;
@@ -307,6 +328,7 @@ export interface ProjectedModel {
   readonly requestsWindow: number;
   readonly tokensWindow: number;
   readonly cacheHitPct: number | null;
+  readonly endpoint?: ProjectedModelEndpoint;
 }
 
 export interface ProjectedBucket {
@@ -895,12 +917,19 @@ export function normalizeWindowId(raw: unknown): QuotaWindowId {
   return s === '5m' || s === '1h' || s === '6h' || s === '24h' || s === '7d' ? s : '24h';
 }
 
+const LEGACY_QUOTA_TABS = new Set([
+  'all', 'user', 'per-user', 'per_user', 'rules', 'rule', 'guardrails', 'guardrail', 'buckets', 'bucket',
+]);
+
+/** Returns true for removed Quota tab/scope bookmark values that normalize to `slots`. */
+export function isLegacyQuotaTab(raw: unknown): boolean {
+  return LEGACY_QUOTA_TABS.has(strOf(raw).toLowerCase());
+}
+
 export function normalizeScopeFilter(raw: unknown): QuotaScopeFilter {
   const s = strOf(raw).toLowerCase();
-  if (s === 'per-user' || s === 'per_user' || s === 'model' || s === 'models') return 'per-user';
-  if (s === 'shared-slot' || s === 'shared_slot' || s === 'slot' || s === 'slots') return 'shared-slot';
-  if (s === 'guardrails' || s === 'guardrail') return 'guardrails';
-  return 'all';
+  if (s === 'models' || s === 'model' || s === 'endpoints' || s === 'endpoint') return 'models';
+  return 'shared-slot';
 }
 
 export function formatShortDuration(ms: number | null | undefined): string {
@@ -1367,7 +1396,7 @@ export function buildQuotaTarget(
   if (route && isSafeQuotaTargetRoute(route)) {
     const sp = new URLSearchParams(route.slice(1));
     const params: Record<string, string> = { view: 'quota' };
-    if (sp.get('view') === 'guardrails' && !sp.get('tab') && !sp.get('scope')) params['tab'] = 'guardrails';
+    if (sp.get('view') === 'guardrails' && !sp.get('tab') && !sp.get('scope')) params['tab'] = 'slots';
     for (const [k, v] of sp.entries()) {
       // Never auto-open a slide-over drawer from topbar dial navigation.
       if (k === 'view' || k === 'focus' || k === 'pool' || !isSafeRecordKey(k) || !v) continue;

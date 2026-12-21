@@ -1,7 +1,7 @@
 //! Integration tests for `Store` <-> `Skills` ORM persistence (`skills`, `role_skills`,
 //! `agent_skills`) across turns, restarts, role inheritance, migration, and the `agent` CLI.
 
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, InputTurnExt, OutputTurnExt};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, InputTurnExt, OutputTurnExt};
 use agent_test_common as common;
 
 use clap::Parser;
@@ -37,7 +37,12 @@ fn assert_skills(store: &Store, id: &str, seq: Option<i64>, avail: &[(&str, bool
         .expect("agent skills in ORM");
     let inv: Vec<_> = avail.iter().filter(|(_, en)| *en).map(|(n, _)| *n).collect();
     let ga: Vec<_> = st.available.iter().map(|e| (e.name.as_str(), e.enabled)).collect();
-    assert!(st.loaded_count == inv.len() && st.invocable == inv && ga == avail);
+    assert!(
+        st.loaded_count == inv.len() && st.invocable == inv && ga == avail,
+        "id={id} loaded_count={} invocable={:?} available={ga:?} expected_inv={inv:?} expected_avail={avail:?}",
+        st.loaded_count,
+        st.invocable,
+    );
     st
 }
 
@@ -54,7 +59,7 @@ fn assert_turn(model: &MockModel, idx: usize, beta: bool, tools: &[&str]) {
 }
 
 async fn wire_role(ctx: &mut Context, cfg_p: &Path, p: &str, role: &str, model: Option<&str>) {
-    ctx.set_trusted(impromptu_host::config::TRUSTED_CONFIG_PATH, cfg_p.to_string_lossy().as_ref());
+    ctx.set_trusted(impromptu_core::config::TRUSTED_CONFIG_PATH, cfg_p.to_string_lossy().as_ref());
     if let Some(m) = model {
         ctx.plugin_state_insert("model_hint", json!({"model": m}));
     }
@@ -110,7 +115,7 @@ async fn wire_role(ctx: &mut Context, cfg_p: &Path, p: &str, role: &str, model: 
                     return Ok(impromptu_core::Output::default());
                 };
                 let mut next = cur;
-                next.apply_patch(impromptu_host::StatePatch {
+                next.apply_patch(impromptu_turn::StatePatch {
                     allow_tools: Some(allow),
                     ..Default::default()
                 });
@@ -122,7 +127,7 @@ async fn wire_role(ctx: &mut Context, cfg_p: &Path, p: &str, role: &str, model: 
     ctx.on("tool_policy", ["tool.call"], move |inp, _app| {
         let p = policy.clone();
         async move {
-            let tc = inp.parse::<impromptu_host::ToolCall>()?;
+            let tc = inp.parse::<impromptu_turn::ToolCall>()?;
             p.check_call(&inp.turn_state(), &tc)?;
             Ok(impromptu_core::Output::default())
         }
@@ -135,7 +140,7 @@ fn write_skills_cfg(dir: &Path, name: &str, db: &Path, paths: &str) -> PathBuf {
     write_file(
         &dir.join(name),
         &format!(
-            "{head}\n[store]\npath = \"{}\"\n[skills]\npaths = [{paths}]\n\n{}\n",
+            "{head}\n[store]\npath = \"{}\"\n[skills]\npaths = [{paths}]\n\n{}\n[plugins.flywheel]\nenabled = false\n",
             db.display(),
             oss_plugins_toml(&["skills", "tape"]),
         ),
@@ -448,7 +453,7 @@ async fn wire_store_skills_and_tape_trajectory_persist_skill_usage_in_traces_db(
         .await
         .unwrap();
 
-    let mut tape_spec = impromptu_host::plugin::load_plugins_from_roots(&[
+    let mut tape_spec = impromptu_core::plugin::load_plugins_from_roots(&[
         common::find_plugin_manifest("tape").parent().unwrap().to_path_buf(),
     ])
     .unwrap()
@@ -457,13 +462,13 @@ async fn wire_store_skills_and_tape_trajectory_persist_skill_usage_in_traces_db(
     .unwrap();
     tape_spec.callbacks.clear();
     tape_spec.env.insert("IMP_STORE_PATH".into(), db.display().to_string());
-    let mut exec = impromptu_host::plugin::ExecPlugins::from_specs(vec![tape_spec]);
+    let mut exec = impromptu_turn::plugin::ExecPlugins::from_specs(vec![tape_spec]);
     exec.prepare().await.unwrap();
     let proxy = exec.plugin_proxy("tape").unwrap();
     let to = std::time::Duration::from_secs(5);
     let su = proxy
         .call_rpc(
-            impromptu_host::plugin::METHOD_TAPE_SKILL_USAGE,
+            impromptu_tape::rpc::METHOD_TAPE_SKILL_USAGE,
             json!({"store_path": db.display().to_string(), "agent_id": "w-telemetry", "limit": 20}),
             Some(to),
         )
@@ -477,7 +482,7 @@ async fn wire_store_skills_and_tape_trajectory_persist_skill_usage_in_traces_db(
     assert_eq!(usage[0]["mode"], json!("hinted"));
     let traces = proxy
         .call_rpc(
-            impromptu_host::plugin::METHOD_TAPE_SINCE_SEQ,
+            impromptu_tape::rpc::METHOD_TAPE_SINCE_SEQ,
             json!({"store_path": db.display().to_string(), "since_seq": 0, "agent_id": "w-telemetry", "limit": 20}),
             Some(to),
         )
@@ -492,7 +497,7 @@ async fn wire_store_skills_and_tape_trajectory_persist_skill_usage_in_traces_db(
     assert_eq!(trace_ev["payload"]["skills"][0]["name"], json!("audit-skill"));
     let filtered = proxy
         .call_rpc(
-            impromptu_host::plugin::METHOD_TAPE_SKILL_USAGE,
+            impromptu_tape::rpc::METHOD_TAPE_SKILL_USAGE,
             json!({"store_path": db.display().to_string(), "agent_id": "w-telemetry", "skill_name": "audit-skill", "limit": 20}),
             Some(to),
         )
@@ -661,7 +666,7 @@ type = "text"
 async fn agent_conversation_boundary_separates_tape_thoughts_from_store_replies() {
     use common::{reply_calls, MockStep};
     use impromptu::REPLY_BOUNDARY_PROMPT;
-    use impromptu_host::{ModelReply, StreamChunk};
+    use impromptu_turn::{ModelReply, StreamChunk};
     use impromptu_swarm::{query_conversation, ConversationQuery};
     use std::time::Duration;
 
@@ -743,7 +748,7 @@ async fn agent_conversation_boundary_separates_tape_thoughts_from_store_replies(
 
     // TraceDb separately preserves internal `model.thought`, `model.chunk`, `tool.call`, and
     // `tool.done`.
-    let mut tape_spec = impromptu_host::plugin::load_plugins_from_roots(&[
+    let mut tape_spec = impromptu_core::plugin::load_plugins_from_roots(&[
         common::find_plugin_manifest("tape").parent().unwrap().to_path_buf(),
     ])
     .unwrap()
@@ -752,12 +757,12 @@ async fn agent_conversation_boundary_separates_tape_thoughts_from_store_replies(
     .unwrap();
     tape_spec.callbacks.clear();
     tape_spec.env.insert("IMP_STORE_PATH".into(), db.display().to_string());
-    let mut exec = impromptu_host::plugin::ExecPlugins::from_specs(vec![tape_spec]);
+    let mut exec = impromptu_turn::plugin::ExecPlugins::from_specs(vec![tape_spec]);
     exec.prepare().await.unwrap();
     let proxy = exec.plugin_proxy("tape").unwrap();
     let traces_val = proxy
         .call_rpc(
-            impromptu_host::plugin::METHOD_TAPE_SINCE_SEQ,
+            impromptu_tape::rpc::METHOD_TAPE_SINCE_SEQ,
             json!({"store_path": db.display().to_string(), "since_seq": 0, "agent_id": "w-conv", "limit": 50}),
             Some(Duration::from_secs(5)),
         )

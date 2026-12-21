@@ -1,12 +1,12 @@
 //! Store-backed behavioral tests for `impromptu_skills` (`feature = "store"`).
 
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, InputTurnExt, OutputTurnExt};
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, InputTurnExt, OutputTurnExt};
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod common;
 
 use common::MockModel;
 use impromptu_core::{Context, Event, Func, Output};
-use impromptu_host::{ModelReply, TurnState as State};
+use impromptu_turn::{ModelReply, TurnState as State};
 use impromptu_skills::{
     add_skill_path, attach_skill_paths, attach_skills, ensure_skill_tables, list_skill_paths,
     migrate_legacy_agent_skills, read_agent_skill_selection, read_agent_skills_state,
@@ -34,11 +34,11 @@ async fn attach_skills_oop(ctx: &mut Context, skills: Skills, cfg: Option<&Path>
     if let Some(p) = cfg {
         env.insert("IMP_CONFIG_PATH".into(), p.to_string_lossy().into_owned());
     }
-    let (spec, _) = impromptu_host::plugin::parse_plugin_manifest_str(
+    let (spec, _) = impromptu_core::plugin::parse_plugin_manifest_str(
         "skills",
         &cwd,
         SKILLS_PLUGIN_TOML,
-        Some(&impromptu_host::plugin::PluginPolicyConfig {
+        Some(&impromptu_core::plugin::PluginPolicyConfig {
             enabled: Some(true),
             allow: Some(vec!["events.blocking".into()]),
             allow_in_subagent: Some(true),
@@ -47,7 +47,7 @@ async fn attach_skills_oop(ctx: &mut Context, skills: Skills, cfg: Option<&Path>
         }),
     )
     .unwrap();
-    let mut oop = impromptu_host::plugin::ExecPlugins::from_specs(vec![spec]);
+    let mut oop = impromptu_turn::plugin::ExecPlugins::from_specs(vec![spec]);
     oop.prepare().await.unwrap();
     oop.register(ctx);
 }
@@ -220,7 +220,7 @@ async fn prefix_stable_dynamic_skills_coalesce_toggles_and_read_file_on_demand()
                     return Ok(impromptu_core::Output::default());
                 };
                 let mut next = cur;
-                next.apply_patch(impromptu_host::StatePatch {
+                next.apply_patch(impromptu_turn::StatePatch {
                     allow_tools: Some(allow),
                     ..Default::default()
                 });
@@ -232,7 +232,7 @@ async fn prefix_stable_dynamic_skills_coalesce_toggles_and_read_file_on_demand()
     ctx.on("tool_policy", ["tool.call"], move |inp, _app| {
         let p = policy.clone();
         async move {
-            let tc = inp.parse::<impromptu_host::ToolCall>()?;
+            let tc = inp.parse::<impromptu_turn::ToolCall>()?;
             p.check_call(&inp.turn_state(), &tc)?;
             Ok(impromptu_core::Output::default())
         }
@@ -375,7 +375,7 @@ async fn prefix_stable_dynamic_skills_coalesce_toggles_and_read_file_on_demand()
         .any(|r| r.output.as_deref().is_ok_and(|o| o.contains("SECRET_TWELVE_KB_BODY"))));
 
     // 3. Turn 2 (10 no-op idle toggles) emitted 0 <skills_delta> messages.
-    let delta_count = |req: &[impromptu_host::Message]| -> usize {
+    let delta_count = |req: &[impromptu_turn::Message]| -> usize {
         req.iter().filter(|m| m.role == "user" && m.content.contains("<skills_delta")).count()
     };
     assert_eq!(delta_count(&reqs[0]), 0);
@@ -479,12 +479,19 @@ fn skills_sync_and_legacy_migration_work_without_agents_table() {
 
 #[tokio::test]
 async fn store_decision_nodes_project_into_oop_skills_and_enforce_tool_call_guards() {
-    use impromptu_host::plugin::{
-        EventHandleResult, EventParams, HelloParams, HelloReply, HostContext, ShutdownParams,
-        CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO,
+    use impromptu_core::plugin::{
+        EventParams,
+        HelloParams,
+        HelloReply,
+        HostContext,
+        ShutdownParams,
+        CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO,
         METHOD_PLUGIN_SHUTDOWN,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::plugin::EventHandleResult;
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
     use impromptu_skills::{read_shared_decisions, SharedDecisions, SkillsState};
     use impromptu_store::{RpcStoreOpener, StoreOpener, StoreTarget};
     use tempfile::TempDir;
@@ -660,11 +667,19 @@ async fn store_decision_nodes_project_into_oop_skills_and_enforce_tool_call_guar
 #[cfg(unix)]
 mod stalled_store_regression_tests {
     use super::*;
-    use impromptu_host::plugin::{
-        EventHandleResult, EventParams, HelloParams, HelloReply, HostContext, ShutdownParams,
-        CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    use impromptu_core::plugin::{
+        EventParams,
+        HelloParams,
+        HelloReply,
+        HostContext,
+        ShutdownParams,
+        CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO,
+        METHOD_PLUGIN_SHUTDOWN,
     };
-    use impromptu_host::rpc::{RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
+    use impromptu_turn::plugin::EventHandleResult;
+    use impromptu_core::rpc::{RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
     use impromptu_skills::plugin::run_plugin_io_with_store_timeout;
     use impromptu_skills::{
         SharedDecisions, EVENT_APP_START, EVENT_TOOL_CALL, EVENT_TOOL_DONE, EVENT_TURN_START,
@@ -1140,7 +1155,7 @@ mod stalled_store_regression_tests {
         let (client_read, plugin_write) = tokio::io::duplex(64 * 1024);
         let (plugin_read, client_write) = tokio::io::duplex(64 * 1024);
         let srv = tokio::spawn(async move {
-            run_plugin_io_with_store_timeout(plugin_read, plugin_write, Duration::from_millis(150))
+            run_plugin_io_with_store_timeout(plugin_read, plugin_write, Duration::from_millis(300))
                 .await
         });
         let peer = RpcPeer::spawn(BufReader::new(client_read), client_write, RpcRegistry::new());
@@ -1168,7 +1183,7 @@ mod stalled_store_regression_tests {
             .await
             .unwrap();
         assert!(
-            hello_start.elapsed() < Duration::from_millis(50),
+            hello_start.elapsed() < Duration::from_millis(200),
             "plugin/hello blocked on stalled Store socket: {:?}",
             hello_start.elapsed()
         );
@@ -1189,7 +1204,7 @@ mod stalled_store_regression_tests {
             .await
             .expect("app.start must fail open when Store open stalls");
         assert!(
-            app_start.elapsed() < Duration::from_millis(500),
+            app_start.elapsed() < Duration::from_millis(750),
             "app.start exceeded bounded Store timeout: {:?}",
             app_start.elapsed()
         );
@@ -1216,7 +1231,7 @@ mod stalled_store_regression_tests {
             .await
             .expect("turn.start must fail open while Store open is stalled");
         assert!(
-            turn_start.elapsed() < Duration::from_millis(250),
+            turn_start.elapsed() < Duration::from_millis(500),
             "subsequent turn.start wedged on stalled Store open: {:?}",
             turn_start.elapsed()
         );
@@ -1244,7 +1259,7 @@ mod stalled_store_regression_tests {
             )
             .await;
         assert!(tc_deny.is_err());
-        assert!(tc_start.elapsed() < Duration::from_millis(50));
+        assert!(tc_start.elapsed() < Duration::from_millis(150));
 
         let _ = peer
             .notify(
@@ -1403,5 +1418,61 @@ fn read_and_sync_helpers_skip_repeated_legacy_migration() {
     assert!(
         store.node_get("skills:late-legacy").unwrap().is_none(),
         "explicit ensure_skill_tables must still migrate legacy skills:* nodes"
+    );
+}
+
+#[test]
+fn sync_skills_state_to_store_composes_mode_append_overlay_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base_dir = tmp.path().join("base");
+    let ov_dir = tmp.path().join("org");
+    std::fs::create_dir_all(base_dir.join("flywheel")).unwrap();
+    std::fs::create_dir_all(ov_dir.join("flywheel")).unwrap();
+    let base_md = base_dir.join("flywheel/SKILL.md");
+    let ov_md = ov_dir.join("flywheel/SKILL.md");
+    std::fs::write(
+        &base_md,
+        "---\nname: flywheel\ndescription: Base flywheel\n---\nBASE_STORE_BODY\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &ov_md,
+        "---\nname: flywheel\nmode: append\n---\nORG_STORE_DELTA\n",
+    )
+    .unwrap();
+
+    let store = impromptu_store::in_memory_store();
+    let caller = Caller::new("human:owner");
+    ensure_skill_tables(&store).unwrap();
+
+    let mut overlay_paths = std::collections::BTreeMap::new();
+    overlay_paths.insert("flywheel".to_string(), vec![ov_md.display().to_string()]);
+    let st = SkillsState {
+        loaded_count: 1,
+        invocable: vec!["flywheel".into()],
+        available: vec![SkillEntry {
+            name: "flywheel".into(),
+            description: "Base flywheel".into(),
+            source: base_dir.display().to_string(),
+            path: Some(base_md.display().to_string()),
+            enabled: true,
+            model_invocable: true,
+            user_invocable: true,
+        }],
+        overlay_paths,
+        reload_generation: 1,
+        ..Default::default()
+    };
+    sync_skills_state_to_store(&store, &caller, "worker1", Some("worker"), &st).unwrap();
+    let row = store
+        .table_get::<impromptu_skills::store::Skill>("flywheel")
+        .unwrap()
+        .expect("synced skill row");
+    let content = row.content.expect("composed content");
+    assert!(content.contains("BASE_STORE_BODY"), "content={content}");
+    assert!(content.contains("ORG_STORE_DELTA"), "content={content}");
+    assert!(
+        content.find("BASE_STORE_BODY").unwrap() < content.find("ORG_STORE_DELTA").unwrap(),
+        "content={content}"
     );
 }

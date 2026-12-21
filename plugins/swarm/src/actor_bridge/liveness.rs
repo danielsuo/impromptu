@@ -58,7 +58,7 @@ impl Plugin for ActorLiveness {
             return Ok(());
         }
         let cfg = self.clone();
-        ctx.func(impromptu_host::annotate_contract(
+        ctx.func(impromptu_core::annotate_contract(
             Func::on(
                 ACTOR_LIVENESS_NAME,
                 [EVENT_STORE_COMMIT_AFTER, EVENT_CRON_TICK],

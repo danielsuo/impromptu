@@ -12,12 +12,11 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use impromptu_host::config::{load_config_json, match_role_entry, opt_trimmed};
-use impromptu_host::plugin::{
-    discover_config_and_root_plugins_tolerant, discover_config_root_and_builtin_plugins_tolerant,
-    PluginRunState, PluginRuntimeStatus, PluginSpec, METHOD_STORE_READ,
-};
-use impromptu_host::rpc::MethodSpec;
+use impromptu_core::config::{load_config_json, match_role_entry, opt_trimmed};
+use impromptu_core::plugin::{discover_config_and_root_plugins_tolerant, discover_config_root_and_builtin_plugins_tolerant, PluginSpec};
+use impromptu_services::plugin_host::{PluginRunState, PluginRuntimeStatus};
+use impromptu_store::rpc::METHOD_STORE_READ;
+use impromptu_core::rpc::MethodSpec;
 use impromptu_core::Context;
 use impromptu_services::plugin_bridge::{
     is_retired_builtin_record, table_decl_to_spec, PluginRecord,

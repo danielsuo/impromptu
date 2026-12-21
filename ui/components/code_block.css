@@ -6,6 +6,7 @@
       display: flex;
       flex-direction: column;
       min-inline-size: 0;
+      max-inline-size: 100%;
       border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-md);
       background-color: var(--imp-surface-2);
@@ -81,8 +82,12 @@
     }
 
     .imp-cb-scroll {
+      min-inline-size: 0;
+      max-inline-size: 100%;
       overflow: auto;
-      overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior-x: contain;
+      overscroll-behavior-y: auto;
       touch-action: pan-x pan-y;
       padding-block: var(--imp-space-2);
     }
@@ -172,6 +177,38 @@
     .imp-tok-cmt {
       color: var(--imp-fg-subtle);
       font-style: italic;
+    }
+
+    /* Atom One Dark/Light syntax role mapping (purple kw, green str, amber num/attr,
+       yellow type, blue fn, cyan meta, red del) using strictly --imp-* tokens (AA >= 4.5:1). */
+    @media not (prefers-contrast: more) {
+      html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope .imp-tok-kw {
+        color: color-mix(in oklab, var(--imp-chart-4) 65%, var(--imp-chart-6));
+      }
+
+      html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope :is(.imp-tok-str, .imp-tok-add) {
+        color: var(--imp-ok);
+      }
+
+      html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope :is(.imp-tok-num, .imp-tok-attr) {
+        color: var(--imp-chart-div-pos);
+      }
+
+      html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope .imp-tok-type {
+        color: var(--imp-warn);
+      }
+
+      html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope .imp-tok-fn {
+        color: var(--imp-accent-text);
+      }
+
+      html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope .imp-tok-meta {
+        color: var(--imp-info);
+      }
+
+      html[data-theme='terminal-one-dark']:not([data-contrast='more']) :scope .imp-tok-del {
+        color: var(--imp-danger);
+      }
     }
 
     @media (any-pointer: coarse) {

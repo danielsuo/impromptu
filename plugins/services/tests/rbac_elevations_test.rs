@@ -1,9 +1,9 @@
 //! Behavioral tests for multi-tenant RBAC, instruction provenance, persisted channel ACLs,
 //! `ScopedStoreGuard`, and audited time-boxed `Elevation` grants in `impromptu_services`.
 
-use impromptu_host::FuncToolExt;
+use impromptu_turn::FuncToolExt;
 use impromptu_core::{Func, Output};
-use impromptu_host::{DoorClass, TurnState as State, ToolCall};
+use impromptu_turn::{DoorClass, TurnState as State, ToolCall};
 use impromptu_services::RuntimeGrantQuery;
 use impromptu_services::tool_access::{
     grant_tool_access, sync_tools_into_store, GrantToolAccessReq, ToolGrantEffect,
@@ -995,7 +995,7 @@ async fn tool_policy_and_store_rbac_plugin_matrix_and_operator_only_boundary() {
 #[tokio::test]
 async fn r1_p1_oop_impromptu_rbac_authoritative_store_tag_strip_and_clock_rewind() {
     use impromptu_core::StateFn;
-    use impromptu_host::plugin::resolve_bare_plugin_exe;
+    use impromptu_core::plugin::resolve_bare_plugin_exe;
     use impromptu_services::rbac::{Rbac, RbacConfig};
     use impromptu_store::{
         Caller, CommitOp, NodePutReq, RpcStoreOpener, StoreOpener, StoreTarget,
@@ -1296,7 +1296,7 @@ async fn r1_p1_oop_impromptu_rbac_authoritative_store_tag_strip_and_clock_rewind
 #[tokio::test]
 async fn roster_admin_elevation_and_tier3_tool_authorizer_enforce_least_privilege() {
     use impromptu_core::Plugin;
-    use impromptu_host::ToolAuthorizer;
+    use impromptu_turn::ToolAuthorizer;
     use impromptu_services::ToolPolicy;
     use impromptu_services::tool_access::{
         ensure_tool_grant_table, new_session_grant_cache, ToolAccessPolicy, ToolAccessRuntime,

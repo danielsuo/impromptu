@@ -320,11 +320,11 @@ aliases = ["quota", "/quota"]
 
 [[ui.commands]]
 id = "models.guardrails.open"
-title = "Guardrails"
-description = "Inspect shared-slot guardrails, policy bounds, ceilings & multi-metric telemetry."
+title = "Slots"
+description = "Inspect shared-slot pools, guardrails & multi-metric telemetry."
 door = "read"
-target = "?view=quota&tab=guardrails"
-aliases = ["guardrails", "/guardrails"]
+target = "?view=quota&tab=slots"
+aliases = ["slots", "/slots", "guardrails", "/guardrails"]
 
 [[ui.commands]]
 id = "models.refresh"

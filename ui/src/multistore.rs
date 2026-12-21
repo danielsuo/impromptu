@@ -4,10 +4,11 @@ use crate::server::{blocking, json_ok, parse_req_json, req_str, ActiveStore, Api
 use crate::{collect_ui_state_json, init_ui_store, plugins, AgentServices, ServerConfig};
 use axum::body::Bytes;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use impromptu_host::config::resolve_path;
-use impromptu_host::plugin::{CommandDescriptor, ObjectDescriptor, PluginRuntimeStatus};
+use impromptu_core::config::resolve_path;
+use impromptu_core::plugin::{CommandDescriptor, ObjectDescriptor};
+use impromptu_services::plugin_host::PluginRuntimeStatus;
 use impromptu_store::{
     epoch_now_ms as now_epoch_ms, is_memory_target, is_remote_store_target, opt_trimmed,
     validate_identifier, NodeQuery, RpcStoreOpener, Store, StoreOpener, StoreTarget,
@@ -406,6 +407,7 @@ fn collect_federated_state_with_catalog(
         &obs.bucket_rows,
         now_ms,
     );
+    let user_name = crate::resolve_human_user(cfg);
     let mut out = json!({
         "store_path": active.store_path.display().to_string(),
         "active_store_id": active.store_id,
@@ -422,7 +424,7 @@ fn collect_federated_state_with_catalog(
         "events": events,
         "conversation": conversation,
         "ui_version": &cat.ui_version,
-        "human_user": crate::resolve_human_user(cfg),
+        "ui_build_id": &cat.ui_build_id,
         "hot_reload": cfg.hot_reload,
         "allow_restart": cfg.allow_restart,
         "construction_mode": cat.construction_mode.unwrap_or(cfg.construction_mode),
@@ -449,6 +451,9 @@ fn collect_federated_state_with_catalog(
         "oop_layouts": &cat.plugin_layouts,
     });
     if let Some(obj) = out.as_object_mut() {
+        obj.insert("human_user".into(), json!(&user_name));
+        obj.insert("user_name".into(), json!(&user_name));
+        obj.insert("viewer".into(), crate::viewer_json(&user_name));
         obj.insert(
             "disabled_plugins".into(),
             json!(disabled_set.into_iter().collect::<Vec<_>>()),
@@ -673,7 +678,11 @@ enum StateFastCheck {
     Miss(crate::services::StateCacheStamp, crate::services::DbFileStamp),
 }
 
-async fn state_response(state: &AppState, stores_param: Option<&str>) -> Result<Response, ApiErr> {
+async fn state_response(
+    state: &AppState,
+    headers: &HeaderMap,
+    stores_param: Option<&str>,
+) -> Result<Response, ApiErr> {
     let overlay = StateOverlay::capture(state);
     let cache = Arc::clone(&state.read_cache);
     if let Some(raw) = stores_param {
@@ -731,7 +740,11 @@ async fn state_response(state: &AppState, stores_param: Option<&str>) -> Result<
             Ok(bytes)
         })
         .await?;
-        return Ok(state_json_response(bytes));
+        return Ok(state_json_response(apply_request_viewer_override(
+            bytes,
+            &state.cfg,
+            headers,
+        )));
     }
     let key = crate::services::StateCacheKey {
         store_path: overlay.active.store_path.clone(),
@@ -793,14 +806,40 @@ async fn state_response(state: &AppState, stores_param: Option<&str>) -> Result<
             }
         }
     };
-    Ok(state_json_response(snap))
+    Ok(state_json_response(apply_request_viewer_override(
+        snap,
+        &state.cfg,
+        headers,
+    )))
+}
+
+fn apply_request_viewer_override(bytes: Bytes, cfg: &ServerConfig, headers: &HeaderMap) -> Bytes {
+    let Some(req_user) = crate::auth::extract_request_human_user(headers) else {
+        return bytes;
+    };
+    if req_user == crate::resolve_human_user(cfg) {
+        return bytes;
+    }
+    let Ok(mut val) = serde_json::from_slice::<Value>(&bytes) else {
+        return bytes;
+    };
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("human_user".into(), json!(&req_user));
+        obj.insert("user_name".into(), json!(&req_user));
+        obj.insert("viewer".into(), crate::viewer_json(&req_user));
+    }
+    serde_json::to_vec(&val).map(Bytes::from).unwrap_or(bytes)
 }
 
 pub(crate) async fn handle_get_state(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Response, ApiErr> {
-    state_response(&state, q.get("stores").map(String::as_str)).await
+    if state.cfg.ui_assets_root.is_some() {
+        let _ = crate::server::refresh_ui_version(&state).await;
+    }
+    state_response(&state, &headers, q.get("stores").map(String::as_str)).await
 }
 
 pub(crate) async fn handle_get_stores(State(state): State<AppState>) -> Result<Response, ApiErr> {

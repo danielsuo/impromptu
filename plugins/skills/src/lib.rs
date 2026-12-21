@@ -1,6 +1,14 @@
 //! Self-contained `SKILL.md` parser, manifest loader, and `Skills` plugin on `impromptu`.
 
 pub mod contract;
+pub mod rpc {
+    //! Canonical `skill/read` & `skills/reload` RPC contract types and `MethodSpec` helpers.
+    pub use crate::contract::{
+        methods, skill_read_method_spec, skills_host_methods, skills_plugin_methods,
+        skills_reload_method_spec, skills_rpc_methods, SkillReadParams, SkillReadResult,
+        SkillsReloadParams, SkillsReloadResult, METHOD_SKILLS_RELOAD, METHOD_SKILL_READ,
+    };
+}
 pub mod discovery;
 pub mod guards;
 pub mod handlers;
@@ -20,21 +28,23 @@ pub mod watch;
 
 pub use contract::{
     config_schema, find_skills_bin, methods, skills_host_methods, skills_plugin_methods,
-    validate_channel_prompt_files, validate_confined_relative_path, validate_pinned_skills,
-    PinnedSkillConfig, SkillCallbackSpec, SkillsAppStartPayload, SkillsCompactionDonePayload,
-    SkillsPluginConfig, SkillsToolCallPayload, SkillsToolDonePayload, SkillsTurnDonePayload,
+    skills_reload_method_spec, skills_rpc_methods, validate_channel_prompt_files,
+    validate_confined_relative_path, validate_pinned_skills, PinnedSkillConfig, SkillCallbackSpec,
+    SkillsAppStartPayload, SkillsCompactionDonePayload, SkillsPluginConfig, SkillsReloadParams,
+    SkillsReloadResult, SkillsToolCallPayload, SkillsToolDonePayload, SkillsTurnDonePayload,
     SkillsTurnStartPayload, CAPABILITY_EVENTS_BLOCKING, CAPABILITY_TABLES, EVENT_APP_START,
     EVENT_COMPACTION_DONE, EVENT_TOOL_CALL, EVENT_TOOL_DONE, EVENT_TURN_DONE, EVENT_TURN_START,
     MAX_CHANNEL_PROMPT_FILES, MAX_PINNED_SKILLS, MAX_PINNED_SKILLS_TOTAL_BYTES,
-    MAX_PINNED_SKILL_BYTES, PINNED_SKILLS_TOTAL_TRUNCATED_MARKER, PINNED_SKILL_TRUNCATED_MARKER,
-    PLUGIN_NAME, PLUGIN_VERSION, RPC_VERSION, SKILLS_CALLBACK_SPECS, SKILLS_CAPABILITIES,
-    SKILLS_CONSUMED_EVENTS, SKILLS_PLUGIN_TOML, SKILLS_TABLE_NAMES, TABLE_AGENT_SKILLS,
-    TABLE_ROLE_SKILLS, TABLE_SKILLS, TABLE_SKILL_PATHS,
+    MAX_PINNED_SKILL_BYTES, METHOD_SKILLS_RELOAD, PINNED_SKILLS_TOTAL_TRUNCATED_MARKER,
+    PINNED_SKILL_TRUNCATED_MARKER, PLUGIN_NAME, PLUGIN_VERSION, RPC_VERSION, SKILLS_CALLBACK_SPECS,
+    SKILLS_CAPABILITIES, SKILLS_CONSUMED_EVENTS, SKILLS_PLUGIN_TOML, SKILLS_TABLE_NAMES,
+    TABLE_AGENT_SKILLS, TABLE_ROLE_SKILLS, TABLE_SKILLS, TABLE_SKILL_PATHS,
 };
 #[cfg(feature = "store")]
 pub(crate) use discovery::configured_skill_paths;
 pub(crate) use discovery::{
-    canon_or_self, discover_skill_assets, load_skills_with_origin_checked,
+    canon_or_self, compose_loaded_skill, discover_skill_assets,
+    load_raw_skills_with_origin_checked, load_skills_with_origin_checked,
 };
 pub use discovery::{
     discover_agents_md_sections_from, load_skills, load_skills_with_roots, match_turn_skills,
@@ -50,14 +60,17 @@ pub use guards::{
 };
 pub(crate) use handlers::{env_on, read_plugin_state};
 pub use handlers::{
-    attach_skill_paths, attach_skills, handle_app_start, handle_compaction_done, handle_turn_start,
-    handle_turn_start_capability_only, BundledSkills, ChannelPromptFiles, DynamicSkillPaths,
-    RoleSkillBindings, SkillEntry, SkillSelection, SkillTurnUsage, Skills, SkillsConfigState,
-    SkillsState,
+    attach_skill_paths, attach_skills, handle_app_start, handle_compaction_done,
+    handle_skills_reload, handle_turn_start, handle_turn_start_capability_only, BundledSkills,
+    ChannelPromptFiles, DynamicSkillPaths, RoleSkillBindings, SkillEntry, SkillSelection,
+    SkillTurnUsage, Skills, SkillsConfigState, SkillsState,
 };
-pub use impromptu_host::config::{resolve_path, resolve_path_with_roots};
+pub use impromptu_core::config::{resolve_path, resolve_path_with_roots};
 pub(crate) use markdown::{is_false, is_zero_u64, src_str, trunc};
-pub use markdown::{parse_skill_markdown, render_skills_prompt, LoadedSkill, Skill};
+pub use markdown::{
+    compose_skill_overlay, parse_skill_markdown, read_composed_skill_body, render_skills_prompt,
+    LoadedSkill, Skill, SkillOverlayMode,
+};
 #[cfg(feature = "store")]
 pub use store::{
     add_skill_path, agent_skill_pk, ensure_skill_tables, is_file_skill_source,
@@ -70,5 +83,8 @@ pub use store::{
     sync_plugin_skills, sync_skills_state_to_store, AgentSkill, LegacyAgentSkills,
     PluginSkillBundle, RoleSkill, SkillPath,
 };
-pub use sync::{render_pinned_skills_block, RenderedPinnedSkills, SkillsSyncState};
+pub use sync::{
+    parse_skills_reload_bust_cache, render_pinned_skills_block, RenderedPinnedSkills,
+    SkillsSyncState, RELOADED_SKILLS_REREAD_CUE,
+};
 

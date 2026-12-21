@@ -5,10 +5,9 @@
 //! expiry sweeps, `Rbac` composition, and enabled/disabled group modularity.
 
 use impromptu_core::{CancellationToken, Context, Event, EventQueue, Input, Plugin};
-use impromptu_host::plugin::load_spec_from_path_with_default_grant;
-use impromptu_host::{
-    ContextContractExt, ContextTurnExt, DoorClass, FuncToolExt, ToolCall, TurnState,
-};
+use impromptu_core::plugin::load_spec_from_path_with_default_grant;
+use impromptu_core::contracts::ContextContractExt;
+use impromptu_turn::{ContextTurnExt, DoorClass, FuncToolExt, ToolCall, TurnState};
 use impromptu_services::{
     approve_elevation, consume_one_shot_elevation, effective_self_serve_groups,
     has_active_elevation, has_active_one_shot_elevation, list_elevations, rbac_runtime_allow,
@@ -1261,7 +1260,7 @@ async fn cron_tick_expiry_sweep_idempotency_config_validation_and_group_modulari
             "schema drift for tool '{}'",
             tool_decl.name
         );
-        assert_eq!(Some(registered.door()), tool_decl.door);
+        assert_eq!(Some(registered.door().as_str()), tool_decl.door.as_deref());
     }
 
     // Concurrent elevation_request calls allocate distinct CAS-protected IDs without collision.

@@ -20,8 +20,8 @@ use dry_run::{
     RpcDryRunOpts, TraceQueryOpts,
 };
 use render::{
-    render_config, render_hooks, render_methods, render_overview, render_plugins, render_tables,
-    render_tools,
+    render_config, render_hooks, render_methods, render_overview, render_plugins, render_stack,
+    render_tables, render_tools,
 };
 use std::path::{Path, PathBuf};
 
@@ -70,6 +70,8 @@ pub enum InspectCommand {
         /// Optional dotted key or prefix filter (e.g. `model`, `store`, `tool_policy`).
         key: Option<String>,
     },
+    /// Inspect resolved `[[stack]]` layers, shadow provenance, `cmd_overridden`, and pinned policies.
+    Stack,
     /// Inspect the cross-plugin `ContractGraph` (groups, Funcs, events, state keys, requires) and run the 6-check audit.
     Graph {
         /// Output format: `table`, `json`, `dot`, or `mermaid`.
@@ -152,11 +154,50 @@ pub async fn run_inspect_command(
         return render_config(&cfg_insp, key.as_deref(), as_json);
     }
 
+    if let Some(InspectCommand::Stack) = args.command {
+        let env_sel = std::env::var(impromptu_core::stack::STACK_ENV_VAR).ok();
+        let resolved_cfg = impromptu_core::config::resolve_config_path(cfg);
+        if cli.opts.stack.is_none() && env_sel.as_deref().is_none_or(|s| s.trim().is_empty()) {
+            let has_stack = resolved_cfg
+                .as_deref()
+                .filter(|p| p.is_file())
+                .and_then(|p| {
+                    impromptu_core::config::load_config_json(p)
+                        .ok()
+                        .and_then(|v| {
+                            impromptu_core::stack::parse_stack_entries(&v, p.parent()).ok()
+                        })
+                })
+                .is_some_and(|e| !e.is_empty());
+            if !has_stack {
+                if as_json {
+                    println!(
+                        "{{\"entries\":[],\"plugins\":{{}},\"note\":\"no [[stack]] configured\"}}"
+                    );
+                } else {
+                    println!(
+                        "No [[stack]] configured (using legacy discovery / built-in roots)."
+                    );
+                }
+                return Ok(());
+            }
+        }
+        let entries = impromptu_core::stack::resolve_bootstrap_stack(
+            cli.opts.stack.as_deref(),
+            env_sel.as_deref(),
+            resolved_cfg.as_deref(),
+            &[],
+        )?;
+        let resolved = impromptu_core::stack::resolve_stack(&entries, &[])?;
+        return render_stack(&resolved, as_json);
+    }
+
     let (inspection, services) =
         collect_cli_inspection(cli, cfg, builtin_plugin_roots, args.live).await?;
 
     match &args.command {
         None => render_overview(&inspection, as_json),
+        Some(InspectCommand::Stack) => unreachable!("handled above"),
         Some(InspectCommand::Plugins { name }) => {
             render_plugins(&inspection.plugins, name.as_deref(), as_json)
         }

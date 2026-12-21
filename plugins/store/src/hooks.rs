@@ -14,7 +14,7 @@ use crate::policy::{
 use impromptu_core::{
     matches_event, BoxFut, Context, Event, Input, Output, Plugin, StateFn, StatePutFn,
 };
-use impromptu_host::plugin::ExecPlugins;
+use impromptu_turn::plugin::ExecPlugins;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -174,10 +174,11 @@ impl StoreHooks {
             ctx.max_event_depth = DEFAULT_MAX_COMMIT_DEPTH;
         }
         {
-            use impromptu_host::{ContextContractExt, EntityScope, PluginContractMeta};
+            use impromptu_core::{EntityScope, PluginContractMeta};
+            use impromptu_core::contracts::ContextContractExt;
             ctx.declare_plugin_contract(
                 PluginContractMeta::new("store", EntityScope::Store)
-                    .kind(impromptu_host::plugin::PluginGroupKind::Capability)
+                    .kind(impromptu_core::contracts::PluginGroupKind::Capability)
                     .pinned(true)
                     .binary("impromptu-store")
                     .description("Authoritative Store commit dispatcher (store.commit.* and cron.tick).")
@@ -201,7 +202,8 @@ impl StoreHooks {
             runtime,
         });
         let weak_hooks = Arc::downgrade(&hooks);
-        hooks.runtime.handle.spawn(run_after_worker(weak_hooks, backend, after_rx));
+        let weak_backend = Arc::downgrade(&backend);
+        hooks.runtime.handle.spawn(run_after_worker(weak_hooks, weak_backend, after_rx));
         Ok(hooks)
     }
 
@@ -278,20 +280,20 @@ impl StoreHooks {
     /// Atomically enables or disables every `core::Func` owned by `group` on this
     /// Store's `Context` (refusing pinned groups such as `store`).
     pub fn set_group_enabled(&self, group: &str, enabled: bool) -> Result<bool, String> {
-        use impromptu_host::ContextContractExt;
+        use impromptu_core::contracts::ContextContractExt;
         self.mutate_context(|ctx| ctx.set_plugin_group_enabled(group, enabled))
     }
 
     /// Atomically enables or disables a coupled set of `core::Plugin` groups under
     /// one `StoreHooks` write lock, validating pinned/known invariants before mutating.
     pub fn set_groups_enabled(&self, groups: &[String], enabled: bool) -> Result<usize, String> {
-        use impromptu_host::ContextContractExt;
+        use impromptu_core::contracts::ContextContractExt;
         self.mutate_context(|ctx| ctx.set_plugin_groups_enabled(groups, enabled))
     }
 
     /// Returns whether `group` is currently enabled on this Store's `Context`.
     pub fn is_group_enabled(&self, group: &str) -> bool {
-        use impromptu_host::ContextContractExt;
+        use impromptu_core::contracts::ContextContractExt;
         self.context_snapshot().is_plugin_group_enabled(group)
     }
 
@@ -340,7 +342,7 @@ impl StoreHooks {
         &self,
         cfg_path: Option<&Path>,
         roots: &[std::path::PathBuf],
-        mut host_ctx: impromptu_host::plugin::HostContext,
+        mut host_ctx: impromptu_core::plugin::HostContext,
     ) -> Result<usize, String> {
         self.oop_load_once
             .get_or_try_init(|| async move {
@@ -349,7 +351,7 @@ impl StoreHooks {
                     return Ok(0);
                 }
                 if host_ctx.config_path.is_none() {
-                    host_ctx.config_path = impromptu_host::config::resolve_config_path(cfg_path);
+                    host_ctx.config_path = impromptu_core::config::resolve_config_path(cfg_path);
                 }
                 exec.apply_host_context(&host_ctx);
                 let count = exec.specs().len();
@@ -410,6 +412,7 @@ impl StoreHooks {
             return;
         }
         let weak = Arc::downgrade(self);
+        let weak_backend = Arc::downgrade(&backend);
         let local_cancel = self.cron_cancel.clone();
         self.runtime.handle.spawn(async move {
             loop {
@@ -430,7 +433,7 @@ impl StoreHooks {
                         }
                     }
                 }
-                let Some(hooks) = weak.upgrade() else {
+                let (Some(hooks), Some(backend)) = (weak.upgrade(), weak_backend.upgrade()) else {
                     break;
                 };
                 if local_cancel.is_cancelled()
@@ -1312,15 +1315,19 @@ fn explicit_preconditions_hold(backend: &dyn StoreBackend, pre: &[Precondition])
 
 async fn run_after_worker(
     weak_hooks: std::sync::Weak<StoreHooks>,
-    backend: Arc<dyn StoreBackend>,
+    weak_backend: std::sync::Weak<dyn StoreBackend>,
     mut rx: mpsc::UnboundedReceiver<AfterBatch>,
 ) {
     while let Some(batch) = rx.recv().await {
-        let Some(hooks) = weak_hooks.upgrade() else {
+        let (Some(hooks), Some(backend)) = (weak_hooks.upgrade(), weak_backend.upgrade()) else {
             batch.root.dec();
-            return;
+            continue;
         };
         process_after_batch(&hooks, &backend, &batch).await;
+        // Release upgraded strong refs before signaling `root.wait_drained()` so a caller that
+        // drops the last `Store` right after `commit` returns closes the backend synchronously.
+        drop(hooks);
+        drop(backend);
         batch.root.dec();
     }
 }

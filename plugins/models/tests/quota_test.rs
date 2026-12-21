@@ -615,7 +615,7 @@ fn migrate_legacy_quota_works_on_reopened_store_without_ensure_table() {
 
 #[test]
 fn quota_bucket_meta_round_trip_and_strict_validation() {
-    use impromptu_host::plugin::{CatalogBucketEntry, CatalogDelta, CatalogUsageEvent};
+    use impromptu_models::{CatalogBucketEntry, CatalogDelta, CatalogUsageEvent};
     use impromptu_models::{
         apply_catalog_delta, ensure_quota_tables, GuardrailDim, QuotaBucketMeta, QuotaGuardrail,
         QuotaGuardrailDims, QuotaPoolKind, QuotaRegime, QuotaSharingScope,
@@ -892,7 +892,7 @@ fn quota_bucket_meta_round_trip_and_strict_validation() {
 #[tokio::test]
 async fn decoupled_quota_guard_normalized_store_predispatch_reset_and_429_tracking() {
     use impromptu_core::{Context, Event, Input, Output};
-    use impromptu_host::{OutputTurnExt, StepDecision};
+    use impromptu_turn::{OutputTurnExt, StepDecision};
     use impromptu_models::{
         ensure_quota_tables, ModelMeta, QuotaBucketMeta, QuotaGuard, QuotaGuardrail, QuotaPoolKind,
         QuotaRegime, DEFAULT_QUOTA_STALE_AFTER_MS, EVENT_TRACE_QUOTA_COOLDOWN, QUOTA_GUARD_NAME,
@@ -1079,11 +1079,18 @@ async fn decoupled_quota_guard_normalized_store_predispatch_reset_and_429_tracki
 
 #[tokio::test]
 async fn consolidated_models_groups_independent_disable_and_strict_config() {
-    use impromptu_host::plugin::{
-        EventHandleResult, EventParams, GroupConfigEntry, HelloParams, HelloReply, PluginManifest,
-        CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO,
+    use impromptu_core::plugin::{
+        EventParams,
+        GroupConfigEntry,
+        HelloParams,
+        HelloReply,
+        PluginManifest,
+        CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::plugin::EventHandleResult;
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
     use impromptu_models::gemini::GeminiRuntime;
     use impromptu_models::oop_bin::build_models_plugin;
     use impromptu_models::QuotaGuard;
@@ -1220,13 +1227,22 @@ async fn consolidated_models_groups_independent_disable_and_strict_config() {
 
 #[tokio::test] // allow_core_test
 async fn oop_quota_guard_cleared_watermark_unblocks_pre_clear_bucket_and_candidate() {
-    use impromptu_host::plugin::{
-        EventHandleResult, EventParams, GroupConfigEntry, HelloParams, HelloReply, HostContext,
-        StateGetParams, StateGetResult, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE,
-        METHOD_PLUGIN_HELLO, METHOD_STATE_GET,
+    use impromptu_core::plugin::{
+        EventParams,
+        GroupConfigEntry,
+        HelloParams,
+        HelloReply,
+        HostContext,
+        StateGetParams,
+        StateGetResult,
+        CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO,
+        METHOD_STATE_GET,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
-    use impromptu_host::StepDecision;
+    use impromptu_turn::plugin::EventHandleResult;
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::StepDecision;
     use impromptu_models::oop_bin::build_models_plugin;
     use impromptu_models::{
         upsert_models_for_provider, upsert_quota_bucket, Model, QuotaBucket, QuotaBucketMeta,
@@ -1437,14 +1453,22 @@ async fn oop_quota_guard_cleared_watermark_unblocks_pre_clear_bucket_and_candida
 
 #[tokio::test] // allow_core_test
 async fn oop_models_group_config_avoids_reserved_cmd_preserves_exec_and_reloads_atomically() {
-    use impromptu_host::plugin::{
-        ConfigReloadParams, ConfigReloadResult, GroupConfigEntry, HelloParams, HelloReply,
-        HostContext, ModelCompleteParams, ModelCompleteResult, PluginManifest,
-        CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD, METHOD_MODEL_COMPLETE, METHOD_PLUGIN_HELLO,
+    use impromptu_core::plugin::{
+        ConfigReloadParams,
+        ConfigReloadResult,
+        GroupConfigEntry,
+        HelloParams,
+        HelloReply,
+        HostContext,
+        PluginManifest,
+        CORE_PLUGIN_RPC_VERSION,
+        METHOD_CONFIG_RELOAD,
+        METHOD_PLUGIN_HELLO,
         PLUGIN_POLICY_KEYS,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
-    use impromptu_host::Message;
+    use impromptu_turn::plugin::{ModelCompleteParams, ModelCompleteResult, METHOD_MODEL_COMPLETE};
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::Message;
     use impromptu_models::oop_bin::build_models_plugin;
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -1653,7 +1677,7 @@ async fn oop_models_group_config_avoids_reserved_cmd_preserves_exec_and_reloads_
 
 #[test]
 fn bucket_meta_null_overlay_guardrail_freshness_link_scheme_and_gemini_nan_capacity() {
-    use impromptu_host::plugin::{CatalogBucketEntry, CatalogDelta};
+    use impromptu_models::{CatalogBucketEntry, CatalogDelta};
     use impromptu_models::gemini::plugin::{is_gemini_model_spec, usage_to_catalog_delta};
     use impromptu_models::gemini::{GeminiQuotaHint, GeminiUsage, GeminiUsageEvent};
     use impromptu_models::{

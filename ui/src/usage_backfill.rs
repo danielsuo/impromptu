@@ -3,9 +3,9 @@
 
 use crate::server::ActiveStore;
 use crate::trace_rpc::{rpc_since_seq, TraceEntry};
-use impromptu_host::plugin::PluginHost;
+use impromptu_services::plugin_host::PluginHost;
 use impromptu_models::Model;
-use impromptu_host::config::traces_db_path_for_store;
+use impromptu_core::config::traces_db_path_for_store;
 use impromptu_store::{Store, TableQuery};
 use impromptu_telemetry::backfill::{
     backfill_usage_to_store_with_models, load_backfill_cursor, BackfillModelMeta,

@@ -10,18 +10,32 @@ use crate::{
     SandboxConfig, Shell, SourceSpec, ToolConfig, ToolsCfg, LOOP_BREAKER_NAME, SAFE_SHELL_NAME,
     STATE_SHELL_LOOP_BREAKER,
 };
-use impromptu_host::config::{parse_toml_str, resolve_config_path, try_load_config};
-use impromptu_host::plugin::{
-    apply_host_config_and_groups, find_builtin_plugin_bin, find_builtin_plugin_dir,
-    find_builtin_plugin_dir_in, plugin_spec_from_manifest, policy_for_plugin, tool_decl_from_func,
-    CallbackDecl, CallbackMode, ConfigReloadResult, EmitMsg, EventHandleResult, EventParams,
-    GroupConfigEntry, PluginBuilder, PluginManifest, PluginPeerSlot, PluginSpec, StateView,
+use impromptu_core::config::{parse_toml_str, resolve_config_path, try_load_config};
+use impromptu_core::plugin::{
+    apply_host_config_and_groups,
+    find_builtin_plugin_bin,
+    find_builtin_plugin_dir,
+    find_builtin_plugin_dir_in,
+    plugin_spec_from_manifest,
+    policy_for_plugin,
+    CallbackDecl,
+    CallbackMode,
+    ConfigReloadResult,
+    EmitMsg,
+    EventParams,
+    GroupConfigEntry,
+    OnTimeout,
+    PluginManifest,
+    PluginPeerSlot,
+    PluginSpec,
+    StateView,
     ToolDecl,
 };
-use impromptu_host::process::ChildProcessGroup;
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
+use impromptu_turn::plugin::{tool_decl_from_func, EventHandleResult, PluginBuilder};
+use impromptu_core::child::ChildProcessGroup;
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::{lock_or_recover, Func};
-use impromptu_host::{TurnState as State, StatePatch, ToolCall};
+use impromptu_turn::{TurnState as State, StatePatch, ToolCall};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -30,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 fn env_bool_in(env: &BTreeMap<String, String>, key: &str, default: bool) -> bool {
-    impromptu_host::plugin::env_or_process(env, key)
+    impromptu_core::plugin::env_or_process(env, key)
         .map(|v| !matches!(v.trim(), "0" | "false" | "FALSE"))
         .unwrap_or(default)
 }
@@ -75,7 +89,7 @@ pub fn builtin_plugin_spec(
     let has_env_bin = std::env::var_os("IMP_SHELL_BIN").is_some_and(|v| !v.is_empty());
     let use_inproc = plugin_policy.cmd.is_none()
         && !has_env_bin
-        && impromptu_host::plugin::has_builtin_plugin(PLUGIN_NAME);
+        && impromptu_core::plugin::has_builtin_plugin(PLUGIN_NAME);
     let bin = if plugin_policy.cmd.is_some() || use_inproc {
         None
     } else {
@@ -209,7 +223,9 @@ fn build_shell_tools(
         .unwrap_or_default();
     let mut tools = BTreeMap::new();
     let mut seen = BTreeSet::new();
-    for f in shell_tools.tools_with_policy(safe_shell.cloned()) {
+    for f in
+        shell_tools.tools_with_policy(safe_shell.cloned(), Some(crate::MAX_OOP_COMMAND_TIMEOUT_SECS))
+    {
         seen.insert(f.name.clone());
         tools.insert(f.name.clone(), f);
     }
@@ -227,7 +243,7 @@ fn build_shell_tools(
     {
         if seen.insert(tc.name.clone()) {
             let func = exec_tool_in(tc, pass, active_sandbox.clone());
-            if impromptu_host::FuncToolExt::is_tool(&func) {
+            if impromptu_turn::FuncToolExt::is_tool(&func) {
                 dynamic_decls.push(tool_decl_from_func(&func, None));
             }
             tools.insert(func.name.clone(), func);
@@ -236,7 +252,7 @@ fn build_shell_tools(
     if env_bool("IMP_SHELL_REGISTER_BUILTINS", false) {
         for name in SHELL_TOOL_NAMES {
             if let Some(func) = tools.get(*name) {
-                if impromptu_host::FuncToolExt::is_tool(func) {
+                if impromptu_turn::FuncToolExt::is_tool(func) {
                     dynamic_decls.push(tool_decl_from_func(func, None));
                 }
             }
@@ -247,14 +263,14 @@ fn build_shell_tools(
 
 impl ShellRuntime {
     pub fn from_hello(
-        hello: &impromptu_host::plugin::HelloParams,
+        hello: &impromptu_core::plugin::HelloParams,
         cfg_path: Option<&Path>,
     ) -> Result<Self, String> {
         Self::from_hello_with_opts(hello, cfg_path, &BTreeMap::new(), true)
     }
 
     fn from_hello_with_opts(
-        hello: &impromptu_host::plugin::HelloParams,
+        hello: &impromptu_core::plugin::HelloParams,
         cfg_path: Option<&Path>,
         env: &BTreeMap<String, String>,
         allow_chdir: bool,
@@ -310,7 +326,7 @@ impl ShellRuntime {
         groups: &BTreeMap<String, GroupConfigEntry>,
         env: &BTreeMap<String, String>,
     ) -> Result<Self, String> {
-        use impromptu_host::plugin::env_or_process;
+        use impromptu_core::plugin::env_or_process;
         if let Some(rc) = env_or_process(env, "IMP_BASHRC") {
             let p = PathBuf::from(rc.trim());
             if !p.as_os_str().is_empty() {
@@ -473,21 +489,11 @@ impl ShellRuntime {
                 let tc = serde_json::from_value::<ToolCall>(tc_val.clone())
                     .map_err(|e| bad(format!("invalid tool.call payload: {e}")))?;
                 if let Some(ref policy) = self.safe_shell {
-                    let ws_cwd = trusted
-                        .get("workspace_cwd")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(Path::new);
-                    crate::safe_shell_for_workspace(policy, ws_cwd)
+                    crate::safe_shell_for_workspace(policy, trusted_workspace_cwd(trusted))
                         .check_tool_call(&tc)
                         .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?;
                 }
-                if !self.loop_breaker_enabled {
-                    return Ok(EventHandleResult::default());
-                }
-                self.lb_state.on_tool_call(&self.loop_breaker, &tc);
-                Ok(self.lb_result(Vec::new()))
+                Ok(self.record_tool_call(&tc))
             }
             EVENT_TOOL_DONE => {
                 if !self.loop_breaker_enabled {
@@ -511,6 +517,23 @@ impl ShellRuntime {
             _ => Ok(EventHandleResult::default()),
         }
     }
+
+    fn record_tool_call(&mut self, tc: &ToolCall) -> EventHandleResult {
+        if !self.loop_breaker_enabled {
+            return EventHandleResult::default();
+        }
+        self.lb_state.on_tool_call(&self.loop_breaker, tc);
+        self.lb_result(Vec::new())
+    }
+}
+
+fn trusted_workspace_cwd(trusted: &BTreeMap<String, Value>) -> Option<&Path> {
+    trusted
+        .get("workspace_cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
 }
 
 fn spawn_cfg_source(idx: usize, s: &SourceSpec, slot: &PluginPeerSlot) {
@@ -558,15 +581,29 @@ fn spawn_cfg_source(idx: usize, s: &SourceSpec, slot: &PluginPeerSlot) {
     });
 }
 
+type GuardCheckFn = Arc<dyn Fn(&SafeShell, &ToolCall) -> Result<(), String> + Send + Sync>;
+
+fn default_guard_check(policy: &SafeShell, tc: &ToolCall) -> Result<(), String> {
+    policy.check_tool_call(tc)
+}
+
 /// Builds the dual-transport [`PluginBuilder`] for `shell`.
 pub fn plugin_builder(cfg_path: Option<&Path>) -> PluginBuilder {
-    plugin_builder_with_opts(cfg_path, BTreeMap::new(), true)
+    plugin_builder_with_opts(
+        cfg_path,
+        BTreeMap::new(),
+        true,
+        Arc::new(default_guard_check),
+        crate::POLICY_CHECK_TIMEOUT,
+    )
 }
 
 fn plugin_builder_with_opts(
     cfg_path: Option<&Path>,
     env: BTreeMap<String, String>,
     allow_chdir: bool,
+    guard_check: GuardCheckFn,
+    guard_timeout: std::time::Duration,
 ) -> PluginBuilder {
     let cfg_owned = cfg_path.map(Path::to_path_buf);
     let rt_slot: Arc<Mutex<Option<ShellRuntime>>> = Arc::default();
@@ -581,6 +618,11 @@ fn plugin_builder_with_opts(
         mode: CallbackMode::Blocking,
         priority: 20,
         state: StateView::None,
+        on_timeout: if pattern == EVENT_TOOL_CALL {
+            OnTimeout::FailClosed
+        } else {
+            OnTimeout::FailOpen
+        },
         ..CallbackDecl::default()
     };
     let mut builder = PluginBuilder::new(PLUGIN_NAME)
@@ -686,14 +728,50 @@ fn plugin_builder_with_opts(
         })
         .on_event_handle_with_trusted(move |ev: EventParams, trusted| {
             let rt_ev = rt_ev.clone();
+            let guard_check = guard_check.clone();
             async move {
-                let mut g = lock_or_recover(&rt_ev);
-                let r = g.as_mut().ok_or_else(|| {
+                let before_hello = || {
                     RpcError::new(
                         RpcErrorCode::InvalidRequest,
                         "shell plugin callback received before hello",
                     )
-                })?;
+                };
+                if ev.kind == EVENT_TOOL_CALL {
+                    let tc_val = ev.payload.get("call").unwrap_or(&ev.payload);
+                    let tc = serde_json::from_value::<ToolCall>(tc_val.clone()).map_err(|e| {
+                        RpcError::new(
+                            RpcErrorCode::InvalidParams,
+                            format!("invalid tool.call payload: {e}"),
+                        )
+                    })?;
+                    // Snapshot `SafeShell` and drop `rt_ev` BEFORE running blocking filesystem
+                    // checks so `step.start`/`tool.done`/`turn.done` and concurrent `tool.call`
+                    // hooks never serialize behind a stalled mount.
+                    let policy = {
+                        let g = lock_or_recover(&rt_ev);
+                        g.as_ref().ok_or_else(before_hello)?.safe_shell.clone()
+                    };
+                    if tc.name == TOOL_RUN_SHELL_COMMAND {
+                        if let Some(policy) = policy {
+                            let eff = crate::safe_shell_for_workspace(
+                                &policy,
+                                trusted_workspace_cwd(&trusted),
+                            );
+                            let tc_chk = tc.clone();
+                            crate::run_shell_policy_check(guard_timeout, move || {
+                                guard_check(&eff, &tc_chk)
+                            })
+                            .await
+                            .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?
+                            .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?;
+                        }
+                    }
+                    let mut g = lock_or_recover(&rt_ev);
+                    let r = g.as_mut().ok_or_else(before_hello)?;
+                    return Ok(r.record_tool_call(&tc));
+                }
+                let mut g = lock_or_recover(&rt_ev);
+                let r = g.as_mut().ok_or_else(before_hello)?;
                 r.handle_callback_with_trusted(&ev.kind, &ev.payload, ev.state.as_ref(), &trusted)
             }
         })
@@ -729,7 +807,339 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    plugin_builder_with_opts(cfg_path, env, false)
-        .serve_io(reader, writer)
+    plugin_builder_with_opts(
+        cfg_path,
+        env,
+        false,
+        Arc::new(default_guard_check),
+        crate::POLICY_CHECK_TIMEOUT,
+    )
+    .serve_io(reader, writer)
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use impromptu_core::plugin::{
+        HelloParams, HelloReply, ShutdownParams, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    };
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use std::sync::{Condvar, Mutex as StdMutex};
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct Gate {
+        state: StdMutex<(bool, bool)>,
+        cv: Condvar,
+    }
+
+    impl Gate {
+        fn enter_and_wait(&self, max_wait: Duration) {
+            let mut g = lock_or_recover(&self.state);
+            g.0 = true;
+            self.cv.notify_all();
+            let deadline = Instant::now() + max_wait;
+            while !g.1 {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (next, _) = self.cv.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+                g = next;
+            }
+        }
+
+        fn entered(&self) -> bool {
+            lock_or_recover(&self.state).0
+        }
+
+        fn release(&self) {
+            let mut g = lock_or_recover(&self.state);
+            g.1 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    struct ReleaseOnDrop(Arc<Gate>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
+    async fn spawn_shell_peer(
+        guard_check: GuardCheckFn,
+        guard_timeout: Duration,
+    ) -> (RpcPeer, tokio::task::JoinHandle<Result<(), String>>) {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (cr, cw) = tokio::io::split(client_io);
+        let (sr, sw) = tokio::io::split(server_io);
+        let server = tokio::spawn(async move {
+            plugin_builder_with_opts(None, BTreeMap::new(), false, guard_check, guard_timeout)
+                .serve_io(sr, sw)
+                .await
+        });
+        let peer = RpcPeer::spawn(tokio::io::BufReader::new(cr), cw, RpcRegistry::new());
+        let _: HelloReply = peer
+            .call_typed(
+                METHOD_PLUGIN_HELLO,
+                &HelloParams {
+                    rpc_version: CORE_PLUGIN_RPC_VERSION,
+                    agent_id: "worker-test".into(),
+                    runtime_id: 1,
+                    config: Value::Null,
+                    ..Default::default()
+                },
+                Some(Duration::from_secs(2)),
+                None,
+            )
+            .await
+            .expect("hello");
+        (peer, server)
+    }
+
+    fn event_params(kind: &str, payload: Value) -> EventParams {
+        EventParams {
+            kind: kind.to_string(),
+            turn: 1,
+            payload,
+            state: None,
+            state_meta: None,
+        }
+    }
+
+    async fn assert_stalled_guard_isolated() {
+        let gate = Arc::new(Gate::default());
+        let _release = ReleaseOnDrop(Arc::clone(&gate));
+        let gate_cb = Arc::clone(&gate);
+        let check: GuardCheckFn = Arc::new(move |policy, tc| {
+            let cmd = tc.args.get("command").and_then(Value::as_str).unwrap_or("");
+            if cmd.contains("STALL_FS") {
+                gate_cb.enter_and_wait(Duration::from_secs(5));
+                return Ok(());
+            }
+            policy.check_tool_call(tc)
+        });
+
+        let (peer, server) = spawn_shell_peer(check, Duration::from_millis(120)).await;
+        let peer_stall = peer.clone();
+        let stalled_call = tokio::spawn(async move {
+            peer_stall
+                .call_typed::<EventParams, EventHandleResult>(
+                    METHOD_EVENT_HANDLE,
+                    &event_params(
+                        EVENT_TOOL_CALL,
+                        json!({
+                            "id": "call-stall",
+                            "name": TOOL_RUN_SHELL_COMMAND,
+                            "args": {"command": "echo STALL_FS"},
+                        }),
+                    ),
+                    Some(Duration::from_millis(600)),
+                    None,
+                )
+                .await
+        });
+
+        let wait_start = Instant::now();
+        while !gate.entered() {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(2),
+                "stalled guard check was never entered"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // While the `tool.call` SafeShell check is wedged (simulating a hung FUSE mount),
+        // `step.start`, `tool.done`, `turn.done`, and non-shell `tool.call` must succeed promptly
+        // with zero `-32003` RPC timeout, and a concurrent credential-reading `tool.call` must
+        // still fail closed with `Forbidden`.
+        let step_res: Result<EventHandleResult, RpcError> = peer
+            .call_typed(
+                METHOD_EVENT_HANDLE,
+                &event_params(EVENT_STEP_START, json!({"turn": 1, "step": 12})),
+                Some(Duration::from_millis(250)),
+                None,
+            )
+            .await;
+        assert!(step_res.is_ok(), "step.start blocked behind stalled tool.call: {step_res:?}");
+
+        let non_shell_res: Result<EventHandleResult, RpcError> = peer
+            .call_typed(
+                METHOD_EVENT_HANDLE,
+                &event_params(
+                    EVENT_TOOL_CALL,
+                    json!({"id": "call-read", "name": "read_file", "args": {"file_path": "a.rs"}}),
+                ),
+                Some(Duration::from_millis(250)),
+                None,
+            )
+            .await;
+        assert!(non_shell_res.is_ok(), "non-shell tool.call blocked: {non_shell_res:?}");
+
+        let cred_err = peer
+            .call_typed::<EventParams, EventHandleResult>(
+                METHOD_EVENT_HANDLE,
+                &event_params(
+                    EVENT_TOOL_CALL,
+                    json!({
+                        "id": "call-cred",
+                        "name": TOOL_RUN_SHELL_COMMAND,
+                        "args": {"command": "cat .env"},
+                    }),
+                ),
+                Some(Duration::from_millis(250)),
+                None,
+            )
+            .await
+            .expect_err("credential read must remain fail-closed");
+        assert_eq!(cred_err.error_code(), Some(RpcErrorCode::Forbidden), "err={cred_err:?}");
+
+        let tool_done_res: Result<EventHandleResult, RpcError> = peer
+            .call_typed(
+                METHOD_EVENT_HANDLE,
+                &event_params(
+                    EVENT_TOOL_DONE,
+                    json!({"call": {"id": "call-read", "name": "read_file"}, "ok": true}),
+                ),
+                Some(Duration::from_millis(250)),
+                None,
+            )
+            .await;
+        assert!(
+            tool_done_res.is_ok(),
+            "tool.done blocked behind stalled tool.call: {tool_done_res:?}"
+        );
+
+        let done_res: Result<EventHandleResult, RpcError> = peer
+            .call_typed(
+                METHOD_EVENT_HANDLE,
+                &event_params(EVENT_TURN_DONE, json!({"turn": 1, "status": "ok"})),
+                Some(Duration::from_millis(250)),
+                None,
+            )
+            .await;
+        assert!(done_res.is_ok(), "turn.done blocked behind stalled tool.call: {done_res:?}");
+
+        // The stalled `tool.call` itself must fail closed with `Forbidden` inside the RPC envelope
+        // (not `-32003` Timeout and never `Ok`).
+        let stall_err = stalled_call
+            .await
+            .expect("join stalled_call")
+            .expect_err("stalled SafeShell check must fail closed");
+        assert_eq!(
+            stall_err.error_code(),
+            Some(RpcErrorCode::Forbidden),
+            "expected fail-closed Forbidden before RPC -32003, got {stall_err:?}"
+        );
+        assert!(stall_err.message.contains("fail-closed"), "err={stall_err:?}");
+
+        // Shutdown must complete cleanly even while the stalled OS thread is still blocked.
+        peer.notify(
+            METHOD_PLUGIN_SHUTDOWN,
+            serde_json::to_value(ShutdownParams::default()).expect("shutdown params"),
+        )
         .await
+        .expect("shutdown");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        peer.close();
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("server drain must not hang on stalled guard thread")
+            .expect("server join")
+            .expect("server ok");
+        gate.release();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stalled_safe_shell_tool_call_does_not_block_step_start_multi_thread() {
+        assert_stalled_guard_isolated().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stalled_safe_shell_tool_call_does_not_block_step_start_current_thread() {
+        assert_stalled_guard_isolated().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn panicking_safe_shell_guard_fails_closed_without_poisoning_runtime() {
+        let check: GuardCheckFn = Arc::new(|policy, tc| {
+            let cmd = tc.args.get("command").and_then(Value::as_str).unwrap_or("");
+            if cmd == "PANIC_GUARD" {
+                panic!("simulated guard panic");
+            }
+            policy.check_tool_call(tc)
+        });
+        let (peer, server) = spawn_shell_peer(check, Duration::from_secs(1)).await;
+        let err = peer
+            .call_typed::<EventParams, EventHandleResult>(
+                METHOD_EVENT_HANDLE,
+                &event_params(
+                    EVENT_TOOL_CALL,
+                    json!({
+                        "id": "call-panic",
+                        "name": TOOL_RUN_SHELL_COMMAND,
+                        "args": {"command": "PANIC_GUARD"},
+                    }),
+                ),
+                Some(Duration::from_secs(1)),
+                None,
+            )
+            .await
+            .expect_err("panicking guard must fail closed");
+        assert_eq!(err.error_code(), Some(RpcErrorCode::Forbidden), "err={err:?}");
+        assert!(err.message.contains("panicked"), "err={err:?}");
+
+        let ok: Result<EventHandleResult, RpcError> = peer
+            .call_typed(
+                METHOD_EVENT_HANDLE,
+                &event_params(EVENT_STEP_START, json!({"turn": 1, "step": 2})),
+                Some(Duration::from_secs(1)),
+                None,
+            )
+            .await;
+        assert!(ok.is_ok(), "step.start after guard panic failed: {ok:?}");
+        peer.notify(
+            METHOD_PLUGIN_SHUTDOWN,
+            serde_json::to_value(ShutdownParams::default()).expect("shutdown params"),
+        )
+        .await
+        .expect("shutdown");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        peer.close();
+        drop(peer);
+        server.await.expect("join").expect("ok");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn oop_run_bash_caps_timeout_inside_rpc_envelope_with_explicit_note() {
+        const { assert!(crate::MAX_OOP_COMMAND_TIMEOUT_SECS * 1_000 < SHELL_TOOL_TIMEOUT_MS) };
+        assert_eq!(crate::MAX_OOP_COMMAND_TIMEOUT_SECS, 1_785);
+        let inp = impromptu_core::Input::new(
+            TOOL_RUN_SHELL_COMMAND,
+            impromptu_core::Event::new("tool", Value::Null),
+            1,
+        );
+        let out = crate::run_bash(
+            crate::BashArgs {
+                command: "sleep 10".into(),
+                timeout_seconds: Some(3_600),
+            },
+            inp,
+            crate::ShellExecCfg {
+                max_timeout_secs: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("capped timeout must return recoverable tool output");
+        let text = out.as_text().unwrap_or("");
+        assert!(text.contains("Command timed out after 1s."), "text={text}");
+        assert!(
+            text.contains("capped from requested 3600s to fit the 1800s shell RPC envelope"),
+            "text={text}"
+        );
+    }
 }

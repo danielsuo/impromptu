@@ -1,13 +1,18 @@
 //! Public contract types, validated configuration bounds, structured error codes,
 //! deterministic output truncation, and RPC method catalog for `plugins/codemode/`.
 
-use impromptu_host::plugin::{
-    contract_method_spec, CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD, METHOD_PLUGIN_HELLO,
-    METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_CONFIG_RELOAD,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
-use impromptu_host::spill::{ceil_char_boundary, floor_char_boundary};
-use impromptu_host::DoorClass;
+use impromptu_turn::plugin::contract_method_spec;
+use impromptu_core::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
+use impromptu_shell::spill::{ceil_char_boundary, floor_char_boundary};
+use impromptu_turn::DoorClass;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

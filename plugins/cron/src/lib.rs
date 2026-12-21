@@ -23,7 +23,7 @@ use crate::contract::{
     EVENT_CRON_FIRE, EVENT_CRON_SIGNAL, EVENT_CRON_TICK, EVENT_TURN_START, PLUGIN_NAME,
     PLUGIN_VERSION,
 };
-use impromptu_host::parse_null_default;
+use impromptu_turn::parse_null_default;
 use crate::digest::{resolve_dedup_key, DigestBatch, DigestBuffer, DigestConfig};
 use crate::filter::evaluate_filter;
 use crate::presence::presence_streak_key;
@@ -36,13 +36,18 @@ use crate::trigger::{
     TriggerGetReq, TriggerKeyReq, TriggerListReq, TriggerScopeKey, TriggerStatus, TriggerUpsertReq,
     DEFAULT_TENANT_ID,
 };
-use impromptu_host::config::{opt_trimmed, try_load_config_section, DEFAULT_TIMEOUT_SECS};
-use impromptu_host::plugin::{
-    parse_agent_state, CallbackDecl, CallbackMode, EmitMsg, EventHandleResult, EventParams,
-    HelloParams, PluginBuilder, StateView,
+use impromptu_core::config::{opt_trimmed, try_load_config_section, DEFAULT_TIMEOUT_SECS};
+use impromptu_core::plugin::{
+    CallbackDecl,
+    CallbackMode,
+    EmitMsg,
+    EventParams,
+    HelloParams,
+    StateView,
 };
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
-use impromptu_host::StatePatch;
+use impromptu_turn::plugin::{parse_agent_state, EventHandleResult, PluginBuilder};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use impromptu_turn::StatePatch;
 use impromptu_store::{Caller, Store};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;

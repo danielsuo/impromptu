@@ -2,7 +2,7 @@
 //! Kept in its own test binary so process-wide `HOME` / `IMP_*` mutations never race parallel tests.
 
 use impromptu_core::Context;
-use impromptu_host::TurnState as State;
+use impromptu_turn::TurnState as State;
 use impromptu_skills::isolation::{
     detect_workspace_root_with_home, is_host_global_config_path_with_roots,
     sanitize_verifiers_for_workspace_with_roots,
@@ -274,7 +274,7 @@ async fn isolated_workspace_blocks_host_global_config_skills_agents_and_verifier
         ..Default::default()
     };
     let mut ctx = Context::default();
-    impromptu_host::ContextTurnExt::set_trusted(&mut ctx, "config_path", json!(cfg));
+    impromptu_turn::ContextTurnExt::set_trusted(&mut ctx, "config_path", json!(cfg));
     let cat = sk.discover(&ctx).unwrap();
     let verify_sk = cat.iter().find(|s| s.name == "verify").unwrap();
     assert_eq!(verify_sk.description, "Workspace verify");

@@ -120,7 +120,7 @@ impl Plugin for SpawnLimits {
 
     fn register(&self, ctx: &mut Context) -> Result<(), String> {
         let cfg = self.clone();
-        let func = impromptu_host::annotate_contract(
+        let func = impromptu_core::annotate_contract(
             Func::on(
                 SPAWN_LIMITS_NAME,
                 [EVENT_SPAWN_BEFORE, EVENT_SPAWN_STARTED, EVENT_SPAWN_EXITED],

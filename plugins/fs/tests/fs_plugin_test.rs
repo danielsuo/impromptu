@@ -1,12 +1,13 @@
 //! Hermetic integration tests for the out-of-process `fs` plugin (`plugin.toml` +
 //! `impromptu-fs` NDJSON binary).
 
-use impromptu_host::ContextTurnExt;
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::ContextTurnExt;
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod common;
 
 use common::*;
-use impromptu_host::plugin::{ExecPlugins, PluginSpec};
+use impromptu_core::plugin::PluginSpec;
+use impromptu_turn::plugin::ExecPlugins;
 use impromptu_core::{Context, Event, Output};
 use impromptu_fs::{builtin_plugin_spec, Fs, EVENT_FS_CHANGED};
 use serde_json::{json, Value};
@@ -96,12 +97,19 @@ async fn fs_plugin_executes_fs_tools_and_emits_fs_changed_over_exec_plugins() {
 
 #[tokio::test]
 async fn fs_plugin_syncs_watched_paths_table_and_emits_fs_changed_over_stdio_rpc() {
-    use impromptu_host::plugin::{
-        EmitMsg, StoreTableDeleteParams, StoreTablePutParams, ToolCallParams, ToolCallResult,
-        METHOD_EVENT_EMIT, METHOD_PLUGIN_HELLO, METHOD_STORE_TABLE_DELETE, METHOD_STORE_TABLE_PUT,
+    use impromptu_core::plugin::{
+        EmitMsg,
+        ToolCallParams,
+        METHOD_EVENT_EMIT,
+        METHOD_PLUGIN_HELLO,
         METHOD_TOOLS_CALL,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::plugin::ToolCallResult;
+    use impromptu_store::rpc::{
+        StoreTableDeleteParams, StoreTablePutParams, METHOD_STORE_TABLE_DELETE,
+        METHOD_STORE_TABLE_PUT,
+    };
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
     use impromptu_fs::{run_stdio_plugin_with_io, TABLE_WATCHED_PATHS};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -228,8 +236,11 @@ async fn fs_plugin_syncs_watched_paths_table_and_emits_fs_changed_over_stdio_rpc
 
 #[tokio::test]
 async fn manifest_loaded_fs_plugin_resolves_relative_paths_against_host_cwd_not_manifest_dir() {
-    use impromptu_host::plugin::{
-        apply_host_and_config, parse_plugin_manifest_str, HostContext, PluginPolicyConfig,
+    use impromptu_core::plugin::{
+        apply_host_and_config,
+        parse_plugin_manifest_str,
+        HostContext,
+        PluginPolicyConfig,
     };
 
     let manifest_dir = tempfile::tempdir().unwrap();
@@ -305,7 +316,7 @@ async fn manifest_loaded_fs_plugin_resolves_relative_paths_against_host_cwd_not_
 #[tokio::test]
 async fn oop_fs_multi_group_toggles_safe_fs_live_reload_read_before_edit_and_policy_only_mode() {
     use impromptu_core::{CancellationToken, EventQueue};
-    use impromptu_host::{ContextToolExt, ToolCall};
+    use impromptu_turn::{ContextToolExt, ToolCall};
     use std::collections::BTreeMap;
 
     async fn call(ctx: &mut Context, name: &str, args: Value) -> Result<String, String> {

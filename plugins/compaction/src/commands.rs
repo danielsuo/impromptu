@@ -1,8 +1,8 @@
 //! `/context` breakdown and `/compact [focus]` helpers for `impromptu_compaction`.
 
 use crate::strategies::{
-    bound_checkpoint_summary, collect_pinned_notes, format_pinned_notes_section,
-    is_trusted_compaction_marker, pinned_notes_budget,
+    bound_checkpoint_summary, collect_pinned_notes, extract_trusted_marker_body,
+    format_pinned_notes_section, is_trusted_compaction_marker, pinned_notes_budget,
 };
 use crate::{
     archive_segment, clamp_threshold_for_model, clip, fixed_floor_tokens, msgs_bytes, msgs_hash,
@@ -10,8 +10,8 @@ use crate::{
     threshold_for, tok, CompactionConfig, CompactionOutcome, FocusCompactReq, HookState,
     DEFAULT_COMPACT_TOKENS, MARKER,
 };
-use impromptu_host::plugin::CompactResult;
-use impromptu_host::{Message, TurnState as State};
+use crate::contract::CompactResult;
+use impromptu_turn::{Message, TurnState as State};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -241,6 +241,45 @@ pub(crate) fn skeleton_summary_with_focus(
     skeleton_summary_with_focus_and_prefix(&[], dropped, cfg, focus)
 }
 
+fn carry_forward_marker_summary(
+    body: &str,
+    dirs: &mut Vec<String>,
+    prior_files: &mut BTreeSet<String>,
+    prior_cmds: &mut BTreeSet<String>,
+) {
+    let Some(start) = body.find("<checkpoint_summary>") else {
+        return;
+    };
+    let inner = &body[start + "<checkpoint_summary>".len()..];
+    let inner = inner.rfind("</checkpoint_summary>").map_or(inner, |end| &inner[..end]);
+    let mut section: Option<&str> = None;
+    for raw in inner.lines() {
+        let line = raw.trim();
+        if let Some(heading) = line.strip_prefix("### ") {
+            section = Some(heading.trim());
+            continue;
+        }
+        if !line.starts_with("- ") {
+            continue;
+        }
+        match section {
+            Some("User Directives") => {
+                let item = clip(line, 902).to_string();
+                if !dirs.contains(&item) {
+                    dirs.push(item);
+                }
+            }
+            Some("Files Modified & Read") => {
+                prior_files.insert(clip(line, 512).to_string());
+            }
+            Some("Key Commands") => {
+                prior_cmds.insert(clip(line, 130).to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(crate) fn skeleton_summary_with_focus_and_prefix(
     retained_prefix: &[Message],
     dropped: &[Message],
@@ -256,8 +295,12 @@ pub(crate) fn skeleton_summary_with_focus_and_prefix(
         format_pinned_notes_section(&pinned_notes, pinned_notes_budget(focus_header.len()));
     let (mut dirs, mut tdirs, mut files, mut cmds, mut calls, mut errs) =
         (Vec::new(), Vec::new(), BTreeSet::new(), BTreeSet::new(), 0, 0);
+    let (mut prior_files, mut prior_cmds) = (BTreeSet::new(), BTreeSet::new());
     for m in dropped {
         if is_trusted_compaction_marker(m) {
+            if let Some(body) = extract_trusted_marker_body(&m.content) {
+                carry_forward_marker_summary(body, &mut dirs, &mut prior_files, &mut prior_cmds);
+            }
             continue;
         }
         let t = m.content.trim();
@@ -317,10 +360,15 @@ pub(crate) fn skeleton_summary_with_focus_and_prefix(
     }
     let ad: Vec<_> =
         dirs.into_iter().rev().take(4).rev().chain(tdirs.into_iter().rev().take(3).rev()).collect();
+    // Prefer newly folded files/commands so older carried-forward entries cannot crowd them out.
+    prior_files.retain(|f| !files.contains(f));
+    prior_cmds.retain(|c| !cmds.contains(c));
+    let merged_files: Vec<_> = files.into_iter().chain(prior_files).take(24).collect();
+    let merged_cmds: Vec<_> = cmds.into_iter().chain(prior_cmds).take(12).collect();
     for (h, v) in [
         ("User Directives", ad),
-        ("Files Modified & Read", files.into_iter().take(24).collect()),
-        ("Key Commands", cmds.into_iter().take(12).collect()),
+        ("Files Modified & Read", merged_files),
+        ("Key Commands", merged_cmds),
     ] {
         if !v.is_empty() {
             out += &format!("### {h}\n{}\n", v.join("\n"));

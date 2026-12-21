@@ -1,9 +1,9 @@
 // Shared Store queries, edge/outbox bindings, URL navigation & offline-safe message send (WORKBENCH.md §§5.1-5.4).
 
-import { mintClientOpId } from '@imp/core/dispatch.js';
-import type { JsonObject, QueryResult, UiState as MountUiState } from '@imp/core/mount.js';
-import { type ReadonlySignal, type Signal, signal } from '@imp/core/reactive.js';
-import type { EdgeRecord, JsonValue, NodeRecord, OutboxEntry, UiState as FullUiState } from '@imp/core/state.js';
+import { type CommandSpec, mintClientOpId } from '@imp/core/dispatch.js';
+import type { JsonObject, QueryResult, TableQuerySpec, UiState as MountUiState } from '@imp/core/mount.js';
+import { type ReadonlySignal, type Signal, computed, effect, signal, untrack } from '@imp/core/reactive.js';
+import type { EdgeRecord, JsonValue, NodeRecord, OutboxEntry, TableRowRecord, UiState as FullUiState } from '@imp/core/state.js';
 import type { WidgetContext } from '@imp/core/widgets.js';
 import {
   type GraphMessage,
@@ -20,25 +20,31 @@ export type AnyUiState = MountUiState | FullUiState;
 
 export interface SwarmRoutePatch {
   readonly view?: string | null;
+  readonly channel?: string | null;
   readonly thread?: string | null;
   readonly q?: string | null;
   readonly status?: string | null;
   readonly focus?: string | null;
+  readonly agent?: string | null;
   readonly tab?: string | null;
 }
 
 export interface SwarmRouteSnapshot {
   readonly view: string;
+  readonly channel: string;
   readonly thread: string;
   readonly q: string;
   readonly status: string;
   readonly focus: string;
+  readonly agent: string;
   readonly tab: string;
 }
 
 export interface PendingSendRecord {
   readonly input: SendMessageInput;
   entry: OutboxEntry;
+  /** True once observed inside `state.outbox`, preventing resurrection after synchronous retirement. */
+  seenInOutbox?: boolean;
 }
 
 export interface RestoredDraftPayload {
@@ -59,6 +65,7 @@ export type RestoreDraftHandler = (draft: RestoredDraftPayload) => boolean | voi
 
 export interface SwarmSharedBus {
   readonly route: Signal<SwarmRouteSnapshot>;
+  readonly activeChannel: Signal<string>;
   readonly pendingSends: Signal<readonly PendingSendRecord[]>;
   readonly restoreFocusTo: Signal<string | null>;
   readonly threadOpenIntent: Signal<'reply' | 'inspect' | null>;
@@ -70,7 +77,7 @@ export interface SwarmSharedBus {
 }
 
 const ROUTE_DEFAULTS: SwarmRouteSnapshot = Object.freeze({
-  view: 'chat', thread: '', q: '', status: 'all', focus: '', tab: 'models',
+  view: 'chat', channel: '', thread: '', q: '', status: 'all', focus: '', agent: '', tab: 'models',
 });
 export const DIRECT_EDGE_SCAN_LIMIT = 512;
 
@@ -80,12 +87,15 @@ function readLocationRoute(win: Window | null): SwarmRouteSnapshot {
   if (!win) return ROUTE_DEFAULTS;
   try {
     const sp = new URLSearchParams(win.location.search);
+    const rawCh = (sp.get('channel') ?? '').trim();
     return {
       view: sp.get('view') || 'chat',
+      channel: rawCh.toLowerCase() === 'main' ? '' : rawCh,
       thread: sp.get('thread') ?? '',
       q: sp.get('q') ?? '',
       status: sp.get('status') || 'all',
       focus: sp.get('focus') ?? '',
+      agent: sp.get('agent') ?? '',
       tab: sp.get('tab') || 'models',
     };
   } catch {
@@ -101,6 +111,7 @@ export function acquireSwarmBus(doc: Document, sig: AbortSignal): SwarmSharedBus
     const route = signal<SwarmRouteSnapshot>(readLocationRoute(win));
     const bus: SwarmSharedBus = {
       route,
+      activeChannel: signal<string>('main'),
       pendingSends: signal<readonly PendingSendRecord[]>([]),
       restoreFocusTo: signal<string | null>(null),
       threadOpenIntent: signal<'reply' | 'inspect' | null>(null),
@@ -111,8 +122,9 @@ export function acquireSwarmBus(doc: Document, sig: AbortSignal): SwarmSharedBus
       syncFromLocation(w) {
         const next = readLocationRoute(w);
         const cur = route.peek();
-        if (cur.view !== next.view || cur.thread !== next.thread || cur.q !== next.q
-            || cur.status !== next.status || cur.focus !== next.focus || cur.tab !== next.tab) {
+        if (cur.view !== next.view || cur.channel !== next.channel || cur.thread !== next.thread || cur.q !== next.q
+            || cur.status !== next.status || cur.focus !== next.focus || cur.agent !== next.agent
+            || cur.tab !== next.tab) {
           route.value = next;
         }
       },
@@ -171,16 +183,19 @@ export function navigateSwarm(
   bus: SwarmSharedBus,
   ctx: Pick<WidgetContext, 'dispatch' | 'state'>,
   patch: SwarmRoutePatch,
-  opts: { readonly replace?: boolean; readonly notifyHost?: boolean } = {},
+  opts: { readonly replace?: boolean; readonly notifyHost?: boolean; readonly onSettled?: () => void } = {},
 ): SwarmRouteSnapshot {
   const win = doc.defaultView;
   const cur = bus.route.peek();
+  const rawNextCh = patch.channel === undefined ? cur.channel : (patch.channel ?? '').trim();
   const next: SwarmRouteSnapshot = {
     view: patch.view === undefined ? cur.view : (patch.view || 'chat'),
+    channel: rawNextCh.toLowerCase() === 'main' ? '' : rawNextCh,
     thread: patch.thread === undefined ? cur.thread : (patch.thread ?? ''),
     q: patch.q === undefined ? cur.q : (patch.q ?? ''),
     status: patch.status === undefined ? cur.status : (patch.status || 'all'),
     focus: patch.focus === undefined ? cur.focus : (patch.focus ?? ''),
+    agent: patch.agent === undefined ? cur.agent : (patch.agent ?? ''),
     tab: patch.tab === undefined ? cur.tab : (patch.tab || 'models'),
   };
   const applyLocalHistory = (): void => {
@@ -193,8 +208,8 @@ export function navigateSwarm(
         for (const v of rest) url.searchParams.append('layout', v);
       }
       const pairs: readonly [keyof SwarmRouteSnapshot, string][] = [
-        ['view', ROUTE_DEFAULTS.view], ['thread', ''], ['q', ''],
-        ['status', ROUTE_DEFAULTS.status], ['focus', ''], ['tab', ROUTE_DEFAULTS.tab],
+        ['view', ROUTE_DEFAULTS.view], ['channel', ''], ['thread', ''], ['q', ''],
+        ['status', ROUTE_DEFAULTS.status], ['focus', ''], ['agent', ''], ['tab', ROUTE_DEFAULTS.tab],
       ];
       for (const [k, def] of pairs) {
         const v = next[k];
@@ -214,7 +229,7 @@ export function navigateSwarm(
   bus.route.value = next;
   if (opts.notifyHost !== false) {
     const args: Record<string, unknown> = {};
-    for (const k of ['view', 'thread', 'q', 'status', 'focus', 'tab'] as const) {
+    for (const k of ['view', 'channel', 'thread', 'q', 'status', 'focus', 'agent', 'tab'] as const) {
       if (patch[k] !== undefined) args[k] = next[k];
     }
     if (opts.replace) args['replace'] = true;
@@ -223,14 +238,44 @@ export function navigateSwarm(
       .then((res) => {
         if (!res || (!res.ok && res.code === 'E_NOT_FOUND')) applyLocalHistory();
       })
-      .catch(() => applyLocalHistory());
+      .catch(() => applyLocalHistory())
+      .finally(() => { opts.onSettled?.(); });
   } else {
     applyLocalHistory();
+    opts.onSettled?.();
   }
   if (win) {
     doc.dispatchEvent(new CustomEvent('imp-navigate', { bubbles: true, detail: next }));
   }
   return next;
+}
+
+/**
+ * Focuses the docked omnibox input for composing without triggering `workbench.omnibox.focus`
+ * (the `Mod+Shift+P` command-palette chord, which opens the browse popup on an empty draft).
+ */
+export function focusOmniboxInput(
+  ctx: Pick<WidgetContext, 'dispatch'>,
+  doc: Document,
+  signal?: AbortSignal,
+): void {
+  if (signal?.aborted) return;
+  void Promise.resolve()
+    .then(() => ctx.dispatch('omnibox.focus'))
+    .then((res) => {
+      if (signal?.aborted) return;
+      if (!res || (!res.ok && res.code === 'E_NOT_FOUND')) {
+        const box = doc.querySelector<HTMLElement & {
+          closeModal?: () => void;
+          openAndFocus?: (opts?: FocusOptions) => void;
+        }>('imp-omnibox');
+        if (!box) return;
+        box.closeModal?.();
+        if (typeof box.openAndFocus === 'function') box.openAndFocus({ preventScroll: true });
+        else box.focus({ preventScroll: true });
+      }
+    })
+    .catch(() => undefined);
 }
 
 export function hasFullEdges(s: AnyUiState): s is FullUiState {
@@ -255,18 +300,71 @@ const EMPTY_NODES: QueryResult<NodeRecord> = Object.freeze({
   hasMore: false, asOfSeq: 0, nextCursor: null, loadMore: async () => undefined,
 });
 
-interface SharedNodeQuerySlot {
-  readonly query: ReadonlySignal<QueryResult<NodeRecord>>;
-  readonly ac: AbortController;
+const EMPTY_ROWS: QueryResult<TableRowRecord> = Object.freeze({
+  items: Object.freeze([]), completeness: 'complete', totalKnown: 0, totalExact: 0,
+  hasMore: false, asOfSeq: 0, nextCursor: null, loadMore: async () => undefined,
+});
+
+interface SharedQuerySlot<T> {
+  readonly open: (sig: AbortSignal) => ReadonlySignal<QueryResult<T>>;
+  readonly inner: Signal<ReadonlySignal<QueryResult<T>>>;
+  readonly query: ReadonlySignal<QueryResult<T>>;
+  ac: AbortController;
+  pendingAc: AbortController | null;
+  watchAc: AbortController | null;
   refs: number;
 }
 
-const sharedNodeQueries = new WeakMap<object, Map<string, SharedNodeQuerySlot>>();
+const sharedQueries = new WeakMap<object, Map<string, SharedQuerySlot<unknown>>>();
+const stateOwnerKey = (state: AnyUiState): object =>
+  (state.sync as unknown as object | undefined) ?? (state as unknown as object);
 
 function canonicalNodeQueryKey(tags?: readonly string[], anyTags?: readonly string[]): string {
   const t = tags?.length ? [...new Set(tags)].sort().join('\x1f') : '';
   const a = anyTags?.length ? [...new Set(anyTags)].sort().join('\x1f') : '';
-  return `${t}\0${a}`;
+  return `n:${t}\0${a}`;
+}
+
+function acquireSharedQuery<T>(
+  state: AnyUiState,
+  specKey: string,
+  sig: AbortSignal,
+  open: (s: AbortSignal) => ReadonlySignal<QueryResult<T>>,
+  probeCaps?: () => void,
+): ReadonlySignal<QueryResult<T>> {
+  if (sig.aborted) return open(sig);
+  const ownerKey = stateOwnerKey(state);
+  let bucket = sharedQueries.get(ownerKey);
+  let slot = bucket?.get(specKey) as SharedQuerySlot<T> | undefined;
+  if (slot) {
+    probeCaps?.();
+  } else {
+    const ac = new AbortController();
+    const inner = signal(open(ac.signal));
+    const query = computed(() => inner.value.value);
+    if (!bucket) {
+      bucket = new Map();
+      sharedQueries.set(ownerKey, bucket);
+    }
+    slot = { open, inner, query, ac, pendingAc: null, watchAc: null, refs: 0 };
+    bucket.set(specKey, slot as SharedQuerySlot<unknown>);
+  }
+  const active = slot;
+  const activeBucket = bucket!;
+  active.refs += 1;
+  let released = false;
+  sig.addEventListener('abort', () => {
+    if (released) return;
+    released = true;
+    active.refs -= 1;
+    if (active.refs <= 0) {
+      if (activeBucket.get(specKey) === active) activeBucket.delete(specKey);
+      active.watchAc?.abort();
+      active.pendingAc?.abort();
+      active.ac.abort();
+    }
+  }, { once: true });
+  return active.query;
 }
 
 /**
@@ -286,42 +384,413 @@ export function queryNodes(
     ...(tags?.length ? { tags } : {}),
     ...(anyTags?.length ? { anyTags } : {}),
   };
-  if (sig.aborted) {
-    return state.query(spec, { signal: sig }) as unknown as ReadonlySignal<QueryResult<NodeRecord>>;
-  }
-  const ownerKey: object = (state.sync as unknown as object | undefined) ?? (state as unknown as object);
-  const specKey = canonicalNodeQueryKey(tags, anyTags);
-  let bucket = sharedNodeQueries.get(ownerKey);
-  let slot = bucket?.get(specKey);
-  if (slot) {
+  const open = (s: AbortSignal): ReadonlySignal<QueryResult<NodeRecord>> =>
+    state.query!(spec, { signal: s }) as unknown as ReadonlySignal<QueryResult<NodeRecord>>;
+  return acquireSharedQuery(state, canonicalNodeQueryKey(tags, anyTags), sig, open, () => {
     // Enforce caller's `guardState` capability check without registering a second live network query.
     const probe = new AbortController();
     probe.abort();
-    state.query(spec, { signal: probe.signal });
-  } else {
-    const ac = new AbortController();
-    const query = state.query(spec, { signal: ac.signal }) as unknown as ReadonlySignal<QueryResult<NodeRecord>>;
-    if (!bucket) {
-      bucket = new Map();
-      sharedNodeQueries.set(ownerKey, bucket);
-    }
-    slot = { query, ac, refs: 0 };
-    bucket.set(specKey, slot);
+    state.query!(spec, { signal: probe.signal });
+  });
+}
+
+/** Subscribes to a Store table query (capability-safe, refreshable with `refreshSwarmQueries`). */
+export function queryTableSafe(
+  state: AnyUiState,
+  spec: TableQuerySpec,
+  sig: AbortSignal,
+): ReadonlySignal<QueryResult<TableRowRecord>> {
+  const empty: ReadonlySignal<QueryResult<TableRowRecord>> = { value: EMPTY_ROWS, peek: () => EMPTY_ROWS };
+  if (typeof state.queryTable !== 'function') return empty;
+  const open = (s: AbortSignal): ReadonlySignal<QueryResult<TableRowRecord>> =>
+    state.queryTable!(spec, { signal: s }) as unknown as ReadonlySignal<QueryResult<TableRowRecord>>;
+  try {
+    return acquireSharedQuery(state, `t:${JSON.stringify(spec)}`, sig, open, () => {
+      const probe = new AbortController();
+      probe.abort();
+      state.queryTable!(spec, { signal: probe.signal });
+    });
+  } catch {
+    return empty;
   }
-  const active = slot;
-  const activeBucket = bucket!;
+}
+
+/**
+ * Re-reads all active shared Swarm node/table queries in the background when `state` is live,
+ * swapping each slot only after the fresh read settles so `completeness` never flickers mid-refresh.
+ */
+export function refreshSwarmQueries(state: AnyUiState): number {
+  const phase = state.sync?.peek().phase;
+  if (phase !== undefined && phase !== 'live') return 0;
+  const bucket = sharedQueries.get(stateOwnerKey(state));
+  if (!bucket || bucket.size === 0) return 0;
+  let started = 0;
+  for (const slot of [...bucket.values()]) {
+    if (slot.refs <= 0) continue;
+    slot.watchAc?.abort();
+    slot.pendingAc?.abort();
+    const probeAc = new AbortController();
+    const watchAc = new AbortController();
+    slot.pendingAc = probeAc;
+    slot.watchAc = watchAc;
+    let probe: ReadonlySignal<QueryResult<unknown>>;
+    try {
+      probe = slot.open(probeAc.signal);
+    } catch {
+      slot.pendingAc = null;
+      slot.watchAc = null;
+      probeAc.abort();
+      watchAc.abort();
+      continue;
+    }
+    started += 1;
+    const commit = (): void => {
+      if (slot.pendingAc !== probeAc || slot.refs <= 0) {
+        probeAc.abort();
+        watchAc.abort();
+        return;
+      }
+      const prevAc = slot.ac;
+      slot.ac = probeAc;
+      slot.pendingAc = null;
+      slot.watchAc = null;
+      slot.inner.value = probe;
+      watchAc.abort();
+      prevAc.abort();
+    };
+    const cancel = (): void => {
+      if (slot.pendingAc === probeAc) {
+        slot.pendingAc = null;
+        slot.watchAc = null;
+      }
+      watchAc.abort();
+      probeAc.abort();
+    };
+    const settle = (c: string): void => {
+      if (c === 'complete') commit();
+      else if (c === 'stale-offline') cancel();
+    };
+    const initC = probe.peek().completeness;
+    if (initC === 'complete' || initC === 'stale-offline') {
+      settle(initC);
+    } else {
+      effect(() => { settle(probe.value.completeness); }, { signal: watchAc.signal });
+    }
+  }
+  return started;
+}
+
+const RESUME_COOLDOWN_MS = 1_000;
+interface ResumeCoordinator {
+  readonly ac: AbortController;
+  readonly listeners: Set<() => void>;
+  readonly dispatchers: Set<WidgetContext['dispatch']>;
+  readonly viewReaders: Set<() => string>;
+  readonly state: AnyUiState;
+  readonly bus: SwarmSharedBus;
+  readonly trigger: (forceResync: boolean) => void;
+  lastRefreshAt: number;
+  lastWasResync: boolean;
+  inflight: Promise<void> | null;
+  wasHidden: boolean;
+  wasPageHidden: boolean;
+  pendingResync: boolean;
+  prevPhase: string | null;
+  refs: number;
+}
+const resumeCoords = new WeakMap<object, Map<Document, ResumeCoordinator>>();
+
+/**
+ * Coalesced Swarm state refresh: invokes `workbench.refresh` (full snapshot resync + SSE reconnect,
+ * capturing missed deletes as well as creates/updates) when hosted in Workbench on a Swarm view,
+ * and falls back to `refreshSwarmQueries` in standalone mounts or non-Swarm views.
+ */
+export function refreshSwarmState(
+  state: AnyUiState,
+  dispatch?: WidgetContext['dispatch'],
+  opts?: { readonly forceResync?: boolean; readonly activeView?: string },
+): Promise<{ readonly mode: 'resync' | 'queries' | 'skipped'; readonly queries: number }> {
+  const phase = state.sync?.peek().phase;
+  if (phase !== undefined && phase !== 'live') {
+    return Promise.resolve({ mode: 'skipped', queries: 0 });
+  }
+  const view = opts?.activeView ?? 'chat';
+  const canWorkbenchResync = Boolean(opts?.forceResync && dispatch && view !== 'settings' && view !== 'quota');
+  if (!canWorkbenchResync) {
+    return Promise.resolve({ mode: 'queries', queries: refreshSwarmQueries(state) });
+  }
+  return Promise.resolve()
+    .then(() => dispatch!('workbench.refresh'))
+    .then(
+      (res) => (res && res.ok
+        ? { mode: 'resync' as const, queries: 0 }
+        : { mode: 'queries' as const, queries: refreshSwarmQueries(state) }),
+      () => ({ mode: 'queries' as const, queries: refreshSwarmQueries(state) }),
+    );
+}
+
+/**
+ * Binds deduplicated `visibilitychange` (hidden -> visible), `pageshow` (bfcache / post-`pagehide`),
+ * and SSE reconnect (`reconnecting`/`offline` -> `live`) reconciliation across co-mounted Swarm widgets.
+ * Reconnect refreshes shared queries without invoking `workbench.refresh` to avoid reconnect loops.
+ */
+export function bindSwarmResumeSync(
+  doc: Document,
+  ctx: WidgetContext,
+  bus: SwarmSharedBus,
+  onResume?: () => void,
+  getView?: () => string,
+): void {
+  const sig = ctx.signal;
+  if (sig.aborted) return;
+  const ownerKey = stateOwnerKey(ctx.state);
+  let byDoc = resumeCoords.get(ownerKey);
+  if (!byDoc) {
+    byDoc = new Map();
+    resumeCoords.set(ownerKey, byDoc);
+  }
+  let coord = byDoc.get(doc);
+  if (!coord) {
+    const ac = new AbortController();
+    const trigger = (forceResync: boolean): void => {
+      if (ac.signal.aborted) return;
+      for (const fn of [...c.listeners]) fn();
+      const phase = c.state.sync?.peek().phase;
+      if (phase !== undefined && phase !== 'live') {
+        if (forceResync) c.pendingResync = true;
+        return;
+      }
+      const now = Date.now();
+      const wantResync = forceResync || c.pendingResync;
+      const inCooldown = now - c.lastRefreshAt < RESUME_COOLDOWN_MS;
+      if (c.inflight || (inCooldown && (!wantResync || c.lastWasResync))) {
+        if (wantResync && c.inflight && (!c.lastWasResync || !inCooldown)) c.pendingResync = true;
+        return;
+      }
+      c.pendingResync = false;
+      c.lastRefreshAt = now;
+      c.lastWasResync = wantResync;
+      const dispatch = c.dispatchers.values().next().value;
+      const viewReader = c.viewReaders.values().next().value;
+      const activeView = viewReader ? viewReader() : c.bus.route.peek().view;
+      const run = refreshSwarmState(c.state, dispatch, {
+        forceResync: wantResync,
+        activeView,
+      }).then(() => undefined, () => undefined).finally(() => {
+        if (c.inflight === run) {
+          c.inflight = null;
+          if (c.pendingResync && !ac.signal.aborted && (c.state.sync?.peek().phase ?? 'live') === 'live') {
+            c.lastRefreshAt = -Infinity;
+            trigger(true);
+          }
+        }
+      });
+      c.inflight = run;
+    };
+    const c: ResumeCoordinator = {
+      ac,
+      listeners: new Set(),
+      dispatchers: new Set(),
+      viewReaders: new Set(),
+      state: ctx.state,
+      bus,
+      trigger,
+      lastRefreshAt: -Infinity,
+      lastWasResync: false,
+      inflight: null,
+      wasHidden: doc.visibilityState === 'hidden',
+      wasPageHidden: false,
+      pendingResync: false,
+      prevPhase: ctx.state.sync?.peek().phase ?? null,
+      refs: 0,
+    };
+    doc.addEventListener('visibilitychange', () => {
+      if (doc.visibilityState === 'hidden') {
+        c.wasHidden = true;
+      } else if (c.wasHidden) {
+        c.wasHidden = false;
+        trigger(true);
+      }
+    }, { signal: ac.signal });
+    const win = doc.defaultView;
+    win?.addEventListener('pagehide', () => { c.wasPageHidden = true; }, { signal: ac.signal });
+    win?.addEventListener('pageshow', (ev: Event) => {
+      const persisted = Boolean((ev as PageTransitionEvent).persisted);
+      if (persisted || c.wasPageHidden) {
+        c.wasPageHidden = false;
+        c.wasHidden = false;
+        trigger(true);
+      }
+    }, { signal: ac.signal });
+    coord = c;
+    byDoc.set(doc, c);
+  }
+  const active = coord;
+  const activeMap = byDoc;
   active.refs += 1;
-  let released = false;
+  active.dispatchers.add(ctx.dispatch);
+  if (onResume) active.listeners.add(onResume);
+  if (getView) active.viewReaders.add(getView);
+  // Bind the sync-phase effect per caller so unmounting the first widget's EffectScope never silences peers.
+  if (ctx.state.sync) {
+    effect(() => {
+      const phase = ctx.state.sync!.value.phase;
+      const prev = active.prevPhase;
+      if (phase === prev) return;
+      active.prevPhase = phase;
+      if ((prev === 'reconnecting' || prev === 'offline') && phase === 'live') {
+        const wantResync = active.pendingResync;
+        if (wantResync) active.lastRefreshAt = -Infinity;
+        untrack(() => active.trigger(wantResync));
+      }
+    }, ctx.owner ? { signal: sig, owner: ctx.owner } : { signal: sig });
+  }
   sig.addEventListener('abort', () => {
-    if (released) return;
-    released = true;
-    active.refs -= 1;
-    if (active.refs <= 0) {
-      if (activeBucket.get(specKey) === active) activeBucket.delete(specKey);
+    active.dispatchers.delete(ctx.dispatch);
+    if (onResume) active.listeners.delete(onResume);
+    if (getView) active.viewReaders.delete(getView);
+    if (--active.refs <= 0) {
+      if (activeMap.get(doc) === active) activeMap.delete(doc);
       active.ac.abort();
     }
   }, { once: true });
-  return active.query;
+}
+
+/** Builds the `swarm.feed.refresh` command spec (used by pull-to-refresh and WebMCP/dispatch). */
+export function createSwarmRefreshCommand(ctx: WidgetContext, getView: () => string, onRefresh?: () => void): CommandSpec {
+  return {
+    id: 'swarm.feed.refresh',
+    title: 'Refresh chat',
+    description: 'Reconciles active Swarm feed, thread, reaction, and task queries with the Store.',
+    category: 'Chat',
+    icon: 'refresh-cw',
+    door: 'read',
+    capabilities: ['state.read'],
+    argsSchema: { type: 'object', additionalProperties: false },
+    expose: { omnibox: false, webmcp: 'direct' },
+    run: async () => {
+      onRefresh?.();
+      return refreshSwarmState(ctx.state, ctx.dispatch, { forceResync: true, activeView: getView() });
+    },
+  };
+}
+
+/** Shared optimistic overlay for table-backed mutations (clears on match, `ackSeq` catch-up, or store reset). */
+export interface OptimisticSlotStore<T> {
+  readonly values: Signal<ReadonlyMap<string, T>>;
+  readonly queues: Map<string, Promise<void>>;
+  readonly generations: Map<string, number>;
+  opSeq: number;
+  set(key: string, entry: T | null): void;
+  settle(key: string, gen: number, matches: boolean, res: unknown, qr: QueryResult<unknown>): void;
+  reconcile(qr: QueryResult<unknown>, matches: (key: string, entry: T) => boolean, sig: AbortSignal): void;
+  checkReset(sync: { readonly storeId: string; readonly lastSeq: number } | undefined, sig: AbortSignal): void;
+}
+
+/** Creates an `ackSeq`-aware optimistic slot map so settled local toggles never mask later remote writes. */
+export function createOptimisticSlotStore<T>(state: AnyUiState): OptimisticSlotStore<T> {
+  const values = signal<ReadonlyMap<string, T>>(new Map());
+  const ackSeqs = new Map<string, number>();
+  const queues = new Map<string, Promise<void>>();
+  const generations = new Map<string, number>();
+  const init = state.sync?.peek();
+  let lastStoreId: string | null = init?.storeId ?? null;
+  let lastSeq: number | null = typeof init?.lastSeq === 'number' ? init.lastSeq : null;
+  const syncedPast = (ack: number, qr: QueryResult<unknown>): boolean => {
+    if (qr.completeness !== 'complete') return false;
+    const s = state.sync?.peek().lastSeq;
+    return Math.max(typeof qr.asOfSeq === 'number' ? qr.asOfSeq : 0, typeof s === 'number' ? s : 0) >= ack;
+  };
+  const set = (key: string, entry: T | null): void => {
+    ackSeqs.delete(key);
+    const next = new Map(values.peek());
+    if (entry !== null) next.set(key, entry); else next.delete(key);
+    values.value = next;
+  };
+  return {
+    values, queues, generations, opSeq: 0, set,
+    settle(key, gen, matches, res, qr) {
+      if (generations.get(key) !== gen) return;
+      const raw = res && typeof res === 'object' && 'ackSeq' in res ? (res as { readonly ackSeq?: unknown }).ackSeq : undefined;
+      const ack = typeof raw === 'number' && Number.isFinite(raw) ? raw : undefined;
+      if (matches || (ack !== undefined && syncedPast(ack, qr))) set(key, null);
+      else if (ack !== undefined) ackSeqs.set(key, ack);
+    },
+    reconcile(qr, matches, sig) {
+      const cur = values.peek();
+      if (!cur.size) return;
+      const drop: string[] = [];
+      for (const [k, v] of cur) {
+        if (queues.has(k)) continue;
+        const ack = ackSeqs.get(k);
+        if (matches(k, v) || (ack !== undefined && syncedPast(ack, qr))) drop.push(k);
+      }
+      if (!drop.length) return;
+      queueMicrotask(() => {
+        if (sig.aborted) return;
+        const latest = values.peek();
+        let copy: Map<string, T> | null = null;
+        for (const k of drop) {
+          if (!queues.has(k) && latest.get(k) === cur.get(k)) {
+            (copy ??= new Map(latest)).delete(k);
+            ackSeqs.delete(k);
+          }
+        }
+        if (copy) values.value = copy;
+      });
+    },
+    checkReset(sync, sig) {
+      if (!sync) return;
+      const nextSeq = typeof sync.lastSeq === 'number' ? sync.lastSeq : null;
+      const reset = (lastStoreId !== null && sync.storeId !== lastStoreId)
+        || (lastStoreId === sync.storeId && lastSeq !== null && nextSeq !== null && nextSeq < lastSeq);
+      lastStoreId = sync.storeId;
+      lastSeq = nextSeq;
+      if (!reset || (!values.peek().size && !ackSeqs.size && !queues.size)) return;
+      ackSeqs.clear();
+      for (const [k, g] of generations) generations.set(k, g + 1);
+      const snap = values.peek();
+      if (snap.size) {
+        queueMicrotask(() => {
+          if (sig.aborted) return;
+          const latest = values.peek();
+          let copy: Map<string, T> | null = null;
+          for (const [k, v] of snap) {
+            if (latest.get(k) === v) (copy ??= new Map(latest)).delete(k);
+          }
+          if (copy) values.value = copy;
+        });
+      }
+    },
+  };
+}
+
+/** Assigns `<imp-feed>.items` while restoring focus inside a re-rendered message row (never stealing external focus). */
+export function applyFeedItemsPreservingFocus(
+  doc: Document,
+  feed: HTMLElement & { items: readonly StreamRow[] },
+  rows: readonly StreamRow[],
+): void {
+  const ae = doc.activeElement as HTMLElement | null;
+  let msgId: string | undefined;
+  let subSel = '';
+  if (ae && feed.contains(ae)) {
+    const art = ae.closest<HTMLElement>('article.swarm-entry');
+    msgId = art?.dataset['messageId'];
+    if (msgId) {
+      const rxKey = ae.closest<HTMLElement>('.swarm-rx-chip')?.dataset['reactionKey'];
+      if (rxKey) subSel = `.swarm-rx-chip[data-reaction-key="${CSS.escape(rxKey)}"]`;
+      else if (ae.closest('.swarm-rx-trigger')) subSel = '.swarm-rx-trigger';
+      else if (ae.closest('.swarm-reply-action, .swarm-reply-bar')) subSel = ':is(.swarm-reply-action, .swarm-reply-bar)';
+    }
+  }
+  feed.items = rows;
+  if (msgId && !ae?.isConnected) {
+    const base = `article.swarm-entry[data-message-id="${CSS.escape(msgId)}"]`;
+    const target = (subSel ? feed.querySelector<HTMLElement>(`${base} ${subSel}`) : null)
+      ?? feed.querySelector<HTMLElement>(base);
+    target?.focus({ preventScroll: true });
+  }
 }
 
 function sameStringList(a: readonly string[], b: readonly string[]): boolean {
@@ -382,24 +851,22 @@ function sameGraphMessage(
   nextKn: ReadonlyMap<string, KnowledgeDoc>,
 ): boolean {
   if (a === b) return sameResolvedKnowledge(a, prevKn, nextKn);
+  // Compare rendered fields only (`seq`, `updatedAt`, `version`, and `pendingStatus` are not rendered
+  // in `message_body.ts`), preventing row DOM churn on `queued`->`inflight` and `acked`->SSE echo.
   return a.id === b.id
     && a.shortId === b.shortId
-    && a.seq === b.seq
     && a.author === b.author
     && a.authorKind === b.authorKind
     && a.avatar === b.avatar
     && a.body === b.body
     && a.createdAt === b.createdAt
-    && a.updatedAt === b.updatedAt
-    && a.version === b.version
     && a.replyTo === b.replyTo
     && a.rootId === b.rootId
     && a.replyCount === b.replyCount
     && a.lastReplyAt === b.lastReplyAt
     && a.status === b.status
     && a.pending === b.pending
-    && a.pendingStatus === b.pendingStatus
-    && a.clientOpId === b.clientOpId
+    && (a.status !== 'failed' || a.clientOpId === b.clientOpId)
     && a.errorMessage === b.errorMessage
     && a.tainted === b.tainted
     && a.isAudit === b.isAudit
@@ -527,11 +994,18 @@ export function collectOutboxEntries(state: AnyUiState, bus: SwarmSharedBus): re
   const rawFull = state.outbox.value;
   const full = dismissed.size === 0 ? rawFull : rawFull.filter((e) => !dismissed.has(e.clientOpId));
   if (local.length === 0) return full;
-  const ids = new Set(full.map((e) => e.clientOpId));
+  const rawIds = new Set(rawFull.map((e) => e.clientOpId));
+  const curStoreId = state.sync?.peek().storeId;
   const merged = [...full];
   for (const p of local) {
     const id = p.entry.clientOpId;
-    if (!ids.has(id) && !dismissed.has(id)) merged.push(p.entry);
+    if (rawIds.has(id)) {
+      p.seenInOutbox = true;
+      continue;
+    }
+    if (p.seenInOutbox || dismissed.has(id)) continue;
+    if (curStoreId && p.entry.storeId && p.entry.storeId !== curStoreId) continue;
+    merged.push(p.entry);
   }
   return merged;
 }
@@ -579,6 +1053,7 @@ export async function enqueueSwarmMessage(
   raw: {
     readonly text: string;
     readonly replyTo?: string | null;
+    readonly channel?: string | null;
     readonly author?: string;
     readonly clientOpId?: string;
     readonly id?: string;
@@ -599,6 +1074,7 @@ export async function enqueueSwarmMessage(
     createdAt,
     ...(raw.author ? { author: raw.author } : {}),
     ...(raw.replyTo ? { replyTo: raw.replyTo } : {}),
+    ...(raw.channel ? { channel: raw.channel } : {}),
     ...(raw.attachments?.length ? { attachments: raw.attachments } : {}),
     ...(raw.about?.length ? { about: raw.about } : {}),
     ...(raw.tags?.length ? { tags: raw.tags } : {}),
@@ -658,7 +1134,7 @@ export async function enqueueSwarmMessage(
       rec.entry = entry;
       bus.pendingSends.value = entry.status === 'acked'
         ? bus.pendingSends.peek().filter((p) => p.entry.clientOpId !== clientOpId)
-        : bus.pendingSends.peek().map((p) => (p.entry.clientOpId === clientOpId ? { input, entry } : p));
+        : bus.pendingSends.peek().map((p) => (p.entry.clientOpId === clientOpId ? { ...p, input, entry } : p));
       return entry;
     },
     (err: unknown) => {
@@ -724,6 +1200,7 @@ export async function retrySwarmSend(
     author: m.author,
     createdAt: m.createdAt,
     replyTo: m.replyTo,
+    ...(m.channel ? { channel: m.channel } : {}),
     attachments: m.attachments,
     about: m.about,
   });

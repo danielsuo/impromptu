@@ -9,7 +9,7 @@ import { type ChromeSlotContribution, attachBarRoving } from './topbar';
 /** Viewport width threshold where navigation promotes from phone bottom row to a vertical start rail. */
 export const RAIL_BREAKPOINT_PX = 600;
 
-const BUILTIN_NAV_IDS: ReadonlySet<string> = new Set(['back', 'chat', 'feedback', 'settings']);
+const BUILTIN_NAV_IDS: ReadonlySet<string> = new Set(['back', 'chat', 'settings']);
 
 /** Returns plugin chrome slots registered for the unified primary nav bar (`region === 'bottom-nav'`). */
 export function selectNavSlots(all: readonly ChromeSlotContribution[]): readonly ChromeSlotContribution[] {
@@ -22,9 +22,6 @@ export interface WorkbenchBottombarOptions {
   readonly view: ReadonlySignal<string>;
   readonly canGoBack: ReadonlySignal<boolean>;
   readonly unreadMention: ReadonlySignal<boolean>;
-  readonly feedbackEnabled: ReadonlySignal<boolean>;
-  readonly feedbackQueuedCount: ReadonlySignal<number>;
-  readonly feedbackChord: ReadonlySignal<string>;
   readonly pendingRestartCount: ReadonlySignal<number>;
   readonly keyboardOpen: ReadonlySignal<boolean>;
   readonly slots?: ReadonlySignal<readonly ChromeSlotContribution[]>;
@@ -41,7 +38,7 @@ export interface MountedWorkbenchBottombar {
   readonly element: HTMLElement;
   readonly navElement: HTMLElement;
   readonly omniboxHost: HTMLElement;
-  readonly buttons: Readonly<Record<'back' | 'chat' | 'feedback' | 'settings', HTMLButtonElement>>;
+  readonly buttons: Readonly<Record<'back' | 'chat' | 'settings', HTMLButtonElement>>;
 }
 
 interface BottomButtonHandle {
@@ -52,7 +49,7 @@ interface BottomButtonHandle {
 
 function makeIconSlot(
   doc: Document,
-  id: 'back' | 'chat' | 'feedback' | 'settings',
+  id: 'back' | 'chat' | 'settings',
   iconName: string,
   label: string,
 ): BottomButtonHandle {
@@ -124,18 +121,15 @@ export function mountWorkbenchBottombar(
 
   const back = makeIconSlot(doc, 'back', 'arrow-left', 'Back');
   const chat = makeIconSlot(doc, 'chat', 'message-circle', 'Chat');
-  const feedback = makeIconSlot(doc, 'feedback', 'message-square-warning', 'Send feedback');
   const settings = makeIconSlot(doc, 'settings', 'settings', 'Settings');
 
-  const handles: readonly BottomButtonHandle[] = [back, chat, feedback, settings];
+  const handles: readonly BottomButtonHandle[] = [back, chat, settings];
   nav.append(
     back.button,
     chat.button,
-    feedback.button,
     settings.button,
     back.tooltip,
     chat.tooltip,
-    feedback.tooltip,
     settings.tooltip,
   );
 
@@ -157,7 +151,6 @@ export function mountWorkbenchBottombar(
     back.button,
     chat.button,
     ...mountedSlots.map((m) => m.getButton()).filter((b): b is HTMLButtonElement => b !== null),
-    feedback.button,
     settings.button,
   ];
   const syncRoving = attachBarRoving(nav, getOrderedButtons, opts.signal);
@@ -186,12 +179,6 @@ export function mountWorkbenchBottombar(
   chat.button.addEventListener('click', (ev) => {
     ev.preventDefault();
     opts.navigateView('chat');
-  }, { signal: opts.signal });
-
-  feedback.button.addEventListener('click', (ev) => {
-    ev.preventDefault();
-    if (feedback.button.disabled) return;
-    void opts.dispatcher.dispatch('workbench.feedback.open', undefined, { source: 'pointer', target: feedback.button });
   }, { signal: opts.signal });
 
   settings.button.addEventListener('click', (ev) => {
@@ -257,7 +244,7 @@ export function mountWorkbenchBottombar(
       host.className = 'imp-wb-slot-host';
       host.dataset['slotHost'] = slot.id;
       host.dataset['plugin'] = slot.plugin;
-      nav.insertBefore(host, feedback.button);
+      nav.insertBefore(host, settings.button);
 
       let cleanup: (() => void) | null = null;
       const ret = slot.mountWidget(host, slotAc.signal);
@@ -387,7 +374,7 @@ export function mountWorkbenchBottombar(
       syncRoving();
     });
 
-    nav.insertBefore(btn, feedback.button);
+    nav.insertBefore(btn, settings.button);
     nav.append(tip);
 
     return {
@@ -423,14 +410,12 @@ export function mountWorkbenchBottombar(
     const v = opts.view.value;
     const canBack = opts.canGoBack.value;
     const unread = opts.unreadMention.value;
-    const fbOn = opts.feedbackEnabled.value;
-    const fbQueued = opts.feedbackQueuedCount.value;
-    const fbChord = opts.feedbackChord.value;
     const restartCount = opts.pendingRestartCount.value;
     const kbOpen = opts.keyboardOpen.value;
 
     // Back stays mounted in the exact same slot when disabled -> 0.0px shift.
     back.button.disabled = !canBack;
+    back.button.setAttribute('aria-disabled', canBack ? 'false' : 'true');
     back.button.dataset['active'] = 'false';
 
     const onChat = v === 'chat';
@@ -439,18 +424,6 @@ export function mountWorkbenchBottombar(
     else chat.button.removeAttribute('aria-current');
     chat.pip.hidden = onChat || !unread;
     chat.pip.dataset['tone'] = 'accent';
-
-    feedback.button.disabled = !fbOn;
-    feedback.button.dataset['active'] = 'false';
-    const fbLabel = fbOn
-      ? (fbQueued > 0 ? `Send feedback (${fbQueued} queued)` : 'Send feedback')
-      : 'Send feedback (disabled)';
-    feedback.button.setAttribute('aria-label', fbLabel);
-    feedback.tooltip.setAttribute('text', fbLabel);
-    if (fbOn && fbChord) feedback.tooltip.setAttribute('chord', fbChord);
-    else feedback.tooltip.removeAttribute('chord');
-    feedback.pip.hidden = fbQueued <= 0;
-    feedback.pip.dataset['tone'] = 'accent';
 
     const onSettings = v === 'settings';
     settings.button.dataset['active'] = onSettings ? 'true' : 'false';
@@ -478,7 +451,6 @@ export function mountWorkbenchBottombar(
     buttons: Object.freeze({
       back: back.button,
       chat: chat.button,
-      feedback: feedback.button,
       settings: settings.button,
     }),
   };

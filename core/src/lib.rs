@@ -14,11 +14,53 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 pub use tokio_util::sync::CancellationToken;
 
+pub mod child;
+pub mod config;
+pub mod contracts;
 pub mod emit;
 pub mod kernel;
+pub mod plugin;
+pub mod redact;
+pub mod rpc;
+pub mod stack;
 mod types;
+pub mod watch;
 
+pub use contracts::{
+    annotate_contract, annotate_contract_with_lifecycle, EntityScope, FuncContract,
+    FuncContractExt, PluginContractMeta, PluginGroupKind,
+};
 pub use {kernel::*, types::*};
+
+/// Returns `Err(msg.into())` when `cond` is `true`, otherwise `Ok(())`.
+#[inline]
+pub fn err_if(cond: bool, msg: impl Into<String>) -> Result<(), String> {
+    if cond { Err(msg.into()) } else { Ok(()) }
+}
+
+/// Parses a colon-separated (or JSON array) string into trimmed non-empty strings.
+pub fn parse_env_string_list(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[') {
+        if let Ok(vec) = serde_json::from_str::<Vec<String>>(trimmed) {
+            return vec;
+        }
+    }
+    trimmed
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Parses a colon-separated (or JSON array) environment variable into trimmed non-empty strings.
+pub fn env_string_list(key: &str) -> Option<Vec<String>> {
+    std::env::var(key).ok().map(|raw| parse_env_string_list(&raw))
+}
 
 pub const IMP_VERSION: &str = "0.4.0";
 

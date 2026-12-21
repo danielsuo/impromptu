@@ -34,6 +34,11 @@ _MULTI_PUNCT = (
     "=>", "==", "!=", "<=", ">=", "<<", ">>", "**", "&&", "||", "??",
     "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
 )
+_MULTI_PUNCT_BY_FIRST: dict[str, tuple[str, ...]] = {}
+for _mp in _MULTI_PUNCT:
+    _MULTI_PUNCT_BY_FIRST.setdefault(_mp[0], ())
+    _MULTI_PUNCT_BY_FIRST[_mp[0]] = _MULTI_PUNCT_BY_FIRST[_mp[0]] + (_mp,)
+_ID_ASCII_CONT_RE = re.compile(r"[A-Za-z0-9_$]+")
 _STMT_END_KIND = frozenset({"id", "num", "str", "tpl_end", "tpl", "re"})
 _STMT_END_PUNCT = frozenset({")", "]", "}", "++", "--"})
 _STMT_START_KIND = frozenset({"id", "num", "str", "tpl_head", "tpl", "re"})
@@ -201,7 +206,8 @@ def tokenize_js(src: str) -> list[tuple[str, str, bool, int, int]]:
             push("num", src[i:j], i, j)
             i = j
         elif is_id_start(ch) or (ch == "\\" and i + 1 < n and src[i + 1] == "u"):
-            j = i + 1
+            m_id = _ID_ASCII_CONT_RE.match(src, i)
+            j = m_id.end() if m_id else i + 1
             while j < n and (is_id_cont(src[j]) or (src[j] == "\\" and j + 1 < n and src[j + 1] == "u")):
                 if src[j] == "\\":
                     j += 2
@@ -213,7 +219,13 @@ def tokenize_js(src: str) -> list[tuple[str, str, bool, int, int]]:
             push("punct", "?.", i, i + 2)
             i += 2
         else:
-            matched = next((mp for mp in _MULTI_PUNCT if src.startswith(mp, i)), "")
+            cands = _MULTI_PUNCT_BY_FIRST.get(ch)
+            matched = ""
+            if cands:
+                for mp in cands:
+                    if src.startswith(mp, i):
+                        matched = mp
+                        break
             if matched:
                 push("punct", matched, i, i + len(matched))
                 i += len(matched)

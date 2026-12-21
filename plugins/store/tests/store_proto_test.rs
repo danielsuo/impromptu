@@ -675,7 +675,7 @@ fn hmac_rfc4231_and_write_admin_token_file_o_excl_hardening() {
 #[test]
 fn bare_store_is_domain_free_on_edges_pubsub_policy_watch_and_tools() {
     use impromptu_core::Context;
-    use impromptu_host::tools::FuncToolExt;
+    use impromptu_turn::tools::FuncToolExt;
     use impromptu_store::{
         in_memory_store, Caller, Handle, NodePutReq, ProtectedWrites, StoreRouter, StoreWatchFilter,
     };

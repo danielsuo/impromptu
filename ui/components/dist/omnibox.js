@@ -4,7 +4,7 @@
 import { defaultDispatcher } from '../core/dispatch.js';
 import { attachDrivable } from '../core/drivable.js';
 import { attachFloating } from '../core/floating.js';
-import { getActiveModalRoot, pushFocusScope, registerEscapePreemptor } from '../core/focus.js';
+import { getActiveModalRoot, isElementInert, pushFocusScope, registerEscapePreemptor } from '../core/focus.js';
 import { DEFAULT_CHORD_TIMEOUT_MS, detectPlatform, eventToStroke, getPresetBindings } from '../core/key.js';
 import { presence } from '../core/motion.js';
 import { buildOmniboxFilterBar, clearOmniboxPersistence, emitImp, getOmniboxFrecency, groupAndCapOmniboxResults, hidePopoverSafe, loadTargetDraft, makeEl, makeIcon, matchOmniboxTrigger, recordOmniboxFrecency, renderOmniboxOptionRow, saveTargetDraft, scoreFuzzyQuery, scoreOmniboxCandidate, setComboboxAria, setOmniboxPersistenceHost, showPopoverSafe, snapshotOmniboxFrecency, syncAutoGrow, syncOmniboxActiveFilterBar, syncOmniboxFilterChips, syncOmniboxGroupHeader, syncTargetPill, upgradeProps } from './omnibox_helpers.js';
@@ -16,7 +16,7 @@ import { defineBadge } from './badge.js';
 import { defineIcon } from './icon.js';
 import { defineKbd } from './kbd.js';
 export { scoreFuzzyQuery };
-const DEFAULT_PLACEHOLDER = 'Message \u00b7 / commands \u00b7 @ mention \u00b7 # items \u00b7 : jump';
+const DEFAULT_PLACEHOLDER = 'Message \u00b7 / \u00b7 @ \u00b7 # \u00b7 :';
 const DRAFTS_KEY = 'imp.omnibox.drafts.v2';
 const ROW_PX = 48;
 const MAX_INPUT_PX = 168;
@@ -354,10 +354,16 @@ export class ImpOmnibox extends HTMLElement {
     }
     _bindGlobal(sig) {
         const doc = this.ownerDocument;
-        registerEscapePreemptor(() => !this._composing && (this._popOpen.peek() ? (this._dismissPopup(), true) : doc.activeElement === this._input && this._value.length > 0 ? (this._clearStep(), true) : false), sig);
+        registerEscapePreemptor(() => !this._composing && !isElementInert(this) && (this._popOpen.peek() ? (this._dismissPopup(), true) : doc.activeElement === this._input && this._value.length > 0 ? (this._clearStep(), true) : false), sig);
         doc.addEventListener('keydown', (ev) => {
             if (ev.defaultPrevented || isImeComposing(ev, this._composing))
                 return;
+            if (ev.key === 'Escape' && !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey && this._popOpen.peek() && !isElementInert(this)) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                this._dismissPopup();
+                return;
+            }
             const stroke = eventToStroke(ev), mac = detectPlatform() === 'mac';
             if (!stroke)
                 return;
@@ -388,7 +394,7 @@ export class ImpOmnibox extends HTMLElement {
         }, { signal: sig });
         doc.addEventListener('pointerdown', (ev) => {
             const t = ev.target;
-            if (!t || this.contains(t))
+            if (!t || this.contains(t) || (t instanceof Element && t.closest('[data-imp-preserve-overlays]')))
                 return;
             if (this._popOpen.peek())
                 this._dismissPopup();
@@ -491,38 +497,68 @@ export class ImpOmnibox extends HTMLElement {
         this._qAc?.abort();
         this._pendingAsync = 0;
         const qac = (this._qAc = new AbortController()), token = ++this._qSeq, now = host.now(), frecencyOf = snapshotOmniboxFrecency(now);
-        const seen = new Set(), seenCmds = new Set(), syncSlash = new Map(), syncHits = [];
-        const seenSlashLabels = new Map();
-        const ingest = (items, out, localSlash) => {
+        const seen = new Set();
+        const seenCmds = new Set();
+        const syncDedup = new Map();
+        const syncHits = [];
+        const seenDedup = new Map();
+        const dedupKeyOf = (it) => {
+            if (it.label.startsWith('/'))
+                return `slash:${it.label.toLowerCase()}`;
+            if (m.trigger === '@' && !it.commandId && !it.onSelect) {
+                const tok = (it.insertText ?? it.label).trim().replace(/^@+/, '').toLowerCase();
+                if (tok)
+                    return `at:${tok}`;
+            }
+            return '';
+        };
+        const mergeMention = (win, lose) => {
+            if (m.trigger !== '@')
+                return win;
+            const desc = win.description ?? lose.description;
+            const cat = win.category ?? lose.category;
+            const icon = win.icon ?? lose.icon;
+            const badge = win.badge ?? lose.badge;
+            return desc === win.description && cat === win.category && icon === win.icon && badge === win.badge
+                ? win
+                : { ...win, ...(desc !== undefined ? { description: desc } : {}), ...(cat !== undefined ? { category: cat } : {}), ...(icon !== undefined ? { icon } : {}), ...(badge !== undefined ? { badge } : {}) };
+        };
+        const ingest = (items, out, localDedup) => {
             for (const it of items) {
-                if (!it?.id || seen.has(it.id) || (m.start > 0 && !it.insertText && (it.commandId || it.onSelect)))
+                if (!it?.id || (m.start > 0 && !it.insertText && (it.commandId || it.onSelect)))
+                    continue;
+                const dk = dedupKeyOf(it);
+                if (seen.has(it.id) && !(m.trigger === '@' && dk))
                     continue;
                 const fr = Math.min(320, frecencyOf(it.id) + (it.commandId && it.id !== `cmd:${it.commandId}` ? frecencyOf(`cmd:${it.commandId}`) : 0));
                 const res = scoreOmniboxCandidate(m.query, it, fr, now);
                 if (res === null)
                     continue;
-                if (it.label.startsWith('/')) {
-                    const sk = it.label.toLowerCase();
-                    const prevIdx = localSlash.get(sk);
+                if (dk) {
+                    const prevIdx = localDedup.get(dk);
                     if (prevIdx !== undefined && prevIdx < out.length) {
-                        if (res.score > out[prevIdx].score) {
-                            out[prevIdx] = { item: it, score: res.score, spans: res.spans };
-                            seenSlashLabels.set(sk, res.score);
+                        const prev = out[prevIdx];
+                        if (res.score > prev.score) {
+                            out[prevIdx] = { item: mergeMention(it, prev.item), score: res.score, spans: res.spans };
+                            seenDedup.set(dk, res.score);
+                        }
+                        else if (m.trigger === '@') {
+                            out[prevIdx] = { item: mergeMention(prev.item, it), score: prev.score, spans: prev.spans };
                         }
                         seen.add(it.id);
                         if (it.commandId)
                             seenCmds.add(it.commandId);
                         continue;
                     }
-                    const bestExisting = seenSlashLabels.get(sk);
+                    const bestExisting = seenDedup.get(dk);
                     if (bestExisting !== undefined && res.score <= bestExisting) {
                         seen.add(it.id);
                         if (it.commandId)
                             seenCmds.add(it.commandId);
                         continue;
                     }
-                    seenSlashLabels.set(sk, res.score);
-                    localSlash.set(sk, out.length);
+                    seenDedup.set(dk, res.score);
+                    localDedup.set(dk, out.length);
                 }
                 seen.add(it.id);
                 if (it.commandId)
@@ -530,6 +566,7 @@ export class ImpOmnibox extends HTMLElement {
                 out.push({ item: it, score: res.score, spans: res.spans });
             }
         };
+        const catMax = m.trigger === '@' ? 40 : m.trigger === '>' ? 12 : 6;
         const ctx = { trigger: m.trigger, query: m.query, target: this._target, signal: qac.signal };
         for (const prov of this._providers) {
             if (!(prov.triggers ?? ['/', '>']).includes(m.trigger))
@@ -542,7 +579,7 @@ export class ImpOmnibox extends HTMLElement {
                 continue;
             }
             if (Array.isArray(res)) {
-                ingest(res, syncHits, syncSlash);
+                ingest(res, syncHits, syncDedup);
                 continue;
             }
             if (!res || !('then' in res) || typeof res.then !== 'function')
@@ -556,23 +593,23 @@ export class ImpOmnibox extends HTMLElement {
                 if (Array.isArray(late))
                     ingest(late, arr, new Map());
                 if (arr.length) {
-                    const arrIds = new Set(arr.map((a) => a.item.id)), arrSlash = new Set(arr.filter((a) => a.item.label.startsWith('/')).map((a) => a.item.label.toLowerCase()));
+                    const arrIds = new Set(arr.map((a) => a.item.id));
+                    const arrKeys = new Set(arr.map((a) => dedupKeyOf(a.item)).filter(Boolean));
                     // Cursor-stable rule (§7.2.4): preserve 0.._activeIdx verbatim; re-group & cap tail strictly below.
                     if (this._results.length && this._activeIdx >= 0) {
                         const cut = Math.min(this._results.length, this._activeIdx + 1);
                         const headIds = new Set(this._results.slice(0, cut).map((r) => r.item.id));
-                        const headSlash = new Set(this._results.slice(0, cut).filter((r) => r.item.label.startsWith('/')).map((r) => r.item.label.toLowerCase()));
-                        const cleanArr = arr.filter((a) => !headIds.has(a.item.id) && !headSlash.has(a.item.label.toLowerCase()));
-                        const cleanTailBase = this._results.slice(cut).filter((r) => !arrIds.has(r.item.id) && !arrSlash.has(r.item.label.toLowerCase()));
+                        const headKeys = new Set(this._results.slice(0, cut).map((r) => dedupKeyOf(r.item)).filter(Boolean));
+                        const cleanArr = arr.filter((a) => !headIds.has(a.item.id) && !headKeys.has(dedupKeyOf(a.item)));
+                        const cleanTailBase = this._results.slice(cut).filter((r) => !arrIds.has(r.item.id) && !arrKeys.has(dedupKeyOf(r.item)));
                         const prevCat = this._results[cut - 1]?.item.category?.trim() || 'Other';
-                        const catMax = m.trigger === '>' ? 12 : 6;
                         const tail = groupAndCapOmniboxResults([...cleanTailBase, ...cleanArr], { maxPerCategory: catMax, maxTotal: Math.max(0, 40 - cut) })
                             .map((r, i) => (i === 0 && r.groupStart && (r.groupLabel === prevCat) ? { item: r.item, score: r.score, spans: r.spans, groupLabel: prevCat } : r));
                         this._results = [...this._results.slice(0, cut), ...tail];
                     }
                     else {
-                        const base = this._results.filter((r) => !arrIds.has(r.item.id) && !arrSlash.has(r.item.label.toLowerCase()));
-                        this._results = [...groupAndCapOmniboxResults([...base, ...arr], { maxPerCategory: m.trigger === '>' ? 12 : 6, maxTotal: 40 })];
+                        const base = this._results.filter((r) => !arrIds.has(r.item.id) && !arrKeys.has(dedupKeyOf(r.item)));
+                        this._results = [...groupAndCapOmniboxResults([...base, ...arr], { maxPerCategory: catMax, maxTotal: 40 })];
                         this._activeIdx = isPassiveLive ? -1 : this._stepFrom(0, 1);
                     }
                 }
@@ -593,11 +630,9 @@ export class ImpOmnibox extends HTMLElement {
             } });
         }
         if (m.trigger === '/' || m.trigger === '>' || m.trigger === '') {
-            ingest(host.dispatcher.listCommands(this).filter((c) => c.expose?.omnibox !== false && !seenCmds.has(c.id)).map(cmdItem), syncHits, syncSlash);
+            ingest(host.dispatcher.listCommands(this).filter((c) => c.expose?.omnibox !== false && !seenCmds.has(c.id)).map(cmdItem), syncHits, syncDedup);
         }
-        const grouped = m.trigger === '@'
-            ? [...syncHits].sort((a, b) => b.score - a.score)
-            : groupAndCapOmniboxResults(syncHits, { maxPerCategory: m.trigger === '>' ? 12 : 6, maxTotal: 40 });
+        const grouped = groupAndCapOmniboxResults(syncHits, { maxPerCategory: catMax, maxTotal: 40 });
         this._results = [...grouped];
         if (isPassiveLive && !this._results.length && this._pendingAsync === 0) {
             this._closePopup();
@@ -804,7 +839,9 @@ export class ImpOmnibox extends HTMLElement {
         const m = this._match, bump = () => { recordOmniboxFrecency(it.id); if (it.commandId && it.id !== `cmd:${it.commandId}`)
             recordOmniboxFrecency(`cmd:${it.commandId}`); };
         if (m && (m.trigger === '@' || m.trigger === '#') && !it.commandId && !it.onSelect) {
-            const tok = `${(it.insertText ?? `${m.trigger}${it.label}`).trimEnd()} `, pos = m.start + tok.length;
+            const rawTok = it.insertText ?? (it.label.startsWith(m.trigger) ? it.label : `${m.trigger}${it.label}`);
+            const tok = `${rawTok.trimEnd()} `;
+            const pos = m.start + tok.length;
             this._closePopup();
             this._setValue(`${this._value.slice(0, m.start)}${tok}${this._value.slice(m.end)}`, true, true);
             if (this._input) {
@@ -843,6 +880,7 @@ export class ImpOmnibox extends HTMLElement {
             this._setValue('', false, true);
             if (this.mode === 'modal')
                 this._setModal(false);
+            this._input?.blur();
         }
         this._drivable?.bumpEpoch();
         return ok;

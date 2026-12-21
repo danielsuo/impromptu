@@ -437,15 +437,18 @@ export function normalizeWindowId(raw) {
     const s = strOf(raw).toLowerCase();
     return s === '5m' || s === '1h' || s === '6h' || s === '24h' || s === '7d' ? s : '24h';
 }
+const LEGACY_QUOTA_TABS = new Set([
+    'all', 'user', 'per-user', 'per_user', 'rules', 'rule', 'guardrails', 'guardrail', 'buckets', 'bucket',
+]);
+/** Returns true for removed Quota tab/scope bookmark values that normalize to `slots`. */
+export function isLegacyQuotaTab(raw) {
+    return LEGACY_QUOTA_TABS.has(strOf(raw).toLowerCase());
+}
 export function normalizeScopeFilter(raw) {
     const s = strOf(raw).toLowerCase();
-    if (s === 'per-user' || s === 'per_user' || s === 'model' || s === 'models')
-        return 'per-user';
-    if (s === 'shared-slot' || s === 'shared_slot' || s === 'slot' || s === 'slots')
-        return 'shared-slot';
-    if (s === 'guardrails' || s === 'guardrail')
-        return 'guardrails';
-    return 'all';
+    if (s === 'models' || s === 'model' || s === 'endpoints' || s === 'endpoint')
+        return 'models';
+    return 'shared-slot';
 }
 export function formatShortDuration(ms) {
     if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0)
@@ -866,7 +869,7 @@ export function buildQuotaTarget(pool, _poolKind, rawRoute, _windowHint) {
         const sp = new URLSearchParams(route.slice(1));
         const params = { view: 'quota' };
         if (sp.get('view') === 'guardrails' && !sp.get('tab') && !sp.get('scope'))
-            params['tab'] = 'guardrails';
+            params['tab'] = 'slots';
         for (const [k, v] of sp.entries()) {
             // Never auto-open a slide-over drawer from topbar dial navigation.
             if (k === 'view' || k === 'focus' || k === 'pool' || !isSafeRecordKey(k) || !v)

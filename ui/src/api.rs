@@ -1,8 +1,18 @@
 //! JSON HTTP endpoint handlers over [`impromptu_store::Store`] for `store-ui`.
 
+use crate::api_agents::{
+    collect_plugin_model_catalog, delete_agent_in_store, handle_delete_agent, handle_get_agent,
+    handle_get_agents, handle_get_models_catalog, handle_get_role_pools, handle_patch_agent,
+    handle_post_agents, handle_post_role_pool_model, resolve_and_validate_model,
+    resolve_supervisor_target,
+};
 use crate::api_artifacts::{
     handle_delete_artifact, handle_get_artifact, handle_get_artifacts, handle_patch_artifact,
     handle_post_artifact,
+};
+use crate::api_attachments::{
+    handle_get_attachment_source_items, handle_get_attachment_sources,
+    handle_post_attachment_source_attach, handle_post_attachment_source_upload,
 };
 use crate::api_blobs::{handle_get_blob, handle_post_blob, MAX_BLOB_BODY_LIMIT};
 use crate::api_friction::{
@@ -14,6 +24,10 @@ use crate::api_presence::{
     handle_get_presence, handle_post_presence, lookup_send_dedupe, record_send_dedupe,
     reply_payload_hash, validate_dedupe_key,
 };
+use crate::api_reactions::{
+    allowed_reaction_actors, handle_delete_node_reaction, handle_get_node_reactions,
+    handle_get_reaction_catalog, handle_post_node_reaction,
+};
 use crate::api_threads::{
     handle_get_thread_branches, handle_get_thread_lineage, handle_post_thread_fork,
 };
@@ -22,7 +36,7 @@ use crate::api_settings::{handle_get_settings, handle_get_settings_raw, handle_p
 use crate::api_inspect::{
     handle_get_inspect, handle_post_inspect_dry_run, handle_post_inspect_scratch,
 };
-use crate::api_feed::handle_get_feed;
+use crate::api_feed::{handle_get_channels, handle_get_feed};
 use crate::api_observatory::{
     collect_quota_history_bytes_swr, get_or_refresh_observatory_snapshot_swr,
     OwnedQuotaHistoryParams, UsageGroupBy,
@@ -45,7 +59,6 @@ use crate::api_tags::{
     handle_post_tags_merge,
 };
 use crate::auth::{handle_get_auth_status, handle_post_auth_login, handle_post_auth_logout};
-use crate::load_ui_models;
 use crate::multistore::{
     extract_and_strip_store_id, extract_store_id_param, handle_get_state, handle_get_stores,
     handle_post_store, resolve_target_store, MountedStore,
@@ -57,9 +70,8 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::{body::Bytes, response::Response, routing::*, Router};
 use impromptu_store::{backend::next_node_id, epoch_now_ms as now_epoch_ms, *};
 use impromptu_swarm::{
-    actor_delete, actor_get, actor_patch_spec, actor_to_ui_json, agent_list, reply_in_store,
-    steer_in_store, strip_actor_prefix, Actor, ConversationMessage, ReplyReq, SteerReq,
-    EVENT_KIND_STEER,
+    actor_get, actor_patch_spec, actor_to_ui_json, agent_list, reply_in_store, steer_in_store,
+    Actor, ConversationMessage, ReplyReq, SteerReq, EVENT_KIND_STEER,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -140,6 +152,8 @@ fn is_lazy_builtin_table(table: &str) -> bool {
             | "role_skills"
             | "agent_skills"
             | "tool_grants"
+            | "message_reactions"
+            | "reaction_catalog"
     )
 }
 
@@ -428,6 +442,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/upgrade", post(handle_post_upgrade))
         .route("/api/restart", post(handle_post_restart))
         .route("/api/models", get(handle_get_models))
+        .route("/api/models/catalog", get(handle_get_models_catalog))
         .route("/api/models/refresh", post(handle_post_models_refresh))
         .route("/api/transcribe/status", get(handle_get_transcribe_status))
         .route("/api/quota/history", get(handle_get_quota_history))
@@ -435,6 +450,7 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/commit", post(handle_post_commit))
         .route("/api/read", post(handle_post_read))
         .route("/api/ops/{client_op_id}", get(handle_get_op_status))
+        .route("/api/channels", get(handle_get_channels))
         .route("/api/feed", get(handle_get_feed))
         .route("/api/reply", post(handle_post_reply_route))
         .route("/api/steer", post(handle_post_steer_route))
@@ -476,6 +492,20 @@ pub(crate) fn routes() -> Router<AppState> {
             post(handle_post_blob).layer(DefaultBodyLimit::max(MAX_BLOB_BODY_LIMIT)),
         )
         .route("/api/blobs/{id}", get(handle_get_blob))
+        .route("/api/attachments/sources", get(handle_get_attachment_sources))
+        .route(
+            "/api/attachments/sources/{plugin}/{id}/items",
+            get(handle_get_attachment_source_items),
+        )
+        .route(
+            "/api/attachments/sources/{plugin}/{id}/attach",
+            post(handle_post_attachment_source_attach),
+        )
+        .route(
+            "/api/attachments/sources/{plugin}/{id}/upload",
+            post(handle_post_attachment_source_upload)
+                .layer(DefaultBodyLimit::max(MAX_BLOB_BODY_LIMIT)),
+        )
         .route(
             "/api/artifacts",
             get(handle_get_artifacts).post(handle_post_artifact),
@@ -509,6 +539,13 @@ pub(crate) fn routes() -> Router<AppState> {
         .route("/api/node", post(handle_post_node_route))
         .route("/api/nodes/{id}", delete(handle_delete_node))
         .route("/api/nodes/{id}/reply", post(handle_post_node_reply))
+        .route(
+            "/api/nodes/{id}/reactions",
+            get(handle_get_node_reactions)
+                .post(handle_post_node_reaction)
+                .delete(handle_delete_node_reaction),
+        )
+        .route("/api/reactions/catalog", get(handle_get_reaction_catalog))
         .route("/api/store", post(handle_post_store))
         .route(
             "/api/workers",
@@ -518,13 +555,19 @@ pub(crate) fn routes() -> Router<AppState> {
                 },
             ),
         )
+        .route("/api/roles/pools", get(handle_get_role_pools))
+        .route("/api/roles/pools/{role}/model", post(handle_post_role_pool_model))
+        .route("/api/agents", get(handle_get_agents).post(handle_post_agents))
         .route("/api/agents/bulk", post(handle_post_agents_bulk))
         .route(
             "/api/agents/{id}/skills",
             post(handle_post_agent_skills_cached).delete(handle_delete_agent_skills_cached),
         )
         .route("/api/agents/{id}/{action}", post(|State(s): State<AppState>, headers: HeaderMap, Path((id, act)): Path<(String, String)>, Query(q): Query<HashMap<String, String>>, b: Bytes| async move { handle_agent_action(&s, &headers, id, act, &q, &b).await }))
-        .route("/api/agents/{id}", delete(|State(s): State<AppState>, headers: HeaderMap, Path(id): Path<String>, Query(q): Query<HashMap<String, String>>| async move { handle_agent_action(&s, &headers, id, "delete".into(), &q, &[]).await }))
+        .route(
+            "/api/agents/{id}",
+            get(handle_get_agent).patch(handle_patch_agent).delete(handle_delete_agent),
+        )
 }
 
 fn has_agent_role(store: &Store, role: &str) -> bool {
@@ -533,7 +576,7 @@ fn has_agent_role(store: &Store, role: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn pick_live_supervisor_principal(
+pub(crate) fn pick_live_supervisor_principal(
     rows: &[Actor],
     stale_secs: u64,
     now_ms: i64,
@@ -1156,6 +1199,9 @@ async fn handle_post_workers(
             .map(|r| validate_identifier("role", &r))
             .transpose()?
             .unwrap_or_else(|| "worker".into());
+        let explicit_principal = opt_trimmed(req["principal"].as_str())
+            .map(|p| validate_identifier("principal", &p))
+            .transpose()?;
         let rows = agent_list(store, None, None)?;
         let Some(parent_principal) =
             pick_live_supervisor_principal(&rows, cfg.stale_after_secs, now_epoch_ms(), None)
@@ -1168,8 +1214,8 @@ async fn handle_post_workers(
                 ),
             ));
         };
-        let principal = match opt_trimmed(req["principal"].as_str()) {
-            Some(p) => validate_identifier("principal", &p)?,
+        let principal = match explicit_principal {
+            Some(p) => p,
             None => {
                 let ev = store
                     .events_since(store.head_seq().unwrap_or(0).saturating_sub(50), Some(50))
@@ -1185,6 +1231,17 @@ async fn handle_post_workers(
         let mut pl = json!({ "principal": principal, "role": role });
         if let Some(mod_name) = opt_trimmed(req["model"].as_str()) {
             pl["model"] = json!(mod_name);
+        }
+        if let Some(cwd_raw) = opt_trimmed(req["cwd"].as_str()) {
+            if cwd_raw.starts_with('-') || cwd_raw.contains('\0') {
+                return Err(ApiErr::bad("invalid worker cwd"));
+            }
+            if !std::path::Path::new(&cwd_raw).is_dir() {
+                return Err(ApiErr::bad(format!(
+                    "worker cwd '{cwd_raw}' is not an existing directory"
+                )));
+            }
+            pl["cwd"] = json!(cwd_raw);
         }
         let explicit_ka = req["keep_alive"].as_bool();
         let explicit_ephemeral = req["ephemeral"].as_bool().unwrap_or(false);
@@ -1220,6 +1277,13 @@ async fn handle_post_workers(
     .await
 }
 
+struct AgentActionCall<'a> {
+    id: &'a str,
+    action: &'a str,
+    req: &'a Value,
+    runtime_objects: &'a [impromptu_core::plugin::ObjectDescriptor],
+}
+
 pub(crate) fn execute_agent_action(
     cfg: &crate::ServerConfig,
     m: &MountedStore,
@@ -1229,31 +1293,40 @@ pub(crate) fn execute_agent_action(
     action: &str,
     req: &Value,
 ) -> Result<(StatusCode, Value), ApiErr> {
+    execute_agent_action_with(
+        cfg,
+        m,
+        untrusted,
+        caller,
+        AgentActionCall { id, action, req, runtime_objects: &[] },
+    )
+}
+
+fn execute_agent_action_with(
+    cfg: &crate::ServerConfig,
+    m: &MountedStore,
+    untrusted: bool,
+    caller: &Caller,
+    call: AgentActionCall<'_>,
+) -> Result<(StatusCode, Value), ApiErr> {
     let store = &m.store;
     let path = &m.store_path;
-    let (principal, row) = require_agent(store, id)?;
+    let action = call.action;
+    let req = call.req;
+    let (principal, row) = require_agent(store, call.id)?;
     if action == "model" || action == "set_model" {
         require_ui_roster_admin(cfg, store, untrusted, caller)?;
         let raw = req_str("model", req["model"].as_str().unwrap_or(""))?;
-        let cat = load_ui_models(cfg, store, path, now_epoch_ms())?;
-        let active = &cat.models;
-        let model = if raw.eq_ignore_ascii_case("default") || raw.eq_ignore_ascii_case("auto") {
-            cat.default_model
-                .or_else(|| active.iter().find_map(|x| opt_trimmed(x["slug"].as_str())))
-                .ok_or_else(|| ApiErr::bad("no default model configured"))?
-        } else if let Some(s) = active.iter().find_map(|x| {
-            x["slug"]
-                .as_str()
-                .or_else(|| x["id"].as_str())
-                .filter(|&s| s == raw || x["id"] == raw)
-                .map(str::to_string)
-        }) {
-            s
-        } else if active.is_empty() || cat.default_model.as_deref() == Some(raw.as_str()) {
-            raw
-        } else {
-            return Err(ApiErr::bad(format!("unknown model '{raw}'")));
-        };
+        let now_ms = now_epoch_ms();
+        let cat = collect_plugin_model_catalog(
+            cfg,
+            store,
+            path,
+            now_ms,
+            call.runtime_objects,
+            true,
+        )?;
+        let model = resolve_and_validate_model(&raw, &cat, None)?;
         let updated_row = actor_patch_spec(
             store,
             caller,
@@ -1288,34 +1361,20 @@ pub(crate) fn execute_agent_action(
             }),
         ));
     }
-    let (kind, status, del) = match action {
-        "stop" => ("agent.stop", StatusCode::ACCEPTED, false),
-        "start" => ("agent.start", StatusCode::ACCEPTED, false),
-        "delete" => ("agent.delete", StatusCode::OK, true),
+    if action == "delete" {
+        require_ui_roster_admin(cfg, store, untrusted, caller)?;
+        let force = req["force"].as_bool().unwrap_or(true);
+        return delete_agent_in_store(cfg, m, caller, &principal, &row, !force, force);
+    }
+    let (kind, status) = match action {
+        "stop" => ("agent.stop", StatusCode::ACCEPTED),
+        "start" => ("agent.start", StatusCode::ACCEPTED),
         _ => return Err(ApiErr::not_found("not found")),
     };
     require_ui_roster_admin(cfg, store, untrusted, caller)?;
     let now_ms = now_epoch_ms();
     let rows = agent_list(store, None, None)?;
-    let live_parent = row
-        .parent_actor_id()
-        .map(|p| strip_actor_prefix(&p).to_string())
-        .filter(|p| {
-            p != &principal
-                && rows.iter().any(|r| {
-                    matches!(
-                        actor_to_ui_json(r, cfg.stale_after_secs, now_ms),
-                        (true, _, ref id, _) if id == p
-                    )
-                })
-        });
-    let target = match live_parent.or_else(|| {
-        pick_live_supervisor_principal(&rows, cfg.stale_after_secs, now_ms, Some(&principal))
-    }) {
-        Some(parent) => format!("supervisor:{parent}"),
-        None => "supervisor:role:lead".into(),
-    };
-    let deleted = del && actor_delete(store, caller, principal.as_str())?;
+    let target = resolve_supervisor_target(cfg, &rows, &row, &principal, now_ms);
     let mut pl = json!({ "principal": principal });
     if let Some(mod_name) = opt_trimmed(req["model"].as_str()) {
         pl["model"] = json!(mod_name);
@@ -1323,7 +1382,7 @@ pub(crate) fn execute_agent_action(
     let ev = store.emit_event(caller, kind, &target, Some(pl))?;
     Ok((
         status,
-        json!({ "ok": true, "store_id": m.store_id, "principal": principal, "action": action, "deleted": deleted, "event": ev }),
+        json!({ "ok": true, "store_id": m.store_id, "principal": principal, "action": action, "deleted": false, "event": ev }),
     ))
 }
 
@@ -1339,8 +1398,20 @@ async fn handle_agent_action(
     let untrusted = crate::auth::is_http_untrusted(headers);
     let req: Value = parse_req_json(body, &action)?;
     let sid = extract_store_id_param(query, Some(&req))?;
+    let runtime_objects = state.plugin_host.object_descriptors();
     let resp = run_json_for_store(state, sid.as_deref(), move |cfg, m| {
-        execute_agent_action(cfg, &m, untrusted, &caller, &id, &action, &req)
+        execute_agent_action_with(
+            cfg,
+            &m,
+            untrusted,
+            &caller,
+            AgentActionCall {
+                id: &id,
+                action: &action,
+                req: &req,
+                runtime_objects: &runtime_objects,
+            },
+        )
     })
     .await?;
     state.read_cache.invalidate_observatory(None);
@@ -1694,6 +1765,30 @@ async fn handle_post_commit(
         }
     }
     let target = resolve_target_store(&s, sid.as_deref())?;
+    let touches_reactions = ops.iter().any(|op| match op {
+        CommitOp::TablePut { table, .. }
+        | CommitOp::TablePatch { table, .. }
+        | CommitOp::TableDelete { table, .. } => {
+            let t = table.trim();
+            t.eq_ignore_ascii_case(impromptu_swarm::TABLE_MESSAGE_REACTIONS)
+                || t.eq_ignore_ascii_case(impromptu_swarm::TABLE_REACTION_CATALOG)
+        }
+        _ => false,
+    });
+    if touches_reactions {
+        let rx_actors = allowed_reaction_actors(&s.cfg, &headers, &caller, &rbac_caller);
+        let vs = target.store.clone();
+        let vc = caller.clone();
+        let mut vops = ops;
+        ops = blocking(move || {
+            impromptu_swarm::validate_and_normalize_reaction_commit_ops(
+                &vs, &vc, &rx_actors, &mut vops,
+            )
+            .map_err(ApiErr::from)?;
+            Ok(vops)
+        })
+        .await?;
+    }
     let preconditions = req.preconditions;
     if let Some(ref op_id) = client_op_id {
         let ls = target.store.clone();

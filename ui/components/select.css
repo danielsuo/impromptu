@@ -156,6 +156,8 @@
       overflow-y: auto;
       overflow-x: hidden;
       overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
       transform-origin: var(--imp-transform-origin);
       transition-property: opacity, transform;
       transition-duration: var(--imp-duration-fast);

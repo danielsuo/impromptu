@@ -231,7 +231,7 @@ export class ImpMenu extends HTMLElement {
     pushFocusScope(this, { layer: 'popover', trap: false, modal: false, restoreFocus: true, initialFocus: () => this.querySelector<HTMLElement>(EN) ?? this, onDismiss: shut, signal: sc.signal });
     stampEsc(this);
     this.ownerDocument.addEventListener('keydown', (e) => { if (isEsc(e) && this.open && !this._sub?.el.open && isTopEsc(this)) { e.preventDefault(); e.stopImmediatePropagation(); shut(); } }, { signal: sc.signal });
-    if (!this._parent) this.ownerDocument.addEventListener('pointerdown', (e) => { const t = e.target instanceof Element ? e.target : null; if (t && !this.contains(t) && !this._resolveAnchor()?.contains(t) && !getResponderChain(t).includes(this)) this.hide(); }, { capture: true, signal: sc.signal });
+    if (!this._parent) this.ownerDocument.addEventListener('pointerdown', (e) => { const t = e.target instanceof Element ? e.target : null; if (t && !t.closest('[data-imp-preserve-overlays]') && !this.contains(t) && !this._resolveAnchor()?.contains(t) && !getResponderChain(t).includes(this)) this.hide(); }, { capture: true, signal: sc.signal });
   }
   private _deactivate(): void { delete this.dataset['impEsc']; this._closeSub(); const a = this._resolveAnchor(); if (a && !this._parent) a.setAttribute('aria-expanded', 'false'); this._scopeAc?.abort(); this._scopeAc = null; this._sig.set(false); }
 }

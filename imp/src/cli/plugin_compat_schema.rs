@@ -1,7 +1,8 @@
 //! Pure JSON-Schema & `MethodSpec` directional compatibility checking against `core::rpc` v1.
 
-use impromptu_host::plugin::{contract_method_spec, host_methods, CORE_PLUGIN_RPC_VERSION};
-use impromptu_host::rpc::MethodSpec;
+use impromptu_core::plugin::CORE_PLUGIN_RPC_VERSION;
+use impromptu_turn::plugin::{contract_method_spec, host_methods};
+use impromptu_core::rpc::MethodSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};

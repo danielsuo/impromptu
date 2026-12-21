@@ -3,9 +3,9 @@
 //! built over `Store` graph primitives.
 
 use impromptu_core::{Context, Event, Input};
-use impromptu_host::plugin::HostContext;
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
-use impromptu_host::FuncToolExt;
+use impromptu_core::plugin::HostContext;
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+use impromptu_turn::FuncToolExt;
 use impromptu_store::rpc::StoreOpenParams;
 use impromptu_store::{
     in_memory_store, mint_store_auth_token, read_admin_token_file, run_unix_store_server,
@@ -1424,10 +1424,15 @@ where
 
 #[tokio::test]
 async fn in_process_and_oop_impromptu_swarm_workflow_tools_match_one_to_one() {
-    use impromptu_host::plugin::{
-        HelloParams, ToolCallParams, ToolCallResult, CORE_PLUGIN_RPC_VERSION, METHOD_PLUGIN_HELLO,
-        METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL,
+    use impromptu_core::plugin::{
+        HelloParams,
+        ToolCallParams,
+        CORE_PLUGIN_RPC_VERSION,
+        METHOD_PLUGIN_HELLO,
+        METHOD_PLUGIN_SHUTDOWN,
+        METHOD_TOOLS_CALL,
     };
+    use impromptu_turn::plugin::ToolCallResult;
 
     // --- Arm A: in-process `register_swarm_domain_tools` + in-process `Swarm` hooks ---
     let (inproc_store, _) = clocked_swarm_store(6_000_000);
@@ -1481,7 +1486,7 @@ async fn in_process_and_oop_impromptu_swarm_workflow_tools_match_one_to_one() {
         fn open(
             &self,
             p: &StoreOpenParams,
-        ) -> Result<impromptu_store::rpc_server::OpenedStore, impromptu_host::rpc::RpcError>
+        ) -> Result<impromptu_store::rpc_server::OpenedStore, impromptu_core::rpc::RpcError>
         {
             Ok(impromptu_store::rpc_server::OpenedStore {
                 backend: Arc::clone(&self.backend),
@@ -2585,4 +2590,924 @@ fn consolidate_main_channel_is_idempotent_preserves_threads_and_emits_zero_spuri
     )
     .unwrap();
     assert_eq!(found.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["urgent-msg"]);
+}
+
+#[test]
+fn actor_upsert_and_heartbeat_prune_stale_model_tags() {
+    use impromptu_store::CommitOp;
+    use impromptu_swarm::{
+        actor_get, actor_handles_for, actor_upsert_host_spawn, touch_actor_heartbeat,
+    };
+
+    let store = in_memory_store();
+    configure_swarm_store(&store);
+    let rev = Caller::new("agent:reviewer");
+    let first = actor_upsert_host_spawn(
+        &store,
+        &rev,
+        ActorUpsertReq {
+            id: Some("reviewer".into()),
+            tags: vec!["model:old-model-a".into()],
+            handles: vec!["role:reviewer".into()],
+            spec: Some(json!({"model": "old-model-a"})),
+            meta: Some(json!({"model": "old-model-a"})),
+            ..Default::default()
+        },
+        &["role:reviewer".into()],
+    )
+    .unwrap();
+    assert!(first.tags.contains(&"model:old-model-a".to_string()));
+
+    // Respawn with a new model while echoing `Actor::handles_list()` (which includes the old
+    // `model:old-model-a` tag, matching `ActorBridge::build_actor_tags_and_body`).
+    let echoed_handles = actor_handles_for(Some("reviewer"), Some("reviewer"), &first.handles_list());
+    let second = actor_upsert_host_spawn(
+        &store,
+        &rev,
+        ActorUpsertReq {
+            id: Some("reviewer".into()),
+            tags: vec!["model:new-model-b".into()],
+            handles: echoed_handles,
+            spec: Some(json!({"model": "new-model-b"})),
+            meta: Some(json!({"model": "new-model-b"})),
+            ..Default::default()
+        },
+        &["role:reviewer".into()],
+    )
+    .unwrap();
+    let model_tags: Vec<&str> =
+        second.tags.iter().map(String::as_str).filter(|t| t.starts_with("model:")).collect();
+    assert_eq!(model_tags, vec!["model:new-model-b"]);
+
+    // Simulate a legacy node carrying duplicate `model:*` tags; heartbeat prunes the stale one.
+    store
+        .commit_as(
+            &rev,
+            &[],
+            &[CommitOp::AddTags {
+                id: "agent:reviewer".into(),
+                tags: vec!["model:legacy-stale".into()],
+                actor: "agent:reviewer".into(),
+            }],
+        )
+        .unwrap();
+    touch_actor_heartbeat(&store, "reviewer");
+    let after_hb = actor_get(&store, "reviewer").unwrap().unwrap();
+    let hb_model_tags: Vec<&str> =
+        after_hb.tags.iter().map(String::as_str).filter(|t| t.starts_with("model:")).collect();
+    assert_eq!(hb_model_tags, vec!["model:new-model-b"]);
+
+    // A human-pinned `model:*` tag must not cause `actor_upsert` or heartbeat to fail with
+    // `PermissionDenied` under `ProtectedWrites`.
+    store
+        .commit_as(
+            &Caller::human("owner").unwrap(),
+            &[],
+            &[CommitOp::AddTags {
+                id: "agent:reviewer".into(),
+                tags: vec!["model:human-pinned".into()],
+                actor: "human:owner".into(),
+            }],
+        )
+        .unwrap();
+    let third = actor_upsert_host_spawn(
+        &store,
+        &rev,
+        ActorUpsertReq {
+            id: Some("reviewer".into()),
+            tags: vec!["model:new-model-c".into()],
+            handles: vec!["role:reviewer".into()],
+            spec: Some(json!({"model": "new-model-c"})),
+            meta: Some(json!({"model": "new-model-c"})),
+            ..Default::default()
+        },
+        &["role:reviewer".into()],
+    )
+    .unwrap();
+    let third_models: Vec<&str> =
+        third.tags.iter().map(String::as_str).filter(|t| t.starts_with("model:")).collect();
+    assert_eq!(third_models, vec!["model:human-pinned", "model:new-model-c"]);
+    touch_actor_heartbeat(&store, "reviewer");
+    assert!(actor_get(&store, "reviewer").unwrap().unwrap().heartbeat_ms.is_some());
+}
+
+#[test]
+fn registered_plugin_channel_routes_tasks_and_replies_while_folding_legacy_to_main() {
+    use impromptu_swarm::{
+        canonical_channel_for_store, consolidate_main_channel, is_valid_plugin_channel_name,
+        list_registered_plugin_channels, MAIN_CHANNEL, TAG_PLUGIN_CHANNEL,
+    };
+
+    let (store, _clock) = clocked_swarm_store(1_000_000);
+    let owner = Caller::human("owner").unwrap();
+    let lead = Caller::agent("lead").unwrap();
+    let worker = Caller::agent("worker1").unwrap();
+    let reviewer = Caller::agent("reviewer").unwrap();
+
+    assert!(is_valid_plugin_channel_name("imp::flywheel"));
+    assert!(!is_valid_plugin_channel_name("imp::"));
+    assert!(!is_valid_plugin_channel_name("imp:::flywheel"));
+    assert!(!is_valid_plugin_channel_name("general"));
+    assert!(!is_valid_plugin_channel_name("foo::bar"));
+
+    // Before registration, even `imp::flywheel` folds to `main`.
+    assert_eq!(canonical_channel_for_store(&store, Some("imp::flywheel")).unwrap(), MAIN_CHANNEL);
+    assert_eq!(canonical_channel_for_store(&store, Some("general")).unwrap(), MAIN_CHANNEL);
+
+    // Register `channel:imp::flywheel` with `route_about_tags = ["task"]`.
+    store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("channel:imp::flywheel".into()),
+                tags: vec![
+                    "channel".into(),
+                    TAG_PLUGIN_CHANNEL.into(),
+                    "plugin:flywheel".into(),
+                    "channel:imp::flywheel".into(),
+                ],
+                body: json!({
+                    "name": "imp::flywheel",
+                    "label": "imp::flywheel",
+                    "description": "Task activity",
+                    "plugin": "flywheel",
+                    "kind": "agent",
+                    "source": "plugin",
+                    "enabled": true,
+                    "show_in_chat": true,
+                    "visible": true,
+                    "route_about_tags": ["task"],
+                    "order": 10,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let regs = list_registered_plugin_channels(&store).unwrap();
+    assert_eq!(regs.len(), 1);
+    assert_eq!(regs[0].id, "imp::flywheel");
+    assert!(regs[0].visible);
+
+    // Strict folding: only registered `imp::flywheel` survives; everything else folds to `main`.
+    assert_eq!(canonical_channel_for_store(&store, Some("imp::flywheel")).unwrap(), "imp::flywheel");
+    assert_eq!(
+        canonical_channel_for_store(&store, Some("channel:imp::flywheel")).unwrap(),
+        "imp::flywheel"
+    );
+    for legacy in ["general", "random", "ops", "imp::unknown", "main"] {
+        assert_eq!(
+            canonical_channel_for_store(&store, Some(legacy)).unwrap(),
+            MAIN_CHANNEL,
+            "legacy channel {legacy} must fold to main"
+        );
+    }
+
+    // `task_create` without explicit channel routes the task & its audit root thread to `imp::flywheel`.
+    let created = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            title: "Route flywheel tasks cleanly".into(),
+            owner: Some("worker1".into()),
+            reviewers: vec!["reviewer".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(created.task.body["channel"], json!("imp::flywheel"));
+    assert!(created.task.has_tag("channel:imp::flywheel"));
+    assert!(!created.task.has_tag("channel:main"));
+    let root_id = created.thread_id.expect("task root thread_id");
+    let root_node = store.node_get(&root_id).unwrap().unwrap();
+    assert_eq!(root_node.body["channel"], json!("imp::flywheel"));
+    assert!(root_node.has_tag("channel:imp::flywheel"));
+
+    // `task_update` and `task_review` keep audit posts in `imp::flywheel`.
+    let updated = task_update(
+        &store,
+        &worker,
+        TaskUpdateReq {
+            task_id: created.task.id.clone(),
+            status: Some(TaskStatus::InReview),
+            comment: Some("Ready for review".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    if let Some(aid) = updated.audit_post_id {
+        let an = store.node_get(&aid).unwrap().unwrap();
+        assert_eq!(an.body["channel"], json!("imp::flywheel"));
+        assert!(an.has_tag("channel:imp::flywheel"));
+    }
+    let reviewed = task_review(
+        &store,
+        &reviewer,
+        TaskReviewReq {
+            task_id: created.task.id.clone(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("LGTM".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    if let Some(aid) = reviewed.audit_post_id {
+        let an = store.node_get(&aid).unwrap().unwrap();
+        assert_eq!(an.body["channel"], json!("imp::flywheel"));
+        assert!(an.has_tag("channel:imp::flywheel"));
+    }
+
+    // `reply_in_store` on the task thread inherits `imp::flywheel` even with `channel: None` or `Some("main")`.
+    let task_reply = reply_in_store(
+        &store,
+        &worker,
+        ReplyReq {
+            thread_id: Some(root_id.clone()),
+            body: "Plan + CL receipt".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tr_node = store.node_get(&task_reply.message.id).unwrap().unwrap();
+    assert_eq!(tr_node.body["channel"], json!("imp::flywheel"));
+    assert!(tr_node.has_tag("channel:imp::flywheel"));
+
+    // Direct message on legacy `general` folds to `main` and stays isolated from `imp::flywheel`.
+    let main_msg = reply_in_store(
+        &store,
+        &owner,
+        ReplyReq {
+            channel: Some("general".into()),
+            body: "Human hello on main".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mm_node = store.node_get(&main_msg.message.id).unwrap().unwrap();
+    assert_eq!(mm_node.body["channel"], json!(MAIN_CHANNEL));
+    assert!(mm_node.has_tag("channel:main"));
+    assert!(!mm_node.has_tag("channel:imp::flywheel"));
+
+    // Seed a legacy `channel:ops` node + message; `consolidate_main_channel` folds `ops` -> `main`
+    // while preserving `channel:imp::flywheel` and its messages intact.
+    store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("msg-legacy-ops".into()),
+                tags: vec!["message".into(), "channel:ops".into()],
+                body: json!({ "author": "human:owner", "body": "Legacy ops note", "channel": "ops" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    consolidate_main_channel(&store).unwrap();
+    let ops_after = store.node_get("msg-legacy-ops").unwrap().unwrap();
+    assert_eq!(ops_after.body["channel"], json!(MAIN_CHANNEL));
+    assert!(ops_after.has_tag("channel:main"));
+    let fw_ch_after = store.node_get("channel:imp::flywheel").unwrap().unwrap();
+    assert!(!fw_ch_after.deleted);
+    assert!(fw_ch_after.has_tag(TAG_PLUGIN_CHANNEL));
+    let fw_root_after = store.node_get(&root_id).unwrap().unwrap();
+    assert_eq!(fw_root_after.body["channel"], json!("imp::flywheel"));
+    assert!(fw_root_after.has_tag("channel:imp::flywheel"));
+
+    // `query_conversation` filters cleanly between `main` and `imp::flywheel`.
+    let main_conv = query_conversation(
+        &store,
+        ConversationQuery { channel: Some("main".into()), ..Default::default() },
+    )
+    .unwrap();
+    let main_ids: BTreeSet<&str> = main_conv.iter().map(|m| m.id.as_str()).collect();
+    assert!(main_ids.contains(main_msg.message.id.as_str()));
+    assert!(!main_ids.contains(root_id.as_str()));
+    assert!(!main_ids.contains(task_reply.message.id.as_str()));
+
+    let fw_conv = query_conversation(
+        &store,
+        ConversationQuery { channel: Some("imp::flywheel".into()), ..Default::default() },
+    )
+    .unwrap();
+    let fw_ids: BTreeSet<&str> = fw_conv.iter().map(|m| m.id.as_str()).collect();
+    assert!(fw_ids.contains(root_id.as_str()));
+    assert!(fw_ids.contains(task_reply.message.id.as_str()));
+    assert!(!fw_ids.contains(main_msg.message.id.as_str()));
+
+    // Disabling `channel:imp::flywheel` (`enabled: false, visible: false`) must fold new explicit
+    // `imp::flywheel` writes and new `task_create` / `reply_in_store` routing back to `main` (no
+    // black hole), while preserving `channel:imp::flywheel` on historical tasks/threads.
+    let mut dis_body = fw_ch_after.body.clone();
+    dis_body["enabled"] = json!(false);
+    dis_body["visible"] = json!(false);
+    store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("channel:imp::flywheel".into()),
+                tags: fw_ch_after.tags.clone(),
+                body: dis_body,
+                expected_version: Some(fw_ch_after.version),
+            },
+        )
+        .unwrap();
+    assert_eq!(canonical_channel_for_store(&store, Some("imp::flywheel")).unwrap(), MAIN_CHANNEL);
+
+    let dis_task = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            title: "Created while flywheel disabled".into(),
+            channel: Some("imp::flywheel".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(dis_task.task.body["channel"], json!(MAIN_CHANNEL));
+    assert!(dis_task.task.has_tag("channel:main"));
+    let dis_root_id = dis_task.thread_id.expect("disabled task root");
+    let dis_root = store.node_get(&dis_root_id).unwrap().unwrap();
+    assert_eq!(dis_root.body["channel"], json!(MAIN_CHANNEL));
+
+    let dis_reply = reply_in_store(
+        &store,
+        &worker,
+        ReplyReq {
+            thread_id: Some(dis_root_id),
+            node_id: Some(dis_task.task.id.clone()),
+            channel: Some("imp::flywheel".into()),
+            body: "Reply on new main task while disabled".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let dis_reply_node = store.node_get(&dis_reply.message.id).unwrap().unwrap();
+    assert_eq!(dis_reply_node.body["channel"], json!(MAIN_CHANNEL));
+    assert!(dis_reply_node.has_tag("channel:main"));
+
+    let dis_direct = reply_in_store(
+        &store,
+        &owner,
+        ReplyReq {
+            channel: Some("imp::flywheel".into()),
+            body: "Explicit disabled channel folds to main".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        store.node_get(&dis_direct.message.id).unwrap().unwrap().body["channel"],
+        json!(MAIN_CHANNEL)
+    );
+
+    // Historical `imp::flywheel` task updates, reviews, and replies remain isolated in `imp::flywheel`.
+    let hist_upd = task_update(
+        &store,
+        &worker,
+        TaskUpdateReq {
+            task_id: created.task.id.clone(),
+            comment: Some("Historical update while disabled".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(hist_upd.task.body["channel"], json!("imp::flywheel"));
+    if let Some(aid) = hist_upd.audit_post_id {
+        assert_eq!(store.node_get(&aid).unwrap().unwrap().body["channel"], json!("imp::flywheel"));
+    }
+    let hist_rev = task_review(
+        &store,
+        &reviewer,
+        TaskReviewReq {
+            task_id: created.task.id.clone(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("Still LGTM".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    if let Some(aid) = hist_rev.audit_post_id {
+        assert_eq!(store.node_get(&aid).unwrap().unwrap().body["channel"], json!("imp::flywheel"));
+    }
+    let hist_reply = reply_in_store(
+        &store,
+        &worker,
+        ReplyReq {
+            thread_id: Some(root_id.clone()),
+            body: "Historical thread reply stays isolated".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        store.node_get(&hist_reply.message.id).unwrap().unwrap().body["channel"],
+        json!("imp::flywheel")
+    );
+}
+
+#[test]
+fn task_create_ids_stay_monotonic_after_soft_delete_and_compaction() {
+    use impromptu_store::{CommitOp, NodeQuery, ProtectedWrites};
+    use impromptu_swarm::edges::{is_non_post_node, swarm_protected_writes_rules, TASK_SEQ_NODE_ID};
+
+    let open_configured = |backend: Arc<MemoryBackend>| {
+        let mut pw = ProtectedWrites::default();
+        pw.extend_rules(swarm_protected_writes_rules());
+        let st = Store::from_backend(backend).with_protected_writes(pw);
+        configure_swarm_store(&st);
+        st.install_hook_plugin(&Swarm::default()).unwrap();
+        st
+    };
+
+    let owner = Caller::new("human:owner");
+    let lead = Caller::new("agent:lead");
+    let worker = Caller::new("agent:worker1");
+    let callers = [&owner, &lead, &worker, &lead, &owner];
+
+    let store = open_configured(Arc::new(MemoryBackend::new()));
+    let mut old_audit_ids = Vec::new();
+    for (idx, caller) in callers.iter().enumerate() {
+        let created = task_create(
+            &store,
+            caller,
+            TaskCreateReq {
+                title: format!("initial-{}", idx + 1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(created.task.id, format!("task-{}", idx + 1));
+        old_audit_ids.push(created.audit_post_id.unwrap());
+    }
+
+    // Soft-delete all of task-1..=task-5; next auto-allocated ID must be task-6 (never task-1),
+    // with version 1 and zero cross-attached edges from the deleted tasks.
+    for n in 1..=5 {
+        assert!(store.node_delete(&owner, &format!("task-{n}"), None).unwrap());
+        assert!(store.node_get(&format!("task-{n}")).unwrap().is_none());
+    }
+    let t6 = task_create(
+        &store,
+        &worker,
+        TaskCreateReq {
+            title: "after-soft-delete".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(t6.task.id, "task-6");
+    assert_eq!(t6.task.version, 1);
+    let t6_edges = store.edge_list(None, Some("node:task-6")).unwrap();
+    assert_eq!(t6_edges.len(), 1, "unexpected edges on task-6: {t6_edges:?}");
+    assert_eq!(t6_edges[0].src, t6.audit_post_id.unwrap());
+    for old_aid in &old_audit_ids {
+        assert!(
+            store
+                .edge_list(Some(old_aid), Some("node:task-6"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    // Soft-delete task-6, prune all historical events, and rebuild a fresh backend retaining only
+    // live (non-deleted) nodes with zero tombstones, orphan edges, or events (matching SQLite
+    // compaction with purge_deleted_nodes + purge_orphan_edges + event pruning, since
+    // `impromptu_store_sqlite` is private to `plugins/store`).
+    let hwm_node = store.node_get(TASK_SEQ_NODE_ID).unwrap().expect("hwm node");
+    assert_eq!(hwm_node.owner, "human:owner");
+    assert!(is_non_post_node(&hwm_node));
+    assert!(store.node_delete(&owner, "task-6", None).unwrap());
+    let head = store.head_seq().unwrap();
+    assert!(store.prune_events_through(head).unwrap() > 0);
+    assert!(store.events_since(0, None).unwrap().is_empty());
+
+    let live_nodes = store
+        .node_query(NodeQuery { limit: Some(1000), ..Default::default() })
+        .unwrap();
+    for n in 1..=6 {
+        assert!(!live_nodes.iter().any(|node| node.id == format!("task-{n}")));
+    }
+    let compacted_backend = Arc::new(MemoryBackend::new());
+    let seed = Store::from_backend(compacted_backend.clone()).without_protected_writes();
+    let seed_ops: Vec<CommitOp> = live_nodes
+        .into_iter()
+        .map(|n| CommitOp::PutNode {
+            id: Some(n.id),
+            tags: n.tags,
+            owner: n.owner,
+            body: n.body,
+        })
+        .collect();
+    seed.commit_as(&owner, &[], &seed_ops).unwrap();
+    seed.prune_events_through(seed.head_seq().unwrap()).unwrap();
+    drop(seed);
+
+    // Reopen fresh store: durable high-water mark survives compaction and event pruning.
+    let reopened = open_configured(compacted_backend);
+    assert!(reopened.events_since(0, None).unwrap().is_empty());
+    assert!(reopened.edge_list(None, None).unwrap().is_empty());
+    let t7 = task_create(
+        &reopened,
+        &lead,
+        TaskCreateReq {
+            title: "after-compaction".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(t7.task.id, "task-7");
+
+    // Explicit numeric task-12 advances the high-water mark even after it is soft-deleted.
+    let t12 = task_create(
+        &reopened,
+        &lead,
+        TaskCreateReq {
+            id: Some("task-12".into()),
+            title: "explicit-12".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(t12.task.id, "task-12");
+    assert!(reopened.node_delete(&owner, "task-12", None).unwrap());
+    let t13 = task_create(
+        &reopened,
+        &lead,
+        TaskCreateReq {
+            title: "after-explicit-12".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(t13.task.id, "task-13");
+
+    // Explicit custom non-numeric IDs still work, reject active duplicates, and leave seq intact.
+    let custom = task_create(
+        &reopened,
+        &lead,
+        TaskCreateReq {
+            id: Some("task-embed-channels-1".into()),
+            title: "custom".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(custom.task.id, "task-embed-channels-1");
+    let dup = task_create(
+        &reopened,
+        &lead,
+        TaskCreateReq {
+            id: Some("task-embed-channels-1".into()),
+            title: "custom-dup".into(),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(dup, Err(CommitError::PreconditionFailed(_))), "got {dup:?}");
+    let dup_num = task_create(
+        &reopened,
+        &lead,
+        TaskCreateReq {
+            id: Some("task-13".into()),
+            title: "num-dup".into(),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(dup_num, Err(CommitError::PreconditionFailed(_))), "got {dup_num:?}");
+    let t14 = task_create(
+        &reopened,
+        &lead,
+        TaskCreateReq {
+            title: "after-custom".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(t14.task.id, "task-14");
+}
+
+#[test]
+fn task_create_bootstraps_past_legacy_soft_deleted_tasks_and_dangling_edges() {
+    use impromptu_store::CommitOp;
+
+    let (store, _clock) = clocked_swarm_store(20_000_000);
+    let lead = Caller::new("agent:lead");
+
+    // Simulate a legacy store (no swarm:task_seq node yet) with task-1..=task-3 created directly
+    // and then soft-deleted, leaving behind an old audit-message edge on node:task-1.
+    for n in 1..=3 {
+        store
+            .node_put(
+                &lead,
+                NodePutReq {
+                    id: Some(format!("task-{n}")),
+                    tags: vec!["task".into(), "status:done".into()],
+                    body: json!({ "title": format!("legacy-{n}"), "status": "done" }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    }
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("legacy-msg-1".into()),
+                    tags: vec!["message".into(), "channel:main".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "body": "old task-1 audit", "channel": "main" }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "legacy-msg-1".into(),
+                    dst: Handle::Node("task-1".into()),
+                    kind: None,
+                },
+            ],
+        )
+        .unwrap();
+    for n in 1..=3 {
+        assert!(store.node_delete(&lead, &format!("task-{n}"), None).unwrap());
+    }
+    assert!(store.node_get(impromptu_swarm::edges::TASK_SEQ_NODE_ID).unwrap().is_none());
+
+    let t4 = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            title: "post-upgrade".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(t4.task.id, "task-4");
+    assert!(store.edge_list(Some("legacy-msg-1"), Some("node:task-4")).unwrap().is_empty());
+
+    // Even after swarm:task_seq exists, a dangling edge targeting node:task-5 is skipped.
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("legacy-msg-5".into()),
+                    tags: vec!["message".into(), "channel:main".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "body": "dangling task-5 audit", "channel": "main" }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "legacy-msg-5".into(),
+                    dst: Handle::Node("task-5".into()),
+                    kind: None,
+                },
+            ],
+        )
+        .unwrap();
+    let t6 = task_create(
+        &store,
+        &lead,
+        TaskCreateReq {
+            title: "skip-dangling-5".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(t6.task.id, "task-6");
+
+    // Creating explicit task-2 on a legacy store with soft-deleted task-5 must still bootstrap
+    // the high-water mark to 5 (not 2) so the next auto-allocated ID is task-6.
+    let (legacy2, _) = clocked_swarm_store(30_000_000);
+    legacy2
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("task-5".into()),
+                tags: vec!["task".into(), "status:done".into()],
+                body: json!({ "title": "legacy-5", "status": "done" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    assert!(legacy2.node_delete(&lead, "task-5", None).unwrap());
+    let exp2 = task_create(
+        &legacy2,
+        &lead,
+        TaskCreateReq {
+            id: Some("task-2".into()),
+            title: "explicit-2".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(exp2.task.id, "task-2");
+    let next = task_create(
+        &legacy2,
+        &lead,
+        TaskCreateReq {
+            title: "after-explicit-2".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(next.task.id, "task-6");
+}
+
+#[test]
+fn consolidate_main_channel_preserves_plugin_channel_actors_and_heals_human_pinned_reap() {
+    use impromptu_store::{CommitOp, ProtectedWrites};
+    use impromptu_swarm::edges::swarm_protected_writes_rules;
+    use impromptu_swarm::{
+        actor_delete, consolidate_main_channel, ConsolidateMainChannelReport, TAG_PLUGIN_CHANNEL,
+    };
+
+    let mut pw = ProtectedWrites::default();
+    pw.extend_rules(swarm_protected_writes_rules());
+    let store = Store::from_backend(Arc::new(MemoryBackend::new())).with_protected_writes(pw);
+    configure_swarm_store(&store);
+
+    let owner = Caller::new("human:owner");
+    store
+        .node_put(
+            &owner,
+            NodePutReq {
+                id: Some("channel:imp::flywheel".into()),
+                tags: vec![
+                    "channel".into(),
+                    TAG_PLUGIN_CHANNEL.into(),
+                    "plugin:flywheel".into(),
+                    "channel:imp::flywheel".into(),
+                ],
+                body: json!({
+                    "name": "imp::flywheel",
+                    "label": "imp::flywheel",
+                    "plugin": "flywheel",
+                    "kind": "agent",
+                    "source": "plugin",
+                    "enabled": true,
+                    "visible": true,
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    let put_self_actor = |bare: &str, ch_tag: Option<&str>, meta: Value| {
+        let id = format!("agent:{bare}");
+        let mut tags = vec!["actor".into(), "agent".into(), "ephemeral".into()];
+        if let Some(t) = ch_tag {
+            tags.push(t.into());
+        }
+        store
+            .commit_as(
+                &Caller::new(&id),
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some(id.clone()),
+                    tags,
+                    owner: id,
+                    body: json!({ "meta": meta }),
+                }],
+            )
+            .unwrap();
+    };
+
+    // 1. Fresh plugin-channel worker (self-owned, channel:imp::flywheel).
+    put_self_actor(
+        "worker-task-23",
+        Some("channel:imp::flywheel"),
+        json!({"channel": "imp::flywheel", "ephemeral": true}),
+    );
+
+    // 2. Already-poisoned worker matching live store.db: meta.channel == imp::flywheel, but a prior
+    //    consolidate_main_channel rewrote its tag to channel:main as human:owner.
+    put_self_actor(
+        "w-task-3-a3",
+        Some("channel:imp::flywheel"),
+        json!({"channel": "imp::flywheel", "ephemeral": true, "retired": true}),
+    );
+    store
+        .commit_as(
+            &owner,
+            &[],
+            &[CommitOp::PutNode {
+                id: Some("agent:w-task-3-a3".into()),
+                tags: vec![
+                    "actor".into(),
+                    "agent".into(),
+                    "ephemeral".into(),
+                    "retired".into(),
+                    "channel:main".into(),
+                ],
+                owner: "agent:w-task-3-a3".into(),
+                body: json!({"meta": {"channel": "imp::flywheel", "ephemeral": true, "retired": true}}),
+            }],
+        )
+        .unwrap();
+    let pre_err = actor_delete(&store, &Caller::new("w-task-3-a3"), "w-task-3-a3").unwrap_err();
+    assert!(
+        pre_err.contains("carrying privileged tag"),
+        "expected human-stamped tag to block self-delete before healing, got: {pre_err}"
+    );
+    // Note: strip `retired` only if human-stamped; re-seed `retired` as self-owned so only
+    // `channel:main` carries source = human:owner (matching the exact live store.db row).
+    store
+        .commit_as(
+            &owner,
+            &[],
+            &[CommitOp::RemoveTags {
+                id: "agent:w-task-3-a3".into(),
+                tags: vec!["retired".into()],
+                actor: "human:owner".into(),
+            }],
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &Caller::new("agent:w-task-3-a3"),
+            &[],
+            &[CommitOp::AddTags {
+                id: "agent:w-task-3-a3".into(),
+                tags: vec!["retired".into()],
+                actor: "agent:w-task-3-a3".into(),
+            }],
+        )
+        .unwrap();
+    let pre_err = actor_delete(&store, &Caller::new("w-task-3-a3"), "w-task-3-a3").unwrap_err();
+    assert!(
+        pre_err.contains("carrying privileged tag 'channel:main'"),
+        "expected exact channel:main error before healing, got: {pre_err}"
+    );
+
+    // 3. Legacy non-plugin channel actor (channel:ops -> channel:main) stays self-reapable.
+    put_self_actor("w-legacy", Some("channel:ops"), json!({"ephemeral": true}));
+
+    // 4. Actor where human:owner explicitly stamped channel:main (no plugin meta.channel) MUST
+    //    remain protected by ProtectedWrites.
+    put_self_actor("w-pinned", None, json!({"ephemeral": true}));
+    store
+        .commit_as(
+            &owner,
+            &[],
+            &[CommitOp::AddTags {
+                id: "agent:w-pinned".into(),
+                tags: vec!["channel:main".into()],
+                actor: "human:owner".into(),
+            }],
+        )
+        .unwrap();
+
+    // 5. Protected (`disabled`) actor with legacy channel:ops must not abort consolidation.
+    put_self_actor("w-disabled", Some("channel:ops"), json!({"ephemeral": true}));
+    store
+        .commit_as(
+            &owner,
+            &[],
+            &[CommitOp::AddTags {
+                id: "agent:w-disabled".into(),
+                tags: vec!["disabled".into()],
+                actor: "human:owner".into(),
+            }],
+        )
+        .unwrap();
+
+    let r1 = consolidate_main_channel(&store).unwrap();
+    assert_eq!(r1.migrated_actors, 3, "only w-task-3-a3, w-legacy, w-disabled should migrate");
+    assert_eq!(
+        consolidate_main_channel(&store).unwrap(),
+        ConsolidateMainChannelReport::default(),
+        "consolidation must be idempotent"
+    );
+
+    let fresh = store.node_get("agent:worker-task-23").unwrap().unwrap();
+    assert!(fresh.has_tag("channel:imp::flywheel") && !fresh.has_tag("channel:main"));
+    assert!(actor_delete(&store, &Caller::new("worker-task-23"), "worker-task-23").unwrap());
+
+    let healed = store.node_get("agent:w-task-3-a3").unwrap().unwrap();
+    assert!(healed.has_tag("channel:imp::flywheel") && !healed.has_tag("channel:main"));
+    assert!(actor_delete(&store, &Caller::new("w-task-3-a3"), "w-task-3-a3").unwrap());
+
+    let legacy = store.node_get("agent:w-legacy").unwrap().unwrap();
+    assert!(legacy.has_tag("channel:main") && !legacy.has_tag("channel:ops"));
+    assert!(actor_delete(&store, &Caller::new("w-legacy"), "w-legacy").unwrap());
+
+    // ACL invariants remain intact for explicit human-stamped channel:main and disabled nodes.
+    let pinned_err = actor_delete(&store, &Caller::new("w-pinned"), "w-pinned").unwrap_err();
+    assert!(pinned_err.contains("carrying privileged tag 'channel:main'"), "got: {pinned_err}");
+    let strip_err = store
+        .commit_as(
+            &Caller::new("agent:w-pinned"),
+            &[],
+            &[CommitOp::RemoveTags {
+                id: "agent:w-pinned".into(),
+                tags: vec!["channel:main".into()],
+                actor: "agent:w-pinned".into(),
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(strip_err, CommitError::PermissionDenied(_)), "got: {strip_err:?}");
+
+    let disabled = store.node_get("agent:w-disabled").unwrap().unwrap();
+    assert!(disabled.has_tag("channel:main") && !disabled.has_tag("channel:ops"));
+    assert!(actor_delete(&store, &Caller::new("w-disabled"), "w-disabled").is_err());
 }

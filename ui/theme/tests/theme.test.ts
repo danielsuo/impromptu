@@ -237,6 +237,7 @@ const CSS_FILES = [
   'themes/default.css',
   'themes/warm-paper.css',
   'themes/terminal.css',
+  'themes/terminal-one-dark.css',
 ] as const;
 
 describe('@imp/theme — (a) strict sRGB gamut [0, 1]', () => {
@@ -845,6 +846,11 @@ describe('@imp/theme — (d) 1:1 CSS <-> ThemeTokenName parity & structural puri
           "data-contrast='more'",
         )[0]!,
       ),
+      'terminal-one-dark': parseLightDarkDecls(
+        stripCssComments(readCss('themes/terminal-one-dark.css')).split(
+          "data-contrast='more'",
+        )[0]!,
+      ),
     };
 
     for (const id of BUILTIN_THEME_IDS) {
@@ -992,10 +998,18 @@ describe('@imp/theme — (d) 1:1 CSS <-> ThemeTokenName parity & structural puri
         false,
         `${rel}: transition: all forbidden`,
       );
-      // ui/SPEC.md §1.2 #10e: !important permitted solely in prefers-reduced-motion, forced-colors, and data-theme-switching.
+      // ui/SPEC.md §1.2 #10e: !important permitted solely in reduced-motion (incl. explicit
+      // data-motion='reduce' override of inline --imp-motion-scale), forced-colors, and data-theme-switching.
       if (rel !== 'base.css' && rel !== 'reset.css') {
+        const checked =
+          rel === 'tokens.css'
+            ? clean.replace(
+                /(html:is\(\[data-motion='reduce'\],\s*\[data-motion='reduced'\]\)\s*\{\s*)--imp-motion-scale:\s*0\s*!important;/,
+                '$1--imp-motion-scale: 0;',
+              )
+            : clean;
         assert.equal(
-          clean.includes('!important'),
+          checked.includes('!important'),
           false,
           `${rel}: !important forbidden`,
         );
@@ -1522,6 +1536,7 @@ describe('@imp/theme — (e) ThemeManifest strict validator, runtime API & zero-
   it('notifies onThemeChange on OS matchMedia flip before any prior getResolvedTheme/setTheme call', async () => {
     const prevMatchMedia = globalThis.matchMedia;
     let dark = false;
+    let moreContrast = false;
     const changeHandlers = new Map<string, Set<() => void>>();
     Object.defineProperty(globalThis, 'matchMedia', {
       configurable: true,
@@ -1535,7 +1550,9 @@ describe('@imp/theme — (e) ThemeManifest strict validator, runtime API & zero-
         return {
           media: query,
           get matches() {
-            return query === '(prefers-color-scheme: dark)' ? dark : false;
+            if (query === '(prefers-color-scheme: dark)') return dark;
+            if (query === '(prefers-contrast: more)') return moreContrast;
+            return false;
           },
           addEventListener: (_ev: string, cb: () => void) => set!.add(cb),
           removeEventListener: (_ev: string, cb: () => void) => set!.delete(cb),
@@ -1548,15 +1565,46 @@ describe('@imp/theme — (e) ThemeManifest strict validator, runtime API & zero-
       )) as typeof ThemeModule;
       const seen: string[] = [];
       const unsub = fresh.onThemeChange((snap) =>
-        seen.push(`${snap.scheme}:${snap.revision}`),
+        seen.push(`${snap.id}:${snap.scheme}:${snap.contrast}:${snap.revision}`),
       );
       assert.deepEqual(seen, []);
-      dark = true;
-      for (const cb of changeHandlers.get('(prefers-color-scheme: dark)') ?? []) {
+      moreContrast = true;
+      for (const cb of changeHandlers.get('(prefers-contrast: more)') ?? []) {
         cb();
       }
-      assert.deepEqual(seen, ['dark:1']);
+      assert.deepEqual(seen, ['terminal-one-dark:dark:more:1']);
       unsub();
+
+      // Explicit stored scheme='system' still tracks OS prefers-color-scheme flips immediately.
+      const prevStorage = globalThis.localStorage;
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: {
+          getItem: () => JSON.stringify({theme: 'default', scheme: 'system'}),
+          setItem: () => {},
+          removeItem: () => {},
+        },
+      });
+      try {
+        const freshSys: typeof ThemeModule = (await import(
+          `../theme.ts?fresh_sys=${Date.now()}`
+        )) as typeof ThemeModule;
+        const sysSeen: string[] = [];
+        const unsubSys = freshSys.onThemeChange((snap) =>
+          sysSeen.push(`${snap.scheme}:${snap.revision}`),
+        );
+        dark = true;
+        for (const cb of changeHandlers.get('(prefers-color-scheme: dark)') ?? []) {
+          cb();
+        }
+        assert.deepEqual(sysSeen, ['dark:1']);
+        unsubSys();
+      } finally {
+        Object.defineProperty(globalThis, 'localStorage', {
+          configurable: true,
+          value: prevStorage,
+        });
+      }
     } finally {
       Object.defineProperty(globalThis, 'matchMedia', {
         configurable: true,
@@ -1811,7 +1859,41 @@ describe('@imp/theme — (e) ThemeManifest strict validator, runtime API & zero-
       Object.defineProperty(globalThis, 'localStorage', {configurable: true, value: prevStorage});
     }
 
-    // Verify PWA manifest.webmanifest standalone + default light surface-1 parity.
+    // Empty storage on an unstamped <html> defaults to terminal-one-dark + dark (zero FOUC),
+    // without writing an imp_theme override cookie; explicit SSR data-theme without data-scheme
+    // (e.g. config.toml color_scheme = "system") stays untouched.
+    rootAttrs.clear();
+    fakeRoot.style.colorScheme = '';
+    fakeDoc.cookie = '';
+    primaryMeta.setAttribute('content', '#000000');
+    csMeta.setAttribute('content', 'light dark');
+    runInline(fakeDoc, {getItem: () => null}, () => ({matches: false}));
+    assert.equal(rootAttrs.get('data-theme'), 'terminal-one-dark');
+    assert.equal(rootAttrs.get('data-scheme'), 'dark');
+    assert.equal(fakeRoot.style.colorScheme, 'dark');
+    assert.equal(primaryMeta.getAttribute('content'), expectedPairs['terminal-one-dark']![1]);
+    assert.equal(primaryMeta.getAttribute('content'), '#282c34');
+    assert.equal(csMeta.getAttribute('content'), 'dark');
+    assert.equal(fakeDoc.cookie, '');
+
+    rootAttrs.clear();
+    fakeRoot.style.colorScheme = '';
+    primaryMeta.setAttribute('content', '#000000');
+    bootstrapTheme(fakeRoot, {getItem: () => null});
+    assert.equal(rootAttrs.get('data-theme'), 'terminal-one-dark');
+    assert.equal(rootAttrs.get('data-scheme'), 'dark');
+    assert.equal(fakeRoot.style.colorScheme, 'dark');
+    assert.equal(primaryMeta.getAttribute('content'), '#282c34');
+
+    rootAttrs.clear();
+    rootAttrs.set('data-theme', 'warm-paper');
+    fakeRoot.style.colorScheme = '';
+    runInline(fakeDoc, {getItem: () => null}, () => ({matches: false}));
+    assert.equal(rootAttrs.get('data-theme'), 'warm-paper');
+    assert.equal(rootAttrs.get('data-scheme'), undefined);
+    assert.equal(primaryMeta.getAttribute('content'), expectedPairs['warm-paper']![0]);
+
+    // Verify PWA manifest.webmanifest standalone + default terminal-one-dark dark surface-1 parity.
     const manifestPath = path.join(THEME_DIR, '..', 'static', 'manifest.webmanifest');
     const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
       display: string;
@@ -1819,8 +1901,21 @@ describe('@imp/theme — (e) ThemeManifest strict validator, runtime API & zero-
       theme_color: string;
     };
     assert.equal(manifest.display, 'standalone');
-    assert.equal(manifest.background_color, expectedPairs['default']![0]);
-    assert.equal(manifest.theme_color, expectedPairs['default']![0]);
+    assert.equal(manifest.background_color, expectedPairs['terminal-one-dark']![1]);
+    assert.equal(manifest.theme_color, expectedPairs['terminal-one-dark']![1]);
+
+    // Verify terminal-one-dark code-block syntax roles (purple kw mix & amber div-pos) clear WCAG AA on surface-2.
+    for (const scheme of ['light', 'dark'] as const) {
+      const tod = setTheme({theme: 'terminal-one-dark', scheme, contrast: 'normal'});
+      const lab = (k: ThemeColorToken): V3 =>
+        lchToLab(tod.oklch[k].l, tod.oklch[k].c, tod.oklch[k].h);
+      const s2 = labToLin(lab('--imp-surface-2'));
+      const kw = labToLin(mixLab(lab('--imp-chart-4'), 0.65, lab('--imp-chart-6')));
+      assert.ok(wcag(kw, s2) >= 4.5, `terminal-one-dark/${scheme} kw/surface-2 WCAG >= 4.5`);
+      for (const tok of ['--imp-ok', '--imp-warn', '--imp-danger', '--imp-info', '--imp-accent-text', '--imp-chart-div-pos'] as const) {
+        assert.ok(wcag(labToLin(lab(tok)), s2) >= 4.5, `terminal-one-dark/${scheme} ${tok}/surface-2 WCAG >= 4.5`);
+      }
+    }
 
     // Verify gallery HTML & Rust v2/MVP shell HTML ship viewport-fit=cover + interactive-widget + single authoritative theme-color.
     for (const rel of [

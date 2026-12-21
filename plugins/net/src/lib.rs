@@ -40,8 +40,9 @@ pub use watchdog::{
     SourceWatchdogConfig, WatchdogSnapshot, WatchdogTickReport, WatchdogTransition,
 };
 
-use impromptu_host::config::resolve_config_path;
-use impromptu_host::plugin::{PluginBuilder, PluginPeerSlot};
+use impromptu_core::config::resolve_config_path;
+use impromptu_core::plugin::PluginPeerSlot;
+use impromptu_turn::plugin::PluginBuilder;
 use impromptu_core::Event;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -55,7 +56,7 @@ pub(crate) fn emit_msg_or_buffer(
     ps: &PluginPeerSlot,
     peer_ready: &AtomicBool,
     wd: &SourceWatchdog,
-    msg: impromptu_host::plugin::EmitMsg,
+    msg: impromptu_core::plugin::EmitMsg,
     track_source: bool,
 ) -> bool {
     let source_id = watchdog::extract_source_id(&msg.payload).to_string();

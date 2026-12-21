@@ -572,7 +572,7 @@ describe(
       T.registerTheme(custom);
 
       const timings = [];
-      for (const id of ['warm-paper', 'terminal', 'harbor-blue', 'default']) {
+      for (const id of ['warm-paper', 'terminal', 'terminal-one-dark', 'harbor-blue', 'default']) {
         const t0 = performance.now();
         T.applyTheme(id);
         getComputedStyle(document.body).backgroundColor;
@@ -592,7 +592,7 @@ describe(
       const colorProbe = document.createElement('span');
       document.body.appendChild(colorProbe);
       let maxRgbDelta = 0;
-      for (const id of ['default', 'warm-paper', 'terminal', 'harbor-blue']) {
+      for (const id of ['default', 'warm-paper', 'terminal', 'terminal-one-dark', 'harbor-blue']) {
         for (const colorScheme of ['light', 'dark']) {
           T.applyTheme(id);
           const snap = T.setUserPrefs({ colorScheme, contrast: 'normal' });
@@ -1305,7 +1305,7 @@ describe(
           return ms.length === 1 && !ms[0].getAttribute('media') ? (ms[0].getAttribute('content') ?? '') : '';
         };
         const checks = [];
-        for (const id of ['default', 'warm-paper', 'terminal']) {
+        for (const id of ['default', 'warm-paper', 'terminal', 'terminal-one-dark']) {
           for (const scheme of ['light', 'dark']) {
             for (const contrast of ['normal', 'more']) {
               const snap = T.setTheme({ theme: id, scheme, contrast });

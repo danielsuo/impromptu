@@ -2,6 +2,9 @@
 //! in `store.commit.before`, immediate delivery of urgent/escalation/decision wakes, and windowed
 //! burst coalescing of routine `wake.dispatch` signals flushed on `cron.tick` into `wake.deliver`.
 
+use crate::activity::{
+    build_delivered_wake_put_op, delivered_wake_state_key, DeliveredWakeState,
+};
 use crate::path_locks::EVENT_CRON_TICK;
 use crate::process::now_epoch_ms;
 use crate::store_util::{
@@ -10,7 +13,7 @@ use crate::store_util::{
 use crate::wake_router::EVENT_WAKE_DISPATCH;
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
 use impromptu_store::{
-    CommitOp, StoreAfterCommit, EVENT_STORE_COMMIT_BEFORE, STORE_PRINCIPAL,
+    is_human_principal, CommitOp, StoreAfterCommit, EVENT_STORE_COMMIT_BEFORE, STORE_PRINCIPAL,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -20,6 +23,9 @@ use std::collections::BTreeMap;
 pub const ATTENTION_CAP_NAME: &str = "attention_cap";
 pub const EVENT_WAKE_DELIVER: &str = "wake.deliver";
 pub const EVENT_TRACE_WAKE_COALESCED: &str = "trace.wake_coalesced";
+/// Prefix on persisted [`EVENT_TRACE_WAKE_COALESCED`] targets so `StoreWatcher` principal/handle
+/// filters do not immediately wake the coalesced actor when `watch_kinds` is empty.
+pub const TRACE_TARGET_PREFIX: &str = "trace:";
 
 const TERMINAL_IDEA_STATUSES: &[&str] = &["promoted", "dismissed", "closed", "done", "rejected"];
 
@@ -103,7 +109,7 @@ impl Plugin for AttentionCap {
             return Ok(());
         }
         let cfg = self.clone();
-        ctx.func(impromptu_host::annotate_contract(
+        ctx.func(impromptu_core::annotate_contract(
             Func::on(
                 ATTENTION_CAP_NAME,
                 [EVENT_STORE_COMMIT_BEFORE, EVENT_WAKE_DISPATCH, EVENT_CRON_TICK],
@@ -202,10 +208,18 @@ impl AttentionCap {
             .and_then(Value::as_i64)
             .unwrap_or_else(now_epoch_ms);
         let urgent = payload.get("urgent").and_then(Value::as_bool).unwrap_or(false);
+        let reason = payload.get("reason").and_then(Value::as_str).unwrap_or("");
+        // Human-authored wakes deliver immediately (<1s) without setting `urgent: true`, so they
+        // never wait behind the 30s burst window and never preempt/cancel an active agent turn.
+        let human_authored = reason == "human_post"
+            || payload.get("actor").and_then(Value::as_str).is_some_and(is_human_principal);
 
-        // Urgent wakes (P0, escalation markers, `needs_decision`) always pass through with zero delay.
-        if urgent || self.window_ms <= 0 {
-            return Ok(emit_wake_delivery(target, payload.clone(), 1, vec![payload.clone()]));
+        // Urgent wakes (P0, escalation markers, `needs_decision`) and human-authored wakes always
+        // pass through with zero delay.
+        if urgent || human_authored || self.window_ms <= 0 {
+            let items = vec![payload.clone()];
+            let proj = build_wake_projection_op(target, payload, &items, now_ms, sf).await?;
+            return Ok(emit_wake_delivery(target, payload.clone(), 1, items, proj));
         }
 
         let pkey = Self::pending_key(target);
@@ -217,8 +231,10 @@ impl AttentionCap {
         if self.deliver_leading_edge && !in_window && bucket.items.is_empty() {
             bucket.last_delivered_ms = now_ms;
             bucket.flush_at_ms = 0;
+            let items = vec![payload.clone()];
+            let proj = build_wake_projection_op(target, payload, &items, now_ms, sf).await?;
             return Ok(
-                emit_wake_delivery(target, payload.clone(), 1, vec![payload.clone()])
+                emit_wake_delivery(target, payload.clone(), 1, items, proj)
                     .with_state_put(pkey, json!(bucket)),
             );
         }
@@ -250,7 +266,7 @@ impl AttentionCap {
                     preconditions: Vec::new(),
                     ops: vec![CommitOp::EmitEvent {
                         kind: EVENT_TRACE_WAKE_COALESCED.into(),
-                        target: target.to_string(),
+                        target: format!("{TRACE_TARGET_PREFIX}{target}"),
                         payload: trace_payload,
                         actor: STORE_PRINCIPAL.into(),
                     }],
@@ -295,8 +311,12 @@ impl AttentionCap {
                 bucket.last_delivered_ms = now_ms;
                 let count = items.len();
                 let head = items.last().cloned().unwrap_or(Value::Null);
+                let proj = build_wake_projection_op(&target, &head, &items, now_ms, sf).await?;
                 let (op, ev) = build_wake_delivery(&target, head, count, items);
                 all_ops.push(op);
+                if let Some(p) = proj {
+                    all_ops.push(p);
+                }
                 all_emits.push(ev);
             }
             out = out.with_state_put(pkey, json!(bucket));
@@ -348,17 +368,37 @@ fn build_wake_delivery(
     (op, Event::new(EVENT_WAKE_DELIVER, payload))
 }
 
+async fn build_wake_projection_op(
+    target: &str,
+    head: &Value,
+    items: &[Value],
+    now_ms: i64,
+    sf: &StateFn,
+) -> Result<Option<CommitOp>, String> {
+    if !target.trim().starts_with("agent:") {
+        return Ok(None);
+    }
+    let wkey = delivered_wake_state_key(target);
+    let prev: DeliveredWakeState = read_state_typed(sf, &wkey).await?.unwrap_or_default();
+    Ok(build_delivered_wake_put_op(target, prev, head, items, now_ms))
+}
+
 fn emit_wake_delivery(
     target: &str,
     head: Value,
     coalesced_count: usize,
     items: Vec<Value>,
+    projection_op: Option<CommitOp>,
 ) -> Output {
     let (op, ev) = build_wake_delivery(target, head, coalesced_count, items);
+    let mut ops = vec![op];
+    if let Some(proj) = projection_op {
+        ops.push(proj);
+    }
     Output::default().with_emit(
         StoreAfterCommit {
             preconditions: Vec::new(),
-            ops: vec![op],
+            ops,
             on_ok_emit: vec![ev],
         }
         .into_event(),

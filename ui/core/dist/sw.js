@@ -197,6 +197,12 @@ export function createSwController(o) {
                     const v = active && ready.has(active) ? active : null;
                     if (v && resultingClientId)
                         pins.set(resultingClientId, v);
+                    try {
+                        const r = await fx(req);
+                        if (r.ok && (r.headers.get('content-type') ?? '').includes('text/html'))
+                            return r;
+                    }
+                    catch { /* offline */ }
                     if (v) {
                         const c = await cs.open(versionCacheName(v)), sh = shells.get(v), hit = (await c.match(u.href)) ?? (sh ? await c.match(sh) : undefined);
                         if (hit)
@@ -233,6 +239,16 @@ export function createSwController(o) {
             boot = Promise.resolve();
             const deleted = await wipeAll(cs);
             o.broadcast?.({ type: 'AUTH_PURGED' });
+            return { ok: true, deleted };
+        },
+        async clearCaches() {
+            ep++;
+            active = staged = null;
+            pins.clear();
+            shells.clear();
+            ready.clear();
+            boot = Promise.resolve();
+            const deleted = await wipeAll(cs);
             return { ok: true, deleted };
         },
     };
@@ -328,10 +344,11 @@ if (!g.window && !g.document && typeof g.skipWaiting === 'function' && g.clients
             return;
         const reply = (m) => { const p = Array.isArray(e['ports']) ? e['ports'][0] : undefined; p ? p.postMessage(m) : e['source']?.postMessage?.(m); };
         const t = d['type'] === 'PURGE_AUTH' ? ctrl.purgeAuth().then((r) => reply({ type: 'PURGE_AUTH_ACK', ...r }))
-            : d['type'] === 'PRECACHE_VERSION' && isS(d['uiVersion']) && Array.isArray(d['assets']) ? ctrl.precache(d['uiVersion'], d['assets'].filter(isS), isS(d['shellUrl']) ? d['shellUrl'] : undefined).then(reply)
-                : d['type'] === 'ACTIVATE_VERSION' ? (() => { const cid = isO(e['source']) && isS(e['source']['id']) ? e['source']['id'] : ''; if (cid)
-                    ctrl.releaseClient(cid); return ctrl.activate(isS(d['uiVersion']) ? d['uiVersion'] : undefined).then(reply); })()
-                    : d['type'] === 'RELEASE_CLIENT' ? Promise.resolve(ctrl.releaseClient(isS(d['clientId']) ? d['clientId'] : (isO(e['source']) && isS(e['source']['id']) ? e['source']['id'] : ''))) : null;
+            : d['type'] === 'CLEAR_CACHES' ? ctrl.clearCaches().then((r) => reply({ type: 'CLEAR_CACHES_ACK', ...r }))
+                : d['type'] === 'PRECACHE_VERSION' && isS(d['uiVersion']) && Array.isArray(d['assets']) ? ctrl.precache(d['uiVersion'], d['assets'].filter(isS), isS(d['shellUrl']) ? d['shellUrl'] : undefined).then(reply)
+                    : d['type'] === 'ACTIVATE_VERSION' ? (() => { const cid = isO(e['source']) && isS(e['source']['id']) ? e['source']['id'] : ''; if (cid)
+                        ctrl.releaseClient(cid); return ctrl.activate(isS(d['uiVersion']) ? d['uiVersion'] : undefined).then(reply); })()
+                        : d['type'] === 'RELEASE_CLIENT' ? Promise.resolve(ctrl.releaseClient(isS(d['clientId']) ? d['clientId'] : (isO(e['source']) && isS(e['source']['id']) ? e['source']['id'] : ''))) : null;
         if (t && typeof e['waitUntil'] === 'function')
             e['waitUntil'](t);
     });

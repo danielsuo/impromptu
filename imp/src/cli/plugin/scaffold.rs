@@ -1,8 +1,9 @@
 //! Starter plugin scaffolding (`imp plugin init`) and one-shot tool testing (`imp plugin test`).
 
 use super::resolve_test_plugin_spec;
-use impromptu_host::plugin::{validate_plugin_name, Capability, ExecPlugins};
-use impromptu_host::OutputTurnExt;
+use impromptu_core::plugin::{validate_plugin_name, Capability};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_turn::OutputTurnExt;
 use impromptu_services::plugin_bridge::StorePluginBridge;
 use impromptu_store::open_store_path;
 use serde_json::{json, Value};

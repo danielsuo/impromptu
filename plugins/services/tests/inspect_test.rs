@@ -1,9 +1,10 @@
 //! Behavioral tests for `impromptu_services::inspect` runtime introspection, layered config
 //! provenance + secret redaction, hook priority matching, and side-effect-free RPC/tool dry-runs.
 
-use impromptu_host::plugin::{load_spec_from_path, PluginRunState, PluginRuntimeStatus, PluginSpec};
-use impromptu_host::rpc::MethodSpec;
-use impromptu_host::DoorClass;
+use impromptu_core::plugin::{load_spec_from_path, PluginSpec};
+use impromptu_services::plugin_host::{PluginRunState, PluginRuntimeStatus};
+use impromptu_core::rpc::MethodSpec;
+use impromptu_turn::DoorClass;
 use impromptu_services::{
     build_config_provenance, build_runtime_inspection, check_tool_policy, dry_run_rpc,
     dry_run_tool, load_manifest_models, match_hooks_for_event, try_load_manifest_models,
@@ -412,8 +413,8 @@ fn load_manifest_models_preserves_missing_default_and_errors_on_malformed_toml()
 #[test]
 fn runtime_inspection_inherits_ui_renderer_across_builtin_and_oop_tools() {
     use impromptu_core::{Func, Output};
-    use impromptu_host::plugin::ToolDecl;
-    use impromptu_host::FuncToolExt;
+    use impromptu_core::plugin::ToolDecl;
+    use impromptu_turn::FuncToolExt;
     use impromptu_services::tool_inspect_from_func;
 
     let safe_fn = Func::tool(

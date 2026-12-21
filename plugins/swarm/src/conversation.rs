@@ -1,7 +1,11 @@
 //! Explicit user-facing [`ConversationMessage`] boundary and lightweight branch forking over [`Store`].
 
-use crate::edges::{is_non_post_node, EVENT_KIND_MESSAGE, MAIN_CHANNEL, MAIN_CHANNEL_TAG};
-use impromptu_host::JsonSchema;
+use crate::edges::{
+    canonical_channel_for_store, is_non_post_node, list_registered_plugin_channels,
+    resolve_about_tag_plugin_channel, resolve_node_plugin_channel, EVENT_KIND_MESSAGE,
+    MAIN_CHANNEL,
+};
+use impromptu_turn::JsonSchema;
 use impromptu_store::backend::{
     canonical_caller_principal, next_node_id, opt_trimmed, validate_id, Caller, CommitError,
     CommitOp, Edge, Handle, Node, NodeQuery, Precondition, StoreEvent, DEFAULT_HUMAN_PRINCIPAL,
@@ -74,13 +78,14 @@ impl ConversationMessage {
         if !is_chat_message_node(n) {
             return None;
         }
-        let body = n
-            .body
-            .get("body")
-            .or_else(|| n.body.get("text"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())?
+        // Channel-posted `feedback` messages keep raw optional details in `body` and the full
+        // formatted title + body + context markdown in `text`.
+        let field_order = if n.has_tag("feedback") { ["text", "body"] } else { ["body", "text"] };
+        let body = field_order
+            .into_iter()
+            .find_map(|k| {
+                n.body.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            })?
             .to_string();
         let to = n
             .body
@@ -343,7 +348,8 @@ pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutco
     let isolated_branch = thread_node
         .as_ref()
         .is_some_and(|n| n.has_tag(BRANCH_TAG) && n.body["isolated"].as_bool().unwrap_or(true));
-    let node_id = require_existing_node(s, "node_id", "node", req.node_id.as_deref())?;
+    let target_node = require_existing_node_full(s, "node_id", "node", req.node_id.as_deref())?;
+    let node_id = target_node.as_ref().map(|n| n.id.clone());
     let mut to_handles = Vec::new();
     for raw in &req.to {
         let h = parse_reply_handle(raw)?;
@@ -352,11 +358,34 @@ pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutco
         }
     }
     let to_strs: Vec<String> = to_handles.iter().map(Handle::as_str).collect();
+    let eff_channel = if isolated_branch {
+        None
+    } else {
+        let registered = list_registered_plugin_channels(s).map_err(StoreError::Internal)?;
+        let inherited = thread_node
+            .as_ref()
+            .and_then(|tn| {
+                resolve_node_plugin_channel(tn, &registered)
+                    .or_else(|| resolve_about_tag_plugin_channel(tn, &registered, true))
+            })
+            .or_else(|| {
+                target_node.as_ref().and_then(|nn| {
+                    resolve_node_plugin_channel(nn, &registered)
+                        .or_else(|| resolve_about_tag_plugin_channel(nn, &registered, true))
+                })
+            });
+        let ch = match inherited {
+            Some(pc) => pc,
+            None => canonical_channel_for_store(s, req.channel.as_deref())
+                .map_err(|e| StoreError::BadRequest(e.to_string()))?,
+        };
+        Some(ch)
+    };
     let now_ms = s.now_ms();
     let msg_id = next_node_id(now_ms);
     let mut node_body = json!({ "body": body, "created_at": now_ms });
-    if !isolated_branch {
-        node_body["channel"] = json!(MAIN_CHANNEL);
+    if let Some(ref ch) = eff_channel {
+        node_body["channel"] = json!(ch);
     }
     if let Some(ref tid) = thread_id {
         node_body["thread_id"] = json!(tid);
@@ -368,8 +397,8 @@ pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutco
         node_body["to"] = json!(to_strs);
     }
     let mut node_tags = vec![MESSAGE_TAG.to_string()];
-    if !isolated_branch {
-        node_tags.push(MAIN_CHANNEL_TAG.to_string());
+    if let Some(ref ch) = eff_channel {
+        node_tags.push(format!("channel:{ch}"));
     }
     let mut ops = vec![CommitOp::PutNode {
         id: Some(msg_id.clone()),
@@ -419,8 +448,8 @@ pub fn reply_in_store(s: &Store, c: &Caller, req: ReplyReq) -> Result<ReplyOutco
         "author": actor,
         "body": body,
     });
-    if !isolated_branch {
-        pl["channel"] = json!(MAIN_CHANNEL);
+    if let Some(ref ch) = eff_channel {
+        pl["channel"] = json!(ch);
     }
     if let Some(ref tid) = thread_id {
         pl["thread_id"] = json!(tid);
@@ -859,10 +888,26 @@ pub fn query_conversation(
         .map_err(StoreError::Internal)?
     };
 
+    let channel_filter = match opt_trimmed(filter.channel.as_deref()) {
+        Some(raw) => Some((
+            canonical_channel_for_store(s, Some(&raw))
+                .map_err(|e| StoreError::BadRequest(e.to_string()))?,
+            list_registered_plugin_channels(s).map_err(StoreError::Internal)?,
+        )),
+        None => None,
+    };
+
     let mut msgs: Vec<ConversationMessage> = Vec::new();
     for node in &nodes {
         if !filter.tags.is_empty() && !filter.tags.matches(&node.tags) {
             continue;
+        }
+        if let Some((ref want_ch, ref registered)) = channel_filter {
+            let node_ch = resolve_node_plugin_channel(node, registered)
+                .unwrap_or_else(|| MAIN_CHANNEL.to_string());
+            if &node_ch != want_ch {
+                continue;
+            }
         }
         let Some(m) = ConversationMessage::from_node(node) else {
             continue;

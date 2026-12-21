@@ -2,12 +2,10 @@
 
 use crate::{
     append_quota_sample, ensure_model_tables, ensure_quota_tables, telemetry_store,
-    upsert_models_for_provider, Model, ModelMeta, QuotaBucket, QuotaSample,
+    upsert_models_for_provider, CatalogBucketEntry, CatalogDelta, CatalogModelEntry,
+    CatalogSampleEntry, CatalogUsageEvent, Model, ModelMeta, QuotaBucket, QuotaSample,
 };
-use impromptu_host::plugin::{
-    CatalogBucketEntry, CatalogDelta, CatalogModelEntry, CatalogSampleEntry, CatalogUsageEvent,
-    ModelErrorKind, ModelRpcError,
-};
+use impromptu_turn::plugin::{ModelErrorKind, ModelRpcError};
 use impromptu_store::{epoch_now_ms, Caller, Store};
 use serde::Deserialize;
 use serde_json::{json, Value};

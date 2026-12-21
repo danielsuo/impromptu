@@ -1,24 +1,43 @@
+use impromptu_turn::ToolDeclTurnExt;
 use super::types::{
     HookInspectEntry, InspectSummary, MethodInspectEntry, PluginInspectEntry, PluginInspectInput,
     RuntimeInspection, TableInspectEntry, ToolInspectEntry,
 };
 use crate::contracts::check_plugin_contracts_with_producers;
 use impromptu_core::{matches_event_pattern, Func, IMP_VERSION};
-use impromptu_host::plugin::exec::is_store_backend_plugin;
-use impromptu_host::plugin::manifest::is_reserved_core_table;
-use impromptu_host::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
-use impromptu_host::plugin::{
-    host_methods, plugin_methods, resolve_tool_ui_renderer, store_backend_methods,
-    tool_decl_from_func, CallbackMode, Capability, ModelDecl, PluginRunState, PluginSpec,
-    TableAccess, CORE_PLUGIN_RPC_VERSION, DEFAULT_CALLBACK_TIMEOUT_MS, METHOD_AGENT_PING,
-    METHOD_CONTEXT_COMPACT, METHOD_EVENT_EMIT, METHOD_EVENT_HANDLE, METHOD_EVENT_OBSERVE,
-    METHOD_MODEL_COMPLETE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_SKILL_READ,
-    METHOD_STORE_CLOSE, METHOD_STORE_COMMIT, METHOD_STORE_ENSURE_TABLE, METHOD_STORE_OPEN,
-    METHOD_STORE_READ, METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH, METHOD_TAPE_LATEST_SEQ,
-    METHOD_TAPE_LOAD, METHOD_TAPE_SINCE_SEQ, METHOD_TAPE_SKILL_USAGE, METHOD_TOOLS_CALL,
-    METHOD_TOOLS_LIST, METHOD_WIDGET_ACTION,
+use impromptu_core::plugin::exec::is_store_backend_plugin;
+use impromptu_core::plugin::is_reserved_core_table;
+use impromptu_core::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
+use crate::plugin_host::PluginRunState;
+use impromptu_core::plugin::{
+    resolve_tool_ui_renderer,
+    CallbackMode,
+    Capability,
+    ModelDecl,
+    PluginSpec,
+    TableAccess,
+    CORE_PLUGIN_RPC_VERSION,
+    DEFAULT_CALLBACK_TIMEOUT_MS,
+    METHOD_AGENT_PING,
+    METHOD_EVENT_EMIT,
+    METHOD_EVENT_HANDLE,
+    METHOD_EVENT_OBSERVE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::FuncToolExt;
+use impromptu_turn::plugin::{
+    host_methods,
+    plugin_methods,
+    tool_decl_from_func,
+    METHOD_MODEL_COMPLETE,
+};
+use impromptu_store::rpc::{
+    store_backend_methods, METHOD_STORE_CLOSE, METHOD_STORE_COMMIT, METHOD_STORE_ENSURE_TABLE,
+    METHOD_STORE_OPEN, METHOD_STORE_READ, METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH,
+};
+use impromptu_turn::FuncToolExt;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -107,13 +126,13 @@ fn static_plugin_methods(spec: &PluginSpec, models: &[ModelDecl]) -> Vec<&'stati
         out.push(METHOD_MODEL_COMPLETE);
     }
     if !spec.widgets.is_empty() {
-        out.push(METHOD_WIDGET_ACTION);
+        out.push("widget/action");
     }
     if spec.skills.iter().any(|s| s.lazy) {
-        out.push(METHOD_SKILL_READ);
+        out.push("skill/read");
     }
     if spec.name == "compaction" {
-        out.push(METHOD_CONTEXT_COMPACT);
+        out.push("context/compact");
     }
     if spec.name == "net" {
         out.push(METHOD_AGENT_PING);
@@ -131,10 +150,10 @@ fn static_plugin_methods(spec: &PluginSpec, models: &[ModelDecl]) -> Vec<&'stati
     }
     if spec.name == "tape" {
         out.extend([
-            METHOD_TAPE_LOAD,
-            METHOD_TAPE_LATEST_SEQ,
-            METHOD_TAPE_SINCE_SEQ,
-            METHOD_TAPE_SKILL_USAGE,
+            "tape/load",
+            "tape/latest_seq",
+            "tape/since_seq",
+            "tape/skill_usage",
         ]);
     }
     out

@@ -428,7 +428,12 @@
       padding-block-end: var(--imp-space-1);
       margin-block-end: var(--imp-space-1);
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+      min-inline-size: 0;
+      max-inline-size: 100%;
       overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior-x: contain;
+      touch-action: pan-x pan-y;
       scrollbar-width: none;
     }
 

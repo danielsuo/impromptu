@@ -12,10 +12,8 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use impromptu_host::config::{
-    find_unresolved_redacted, load_config_json, parse_config_str, redact_json, render_config_toml,
-    restore_redacted_secrets, save_config_json,
-};
+use impromptu_core::config::{find_unresolved_redacted, load_config_json, parse_config_str, render_config_toml, restore_redacted_secrets, save_config_json};
+use impromptu_core::redact::redact_json;
 use impromptu_skills::list_skills_snapshot_json;
 use impromptu_store::epoch_now_ms;
 use serde::Deserialize;
@@ -206,7 +204,7 @@ pub(crate) async fn handle_post_config(
         .format
         .clone()
         .unwrap_or_else(|| format_for_path(target_opt.as_deref()).to_string());
-    let next_val = if let Some(raw) = req.raw.as_deref().filter(|r| !r.trim().is_empty()) {
+    let mut next_val = if let Some(raw) = req.raw.as_deref().filter(|r| !r.trim().is_empty()) {
         parse_config_str(Some(&fmt), raw).map_err(ApiErr::bad)?
     } else if let Some(v) = req.config {
         v
@@ -214,6 +212,18 @@ pub(crate) async fn handle_post_config(
         return Err(ApiErr::bad("request must provide either 'config' or 'raw'"));
     };
     validate_combined_config(&next_val).map_err(ApiErr::bad)?;
+    if let Some(ui_obj) = next_val.get_mut("ui").and_then(Value::as_object_mut) {
+        for key in ["logo_fg", "logo_bg"] {
+            if let Some(val) = ui_obj.get_mut(key) {
+                if let Some(canon) = val
+                    .as_str()
+                    .and_then(|raw| crate::logo::HexColor::parse(raw).ok())
+                {
+                    *val = Value::String(canon.to_hex());
+                }
+            }
+        }
+    }
     // Verify TOML/JSON round-trip before touching disk.
     let _ = render_config_toml(&next_val).map_err(ApiErr::bad)?;
     let restart_keys = restart_required_keys();

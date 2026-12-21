@@ -48,7 +48,7 @@ export class ImpToolbar extends HTMLElement {
     if (first) { first.setAttribute('tabindex', '0'); first.focus({ preventScroll: true }); }
     this.ownerDocument.addEventListener('pointerdown', (ev: PointerEvent) => {
       const t = ev.target instanceof Node ? ev.target : null;
-      if (t && !this._popover?.contains(t) && !this._trigger?.contains(t)) this.closeOverflow(false);
+      if (t && !(t instanceof Element && t.closest('[data-imp-preserve-overlays]')) && !this._popover?.contains(t) && !this._trigger?.contains(t)) this.closeOverflow(false);
     }, { capture: true, passive: true, signal: pac.signal });
     this._drivable?.bumpEpoch();
     this.dispatchEvent(new CustomEvent('imp-open-change', { bubbles: true, composed: true, detail: { open: true } }));

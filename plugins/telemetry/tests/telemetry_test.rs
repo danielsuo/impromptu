@@ -1,20 +1,30 @@
 //! Behavioral tests for the non-native `telemetry` plugin (`plugin.toml` + `impromptu-telemetry`),
 //! `Console`, `Telemetry`, `JsonlOutput`, `usage`, and `stats()`.
 
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt};
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod common;
 
 use common::MockModel;
-use impromptu_host::plugin::{
-    CallbackMode, CmdField, EmitMsg, EventParams, HelloParams, HelloReply, PluginManifest,
-    ShutdownParams, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_EMIT, METHOD_EVENT_OBSERVE,
-    METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_core::plugin::{
+    CallbackMode,
+    CmdField,
+    EmitMsg,
+    EventParams,
+    HelloParams,
+    HelloReply,
+    PluginManifest,
+    ShutdownParams,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_EMIT,
+    METHOD_EVENT_OBSERVE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use impromptu_core::{Context, Event, Func, Output};
-use impromptu_host::{ChunkSink, Message, Model, ModelReply, StreamChunk, ToolCall};
-use impromptu_host::plugin::ExecPlugins;
+use impromptu_turn::{ChunkSink, Message, Model, ModelReply, StreamChunk, ToolCall};
+use impromptu_turn::plugin::ExecPlugins;
 use impromptu_services::validate_plugin_contracts_with_producers;
 use impromptu_telemetry::{
     reply_usage, set_reply_usage, stats, usage_from_value, Console, CostSnapshot, CostSource,
@@ -625,9 +635,8 @@ fn build_step_usage_record_handles_success_and_429_with_model_meta() {
 #[tokio::test] // allow_core_test
 async fn oop_telemetry_step_done_persists_usage_and_429_via_rpc() {
     use crate::common::run_turn;
-    use impromptu_host::plugin::{
-        load_plugins_from_config, Capability, CapabilitySet, ExecPlugins,
-    };
+    use impromptu_core::plugin::{load_plugins_from_config, Capability, CapabilitySet};
+    use impromptu_turn::plugin::ExecPlugins;
     use impromptu_models::{model_from_json, upsert_models_for_provider, ModelMeta};
     use impromptu_services::plugin_bridge::StorePluginBridge;
     use impromptu_store::{open_store_path, Caller, NodePutReq};

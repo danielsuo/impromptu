@@ -68,7 +68,7 @@ External hosts invoke Impromptu agents without embedding internal runtime loops:
 
 Any external capability bundle can plug into `imp` by placing a directory
 containing `plugin.toml` under `[plugins].paths` or `[plugins].roots`
-(`host/src/plugin/manifest.rs`):
+(`core/src/plugin/manifest.rs`):
 
 -   **Manifest Declarations (`PluginManifest`)**:
     -   `name`, `version`, `rpc_version = 1`, `contracts`, `cmd`, `args`,
@@ -80,7 +80,7 @@ containing `plugin.toml` under `[plugins].paths` or `[plugins].roots`
     Core tables (`nodes`, `edges`, `events`, `agents`, `skills`, `role_skills`,
     `agent_skills`, `tags`, `node_tags`, `edge_tags`, `windows`, `panes`,
     `models`, `quota_buckets`, `quota_samples`, `blobs`, etc. — see
-    `is_reserved_core_table` in `host/src/plugin/manifest.rs`) cannot be
+    `is_reserved_core_table` in `core/src/plugin/manifest.rs`) cannot be
     re-declared as plugin-owned. Plugins declare their own `[[tables]]` or
     request explicit `table_access`.
 -   **Lifecycle & Compatibility CLI (`imp/src/cli/plugin.rs`)**:
@@ -153,14 +153,15 @@ Hosts extend the UI cleanly without modifying `ui/tmux/` or `ui/src/`:
         `window.IMP_WIDGET` (`action`, `confirmOneWay`, `emit`, `store`,
         `table`, `getState`, `setState`, `onTheme`, `onUpdate`).
     -   `mode = "module"` loads TypeScript-compiled ES2022 modules (`dist/*.js`)
-        importing the 5-module `@imp/*` SDK (`@imp/{tokens.css,components,
-        motion,store,doors}` — see `skills/developing-impromptu-ui/SKILL.md`).
+        importing the 5-module `@imp/*` SDK
+        (`@imp/{tokens.css,components, motion,store,doors}` — see
+        `plugins/flywheel/skills/flywheel/references/ui-architecture.md`).
 
 --------------------------------------------------------------------------------
 
 ## 6. Fail-Closed Security & Capability Boundaries
 
--   **Plugin Capability Default-Deny (`host/src/plugin/manifest.rs`)**:
+-   **Plugin Capability Default-Deny (`core/src/plugin/manifest.rs`)**:
     `PluginPolicyConfig` defaults `grant_manifest = false`. Grant capabilities
     explicitly per plugin under `[plugins.<name>]` (`allow`, `tables_allow`,
     `read_tables`, `write_tables`, `emit_allow`, `allow_in_subagent`).

@@ -16,7 +16,7 @@ make_fixture() {
   local dest="$1"
   mkdir -p "${dest}"
   cp -a "${ROOT}/Cargo.toml" "${dest}/"
-  for d in core host imp plugins ui skills verifiers eval; do
+  for d in core imp plugins ui skills verifiers eval; do
     if [[ -d "${ROOT}/${d}" ]]; then
       cp -a "${ROOT}/${d}" "${dest}/"
     fi

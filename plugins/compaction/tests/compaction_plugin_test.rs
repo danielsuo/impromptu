@@ -1,8 +1,8 @@
 //! NDJSON protocol and `ExecPlugins` E2E tests for non-native `compaction` (`plugin.toml` +
 //! `impromptu-compaction`).
 
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt};
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod common;
 
 use common::MockModel;
@@ -10,15 +10,24 @@ use impromptu_compaction::{
     run_plugin_io, CompactionConfig, CompactionRuntime, COMPACTION_CONFIG_KEY, COMPACTION_STATE_KEY,
     DEFAULT_COMPACT_TOKENS,
 };
-use impromptu_host::plugin::{
-    CallbackMode, CmdField, EventHandleResult, EventParams, HelloParams, HelloReply,
-    PluginManifest, ShutdownParams, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE,
-    METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_core::plugin::{
+    CallbackMode,
+    CmdField,
+    EventParams,
+    HelloParams,
+    HelloReply,
+    PluginManifest,
+    ShutdownParams,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+use impromptu_turn::plugin::EventHandleResult;
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use impromptu_core::{Context, Event, Func, Output};
-use impromptu_host::{Message, ModelReply, TurnState as State, ToolCall, ToolResult};
-use impromptu_host::plugin::ExecPlugins;
+use impromptu_turn::{Message, ModelReply, TurnState as State, ToolCall, ToolResult};
+use impromptu_turn::plugin::ExecPlugins;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -361,7 +370,7 @@ async fn compaction_plugin_toml_e2e_proactive_and_reactive_model_error_retry() {
     assert_eq!(parsed.callbacks.len(), 3);
     assert!(parsed.callbacks.iter().all(|c| {
         c.mode == CallbackMode::Blocking
-            && c.effective_state_view() == impromptu_host::plugin::StateView::Meta
+            && c.effective_state_view() == impromptu_core::plugin::StateView::Meta
     }));
 
     let pdir = tmp.path().join("compaction-plugin");
@@ -680,7 +689,7 @@ async fn oop_compaction_context_and_manual_focus_compact_rpcs() {
 
     let cmp_val = proxy
         .call_rpc(
-            impromptu_host::plugin::METHOD_CONTEXT_COMPACT,
+            impromptu_compaction::contract::METHOD_CONTEXT_COMPACT,
             json!({
                 "messages": msgs,
                 "kind": "manual",
@@ -690,7 +699,7 @@ async fn oop_compaction_context_and_manual_focus_compact_rpcs() {
         )
         .await
         .unwrap();
-    let cmp: impromptu_host::plugin::CompactResult = serde_json::from_value(cmp_val).unwrap();
+    let cmp: impromptu_compaction::contract::CompactResult = serde_json::from_value(cmp_val).unwrap();
     assert!(cmp.messages.len() < 11);
     assert!(cmp.messages.iter().any(|m| m.content.contains("### Compaction Focus")));
     let pstate = cmp.patch.expect("patch").plugin_state_patch;

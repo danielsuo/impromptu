@@ -6,6 +6,7 @@
       display: flex;
       flex-direction: column;
       min-inline-size: 0;
+      max-inline-size: 100%;
       min-block-size: 48px;
       color: var(--imp-fg);
       background-color: var(--imp-surface-1);
@@ -41,6 +42,7 @@
       flex: 1 1 auto;
       inline-size: 100%;
       min-inline-size: 0;
+      max-inline-size: 100%;
       block-size: var(--_frame-h, 160px);
     }
 
@@ -59,10 +61,13 @@
       display: block;
       flex: 1 1 auto;
       inline-size: 100%;
+      min-inline-size: 0;
+      max-inline-size: 100%;
       block-size: 100%;
       min-block-size: 48px;
       border: 0;
       background-color: transparent;
+      touch-action: pan-x pan-y;
     }
 
     [data-part='iframe']:focus-visible {

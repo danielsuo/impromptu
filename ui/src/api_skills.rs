@@ -1,6 +1,6 @@
 //! Skill usage, content, and per-agent skill override HTTP endpoints for `store-ui`.
 
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 use crate::api::run_json_for_store;
 use crate::multistore::{extract_and_strip_store_id, resolve_target_store};
 use crate::server::{parse_req_json, req_str, ApiErr, AppState};

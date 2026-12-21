@@ -2,10 +2,15 @@
 //! `PATCH /api/settings` (`todo/WORKBENCH.md` §§3.1–3.4 & §6.2 Gate #4).
 
 use agent_test_common::http::raw_http;
-use impromptu_host::config::{sha256_hex, EMPTY_CONFIG_SHA256};
+use impromptu_services::settings_patch::{sha256_hex, EMPTY_CONFIG_SHA256};
 use impromptu_store::open_store_path;
 use impromptu_ui::api_ui_drive::TurnTokenSpec;
-use impromptu_ui::{start_server, ServerConfig};
+use impromptu_ui::{ServerConfig, ServerHandle};
+
+async fn start_server(cfg: ServerConfig) -> Result<ServerHandle, String> {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    impromptu_ui::start_server(cfg).await
+}
 use serde_json::{json, Value};
 use std::fs;
 use std::net::SocketAddr;
@@ -156,11 +161,14 @@ async fn gate4_sparse_patch_comment_preservation_byte_for_byte_reset_and_secret_
     assert_eq!(api_key_view["modified"], json!(true));
 
     let theme0 = find_field(&snap0, "ui.theme");
-    assert_eq!(theme0["defaultValue"], json!("default"));
-    assert_eq!(theme0["effectiveValue"], json!("default"));
+    assert_eq!(theme0["defaultValue"], json!("terminal-one-dark"));
+    assert_eq!(theme0["effectiveValue"], json!("terminal-one-dark"));
     assert_eq!(theme0["source"], json!("default"));
     assert_eq!(theme0["modified"], json!(false));
     assert_eq!(theme0["reload"], json!("hot"));
+    let scheme0 = find_field(&snap0, "ui.color_scheme");
+    assert_eq!(scheme0["defaultValue"], json!("dark"));
+    assert_eq!(scheme0["effectiveValue"], json!("dark"));
 
     // Read-only raw TOML preview preserves comments verbatim while scrubbing secrets to [REDACTED].
     let (st_raw, raw_body, raw_json) =
@@ -172,7 +180,7 @@ async fn gate4_sparse_patch_comment_preservation_byte_for_byte_reset_and_secret_
     assert!(preview.contains("api_key = \"[REDACTED]\" # keep me"));
     assert!(preview.contains("[custom]\nfoo = 1 # userland key"));
 
-    // 2. Setting an unset field to its schema default (`ui.theme = "default"`) produces 0 disk diff.
+    // 2. Setting an unset field to its schema default (`ui.theme = "terminal-one-dark"`) produces 0 disk diff.
     let (st_noop, noop_body, noop_json) = http_json(
         addr,
         "PATCH",
@@ -181,7 +189,7 @@ async fn gate4_sparse_patch_comment_preservation_byte_for_byte_reset_and_secret_
         Some(json!({
             "clientOpId": "op-noop",
             "baseHash": h0,
-            "ops": [{ "op": "set", "path": "ui.theme", "value": "default" }]
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "terminal-one-dark" }]
         })),
     )
     .await;
@@ -295,7 +303,7 @@ async fn gate4_sparse_patch_comment_preservation_byte_for_byte_reset_and_secret_
         Some(json!({
             "clientOpId": "op-def",
             "baseHash": ht,
-            "ops": [{ "op": "set", "path": "ui.theme", "value": "default" }]
+            "ops": [{ "op": "set", "path": "ui.theme", "value": "terminal-one-dark" }]
         })),
     )
     .await;
@@ -882,7 +890,7 @@ async fn live_oop_plugin_hot_config_reload_zero_restart_and_reversible_pending_r
     fs::create_dir_all(&plugin_dir).unwrap();
     let state_file = tmp.path().join("greeter_state.json");
     let hello_methods_json = serde_json::to_string(
-        &impromptu_host::plugin::all_contract_methods()
+        &impromptu_turn::plugin::all_contract_methods()
             .into_iter()
             .filter(|m| {
                 matches!(m.method.as_str(), "plugin/hello" | "plugin/shutdown" | "config/reload")
@@ -1443,10 +1451,9 @@ greeting = \"from-role\"
 
 #[tokio::test]
 async fn r2_late_bound_plugin_reload_preserves_bootstrap_configs_and_bundle_default_overlay() {
-    use impromptu_host::plugin::exec::apply_host_and_config;
-    use impromptu_host::plugin::{
-        load_spec_from_path_with_default_grant, ExecPlugins, HostContext, PluginReloadHandle,
-    };
+    use impromptu_core::plugin::exec::apply_host_and_config;
+    use impromptu_core::plugin::{load_spec_from_path_with_default_grant, HostContext, PluginReloadHandle};
+    use impromptu_turn::plugin::ExecPlugins;
     use std::collections::BTreeMap;
     use std::os::unix::fs::PermissionsExt;
 
@@ -1455,7 +1462,7 @@ async fn r2_late_bound_plugin_reload_preserves_bootstrap_configs_and_bundle_defa
     let _store = open_store_path(&db).expect("open store");
 
     let hello_methods_json = serde_json::to_string(
-        &impromptu_host::plugin::all_contract_methods()
+        &impromptu_turn::plugin::all_contract_methods()
             .into_iter()
             .filter(|m| {
                 matches!(
@@ -1835,4 +1842,722 @@ async fn embedded_workbench_mvp_discovery_and_config_updated_event() {
     assert!(changed.iter().any(|p| p == "ui.shortcuts.bindings.\"workbench.view.chat\""));
 
     srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn flywheel_plugin_channel_settings_boundary_live_toggle_and_feed_isolation() {
+    use impromptu_store::{Caller, CommitOp, Handle, NodePutReq};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let store = open_store_path(&db).expect("open store");
+    let cfg_path = tmp.path().join("config.toml");
+    // Omit `[flywheel]` entirely so `show_in_chat` default (`true`) is exercised.
+    fs::write(&cfg_path, "").expect("write empty config.toml");
+
+    let human = Caller::human("alice").unwrap();
+    let lead = Caller::agent("lead").unwrap();
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("msg-main-1".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({ "author": "human:alice", "body": "Direct chat on main", "channel": "main" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &human,
+            NodePutReq {
+                id: Some("msg-legacy-1".into()),
+                tags: vec!["message".into(), "channel:general".into()],
+                body: json!({ "author": "human:alice", "body": "Legacy general folds to main", "channel": "general" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("msg-fw-root".into()),
+                tags: vec!["message".into(), "channel:imp::flywheel".into()],
+                body: json!({ "author": "agent:lead", "body": "[task] task-77: Flywheel root", "channel": "imp::flywheel" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("msg-fw-reply".into()),
+                    tags: vec!["message".into(), "channel:imp::flywheel".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({
+                        "author": "agent:lead",
+                        "body": "Plan + CL update",
+                        "channel": "imp::flywheel",
+                        "thread_id": "msg-fw-root",
+                        "reply_to": "msg-fw-root",
+                    }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "msg-fw-reply".into(),
+                    dst: Handle::Node("msg-fw-root".into()),
+                    kind: Some("reply_to".into()),
+                },
+            ],
+        )
+        .unwrap();
+
+    let plugins_parent = workspace_plugins_dir();
+    let fw_bin_candidates = [
+        plugins_parent.join("flywheel/impromptu-flywheel"),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().and_then(|d| d.parent()).map(|d| d.join("impromptu-flywheel")))
+            .unwrap_or_default(),
+    ];
+    let fw_bin = fw_bin_candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| fs::canonicalize(&p).unwrap_or(p))
+        .expect("locate impromptu-flywheel binary in runfiles");
+    let fw_dir = tmp.path().join("builtin-flywheel");
+    fs::create_dir_all(&fw_dir).expect("mkdir builtin-flywheel");
+    let fw_toml = fs::read_to_string(plugins_parent.join("flywheel/plugin.toml"))
+        .expect("read flywheel/plugin.toml")
+        .replace(
+            "cmd = [\"impromptu-flywheel\"]",
+            &format!("cmd = [{}]", serde_json::to_string(&fw_bin.to_string_lossy()).unwrap()),
+        );
+    fs::write(fw_dir.join("plugin.toml"), fw_toml).expect("write test flywheel/plugin.toml");
+    let store_plugin_dir = plugins_parent.join("store");
+    let mut cfg = ServerConfig::new(&db)
+        .with_config_path(&cfg_path)
+        .with_builtin_plugin_roots([plugins_parent, store_plugin_dir, fw_dir]);
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    let srv = start_server(cfg).await.expect("start server");
+    let addr = srv.addr();
+
+    // 1. Plugin-only settings boundary: `show_in_chat` exists ONLY in `flywheel` (`category == "plugins"`).
+    let (st, _, snap0) = http_json(addr, "GET", "/api/settings", &[], None).await;
+    assert_eq!(st, 200);
+    let mut show_in_chat_hits: Vec<(String, String, String)> = Vec::new();
+    for sec in snap0["sections"].as_array().expect("sections") {
+        let sid = sec["id"].as_str().unwrap_or("").to_string();
+        let cat = sec["category"].as_str().unwrap_or("").to_string();
+        if let Some(fields) = sec["fields"].as_array() {
+            for f in fields {
+                let path = f["path"].as_str().unwrap_or("");
+                if path.contains("show_in_chat") || (cat != "plugins" && path.contains("flywheel")) {
+                    show_in_chat_hits.push((sid.clone(), cat.clone(), path.to_string()));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        show_in_chat_hits,
+        vec![("flywheel".to_string(), "plugins".to_string(), "flywheel.show_in_chat".to_string())],
+        "show_in_chat must live strictly under Settings > Plugins > flywheel"
+    );
+    let field = find_field(&snap0, "flywheel.show_in_chat");
+    assert_eq!(field["defaultValue"], json!(true));
+    assert_eq!(field["effectiveValue"], json!(true));
+    let mut base_hash = snap0["file"]["baseHash"].as_str().unwrap().to_string();
+
+    // 2. Default `GET /api/channels` returns strictly `["main", "imp::flywheel"]`.
+    let (st_c, _, ch0) = http_json(addr, "GET", "/api/channels", &[], None).await;
+    assert_eq!(st_c, 200);
+    assert_eq!(ch0["channels"], json!(["main", "imp::flywheel"]));
+
+    // 3. `GET /api/feed` isolates `main` and `imp::flywheel` (raw & percent-encoded `::`),
+    //    and folds legacy/unknown channels (`general`, `random`, `imp::unknown`) to `main`.
+    let feed_ids = |v: &Value| -> Vec<String> {
+        v["posts"]
+            .as_array()
+            .unwrap_or_else(|| panic!("feed posts array missing in {v}"))
+            .iter()
+            .filter_map(|m| m["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    for main_q in [
+        "/api/feed?channel=main",
+        "/api/feed?channel=general",
+        "/api/feed?channel=random",
+        "/api/feed?channel=imp::unknown",
+    ] {
+        let (st_f, _, f) = http_json(addr, "GET", main_q, &[], None).await;
+        assert_eq!(st_f, 200, "{main_q}: {f}");
+        assert_eq!(f["channel"], json!("main"), "{main_q}: {f}");
+        let ids = feed_ids(&f);
+        assert!(ids.contains(&"msg-main-1".to_string()), "{main_q}: {ids:?}");
+        assert!(ids.contains(&"msg-legacy-1".to_string()), "{main_q}: {ids:?}");
+        assert!(!ids.contains(&"msg-fw-root".to_string()), "{main_q} leaked flywheel root: {ids:?}");
+        assert!(!ids.contains(&"msg-fw-reply".to_string()), "{main_q} leaked flywheel reply: {ids:?}");
+    }
+    for fw_q in ["/api/feed?channel=imp::flywheel", "/api/feed?channel=imp%3A%3Aflywheel"] {
+        let (st_f, _, f) = http_json(addr, "GET", fw_q, &[], None).await;
+        assert_eq!(st_f, 200, "{fw_q}: {f}");
+        assert_eq!(f["channel"], json!("imp::flywheel"), "{fw_q}: {f}");
+        let ids = feed_ids(&f);
+        assert_eq!(ids, vec!["msg-fw-root".to_string()], "{fw_q}: {ids:?}");
+    }
+
+    // 4. Non-boolean `flywheel.show_in_chat` is rejected fail-closed.
+    let (st_bad, _, bad_resp) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-fw-bad",
+            "baseHash": base_hash,
+            "ops": [{ "op": "set", "path": "flywheel.show_in_chat", "value": "true" }]
+        })),
+    )
+    .await;
+    assert!(matches!(st_bad, 400 | 422), "expected 400/422, got {st_bad}: {bad_resp}");
+
+    // 5. Toggle `flywheel.show_in_chat = false` -> `["main"]`, zero restart, zero leak into `main`,
+    //    and `?channel=imp::flywheel` falls back cleanly to `main`.
+    let (st_off, _, snap_off) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-fw-off",
+            "baseHash": base_hash,
+            "ops": [{ "op": "set", "path": "flywheel.show_in_chat", "value": false }]
+        })),
+    )
+    .await;
+    assert_eq!(st_off, 200, "{snap_off}");
+    base_hash = snap_off["file"]["baseHash"].as_str().unwrap().to_string();
+    let ch_node = store.node_get("channel:imp::flywheel").unwrap().expect("channel node stays registered");
+    assert_eq!(ch_node.body["visible"], json!(false), "PATCH /api/settings must sync Store channel immediately");
+    let (_, _, ch_off) = http_json(addr, "GET", "/api/channels", &[], None).await;
+    assert_eq!(ch_off["channels"], json!(["main"]));
+    let (_, _, f_hidden) = http_json(addr, "GET", "/api/feed?channel=imp::flywheel", &[], None).await;
+    assert_eq!(f_hidden["channel"], json!("main"));
+    assert!(!feed_ids(&f_hidden).contains(&"msg-fw-root".to_string()));
+
+    // 6. Toggle `flywheel.show_in_chat = true` -> immediately `["main", "imp::flywheel"]`.
+    let (st_on, _, snap_on) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-fw-on",
+            "baseHash": base_hash,
+            "ops": [{ "op": "set", "path": "flywheel.show_in_chat", "value": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st_on, 200, "{snap_on}");
+    base_hash = snap_on["file"]["baseHash"].as_str().unwrap().to_string();
+    assert_eq!(store.node_get("channel:imp::flywheel").unwrap().unwrap().body["visible"], json!(true));
+    let (_, _, ch_on) = http_json(addr, "GET", "/api/channels", &[], None).await;
+    assert_eq!(ch_on["channels"], json!(["main", "imp::flywheel"]));
+
+    // 7. Disable `flywheel.enabled = false` -> `["main"]`; re-enable -> `["main", "imp::flywheel"]`.
+    let (st_dis, _, snap_dis) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-fw-dis",
+            "baseHash": base_hash,
+            "ops": [{ "op": "set", "path": "flywheel.enabled", "value": false }]
+        })),
+    )
+    .await;
+    assert_eq!(st_dis, 200, "{snap_dis}");
+    base_hash = snap_dis["file"]["baseHash"].as_str().unwrap().to_string();
+    assert_eq!(store.node_get("channel:imp::flywheel").unwrap().unwrap().body["visible"], json!(false));
+    let (_, _, ch_dis) = http_json(addr, "GET", "/api/channels", &[], None).await;
+    assert_eq!(ch_dis["channels"], json!(["main"]));
+
+    let (st_en, _, snap_en) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "clientOpId": "op-fw-en",
+            "baseHash": base_hash,
+            "ops": [{ "op": "set", "path": "flywheel.enabled", "value": true }]
+        })),
+    )
+    .await;
+    assert_eq!(st_en, 200, "{snap_en}");
+    let (_, _, ch_en) = http_json(addr, "GET", "/api/channels", &[], None).await;
+    assert_eq!(ch_en["channels"], json!(["main", "imp::flywheel"]));
+
+    // 8. Plugin group toggle endpoint `POST /api/plugins/groups/flywheel/toggle` also updates the
+    //    Store channel projection immediately (without waiting for a `GET /api/channels` call).
+    let (st_pt_off, _, pt_off) = http_json(
+        addr,
+        "POST",
+        "/api/plugins/groups/flywheel/toggle",
+        &[],
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st_pt_off, 200, "{pt_off}");
+    assert_eq!(
+        store.node_get("channel:imp::flywheel").unwrap().unwrap().body["visible"],
+        json!(false)
+    );
+    let (_, _, ch_pt_off) = http_json(addr, "GET", "/api/channels", &[], None).await;
+    assert_eq!(ch_pt_off["channels"], json!(["main"]));
+
+    let (st_pt_on, _, pt_on) = http_json(
+        addr,
+        "POST",
+        "/api/plugins/groups/flywheel/toggle",
+        &[],
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(st_pt_on, 200, "{pt_on}");
+    assert_eq!(
+        store.node_get("channel:imp::flywheel").unwrap().unwrap().body["visible"],
+        json!(true)
+    );
+
+    // 9. Store-scoped `flywheel_channel` group toggle & group config override control the channel
+    //    projection immediately, and while disabled new `channel:main` task roots and explicit
+    //    `POST /api/reply {"channel": "imp::flywheel"}` stay visible in `main` (no black hole).
+    let (st_gc_off, _, gc_off) = http_json(
+        addr,
+        "POST",
+        "/api/plugins/groups/flywheel_channel/toggle",
+        &[],
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(st_gc_off, 200, "{gc_off}");
+    let ch_gc_off = store.node_get("channel:imp::flywheel").unwrap().unwrap();
+    assert_eq!(ch_gc_off.body["enabled"], json!(false));
+    assert_eq!(ch_gc_off.body["visible"], json!(false));
+    let (_, _, ch_list_gc_off) = http_json(addr, "GET", "/api/channels", &[], None).await;
+    assert_eq!(ch_list_gc_off["channels"], json!(["main"]));
+
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("task-while-disabled".into()),
+                tags: vec!["task".into(), "status:todo".into(), "channel:main".into()],
+                body: json!({ "title": "Main task while disabled", "channel": "main" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .node_put(
+            &lead,
+            NodePutReq {
+                id: Some("msg-task-while-disabled".into()),
+                tags: vec!["message".into(), "channel:main".into()],
+                body: json!({
+                    "author": "agent:lead",
+                    "body": "[task] task-while-disabled created",
+                    "node_id": "task-while-disabled",
+                    "thread_id": "msg-task-while-disabled",
+                    "channel": "main",
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let (st_rep, _, rep_val) = http_json(
+        addr,
+        "POST",
+        "/api/reply",
+        &[],
+        Some(json!({ "channel": "imp::flywheel", "body": "Posted while disabled" })),
+    )
+    .await;
+    assert!(matches!(st_rep, 200 | 201), "POST /api/reply failed: {st_rep} {rep_val}");
+    let rep_id = rep_val["message"]["id"]
+        .as_str()
+        .or_else(|| rep_val["id"].as_str())
+        .unwrap_or_else(|| panic!("reply id missing in {rep_val}"))
+        .to_string();
+    let (_, _, f_main_dis) = http_json(addr, "GET", "/api/feed?channel=main", &[], None).await;
+    let main_dis_ids = feed_ids(&f_main_dis);
+    assert!(
+        main_dis_ids.contains(&"msg-task-while-disabled".to_string()),
+        "new main task root must not vanish while flywheel_channel is disabled: {main_dis_ids:?}"
+    );
+    assert!(
+        main_dis_ids.contains(&rep_id),
+        "explicit imp::flywheel reply must fold to main while disabled: {main_dis_ids:?}"
+    );
+    assert!(
+        !main_dis_ids.contains(&"msg-fw-root".to_string()),
+        "historical imp::flywheel root must stay isolated from main: {main_dis_ids:?}"
+    );
+
+    let (st_gc_on, _, gc_on) = http_json(
+        addr,
+        "POST",
+        "/api/plugins/groups/flywheel_channel/toggle",
+        &[],
+        Some(json!({ "enabled": true })),
+    )
+    .await;
+    assert_eq!(st_gc_on, 200, "{gc_on}");
+    assert_eq!(
+        store.node_get("channel:imp::flywheel").unwrap().unwrap().body["visible"],
+        json!(true)
+    );
+
+    let (st_gcfg, _, gcfg) = http_json(
+        addr,
+        "PATCH",
+        "/api/plugins/groups/flywheel_channel/config",
+        &[],
+        Some(json!({ "config": { "show_in_chat": false } })),
+    )
+    .await;
+    assert_eq!(st_gcfg, 200, "{gcfg}");
+    let ch_gcfg = store.node_get("channel:imp::flywheel").unwrap().unwrap();
+    assert_eq!(ch_gcfg.body["enabled"], json!(true));
+    assert_eq!(ch_gcfg.body["show_in_chat"], json!(false));
+    assert_eq!(ch_gcfg.body["visible"], json!(false));
+    let (_, _, ch_list_gcfg) = http_json(addr, "GET", "/api/channels", &[], None).await;
+    assert_eq!(ch_list_gcfg["channels"], json!(["main"]));
+
+    // 10. Thread feed prunes entire descendant subtrees beneath a plugin-channel reply on a `main` root.
+    store
+        .commit_as(
+            &lead,
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some("msg-main-ok-reply".into()),
+                    tags: vec!["message".into(), "channel:main".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "body": "Normal main reply", "channel": "main", "reply_to": "msg-main-1" }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "msg-main-ok-reply".into(),
+                    dst: Handle::Node("msg-main-1".into()),
+                    kind: Some("reply_to".into()),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-stale-fw-reply".into()),
+                    tags: vec!["message".into(), "channel:imp::flywheel".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "body": "Moved to flywheel", "channel": "imp::flywheel", "reply_to": "msg-main-1" }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "msg-stale-fw-reply".into(),
+                    dst: Handle::Node("msg-main-1".into()),
+                    kind: Some("reply_to".into()),
+                },
+                CommitOp::PutNode {
+                    id: Some("msg-nested-unmigrated".into()),
+                    tags: vec!["message".into(), "channel:main".into()],
+                    owner: "agent:lead".into(),
+                    body: json!({ "body": "Nested under flywheel reply", "channel": "main", "reply_to": "msg-stale-fw-reply" }),
+                },
+                CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: "msg-nested-unmigrated".into(),
+                    dst: Handle::Node("msg-stale-fw-reply".into()),
+                    kind: Some("reply_to".into()),
+                },
+            ],
+        )
+        .unwrap();
+    let (st_tf, _, tf) =
+        http_json(addr, "GET", "/api/feed?thread_root_id=msg-main-1", &[], None).await;
+    assert_eq!(st_tf, 200, "{tf}");
+    let reply_ids: Vec<String> = tf["replies"]
+        .as_array()
+        .expect("replies array")
+        .iter()
+        .filter_map(|r| r["id"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(reply_ids, vec!["msg-main-ok-reply".to_string()], "subtree not pruned: {reply_ids:?}");
+
+    srv.shutdown().await;
+}
+
+fn decode_test_png_rgba(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    use std::io::Read;
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "invalid PNG signature");
+    let mut pos = 8;
+    let mut dims = None;
+    let mut idat = Vec::new();
+    while pos < bytes.len() {
+        let len = u32::from_be_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[pos + 4..pos + 8];
+        let data = &bytes[pos + 8..pos + 8 + len];
+        if kind == b"IHDR" {
+            dims = Some((
+                u32::from_be_bytes(data[0..4].try_into().unwrap()),
+                u32::from_be_bytes(data[4..8].try_into().unwrap()),
+            ));
+        } else if kind == b"IDAT" {
+            idat.extend_from_slice(data);
+        }
+        pos += 12 + len;
+    }
+    let (w, h) = dims.expect("PNG IHDR");
+    let mut raw = Vec::new();
+    flate2::read::ZlibDecoder::new(&idat[..])
+        .read_to_end(&mut raw)
+        .expect("zlib decode");
+    let stride = (w as usize) * 4 + 1;
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h as usize {
+        assert_eq!(raw[y * stride], 0);
+        rgba.extend_from_slice(&raw[y * stride + 1..(y + 1) * stride]);
+    }
+    (w, h, rgba)
+}
+
+fn header_value(headers: &str, name: &str) -> Option<String> {
+    for line in headers.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case(name) {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+#[tokio::test]
+async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db = tmp.path().join("store.db");
+    let real_cfg = tmp.path().join("real-config.toml");
+    let link_cfg = tmp.path().join("config.toml");
+    let initial_toml = "# keep this comment\n\n[ui]\ntheme = \"default\"\n";
+    fs::write(&real_cfg, initial_toml).unwrap();
+    std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+
+    let mut cfg = ServerConfig::new(&db);
+    cfg.port = 0;
+    cfg.config_path = Some(link_cfg.clone());
+    let srv = start_server(cfg).await.expect("start_server");
+    let addr = srv.addr();
+
+    // 1. Defaults in GET /api/settings, /favicon.svg, /icon.svg, /manifest.webmanifest, and GET /.
+    let (st, _, snap0) = http_json(addr, "GET", "/api/settings", &[], None).await;
+    assert_eq!(st, 200);
+    assert_eq!(find_field(&snap0, "ui.logo_fg")["effectiveValue"], "#fafaf9");
+    assert_eq!(find_field(&snap0, "ui.logo_bg")["effectiveValue"], "#18181b");
+    assert_eq!(find_field(&snap0, "ui.logo_fg")["reload"], "hot");
+    assert_eq!(find_field(&snap0, "ui.logo_bg")["reload"], "hot");
+    let base0 = snap0["file"]["baseHash"].as_str().unwrap().to_string();
+
+    let svg0 = raw_http(addr, "GET", "/favicon.svg", &[], None).await;
+    assert_eq!(svg0.status, 200);
+    assert_eq!(header_value(&svg0.headers, "cache-control").as_deref(), Some("no-cache"));
+    assert_eq!(
+        header_value(&svg0.headers, "content-security-policy").as_deref(),
+        Some("default-src 'none'; sandbox")
+    );
+    let etag0 = header_value(&svg0.headers, "etag").expect("etag on /favicon.svg");
+    assert!(svg0.body().contains("fill=\"#fafaf9\""));
+    assert!(svg0.body().contains("fill=\"#18181b\""));
+    assert_eq!(
+        raw_http(addr, "GET", "/favicon.svg", &[("If-None-Match", &etag0)], None).await.status,
+        304
+    );
+    let icon_svg0 = raw_http(addr, "GET", "/icon.svg", &[], None).await;
+    assert_eq!(icon_svg0.bytes, svg0.bytes);
+
+    let (mst0, _, mf0) = http_json(addr, "GET", "/manifest.webmanifest", &[], None).await;
+    assert_eq!(mst0, 200);
+    let icons0 = mf0["icons"].as_array().unwrap();
+    assert!(icons0.iter().all(|ic| ic["src"].as_str().unwrap().ends_with("?v=fafaf9-18181b-r2")));
+
+    // 2. Reject invalid / XSS color strings with 400 on both PATCH /api/settings and POST /api/config.
+    for bad in [
+        json!("\"><script>alert(1)</script>"),
+        json!("url(javascript:alert(1))"),
+        json!("#1234"),
+        json!("#12345678"),
+        json!("red"),
+        json!(""),
+        json!("18181b"),
+        json!("#fff\n"),
+        json!(42),
+    ] {
+        let (bst, _, bbody) = http_json(
+            addr,
+            "PATCH",
+            "/api/settings",
+            &[],
+            Some(json!({
+                "baseHash": base0,
+                "ops": [{ "op": "set", "path": "ui.logo_fg", "value": bad }],
+            })),
+        )
+        .await;
+        assert_eq!(bst, 400, "PATCH should reject {bad}: {bbody}");
+        assert_eq!(bbody["code"], "E_SETTING_INVALID");
+
+        let (cst, _, cbody) = http_json(
+            addr,
+            "POST",
+            "/api/config",
+            &[],
+            Some(json!({
+                "validate_only": true,
+                "config": { "ui": { "logo_bg": bad } },
+            })),
+        )
+        .await;
+        assert_eq!(cst, 400, "POST /api/config should reject {bad}: {cbody}");
+    }
+
+    // 3. Patch #RGB + uppercase #RRGGBB -> normalized lowercase #rrggbb, symlink & comment preserved.
+    let (pst, _, patched) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": base0,
+            "ops": [
+                { "op": "set", "path": "ui.logo_fg", "value": "#F0A" },
+                { "op": "set", "path": "ui.logo_bg", "value": "#102030" },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(pst, 200, "{patched}");
+    assert_eq!(patched["pendingRestartKeys"], json!([]));
+    assert_eq!(find_field(&patched, "ui.logo_fg")["effectiveValue"], "#ff00aa");
+    assert_eq!(find_field(&patched, "ui.logo_bg")["effectiveValue"], "#102030");
+    let base1 = patched["file"]["baseHash"].as_str().unwrap().to_string();
+
+    assert!(fs::symlink_metadata(&link_cfg).unwrap().file_type().is_symlink());
+    let disk = fs::read_to_string(&real_cfg).unwrap();
+    assert!(disk.contains("# keep this comment"), "{disk}");
+    assert!(disk.contains("logo_fg = \"#ff00aa\""), "{disk}");
+    assert!(disk.contains("logo_bg = \"#102030\""), "{disk}");
+
+    // 4. Zero-restart live update across SVG, PNGs, apple-touch-icon, ICO, manifest, ETag, and SSR /.
+    let svg1 = raw_http(addr, "GET", "/favicon.svg?v=ff00aa-102030-r2", &[("If-None-Match", &etag0)], None).await;
+    assert_eq!(svg1.status, 200);
+    let etag1 = header_value(&svg1.headers, "etag").unwrap();
+    assert_ne!(etag0, etag1);
+    assert!(svg1.body().contains("fill=\"#ff00aa\""));
+    assert!(svg1.body().contains("fill=\"#102030\""));
+
+    let fg_px = [0xff, 0x00, 0xaa, 255];
+    let bg_px = [0x10, 0x20, 0x30, 255];
+    for (route, sz, opaque_corner) in [
+        ("/icon-192.png", 192u32, false),
+        ("/icon-512.png", 512u32, false),
+        ("/icon-512-maskable.png", 512u32, true),
+        ("/apple-touch-icon.png", 180u32, true),
+    ] {
+        let r = raw_http(addr, "GET", route, &[], None).await;
+        assert_eq!(r.status, 200, "{route}");
+        assert_eq!(header_value(&r.headers, "cache-control").as_deref(), Some("no-cache"));
+        let (w, h, rgba) = decode_test_png_rgba(&r.bytes);
+        assert_eq!((w, h), (sz, sz), "{route}");
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * w + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        assert_eq!(px(w / 2, h / 2), fg_px, "{route} center stem");
+        assert_eq!(px(w * 10 / 64, h / 2), bg_px, "{route} interior bg");
+        if opaque_corner {
+            assert_eq!(px(0, 0), bg_px, "{route} opaque corner");
+        } else {
+            assert_eq!(px(0, 0)[3], 0, "{route} transparent corner");
+        }
+    }
+
+    let ico = raw_http(addr, "GET", "/favicon.ico", &[], None).await;
+    assert_eq!(ico.status, 200);
+    assert_eq!(&ico.bytes[0..6], &[0, 0, 1, 0, 6, 0]);
+    let ico16_len = u32::from_le_bytes(ico.bytes[14..18].try_into().unwrap()) as usize;
+    let ico16_off = u32::from_le_bytes(ico.bytes[18..22].try_into().unwrap()) as usize;
+    let (iw, ih, irgba) = decode_test_png_rgba(&ico.bytes[ico16_off..ico16_off + ico16_len]);
+    assert_eq!((iw, ih), (16, 16));
+    let ci = ((9 * 16 + 8) * 4) as usize;
+    assert_eq!(&irgba[ci..ci + 4], &fg_px);
+    // Final entry is the 256x256 high-DPI PNG frame (ICO encodes 256 as width/height byte 0).
+    let ico256_entry = &ico.bytes[6 + 5 * 16..6 + 6 * 16];
+    assert_eq!((ico256_entry[0], ico256_entry[1]), (0, 0));
+    let ico256_len = u32::from_le_bytes(ico256_entry[8..12].try_into().unwrap()) as usize;
+    let ico256_off = u32::from_le_bytes(ico256_entry[12..16].try_into().unwrap()) as usize;
+    let (w256, h256, _) = decode_test_png_rgba(&ico.bytes[ico256_off..ico256_off + ico256_len]);
+    assert_eq!((w256, h256), (256, 256));
+
+    let (_, _, mf1) = http_json(addr, "GET", "/manifest.webmanifest", &[], None).await;
+    assert!(mf1["icons"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|ic| ic["src"].as_str().unwrap().ends_with("?v=ff00aa-102030-r2")));
+    let shell1 = raw_http(addr, "GET", "/", &[], None).await;
+    assert!(shell1.body().contains("href=\"/icon-192.png?v=ff00aa-102030-r2\" type=\"image/png\" sizes=\"192x192\""));
+    assert!(shell1.body().contains("href=\"/icon-512.png?v=ff00aa-102030-r2\" type=\"image/png\" sizes=\"512x512\""));
+    assert!(shell1.body().contains("href=\"/favicon.svg?v=ff00aa-102030-r2\" type=\"image/svg+xml\" sizes=\"any\""));
+    assert!(shell1.body().contains("href=\"/apple-touch-icon.png?v=ff00aa-102030-r2\" sizes=\"180x180\""));
+
+    // 5. Reset (unset + uppercase default collapse) removes overrides byte-cleanly.
+    let (rst, _, reset) = http_json(
+        addr,
+        "PATCH",
+        "/api/settings",
+        &[],
+        Some(json!({
+            "baseHash": base1,
+            "ops": [
+                { "op": "set", "path": "ui.logo_fg", "value": "#FAFAF9" },
+                { "op": "unset", "path": "ui.logo_bg" },
+            ],
+        })),
+    )
+    .await;
+    assert_eq!(rst, 200, "{reset}");
+    assert_eq!(find_field(&reset, "ui.logo_fg")["modified"], false);
+    assert_eq!(find_field(&reset, "ui.logo_bg")["modified"], false);
+    assert_eq!(fs::read_to_string(&real_cfg).unwrap(), initial_toml);
+    let svg2 = raw_http(addr, "GET", "/favicon.svg", &[], None).await;
+    assert_eq!(header_value(&svg2.headers, "etag").as_deref(), Some(etag0.as_str()));
+
+    srv.shutdown().await;
+
+    // 6. Auth-enabled server still serves /favicon.svg publicly and stamps versioned sign-in icon links.
+    let mut auth_cfg = ServerConfig::new(&db);
+    auth_cfg.port = 0;
+    auth_cfg.auth_token = Some("secret-tok".into());
+    let auth_srv = start_server(auth_cfg).await.expect("start auth server");
+    let auth_svg = raw_http(auth_srv.addr(), "GET", "/favicon.svg", &[], None).await;
+    assert_eq!(auth_svg.status, 200);
+    let login_page = raw_http(auth_srv.addr(), "GET", "/", &[], None).await;
+    assert_eq!(login_page.status, 401);
+    assert!(login_page.body().contains("href=\"/favicon.svg?v=fafaf9-18181b-r2\" type=\"image/svg+xml\" sizes=\"any\""));
+    assert!(login_page.body().contains("href=\"/apple-touch-icon.png?v=fafaf9-18181b-r2\" sizes=\"180x180\""));
+    assert!(!login_page.body().contains("__IMP_LOGO_V__"));
+    auth_srv.shutdown().await;
 }

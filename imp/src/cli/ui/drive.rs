@@ -1,7 +1,7 @@
 //! Authenticated `imp ui {state, tools, call}` HTTP relay client (`ui/SPEC.md` §5.3).
 //! Reads `IMP_TURN_TOKEN` strictly from environment/headers (never `argv`).
 
-use impromptu_host::config::{is_loopback_host, state_dir, strip_brackets};
+use impromptu_core::config::{is_loopback_host, state_dir, strip_brackets};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -93,7 +93,7 @@ fn resolve_base_url(explicit: Option<&str>, store: Option<&Path>, as_json: bool)
     let env_url = std::env::var(UI_URL_ENV).ok().filter(|s| !s.trim().is_empty());
     let disc_url = || {
         let sp = store.map(Path::to_path_buf).unwrap_or_else(|| state_dir().join("store.db"));
-        let dp = impromptu_host::config::sibling_db_path_for_store(&sp, "store-ui.json");
+        let dp = impromptu_core::config::sibling_db_path_for_store(&sp, "store-ui.json");
         std::fs::read_to_string(dp).ok().and_then(|s| serde_json::from_str::<PeerDesc>(&s).ok()).map(|d| d.url)
     };
     let raw = explicit.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)

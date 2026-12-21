@@ -4,15 +4,14 @@ Design specification and operational playbook for Impromptu's continuous
 self-maintenance flywheel — isolated demo server lifecycle, periodic online-safe
 live-store snapshotting, programmatic and agentic UI/code-health audits grounded
 in canonical style docs, closed-loop `[audit-key:...]` triage and hysteresis,
-`developing-impromptu` carding discipline, and portable sink / Trust Ring
-routing.
+`flywheel` carding discipline, and portable sink / Trust Ring routing.
 
 Status: **Active Operational Protocol (Sections 3–6) + Open Design Decisions
 (Section 8)**. Pair with [`CODE_STYLE.md`](CODE_STYLE.md),
 [`VISUAL_STYLE.md`](VISUAL_STYLE.md),
 [`CONCENTRIC_TRUST_RINGS.md`](CONCENTRIC_TRUST_RINGS.md),
 [`SELF_HOSTING_TIERS.md`](SELF_HOSTING_TIERS.md), and
-`skills/developing-impromptu/SKILL.md`.
+`plugins/flywheel/skills/flywheel/SKILL.md`.
 
 --------------------------------------------------------------------------------
 
@@ -33,10 +32,10 @@ Maintenance Flywheel** satisfies five invariants:
     audits).
 3.  **Single Canonical Source of Truth**: Every automated check and agentic
     auditor evaluates directly against the repository's canonical Visual Style
-    and Code Style specifications (`skills/developing-impromptu/`,
-    `skills/developing-impromptu-ui/`, `skills/review/`,
-    `docs/CONCENTRIC_TRUST_RINGS.md`, `verifiers/doctor.sh`) rather than
-    divergent inline prompts.
+    and Code Style specifications (`plugins/flywheel/skills/flywheel/`,
+    `plugins/flywheel/skills/flywheel/references/ui-architecture.md`,
+    `skills/review/`, `docs/CONCENTRIC_TRUST_RINGS.md`, `verifiers/doctor.sh`)
+    rather than divergent inline prompts.
 4.  **Fixed-Point Stability (Zero Unprovoked Churn)**: Once aligned, consecutive
     sweeps over an unchanged codebase and stable store must converge to **zero**
     new findings or duplicate tickets. New findings fire **only** when a commit,
@@ -101,7 +100,7 @@ Code Health** in two complementary tiers:
 | Domain | Tier A: Frequent / Deterministic | Tier B: Periodic / Holistic + Agentic |
 |---|---|---|
 | **Runtime UI & Store** *(after demo sync / snapshot)* | **DOM, CDP, Network & API Truth**: Cold load, `api_truth_consistency`, console/HTTP `>= 400`, SSE health, CLS (`<= 0.02`), idle mutation churn, contrast floor, clipped labels/placeholders, overlapping controls, wrapped toolbars, raw leaks, stuck spinners, plus **every UI transition** measured against `<= 100ms` human-perception response (RAIL) and `<= 16.7ms` (60fps) frame pacing (excluding harness settle sleeps). | **Multimodal Visual & Walkthrough Audit**: Inspect captured desktop (`dark`/`light`, `1440x900` & `1280x800`), tablet, mobile, drawer/modal screenshots, and walkthrough screen captures for layout, messy UI, unpopulated surfaces, and visible error states. Enforce strict filename grounding, security boundaries against UI prompt injection, and deterministic-first suppression. |
-| **Code Health** *(two-tier cadence)* | **Per-Component Sweeps** *(frequent, rotating across `core/`, `host/`, `imp/`, each `plugins/*`, `ui/widgets/*`, and downstream adapters)*: Intra-crate duplication, oversized/tangled modules, `#[allow(dead_code)]` / `#[allow(clippy::...)]`, `TODO` / placeholder debt, `doctor.sh --strict` boundary caps, `@imp/*` DAG & widget isolation. | **Whole-System Sweeps** *(periodic, lower frequency)*: Cross-crate coupling, Concentric Trust Ring inward-only DAG (`docs/CONCENTRIC_TRUST_RINGS.md`), single composition root parity, `plugins/store/` domain-freedom, capability-vs-policy separation, workspace-wide code duplication, and OSS purity (`verifiers/pre_push_audit.sh`). |
+| **Code Health** *(two-tier cadence)* | **Per-Component Sweeps** *(frequent, rotating across `core/`, `imp/`, each `plugins/*`, `ui/widgets/*`, and downstream adapters)*: Intra-crate duplication, oversized/tangled modules, `#[allow(dead_code)]` / `#[allow(clippy::...)]`, `TODO` / placeholder debt, `doctor.sh --strict` boundary caps, `@imp/*` DAG & widget isolation. | **Whole-System Sweeps** *(periodic, lower frequency)*: Cross-crate coupling, Concentric Trust Ring inward-only DAG (`docs/CONCENTRIC_TRUST_RINGS.md`), single composition root parity, `plugins/store/` domain-freedom, capability-vs-policy separation, workspace-wide code duplication, and OSS purity (`verifiers/pre_push_audit.sh`). |
 
 <!-- mdformat on -->
 
@@ -114,11 +113,14 @@ of canonical definitions:
 
 -   **Visual Style & Reference**: Authoritative design philosophy, token rules,
     `@imp/*` component composition patterns, responsive/motion budgets, and
-    evaluation criteria (`skills/developing-impromptu-ui/` + style docs).
+    evaluation criteria
+    (`plugins/flywheel/skills/flywheel/references/ui-architecture.md` + style
+    docs).
 -   **Code Style & Reference**: Authoritative kernel primitives, concentric
     trust rings, domain-free `Store`, hygiene/typing/subtraction rules, and
-    behavioral test standards (`skills/developing-impromptu/`, `skills/review/`,
-    `skills/references/principles/`, `docs/CONCENTRIC_TRUST_RINGS.md`).
+    behavioral test standards (`plugins/flywheel/skills/flywheel/`,
+    `skills/review/`, `skills/references/principles/`,
+    `docs/CONCENTRIC_TRUST_RINGS.md`).
 -   **Wiring**: Vision audit system prompts, deterministic `checks.json`
     thresholds, and Code Health watcher checks consume or verify parity with
     these canonical specs — zero duplicated, drifting rubrics inside helper
@@ -162,7 +164,7 @@ outcomes before creating or mutating work items:
 
 | Outcome | Qualification Criteria | Required Action |
 |---|---|---|
-| **Promote (Active or Sequenced)** | Uncarded, reproduced `P0`/`P1` defect (`core`/`host`/`plugins`/`ui` architecture or hygiene breach, broken/unpopulated UI or `API truth` mismatch, CLS `> 0.02`, RAIL `> 100ms` / frame pacing `> 16.7ms`, actionable user `/api/feedback`), **plus** verified cross-crate duplication, protected root cap drift or tangled responsibilities impeding parallel work, and `P2` visual layout / `messy_ui` polish findings (`CODE_STYLE.md` / `VISUAL_STYLE.md`). | Batch by `(domain, normalized_component)` (`<= 15` items/card), assign `[audit-key:<fp>]`, enforce WIP/rate caps, and dispatch or sequence `blocked` behind overlapping active file locks. Card dupes, responsibility tangles, and layout fixes as bounded, single-concern per-crate/per-surface slices (preserving OSS vs. downstream boundaries and net simplification — never mixed-concern bulk churn). |
+| **Promote (Active or Sequenced)** | Uncarded, reproduced `P0`/`P1` defect (`core`/`imp`/`plugins`/`ui` architecture or hygiene breach, broken/unpopulated UI or `API truth` mismatch, CLS `> 0.02`, RAIL `> 100ms` / frame pacing `> 16.7ms`, actionable user `/api/feedback`), **plus** verified cross-crate duplication, protected root cap drift or tangled responsibilities impeding parallel work, and `P2` visual layout / `messy_ui` polish findings (`CODE_STYLE.md` / `VISUAL_STYLE.md`). | Batch by `(domain, normalized_component)` (`<= 15` items/card), assign `[audit-key:<fp>]`, enforce WIP/rate caps, and dispatch or sequence `blocked` behind overlapping active file locks. Card dupes, responsibility tangles, and layout fixes as bounded, single-concern per-crate/per-surface slices (preserving OSS vs. downstream boundaries and net simplification — never mixed-concern bulk churn). |
 | **Deduplicate / Attach (No New Card)** | Canonical `[audit-key:<fp>]` (or legacy `[perf-key:...]`) already exists on an open card, matches an open card title fallback, duplicates the same root defect across viewports/themes, or mirrors an auditor-origin `/api/feedback` item already tracked on an active card. | Do **not** file a second card. Attach/preserve proof on the existing card, link feedback IDs, and track per-fingerprint partial clearance until all keys resolve. |
 | **Calibrate Detector / Carry Forward** | Deterministic false positive from a miscalibrated check (e.g., mobile touch-target layout triggering toolbar-wrap warnings), ungrounded vision output missing valid file/surface anchors, or transient LLM/network failure during a batch. | Fix the check/rubric or suppress deterministic overlap first rather than churning compliant UI/code; carry forward prior state on transient failures without resetting or auto-closing open items. |
 | **Defer / Suppress** | Stale pre-fix findings already superseded on HEAD (awaiting `>= 2` clean runs to auto-close), or findings already covered by an active in-flight card for the same surface/crate. | Let superseded items clear via hysteresis and keep in-flight work serialized without duplicate tickets or speculative churn. |
@@ -187,11 +189,11 @@ outcomes before creating or mutating work items:
 
 --------------------------------------------------------------------------------
 
-## 4. `developing-impromptu` Carding & Architectural Hygiene Gate
+## 4. `flywheel` Carding & Architectural Hygiene Gate
 
 Promoting a finding into an actionable work card is never a raw symptom dump.
 Every promoted card (whether created by a native sink or triaged by `@lead` from
-`[card-request]`) must enforce `skills/developing-impromptu/SKILL.md`,
+`[card-request]`) must enforce `plugins/flywheel/skills/flywheel/SKILL.md`,
 [`CODE_STYLE.md`](CODE_STYLE.md), and [`VISUAL_STYLE.md`](VISUAL_STYLE.md):
 
 1.  **Single-Concern Disjoint File Slices**:
@@ -201,7 +203,7 @@ Every promoted card (whether created by a native sink or triaged by `@lead` from
         lock on `ui/` or a target plugin crate, create the new card as `blocked`
         behind that active card rather than spawning merge conflicts.
 2.  **Kernel, Store & Trust-Ring Integrity (`imp = core + plugins`)**:
-    -   Keep protected roots (`core/`, `host/`, `ui/tmux/`, `imp/`) untouched
+    -   Keep protected roots (`core/`, `imp/`) untouched
         unless the card explicitly carries owner approval for a kernel change.
     -   Keep `plugins/store/` strictly domain-free (generic `Node`, `Edge`,
         `StoreEvent`, `StoreFileAction`, sibling DB handles, and typed
@@ -314,7 +316,7 @@ carding rules work across both external coordinators and native Impromptu:
 
 | Mode | Card Mutation & Triage Authority | Dispatch & Anti-Collision Mechanism |
 |---|---|---|
-| **External Board / Coordinator Sink** *(auditor lacks direct `task_create` / `task_update`)* | Auditor persists local hysteresis/cooldown state (`card_request_cooldown_secs = 3600` per dedupe key + revision) and emits structured `[card-request]` and `[close-request]` digests notifying `@lead`. | `@lead` acts as the single gating/triage loop: applies Section 3's triage table, enforces Section 4's `developing-impromptu` slicing, sequences overlapping file locks (`blocked`), and transitions closed cards once `[close-request]` clears. |
+| **External Board / Coordinator Sink** *(auditor lacks direct `task_create` / `task_update`)* | Auditor persists local hysteresis/cooldown state (`card_request_cooldown_secs = 3600` per dedupe key + revision) and emits structured `[card-request]` and `[close-request]` digests notifying `@lead`. | `@lead` acts as the single gating/triage loop: applies Section 3's triage table, enforces Section 4's `flywheel` slicing, sequences overlapping file locks (`blocked`), and transitions closed cards once `[close-request]` clears. |
 | **Native Impromptu Store/UI Sink** *(`POST /api/node`, `POST /api/read`, `/api/feedback`, `POST /api/blobs`, `POST /api/artifacts`)* | Maintenance runner creates, updates, and closes `task` nodes directly in `Store` (`can_create_tasks = true`) with zero external board dependencies. | `plugins/swarm/` (`TaskDag` / `NodeWatch`, `PathLocks`, `ActorBridge`, `WakeRouter`, `ReviewGate`, `PoolCaps`) watches `Store` `task` nodes and dispatches worker/reviewer agents directly once dependencies and path locks clear. |
 
 <!-- mdformat on -->
@@ -327,11 +329,22 @@ Flywheel automation must never corrupt or restart the user's active development
 workbench. Pair continuous maintenance with the three-tier isolation contract in
 [`SELF_HOSTING_TIERS.md`](SELF_HOSTING_TIERS.md):
 
--   **Isolated Staging Target (`deployed` canary `:7701`)**: `demo_sync` and
-    `demo_audit` build and run strictly against the isolated `deployed` canary
-    port/state dir, seeded via `SQLITE_OPEN_READ_ONLY` + `VACUUM INTO`
-    scrubbed snapshots of `store.db` and sibling plugin DBs — never touching
-    `dev` (`:7702+`) or `daily driver` personal LKG installs (`:7700`).
+-   **Parallel Ephemeral Pre-Review Workers (`--bind 127.0.0.1 --port 0`)**:
+    Pre-review workers verify changes and capture screenshots/video against
+    isolated per-worker ephemeral UI instances (fresh temporary config, SQLite
+    store, and log directory, unconditionally killed and reaped on exit) rather
+    than restarting or queueing on shared `:7701`. Ephemeral runs never write
+    `dev_verified.json` or acquire `.dev_deploy.lock`.
+-   **Isolated Staging Target (`deployed` canary `:7701`)**: Shared `:7701` (and
+    its `dev_verified.json` receipt) is strictly reserved for post-submit
+    canary/promote (`TaskDispatcher`), `demo_sync` / `demo_audit`, and explicit
+    operator `--deploy-dev`, serialized by a mandatory target-scoped
+    `<dev_install_dir>/.dev_deploy.lock` `flock` independent of per-agent
+    `XDG_STATE_HOME` and custom `--lock-file`. `demo_sync` and `demo_audit`
+    build and run strictly against the isolated `deployed` canary port/state
+    dir, seeded via `SQLITE_OPEN_READ_ONLY` + `VACUUM INTO` scrubbed snapshots
+    of `store.db` and sibling plugin DBs — never touching `dev` (`:7702+`) or
+    `daily driver` personal LKG installs (`:7700`).
 -   **LKG & Health-Gated Upgrades**: Binary/asset syncs validate `--help` /
     `--build-info` and `/readyz` before swapping, preserve SHA-256-verified
     `.lkg/` and `.lkg.prev/` snapshots, and auto-roll back on failed probes so
@@ -362,7 +375,7 @@ tree as a failsafe against self-inflicted stalls or regressions:
 ## 7. Concentric Trust Rings Placement
 
 Under `docs/CONCENTRIC_TRUST_RINGS.md`, maintenance actors do **not** belong in
-`Ring 0` (`core/`, `host/`, `ui/tmux/`) or `Ring 1` capability plugins:
+`Ring 0` (`core/`, `imp/`) or `Ring 1` capability plugins:
 
 -   **Execution Ring**: Maintenance runners operate at **Ring 3a (Operator
     Ops)** or as external out-of-process tools reading Ring 0–3 workspaces

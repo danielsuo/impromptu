@@ -1,7 +1,7 @@
 //! Time-indexed `usage` ORM table for historical model consumption and endpoint/bucket slicing.
 
 use crate::TELEMETRY_DB_FILENAME;
-use impromptu_host::config::opt_trimmed;
+use impromptu_core::config::opt_trimmed;
 use impromptu_store::{
     store_table, Caller, CommitOp, Filter, OrderBy, Store, StoreRecord, TableQuery,
 };

@@ -405,8 +405,8 @@ pub(crate) fn validate_combined_config(val: &Value) -> Result<(), String> {
             }
         }
     }
-    impromptu_host::config::reject_legacy_plugin_config_keys(obj, None)?;
-    impromptu_host::plugin::validate_plugins_group_entries(obj, "agent")?;
+    impromptu_core::config::reject_legacy_plugin_config_keys(obj, None)?;
+    impromptu_core::plugin::validate_plugins_group_entries(obj, "agent")?;
     if let Some(plugins) = obj.get("plugins") {
         let p_obj = plugins
             .as_object()

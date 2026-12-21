@@ -5,19 +5,15 @@ use crate::standalone_assets::{
     merge_roots, standalone_pane_candidates, standalone_theme_candidates,
     standalone_window_candidates,
 };
-use impromptu_host::plugin::{
-    is_reserved_core_table, is_safe_iframe_url, is_valid_plugin_ident, Capability,
-    CommandDescriptor, LayoutDescriptor, ObjectDescriptor, PluginSpec, PluginStoreBridge,
-    StoreEnsureTablesParams, StoreOkResult, TableAccessDecl, TableDecl, WidgetDecl,
-    WidgetDescriptor, WidgetMode, METHOD_STORE_ENSURE_TABLES, METHOD_STORE_TABLE_QUERY,
+use impromptu_core::plugin::{is_reserved_core_table, is_safe_iframe_url, is_valid_plugin_ident, Capability, CommandDescriptor, LayoutDescriptor, ObjectDescriptor, PluginSpec, PluginStoreBridge, TableAccessDecl, TableDecl, WidgetDecl, WidgetDescriptor, WidgetMode};
+use impromptu_store::rpc::{
+    StoreEnsureTablesParams, StoreOkResult, METHOD_STORE_ENSURE_TABLES, METHOD_STORE_TABLE_QUERY,
 };
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::{lock_or_recover, Event};
-use impromptu_host::plugin::{
-    discover_config_and_root_plugins_tolerant, discover_config_root_and_builtin_plugins_tolerant,
-    lookup_builtin_plugin, plugin_spec_from_manifest_toml, DesiredPluginEntry, DesiredPluginSource,
-    EmitSink, ExecPlugins, PluginPolicyConfig, PluginRunState, PluginRuntimeStatus, PluginsConfig,
-};
+use impromptu_core::plugin::{discover_config_and_root_plugins_tolerant, discover_config_root_and_builtin_plugins_tolerant, lookup_builtin_plugin, plugin_spec_from_manifest_toml, PluginPolicyConfig, PluginsConfig};
+use impromptu_services::plugin_host::{DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginRunState, PluginRuntimeStatus};
+use impromptu_turn::plugin::ExecPlugins;
 use impromptu_services::plugin_bridge::{
     emit_plugin_event, emit_plugin_status_event, ensure_plugin_tables, exec_store_table_rpc,
     extract_store_table_and_write, list_plugins, prune_retired_builtin_plugins,
@@ -125,7 +121,7 @@ pub(crate) fn seed_and_list_plugins_with_builtins_and_issues(
     cfg_path: Option<&Path>,
     plugin_roots: &[PathBuf],
     builtin_plugin_roots: &[PathBuf],
-) -> Result<(Vec<VersionedRow<PluginRecord>>, Vec<impromptu_host::plugin::PluginDiscoveryIssue>), String> {
+) -> Result<(Vec<VersionedRow<PluginRecord>>, Vec<impromptu_core::plugin::PluginDiscoveryIssue>), String> {
     let mut report = if builtin_plugin_roots.is_empty() {
         discover_config_and_root_plugins_tolerant(cfg_path, plugin_roots)
     } else {
@@ -160,7 +156,11 @@ pub(crate) fn seed_and_list_plugins_with_builtins_and_issues(
     let caller = impromptu_store::human_caller();
     seed_plugins_into_store(store, &caller, &report.plugins)?;
     prune_retired_builtin_plugins(store, &caller, &report.plugins, builtin_plugin_roots)?;
-    Ok((list_plugins(store)?, report.issues))
+    let records = list_plugins(store)?;
+    if let Err(err) = sync_plugin_channels_for_records(store, cfg_path, &records) {
+        eprintln!("[ui/plugins] warning: sync_plugin_channels_for_records: {err}");
+    }
+    Ok((records, report.issues))
 }
 
 pub(crate) fn list_plugins_json_for_config_from_records(
@@ -170,13 +170,58 @@ pub(crate) fn list_plugins_json_for_config_from_records(
     let mut val = serde_json::to_value(records).map_err(|e| e.to_string())?;
     let root_obj = load_plugin_config_root(cfg_path).ok().flatten();
     let cfg_disabled =
-        impromptu_host::plugin::collect_disabled_group_names(root_obj.as_ref(), "agent");
+        impromptu_core::plugin::collect_disabled_group_names(root_obj.as_ref(), "agent");
+    let stack_sel = std::env::var(impromptu_core::stack::STACK_ENV_VAR)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let stack_entries = root_obj
+        .as_ref()
+        .and_then(|obj| {
+            impromptu_core::stack::parse_stack_entries(
+                &Value::Object(obj.clone()),
+                cfg_path.and_then(Path::parent),
+            )
+            .ok()
+        })
+        .unwrap_or_default();
+    let stack_prov = if !stack_entries.is_empty() {
+        let active_entries = match stack_sel.as_deref() {
+            Some(sel) => impromptu_core::stack::resolve_bootstrap_stack(
+                Some(sel),
+                None,
+                cfg_path,
+                &stack_entries,
+            )?,
+            None => stack_entries.clone(),
+        };
+        impromptu_core::stack::resolve_stack(&active_entries, &[])
+            .ok()
+            .map(|r| impromptu_core::plugin::discovery::stack_provenance_map(&r))
+            .unwrap_or_default()
+    } else if let Some(sel) = stack_sel.as_deref() {
+        if sel.split(',').map(str::trim).any(|t| {
+            t.starts_with('/') || t.starts_with('~') || t.starts_with('.') || t.contains('/')
+        }) {
+            let active_entries =
+                impromptu_core::stack::resolve_bootstrap_stack(Some(sel), None, cfg_path, &[])?;
+            impromptu_core::stack::resolve_stack(&active_entries, &[])
+                .ok()
+                .map(|r| impromptu_core::plugin::discovery::stack_provenance_map(&r))
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        }
+    } else {
+        BTreeMap::new()
+    };
     if let Value::Array(ref mut items) = val {
         for item in items {
             let Some(obj) = item.as_object_mut() else {
                 continue;
             };
-            let is_cfg_disabled = obj.get("name").and_then(Value::as_str).is_some_and(|n| {
+            let name_opt = obj.get("name").and_then(Value::as_str).map(str::to_string);
+            let is_cfg_disabled = name_opt.as_deref().is_some_and(|n| {
                 is_plugin_entry_config_disabled(
                     n,
                     obj.get("path").and_then(Value::as_str),
@@ -190,9 +235,82 @@ pub(crate) fn list_plugins_json_for_config_from_records(
             if is_cfg_disabled {
                 obj.insert("enabled".into(), json!(false));
             }
+            if let Some(prov) = name_opt.as_deref().and_then(|n| stack_prov.get(n)) {
+                obj.insert("winning_label".into(), json!(prov.winning_label));
+                obj.insert("shadowed_labels".into(), json!(prov.shadowed_labels));
+                obj.insert("cmd_overridden".into(), json!(prov.cmd_overridden));
+                if let Some(ref rev) = prov.base_rev {
+                    obj.insert("base_rev".into(), json!(rev));
+                }
+            }
         }
     }
+    if stack_sel.is_some() {
+        filter_plugins_json_by_stack(&mut val, cfg_path, stack_sel.as_deref())?;
+    }
     Ok(val)
+}
+
+/// Filters a serialized `/api/plugins` array to units visible under a stack label or path selector,
+/// re-resolving the filtered stack so shadowed lower-layer plugins keep their lower-layer provenance.
+/// No-op when the config has no `[[stack]]` entries and `stack_selector` is not a path token.
+pub(crate) fn filter_plugins_json_by_stack(
+    plugins: &mut Value,
+    cfg_path: Option<&Path>,
+    stack_selector: Option<&str>,
+) -> Result<(), String> {
+    let Some(sel) = stack_selector.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let root_obj = load_plugin_config_root(cfg_path)?.unwrap_or_default();
+    let entries = impromptu_core::stack::parse_stack_entries(
+        &Value::Object(root_obj),
+        cfg_path.and_then(Path::parent),
+    )?;
+    let is_path_sel = sel.split(',').map(str::trim).any(|t| {
+        t.starts_with('/') || t.starts_with('~') || t.starts_with('.') || t.contains('/')
+    });
+    if entries.is_empty() && !is_path_sel {
+        return Ok(());
+    }
+    let full_names: BTreeSet<String> = if entries.is_empty() {
+        BTreeSet::new()
+    } else {
+        impromptu_core::stack::resolve_stack(&entries, &[])?
+            .plugins
+            .into_keys()
+            .collect()
+    };
+    let filtered_entries =
+        impromptu_core::stack::resolve_bootstrap_stack(Some(sel), None, cfg_path, &entries)?;
+    let filtered_resolved = impromptu_core::stack::resolve_stack(&filtered_entries, &[])?;
+    let filtered_prov = impromptu_core::plugin::discovery::stack_provenance_map(&filtered_resolved);
+    if let Value::Array(ref mut items) = plugins {
+        items.retain_mut(|item| {
+            let Some(name) = item.get("name").and_then(Value::as_str).map(str::to_string) else {
+                return true;
+            };
+            if let Some(prov) = filtered_prov.get(&name) {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("winning_label".into(), json!(prov.winning_label));
+                    obj.insert("shadowed_labels".into(), json!(prov.shadowed_labels));
+                    obj.insert("cmd_overridden".into(), json!(prov.cmd_overridden));
+                    match prov.base_rev {
+                        Some(ref rev) => {
+                            obj.insert("base_rev".into(), json!(rev));
+                        }
+                        None => {
+                            obj.remove("base_rev");
+                        }
+                    }
+                }
+                return true;
+            }
+            // Drop plugins that only exist in excluded higher layers; keep unrelated legacy rows.
+            !full_names.contains(&name)
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn runtime_status_json(
@@ -246,7 +364,7 @@ pub(crate) fn load_plugin_config_root(
     let Some(path) = cfg_path.filter(|p| p.is_file()) else {
         return Ok(None);
     };
-    let root = impromptu_host::config::load_config_json(path)?;
+    let root = impromptu_core::config::load_config_json(path)?;
     Ok(root.as_object().cloned())
 }
 
@@ -254,7 +372,7 @@ pub(crate) fn config_disabled_plugin_names(
     cfg_path: Option<&Path>,
 ) -> Result<BTreeSet<String>, String> {
     let root = load_plugin_config_root(cfg_path)?;
-    Ok(impromptu_host::plugin::collect_disabled_group_names(
+    Ok(impromptu_core::plugin::collect_disabled_group_names(
         root.as_ref(),
         "agent",
     ))
@@ -283,16 +401,16 @@ fn resolve_builtin_policy(
     name: &str,
 ) -> Result<PluginPolicyConfig, String> {
     let default_policy = || PluginPolicyConfig { grant_manifest: true, ..Default::default() };
-    let Some(cfg) = impromptu_host::config::resolve_config_path(cfg_path).filter(|p| p.exists())
+    let Some(cfg) = impromptu_core::config::resolve_config_path(cfg_path).filter(|p| p.exists())
     else {
         return Ok(default_policy());
     };
-    let root_val = impromptu_host::config::load_config_json(&cfg)?;
+    let root_val = impromptu_core::config::load_config_json(&cfg)?;
     if let Some(root_obj) = root_val.as_object() {
-        impromptu_host::config::reject_legacy_plugin_config_keys(root_obj, Some(&cfg))?;
+        impromptu_core::config::reject_legacy_plugin_config_keys(root_obj, Some(&cfg))?;
     }
     let section: PluginsConfig =
-        impromptu_host::config::try_load_config_section(&cfg, "plugins")?;
+        impromptu_core::config::try_load_config_section(&cfg, "plugins")?;
     Ok(section.parse_policies()?.remove(name).unwrap_or_else(default_policy))
 }
 
@@ -314,7 +432,7 @@ pub(crate) fn load_spec_for_entry(
         let policy = resolve_builtin_policy(cfg_path, name)?;
         return plugin_spec_from_manifest_toml(name, manifest_toml, PathBuf::new(), &policy);
     }
-    impromptu_host::plugin::load_spec_from_path_with_default_grant(
+    impromptu_core::plugin::load_spec_from_path_with_default_grant(
         Path::new(raw_path),
         cfg_path,
         default_grant,
@@ -357,7 +475,7 @@ pub(crate) fn is_plugin_entry_config_disabled(
                     spec.group_configs.remove(&spec.name);
                 }
             }
-            return !impromptu_host::plugin::is_spec_enabled_in_config(
+            return !impromptu_core::plugin::is_spec_enabled_in_config(
                 &spec,
                 Some(root),
                 None,
@@ -390,7 +508,7 @@ fn collect_disabled_names<'a>(
     root_obj: Option<&serde_json::Map<String, Value>>,
 ) -> BTreeSet<String> {
     let cfg_disabled =
-        impromptu_host::plugin::collect_disabled_group_names(root_obj, "agent");
+        impromptu_core::plugin::collect_disabled_group_names(root_obj, "agent");
     let mut out = BTreeSet::new();
     let mut known = BTreeSet::new();
     for (name, path, source, enabled, removed) in entries {
@@ -468,7 +586,7 @@ fn load_active_specs_with_errors(
                         spec.group_configs.remove(&spec.name);
                     }
                 }
-                if let Ok(gc) = impromptu_host::plugin::resolve_spec_group_configs(
+                if let Ok(gc) = impromptu_core::plugin::resolve_spec_group_configs(
                     &spec,
                     root_obj,
                     None,
@@ -477,7 +595,7 @@ fn load_active_specs_with_errors(
                 ) {
                     spec.group_configs = gc;
                 }
-                if !impromptu_host::plugin::is_spec_enabled_in_config(&spec, root_obj, None, None) {
+                if !impromptu_core::plugin::is_spec_enabled_in_config(&spec, root_obj, None, None) {
                     continue;
                 }
                 if spec.groups.is_empty() {
@@ -542,6 +660,349 @@ pub(crate) fn discover_active_plugins_with_builtins(
         builtin_plugin_roots,
     )?;
     build_exec_plugins_from_records(&records, cfg_path)
+}
+
+#[derive(Debug, Clone)]
+struct DeclaredPluginChannel {
+    id: String,
+    label: String,
+    description: String,
+    group: Option<String>,
+    visibility_key: String,
+    enabled_key: String,
+    default_visible: bool,
+    route_about_tags: Vec<String>,
+    order: i64,
+}
+
+fn parse_declared_plugin_channels(spec: &PluginSpec) -> Vec<DeclaredPluginChannel> {
+    let Some(schema) = spec.config_schema.as_ref().and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let Some(arr) = schema.get("x-channels").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let plugin_slug = spec.name.trim().to_ascii_lowercase();
+    let expected_id = format!("{}{plugin_slug}", impromptu_swarm::PLUGIN_CHANNEL_PREFIX);
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(raw_id) = obj.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let id = raw_id.trim().to_ascii_lowercase();
+        // Each plugin may only contribute its own reserved `imp::<plugin>` channel namespace.
+        if id != expected_id || !impromptu_swarm::is_valid_plugin_channel_name(&id) {
+            continue;
+        }
+        let label = obj
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id)
+            .to_string();
+        let description = obj
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let group = obj
+            .get("group")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let visibility_key = obj
+            .get("visibility_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("show_in_chat")
+            .to_string();
+        let enabled_key = obj
+            .get("enabled_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("enabled")
+            .to_string();
+        let default_visible =
+            obj.get("default_visible").and_then(Value::as_bool).unwrap_or(true);
+        let mut route_about_tags = Vec::new();
+        if let Some(tags) = obj.get("route_about_tags").and_then(Value::as_array) {
+            for t in tags {
+                if let Some(raw) = t.as_str() {
+                    if let Ok(norm) = impromptu_store::backend::normalize_tag(raw) {
+                        if !route_about_tags.contains(&norm) {
+                            route_about_tags.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+        let order = obj.get("order").and_then(Value::as_i64).unwrap_or(100);
+        out.push(DeclaredPluginChannel {
+            id,
+            label,
+            description,
+            group,
+            visibility_key,
+            enabled_key,
+            default_visible,
+            route_about_tags,
+            order,
+        });
+    }
+    out
+}
+
+fn lookup_dotted_section<'a>(
+    root: Option<&'a Map<String, Value>>,
+    section: &str,
+) -> Option<&'a Map<String, Value>> {
+    let mut cur = root?;
+    for seg in section.split('.').map(str::trim).filter(|s| !s.is_empty()) {
+        cur = cur.get(seg)?.as_object()?;
+    }
+    Some(cur)
+}
+
+fn read_strict_bool(map: Option<&Map<String, Value>>, key: &str) -> Result<Option<bool>, ()> {
+    let Some(val) = map.and_then(|m| m.get(key)) else {
+        return Ok(None);
+    };
+    val.as_bool().map(Some).ok_or(())
+}
+
+/// Idempotently projects declarative `[[config_schema."x-channels"]]` plugin channel declarations
+/// into Store `channel:imp::<plugin>` nodes so both `/api/channels`, `/api/feed`, and reactive UI
+/// widgets observe live `enabled` / `show_in_chat` changes over SSE with zero page reload.
+pub(crate) fn sync_plugin_channels_to_store(
+    store: &Store,
+    cfg_path: Option<&Path>,
+    plugin_roots: &[PathBuf],
+    builtin_plugin_roots: &[PathBuf],
+) -> Result<(), String> {
+    let _ = seed_and_list_plugins_with_builtins(store, cfg_path, plugin_roots, builtin_plugin_roots)?;
+    Ok(())
+}
+
+pub(crate) fn sync_plugin_channels_for_records(
+    store: &Store,
+    cfg_path: Option<&Path>,
+    records: &[VersionedRow<PluginRecord>],
+) -> Result<(), String> {
+    let root_obj = load_plugin_config_root(cfg_path)?;
+    let caller = impromptu_store::human_caller();
+    let mut desired: BTreeMap<String, (Vec<String>, Value)> = BTreeMap::new();
+    let mut unreadable_plugins: BTreeSet<String> = BTreeSet::new();
+
+    for rec in records {
+        if rec.removed {
+            continue;
+        }
+        let Ok(spec) = load_spec_for_entry(&rec.name, &rec.path, &rec.source, cfg_path) else {
+            unreadable_plugins.insert(rec.name.trim().to_ascii_lowercase());
+            continue;
+        };
+        let decls = parse_declared_plugin_channels(&spec);
+        if decls.is_empty() {
+            continue;
+        }
+        let section_name = spec
+            .config_schema
+            .as_ref()
+            .and_then(|s| s.get("x-section"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&spec.name);
+        let section_obj = lookup_dotted_section(root_obj.as_ref(), section_name);
+        let plugins_entry = root_obj
+            .as_ref()
+            .and_then(|r| r.get("plugins"))
+            .and_then(Value::as_object)
+            .and_then(|p| p.get(&spec.name))
+            .and_then(Value::as_object);
+        let spec_cfg_enabled =
+            impromptu_core::plugin::is_spec_enabled_in_config(&spec, root_obj.as_ref(), None, None);
+        let plugin_slug = spec.name.trim().to_ascii_lowercase();
+
+        for decl in decls {
+            let mut enabled = rec.enabled && spec_cfg_enabled;
+            match read_strict_bool(plugins_entry, "enabled") {
+                Ok(Some(false)) | Err(()) => enabled = false,
+                Ok(Some(true) | None) => {}
+            }
+            match read_strict_bool(section_obj, &decl.enabled_key) {
+                Ok(Some(false)) | Err(()) => enabled = false,
+                Ok(Some(true) | None) => {}
+            }
+            let group_entry = if let Some(ref gname) = decl.group {
+                let (g_scope, g_default) = spec
+                    .groups
+                    .iter()
+                    .find(|g| g.name == *gname)
+                    .map(|g| {
+                        (
+                            g.scope.as_deref().unwrap_or_else(|| spec.effective_scope()),
+                            g.is_default_enabled(),
+                        )
+                    })
+                    .unwrap_or(("store", true));
+                match impromptu_core::plugin::resolve_named_plugin_group(
+                    root_obj.as_ref(),
+                    g_scope,
+                    gname,
+                    g_default,
+                    None,
+                    None,
+                ) {
+                    Ok(entry) => {
+                        if !entry.enabled {
+                            enabled = false;
+                        }
+                        Some(entry)
+                    }
+                    Err(_) => {
+                        enabled = false;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let group_cfg_obj = group_entry.as_ref().and_then(|e| e.config.as_object());
+            match read_strict_bool(group_cfg_obj, &decl.enabled_key) {
+                Ok(Some(false)) | Err(()) => enabled = false,
+                Ok(Some(true) | None) => {}
+            }
+            // Fail closed on non-boolean visibility settings; group config overrides plugin/section.
+            let show_in_chat = match (
+                read_strict_bool(section_obj, &decl.visibility_key),
+                read_strict_bool(plugins_entry, &decl.visibility_key),
+                read_strict_bool(group_cfg_obj, &decl.visibility_key),
+            ) {
+                (Err(()), _, _) | (_, Err(()), _) | (_, _, Err(())) => false,
+                (_, _, Ok(Some(b))) => b,
+                (_, Ok(Some(b)), Ok(None)) => b,
+                (Ok(Some(b)), Ok(None), Ok(None)) => b,
+                (Ok(None), Ok(None), Ok(None)) => decl.default_visible,
+            };
+            let node_id = format!("channel:{}", decl.id);
+            let tags = impromptu_store::backend::normalize_tags([
+                "channel".to_string(),
+                impromptu_swarm::TAG_PLUGIN_CHANNEL.to_string(),
+                format!("plugin:{plugin_slug}"),
+                node_id.clone(),
+            ])?;
+            let body = json!({
+                "name": decl.id,
+                "label": decl.label,
+                "description": decl.description,
+                "plugin": plugin_slug,
+                "kind": "agent",
+                "source": "plugin",
+                "enabled": enabled,
+                "show_in_chat": show_in_chat,
+                "visible": enabled && show_in_chat,
+                "route_about_tags": decl.route_about_tags,
+                "order": decl.order,
+            });
+            desired.insert(node_id, (tags, body));
+        }
+    }
+
+    for (node_id, (want_tags, want_body)) in &desired {
+        let existing = store.node_get(node_id)?;
+        if let Some(ref n) = existing {
+            if !n.deleted && &n.tags == want_tags && &n.body == want_body {
+                continue;
+            }
+        }
+        let expected = existing.as_ref().map_or(0, |n| n.version);
+        let owner = existing
+            .as_ref()
+            .filter(|n| !n.deleted && !n.owner.trim().is_empty())
+            .map(|n| {
+                if impromptu_store::is_store_principal(&n.owner) {
+                    impromptu_store::OMITTED_ACTOR.to_string()
+                } else {
+                    n.owner.clone()
+                }
+            })
+            .unwrap_or_else(|| caller.principal.clone());
+        match store.commit_as(
+            &caller,
+            &[impromptu_store::Precondition::NodeVersion { id: node_id.clone(), expected }],
+            &[impromptu_store::CommitOp::PutNode {
+                id: Some(node_id.clone()),
+                tags: want_tags.clone(),
+                owner,
+                body: want_body.clone(),
+            }],
+        ) {
+            Ok(_) | Err(impromptu_store::CommitError::PreconditionFailed(_)) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+
+    // Hide any previously projected plugin channel whose owning plugin was removed or retired,
+    // while keeping the node so its historical messages stay isolated from `main`.
+    if records.is_empty() {
+        return Ok(());
+    }
+    let existing_entries =
+        store.tag_entries_page(impromptu_swarm::TAG_PLUGIN_CHANNEL, None, None, Some(64))?;
+    for entry in existing_entries {
+        if desired.contains_key(&entry.node_id) {
+            continue;
+        }
+        let Some(node) = store.node_get(&entry.node_id)? else {
+            continue;
+        };
+        let Some(parsed) = impromptu_swarm::parse_plugin_channel_node(&node) else {
+            continue;
+        };
+        if unreadable_plugins.contains(&parsed.plugin) {
+            continue;
+        }
+        // Only hide channels owned by a plugin present as removed/disabled, or when the plugin is
+        // absent from the current plugin table altogether.
+        if !parsed.enabled && !parsed.visible {
+            continue;
+        }
+        let mut next_body = node.body.clone();
+        if let Some(obj) = next_body.as_object_mut() {
+            obj.insert("enabled".into(), json!(false));
+            obj.insert("visible".into(), json!(false));
+        }
+        match store.commit_as(
+            &caller,
+            &[impromptu_store::Precondition::NodeVersion {
+                id: node.id.clone(),
+                expected: node.version,
+            }],
+            &[impromptu_store::CommitOp::PutNode {
+                id: Some(node.id.clone()),
+                tags: node.tags.clone(),
+                owner: if impromptu_store::is_store_principal(&node.owner) {
+                    impromptu_store::OMITTED_ACTOR.to_string()
+                } else {
+                    node.owner.clone()
+                },
+                body: next_body,
+            }],
+        ) {
+            Ok(_) | Err(impromptu_store::CommitError::PreconditionFailed(_)) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn sync_plugin_skills_to_store(
@@ -1452,6 +1913,65 @@ fn read_widget_file_text(
     Ok((title, text))
 }
 
+fn read_confined_module_js(
+    entry: &str,
+    roots: &[PathBuf],
+    cache_dir: &Path,
+    node_bin: Option<&Path>,
+) -> Result<String, (u16, String)> {
+    let path = confine_plugin_file(entry, &["js", "mjs", "ts", "mts"], roots)
+        .map_err(|e| (403, e))?;
+    let served = impromptu_core::stack::strip_typescript_cached(&path, cache_dir, node_bin)
+        .map_err(|e| (422, e))?;
+    std::fs::read_to_string(&served).map_err(|e| (500, format!("read {}: {e}", served.display())))
+}
+
+pub(crate) fn read_plugin_widget_js_with_cache(
+    store: &Store,
+    cfg_path: Option<&Path>,
+    plugin: &str,
+    kind: &str,
+    plugin_roots: &[PathBuf],
+    cache_dir: &Path,
+    node_bin: Option<&Path>,
+) -> Result<String, (u16, String)> {
+    let (plugins, roots) = prepare_plugin_asset_lookup(store, cfg_path, plugin, plugin_roots)?;
+    if plugin == "local" {
+        let (w, pane_roots) = find_local_widget(cfg_path, plugin, kind)?;
+        check_widget_mode(w.mode, WidgetMode::Module, "module")?;
+        let allowed = merge_roots(&roots, &pane_roots);
+        return read_confined_module_js(
+            w.entry.as_deref().unwrap_or(""),
+            &allowed,
+            cache_dir,
+            node_bin,
+        );
+    }
+    if let Some(w) =
+        find_disk_widget(&plugins, plugin, kind, cfg_path.is_some()).map_err(|e| (500, e))?
+    {
+        check_widget_mode(w.mode, WidgetMode::Module, "module")?;
+        return read_confined_module_js(
+            w.entry.as_deref().unwrap_or(""),
+            &roots,
+            cache_dir,
+            node_bin,
+        );
+    }
+    let row = find_plugin_widget_row(store, plugin, kind)
+        .map_err(|e| (500, e))?
+        .ok_or_else(|| (404, format!("plugin widget {plugin}:{kind} not found")))?;
+    if col_str(&row, "mode") != Some("module") {
+        return Err((400, "plugin widget is not mode 'module'".into()));
+    }
+    read_confined_module_js(
+        col_str(&row, "entry").unwrap_or(""),
+        &roots,
+        cache_dir,
+        node_bin,
+    )
+}
+
 pub(crate) fn read_plugin_widget_js(
     store: &Store,
     cfg_path: Option<&Path>,
@@ -1459,16 +1979,16 @@ pub(crate) fn read_plugin_widget_js(
     kind: &str,
     plugin_roots: &[PathBuf],
 ) -> Result<String, (u16, String)> {
-    read_widget_file_text(
+    let cache_dir = impromptu_core::stack::default_ui_cache_dir();
+    read_plugin_widget_js_with_cache(
         store,
         cfg_path,
         plugin,
         kind,
         plugin_roots,
-        WidgetMode::Module,
-        &["js", "mjs"],
+        &cache_dir,
+        None,
     )
-    .map(|(_, js)| js)
 }
 
 pub(crate) fn collect_plugin_themes(
@@ -1481,7 +2001,7 @@ pub(crate) fn collect_plugin_themes(
     let roots = combined_roots(&plugins, plugin_roots);
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut push_theme = |t: impromptu_host::plugin::ThemeDescriptor, allowed: &[PathBuf]| {
+    let mut push_theme = |t: impromptu_core::plugin::ThemeDescriptor, allowed: &[PathBuf]| {
         if !is_valid_plugin_ident(&t.plugin)
             || !is_valid_plugin_ident(&t.id)
             || confine_plugin_file(&t.entry, &["css"], allowed).is_err()
@@ -1589,7 +2109,7 @@ fn verify_and_extract_view_spec(val: &Value) -> Result<Value, (u16, String)> {
 
 fn read_confined_spec_file(entry: &str, roots: &[PathBuf]) -> Result<Value, (u16, String)> {
     let path = confine_plugin_file(entry, &["json", "jsonc", "toml"], roots).map_err(|e| (403, e))?;
-    let val: Value = impromptu_host::config::try_load_config(&path)
+    let val: Value = impromptu_core::config::try_load_config(&path)
         .map_err(|e| (400, format!("parse {}: {e}", path.display())))?;
     verify_and_extract_view_spec(&val)
 }
@@ -1798,21 +2318,25 @@ impl DesiredPluginSource for UiDesiredPluginSource {
         };
         let root_obj = load_plugin_config_root(self.cfg_path.as_deref())?;
         let cfg_disabled =
-            impromptu_host::plugin::collect_disabled_group_names(root_obj.as_ref(), "agent");
+            impromptu_core::plugin::collect_disabled_group_names(root_obj.as_ref(), "agent");
         Ok(records
             .into_iter()
             .filter(|r| {
-                // Host-managed builtin tools (`fs`, `shell`, etc.) live in the agent runtime,
-                // except `tape` (`traces.db` query RPCs) and `models` (when registered in-proc or
-                // installed alongside the binary so standalone `imp ui` can service interactive
-                // `models.refresh` discovery/quota refreshes).
+                // Host-managed builtin tools live in the agent runtime, except `tape` (`traces.db`
+                // query RPCs), `models` (interactive `models.refresh`), and any launchable builtin
+                // that declaratively exposes `[[ui.attachment_sources]]` RPCs for the omnibox.
                 let ui_hosted_builtin = r.name == "tape"
                     || (r.name == "models"
-                        && (impromptu_host::plugin::lookup_builtin_plugin("models").is_some()
-                            || impromptu_host::plugin::resolve_bare_plugin_exe("impromptu-models")
-                                .is_some()));
+                        && (impromptu_core::plugin::lookup_builtin_plugin("models").is_some()
+                            || impromptu_core::plugin::resolve_bare_plugin_exe("impromptu-models")
+                                .is_some()))
+                    || (crate::api_attachments::plugin_record_declares_attachment_sources(&r.record)
+                        && crate::api_attachments::is_builtin_plugin_launchable(
+                            &r.record,
+                            self.cfg_path.as_deref(),
+                        ));
                 if (r.source == "builtin" && !ui_hosted_builtin)
-                    || impromptu_host::plugin::is_store_backend_plugin(&r.name)
+                    || impromptu_core::plugin::is_store_backend_plugin(&r.name)
                 {
                     return false;
                 }
@@ -2285,7 +2809,7 @@ tables = ["board_items"]
             generation: 1,
         });
         let bridge = UiPluginBridge::new(active_tx, Some(cfg_path.clone()));
-        let spec = impromptu_host::plugin::load_spec_from_path(&plug_dir, Some(&cfg_path)).unwrap();
+        let spec = impromptu_core::plugin::load_spec_from_path(&plug_dir, Some(&cfg_path)).unwrap();
         let rec = PluginRecord::from_spec(&spec, true, false, "config");
         store.table_put(&impromptu_store::human_caller(), &rec, None, false).unwrap();
 
@@ -2365,8 +2889,8 @@ target = "feedback:triage"
 category = "commands"
 default_enabled = true
 "#;
-        impromptu_host::plugin::register_builtin_plugin(
-            impromptu_host::plugin::BuiltinEntry::new(
+        impromptu_core::plugin::register_builtin_plugin(
+            impromptu_core::plugin::BuiltinEntry::new(
                 BUILTIN_NAME,
                 "impromptu-inproc-fb-test",
                 Some(BUILTIN_TOML),
@@ -2527,5 +3051,47 @@ default_enabled = true
             load_active_specs_with_errors(after_rm, Some(&cfg_path), root_obj.as_ref());
         assert!(rm_errors.is_empty(), "unexpected errors after disk removal: {rm_errors:?}");
         assert!(rm_specs.iter().any(|s| s.name == BUILTIN_NAME));
+    }
+
+    #[test]
+    fn filter_plugins_json_by_stack_preserves_shadowed_base_and_legacy_configs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let user = tmp.path().join("user");
+        std::fs::create_dir_all(base.join("plugins/workbench")).unwrap();
+        std::fs::create_dir_all(user.join("plugins/workbench")).unwrap();
+        std::fs::create_dir_all(user.join("plugins/user_only")).unwrap();
+        std::fs::write(base.join("plugins/workbench/plugin.toml"), "name = \"workbench\"\n").unwrap();
+        std::fs::write(user.join("plugins/workbench/plugin.toml"), "name = \"workbench\"\n").unwrap();
+        std::fs::write(user.join("plugins/user_only/plugin.toml"), "name = \"user_only\"\n").unwrap();
+
+        let cfg_stack = tmp.path().join("stack.toml");
+        std::fs::write(
+            &cfg_stack,
+            format!(
+                "[[stack]]\nlabel = \"base\"\npath = \"{}\"\n[[stack]]\nlabel = \"user\"\npath = \"{}\"\n",
+                base.display(),
+                user.display()
+            ),
+        )
+        .unwrap();
+
+        let mut payload = json!([
+            { "name": "workbench", "winning_label": "user", "shadowed_labels": ["base"] },
+            { "name": "user_only", "winning_label": "user", "shadowed_labels": [] }
+        ]);
+        filter_plugins_json_by_stack(&mut payload, Some(&cfg_stack), Some("base")).unwrap();
+        let arr = payload.as_array().unwrap();
+        assert_eq!(arr.len(), 1, "shadowed base plugin must remain visible: {arr:?}");
+        assert_eq!(arr[0]["name"], json!("workbench"));
+        assert_eq!(arr[0]["winning_label"], json!("base"));
+        assert_eq!(arr[0]["shadowed_labels"], json!([]));
+
+        // Legacy config without [[stack]] must not error under IMPROMPTU_STACK=base.
+        let cfg_legacy = tmp.path().join("legacy.toml");
+        std::fs::write(&cfg_legacy, "[plugins]\npaths = []\n").unwrap();
+        let mut legacy_payload = json!([{ "name": "workbench" }]);
+        filter_plugins_json_by_stack(&mut legacy_payload, Some(&cfg_legacy), Some("base")).unwrap();
+        assert_eq!(legacy_payload.as_array().unwrap().len(), 1);
     }
 }

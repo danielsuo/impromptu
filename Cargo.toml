@@ -2,11 +2,11 @@
 resolver = "2"
 members = [
     "core",
-    "host",
     "imp",
     "imp/tests/common",
     "eval",
     "ui",
+    "ui/embedded_assets",
     "plugins/*",
 ]
 
@@ -18,15 +18,16 @@ repository = "https://github.com/danielsuo/impromptu"
 
 [workspace.dependencies]
 impromptu_core = { path = "core" }
-impromptu_host = { path = "host" }
 impromptu = { path = "imp" }
 agent_test_common = { path = "imp/tests/common" }
 impromptu_eval = { path = "eval" }
 impromptu_ui = { path = "ui" }
+impromptu_ui_assets = { path = "ui/embedded_assets" }
 impromptu_codemode = { path = "plugins/codemode" }
 impromptu_compaction = { path = "plugins/compaction" }
 impromptu_cron = { path = "plugins/cron" }
 impromptu_feedback = { path = "plugins/feedback" }
+impromptu_flywheel = { path = "plugins/flywheel" }
 impromptu_fs = { path = "plugins/fs" }
 impromptu_knowledge = { path = "plugins/knowledge" }
 impromptu_mcp = { path = "plugins/mcp" }

@@ -2,7 +2,7 @@
 //! and post-compaction fenced K4 Knowledge Base rendering.
 
 use crate::index::{truncate_chars, IndexedKnowledge};
-use impromptu_host::{JsonSchema, Message, StatePatch, TurnState as State};
+use impromptu_turn::{JsonSchema, Message, StatePatch, TurnState as State};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;

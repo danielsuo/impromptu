@@ -2,14 +2,25 @@
 //! bounded `pinned_skills` + `compaction.done` refresh, channel `prompt_files` canonical dedup,
 //! and OSS `.config/swarm/agents.md` fallback removal.
 
-use impromptu_host::plugin::{
-    parse_plugin_manifest_str, ConfigReloadParams, ConfigReloadResult, EventHandleResult,
-    EventParams, GroupConfigEntry, HelloParams, HelloReply, HostContext, PluginPolicyConfig,
-    ShutdownParams, METHOD_CONFIG_RELOAD, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO,
+use impromptu_core::plugin::{
+    parse_plugin_manifest_str,
+    ConfigReloadParams,
+    ConfigReloadResult,
+    EventParams,
+    GroupConfigEntry,
+    HelloParams,
+    HelloReply,
+    HostContext,
+    PluginPolicyConfig,
+    ShutdownParams,
+    METHOD_CONFIG_RELOAD,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
     METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
-use impromptu_host::TurnState as State;
+use impromptu_turn::plugin::EventHandleResult;
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+use impromptu_turn::TurnState as State;
 use impromptu_skills::{
     discover_agents_md_sections_from, find_skills_bin, handle_app_start, handle_compaction_done,
     handle_turn_start, render_pinned_skills_block, resolve_confined_relative_file,
@@ -421,7 +432,7 @@ fn pinned_skills_validates_bounds_and_rejects_path_escapes_and_credentials() {
     }));
     assert!(bad_cfg.is_err());
 
-    // 4. Credential path rejected via `impromptu_host::config::guard::check_credential_path`.
+    // 4. Credential path rejected via `impromptu_shell::path_guard::check_credential_path`.
     assert!(resolve_pinned_skill_path(".ssh/SKILL.md", std::slice::from_ref(&root)).is_err());
     assert!(
         resolve_confined_relative_file("prompt_files", ".env", std::slice::from_ref(&root), false)

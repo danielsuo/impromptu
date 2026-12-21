@@ -7,16 +7,12 @@
 
 use impromptu_codemode::CodeModeConfig;
 use impromptu_compaction::CompactionConfig;
+use impromptu_core::config::try_load_config_section;
+use impromptu_core::plugin::{load_specs_from_paths, PluginSpec, PluginsConfig};
+use impromptu_core::rpc::validate_json_schema;
 use impromptu_feedback::{FeedbackConfig, FeedbackFlywheelConfig};
+use impromptu_flywheel::FlywheelConfig;
 use impromptu_fs::{FsWatchConfig, SafeFs};
-use impromptu_host::config::{
-    build_config_provenance, is_secret_setting_key, patch_user_config_toml, sha256_hex,
-    try_load_config_section, PatchOptions, ProvenanceLayerKind, ReloadMode, SettingControlKind,
-    SettingDoor, SettingsCatalog, SettingsLayerInput, SettingsPatchOp, SettingsPatchRequest,
-    EMPTY_CONFIG_SHA256,
-};
-use impromptu_host::plugin::{load_specs_from_paths, PluginSpec, PluginsConfig};
-use impromptu_host::rpc::validate_json_schema;
 use impromptu_knowledge::KnowledgeConfig;
 use impromptu_mcp::{McpConfig, McpReconnectConfig};
 use impromptu_models::gemini::{GeminiConfig, GeminiGroupConfig};
@@ -26,6 +22,14 @@ use impromptu_services::auto_update::UpgradeConfig;
 use impromptu_services::elevations::ElevationsConfig;
 use impromptu_services::policy::ToolPolicyConfig;
 use impromptu_services::rbac::RbacConfig;
+use impromptu_services::settings::{
+    build_config_provenance, is_secret_setting_key, ProvenanceLayerKind, ReloadMode,
+    SettingControlKind, SettingDoor, SettingsCatalog, SettingsLayerInput,
+};
+use impromptu_services::settings_patch::{
+    patch_user_config_toml, sha256_hex, PatchOptions, SettingsPatchOp, SettingsPatchRequest,
+    EMPTY_CONFIG_SHA256,
+};
 use impromptu_shell::contract::ShellPluginConfig;
 use impromptu_shell::loop_breaker::LoopBreaker;
 use impromptu_shell::policy::SafeShell;
@@ -37,7 +41,7 @@ use impromptu_tape::{stdio_plugin::TapeHelloConfig, Lightbulb, TapeRetentionConf
 use impromptu_telemetry::contract::TelemetryPluginConfig;
 use impromptu_turn::{TurnConfig, TurnRetry};
 use impromptu_ui::api_settings::build_core_settings_catalog;
-use impromptu_ui::settings::UiConfig;
+use impromptu_ui::settings::{UiConfig, DEFAULT_UI_COLOR_SCHEME, DEFAULT_UI_THEME_ID};
 use impromptu_ui::upgrade::DevConfig;
 use impromptu_ui::ShortcutsConfig;
 use impromptu_workbench::WorkbenchConfig;
@@ -54,6 +58,7 @@ const ALL_18_BUILTIN_PLUGIN_DIRS: &[&str] = &[
     "compaction",
     "cron",
     "feedback",
+    "flywheel",
     "fs",
     "knowledge",
     "mcp",
@@ -123,10 +128,8 @@ fn load_all_builtin_specs() -> Vec<PluginSpec> {
         }
     }
     dirs.sort();
-    let discovered_names: Vec<String> = dirs
-        .iter()
-        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
-        .collect();
+    let discovered_names: Vec<String> =
+        dirs.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     let expected_names: Vec<String> =
         ALL_18_BUILTIN_PLUGIN_DIRS.iter().map(|s| (*s).to_string()).collect();
     assert_eq!(
@@ -175,12 +178,8 @@ fn check_serde_and_struct_defaults<T: Serialize + DeserializeOwned>(
     };
     let serde_val = serde_json::to_value(&serde_def).expect("serialize serde default");
     let rust_val = serde_json::to_value(rust_default).expect("serialize Rust Default");
-    let serde_obj = serde_val
-        .as_object()
-        .expect("config struct must serialize to JSON object");
-    let rust_obj = rust_val
-        .as_object()
-        .expect("config struct must serialize to JSON object");
+    let serde_obj = serde_val.as_object().expect("config struct must serialize to JSON object");
+    let rust_obj = rust_val.as_object().expect("config struct must serialize to JSON object");
     for (k, sv) in serde_obj {
         if skip.contains(&k.as_str()) {
             continue;
@@ -253,11 +252,7 @@ fn all_19_builtin_plugins_and_groups_export_valid_self_describing_config_schema(
                 field.path,
                 sec.id
             );
-            assert!(
-                !field.title.trim().is_empty(),
-                "field '{}' has empty title",
-                field.path
-            );
+            assert!(!field.title.trim().is_empty(), "field '{}' has empty title", field.path);
             assert!(
                 !field.description.trim().is_empty(),
                 "field '{}' has empty description",
@@ -311,13 +306,19 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     let ui_def = UiConfig::default();
     check_default(&mut errs, &catalog, "ui.bind", json!("127.0.0.1"));
     check_default(&mut errs, &catalog, "ui.port", json!(7700));
-    check_default(&mut errs, &catalog, "ui.theme", json!("default"));
+    check_default(&mut errs, &catalog, "ui.theme", json!(DEFAULT_UI_THEME_ID));
     check_default(&mut errs, &catalog, "ui.density", json!("default"));
-    check_default(&mut errs, &catalog, "ui.color_scheme", json!("system"));
+    check_default(&mut errs, &catalog, "ui.color_scheme", json!(DEFAULT_UI_COLOR_SCHEME));
     check_default(&mut errs, &catalog, "ui.contrast", json!("system"));
     check_default(&mut errs, &catalog, "ui.enabled", json!(ui_def.enabled));
-    check_default(&mut errs, &catalog, "ui.allow_remote", json!(ui_def.allow_remote.unwrap_or(false)));
-    check_default(&mut errs, 
+    check_default(
+        &mut errs,
+        &catalog,
+        "ui.allow_remote",
+        json!(ui_def.allow_remote.unwrap_or(false)),
+    );
+    check_default(
+        &mut errs,
         &catalog,
         "ui.allow_unauthenticated",
         json!(ui_def.allow_unauthenticated.unwrap_or(false)),
@@ -330,12 +331,9 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     assert_eq!(catalog.field("ui.density").unwrap().reload, ReloadMode::Hot);
 
     let sc_def = ShortcutsConfig::default();
-    check_default(&mut errs, 
-        &catalog,
-        "ui.shortcuts.toggle_omni",
-        json!(sc_def.toggle_omni),
-    );
-    check_default(&mut errs, 
+    check_default(&mut errs, &catalog, "ui.shortcuts.toggle_omni", json!(sc_def.toggle_omni));
+    check_default(
+        &mut errs,
         &catalog,
         "ui.shortcuts.toggle_feedback",
         json!(sc_def.toggle_feedback),
@@ -389,19 +387,28 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
         json!(serde_json::from_str::<FeedbackFlywheelConfig>("{}").unwrap().enabled),
     );
 
+    // ── 4b. `flywheel` ──
+    let fw_def = FlywheelConfig::default();
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "flywheel",
+        &fw_def,
+        &["workspace", "verify", "landing", "promotion", "cleanup"],
+    );
+    check_struct_defaults(&mut errs, &catalog, "flywheel.workspace", &fw_def.workspace, &[]);
+    check_struct_defaults(&mut errs, &catalog, "flywheel.verify", &fw_def.verify, &[]);
+    check_struct_defaults(&mut errs, &catalog, "flywheel.landing", &fw_def.landing, &[]);
+    check_struct_defaults(&mut errs, &catalog, "flywheel.promotion", &fw_def.promotion, &[]);
+    check_struct_defaults(&mut errs, &catalog, "flywheel.cleanup", &fw_def.cleanup, &[]);
+
     // ── 5. `fs` + `safe_fs` ──
     let fs_def: FsWatchConfig = serde_json::from_str("{}").unwrap();
     let safe_fs_def: SafeFs = serde_json::from_str("{}").unwrap();
     check_default(&mut errs, &catalog, "fs.hot_reload", json!(false));
     check_default(&mut errs, &catalog, "fs.debounce_ms", json!(fs_def.debounce_ms));
     check_default(&mut errs, &catalog, "plugins.safe_fs.enabled", json!(true));
-    check_struct_defaults(
-        &mut errs,
-        &catalog,
-        "plugins.safe_fs",
-        &safe_fs_def,
-        &["search_scope"],
-    );
+    check_struct_defaults(&mut errs, &catalog, "plugins.safe_fs", &safe_fs_def, &["search_scope"]);
 
     // ── 6. `gemini` (capability group inside `plugins/models`) ──
     let gem_def = GeminiConfig::default();
@@ -425,7 +432,13 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     check_default(&mut errs, &catalog, "gemini.url_context", json!(gem_plug_def.url_context));
 
     // ── 7. `knowledge` ──
-    check_struct_defaults(&mut errs, &catalog, "plugins.knowledge", &KnowledgeConfig::default(), &[]);
+    check_struct_defaults(
+        &mut errs,
+        &catalog,
+        "plugins.knowledge",
+        &KnowledgeConfig::default(),
+        &[],
+    );
 
     // ── 8. `mcp` + `mcp.reconnect` ──
     check_struct_defaults(
@@ -461,13 +474,7 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     check_default(&mut errs, &catalog, "models.retry.failover_on_4xx", json!(false));
     check_default(&mut errs, &catalog, "models.retry.failover_on_transport_error", json!(true));
     check_default(&mut errs, &catalog, "plugins.quota_guard.enabled", json!(true));
-    check_struct_defaults(
-        &mut errs,
-        &catalog,
-        "plugins.quota_guard",
-        &qg_def,
-        &["enabled"],
-    );
+    check_struct_defaults(&mut errs, &catalog, "plugins.quota_guard", &qg_def, &["enabled"]);
 
     // ── 10. `net` + `safe_net` + `listener` ──
     check_struct_defaults(
@@ -477,12 +484,7 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
         &NetPluginConfig::default(),
         &["outbound_bearer_token"],
     );
-    check_default(
-        &mut errs,
-        &catalog,
-        "plugins.net.outbound_bearer_token",
-        Value::Null,
-    );
+    check_default(&mut errs, &catalog, "plugins.net.outbound_bearer_token", Value::Null);
     assert_eq!(
         catalog.field("plugins.net.outbound_bearer_token").unwrap().control,
         SettingControlKind::Secret
@@ -514,13 +516,7 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     );
 
     // ── 12. `shell` + `safe_shell` + `loop_breaker` ──
-    check_struct_defaults(
-        &mut errs,
-        &catalog,
-        "plugins.shell",
-        &ShellPluginConfig::default(),
-        &[],
-    );
+    check_struct_defaults(&mut errs, &catalog, "plugins.shell", &ShellPluginConfig::default(), &[]);
     let ss_def: SafeShell = serde_json::from_str("{}").unwrap();
     check_default(&mut errs, &catalog, "plugins.safe_shell.enabled", json!(true));
     check_default(
@@ -537,12 +533,7 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
         json!(ss_def.deny_credentials),
     );
     let lb_def = LoopBreaker::default();
-    check_default(
-        &mut errs,
-        &catalog,
-        "plugins.loop_breaker.max_streak",
-        json!(lb_def.max_streak),
-    );
+    check_default(&mut errs, &catalog, "plugins.loop_breaker.max_streak", json!(lb_def.max_streak));
 
     // ── 13. `skills` + `skill_guards` ──
     check_struct_defaults(&mut errs, &catalog, "skills", &SkillsPluginConfig::default(), &[]);
@@ -587,8 +578,18 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     check_default(&mut errs, &catalog, "plugins.task_dag.unblocked_status", json!("status:todo"));
     check_default(&mut errs, &catalog, "plugins.path_locks.default_ttl_ms", json!(900_000));
     check_default(&mut errs, &catalog, "plugins.review_gate.block_self_approve", json!(true));
-    check_default(&mut errs, &catalog, "plugins.wake_router.default_agent_mentions_only", json!(true));
-    check_default(&mut errs, &catalog, "plugins.wake_router.default_human_mentions_only", json!(false));
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.wake_router.default_agent_mentions_only",
+        json!(true),
+    );
+    check_default(
+        &mut errs,
+        &catalog,
+        "plugins.wake_router.default_human_mentions_only",
+        json!(false),
+    );
 
     // ── 16. `tape` + `lightbulb` ──
     check_struct_defaults(&mut errs, &catalog, "tape", &TapeRetentionConfig::default(), &[]);
@@ -607,13 +608,7 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     );
 
     // ── 17. `telemetry` ──
-    check_struct_defaults(
-        &mut errs,
-        &catalog,
-        "telemetry",
-        &TelemetryPluginConfig::default(),
-        &[],
-    );
+    check_struct_defaults(&mut errs, &catalog, "telemetry", &TelemetryPluginConfig::default(), &[]);
     check_default(&mut errs, &catalog, "plugins.telemetry.enabled", json!(true));
 
     // ── 18. `turn` (pinned) + `turn_retry` ──
@@ -652,7 +647,11 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
     // `plugins.disabled` carries `door: OneWay`.
     for ui_path in ["ui.bind", "ui.port", "ui.frontend_dir"] {
         let f = catalog.field(ui_path).unwrap();
-        assert!(f.schema.get("x-env").is_none(), "{ui_path} must not advertise unread x-env: {:?}", f.schema);
+        assert!(
+            f.schema.get("x-env").is_none(),
+            "{ui_path} must not advertise unread x-env: {:?}",
+            f.schema
+        );
     }
     assert_eq!(catalog.field("plugins.disabled").unwrap().door, SettingDoor::OneWay);
     for restart_path in [
@@ -677,7 +676,8 @@ fn core_and_all_20_builtin_plugin_schema_defaults_match_rust_defaults() {
 }
 
 #[test]
-fn runtime_round_trip_tool_policy_spawn_tape_retention_deny_unknown_fields_and_custom_store_backend() {
+fn runtime_round_trip_tool_policy_spawn_tape_retention_deny_unknown_fields_and_custom_store_backend(
+) {
     let specs = load_all_builtin_specs();
     let catalog = build_core_settings_catalog(&specs);
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -711,14 +711,8 @@ fn runtime_round_trip_tool_policy_spawn_tape_retention_deny_unknown_fields_and_c
                     path: "plugins.tool_policy.deny".into(),
                     value: json!(["edit_file"]),
                 },
-                SettingsPatchOp::Set {
-                    path: "spawn.allow_custom_cmd".into(),
-                    value: json!(true),
-                },
-                SettingsPatchOp::Set {
-                    path: "tape.max_age_secs".into(),
-                    value: json!(86_400),
-                },
+                SettingsPatchOp::Set { path: "spawn.allow_custom_cmd".into(), value: json!(true) },
+                SettingsPatchOp::Set { path: "tape.max_age_secs".into(), value: json!(86_400) },
                 SettingsPatchOp::Set {
                     path: "tape.max_trajectories_bytes".into(),
                     value: json!(1_048_576),
@@ -727,10 +721,7 @@ fn runtime_round_trip_tool_policy_spawn_tape_retention_deny_unknown_fields_and_c
                     path: "tape.max_blobs_bytes".into(),
                     value: json!(2_097_152),
                 },
-                SettingsPatchOp::Set {
-                    path: "tape.prune_on_start".into(),
-                    value: json!(false),
-                },
+                SettingsPatchOp::Set { path: "tape.prune_on_start".into(), value: json!(false) },
                 SettingsPatchOp::Set {
                     path: "store.backend".into(),
                     value: json!("spanner_custom"),
@@ -767,20 +758,15 @@ fn runtime_round_trip_tool_policy_spawn_tape_retention_deny_unknown_fields_and_c
 
     // 4. `StoreConfig` accepts custom plugin backend names (`StoreBackendKind::Plugin`).
     let sc: StoreConfig = try_load_config_section(&cfg, "store").expect("load [store]");
-    assert_eq!(
-        serde_json::to_value(&sc.backend).unwrap(),
-        json!("spanner_custom")
-    );
+    assert_eq!(serde_json::to_value(&sc.backend).unwrap(), json!("spanner_custom"));
 
     // 5. Strict `deny_unknown_fields` sections (`gemini`, `plugins.tool_policy`, `plugins.rbac`)
     //    must reject unknown sub-keys in `patch_user_config_toml`.
     let raw = fs::read_to_string(&cfg).unwrap();
     let base = sha256_hex(raw.as_bytes());
-    for bogus in [
-        "gemini.bogus_field",
-        "plugins.tool_policy.bogus_field",
-        "plugins.rbac.bogus_field",
-    ] {
+    for bogus in
+        ["gemini.bogus_field", "plugins.tool_policy.bogus_field", "plugins.rbac.bogus_field"]
+    {
         let err = patch_user_config_toml(
             &cfg,
             &catalog,
@@ -789,10 +775,7 @@ fn runtime_round_trip_tool_policy_spawn_tape_retention_deny_unknown_fields_and_c
                 base_hash: base.clone(),
                 client_op_id: None,
                 validate_only: false,
-                ops: vec![SettingsPatchOp::Set {
-                    path: bogus.into(),
-                    value: json!(123),
-                }],
+                ops: vec![SettingsPatchOp::Set { path: bogus.into(), value: json!(123) }],
             },
             &PatchOptions::human_default(),
         )

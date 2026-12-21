@@ -12,7 +12,7 @@ use crate::tool_access::tool_access_aod::{
     eval_tool_grants_at, is_tool_tier3_in_store, GrantEvalVerdict, SessionGrantCache,
 };
 use crate::policy::{RuntimeAllowFn, RuntimeGrantQuery};
-use impromptu_host::DoorClass;
+use impromptu_turn::DoorClass;
 use impromptu_store::{
     next_numbered_id, store_table, Caller, CommitOp, Filter, Precondition, SqlVal, Store,
     StoreRecord, TableQuery, VersionedRow,
@@ -554,7 +554,7 @@ impl ElevationsConfig {
         root_obj: Option<&serde_json::Map<String, Value>>,
         source: Option<&Path>,
     ) -> Result<Self, String> {
-        let entry = impromptu_host::plugin::resolve_named_plugin_group(
+        let entry = impromptu_core::plugin::resolve_named_plugin_group(
             root_obj,
             "agent",
             ELEVATIONS_NAME,
@@ -580,10 +580,10 @@ impl ElevationsConfig {
         let Some(p) = config_path.filter(|p| p.exists()) else {
             return Ok(Self::default());
         };
-        let root_val = impromptu_host::config::load_config_json(p)?;
+        let root_val = impromptu_core::config::load_config_json(p)?;
         let root_obj = root_val.as_object();
         if let Some(obj) = root_obj {
-            impromptu_host::config::reject_legacy_plugin_config_keys(obj, Some(p))?;
+            impromptu_core::config::reject_legacy_plugin_config_keys(obj, Some(p))?;
         }
         Self::from_root_json(root_obj, Some(p))
     }
@@ -1548,7 +1548,7 @@ pub(crate) fn eval_rbac_runtime_allow_at(
 
 /// Composes [`TrustedContext`] provenance, immutable Tier 3 protection, explicit `Deny`-wins
 /// [`ToolGrant`] rules, existing [`eval_tool_grants`], and active time-boxed [`Elevation`] grants
-/// into a [`RuntimeAllowFn`] for `impromptu_host::ToolPolicy`.
+/// into a [`RuntimeAllowFn`] for `impromptu_turn::ToolPolicy`.
 pub fn rbac_runtime_allow(store: Store, ctx: TrustedContext) -> RuntimeAllowFn {
     let store = Arc::new(store);
     let ctx = Arc::new(ctx);

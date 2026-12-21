@@ -1,6 +1,6 @@
 //! Default OSS plugin bundle configuration for `imp` when no explicit config file exists.
 
-use impromptu_host::config::{
+use impromptu_services::plugin_config::{
     materialize_default_plugins_config, resolve_default_plugin_manifests, DefaultPluginEntry,
 };
 use std::path::{Path, PathBuf};
@@ -49,6 +49,11 @@ const OSS_PLUGINS: &[DefaultPluginEntry] = &[
     DefaultPluginEntry {
         name: "feedback",
         embedded_manifest: include_str!("../../plugins/feedback/plugin.toml"),
+        oop_toml: "",
+    },
+    DefaultPluginEntry {
+        name: "flywheel",
+        embedded_manifest: include_str!("../../plugins/flywheel/plugin.toml"),
         oop_toml: "",
     },
     DefaultPluginEntry {

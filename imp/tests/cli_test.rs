@@ -1,5 +1,5 @@
 use agent_test_common as common;
-use impromptu_host::{ContextTurnExt, FuncToolExt};
+use impromptu_turn::{ContextTurnExt, FuncToolExt};
 mod cli_serve_test;
 
 use clap::{CommandFactory, Parser};
@@ -42,6 +42,7 @@ impl impromptu::UiBackend for TestUi {
         has_br: bool,
         args: impromptu::UiCliArgs,
     ) -> Result<(), String> {
+        impromptu_ui::register_ui_assets!(impromptu_ui_assets);
         impromptu_ui::Ui::run_subcommand(
             store,
             cfg,
@@ -68,6 +69,7 @@ impl impromptu::UiBackend for TestUi {
         idle: bool,
         ctx: &mut Context,
     ) -> Result<(bool, Option<Box<dyn impromptu::UiHandle>>), String> {
+        impromptu_ui::register_ui_assets!(impromptu_ui_assets);
         let (bg, srv) = self
             .0
             .wire_with_opts(
@@ -283,7 +285,7 @@ impl DetachedDaemonReaper {
 
 #[cfg(unix)]
 fn terminate_pid_and_wait(pid: u32) {
-    if !impromptu_host::process::is_pid_alive(pid as i32) {
+    if !impromptu_core::child::is_pid_alive(pid as i32) {
         return;
     }
     let pid_s = pid.to_string();
@@ -293,14 +295,14 @@ fn terminate_pid_and_wait(pid: u32) {
         .status();
     let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while std::time::Instant::now() < dl {
-        if !impromptu_host::process::is_pid_alive(pid as i32) {
+        if !impromptu_core::child::is_pid_alive(pid as i32) {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     let _ = std::process::Command::new("kill").args(["-KILL", &pid_s]).status();
     let kill_dl = std::time::Instant::now() + std::time::Duration::from_secs(1);
-    while std::time::Instant::now() < kill_dl && impromptu_host::process::is_pid_alive(pid as i32) {
+    while std::time::Instant::now() < kill_dl && impromptu_core::child::is_pid_alive(pid as i32) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
@@ -428,8 +430,9 @@ async fn agent_with_ui_and_cli_ui_subcommand_serve_http() {
             }
         }
     });
+    // Unoptimized debug `imp ui` takes ~4.8s to initialize built-in plugins before binding.
     let bound: SocketAddr = url_rx
-        .recv_timeout(std::time::Duration::from_secs(5))
+        .recv_timeout(std::time::Duration::from_secs(30))
         .expect("agent ui did not emit listening URL")
         .parse()
         .unwrap();
@@ -957,7 +960,7 @@ async fn lead_agent_owns_ui_and_single_shared_store_for_ui_and_child_processes()
     let wait_dead = |pid: u32, label: &str| {
         let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < dl {
-            let alive = impromptu_host::process::is_pid_alive(pid as i32)
+            let alive = impromptu_core::child::is_pid_alive(pid as i32)
                 && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
                     .ok()
                     .and_then(|s| s.rsplit_once(')').map(|(_, r)| r.trim_start().starts_with('Z')))
@@ -1256,7 +1259,7 @@ fn imp_repl_piped_handles_vi_emacs_edit_term_and_slash_commands() {
 #[cfg(unix)]
 #[test] // allow_core_test
 fn imp_repl_real_pty_enters_raw_mode_supports_vi_term_and_restores_termios() {
-    use impromptu_host::process::{open_pty_pair, poll_fd_readable, tty_cooked_flags};
+    use impromptu_shell::process_env::{open_pty_pair, poll_fd_readable, tty_cooked_flags};
     use std::io::{Read, Write};
     use std::os::fd::AsFd;
     use std::time::{Duration, Instant};
@@ -1338,7 +1341,7 @@ fn imp_repl_real_pty_enters_raw_mode_supports_vi_term_and_restores_termios() {
 #[cfg(unix)]
 #[test] // allow_core_test
 fn imp_repl_real_pty_master_hangup_exits_cleanly() {
-    use impromptu_host::process::{open_pty_pair, poll_fd_readable};
+    use impromptu_shell::process_env::{open_pty_pair, poll_fd_readable};
     use std::io::Read;
     use std::os::fd::AsFd;
     use std::time::{Duration, Instant};
@@ -1503,10 +1506,9 @@ kind = "noop"
 #[tokio::test]
 async fn r1_p1_oop_quota_guard_reads_state_switches_model_and_recovers_single_model_503() {
     use impromptu_core::Context;
-    use impromptu_host::plugin::{
-        load_plugins_from_config, resolve_bare_plugin_exe, ActiveModelSlot, ExecPlugins,
-    };
-    use impromptu_host::{ChunkSink, ContextTurnExt, Message, Model, ModelReply};
+    use impromptu_core::plugin::{load_plugins_from_config, resolve_bare_plugin_exe};
+    use impromptu_turn::plugin::{ActiveModelSlot, ExecPlugins};
+    use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model, ModelReply};
     use impromptu_turn::{run_single_turn_prompt, Turn, TurnRetry};
     use std::sync::Mutex;
 
@@ -1534,9 +1536,9 @@ async fn r1_p1_oop_quota_guard_reads_state_switches_model_and_recovers_single_mo
     )
     .unwrap();
     let mut specs = load_plugins_from_config(Some(&cfg_path)).unwrap();
-    impromptu_host::plugin::exec::apply_host_and_config(
+    impromptu_core::plugin::exec::apply_host_and_config(
         &mut specs,
-        &impromptu_host::plugin::HostContext {
+        &impromptu_core::plugin::HostContext {
             config_path: Some(cfg_path.clone()),
             ..Default::default()
         },
@@ -1620,9 +1622,9 @@ async fn r1_p1_oop_quota_guard_reads_state_switches_model_and_recovers_single_mo
     drop(ctx);
     exec.shutdown().await;
     let mut specs_t2 = load_plugins_from_config(Some(&cfg_path)).unwrap();
-    impromptu_host::plugin::exec::apply_host_and_config(
+    impromptu_core::plugin::exec::apply_host_and_config(
         &mut specs_t2,
-        &impromptu_host::plugin::HostContext {
+        &impromptu_core::plugin::HostContext {
             config_path: Some(cfg_path.clone()),
             ..Default::default()
         },
@@ -1819,18 +1821,18 @@ async fn imp_keep_alive_and_plugin_tree_reap_on_drop_and_parent_sigkill() {
     drop(group1);
     let reap_dl1 = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while std::time::Instant::now() < reap_dl1
-        && (impromptu_host::process::is_pid_alive(lead1_pid as i32)
-            || child_plugins_1.iter().any(|p| impromptu_host::process::is_pid_alive(*p as i32)))
+        && (impromptu_core::child::is_pid_alive(lead1_pid as i32)
+            || child_plugins_1.iter().any(|p| impromptu_core::child::is_pid_alive(*p as i32)))
     {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(
-        !impromptu_host::process::is_pid_alive(lead1_pid as i32),
+        !impromptu_core::child::is_pid_alive(lead1_pid as i32),
         "imp root pid={lead1_pid} survived ChildProcessGroup::drop"
     );
     for p in &child_plugins_1 {
         assert!(
-            !impromptu_host::process::is_pid_alive(*p as i32),
+            !impromptu_core::child::is_pid_alive(*p as i32),
             "plugin child pid={p} survived ChildProcessGroup::drop"
         );
     }
@@ -1878,18 +1880,18 @@ async fn imp_keep_alive_and_plugin_tree_reap_on_drop_and_parent_sigkill() {
     let _ = sh_child.wait();
     let reap_dl2 = std::time::Instant::now() + std::time::Duration::from_secs(4);
     while std::time::Instant::now() < reap_dl2
-        && (impromptu_host::process::is_pid_alive(imp_child_pid as i32)
-            || child_plugins_2.iter().any(|p| impromptu_host::process::is_pid_alive(*p as i32)))
+        && (impromptu_core::child::is_pid_alive(imp_child_pid as i32)
+            || child_plugins_2.iter().any(|p| impromptu_core::child::is_pid_alive(*p as i32)))
     {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
     assert!(
-        !impromptu_host::process::is_pid_alive(imp_child_pid as i32),
+        !impromptu_core::child::is_pid_alive(imp_child_pid as i32),
         "imp pid={imp_child_pid} stayed alive as orphan after parent SIGKILL with IMP_DIE_WITH_PARENT=1"
     );
     for p in &child_plugins_2 {
         assert!(
-            !impromptu_host::process::is_pid_alive(*p as i32),
+            !impromptu_core::child::is_pid_alive(*p as i32),
             "plugin child pid={p} stayed alive after parent SIGKILL"
         );
     }
@@ -1898,7 +1900,7 @@ async fn imp_keep_alive_and_plugin_tree_reap_on_drop_and_parent_sigkill() {
 #[tokio::test]
 async fn agent_wiring_installs_tier3_tool_authorizer_and_model_swap_guard() {
     use impromptu_core::{Func, Output, Plugin};
-    use impromptu_host::{DoorClass, ToolAuthorizer, ToolCall, TurnState};
+    use impromptu_turn::{DoorClass, ToolAuthorizer, ToolCall, TurnState};
     use serde_json::json;
 
     struct ProbePlugin {
@@ -2070,13 +2072,13 @@ async fn wiring_rbac_disabled_config_allows_tier3_tools() {
                     async move {
                         if let Some(c) = inp.ctx() {
                             let doors = std::collections::BTreeMap::from([
-                                ("read_file".to_string(), impromptu_host::DoorClass::Read),
-                                ("agent_spawn".to_string(), impromptu_host::DoorClass::OneWay),
-                                ("model_swap".to_string(), impromptu_host::DoorClass::OneWay),
+                                ("read_file".to_string(), impromptu_turn::DoorClass::Read),
+                                ("agent_spawn".to_string(), impromptu_turn::DoorClass::OneWay),
+                                ("model_swap".to_string(), impromptu_turn::DoorClass::OneWay),
                             ]);
                             let auth = c
                                 .extensions
-                                .get::<Arc<dyn impromptu_host::ToolAuthorizer>>()
+                                .get::<Arc<dyn impromptu_turn::ToolAuthorizer>>()
                                 .expect("ToolAuthorizer");
                             *seen_cb.lock().unwrap() =
                                 auth.filter_tool_names(&c.turn_state(), &doors);

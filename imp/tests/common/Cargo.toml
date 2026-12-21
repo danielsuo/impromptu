@@ -10,7 +10,6 @@ path = "mod.rs"
 
 [dependencies]
 impromptu_core.workspace = true
-impromptu_host.workspace = true
 impromptu_turn.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

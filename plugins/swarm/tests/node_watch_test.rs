@@ -1,7 +1,7 @@
 //! Behavioral unit, integration, and E2E tests for deterministic `turn: false` `NodeWatch`
 //! CAS dependency unblocking (`TODO.md` #7 + #10).
 
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
 use agent_test_common::{reply_calls, reply_text, tc, MockModel};
 use impromptu_core::{Context, Event, Func, Output};
 use impromptu_swarm::{

@@ -2,24 +2,70 @@
 //! for `impromptu-compaction` (`plugins/compaction/`).
 //!
 //! `impromptu-compaction` serves NDJSON `core::rpc` exclusively through
-//! [`impromptu_host::plugin::PluginBuilder`]; this module provides the single source of truth
+//! [`impromptu_turn::plugin::PluginBuilder`]; this module provides the single source of truth
 //! shared by [`crate::plugin_builder`], `plugin.toml`, and live NDJSON parity tests.
 
-pub use impromptu_host::plugin::{
-    CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD, METHOD_CONTEXT_COMPACT, METHOD_EVENT_HANDLE,
-    METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_LIST,
+pub use impromptu_core::plugin::{
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_CONFIG_RELOAD,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_LIST,
 };
-pub use impromptu_host::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
+pub use impromptu_core::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
 
 use crate::{CompactionConfig, ContextBreakdown, ContextParams};
-use impromptu_host::plugin::{
-    CompactParams, CompactResult, ConfigReloadParams, ConfigReloadResult, EventHandleResult,
-    EventParams, HelloParams, HelloReply, ShutdownParams, ToolsListParams, ToolsListResult,
+use impromptu_core::plugin::{
+    ConfigReloadParams,
+    ConfigReloadResult,
+    EventParams,
+    HelloParams,
+    HelloReply,
+    ShutdownParams,
+    ToolsListParams,
+    ToolsListResult,
 };
+use impromptu_turn::plugin::EventHandleResult;
+use impromptu_turn::{Message, StatePatch};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+
+pub const METHOD_CONTEXT_COMPACT: &str = "context/compact";
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct CompactParams {
+    #[schemars(with = "Vec<Value>")]
+    pub messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tokens_in: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct CompactResult {
+    #[schemars(with = "Vec<Value>")]
+    pub messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<StatePatch>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub retry: bool,
+}
 
 pub const PLUGIN_NAME: &str = "compaction";
 pub const PLUGIN_VERSION: &str = "0.1.0";
@@ -69,7 +115,7 @@ pub struct CompactionPluginState {
 
 /// Returns the JSON Schema for [`CompactionConfig`] advertised via `plugin/hello` (`config_schema`).
 pub fn config_schema() -> Value {
-    impromptu_host::schema_for::<CompactionConfig>()
+    impromptu_turn::schema_for::<CompactionConfig>()
 }
 
 /// Returns the compaction-specific [`MethodSpec`] entries in addition to standard lifecycle/event RPCs.
@@ -88,7 +134,7 @@ pub fn compaction_host_methods() -> Vec<MethodSpec> {
 }
 
 /// Returns the full canonical typed [`MethodSpec`] catalog exposed by `impromptu-compaction` via
-/// [`impromptu_host::plugin::PluginBuilder`].
+/// [`impromptu_turn::plugin::PluginBuilder`].
 ///
 /// Matches `plugin_builder(CompactionRuntime::default()).method_specs()` and the live
 /// `impromptu-compaction` NDJSON `rpc/methods` response (excluding transport-level

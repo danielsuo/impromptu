@@ -9,6 +9,7 @@ import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
 import type { WidgetManifest, WidgetRegistry, WidgetTrust } from '@imp/core/widgets.js';
 import type { FrameHostBridge } from '@imp/components/frame.js';
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox.js';
+import type { AgentsApiClient } from './agent_crud.js';
 import {
   SWARM_AGENTS_KIND,
   SWARM_AGENTS_MANIFEST,
@@ -25,6 +26,17 @@ import {
 } from './agents_pet.js';
 import { type AnyUiState, acquireSwarmBus, enqueueSwarmMessage, queryNodes } from './bus.js';
 import {
+  MAIN_CHANNEL,
+  PLUGIN_CHANNEL_TAG,
+  type PluginChannelDescriptor,
+  buildRoutedAboutIndex,
+  buildVisibleChannels,
+  parsePluginChannelNode,
+  projectPluginChannels,
+  resolveNodePluginChannel,
+  resolveSendChannel,
+} from './channels.js';
+import {
   SWARM_FEED_KIND,
   SWARM_FEED_MANIFEST,
   SWARM_SEND_ARGS_SCHEMA,
@@ -36,7 +48,7 @@ import {
   mountSwarmFeed,
   renderMentionCandidate,
 } from './feed.js';
-import type { ClassifyMoodOptions } from './graph.js';
+import { type ClassifyMoodOptions, formatHumanPrincipal, normalizePrincipal } from './graph.js';
 import {
   type ResponsiveChatStage,
   type ResponsiveChatStageOptions,
@@ -64,8 +76,13 @@ export interface RegisterSwarmWidgetsOptions extends ClassifyMoodOptions {
   readonly frameBridge?: FrameHostBridge;
   readonly getEdges?: () => readonly import('@imp/core/state.js').EdgeRecord[];
   readonly onRestoreDraft?: import('./message_body.js').RestoreDraftHandler;
+  readonly getViewerUserName?: () => string;
+  readonly agentsApi?: AgentsApiClient;
+  readonly getStoreId?: () => string;
+  readonly loadCatalog?: boolean;
   readonly now?: () => number;
   readonly tickMs?: number;
+  readonly pendingWakeTtlMs?: number;
   readonly trust?: WidgetTrust;
   readonly replace?: boolean;
   readonly signal?: AbortSignal;
@@ -85,6 +102,7 @@ export interface SwarmPluginWidgetHost {
   readonly state?: AnyUiState;
   readonly frameBridge?: FrameHostBridge;
   readonly getEdges?: () => readonly EdgeRecord[];
+  readonly getViewerUserName?: () => string;
   readonly omniboxConfig?: SwarmOmniboxConfig;
   readonly navigate?: (next: Readonly<Record<string, unknown>>, opts?: { readonly replace?: boolean }) => void;
   readonly registerOmniboxProvider?: (provider: OmniboxProvider, signal: AbortSignal) => void;
@@ -100,7 +118,7 @@ export interface SwarmPluginWidgetHost {
   }) => void;
 }
 
-const DEFAULT_STORE_INCLUDE_TAGS = ['channel', 'message', 'task', 'agent'] as const;
+const DEFAULT_STORE_INCLUDE_TAGS = ['channel', 'message', 'task', 'goal', 'agent'] as const;
 const DEFAULT_STORE_EXCLUDE_TAGS = [
   'feedback', 'blob', 'blob_ref', 'artifact', 'artifact_version', 'hook', 'tape',
   'heartbeat', 'event', 'telemetry', 'metric', 'snapshot', 'telemetry_snapshot',
@@ -125,7 +143,7 @@ function clipText(raw: string, max: number): string {
 }
 
 function humanNodeRef(id: string): string {
-  return /^(?:task-|post-|channel:)/.test(id) ? id.replace(/^channel:/, '#') : '';
+  return /^(?:task-|goal-|post-|channel:)/.test(id) ? id.replace(/^channel:/, '#') : '';
 }
 
 /**
@@ -139,6 +157,7 @@ export function createSwarmOmniboxProvider(
     readonly signal: AbortSignal;
     readonly omniboxConfig?: SwarmOmniboxConfig;
     readonly navigate?: (next: Readonly<Record<string, unknown>>) => void;
+    readonly getViewerUserName?: () => string;
   },
 ): OmniboxProvider {
   const cfg = opts.omniboxConfig;
@@ -150,13 +169,22 @@ export function createSwarmOmniboxProvider(
   const excludeTags = new Set(cfg.excludeTags?.length ? cfg.excludeTags : DEFAULT_STORE_EXCLUDE_TAGS);
   const excludePrefixes = cfg.excludeTagPrefixes?.length ? cfg.excludeTagPrefixes : DEFAULT_STORE_EXCLUDE_PREFIXES;
   const nodesSig = queryNodes(state, undefined, opts.signal, includeTags);
+  const pluginChSig = queryNodes(state, undefined, opts.signal, [PLUGIN_CHANNEL_TAG]);
   let storeVer = 0;
   effect(() => {
     nodesSig.value;
+    void pluginChSig.value;
     storeVer += 1;
   }, { signal: opts.signal });
 
-  const projectNode = (node: NodeRecord): { readonly kind: string; readonly item: OmniboxItem } | null => {
+  const projectNode = (
+    node: NodeRecord,
+    registered: readonly PluginChannelDescriptor[],
+    registeredById: ReadonlyMap<string, PluginChannelDescriptor>,
+    routedAboutIds: ReadonlyMap<string, string>,
+    hasVisiblePluginChannel: boolean,
+  ): { readonly kind: string; readonly item: OmniboxItem } | null => {
+    if (node.deleted) return null;
     const tags = Array.isArray(node.tags) ? node.tags : [];
     if (!tags.some((t) => includeSet.has(t))) return null;
     for (const t of tags) {
@@ -184,15 +212,24 @@ export function createSwarmOmniboxProvider(
           keywords: [name, role, status, 'agent'],
           updatedMs,
           scoreBoost: status === 'online' || status === 'working' ? 40 : 15,
-          onSelect: () => { opts.navigate?.({ view: 'agents', focus: name }); },
+          onSelect: () => { opts.navigate?.({ view: 'agents', agent: name }); },
         },
       };
     }
     if (tags.includes('task')) {
       const title = strOf(body, 'title') || strOf(body, 'summary') || humanNodeRef(node.id) || 'Task';
-      const status = strOf(body, 'status') || 'todo';
-      const owner = strOf(body, 'owner').replace(/^(?:agent|human):/, '');
-      const tid = strOf(body, 'thread_id') || node.id;
+      const status = strOf(body, 'status') || tags.find((t) => t.startsWith('status:'))?.slice(7).trim() || 'todo';
+      const rawOwner = strOf(body, 'owner');
+      const owner = rawOwner ? normalizePrincipal(rawOwner, opts.getViewerUserName?.()).id : '';
+      const pluginChId = resolveNodePluginChannel(tags, strOf(body, 'channel') || undefined, registered)
+        ?? routedAboutIds.get(node.id)
+        ?? null;
+      const pluginDesc = pluginChId ? registeredById.get(pluginChId) : undefined;
+      const detachedTid = pluginDesc?.visible ? strOf(body, `${pluginDesc.plugin}_thread_id`) : '';
+      const tid = detachedTid || strOf(body, 'thread_id') || node.id;
+      const navTarget: Readonly<Record<string, unknown>> = pluginDesc?.visible
+        ? { view: 'chat', channel: pluginDesc.id, thread: tid }
+        : (hasVisiblePluginChannel ? { view: 'chat', channel: '', thread: tid } : { view: 'chat', thread: tid });
       return {
         kind: 'task',
         item: {
@@ -205,11 +242,60 @@ export function createSwarmOmniboxProvider(
           keywords: [node.id, title, status, owner, 'task'],
           updatedMs,
           scoreBoost: status === 'in_progress' || status === 'in_review' ? 55 : 25,
-          onSelect: () => { opts.navigate?.({ view: 'chat', thread: tid }); },
+          onSelect: () => { opts.navigate?.(navTarget); },
+        },
+      };
+    }
+    if (tags.includes('goal')) {
+      const title = strOf(body, 'title') || strOf(body, 'summary') || humanNodeRef(node.id) || 'Goal';
+      const status = strOf(body, 'status') || tags.find((t) => t.startsWith('status:'))?.slice(7).trim() || 'active';
+      const rawOwner = strOf(body, 'owner');
+      const owner = rawOwner ? normalizePrincipal(rawOwner, opts.getViewerUserName?.()).id : '';
+      const pluginChId = resolveNodePluginChannel(tags, strOf(body, 'channel') || undefined, registered)
+        ?? routedAboutIds.get(node.id)
+        ?? null;
+      const pluginDesc = pluginChId ? registeredById.get(pluginChId) : undefined;
+      const q = `about:${node.id}`;
+      const navTarget: Readonly<Record<string, unknown>> = pluginDesc?.visible
+        ? { view: 'chat', channel: pluginDesc.id, q }
+        : (hasVisiblePluginChannel ? { view: 'chat', channel: '', q } : { view: 'chat', q });
+      return {
+        kind: 'goal',
+        item: {
+          id: `swarm.store:${node.id}`,
+          label: clipText(title, 68),
+          description: [humanNodeRef(node.id), status, owner ? `@${owner}` : ''].filter(Boolean).join(' \u00b7 '),
+          category: 'Goals',
+          icon: 'folder',
+          badge: status,
+          keywords: [node.id, title, status, owner, 'goal'],
+          updatedMs,
+          scoreBoost: status === 'active' || status === 'waiting_on_human' ? 50 : 20,
+          onSelect: () => { opts.navigate?.(navTarget); },
         },
       };
     }
     if (tags.includes('channel')) {
+      const isPluginCh = tags.includes(PLUGIN_CHANNEL_TAG);
+      if (isPluginCh) {
+        const parsed = parsePluginChannelNode(node);
+        if (!parsed || !parsed.visible) return null;
+        return {
+          kind: 'channel',
+          item: {
+            id: `swarm.store:${node.id}`,
+            label: `#${parsed.label}`,
+            description: clipText(parsed.description || 'Plugin channel', 72),
+            category: 'Channels',
+            icon: 'inbox',
+            badge: 'channel',
+            keywords: [parsed.id, parsed.label, parsed.description, 'channel'],
+            updatedMs,
+            scoreBoost: 55,
+            onSelect: () => { opts.navigate?.({ view: 'chat', channel: parsed.id, thread: '' }); },
+          },
+        };
+      }
       const ch = strOf(body, 'name') || strOf(body, 'channel') || node.id.replace(/^channel:/, '');
       if (!ch) return null;
       const desc = strOf(body, 'description') || 'Channel filter';
@@ -233,22 +319,32 @@ export function createSwarmOmniboxProvider(
       if (strOf(body, 'reply_to') || strOf(body, 'parent_id')) return null;
       const text = strOf(body, 'title') || strOf(body, 'body') || strOf(body, 'text') || strOf(body, 'content');
       if (!text) return null;
-      const author = (strOf(body, 'from') || strOf(body, 'author') || node.owner || '').replace(/^(?:human|agent):/, '');
+      const rawAuthor = strOf(body, 'from') || strOf(body, 'author') || node.owner || '';
+      const author = rawAuthor ? normalizePrincipal(rawAuthor, opts.getViewerUserName?.()).id : '';
       const ch = strOf(body, 'channel');
+      const aboutRef = (strOf(body, 'node_id') || strOf(body, 'task_id')).replace(/^node:/, '');
+      const pluginChId = resolveNodePluginChannel(tags, ch || undefined, registered)
+        ?? (aboutRef ? (routedAboutIds.get(aboutRef) ?? null) : null);
+      const pluginDesc = pluginChId ? registeredById.get(pluginChId) : undefined;
+      if (pluginChId && !pluginDesc?.visible) return null;
+      const displayCh = pluginDesc?.id ?? ch;
       const tid = strOf(body, 'thread_id') || node.id;
+      const navTarget: Readonly<Record<string, unknown>> = pluginDesc
+        ? { view: 'chat', channel: pluginDesc.id, thread: tid }
+        : (hasVisiblePluginChannel ? { view: 'chat', channel: '', thread: tid } : { view: 'chat', thread: tid });
       return {
         kind: 'message',
         item: {
           id: `swarm.store:${node.id}`,
           label: clipText(text, 64),
-          description: [author ? `@${author}` : '', ch ? `#${ch}` : '', humanNodeRef(node.id)].filter(Boolean).join(' \u00b7 ') || 'Conversation thread',
+          description: [author ? `@${author}` : '', displayCh ? `#${displayCh}` : '', humanNodeRef(node.id)].filter(Boolean).join(' \u00b7 ') || 'Conversation thread',
           category: 'Threads',
           icon: 'message-circle',
           badge: 'thread',
-          keywords: [author, ch, node.id, 'thread'],
+          keywords: [author, displayCh, node.id, 'thread'],
           updatedMs,
           scoreBoost: 20,
-          onSelect: () => { opts.navigate?.({ view: 'chat', thread: tid }); },
+          onSelect: () => { opts.navigate?.(navTarget); },
         },
       };
     }
@@ -257,12 +353,16 @@ export function createSwarmOmniboxProvider(
 
   const getCached = createOmniboxVersionedCache<OmniboxItem>(() => {
     const raw = [...nodesSig.peek().items].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+    const registered = projectPluginChannels(pluginChSig.peek().items);
+    const registeredById = new Map(registered.map((rc) => [rc.id, rc]));
+    const routedAboutIds = buildRoutedAboutIndex(raw, registered);
+    const hasVisiblePluginChannel = registered.some((rc) => rc.visible);
     const items: OmniboxItem[] = [];
     const seen = new Set<string>();
     const perKind = new Map<string, number>();
     for (const n of raw) {
       if (items.length >= MAX_STORE_INDEX_ITEMS) break;
-      const projected = projectNode(n);
+      const projected = projectNode(n, registered, registeredById, routedAboutIds, hasVisiblePluginChannel);
       if (!projected || seen.has(projected.item.id)) continue;
       const count = perKind.get(projected.kind) ?? 0;
       if (count >= MAX_PER_KIND) continue;
@@ -290,6 +390,7 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
     ...(host?.signal ? { signal: host.signal } : {}),
     ...(host?.frameBridge ? { frameBridge: host.frameBridge } : {}),
     ...(host?.getEdges ? { getEdges: host.getEdges } : {}),
+    ...(host?.getViewerUserName ? { getViewerUserName: host.getViewerUserName } : {}),
   });
   host?.registerChromeWidget?.({
     id: 'agents',
@@ -304,18 +405,23 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
     const state = host.state;
     const signal = host.signal;
     if (host.registerOmniboxProvider && host.omniboxConfig?.enabled === true) {
-      const mentions = createSwarmMentionsProvider(state, { signal });
+      const mentions = createSwarmMentionsProvider(state, {
+        signal,
+        ...(host.getViewerUserName ? { getViewerUserName: host.getViewerUserName } : {}),
+      });
       host.registerOmniboxProvider(mentions, signal);
       const storeProv = createSwarmOmniboxProvider(state, {
         signal,
         ...(host.omniboxConfig ? { omniboxConfig: host.omniboxConfig } : {}),
         ...(host.navigate ? { navigate: host.navigate } : {}),
+        ...(host.getViewerUserName ? { getViewerUserName: host.getViewerUserName } : {}),
       });
       host.registerOmniboxProvider(storeProv, signal);
     }
     if (host.registerCommand) {
       const doc = host.document ?? (typeof document !== 'undefined' ? document : null);
       const bus = doc ? acquireSwarmBus(doc, signal) : null;
+      const sendChQuery = queryNodes(state, undefined, signal, [PLUGIN_CHANNEL_TAG]);
       const sendSpec: CommandSpec = {
         id: 'swarm.message.send',
         title: 'Send message',
@@ -340,13 +446,63 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
           const replyTo = typeof args['replyTo'] === 'string' && args['replyTo'].trim() ? args['replyTo'].trim() : null;
           const createdAt = typeof args['createdAt'] === 'number' && Number.isFinite(args['createdAt']) ? args['createdAt'] : Date.now();
           const opId = typeof args['clientOpId'] === 'string' && args['clientOpId'].trim() ? args['clientOpId'].trim() : cmdCtx.clientOpId;
+          const author = formatHumanPrincipal(
+            typeof args['author'] === 'string' ? args['author'] : undefined,
+            host.getViewerUserName?.(),
+          );
+          const registered = projectPluginChannels(sendChQuery.peek().items);
+          const visible = buildVisibleChannels(registered);
+          let targetChannel = resolveSendChannel({
+            replyTo,
+            explicitChannel: typeof args['channel'] === 'string' ? args['channel'] : null,
+            activeChannel: bus.activeChannel.peek(),
+            registered,
+            visible,
+          });
+          const readNode = (id: string): NodeRecord | null => {
+            if (typeof state.node !== 'function') return null;
+            const raw = state.node(id).peek() as NodeRecord | null | undefined;
+            if (!raw || raw.deleted || !Array.isArray(raw.tags)) return null;
+            return raw;
+          };
+          if (replyTo && registered.length > 0 && typeof state.node === 'function') {
+            let curId: string | null = replyTo;
+            let resolved: string | null = null;
+            for (let hops = 0; curId && hops < 8; hops++) {
+              const curNode = readNode(curId);
+              if (!curNode) break;
+              const pBody = recOf(curNode.body);
+              resolved = resolveNodePluginChannel(curNode.tags, strOf(pBody, 'channel') || undefined, registered);
+              if (resolved) break;
+              const aboutRef = (strOf(pBody, 'node_id') || strOf(pBody, 'task_id')).replace(/^node:/, '');
+              if (aboutRef) {
+                const aboutNode = readNode(aboutRef);
+                if (aboutNode) {
+                  const aboutBody = recOf(aboutNode.body);
+                  const aboutExplicit = resolveNodePluginChannel(
+                    aboutNode.tags,
+                    strOf(aboutBody, 'channel') || undefined,
+                    registered,
+                  );
+                  if (aboutExplicit) { resolved = aboutExplicit; break; }
+                  const hit = registered.find((rc) => rc.enabled && rc.routeAboutTags.some((t) => aboutNode.tags.includes(t)));
+                  if (hit) { resolved = hit.id; break; }
+                }
+              }
+              const nextId = (strOf(pBody, 'reply_to') || strOf(pBody, 'parent_id') || strOf(pBody, 'thread_id')).replace(/^node:/, '');
+              curId = nextId && nextId !== curId ? nextId : null;
+            }
+            if (resolved) targetChannel = resolved;
+            else if (readNode(replyTo)) targetChannel = MAIN_CHANNEL;
+          }
           const entry = await enqueueSwarmMessage(state, bus, {
             text,
             replyTo,
+            ...(targetChannel !== MAIN_CHANNEL ? { channel: targetChannel } : {}),
             createdAt,
             clientOpId: opId,
+            author,
             ...(typeof args['id'] === 'string' ? { id: args['id'] } : {}),
-            ...(typeof args['author'] === 'string' ? { author: args['author'] } : {}),
             ...(attachments.length ? { attachments } : {}),
             ...(Array.isArray(args['about']) ? { about: args['about'] as string[] } : {}),
             ...(Array.isArray(args['tags']) ? { tags: args['tags'] as string[] } : {}),
@@ -372,11 +528,16 @@ export function registerSwarmWidgets(registry: WidgetRegistry, opts: RegisterSwa
     ...(opts.frameBridge ? { frameBridge: opts.frameBridge } : {}),
     ...(opts.getEdges ? { getEdges: opts.getEdges } : {}),
     ...(opts.onRestoreDraft ? { onRestoreDraft: opts.onRestoreDraft } : {}),
+    ...(opts.getViewerUserName ? { getViewerUserName: opts.getViewerUserName } : {}),
   };
   const agentOpts: SwarmAgentsMountOptions = {
     ...(opts.staleAfterMs !== undefined ? { staleAfterMs: opts.staleAfterMs } : {}),
     ...(opts.offlineTtlMs !== undefined ? { offlineTtlMs: opts.offlineTtlMs } : {}),
     ...(opts.getEdges ? { getEdges: opts.getEdges } : {}),
+    ...(opts.getViewerUserName ? { getViewerUserName: opts.getViewerUserName } : {}),
+    ...(opts.agentsApi ? { api: opts.agentsApi } : {}),
+    ...(opts.getStoreId ? { getStoreId: opts.getStoreId } : {}),
+    ...(opts.loadCatalog !== undefined ? { loadCatalog: opts.loadCatalog } : {}),
     ...(opts.now ? { now: opts.now } : {}),
     ...(opts.tickMs !== undefined ? { tickMs: opts.tickMs } : {}),
   };
@@ -384,8 +545,15 @@ export function registerSwarmWidgets(registry: WidgetRegistry, opts: RegisterSwa
     ...agentOpts,
     ...(opts.workingHoldMs !== undefined ? { workingHoldMs: opts.workingHoldMs } : {}),
   };
-  registry.register(SWARM_FEED_MANIFEST, { ...common, factory: createSwarmFeedFactory(frameOpts) });
-  registry.register(SWARM_THREAD_MANIFEST, { ...common, factory: createSwarmThreadFactory(frameOpts) });
+  const feedOpts: SwarmFeedMountOptions = {
+    ...frameOpts,
+    ...(opts.now ? { now: opts.now } : {}),
+    ...(opts.staleAfterMs !== undefined ? { staleAfterSecs: Math.floor(opts.staleAfterMs / 1000) } : {}),
+    ...(opts.pendingWakeTtlMs !== undefined ? { pendingWakeTtlMs: opts.pendingWakeTtlMs } : {}),
+  };
+  const threadOpts: SwarmThreadMountOptions = { ...feedOpts };
+  registry.register(SWARM_FEED_MANIFEST, { ...common, factory: createSwarmFeedFactory(feedOpts) });
+  registry.register(SWARM_THREAD_MANIFEST, { ...common, factory: createSwarmThreadFactory(threadOpts) });
   registry.register(SWARM_AGENTS_PET_MANIFEST, { ...common, factory: createSwarmAgentsPetFactory(petOpts) });
   registry.register(SWARM_AGENTS_MANIFEST, { ...common, factory: createSwarmAgentsFactory(agentOpts) });
 }
@@ -426,4 +594,50 @@ export type {
   ThreadLayoutMode,
   ThreadOmniboxContext,
 };
+export * from './channels.js';
 export * from './graph.js';
+export {
+  AGENT_ROLES,
+  EMPTY_MODEL_CATALOG,
+  RESERVED_AGENT_IDS,
+  agentRecordToNode,
+  buildModelSelectEntries,
+  clampModelSelection,
+  computeAgentColumnPlan,
+  createHttpAgentsApi,
+  dedupeModelOptions,
+  extractCustomTags,
+  isAgentActive,
+  isAgentRole,
+  isManagedAgentTag,
+  parseCustomTags,
+  readAgentEditableFields,
+  validateAgentId,
+} from './agent_crud.js';
+export {
+  agentHandleKey,
+  createCatalogRefresher,
+  isDeletedAgentEdge,
+  mergeActorNodes,
+  reconcileActorOverlay,
+  tableRowsDigest,
+} from './agent_sync.js';
+export type {
+  AgentApiRecord,
+  AgentColumnId,
+  AgentColumnPlan,
+  AgentColumnSpec,
+  AgentCreateInput,
+  AgentDeletePayload,
+  AgentEditableFields,
+  AgentMutationPayload,
+  AgentRole,
+  AgentRowActionMode,
+  AgentUpdateInput,
+  AgentsApiClient,
+  AgentsApiResult,
+  ModelCatalogSnapshot,
+  ModelSelectBuild,
+  RegisteredModelOption,
+  RolePoolMutationPayload,
+} from './agent_crud.js';

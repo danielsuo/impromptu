@@ -63,7 +63,7 @@ pub async fn wait_for_binary_update(
 }
 
 pub fn default_state_dir() -> PathBuf {
-    impromptu_host::config::state_dir()
+    impromptu_core::config::state_dir()
 }
 
 pub fn default_head_sync_lock_path() -> PathBuf {

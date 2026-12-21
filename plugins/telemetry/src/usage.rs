@@ -1,7 +1,7 @@
 //! Typed token usage, cost attribution (`CostSource`, `CostSnapshot`), per-turn/session
 //! [`UsageAccumulator`], and `ModelReply.meta` codec helpers.
 
-use impromptu_host::ModelReply;
+use impromptu_turn::ModelReply;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 

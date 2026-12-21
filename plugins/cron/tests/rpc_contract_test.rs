@@ -1,14 +1,17 @@
 //! Live NDJSON process & `MethodSpec` contract parity tests for `plugins/cron/`.
 
-#[path = "../../../host/tests/common/mod.rs"]
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod common;
 
-use impromptu_host::plugin::{
-    parse_plugin_manifest_str, HostContext, PluginManifest, ShutdownParams,
+use impromptu_core::plugin::{
+    parse_plugin_manifest_str,
+    HostContext,
+    PluginManifest,
+    ShutdownParams,
 };
-use impromptu_host::rpc::{MethodSpec, RpcPeer, RpcRegistry};
-use impromptu_host::parse_null_default;
-use impromptu_host::schema_for;
+use impromptu_core::rpc::{MethodSpec, RpcPeer, RpcRegistry};
+use impromptu_turn::parse_null_default;
+use impromptu_turn::schema_for;
 use impromptu_cron::contract::{
     cron_host_methods, cron_plugin_methods, cron_rpc_methods, methods, CronJobConfig, HelloParams,
     HelloReply, ToolCallParams, ToolCallResult, ToolsListResult, TriggerListReq, TriggerListRes,

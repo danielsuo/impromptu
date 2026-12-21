@@ -19,7 +19,7 @@ pub use ui::UiCommand;
 
 use crate::widgets::UiCliArgs;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use impromptu_host::rpc::validate_schema_definition;
+use impromptu_core::rpc::validate_schema_definition;
 use impromptu_core::IMP_VERSION;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -54,6 +54,13 @@ pub enum OutputFormat {
 pub struct EngineOpts {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
+    #[arg(
+        long,
+        global = true,
+        value_name = "LABELS",
+        help = "Select labeled [[stack]] layers (comma-separated, e.g. --stack base)"
+    )]
+    pub stack: Option<String>,
     #[arg(long, global = true)]
     pub timeout: Option<u64>,
     #[arg(long, global = true)]
@@ -513,13 +520,25 @@ pub fn is_remote_only_emit(cmd: &EngineCommand) -> bool {
 }
 
 /// Executes non-agent CLI commands before any `AgentServices`, `Store`, or `Context` setup.
-pub async fn dispatch_cli_command(cli: &AgentCli) -> Option<Result<(), String>> {
+pub async fn dispatch_cli_command(
+    cli: &AgentCli,
+    ui: Option<&dyn crate::UiBackend>,
+) -> Option<Result<(), String>> {
     match cli.command.as_ref()? {
         EngineCommand::Store { listen } => {
             Some(crate::builtins::run_store_server(listen.as_deref()).await)
         }
         EngineCommand::Plugin { command } => {
-            Some(plugin::run_plugin_command(command, cli.opts.config.as_deref(), cli.opts.output_format).await)
+            let extra_rpc = ui.map(crate::UiBackend::rpc_contract_methods).unwrap_or_default();
+            Some(
+                plugin::run_plugin_command(
+                    command,
+                    cli.opts.config.as_deref(),
+                    cli.opts.output_format,
+                    &extra_rpc,
+                )
+                .await,
+            )
         }
         EngineCommand::Ui(ui_args) => match ui_args.command.as_ref() {
             Some(command) => Some(

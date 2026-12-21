@@ -24,38 +24,45 @@ subdirectory via `bash verifiers/<stage>.sh`.
 
 ## Verification Stages
 
-1. **Stage 0 — `verifiers/doctor.sh` (`--strict`, `--verbose|-v`, `--root <DIR>`)**:
-   - Verifies required tools (`cargo`, `python3`) and non-empty stage scripts.
-   - Enforces `core/` purity (`core/src/` zero plugin imports; `core/Cargo.toml`
-     dependency allowlist), `plugins/store/` domain neutrality, and `plugins/*`
-     cross-plugin isolation (only leaf helper `store` may be shared across
-     non-app plugins).
-   - Enforces protected-directory edit gating (`core/`, `imp/` — unlock with
-     `IMPROMPTU_OWNER_APPROVED_CORE=1`) and per-directory `README.md` sync when
-     running inside a Git checkout.
-   - Enforces TypeScript-only frontend rules (`ui/` + `plugins/*/ui/`),
-     `@imp/{theme,core,components}` isolation, supply chain / CSP invariants,
-     `developing-impromptu-ui` feature-map sync, and fail-closed headless
-     Chrome CDP coverage & skip guards (`#10a-#10h`: `frontend-esm`,
-     `frontend-dag`, `shell-generic`, `token-and-primitive-purity`,
-     `api-and-door-parity`, `feature-map-sync`, `bundle-and-supply-chain`,
-     `ui-cdp-coverage-and-guard`, plus `<select>` CSS invariants).
-   - Enforces harness decoupling, performance, door coverage, and skill-path
-     freshness (`#11a-#11i`: `boundary-imp-no-ui`, `boundary-provider-neutral`,
-     `boundary-env-channel`, `plugin-manifest-sync` incl. `"plugins/*"` glob &
-     `rpc_version = 1`, `perf-callback-state-view` banning hot-path
-     `state = "full"` / `include_state = true`, `boundary-store-domain`,
-     `security-door-class` incl. networked package-install ban,
-     `docs-skill-paths`, and `ui-skills-inventory-sync`). Validated end-to-end
-     by the 3-agent zero-collision litmus test
-     (`imp/tests/parallel_litmus_test.rs`).
-   - Enforces zero `Mock*`/`MOCK_` in production `src/`, zero
-     `#[allow(dead_code)]` or `#[allow(clippy::...)]` in production `src/`,
-     zero `Authorization:` / `Bearer` secrets in subprocess `argv`, zero
-     duplicate `#[test]` names across files, zero `unimplemented!()`/`todo!()`
-     placeholders in production `src/`, thin `imp/src/bin/imp.rs` (`<= 30` LOC)
-     and `Agent = core + plugins` caps (files and functions are scoped cleanly
-     by domain/responsibility for parallel work with zero arbitrary LOC caps).
+1. **Stage 0 — `verifiers/doctor.sh` (`--strict`, `--ui-only`, `--skip-build-fe`, `--verbose|-v`, `--root <DIR>`)**:
+    -   Pass `--ui-only --skip-build-fe` for fast frontend-only hygiene checks;
+        use `verifiers/verify_ui_fast.sh`
+        (`[--cdp] [--cdp-test <FILE>] [--test <FILE>]`) for a single-command
+        `<45s` UI inner loop with zero Rust compilation (`ui/embedded_assets`
+        leaf crate isolates `ui/dist/**` from `impromptu_ui`).
+    -   Verifies required tools (`cargo`, `python3`) and non-empty stage
+        scripts.
+    -   Enforces `core/` purity (`core/src/` zero plugin imports;
+        `core/Cargo.toml` dependency allowlist), `plugins/store/` domain
+        neutrality, and `plugins/*` cross-plugin isolation (only leaf helper
+        `store` may be shared across non-app plugins).
+    -   Enforces protected-directory edit gating (`core/`, `imp/` — unlock with
+        `IMPROMPTU_OWNER_APPROVED_CORE=1`) and per-directory `README.md` sync
+        when running inside a Git checkout.
+    -   Enforces TypeScript-only frontend rules (`ui/` + `plugins/*/ui/`),
+        `@imp/{theme,core,components}` isolation, supply chain / CSP invariants,
+        unified `flywheel` UI feature-map sync, and fail-closed headless Chrome
+        CDP coverage & skip guards (`#10a-#10h`: `frontend-esm`, `frontend-dag`,
+        `shell-generic`, `token-and-primitive-purity`, `api-and-door-parity`,
+        `feature-map-sync`, `bundle-and-supply-chain`,
+        `ui-cdp-coverage-and-guard`, plus `<select>` CSS invariants).
+    -   Enforces harness decoupling, performance, door coverage, and skill-path
+        freshness (`#11a-#11i`: `boundary-imp-no-ui`,
+        `boundary-provider-neutral`, `boundary-env-channel`,
+        `plugin-manifest-sync` incl. `"plugins/*"` glob & `rpc_version = 1`,
+        `perf-callback-state-view` banning hot-path `state = "full"` /
+        `include_state = true`, `boundary-store-domain`, `security-door-class`
+        incl. networked package-install ban, `docs-skill-paths`, and
+        `ui-skills-inventory-sync`). Validated end-to-end by the 3-agent
+        zero-collision litmus test (`imp/tests/parallel_litmus_test.rs`).
+    -   Enforces zero `Mock*`/`MOCK_` in production `src/`, zero
+        `#[allow(dead_code)]` or `#[allow(clippy::...)]` in production `src/`,
+        zero `Authorization:` / `Bearer` secrets in subprocess `argv`, zero
+        duplicate `#[test]` names across files, zero
+        `unimplemented!()`/`todo!()` placeholders in production `src/`, thin
+        `imp/src/bin/imp.rs` (`<= 30` LOC) and `Agent = core + plugins` caps
+        (files and functions are scoped cleanly by domain/responsibility for
+        parallel work with zero arbitrary LOC caps).
 
 2. **Stage 1 — `verifiers/compile.sh`**:
    - Runs `cargo clippy --workspace --all-targets -- -D warnings`.

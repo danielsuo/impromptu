@@ -1,7 +1,7 @@
 //! Pre-mount validation gate for declarative `ViewSpec` (Tier 2) and sandboxed
 //! `@imp/*` ESM `WidgetSpec` v2 (Tier 3) surfaces.
 
-use impromptu_host::process::ChildProcessGroup;
+use impromptu_core::child::ChildProcessGroup;
 use impromptu_store::{validate_identifier, StoreRead};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1178,7 +1178,7 @@ fn validate_rpc_source(
             let plugin = rpc.plugin.as_deref().unwrap_or("").trim();
             let kind = rpc.kind.as_deref().unwrap_or("").trim();
             let action = rpc.action.as_deref().unwrap_or("").trim();
-            if !impromptu_host::plugin::is_valid_plugin_ident(plugin) {
+            if !impromptu_core::plugin::is_valid_plugin_ident(plugin) {
                 diags.push(VerifyDiagnostic::new(
                     format!("{path}.plugin"),
                     "invalid_identifier",
@@ -1186,7 +1186,7 @@ fn validate_rpc_source(
                     None,
                 ));
             }
-            if !impromptu_host::plugin::is_valid_plugin_ident(kind) {
+            if !impromptu_core::plugin::is_valid_plugin_ident(kind) {
                 diags.push(VerifyDiagnostic::new(
                     format!("{path}.kind"),
                     "invalid_identifier",
@@ -1232,8 +1232,8 @@ fn validate_rpc_action_target(target: &str, path: &str, diags: &mut Vec<VerifyDi
     };
     let parts: Vec<&str> = rest.split(':').collect();
     if parts.len() != 3
-        || !impromptu_host::plugin::is_valid_plugin_ident(parts[0])
-        || !impromptu_host::plugin::is_valid_plugin_ident(parts[1])
+        || !impromptu_core::plugin::is_valid_plugin_ident(parts[0])
+        || !impromptu_core::plugin::is_valid_plugin_ident(parts[1])
         || parts[2].trim().is_empty()
     {
         diags.push(VerifyDiagnostic::new(

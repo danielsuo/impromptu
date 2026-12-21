@@ -80,22 +80,51 @@ run_gen_cem() {
 TMP_OUT="$(mktemp -d)"
 trap 'rm -rf "${TMP_OUT}"' EXIT
 
-run_tsc -p "${ROOT}/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/main" --rootDir "${ROOT}"
+# Run independent tsconfig compilations in parallel into disjoint TMP_OUT subdirs
+# to eliminate sequential `tsc` startup/typecheck overhead (~5x faster).
+TSC_PIDS=()
+TSC_LOGS=()
+TSC_LABELS=()
+launch_tsc() {
+  local label="$1"
+  shift
+  local log_file="${TMP_OUT}/tsc_${label}.log"
+  run_tsc "$@" >"${log_file}" 2>&1 &
+  TSC_PIDS+=("$!")
+  TSC_LOGS+=("${log_file}")
+  TSC_LABELS+=("${label}")
+}
+
+launch_tsc "main" -p "${ROOT}/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/main" --rootDir "${ROOT}"
 if [[ -f "${ROOT}/ui/theme/tsconfig.json" ]]; then
-  run_tsc -p "${ROOT}/ui/theme/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/theme" --rootDir "${ROOT}/ui/theme"
+  launch_tsc "theme" -p "${ROOT}/ui/theme/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/theme" --rootDir "${ROOT}/ui/theme"
 fi
 if [[ -f "${ROOT}/ui/core/tsconfig.sw.json" && -f "${ROOT}/ui/core/sw.ts" ]]; then
-  run_tsc -p "${ROOT}/ui/core/tsconfig.sw.json" --noEmit false --outDir "${TMP_OUT}/core_sw" --rootDir "${ROOT}/ui/core"
+  launch_tsc "core_sw" -p "${ROOT}/ui/core/tsconfig.sw.json" --noEmit false --outDir "${TMP_OUT}/core_sw" --rootDir "${ROOT}/ui/core"
 fi
 if [[ -f "${ROOT}/ui/gallery/tsconfig.json" ]]; then
-  run_tsc -p "${ROOT}/ui/gallery/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/gallery" --rootDir "${ROOT}/ui"
+  launch_tsc "gallery" -p "${ROOT}/ui/gallery/tsconfig.json" --noEmit false --outDir "${TMP_OUT}/gallery" --rootDir "${ROOT}/ui"
 fi
 if [[ -d "${ROOT}/plugins" ]]; then
   while IFS= read -r -d '' ptsconfig; do
     pui_dir="$(dirname "${ptsconfig}")"
     pname="$(basename "$(dirname "${pui_dir}")")"
-    run_tsc -p "${ptsconfig}" --noEmit false --outDir "${TMP_OUT}/plugin_ui/${pname}" --rootDir "${ROOT}"
+    launch_tsc "plugin_${pname}" -p "${ptsconfig}" --noEmit false --outDir "${TMP_OUT}/plugin_ui/${pname}" --rootDir "${ROOT}"
   done < <(find "${ROOT}/plugins" -mindepth 3 -maxdepth 3 -type f -path '*/ui/tsconfig.json' -print0 | LC_ALL=C sort -z)
+fi
+
+TSC_FAIL=0
+for i in "${!TSC_PIDS[@]}"; do
+  if ! wait "${TSC_PIDS[$i]}"; then
+    TSC_FAIL=1
+    echo "  ✗ tsc failed for ${TSC_LABELS[$i]}:" >&2
+    cat "${TSC_LOGS[$i]}" >&2
+  elif [[ -s "${TSC_LOGS[$i]}" ]]; then
+    cat "${TSC_LOGS[$i]}"
+  fi
+done
+if [[ "${TSC_FAIL}" != "0" ]]; then
+  exit 1
 fi
 
 TS_SOURCES=()

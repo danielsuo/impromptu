@@ -1,6 +1,6 @@
 //! Behavioral tests for `plugins/agent` Store ORM lifecycle and tools.
 
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 use agent_test_common as common;
 
 use common::{reply_calls, reply_text, run_turn, tc, MockModel};
@@ -1824,7 +1824,7 @@ mod relocated_store_domain {
     use async_trait::async_trait;
     use common::{reply_calls as mr_calls, reply_text as mr_text, run_turn, tc, MockModel};
     use impromptu_core::{Context, Event, Output};
-    use impromptu_host::{ChunkSink, ContextTurnExt, Message, Model, ModelReply};
+    use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model, ModelReply};
     use impromptu_store::{
         watch_since, Caller, CommitError, CommitOp, Handle, NodePutReq, Precondition, Store,
         StoreAdapter, StoreConfig, StoreRouter, StoreWatchFilter, StoreWatcher, StoreWatcherConfig,

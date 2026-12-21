@@ -7,7 +7,7 @@ use impromptu_core::{
     has_pending_event, matches_event, matches_event_pattern, state_get, Context, Event, EventQueue,
     Preempted, TraceRecord,
 };
-use impromptu_host::{
+use crate::{
     ContextToolExt, ContextTurnExt, Message, ModelReply, Part, StepDecision, StreamChunk,
     ToolCall, ToolResult, TurnPark,
 };
@@ -482,6 +482,37 @@ fn stamp_wire_messages(msgs: &[Message], stamp: &str) -> Vec<Message> {
     out
 }
 
+fn compaction_progress_notice(since_progress: u32, limit: u32) -> Option<String> {
+    if limit == 0 || since_progress == 0 || since_progress >= limit {
+        return None;
+    }
+    let remaining = limit - since_progress;
+    Some(format!(
+        "[context compacted: {since_progress}/{limit} without write progress in this turn; \
+         {remaining} remaining before abort — avoid bulk re-reading elided files; \
+         record findings or edit incrementally]"
+    ))
+}
+
+fn append_wire_user_notice(msgs: &mut [Message], notice: &str) {
+    let Some(last) = msgs.last_mut().filter(|m| m.role == "user") else {
+        return;
+    };
+    let push_line = |dst: &mut String| {
+        if !dst.is_empty() && !dst.ends_with('\n') {
+            dst.push('\n');
+        }
+        dst.push_str(notice);
+    };
+    if last.parts.is_empty() {
+        push_line(&mut last.content);
+    } else if let Some(Part::Text { text }) = last.parts.last_mut() {
+        push_line(text);
+    } else {
+        last.parts.push(Part::Text { text: notice.to_string() });
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ResumedTools {
     pub completed: Vec<(usize, ToolResult)>,
@@ -692,6 +723,32 @@ pub(crate) async fn emit_tr(
         .await;
 }
 
+/// Emits a trace record using a fresh uncancelled token so shutdown/preemption tape framing
+/// still reaches non-lossy out-of-process recorders (such as `oop.tape`) after `t.stop` fires.
+pub(crate) async fn emit_tr_uncancelled(
+    ctx: &mut Context,
+    q: &EventQueue,
+    seq: u64,
+    k: &str,
+    i: Value,
+    o: Value,
+) {
+    let uncancelled = CancellationToken::new();
+    ctx.emit_trace_event(q, &uncancelled, TraceRecord { kind: k, seq, input: i, output: o, ms: 0 })
+        .await;
+}
+
+pub(crate) async fn emit_repaired_tool_traces(
+    ctx: &mut Context,
+    q: &EventQueue,
+    seq: u64,
+    repaired: &[(ToolCall, ToolResult)],
+) {
+    for (call, res) in repaired {
+        emit_tr_uncancelled(ctx, q, seq, "tool", json!(call), json!(res)).await;
+    }
+}
+
 /// Typed terminal outcome for a single turn inside `finish_turn`.
 ///
 /// Structurally separates plugin-initiated turn denials / step aborts (which record a
@@ -749,7 +806,7 @@ async fn invoke_model_attempt(
         res
     };
     let drain =
-        impromptu_host::plugin::drain_model_stream(&cbs, rx, turn, step, &snap, &state, q);
+        crate::plugin::drain_model_stream(&cbs, rx, turn, step, &snap, &state, q);
     let (reply, outs) = ctx.race_preempt(q, stop, async { tokio::join!(run, drain) }).await?;
     let ms = t0.elapsed().as_millis() as u64;
     for (_name, o) in outs {
@@ -773,7 +830,7 @@ fn resolve_turn_model_id(ctx: &Context) -> Option<String> {
     }
     if let Some(mid) = ctx
         .extensions
-        .get::<impromptu_host::plugin::ActiveModelSlot>()
+        .get::<crate::plugin::ActiveModelSlot>()
         .and_then(|s| s.get())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -1231,7 +1288,13 @@ pub(crate) async fn step_model(
         }
         let cur = ctx.turn_state();
         let (msgs, specs) = (cur.messages.clone(), cur.tool_specs.clone());
-        let wire_msgs = stamp_wire_messages(&msgs, &current_now_stamp(&eff_cfg.timezone));
+        let mut wire_msgs = stamp_wire_messages(&msgs, &current_now_stamp(&eff_cfg.timezone));
+        if let Some(notice) = compaction_progress_notice(
+            t.compactions_since_progress,
+            eff_cfg.max_compactions_per_turn,
+        ) {
+            append_wire_user_notice(&mut wire_msgs, &notice);
+        }
         let att = invoke_model_attempt(ctx, &wire_msgs, &specs, num, t.step, &t.q, &t.stop).await?;
         let names: Vec<_> = specs.iter().filter_map(|s| s["name"].as_str()).collect();
         let m_in = json!({"turn": num, "step": t.step, "messages": *msgs, "tools": names});
@@ -1519,7 +1582,14 @@ pub(crate) async fn step_tools(
 /// remain valid across OpenAI, Anthropic, and Gemini wire contracts. Returns the count of
 /// synthesized `ToolResult` entries.
 pub fn repair_unmatched_tool_calls(messages: &mut Vec<Message>, reason: &str) -> usize {
-    let mut synthesized = 0usize;
+    repair_unmatched_tool_calls_collect(messages, reason).len()
+}
+
+pub(crate) fn repair_unmatched_tool_calls_collect(
+    messages: &mut Vec<Message>,
+    reason: &str,
+) -> Vec<(ToolCall, ToolResult)> {
+    let mut synthesized = Vec::new();
     let mut i = 0usize;
     while i < messages.len() {
         let is_assistant_calls = matches!(messages[i].role.as_str(), "model" | "assistant")
@@ -1552,18 +1622,22 @@ pub fn repair_unmatched_tool_calls(messages: &mut Vec<Message>, reason: &str) ->
             std::collections::HashSet::new()
         };
         let err_msg = format!("[preempted: {reason}]");
-        let missing: Vec<ToolResult> = calls
+        let missing_pairs: Vec<(ToolCall, ToolResult)> = calls
             .into_iter()
             .filter(|c| !answered.contains(&c.id))
-            .map(|c| ToolResult {
-                id: c.id,
-                name: c.name,
-                output: Err(err_msg.clone()),
-                parts: Vec::new(),
+            .map(|c| {
+                let res = ToolResult {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    output: Err(err_msg.clone()),
+                    parts: Vec::new(),
+                };
+                (c, res)
             })
             .collect();
-        if !missing.is_empty() {
-            synthesized += missing.len();
+        if !missing_pairs.is_empty() {
+            let missing: Vec<ToolResult> = missing_pairs.iter().map(|(_, r)| r.clone()).collect();
+            synthesized.extend(missing_pairs);
             if next_has_results {
                 messages[i + 1].results.extend(missing);
             } else {

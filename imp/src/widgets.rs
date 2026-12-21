@@ -2,11 +2,9 @@
 
 use crate::EngineOpts;
 use impromptu_core::Context;
-use impromptu_host::config::{
-    config_path, is_child_agent_process, resolve_config_path, try_load_config_section,
-};
-use impromptu_host::process::ChildProcessGroup;
-use impromptu_host::ContextTurnExt;
+use impromptu_core::config::{config_path, is_child_agent_process, resolve_config_path, try_load_config_section};
+use impromptu_core::child::ChildProcessGroup;
+use impromptu_turn::ContextTurnExt;
 use impromptu_store::{
     canonical_store_path_str, ensure_store_daemon, is_memory_target, is_remote_store_target,
     resolve_shared_store_socket_path, resolve_store_db_path, resolve_ui_discovery_path,
@@ -97,6 +95,11 @@ pub trait UiHandle: Send + Sync {
 #[async_trait::async_trait]
 pub trait UiBackend: Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
+
+    /// Returns domain `core::rpc` contract methods owned by this UI backend (e.g. `widget/action`).
+    fn rpc_contract_methods(&self) -> Vec<impromptu_core::rpc::MethodSpec> {
+        Vec::new()
+    }
 
     async fn run_subcommand(
         &self,

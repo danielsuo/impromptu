@@ -5,14 +5,17 @@
 
 use base64::Engine as _;
 use impromptu_core::{lock_or_recover, Context, Plugin};
-use impromptu_host::config::{
-    is_loopback_host, load_config_json, opt_trimmed, redact_secrets, resolve_config_path,
+use impromptu_core::config::{is_loopback_host, load_config_json, opt_trimmed, resolve_config_path};
+use impromptu_core::redact::redact_secrets;
+use impromptu_core::plugin::{
+    resolve_named_plugin_group,
+    ConfigReloadParams,
+    ConfigReloadResult,
+    GroupConfigEntry,
+    HelloParams,
 };
-use impromptu_host::plugin::{
-    resolve_named_plugin_group, ConfigReloadParams, ConfigReloadResult, GroupConfigEntry,
-    HelloParams, PluginBuilder,
-};
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
+use impromptu_turn::plugin::PluginBuilder;
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

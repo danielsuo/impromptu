@@ -1,5 +1,5 @@
-use impromptu_host::{Message, Model, Part, ToolCall, FuncToolExt, OutputTurnExt};
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::{Message, Model, Part, ToolCall, FuncToolExt, OutputTurnExt};
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 pub(crate) mod common;
 mod guard_tests;
 
@@ -58,7 +58,7 @@ pub(crate) async fn ctx_call(
     name: &str,
     args: Value,
 ) -> Result<String, String> {
-    use impromptu_host::ContextToolExt;
+    use impromptu_turn::ContextToolExt;
     let q = impromptu_core::EventQueue::default();
     let stop = impromptu_core::CancellationToken::new();
     let mut res = ctx
@@ -558,10 +558,13 @@ async fn fs_tools_supports_pluggable_read_operations_backend_and_would_refuse() 
 #[tokio::test]
 async fn r1_p1_startup_disabled_safe_fs_hot_reload_to_enabled_dispatches_events() {
     use impromptu_core::{Context, Event, Input};
-    use impromptu_host::plugin::{
-        event_pattern_matches as event_matches_pattern, load_plugins_from_config,
-        resolve_bare_plugin_exe, ExecPlugins, GroupConfigEntry,
+    use impromptu_core::contracts::event_pattern_matches as event_matches_pattern;
+    use impromptu_core::plugin::{
+        load_plugins_from_config,
+        resolve_bare_plugin_exe,
+        GroupConfigEntry,
     };
+    use impromptu_turn::plugin::ExecPlugins;
     use std::collections::BTreeMap;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -643,7 +646,7 @@ async fn r1_p1_startup_disabled_safe_fs_hot_reload_to_enabled_dispatches_events(
         .reload_handle()
         .reload_plugin(
             "fs",
-            impromptu_host::plugin::rpc::ConfigReloadParams {
+            impromptu_core::plugin::ConfigReloadParams {
                 config: json!({}),
                 group_configs: next_groups,
             },

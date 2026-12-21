@@ -12,7 +12,7 @@ use impromptu_feedback::{
     promoted_task_id_for_feedback, FeedbackFlywheel, FeedbackFlywheelConfig, FeedbackStatus,
     EDGE_KIND_ADDRESSES, EDGE_KIND_PROMOTES, FEEDBACK_NODE_KIND, TASK_SOURCE_HUMAN_FEEDBACK,
 };
-use impromptu_host::{ContextTurnExt, FuncToolExt};
+use impromptu_turn::{ContextTurnExt, FuncToolExt};
 use impromptu_store::{
     open_store_path, Caller, CommitOp, MemoryBackend, NodePutReq, Precondition, Store, StoreBackend,
     StoreHooks,
@@ -43,7 +43,7 @@ fn default_oss_plugin_roots_and_config_include_feedback() {
     assert!(manifest.is_file(), "missing manifest at {}", manifest.display());
 
     let root = manifest.parent().unwrap().to_path_buf();
-    let specs = impromptu_host::plugin::load_plugins_from_roots(&[root]).unwrap();
+    let specs = impromptu_core::plugin::load_plugins_from_roots(&[root]).unwrap();
     assert_eq!(specs.len(), 1);
     let spec = &specs[0];
     assert_eq!(spec.name, "feedback");

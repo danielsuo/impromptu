@@ -4,19 +4,22 @@
 use super::{ActorBridge, WakeStamp};
 use crate::actors::{
     actor_delete, actor_get, actor_patch_meta, agent_list, canonical_actor_id,
-    eval_actor_liveness, strip_agent_prefix, Actor,
+    eval_actor_liveness, strip_agent_prefix, Actor, META_LIFECYCLE, META_MANUALLY_STOPPED,
+    META_RETIRED, TAG_OFFLINE, TAG_RETIRED,
 };
-use crate::edges::EDGE_KIND_CLAIMS;
+use crate::edges::{watcher_cursor_get, watcher_cursor_set, EDGE_KIND_CLAIMS};
 use crate::path_locks::{LockIndex, STATE_LOCKS_INDEX};
-use crate::spawn::{AgentStartArgs, AgentStopArgs, ChildSpec, SpawnHandle};
-use crate::store_util::{status_of, statuses_of};
+use crate::spawn::{
+    parse_target_uri, AgentStartArgs, AgentStopArgs, ChildSpec, ParsedTargetUri, SpawnHandle,
+};
+use crate::store_util::{has_tag, status_of, statuses_of};
 use crate::task_dispatch::{TAG_LOCK, TAG_TASK};
 use impromptu_core::{Context, EventQueue};
-use impromptu_host::config::try_load_config;
-use impromptu_host::{ContextToolExt, FuncToolExt, ToolCall};
+use impromptu_core::config::try_load_config;
+use impromptu_turn::{ContextToolExt, FuncToolExt, ToolCall};
 use impromptu_store::{
     epoch_now_ms, format_state_node_id, opt_trimmed_str, parse_actor_state_node_id, Caller,
-    CommitOp, Node, NodeQuery, Store, STORE_PRINCIPAL,
+    CommitError, CommitOp, Node, NodeQuery, Store, StoreEvent, STORE_PRINCIPAL,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -41,8 +44,22 @@ pub const META_LAST_TURN_MS: &str = "last_turn_ms";
 pub const EVENT_AGENT_PAGED_OUT: &str = "agent.paged_out";
 /// Store event emitted when a paged-out agent is transparently re-paged in on `wake.deliver`.
 pub const EVENT_AGENT_PAGED_IN: &str = "agent.paged_in";
+/// Store event emitted to `escalation_target` when automatic page-in retries are exhausted.
+pub const EVENT_AGENT_PAGE_IN_FAILED: &str = "agent.page_in_failed";
 /// Store event emitted when an ephemeral agent is retired by the watchdog.
 pub const EVENT_AGENT_RETIRED: &str = "agent.retired";
+/// Store event emitted by `ActorBridge` when a control or wake-relay event fails.
+pub(crate) const EVENT_AGENT_ERROR: &str = "agent.error";
+/// Default maximum automatic page-in attempts before alerting `escalation_target`.
+pub const DEFAULT_PAGE_IN_MAX_ATTEMPTS: u32 = 3;
+/// Default base exponential-backoff delay (ms) between failed page-in retries.
+pub const DEFAULT_PAGE_IN_BACKOFF_MS: u64 = 1_000;
+/// Maximum exponential-backoff delay (ms) between failed page-in retries.
+pub const MAX_PAGE_IN_BACKOFF_MS: u64 = 60_000;
+
+pub(super) const TAG_PAGED_OUT: &str = "paged_out";
+pub(super) const MAX_PENDING_PAGE_IN_WAKES: usize = 32;
+const DEFAULT_ESCALATION_TARGET: &str = "role:lead";
 
 const TAG_STATE: &str = "state";
 const TAG_ACTOR: &str = "actor";
@@ -54,6 +71,80 @@ pub(super) const REASON_IDLE_PAGE_OUT: &str = "idle_page_out";
 const REASON_CLOSED_CARD_RETIRED: &str = "ephemeral_closed_card_retired";
 const REASON_IDLE_RETIRED: &str = "ephemeral_idle_retired";
 const GIT_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PageInOutcome {
+    Started,
+    Deferred,
+    NotApplicable,
+}
+
+struct PageInFailure<'a> {
+    canonical: &'a str,
+    bare: &'a str,
+    ev: &'a StoreEvent,
+    attempts: u32,
+    pending_seqs: Vec<u64>,
+    error: &'a str,
+    escalation_override: Option<&'a str>,
+}
+
+const PAGE_IN_CURSOR_SOURCE_LOOKBACK: u64 = 64;
+
+pub(super) fn wake_source_seq(ev: &StoreEvent) -> Option<u64> {
+    let direct = ev.payload.get("source_seq").and_then(Value::as_u64).filter(|&s| s > 0);
+    let items_min = ev
+        .payload
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|it| it.get("source_seq").and_then(Value::as_u64))
+        .filter(|&s| s > 0)
+        .min();
+    direct.into_iter().chain(items_min).min()
+}
+
+fn seed_missing_page_in_cursor(
+    store: &Store,
+    bare: &str,
+    wake_seq: u64,
+    source_seq: u64,
+) -> Result<(), String> {
+    if wake_seq == 0 || watcher_cursor_get(store, bare)?.is_some() {
+        return Ok(());
+    }
+    let mut seed = wake_seq - 1;
+    // When the triggering `source_seq` sits just before `wake_seq` with no intervening `shutdown`
+    // event, seed before `source_seq` (matching a normal pre-wake cursor) so `register_agent_spec`
+    // copying `watcher_cursor` into `meta.consumed_wake_seq` does not hide pending `looking…`
+    // activity before the respawned child starts its first turn.
+    if source_seq > 0
+        && source_seq < wake_seq
+        && wake_seq - source_seq <= PAGE_IN_CURSOR_SOURCE_LOOKBACK
+    {
+        let candidate = source_seq - 1;
+        let span = usize::try_from(wake_seq - candidate).unwrap_or(usize::MAX);
+        let has_shutdown = store
+            .events_since(candidate, Some(span))?
+            .iter()
+            .any(|e| e.seq < wake_seq && e.kind == "shutdown");
+        if !has_shutdown {
+            seed = candidate;
+        }
+    }
+    watcher_cursor_set(store, bare, seed)
+}
+
+pub(super) fn page_in_backoff_ms(base: Duration, attempts: u32) -> i64 {
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(MAX_PAGE_IN_BACKOFF_MS);
+    if base_ms == 0 {
+        return 0;
+    }
+    let shift = attempts.saturating_sub(1).min(16);
+    let scaled = base_ms.saturating_mul(1u64 << shift);
+    i64::try_from(scaled.min(MAX_PAGE_IN_BACKOFF_MS)).unwrap_or(i64::MAX)
+}
 
 struct RuntimeGuardOpts {
     check_os_children: bool,
@@ -116,6 +207,11 @@ impl ActorBridge {
         wd: &Arc<Mutex<SwarmCapacityWatchdog>>,
         now_ms: i64,
     ) -> Result<WatchdogActionReport, String> {
+        let escalation_target = {
+            let g = wd.lock().unwrap_or_else(|e| e.into_inner());
+            g.cfg.escalation_target.clone()
+        };
+        let _ = self.retry_pending_page_ins_with_target(now_ms, Some(&escalation_target)).await;
         let self_p = self.cfg.spawn.config().self_principal;
         let caller = Caller::new(&self_p);
         let wake_snapshot = self.wake_snapshot();
@@ -131,16 +227,22 @@ impl ActorBridge {
         })
         .await
         .map_err(|e| e.to_string())??;
-        Ok(self.apply_watchdog_report_with_opts(rep, &opts, now_ms).await)
+        let action_rep = self.apply_watchdog_report_with_opts(rep, &opts, now_ms).await;
+        if !action_rep.paged_out.is_empty() {
+            wd.lock().unwrap_or_else(|e| e.into_inner()).record_paged_out(&action_rep.paged_out);
+        }
+        Ok(action_rep)
     }
 
     /// Runs a single deterministic watchdog sweep at `now_ms` and applies eligible retirements
-    /// (closed-card + unbound idle ephemeral) and safe idle page-outs.
+    /// (closed-card + unbound idle ephemeral), safe idle page-outs, and due page-in retries.
     pub async fn run_watchdog_sweep_once(
         &self,
         wd: &mut SwarmCapacityWatchdog,
         now_ms: i64,
     ) -> Result<WatchdogActionReport, String> {
+        let escalation_target = wd.cfg.escalation_target.clone();
+        let _ = self.retry_pending_page_ins_with_target(now_ms, Some(&escalation_target)).await;
         let self_p = self.cfg.spawn.config().self_principal;
         let caller = Caller::new(&self_p);
         let opts = WatchdogApplyOpts::from_config(
@@ -158,7 +260,9 @@ impl ActorBridge {
         .map_err(|e| e.to_string())?;
         *wd = wd_back;
         let rep = res?;
-        Ok(self.apply_watchdog_report_with_opts(rep, &opts, now_ms).await)
+        let action_rep = self.apply_watchdog_report_with_opts(rep, &opts, now_ms).await;
+        wd.record_paged_out(&action_rep.paged_out);
+        Ok(action_rep)
     }
 
     /// Applies the retirement and idle page-out candidates from a [`CapacitySweepReport`],
@@ -238,21 +342,118 @@ impl ActorBridge {
         last_turn.is_some_and(|lt| elapsed_secs(lt, now_ms) < idle_secs)
     }
 
-    /// Re-pages in `canonical` if it is currently stopped, marked `meta.paged_out = true`, and
-    /// owned by this supervisor. Caller must hold `self.paging_lock`. Returns `Ok(true)` when the
-    /// actor was started.
+    /// Retries any queued `wake.deliver` page-ins whose exponential-backoff deadline has elapsed
+    /// at `now_ms`. Returns the number of actors whose queued wakes were relayed.
+    pub async fn retry_pending_page_ins(&self, now_ms: i64) -> usize {
+        self.retry_pending_page_ins_with_target(now_ms, None).await
+    }
+
+    async fn retry_pending_page_ins_with_target(
+        &self,
+        now_ms: i64,
+        escalation_target: Option<&str>,
+    ) -> usize {
+        let due = self.due_page_in_retries(now_ms);
+        let mut delivered = 0usize;
+        for (canonical, ev) in due {
+            match self.relay_wake_deliver_at(&ev, now_ms, true, escalation_target).await {
+                Ok(true) => delivered += 1,
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!("[watchdog] page-in retry for '{canonical}' failed: {err}");
+                }
+            }
+        }
+        delivered
+    }
+
+    fn resolve_escalation_target(&self, override_target: Option<&str>) -> String {
+        override_target
+            .and_then(|s| opt_trimmed_str(Some(s)))
+            .or_else(|| {
+                self.watchdog
+                    .as_ref()
+                    .and_then(|w| opt_trimmed_str(Some(w.escalation_target.as_str())))
+            })
+            .unwrap_or(DEFAULT_ESCALATION_TARGET)
+            .to_string()
+    }
+
+    async fn emit_page_in_failed(&self, failure: PageInFailure<'_>) {
+        let PageInFailure {
+            canonical,
+            bare,
+            ev,
+            attempts,
+            pending_seqs,
+            error: err,
+            escalation_override,
+        } = failure;
+        let target = self.resolve_escalation_target(escalation_override);
+        let max_attempts = self.page_in_max_attempts;
+        let mut payload = json!({
+            "actor_id": canonical,
+            "principal": bare,
+            "attempts": attempts,
+            "max_attempts": max_attempts,
+            "error": err,
+            "wake_seq": ev.seq,
+            "pending_wake_seqs": pending_seqs,
+            "urgent": true,
+            "text": format!(
+                "[escalation] Failed to page in @{bare} ({canonical}) after {attempts} attempt(s) for wake seq {}: {err}",
+                ev.seq
+            ),
+        });
+        if let Some(node_id) = ["node_id", "thread_id"]
+            .into_iter()
+            .find_map(|k| opt_trimmed_str(ev.payload.get(k).and_then(Value::as_str)))
+        {
+            payload["node_id"] = json!(node_id);
+        }
+        let st = self.cfg.store.clone();
+        let caller = Caller::new(&self.cfg.spawn.config().self_principal);
+        let target_log = target.clone();
+        let bare_log = bare.to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            st.emit_event(&caller, EVENT_AGENT_PAGE_IN_FAILED, &target, Some(payload))
+        })
+        .await;
+        match res {
+            Ok(Ok(_)) => {}
+            Ok(Err(emit_err)) => eprintln!(
+                "[watchdog] failed to emit {EVENT_AGENT_PAGE_IN_FAILED} for '{bare_log}' to '{target_log}': {emit_err}"
+            ),
+            Err(join_err) => eprintln!(
+                "[watchdog] failed to join {EVENT_AGENT_PAGE_IN_FAILED} emit for '{bare_log}': {join_err}"
+            ),
+        }
+    }
+
+    /// Re-pages in `canonical` if it is currently stopped, satisfies
+    /// [`is_paged_out_wakeable_actor`], and is owned by this supervisor. Caller must hold
+    /// `self.paging_lock`. Seeds a missing `watcher_cursors` row before the triggering wake
+    /// (`source_seq - 1` when within [`PAGE_IN_CURSOR_SOURCE_LOOKBACK`] with no intervening
+    /// `shutdown`, else `earliest_wake_seq - 1`) before starting so `proc://` children never jump
+    /// past the triggering `wake.deliver`. On start
+    /// failure, queues `ev` for bounded exponential-backoff retry and emits
+    /// [`EVENT_AGENT_PAGE_IN_FAILED`] to `escalation_target` once exhausted.
     pub(super) async fn maybe_page_in_actor_locked(
         &self,
         agent_id: &str,
         canonical: &str,
-    ) -> Result<bool, String> {
+        ev: &StoreEvent,
+        now_ms: i64,
+        is_retry: bool,
+        escalation_override: Option<&str>,
+    ) -> Result<PageInOutcome, String> {
         let bare = strip_agent_prefix(agent_id).to_string();
         let self_p = self.cfg.spawn.config().self_principal;
         if bare.is_empty() || bare == strip_agent_prefix(&self_p) {
-            return Ok(false);
+            return Ok(PageInOutcome::NotApplicable);
         }
         if self.cfg.spawn.is_running(&bare) {
-            return Ok(false);
+            return Ok(PageInOutcome::NotApplicable);
         }
         let st = self.cfg.store.clone();
         let cid = canonical.to_string();
@@ -260,16 +461,61 @@ impl ActorBridge {
             .await
             .map_err(|e| e.to_string())??
         else {
-            return Ok(false);
+            return Ok(PageInOutcome::NotApplicable);
         };
-        if !is_paged_out_actor(&actor) || !is_owned_by_supervisor(&actor, &self.cfg.spawn, &self_p)
+        if !is_paged_out_wakeable_actor(&actor)
+            || !is_owned_by_supervisor(&actor, &self.cfg.spawn, &self_p)
         {
-            return Ok(false);
+            return Ok(PageInOutcome::NotApplicable);
         }
-        self.cfg
-            .spawn
-            .tool_start(AgentStartArgs { principal: bare.clone(), ..Default::default() })
-            .await?;
+        if self.should_defer_page_in(canonical, ev, now_ms, is_retry) {
+            return Ok(PageInOutcome::Deferred);
+        }
+
+        let earliest_seq = self
+            .earliest_pending_page_in_seq(canonical)
+            .map_or(ev.seq, |s| if ev.seq == 0 { s } else { s.min(ev.seq) });
+        let earliest_source_seq = self
+            .earliest_pending_page_in_source_seq(canonical)
+            .into_iter()
+            .chain(wake_source_seq(ev))
+            .min()
+            .unwrap_or(0);
+        let start_res: Result<(), String> = async {
+            if earliest_seq > 0 {
+                let st_cur = self.cfg.store.clone();
+                let bare_cur = bare.clone();
+                tokio::task::spawn_blocking(move || {
+                    seed_missing_page_in_cursor(&st_cur, &bare_cur, earliest_seq, earliest_source_seq)
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+            }
+            self.cfg
+                .spawn
+                .tool_start(AgentStartArgs { principal: bare.clone(), ..Default::default() })
+                .await
+                .map(|_| ())
+        }
+        .await;
+        if let Err(err) = start_res {
+            if let Some((attempts, pending_seqs)) =
+                self.record_page_in_failure(canonical, ev, now_ms)
+            {
+                self.emit_page_in_failed(PageInFailure {
+                    canonical,
+                    bare: &bare,
+                    ev,
+                    attempts,
+                    pending_seqs,
+                    error: &err,
+                    escalation_override,
+                })
+                .await;
+            }
+            return Err(err);
+        }
+
         let st_patch = self.cfg.store.clone();
         let bare_patch = bare.clone();
         let cid_emit = canonical.to_string();
@@ -286,7 +532,7 @@ impl ActorBridge {
         })
         .await
         .map_err(|e| e.to_string())??;
-        Ok(true)
+        Ok(PageInOutcome::Started)
     }
 
     pub(super) async fn clear_paged_out_if_set(&self, canonical: &str) {
@@ -625,50 +871,109 @@ impl ActorBridge {
 
         let mut cleaned_ws: Option<String> = None;
         let mut skipped_dirty_ws: Option<String> = None;
+        let mut skipped_in_use_ws: Option<String> = None;
         if let (true, Some(ws_id), Some(ws_ctx)) =
             (closed && ws.is_dev, ws.id.as_deref(), self.workspace_tool_ctx(TOOL_WORKSPACE_GC))
         {
-            match self
-                .invoke_workspace_tool(
-                    ws_ctx,
-                    TOOL_WORKSPACE_GC,
-                    format!("watchdog-gc-{bare}"),
-                    json!({ "id": ws_id, "force": false }),
-                )
-                .await
+            let st_ws = self.cfg.store.clone();
+            let sh_ws = sh.clone();
+            let bare_ws = bare.clone();
+            let bound_ws = bound.clone();
+            let ws_id_owned = ws_id.to_string();
+            let ws_in_use = match tokio::task::spawn_blocking(move || {
+                workspace_still_referenced(&st_ws, &sh_ws, &bare_ws, &bound_ws, &ws_id_owned)
+            })
+            .await
             {
-                Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                    Ok(val) => {
-                        let skipped_dirty = val
-                            .get("skipped_dirty")
-                            .and_then(Value::as_array)
-                            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(ws_id)));
-                        if skipped_dirty {
-                            if already_offline {
-                                // Leave dirty workspace intact on disk (force=false), but still
-                                // retire the already-exited ephemeral actor so it does not linger.
-                                skipped_dirty_ws = Some(ws_id.to_string());
-                            } else {
-                                out.skipped.push(WatchdogSkip::new(
-                                    &bare,
-                                    WatchdogActionKind::Retire,
-                                    WatchdogSkipReason::DirtyWorkspace,
-                                ));
-                                return;
+                Ok(Ok(in_use)) => in_use,
+                Ok(Err(err)) => {
+                    eprintln!("[watchdog] workspace reuse check failed for '{ws_id}': {err}");
+                    out.skipped.push(WatchdogSkip::new(
+                        &bare,
+                        WatchdogActionKind::Retire,
+                        WatchdogSkipReason::WorkspaceGcFailed,
+                    ));
+                    return;
+                }
+                Err(err) => {
+                    eprintln!("[watchdog] workspace reuse check panicked for '{ws_id}': {err}");
+                    out.skipped.push(WatchdogSkip::new(
+                        &bare,
+                        WatchdogActionKind::Retire,
+                        WatchdogSkipReason::WorkspaceGcFailed,
+                    ));
+                    return;
+                }
+            };
+            if ws_in_use {
+                // Keep the workspace intact for the active/paged-out retry worker or non-terminal
+                // task referencing it, while still retiring this superseded ephemeral actor.
+                skipped_in_use_ws = Some(ws_id.to_string());
+            } else {
+                match self
+                    .invoke_workspace_tool(
+                        ws_ctx,
+                        TOOL_WORKSPACE_GC,
+                        format!("watchdog-gc-{bare}"),
+                        json!({ "id": ws_id, "force": false }),
+                    )
+                    .await
+                {
+                    Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                        Ok(val) => {
+                            let skipped_dirty = val
+                                .get("skipped_dirty")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(ws_id)));
+                            if skipped_dirty {
+                                if already_offline {
+                                    // Leave dirty workspace intact on disk (force=false), but still
+                                    // retire the already-exited ephemeral actor so it does not linger.
+                                    skipped_dirty_ws = Some(ws_id.to_string());
+                                } else {
+                                    out.skipped.push(WatchdogSkip::new(
+                                        &bare,
+                                        WatchdogActionKind::Retire,
+                                        WatchdogSkipReason::DirtyWorkspace,
+                                    ));
+                                    return;
+                                }
+                            }
+                            let removed = val
+                                .get("removed")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(ws_id)));
+                            if removed {
+                                cleaned_ws = Some(ws_id.to_string());
                             }
                         }
-                        let removed = val
-                            .get("removed")
-                            .and_then(Value::as_array)
-                            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(ws_id)));
-                        if removed {
-                            cleaned_ws = Some(ws_id.to_string());
+                        Err(err) => {
+                            eprintln!(
+                                "[watchdog] invalid {TOOL_WORKSPACE_GC} payload for '{ws_id}': {err}"
+                            );
+                            out.skipped.push(WatchdogSkip::new(
+                                &bare,
+                                WatchdogActionKind::Retire,
+                                WatchdogSkipReason::WorkspaceGcFailed,
+                            ));
+                            return;
+                        }
+                    },
+                    Err(err) if is_workspace_not_found_err(&err) => {}
+                    Err(err) if is_workspace_dirty_err(&err) => {
+                        if already_offline {
+                            skipped_dirty_ws = Some(ws_id.to_string());
+                        } else {
+                            out.skipped.push(WatchdogSkip::new(
+                                &bare,
+                                WatchdogActionKind::Retire,
+                                WatchdogSkipReason::DirtyWorkspace,
+                            ));
+                            return;
                         }
                     }
                     Err(err) => {
-                        eprintln!(
-                            "[watchdog] invalid {TOOL_WORKSPACE_GC} payload for '{ws_id}': {err}"
-                        );
+                        eprintln!("[watchdog] {TOOL_WORKSPACE_GC} failed for '{ws_id}': {err}");
                         out.skipped.push(WatchdogSkip::new(
                             &bare,
                             WatchdogActionKind::Retire,
@@ -676,28 +981,6 @@ impl ActorBridge {
                         ));
                         return;
                     }
-                },
-                Err(err) if is_workspace_not_found_err(&err) => {}
-                Err(err) if is_workspace_dirty_err(&err) => {
-                    if already_offline {
-                        skipped_dirty_ws = Some(ws_id.to_string());
-                    } else {
-                        out.skipped.push(WatchdogSkip::new(
-                            &bare,
-                            WatchdogActionKind::Retire,
-                            WatchdogSkipReason::DirtyWorkspace,
-                        ));
-                        return;
-                    }
-                }
-                Err(err) => {
-                    eprintln!("[watchdog] {TOOL_WORKSPACE_GC} failed for '{ws_id}': {err}");
-                    out.skipped.push(WatchdogSkip::new(
-                        &bare,
-                        WatchdogActionKind::Retire,
-                        WatchdogSkipReason::WorkspaceGcFailed,
-                    ));
-                    return;
                 }
             }
         }
@@ -719,8 +1002,9 @@ impl ActorBridge {
         let self_caller = Caller::new(&self_p);
         let cleaned_for_ev = cleaned_ws.clone();
         let skipped_dirty_for_ev = skipped_dirty_ws.clone();
+        let skipped_in_use_for_ev = skipped_in_use_ws.clone();
         let prune_state = delete_retired || closed;
-        let pruned = tokio::task::spawn_blocking(move || {
+        let (pruned, delete_failed) = tokio::task::spawn_blocking(move || {
             let pruned = if prune_state {
                 match prune_agent_state_nodes(&st_d, &bare_d) {
                     Ok(ids) => ids,
@@ -732,10 +1016,18 @@ impl ActorBridge {
             } else {
                 Vec::new()
             };
+            let mut delete_failed = false;
             if delete_retired {
-                let _ = actor_delete(&st_d, &Caller::new(&bare_d), &bare_d);
+                if let Err(err) = actor_delete(&st_d, &Caller::new(&bare_d), &bare_d) {
+                    eprintln!("[watchdog] failed to delete retired actor '{bare_d}': {err}");
+                    delete_failed = true;
+                }
                 for ex in &extra_d {
-                    let _ = actor_delete(ex, &Caller::new(&bare_d), &bare_d);
+                    if let Err(err) = actor_delete(ex, &Caller::new(&bare_d), &bare_d) {
+                        eprintln!(
+                            "[watchdog] failed to delete retired actor '{bare_d}' from extra store: {err}"
+                        );
+                    }
                 }
             } else {
                 let _ = crate::actors::mark_actor_retired_as(
@@ -753,26 +1045,34 @@ impl ActorBridge {
                     );
                 }
             }
-            let mut ev_payload = json!({
-                "principal": bare_d,
-                "reason": stop_reason,
-                "pruned_state_nodes": pruned.len(),
-                "cleaned_workspace": cleaned_for_ev,
-            });
-            if let Some(ref dirty_ws) = skipped_dirty_for_ev {
-                ev_payload["skipped_dirty_workspace"] = json!(dirty_ws);
+            if !delete_failed {
+                let mut ev_payload = json!({
+                    "principal": bare_d,
+                    "reason": stop_reason,
+                    "pruned_state_nodes": pruned.len(),
+                    "cleaned_workspace": cleaned_for_ev,
+                });
+                if let Some(ref dirty_ws) = skipped_dirty_for_ev {
+                    ev_payload["skipped_dirty_workspace"] = json!(dirty_ws);
+                }
+                if let Some(ref in_use_ws) = skipped_in_use_for_ev {
+                    ev_payload["skipped_in_use_workspace"] = json!(in_use_ws);
+                }
+                let _ =
+                    st_d.emit_event(&self_caller, EVENT_AGENT_RETIRED, &cid_d, Some(ev_payload));
             }
-            let _ = st_d.emit_event(&self_caller, EVENT_AGENT_RETIRED, &cid_d, Some(ev_payload));
-            pruned
+            (pruned, delete_failed)
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|_| (Vec::new(), true));
 
         if let Some(ws_id) = cleaned_ws {
             out.cleaned_workspaces.push(ws_id);
         }
         out.pruned_state_nodes.extend(pruned);
-        out.retired.push(bare);
+        if !delete_failed {
+            out.retired.push(bare);
+        }
     }
 
     async fn page_out_worker(
@@ -837,6 +1137,48 @@ impl ActorBridge {
             return;
         }
 
+        // Stamp `meta.paged_out` BEFORE `tool_stop` so there is no window where `after_exit` has
+        // already applied `TAG_OFFLINE` without `meta.paged_out == true` (which would cause a
+        // concurrent `WakeRouter` / `ReviewGate` hook to drop a wake). Revert if `tool_stop` fails.
+        let st_pre = self.cfg.store.clone();
+        let bare_pre = bare.clone();
+        let pre_res = tokio::task::spawn_blocking(move || {
+            actor_patch_meta(
+                &st_pre,
+                &Caller::new(&bare_pre),
+                &bare_pre,
+                [
+                    (META_PAGED_OUT.into(), Some(json!(true))),
+                    (META_PAGED_OUT_AT_MS.into(), Some(json!(now_ms))),
+                    (META_PAGED_OUT_REASON.into(), Some(json!(REASON_IDLE_PAGE_OUT))),
+                ],
+                None,
+            )
+            .map(|_| ())
+        })
+        .await;
+        match pre_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                eprintln!("[watchdog] failed to mark '{bare}' paged out before stop: {err}");
+                out.skipped.push(WatchdogSkip::new(
+                    &bare,
+                    WatchdogActionKind::PageOut,
+                    WatchdogSkipReason::StopFailed,
+                ));
+                return;
+            }
+            Err(err) => {
+                eprintln!("[watchdog] failed joining paged-out mark for '{bare}': {err}");
+                out.skipped.push(WatchdogSkip::new(
+                    &bare,
+                    WatchdogActionKind::PageOut,
+                    WatchdogSkipReason::StopFailed,
+                ));
+                return;
+            }
+        }
+
         // `tool_stop(delete: false)` preserves `saved_spec` and drains gracefully without
         // emitting a durable Store `shutdown` event (see `request_graceful_stop`):
         // cooperative cancel / stdin EOF -> SIGTERM + stop_grace -> SIGKILL.
@@ -849,6 +1191,10 @@ impl ActorBridge {
             .await
         {
             eprintln!("[watchdog] failed to page out '{bare}': {err}");
+            let st_rev = self.cfg.store.clone();
+            let bare_rev = bare.clone();
+            let _ = tokio::task::spawn_blocking(move || clear_paged_out_meta(&st_rev, &bare_rev))
+                .await;
             out.skipped.push(WatchdogSkip::new(&bare, WatchdogActionKind::PageOut, WatchdogSkipReason::StopFailed));
             return;
         }
@@ -857,19 +1203,8 @@ impl ActorBridge {
         let bare_p = bare.clone();
         let cid_p = canonical.clone();
         let self_caller = Caller::new(&self_p);
-        let patch_res = tokio::task::spawn_blocking(move || {
-            actor_patch_meta(
-                &st_p,
-                &Caller::new(&bare_p),
-                &bare_p,
-                [
-                    (META_PAGED_OUT.into(), Some(json!(true))),
-                    (META_PAGED_OUT_AT_MS.into(), Some(json!(now_ms))),
-                    (META_PAGED_OUT_REASON.into(), Some(json!(REASON_IDLE_PAGE_OUT))),
-                ],
-                None,
-            )?;
-            let _ = st_p.emit_event(
+        let emit_res = tokio::task::spawn_blocking(move || {
+            st_p.emit_event(
                 &self_caller,
                 EVENT_AGENT_PAGED_OUT,
                 &cid_p,
@@ -878,12 +1213,12 @@ impl ActorBridge {
                     "reason": REASON_IDLE_PAGE_OUT,
                     "paged_out_at_ms": now_ms,
                 })),
-            );
-            Ok::<(), String>(())
+            )
+            .map(|_| ())
         })
         .await;
-        if let Ok(Err(err)) = patch_res {
-            eprintln!("[watchdog] failed to mark '{bare}' paged out: {err}");
+        if let Ok(Err(err)) = emit_res {
+            eprintln!("[watchdog] failed to emit {EVENT_AGENT_PAGED_OUT} for '{bare}': {err}");
         }
         out.paged_out.push(bare);
     }
@@ -916,7 +1251,7 @@ impl Default for CapacityWatchdogConfig {
             nudge_cooldown_secs: 180,
             ephemeral_idle_grace_secs: 120,
             page_out_idle_mins: DEFAULT_PAGE_OUT_IDLE_MINS,
-            escalation_target: "role:lead".into(),
+            escalation_target: DEFAULT_ESCALATION_TARGET.into(),
             delete_retired_ephemeral: true,
         }
     }
@@ -1134,6 +1469,102 @@ pub fn is_paged_out_actor(row: &Actor) -> bool {
     crate::actors::is_paged_out_actor(row)
 }
 
+/// Returns `true` when `row` carries any explicit retirement marker (`meta.retired`,
+/// `meta.lifecycle=retired`, `meta.status=retired`, or `retired` tag), intentionally ignoring
+/// `is_protected_standing_actor` so retired standing actors are never woken or respawned.
+fn has_retired_marker(row: &Actor) -> bool {
+    row.meta.get(META_RETIRED).and_then(Value::as_bool) == Some(true)
+        || row
+            .meta
+            .get(META_LIFECYCLE)
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(TAG_RETIRED))
+        || row
+            .meta
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(TAG_RETIRED))
+        || collect_agent_tags(row)
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(TAG_RETIRED))
+}
+
+fn is_manually_stopped_actor(row: &Actor) -> bool {
+    row.meta.get(META_MANUALLY_STOPPED).and_then(Value::as_bool) == Some(true)
+}
+
+fn is_spawnable_target_uri(raw: &str) -> bool {
+    match parse_target_uri(raw) {
+        Ok(
+            ParsedTargetUri::Inproc { .. }
+            | ParsedTargetUri::Proc { .. }
+            | ParsedTargetUri::Stdio { .. },
+        ) => true,
+        Ok(ParsedTargetUri::Other { scheme, .. }) => !matches!(
+            scheme.as_str(),
+            "http" | "https" | "ws" | "wss" | "ui" | "human" | "store"
+        ),
+        Ok(ParsedTargetUri::Agent { .. } | ParsedTargetUri::Unix { .. }) | Err(_) => false,
+    }
+}
+
+/// Returns `true` when `row.spec` carries enough valid, spawnable metadata for `ActorBridge` to
+/// respawn the agent on demand (rejecting empty specs, `{"args": []}`, invalid URIs, logical
+/// `agent://` handles, and zero-supervision external endpoints).
+fn has_respawn_spec(row: &Actor) -> bool {
+    let Some(spec) = row.spec.as_object() else {
+        return false;
+    };
+    if let Some(ep) = row.endpoints.iter().find_map(|e| opt_trimmed_str(Some(e))) {
+        if !is_spawnable_target_uri(ep) {
+            return false;
+        }
+    }
+    if let Some(target_val) = spec.get("target").filter(|v| !v.is_null()) {
+        return target_val.as_str().is_some_and(is_spawnable_target_uri);
+    }
+    let has_non_empty_str = |key: &str| {
+        spec.get(key).and_then(Value::as_str).and_then(|s| opt_trimmed_str(Some(s))).is_some()
+    };
+    let has_non_empty_str_list = |key: &str| {
+        spec.get(key).and_then(Value::as_array).is_some_and(|arr| {
+            arr.iter()
+                .any(|v| v.as_str().and_then(|s| opt_trimmed_str(Some(s))).is_some())
+        })
+    };
+    has_non_empty_str("role")
+        || has_non_empty_str("model")
+        || has_non_empty_str("command")
+        || has_non_empty_str_list("cmd")
+        || has_non_empty_str_list("args")
+        || spec.get("inproc").is_some_and(Value::is_object)
+}
+
+/// Returns `true` when `row` is an intentionally paged-out agent eligible for automatic
+/// demand page-in (agent-only, not retired, not manually stopped, valid respawn `spec`).
+pub fn is_paged_out_wakeable_actor(row: &Actor) -> bool {
+    row.is_agent()
+        && !row.is_human()
+        && is_paged_out_actor(row)
+        && !has_retired_marker(row)
+        && !is_manually_stopped_actor(row)
+        && has_respawn_spec(row)
+}
+
+/// Returns `true` when a Store actor [`Node`] is eligible to receive wakes and reviewer
+/// assignments: either online (not tagged `offline` and not retired) or an idle-paged-out agent
+/// satisfying [`is_paged_out_wakeable_actor`].
+pub fn is_actor_node_wakeable(node: &Node) -> bool {
+    if node.deleted || !has_tag(&node.tags, TAG_ACTOR) {
+        return false;
+    }
+    let actor = Actor::from_node(node, None);
+    if !has_tag(&node.tags, TAG_OFFLINE) {
+        return !has_retired_marker(&actor);
+    }
+    is_paged_out_wakeable_actor(&actor)
+}
+
 fn actor_last_turn_ms(row: &Actor) -> Option<i64> {
     row.meta.get(META_LAST_TURN_MS).and_then(Value::as_i64).filter(|&v| v > 0)
 }
@@ -1163,18 +1594,90 @@ pub(crate) fn is_owned_by_supervisor(row: &Actor, spawn: &SpawnHandle, self_prin
         || row.parent_actor_id().is_some_and(|par| strip_agent_prefix(&par) == self_bare)
 }
 
-fn clear_paged_out_meta(store: &Store, bare: &str) -> Result<(), String> {
-    let _ = actor_patch_meta(
-        store,
-        &Caller::new(bare),
-        bare,
-        [
-            (META_PAGED_OUT.into(), None),
-            (META_PAGED_OUT_AT_MS.into(), None),
-            (META_PAGED_OUT_REASON.into(), None),
-        ],
-        None,
-    )?;
+pub(super) fn clear_paged_out_meta_map(obj: &mut serde_json::Map<String, Value>) -> bool {
+    let mut changed = false;
+    for key in [META_PAGED_OUT, META_PAGED_OUT_AT_MS, META_PAGED_OUT_REASON] {
+        changed |= obj.remove(key).is_some();
+    }
+    if obj
+        .get("status")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case(TAG_PAGED_OUT))
+    {
+        obj.remove("status");
+        changed = true;
+    }
+    changed
+}
+
+/// Removes `tags` from actor node `cid` with `actor` matched to `caller.principal` so default
+/// `ProtectedWrites` accepts the commit (and remote RPC stores, which forbid `store`, succeed for
+/// agent-sourced tags). On `PermissionDenied`, falls back to [`Caller::store`] so trusted
+/// in-process hosts also clear `store`-sourced lifecycle tags.
+pub(crate) fn remove_actor_tags_host(
+    store: &Store,
+    caller: &Caller,
+    cid: &str,
+    tags: Vec<String>,
+) -> Result<(), String> {
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let res = store.commit_as(
+        caller,
+        &[],
+        &[CommitOp::RemoveTags {
+            id: cid.to_string(),
+            tags: tags.clone(),
+            actor: caller.principal.clone(),
+        }],
+    );
+    match res {
+        Ok(_) => Ok(()),
+        Err(CommitError::PermissionDenied(_)) => store
+            .commit_as(
+                &Caller::store(),
+                &[],
+                &[CommitOp::RemoveTags {
+                    id: cid.to_string(),
+                    tags,
+                    actor: STORE_PRINCIPAL.to_string(),
+                }],
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string()),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+pub(super) fn clear_paged_out_meta(store: &Store, bare: &str) -> Result<(), String> {
+    let existing = actor_get(store, bare)?;
+    let mut patch: Vec<(String, Option<Value>)> = vec![
+        (META_PAGED_OUT.into(), None),
+        (META_PAGED_OUT_AT_MS.into(), None),
+        (META_PAGED_OUT_REASON.into(), None),
+    ];
+    if existing.as_ref().is_some_and(|a| {
+        a.meta
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(TAG_PAGED_OUT))
+    }) {
+        patch.push(("status".into(), None));
+    }
+    let caller = Caller::new(bare);
+    let _ = actor_patch_meta(store, &caller, bare, patch, None)?;
+    if let Some(actor) = existing {
+        let stale_tags: Vec<String> = actor
+            .tags
+            .into_iter()
+            .filter(|t| t.trim().eq_ignore_ascii_case(TAG_PAGED_OUT))
+            .collect();
+        if !stale_tags.is_empty() {
+            let cid = canonical_actor_id(bare)?;
+            remove_actor_tags_host(store, &caller, &cid, stale_tags)?;
+        }
+    }
     Ok(())
 }
 
@@ -1182,6 +1685,43 @@ struct WorkspaceRef {
     id: Option<String>,
     path: Option<PathBuf>,
     is_dev: bool,
+}
+
+/// Returns `true` if `ws_id` is still referenced by a non-terminal bound task (awaiting/running a
+/// retry that reuses the workspace) or by another non-retired actor that is online, paged out, or
+/// still running under `sh`.
+fn workspace_still_referenced(
+    store: &Store,
+    sh: &SpawnHandle,
+    retiring_bare: &str,
+    bound_tasks: &[String],
+    ws_id: &str,
+) -> Result<bool, String> {
+    for tid in bound_tasks {
+        if let Some(node) = store.node_get(tid)? {
+            if !node.deleted
+                && !is_terminal_node(&node)
+                && opt_trimmed_str(node.body.get("workspace_id").and_then(Value::as_str))
+                    == Some(ws_id)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    for other in agent_list(store, None, None)? {
+        let other_bare = strip_agent_prefix(&other.id);
+        if other_bare == retiring_bare || crate::actors::is_retired_actor(&other) {
+            continue;
+        }
+        if other.offline && !is_paged_out_actor(&other) && !sh.is_running(other_bare) {
+            continue;
+        }
+        let saved = sh.saved_spec(other_bare);
+        if extract_workspace_ref(&other, saved.as_ref(), true).id.as_deref() == Some(ws_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn extract_workspace_ref(
@@ -1591,6 +2131,14 @@ impl SwarmCapacityWatchdog {
             hydrated_seq: 0,
             idle_since: HashMap::new(),
             page_idle_since: HashMap::new(),
+        }
+    }
+
+    /// Resets tracked idle-page-out timers for principals that were just paged out so a subsequent
+    /// page-in starts a fresh idle window across multi-cycle page-out/page-in loops.
+    fn record_paged_out(&mut self, principals: &[String]) {
+        for p in principals {
+            self.page_idle_since.remove(strip_agent_prefix(p));
         }
     }
 

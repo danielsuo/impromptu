@@ -1,12 +1,22 @@
 //! Single typed `core::rpc` schema contract, constants, config/event DTOs, and collected
 //! [`MethodSpec`] catalog for `plugins/skills/` (honoring `verifiers/doctor.sh:1205`).
 
-use impromptu_host::plugin::{
-    contract_method_spec, find_builtin_plugin_bin, OnTimeout, CORE_PLUGIN_RPC_VERSION,
-    METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    find_builtin_plugin_bin,
+    OnTimeout,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{
-    MethodSpec, RpcError, RpcErrorCode, RPC_CANCEL_METHOD, RPC_METHODS_METHOD,
+use impromptu_turn::plugin::contract_method_spec;
+use impromptu_core::rpc::{
+    MethodSpec,
+    RpcError,
+    RpcErrorCode,
+    RPC_CANCEL_METHOD,
+    RPC_METHODS_METHOD,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -377,7 +387,7 @@ impl SkillsPluginConfig {
 
     /// Returns the JSON Schema for [`SkillsPluginConfig`].
     pub fn json_schema() -> Value {
-        impromptu_host::schema_for::<Self>()
+        impromptu_turn::schema_for::<Self>()
     }
 
     /// Returns the Settings UI section descriptor advertised via `plugin/hello` (`config_schema`),
@@ -453,6 +463,8 @@ pub struct SkillsTurnStartPayload {
     pub changed_files: Vec<String>,
     #[serde(deserialize_with = "deserialize_null_default")]
     pub files: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub bust_cache: bool,
 }
 
 impl SkillsTurnStartPayload {
@@ -599,6 +611,58 @@ impl SkillsToolDonePayload {
 
 // ── Collected `MethodSpec` contract catalog ──────────────────────────────────────────────────────
 
+pub const METHOD_SKILL_READ: &str = "skill/read";
+pub const METHOD_SKILLS_RELOAD: &str = "skills/reload";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct SkillReadParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct SkillReadResult {
+    pub body: String,
+}
+
+/// Typed request parameters for the `skills/reload` RPC.
+///
+/// Defaults to `bust_cache = false` (preserving the turn-1 frozen prompt prefix and appending
+/// `<skills_delta>` on change). Passing `bust_cache = true` schedules a deliberate full refresh
+/// of the frozen `<available_skills>` index, `pinned_skills` block, and `allowed_patterns`
+/// snapshot on the next `turn.start`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SkillsReloadParams {
+    #[serde(deserialize_with = "deserialize_null_default")]
+    pub bust_cache: bool,
+}
+
+/// Typed response returned by the `skills/reload` RPC.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct SkillsReloadResult {
+    pub ok: bool,
+    pub bust_cache: bool,
+    pub pending_bust_cache: bool,
+}
+
+/// Returns the canonical [`MethodSpec`] for `skill/read`.
+pub fn skill_read_method_spec() -> MethodSpec {
+    MethodSpec::rpc::<SkillReadParams, SkillReadResult>(METHOD_SKILL_READ)
+}
+
+/// Returns the canonical [`MethodSpec`] for `skills/reload`.
+pub fn skills_reload_method_spec() -> MethodSpec {
+    MethodSpec::rpc::<SkillsReloadParams, SkillsReloadResult>(METHOD_SKILLS_RELOAD)
+}
+
+/// Returns plugin-specific `skills/*` [`MethodSpec`] entries served by `impromptu-skills`.
+pub fn skills_rpc_methods() -> Vec<MethodSpec> {
+    vec![skills_reload_method_spec()]
+}
+
 /// Returns the collected [`MethodSpec`] catalog served by `impromptu-skills` over `core::rpc`.
 ///
 /// Matches `plugin_builder().method_specs()` and the live NDJSON `HelloReply.methods` /
@@ -611,11 +675,12 @@ pub fn skills_plugin_methods() -> Vec<MethodSpec> {
         METHOD_EVENT_HANDLE,
         RPC_METHODS_METHOD,
         RPC_CANCEL_METHOD,
-        impromptu_host::plugin::METHOD_CONFIG_RELOAD,
+        impromptu_core::plugin::METHOD_CONFIG_RELOAD,
     ]
     .into_iter()
     .map(|m| contract_method_spec(m).unwrap_or_else(|| panic!("missing contract method spec: {m}")))
     .collect();
+    specs.extend(skills_rpc_methods());
     specs.sort_by(|a, b| a.method.cmp(&b.method));
     specs
 }

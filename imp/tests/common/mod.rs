@@ -1,14 +1,15 @@
 pub mod http;
-#[path = "../../../host/tests/common/mod.rs"]
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod imp_common;
 pub use imp_common::{
     reply_calls, reply_text, tc, with_test_turn_driver, AsyncModel, EchoModel, MockModel, MockStep,
 };
+pub use impromptu_core::child::{is_pid_alive, ChildProcessGroup};
+use impromptu_core::plugin::load_plugins_from_roots;
+use impromptu_core::plugin::Capability;
 use impromptu_core::{Context, Event};
-use impromptu_host::plugin::Capability;
-use impromptu_host::plugin::{load_plugins_from_roots, ExecPlugins};
-pub use impromptu_host::process::{is_pid_alive, ChildProcessGroup};
-use impromptu_host::{ContextTurnExt, Message, ModelReply, TurnState as State};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_turn::{ContextTurnExt, Message, ModelReply, TurnState as State};
 use serde_json::{json, Value};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -134,6 +135,7 @@ pub fn oss_plugins_toml(names: &[&str]) -> String {
             "skills" => out.push_str("\n[plugins.skills]\nallow = [\"events.blocking\", \"events.observe\", \"tables\"]\nread_tables = [\"skills\", \"role_skills\", \"agent_skills\", \"skill_paths\"]\nwrite_tables = [\"skills\", \"role_skills\", \"agent_skills\", \"skill_paths\"]\nallow_in_subagent = true\n"),
             "knowledge" => out.push_str("\n[plugins.knowledge]\nallow = [\"tools\", \"events.blocking\"]\nallow_in_subagent = true\n"),
             "feedback" => out.push_str("\n[plugins.feedback]\nallow = [\"tools\", \"events.blocking\", \"events.emit\"]\nemit_allow = [\"store.commit.apply\", \"trace.feedback_promoted\", \"trace.feedback_resolved\"]\nallow_in_subagent = true\n"),
+            "flywheel" => out.push_str("\n[plugins.flywheel]\nallow = [\"tools\", \"skills\", \"events.blocking\", \"events.emit\"]\nemit_allow = [\"store.commit.apply\", \"trace.flywheel_landing_blocked\", \"trace.flywheel_cleanup\"]\nallow_in_subagent = true\n"),
             "tape" => out.push_str("\n[plugins.tape]\nallow = [\"events.blocking\", \"events.async\", \"events.observe\"]\nallow_in_subagent = true\n"),
             "telemetry" => out.push_str("\n[plugins.telemetry]\nallow = [\"events.blocking\", \"events.observe\", \"events.emit\", \"tables\"]\nemit_allow = [\"io.stdout\"]\nread_tables = [\"models\"]\nwrite_tables = [\"usage\"]\nallow_in_subagent = true\n"),
             "net" => out.push_str("\n[plugins.net]\nallow = [\"events.emit\"]\nemit_allow = [\"external\"]\n"),
@@ -269,7 +271,7 @@ pub struct TapeHeaderInfo {
     pub session_id: Option<String>,
     pub parent_tape: Option<PathBuf>,
     pub parent_node_id: Option<String>,
-    pub init_state: Option<impromptu_host::TurnState>,
+    pub init_state: Option<impromptu_turn::TurnState>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -277,7 +279,7 @@ pub struct TapeLogSummary {
     pub header: TapeHeaderInfo,
     pub own_turn_done_count: usize,
     pub turn_done_count: usize,
-    pub messages: Vec<impromptu_host::Message>,
+    pub messages: Vec<impromptu_turn::Message>,
 }
 
 pub fn read_tape_summary(path: &Path) -> TapeLogSummary {
@@ -299,7 +301,7 @@ fn read_tape_summary_until(path: &Path, stop_node: Option<&str>) -> TapeLogSumma
                         .and_then(Value::as_str)
                         .map(String::from),
                     init_state: h.get("init_state").and_then(|s| {
-                        serde_json::from_value::<impromptu_host::TurnState>(s.clone()).ok()
+                        serde_json::from_value::<impromptu_turn::TurnState>(s.clone()).ok()
                     }),
                 };
                 continue;
@@ -340,7 +342,7 @@ fn read_tape_summary_until(path: &Path, stop_node: Option<&str>) -> TapeLogSumma
                         })
                     })
                     .unwrap_or_else(|| out["payload"].to_string());
-                messages.push(impromptu_host::Message::user(txt));
+                messages.push(impromptu_turn::Message::user(txt));
             }
         } else if k == "callback" && inp.get("kind").and_then(Value::as_str) == Some("turn.start") {
             if let Some(txt) = inp.get("payload").and_then(|p| {
@@ -351,18 +353,15 @@ fn read_tape_summary_until(path: &Path, stop_node: Option<&str>) -> TapeLogSumma
                 })
             }) {
                 if !messages.iter().any(|m| m.role == "user" && m.content == txt) {
-                    messages.push(impromptu_host::Message::user(txt));
+                    messages.push(impromptu_turn::Message::user(txt));
                 }
             }
         } else if k == "model" {
             let raw_reply = out.get("Ok").unwrap_or(out);
-            if let Ok(r) = serde_json::from_value::<impromptu_host::ModelReply>(raw_reply.clone()) {
-                let model = r
-                    .meta
-                    .get("model")
-                    .and_then(serde_json::Value::as_str)
-                    .map(String::from);
-                messages.push(impromptu_host::Message {
+            if let Ok(r) = serde_json::from_value::<impromptu_turn::ModelReply>(raw_reply.clone()) {
+                let model =
+                    r.meta.get("model").and_then(serde_json::Value::as_str).map(String::from);
+                messages.push(impromptu_turn::Message {
                     role: "assistant".into(),
                     content: r.text,
                     parts: Vec::new(),

@@ -6,9 +6,9 @@ use crate::contract::{
     TOOL_RUN_SHELL_COMMAND,
 };
 use crate::shell_guard::{split_shell_segments, strip_cmd_wrappers};
-use impromptu_host::plugin::EmitMsg;
+use impromptu_core::plugin::EmitMsg;
 use impromptu_core::{Context, Event, Func, Output};
-use impromptu_host::{TurnState as State, ToolCall, ToolResult};
+use impromptu_turn::{TurnState as State, ToolCall, ToolResult};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -97,7 +97,7 @@ impl LoopBreaker {
     }
 
     pub fn from_env_map(env: &std::collections::BTreeMap<String, String>) -> Self {
-        use impromptu_host::plugin::env_or_process;
+        use impromptu_core::plugin::env_or_process;
         let mut cfg = Self::default();
         if let Some(v) = env_or_process(env, "IMP_SHELL_MAX_STREAK") {
             if let Ok(n) = v.trim().parse::<u32>() {
@@ -177,9 +177,8 @@ impl LoopBreaker {
 
     /// Registers an in-process replay-safe `loop_breaker` callback hook onto `ctx`.
     pub fn register(self, ctx: &mut Context) {
-        use impromptu_host::{
-            annotate_contract_with_lifecycle, ContextTurnExt, InputTurnExt, OutputTurnExt,
-        };
+        use impromptu_core::annotate_contract_with_lifecycle;
+        use impromptu_turn::{ContextTurnExt, InputTurnExt, OutputTurnExt};
         let cfg = Arc::new(self);
         let init = json!(LoopBreakerState::default());
         ctx.plugin_state_insert(LOOP_BREAKER_NAME, init);

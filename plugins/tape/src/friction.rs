@@ -6,7 +6,7 @@ use crate::trace_db::{
     SkillUsageSummary, TraceDb, TraceEntry,
 };
 use crate::{non_empty, read_tape_log, TapeLog};
-use impromptu_host::config::redact_secrets;
+use impromptu_core::redact::redact_secrets;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

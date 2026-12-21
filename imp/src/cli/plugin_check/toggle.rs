@@ -2,14 +2,13 @@
 
 use super::super::plugin::target_config_path;
 use super::{
-    build_cli_contract_graph, collect_manifest_dirs, door_str, normalize_schema_for_toml,
+    build_cli_contract_graph, collect_manifest_dirs, normalize_schema_for_toml,
     probe_live_tools,
 };
-use impromptu_host::config::{set_plugin_groups_enabled, write_file_atomic};
-use impromptu_host::plugin::{
-    is_store_backend_plugin, load_spec_from_path_with_default_grant, validate_and_load_plugin_path,
-    EntityScope, ToolDecl,
-};
+use impromptu_core::config::write_file_atomic;
+use impromptu_services::plugin_config::set_plugin_groups_enabled;
+use impromptu_core::contracts::EntityScope;
+use impromptu_core::plugin::{is_store_backend_plugin, load_spec_from_path_with_default_grant, validate_and_load_plugin_path, ToolDecl};
 use impromptu_services::{ContractGraph, ToggleImpact};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -238,7 +237,7 @@ pub(crate) fn render_tool_table(decl: &ToolDecl) -> Table {
     if let Some(ms) = decl.timeout_ms {
         t.insert("timeout_ms", toml_edit::value(ms as i64));
     }
-    t.insert("door", toml_edit::value(door_str(decl.door)));
+    t.insert("door", toml_edit::value(decl.effective_door_slug()));
     t.insert(
         "parameters",
         Item::Table(json_obj_to_toml_table(&normalize_schema_for_toml(&decl.parameters))),

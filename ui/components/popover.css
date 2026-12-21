@@ -21,6 +21,8 @@
       line-height: var(--imp-lh-prose);
       overflow: auto;
       overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-x pan-y;
       scrollbar-gutter: stable;
       transform-origin: var(--imp-transform-origin);
       transition-property: opacity, transform;
@@ -76,6 +78,8 @@
       min-block-size: 0;
       overflow: auto;
       overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-x pan-y;
     }
 
     .imp-popover-arrow {

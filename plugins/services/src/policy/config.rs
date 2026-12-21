@@ -1,6 +1,6 @@
 use super::policy_resources::{ResourceScopeRule, ToolResourceAccess};
-pub use impromptu_host::{allows_tool_patterns, glob_match};
-use impromptu_host::{DoorClass, ToolCall, TurnState as State};
+pub use impromptu_turn::{allows_tool_patterns, glob_match};
+use impromptu_turn::{DoorClass, ToolCall, TurnState as State};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::future::Future;
 use std::pin::Pin;
@@ -203,4 +203,4 @@ impl ToolPolicyConfig {
     }
 }
 
-pub use impromptu_host::env_string_list;
+pub use impromptu_core::env_string_list;

@@ -1,6 +1,8 @@
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 mod api;
+mod api_agents;
 mod api_artifacts;
+mod api_attachments;
 mod api_blobs;
 mod api_config;
 mod api_feed;
@@ -12,6 +14,7 @@ mod api_observatory;
 mod api_onboarding;
 mod api_ops;
 mod api_presence;
+mod api_reactions;
 pub mod api_settings;
 mod api_skills;
 mod api_tags;
@@ -22,6 +25,7 @@ mod auth;
 pub mod config;
 pub mod frame;
 mod hot_reload;
+pub mod logo;
 mod multistore;
 mod plugin_graph;
 mod plugins;
@@ -38,9 +42,12 @@ pub mod ui_construct;
 pub mod upgrade;
 pub mod usage_backfill;
 
-pub use asset_pack::EmbeddedPluginAssetPack;
+pub use asset_pack::{
+    register_embedded_ui_assets, EmbeddedPluginAssetPack, EmbeddedUiAssetBundle,
+    UI_ASSETS_ROOT_ENV,
+};
 pub use hot_reload::resolve_frontend_dir;
-pub use impromptu_host::plugin::plugin_roots_from_config as load_plugin_roots;
+pub use impromptu_core::plugin::plugin_roots_from_config as load_plugin_roots;
 pub use services::*;
 pub use settings::{resolve_ui_auth_token, ui_config_hot_reload};
 pub use shortcuts::{load_ui_shortcuts, validate_shortcuts, ShortcutsConfig};
@@ -50,13 +57,10 @@ pub use ui_construct::{
     UiConstructStage, UI_CONSTRUCT_EVENT_KIND, UI_CONSTRUCT_NODE_KIND, UI_CONSTRUCT_TOOL_NAME,
 };
 
-pub(crate) use hot_reload::compute_ui_version;
 use hot_reload::{discover_frontend_dir, read_asset};
 use impromptu_core::{lock_or_recover, Context};
-use impromptu_host::config::{
-    default_config_path, is_child_agent_process, opt_trimmed, resolve_config_path, resolve_path,
-};
-use impromptu_host::plugin::PluginHost;
+use impromptu_core::config::{default_config_path, is_child_agent_process, opt_trimmed, resolve_config_path, resolve_path};
+use impromptu_services::plugin_host::PluginHost;
 use impromptu_models::{list_active_models, model_to_ui_json, pick_default_model};
 pub use impromptu_store::{canonical_store_path_str, resolve_ui_discovery_path};
 use impromptu_store::{
@@ -76,7 +80,7 @@ use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 use trace_rpc::{rpc_latest_seq, rpc_since_seq, trace_files_stamp, TraceEntry, TraceFilesStamp};
 
-pub use impromptu_host::config::is_loopback_host;
+pub use impromptu_core::config::is_loopback_host;
 use server::seed_store_skills_and_blobs;
 pub use server::{serve_with_hot_reload, start_server, start_server_with, ServerHandle};
 
@@ -109,7 +113,7 @@ pub fn parse_ui_uri(raw: &str) -> Result<String, String> {
 /// Builds the `ui://` [`impromptu_core::Func`] handler committing UI notifications into `store`
 /// (observable by SSE/Inbox subscribers on `ui:<target>` or `human:<id>` when `ui://human:<id>`).
 pub fn ui_emit_func(store: Arc<Store>) -> impromptu_core::Func {
-    impromptu_host::annotate_contract(
+    impromptu_core::annotate_contract(
         impromptu_core::Func::on(
             "ui.route_ui",
             std::iter::empty::<&str>(),
@@ -196,10 +200,10 @@ pub fn ui_emit_func(store: Arc<Store>) -> impromptu_core::Func {
 
 /// Registers the `ui://` scheme handler and Agent-scope contract metadata onto `ctx`.
 pub fn register_ui_emit_handler(ctx: &mut Context, store: Arc<Store>) {
-    use impromptu_host::{ContextContractExt, EntityScope, PluginContractMeta};
+    use impromptu_core::contracts::{ContextContractExt, EntityScope, PluginContractMeta};
     ctx.declare_plugin_contract(
         PluginContractMeta::new(UI_SCHEME, EntityScope::Agent)
-            .kind(impromptu_host::plugin::PluginGroupKind::Capability)
+            .kind(impromptu_core::contracts::PluginGroupKind::Capability)
             .binary("impromptu-ui")
             .description(
                 "Out-of-process UI surface routing (ui:// notifications and ui_construct).",
@@ -388,6 +392,13 @@ pub struct ServerConfig {
     pub poll_ms: u64,
     pub stale_after_secs: u64,
     pub frontend_dir: Option<PathBuf>,
+    /// Opt-in static-asset overlay root (`IMP_UI_ASSETS_ROOT`). When set, serves confined,
+    /// allowlisted `ui/` and `<plugin_subdir>/<plugin>/{ui,assets}/` files directly from disk
+    /// (falling back to compiled-in embedded assets when absent, and never auto-discovering cwd).
+    pub ui_assets_root: Option<PathBuf>,
+    /// Relative plugin container subdirectories searched beneath `ui_assets_root` (defaults to
+    /// `["plugins"]`; host bundles may append additional relative dirs).
+    pub ui_assets_plugin_subdirs: Vec<PathBuf>,
     pub hot_reload: bool,
     pub allow_restart: bool,
     pub construction_mode: bool,
@@ -427,6 +438,8 @@ impl ServerConfig {
             poll_ms: DEFAULT_STORE_POLL_MS,
             stale_after_secs: DEFAULT_STALE_AFTER_SECS,
             frontend_dir: None,
+            ui_assets_root: ui_assets_root_from_env(),
+            ui_assets_plugin_subdirs: vec![PathBuf::from("plugins")],
             hot_reload: true,
             allow_restart: true,
             construction_mode: true,
@@ -466,6 +479,34 @@ impl ServerConfig {
     ) -> Self {
         self.embedded_plugin_assets = packs.into_iter().collect();
         self
+    }
+
+    /// Overrides the opt-in static-asset overlay root (`None` disables the overlay and keeps the
+    /// default `frontend_dir` / embedded asset behavior).
+    pub fn with_ui_assets_root(mut self, root: Option<PathBuf>) -> Self {
+        self.ui_assets_root = root.filter(|p| !p.as_os_str().is_empty());
+        self
+    }
+
+    /// Replaces the relative plugin container subdirectories searched beneath `ui_assets_root`.
+    pub fn with_ui_assets_plugin_subdirs(
+        mut self,
+        subdirs: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        let mut out = Vec::new();
+        for s in subdirs {
+            if !s.as_os_str().is_empty() && !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        if !out.is_empty() {
+            self.ui_assets_plugin_subdirs = out;
+        }
+        self
+    }
+
+    pub(crate) fn ui_asset_overlay(&self) -> asset_pack::UiAssetOverlay {
+        asset_pack::UiAssetOverlay::from_config(self)
     }
 
     /// Sets the explicit user `config.toml` write target (distinct from any auto-generated
@@ -527,12 +568,12 @@ impl ServerConfig {
         self
     }
 
-    /// Attaches an in-process agent [`impromptu_host::plugin::PluginReloadHandle`] so
+    /// Attaches an in-process agent [`impromptu_core::plugin::PluginReloadHandle`] so
     /// `PATCH /api/settings` delivers live `config/reload` RPCs to agent-scope plugins as well as
-    /// UI/Store-scope plugins supervised by [`impromptu_host::plugin::PluginHost`].
+    /// UI/Store-scope plugins supervised by [`impromptu_services::plugin_host::PluginHost`].
     pub fn with_plugin_reload_handle(
         mut self,
-        handle: impromptu_host::plugin::PluginReloadHandle,
+        handle: impromptu_core::plugin::PluginReloadHandle,
     ) -> Self {
         self.plugin_reload = Some(api_settings::PluginReloadHook(handle));
         self
@@ -604,23 +645,90 @@ impl ServerConfig {
     }
 }
 
+fn ui_assets_root_from_env() -> Option<PathBuf> {
+    let raw = std::env::var(UI_ASSETS_ROOT_ENV).ok()?;
+    let trimmed = opt_trimmed(Some(raw.as_str()))?;
+    Some(resolve_path(&trimmed).unwrap_or_else(|| PathBuf::from(trimmed)))
+}
+
+pub(crate) fn is_generic_human_handle(handle: &str) -> bool {
+    matches!(handle, "" | "human" | "owner" | "local" | "user" | "you")
+}
+
 pub(crate) fn sanitize_human_user(raw: &str) -> Option<String> {
-    let clean: String = raw
-        .trim()
-        .to_ascii_lowercase()
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for forbidden in ["agent:", "role:", "system:", "store:", "node:"] {
+        if lower.starts_with(forbidden) {
+            return None;
+        }
+    }
+    let without_prefix = lower.strip_prefix("human:").unwrap_or(&lower).trim().trim_start_matches('@');
+    let local_part = without_prefix.split('@').next().unwrap_or("");
+    let clean: String = local_part
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .take(64)
         .collect();
     (!clean.is_empty()).then_some(clean)
 }
 
-pub(crate) fn resolve_human_user(cfg: &ServerConfig) -> String {
+pub(crate) fn resolve_human_user_with_env(
+    cfg: &ServerConfig,
+    user_env: Option<&str>,
+    logname_env: Option<&str>,
+) -> String {
     cfg.human_user
         .as_deref()
         .and_then(sanitize_human_user)
-        .or_else(|| std::env::var("USER").ok().as_deref().and_then(sanitize_human_user))
-        .or_else(|| std::env::var("LOGNAME").ok().as_deref().and_then(sanitize_human_user))
-        .unwrap_or_else(|| "human".to_string())
+        .or_else(|| user_env.and_then(sanitize_human_user))
+        .or_else(|| logname_env.and_then(sanitize_human_user))
+        .unwrap_or_else(|| "user".to_string())
+}
+
+pub(crate) fn resolve_human_user(cfg: &ServerConfig) -> String {
+    let config_user = if cfg.human_user.is_none() {
+        load_ui_toml_config(cfg.config_path.as_deref())
+            .ok()
+            .and_then(|c| c.core.user_name)
+            .and_then(|u| sanitize_human_user(&u))
+    } else {
+        None
+    };
+    let user_env = std::env::var("USER").ok();
+    let logname_env = std::env::var("LOGNAME").ok();
+    if let Some(u) = cfg.human_user.as_deref().and_then(sanitize_human_user).or(config_user) {
+        return u;
+    }
+    resolve_human_user_with_env(cfg, user_env.as_deref(), logname_env.as_deref())
+}
+
+pub(crate) fn resolve_request_human_user_with_source(
+    cfg: &ServerConfig,
+    headers: &axum::http::HeaderMap,
+) -> (String, bool) {
+    if let Some(u) = auth::extract_request_human_user(headers) {
+        (u, true)
+    } else {
+        (resolve_human_user(cfg), false)
+    }
+}
+
+pub(crate) fn resolve_request_human_user(
+    cfg: &ServerConfig,
+    headers: &axum::http::HeaderMap,
+) -> String {
+    resolve_request_human_user_with_source(cfg, headers).0
+}
+
+pub(crate) fn viewer_json(user_name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "user_name": user_name,
+        "principal": format!("human:{user_name}"),
+    })
 }
 
 pub trait UiServeArgsExt {
@@ -651,7 +759,9 @@ impl UiServeArgsExt for UiServeArgs {
             );
         }
         let watch = if effective_hot_reload {
-            cfg.frontend_dir = discover_frontend_dir();
+            if cfg.ui_assets_root.is_none() {
+                cfg.frontend_dir = discover_frontend_dir();
+            }
             Some(resolve_watch_exe(self.watch_exe)?)
         } else {
             None
@@ -724,10 +834,15 @@ fn apply_ui_toml_to_server_config(
     }
     if let Some(raw_fe) = c.frontend_dir.as_deref().and_then(|s| opt_trimmed(Some(s))) {
         cfg.frontend_dir = Some(resolve_frontend_dir(&raw_fe)?);
-    } else if cfg.hot_reload && cfg.frontend_dir.is_none() {
+    } else if cfg.hot_reload && cfg.frontend_dir.is_none() && cfg.ui_assets_root.is_none() {
         cfg.frontend_dir = discover_frontend_dir();
-    } else if !cfg.hot_reload {
+    } else if !cfg.hot_reload || cfg.ui_assets_root.is_some() {
         cfg.frontend_dir = None;
+    }
+    if cfg.human_user.is_none() {
+        if let Some(u) = c.user_name.as_deref().and_then(|s| opt_trimmed(Some(s))) {
+            cfg.human_user = Some(u);
+        }
     }
     if cfg.auth_token.is_none() {
         cfg.auth_token = resolve_ui_auth_token(None, cfg_p)?;
@@ -798,6 +913,14 @@ impl Ui {
         packs: impl IntoIterator<Item = EmbeddedPluginAssetPack>,
     ) -> Self {
         self.config = self.config.with_embedded_plugin_assets(packs);
+        self
+    }
+
+    pub fn with_ui_assets_plugin_subdirs(
+        mut self,
+        subdirs: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        self.config = self.config.with_ui_assets_plugin_subdirs(subdirs);
         self
     }
     pub fn with_addr_slot(mut self, addr: Arc<Mutex<Option<SocketAddr>>>) -> Self {
@@ -901,6 +1024,8 @@ impl Ui {
             preset_stores,
             preset_builtin_roots,
             preset_embedded_assets,
+            preset_ui_assets_root,
+            preset_ui_assets_plugin_subdirs,
             model_catalog,
             update_checker,
             transcribe_backend,
@@ -912,13 +1037,27 @@ impl Ui {
                 u.config.stores,
                 u.config.builtin_plugin_roots,
                 u.config.embedded_plugin_assets,
+                u.config.ui_assets_root,
+                u.config.ui_assets_plugin_subdirs,
                 u.config.model_catalog,
                 u.config.update_checker,
                 u.config.transcribe_backend,
                 Some(u.config.upgrade),
                 u.config.config_path,
             ),
-            None => (None, Vec::new(), Vec::new(), Vec::new(), None, None, None, None, None),
+            None => (
+                None,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            ),
         };
         let effective_cfg = cfg_p.or(preset_config_path.as_deref());
         let resolved_cfg = resolve_config_path(effective_cfg);
@@ -972,9 +1111,13 @@ impl Ui {
                 cfg.stores.push((sid, spath));
             }
         }
+        if cfg.ui_assets_root.is_none() && preset_ui_assets_root.is_some() {
+            cfg.ui_assets_root = preset_ui_assets_root;
+        }
         cfg = cfg
             .with_builtin_plugin_roots(preset_builtin_roots)
-            .with_embedded_plugin_assets(preset_embedded_assets);
+            .with_embedded_plugin_assets(preset_embedded_assets)
+            .with_ui_assets_plugin_subdirs(preset_ui_assets_plugin_subdirs);
         cfg.model_catalog = model_catalog;
         cfg.update_checker = update_checker;
         cfg.transcribe_backend = transcribe_backend;
@@ -1007,7 +1150,7 @@ impl Ui {
         as_source: bool,
         ctx: &mut Context,
     ) -> Result<(bool, Option<ServerHandle>), String> {
-        let cfg_p = impromptu_host::config::config_path(&ctx.trusted());
+        let cfg_p = impromptu_core::config::config_path(&ctx.trusted());
         let resolve_sp = || -> Result<(PathBuf, Vec<StartupDiagnostic>), String> {
             if let Some(p) = resolved_store {
                 return Ok((p.to_path_buf(), Vec::new()));
@@ -1093,7 +1236,7 @@ impl Ui {
             }
         }
         if let Some(ext_ov) =
-            ctx.extensions.get::<impromptu_host::config::CliSettingsOverrides>()
+            ctx.extensions.get::<impromptu_services::settings::CliSettingsOverrides>()
         {
             for (path, val, flag) in &ext_ov.0 {
                 ui.config.record_cli_override(path.clone(), val.clone(), flag.clone());
@@ -1122,7 +1265,7 @@ impl Ui {
             }
         }
         if ui.config.plugin_reload.is_none() {
-            if let Some(reload) = ctx.extensions.get::<impromptu_host::plugin::PluginReloadHandle>()
+            if let Some(reload) = ctx.extensions.get::<impromptu_core::plugin::PluginReloadHandle>()
             {
                 ui.config.plugin_reload = Some(api_settings::PluginReloadHook((*reload).clone()));
             }
@@ -1394,11 +1537,11 @@ fn discover_store_paths(sp: &Path) -> Vec<String> {
     out.into_iter().collect()
 }
 
-fn resolve_ui_preferred_default_model(cfg: &ServerConfig) -> Result<Option<String>, String> {
+pub(crate) fn resolve_ui_preferred_default_model(cfg: &ServerConfig) -> Result<Option<String>, String> {
     let Some(cp) = cfg.config_path.as_deref().filter(|p| p.exists()) else {
         return Ok(None);
     };
-    let root: Value = impromptu_host::config::try_load_config(cp)?;
+    let root: Value = impromptu_core::config::try_load_config(cp)?;
     Ok(opt_trimmed(root.get("models").and_then(|m| m.get("default")).and_then(Value::as_str))
         .or_else(|| {
             opt_trimmed(root.get("swarm").and_then(|s| s.get("model")).and_then(Value::as_str))
@@ -1446,6 +1589,7 @@ pub(crate) fn state_excluded_node_tags() -> Vec<String> {
     vec![
         impromptu_services::blobs::BLOB_REF_TAG.into(),
         INTERNAL_STATE_NODE_TAG.into(),
+        impromptu_swarm::TAG_SWARM_WAKE.into(),
         "ui_tmux_state".into(),
     ]
 }
@@ -1539,9 +1683,9 @@ pub(crate) fn collect_ui_state_json_with_context(
     let nodes = raw_nodes;
     let events: Vec<_> = store.events_since(since, Some(200))?;
     let disabled: Vec<&str> = cat.disabled_plugins.iter().map(String::as_str).collect();
+    let user_name = resolve_human_user(cfg);
     let mut val = json!({
         "store_path": sp,
-        "human_user": resolve_human_user(cfg),
         "available_stores": &cat.available_stores,
         "swarm_online": live_agents > 0,
         "live_agents": live_agents,
@@ -1583,6 +1727,10 @@ pub(crate) fn collect_ui_state_json_with_context(
         "oop_layouts": &cat.plugin_layouts,
     });
     if let Some(obj) = val.as_object_mut() {
+        obj.insert("ui_build_id".into(), json!(&cat.ui_build_id));
+        obj.insert("human_user".into(), json!(&user_name));
+        obj.insert("user_name".into(), json!(&user_name));
+        obj.insert("viewer".into(), viewer_json(&user_name));
         obj.insert("disabled_plugins".into(), json!(disabled));
     }
     Ok(CollectedUiState { store_path: sp, value: val, catalog: cat, observatory: obs })
@@ -1762,6 +1910,34 @@ mod tests {
                 },
             )
             .unwrap();
+        // Projected `swarm_wake` state nodes carry an extra tag for SSE queries; neither the node
+        // nor its secondary tag may leak into `/api/state` (including on a standalone `swarm_wake`
+        // node without `state`).
+        store
+            .node_put(
+                &impromptu_store::Caller::new("lead"),
+                impromptu_store::NodePutReq {
+                    id: Some("state:agent:lead:swarm.attention.wake".into()),
+                    tags: vec![
+                        INTERNAL_STATE_NODE_TAG.into(),
+                        impromptu_swarm::TAG_SWARM_WAKE.into(),
+                    ],
+                    body: json!({ "target": "agent:lead", "wakes": [] }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+        store
+            .node_put(
+                &impromptu_store::Caller::new("lead"),
+                impromptu_store::NodePutReq {
+                    id: Some("wake-only-0".into()),
+                    tags: vec![impromptu_swarm::TAG_SWARM_WAKE.into()],
+                    body: json!({ "target": "agent:lead", "wakes": [] }),
+                    expected_version: None,
+                },
+            )
+            .unwrap();
 
         let (_, after) = collect_ui_state_json(&store, &db, &cfg, 2_000).unwrap();
         let after_ids: Vec<&str> =
@@ -1774,13 +1950,17 @@ mod tests {
         let after_tags: Vec<&str> =
             after["tags"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
         assert!(
-            !after_tags.contains(&INTERNAL_STATE_NODE_TAG),
-            "internal state tag must never leak into /api/state tags: {after_tags:?}"
+            !after_tags.contains(&INTERNAL_STATE_NODE_TAG)
+                && !after_tags.contains(&impromptu_swarm::TAG_SWARM_WAKE),
+            "internal state/swarm_wake tag must never leak into /api/state tags: {after_tags:?}"
         );
         assert!(
             after["node_tags"].as_array().unwrap().iter().all(|nt| {
                 nt["node_id"].as_str() != Some("state:agent:lead:kv")
+                    && nt["node_id"].as_str() != Some("state:agent:lead:swarm.attention.wake")
+                    && nt["node_id"].as_str() != Some("wake-only-0")
                     && nt["tag"].as_str() != Some(INTERNAL_STATE_NODE_TAG)
+                    && nt["tag"].as_str() != Some(impromptu_swarm::TAG_SWARM_WAKE)
             }),
             "internal state node must never leak into /api/state node_tags: {:?}",
             after["node_tags"]
@@ -1789,7 +1969,7 @@ mod tests {
 
     #[tokio::test]
     async fn ui_emit_func_uses_forked_child_hmac_rpc_attached_store_not_parent_store() {
-        use impromptu_host::rpc::RpcError;
+        use impromptu_core::rpc::RpcError;
         use impromptu_store::{
             build_store_registry_with_auth, mint_store_auth_token, Caller, OpenedStore,
             RpcStoreBackend, StoreOpenParams, StoreServerAuth, StoreServerOpener,
@@ -1958,5 +2138,52 @@ mod tests {
         let cfg_no_pref = ServerConfig::new(&db);
         let cat_no_pref = load_ui_models(&cfg_no_pref, &store, &db, now).unwrap();
         assert_eq!(cat_no_pref.default_model.as_deref(), Some("alpha-free"));
+    }
+
+    #[test]
+    fn human_user_resolution_sanitizes_overrides_and_falls_back_cleanly() {
+        // Sanitization: strips human:, strips @domain, trims, lowercases, drops unsafe chars,
+        // and rejects non-human principal prefixes.
+        assert_eq!(sanitize_human_user("jdoe").as_deref(), Some("jdoe"));
+        assert_eq!(sanitize_human_user("  Jdoe@example.com ").as_deref(), Some("jdoe"));
+        assert_eq!(sanitize_human_user("human:Alice.Smith@corp.test").as_deref(), Some("alice.smith"));
+        assert_eq!(sanitize_human_user("@bob_1-2").as_deref(), Some("bob_1-2"));
+        assert_eq!(sanitize_human_user("jdoe<script>").as_deref(), Some("jdoescript"));
+        assert_eq!(sanitize_human_user("agent:worker1"), None);
+        assert_eq!(sanitize_human_user("role:lead"), None);
+        assert_eq!(sanitize_human_user("system:bot"), None);
+        assert_eq!(sanitize_human_user("store:main"), None);
+        assert_eq!(sanitize_human_user("   "), None);
+        assert_eq!(sanitize_human_user("!!!"), None);
+
+        // Env / config precedence: cfg.human_user -> $USER -> $LOGNAME -> "user".
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("u.db");
+        let cfg = ServerConfig::new(&db);
+        assert_eq!(resolve_human_user_with_env(&cfg, Some("jdoe"), Some("logbob")), "jdoe");
+        assert_eq!(resolve_human_user_with_env(&cfg, Some(""), Some("logbob")), "logbob");
+        assert_eq!(resolve_human_user_with_env(&cfg, None, None), "user");
+        assert_eq!(resolve_human_user_with_env(&cfg, Some("   "), Some("!!!")), "user");
+
+        let cfg_with_user = ServerConfig::new(&db).with_human_user("configured-user");
+        assert_eq!(
+            resolve_human_user_with_env(&cfg_with_user, Some("jdoe"), Some("logbob")),
+            "configured-user"
+        );
+
+        // Authenticated/proxy request headers override configured user and OS $USER;
+        // generic placeholders and non-human principals do not override.
+        let mut hdrs = axum::http::HeaderMap::new();
+        hdrs.insert("x-forwarded-user", "  Jdoe@example.com  ".parse().unwrap());
+        let (u, from_hdr) = resolve_request_human_user_with_source(&cfg_with_user, &hdrs);
+        assert_eq!(u, "jdoe");
+        assert!(from_hdr);
+
+        let mut generic_hdrs = axum::http::HeaderMap::new();
+        generic_hdrs.insert("x-forwarded-user", "human".parse().unwrap());
+        generic_hdrs.insert("x-impromptu-principal", "agent:worker1".parse().unwrap());
+        let (u2, from_hdr2) = resolve_request_human_user_with_source(&cfg_with_user, &generic_hdrs);
+        assert_eq!(u2, "configured-user");
+        assert!(!from_hdr2);
     }
 }

@@ -21,7 +21,7 @@ pub(super) fn register_emit_handlers(h: &SpawnHandle, ctx: &mut Context) {
     let h_route = h.clone();
     ctx.emit_handler(
         AGENT_SCHEME,
-        impromptu_host::annotate_contract(
+        impromptu_core::annotate_contract(
             Func::on("spawn.route_agent", std::iter::empty::<&str>(), move |inp: Input, _| {
                 let h = h_route.clone();
                 async move {
@@ -58,7 +58,7 @@ pub(super) fn register_emit_handlers(h: &SpawnHandle, ctx: &mut Context) {
         let hs = h.clone();
         ctx.emit_handler(
             scheme,
-            impromptu_host::annotate_contract(
+            impromptu_core::annotate_contract(
                 Func::on(fname, std::iter::empty::<&str>(), move |inp: Input, _| {
                     let hs = hs.clone();
                     async move {
@@ -79,7 +79,7 @@ pub(super) fn register_emit_handlers(h: &SpawnHandle, ctx: &mut Context) {
     if !ctx.emit_router().has_scheme(UNIX_SCHEME) {
         ctx.emit_handler(
             UNIX_SCHEME,
-            impromptu_host::annotate_contract(
+            impromptu_core::annotate_contract(
                 Func::on("spawn.route_unix", std::iter::empty::<&str>(), move |inp: Input, _| {
                     async move {
                         match parse_target_uri(&inp.name)? {

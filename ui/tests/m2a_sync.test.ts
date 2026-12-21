@@ -1173,6 +1173,35 @@ describe('ui/core/sw.ts', () => {
     const bootAfterRestart = await restarted.handleFetch(navReq('https://imp.example.test/'), '', 'new-tab');
     assert.equal(restarted.activeVersion, V2);
     assert.ok(bootAfterRestart);
+
+    // 6. EC1 (task-6314): HTML navigations are strictly network-first when online so fresh
+    //    `ui_build_id` HTML is never masked by a stale precached shell; offline falls back to cache.
+    const navCaches = makeFakeCaches();
+    let netHtml = '<!doctype html><meta name="imp-ui-build-id" content="aaaa1111bbbb2222">';
+    let navOffline = false;
+    const netFirstSw = createSwController({
+      origin: 'https://imp.example.test',
+      caches: navCaches,
+      fetch: (async (r: RequestInfo | URL) => {
+        const u = new URL(typeof r === 'string' ? r : r instanceof URL ? r.href : r.url);
+        if (navOffline) throw new TypeError('offline');
+        if (u.pathname === '/' || u.pathname === '/settings') {
+          return new Response(netHtml, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+        }
+        return new Response('ok', { status: 200, headers: { 'cache-control': 'public, max-age=31536000, immutable' } });
+      }) as typeof fetch,
+    });
+    const precached = await netFirstSw.precache(V2, [`/assets/${V2}/ui/boot.js`], '/');
+    assert.equal(precached.type === 'PRECACHE_ACK' && precached.ok, true);
+    netHtml = '<!doctype html><meta name="imp-ui-build-id" content="cccc3333dddd4444">';
+    const freshNav = await netFirstSw.handleFetch(navReq('https://imp.example.test/settings'), '', 'tab-fresh');
+    assert.equal(await freshNav?.text(), '<!doctype html><meta name="imp-ui-build-id" content="cccc3333dddd4444">');
+    navOffline = true;
+    const fallbackNav = await netFirstSw.handleFetch(navReq('https://imp.example.test/settings'), '', 'tab-offline');
+    assert.equal(await fallbackNav?.text(), '<!doctype html><meta name="imp-ui-build-id" content="aaaa1111bbbb2222">');
+    const cleared = await netFirstSw.clearCaches();
+    assert.equal(cleared.ok, true);
+    assert.deepEqual(await navCaches.keys(), []);
   });
 });
 
@@ -1956,6 +1985,138 @@ describe('M2a cross-module boundary regressions', () => {
       for (const h of hubs) h.dispose();
       if (prevLocks) Object.defineProperty(nav, 'locks', prevLocks);
       else delete nav['locks'];
+    }
+  });
+
+  it('15. resumes half-open SSE on visibilitychange drift / stale hide / online / non-persisted pageshow, handles untyped edge.deleted, and avoids mid-replay SharedWorker cursor_ahead', async () => {
+    const winTarget = new EventTarget();
+    const docTarget = Object.assign(new EventTarget(), { visibilityState: 'visible' as 'visible' | 'hidden' });
+    const g = globalThis as unknown as Record<string, unknown>;
+    const prevAdd = Object.getOwnPropertyDescriptor(g, 'addEventListener');
+    const prevRem = Object.getOwnPropertyDescriptor(g, 'removeEventListener');
+    const prevDoc = Object.getOwnPropertyDescriptor(g, 'document');
+    Object.defineProperty(g, 'addEventListener', { value: winTarget.addEventListener.bind(winTarget), configurable: true });
+    Object.defineProperty(g, 'removeEventListener', { value: winTarget.removeEventListener.bind(winTarget), configurable: true });
+    Object.defineProperty(g, 'document', { value: docTarget, configurable: true });
+
+    const origNow = Date.now;
+    let nowMs = 1_700_000_000_000;
+    Date.now = () => nowMs;
+
+    const streams: FakeEventSource[] = [];
+    const events: InboundSyncEvent[] = [];
+    let serverHead = 5;
+    let serverUid = 'uid-1';
+    const ac = new AbortController();
+    const tr = createStoreTransport({
+      useSharedWorker: false,
+      createEventSource: (u) => { const es = new FakeEventSource(u); streams.push(es); return es; },
+      probeAuth: async () => false,
+      fetch: async (_url, init) => {
+        const body = init?.body ? JSON.parse(String(init.body)) : null;
+        if (body === 'SyncMeta') {
+          return new Response(JSON.stringify({ SyncMeta: { store_uid: serverUid, schema_version: 1, head_seq: serverHead, events_floor_seq: 0 } }), {
+            status: 200,
+            headers: { 'x-imp-store-seq': String(serverHead), 'x-imp-store-uid': serverUid, 'x-imp-store-schema-version': '1' },
+          });
+        }
+        return new Response('{}', { status: 200 });
+      },
+    });
+    try {
+      tr.connect({ storeId: 'default', storeUid: 'uid-1', sinceSeq: 5, schemaVersion: 1 }, (ev) => events.push(ev), ac.signal);
+      assert.equal(streams.length, 1);
+      streams[0]!.open();
+      streams[0]!.emit('hello', { store_id: 'default', store_uid: 'uid-1', schema_version: 1, head_seq: 5, events_floor_seq: 0 });
+
+      // Untyped edge.deleted (backend omits `kind` when empty) must emit `edgeKind: ''`, not undefined.
+      streams[0]!.emit('store_event', { store_id: 'default', seq: 6, kind: 'edge.deleted', actor: 'human:a', target: 'agent:w1', payload: { src: 'n1', dst: 'agent:w1' }, created_at: 10 });
+      serverHead = 6;
+      await sleep(15);
+      const delEv = events.find((e): e is Extract<InboundSyncEvent, { kind: 'delta' }> => e.kind === 'delta' && e.lastSeq === 6);
+      assert.deepEqual(delEv?.ops, [{ kind: 'delete_edge', src: 'n1', dst: 'agent:w1', edgeKind: '' }]);
+
+      // Brief hide (<10s) with NO drift keeps the live stream open.
+      docTarget.visibilityState = 'hidden';
+      docTarget.dispatchEvent(new Event('visibilitychange'));
+      nowMs += 2_000;
+      docTarget.visibilityState = 'visible';
+      docTarget.dispatchEvent(new Event('visibilitychange'));
+      await sleep(15);
+      assert.equal(streams.length, 1, 'no-drift brief resume must not churn healthy SSE');
+
+      // Brief hide (<10s) WITH server drift on a silently half-open stream force-reopens from seq 6.
+      serverHead = 8;
+      docTarget.visibilityState = 'hidden';
+      docTarget.dispatchEvent(new Event('visibilitychange'));
+      nowMs += 1_000;
+      docTarget.visibilityState = 'visible';
+      docTarget.dispatchEvent(new Event('visibilitychange'));
+      await sleep(15);
+      assert.equal(streams.length, 2, 'drifted half-open SSE must force-reopen');
+      assert.equal(streams[0]!.closed, true);
+      assert.ok(decodeURIComponent(streams[1]!.url).includes('cursors=default.uid-1.6@1'));
+      streams[1]!.open();
+      streams[1]!.emit('store_event', { store_id: 'default', seq: 7, kind: 'custom.a', actor: 'a', target: 't', payload: {}, created_at: 11 });
+      streams[1]!.emit('store_event', { store_id: 'default', seq: 8, kind: 'custom.b', actor: 'a', target: 't', payload: {}, created_at: 12 });
+      await sleep(15);
+
+      // Long hide (>=10s) force-reopens immediately even without seq drift (replaces dead mobile socket).
+      docTarget.visibilityState = 'hidden';
+      docTarget.dispatchEvent(new Event('visibilitychange'));
+      nowMs += 12_000;
+      docTarget.visibilityState = 'visible';
+      docTarget.dispatchEvent(new Event('visibilitychange'));
+      assert.equal(streams.length, 3, 'stale background resume must force-reopen');
+      assert.ok(decodeURIComponent(streams[2]!.url).includes('cursors=default.uid-1.8@1'));
+      streams[2]!.open();
+
+      // `online` while stream appears live force-reopens from seq 8.
+      winTarget.dispatchEvent(new Event('online'));
+      assert.equal(streams.length, 4);
+      streams[3]!.open();
+
+      // `pagehide` closes bridge; `pageshow` with `persisted: false` must still restore subscription.
+      winTarget.dispatchEvent(new Event('pagehide'));
+      assert.equal(streams[3]!.closed, true);
+      winTarget.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: false }));
+      assert.equal(streams.length, 5);
+      assert.ok(decodeURIComponent(streams[4]!.url).includes('cursors=default.uid-1.8@1'));
+
+      // SharedWorker: tab-2 subscribing at seq=10 while tab-1's hub is mid-replay (sinceSeq=5, hello.headSeq=10)
+      // must NOT receive a spurious cursor_ahead resync, and `retry { force: true }` reopens a live upstream.
+      const muxStreams: FakeEventSource[] = [];
+      const hub = createSseMuxHub({
+        heartbeatMs: 0,
+        createEventSource: (u) => { const es = new FakeEventSource(u); muxStreams.push(es); return es; },
+        probeAuth: async () => false,
+      });
+      const p1 = makeMuxPortPair(), p2 = makeMuxPortPair();
+      hub.attachPort(p1.worker);
+      hub.attachPort(p2.worker);
+      p1.client.send({ type: 'subscribe', tabId: 't1', cursors: [{ storeId: 'default', storeUid: 'uid-1', sinceSeq: 5, schemaVersion: 1 }] });
+      muxStreams[0]!.open();
+      muxStreams[0]!.emit('hello', { store_id: 'default', store_uid: 'uid-1', schema_version: 1, head_seq: 10, events_floor_seq: 0 });
+      p2.client.send({ type: 'subscribe', tabId: 't2', cursors: [{ storeId: 'default', storeUid: 'uid-1', sinceSeq: 10, schemaVersion: 1 }] });
+      assert.equal(p2.client.msgs.some((m) => m.type === 'resync'), false, 'mid-replay joiner at headSeq must not get cursor_ahead');
+      muxStreams[0]!.emit('store_event', { store_id: 'default', seq: 6, kind: 'custom.r', actor: 'a', target: 't', payload: {}, created_at: 1 });
+      muxStreams[0]!.emit('store_event', { store_id: 'default', seq: 11, kind: 'custom.n', actor: 'a', target: 't', payload: {}, created_at: 2 });
+      assert.deepEqual(p1.client.msgs.filter((m): m is Extract<SseWorkerMsg, { type: 'event' }> => m.type === 'event').map((m) => m.event.seq), [6, 11]);
+      assert.deepEqual(p2.client.msgs.filter((m): m is Extract<SseWorkerMsg, { type: 'event' }> => m.type === 'event').map((m) => m.event.seq), [11]);
+      p1.client.send({ type: 'retry' });
+      assert.equal(muxStreams.length, 1);
+      p1.client.send({ type: 'retry', force: true });
+      assert.equal(muxStreams.length, 2);
+      assert.ok(decodeURIComponent(muxStreams[1]!.url).includes('cursors=default.uid-1.11@1'));
+      hub.dispose();
+    } finally {
+      serverUid = 'uid-1';
+      ac.abort();
+      tr.close();
+      Date.now = origNow;
+      if (prevAdd) Object.defineProperty(g, 'addEventListener', prevAdd); else delete g['addEventListener'];
+      if (prevRem) Object.defineProperty(g, 'removeEventListener', prevRem); else delete g['removeEventListener'];
+      if (prevDoc) Object.defineProperty(g, 'document', prevDoc); else delete g['document'];
     }
   });
 });

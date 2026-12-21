@@ -4,8 +4,8 @@
 use crate::adapter::{is_memory_target, is_remote_store_target, StoreBackendKind};
 use crate::rpc_backend::{RpcStoreOpener, STORE_SOCKET_ENV};
 use crate::store::{Store, StoreOpener, StoreTarget};
-use impromptu_host::config::{opt_trimmed, resolve_path};
-use impromptu_host::process::ChildProcessGroup;
+use impromptu_core::config::{opt_trimmed, resolve_path};
+use impromptu_core::child::ChildProcessGroup;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -211,6 +211,18 @@ pub fn ensure_store_daemon_with_roots(
     let _ = std::fs::remove_file(&pid_path);
 
     let (program, args) = resolve_store_listen_cmd(store_bin, cfg_path, socket_path)?;
+    // Pre-create/preserve the `0600 <socket>.token` sidecar when `IMP_STORE_ADMIN_TOKEN` is unset
+    // so `StoreServerAuth::for_unix_socket` loads it with `created_tok = None` and does not unlink
+    // and rotate the HMAC secret on graceful daemon restart (keeping principal-scoped
+    // `IMP_STORE_AUTH_TOKEN` valid for surviving detached pool children). Standalone
+    // `run_unix_store_server*` / `SharedStoreServer` fixtures still clean up tokens they create.
+    if crate::policy::read_admin_token_env().is_none() {
+        let tok_path = crate::policy::socket_admin_token_path(socket_path);
+        if crate::policy::read_admin_token_file(&tok_path).is_none() {
+            let fresh = crate::policy::generate_store_secret()?;
+            crate::policy::write_admin_token_file(&tok_path, &fresh)?;
+        }
+    }
     let mut cmd = Command::new(&program);
     cmd.args(&args)
         .env("IMP_DIE_WITH_PARENT", "1")
@@ -415,7 +427,7 @@ pub fn open_store_target(raw: &str, cfg_path: Option<&Path>) -> Result<Store, St
         {
             Some(p)
         } else if matches!(target, StoreTarget::Uri(_)) {
-            impromptu_host::config::resolve_config_path(None)
+            impromptu_core::config::resolve_config_path(None)
         } else {
             None
         }

@@ -2,19 +2,35 @@
 // @generated
 // workbench.omnibox — Deterministic Omni/Thread targeting, per-target drafts, @ & / providers, and durable FIFO outbox.
 import { mintClientOpId } from '@imp/core/dispatch.js';
+import { attachFloating } from '@imp/core/floating.js';
 import { batch, computed, effect, signal, untrack } from '@imp/core/reactive.js';
 import { defineBadge } from '@imp/components/badge.js';
-import { defineIcon } from '@imp/components/icon.js';
-import { bindOmniboxHost, defineOmnibox, isImeComposing, } from '@imp/components/omnibox.js';
+import { defineIcon, hasIcon } from '@imp/components/icon.js';
+import { bindOmniboxHost, defineOmnibox, hidePopoverSafe, isImeComposing, showPopoverSafe, } from '@imp/components/omnibox.js';
 import { toast } from '@imp/components/toast.js';
+/** Typed error surfaced when listing, attaching, or uploading from an attachment source fails. */
+export class AttachmentSourceError extends Error {
+    status;
+    code;
+    reason;
+    constructor(message, meta) {
+        super(message);
+        this.name = 'AttachmentSourceError';
+        this.status = meta?.status ?? 0;
+        if (meta?.code)
+            this.code = meta.code;
+        if (meta?.reason)
+            this.reason = meta.reason;
+    }
+}
 export const DEFAULT_DRAFT_LIMIT = 64;
 export const MAX_DRAFT_BYTES = 64 * 1024;
 /** Matches `POST /api/blobs` server-side `DEFAULT_MAX_BLOB_BYTES` (`2 MiB`). */
 export const MAX_ATTACHMENT_BYTES = 2 * 1024 * 1024;
-/** Default root chat omnibox placeholder advertising live trigger prefixes. */
-export const OMNI_PLACEHOLDER = 'Message \u00b7 / commands \u00b7 @ mention \u00b7 # items \u00b7 : jump';
-/** Thread-reply omnibox placeholder advertising live trigger prefixes. */
-export const THREAD_PLACEHOLDER = 'Reply \u00b7 / commands \u00b7 @ mention \u00b7 # items \u00b7 : jump';
+/** Default root chat omnibox placeholder advertising live trigger sigils. */
+export const OMNI_PLACEHOLDER = 'Message \u00b7 / \u00b7 @ \u00b7 # \u00b7 :';
+/** Thread-reply omnibox placeholder advertising live trigger sigils. */
+export const THREAD_PLACEHOLDER = 'Reply \u00b7 / \u00b7 @ \u00b7 # \u00b7 :';
 const OMNI_TARGET = Object.freeze({ kind: 'omni' });
 const EMPTY_DRAFT = Object.freeze({
     text: '',
@@ -160,6 +176,148 @@ export function extractMentions(text) {
     }
     return Object.freeze(out);
 }
+const MENTION_ICON_AGENT = 'bot';
+const MENTION_ICON_ROLE = 'inbox';
+const MENTION_ICON_HUMAN = 'user';
+/** Normalizes `foo`, `@foo`, `@@foo`, `agent:foo`, `@agent:foo`, `role:r`, `@role:r` into one canonical target. */
+export function normalizeMentionPrincipal(rawId, kindHint) {
+    let s = rawId.trim().replace(/^(?:@+|mention:)+/i, '').trim();
+    if (!s)
+        return null;
+    if (kindHint === 'role' || /^role:/i.test(s)) {
+        const role = s.replace(/^(?:@+|role:)+/i, '').trim().toLowerCase();
+        return role ? { kind: 'role', id: role, token: `role:${role}` } : null;
+    }
+    s = s.replace(/^(?:@+|agent:)+/i, '').trim();
+    if (!s)
+        return null;
+    if (/^role:/i.test(s)) {
+        const role = s.replace(/^(?:@+|role:)+/i, '').trim().toLowerCase();
+        return role ? { kind: 'role', id: role, token: `role:${role}` } : null;
+    }
+    return { kind: 'agent', id: s, token: s };
+}
+function hasSpecificMentionStatus(c) {
+    const st = c.status?.trim().toLowerCase() ?? '';
+    return st.length > 0 && st !== 'online';
+}
+function preferMentionCandidate(a, b) {
+    const aSpec = hasSpecificMentionStatus(a);
+    const bSpec = hasSpecificMentionStatus(b);
+    if (aSpec !== bSpec)
+        return aSpec;
+    if (a.online !== undefined && b.online === undefined)
+        return true;
+    if (b.online !== undefined && a.online === undefined)
+        return false;
+    if (a.online !== b.online)
+        return a.online === true;
+    return Boolean(a.status?.trim()) && !b.status?.trim();
+}
+/** Collapses duplicate/unnormalized mention candidates by canonical principal, merging best live metadata. */
+export function normalizeMentionCandidates(candidates) {
+    const byKey = new Map();
+    for (const raw of candidates) {
+        if (!raw || typeof raw.id !== 'string')
+            continue;
+        const norm = normalizeMentionPrincipal(raw.id, raw.kind === 'role' ? 'role' : 'agent');
+        if (!norm)
+            continue;
+        const role = norm.kind === 'role' ? norm.id : (raw.role?.trim() ?? '');
+        const status = raw.status?.trim() ?? '';
+        const next = {
+            id: norm.token,
+            kind: norm.kind,
+            ...(role ? { role } : {}),
+            ...(typeof raw.online === 'boolean' ? { online: raw.online } : {}),
+            ...(status ? { status } : {}),
+        };
+        const key = norm.token.toLowerCase();
+        const prev = byKey.get(key);
+        if (!prev) {
+            byKey.set(key, next);
+            continue;
+        }
+        const [win, lose] = preferMentionCandidate(next, prev) ? [next, prev] : [prev, next];
+        const mergedRole = win.role || lose.role;
+        const mergedStatus = win.status || lose.status;
+        const mergedOnline = win.online ?? lose.online;
+        byKey.set(key, {
+            id: prev.id,
+            kind: norm.kind,
+            ...(mergedRole ? { role: mergedRole } : {}),
+            ...(mergedOnline !== undefined ? { online: mergedOnline } : {}),
+            ...(mergedStatus ? { status: mergedStatus } : {}),
+        });
+    }
+    return Object.freeze([...byKey.values()]);
+}
+/** Canonicalizes an inline `@` omnibox item's id, label, insertText, category, and icon; preserves custom `@ns:*` items. */
+export function normalizeMentionOmniboxItem(item) {
+    if (item.commandId || item.onSelect)
+        return item;
+    const raw = (item.insertText ?? item.label ?? item.id).trim();
+    const stripped = raw.replace(/^(?:@+|mention:)+/i, '').trim();
+    if (!stripped)
+        return item;
+    if (/^human:/i.test(item.id) || /^human:/i.test(stripped) || item.category === 'People') {
+        const handle = stripped.replace(/^(?:@+|human:)+/i, '').trim();
+        if (!handle)
+            return item;
+        return {
+            ...item,
+            id: `human:${handle}`,
+            label: `@${handle}`,
+            insertText: `@${handle} `,
+            category: item.category ?? 'People',
+            icon: MENTION_ICON_HUMAN,
+        };
+    }
+    if (stripped.includes(':') && !/^(?:agent|role):/i.test(stripped)) {
+        return { ...item, label: `@${stripped}`, insertText: `@${stripped} ` };
+    }
+    const kindHint = item.category === 'Roles' || /^role:/i.test(item.id) ? 'role' : undefined;
+    const norm = normalizeMentionPrincipal(stripped, kindHint);
+    if (!norm)
+        return item;
+    if (norm.kind === 'role') {
+        return {
+            ...item,
+            id: norm.token,
+            label: `@${norm.token}`,
+            insertText: `@${norm.token} `,
+            category: 'Roles',
+            icon: MENTION_ICON_ROLE,
+        };
+    }
+    return {
+        ...item,
+        id: `agent:${norm.id}`,
+        label: `@${norm.id}`,
+        insertText: `@${norm.id} `,
+        category: item.category ?? 'Online',
+        icon: MENTION_ICON_AGENT,
+    };
+}
+function scoreMentionMatch(handle, role, q) {
+    if (!q)
+        return 10;
+    const h = handle.toLowerCase();
+    const r = role.toLowerCase();
+    if (h === q)
+        return 100;
+    if (h.startsWith(q))
+        return 80;
+    if (h.split(/[-_.:]/).some((seg) => seg.startsWith(q)))
+        return 60;
+    if (h.includes(q))
+        return 40;
+    if (r.startsWith(q))
+        return 30;
+    if (r.includes(q))
+        return 20;
+    return -1;
+}
 export function parseSlashCommand(text) {
     if (!text.startsWith('/') || text.includes('\n'))
         return null;
@@ -225,7 +383,9 @@ export function normalizeDraft(raw) {
 }
 /** Merges saved draft text cleanly when a failed message is restored without clobbering newer input. */
 export function mergeRestoredDraft(existing, body, attachments, nowMs = Date.now()) {
-    const joined = existing.text.trim().length > 0 ? `${existing.text}\n${body}` : body;
+    const joined = existing.text.trim().length > 0 && body.length > 0
+        ? `${existing.text}\n${body}`
+        : (existing.text.trim().length > 0 ? existing.text : body);
     const text = clampDraftText(joined);
     const seen = new Set(existing.attachments.map((a) => a.blobId));
     const merged = [...existing.attachments, ...attachments.filter((a) => !seen.has(a.blobId))];
@@ -770,6 +930,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
     meta.hidden = true;
     const filesEl = doc.createElement('div');
     filesEl.className = 'imp-wb-omnibox-files';
+    filesEl.dataset['part'] = 'attachments';
     filesEl.hidden = true;
     const hintEl = doc.createElement('span');
     hintEl.className = 'imp-wb-omnibox-hint';
@@ -808,16 +969,36 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         hintEl.hidden = msg.length === 0;
         syncMetaVisibility();
     };
+    const sendBtn = box.querySelector('[data-part="send"]');
+    const syncSendForAttachments = () => {
+        if (!sendBtn)
+            return;
+        if (box.value.trim().length > 0)
+            return;
+        const ready = !box.loading && attachments.length > 0 && !box.popupOpen;
+        if (sendBtn.disabled === ready)
+            sendBtn.disabled = !ready;
+        if (sendBtn.hasAttribute('data-ready') !== ready)
+            sendBtn.toggleAttribute('data-ready', ready);
+    };
     const renderAttachments = () => {
         filesEl.replaceChildren();
         for (const att of attachments) {
             const chip = doc.createElement('imp-badge');
+            chip.className = 'imp-wb-attach-chip';
+            chip.dataset['part'] = 'attachment-chip';
+            chip.dataset['blobId'] = att.blobId;
             chip.size = 'sm';
             chip.tone = 'neutral';
-            chip.append(doc.createTextNode(att.name));
+            chip.title = att.size > 0 ? `${att.name} (${formatAttachmentSize(att.size)})` : att.name;
+            const label = doc.createElement('span');
+            label.className = 'imp-wb-attach-chip-label';
+            label.textContent = att.name;
+            chip.append(label);
             const rm = doc.createElement('button');
             rm.type = 'button';
             rm.className = 'imp-wb-chip-remove';
+            rm.dataset['part'] = 'attachment-remove';
             rm.setAttribute('aria-label', `Remove ${att.name}`);
             rm.textContent = '\u00d7';
             rm.addEventListener('click', () => {
@@ -830,6 +1011,25 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         }
         filesEl.hidden = attachments.length === 0;
         syncMetaVisibility();
+        syncSendForAttachments();
+    };
+    const appendAttachment = (uploaded, originKey = activeKey) => {
+        if (activeKey === originKey) {
+            if (!attachments.some((x) => x.blobId === uploaded.blobId)) {
+                attachments = [...attachments, uploaded];
+                renderAttachments();
+                saveCurrentDraft();
+            }
+            return;
+        }
+        const existing = opts.drafts.get(originKey);
+        if (existing.attachments.some((x) => x.blobId === uploaded.blobId))
+            return;
+        opts.drafts.set(originKey, {
+            ...existing,
+            attachments: Object.freeze([...existing.attachments, uploaded]),
+            updatedMs: Date.now(),
+        });
     };
     const currentProseText = () => {
         const val = box.value;
@@ -889,6 +1089,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         { value: 'default', desc: 'Default crisp theme' },
         { value: 'warm-paper', desc: 'Warm Paper editorial theme' },
         { value: 'terminal', desc: 'Terminal monospace theme' },
+        { value: 'terminal-one-dark', desc: 'Terminal One Dark monospace theme (default)' },
         { value: 'light', desc: 'Light color scheme' },
         { value: 'dark', desc: 'Dark color scheme' },
         { value: 'system', desc: 'Follow OS color scheme' },
@@ -1010,26 +1211,93 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             return items;
         },
     };
+    let lastPluginMentionSignal = null;
+    let lastPluginMentionKeys = new Set();
+    const recordPluginMentionKeys = (sig, items) => {
+        if (lastPluginMentionSignal !== sig) {
+            lastPluginMentionSignal = sig;
+            lastPluginMentionKeys = new Set();
+        }
+        for (const it of items) {
+            if (it.commandId || it.onSelect || !it.description)
+                continue;
+            const tok = (it.insertText ?? it.label).trim().replace(/^@+/, '').toLowerCase();
+            if (tok)
+                lastPluginMentionKeys.add(tok);
+        }
+    };
+    const wrapMentionProvider = (prov) => {
+        if (!prov.triggers?.includes('@'))
+            return prov;
+        return {
+            ...prov,
+            query: (ctx) => {
+                const res = prov.query(ctx);
+                if (ctx.trigger !== '@')
+                    return res;
+                if (Array.isArray(res)) {
+                    const norm = res.map(normalizeMentionOmniboxItem);
+                    recordPluginMentionKeys(ctx.signal, norm);
+                    return norm;
+                }
+                if (res && 'then' in res && typeof res.then === 'function') {
+                    return res.then((late) => (Array.isArray(late) ? late.map(normalizeMentionOmniboxItem) : late));
+                }
+                return res;
+            },
+        };
+    };
     const mentionProvider = {
         id: 'workbench.omnibox.mentions',
         triggers: ['@'],
-        query: ({ query }) => {
-            const q = query.trim().toLowerCase();
-            const all = opts.getMentionCandidates();
-            const rank = (c) => (c.kind === 'role' ? 2 : c.online !== false ? 0 : 1);
-            return [...all]
-                .filter((c) => !q || c.id.toLowerCase().includes(q) || (c.role?.toLowerCase().includes(q) ?? false))
-                .sort((a, b) => rank(a) - rank(b) || a.id.localeCompare(b.id))
-                .map((c) => {
-                const token = c.kind === 'role' && !c.id.startsWith('role:') ? `role:${c.id}` : c.id;
-                const desc = c.kind === 'role' ? 'Role mention' : [c.role, c.status ?? (c.online === false ? 'offline' : 'online')].filter(Boolean).join(' \u00b7 ');
+        query: ({ query, signal }) => {
+            const q = query.trim().replace(/^@+/, '').toLowerCase();
+            const roleOnly = q.startsWith('role:');
+            const roleSub = roleOnly ? q.slice(5) : q;
+            const all = normalizeMentionCandidates(opts.getMentionCandidates());
+            const liveByRole = new Map();
+            for (const c of all) {
+                if (c.kind === 'agent' && c.role && c.online !== false) {
+                    const rk = c.role.toLowerCase();
+                    liveByRole.set(rk, (liveByRole.get(rk) ?? 0) + 1);
+                }
+            }
+            const skip = lastPluginMentionSignal === signal ? lastPluginMentionKeys : null;
+            const tierOf = (c) => (c.kind === 'role' ? 2 : c.online !== false ? 0 : 1);
+            const scored = [];
+            for (const c of all) {
+                if (skip?.has(c.id.toLowerCase()))
+                    continue;
+                if (roleOnly && c.kind !== 'role')
+                    continue;
+                const roleName = c.role ?? (c.kind === 'role' ? c.id.slice(5) : '');
+                const sc = c.kind === 'role'
+                    ? (roleOnly
+                        ? scoreMentionMatch(roleName, '', roleSub)
+                        : Math.max(scoreMentionMatch(roleName, '', q), q && 'role:'.startsWith(q) ? 60 : -1))
+                    : scoreMentionMatch(c.id, roleName, q);
+                if (sc >= 0)
+                    scored.push({ c, sc });
+            }
+            return scored
+                .sort((a, b) => tierOf(a.c) - tierOf(b.c) || b.sc - a.sc || a.c.id.localeCompare(b.c.id))
+                .map(({ c, sc }) => {
+                const isRole = c.kind === 'role';
+                const roleName = c.role ?? (isRole ? c.id.slice(5) : '');
+                const liveCount = isRole ? (liveByRole.get(roleName.toLowerCase()) ?? 0) : 0;
+                const desc = isRole
+                    ? (liveCount > 0 ? `Role \u00b7 ${liveCount} online` : 'Role')
+                    : [c.role, c.status ?? (c.online === false ? 'offline' : 'online')].filter(Boolean).join(' \u00b7 ');
+                const tierBase = isRole ? 100 : c.online !== false ? 1_300 : 700;
                 return {
-                    id: `mention:${token}`,
-                    label: token,
+                    id: isRole ? c.id : `agent:${c.id}`,
+                    label: `@${c.id}`,
                     description: desc,
-                    insertText: `@${token}`,
-                    icon: c.kind === 'role' ? 'user' : 'bot',
-                    scoreBoost: c.online !== false ? 60 : 0,
+                    category: isRole ? 'Roles' : (c.online === false ? 'Offline' : 'Online'),
+                    insertText: `@${c.id} `,
+                    icon: isRole ? MENTION_ICON_ROLE : MENTION_ICON_AGENT,
+                    keywords: roleName ? [c.id, roleName] : [c.id],
+                    scoreBoost: tierBase + sc * 5,
                 };
             });
         },
@@ -1037,52 +1305,42 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
     const syncProviders = () => {
         const extra = opts.extraProviders.value;
         const mentions = opts.getMentionCandidates();
+        const swarmOff = Boolean(opts.isPluginDisabled?.('swarm'));
         untrack(() => {
             const hasPluginMentions = extra.some((p) => p.triggers?.includes('@'));
-            const swarmDisabled = Boolean(opts.isPluginDisabled?.('swarm')) && mentions.length === 0;
+            const wrappedExtra = hasPluginMentions ? extra.map(wrapMentionProvider) : extra;
+            const swarmDisabled = swarmOff && mentions.length === 0;
             box.providers = (hasPluginMentions && mentions.length === 0) || swarmDisabled
-                ? [slashProvider, ...extra]
-                : [slashProvider, mentionProvider, ...extra];
+                ? [slashProvider, ...wrappedExtra]
+                : [slashProvider, ...wrappedExtra, mentionProvider];
         });
     };
-    const applyTargetUi = (t, viewId) => {
+    const applyTargetUi = (t) => {
         const key = targetKey(t);
         const changed = key !== activeKey;
-        const prevBoxTargetId = box.target?.id ?? '';
-        const nextBoxTarget = t.kind === 'thread' && viewId !== 'chat'
-            ? { id: key, label: 'Thread', clearable: true }
-            : null;
-        const nextBoxTargetId = nextBoxTarget?.id ?? '';
-        const targetChipSwapped = prevBoxTargetId !== nextBoxTargetId;
-        if (changed || targetChipSwapped) {
-            saveCurrentDraft();
-        }
         if (changed) {
+            saveCurrentDraft();
             activeKey = key;
         }
         syncingTarget = true;
         try {
-            box.target = nextBoxTarget;
+            box.target = null;
             box.placeholder = t.kind === 'thread' ? THREAD_PLACEHOLDER : OMNI_PLACEHOLDER;
             wrap.dataset['targetKind'] = t.kind;
             wrap.dataset['targetKey'] = key;
-            const lbl = box.querySelector('[data-part="target-label"]');
-            if (lbl)
-                lbl.dataset['jumpable'] = nextBoxTarget !== null ? 'true' : 'false';
         }
         finally {
             syncingTarget = false;
         }
-        if (changed || targetChipSwapped)
+        if (changed)
             loadDraftForKey(key);
     };
     // Initial synchronous 0-RTT draft restore.
-    applyTargetUi(target.peek(), opts.view.peek());
+    applyTargetUi(target.peek());
     loadDraftForKey(activeKey);
     const stopTarget = effect(() => {
         const t = target.value;
-        const v = opts.view.value;
-        untrack(() => applyTargetUi(t, v));
+        untrack(() => applyTargetUi(t));
     });
     const stopProviders = effect(syncProviders);
     const stopQueue = effect(() => {
@@ -1103,18 +1361,6 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         stopProviders();
         stopQueue();
     }, { once: true });
-    // Clicking the target pill label (not the × button) jumps back to Chat + open thread with draft & focus intact.
-    box.addEventListener('click', (ev) => {
-        const el = ev.target instanceof Element ? ev.target.closest('[data-part="target-label"]') : null;
-        if (!el)
-            return;
-        const t = target.peek();
-        if (t.kind === 'thread' && opts.view.peek() !== 'chat') {
-            ev.preventDefault();
-            opts.jumpToChat(t.threadId);
-            box.openAndFocus();
-        }
-    }, { signal: opts.signal });
     box.addEventListener('imp-input', () => {
         if (syncingTarget)
             return;
@@ -1164,7 +1410,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         setHint(`Unknown command ${slash.raw} \u2014 Shift+Enter for newline or leading space to send literally`);
         return false;
     };
-    // Capture Backspace on empty input (chip dismissal) and Enter on unrecognized /command (leak guard).
+    // Capture Enter on unrecognized /command (leak guard) and attachment-only submit.
     const inp = box.inputElement;
     if (inp) {
         inp.addEventListener('select', () => {
@@ -1176,19 +1422,6 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             if (isImeComposing(ev))
                 return;
             const plain = !ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey;
-            if (ev.key === 'Backspace' && plain) {
-                const t = target.peek();
-                if (t.kind === 'thread' &&
-                    box.target !== null &&
-                    inp.value.length === 0 &&
-                    (inp.selectionStart ?? 0) === 0 &&
-                    (inp.selectionEnd ?? 0) === 0 &&
-                    attachments.length === 0) {
-                    ev.preventDefault();
-                    opts.chipDismissed.value = true;
-                }
-                return;
-            }
             if (ev.key === 'Enter' && plain) {
                 const slash = parseSlashCommand(inp.value);
                 if (slash !== null) {
@@ -1222,19 +1455,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
                     const uploaded = await opts.uploadAttachment(file);
                     if (opts.signal.aborted)
                         return;
-                    if (activeKey === originKey) {
-                        attachments = [...attachments, uploaded];
-                        renderAttachments();
-                        saveCurrentDraft();
-                    }
-                    else {
-                        const existing = opts.drafts.get(originKey);
-                        opts.drafts.set(originKey, {
-                            ...existing,
-                            attachments: Object.freeze([...existing.attachments, uploaded]),
-                            updatedMs: Date.now(),
-                        });
-                    }
+                    appendAttachment(uploaded, originKey);
                 }
                 catch (err) {
                     toast({
@@ -1266,6 +1487,48 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             }
         }, { signal: opts.signal });
     }
+    const restoreDraftIntoTarget = (restoreTarget, body, atts) => {
+        const key = targetKey(restoreTarget);
+        const merged = mergeRestoredDraft(opts.drafts.get(key), body, atts);
+        opts.drafts.set(key, merged);
+        if (key === activeKey)
+            loadDraftForKey(key);
+    };
+    const attachPicker = mountAttachmentPicker({
+        doc,
+        wrap,
+        box,
+        sendBtn,
+        sources: opts.attachmentSources,
+        client: opts.attachmentClient,
+        uploadFallback: opts.uploadAttachment,
+        getOriginKey: () => activeKey,
+        onAttach: (att, originKey) => appendAttachment(att, originKey),
+        onAfterAttach: () => {
+            box.inputElement?.focus({ preventScroll: true });
+        },
+        signal: opts.signal,
+    });
+    if (sendBtn) {
+        box.addEventListener('imp-input', syncSendForAttachments, { signal: opts.signal });
+        if (typeof MutationObserver === 'function') {
+            const sendObs = new MutationObserver(() => {
+                if (attachments.length > 0)
+                    syncSendForAttachments();
+            });
+            sendObs.observe(sendBtn, { attributes: true, attributeFilter: ['disabled', 'data-ready'] });
+            opts.signal.addEventListener('abort', () => sendObs.disconnect(), { once: true });
+        }
+        // Capture phase runs ahead of <imp-omnibox>'s attachPress bubble listener, which otherwise
+        // swallows clicks while text is empty even when draft attachments are ready to send.
+        sendBtn.addEventListener('click', (ev) => {
+            if (!box.loading && box.value.trim().length === 0 && attachments.length > 0 && !box.popupOpen) {
+                ev.preventDefault();
+                ev.stopImmediatePropagation();
+                submitMessage('');
+            }
+        }, { capture: true, signal: opts.signal });
+    }
     const submitMessage = (rawValue) => {
         const slash = parseSlashCommand(rawValue);
         if (slash !== null) {
@@ -1281,7 +1544,8 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         const curKey = targetKey(curTarget);
         const mentions = extractMentions(body);
         const sentAttachments = [...attachments];
-        // Same-frame local clear + focus retention + optimistic durable outbox commit.
+        attachPicker.close(false);
+        // Same-frame local clear + optimistic durable outbox commit.
         batch(() => {
             attachments = [];
             savedSel = [0, 0];
@@ -1291,12 +1555,37 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
         renderAttachments();
         setHint('');
         wrap.dataset['commandMode'] = 'false';
-        void opts.dispatcher.dispatch('swarm.message.send', {
+        const onDispatchFailure = (reason) => {
+            if (opts.signal.aborted)
+                return;
+            restoreDraftIntoTarget(curTarget, body, sentAttachments);
+            toast({
+                title: `Send failed: ${reason || 'rejected'}`,
+                tone: 'danger',
+                durationMs: 5000,
+                document: doc,
+            });
+        };
+        void opts.dispatcher
+            .dispatch('swarm.message.send', {
             body,
             mentions: [...mentions],
             attachments: sentAttachments,
             ...(curTarget.kind === 'thread' ? { replyTo: curTarget.threadId } : {}),
-        }, { source: 'omnibox', target: box });
+        }, { source: 'omnibox', target: box })
+            .then((res) => {
+            if (!res.ok) {
+                onDispatchFailure(res.message);
+                return;
+            }
+            const val = res.value;
+            if (typeof val === 'object' && val !== null && val['status'] === 'failed') {
+                onDispatchFailure('message rejected');
+            }
+        })
+            .catch((err) => {
+            onDispatchFailure(err instanceof Error ? err.message : String(err));
+        });
         if (opts.view.peek() !== 'chat') {
             const label = curTarget.kind === 'thread' ? 'Sent to Thread' : 'Sent to Chat';
             toast({
@@ -1310,19 +1599,14 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
                 document: doc,
             });
         }
-        box.openAndFocus();
+        // Dismiss soft keyboard cleanly after send (no deferred refocus).
+        box.inputElement?.blur();
         return true;
     };
     box.addEventListener('imp-action', (ev) => {
         const detail = ev.detail;
         if (!detail)
             return;
-        if (detail.id === 'clear-target') {
-            ev.preventDefault();
-            opts.chipDismissed.value = true;
-            box.openAndFocus();
-            return;
-        }
         if (detail.id === 'submit') {
             const ok = submitMessage(typeof detail.value === 'string' ? detail.value : box.value);
             if (!ok)
@@ -1372,11 +1656,7 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             box.inputElement?.setSelectionRange(next.length, next.length);
         },
         restoreDraft(restoreTarget, body, atts) {
-            const key = targetKey(restoreTarget);
-            const merged = mergeRestoredDraft(opts.drafts.get(key), body, atts);
-            opts.drafts.set(key, merged);
-            if (key === activeKey)
-                loadDraftForKey(key);
+            restoreDraftIntoTarget(restoreTarget, body, atts);
         },
         getDraftValue: () => box.value,
         flushActiveDraft: saveCurrentDraft,
@@ -1391,4 +1671,919 @@ export function mountWorkbenchOmnibox(hostEl, opts) {
             }
         },
     };
+}
+const ATTACHMENT_LIST_LIMIT = 50;
+const ATTACHMENT_SEARCH_DEBOUNCE_MS = 120;
+const DEFAULT_ATTACHMENT_SOURCE_ORDER = 100;
+function isPlainRecord(v) {
+    return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+/** Formats a byte count into a compact human-readable binary unit label. */
+export function formatAttachmentSize(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0)
+        return '0 B';
+    if (bytes < 1024)
+        return `${Math.round(bytes)} B`;
+    if (bytes < 1024 * 1024) {
+        const kib = bytes / 1024;
+        return `${kib >= 10 ? Math.round(kib) : kib.toFixed(1)} KiB`;
+    }
+    const mib = bytes / (1024 * 1024);
+    return `${mib >= 10 ? Math.round(mib) : mib.toFixed(1)} MiB`;
+}
+/** Parses a server-provided `[[ui.attachment_sources]]` JSON descriptor, returning `null` if invalid. */
+export function parseAttachmentSourceDescriptor(raw) {
+    if (!isPlainRecord(raw))
+        return null;
+    const plugin = typeof raw['plugin'] === 'string' ? raw['plugin'].trim() : '';
+    const id = typeof raw['id'] === 'string' ? raw['id'].trim() : '';
+    const label = typeof raw['label'] === 'string' ? raw['label'].trim() : '';
+    if (!plugin || !id || !label)
+        return null;
+    const browse = raw['browse'] !== false;
+    const upload = raw['upload'] === true;
+    if (!browse && !upload)
+        return null;
+    const key = `${plugin}:${id}`;
+    const description = typeof raw['description'] === 'string' && raw['description'].trim()
+        ? raw['description'].trim()
+        : undefined;
+    const icon = typeof raw['icon'] === 'string' && raw['icon'].trim()
+        ? raw['icon'].trim()
+        : 'file';
+    const group = typeof raw['group'] === 'string' && raw['group'].trim()
+        ? raw['group'].trim()
+        : undefined;
+    const accept = typeof raw['accept'] === 'string' && raw['accept'].trim()
+        ? raw['accept'].trim()
+        : undefined;
+    const maxBytes = typeof raw['maxBytes'] === 'number' && Number.isFinite(raw['maxBytes']) && raw['maxBytes'] > 0
+        ? Math.min(Math.floor(raw['maxBytes']), MAX_ATTACHMENT_BYTES)
+        : MAX_ATTACHMENT_BYTES;
+    const order = typeof raw['order'] === 'number' && Number.isFinite(raw['order'])
+        ? raw['order']
+        : DEFAULT_ATTACHMENT_SOURCE_ORDER;
+    return Object.freeze({
+        key,
+        plugin,
+        id,
+        label,
+        ...(description ? { description } : {}),
+        icon,
+        ...(group ? { group } : {}),
+        browse,
+        upload,
+        ...(accept ? { accept } : {}),
+        maxBytes,
+        order,
+    });
+}
+/**
+ * Merges declarative manifest attachment sources with UI-contributed sources (UI entries override
+ * matching `plugin:id` keys), filters out disabled plugins and groups, and sorts deterministically.
+ */
+export function mergeAttachmentSources(manifestSources, pluginSources, disabledPlugins) {
+    const disabled = new Set(disabledPlugins.map((s) => s.trim()).filter(Boolean));
+    const byKey = new Map();
+    const consider = (src, override) => {
+        if (!src.plugin || !src.id || !src.label)
+            return;
+        if (disabled.has(src.plugin))
+            return;
+        if (src.group && disabled.has(src.group))
+            return;
+        const key = `${src.plugin}:${src.id}`;
+        if (!override && byKey.has(key))
+            return;
+        byKey.set(key, src.key === key ? src : Object.freeze({ ...src, key }));
+    };
+    for (const s of manifestSources)
+        consider(s, false);
+    for (const s of pluginSources)
+        consider(s, true);
+    const out = [...byKey.values()];
+    out.sort((a, b) => {
+        const oa = a.order ?? DEFAULT_ATTACHMENT_SOURCE_ORDER;
+        const ob = b.order ?? DEFAULT_ATTACHMENT_SOURCE_ORDER;
+        if (oa !== ob)
+            return oa - ob;
+        const la = a.label.toLowerCase();
+        const lb = b.label.toLowerCase();
+        if (la !== lb)
+            return la < lb ? -1 : 1;
+        if (a.plugin !== b.plugin)
+            return a.plugin < b.plugin ? -1 : 1;
+        return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0);
+    });
+    return Object.freeze(out);
+}
+function createIconEl(doc, name, size = 'md') {
+    const el = doc.createElement('imp-icon');
+    el.name = name && hasIcon(name) ? name : 'file';
+    el.size = size;
+    return el;
+}
+function sourceSupportsBrowse(src) {
+    if (typeof src.listItems === 'function')
+        return src.browse !== false;
+    if (typeof src.pick === 'function' && src.browse !== true)
+        return false;
+    return src.browse !== false;
+}
+function sourceSupportsUpload(src) {
+    return src.upload === true || typeof src.uploadFile === 'function';
+}
+function mountAttachmentPicker(opts) {
+    const { doc, wrap, box, sendBtn, signal: rootSignal } = opts;
+    const bar = box.querySelector('[data-part="bar"]');
+    if (!sendBtn || !bar || !opts.sources) {
+        return { close: () => { } };
+    }
+    const sourcesSig = opts.sources;
+    const actions = sendBtn.parentElement ?? bar;
+    const pickerId = 'workbench-omnibox-attach-picker';
+    const attachBtn = doc.createElement('button');
+    attachBtn.type = 'button';
+    attachBtn.className = 'imp-wb-attach-btn';
+    attachBtn.dataset['part'] = 'attach';
+    attachBtn.setAttribute('aria-label', 'Attach file or source');
+    attachBtn.setAttribute('aria-haspopup', 'dialog');
+    attachBtn.setAttribute('aria-expanded', 'false');
+    attachBtn.setAttribute('aria-controls', pickerId);
+    attachBtn.title = 'Attach';
+    attachBtn.hidden = true;
+    attachBtn.appendChild(createIconEl(doc, 'paperclip', 'md'));
+    const placeAttachBtn = () => {
+        const micBtn = actions.querySelector('[data-part="mic"]');
+        const anchor = micBtn && micBtn.parentElement === actions ? micBtn : sendBtn;
+        if (attachBtn.parentElement !== actions || attachBtn.nextElementSibling !== anchor) {
+            actions.insertBefore(attachBtn, anchor);
+        }
+    };
+    placeAttachBtn();
+    if (typeof MutationObserver === 'function') {
+        const actionsObs = new MutationObserver(() => placeAttachBtn());
+        actionsObs.observe(actions, { childList: true });
+        rootSignal.addEventListener('abort', () => actionsObs.disconnect(), { once: true });
+    }
+    const pickerEl = doc.createElement('div');
+    pickerEl.id = pickerId;
+    pickerEl.className = 'imp-wb-attach-picker';
+    pickerEl.dataset['part'] = 'attach-picker';
+    pickerEl.setAttribute('role', 'dialog');
+    pickerEl.setAttribute('aria-label', 'Attach');
+    pickerEl.setAttribute('popover', 'manual');
+    pickerEl.hidden = true;
+    const headerEl = doc.createElement('div');
+    headerEl.className = 'imp-wb-attach-header';
+    const backBtn = doc.createElement('button');
+    backBtn.type = 'button';
+    backBtn.className = 'imp-wb-attach-icon-btn';
+    backBtn.dataset['part'] = 'attach-back';
+    backBtn.setAttribute('aria-label', 'Back to attachment sources');
+    backBtn.hidden = true;
+    backBtn.appendChild(createIconEl(doc, 'arrow-left', 'sm'));
+    const titleEl = doc.createElement('span');
+    titleEl.className = 'imp-wb-attach-title';
+    const titleIcon = createIconEl(doc, 'paperclip', 'sm');
+    const titleText = doc.createElement('span');
+    titleText.className = 'imp-wb-attach-title-text';
+    titleText.dataset['part'] = 'attach-title';
+    titleText.textContent = 'Attach';
+    titleEl.append(titleIcon, titleText);
+    const closeBtn = doc.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'imp-wb-attach-icon-btn';
+    closeBtn.dataset['part'] = 'attach-close';
+    closeBtn.setAttribute('aria-label', 'Close attachment picker');
+    closeBtn.appendChild(createIconEl(doc, 'x', 'sm'));
+    headerEl.append(backBtn, titleEl, closeBtn);
+    const searchWrap = doc.createElement('div');
+    searchWrap.className = 'imp-wb-attach-search-wrap';
+    searchWrap.hidden = true;
+    const searchInput = doc.createElement('input');
+    searchInput.type = 'search';
+    searchInput.className = 'imp-wb-attach-search';
+    searchInput.dataset['part'] = 'attach-search';
+    searchInput.placeholder = 'Search…';
+    searchInput.setAttribute('aria-label', 'Search attachments');
+    searchInput.autocomplete = 'off';
+    searchInput.spellcheck = false;
+    searchWrap.append(createIconEl(doc, 'search', 'sm'), searchInput);
+    const pathBar = doc.createElement('div');
+    pathBar.className = 'imp-wb-attach-path';
+    pathBar.dataset['part'] = 'attach-path';
+    pathBar.hidden = true;
+    const upBtn = doc.createElement('button');
+    upBtn.type = 'button';
+    upBtn.className = 'imp-wb-attach-up';
+    upBtn.dataset['part'] = 'attach-up';
+    upBtn.setAttribute('aria-label', 'Parent folder');
+    upBtn.append(createIconEl(doc, 'arrow-up', 'sm'), doc.createTextNode('Up'));
+    const pathLabel = doc.createElement('span');
+    pathLabel.className = 'imp-wb-attach-path-label';
+    pathBar.append(upBtn, pathLabel);
+    const errorEl = doc.createElement('div');
+    errorEl.className = 'imp-wb-attach-error';
+    errorEl.dataset['part'] = 'attach-error';
+    errorEl.setAttribute('role', 'alert');
+    errorEl.hidden = true;
+    const listEl = doc.createElement('div');
+    listEl.className = 'imp-wb-attach-list';
+    listEl.dataset['part'] = 'attach-list';
+    listEl.setAttribute('role', 'listbox');
+    const footerEl = doc.createElement('div');
+    footerEl.className = 'imp-wb-attach-footer';
+    footerEl.hidden = true;
+    const uploadBtn = doc.createElement('button');
+    uploadBtn.type = 'button';
+    uploadBtn.className = 'imp-wb-attach-upload-btn';
+    uploadBtn.dataset['part'] = 'attach-upload';
+    uploadBtn.append(createIconEl(doc, 'upload', 'sm'), doc.createTextNode('Upload from device'));
+    footerEl.appendChild(uploadBtn);
+    const fileInput = doc.createElement('input');
+    fileInput.type = 'file';
+    fileInput.multiple = true;
+    fileInput.hidden = true;
+    fileInput.tabIndex = -1;
+    fileInput.dataset['part'] = 'attach-file-input';
+    pickerEl.append(headerEl, searchWrap, pathBar, errorEl, listEl, footerEl, fileInput);
+    wrap.appendChild(pickerEl);
+    let isOpen = false;
+    let activeSourceKey = null;
+    let currentPath = '';
+    let parentPath = null;
+    let currentQuery = '';
+    let busy = false;
+    let listSeq = 0;
+    let debounceTimer;
+    let listAc = null;
+    let actionAc = null;
+    let floatAc = null;
+    let floatUpdate = null;
+    let currentSources = [];
+    const getRows = () => Array.from(listEl.querySelectorAll('button.imp-wb-attach-row:not(:disabled)'));
+    const clearError = () => {
+        const wasVisible = !errorEl.hidden;
+        errorEl.textContent = '';
+        errorEl.hidden = true;
+        delete errorEl.dataset['errorCode'];
+        delete errorEl.dataset['errorReason'];
+        if (wasVisible && isOpen)
+            floatUpdate?.();
+    };
+    const showError = (err) => {
+        const msg = err instanceof Error && err.message.trim()
+            ? err.message.trim()
+            : String(err || 'Could not attach item.');
+        errorEl.textContent = msg;
+        if (err instanceof AttachmentSourceError) {
+            if (err.code)
+                errorEl.dataset['errorCode'] = err.code;
+            else
+                delete errorEl.dataset['errorCode'];
+            if (err.reason)
+                errorEl.dataset['errorReason'] = err.reason;
+            else
+                delete errorEl.dataset['errorReason'];
+        }
+        else {
+            delete errorEl.dataset['errorCode'];
+            delete errorEl.dataset['errorReason'];
+        }
+        errorEl.hidden = false;
+        floatUpdate?.();
+    };
+    const cancelPending = () => {
+        if (debounceTimer !== undefined) {
+            clearTimeout(debounceTimer);
+            debounceTimer = undefined;
+        }
+        listSeq += 1;
+        listAc?.abort();
+        listAc = null;
+        actionAc?.abort();
+        actionAc = null;
+        busy = false;
+        uploadBtn.disabled = false;
+    };
+    const setBusy = (next) => {
+        busy = next;
+        uploadBtn.disabled = next;
+        pickerEl.setAttribute('aria-busy', String(next));
+        for (const row of Array.from(listEl.querySelectorAll('button.imp-wb-attach-row'))) {
+            row.disabled = next;
+        }
+    };
+    const renderEmpty = (message) => {
+        const empty = doc.createElement('div');
+        empty.className = 'imp-wb-attach-empty';
+        empty.dataset['part'] = 'attach-empty';
+        empty.textContent = message;
+        listEl.replaceChildren(empty);
+        floatUpdate?.();
+    };
+    const close = (restoreFocus = false) => {
+        if (!isOpen)
+            return;
+        isOpen = false;
+        cancelPending();
+        activeSourceKey = null;
+        currentPath = '';
+        parentPath = null;
+        currentQuery = '';
+        searchInput.value = '';
+        fileInput.value = '';
+        clearError();
+        listEl.replaceChildren();
+        floatAc?.abort();
+        floatAc = null;
+        floatUpdate = null;
+        hidePopoverSafe(pickerEl);
+        pickerEl.hidden = true;
+        delete pickerEl.dataset['view'];
+        delete pickerEl.dataset['source'];
+        attachBtn.setAttribute('aria-expanded', 'false');
+        if (restoreFocus && !attachBtn.hidden && !rootSignal.aborted) {
+            attachBtn.focus({ preventScroll: true });
+        }
+    };
+    const ensureOpenShell = () => {
+        if (!isOpen) {
+            isOpen = true;
+            pickerEl.hidden = false;
+            showPopoverSafe(pickerEl);
+            attachBtn.setAttribute('aria-expanded', 'true');
+            floatAc?.abort();
+            floatAc = new AbortController();
+            floatUpdate = attachFloating(attachBtn, pickerEl, {
+                placement: 'top-end',
+                offset: 12,
+                flip: true,
+                shift: true,
+                signal: floatAc.signal,
+            }).update;
+        }
+        floatUpdate?.();
+    };
+    const findSource = (key) => key ? currentSources.find((s) => s.key === key) : undefined;
+    const runCustomPick = async (src) => {
+        if (!src.pick || busy)
+            return;
+        clearError();
+        const originKey = opts.getOriginKey();
+        const ac = new AbortController();
+        actionAc = ac;
+        setBusy(true);
+        try {
+            const result = await src.pick({
+                signal: ac.signal,
+                attach: (att) => {
+                    if (!rootSignal.aborted && !ac.signal.aborted)
+                        opts.onAttach(att, originKey);
+                },
+                uploadFile: (file) => uploadViaSource(src, file, ac.signal),
+            });
+            if (rootSignal.aborted || ac.signal.aborted)
+                return;
+            if (Array.isArray(result)) {
+                for (const att of result)
+                    opts.onAttach(att, originKey);
+            }
+            close(false);
+            opts.onAfterAttach();
+        }
+        catch (err) {
+            if (rootSignal.aborted || ac.signal.aborted)
+                return;
+            ensureOpenShell();
+            showError(err);
+        }
+        finally {
+            if (actionAc === ac) {
+                actionAc = null;
+                setBusy(false);
+            }
+        }
+    };
+    const uploadViaSource = async (src, file, sig) => {
+        const cap = Math.min(src.maxBytes ?? MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_BYTES);
+        if (file.size === 0) {
+            throw new AttachmentSourceError(`Cannot attach '${file.name || 'file'}': file is empty.`, {
+                status: 400,
+                code: 'invalid_request',
+                reason: 'empty_file',
+            });
+        }
+        if (file.size > cap) {
+            throw new AttachmentSourceError(`Cannot attach '${file.name || 'file'}': file exceeds ${formatAttachmentSize(cap)} limit.`, { status: 413, code: 'too_large', reason: 'too_large' });
+        }
+        if (typeof src.uploadFile === 'function') {
+            return await src.uploadFile(file, sig);
+        }
+        if (opts.client) {
+            return await opts.client.uploadFile({ plugin: src.plugin, id: src.id }, file, sig);
+        }
+        return await opts.uploadFallback(file);
+    };
+    const attachItemFromSource = async (src, item) => {
+        if (busy)
+            return;
+        clearError();
+        const originKey = opts.getOriginKey();
+        const ac = new AbortController();
+        actionAc = ac;
+        setBusy(true);
+        try {
+            let uploaded;
+            if (typeof src.attachItem === 'function') {
+                uploaded = await src.attachItem(item.id, ac.signal);
+            }
+            else if (opts.client) {
+                uploaded = await opts.client.attachItem({ plugin: src.plugin, id: src.id }, item.id, ac.signal);
+            }
+            else {
+                throw new AttachmentSourceError(`Attachment source '${src.label}' cannot read items.`, {
+                    code: 'unavailable',
+                    reason: 'no_client',
+                });
+            }
+            if (rootSignal.aborted || ac.signal.aborted)
+                return;
+            opts.onAttach(uploaded, originKey);
+            close(false);
+            opts.onAfterAttach();
+        }
+        catch (err) {
+            if (rootSignal.aborted || ac.signal.aborted)
+                return;
+            showError(err);
+        }
+        finally {
+            if (actionAc === ac) {
+                actionAc = null;
+                setBusy(false);
+            }
+        }
+    };
+    const loadSourceItems = async (src, path, query) => {
+        if (debounceTimer !== undefined) {
+            clearTimeout(debounceTimer);
+            debounceTimer = undefined;
+        }
+        listAc?.abort();
+        const ac = new AbortController();
+        listAc = ac;
+        const seq = ++listSeq;
+        clearError();
+        listEl.setAttribute('aria-busy', 'true');
+        renderEmpty('Loading…');
+        try {
+            let res;
+            if (typeof src.listItems === 'function') {
+                res = await src.listItems({ path, query, limit: ATTACHMENT_LIST_LIMIT, signal: ac.signal });
+            }
+            else if (opts.client) {
+                res = await opts.client.listItems({ plugin: src.plugin, id: src.id }, { path, query, limit: ATTACHMENT_LIST_LIMIT, signal: ac.signal });
+            }
+            else {
+                throw new AttachmentSourceError(`Attachment source '${src.label}' is unavailable.`, {
+                    code: 'unavailable',
+                    reason: 'no_client',
+                });
+            }
+            if (rootSignal.aborted || ac.signal.aborted || seq !== listSeq || activeSourceKey !== src.key)
+                return;
+            currentPath = res.path;
+            parentPath = typeof res.parentPath === 'string' ? res.parentPath : null;
+            const showPath = currentPath.length > 0 && query.trim().length === 0;
+            pathBar.hidden = !showPath;
+            pathLabel.textContent = currentPath;
+            upBtn.hidden = parentPath === null;
+            if (res.items.length === 0) {
+                renderEmpty(query.trim().length > 0 ? 'No matching items.' : 'No items found.');
+                return;
+            }
+            const frag = doc.createDocumentFragment();
+            for (const item of res.items) {
+                const row = doc.createElement('button');
+                row.type = 'button';
+                row.className = 'imp-wb-attach-row';
+                row.dataset['part'] = 'attach-item';
+                row.dataset['itemId'] = item.id;
+                row.dataset['itemKind'] = item.kind;
+                row.setAttribute('role', 'option');
+                row.setAttribute('aria-selected', 'false');
+                row.appendChild(createIconEl(doc, item.kind === 'dir' ? 'folder' : 'file', 'sm'));
+                const body = doc.createElement('span');
+                body.className = 'imp-wb-attach-row-body';
+                const lbl = doc.createElement('span');
+                lbl.className = 'imp-wb-attach-row-label';
+                lbl.textContent = item.label;
+                body.appendChild(lbl);
+                if (item.subtitle && item.subtitle !== item.label) {
+                    const sub = doc.createElement('span');
+                    sub.className = 'imp-wb-attach-row-sub';
+                    sub.textContent = item.subtitle;
+                    body.appendChild(sub);
+                }
+                row.appendChild(body);
+                if (item.kind === 'dir') {
+                    row.appendChild(createIconEl(doc, 'chevron-right', 'sm'));
+                }
+                else if (typeof item.sizeBytes === 'number' && Number.isFinite(item.sizeBytes)) {
+                    const meta = doc.createElement('span');
+                    meta.className = 'imp-wb-attach-row-meta';
+                    meta.textContent = formatAttachmentSize(item.sizeBytes);
+                    row.appendChild(meta);
+                }
+                row.addEventListener('click', () => {
+                    const live = findSource(src.key);
+                    if (!live)
+                        return;
+                    if (item.kind === 'dir') {
+                        currentQuery = '';
+                        searchInput.value = '';
+                        void loadSourceItems(live, item.id, '');
+                    }
+                    else {
+                        void attachItemFromSource(live, item);
+                    }
+                });
+                frag.appendChild(row);
+            }
+            if (res.truncated) {
+                const note = doc.createElement('div');
+                note.className = 'imp-wb-attach-empty';
+                note.textContent = 'Showing first results — refine your search to narrow down.';
+                frag.appendChild(note);
+            }
+            listEl.replaceChildren(frag);
+            floatUpdate?.();
+        }
+        catch (err) {
+            if (rootSignal.aborted || ac.signal.aborted || seq !== listSeq || activeSourceKey !== src.key)
+                return;
+            listEl.replaceChildren();
+            showError(err);
+        }
+        finally {
+            if (seq === listSeq) {
+                listEl.setAttribute('aria-busy', 'false');
+            }
+        }
+    };
+    const renderSourceMenu = (focusFirst) => {
+        cancelPending();
+        clearError();
+        activeSourceKey = null;
+        currentPath = '';
+        parentPath = null;
+        currentQuery = '';
+        searchInput.value = '';
+        pickerEl.dataset['view'] = 'sources';
+        delete pickerEl.dataset['source'];
+        pickerEl.setAttribute('aria-label', 'Choose attachment source');
+        backBtn.hidden = true;
+        titleIcon.name = 'paperclip';
+        titleText.textContent = 'Attach from';
+        searchWrap.hidden = true;
+        pathBar.hidden = true;
+        footerEl.hidden = true;
+        listEl.hidden = false;
+        listEl.setAttribute('aria-label', 'Attachment sources');
+        const frag = doc.createDocumentFragment();
+        for (const src of currentSources) {
+            const row = doc.createElement('button');
+            row.type = 'button';
+            row.className = 'imp-wb-attach-row';
+            row.dataset['part'] = 'attach-source';
+            row.dataset['sourceKey'] = src.key;
+            row.dataset['plugin'] = src.plugin;
+            row.setAttribute('role', 'option');
+            row.setAttribute('aria-selected', 'false');
+            row.appendChild(createIconEl(doc, src.icon, 'md'));
+            const body = doc.createElement('span');
+            body.className = 'imp-wb-attach-row-body';
+            const lbl = doc.createElement('span');
+            lbl.className = 'imp-wb-attach-row-label';
+            lbl.textContent = src.label;
+            body.appendChild(lbl);
+            if (src.description) {
+                const sub = doc.createElement('span');
+                sub.className = 'imp-wb-attach-row-sub';
+                sub.textContent = src.description;
+                body.appendChild(sub);
+            }
+            row.appendChild(body);
+            row.appendChild(createIconEl(doc, 'chevron-right', 'sm'));
+            row.addEventListener('click', () => {
+                const live = findSource(src.key);
+                if (live)
+                    openSource(live, true, true);
+            });
+            frag.appendChild(row);
+        }
+        listEl.replaceChildren(frag);
+        ensureOpenShell();
+        if (focusFirst) {
+            queueMicrotask(() => {
+                if (isOpen && activeSourceKey === null)
+                    getRows()[0]?.focus({ preventScroll: true });
+            });
+        }
+    };
+    const openSource = (src, focusPrimary, userInitiated) => {
+        const canBrowse = sourceSupportsBrowse(src);
+        const canUpload = sourceSupportsUpload(src);
+        if (typeof src.pick === 'function' && !canBrowse && !canUpload) {
+            if (userInitiated) {
+                void runCustomPick(src);
+            }
+            else {
+                renderSourceMenu(focusPrimary);
+            }
+            return;
+        }
+        cancelPending();
+        clearError();
+        activeSourceKey = src.key;
+        currentPath = '';
+        parentPath = null;
+        currentQuery = '';
+        searchInput.value = '';
+        pickerEl.dataset['view'] = 'source';
+        pickerEl.dataset['source'] = src.key;
+        pickerEl.setAttribute('aria-label', `Attach ${src.label}`);
+        backBtn.hidden = currentSources.length <= 1;
+        titleIcon.name = src.icon && hasIcon(src.icon) ? src.icon : 'file';
+        titleText.textContent = src.label;
+        searchWrap.hidden = !canBrowse;
+        searchInput.placeholder = `Search ${src.label.toLowerCase()}…`;
+        pathBar.hidden = true;
+        listEl.hidden = !canBrowse;
+        listEl.setAttribute('aria-label', src.label);
+        footerEl.hidden = !canUpload;
+        fileInput.accept = src.accept ?? '';
+        ensureOpenShell();
+        if (canBrowse) {
+            void loadSourceItems(src, '', '');
+            if (focusPrimary) {
+                queueMicrotask(() => {
+                    if (isOpen && activeSourceKey === src.key)
+                        searchInput.focus({ preventScroll: true });
+                });
+            }
+        }
+        else if (canUpload) {
+            listEl.replaceChildren();
+            if (focusPrimary) {
+                queueMicrotask(() => {
+                    if (isOpen && activeSourceKey === src.key)
+                        uploadBtn.focus({ preventScroll: true });
+                });
+            }
+        }
+    };
+    const open = () => {
+        if (currentSources.length === 0)
+            return;
+        box.closeModal();
+        if (currentSources.length === 1) {
+            openSource(currentSources[0], true, true);
+        }
+        else {
+            renderSourceMenu(true);
+        }
+    };
+    attachBtn.addEventListener('click', () => {
+        if (isOpen)
+            close(true);
+        else
+            open();
+    }, { signal: rootSignal });
+    attachBtn.addEventListener('keydown', (ev) => {
+        if (ev.key === 'ArrowUp' && !isOpen && currentSources.length > 0) {
+            ev.preventDefault();
+            open();
+        }
+    }, { signal: rootSignal });
+    backBtn.addEventListener('click', () => {
+        if (currentSources.length > 1)
+            renderSourceMenu(true);
+    }, { signal: rootSignal });
+    closeBtn.addEventListener('click', () => close(true), { signal: rootSignal });
+    upBtn.addEventListener('click', () => {
+        const src = findSource(activeSourceKey);
+        if (!src || parentPath === null)
+            return;
+        currentQuery = '';
+        searchInput.value = '';
+        void loadSourceItems(src, parentPath, '');
+    }, { signal: rootSignal });
+    uploadBtn.addEventListener('click', () => {
+        const src = findSource(activeSourceKey);
+        if (!src || !sourceSupportsUpload(src) || busy)
+            return;
+        fileInput.accept = src.accept ?? '';
+        fileInput.value = '';
+        fileInput.click();
+    }, { signal: rootSignal });
+    fileInput.addEventListener('change', () => {
+        const src = findSource(activeSourceKey);
+        const files = fileInput.files ? Array.from(fileInput.files) : [];
+        fileInput.value = '';
+        if (!src || files.length === 0 || busy)
+            return;
+        void (async () => {
+            clearError();
+            const originKey = opts.getOriginKey();
+            const ac = new AbortController();
+            actionAc = ac;
+            setBusy(true);
+            const errors = [];
+            let lastErr = null;
+            let attachedAny = false;
+            try {
+                for (const file of files) {
+                    try {
+                        const uploaded = await uploadViaSource(src, file, ac.signal);
+                        if (rootSignal.aborted || ac.signal.aborted)
+                            return;
+                        opts.onAttach(uploaded, originKey);
+                        attachedAny = true;
+                    }
+                    catch (err) {
+                        if (rootSignal.aborted || ac.signal.aborted)
+                            return;
+                        lastErr = err;
+                        errors.push(err instanceof Error ? err.message : String(err));
+                    }
+                }
+                if (errors.length > 0) {
+                    if (errors.length === 1 && lastErr instanceof AttachmentSourceError) {
+                        showError(lastErr);
+                    }
+                    else {
+                        showError(new Error(errors.join(' ')));
+                    }
+                }
+                else if (attachedAny) {
+                    close(false);
+                    opts.onAfterAttach();
+                }
+            }
+            finally {
+                if (actionAc === ac) {
+                    actionAc = null;
+                    setBusy(false);
+                }
+            }
+        })();
+    }, { signal: rootSignal });
+    searchInput.addEventListener('input', () => {
+        const src = findSource(activeSourceKey);
+        if (!src || !sourceSupportsBrowse(src))
+            return;
+        currentQuery = searchInput.value;
+        if (debounceTimer !== undefined)
+            clearTimeout(debounceTimer);
+        const nextQ = currentQuery;
+        const basePath = nextQ.trim().length > 0 ? '' : currentPath;
+        debounceTimer = setTimeout(() => {
+            debounceTimer = undefined;
+            const live = findSource(src.key);
+            if (live && isOpen && activeSourceKey === live.key) {
+                void loadSourceItems(live, basePath, nextQ);
+            }
+        }, ATTACHMENT_SEARCH_DEBOUNCE_MS);
+    }, { signal: rootSignal });
+    pickerEl.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Escape') {
+            ev.preventDefault();
+            ev.stopPropagation();
+            close(true);
+            return;
+        }
+        const focusRow = (row) => {
+            if (!row)
+                return;
+            row.focus({ preventScroll: true });
+            row.scrollIntoView?.({ block: 'nearest' });
+        };
+        const rows = getRows();
+        const activeEl = doc.activeElement;
+        if (activeEl === searchInput) {
+            if (ev.key === 'ArrowDown' && rows.length > 0) {
+                ev.preventDefault();
+                focusRow(rows[0]);
+            }
+            else if (ev.key === 'ArrowUp' && rows.length > 0) {
+                ev.preventDefault();
+                focusRow(rows[rows.length - 1]);
+            }
+            else if (ev.key === 'Enter') {
+                ev.preventDefault();
+                const src = findSource(activeSourceKey);
+                if (debounceTimer !== undefined && src) {
+                    const basePath = searchInput.value.trim().length > 0 ? '' : currentPath;
+                    void loadSourceItems(src, basePath, searchInput.value);
+                }
+                else if (rows.length > 0) {
+                    rows[0].click();
+                }
+            }
+            return;
+        }
+        const idx = rows.indexOf(activeEl);
+        if (idx < 0)
+            return;
+        if (ev.key === 'ArrowDown') {
+            ev.preventDefault();
+            focusRow(rows[(idx + 1) % rows.length]);
+        }
+        else if (ev.key === 'ArrowUp') {
+            ev.preventDefault();
+            if (idx === 0 && !searchWrap.hidden) {
+                searchInput.focus({ preventScroll: true });
+            }
+            else {
+                focusRow(rows[(idx - 1 + rows.length) % rows.length]);
+            }
+        }
+        else if (ev.key === 'Home') {
+            ev.preventDefault();
+            focusRow(rows[0]);
+        }
+        else if (ev.key === 'End') {
+            ev.preventDefault();
+            focusRow(rows[rows.length - 1]);
+        }
+        else if (ev.key === 'ArrowLeft' || ev.key === 'Backspace') {
+            const src = findSource(activeSourceKey);
+            if (src && parentPath !== null && currentQuery.trim().length === 0) {
+                ev.preventDefault();
+                void loadSourceItems(src, parentPath, '');
+            }
+            else if (src && currentSources.length > 1) {
+                ev.preventDefault();
+                renderSourceMenu(true);
+            }
+        }
+    }, { signal: rootSignal });
+    doc.addEventListener('pointerdown', (ev) => {
+        if (!isOpen)
+            return;
+        const t = ev.target;
+        if (t && (pickerEl.contains(t) || attachBtn.contains(t)))
+            return;
+        close(false);
+    }, { capture: true, signal: rootSignal });
+    const stopEffect = effect(() => {
+        const next = sourcesSig.value;
+        currentSources = next;
+        const hasAny = next.length > 0;
+        attachBtn.hidden = !hasAny;
+        if (hasAny) {
+            const label = next.length === 1 ? `Attach ${next[0].label.toLowerCase()}` : 'Attach';
+            attachBtn.setAttribute('aria-label', label);
+            attachBtn.title = label;
+            placeAttachBtn();
+        }
+        if (!isOpen)
+            return;
+        if (!hasAny) {
+            close(false);
+            return;
+        }
+        if (activeSourceKey !== null) {
+            const stillThere = next.find((s) => s.key === activeSourceKey);
+            if (stillThere) {
+                backBtn.hidden = next.length <= 1;
+                titleIcon.name = stillThere.icon && hasIcon(stillThere.icon) ? stillThere.icon : 'file';
+                titleText.textContent = stillThere.label;
+                footerEl.hidden = !sourceSupportsUpload(stillThere);
+                floatUpdate?.();
+            }
+            else if (next.length === 1) {
+                openSource(next[0], false, false);
+            }
+            else {
+                renderSourceMenu(false);
+            }
+        }
+        else if (next.length === 1) {
+            openSource(next[0], false, false);
+        }
+        else {
+            renderSourceMenu(false);
+        }
+    });
+    rootSignal.addEventListener('abort', () => {
+        stopEffect();
+        close(false);
+        attachBtn.remove();
+        pickerEl.remove();
+    }, { once: true });
+    return { close };
 }

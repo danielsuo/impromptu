@@ -1465,7 +1465,7 @@ fn live_agent_and_store_contract_graph_and_atomic_group_toggles() {
     // 2. Combined live Agent (`Spawn` + `SpawnLimits` + `ActorBridge` + `Store`) + Store graph
     //    passes all 6 checks with 0 errors and 0 warnings across cross-scope relays.
     let mut agent_ctx = Context::new();
-    impromptu_host::install_host_hooks(&mut agent_ctx);
+    impromptu_turn::install_host_hooks(&mut agent_ctx);
     let spawn = Spawn::new(SpawnConfig::default());
     let spawn_handle = spawn.handle();
     agent_ctx.install(&spawn).unwrap();
@@ -2181,7 +2181,7 @@ Real ping: @bob";
 async fn actor_bridge_uri_endpoints_inproc_shared_and_rpc_detached_https_and_ephemeral_store() {
     use agent_test_common::MockModel;
     use impromptu_core::{state_get, CancellationToken, Event, Output};
-    use impromptu_host::{ContextTurnExt, ModelReply, ToolCall};
+    use impromptu_turn::{ContextTurnExt, ModelReply, ToolCall};
     use impromptu_store::{EphemeralStore, EphemeralStoreMode};
     use impromptu_swarm::{
         wire_store_agent_lifecycle, AgentStopArgs, InprocForkMode, InprocLifetime, InprocOptions,
@@ -2612,7 +2612,7 @@ fn review_gate_config_defaults_schema_and_fail_closed_validation() {
     }
 
     // Derived JSON schema stays closed (`additionalProperties = false`) and lists all fields.
-    let schema = impromptu_host::schema_for::<ReviewGate>();
+    let schema = impromptu_turn::schema_for::<ReviewGate>();
     assert_eq!(schema.get("additionalProperties"), Some(&json!(false)), "{schema}");
     let props = schema.get("properties").and_then(Value::as_object).expect("properties");
     for key in ["default_required_approvals", "block_self_approve", "mode", "reviewers"] {
@@ -3406,7 +3406,7 @@ fn review_gate_disabled_leaves_task_workflow_tools_operational() {
 async fn actor_bridge_relay_wake_deliver_mid_turn_preview_dedup_and_urgent_preempt() {
     use agent_test_common::MockModel;
     use impromptu_core::{CancellationToken, Func, Output};
-    use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, ModelReply, ToolCall};
+    use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, ModelReply, ToolCall};
     use impromptu_store::{watcher::MAX_PREVIEW_CHARS, StoreEvent};
     use impromptu_swarm::{
         watcher_cursor_get, AgentStopArgs, InprocForkMode, InprocLifetime, InprocOptions,
@@ -3630,7 +3630,7 @@ async fn actor_bridge_relay_wake_deliver_mid_turn_preview_dedup_and_urgent_preem
 #[tokio::test]
 async fn actor_bridge_in_progress_card_briefing_resume_and_single_nudge_with_backoff() {
     use impromptu_core::CancellationToken;
-    use impromptu_host::ContextTurnExt;
+    use impromptu_turn::ContextTurnExt;
     use impromptu_swarm::actor_bridge::{
         IN_PROGRESS_BRIEFING_SOURCE, IN_PROGRESS_CARD_PREFIX, IN_PROGRESS_NUDGE_SOURCE,
     };
@@ -3686,7 +3686,7 @@ async fn actor_bridge_in_progress_card_briefing_resume_and_single_nudge_with_bac
         .unwrap();
 
     let mut ctx = Context::new();
-    impromptu_host::install_host_hooks(&mut ctx);
+    impromptu_turn::install_host_hooks(&mut ctx);
     ctx.update_turn_state(|s| s.system_prompt = "FROZEN".into());
     let spawn = Spawn::new(SpawnConfig {
         self_principal: "w1".into(),
@@ -3915,7 +3915,7 @@ async fn actor_bridge_in_progress_card_briefing_resume_and_single_nudge_with_bac
 async fn actor_bridge_relay_preserves_intervening_events_and_skips_proc_reemit() {
     use agent_test_common::MockModel;
     use impromptu_core::{CancellationToken, EventQueue, Func, Output};
-    use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, ModelReply, ToolCall};
+    use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, ModelReply, ToolCall};
     use impromptu_store::watcher::{watch_since, STEER_EVENT_KIND};
     use impromptu_store::{StoreWatchFilter, StoreWatcher, StoreWatcherConfig};
     use impromptu_swarm::{
@@ -4280,7 +4280,7 @@ async fn actor_bridge_relay_preserves_intervening_events_and_skips_proc_reemit()
 #[tokio::test]
 async fn spawn_real_services_role_policy_hook_enforces_allow_deny_and_max_door() {
     use impromptu_core::Func;
-    use impromptu_host::{ContextToolExt, DoorClass, FuncToolExt, ToolCall};
+    use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt, ToolCall};
     use impromptu_services::{ContextPolicyExt, ToolPolicy};
     use std::sync::{Arc, Mutex};
 

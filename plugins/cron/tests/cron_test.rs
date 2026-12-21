@@ -1,20 +1,31 @@
 //! Hermetic unit and integration tests for the non-native `cron` plugin (`plugin.toml` +
 //! `impromptu-cron` NDJSON binary).
 
-use impromptu_host::ContextTurnExt;
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::ContextTurnExt;
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod common;
 
 use common::MockModel;
-use impromptu_host::plugin::ExecPlugins;
-use impromptu_host::plugin::{
-    CallbackMode, CmdField, EmitMsg, EventHandleResult, EventParams, HelloParams, HelloReply,
-    PluginManifest, ShutdownParams, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_EMIT,
-    METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_core::plugin::{
+    CallbackMode,
+    CmdField,
+    EmitMsg,
+    EventParams,
+    HelloParams,
+    HelloReply,
+    PluginManifest,
+    ShutdownParams,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_EMIT,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+use impromptu_turn::plugin::EventHandleResult;
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use impromptu_core::{Context, Event};
-use impromptu_host::TurnState as State;
+use impromptu_turn::TurnState as State;
 use impromptu_cron::digest::{resolve_dedup_key, DigestBuffer, MAX_DIRECT_DEDUP_ENTRIES};
 use impromptu_cron::filter::{evaluate_filter, CronFilter};
 use impromptu_cron::schedule::CronExpr;
@@ -250,19 +261,19 @@ async fn cron_plugin_toml_e2e_tick_state_and_fail_closed() {
     assert_eq!(parsed_manifest.callbacks[0].mode, CallbackMode::Blocking);
     assert_eq!(
         parsed_manifest.callbacks[0].state,
-        impromptu_host::plugin::StateView::Own
+        impromptu_core::plugin::StateView::Own
     );
     assert_eq!(parsed_manifest.callbacks[1].pattern, "cron._fire");
     assert_eq!(parsed_manifest.callbacks[1].mode, CallbackMode::Blocking);
     assert_eq!(
         parsed_manifest.callbacks[1].state,
-        impromptu_host::plugin::StateView::Own
+        impromptu_core::plugin::StateView::Own
     );
     assert_eq!(parsed_manifest.callbacks[2].pattern, "cron.signal");
     assert_eq!(parsed_manifest.callbacks[2].mode, CallbackMode::Observe);
     assert_eq!(
         parsed_manifest.callbacks[2].state,
-        impromptu_host::plugin::StateView::None
+        impromptu_core::plugin::StateView::None
     );
 
     let pdir = tmp.path().join("cron-plugin");
@@ -656,7 +667,7 @@ async fn cron_ndjson_signal_digest_window_and_invalid_cron_fail_closed() {
         json!({"job": "sig", "kind": "cpu", "text": "ALERT 90%"}),
     ] {
         peer.notify(
-            impromptu_host::plugin::METHOD_EVENT_OBSERVE,
+            impromptu_core::plugin::METHOD_EVENT_OBSERVE,
             serde_json::to_value(EventParams {
                 kind: "cron.signal".into(),
                 turn: 0,
@@ -846,7 +857,7 @@ async fn cron_signal_routes_directly_when_scheduled_job_has_no_digest_window() {
     // Two identical signals on same dedup_key -> only 1 immediate cron._fire.
     for _ in 0..2 {
         peer.notify(
-            impromptu_host::plugin::METHOD_EVENT_OBSERVE,
+            impromptu_core::plugin::METHOD_EVENT_OBSERVE,
             serde_json::to_value(EventParams {
                 kind: "cron.signal".into(),
                 turn: 0,
@@ -1013,7 +1024,7 @@ async fn presence_backoff_scales_idle_intervals_respects_urgent_and_resets_on_si
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert!(emit_rx.try_recv().is_err(), "idle backed-off job must not fire at 1.1s");
     peer.notify(
-        impromptu_host::plugin::METHOD_EVENT_OBSERVE,
+        impromptu_core::plugin::METHOD_EVENT_OBSERVE,
         serde_json::to_value(EventParams {
             kind: "cron.signal".into(),
             turn: 0,
@@ -1061,7 +1072,7 @@ async fn presence_backoff_scales_idle_intervals_respects_urgent_and_resets_on_si
 #[tokio::test] // allow_core_test
 async fn cheap_auto_title_preserves_manual_titles_and_falls_back_cleanly() {
     use impromptu_core::Context;
-    use impromptu_host::{Message, ModelReply};
+    use impromptu_turn::{Message, ModelReply};
     use impromptu_cron::{auto_title, generate_cheap_title, AutoTitleRequest, AutoTitleSource};
     use std::sync::atomic::{AtomicUsize, Ordering};
 

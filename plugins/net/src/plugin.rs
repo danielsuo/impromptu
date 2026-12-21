@@ -20,11 +20,18 @@ use crate::watchdog::{self, watchdog_transition_event, SourceWatchdog};
 use crate::{emit_msg_or_buffer, emit_or_buffer};
 use impromptu_core::emit::{EmitReceipt, EmitStatus};
 use impromptu_core::Event;
-use impromptu_host::plugin::{
-    ConfigReloadParams, ConfigReloadResult, EmitMsg, EventHandleResult, EventParams,
-    GroupConfigEntry, HelloParams, PluginBuilder, PluginPeerSlot, METHOD_EVENT_EMIT,
+use impromptu_core::plugin::{
+    ConfigReloadParams,
+    ConfigReloadResult,
+    EmitMsg,
+    EventParams,
+    GroupConfigEntry,
+    HelloParams,
+    PluginPeerSlot,
+    METHOD_EVENT_EMIT,
 };
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
+use impromptu_turn::plugin::{EventHandleResult, PluginBuilder};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -291,7 +298,7 @@ fn register_emit_and_probe_rpcs(
                         .check_target(&params.target)
                         .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
                 }
-                let ev = impromptu_host::EventPartsExt::with_parts(
+                let ev = impromptu_turn::EventPartsExt::with_parts(
                     Event::new(params.kind, params.payload).with_priority(params.priority),
                     params.parts,
                 );
@@ -346,14 +353,8 @@ async fn dispatch_place_emit_target(
             let Some(peer) = ps.wait().await else {
                 return Err("net plugin peer unavailable".into());
             };
-            let parts = impromptu_host::EventPartsExt::parts(&ev);
-            let msg = EmitMsg {
-                kind: ev.kind,
-                payload: ev.payload,
-                parts,
-                priority: ev.priority,
-                targets: req_targets.clone(),
-            };
+            let mut msg = EmitMsg::from(ev);
+            msg.targets = req_targets.clone();
             let msg_val = serde_json::to_value(&msg).map_err(|e| e.to_string())?;
             peer.notify(METHOD_EVENT_EMIT, msg_val)
                 .await
@@ -394,14 +395,8 @@ async fn dispatch_place_emit_target(
             let Some(peer) = ps.wait().await else {
                 return Err("net plugin peer unavailable".into());
             };
-            let parts = impromptu_host::EventPartsExt::parts(&ev);
-            let msg = EmitMsg {
-                kind: ev.kind,
-                payload: ev.payload,
-                parts,
-                priority: ev.priority,
-                targets: vec![uri.clone()],
-            };
+            let mut msg = EmitMsg::from(ev);
+            msg.targets = vec![uri.clone()];
             let msg_val = serde_json::to_value(&msg).map_err(|e| e.to_string())?;
             peer.notify(METHOD_EVENT_EMIT, msg_val)
                 .await
@@ -517,7 +512,7 @@ pub(crate) fn net_plugin_builder(
 
     let builder = PluginBuilder::new(PLUGIN_NAME)
         .version(PLUGIN_VERSION)
-        .config_schema(impromptu_host::schema_for::<NetPluginConfig>())
+        .config_schema(impromptu_turn::schema_for::<NetPluginConfig>())
         .with_slot(slot.clone())
         .has_background_source(has_bg);
     let builder = register_lifecycle_handlers(

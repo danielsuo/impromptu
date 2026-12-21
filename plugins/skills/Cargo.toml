@@ -38,8 +38,9 @@ name = "role_scoping_test"
 path = "tests/role_scoping_test.rs"
 
 [dependencies]
+impromptu_turn.workspace = true
 impromptu_core.workspace = true
-impromptu_host.workspace = true
+impromptu_shell.workspace = true
 impromptu_store = { workspace = true, optional = true }
 schemars.workspace = true
 serde.workspace = true

@@ -7,17 +7,37 @@
 use agent_test_common::find_runfile;
 use agent_test_common::http::{LoopbackServer, Resp};
 use impromptu_core::{Context, Event, EventQueue};
-use impromptu_host::{ContextTurnExt, Message, Model};
-use impromptu_host::config::parse_toml_str;
-use impromptu_host::parse_null_default;
-use impromptu_host::plugin::{
-    load_plugins_from_config, parse_plugin_manifest_str, validate_hello_methods,
-    validate_hello_surface_methods, EventHandleResult, EventParams, ExecPlugins, GroupConfigEntry,
-    HelloParams, HelloReply, PluginManifest, PluginPolicyConfig, ShutdownParams, ToolCallParams,
-    ToolCallResult, ToolsListParams, ToolsListResult, METHOD_EVENT_HANDLE, METHOD_EVENT_OBSERVE,
-    METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_turn::{ContextTurnExt, Message, Model};
+use impromptu_core::config::parse_toml_str;
+use impromptu_turn::parse_null_default;
+use impromptu_core::plugin::{
+    load_plugins_from_config,
+    parse_plugin_manifest_str,
+    validate_hello_surface_methods,
+    EventParams,
+    GroupConfigEntry,
+    HelloParams,
+    HelloReply,
+    PluginManifest,
+    PluginPolicyConfig,
+    ShutdownParams,
+    ToolCallParams,
+    ToolsListParams,
+    ToolsListResult,
+    METHOD_EVENT_HANDLE,
+    METHOD_EVENT_OBSERVE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
+use impromptu_turn::plugin::{
+    validate_hello_methods,
+    EventHandleResult,
+    ExecPlugins,
+    ToolCallResult,
+};
+use impromptu_core::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
 use impromptu_models::gemini::{
     gemini_config_schema, gemini_discover_tool_decl, gemini_host_methods, gemini_model_decl,
     methods, models_plugin_methods, GeminiDiscoverArgs, GeminiGroupConfig, EVENT_CATALOG_DELTA,
@@ -86,19 +106,19 @@ fn consolidated_models_and_gemini_method_specs_and_plugin_toml_parity() {
     assert_eq!(manifest.cmd, vec!["impromptu-models".to_string()]);
     assert!(raw_manifest.capabilities.allow_in_subagent);
 
-    let groups_by_name: BTreeMap<&str, Option<impromptu_host::plugin::PluginGroupKind>> =
+    let groups_by_name: BTreeMap<&str, Option<impromptu_core::contracts::PluginGroupKind>> =
         manifest.groups.iter().map(|g| (g.name.as_str(), g.kind)).collect();
     assert_eq!(
         groups_by_name.get("models").copied().flatten(),
-        Some(impromptu_host::plugin::PluginGroupKind::Capability)
+        Some(impromptu_core::contracts::PluginGroupKind::Capability)
     );
     assert_eq!(
         groups_by_name.get("gemini").copied().flatten(),
-        Some(impromptu_host::plugin::PluginGroupKind::Capability)
+        Some(impromptu_core::contracts::PluginGroupKind::Capability)
     );
     assert_eq!(
         groups_by_name.get("quota_guard").copied().flatten(),
-        Some(impromptu_host::plugin::PluginGroupKind::Policy)
+        Some(impromptu_core::contracts::PluginGroupKind::Policy)
     );
 
     let cap_allow: BTreeSet<&str> = raw_manifest
@@ -447,10 +467,10 @@ async fn independent_group_disables_and_legacy_plugins_gemini_config_parity() {
     let mut oop = ExecPlugins::from_specs(load_plugins_from_config(Some(&cfg_no_gem)).unwrap());
     oop.prepare().await.unwrap();
     assert!(
-        oop.model_for("gemini/gemini-2.5-flash").is_none(),
+        impromptu_models::exec_model_for(&oop, "gemini/gemini-2.5-flash").is_none(),
         "[plugins.gemini].enabled = false must remove gemini provider"
     );
-    let echo_pm = oop.model_for("echo/test").expect("models provider must stay active");
+    let echo_pm = impromptu_models::exec_model_for(&oop, "echo/test").expect("models provider must stay active");
     let mut noop = |_| {};
     let echo_rep =
         echo_pm.for_model("echo").complete(&[Message::user("hi")], &[], &mut noop).await.unwrap();
@@ -474,7 +494,7 @@ async fn independent_group_disables_and_legacy_plugins_gemini_config_parity() {
         .await
         .unwrap();
     assert!(
-        matches!(err_out.decision, Some(impromptu_host::StepDecision::Park(_))),
+        matches!(err_out.decision, Some(impromptu_turn::StepDecision::Park(_))),
         "quota_guard must park on 429 when only gemini is disabled, got {:?}",
         err_out.decision
     );
@@ -483,7 +503,7 @@ async fn independent_group_disables_and_legacy_plugins_gemini_config_parity() {
         .await
         .unwrap();
     assert!(
-        matches!(blocked.decision, Some(impromptu_host::StepDecision::Park(_))),
+        matches!(blocked.decision, Some(impromptu_turn::StepDecision::Park(_))),
         "quota_guard must stay active and park cooled model when only gemini is disabled, got {:?}",
         blocked.decision
     );
@@ -503,8 +523,8 @@ async fn independent_group_disables_and_legacy_plugins_gemini_config_parity() {
     .unwrap();
     let mut oop = ExecPlugins::from_specs(load_plugins_from_config(Some(&cfg_no_qg)).unwrap());
     oop.prepare().await.unwrap();
-    let gem_pm = oop.model_for("gemini/gemini-2.5-flash").expect("gemini active");
-    assert!(oop.model_for("echo/test").is_some(), "models active");
+    let gem_pm = impromptu_models::exec_model_for(&oop, "gemini/gemini-2.5-flash").expect("gemini active");
+    assert!(impromptu_models::exec_model_for(&oop, "echo/test").is_some(), "models active");
     let rep = gem_pm
         .for_model("gemini")
         .complete(&[Message::user("hello")], &[], &mut noop)
@@ -565,10 +585,10 @@ async fn independent_group_disables_and_legacy_plugins_gemini_config_parity() {
     let mut oop = ExecPlugins::from_specs(load_plugins_from_config(Some(&cfg_no_models)).unwrap());
     oop.prepare().await.unwrap();
     assert!(
-        oop.model_for("echo/test").is_none(),
+        impromptu_models::exec_model_for(&oop, "echo/test").is_none(),
         "[plugins.models].enabled = false must remove models"
     );
-    let gem_pm = oop.model_for("gemini/gemini-2.5-flash").expect("gemini remains enabled");
+    let gem_pm = impromptu_models::exec_model_for(&oop, "gemini/gemini-2.5-flash").expect("gemini remains enabled");
     let rep = gem_pm.complete(&[Message::user("solo")], &[], &mut noop).await.unwrap();
     assert_eq!(rep.text, "gem-group-ok");
     let mut ctx = Context::default();

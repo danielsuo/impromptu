@@ -1,12 +1,14 @@
 //! Pure progressive-discovery filtering and deterministic ranking for `tool_search`.
 
+use impromptu_turn::ToolDeclTurnExt;
 use crate::contract::{
     is_reserved_tool, CodeModeError, ErrorCode, ToolDescriptor, ToolSearchArgs, ToolSearchEntry,
     ToolSearchResult, PREDICATE_MAX_BYTES,
 };
 use impromptu_core::Func;
-use impromptu_host::plugin::{tool_decl_from_func, ToolDecl};
-use impromptu_host::{glob_match, FuncToolExt};
+use impromptu_core::plugin::ToolDecl;
+use impromptu_turn::plugin::tool_decl_from_func;
+use impromptu_turn::{glob_match, FuncToolExt};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -34,7 +36,7 @@ fn normalize_parameters(parameters: &Value) -> Value {
 
 /// Converts an OOP `tools/list` [`ToolDecl`] into a [`ToolDescriptor`].
 ///
-/// Because `ToolDecl` in `impromptu_host` has no dedicated `tags` field, explicit tags are read
+/// Because `ToolDecl` in `impromptu_core` has no dedicated `tags` field, explicit tags are read
 /// from `parameters["x-tags"]` and `parameters["tags"]` when present.
 pub fn descriptor_from_decl(decl: &ToolDecl) -> ToolDescriptor {
     let parameters = normalize_parameters(&decl.parameters);

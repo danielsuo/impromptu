@@ -1,6 +1,7 @@
 //! Shell command security guards for `Shell`.
 
-use impromptu_host::config::guard::{check_credential_path, strip_home_prefix};
+use crate::path_guard::{check_credential_path_cached, strip_home_prefix, CanonCache};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 fn push_quoted_substrings(s: &str, out: &mut Vec<String>) {
@@ -107,8 +108,10 @@ pub(crate) fn collect_shell_path_candidates(cmd: &str) -> Vec<String> {
 
 /// Checks sensitive credential-path candidates referenced in a shell command.
 pub(crate) fn check_shell_credential_paths(cmd: &str, root: Option<&Path>) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    let mut cache = CanonCache::default();
     for cand in collect_shell_path_candidates(cmd) {
-        if cand == "-" || cand == "--" {
+        if cand == "-" || cand == "--" || !seen.insert(cand.clone()) {
             continue;
         }
         let (_, expanded) = strip_home_prefix(&cand);
@@ -117,7 +120,7 @@ pub(crate) fn check_shell_credential_paths(cmd: &str, root: Option<&Path>) -> Re
             Some(r) if !base.is_absolute() => r.join(&base),
             _ => base,
         };
-        check_credential_path(&cand, &resolved, root)?;
+        check_credential_path_cached(&cand, &resolved, root, &mut cache)?;
     }
     Ok(())
 }

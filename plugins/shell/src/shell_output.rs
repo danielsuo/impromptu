@@ -1,10 +1,10 @@
 //! Bounded shell output formatting, line/byte truncation, and private `0o600` spill files.
 
-use impromptu_host::spill::{
+use crate::spill::{
     ceil_char_boundary, default_tool_output_spill_dir, ensure_private_spill_dir,
     floor_char_boundary, line_spans, write_private_spill_file,
 };
-pub use impromptu_host::spill::prune_spill_dir;
+pub use crate::spill::prune_spill_dir;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;

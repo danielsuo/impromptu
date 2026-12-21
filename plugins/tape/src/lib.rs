@@ -6,6 +6,16 @@ pub mod branch_state;
 pub mod friction;
 pub mod lightbulb;
 mod plugin_rpc;
+pub mod rpc {
+    //! Canonical `tape/*` RPC contract types and `MethodSpec` helpers.
+    pub use crate::plugin_rpc::{
+        tape_contract_methods, TapeBranchSummaryParams, TapeBranchSummaryResult,
+        TapeLatestSeqParams, TapeLatestSeqResult, TapeLoadParams, TapeLoadResult,
+        TapeRewindParams, TapeSinceSeqParams, TapeSinceSeqResult, TapeSkillUsageParams,
+        TapeSkillUsageResult, METHOD_TAPE_LATEST_SEQ, METHOD_TAPE_LOAD, METHOD_TAPE_SINCE_SEQ,
+        METHOD_TAPE_SKILL_USAGE,
+    };
+}
 mod replay;
 mod retention;
 pub mod stdio_plugin;
@@ -54,24 +64,33 @@ pub use trace_db::{
 };
 
 use chrono::Utc;
-use impromptu_host::config::{redact_json, trace_id};
+use impromptu_core::config::trace_id;
+use impromptu_core::redact::redact_json;
 use impromptu_core::{lock_or_recover, Context, Event, Func, Output};
-use impromptu_host::{JsonSchema, Message, overlay_state_keys, ContextTurnExt, InputTurnExt, TurnState as State};
+use impromptu_turn::{
+    JsonSchema,
+    Message,
+    overlay_state_keys,
+    ContextTurnExt,
+    InputTurnExt,
+    TurnState as State,
+};
 use branch_ops::extract_branch;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 const SPILL_BYTES: usize = 2048;
+const BLOB_KEY: &str = "$blob";
 pub(crate) const ACTIVE_GRACE: Duration = Duration::from_secs(300);
 
 fn is_zero_i32(v: &i32) -> bool {
@@ -318,7 +337,7 @@ impl TapeRecorder {
     pub fn on_app_shutdown(&mut self, rid: u64) {
         if let Some((active_rid, wr, _, _)) = self.active.as_mut() {
             if *active_rid == rid {
-                if let Err(e) = wr.file.flush() {
+                if let Err(e) = wr.file.flush().and_then(|()| wr.file.sync_data()) {
                     self.open_error.get_or_insert_with(|| e.to_string());
                 }
                 self.active = None;
@@ -328,7 +347,7 @@ impl TapeRecorder {
 
     pub fn flush(&mut self) -> Result<(), String> {
         if let Some((_, wr, _, _)) = self.active.as_mut() {
-            wr.file.flush().map_err(str_err)?;
+            wr.file.flush().and_then(|()| wr.file.sync_data()).map_err(str_err)?;
         }
         Ok(())
     }
@@ -348,7 +367,7 @@ impl TapeRecorder {
     pub fn set_branch_head(&mut self, head_id: Option<String>) -> Result<(), String> {
         if let Some((_, wr, _, _)) = self.active.as_mut() {
             wr.file.flush().map_err(str_err)?;
-            wr.last_id = head_id;
+            wr.set_branch_head(head_id);
         } else if let Some(spec) = self.target.as_mut() {
             spec.parent_node_id = head_id;
         }
@@ -365,13 +384,12 @@ impl TapeRecorder {
             return;
         }
         let model = active_model(app_st, Some(&pl));
+        let mut sync_now = false;
         if kind == "turn.done" {
-            let st = pl["status"].as_str();
-            let keep = matches!(st, Some("completed" | "error"))
-                || (st == Some("denied") && pl["event"].is_object());
-            if !keep {
+            if !should_record_turn_done(&pl) {
                 return;
             }
+            sync_now = pl["status"].as_str() == Some("preempted");
             inp_v = json!({"turn": pl["turn"], "steps": pl["steps"], "status": pl["status"]});
             out = json!({"reply": pl["reply"]});
         }
@@ -379,21 +397,35 @@ impl TapeRecorder {
             return;
         };
         *seq += 1;
-        let (ts_ms, plugin_state) =
-            (started.elapsed().as_millis() as u64, app_st.plugin_state.clone());
-        if let Err(e) = wr.append(TapeRecord {
-            seq: *seq,
-            ts_ms,
-            kind,
-            input: inp_v,
-            output: out,
-            duration_ms: ms,
-            model,
-            plugin_state,
-        }) {
+        let ts_ms = started.elapsed().as_millis() as u64;
+        if let Err(e) = wr.append(
+            TapeRecord {
+                seq: *seq,
+                ts_ms,
+                kind,
+                input: inp_v,
+                output: out,
+                duration_ms: ms,
+                model,
+                plugin_state: BTreeMap::new(),
+            },
+            &app_st.plugin_state,
+        ) {
             self.open_error.get_or_insert(e);
+        } else if sync_now {
+            if let Err(e) = wr.file.flush().and_then(|()| wr.file.sync_data()) {
+                self.open_error.get_or_insert_with(|| e.to_string());
+            }
         }
     }
+}
+
+/// Returns `true` when a `turn.done` payload belongs on the persisted tape log (shared between
+/// [`TapeRecorder`] and deterministic replay so preempted turns stay aligned).
+pub(crate) fn should_record_turn_done(pl: &Value) -> bool {
+    let st = pl["status"].as_str();
+    matches!(st, Some("completed" | "error" | "preempted"))
+        || (st == Some("denied") && pl["event"].is_object())
 }
 
 #[derive(Clone)]
@@ -550,7 +582,7 @@ impl Tape {
         if let Ok(ref rec) = rec_res {
             if let Some(meta) = rec.preview_branch_meta() {
                 if let Ok(mv) = serde_json::to_value(&meta) {
-                    use impromptu_host::ContextTurnExt as _;
+                    use impromptu_turn::ContextTurnExt as _;
                     ctx.plugin_state_insert(TAPE_STATE_KEY, mv);
                 }
             }
@@ -593,7 +625,7 @@ impl Tape {
                             if let Some(meta) =
                                 rec.on_app_start(rid, &app_st, bt, subs, tid, mdl)
                             {
-                                use impromptu_host::OutputTurnExt as _;
+                                use impromptu_turn::OutputTurnExt as _;
                                 out = out.with_plugin_state(TAPE_STATE_KEY, &meta);
                             }
                         }
@@ -606,7 +638,7 @@ impl Tape {
                                 inp.ctx
                                     .as_deref()
                                     .map(|c| {
-                                        impromptu_host::plugin::detect_undeclared_emits_in_callback(
+                                        impromptu_core::contracts::detect_undeclared_emits_in_callback(
                                             c, &pl,
                                         )
                                     })
@@ -617,7 +649,7 @@ impl Tape {
                             rec.on_event(kind, pl, &app_st);
                             for warn in undeclared {
                                 out.emit.push(impromptu_core::Event::new(
-                                    impromptu_host::plugin::TRACE_CONTRACT_UNDECLARED_EMIT,
+                                    impromptu_core::contracts::TRACE_CONTRACT_UNDECLARED_EMIT,
                                     json!({
                                         "input": {
                                             "plugin": warn["plugin"],
@@ -642,7 +674,9 @@ impl Tape {
         static NEXT_TAPE_HOOK_ID: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
         let hook_id = NEXT_TAPE_HOOK_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut f = f.with_priority(i32::MAX);
+        // Match `stdio_plugin::TAPE_CALLBACK_PRIORITY` (`i32::MAX - 1`) so post-flush shutdown
+        // sidecars (e.g. pause checkpoints at `i32::MAX`) always observe a synced tape on disk.
+        let mut f = f.with_priority(i32::MAX - 1);
         f.meta["tape_hook_id"] = json!(hook_id);
         struct TapeForkIsolator(u64);
         impl impromptu_core::ForkHook for TapeForkIsolator {
@@ -684,6 +718,95 @@ pub(crate) fn sess_id(explicit: Option<&str>, path: &Path) -> String {
     explicit.and_then(non_empty).unwrap_or_else(stem).into()
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PluginStateDelta {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    set: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    removed: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct MessagesPrefix {
+    base: String,
+    len: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct WireTapeNode {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent_id: Option<String>,
+    #[serde(flatten)]
+    record: TapeRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plugin_state_delta: Option<PluginStateDelta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    input_messages_prefix: Option<MessagesPrefix>,
+}
+
+#[derive(Deserialize)]
+struct TapeIndexHeader {
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TapeIndexLine {
+    #[serde(default)]
+    header: Option<TapeIndexHeader>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    seq: u64,
+}
+
+struct TapeIndex {
+    session_id: Option<String>,
+    known_ids: HashSet<String>,
+    tail_id: Option<String>,
+    max_seq: u64,
+}
+
+fn read_tape_index(path: &Path) -> Result<TapeIndex, String> {
+    let mut idx =
+        TapeIndex { session_id: None, known_ids: HashSet::new(), tail_id: None, max_seq: 0 };
+    let mut reader = BufReader::new(File::open(path).map_err(io_err(path))?);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(io_err(path))? == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let entry: TapeIndexLine = serde_json::from_str(&line).map_err(str_err)?;
+        if let Some(hdr) = entry.header {
+            idx.session_id = hdr.session_id;
+        } else {
+            idx.max_seq = idx.max_seq.max(entry.seq);
+            if let Some(id) = entry.id.as_deref().and_then(non_empty) {
+                idx.known_ids.insert(id.into());
+                idx.tail_id = Some(id.into());
+            }
+        }
+    }
+    Ok(idx)
+}
+
+fn blob_ref(val: &Value) -> Option<&str> {
+    let obj = val.as_object()?;
+    (obj.len() == 1).then(|| obj.get(BLOB_KEY)?.as_str()).flatten()
+}
+
+struct EncodedInput {
+    value: Value,
+    messages_prefix: Option<MessagesPrefix>,
+    raw_messages: Option<Vec<Value>>,
+}
+
 struct TapeWriter {
     blobs_dir: PathBuf,
     file: File,
@@ -691,6 +814,11 @@ struct TapeWriter {
     last_id: Option<String>,
     known_ids: HashSet<String>,
     next_seq: u64,
+    // Unredacted baselines for the active branch so unchanged keys/prefixes skip `redact_json`
+    // and serialization. Reset on open (create/append/fork) and `set_branch_head` so every new
+    // segment starts with a self-contained keyframe.
+    last_plugin_state: Option<BTreeMap<String, Value>>,
+    last_model_messages: Option<(String, Vec<Value>)>,
 }
 
 impl TapeWriter {
@@ -708,30 +836,153 @@ impl TapeWriter {
             writeln!(file, "{}", json!({"header": hdr_val})).map_err(io_err(p))?;
             (file, sid, hdr.parent_node_id, HashSet::new(), 0)
         } else {
-            let log = read_tape_log(p)?;
-            let (mut known, mut tail, mut seq) = (HashSet::new(), None, 0u64);
-            for n in &log.nodes {
-                seq = seq.max(n.record.seq);
-                if let Some(id) = n.id.as_deref().and_then(non_empty) {
-                    known.insert(id.into());
-                    tail = Some(id.into());
-                }
-            }
+            let idx = read_tape_index(p)?;
             let last_id = match pid.as_deref().map(str::trim) {
                 Some("") => return Err("parent_id must not be empty".into()),
-                Some(t) if !known.contains(t) => {
+                Some(t) if !idx.known_ids.contains(t) => {
                     return Err(format!("parent_id '{t}' not found in {}", p.display()))
                 }
                 Some(t) => Some(t.into()),
-                None => tail,
+                None => idx.tail_id,
             };
             let file = File::options().append(true).open(p).map_err(io_err(p))?;
-            (file, sess_id(log.header.session_id.as_deref(), p), last_id, known, seq)
+            (file, sess_id(idx.session_id.as_deref(), p), last_id, idx.known_ids, idx.max_seq)
         };
-        Ok(Self { blobs_dir, file, session_id, last_id, known_ids, next_seq })
+        Ok(Self {
+            blobs_dir,
+            file,
+            session_id,
+            last_id,
+            known_ids,
+            next_seq,
+            last_plugin_state: None,
+            last_model_messages: None,
+        })
     }
 
-    fn append(&mut self, mut rec: TapeRecord) -> Result<(), String> {
+    fn set_branch_head(&mut self, head_id: Option<String>) {
+        self.last_id = head_id;
+        self.last_plugin_state = None;
+        self.last_model_messages = None;
+    }
+
+    fn spill_value(&self, val: Value) -> Result<(Value, bool), String> {
+        let raw = val.to_string();
+        // Also spill literal single-key `{"$blob": ...}` objects so one-level resolution on read
+        // stays bijective for arbitrary user/plugin payloads.
+        if raw.len() <= SPILL_BYTES && blob_ref(&val).is_none() {
+            return Ok((val, false));
+        }
+        let sha = hex::encode(Sha256::digest(raw.as_bytes()));
+        let bp = self.blobs_dir.join(format!("{sha}.json"));
+        let touch = File::options()
+            .write(true)
+            .open(&bp)
+            .and_then(|f| f.set_modified(SystemTime::now()));
+        if touch.is_err() {
+            fs::write(&bp, raw).map_err(io_err(&bp))?;
+        }
+        Ok((json!({ BLOB_KEY: sha }), true))
+    }
+
+    fn encode_input(&self, kind: &str, mut input: Value) -> Result<EncodedInput, String> {
+        let raw_msgs = (kind == "model")
+            .then(|| input.as_object_mut())
+            .flatten()
+            .filter(|obj| obj.get("messages").is_some_and(Value::is_array))
+            .and_then(|obj| match obj.remove("messages") {
+                Some(Value::Array(msgs)) => Some(msgs),
+                _ => None,
+            });
+        let Some(msgs) = raw_msgs else {
+            let (value, _) = self.spill_value(redact_json(&input))?;
+            return Ok(EncodedInput { value, messages_prefix: None, raw_messages: None });
+        };
+
+        let messages_prefix = self.last_model_messages.as_ref().and_then(|(base_id, prev)| {
+            let len = prev.iter().zip(&msgs).take_while(|(a, b)| a == b).count();
+            (len > 0).then(|| MessagesPrefix { base: base_id.clone(), len })
+        });
+        let prefix_len = messages_prefix.as_ref().map_or(0, |p| p.len);
+
+        let mut has_inner_blob = false;
+        let mut encoded_suffix = Vec::with_capacity(msgs.len() - prefix_len);
+        for msg in &msgs[prefix_len..] {
+            let (enc, spilled) = self.spill_value(redact_json(msg))?;
+            has_inner_blob |= spilled;
+            encoded_suffix.push(enc);
+        }
+
+        let mut redacted = redact_json(&input);
+        if let Some(obj) = redacted.as_object_mut() {
+            if let Some(tools) = obj.remove("tools") {
+                let (enc_tools, spilled) = self.spill_value(tools)?;
+                has_inner_blob |= spilled;
+                obj.insert("tools".into(), enc_tools);
+            }
+            obj.insert("messages".into(), Value::Array(encoded_suffix));
+        }
+        // Keep `$blob` pointers strictly flat in the `.jsonl` so single-pass blob copiers find
+        // every referenced blob without traversing spilled blob files.
+        let value = if has_inner_blob { redacted } else { self.spill_value(redacted)?.0 };
+        Ok(EncodedInput { value, messages_prefix, raw_messages: Some(msgs) })
+    }
+
+    fn encode_plugin_state(
+        &self,
+        plugin_state: &BTreeMap<String, Value>,
+    ) -> Result<(BTreeMap<String, Value>, Option<PluginStateDelta>), String> {
+        if plugin_state.is_empty() {
+            return Ok((BTreeMap::new(), None));
+        }
+        if let Some(prev) = self.last_plugin_state.as_ref().filter(|p| !p.is_empty()) {
+            let mut delta = PluginStateDelta::default();
+            for (k, v) in plugin_state {
+                if prev.get(k) != Some(v) {
+                    let (encoded, _) = self.spill_value(redact_json(v))?;
+                    delta.set.insert(k.clone(), encoded);
+                }
+            }
+            for k in prev.keys() {
+                if !plugin_state.contains_key(k) {
+                    delta.removed.push(k.clone());
+                }
+            }
+            return Ok((BTreeMap::new(), Some(delta)));
+        }
+        let mut full = BTreeMap::new();
+        for (k, v) in plugin_state {
+            let (encoded, _) = self.spill_value(redact_json(v))?;
+            full.insert(k.clone(), encoded);
+        }
+        Ok((full, None))
+    }
+
+    fn commit_plugin_state(
+        &mut self,
+        plugin_state: &BTreeMap<String, Value>,
+        delta: Option<&PluginStateDelta>,
+    ) {
+        match (self.last_plugin_state.as_mut(), delta) {
+            (Some(prev), Some(d)) => {
+                for k in &d.removed {
+                    prev.remove(k);
+                }
+                for k in d.set.keys() {
+                    if let Some(v) = plugin_state.get(k) {
+                        prev.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            _ => self.last_plugin_state = Some(plugin_state.clone()),
+        }
+    }
+
+    fn append(
+        &mut self,
+        mut rec: TapeRecord,
+        plugin_state: &BTreeMap<String, Value>,
+    ) -> Result<(), String> {
         let base = if rec.kind == "turn.done" {
             format!("{}:turn-{}", self.session_id, rec.input["turn"].as_u64().unwrap_or(1))
         } else {
@@ -741,32 +992,32 @@ impl TapeWriter {
         while self.known_ids.contains(&id) {
             (id, idx) = (format!("{base}.b{idx}"), idx + 1);
         }
-        rec.input = redact_json(&rec.input);
-        rec.output = redact_json(&rec.output);
-        for val in rec.plugin_state.values_mut() {
-            *val = redact_json(val);
-        }
-        for slot in [&mut rec.input, &mut rec.output] {
-            let raw = slot.to_string();
-            if raw.len() > SPILL_BYTES {
-                let sha = hex::encode(Sha256::digest(raw.as_bytes()));
-                let bp = self.blobs_dir.join(format!("{sha}.json"));
-                let touch = File::options()
-                    .write(true)
-                    .open(&bp)
-                    .and_then(|f| f.set_modified(SystemTime::now()));
-                if touch.is_err() {
-                    fs::write(&bp, raw).map_err(io_err(&bp))?;
-                }
-                *slot = json!({"$blob": sha});
-            }
+        let enc_input = self.encode_input(&rec.kind, std::mem::take(&mut rec.input))?;
+        rec.input = enc_input.value;
+        rec.output = self.spill_value(redact_json(&rec.output))?.0;
+        let (full_ps, plugin_state_delta) = self.encode_plugin_state(plugin_state)?;
+        rec.plugin_state = full_ps;
+
+        let rec_seq = rec.seq;
+        let wire = WireTapeNode {
+            id: Some(id.clone()),
+            parent_id: self.last_id.clone(),
+            record: rec,
+            plugin_state_delta,
+            input_messages_prefix: enc_input.messages_prefix,
+        };
+        let mut line = serde_json::to_string(&wire).map_err(str_err)?;
+        line.push('\n');
+        self.file.write_all(line.as_bytes()).map_err(str_err)?;
+
+        self.commit_plugin_state(plugin_state, wire.plugin_state_delta.as_ref());
+        if let Some(msgs) = enc_input.raw_messages {
+            self.last_model_messages = Some((id.clone(), msgs));
         }
         self.known_ids.insert(id.clone());
-        let parent_id = self.last_id.replace(id.clone());
-        self.next_seq = rec.seq.max(self.next_seq.saturating_add(1));
-        let line = serde_json::to_string(&TapeNode { id: Some(id), parent_id, record: rec })
-            .map_err(str_err)?;
-        writeln!(self.file, "{line}").map_err(str_err)
+        self.last_id = Some(id);
+        self.next_seq = rec_seq.max(self.next_seq.saturating_add(1));
+        Ok(())
     }
 }
 
@@ -781,20 +1032,311 @@ fn read_blob(tape: &Path, sha: &str) -> Result<Value, String> {
     serde_json::from_slice(&fs::read(&bp).map_err(io_err(&bp))?).map_err(str_err)
 }
 
+fn resolve_blob_slot(
+    tape: &Path,
+    slot: &mut Value,
+    cache: &mut HashMap<String, Value>,
+) -> Result<bool, String> {
+    let Some(sha) = blob_ref(slot).map(str::to_owned) else {
+        return Ok(false);
+    };
+    if let Some(cached) = cache.get(&sha) {
+        *slot = cached.clone();
+        return Ok(true);
+    }
+    let val = read_blob(tape, &sha)?;
+    cache.insert(sha, val.clone());
+    *slot = val;
+    Ok(true)
+}
+
+fn decode_wire_node(
+    path: &Path,
+    wire: WireTapeNode,
+    nodes: &[TapeNode],
+    id_to_idx: &HashMap<String, usize>,
+    blob_cache: &mut HashMap<String, Value>,
+) -> Result<TapeNode, String> {
+    let mut node = TapeNode { id: wire.id, parent_id: wire.parent_id, record: wire.record };
+    let label = node.id.as_deref().unwrap_or("<unnamed>");
+
+    let input_was_blob = resolve_blob_slot(path, &mut node.record.input, blob_cache)?;
+    if !input_was_blob && node.record.kind == "model" {
+        if let Some(obj) = node.record.input.as_object_mut() {
+            if let Some(msgs) = obj.get_mut("messages").and_then(Value::as_array_mut) {
+                for msg in msgs {
+                    resolve_blob_slot(path, msg, blob_cache)?;
+                }
+            }
+            if let Some(tools) = obj.get_mut("tools") {
+                resolve_blob_slot(path, tools, blob_cache)?;
+            }
+        }
+    }
+    if let Some(prefix) = wire.input_messages_prefix {
+        let base_idx = *id_to_idx.get(&prefix.base).ok_or_else(|| {
+            format!("tape node '{label}' references missing messages base '{}'", prefix.base)
+        })?;
+        let base_msgs = nodes[base_idx]
+            .record
+            .input
+            .get("messages")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                format!(
+                    "tape node '{label}' messages base '{}' has no messages array",
+                    prefix.base
+                )
+            })?;
+        if prefix.len > base_msgs.len() {
+            return Err(format!(
+                "tape node '{label}' messages prefix len {} exceeds base '{}' len {}",
+                prefix.len,
+                prefix.base,
+                base_msgs.len()
+            ));
+        }
+        let suffix = node
+            .record
+            .input
+            .get_mut("messages")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| {
+                format!("tape node '{label}' has input_messages_prefix without messages array")
+            })?;
+        let mut full = Vec::with_capacity(prefix.len + suffix.len());
+        full.extend_from_slice(&base_msgs[..prefix.len]);
+        full.append(suffix);
+        *suffix = full;
+    }
+
+    resolve_blob_slot(path, &mut node.record.output, blob_cache)?;
+
+    if let Some(delta) = wire.plugin_state_delta {
+        if !node.record.plugin_state.is_empty() {
+            return Err(format!(
+                "tape node '{label}' specifies both plugin_state and plugin_state_delta"
+            ));
+        }
+        let pid = node.parent_id.as_deref().and_then(non_empty).ok_or_else(|| {
+            format!("tape node '{label}' has plugin_state_delta without parent_id")
+        })?;
+        let parent_idx = *id_to_idx.get(pid).ok_or_else(|| {
+            format!("tape node '{label}' plugin_state_delta references missing parent '{pid}'")
+        })?;
+        let mut ps = nodes[parent_idx].record.plugin_state.clone();
+        for k in delta.removed {
+            ps.remove(&k);
+        }
+        for (k, mut v) in delta.set {
+            resolve_blob_slot(path, &mut v, blob_cache)?;
+            ps.insert(k, v);
+        }
+        node.record.plugin_state = ps;
+    } else {
+        for v in node.record.plugin_state.values_mut() {
+            resolve_blob_slot(path, v, blob_cache)?;
+        }
+    }
+    Ok(node)
+}
+
+pub(crate) type SharedPluginState = Arc<BTreeMap<String, Arc<Value>>>;
+
+/// Memory-compact decoded tape log used by branch reconstruction, fork/resume, rewind, and
+/// abandoned-branch summaries.
+///
+/// Unlike [`read_tape_log`], each node's `record.plugin_state` is kept empty while
+/// `plugin_states[i]` shares unchanged entries structurally via `Arc` (O(1) on empty deltas) and
+/// leaves `$blob` values unresolved until a caller materializes the winning node. Unused `model`
+/// `record.input` payloads (`messages` / `tools` blobs and `input_messages_prefix` copies) are
+/// likewise skipped because branch folding only inspects `model` `record.output`.
+#[derive(Default)]
+pub(crate) struct CompactTapeLog {
+    pub(crate) log: TapeLog,
+    pub(crate) plugin_states: Vec<SharedPluginState>,
+}
+
+impl CompactTapeLog {
+    pub(crate) fn materialize_plugin_state(
+        &self,
+        path: &Path,
+        idx: usize,
+    ) -> Result<BTreeMap<String, Value>, String> {
+        let mut blob_cache = HashMap::new();
+        let mut out = BTreeMap::new();
+        for (k, v) in self.plugin_states[idx].iter() {
+            let mut val = (**v).clone();
+            resolve_blob_slot(path, &mut val, &mut blob_cache)?;
+            out.insert(k.clone(), val);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn last_non_empty_plugin_state(
+        &self,
+        path: &Path,
+        branch: &[usize],
+    ) -> Result<BTreeMap<String, Value>, String> {
+        match branch.iter().rev().find(|&&i| !self.plugin_states[i].is_empty()) {
+            Some(&idx) => self.materialize_plugin_state(path, idx),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    pub(crate) fn branch_id_at(
+        &self,
+        path: &Path,
+        idx: usize,
+        blob_cache: &mut HashMap<String, Value>,
+    ) -> Option<String> {
+        let raw = self.plugin_states[idx].get(TAPE_STATE_KEY)?;
+        if blob_ref(raw).is_some() {
+            let mut resolved = (**raw).clone();
+            resolve_blob_slot(path, &mut resolved, blob_cache).ok()?;
+            return resolved
+                .get("branch_id")
+                .and_then(Value::as_str)
+                .and_then(non_empty)
+                .map(String::from);
+        }
+        raw.get("branch_id").and_then(Value::as_str).and_then(non_empty).map(String::from)
+    }
+}
+
+pub(crate) fn read_compact_tape_log(path: &Path) -> Result<CompactTapeLog, String> {
+    let mut out = CompactTapeLog::default();
+    let mut id_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut model_msg_lens: Vec<Option<usize>> = Vec::new();
+    let mut blob_cache: HashMap<String, Value> = HashMap::new();
+    let empty_ps: SharedPluginState = Arc::new(BTreeMap::new());
+    let mut reader = BufReader::new(File::open(path).map_err(io_err(path))?);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(io_err(path))? == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(&line).map_err(str_err)?;
+        if let Some(hdr) = val.get("header") {
+            out.log.header = serde_json::from_value(hdr.clone()).map_err(str_err)?;
+            continue;
+        }
+        let wire: WireTapeNode = serde_json::from_value(val).map_err(str_err)?;
+        let mut node = TapeNode { id: wire.id, parent_id: wire.parent_id, record: wire.record };
+        let label = node.id.as_deref().unwrap_or("<unnamed>");
+
+        if node.record.kind == "model" {
+            let input_is_blob = blob_ref(&node.record.input).is_some();
+            let suffix_len =
+                node.record.input.get("messages").and_then(Value::as_array).map(Vec::len);
+            let full_len = if let Some(prefix) = wire.input_messages_prefix {
+                let base_idx = *id_to_idx.get(&prefix.base).ok_or_else(|| {
+                    format!(
+                        "tape node '{label}' references missing messages base '{}'",
+                        prefix.base
+                    )
+                })?;
+                if let Some(base_len) = model_msg_lens[base_idx] {
+                    if prefix.len > base_len {
+                        return Err(format!(
+                            "tape node '{label}' messages prefix len {} exceeds base '{}' len {base_len}",
+                            prefix.len, prefix.base
+                        ));
+                    }
+                }
+                match suffix_len {
+                    Some(sl) => Some(prefix.len + sl),
+                    None if input_is_blob => None,
+                    None => {
+                        return Err(format!(
+                            "tape node '{label}' has input_messages_prefix without messages array"
+                        ));
+                    }
+                }
+            } else {
+                suffix_len
+            };
+            model_msg_lens.push(full_len);
+            node.record.input = Value::Null;
+        } else {
+            model_msg_lens.push(None);
+            resolve_blob_slot(path, &mut node.record.input, &mut blob_cache)?;
+        }
+
+        resolve_blob_slot(path, &mut node.record.output, &mut blob_cache)?;
+
+        let ps = if let Some(delta) = wire.plugin_state_delta {
+            if !node.record.plugin_state.is_empty() {
+                return Err(format!(
+                    "tape node '{label}' specifies both plugin_state and plugin_state_delta"
+                ));
+            }
+            let pid = node.parent_id.as_deref().and_then(non_empty).ok_or_else(|| {
+                format!("tape node '{label}' has plugin_state_delta without parent_id")
+            })?;
+            let parent_idx = *id_to_idx.get(pid).ok_or_else(|| {
+                format!(
+                    "tape node '{label}' plugin_state_delta references missing parent '{pid}'"
+                )
+            })?;
+            if delta.removed.is_empty() && delta.set.is_empty() {
+                Arc::clone(&out.plugin_states[parent_idx])
+            } else {
+                let mut next = (*out.plugin_states[parent_idx]).clone();
+                for k in delta.removed {
+                    next.remove(&k);
+                }
+                for (k, v) in delta.set {
+                    next.insert(k, Arc::new(v));
+                }
+                Arc::new(next)
+            }
+        } else if node.record.plugin_state.is_empty() {
+            Arc::clone(&empty_ps)
+        } else {
+            Arc::new(
+                std::mem::take(&mut node.record.plugin_state)
+                    .into_iter()
+                    .map(|(k, v)| (k, Arc::new(v)))
+                    .collect(),
+            )
+        };
+
+        if let Some(id) = node.id.as_deref().and_then(non_empty) {
+            id_to_idx.insert(id.to_string(), out.log.nodes.len());
+        }
+        out.log.nodes.push(node);
+        out.plugin_states.push(ps);
+    }
+    Ok(out)
+}
+
 pub fn read_tape_log(path: &Path) -> Result<TapeLog, String> {
     let mut log = TapeLog::default();
-    for line in
-        fs::read_to_string(path).map_err(io_err(path))?.lines().filter(|l| !l.trim().is_empty())
-    {
-        let val: Value = serde_json::from_str(line).map_err(str_err)?;
+    let mut id_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut blob_cache: HashMap<String, Value> = HashMap::new();
+    let mut reader = BufReader::new(File::open(path).map_err(io_err(path))?);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).map_err(io_err(path))? == 0 {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(&line).map_err(str_err)?;
         if let Some(hdr) = val.get("header") {
             log.header = serde_json::from_value(hdr.clone()).map_err(str_err)?;
         } else {
-            let mut node: TapeNode = serde_json::from_value(val).map_err(str_err)?;
-            for slot in [&mut node.record.input, &mut node.record.output] {
-                if let Some(sha) = slot.get("$blob").and_then(Value::as_str) {
-                    *slot = read_blob(path, sha)?;
-                }
+            let wire: WireTapeNode = serde_json::from_value(val).map_err(str_err)?;
+            let node = decode_wire_node(path, wire, &log.nodes, &id_to_idx, &mut blob_cache)?;
+            if let Some(id) = node.id.as_deref().and_then(non_empty) {
+                id_to_idx.insert(id.to_string(), log.nodes.len());
             }
             log.nodes.push(node);
         }

@@ -33,15 +33,22 @@ use crate::scratch::simulate_scratch_commit;
 use crate::sqlite::SqliteBackend;
 use crate::tools::{StoreRouter, StoreSlot};
 use crate::{MemoryBackend, NoopBackend, Store};
-use impromptu_host::plugin::{
-    register_plugin_lifecycle, HostContext, StoreOkResult, ToolCallParams,
-    ToolCallResult, ToolsListParams, ToolsListResult, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use crate::rpc::StoreOkResult;
+use impromptu_core::plugin::{
+    register_plugin_lifecycle,
+    HostContext,
+    ToolCallParams,
+    ToolsListParams,
+    ToolsListResult,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::process::{arm_parent_death_signal, spawn_signal_shutdown};
+use impromptu_turn::plugin::ToolCallResult;
+use impromptu_core::child::{arm_parent_death_signal, spawn_signal_shutdown};
 #[cfg(unix)]
-use impromptu_host::process::{is_die_with_parent_enabled, parent_pid};
-use impromptu_host::rpc::{MethodSpec, RpcChunkSink, RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
-use impromptu_host::DoorClass;
+use impromptu_core::child::{is_die_with_parent_enabled, parent_pid};
+use impromptu_core::rpc::{MethodSpec, RpcChunkSink, RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
+use impromptu_turn::DoorClass;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,7 +93,7 @@ impl StoreServerAuth {
     }
 
     pub fn from_env_map(env: &std::collections::BTreeMap<String, String>) -> Self {
-        use impromptu_host::plugin::env_or_process;
+        use impromptu_core::plugin::env_or_process;
         let scope = env_or_process(env, STORE_AUTH_SCOPE_ENV)
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -432,7 +439,7 @@ fn infer_ops_actor(ops: &[CommitOp]) -> Option<String> {
 }
 
 /// Builds an authoritative hooked [`Store`] over `backend`, loads any configured `scope = "store"`
-/// OOP plugins via [`impromptu_host::plugin::ExecPlugins`], and replays unapplied
+/// OOP plugins via [`impromptu_turn::plugin::ExecPlugins`], and replays unapplied
 /// `events.seq > after_cursor` through `store.commit.after`.
 ///
 /// When `auth.is_armed()` is true, client-supplied `open_config_path` is rejected unless called
@@ -521,12 +528,12 @@ async fn build_authoritative_store_inner(
     };
     let disable_protected_writes = match pw_cfg_path {
         Some(p) if p.is_file() => {
-            let root_val = impromptu_host::config::load_config_json(p)?;
+            let root_val = impromptu_core::config::load_config_json(p)?;
             let root_obj = root_val.as_object();
             if let Some(obj) = root_obj {
-                impromptu_host::config::reject_legacy_plugin_config_keys(obj, Some(p))?;
+                impromptu_core::config::reject_legacy_plugin_config_keys(obj, Some(p))?;
             }
-            let entry = impromptu_host::plugin::resolve_named_plugin_group(
+            let entry = impromptu_core::plugin::resolve_named_plugin_group(
                 root_obj,
                 "store",
                 "protected_writes",
@@ -1140,7 +1147,7 @@ async fn handle_tool_call(
         StoreRouter::from_stores(slots).map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
     match tools.invoke_tool(&p.name, p.args, p.turn).await {
         Some(Ok(out)) => {
-            use impromptu_host::OutputTurnExt;
+            use impromptu_turn::OutputTurnExt;
             Ok(ToolCallResult {
                 text: out.as_text().map(str::to_owned),
                 parts: out.parts(),
@@ -1918,7 +1925,8 @@ pub async fn run_unix_store_server_with_opts(
     watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     watch.tick().await;
     let mut idle_since = std::time::Instant::now();
-    let mut conns = tokio::task::JoinSet::new();
+    let mut conns: tokio::task::JoinSet<Result<(), String>> = tokio::task::JoinSet::new();
+    let mut fatal_err: Option<String> = None;
     while !shutdown.is_cancelled() {
         tokio::select! {
             _ = shutdown.cancelled() => break,
@@ -1935,7 +1943,11 @@ pub async fn run_unix_store_server_with_opts(
                     }
                 }
             }
-            Some(_) = conns.join_next(), if !conns.is_empty() => {
+            Some(res) = conns.join_next(), if !conns.is_empty() => {
+                if let Ok(Err(e)) = res {
+                    fatal_err = Some(e);
+                    break;
+                }
                 if conns.is_empty() {
                     idle_since = std::time::Instant::now();
                 }
@@ -1945,16 +1957,32 @@ pub async fn run_unix_store_server_with_opts(
                     // Per-connection child token ensures one client's `plugin/shutdown`
                     // closes only its own connection without tearing down the shared server.
                     let conn_shutdown = shutdown.child_token();
-                    let reg = build_store_registry_with_auth(
-                        plugin_name,
-                        plugin_version,
-                        opener.clone(),
-                        server_auth.clone(),
-                        conn_shutdown.clone(),
-                    )?;
+                    let conn_opener = opener.clone();
+                    let conn_auth = server_auth.clone();
                     conns.spawn(async move {
+                        use tokio::io::AsyncBufReadExt;
                         let (r, w) = tokio::io::split(stream);
-                        RpcPeer::serve(tokio::io::BufReader::new(r), w, reg, Some(conn_shutdown)).await;
+                        let mut reader = tokio::io::BufReader::new(r);
+                        // Defer registry construction (JSON schema generation + `default_store()`)
+                        // until the client sends its first byte so connect-and-close liveness
+                        // probes do not stall the accept loop or reopen the default store.
+                        let has_data = tokio::select! {
+                            biased;
+                            _ = conn_shutdown.cancelled() => false,
+                            res = reader.fill_buf() => matches!(res, Ok(buf) if !buf.is_empty()),
+                        };
+                        if !has_data {
+                            return Ok(());
+                        }
+                        let reg = build_store_registry_with_auth(
+                            plugin_name,
+                            plugin_version,
+                            conn_opener,
+                            conn_auth,
+                            conn_shutdown.clone(),
+                        )?;
+                        RpcPeer::serve(reader, w, reg, Some(conn_shutdown)).await;
+                        Ok(())
                     });
                 }
                 Err(e) => {
@@ -1973,7 +2001,10 @@ pub async fn run_unix_store_server_with_opts(
     .await;
     conns.abort_all();
     let _ = sig_task.await;
-    Ok(())
+    match fatal_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 #[cfg(not(unix))]

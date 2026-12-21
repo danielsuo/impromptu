@@ -1,6 +1,6 @@
-use impromptu_host::{ContextTurnExt, FuncToolExt};
+use impromptu_turn::{ContextTurnExt, FuncToolExt};
 use impromptu_core::Func;
-use impromptu_host::DoorClass;
+use impromptu_turn::DoorClass;
 use impromptu_services::tool_access::{
     compile_tool_access, ensure_tool_grant_table, grant_tool_access, list_active_tool_grants,
     revoke_tool_grant, sync_tools_into_store, tool_node_id, GrantToolAccessReq, ToolGrantEffect,
@@ -207,7 +207,7 @@ fn tool_grant_table_lives_outside_store_and_enforces_human_caller_and_ttl() {
 #[tokio::test]
 async fn request_tool_access_interactive_and_headless_inbox_flow_and_reversibility() {
     use impromptu_core::{Context, Input};
-    use impromptu_host::ToolCall;
+    use impromptu_turn::ToolCall;
     use impromptu_services::{GetInput, InputResponse, ResourceScopeRule, ToolPolicy};
     use impromptu_services::tool_access::{
         new_session_grant_cache, register_request_tool_access, resolve_tool_access_inbox_node,
@@ -287,7 +287,7 @@ async fn request_tool_access_interactive_and_headless_inbox_flow_and_reversibili
             "worker1",
         ));
 
-    let st_arc = impromptu_host::TurnState::default();
+    let st_arc = impromptu_turn::TurnState::default();
     let mk_inp = |args: serde_json::Value, c: Option<Arc<Context>>| { let i = Input::new("request_tool_access", impromptu_core::Event::new("tool", args), 1); match c { Some(ctx) => i.with_ctx(ctx), None => i } };
 
     // Call 0 -> allow_once for edit_file on Cargo.toml (consumed on 1st policy check!).
@@ -526,7 +526,7 @@ async fn request_tool_access_interactive_and_headless_inbox_flow_and_reversibili
 
 #[tokio::test]
 async fn preflight_matches_live_policy_and_is_strictly_side_effect_free() {
-    use impromptu_host::{TurnState as State, ToolCall};
+    use impromptu_turn::{TurnState as State, ToolCall};
     use impromptu_services::ToolPolicy;
     use impromptu_services::tool_access::{
         new_session_grant_cache, preflight_tool, preflight_tools, would_refuse,
@@ -924,7 +924,7 @@ async fn preflight_matches_live_policy_and_is_strictly_side_effect_free() {
 #[tokio::test]
 async fn request_tool_access_preflights_unregistered_allowed_and_escalatable_tools() {
     use impromptu_core::{Context, Input};
-    use impromptu_host::{ContextToolExt, ToolCall};
+    use impromptu_turn::{ContextToolExt, ToolCall};
     use impromptu_services::{ResourceScopeRule, ToolPolicy};
     use impromptu_services::input_bridge::store_get_input_handler;
     use impromptu_services::tool_access::{
@@ -1165,7 +1165,7 @@ async fn request_tool_access_preflights_unregistered_allowed_and_escalatable_too
     revoke_tool_grant(&store, &human_caller(), &deny_grant.id).unwrap();
 
     // Granted `allow_once` unlocks the exact scoped calls once, then reverts to refusing/prompting.
-    let app = impromptu_host::TurnState::default();
+    let app = impromptu_turn::TurnState::default();
     let edit_src = ToolCall {
         id: "e1".into(),
         name: "edit_file".into(),
@@ -1189,7 +1189,7 @@ async fn request_tool_access_preflights_unregistered_allowed_and_escalatable_too
 
 #[tokio::test]
 async fn tool_authorizer_dry_run_never_invokes_confirm_one_way() {
-    use impromptu_host::ToolCall;
+    use impromptu_turn::ToolCall;
     use impromptu_services::{ToolAccessPolicy, ToolAccessRuntime, ToolPolicy};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -1206,8 +1206,8 @@ async fn tool_authorizer_dry_run_never_invokes_confirm_one_way() {
     }));
 
     let access_policy = ToolAccessPolicy::new(policy, ToolAccessRuntime::default());
-    let authorizer: &dyn impromptu_host::ToolAuthorizer = &access_policy;
-    let state = impromptu_host::TurnState::default();
+    let authorizer: &dyn impromptu_turn::ToolAuthorizer = &access_policy;
+    let state = impromptu_turn::TurnState::default();
     let call = ToolCall {
         id: "dry-1".into(),
         name: "run_shell_command".into(),

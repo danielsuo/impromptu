@@ -7,13 +7,13 @@ use crate::config::{
 };
 use crate::contract;
 use crate::policy::{self, TurnErrorGuardState, TurnRetry, TURN_ERROR_GUARD_KEY, TURN_RETRY_NAME};
-use impromptu_host::config::{resolve_config_path, try_load_config_section};
-use impromptu_host::plugin::{
+use impromptu_core::config::{resolve_config_path, try_load_config_section};
+use crate::plugin::{
     CallbackDecl, CallbackMode, ConfigReloadParams, ConfigReloadResult, EmitMsg,
     EventHandleResult, EventParams, GroupConfigEntry, PluginBuilder, StateMeta, StateView,
 };
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
-use impromptu_host::StatePatch;
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use crate::StatePatch;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::Path;

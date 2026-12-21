@@ -11,8 +11,8 @@
 //!   completely unaffected when disabled (`[plugins.lightbulb] enabled = false`).
 
 use impromptu_core::{Context, Event, Func, Output, Plugin, StateFn};
-use impromptu_host::annotate_contract;
-use impromptu_host::config::{config_path as default_config_path, try_load_config_section};
+use impromptu_core::annotate_contract;
+use impromptu_core::config::{config_path as default_config_path, try_load_config_section};
 use impromptu_store::{epoch_now_ms, Caller, CommitError, CommitOp, Precondition, Store};
 pub use impromptu_store::normalize_fingerprint;
 use schemars::JsonSchema;

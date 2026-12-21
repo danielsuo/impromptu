@@ -1,20 +1,31 @@
 //! Live NDJSON binary & `MethodSpec` contract parity tests for `plugins/skills/`.
 
-use impromptu_host::plugin::{
-    parse_plugin_manifest_str, validate_hello_methods, validate_hello_surface_methods,
-    CallbackMode, EventHandleResult, EventParams, HelloParams, HelloReply, PluginPolicyConfig,
-    ShutdownParams, StateView, ToolsListParams, ToolsListResult, METHOD_EVENT_HANDLE,
-    METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    parse_plugin_manifest_str,
+    validate_hello_surface_methods,
+    CallbackMode,
+    EventParams,
+    HelloParams,
+    HelloReply,
+    PluginPolicyConfig,
+    ShutdownParams,
+    StateView,
+    ToolsListParams,
+    ToolsListResult,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{
-    MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry, RPC_METHODS_METHOD,
-};
-use impromptu_host::schema_for;
+use impromptu_turn::plugin::{validate_hello_methods, EventHandleResult};
+use impromptu_core::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
+use impromptu_turn::schema_for;
 use impromptu_skills::{
     config_schema, find_skills_bin, methods, plugin::plugin_builder, skills_host_methods,
-    skills_plugin_methods, SkillsAppStartPayload, SkillsPluginConfig, SkillsToolCallPayload,
-    SkillsToolDonePayload, SkillsTurnDonePayload, SkillsTurnStartPayload, EVENT_APP_START,
-    EVENT_TOOL_CALL, EVENT_TOOL_DONE, EVENT_TURN_DONE, EVENT_TURN_START, PLUGIN_NAME,
+    skills_plugin_methods, skills_rpc_methods, SkillsAppStartPayload, SkillsPluginConfig,
+    SkillsReloadParams, SkillsReloadResult, SkillsToolCallPayload, SkillsToolDonePayload,
+    SkillsTurnDonePayload, SkillsTurnStartPayload, EVENT_APP_START, EVENT_TOOL_CALL,
+    EVENT_TOOL_DONE, EVENT_TURN_DONE, EVENT_TURN_START, METHOD_SKILLS_RELOAD, PLUGIN_NAME,
     PLUGIN_VERSION, RPC_VERSION, SKILLS_CALLBACK_SPECS, SKILLS_CAPABILITIES,
     SKILLS_CONSUMED_EVENTS, SKILLS_PLUGIN_TOML, SKILLS_TABLE_NAMES,
 };
@@ -78,6 +89,9 @@ fn skills_method_specs_constants_and_plugin_toml_parity() {
     // Full MethodSpec equality (method, kind, schemas, description) against PluginBuilder.
     let builder_methods = plugin_builder().method_specs().unwrap();
     assert_eq!(by_method(builder_methods), by_method(plugin_methods));
+    assert!(skills_rpc_methods()
+        .iter()
+        .any(|m| m.method == METHOD_SKILLS_RELOAD));
 
     let (manifest, _) = parse_plugin_manifest_str(
         PLUGIN_NAME,
@@ -235,10 +249,33 @@ fn skills_config_and_payload_schemas_and_null_defaulting() {
         "path": null,
         "paths": null,
         "changed_files": null,
-        "files": null
+        "files": null,
+        "bust_cache": null
     }))
     .unwrap();
     assert_eq!(ts, SkillsTurnStartPayload::default());
+    assert!(
+        SkillsTurnStartPayload::from_event_payload(&json!({"bust_cache": true}))
+            .unwrap()
+            .bust_cache
+    );
+    assert_eq!(
+        SkillsTurnStartPayload::from_event_payload(&json!({"bust_cache": "yes"}))
+            .unwrap_err()
+            .code,
+        RpcErrorCode::InvalidParams.code()
+    );
+    let reload_schema = schema_for::<SkillsReloadParams>();
+    assert_eq!(reload_schema["additionalProperties"], json!(false));
+    assert_eq!(
+        serde_json::from_value::<SkillsReloadParams>(json!({})).unwrap(),
+        SkillsReloadParams { bust_cache: false }
+    );
+    assert_eq!(
+        serde_json::from_value::<SkillsReloadParams>(json!({"bust_cache": null})).unwrap(),
+        SkillsReloadParams { bust_cache: false }
+    );
+    assert!(serde_json::from_value::<SkillsReloadParams>(json!({"unknown": 1})).is_err());
     assert_eq!(
         SkillsTurnStartPayload::from_event_payload(&Value::Null).unwrap(),
         SkillsTurnStartPayload::default()
@@ -345,7 +382,7 @@ async fn live_ndjson_skills_binary_matches_contract_and_validates_params() {
             serde_json::to_value(HelloParams {
                 rpc_version: RPC_VERSION,
                 config: Value::Null,
-                host: impromptu_host::plugin::HostContext {
+                host: impromptu_core::plugin::HostContext {
                     cwd: Some(ws.clone()),
                     ..Default::default()
                 },
@@ -403,6 +440,35 @@ async fn live_ndjson_skills_binary_matches_contract_and_validates_params() {
         .await
         .expect("tools/list");
     assert!(tools_list.tools.is_empty());
+
+    // `skills/reload` RPC validates params strictly and supports default vs opt-in bust_cache.
+    let bad_reload = peer
+        .call(
+            METHOD_SKILLS_RELOAD,
+            json!({"unknown_key": true}),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect_err("skills/reload must reject unknown keys");
+    assert_eq!(bad_reload.code, RpcErrorCode::InvalidParams.code());
+    let reload_default: SkillsReloadResult = peer
+        .call_typed(
+            METHOD_SKILLS_RELOAD,
+            &SkillsReloadParams::default(),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await
+        .expect("skills/reload default");
+    assert_eq!(
+        reload_default,
+        SkillsReloadResult {
+            ok: true,
+            bust_cache: false,
+            pending_bust_cache: false,
+        }
+    );
 
     // Invalid `event/handle` payloads fail closed with -32602.
     for (kind, payload) in [
@@ -503,7 +569,7 @@ async fn live_ndjson_skills_binary_matches_contract_and_validates_params() {
                 "paths": [skill_dir.display().to_string()],
                 "no_global_skills": true,
                 "enforce_allowed_tools": true }),
-            host: impromptu_host::plugin::HostContext {
+            host: impromptu_core::plugin::HostContext {
                 cwd: Some(ws),
                 ..Default::default()
             },
@@ -560,10 +626,13 @@ async fn live_ndjson_skills_binary_matches_contract_and_validates_params() {
 #[tokio::test]
 async fn skills_and_skill_guards_inproc_and_oop_disable_matrix() {
     use impromptu_core::{Context, Plugin};
-    use impromptu_host::plugin::{
-        ConfigReloadParams, ConfigReloadResult, GroupConfigEntry, METHOD_CONFIG_RELOAD,
+    use impromptu_core::plugin::{
+        ConfigReloadParams,
+        ConfigReloadResult,
+        GroupConfigEntry,
+        METHOD_CONFIG_RELOAD,
     };
-    use impromptu_host::TurnState;
+    use impromptu_turn::TurnState;
     use impromptu_skills::{
         handle_tool_call_with_policy, handle_turn_start_capability_only, SkillGuards, Skills,
         SKILL_GUARDS_NAME, STATE_SKILLS_GUARD, STATE_SKILLS_LOADED,
@@ -658,7 +727,7 @@ async fn skills_and_skill_guards_inproc_and_oop_disable_matrix() {
                     "paths": [tmp.path().join("skills").to_string_lossy()],
                     "no_global_skills": true,
                     "enforce_allowed_tools": true }),
-                host: impromptu_host::plugin::HostContext {
+                host: impromptu_core::plugin::HostContext {
                     cwd: Some(tmp.path().to_path_buf()),
                     ..Default::default()
                 },

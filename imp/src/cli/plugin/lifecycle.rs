@@ -12,8 +12,8 @@ use super::{
     collect_installed_dirs, confirm_plugin_install, derive_capabilities, plugins_data_dir,
     target_config_path,
 };
-use impromptu_host::config::{resolve_path, try_load_config};
-use impromptu_host::plugin::{validate_and_load_plugin_path, validate_plugin_name, PluginManifest};
+use impromptu_core::config::{resolve_path, try_load_config};
+use impromptu_core::plugin::{validate_and_load_plugin_path, validate_plugin_name, PluginManifest};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

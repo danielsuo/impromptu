@@ -323,10 +323,10 @@ impl HostPlacement {
         let Some(path) = config_path.filter(|p| p.exists()) else {
             return Ok(None);
         };
-        let root_val = impromptu_host::config::load_config_json(path)?;
+        let root_val = impromptu_core::config::load_config_json(path)?;
         let root = root_val.as_object();
         if let Some(obj) = root {
-            impromptu_host::config::reject_legacy_plugin_config_keys(obj, Some(path))?;
+            impromptu_core::config::reject_legacy_plugin_config_keys(obj, Some(path))?;
         }
         let mut default_enabled = false;
         if let Some(top) = root.and_then(|r| r.get(HOST_PLACEMENT_NAME)) {
@@ -338,7 +338,7 @@ impl HostPlacement {
             };
             default_enabled = !tbl.contains_key("enabled");
         }
-        let entry = impromptu_host::plugin::resolve_named_plugin_group(
+        let entry = impromptu_core::plugin::resolve_named_plugin_group(
             root,
             "agent",
             HOST_PLACEMENT_NAME,
@@ -648,7 +648,7 @@ impl Plugin for HostPlacement {
             return Ok(());
         }
         let policy = self.clone();
-        let func = impromptu_host::annotate_contract(
+        let func = impromptu_core::annotate_contract(
             Func::on(
                 HOST_PLACEMENT_NAME,
                 [EVENT_SPAWN_BEFORE, EVENT_SPAWN_STARTED, EVENT_SPAWN_EXITED],

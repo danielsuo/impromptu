@@ -6,14 +6,11 @@ pub(super) use toggle::{cmd_sync_manifest, cmd_toggle_group, render_tool_table, 
 
 use super::plugin::{resolve_test_plugin_spec, target_config_path};
 use super::plugin_toml::read_config_plugin_entries;
-use impromptu_host::config::{load_config_json, resolve_path};
-use impromptu_host::plugin::{
-    is_store_backend_plugin, load_spec_from_path_with_default_grant,
-    validate_and_load_plugin_path, Capability, EntityScope, ExecPlugins, PluginSpec, ToolDecl,
-    CORE_PLUGIN_RPC_VERSION,
-};
+use impromptu_core::config::{load_config_json, resolve_path};
+use impromptu_core::contracts::EntityScope;
+use impromptu_core::plugin::{is_store_backend_plugin, load_spec_from_path_with_default_grant, validate_and_load_plugin_path, Capability, PluginSpec, ToolDecl, CORE_PLUGIN_RPC_VERSION};
+use impromptu_turn::plugin::ExecPlugins;
 use impromptu_services::{ContractCheckReport, ContractGraph};
-use impromptu_host::DoorClass;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -82,7 +79,7 @@ pub(super) fn collect_manifest_dirs(
         if cfg_path.is_file() {
             if let Ok(root) = load_config_json(&cfg_path) {
                 if let Some(obj) = root.as_object() {
-                    impromptu_host::config::reject_legacy_plugin_config_keys(obj, Some(&cfg_path))?;
+                    impromptu_core::config::reject_legacy_plugin_config_keys(obj, Some(&cfg_path))?;
                 }
             }
             let (paths, _) = read_config_plugin_entries(Some(&cfg_path))?;
@@ -186,14 +183,6 @@ pub(super) async fn probe_live_tools(spec: &PluginSpec) -> Result<Vec<ToolDecl>,
     tools
 }
 
-fn door_str(d: Option<DoorClass>) -> &'static str {
-    match d.unwrap_or(DoorClass::TwoWay) {
-        DoorClass::Read => "read",
-        DoorClass::TwoWay => "two_way",
-        DoorClass::OneWay => "one_way",
-    }
-}
-
 fn normalize_schema_for_toml(v: &Value) -> Value {
     match v {
         Value::Object(map) => {
@@ -225,12 +214,12 @@ pub(super) fn diff_tools(manifest_tools: &[ToolDecl], live_tools: &[ToolDecl]) -
                 lt.name, mt.description, lt.description
             ));
         }
-        if door_str(mt.door) != door_str(lt.door) {
+        if mt.effective_door_slug() != lt.effective_door_slug() {
             errs.push(format!(
                 "tool '{}' door drift (manifest={}, live={})",
                 lt.name,
-                door_str(mt.door),
-                door_str(lt.door)
+                mt.effective_door_slug(),
+                lt.effective_door_slug()
             ));
         }
         if mt.timeout_ms != lt.timeout_ms {

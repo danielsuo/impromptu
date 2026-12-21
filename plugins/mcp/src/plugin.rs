@@ -3,12 +3,17 @@
 use crate::config::McpConfig;
 use crate::manager::McpManager;
 use crate::transport::McpNotification;
-use impromptu_host::plugin::{
-    contract_method_spec, DoorClass, EmitMsg, PluginBuilder, PluginEmitter,
-    CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_EMIT, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
-    METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    EmitMsg,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_EMIT,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
+use impromptu_turn::plugin::{contract_method_spec, DoorClass, PluginBuilder, PluginEmitter};
+use impromptu_core::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
 use impromptu_core::{Func, Output};
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -365,8 +370,8 @@ fn resolve_dynamic_mcp_tool(manager: &Arc<McpManager>, tool_name: &str) -> Optio
     let door = manager.tool_door(tool_name)?;
     let mgr_call = Arc::clone(manager);
     let name_owned = tool_name.to_string();
-    Some(impromptu_host::FuncToolExt::with_door(
-        <Func as impromptu_host::FuncToolExt>::tool(
+    Some(impromptu_turn::FuncToolExt::with_door(
+        <Func as impromptu_turn::FuncToolExt>::tool(
             json!({
                 "name": name_owned,
                 "description": "MCP remote server tool",
@@ -417,7 +422,7 @@ pub fn build_mcp_plugin(manager: Arc<McpManager>) -> PluginBuilder {
         .version(env!("CARGO_PKG_VERSION"))
         .on_hello(move |params, reply, _slot| {
             let cfg = McpConfig::from_plugin_value(&params.config).map_err(|message| {
-                impromptu_host::rpc::RpcError { code: -32602, message, data: None }
+                impromptu_core::rpc::RpcError { code: -32602, message, data: None }
             })?;
             let decls = if cfg.connect_on_hello && !cfg.servers.is_empty() {
                 mgr_hello.connect_all_sync(cfg)

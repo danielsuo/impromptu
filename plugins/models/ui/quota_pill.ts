@@ -1,4 +1,4 @@
-// Topbar 36x36px gauge-icon quota pill + compact risk-sorted <imp-popover> summary (todo/WORKBENCH.md §4.1).
+// Topbar/rail quota dial pill with centered tightest threshold % + compact risk-sorted <imp-popover> summary.
 
 import type { DrivableSpec, JsonObject } from '@imp/core/drivable';
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
@@ -15,7 +15,6 @@ import type { ImpTooltip } from '@imp/components/tooltip';
 import {
   MISSING_VALUE,
 } from '@imp/core/format';
-import { MOTION_EASING, tierDurationMs } from '@imp/core/motion';
 import {
   DEFAULT_DIAL_DANGER_PCT,
   DEFAULT_DIAL_WARN_PCT,
@@ -30,10 +29,9 @@ import {
   formatShortDuration,
 } from './quota_model';
 
-const DIAL_CX = 10;
-const DIAL_CY = 10;
-const DIAL_R = 7.2;
-const DIAL_NEEDLE_R = 4.6;
+const DIAL_CX = 16;
+const DIAL_CY = 16;
+const DIAL_R = 14;
 const DIAL_START_DEG = 135;
 const DIAL_SWEEP_DEG = 270;
 const DIAL_ARC_PATH = describeDialTrack();
@@ -202,13 +200,10 @@ export class ImpModelsQuotaPill extends ImpElement {
   #trigger: HTMLButtonElement | null = null;
   #dialEl: SVGSVGElement | null = null;
   #dialArcEl: SVGPathElement | null = null;
-  #dialNeedleLayer: SVGSVGElement | null = null;
-  #dialNeedleEl: SVGLineElement | null = null;
-  #dialHubEl: SVGCircleElement | null = null;
-  #dialDeg: number | null = null;
-  #dialAnim: Animation | null = null;
+  #dialPctEl: HTMLSpanElement | null = null;
+  #dialPctNumEl: HTMLSpanElement | null = null;
+  #dialPctSymEl: HTMLSpanElement | null = null;
   #listSig = '';
-  #dialEmptyEl: SVGLineElement | null = null;
   #markerEl: HTMLSpanElement | null = null;
   #renderedMarker: QuotaMarker = 'none';
   #tooltip: ImpTooltip | null = null;
@@ -337,8 +332,11 @@ export class ImpModelsQuotaPill extends ImpElement {
       this.emit<QuotaRefreshDetail>('imp-quota-refresh', { source: 'pill' });
     };
 
-    this.#refreshBtn!.addEventListener('click', requestRefresh, { signal });
-    this.#staleRefreshBtn!.addEventListener('click', requestRefresh, { signal });
+    const stopClick = (ev: Event): void => ev.stopPropagation();
+    this.#refreshBtn!.addEventListener('imp-action', requestRefresh, { signal });
+    this.#refreshBtn!.addEventListener('click', stopClick, { signal });
+    this.#staleRefreshBtn!.addEventListener('imp-action', requestRefresh, { signal });
+    this.#staleRefreshBtn!.addEventListener('click', stopClick, { signal });
 
     this.#listEl!.addEventListener(
       'imp-activate',
@@ -388,6 +386,9 @@ export class ImpModelsQuotaPill extends ImpElement {
       if (this.#refreshBtn) {
         this.#refreshBtn.loading = busy;
         this.#refreshBtn.disabled = dis;
+        const label = busy ? 'Refreshing quota…' : 'Refresh quota';
+        this.#refreshBtn.setAttribute('aria-label', label);
+        this.#refreshBtn.title = label;
       }
       if (this.#staleRefreshBtn) {
         this.#staleRefreshBtn.loading = busy;
@@ -400,9 +401,6 @@ export class ImpModelsQuotaPill extends ImpElement {
   }
 
   protected override teardown(): void {
-    this.#dialAnim?.cancel();
-    this.#dialAnim = null;
-    this.#dialDeg = null;
     this.#listSig = '';
   }
 
@@ -475,7 +473,7 @@ export class ImpModelsQuotaPill extends ImpElement {
   #buildDom(): void {
     const doc = this.ownerDocument;
 
-    // Single 36x36px icon-only button: 20x20 cap-proximity dial + non-color CVD marker (zero visible text).
+    // Single trigger button: 32x32 thin arc ring + centered rounded % of tightest threshold + bottom-gap CVD marker.
     const trigger = doc.createElement('button');
     trigger.type = 'button';
     trigger.setAttribute('data-part', 'trigger');
@@ -483,9 +481,9 @@ export class ImpModelsQuotaPill extends ImpElement {
     trigger.setAttribute('aria-expanded', 'false');
 
     const dial = svgEl(doc, 'svg', {
-      viewBox: '0 0 20 20',
-      width: '20',
-      height: '20',
+      viewBox: '0 0 32 32',
+      width: '32',
+      height: '32',
       fill: 'none',
       'aria-hidden': 'true',
       'data-part': 'dial',
@@ -493,73 +491,37 @@ export class ImpModelsQuotaPill extends ImpElement {
     const dialTrack = svgEl(doc, 'path', {
       d: DIAL_ARC_PATH,
       pathLength: '100',
-      'stroke-width': '2.1',
+      'stroke-width': '2',
       'stroke-linecap': 'round',
       'data-part': 'dial-track',
     });
     const dialArc = svgEl(doc, 'path', {
       d: DIAL_ARC_PATH,
       pathLength: '100',
-      'stroke-width': '2.2',
+      'stroke-width': '2.1',
       'stroke-linecap': 'round',
       'stroke-dasharray': '0 100',
       'data-part': 'dial-arc',
     });
     dialArc.setAttribute('hidden', '');
-    const [nx0, ny0] = dialPoint(DIAL_NEEDLE_R, DIAL_START_DEG);
-    const dialNeedle = svgEl(doc, 'line', {
-      x1: String(DIAL_CX),
-      y1: String(DIAL_CY),
-      x2: String(nx0),
-      y2: String(ny0),
-      'stroke-width': '1.6',
-      'stroke-linecap': 'round',
-      'data-part': 'dial-needle',
-    });
-    dialNeedle.setAttribute('hidden', '');
-    const dialHub = svgEl(doc, 'circle', {
-      cx: String(DIAL_CX),
-      cy: String(DIAL_CY),
-      r: '1.3',
-      'data-part': 'dial-hub',
-    });
-    dialHub.setAttribute('hidden', '');
-    const dialEmpty = svgEl(doc, 'line', {
-      x1: '8.3',
-      y1: '10',
-      x2: '11.7',
-      y2: '10',
-      'stroke-width': '1.5',
-      'stroke-linecap': 'round',
-      'data-part': 'dial-empty',
-    });
-    dial.append(dialTrack, dialArc, dialEmpty);
+    dial.append(dialTrack, dialArc);
 
-    // Outer SVG layer for 120Hz GPU-composited needle rotation around (DIAL_CX=10, DIAL_CY=10),
-    // capped by a static hub layer so original track -> arc -> needle -> hub z-order is preserved.
-    const dialNeedleLayer = svgEl(doc, 'svg', {
-      viewBox: '0 0 20 20',
-      width: '20',
-      height: '20',
-      fill: 'none',
-      'aria-hidden': 'true',
-      'data-part': 'dial-needle-layer',
-    });
-    dialNeedleLayer.append(dialNeedle);
-    const dialHubLayer = svgEl(doc, 'svg', {
-      viewBox: '0 0 20 20',
-      width: '20',
-      height: '20',
-      fill: 'none',
-      'aria-hidden': 'true',
-      'data-part': 'dial-hub-layer',
-    });
-    dialHubLayer.append(dialHub);
+    const dialPct = doc.createElement('span');
+    dialPct.setAttribute('data-part', 'dial-pct');
+    dialPct.setAttribute('aria-hidden', 'true');
+    const dialPctNum = doc.createElement('span');
+    dialPctNum.setAttribute('data-part', 'dial-pct-num');
+    dialPctNum.textContent = MISSING_VALUE;
+    const dialPctSym = doc.createElement('span');
+    dialPctSym.setAttribute('data-part', 'dial-pct-sym');
+    dialPctSym.textContent = '';
+    dialPctSym.hidden = true;
+    dialPct.append(dialPctNum, dialPctSym);
 
     const dialStage = doc.createElement('span');
     dialStage.setAttribute('data-part', 'dial-stage');
     dialStage.setAttribute('aria-hidden', 'true');
-    dialStage.append(dial, dialNeedleLayer, dialHubLayer);
+    dialStage.append(dial, dialPct);
 
     const marker = doc.createElement('span');
     marker.setAttribute('data-part', 'marker');
@@ -710,10 +672,9 @@ export class ImpModelsQuotaPill extends ImpElement {
     this.#trigger = trigger;
     this.#dialEl = dial;
     this.#dialArcEl = dialArc;
-    this.#dialNeedleLayer = dialNeedleLayer;
-    this.#dialNeedleEl = dialNeedle;
-    this.#dialHubEl = dialHub;
-    this.#dialEmptyEl = dialEmpty;
+    this.#dialPctEl = dialPct;
+    this.#dialPctNumEl = dialPctNum;
+    this.#dialPctSymEl = dialPctSym;
     this.#markerEl = marker;
     this.#tooltip = tooltip;
     this.#popover = popover;
@@ -761,33 +722,33 @@ export class ImpModelsQuotaPill extends ImpElement {
     trigger.setAttribute('aria-label', pill.ariaLabel);
     if (this.#tooltip) this.#tooltip.text = pill.tooltip;
 
-    // Update 20x20 trailing-5m dial arc + needle (distinguishes verified 0% green from null `—` neutral).
+    // Update 32x32 dial arc + centered rounded % (distinguishes verified 0% ok from null `—` neutral).
     const dial = this.#dialEl;
     const dialArc = this.#dialArcEl;
-    const dialNeedle = this.#dialNeedleEl;
-    const dialHub = this.#dialHubEl;
-    const dialEmpty = this.#dialEmptyEl;
-    if (dial && dialArc && dialNeedle && dialHub && dialEmpty) {
+    const dialPct = this.#dialPctEl;
+    const dialPctNum = this.#dialPctNumEl;
+    const dialPctSym = this.#dialPctSymEl;
+    if (dial && dialArc && dialPct && dialPctNum && dialPctSym) {
       if (pill.gaugeFraction === null) {
-        this.#dialAnim?.cancel();
-        this.#dialAnim = null;
-        this.#dialDeg = null;
         dial.removeAttribute('data-gauge');
         dial.removeAttribute('data-fill-pct');
         dialArc.setAttribute('hidden', '');
         dialArc.style.display = 'none';
         dialArc.setAttribute('stroke-dasharray', '0 100');
-        dialNeedle.setAttribute('hidden', '');
-        dialNeedle.style.display = 'none';
-        dialHub.setAttribute('hidden', '');
-        dialHub.style.display = 'none';
-        dialEmpty.removeAttribute('hidden');
-        dialEmpty.style.display = '';
+        dialPct.removeAttribute('data-wide');
+        dialPct.setAttribute('data-empty', '');
+        dialPctNum.textContent = MISSING_VALUE;
+        dialPctSym.textContent = '';
+        dialPctSym.hidden = true;
       } else {
         const clamped = Math.min(1, Math.max(0, pill.gaugeFraction));
         const fillPct = Math.round(clamped * 1000) / 10;
-        const deg = DIAL_START_DEG + clamped * DIAL_SWEEP_DEG;
-        const [nx, ny] = dialPoint(DIAL_NEEDLE_R, deg);
+        const rawPct =
+          pill.capProximityPct !== null && Number.isFinite(pill.capProximityPct)
+            ? Math.max(0, pill.capProximityPct)
+            : clamped * 100;
+        const roundedPct = pill.health === 'blocked' ? 100 : Math.round(rawPct);
+        const numStr = String(roundedPct);
         dial.setAttribute('data-gauge', String(clamped));
         dial.setAttribute('data-fill-pct', String(fillPct));
         if (fillPct > 0) {
@@ -799,36 +760,11 @@ export class ImpModelsQuotaPill extends ImpElement {
           dialArc.style.display = 'none';
           dialArc.setAttribute('stroke-dasharray', '0 100');
         }
-        dialNeedle.setAttribute('x2', String(nx));
-        dialNeedle.setAttribute('y2', String(ny));
-        dialNeedle.removeAttribute('hidden');
-        dialNeedle.style.display = '';
-        const prevDeg = this.#dialDeg;
-        this.#dialDeg = deg;
-        const layer = this.#dialNeedleLayer;
-        if (prevDeg !== null && layer?.isConnected && typeof layer.animate === 'function') {
-          let fromDeg = prevDeg;
-          if (this.#dialAnim?.playState === 'running') {
-            const m = this.ownerDocument.defaultView?.getComputedStyle(layer).transform.match(/^matrix\(([^,]+),([^,]+)/);
-            if (m) {
-              const offset = (Math.atan2(Number(m[2]), Number(m[1])) * 180) / Math.PI;
-              if (Number.isFinite(offset)) fromDeg = prevDeg + offset;
-            }
-          }
-          const delta = Math.round((fromDeg - deg) * 100) / 100;
-          const duration = tierDurationMs('normal', this);
-          this.#dialAnim?.cancel();
-          this.#dialAnim = duration > 0 && Math.abs(delta) >= 0.5
-            ? layer.animate(
-                [{ transform: `rotate(${delta}deg)` }, { transform: 'rotate(0deg)' }],
-                { duration, easing: MOTION_EASING.standard, fill: 'none' },
-              )
-            : null;
-        }
-        dialHub.removeAttribute('hidden');
-        dialHub.style.display = '';
-        dialEmpty.setAttribute('hidden', '');
-        dialEmpty.style.display = 'none';
+        dialPct.removeAttribute('data-empty');
+        dialPct.toggleAttribute('data-wide', numStr.length >= 3);
+        dialPctNum.textContent = numStr;
+        dialPctSym.textContent = '%';
+        dialPctSym.hidden = false;
       }
     }
 

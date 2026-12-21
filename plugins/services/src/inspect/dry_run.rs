@@ -2,8 +2,8 @@ use super::types::{
     ConfigInspection, ConfigKeyProvenance, ConfigLayer, ConfigLayerInput, ConfigOverrideEntry,
     MethodInspectEntry, RpcDryRunResult, ToolDryRunResult, ToolInspectEntry,
 };
-use impromptu_host::config::redact_json;
-use impromptu_host::rpc::{validate_json_schema, validate_method_name, Request};
+use impromptu_core::redact::redact_json;
+use impromptu_core::rpc::{validate_json_schema, validate_method_name, Request};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 

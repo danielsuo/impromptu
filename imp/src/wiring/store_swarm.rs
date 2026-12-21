@@ -4,12 +4,10 @@ use crate::event_router::{load_net_config_from_path, wire_client, EventRouter};
 use crate::widgets::is_ui_enabled;
 use crate::{AgentCli, EngineCommand};
 use impromptu_core::{lock_or_recover, Context, Func, Output};
-use impromptu_host::config::{
-    append_system_prompt, config_path, is_child_agent_process, match_role_entry, opt_trimmed,
-    resolve_path, resolve_role_and_swarm_models, state_dir, try_load_config,
-};
-use impromptu_host::plugin::{LayoutDescriptor, ModelDecl, PluginModel, TableDecl, WidgetDescriptor};
-use impromptu_host::ContextTurnExt;
+use impromptu_core::config::{append_system_prompt, config_path, is_child_agent_process, match_role_entry, opt_trimmed, resolve_path, resolve_role_and_swarm_models, state_dir, try_load_config};
+use impromptu_core::plugin::{LayoutDescriptor, ModelDecl, TableDecl, WidgetDescriptor};
+use impromptu_models::PluginModel;
+use impromptu_turn::ContextTurnExt;
 use impromptu_services::plugin_bridge::StorePluginBridge;
 use impromptu_services::services::AgentServices;
 use impromptu_store::StoreConfig;
@@ -654,7 +652,7 @@ pub(crate) fn wire_agent_supervisor(
     if is_lead && persistent && td_cfg.enabled && !td_cfg.auto_clear_circuit_on_upgrade {
         let explicitly_disabled = cfg
             .filter(|p| p.exists())
-            .and_then(|p| impromptu_host::config::try_load_config::<serde_json::Value>(p).ok())
+            .and_then(|p| impromptu_core::config::try_load_config::<serde_json::Value>(p).ok())
             .and_then(|root| {
                 root.get("swarm")
                     .and_then(|s| s.get("task_dispatch"))

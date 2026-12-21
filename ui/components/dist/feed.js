@@ -269,12 +269,7 @@ export class ImpFeed extends HTMLElement {
             div.setAttribute('role', 'separator');
             div.setAttribute('aria-label', 'Unread messages');
             div.appendChild(makeEl(doc, 'span', 'imp-feed-unread-label', undefined, 'New'));
-            const clip = makeEl(doc, 'div', 'imp-feed-clip', 'bounce-clip'), bounce = makeEl(doc, 'div', 'imp-feed-bounce', 'bounce');
-            clip.dataset['overscrollClip'] = '';
-            bounce.dataset['overscrollTarget'] = '';
-            bounce.append(older, log, empty);
-            clip.appendChild(bounce);
-            sc.appendChild(clip);
+            sc.append(older, log, empty);
             const wrap = makeEl(doc, 'div', 'imp-feed-jump-wrap', 'jump-wrap'), jump = Object.assign(makeEl(doc, 'button', 'imp-feed-jump', 'jump'), { type: 'button', hidden: true });
             const txt = makeEl(doc, 'span', 'imp-feed-jump-label', undefined, 'Latest');
             wrap.dataset['impChrome'] = '';
@@ -309,7 +304,6 @@ export class ImpFeed extends HTMLElement {
             return;
         this._writingTop = true;
         try {
-            this._scroller.cancelOverscroll?.();
             this._scroller.scrollTop = Math.max(0, top);
             this._lastTop = this._scroller.scrollTop;
         }

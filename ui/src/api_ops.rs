@@ -9,9 +9,10 @@ use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use impromptu_host::config::redact_secrets;
-use impromptu_host::plugin::is_valid_plugin_ident;
-use impromptu_host::plugin::{validate_and_load_plugin_path, PluginRunState};
+use impromptu_core::redact::redact_secrets;
+use impromptu_core::plugin::is_valid_plugin_ident;
+use impromptu_core::plugin::validate_and_load_plugin_path;
+use impromptu_services::plugin_host::PluginRunState;
 use impromptu_services::plugin_bridge::{
     ensure_plugin_tables, list_plugins, remove_plugin, set_plugin_enabled, upsert_plugin_spec,
 };
@@ -165,20 +166,20 @@ pub(crate) async fn handle_post_plugin_widget_store(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| ApiErr::bad("missing widget store action"))?;
         let method = match action {
-            "query" => impromptu_host::plugin::METHOD_STORE_TABLE_QUERY,
-            "get" => impromptu_host::plugin::METHOD_STORE_TABLE_GET,
-            "put" => impromptu_host::plugin::METHOD_STORE_TABLE_PUT,
-            "patch" => impromptu_host::plugin::METHOD_STORE_TABLE_PATCH,
-            "delete" => impromptu_host::plugin::METHOD_STORE_TABLE_DELETE,
+            "query" => impromptu_store::rpc::METHOD_STORE_TABLE_QUERY,
+            "get" => impromptu_store::rpc::METHOD_STORE_TABLE_GET,
+            "put" => impromptu_store::rpc::METHOD_STORE_TABLE_PUT,
+            "patch" => impromptu_store::rpc::METHOD_STORE_TABLE_PATCH,
+            "delete" => impromptu_store::rpc::METHOD_STORE_TABLE_DELETE,
             other => return Err(ApiErr::bad(format!("unsupported store rpc action '{other}'"))),
         };
         (method.to_string(), raw)
     };
     let is_write = matches!(
         method.as_str(),
-        impromptu_host::plugin::METHOD_STORE_TABLE_PUT
-            | impromptu_host::plugin::METHOD_STORE_TABLE_PATCH
-            | impromptu_host::plugin::METHOD_STORE_TABLE_DELETE
+        impromptu_store::rpc::METHOD_STORE_TABLE_PUT
+            | impromptu_store::rpc::METHOD_STORE_TABLE_PATCH
+            | impromptu_store::rpc::METHOD_STORE_TABLE_DELETE
     );
     let active = state.active.borrow().clone();
     if is_write {
@@ -375,8 +376,8 @@ pub(crate) async fn handle_post_plugin_widget_action(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, ApiErr> {
-    if !impromptu_host::plugin::is_valid_plugin_ident(&plugin)
-        || !impromptu_host::plugin::is_valid_plugin_ident(&kind)
+    if !impromptu_core::plugin::is_valid_plugin_ident(&plugin)
+        || !impromptu_core::plugin::is_valid_plugin_ident(&kind)
     {
         return Err(ApiErr::bad("invalid plugin widget identifier"));
     }
@@ -422,14 +423,14 @@ pub(crate) async fn handle_post_plugin_widget_action(
         ToolAccessRuntime::with_store(auth_store, http_caller.principal.clone())
             .with_trusted_context(tctx),
     );
-    let call = impromptu_host::ToolCall {
+    let call = impromptu_turn::ToolCall {
         id: String::new(),
         name: format!("{plugin}.{kind}.{action}"),
         args: payload.clone(),
         signature: None,
     };
     let eff_door = policy.resolve_door_for(&call);
-    match policy.preflight_tool(&impromptu_host::TurnState::default(), &call, eff_door).await {
+    match policy.preflight_tool(&impromptu_turn::TurnState::default(), &call, eff_door).await {
         PreflightVerdict::Allowed => {}
         PreflightVerdict::WouldRefuse { reason, .. }
         | PreflightVerdict::WouldPrompt { reason, .. } => {
@@ -477,14 +478,14 @@ pub(crate) async fn handle_post_plugin_widget_action(
         }
     }
 
-    let res: impromptu_host::plugin::WidgetActionResult = match state
+    let res: impromptu_core::plugin::WidgetActionResult = match state
         .plugin_host
         .dispatch_widget_action(&plugin, &kind, &action, payload)
         .await
     {
         Ok(res) => res,
         Err(e) => {
-            use impromptu_host::plugin::WidgetActionError as E;
+            use impromptu_core::plugin::WidgetActionError as E;
             let err_msg = e.to_string();
             let (code, indeterminate) = match &e {
                 E::Forbidden(_) => (StatusCode::FORBIDDEN, false),
@@ -1106,7 +1107,7 @@ pub(crate) async fn handle_post_plugin_toggle(
         let root_obj = crate::plugins::load_plugin_config_root(cfg_p.as_deref())
             .map_err(ApiErr::from)?;
         let cfg_disabled =
-            impromptu_host::plugin::collect_disabled_group_names(root_obj.as_ref(), "agent");
+            impromptu_core::plugin::collect_disabled_group_names(root_obj.as_ref(), "agent");
         let existing_rec = list_plugins(&target.store)
             .map_err(ApiErr::from)?
             .into_iter()
@@ -1138,6 +1139,14 @@ pub(crate) async fn handle_post_plugin_toggle(
             &builtin_roots,
         ) {
             eprintln!("[ui] sync_plugin_skills_to_store (/api/plugins/toggle): {e}");
+        }
+        if let Err(e) = crate::plugins::sync_plugin_channels_to_store(
+            &target.store,
+            cfg_p.as_deref(),
+            &plugin_roots,
+            &builtin_roots,
+        ) {
+            eprintln!("[ui] sync_plugin_channels_to_store (/api/plugins/toggle): {e}");
         }
         Ok(updated)
     })
@@ -1522,15 +1531,15 @@ fn plan_disabled_owner_activation(
     records: &[impromptu_store::VersionedRow<impromptu_services::plugin_bridge::PluginRecord>],
     cp: &std::path::Path,
     prev_root: Option<&serde_json::Map<String, Value>>,
-    scope: impromptu_host::EntityScope,
+    scope: impromptu_core::contracts::EntityScope,
     target_groups: &[String],
 ) -> (
     Vec<String>,
-    std::collections::BTreeMap<impromptu_host::EntityScope, Vec<String>>,
+    std::collections::BTreeMap<impromptu_core::contracts::EntityScope, Vec<String>>,
 ) {
     let mut owners_to_enable: Vec<String> = Vec::new();
     let mut siblings_to_keep_off: std::collections::BTreeMap<
-        impromptu_host::EntityScope,
+        impromptu_core::contracts::EntityScope,
         Vec<String>,
     > = std::collections::BTreeMap::new();
     for rec in records {
@@ -1543,14 +1552,14 @@ fn plan_disabled_owner_activation(
             continue;
         };
         if spec.groups.is_empty() {
-            let def_scope = impromptu_host::EntityScope::parse_lossy(spec.scope.as_deref());
+            let def_scope = impromptu_core::contracts::EntityScope::parse_lossy(spec.scope.as_deref());
             if def_scope == scope && target_groups.iter().any(|t| t == &spec.name) {
                 owners_to_enable.push(rec.name.clone());
             }
             continue;
         }
         let owns_any = spec.groups.iter().any(|g| {
-            let gs = impromptu_host::EntityScope::parse_lossy(Some(
+            let gs = impromptu_core::contracts::EntityScope::parse_lossy(Some(
                 g.effective_scope(spec.scope.as_deref()),
             ));
             gs == scope && target_groups.iter().any(|t| t == &g.name)
@@ -1559,7 +1568,7 @@ fn plan_disabled_owner_activation(
             continue;
         }
         if rec.source != "builtin" {
-            let resolved = impromptu_host::plugin::resolve_spec_group_configs(
+            let resolved = impromptu_core::plugin::resolve_spec_group_configs(
                 &spec,
                 prev_root,
                 None,
@@ -1579,7 +1588,7 @@ fn plan_disabled_owner_activation(
                     continue;
                 }
                 let g_scope_str = g.effective_scope(spec.scope.as_deref());
-                let g_scope = impromptu_host::EntityScope::parse_lossy(Some(g_scope_str));
+                let g_scope = impromptu_core::contracts::EntityScope::parse_lossy(Some(g_scope_str));
                 if g_scope == scope && target_groups.iter().any(|t| t == &g.name) {
                     continue;
                 }
@@ -1589,7 +1598,7 @@ fn plan_disabled_owner_activation(
                         .get(&g.name)
                         .map_or_else(|| g.is_default_enabled(), |e| e.enabled)
                 } else {
-                    impromptu_host::plugin::resolve_named_plugin_group(
+                    impromptu_core::plugin::resolve_named_plugin_group(
                         prev_root,
                         g_scope_str,
                         &g.name,
@@ -1800,18 +1809,18 @@ pub(crate) async fn handle_post_plugin_group_toggle(
             let prev_cfg_bytes = (!siblings_to_keep_off.is_empty())
                 .then(|| std::fs::read(cp).ok())
                 .flatten();
-            impromptu_host::config::set_plugin_groups_enabled(cp, scope, &target_groups, enabled)
+            impromptu_services::plugin_config::set_plugin_groups_enabled(cp, scope, &target_groups, enabled)
                 .map_err(ApiErr::bad)?;
             for (sib_scope, sibs) in &siblings_to_keep_off {
                 if let Err(e) =
-                    impromptu_host::config::set_plugin_groups_enabled(cp, *sib_scope, sibs, false)
+                    impromptu_services::plugin_config::set_plugin_groups_enabled(cp, *sib_scope, sibs, false)
                 {
                     if let Some(ref bytes) = prev_cfg_bytes {
                         let _ = std::fs::write(cp, bytes);
                     }
                     return Err(ApiErr::bad(e));
                 }
-                if *sib_scope == impromptu_host::EntityScope::Store {
+                if *sib_scope == impromptu_core::contracts::EntityScope::Store {
                     store_siblings_off.extend(sibs.iter().cloned());
                 }
             }
@@ -1821,7 +1830,7 @@ pub(crate) async fn handle_post_plugin_group_toggle(
                 activated_owners.push(owner.clone());
             }
             persisted = true;
-            if scope == impromptu_host::EntityScope::Agent || !activated_owners.is_empty() {
+            if scope == impromptu_core::contracts::EntityScope::Agent || !activated_owners.is_empty() {
                 if let Err(e) = crate::plugins::sync_plugin_skills_to_store(
                     &target.store,
                     Some(cp.as_path()),
@@ -1830,6 +1839,13 @@ pub(crate) async fn handle_post_plugin_group_toggle(
                 ) {
                     eprintln!("[ui] sync_plugin_skills_to_store (/api/plugins/groups/toggle): {e}");
                 }
+            } else if let Err(e) = crate::plugins::sync_plugin_channels_to_store(
+                &target.store,
+                Some(cp.as_path()),
+                &roots,
+                &builtin_roots,
+            ) {
+                eprintln!("[ui] sync_plugin_channels_to_store (/api/plugins/groups/toggle): {e}");
             }
         }
 
@@ -1839,11 +1855,11 @@ pub(crate) async fn handle_post_plugin_group_toggle(
                     let snap = hooks.context_snapshot();
                     let live = impromptu_services::ContractGraph::from_context(
                         &snap,
-                        impromptu_host::EntityScope::Store,
+                        impromptu_core::contracts::EntityScope::Store,
                     );
                     store_siblings_off
                         .iter()
-                        .filter(|g| live.group(impromptu_host::EntityScope::Store, g).is_some())
+                        .filter(|g| live.group(impromptu_core::contracts::EntityScope::Store, g).is_some())
                         .cloned()
                         .collect()
                 };
@@ -1854,17 +1870,17 @@ pub(crate) async fn handle_post_plugin_group_toggle(
         }
 
         let mut store_live_applied = false;
-        if scope == impromptu_host::EntityScope::Store {
+        if scope == impromptu_core::contracts::EntityScope::Store {
             if let Some(hooks) = target.store.hooks() {
                 let installed: Vec<String> = {
                     let snap = hooks.context_snapshot();
                     let live = impromptu_services::ContractGraph::from_context(
                         &snap,
-                        impromptu_host::EntityScope::Store,
+                        impromptu_core::contracts::EntityScope::Store,
                     );
                     target_groups
                         .iter()
-                        .filter(|g| live.group(impromptu_host::EntityScope::Store, g).is_some())
+                        .filter(|g| live.group(impromptu_core::contracts::EntityScope::Store, g).is_some())
                         .cloned()
                         .collect()
                 };
@@ -1975,7 +1991,7 @@ pub(crate) async fn handle_patch_plugin_group_config(
     let target_store_after = target.store.clone();
     let cfg_after = cfg_path.clone();
 
-    let (scope, effective) = blocking(move || -> Result<(impromptu_host::EntityScope, Value), ApiErr> {
+    let (scope, effective) = blocking(move || -> Result<(impromptu_core::contracts::EntityScope, Value), ApiErr> {
         let records = crate::plugins::seed_and_list_plugins_with_builtins(
             &target.store,
             Some(cfg_path.as_path()),
@@ -1997,7 +2013,7 @@ pub(crate) async fn handle_patch_plugin_group_config(
                 ApiErr::bad(e)
             }
         })?;
-        let effective = impromptu_host::config::set_plugin_group_config(
+        let effective = impromptu_services::plugin_config::set_plugin_group_config(
             &cfg_path,
             scope,
             &group_q,
@@ -2005,6 +2021,14 @@ pub(crate) async fn handle_patch_plugin_group_config(
             schema.as_ref(),
         )
         .map_err(ApiErr::bad)?;
+        if let Err(e) = crate::plugins::sync_plugin_channels_to_store(
+            &target.store,
+            Some(cfg_path.as_path()),
+            &roots,
+            &builtin_roots,
+        ) {
+            eprintln!("[ui] sync_plugin_channels_to_store (/api/plugins/groups/config): {e}");
+        }
         let _ = target.store.emit_event(
             &caller,
             "plugin.group_config_updated",

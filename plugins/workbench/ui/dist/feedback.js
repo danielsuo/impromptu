@@ -2,6 +2,8 @@
 // @generated
 // workbench.feedback — Silent pre-dialog secret-masked viewport capture, lazy <imp-canvas-annotator>, and feedback submit.
 import { mintClientOpId } from '@imp/core/dispatch.js';
+import { getResponderChain, getTopFocusLayer, pushFocusScope } from '@imp/core/focus.js';
+import { detectPlatform } from '@imp/core/key.js';
 import { signal } from '@imp/core/reactive.js';
 import { getResolvedTheme, onThemeChange } from '@imp/theme';
 import { defineBadge } from '@imp/components/badge.js';
@@ -9,6 +11,7 @@ import { defineButton } from '@imp/components/button.js';
 import { defineCheckbox } from '@imp/components/checkbox.js';
 import '@imp/components/dialog.js';
 import { defineField } from '@imp/components/field.js';
+import { defineIcon } from '@imp/components/icon.js';
 import { defineInput } from '@imp/components/input.js';
 import { defineTextarea } from '@imp/components/textarea.js';
 import { toast } from '@imp/components/toast.js';
@@ -18,6 +21,68 @@ export const MAX_CAPTURE_EDGE_PX = 2560;
 export const MAX_CAPTURE_PNG_BYTES = 4 * 1024 * 1024;
 export const CAPTURE_TIMEOUT_MS = 250;
 export const FEEDBACK_DRAFT_TTL_MS = 10 * 60 * 1000;
+/** DOM id for the fixed top-right topbar feedback trigger button. */
+export const FEEDBACK_BUTTON_ID = 'imp-wb-feedback-btn';
+/** Canonical DOM id for the active feedback modal dialog. */
+export const FEEDBACK_DIALOG_ID = 'workbench-feedback-dialog';
+/** Minimum (fit-to-stage) zoom multiplier for the feedback screenshot preview. */
+export const FEEDBACK_ZOOM_MIN = 1;
+/** Maximum zoom multiplier for the feedback screenshot preview. */
+export const FEEDBACK_ZOOM_MAX = 5;
+/** Multiplicative zoom step for toolbar buttons and keyboard +/- shortcuts. */
+export const FEEDBACK_ZOOM_STEP = 1.25;
+/** Media query matching compact/coarse-pointer viewports where feedback footer buttons show touch labels. */
+export const FEEDBACK_TOUCH_ACTIONS_MEDIA = '(max-width: 34rem), (pointer: coarse)';
+/** Resolves desktop shortcut badges and accessible labels for feedback modal footer actions. */
+export function getFeedbackActionAffordances(platform = detectPlatform(), touchLayout = false) {
+    const isMac = platform === 'mac';
+    const submitBadge = isMac ? '\u2318\u21b5' : 'Ctrl+\u21b5';
+    const cancelBadge = 'Esc';
+    return Object.freeze({
+        platform,
+        submitBadge,
+        submitAriaLabel: touchLayout
+            ? 'Send feedback'
+            : (isMac ? 'Send feedback (Command+Enter)' : 'Send feedback (Ctrl+Enter)'),
+        submitTitle: touchLayout ? 'Send feedback' : `Send feedback (${submitBadge})`,
+        submitKeyShortcuts: isMac ? 'Meta+Enter' : 'Control+Enter',
+        cancelBadge,
+        cancelAriaLabel: touchLayout ? 'Cancel feedback' : 'Cancel feedback (Escape)',
+        cancelTitle: touchLayout ? 'Cancel feedback' : `Cancel feedback (${cancelBadge})`,
+        cancelKeyShortcuts: 'Escape',
+    });
+}
+/** Returns true for an unmodified, non-IME, non-repeat Cmd+Enter or Ctrl+Enter submit chord. */
+export function isFeedbackSubmitKeyEvent(ev) {
+    if (ev.defaultPrevented || ev.repeat || ev.isComposing || ev.keyCode === 229)
+        return false;
+    if (ev.key !== 'Enter' || ev.altKey || ev.shiftKey)
+        return false;
+    return ev.metaKey !== ev.ctrlKey;
+}
+/** Clamps screenshot preview zoom into [1, 5] and pan so the image stays anchored inside the stage. */
+export function clampFeedbackZoomPan(state, metrics) {
+    const rawZ = Number.isFinite(state.zoom) ? state.zoom : FEEDBACK_ZOOM_MIN;
+    const zoom = rawZ <= FEEDBACK_ZOOM_MIN + 0.001
+        ? FEEDBACK_ZOOM_MIN
+        : Math.min(FEEDBACK_ZOOM_MAX, rawZ);
+    const maxX = Math.max(0, (Math.max(0, metrics.baseW) * zoom - Math.max(0, metrics.viewW)) / 2);
+    const maxY = Math.max(0, (Math.max(0, metrics.baseH) * zoom - Math.max(0, metrics.viewH)) / 2);
+    const rawX = zoom === FEEDBACK_ZOOM_MIN || !Number.isFinite(state.panX) ? 0 : state.panX;
+    const rawY = zoom === FEEDBACK_ZOOM_MIN || !Number.isFinite(state.panY) ? 0 : state.panY;
+    const panX = Math.min(maxX, Math.max(-maxX, rawX));
+    const panY = Math.min(maxY, Math.max(-maxY, rawY));
+    return { zoom, panX: panX === 0 ? 0 : panX, panY: panY === 0 ? 0 : panY };
+}
+/** Computes a clamped zoom/pan update keeping the focal point (relative to stage center) pinned. */
+export function zoomFeedbackAtPoint(current, nextZoom, focalX, focalY, metrics, nextFocalX = focalX, nextFocalY = focalY) {
+    const target = Number.isFinite(nextZoom) ? nextZoom : current.zoom;
+    const zoom = Math.min(FEEDBACK_ZOOM_MAX, Math.max(FEEDBACK_ZOOM_MIN, target));
+    const ratio = current.zoom > 0 ? zoom / current.zoom : 1;
+    const panX = nextFocalX - (focalX - current.panX) * ratio;
+    const panY = nextFocalY - (focalY - current.panY) * ratio;
+    return clampFeedbackZoomPan({ zoom, panX, panY }, metrics);
+}
 export const SECRET_REGION_SELECTOR = [
     'input[type="password"]',
     'imp-input[type="password"]',
@@ -102,6 +167,23 @@ const ICON_PATHS = {
         'M4 15L14 5',
         'M7 19L19 7',
         'M13 19l7-7',
+    ],
+    pan: [
+        'M18 11V6a2 2 0 0 0-4 0v5',
+        'M14 10V4a2 2 0 0 0-4 0v6',
+        'M10 10.5V6a2 2 0 0 0-4 0v8',
+        'M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15',
+    ],
+    zoomIn: [
+        'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z',
+        'M21 21l-4.35-4.35',
+        'M11 8v6',
+        'M8 11h6',
+    ],
+    zoomOut: [
+        'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Z',
+        'M21 21l-4.35-4.35',
+        'M8 11h6',
     ],
     undo: ['M9 14L4 9l5-5', 'M4 9h10.5a5.5 5.5 0 0 1 0 11H12'],
     clear: [
@@ -407,12 +489,24 @@ function buildCaptureSettleCss(vpW, vpH, theme) {
         'html[data-imp-capture="1"] [data-imp-capture-redacted="1"]::before, html[data-imp-capture="1"] [data-imp-capture-redacted="1"]::after { content: none; display: none; background: none; }',
         `html[data-imp-capture="1"] [data-imp-capture-frame="1"] { display: flex; align-items: center; justify-content: center; box-sizing: border-box; padding: 8px 12px; background: ${c['--imp-surface-2']}; border: 1px solid ${c['--imp-border']}; border-radius: 6px; color: ${c['--imp-fg-muted']}; font: 500 11px/1.3 ${theme.fontSans}; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }`,
         'html[data-imp-capture="1"] dialog[open] { position: fixed; z-index: 9999; }',
+        'html[data-imp-capture="1"] [data-imp-capture-toplayer-root="1"] { position: fixed; inset: 0; z-index: 9999; pointer-events: none; overflow: visible; transform: none; }',
+        'html[data-imp-capture="1"] [data-imp-capture-scope-shell="1"] { display: contents; position: static; transform: none; filter: none; contain: none; clip-path: none; overflow: visible; }',
     ].join('\n');
+}
+function matchesSelectorSafe(el, selector) {
+    if (typeof el.matches !== 'function')
+        return false;
+    try {
+        return el.matches(selector);
+    }
+    catch {
+        return false;
+    }
 }
 function shouldStripCaptureElement(el) {
     if (STRIP_CAPTURE_TAGS.has(el.tagName.toUpperCase()))
         return true;
-    if (el.id === 'workbench-feedback-dialog')
+    if (el.id === FEEDBACK_DIALOG_ID)
         return true;
     if (el instanceof HTMLElement) {
         if (el.dataset['widget'] === 'workbench.feedback')
@@ -526,7 +620,7 @@ function makeFramePlaceholder(doc, live, fallbackLabel) {
     box.textContent = scrubSecrets(raw.trim().slice(0, 64));
     return box;
 }
-function prepareCapturePair(doc, win, live, copy, liveByCopy) {
+function prepareCapturePair(doc, win, live, copy, liveByCopy, topLayer) {
     if (shouldStripCaptureElement(live)) {
         copy.remove();
         return null;
@@ -691,7 +785,7 @@ function prepareCapturePair(doc, win, live, copy, liveByCopy) {
     }
     const finalPairs = [];
     for (const [liveKid, copyKid] of childPairs) {
-        const kept = prepareCapturePair(doc, win, liveKid, copyKid, liveByCopy);
+        const kept = prepareCapturePair(doc, win, liveKid, copyKid, liveByCopy, topLayer);
         if (kept) {
             liveByCopy.set(kept, liveKid);
             finalPairs.push([liveKid, kept]);
@@ -708,6 +802,8 @@ function prepareCapturePair(doc, win, live, copy, liveByCopy) {
         for (const [liveKid, outKid] of finalPairs) {
             if (outKid.parentElement !== copy || !(outKid instanceof HTMLElement))
                 continue;
+            if (outKid.hasAttribute('data-imp-capture-toplayer'))
+                continue;
             const pos = win.getComputedStyle(liveKid).position;
             if (pos === 'fixed' || pos === 'sticky')
                 continue;
@@ -715,7 +811,133 @@ function prepareCapturePair(doc, win, live, copy, liveByCopy) {
             outKid.style.transform = prev ? `translate(${sx}px, ${sy}px) ${prev}` : `translate(${sx}px, ${sy}px)`;
         }
     }
+    // Record open top-layer dialogs/popovers so they can be hoisted out of clipped/transformed
+    // ancestors and rendered without relying on live `:popover-open` / `:modal` inside foreignObject.
+    if (live instanceof HTMLElement && copy instanceof HTMLElement) {
+        const isOpenDialog = live instanceof HTMLDialogElement && live.open;
+        const isOpenPopover = live.hasAttribute('popover') && matchesSelectorSafe(live, ':popover-open');
+        if ((isOpenDialog || isOpenPopover) && isNodeRendered(live)) {
+            copy.setAttribute('data-imp-capture-toplayer', '1');
+            topLayer.push({
+                live,
+                copy,
+                modal: isOpenDialog && matchesSelectorSafe(live, ':modal'),
+                seq: topLayer.length,
+            });
+        }
+    }
     return copy;
+}
+const SKIP_SCOPE_SHELL_ATTRS = new Set(['id', 'style', 'popover', 'hidden', 'inert']);
+function hoistCaptureTopLayer(doc, win, body, entries, theme) {
+    if (entries.length === 0)
+        return;
+    const isAnchoredIn = (child, ancestor) => ancestor.contains(child) || getResponderChain(child).includes(ancestor);
+    const ordered = [...entries].sort((a, b) => {
+        if (a.live !== b.live) {
+            if (isAnchoredIn(b.live, a.live))
+                return -1;
+            if (isAnchoredIn(a.live, b.live))
+                return 1;
+        }
+        if (a.modal !== b.modal)
+            return a.modal ? 1 : -1;
+        const escA = Number(a.live.dataset['impEsc'] ?? 0) || 0;
+        const escB = Number(b.live.dataset['impEsc'] ?? 0) || 0;
+        if (escA !== escB)
+            return escA - escB;
+        return a.seq - b.seq;
+    });
+    const tlRoot = doc.createElement('div');
+    tlRoot.setAttribute('data-imp-capture-toplayer-root', '1');
+    ordered.forEach(({ live, copy, modal }, idx) => {
+        const rect = live.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) {
+            copy.remove();
+            return;
+        }
+        const cs = win.getComputedStyle(live);
+        if (modal) {
+            const bcs = win.getComputedStyle(live, '::backdrop');
+            const bg = !isTransparentColor(bcs.backgroundColor)
+                ? bcs.backgroundColor
+                : theme.colors['--imp-scrim'];
+            const bd = doc.createElement('div');
+            bd.setAttribute('data-imp-capture-backdrop', '1');
+            bd.style.position = 'fixed';
+            bd.style.inset = '0';
+            bd.style.backgroundColor = bg;
+            bd.style.opacity = bcs.opacity || '1';
+            bd.style.zIndex = String(10_000 + idx * 2);
+            bd.style.pointerEvents = 'none';
+            tlRoot.append(bd);
+        }
+        copy.removeAttribute('popover');
+        copy.removeAttribute('hidden');
+        for (const prop of [
+            'inset-inline',
+            'inset-inline-start',
+            'inset-inline-end',
+            'inset-block',
+            'inset-block-start',
+            'inset-block-end',
+            'position-anchor',
+            'position-area',
+            'position-try-fallbacks',
+        ]) {
+            copy.style.removeProperty(prop);
+        }
+        copy.style.position = 'fixed';
+        copy.style.inset = `${Number(rect.top.toFixed(2))}px auto auto ${Number(rect.left.toFixed(2))}px`;
+        copy.style.margin = '0';
+        copy.style.boxSizing = 'border-box';
+        copy.style.inlineSize = `${Number(rect.width.toFixed(2))}px`;
+        copy.style.blockSize = `${Number(rect.height.toFixed(2))}px`;
+        copy.style.minInlineSize = '0';
+        copy.style.minBlockSize = '0';
+        copy.style.maxInlineSize = 'none';
+        copy.style.maxBlockSize = 'none';
+        copy.style.transform = 'none';
+        copy.style.display = cs.display === 'none' ? 'block' : cs.display;
+        copy.style.visibility = cs.visibility;
+        copy.style.opacity = cs.opacity;
+        copy.style.zIndex = String(10_001 + idx * 2);
+        // Wrap in shallow `display: contents` shells of ancestor custom elements / `[dir]` hosts so
+        // `@scope (imp-*)` rules keep matching while escaping ancestor overflow/transform/contain.
+        let wrapped = copy;
+        for (let p = live.parentElement; p && p !== doc.body && p !== doc.documentElement; p = p.parentElement) {
+            if (!p.tagName.includes('-') && !p.hasAttribute('dir'))
+                continue;
+            const shell = doc.createElement(p.tagName.toLowerCase());
+            for (const name of p.getAttributeNames()) {
+                const lower = name.toLowerCase();
+                if (SKIP_SCOPE_SHELL_ATTRS.has(lower) || lower.startsWith('on'))
+                    continue;
+                if (lower === 'open' && p.tagName === 'DIALOG')
+                    continue;
+                const val = p.getAttribute(name);
+                if (val !== null)
+                    shell.setAttribute(name, scrubSecrets(val));
+            }
+            if (p instanceof HTMLElement && p.style.length > 0) {
+                for (let i = 0; i < p.style.length; i++) {
+                    const prop = p.style.item(i);
+                    if (prop.startsWith('--')) {
+                        const val = p.style.getPropertyValue(prop);
+                        if (!hasUnsafeInlineUrl(val))
+                            shell.style.setProperty(prop, val);
+                    }
+                }
+            }
+            shell.setAttribute('data-imp-capture-scope-shell', '1');
+            shell.style.display = 'contents';
+            shell.append(wrapped);
+            wrapped = shell;
+        }
+        tlRoot.append(wrapped);
+    });
+    if (tlRoot.childElementCount > 0)
+        body.append(tlRoot);
 }
 function decodeSvgImage(dataUrl, timeoutMs) {
     return new Promise((resolve) => {
@@ -745,7 +967,8 @@ async function rasterizeViewportForeignObject(doc, win, vpW, vpH, outW, outH, th
     if (!(clone instanceof HTMLElement))
         return null;
     const liveByCopy = new WeakMap();
-    prepareCapturePair(doc, win, root, clone, liveByCopy);
+    const topLayer = [];
+    prepareCapturePair(doc, win, root, clone, liveByCopy, topLayer);
     clone.setAttribute('data-imp-capture', '1');
     clone.style.colorScheme = theme.scheme;
     let head = clone.querySelector('head');
@@ -762,23 +985,26 @@ async function rasterizeViewportForeignObject(doc, win, vpW, vpH, outW, outH, th
     const settleEl = doc.createElement('style');
     settleEl.textContent = buildCaptureSettleCss(vpW, vpH, theme);
     head.append(settleEl);
+    const body = clone.querySelector('body');
     const docScrollX = win.scrollX || root.scrollLeft || 0;
     const docScrollY = win.scrollY || root.scrollTop || 0;
-    if (docScrollX !== 0 || docScrollY !== 0) {
-        const body = clone.querySelector('body');
-        if (body instanceof HTMLElement) {
-            const tr = `translate(${-docScrollX}px, ${-docScrollY}px)`;
-            for (let i = 0; i < body.children.length; i++) {
-                const ch = body.children[i];
-                if (!(ch instanceof HTMLElement))
-                    continue;
-                const liveCh = liveByCopy.get(ch);
-                if (liveCh && win.getComputedStyle(liveCh).position === 'fixed')
-                    continue;
-                const prev = ch.style.transform;
-                ch.style.transform = prev ? `${tr} ${prev}` : tr;
-            }
+    if ((docScrollX !== 0 || docScrollY !== 0) && body instanceof HTMLElement) {
+        const tr = `translate(${-docScrollX}px, ${-docScrollY}px)`;
+        for (let i = 0; i < body.children.length; i++) {
+            const ch = body.children[i];
+            if (!(ch instanceof HTMLElement))
+                continue;
+            if (ch.hasAttribute('data-imp-capture-toplayer'))
+                continue;
+            const liveCh = liveByCopy.get(ch);
+            if (liveCh && win.getComputedStyle(liveCh).position === 'fixed')
+                continue;
+            const prev = ch.style.transform;
+            ch.style.transform = prev ? `${tr} ${prev}` : tr;
         }
+    }
+    if (body instanceof HTMLElement && topLayer.length > 0) {
+        hoistCaptureTopLayer(doc, win, body, topLayer, theme);
     }
     const xhtml = new XMLSerializer().serializeToString(clone).replace(XML_FORBIDDEN_CHAR_RE, '');
     const svg = `<svg xmlns="${SVG_NS}" width="${outW}" height="${outH}" viewBox="0 0 ${vpW} ${vpH}">` +
@@ -1087,6 +1313,11 @@ function isEditableTextTarget(target) {
     }
     return false;
 }
+function isSpaceActivatableTarget(target) {
+    if (!(target instanceof Element))
+        return false;
+    return Boolean(target.closest('button, a[href], input, select, textarea, summary, imp-button, imp-checkbox, [role="button"], [role="checkbox"]'));
+}
 const DIALOG_EXIT_FALLBACK_MS = 420;
 const FRAME_DEFER_FALLBACK_MS = 34;
 const OFFSCREEN_ANNOTATOR_TIMEOUT_MS = 3_000;
@@ -1236,7 +1467,7 @@ export function createWorkbenchFeedback(opts) {
     let activeDialogAc = null;
     let activeSummary = null;
     let draining = false;
-    let opening = false;
+    const isOpening = signal(false);
     const safeSubmit = async (req) => {
         try {
             return await opts.submit(req);
@@ -1391,7 +1622,7 @@ export function createWorkbenchFeedback(opts) {
             draining = false;
         }
     };
-    const openDialog = async (restoreDraft = false, explicitDraft, explicitOpId) => {
+    const openDialog = async (restoreDraft = false, explicitDraft, explicitOpId, explicitTrigger) => {
         if (!opts.enabled.peek()) {
             toast({
                 title: 'Feedback disabled',
@@ -1408,57 +1639,71 @@ export function createWorkbenchFeedback(opts) {
             activeSummary?.inputElement?.focus();
             return true;
         }
-        if (opening)
+        if (isOpening.peek())
             return true;
-        opening = true;
-        defineField();
-        defineInput();
-        defineTextarea();
-        defineCheckbox();
-        defineButton();
-        defineBadge();
-        const opener = doc.activeElement instanceof HTMLElement ? doc.activeElement : null;
-        let context = buildFeedbackContext(doc, opts);
-        const validDraft = draft && Date.now() - draft.savedAtMs <= FEEDBACK_DRAFT_TTL_MS ? draft : null;
-        if (!validDraft) {
-            draft = null;
-            failedDraftOpId = null;
-        }
-        const chosenDraft = explicitDraft ??
-            ((restoreDraft || failedDraftOpId !== null) && validDraft !== null ? validDraft : null);
-        const useSaved = chosenDraft !== null;
-        const consumedFailedOpId = explicitOpId ?? (useSaved && failedDraftOpId !== null ? failedDraftOpId : null);
-        if (consumedFailedOpId !== null) {
-            dequeueByOpId(consumedFailedOpId);
-            if (failedDraftOpId === consumedFailedOpId) {
+        isOpening.value = true;
+        let prevActive = null;
+        let opener = null;
+        let context;
+        let preparedDraft = null;
+        let consumedFailedOpId = null;
+        let wantCapture = false;
+        let captured = null;
+        try {
+            defineField();
+            defineIcon();
+            defineInput();
+            defineTextarea();
+            defineCheckbox();
+            defineButton();
+            defineBadge();
+            prevActive = doc.activeElement instanceof HTMLElement ? doc.activeElement : null;
+            opener = explicitTrigger && explicitTrigger.isConnected ? explicitTrigger : prevActive;
+            context = buildFeedbackContext(doc, opts);
+            const validDraft = draft && Date.now() - draft.savedAtMs <= FEEDBACK_DRAFT_TTL_MS ? draft : null;
+            if (!validDraft) {
                 draft = null;
                 failedDraftOpId = null;
             }
-        }
-        // Silent secret-masked capture strictly BEFORE mounting the dialog or scrim.
-        const wantCapture = useSaved
-            ? chosenDraft.includeCapture
-            : opts.defaultIncludeScreenshot.peek();
-        let captured = null;
-        try {
-            captured = useSaved
-                ? chosenDraft.capture
+            preparedDraft =
+                explicitDraft ??
+                    ((restoreDraft || failedDraftOpId !== null) && validDraft !== null ? validDraft : null);
+            consumedFailedOpId =
+                explicitOpId ?? (preparedDraft !== null && failedDraftOpId !== null ? failedDraftOpId : null);
+            if (consumedFailedOpId !== null) {
+                dequeueByOpId(consumedFailedOpId);
+                if (failedDraftOpId === consumedFailedOpId) {
+                    draft = null;
+                    failedDraftOpId = null;
+                }
+            }
+            // Silent secret-masked capture strictly BEFORE mounting the dialog or scrim.
+            wantCapture = preparedDraft !== null
+                ? preparedDraft.includeCapture
+                : opts.defaultIncludeScreenshot.peek();
+            captured = preparedDraft !== null
+                ? preparedDraft.capture
                 : (wantCapture ? await captureSecretMaskedViewport(doc) : null);
         }
         finally {
-            opening = false;
+            isOpening.value = false;
         }
-        if (opts.signal.aborted || activeDialog?.open)
+        if (opts.signal.aborted || activeDialog?.open || !opts.enabled.peek())
             return false;
+        const chosenDraft = preparedDraft;
+        const useSaved = chosenDraft !== null;
         lastCapture.value = captured;
         const dialogAc = new AbortController();
         const dlg = doc.createElement('imp-dialog');
-        dlg.id = 'workbench-feedback-dialog';
+        dlg.id = FEEDBACK_DIALOG_ID;
         dlg.title = 'Send Feedback';
         dlg.size = 'lg';
         dlg.dataset['widget'] = 'workbench.feedback';
+        dlg.setAttribute('data-imp-preserve-overlays', '');
         const form = doc.createElement('div');
         form.className = 'imp-wb-fb-form';
+        const fieldsWrap = doc.createElement('div');
+        fieldsWrap.className = 'imp-wb-fb-fields';
         const errEl = doc.createElement('div');
         errEl.className = 'imp-wb-fb-error';
         errEl.dataset['part'] = 'error';
@@ -1492,6 +1737,9 @@ export function createWorkbenchFeedback(opts) {
         detailsField.append(detailsHint, detailsInput);
         let annotator = null;
         let activeTool = 'box';
+        let panMode = false;
+        let spaceHeld = false;
+        let viewState = { zoom: FEEDBACK_ZOOM_MIN, panX: 0, panY: 0 };
         let activeSwatchIdx = 0;
         let activeCapture = wantCapture ? captured : null;
         let includeCapture = activeCapture !== null;
@@ -1555,6 +1803,8 @@ export function createWorkbenchFeedback(opts) {
         shotBody.id = shotBodyId;
         shotBody.className = 'imp-wb-fb-shot-body';
         shotBody.dataset['part'] = 'screenshot-body';
+        const toolbarWrap = doc.createElement('div');
+        toolbarWrap.className = 'imp-wb-fb-toolbar-wrap';
         const toolsRow = doc.createElement('div');
         toolsRow.className = 'imp-wb-fb-tools';
         toolsRow.setAttribute('role', 'toolbar');
@@ -1595,20 +1845,38 @@ export function createWorkbenchFeedback(opts) {
             colorCycleBtn.dataset['swatch'] = current.key;
             colorCycleBtn.setAttribute('aria-label', `Ink color: ${current.name}`);
             colorCycleBtn.title = `Ink color: ${current.name} (click to cycle)`;
-            const muted = activeTool === 'redact';
+            const muted = panMode || activeTool === 'redact';
             swatchGroup.dataset['muted'] = muted ? 'true' : 'false';
             colorCycleBtn.dataset['muted'] = muted ? 'true' : 'false';
             if (annotator)
                 annotator.color = resolveActiveColor();
         };
+        const panBtn = makeIconBtn('pan', 'Pan', 'Pan screenshot (H, or Space+drag)', { tool: 'pan', action: 'pan' });
+        panBtn.setAttribute('aria-pressed', 'false');
+        const stage = doc.createElement('div');
+        stage.className = 'imp-wb-fb-stage';
+        stage.dataset['part'] = 'stage';
+        const syncToolButtons = () => {
+            for (const [id, btn] of toolButtons) {
+                btn.setAttribute('aria-pressed', !panMode && id === activeTool ? 'true' : 'false');
+            }
+            panBtn.setAttribute('aria-pressed', panMode ? 'true' : 'false');
+            if (panMode)
+                stage.dataset['panMode'] = 'true';
+            else
+                delete stage.dataset['panMode'];
+            syncSwatchUi();
+        };
         const selectTool = (next) => {
+            panMode = false;
             activeTool = next;
             if (annotator)
                 annotator.tool = next;
-            for (const [id, btn] of toolButtons) {
-                btn.setAttribute('aria-pressed', id === next ? 'true' : 'false');
-            }
-            syncSwatchUi();
+            syncToolButtons();
+        };
+        const setPanMode = (next) => {
+            panMode = next;
+            syncToolButtons();
         };
         for (const spec of toolSpecs) {
             const btn = makeIconBtn(spec.icon, spec.label, spec.hint, { tool: spec.id });
@@ -1664,14 +1932,317 @@ export function createWorkbenchFeedback(opts) {
         });
         historyGroup.append(undoBtn, clearBtn);
         toolsRow.append(drawGroup, toolSep, swatchGroup, colorCycleBtn, toolSpacer, historyGroup);
-        const stage = doc.createElement('div');
-        stage.className = 'imp-wb-fb-stage';
-        stage.dataset['part'] = 'stage';
+        const zoomRow = doc.createElement('div');
+        zoomRow.className = 'imp-wb-fb-zoom';
+        zoomRow.setAttribute('role', 'toolbar');
+        zoomRow.setAttribute('aria-label', 'Zoom and pan controls');
+        panBtn.addEventListener('click', () => setPanMode(!panMode));
+        const zoomSpacer = doc.createElement('span');
+        zoomSpacer.className = 'imp-wb-fb-zoom-spacer';
+        zoomSpacer.setAttribute('aria-hidden', 'true');
+        const zoomControls = doc.createElement('div');
+        zoomControls.className = 'imp-wb-fb-group';
+        zoomControls.setAttribute('role', 'group');
+        zoomControls.setAttribute('aria-label', 'Zoom level');
+        const zoomOutBtn = makeIconBtn('zoomOut', 'Zoom out', 'Zoom out (-)', { action: 'zoom-out' });
+        const zoomResetBtn = doc.createElement('imp-button');
+        zoomResetBtn.size = 'sm';
+        zoomResetBtn.variant = 'outline';
+        zoomResetBtn.className = 'imp-wb-fb-zoom-readout';
+        zoomResetBtn.dataset['action'] = 'zoom-reset';
+        zoomResetBtn.title = 'Reset zoom to fit (0)';
+        const zoomLabel = doc.createElement('span');
+        zoomLabel.className = 'imp-wb-fb-zoom-label';
+        zoomLabel.textContent = '100%';
+        zoomResetBtn.append(zoomLabel);
+        const zoomInBtn = makeIconBtn('zoomIn', 'Zoom in', 'Zoom in (+)', { action: 'zoom-in' });
+        zoomControls.append(zoomOutBtn, zoomResetBtn, zoomInBtn);
+        zoomRow.append(panBtn, zoomSpacer, zoomControls);
+        toolbarWrap.append(toolsRow, zoomRow);
+        const getAnnotStage = () => annotator?.querySelector("[data-part='stage']") ?? null;
+        const getAnnotCanvas = () => annotator?.querySelector("[data-part='canvas']") ?? null;
+        const readZoomMetrics = () => {
+            const st = getAnnotStage();
+            const cv = getAnnotCanvas();
+            if (!st || !cv || cv.hidden)
+                return null;
+            const viewW = st.clientWidth;
+            const viewH = st.clientHeight;
+            const baseW = cv.offsetWidth;
+            const baseH = cv.offsetHeight;
+            if (viewW <= 0 || viewH <= 0 || baseW <= 0 || baseH <= 0)
+                return null;
+            return { viewW, viewH, baseW, baseH };
+        };
+        const syncZoomUi = () => {
+            const hasShot = includeCapture && activeCapture !== null;
+            const zoomed = viewState.zoom > FEEDBACK_ZOOM_MIN + 0.001;
+            const pct = Math.round(viewState.zoom * 100);
+            zoomLabel.textContent = `${pct}%`;
+            zoomResetBtn.setAttribute('aria-label', zoomed ? `Reset zoom to fit (${pct}%)` : 'Zoom 100% (fit)');
+            zoomOutBtn.disabled = !hasShot || !zoomed;
+            zoomInBtn.disabled = !hasShot || viewState.zoom >= FEEDBACK_ZOOM_MAX - 0.001;
+            zoomResetBtn.disabled = !hasShot || (!zoomed && viewState.panX === 0 && viewState.panY === 0);
+            panBtn.disabled = !hasShot;
+            stage.dataset['zoom'] = String(Number(viewState.zoom.toFixed(3)));
+            stage.dataset['panX'] = String(Number(viewState.panX.toFixed(2)));
+            stage.dataset['panY'] = String(Number(viewState.panY.toFixed(2)));
+            stage.dataset['zoomed'] = zoomed ? 'true' : 'false';
+            const cv = getAnnotCanvas();
+            if (cv) {
+                cv.style.transform = zoomed || viewState.panX !== 0 || viewState.panY !== 0
+                    ? `translate3d(${viewState.panX.toFixed(2)}px, ${viewState.panY.toFixed(2)}px, 0) scale(${viewState.zoom.toFixed(4)})`
+                    : '';
+            }
+        };
+        const applyZoomState = (next) => {
+            const m = readZoomMetrics();
+            viewState = m ? clampFeedbackZoomPan(next, m) : { zoom: FEEDBACK_ZOOM_MIN, panX: 0, panY: 0 };
+            syncZoomUi();
+        };
+        const zoomAtClient = (nextZoom, clientX, clientY, nextClientX = clientX, nextClientY = clientY) => {
+            const st = getAnnotStage();
+            const m = readZoomMetrics();
+            if (!st || !m)
+                return;
+            const sr = st.getBoundingClientRect();
+            const cx = sr.left + sr.width / 2;
+            const cy = sr.top + sr.height / 2;
+            const fx = clientX === undefined ? 0 : clientX - cx;
+            const fy = clientY === undefined ? 0 : clientY - cy;
+            const nfx = nextClientX === undefined ? fx : nextClientX - cx;
+            const nfy = nextClientY === undefined ? fy : nextClientY - cy;
+            viewState = zoomFeedbackAtPoint(viewState, nextZoom, fx, fy, m, nfx, nfy);
+            syncZoomUi();
+        };
+        const panBy = (dx, dy) => {
+            if (viewState.zoom <= FEEDBACK_ZOOM_MIN + 0.001)
+                return;
+            applyZoomState({ zoom: viewState.zoom, panX: viewState.panX + dx, panY: viewState.panY + dy });
+        };
+        const activeTouches = new Map();
+        let pinching = false;
+        let suppressTouchUntilEmpty = false;
+        let prevPinch = null;
+        let panDrag = null;
+        let cancelingAnnotator = false;
+        const releaseStageCapture = (pointerId) => {
+            try {
+                if (stage.hasPointerCapture?.(pointerId))
+                    stage.releasePointerCapture(pointerId);
+            }
+            catch {
+                // Ignore synthetic events without active pointer capture.
+            }
+        };
+        const clearStageGestures = () => {
+            if (panDrag)
+                releaseStageCapture(panDrag.pointerId);
+            for (const id of activeTouches.keys())
+                releaseStageCapture(id);
+            panDrag = null;
+            activeTouches.clear();
+            pinching = false;
+            suppressTouchUntilEmpty = false;
+            prevPinch = null;
+            delete stage.dataset['panning'];
+        };
+        const resetViewport = () => {
+            clearStageGestures();
+            viewState = { zoom: FEEDBACK_ZOOM_MIN, panX: 0, panY: 0 };
+            syncZoomUi();
+        };
+        const readPinchPair = () => {
+            const iter = activeTouches.values();
+            const a = iter.next().value;
+            const b = iter.next().value;
+            if (!a || !b)
+                return null;
+            return {
+                dist: Math.hypot(b.x - a.x, b.y - a.y),
+                midX: (a.x + b.x) / 2,
+                midY: (a.y + b.y) / 2,
+            };
+        };
+        const abortAnnotatorStroke = (pointerId) => {
+            const cv = getAnnotCanvas();
+            if (!cv || typeof PointerEvent !== 'function')
+                return;
+            cancelingAnnotator = true;
+            try {
+                cv.dispatchEvent(new PointerEvent('pointercancel', {
+                    pointerId,
+                    pointerType: 'touch',
+                    bubbles: false,
+                    cancelable: false,
+                }));
+            }
+            finally {
+                cancelingAnnotator = false;
+            }
+        };
+        zoomOutBtn.addEventListener('click', () => zoomAtClient(viewState.zoom / FEEDBACK_ZOOM_STEP));
+        zoomInBtn.addEventListener('click', () => zoomAtClient(viewState.zoom * FEEDBACK_ZOOM_STEP));
+        zoomResetBtn.addEventListener('click', () => resetViewport());
+        stage.addEventListener('wheel', (ev) => {
+            if (!includeCapture || !activeCapture || !readZoomMetrics())
+                return;
+            ev.preventDefault();
+            ev.stopPropagation();
+            const st = getAnnotStage();
+            const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? (st?.clientHeight || 300) : 1;
+            const dy = Math.min(240, Math.max(-240, ev.deltaY * unit));
+            if (dy === 0)
+                return;
+            const factor = Math.exp(-dy * (ev.ctrlKey ? 0.01 : 0.0025));
+            zoomAtClient(viewState.zoom * factor, ev.clientX, ev.clientY);
+        }, { passive: false, signal: dialogAc.signal });
+        stage.addEventListener('auxclick', (ev) => {
+            if (ev.button === 1)
+                ev.preventDefault();
+        }, { signal: dialogAc.signal });
+        stage.addEventListener('pointerdown', (ev) => {
+            if (!includeCapture || !activeCapture)
+                return;
+            if (ev.pointerType === 'touch') {
+                activeTouches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+                if (activeTouches.size >= 2) {
+                    if (panDrag) {
+                        releaseStageCapture(panDrag.pointerId);
+                        panDrag = null;
+                    }
+                    for (const id of activeTouches.keys()) {
+                        if (id !== ev.pointerId)
+                            abortAnnotatorStroke(id);
+                        try {
+                            stage.setPointerCapture?.(id);
+                        }
+                        catch { /* synthetic */ }
+                    }
+                    pinching = true;
+                    suppressTouchUntilEmpty = true;
+                    prevPinch = readPinchPair();
+                    stage.dataset['panning'] = 'true';
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    return;
+                }
+                if (suppressTouchUntilEmpty) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    return;
+                }
+            }
+            const isMiddle = ev.pointerType === 'mouse' && ev.button === 1;
+            const isPrimary = ev.pointerType !== 'mouse' || ev.button === 0;
+            if (isMiddle || (isPrimary && (panMode || spaceHeld))) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                panDrag = { pointerId: ev.pointerId, lastX: ev.clientX, lastY: ev.clientY };
+                stage.dataset['panning'] = 'true';
+                try {
+                    stage.setPointerCapture?.(ev.pointerId);
+                }
+                catch { /* synthetic */ }
+            }
+        }, { capture: true, signal: dialogAc.signal });
+        stage.addEventListener('pointermove', (ev) => {
+            if (ev.pointerType === 'touch' && activeTouches.has(ev.pointerId)) {
+                activeTouches.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+                if (pinching && activeTouches.size >= 2) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    const cur = readPinchPair();
+                    if (cur && prevPinch) {
+                        if (prevPinch.dist > 4 && cur.dist > 4) {
+                            zoomAtClient(viewState.zoom * (cur.dist / prevPinch.dist), prevPinch.midX, prevPinch.midY, cur.midX, cur.midY);
+                        }
+                        else {
+                            panBy(cur.midX - prevPinch.midX, cur.midY - prevPinch.midY);
+                        }
+                    }
+                    prevPinch = cur;
+                    return;
+                }
+                if (suppressTouchUntilEmpty) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    return;
+                }
+            }
+            if (panDrag && ev.pointerId === panDrag.pointerId) {
+                ev.preventDefault();
+                ev.stopPropagation();
+                const dx = ev.clientX - panDrag.lastX;
+                const dy = ev.clientY - panDrag.lastY;
+                panDrag = { pointerId: panDrag.pointerId, lastX: ev.clientX, lastY: ev.clientY };
+                panBy(dx, dy);
+            }
+        }, { capture: true, signal: dialogAc.signal });
+        const endStagePointer = (ev) => {
+            if (cancelingAnnotator)
+                return;
+            let consumed = false;
+            if (ev.pointerType === 'touch' && activeTouches.delete(ev.pointerId)) {
+                if (suppressTouchUntilEmpty)
+                    consumed = true;
+                releaseStageCapture(ev.pointerId);
+                if (activeTouches.size < 2) {
+                    pinching = false;
+                    prevPinch = null;
+                }
+                if (activeTouches.size === 0) {
+                    suppressTouchUntilEmpty = false;
+                    if (!panDrag)
+                        delete stage.dataset['panning'];
+                }
+            }
+            if (panDrag && ev.pointerId === panDrag.pointerId) {
+                panDrag = null;
+                consumed = true;
+                releaseStageCapture(ev.pointerId);
+                if (!pinching)
+                    delete stage.dataset['panning'];
+            }
+            if (consumed) {
+                ev.preventDefault();
+                ev.stopPropagation();
+            }
+        };
+        // Listen on `doc` so uncaptured letterbox touches that lift outside `stage` never leak in `activeTouches`.
+        doc.addEventListener('pointerup', endStagePointer, { capture: true, signal: dialogAc.signal });
+        doc.addEventListener('pointercancel', endStagePointer, { capture: true, signal: dialogAc.signal });
+        stage.addEventListener('lostpointercapture', (ev) => {
+            if (ev.target === stage && panDrag && ev.pointerId === panDrag.pointerId) {
+                panDrag = null;
+                if (!pinching)
+                    delete stage.dataset['panning'];
+            }
+        }, { signal: dialogAc.signal });
+        let stageRo = null;
+        if (typeof ResizeObserver === 'function') {
+            stageRo = new ResizeObserver(() => {
+                if (viewState.zoom > FEEDBACK_ZOOM_MIN + 0.001) {
+                    const m = readZoomMetrics();
+                    if (m) {
+                        viewState = clampFeedbackZoomPan(viewState, m);
+                        syncZoomUi();
+                    }
+                }
+            });
+            stageRo.observe(stage);
+            dialogAc.signal.addEventListener('abort', () => stageRo?.disconnect(), { once: true });
+        }
+        doc.defaultView?.addEventListener('blur', () => {
+            spaceHeld = false;
+            delete stage.dataset['spacePan'];
+            clearStageGestures();
+        }, { signal: dialogAc.signal });
         const emptyShot = doc.createElement('div');
         emptyShot.className = 'imp-wb-fb-empty';
         emptyShot.dataset['part'] = 'empty-shot';
         emptyShot.textContent = 'No screenshot attached. Retake the viewport, attach an image, or drop one here.';
-        shotBody.append(toolsRow, stage, emptyShot);
+        shotBody.append(toolbarWrap, stage, emptyShot);
         shotCard.append(shotHeader, shotBody);
         const activeMarkCount = () => annotator ? annotator.annotations.length : pendingSavedShapes.length;
         const syncShotUi = () => {
@@ -1684,11 +2255,14 @@ export function createWorkbenchFeedback(opts) {
             dlg.dataset['shotExpanded'] = shotExpanded && hasShot ? 'true' : 'false';
             shotBody.hidden = !shotExpanded;
             removeShotBtn.hidden = !hasShot;
+            toolbarWrap.hidden = !hasShot;
             toolsRow.hidden = !hasShot;
+            zoomRow.hidden = !hasShot;
             stage.hidden = !hasShot;
             emptyShot.hidden = hasShot;
             undoBtn.disabled = !hasShot || !(annotator?.canUndo ?? false);
             clearBtn.disabled = !hasShot || count === 0;
+            syncZoomUi();
         };
         const setErr = (msg, invalidSummary = false) => {
             errEl.textContent = msg;
@@ -1712,10 +2286,17 @@ export function createWorkbenchFeedback(opts) {
                 el.color = resolveActiveColor();
                 el.setAttribute('aria-label', 'Annotate feedback screenshot');
                 el.addEventListener('imp-change', () => syncShotUi());
-                el.addEventListener('imp-load', () => syncShotUi());
+                el.addEventListener('imp-load', () => {
+                    resetViewport();
+                    syncShotUi();
+                });
                 annotator = el;
                 stage.replaceChildren(el);
+                const innerStage = getAnnotStage();
+                if (innerStage)
+                    stageRo?.observe(innerStage);
             }
+            resetViewport();
             annotator.tool = activeTool;
             annotator.color = resolveActiveColor();
             annotator.src = src;
@@ -1743,6 +2324,8 @@ export function createWorkbenchFeedback(opts) {
             pendingSavedShapes = [];
             annotator = null;
             stage.replaceChildren();
+            resetViewport();
+            setPanMode(false);
             shotExpanded = false;
             syncShotUi();
             shotToggle.focus({ preventScroll: true });
@@ -1752,6 +2335,7 @@ export function createWorkbenchFeedback(opts) {
                 return;
             retaking = true;
             retakeBtn.disabled = true;
+            sendBtn.disabled = true;
             setErr('');
             void (async () => {
                 let fresh = null;
@@ -1776,6 +2360,8 @@ export function createWorkbenchFeedback(opts) {
                     delete dlg.dataset['capturing'];
                     retaking = false;
                     retakeBtn.disabled = false;
+                    if (!submitting)
+                        sendBtn.disabled = false;
                 }
                 if (!dlg.isConnected)
                     return;
@@ -1787,6 +2373,7 @@ export function createWorkbenchFeedback(opts) {
                 activeCapture = fresh;
                 includeCapture = true;
                 pendingSavedShapes = [];
+                resetViewport();
                 shotExpanded = true;
                 syncShotUi();
                 mountAnnotatorSafe(fresh.dataUrl, [], true);
@@ -1836,22 +2423,47 @@ export function createWorkbenchFeedback(opts) {
         contextCheck.textContent = 'Include UI context';
         const footerActions = doc.createElement('div');
         footerActions.className = 'imp-wb-fb-actions';
-        const cancelBtn = doc.createElement('imp-button');
-        cancelBtn.size = 'sm';
-        cancelBtn.variant = 'outline';
-        cancelBtn.dataset['action'] = 'cancel';
-        cancelBtn.textContent = 'Cancel';
-        const sendBtn = doc.createElement('imp-button');
-        sendBtn.size = 'sm';
-        sendBtn.variant = 'primary';
-        sendBtn.dataset['action'] = 'submit';
-        const sendExt = doc.createElement('span');
-        sendExt.className = 'imp-wb-fb-submit-ext';
-        sendExt.textContent = ' Feedback';
-        sendBtn.append(doc.createTextNode('Send'), sendExt);
+        const actionPlatform = detectPlatform();
+        const touchActionsMql = doc.defaultView?.matchMedia?.(FEEDBACK_TOUCH_ACTIONS_MEDIA) ?? null;
+        const makeFooterAction = (action, variant, iconName, touchLabel, badgeText, keyShortcuts) => {
+            const btn = doc.createElement('imp-button');
+            btn.size = 'sm';
+            btn.variant = variant;
+            btn.dataset['action'] = action;
+            btn.dataset['platform'] = actionPlatform;
+            btn.setAttribute('aria-keyshortcuts', keyShortcuts);
+            const icon = doc.createElement('imp-icon');
+            icon.name = iconName;
+            icon.size = 'sm';
+            icon.className = 'imp-wb-fb-action-icon';
+            icon.setAttribute('aria-hidden', 'true');
+            const kbd = doc.createElement('kbd');
+            kbd.className = 'imp-wb-fb-kbd';
+            kbd.dataset['part'] = 'shortcut';
+            kbd.setAttribute('aria-hidden', 'true');
+            kbd.textContent = badgeText;
+            const label = doc.createElement('span');
+            label.className = 'imp-wb-fb-action-label';
+            label.textContent = touchLabel;
+            btn.append(icon, kbd, label);
+            return btn;
+        };
+        const initialAffordances = getFeedbackActionAffordances(actionPlatform, Boolean(touchActionsMql?.matches));
+        const cancelBtn = makeFooterAction('cancel', 'outline', 'x', 'Cancel', initialAffordances.cancelBadge, initialAffordances.cancelKeyShortcuts);
+        const sendBtn = makeFooterAction('submit', 'primary', 'send', 'Send', initialAffordances.submitBadge, initialAffordances.submitKeyShortcuts);
+        const syncActionLabels = () => {
+            const aff = getFeedbackActionAffordances(actionPlatform, Boolean(touchActionsMql?.matches));
+            cancelBtn.setAttribute('aria-label', aff.cancelAriaLabel);
+            cancelBtn.title = aff.cancelTitle;
+            sendBtn.setAttribute('aria-label', aff.submitAriaLabel);
+            sendBtn.title = aff.submitTitle;
+        };
+        syncActionLabels();
+        touchActionsMql?.addEventListener('change', syncActionLabels, { signal: dialogAc.signal });
         footerActions.append(cancelBtn, sendBtn);
         footer.append(contextCheck, footerActions);
-        form.append(errEl, summaryField, detailsField, shotCard, extrasEl);
+        fieldsWrap.append(summaryField, detailsField);
+        form.append(errEl, fieldsWrap, shotCard, extrasEl);
         dlg.append(form, footer);
         doc.body.append(dlg);
         // Prepend leading feedback icon to dialog header and label close control cleanly.
@@ -1875,7 +2487,22 @@ export function createWorkbenchFeedback(opts) {
         activeDialogAc = dialogAc;
         activeSummary = summaryInput;
         isOpen.value = true;
+        const overConfirm = getTopFocusLayer(doc) === 'confirm';
         dlg.show();
+        // When opened above a `confirm`-layer modal (e.g. <imp-confirm-gate>, rank 6 > modal rank 5),
+        // push a matching `confirm` scope (without a duplicate onDismiss/CloseWatcher) so syncInert()
+        // and the Tab trap keep Feedback interactive above it instead of deadlocking both dialogs.
+        const fbSurface = dlg.dialogElement;
+        if (overConfirm && fbSurface) {
+            pushFocusScope(fbSurface, {
+                layer: 'confirm',
+                trap: true,
+                modal: true,
+                initialFocus: () => summaryInput.inputElement ?? fbSurface,
+                restoreFocus: false,
+                signal: dialogAc.signal,
+            });
+        }
         queueMicrotask(() => summaryInput.inputElement?.focus({ preventScroll: true }));
         if (shotExpanded && includeCapture && activeCapture) {
             mountAnnotatorSafe(activeCapture.dataUrl, pendingSavedShapes);
@@ -1951,7 +2578,7 @@ export function createWorkbenchFeedback(opts) {
             }
         });
         const doSubmit = () => {
-            if (submitting || retaking || !dlg.open)
+            if (submitting || retaking || !dlg.open || sendBtn.disabled || sendBtn.loading)
                 return;
             const rawSummary = summaryInput.value;
             const title = rawSummary.trim();
@@ -1963,6 +2590,8 @@ export function createWorkbenchFeedback(opts) {
             setErr('');
             submitting = true;
             submitted = true;
+            sendBtn.loading = true;
+            cancelBtn.disabled = true;
             const rawDetails = detailsInput.value;
             const body = rawDetails.trim().slice(0, MAX_FEEDBACK_BODY);
             const captureSnap = includeCapture ? activeCapture : null;
@@ -2012,24 +2641,32 @@ export function createWorkbenchFeedback(opts) {
                 },
             });
         };
-        cancelBtn.addEventListener('click', () => {
+        let imeComposing = false;
+        dlg.addEventListener('compositionstart', () => { imeComposing = true; }, { signal: dialogAc.signal });
+        dlg.addEventListener('compositionend', () => { imeComposing = false; }, { signal: dialogAc.signal });
+        const doCancel = () => {
+            if (submitting || retaking || !dlg.open || cancelBtn.disabled)
+                return;
             if (failedDraftOpId === null) {
                 draft = null;
             }
             submitted = true;
             dlg.close('close-button');
-        });
-        sendBtn.addEventListener('click', () => {
-            doSubmit();
-        });
+        };
+        cancelBtn.addEventListener('click', doCancel);
+        sendBtn.addEventListener('click', doSubmit);
+        // Capture Cmd/Ctrl+Enter before focused <imp-button> press handlers consume Enter,
+        // while still honoring active IME composition (including Safari compositionend ordering).
         dlg.addEventListener('keydown', (ev) => {
-            if (ev.isComposing || ev.keyCode === 229)
+            if (imeComposing || !isFeedbackSubmitKeyEvent(ev))
                 return;
-            if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey) && !ev.altKey && !ev.shiftKey) {
-                ev.preventDefault();
-                doSubmit();
+            ev.preventDefault();
+            ev.stopPropagation();
+            doSubmit();
+        }, { capture: true, signal: dialogAc.signal });
+        dlg.addEventListener('keydown', (ev) => {
+            if (imeComposing || ev.isComposing || ev.keyCode === 229)
                 return;
-            }
             if (isEditableTextTarget(ev.target))
                 return;
             if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && annotator && includeCapture && activeCapture) {
@@ -2051,6 +2688,12 @@ export function createWorkbenchFeedback(opts) {
                 }
             }
             if (!ev.metaKey && !ev.ctrlKey && !ev.altKey && shotExpanded && includeCapture && activeCapture) {
+                if (ev.key === ' ' && !isSpaceActivatableTarget(ev.target)) {
+                    ev.preventDefault();
+                    spaceHeld = true;
+                    stage.dataset['spacePan'] = 'true';
+                    return;
+                }
                 const k = ev.key.toLowerCase();
                 if (k === 'b') {
                     ev.preventDefault();
@@ -2068,8 +2711,30 @@ export function createWorkbenchFeedback(opts) {
                     ev.preventDefault();
                     selectTool('redact');
                 }
+                else if (k === 'h') {
+                    ev.preventDefault();
+                    setPanMode(!panMode);
+                }
+                else if (ev.key === '+' || ev.key === '=') {
+                    ev.preventDefault();
+                    zoomAtClient(viewState.zoom * FEEDBACK_ZOOM_STEP);
+                }
+                else if (ev.key === '-' || ev.key === '_') {
+                    ev.preventDefault();
+                    zoomAtClient(viewState.zoom / FEEDBACK_ZOOM_STEP);
+                }
+                else if (ev.key === '0') {
+                    ev.preventDefault();
+                    resetViewport();
+                }
             }
         });
+        doc.addEventListener('keyup', (ev) => {
+            if (ev.key === ' ' && spaceHeld) {
+                spaceHeld = false;
+                delete stage.dataset['spacePan'];
+            }
+        }, { signal: dialogAc.signal });
         dlg.addEventListener('imp-close', () => {
             dialogAc.abort();
             const shapes = annotator ? [...annotator.annotations] : [...pendingSavedShapes];
@@ -2114,9 +2779,14 @@ export function createWorkbenchFeedback(opts) {
                 if (!holdDialogForExport && dlg.isConnected) {
                     dlg.remove();
                 }
-                if (!activeDialog?.open && opener && opener.isConnected) {
+                if (!activeDialog?.open && opener && opener.isConnected && !opener.hidden) {
                     const ae = doc.activeElement;
-                    if (!ae || ae === doc.body || ae === doc.documentElement || dlg.contains(ae)) {
+                    const shouldRestore = !ae ||
+                        ae === doc.body ||
+                        ae === doc.documentElement ||
+                        dlg.contains(ae) ||
+                        (explicitTrigger != null && opener === explicitTrigger && ae === prevActive);
+                    if (shouldRestore && ae !== opener) {
                         opener.focus({ preventScroll: true });
                     }
                 }
@@ -2132,12 +2802,79 @@ export function createWorkbenchFeedback(opts) {
         activeDialog = null;
         activeSummary = null;
         isOpen.value = false;
+        isOpening.value = false;
     }, { once: true });
     return {
         open: isOpen,
+        opening: isOpening,
         queuedCount,
         lastCapture,
-        openDialog: () => openDialog(false),
+        openDialog: (trigger) => openDialog(false, undefined, undefined, trigger),
         flushQueue,
     };
+}
+/** Builds the stroked multi-part inline SVG bug icon with grouped hover-animated parts. */
+export function makeFeedbackBugIcon(doc) {
+    const svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '1.5');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('focusable', 'false');
+    svg.setAttribute('class', 'imp-wb-fb-bug-svg');
+    const addPath = (parent, d) => {
+        const p = doc.createElementNS(SVG_NS, 'path');
+        p.setAttribute('d', d);
+        parent.append(p);
+    };
+    const addDot = (parent, cx, cy, r) => {
+        const c = doc.createElementNS(SVG_NS, 'circle');
+        c.setAttribute('cx', cx);
+        c.setAttribute('cy', cy);
+        c.setAttribute('r', r);
+        c.setAttribute('fill', 'currentColor');
+        c.setAttribute('stroke', 'none');
+        parent.append(c);
+    };
+    const legsA = doc.createElementNS(SVG_NS, 'g');
+    legsA.setAttribute('class', 'imp-bug-legs-a');
+    addPath(legsA, 'M8.1 11.4L4.7 9.6');
+    addPath(legsA, 'M16.5 14.2H20.1');
+    addPath(legsA, 'M8.1 16.9L4.8 19.0');
+    const legsB = doc.createElementNS(SVG_NS, 'g');
+    legsB.setAttribute('class', 'imp-bug-legs-b');
+    addPath(legsB, 'M15.9 11.4L19.3 9.6');
+    addPath(legsB, 'M7.5 14.2H3.9');
+    addPath(legsB, 'M15.9 16.9L19.2 19.0');
+    const body = doc.createElementNS(SVG_NS, 'g');
+    body.setAttribute('class', 'imp-bug-body');
+    const antL = doc.createElementNS(SVG_NS, 'g');
+    antL.setAttribute('class', 'imp-bug-ant-l');
+    addPath(antL, 'M10.2 6.8L8.2 3.8');
+    addDot(antL, '7.9', '3.5', '0.65');
+    const antR = doc.createElementNS(SVG_NS, 'g');
+    antR.setAttribute('class', 'imp-bug-ant-r');
+    addPath(antR, 'M13.8 6.8L15.8 3.8');
+    addDot(antR, '16.1', '3.5', '0.65');
+    // Cute rounded head sitting atop the segmented carapace.
+    addPath(body, 'M9.1 9.0a2.9 2.9 0 0 1 5.8 0');
+    const shell = doc.createElementNS(SVG_NS, 'rect');
+    shell.setAttribute('x', '7.5');
+    shell.setAttribute('y', '8.8');
+    shell.setAttribute('width', '9');
+    shell.setAttribute('height', '11.4');
+    shell.setAttribute('rx', '4.5');
+    body.append(shell);
+    addPath(body, 'M7.9 12.1h8.2');
+    addPath(body, 'M12 12.1v8.0');
+    addDot(body, '10.1', '15.0', '0.55');
+    addDot(body, '13.9', '15.0', '0.55');
+    addDot(body, '10.2', '17.5', '0.45');
+    addDot(body, '13.8', '17.5', '0.45');
+    body.prepend(antL, antR);
+    svg.append(legsA, legsB, body);
+    return svg;
 }

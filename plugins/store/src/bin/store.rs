@@ -3,7 +3,7 @@
 mod cli;
 use clap::Parser;
 use cli::{EdgeCommand as Ec, NodeCommand as Nc, StoreCli, StoreCommand};
-use impromptu_host::config::resolve_config_path;
+use impromptu_core::config::resolve_config_path;
 use impromptu_store::{
     compact_sqlite_store, opt_trimmed, resolve_configured_store_path, Caller, CommitOp,
     CompactOptions, Handle, NodePutReq, NodeQuery, Store, StoreEvent,
@@ -174,7 +174,7 @@ fn dispatch(
     }
 }
 fn main() -> Result<(), String> {
-    if impromptu_host::plugin::maybe_handle_build_info_flag(
+    if impromptu_core::plugin::maybe_handle_build_info_flag(
         env!("CARGO_PKG_NAME"),
         env!("CARGO_PKG_VERSION"),
     ) {

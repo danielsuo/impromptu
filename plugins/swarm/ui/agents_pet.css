@@ -27,10 +27,14 @@
 
   /* Shared button + mood/pose/CVD-glyph styling for 20x20 topbar icon and 28x28 popover companion. */
   @scope (.swarm-agents-pet-btn, .swarm-pet-pop-sprite) {
-    :scope {
+    :scope,
+    .swarm-agents-pet-wrap {
       display: inline-flex;
       align-items: center;
       justify-content: center;
+    }
+
+    :scope {
       inline-size: var(--imp-space-8);
       block-size: var(--imp-space-8);
       padding: 0;
@@ -75,6 +79,24 @@
 
     :scope[data-mood='attention'][data-tone='danger'] {
       color: var(--imp-danger);
+    }
+
+    .swarm-agents-pet-wrap {
+      position: relative;
+      pointer-events: none;
+    }
+
+    .swarm-agents-pet-badge {
+      position: absolute;
+      inset-block-end: -0.25rem;
+      inset-inline-end: -0.5rem;
+      min-inline-size: 0.95rem;
+      block-size: 0.95rem;
+      padding-inline: var(--imp-space-0h);
+      justify-content: center;
+      border-color: var(--imp-surface-1);
+      line-height: 1;
+      box-sizing: border-box;
     }
 
     .swarm-cat-stage {
@@ -123,7 +145,6 @@
     }
 
     :scope[data-mood='sleeping'] .swarm-cat-pose-sleeping,
-    :scope[data-mood='idle'] .swarm-cat-pose-idle,
     :scope[data-mood='working'] .swarm-cat-pose-working,
     :scope[data-mood='attention'] .swarm-cat-pose-attention {
       display: inline;

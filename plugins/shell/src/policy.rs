@@ -13,7 +13,8 @@ use crate::sandbox::{cached_sandbox_capabilities, wrap_command_in_sandbox, Sandb
 use crate::shell_guard::{guard_kill_command, protected_process_pids, strip_cmd_wrappers};
 use crate::Shell;
 use impromptu_core::{Context, Func, Output, Plugin};
-use impromptu_host::{annotate_contract, DoorClass, ToolCall};
+use impromptu_core::annotate_contract;
+use impromptu_turn::{DoorClass, ToolCall};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -334,7 +335,7 @@ impl SafeShell {
     }
 
     pub fn register(&self, ctx: &mut Context) -> Result<(), String> {
-        use impromptu_host::ContextTurnExt as _;
+        use impromptu_turn::ContextTurnExt as _;
         ctx.extensions.insert(self.clone());
         if let Some(root) = self.check_root_cwd() {
             let canon = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());

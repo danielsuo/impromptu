@@ -1,12 +1,15 @@
 //! Turn execution state machine ([`Turn`], [`run_turn_loop`]) and out-of-process `core::rpc`
-//! coordinator ([`TurnRuntime`], `impromptu-turn`) built atop `impromptu_core` + `impromptu_host`.
+//! coordinator ([`TurnRuntime`], `impromptu-turn`) built directly atop `impromptu_core`.
 
 pub mod config;
 pub mod contract;
 mod engine;
+pub mod plugin;
 pub mod policy;
 pub mod runtime;
 mod step;
+pub mod tools;
+pub mod turn;
 
 pub use config::{
     TurnConfig, DEFAULT_ERROR_MAX_CHARS, DEFAULT_MAX_COMPACTIONS_PER_TURN,
@@ -20,7 +23,9 @@ pub use contract::{
     TOOL_ERROR_EVENT, TOOL_EXEC_EVENT, TURN_PARKED_EVENT, TURN_RESUMED_EVENT, TURN_STEER_EVENT,
 };
 pub use engine::{run_single_turn_prompt, run_turn_loop, run_turn_loop_with};
-pub use impromptu_host::{StepDecision, TurnPark};
+pub use plugin::ToolDeclTurnExt;
+pub use tools::*;
+pub use turn::*;
 pub use policy::{
     StructuredModelError, TurnErrorGuardState, TurnRetry, DEFAULT_ERROR_BACKOFF_MS,
     DEFAULT_ERROR_COOLDOWN_MS, DEFAULT_MAX_ERROR_BACKOFF_MS, DEFAULT_RETRY_BASE_DELAY_MS,
@@ -31,8 +36,75 @@ pub use step::repair_unmatched_tool_calls;
 
 pub(crate) use config::{apply_turn_event_obj, extract_turn_error_text};
 use engine::PluginTurnDriver;
-use impromptu_core::{state_get, Context, Output, Plugin};
-use impromptu_host::{install_host_hooks, ContextTurnExt, OutputTurnExt};
+use impromptu_core::state_get;
+pub(crate) use impromptu_core::{
+    lock_or_recover, matches_event, matches_event_pattern, Context, Event, EventQueue, Func,
+    Input, Output, Plugin, StateFn,
+};
+
+pub(crate) fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+pub(crate) fn inp(
+    name: &str,
+    kind: &str,
+    turn: u64,
+    payload: serde_json::Value,
+    ctx: Arc<Context>,
+) -> Input {
+    Input::new(name, Event::new(kind, payload), turn).with_ctx(ctx)
+}
+
+struct TurnForkInstalled;
+
+struct HostUiRendererHook;
+
+impl UiRendererHook for HostUiRendererHook {
+    fn resolve<'a>(
+        &self,
+        name: &str,
+        declared: Option<&str>,
+        lookup: &mut dyn FnMut(&str) -> Option<&'a str>,
+    ) -> Option<String> {
+        impromptu_core::plugin::resolve_tool_ui_renderer(name, declared, lookup)
+    }
+}
+
+/// Idempotently install turn-domain hooks (`TurnDirective::merge`, [`TurnForkHook`],
+/// tool `ui_renderer` resolution, and baseline [`DefaultTaintAuthorizer`]) onto `ctx`.
+pub fn install_host_hooks(ctx: &mut Context) {
+    use impromptu_core::contracts::{ContextContractExt, EntityScope, PluginContractMeta, PluginGroupKind};
+    if !ctx.extensions.contains::<TurnForkInstalled>() {
+        ctx.extensions.insert(TurnForkInstalled);
+        ctx.register_ext_merger::<TurnDirective>(TurnDirective::merge);
+        ctx.on_fork(Arc::new(TurnForkHook));
+        let fmt: impromptu_core::TraceFormatter = Arc::new(|inp, res, ms| {
+            serde_json::json!({
+                "input": turn::turn_input_to_json(inp),
+                "output": turn::turn_output_result_to_json(res),
+                "ms": ms,
+            })
+        });
+        ctx.extensions.insert(fmt);
+        ctx.declare_plugin_contract(
+            PluginContractMeta::new("host_tools", EntityScope::Agent)
+                .kind(PluginGroupKind::Capability)
+                .pinned(true)
+                .binary("host")
+                .description("Host tool execution & authorization lifecycle dispatch")
+                .lifecycle_emits(&["tool.call", "tool.done"]),
+        );
+    }
+    if !ctx.extensions.contains::<Arc<dyn UiRendererHook>>() {
+        let hook: Arc<dyn UiRendererHook> = Arc::new(HostUiRendererHook);
+        ctx.extensions.insert(hook);
+    }
+    if !ctx.extensions.contains::<Arc<dyn ToolAuthorizer>>() {
+        let auth: Arc<dyn ToolAuthorizer> = Arc::new(DefaultTaintAuthorizer);
+        ctx.extensions.insert(auth);
+    }
+}
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
@@ -71,11 +143,11 @@ impl Plugin for Turn {
     }
 
     fn register(&self, ctx: &mut Context) -> Result<(), String> {
-        use impromptu_host::{ContextContractExt, EntityScope, PluginContractMeta};
+        use impromptu_core::contracts::{ContextContractExt, EntityScope, PluginContractMeta};
         install_host_hooks(ctx);
         ctx.declare_plugin_contract(
             PluginContractMeta::new(contract::PLUGIN_NAME, EntityScope::Agent)
-                .kind(impromptu_host::plugin::PluginGroupKind::Capability)
+                .kind(impromptu_core::PluginGroupKind::Capability)
                 .pinned(true)
                 .binary("impromptu-turn")
                 .description("Drives the Agent turn loop, model calls, and step lifecycle events.")

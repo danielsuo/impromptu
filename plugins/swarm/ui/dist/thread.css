@@ -6,10 +6,9 @@
 
   @scope (.swarm-thread) to (imp-frame, imp-markdown, imp-dialog) {
     :scope {
-      --swarm-thread-inline-size: 22.5rem;
       display: flex;
       flex-direction: column;
-      inline-size: var(--swarm-thread-inline-size);
+      inline-size: 22.5rem;
       max-inline-size: 100%;
       block-size: 100%;
       min-inline-size: 0;
@@ -29,7 +28,8 @@
       padding-block-end: calc(var(--imp-inset-kb, 0px) + var(--imp-inset-bottom, 0px));
     }
 
-    :scope[hidden] {
+    :scope[hidden],
+    :scope [hidden] {
       display: none;
     }
 
@@ -101,12 +101,6 @@
       background: var(--imp-border-subtle);
     }
 
-    .swarm-thread-stream[hidden],
-    .swarm-thread-state[hidden],
-    imp-button[hidden] {
-      display: none;
-    }
-
     .swarm-thread-state {
       margin: auto;
       padding-inline: var(--imp-space-4);
@@ -116,7 +110,6 @@
   @scope (.swarm-chat-stage) to (.swarm-feed, .swarm-thread) {
     :scope {
       display: flex;
-      flex-direction: row;
       inline-size: 100%;
       block-size: 100%;
       min-inline-size: 0;
@@ -124,7 +117,8 @@
       overflow: hidden;
     }
 
-    .swarm-chat-feed-slot {
+    .swarm-chat-feed-slot,
+    .swarm-chat-nav-stack {
       flex: 1 1 auto;
       inline-size: 100%;
       block-size: 100%;
@@ -146,14 +140,6 @@
     :scope[data-layout='drawer'] .swarm-chat-thread-slot,
     :scope[data-layout='stack'] .swarm-chat-thread-slot {
       inline-size: 100%;
-    }
-
-    .swarm-chat-nav-stack {
-      flex: 1 1 auto;
-      inline-size: 100%;
-      block-size: 100%;
-      min-inline-size: 0;
-      min-block-size: 0;
     }
   }
 }

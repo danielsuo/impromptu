@@ -7,7 +7,7 @@ use impromptu_compaction::strategies::{
     CompactionStrategy, StrategyBenchmarkMetrics,
 };
 use impromptu_compaction::CompactionConfig;
-use impromptu_host::{Message, ToolCall, ToolResult};
+use impromptu_turn::{Message, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fmt::Write as _;
@@ -144,7 +144,8 @@ pub fn compaction_eval_workloads() -> Vec<CompactionBenchmarkCase> {
         system_prompt: "You are a disciplined autonomous engineer who obeys owner directives.".into(),
         tools: std_tools.clone(),
         messages: dir_msgs,
-        threshold_tokens: 1300,
+        // Keep below the Tier-1-elided size (~1012 tokens) so all strategies exercise Tier-2.
+        threshold_tokens: 950,
         pinned_prefix: 1,
         expected_signals: vec![
             "Never edit core/src/lib.rs".into(),
@@ -187,7 +188,8 @@ pub fn compaction_eval_workloads() -> Vec<CompactionBenchmarkCase> {
         system_prompt: large_sys,
         tools: std_tools.clone(),
         messages: cache_msgs,
-        threshold_tokens: 2200,
+        // Keep below the Tier-1-elided size (~2004 tokens) so all strategies exercise Tier-2.
+        threshold_tokens: 1800,
         pinned_prefix: 4,
         expected_signals: vec![
             "eval/src/report.rs".into(),
@@ -238,7 +240,8 @@ pub fn compaction_eval_workloads() -> Vec<CompactionBenchmarkCase> {
         system_prompt: "You are a Rust verification agent.".into(),
         tools: std_tools.clone(),
         messages: err_msgs,
-        threshold_tokens: 1400,
+        // Keep below the Tier-1-elided size (~1247 tokens) so all strategies exercise Tier-2.
+        threshold_tokens: 1100,
         pinned_prefix: 1,
         expected_signals: vec![
             "sanitize_test".into(),

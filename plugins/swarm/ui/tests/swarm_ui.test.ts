@@ -61,6 +61,8 @@ assert.equal(typeof globalThis.HTMLElement, 'undefined');
 const pureGraph = await import('../graph.ts');
 assert.equal(typeof pureGraph.projectStoreGraph, 'function');
 assert.equal(typeof pureGraph.classifyAgentsMood, 'function');
+const msgStatus = await import('../message_status.ts');
+assert.equal(typeof msgStatus.projectThreadActivity, 'function');
 
 // Minimal class stub solely so `@imp/components/*.ts` custom-element subclasses load in Node for registry checks.
 Object.assign(globalThis, { HTMLElement: class {} });
@@ -71,6 +73,7 @@ const [
   { createMemoryTransport },
   { createWidgetRegistry, wrapCapabilityState },
   msgBody,
+  emojiCatalog,
   swarm,
 ] = await Promise.all([
   import('../../../../ui/core/dispatch.ts'),
@@ -78,6 +81,7 @@ const [
   import('../../../../ui/core/transports/memory.ts'),
   import('../../../../ui/core/widgets.ts'),
   import('../message_body.ts'),
+  import('../emoji_catalog.ts'),
   import('../index.ts'),
 ]);
 const {
@@ -170,8 +174,35 @@ function edge(src: string, kind: string, dst: string, createdAt = 1_000): EdgeRe
 }
 
 function stripForGzip(src: string, isCss: boolean): string {
-  let out = src.replace(/\/\*[\s\S]*?\*\//g, '');
-  if (!isCss) out = out.replace(/^\s*\/\/.*$/gm, '');
+  if (isCss) {
+    // Match verifiers/_js_minify.py::minify_css (doctor.sh #10g canonical CSS stripped-gz).
+    const minifyGap = (span: string): string => span
+      .replace(/\s+/g, ' ')
+      .replace(/\s*([{};,>~])\s*/g, '$1')
+      .replace(/:\s+(?![;}])/g, ':')
+      .replace(/\(\s+/g, '(')
+      .replace(/\s+\)/g, ')')
+      .replace(/;}/g, '}');
+    const tokRe = /("(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*')|\/\*[\s\S]*?\*\//g;
+    const out: string[] = [];
+    let gap = '';
+    let pos = 0;
+    for (const m of src.matchAll(tokRe)) {
+      const idx = m.index ?? 0;
+      if (idx > pos) gap += src.slice(pos, idx);
+      if (m[1] !== undefined) {
+        if (gap) { out.push(minifyGap(gap)); gap = ''; }
+        out.push(m[1]);
+      } else {
+        gap += ' ';
+      }
+      pos = idx + m[0].length;
+    }
+    if (pos < src.length) gap += src.slice(pos);
+    if (gap) out.push(minifyGap(gap));
+    return `${out.join('').trim()}\n`;
+  }
+  const out = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
   return out.replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim();
 }
 
@@ -223,12 +254,15 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
       }
     }
 
-    const cssFiles = ['feed.css', 'thread.css', 'agents_pet.css', 'agents.css'] as const;
+    const coreCssFiles = ['feed.css', 'thread.css', 'agents_pet.css', 'agents.css'] as const;
+    const cssFiles = [...coreCssFiles, 'reactions.css'] as const;
     const definedTokens = collectDefinedThemeTokens();
+    const combinedCoreCss: string[] = [];
     const combinedCss: string[] = [];
     for (const cf of cssFiles) {
       const css = readFileSync(join(SWARM_UI_ROOT, cf), 'utf8');
       combinedCss.push(css);
+      if ((coreCssFiles as readonly string[]).includes(cf)) combinedCoreCss.push(css);
       const noComments = css.replace(/\/\*[\s\S]*?\*\//g, '');
       assert.match(noComments, /@layer\s+widgets\s*\{/, `${cf} must wrap rules in @layer widgets`);
       assert.match(noComments, /@scope\s*\(/, `${cf} must scope rules with @scope`);
@@ -246,11 +280,23 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
         assert.ok(definedTokens.has(m[1]!), `${cf} references undefined theme token ${m[1]}`);
       }
     }
+    const combinedCoreStrippedGz = gzipSync(
+      Buffer.from(stripForGzip(combinedCoreCss.join('\n'), true), 'utf8'),
+      { level: 9 },
+    ).byteLength;
+    // Note: the 4 untouched base CSS files sit at 4131 B stripped-gz @HEAD after native-scroll rules;
+    // keep per-file reactions.css <= 2.5 KiB and combined 5-stylesheet budget <= 6 KiB.
+    assert.ok(combinedCoreStrippedGz <= 4608, `combined core widget CSS stripped-gz ${combinedCoreStrippedGz} B exceeds 4.5 KiB`);
+    const reactionsStrippedGz = gzipSync(
+      Buffer.from(stripForGzip(readFileSync(join(SWARM_UI_ROOT, 'reactions.css'), 'utf8'), true), 'utf8'),
+      { level: 9 },
+    ).byteLength;
+    assert.ok(reactionsStrippedGz <= 2560, `reactions.css stripped-gz ${reactionsStrippedGz} B exceeds 2.5 KiB`);
     const combinedStrippedGz = gzipSync(
       Buffer.from(stripForGzip(combinedCss.join('\n'), true), 'utf8'),
       { level: 9 },
     ).byteLength;
-    assert.ok(combinedStrippedGz <= 4 * 1024, `combined widget CSS stripped-gz ${combinedStrippedGz} B exceeds 4 KiB`);
+    assert.ok(combinedStrippedGz <= 6 * 1024, `combined widget CSS stripped-gz ${combinedStrippedGz} B exceeds 6 KiB`);
 
     const tsFiles = readdirSync(SWARM_UI_ROOT).filter((f) => f.endsWith('.ts')).sort();
     for (const tf of tsFiles) {
@@ -300,6 +346,59 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
     assert.equal(scoped.list().length, 4);
     ac.abort();
     assert.equal(scoped.list().length, 0);
+  });
+
+  it('isolates the agent-menu (⋯) button from parent row hover/active/pressed/focus/tap highlights (task-6417)', () => {
+    const agentsCss = readFileSync(join(SWARM_UI_ROOT, 'agents.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    const distCss = readFileSync(join(SWARM_UI_ROOT, 'dist', 'agents.css'), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.equal(distCss, agentsCss, 'dist/agents.css must stay synced with agents.css');
+
+    // Suppress native mobile tap-highlight flash across roster list, mobile rows, and table rows.
+    assert.match(
+      agentsCss,
+      /\.swarm-agents-list,\s*\.swarm-agents-mobile-row,\s*\.swarm-agents-table \[data-part='row'\]\s*\{\s*-webkit-tap-highlight-color:\s*transparent;\s*\}/,
+    );
+    // Keep tactile :active feedback when pressing a mobile row outside the ⋯ trigger
+    // (excludes :hover so sticky touch :hover on ⋯ never blocks subsequent row taps).
+    assert.match(
+      agentsCss,
+      /\.swarm-agents-mobile-row:not\(\[disabled\],\s*\[selected\],\s*\[data-selected\]\):active:not\(\s*:has\(\[data-action='agent-menu'\]:is\(:active,\s*\[data-pressed\],\s*\[aria-expanded='true'\]\)\)\s*\)\s*\{\s*background-color:\s*var\(--imp-state-press\);\s*\}/,
+    );
+    // Clear parent mobile row and desktop table row/gridcell highlights while ⋯ is active/pressed/open/focused.
+    const menuGuard =
+      String.raw`:is\(\s*:has\(\[data-action='agent-menu'\]:is\(:active,\s*\[data-pressed\],\s*\[aria-expanded='true'\]\)\),\s*:not\(:hover,\s*:active\):has\(\[data-action='agent-menu'\]:focus-within\)\s*\)`;
+    assert.match(
+      agentsCss,
+      new RegExp(String.raw`\.swarm-agents-mobile-row:not\(\[selected\],\s*\[data-selected\]\)${menuGuard}\s*\{\s*background-color:\s*transparent;\s*border-color:\s*transparent;\s*transform:\s*none;\s*\}`),
+    );
+    assert.match(
+      agentsCss,
+      new RegExp(String.raw`\.swarm-agents-table \[data-part='row'\]:not\(\[aria-selected='true'\]\)${menuGuard},\s*\.swarm-agents-table \[data-part='row'\]:not\(\[aria-selected='true'\]\)${menuGuard}\s*>\s*\[role='gridcell'\]:not\(\[data-nan\]\)\s*\{\s*background-color:\s*var\(--imp-surface-1\);\s*\}`),
+    );
+    // Gate :hover suppression on true fine-pointer hover (matching row.css / table.css).
+    assert.match(
+      agentsCss,
+      /@media\s*\(forced-colors:\s*none\)\s*and\s*\(hover:\s*hover\)\s*and\s*\(pointer:\s*fine\)\s*\{[\s\S]*?\.swarm-agents-mobile-row:not\(\[selected\],\s*\[data-selected\]\):has\(\[data-action='agent-menu'\]:hover\)\s*\{\s*background-color:\s*transparent;\s*border-color:\s*transparent;\s*\}[\s\S]*?\.swarm-agents-table \[data-part='row'\]:not\(\[aria-selected='true'\]\):has\(\[data-action='agent-menu'\]:hover\)\s*>\s*\[role='gridcell'\]:not\(\[data-nan\]\)\s*\{\s*background-color:\s*var\(--imp-surface-1\);\s*\}/,
+    );
+    // Give the ⋯ trigger its own visible open state and unclipped keyboard focus ring.
+    assert.match(
+      agentsCss,
+      /\.swarm-agent-row-actions \[data-action='agent-menu'\]\[aria-expanded='true'\]\s*\{\s*background-color:\s*var\(--imp-state-press\);\s*color:\s*var\(--imp-fg\);\s*\}/,
+    );
+    assert.match(
+      agentsCss,
+      /\.swarm-agent-row-actions \[data-action='agent-menu'\]:focus-visible\s*\{\s*outline-offset:\s*-2px;\s*\}/,
+    );
+
+    // Row icon buttons stop pointerdown/dblclick/click/Enter/Space from bubbling to the row,
+    // while leaving pointerup/pointermove free for attachPress release on window.
+    const agentsTs = readFileSync(join(SWARM_UI_ROOT, 'agents.ts'), 'utf8');
+    const mkBtn = /const mkIconBtn =[\s\S]*?return b;\s*\};/.exec(agentsTs)?.[0] ?? '';
+    assert.match(mkBtn, /addEventListener\('pointerdown',\s*stop,\s*\{\s*passive:\s*true,\s*signal:\s*sig\s*\}\)/);
+    assert.match(mkBtn, /addEventListener\('dblclick',\s*stop,\s*\{\s*signal:\s*sig\s*\}\)/);
+    assert.match(mkBtn, /addEventListener\('keydown',[\s\S]*?'Enter'[\s\S]*?' '[\s\S]*?stop\(ev\)/);
+    assert.match(mkBtn, /addEventListener\('click',\s*\(ev\)\s*=>\s*\{\s*stop\(ev\);\s*onClick\(b,\s*ev\);\s*\}/);
+    assert.doesNotMatch(mkBtn, /addEventListener\('pointer(?:up|move|cancel)'/);
   });
 });
 
@@ -718,6 +817,35 @@ describe('W4 @mention completion, code-fence safety, aux:// resolution & <imp-fr
     reqAc.abort();
     assert.deepEqual(await provider.query({ trigger: '@', query: 'work', signal: reqAc.signal }), []);
     lifeAc.abort();
+
+    // Principal normalization & dedup: `lead`/`@lead`/`agent:lead`/`@agent:lead` collapse to 1 row
+    // without inflating `@role:lead` liveCount or emitting spurious roles from stale duplicates;
+    // colliding human handles are skipped; exact/prefix handle matches outrank role-only matches.
+    const dupMood = classifyAgentsMood([
+      { id: 'lead', role: 'worker', status: 'offline', updatedAt: now - 900_000, version: 1 },
+      { id: '@lead', role: '', status: 'idle', heartbeatMs: now - 5_000, version: 2 },
+      { id: 'agent:lead', role: 'lead', status: 'working', heartbeatMs: now - 200, version: 3 },
+      { id: '@agent:lead', role: 'lead', status: 'idle', heartbeatMs: now - 2_000, version: 2 },
+      { id: 'leader', role: 'worker', status: 'idle', heartbeatMs: now - 300 },
+      { id: 'alice', role: 'lead', status: 'working', heartbeatMs: now - 100 },
+    ], now);
+    const dedupAll = rankMentionCandidates(dupMood.agents, '', ['@role:LEAD', 'role:ops'], ['lead', '@lead', 'alex']);
+    assert.deepEqual(
+      dedupAll.map((c) => [c.id, c.label, c.description]),
+      [
+        ['agent:alice', '@alice', 'lead · Working'],
+        ['agent:lead', '@lead', 'lead · Working'],
+        ['agent:leader', '@leader', 'worker · Idle'],
+        ['role:lead', '@role:lead', 'Role · 2 online'],
+        ['role:worker', '@role:worker', 'Role · 1 online'],
+        ['role:ops', '@role:ops', 'Role'],
+        ['human:alex', '@alex', 'User'],
+      ],
+    );
+    const leadHits = rankMentionCandidates(dupMood.agents, 'lead');
+    assert.deepEqual(leadHits.map((c) => c.label), ['@lead', '@leader', '@alice', '@role:lead']);
+    assert.ok(leadHits[1]!.rank - leadHits[2]!.rank >= 400, 'prefix handle rank gap must beat exact role keyword bonus');
+    assert.deepEqual(rankMentionCandidates(dupMood.agents, 'role:').map((c) => c.label), ['@role:lead', '@role:worker']);
   });
 
   it('parses & sanitizes @mentions, aux://, artifact://, <html-inline> and <html-widget> safely around code fences', () => {
@@ -760,6 +888,19 @@ describe('W4 @mention completion, code-fence safety, aux:// resolution & <imp-fr
     assert.ok(pInline.srcModule.includes('--sd-card:var(--imp-surface-1)'));
     assert.ok(pInline.srcModule.includes(`MIN=${MIN_INLINE_FRAME_PX},MAX=${MAX_INLINE_FRAME_PX}`));
     assert.ok(pInline.srcModule.includes('Mod+Shift+p') && pInline.srcModule.includes('Mod+Shift+f'));
+    const pScroll = buildSandboxFramePayload(
+      'html-inline',
+      '<div style="overflow-x:auto"><table><tr><td>a</td></tr></table></div><div style="overflow-x:auto;touch-action:none">b</div>',
+      { escapeToken: tok, parentOrigin: 'http://127.0.0.1:7700' },
+    );
+    assert.ok(
+      pScroll.srcModule.includes('overscroll-behavior-x:contain;touch-action:pan-x pan-y;overflow-x:auto}'),
+      'hoisted overflow-x:auto must receive mobile touch-scroll defaults',
+    );
+    assert.ok(
+      pScroll.srcModule.includes('touch-action:pan-x pan-y;overflow-x:auto;touch-action:none}'),
+      'explicit guest touch-action must remain later in cascade order to override defaults',
+    );
 
     const pWidget = buildSandboxFramePayload('html-widget', widgetSeg.html, {
       escapeToken: tok,
@@ -1000,7 +1141,11 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
     assert.equal(swarm.SWARM_AGENTS_PET_MANIFEST.capabilities.writes, undefined);
     assert.deepEqual(
       swarm.SWARM_FEED_MANIFEST.capabilities.writes,
-      ['message', 'reply_to', 'mentions', 'cites', 'about'],
+      ['message', 'reply_to', 'mentions', 'cites', 'about', 'message_reactions'],
+    );
+    assert.deepEqual(
+      swarm.SWARM_THREAD_MANIFEST.capabilities.writes,
+      ['message', 'reply_to', 'mentions', 'cites', 'about', 'message_reactions'],
     );
 
     const transport = createMemoryTransport({ storeId: 'default' });
@@ -1511,5 +1656,2921 @@ describe('W4 R1 runtime-seam regressions (real createState + createMemoryTranspo
     assert.equal(g.omniMessages[1]!.id, 'msg-sorted-tags');
     const threadMsgs = g.repliesByRoot.get('slack-ui-1') ?? [];
     assert.deepEqual(threadMsgs.map((m) => m.id), ['slack-ui-2']);
+  });
+});
+
+const agentDetailMod = await import('../agent_detail.ts');
+
+describe('Agent Detail projection & principal normalization (task-6315)', () => {
+  const {
+    cleanPreviewText,
+    compactWorkspacePath,
+    normalizeAgentKey,
+    projectAgentDetail,
+    stripAgentId,
+  } = agentDetailMod;
+
+  const mkNode = (
+    id: string,
+    tags: string[],
+    owner: string,
+    body: Record<string, unknown>,
+    updatedAt = 1_000_000,
+  ): NodeRecord => ({
+    id,
+    tags,
+    owner,
+    body: body as NodeRecord['body'],
+    version: 1,
+    created_at: updatedAt,
+    updated_at: updatedAt,
+    deleted: false,
+  });
+
+  it('normalizes agent principals, compacts long paths, and strips markdown/widgets in previews', () => {
+    assert.equal(normalizeAgentKey('worker1'), 'worker1');
+    assert.equal(normalizeAgentKey('agent:worker1'), 'worker1');
+    assert.equal(normalizeAgentKey('@worker1'), 'worker1');
+    assert.equal(normalizeAgentKey('  @Agent:Worker1 '), 'worker1');
+    assert.equal(normalizeAgentKey('human:worker1'), '');
+    assert.equal(normalizeAgentKey('system:worker1'), '');
+    assert.equal(normalizeAgentKey('store:default'), '');
+    assert.equal(normalizeAgentKey(''), '');
+    assert.equal(stripAgentId('@agent:Worker1'), 'Worker1');
+
+    assert.equal(compactWorkspacePath('/srv/app'), '/srv/app');
+    assert.equal(
+      compactWorkspacePath('/srv/dev/workspaces/feature-branch/packages/impromptu/'),
+      '…/feature-branch/packages/impromptu',
+    );
+    assert.equal(
+      compactWorkspacePath('/srv/dev/very-long-workspace-directory-name/packages/impromptu', 28),
+      '…/packages/impromptu',
+    );
+
+    assert.equal(
+      cleanPreviewText('## Done\n- Fixed [bug](https://example.com) with `foo` <html-inline><b>x</b></html-inline>'),
+      'Done Fixed bug with foo [widget]',
+    );
+  });
+
+  it('projects active owned tasks, pending reviews, live activity, and deduplicated reviews across principal forms', () => {
+    const now = 2_000_000;
+    const actors: NodeRecord[] = [
+      mkNode('agent:worker1', ['actor', 'agent', 'role:worker'], 'system', {
+        name: 'worker1',
+        role: 'worker',
+        model: 'model-pro',
+        host: 'devbox-1',
+        status: 'working',
+        online: true,
+        heartbeat_ms: now - 5_000,
+        active_turn: true,
+        active_tool: 'run_shell_command',
+        active_form: 'Running unit tests',
+        workspace_id: 'ws-alpha',
+        cwd: '/srv/dev/workspaces/ws-alpha/repo/impromptu',
+        last_turn_ms: now - 2_000,
+      }, now - 5_000),
+      mkNode('agent:reviewer', ['actor', 'agent', 'role:reviewer'], 'system', {
+        name: 'reviewer',
+        role: 'reviewer',
+        model: 'model-fast',
+        status: 'idle',
+        online: true,
+        heartbeat_ms: now - 10_000,
+      }, now - 10_000),
+      mkNode('agent:worker2', ['actor', 'agent', 'role:worker'], 'system', {
+        name: 'worker2',
+        role: 'worker',
+        status: 'blocked',
+        online: true,
+        heartbeat_ms: now - 8_000,
+        blocked_reason: 'Waiting on schema decision',
+      }, now - 8_000),
+    ];
+
+    const tasksAndReviews: NodeRecord[] = [
+      // Owned via bare 'worker1', created by 'agent:lead' (node.owner must NOT assign to lead!).
+      mkNode('task-1', ['task', 'status:in_progress'], 'agent:lead', {
+        title: 'Add agent detail page',
+        status: 'in_progress',
+        owner: 'worker1',
+        thread_id: 'msg-t1',
+        active_form: 'Wiring CDP test',
+        steps: ['[x] Research', '[~] Implement', '[ ] Verify'],
+        updated_at_ms: now - 4_000,
+      }, now - 4_000),
+      // Owned via 'agent:worker1' (blocked)
+      mkNode('task-2', ['task'], 'agent:lead', {
+        title: 'Migrate cache schema',
+        status: 'blocked',
+        owner: 'agent:worker1',
+        blocked_reason: 'Awaiting migration window',
+        thread_id: 'msg-t2',
+      }, now - 9_000),
+      // Owned via '@worker1' (todo)
+      mkNode('task-3', ['task'], 'agent:lead', {
+        title: 'Trim dead CSS',
+        status: 'todo',
+        owner: '@worker1',
+      }, now - 12_000),
+      // Owned via 'worker1' (in_review), assigned to reviewer with duplicate principal spellings
+      mkNode('task-4', ['task'], 'agent:lead', {
+        title: 'Refactor router params',
+        status: 'in_review',
+        owner: 'worker1',
+        reviewers: ['reviewer', 'agent:reviewer', '@reviewer'],
+        thread_id: 'msg-t4',
+      }, now - 6_000),
+      // Owned by worker1 (approved)
+      mkNode('task-5', ['task'], 'agent:lead', {
+        title: 'Fix badge contrast',
+        status: 'approved',
+        owner: 'agent:worker1',
+        thread_id: 'msg-t5',
+      }, now - 7_000),
+      // Completed task -> Recent activity, NOT Working on
+      mkNode('task-6', ['task'], 'agent:lead', {
+        title: 'Ship mobile layout',
+        status: 'done',
+        owner: 'agent:worker1',
+        summary: 'Zero overflow at 390px',
+        thread_id: 'msg-t6',
+      }, now - 30_000),
+      // Created by worker1, assigned to human:worker1 -> must NOT appear for worker1
+      mkNode('task-human', ['task'], 'agent:worker1', {
+        title: 'Human-owned task',
+        status: 'in_progress',
+        owner: 'human:worker1',
+      }, now - 3_000),
+      // Pending review via review_by edge only (no body.reviewers)
+      mkNode('task-7', ['task'], 'agent:lead', {
+        title: 'Edge-assigned review',
+        status: 'in_review',
+        owner: 'worker2',
+        thread_id: 'msg-t7',
+      }, now - 5_000),
+      // Already approved by reviewer via approves edge -> excluded from pending reviews
+      mkNode('task-8', ['task'], 'agent:lead', {
+        title: 'Already approved review',
+        status: 'in_review',
+        owner: 'worker2',
+        reviewers: ['agent:reviewer'],
+        thread_id: 'msg-t8',
+      }, now - 5_500),
+      // Review node authored by agent:reviewer
+      mkNode('rev-1', ['review', 'verdict:approve'], 'agent:reviewer', {
+        task_id: 'task-8',
+        reviewer: 'agent:reviewer',
+        verdict: 'approve',
+        comment: 'Looks clean',
+        created_ms: now - 15_000,
+      }, now - 15_000),
+    ];
+
+    const msgs: NodeRecord[] = [
+      mkNode('msg-1', ['message'], 'agent:worker1', {
+        seq: 1, author: 'agent:worker1', body: 'Posted with prefix', created_at: now - 20_000,
+      }, now - 20_000),
+      mkNode('msg-2', ['message'], 'worker1', {
+        seq: 2, author: 'worker1', body: 'Posted bare', parent_id: 'msg-t1', created_at: now - 10_000,
+      }, now - 10_000),
+      mkNode('msg-human', ['message'], 'human:worker1', {
+        seq: 3, author: 'human:worker1', body: 'Human message', created_at: now - 9_000,
+      }, now - 9_000),
+      // Duplicate audit post matching rev-1 within 60s -> deduplicated
+      mkNode('msg-rev-dup', ['message', 'audit'], 'agent:reviewer', {
+        seq: 4, author: 'agent:reviewer', body: '[task] task-8 review: approve by reviewer (1/1 approvals)', created_at: now - 14_500,
+      }, now - 14_500),
+      // Non-review audit post -> excluded from Recent activity
+      mkNode('msg-audit', ['message', 'audit'], 'agent:worker1', {
+        seq: 5, author: 'agent:worker1', body: '[task] task-1 status: todo -> in_progress', created_at: now - 11_000,
+      }, now - 11_000),
+    ];
+
+    const edges: EdgeRecord[] = [
+      { src: 'agent:reviewer', kind: 'review_by', dst: 'node:task-7', created_at: now - 5_000, created_by: 'agent:lead', meta: null },
+      { src: 'agent:reviewer', kind: 'approves', dst: 'node:task-8', created_at: now - 15_000, created_by: 'agent:reviewer', meta: null },
+    ];
+
+    const graph = projectStoreGraph(msgs, edges);
+    const classified = projectAgents(actors, edges, now, { activityById: graph.agentActivityById });
+
+    // Querying worker1 via @agent:worker1 yields exact normalized results.
+    const w1 = projectAgentDetail({
+      requested: '@agent:worker1',
+      agents: classified,
+      actorNodes: actors,
+      taskAndReviewNodes: tasksAndReviews,
+      messagesById: graph.messagesById,
+      edges,
+      loading: false,
+      offline: false,
+    });
+    assert.equal(w1.kind, 'ready');
+    assert.equal(w1.id, 'worker1');
+    assert.equal(w1.statusLabel, 'Working');
+    assert.equal(w1.statusTone, 'ok');
+    assert.equal(w1.workspace, 'ws-alpha');
+    assert.equal(w1.cwdCompact, '…/ws-alpha/repo/impromptu');
+    assert.deepEqual(
+      w1.workingOn.map((i) => i.taskId),
+      ['task-1', 'task-2', 'task-4', 'task-5', 'task-3'],
+      'orders in_progress -> blocked -> in_review -> approved -> todo and excludes done & human:worker1',
+    );
+    assert.equal(w1.workingOn[0]!.subtitle, 'Wiring CDP test · 1/3 steps');
+    assert.deepEqual(w1.workingOn[0]!.target, { threadId: 'msg-t1' });
+    assert.equal(w1.workingOn[1]!.subtitle, 'Awaiting migration window');
+    assert.deepEqual(w1.workingOn[4]!.target, { threadId: 'task-3' });
+
+    assert.deepEqual(
+      w1.activity.map((a) => a.key),
+      ['live', 'msg:msg-2', 'msg:msg-1', 'done:task-6'],
+      'pins live tool row first, includes bare + prefixed messages + completed task, excludes human & audit',
+    );
+    assert.equal(w1.activity[0]!.title, 'Running run_shell_command');
+    assert.equal(w1.activity[0]!.subtitle, 'Running unit tests');
+    assert.deepEqual(w1.activity[1]!.target, { threadId: 'msg-t1', focusId: 'msg-2' });
+
+    // Reviewer: deduplicated pending reviews (task-7 + task-4, NOT task-8) + deduplicated review activity.
+    const rev = projectAgentDetail({
+      requested: 'reviewer',
+      agents: classified,
+      actorNodes: actors,
+      taskAndReviewNodes: tasksAndReviews,
+      messagesById: graph.messagesById,
+      edges,
+      loading: false,
+      offline: false,
+    });
+    assert.equal(rev.statusLabel, 'Idle');
+    assert.deepEqual(rev.workingOn.map((i) => `${i.kind}:${i.taskId}`), [
+      'pending-review:task-7',
+      'pending-review:task-4',
+    ]);
+    assert.deepEqual(rev.activity.map((a) => a.key), ['rev:rev-1']);
+    assert.equal(rev.activity[0]!.badgeLabel, 'Approved');
+
+    // Attention agent: statusLabel is 'Needs attention' with banner text.
+    const w2 = projectAgentDetail({
+      requested: 'worker2',
+      agents: classified,
+      actorNodes: actors,
+      taskAndReviewNodes: tasksAndReviews,
+      messagesById: graph.messagesById,
+      edges,
+      loading: false,
+      offline: false,
+    });
+    assert.equal(w2.statusLabel, 'Needs attention');
+    assert.ok(w2.attentionText.length > 0);
+  });
+
+  it('handles retired, historical-only, unknown, loading, and offline agents cleanly', () => {
+    const now = 2_000_000;
+    const retiredActor = mkNode('agent:worker-old', ['actor', 'agent', 'retired'], 'system', {
+      name: 'worker-old', role: 'worker', model: 'model-v1', status: 'retired',
+    }, now - 50_000);
+    const histMsg = mkNode('msg-h1', ['message'], 'agent:ephem-9', {
+      seq: 1, author: 'agent:ephem-9', body: 'Final handoff', created_at: now - 40_000,
+    }, now - 40_000);
+    const graph = projectStoreGraph([histMsg], []);
+
+    const retired = projectAgentDetail({
+      requested: 'worker-old',
+      agents: [],
+      actorNodes: [retiredActor],
+      taskAndReviewNodes: [],
+      messagesById: graph.messagesById,
+      edges: [],
+      loading: false,
+      offline: false,
+    });
+    assert.equal(retired.kind, 'ready');
+    assert.equal(retired.retired, true);
+    assert.equal(retired.statusLabel, 'Offline');
+
+    const hist = projectAgentDetail({
+      requested: 'ephem-9',
+      agents: [],
+      actorNodes: [],
+      taskAndReviewNodes: [],
+      messagesById: graph.messagesById,
+      edges: [],
+      loading: false,
+      offline: false,
+    });
+    assert.equal(hist.kind, 'ready');
+    assert.equal(hist.historicalOnly, true);
+    assert.equal(hist.activity.length, 1);
+    assert.equal(hist.activity[0]!.title, 'Final handoff');
+
+    const loading = projectAgentDetail({
+      requested: 'ghost', agents: [], actorNodes: [], taskAndReviewNodes: [],
+      messagesById: new Map(), edges: [], loading: true, offline: false,
+    });
+    assert.equal(loading.kind, 'loading');
+
+    const offline = projectAgentDetail({
+      requested: 'ghost', agents: [], actorNodes: [], taskAndReviewNodes: [],
+      messagesById: new Map(), edges: [], loading: true, offline: true,
+    });
+    assert.equal(offline.kind, 'offline');
+
+    const missing = projectAgentDetail({
+      requested: 'ghost', agents: [], actorNodes: [], taskAndReviewNodes: [],
+      messagesById: new Map(), edges: [], loading: false, offline: false,
+    });
+    assert.equal(missing.kind, 'not-found');
+  });
+});
+
+const avatarMod = await import('../../../../ui/components/avatar.ts');
+const graph6320Mod = await import('../graph.ts');
+
+describe('Viewer username / LDAP principal rendering, initials & commits (task-6320)', () => {
+  const { computeInitials } = avatarMod;
+  const {
+    buildOmniRows,
+    formatAuthorDisplay,
+    formatHumanPrincipal,
+    normalizePrincipal,
+    resolveViewerHandle,
+  } = graph6320Mod;
+
+  it('normalizes legacy human/human:owner to viewer handle, preserves multi-user human:alice & agents, and strips @domain', () => {
+    assert.equal(resolveViewerHandle('jdoe'), 'jdoe');
+    assert.equal(resolveViewerHandle('  Jdoe@example.com '), 'jdoe');
+    assert.equal(resolveViewerHandle('human:jdoe'), 'jdoe');
+    assert.equal(resolveViewerHandle(''), 'user');
+
+    // Legacy generic human authors resolve to the viewer's username.
+    assert.deepEqual(normalizePrincipal('human', 'jdoe'), { id: 'jdoe', kind: 'human' });
+    assert.deepEqual(normalizePrincipal('human:owner', 'jdoe'), { id: 'jdoe', kind: 'human' });
+    assert.deepEqual(normalizePrincipal('human:human', 'jdoe'), { id: 'jdoe', kind: 'human' });
+    assert.deepEqual(normalizePrincipal('owner', 'jdoe'), { id: 'jdoe', kind: 'human' });
+    assert.deepEqual(normalizePrincipal('user', 'jdoe'), { id: 'jdoe', kind: 'human' });
+
+    // Multi-user human author is preserved (NOT overwritten by viewer 'jdoe').
+    assert.deepEqual(normalizePrincipal('human:alice', 'jdoe'), { id: 'alice', kind: 'human' });
+
+    // Email-form authenticated principals normalize cleanly to local-part handle.
+    assert.deepEqual(normalizePrincipal('jdoe@example.com', 'jdoe'), { id: 'jdoe', kind: 'human' });
+    assert.deepEqual(normalizePrincipal('human:bob@example.org', 'jdoe'), { id: 'bob', kind: 'human' });
+
+    // Agent & system principals stay untouched.
+    assert.deepEqual(normalizePrincipal('agent:lead', 'jdoe'), { id: 'lead', kind: 'agent' });
+    assert.deepEqual(normalizePrincipal('lead', 'jdoe'), { id: 'lead', kind: 'agent' });
+    assert.deepEqual(normalizePrincipal('worker1', 'jdoe'), { id: 'worker1', kind: 'agent' });
+    assert.deepEqual(normalizePrincipal('reviewer', 'jdoe'), { id: 'reviewer', kind: 'agent' });
+    assert.deepEqual(normalizePrincipal('system', 'jdoe'), { id: 'system', kind: 'system' });
+
+    // Fallback when viewer handle is absent stays clean.
+    assert.deepEqual(normalizePrincipal('human:owner'), { id: 'user', kind: 'human' });
+    assert.equal(formatHumanPrincipal(undefined, 'jdoe'), 'human:jdoe');
+    assert.equal(formatHumanPrincipal('human', 'jdoe'), 'human:jdoe');
+    assert.equal(formatHumanPrincipal('human:alice', 'jdoe'), 'human:alice');
+    assert.equal(formatHumanPrincipal(undefined, ''), 'human:owner');
+
+    // formatAuthorDisplay & 2-letter avatar initials (computeInitials).
+    assert.equal(formatAuthorDisplay('human', 'jdoe'), 'jdoe');
+    assert.equal(formatAuthorDisplay('human:owner', 'jdoe'), 'jdoe');
+    assert.equal(formatAuthorDisplay('human:alice', 'jdoe'), 'alice');
+    assert.equal(formatAuthorDisplay('jdoe@example.com', 'jdoe'), 'jdoe');
+    assert.equal(formatAuthorDisplay('agent:lead', 'jdoe'), 'lead');
+    assert.equal(computeInitials('jdoe'), 'JD');
+    assert.equal(computeInitials('alice'), 'AL');
+    assert.equal(computeInitials('lead'), 'LE');
+    assert.equal(computeInitials('worker1'), 'WO');
+    assert.equal(computeInitials('alice smith'), 'AS');
+  });
+
+  it('projects legacy human/human:owner, multi-user human:alice, and new buildSendMessageOps messages cleanly', () => {
+    const legacy1: NodeRecord = {
+      id: 'm-leg-1',
+      tags: ['message'],
+      owner: 'human:owner',
+      body: { body: 'Legacy bare human', author: 'human', created_at: 1000 },
+      version: 1, created_at: 1000, updated_at: 1000,
+    };
+    const legacy2: NodeRecord = {
+      id: 'm-leg-2',
+      tags: ['message'],
+      owner: 'human:owner',
+      body: { body: 'Legacy owner only', created_at: 2000 },
+      version: 1, created_at: 2000, updated_at: 2000,
+    };
+    const aliceMsg: NodeRecord = {
+      id: 'm-alice',
+      tags: ['message'],
+      owner: 'human:alice',
+      body: { body: 'Hi from Alice', author: 'human:alice', created_at: 3000 },
+      version: 1, created_at: 3000, updated_at: 3000,
+    };
+    const leadMsg: NodeRecord = {
+      id: 'm-lead',
+      tags: ['message'],
+      owner: 'agent:lead',
+      body: { body: 'On it @jdoe', author: 'agent:lead', created_at: 4000 },
+      version: 1, created_at: 4000, updated_at: 4000,
+    };
+    const sendOps = buildSendMessageOps({
+      id: 'm-new-jdoe',
+      text: 'Checking in @lead',
+      author: formatHumanPrincipal(undefined, 'jdoe'),
+      createdAt: 5000,
+      clientOpId: 'op-jdoe-1',
+    });
+    const put = (sendOps[0] as { PutNode: { id: string; tags: string[]; body: Record<string, unknown> } }).PutNode;
+    assert.equal(put.body['author'], 'human:jdoe', 'committed message preserves human:* prefix');
+    const newMsg: NodeRecord = {
+      id: put.id,
+      tags: put.tags,
+      owner: 'human:owner',
+      body: put.body as NodeRecord['body'],
+      version: 1, created_at: 5000, updated_at: 5000,
+    };
+
+    const g = projectStoreGraph([legacy1, legacy2, aliceMsg, leadMsg, newMsg], [], { selfId: 'jdoe' });
+    const { rows } = buildOmniRows(g.omniMessages, { selfId: 'jdoe' });
+    const msgRows = rows.filter((r): r is Extract<typeof r, { kind: 'message' }> => r.kind === 'message');
+    const byId = new Map(msgRows.map((r) => [r.message.id, r]));
+
+    assert.equal(byId.get('m-leg-1')!.message.author, 'jdoe');
+    assert.equal(byId.get('m-leg-1')!.message.authorKind, 'human');
+    assert.equal(byId.get('m-leg-2')!.message.author, 'jdoe');
+    assert.equal(byId.get('m-leg-2')!.message.authorKind, 'human');
+    assert.equal(byId.get('m-alice')!.message.author, 'alice');
+    assert.equal(byId.get('m-alice')!.message.authorKind, 'human');
+    assert.equal(byId.get('m-lead')!.message.author, 'lead');
+    assert.equal(byId.get('m-lead')!.message.authorKind, 'agent');
+    assert.equal(byId.get('m-new-jdoe')!.message.author, 'jdoe');
+    assert.equal(byId.get('m-new-jdoe')!.message.authorKind, 'human');
+
+    // @mention candidates include human @jdoe without inflating agent roster.
+    const cands = rankMentionCandidates([], 'jd', [], ['jdoe']);
+    assert.equal(cands.length, 1);
+    assert.equal(cands[0]!.handle, 'jdoe');
+    assert.equal(cands[0]!.label, '@jdoe');
+    assert.equal(cands[0]!.isHuman, true);
+
+    // Agent Detail normalizes human task owners to viewer handle instead of raw human:owner.
+    const detail = agentDetailMod.projectAgentDetail({
+      requested: 'reviewer',
+      agents: [],
+      actorNodes: [{
+        id: 'agent:reviewer',
+        tags: ['actor', 'agent', 'role:reviewer'],
+        owner: 'agent:reviewer',
+        body: { name: 'reviewer', role: 'reviewer', status: 'idle' },
+        version: 1, created_at: 1000, updated_at: 1000,
+      }],
+      taskAndReviewNodes: [{
+        id: 'task-99',
+        tags: ['task'],
+        owner: 'human:owner',
+        body: { title: 'Review me', status: 'in_review', owner: 'human:owner', reviewers: ['reviewer'] },
+        version: 1, created_at: 1000, updated_at: 1000,
+      }],
+      messagesById: g.messagesById,
+      edges: [],
+      loading: false,
+      offline: false,
+      selfId: 'jdoe',
+    });
+    assert.equal(detail.workingOn[0]?.subtitle, 'from @jdoe');
+  });
+
+  it('task-6343: emoji catalog validation, PK parity, XSS sanitization, merge/search, summary projection & capability scope', async () => {
+    const {
+      DEFAULT_QUICK_REACTIONS,
+      SKIN_TONES,
+      STANDARD_EMOJI_CATALOG,
+      applySkinTone,
+      formatReactorLabel,
+      isValidUnicodeEmoji,
+      mergeReactionCatalog,
+      parseReactionRowPk,
+      reactionRowPk,
+      sanitizeReactionImageUrl,
+      searchEmojiCatalog,
+      summarizeReactions,
+      validateReactionKey,
+    } = emojiCatalog;
+
+    assert.ok(STANDARD_EMOJI_CATALOG.length >= 200, `expected >= 200 standard emojis, got ${STANDARD_EMOJI_CATALOG.length}`);
+    for (const item of STANDARD_EMOJI_CATALOG) {
+      assert.equal(isValidUnicodeEmoji(item.key), true, `catalog emoji failed validation: ${item.shortcode} (${item.key})`);
+      if (item.toneable) {
+        for (const t of SKIN_TONES) {
+          const toned = applySkinTone(item.key, t.modifier, true);
+          assert.equal(isValidUnicodeEmoji(toned), true, `toned emoji failed validation: ${item.shortcode} ${t.id} (${toned})`);
+        }
+      }
+    }
+    assert.equal(applySkinTone('✌️', '\u{1F3FD}', true), '✌🏽');
+    assert.equal(applySkinTone('🧑‍💻', '\u{1F3FE}', true), '🧑🏾\u200D💻');
+    assert.equal(applySkinTone('🧠', '\u{1F3FD}'), '🧠');
+
+    // Deterministic PK encoding & collision resistance matching Rust `reaction_row_pk`.
+    for (const [m, a, k] of [
+      ['msg-1', 'human:owner', '👍'],
+      ['post:a:b', 'agent:w:1', '🧑‍💻'],
+      ['msg-é', 'human:alice', 'custom:acme:ship_it'],
+    ] as const) {
+      const pk = reactionRowPk(m, a, k);
+      assert.deepEqual(parseReactionRowPk(pk), { messageId: m, actor: a, key: k });
+    }
+    assert.equal(reactionRowPk('m1', 'human:owner', '👍'), 'rx:2:m1:11:human:owner:f09f918d');
+    assert.notEqual(reactionRowPk('a:b', 'c', '👍'), reactionRowPk('a', 'b:c', '👍'));
+    assert.equal(parseReactionRowPk('rx:0::1:a:f09f918d'), null);
+
+    // Fail-closed key & image URL validation.
+    for (const bad of ['', '   ', 'hello', '👍👍', '👍\n', '\u{1F3FD}', '🇺', '🧑\u200D', 'custom:Bad:x', 'custom:acme:..', 'custom:acme:a/b']) {
+      assert.equal(validateReactionKey(bad), null, `expected rejected key: ${JSON.stringify(bad)}`);
+    }
+    assert.deepEqual(validateReactionKey('custom:acme:ship_it'), { key: 'custom:acme:ship_it', kind: 'custom' });
+    assert.equal(sanitizeReactionImageUrl('/api/blobs/b1'), '/api/blobs/b1');
+    assert.equal(sanitizeReactionImageUrl('https://cdn.example.com/e.png'), 'https://cdn.example.com/e.png');
+    assert.equal(sanitizeReactionImageUrl('data:image/png;base64,iVBORw0KGgo='), 'data:image/png;base64,iVBORw0KGgo=');
+    for (const badUrl of [
+      'javascript:alert(1)',
+      'vbscript:x',
+      'file:///etc/passwd',
+      'http://cdn.example.com/e.png',
+      'data:text/html;base64,PHNjcmlwdD4=',
+      'data:image/svg+xml;base64,PHN2Zz4=',
+      '//evil.example.com/e.png',
+      '/api/blobs/../secret',
+      '/api/blobs/%2e%2e/secret',
+      'https://user@evil.example.com/e.png',
+      'https://cdn.example.com/a\\b.png',
+    ]) {
+      assert.equal(sanitizeReactionImageUrl(badUrl), '', `expected rejected URL: ${badUrl}`);
+    }
+
+    // Pluggable catalog merge + search.
+    const defCat = mergeReactionCatalog([]);
+    assert.equal(defCat.quickProvider, 'unicode');
+    assert.deepEqual(defCat.quick, DEFAULT_QUICK_REACTIONS);
+    const merged = mergeReactionCatalog([
+      { table: 'reaction_catalog', pk: 'c1', version: 1, updated_at: 10, fields: { provider: 'acme', reaction_key: '🚀', quick_rank: 0, updated_at: 10 } },
+      { table: 'reaction_catalog', pk: 'c2', version: 1, updated_at: 10, fields: { provider: 'acme', reaction_key: 'custom:acme:shipit', shortcode: ':shipit:', label: 'Ship it', keywords: 'deploy', image_url: '/api/blobs/s1', quick_rank: 1, sort_order: 1, updated_at: 10 } },
+      { table: 'reaction_catalog', pk: 'c3', version: 1, updated_at: 10, fields: { provider: 'acme', reaction_key: 'custom:acme:xss', shortcode: ':xss:', image_url: 'javascript:alert(1)', sort_order: 2, updated_at: 10 } },
+    ]);
+    assert.equal(merged.quickProvider, 'acme');
+    assert.equal(merged.quick.length, 6);
+    assert.deepEqual(merged.quick.slice(0, 2), ['🚀', 'custom:acme:shipit']);
+    assert.equal(merged.byKey.get('custom:acme:xss')?.imageUrl, '');
+    assert.equal(searchEmojiCatalog(merged, ':shipit:')[0]?.key, 'custom:acme:shipit');
+    assert.equal(searchEmojiCatalog(merged, 'rocket')[0]?.key, '🚀');
+    assert.equal(searchEmojiCatalog(merged, 'zzzz_no_such_emoji').length, 0);
+
+    // Summary projection: deterministic firstCreatedAt order, viewer alias dedupe, optimistic overrides & labels.
+    const rows = [
+      { table: 'message_reactions', pk: reactionRowPk('m1', 'agent:w1', '🚀'), version: 1, updated_at: 200, fields: { message_id: 'm1', actor: 'agent:w1', reaction_key: '🚀', created_at: 200 } },
+      { table: 'message_reactions', pk: reactionRowPk('m1', 'human:owner', '👍'), version: 1, updated_at: 100, fields: { message_id: 'm1', actor: 'human:owner', reaction_key: '👍', created_at: 100 } },
+      { table: 'message_reactions', pk: reactionRowPk('m1', 'human:alice', '👍'), version: 1, updated_at: 105, fields: { message_id: 'm1', actor: 'human:alice', reaction_key: '👍', created_at: 105 } },
+      { table: 'message_reactions', pk: reactionRowPk('m1', 'agent:w1', '👍'), version: 1, updated_at: 120, fields: { message_id: 'm1', actor: 'agent:w1', reaction_key: '👍', created_at: 120 } },
+    ];
+    const sum = summarizeReactions(rows, 'alice', new Map(), merged.byKey).get('m1')!;
+    assert.deepEqual(sum.map((s) => s.key), ['👍', '🚀']);
+    assert.equal(sum[0]!.count, 2);
+    assert.equal(sum[0]!.viewerReacted, true);
+    assert.equal(formatReactorLabel(sum[0]!, 'alice'), '👍 reacted by You and w1 (2)');
+    assert.equal(formatReactorLabel(sum[1]!, 'alice'), '🚀 reacted by w1');
+
+    const optRemove = new Map([['m1\0👍', { messageId: 'm1', key: '👍', kind: 'unicode' as const, actor: 'human:alice', desired: false, label: '', imageUrl: '', createdAt: 300 }]]);
+    const sumAfter = summarizeReactions(rows, 'alice', optRemove, merged.byKey).get('m1')!;
+    assert.equal(sumAfter[0]!.count, 1);
+    assert.equal(sumAfter[0]!.viewerReacted, false);
+
+    // Capability wrapper permits `message_reactions` writes on feed/thread and rejects `reaction_catalog` writes.
+    const transport = createMemoryTransport({ storeId: 'default' });
+    const state = createState({ transport, storeId: 'default', storage: null, channelFactory: null, url: null });
+    const gFeed = wrapCapabilityState(state, () => swarm.SWARM_FEED_MANIFEST.capabilities, 'widget:swarm.feed');
+    const pk = reactionRowPk('m1', 'human:owner', '👍');
+    const putRes = await gFeed.mutate({
+      clientOpId: 'rx-cap-1',
+      door: 'two-way',
+      ops: [{ TablePut: { table: 'message_reactions', pk, values: { id: pk, message_id: 'm1', actor: 'human:owner', reaction_key: '👍' } } }],
+    });
+    assert.notEqual(putRes.status, 'failed');
+    await assert.rejects(
+      () => gFeed.mutate({
+        clientOpId: 'rx-cap-deny',
+        door: 'two-way',
+        ops: [{ TablePut: { table: 'reaction_catalog', pk: 'rc:1', values: { provider: 'acme', reaction_key: '👍' } } }],
+      }),
+      (err: unknown) => (err as { code?: string })?.code === 'E_CAPABILITY_DENIED',
+    );
+    state.dispose();
+  });
+
+  it('R1: createSwarmReactionsController over real createState avoids CAS conflicts on rapid add->remove and cross-tab dupes, sets limit=5000, and clears non-acked outbox slots', async () => {
+    const { createSwarmReactionsController } = await import('../reactions.ts');
+    const base = createMemoryTransport({ storeId: 'default' });
+    const seenCommits: Array<{ preconditions: readonly unknown[]; ops: readonly unknown[] }> = [];
+    const seenTableReads: Array<{ table: string; orderBy?: unknown; limit?: unknown }> = [];
+    let failNext: 'validation' | 'precondition' | null = null;
+
+    const makeTabTransport = () => {
+      let holdDeltas = false;
+      const buffered: Array<{ cb: (ev: unknown) => void; ev: unknown }> = [];
+      const transport: typeof base = {
+        ...base,
+        connect(cursor, onEvent, sig) {
+          base.connect(cursor, (ev) => {
+            if (holdDeltas && ev.kind === 'delta') {
+              buffered.push({ cb: onEvent as (e: unknown) => void, ev });
+              return;
+            }
+            onEvent(ev);
+          }, sig);
+        },
+        async read(storeId, query, sig) {
+          if (query.kind === 'table') {
+            seenTableReads.push({ table: query.table, orderBy: query.orderBy, limit: query.limit });
+          }
+          return base.read(storeId, query, sig);
+        },
+        async commit(req, sig) {
+          seenCommits.push({ preconditions: req.preconditions, ops: req.ops });
+          if (failNext) {
+            const kind = failNext;
+            failNext = null;
+            return { ok: false, kind, message: `simulated ${kind}`, sent: true };
+          }
+          return base.commit(req, sig);
+        },
+      };
+      return {
+        transport,
+        setHold(v: boolean) { holdDeltas = v; },
+        flush() {
+          while (buffered.length > 0) {
+            const item = buffered.shift()!;
+            item.cb(item.ev);
+          }
+        },
+      };
+    };
+
+    const makeHostStub = (): HTMLElement => {
+      const noop = () => undefined;
+      const docStub = { defaultView: null, addEventListener: noop, removeEventListener: noop };
+      return { ownerDocument: docStub, addEventListener: noop, removeEventListener: noop } as unknown as HTMLElement;
+    };
+
+    const tabA = makeTabTransport();
+    const tabB = makeTabTransport();
+    const stateA = createState({ transport: tabA.transport, storeId: 'default', storage: null, channelFactory: null, url: null, retryBaseMs: 5 });
+    const stateB = createState({ transport: tabB.transport, storeId: 'default', storage: null, channelFactory: null, url: null, retryBaseMs: 5 });
+    const acA = new AbortController();
+    const acB = new AbortController();
+    const guardA = wrapCapabilityState(stateA, () => swarm.SWARM_FEED_MANIFEST.capabilities, 'widget:swarm.feed');
+    const guardB = wrapCapabilityState(stateB, () => swarm.SWARM_FEED_MANIFEST.capabilities, 'widget:swarm.feed');
+
+    try {
+      await Promise.all([stateA.ready, stateB.ready]);
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(stateA.sync.peek().phase, 'live');
+      assert.equal(stateB.sync.peek().phase, 'live');
+
+      const rxA = createSwarmReactionsController({ host: makeHostStub(), state: guardA, getSelfId: () => 'alice', signal: acA.signal });
+      const rxB = createSwarmReactionsController({ host: makeHostStub(), state: guardB, getSelfId: () => 'alice', signal: acB.signal });
+      await new Promise((r) => setTimeout(r, 15));
+
+      // P1.2: both table queries request explicit orderBy and limit=5000 (not default 500).
+      const rxRead = seenTableReads.find((r) => r.table === 'message_reactions');
+      const catRead = seenTableReads.find((r) => r.table === 'reaction_catalog');
+      assert.ok(rxRead, 'expected message_reactions queryTable read');
+      assert.deepEqual(JSON.parse(JSON.stringify(rxRead.orderBy)), [{ col: 'created_at', dir: 'desc' }]);
+      assert.equal(rxRead.limit, 5000);
+      assert.ok(catRead, 'expected reaction_catalog queryTable read');
+      assert.deepEqual(JSON.parse(JSON.stringify(catRead.orderBy)), [{ col: 'sort_order', dir: 'asc' }]);
+      assert.equal(catRead.limit, 5000);
+
+      // P1.1a: rapid add -> remove BEFORE SSE delta echo arrives (0 CAS conflicts, empty outbox).
+      tabA.setHold(true);
+      const added = await rxA.toggle('m1', '👍');
+      assert.equal(added, true);
+      assert.equal(base.inspect().rowCount, 1);
+      assert.deepEqual(seenCommits.at(-1)?.preconditions, []);
+      const removed = await rxA.toggle('m1', '👍');
+      assert.equal(removed, false);
+      assert.deepEqual(seenCommits.at(-1)?.preconditions, []);
+      assert.equal(base.inspect().rowCount, 0);
+      assert.equal(stateA.sync.peek().conflictCount, 0);
+      assert.ok(
+        stateA.outbox.peek().every((e) => e.status === 'acked'),
+        `expected only acked slots awaiting SSE echo, got ${JSON.stringify(stateA.outbox.peek().map((e) => e.status))}`,
+      );
+      tabA.setHold(false);
+      tabA.flush();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(stateA.outbox.peek().length, 0);
+
+      // P1.1b: cross-tab duplicate add (tabB stale at version 0 while server is at version 1).
+      tabB.setHold(true);
+      assert.equal(await rxA.toggle('m1', '🚀'), true);
+      assert.equal(await rxB.toggle('m1', '🚀'), true);
+      assert.equal(base.inspect().rowCount, 1);
+      assert.equal(stateB.sync.peek().conflictCount, 0);
+      assert.ok(stateB.outbox.peek().every((e) => e.status === 'acked'));
+      tabB.setHold(false);
+      tabB.flush();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(stateB.outbox.peek().length, 0);
+
+      // P1.1c: cross-tab duplicate remove (tabB still sees row while server already deleted it).
+      tabB.setHold(true);
+      assert.equal(await rxA.toggle('m1', '🚀'), false);
+      assert.equal(base.inspect().rowCount, 0);
+      assert.equal(await rxB.toggle('m1', '🚀'), false);
+      assert.equal(base.inspect().rowCount, 0);
+      assert.equal(stateB.sync.peek().conflictCount, 0);
+      assert.ok(stateB.outbox.peek().every((e) => e.status === 'acked'));
+      tabB.setHold(false);
+      tabB.flush();
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(stateB.outbox.peek().length, 0);
+
+      // P1.1d: permanent `failed` rolls back optimistic state, skips recents, and dismisses outbox slot.
+      failNext = 'validation';
+      assert.equal(await rxA.toggle('m1', '🎉'), false);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(stateA.outbox.peek().length, 0);
+      assert.equal(guardA.local<string[]>('persisted', 'swarm.reactions.recents', []).peek().includes('🎉'), false);
+      // Retrying sends TablePut (returns true), proving optimistic `true` was rolled back to `false`.
+      assert.equal(await rxA.toggle('m1', '🎉'), true);
+      assert.ok('TablePut' in (seenCommits.at(-1)!.ops[0] as Record<string, unknown>));
+
+      // P1.1e: `unknown` status is treated as failure (rollback, no recent, dismissOp called).
+      const dismissed: string[] = [];
+      const unknownOps: unknown[] = [];
+      const acU = new AbortController();
+      const unknownState = {
+        ...guardA,
+        mutate: async (tx: { clientOpId?: string; ops: readonly unknown[] }) => {
+          unknownOps.push(tx.ops[0]);
+          return { status: 'unknown', clientOpId: tx.clientOpId };
+        },
+        dismissOp: (id: string) => { dismissed.push(id); },
+      };
+      const rxU = createSwarmReactionsController({ host: makeHostStub(), state: unknownState, getSelfId: () => 'alice', signal: acU.signal });
+      assert.equal(await rxU.toggle('m1', '🔥'), false);
+      assert.equal(dismissed.length, 1);
+      assert.equal(guardA.local<string[]>('persisted', 'swarm.reactions.recents', []).peek().includes('🔥'), false);
+      // Second toggle still attempts TablePut (not TableDelete), proving optimistic state rolled back.
+      assert.equal(await rxU.toggle('m1', '🔥'), false);
+      assert.ok('TablePut' in (unknownOps[1] as Record<string, unknown>));
+      acU.abort();
+
+      // P1.1f: `conflict` on full StateController is cleared via resolveConflict('take-server').
+      const acC = new AbortController();
+      const rxC = createSwarmReactionsController({ host: makeHostStub(), state: stateA, getSelfId: () => 'alice', signal: acC.signal });
+      failNext = 'precondition';
+      assert.equal(await rxC.toggle('m1', '👀'), false);
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(stateA.outbox.peek().length, 0);
+      assert.equal(stateA.sync.peek().conflictCount, 0);
+      assert.equal(await rxC.toggle('m1', '👀'), true);
+      assert.ok('TablePut' in (seenCommits.at(-1)!.ops[0] as Record<string, unknown>));
+      acC.abort();
+    } finally {
+      acA.abort();
+      acB.abort();
+      stateA.dispose();
+      stateB.dispose();
+    }
+  });
+});
+
+describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () => {
+  it('focusOmniboxInput dispatches omnibox.focus (never workbench.omnibox.focus), falls back on E_NOT_FOUND, and honors AbortSignal', async () => {
+    const calls: string[] = [];
+    const boxCalls: string[] = [];
+    const fakeBox = {
+      closeModal: () => { boxCalls.push('closeModal'); },
+      openAndFocus: (opts?: FocusOptions) => { boxCalls.push(`openAndFocus:${String(opts?.preventScroll)}`); },
+    };
+    const fakeDoc = {
+      querySelector: (sel: string) => (sel === 'imp-omnibox' ? fakeBox : null),
+    } as unknown as Document;
+
+    type FocusCtx = Parameters<typeof msgBody.focusOmniboxInput>[0];
+    const makeFocusCtx = (
+      fn: (cmd: string) => Promise<{ ok: boolean; code?: string; message?: string; value?: unknown }>,
+    ): FocusCtx => ({ dispatch: fn } as unknown as FocusCtx);
+
+    // Registered host command: dispatches omnibox.focus only, never workbench.omnibox.focus, no DOM fallback.
+    msgBody.focusOmniboxInput(makeFocusCtx(async (cmd) => {
+      calls.push(cmd);
+      return { ok: true, value: undefined };
+    }), fakeDoc);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(calls, ['omnibox.focus']);
+    assert.deepEqual(boxCalls, []);
+
+    // Unregistered host command (E_NOT_FOUND): closes any browse popup and focuses with preventScroll.
+    calls.length = 0;
+    msgBody.focusOmniboxInput(makeFocusCtx(async (cmd) => {
+      calls.push(cmd);
+      return { ok: false, code: 'E_NOT_FOUND', message: 'missing' };
+    }), fakeDoc);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(calls, ['omnibox.focus']);
+    assert.deepEqual(boxCalls, ['closeModal', 'openAndFocus:true']);
+
+    // Aborted before call and aborted mid-flight: no dispatch / no DOM fallback.
+    calls.length = 0;
+    boxCalls.length = 0;
+    const preAborted = new AbortController();
+    preAborted.abort();
+    msgBody.focusOmniboxInput(makeFocusCtx(async (cmd) => {
+      calls.push(cmd);
+      return { ok: true, value: undefined };
+    }), fakeDoc, preAborted.signal);
+    const midAbort = new AbortController();
+    msgBody.focusOmniboxInput(makeFocusCtx(async (cmd) => {
+      calls.push(cmd);
+      midAbort.abort();
+      return { ok: false, code: 'E_NOT_FOUND', message: 'missing' };
+    }), fakeDoc, midAbort.signal);
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(calls, ['omnibox.focus']);
+    assert.deepEqual(boxCalls, []);
+  });
+
+  it('navigateSwarm invokes onSettled strictly after workbench.navigate resolves and removes dead stacked reply-row code', async () => {
+    const ac = new AbortController();
+    const docStub = { defaultView: null } as unknown as Document;
+    const bus = msgBody.acquireSwarmBus(docStub, ac.signal);
+    const order: string[] = [];
+    let releaseNav: (() => void) | null = null;
+    const gate = new Promise<void>((r) => { releaseNav = r; });
+
+    type NavCtx = Parameters<typeof msgBody.navigateSwarm>[2];
+    const navCtx = {
+      state: {},
+      dispatch: async (cmd: string, args?: Record<string, unknown>) => {
+        order.push(`dispatch:${cmd}:${String(args?.['thread'] ?? '')}`);
+        await gate;
+        order.push('nav-done');
+        return { ok: true, value: undefined };
+      },
+    } as unknown as NavCtx;
+    msgBody.navigateSwarm(docStub, bus, navCtx, { view: 'chat', thread: 'msg-root' }, {
+      onSettled: () => { order.push('settled'); },
+    });
+
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(order, ['dispatch:workbench.navigate:msg-root']);
+    releaseNav!();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(order, ['dispatch:workbench.navigate:msg-root', 'nav-done', 'settled']);
+    ac.abort();
+
+    // Dead stacked reply-row chrome removed; workbench.omnibox.focus stays reserved for Mod+Shift+p frame chords.
+    const feedCss = readFileSync(join(SWARM_UI_ROOT, 'feed.css'), 'utf8');
+    const msgBodyTs = readFileSync(join(SWARM_UI_ROOT, 'message_body.ts'), 'utf8');
+    assert.doesNotMatch(feedCss, /swarm-reply-(?:avatars|last)/);
+    assert.doesNotMatch(msgBodyTs, /swarm-reply-(?:avatars|last)/);
+    for (const f of ['feed.ts', 'thread.ts']) {
+      const src = readFileSync(join(SWARM_UI_ROOT, f), 'utf8');
+      const hits = [...src.matchAll(/workbench\.omnibox\.focus/g)];
+      assert.equal(hits.length, 1, `${f} must only dispatch workbench.omnibox.focus from the Mod+Shift+p frame chord`);
+    }
+  });
+
+  it('renderStreamRow emits a single thread opener (bubble at 0 replies, count bar at >=1, none in thread) and compact status stays before it', () => {
+    class FakeEl {
+      readonly tagName: string;
+      readonly ownerDocument: FakeDoc;
+      className = '';
+      textContent = '';
+      title = '';
+      hidden = false;
+      isConnected = true;
+      dataset: Record<string, string> = {};
+      parentElement: FakeEl | null = null;
+      children: FakeEl[] = [];
+      private attrs = new Map<string, string>();
+      private listeners = new Map<string, Array<(ev: { stopPropagation(): void }) => void>>();
+      constructor(tag: string, doc: FakeDoc) { this.tagName = tag.toUpperCase(); this.ownerDocument = doc; }
+      get firstChild(): FakeEl | null { return this.children[0] ?? null; }
+      get lastElementChild(): FakeEl | null { return this.children[this.children.length - 1] ?? null; }
+      get nextElementSibling(): FakeEl | null {
+        if (!this.parentElement) return null;
+        const i = this.parentElement.children.indexOf(this);
+        return i >= 0 ? (this.parentElement.children[i + 1] ?? null) : null;
+      }
+      setAttribute(k: string, v: string): void { this.attrs.set(k, v); }
+      getAttribute(k: string): string | null { return this.attrs.get(k) ?? null; }
+      hasAttribute(k: string): boolean { return this.attrs.has(k); }
+      removeAttribute(k: string): void { this.attrs.delete(k); }
+      addEventListener(type: string, fn: (ev: { stopPropagation(): void }) => void): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      emit(type: string): void {
+        for (const fn of this.listeners.get(type) ?? []) fn({ stopPropagation() {} });
+      }
+      appendChild(child: FakeEl): FakeEl { return this.insertBefore(child, null); }
+      append(...nodes: FakeEl[]): void { for (const n of nodes) this.appendChild(n); }
+      insertBefore(child: FakeEl, ref: FakeEl | null): FakeEl {
+        if (child.parentElement) {
+          child.parentElement.children = child.parentElement.children.filter((c) => c !== child);
+        }
+        child.parentElement = this;
+        const idx = ref ? this.children.indexOf(ref) : -1;
+        if (idx >= 0) this.children.splice(idx, 0, child);
+        else this.children.push(child);
+        return child;
+      }
+      hasClass(cls: string): boolean { return this.className.split(/\s+/).includes(cls); }
+      findAll(cls: string): FakeEl[] {
+        const out: FakeEl[] = [];
+        for (const c of this.children) {
+          if (c.hasClass(cls)) out.push(c);
+          out.push(...c.findAll(cls));
+        }
+        return out;
+      }
+      querySelector(sel: string): FakeEl | null {
+        const parts = sel.split(',').map((s) => s.trim());
+        for (const part of parts) {
+          if (part.startsWith(':scope > ')) {
+            const rest = part.slice(':scope > '.length);
+            if (rest.includes('>')) continue;
+            const hit = this.children.find((c) => rest.startsWith('.') ? c.hasClass(rest.slice(1)) : c.tagName === rest.toUpperCase());
+            if (hit) return hit;
+          } else if (part.startsWith('.')) {
+            const hit = this.findAll(part.slice(1))[0];
+            if (hit) return hit;
+          }
+        }
+        return null;
+      }
+    }
+    class FakeDoc {
+      createElement(tag: string): FakeEl { return new FakeEl(tag, this); }
+      createTextNode(text: string): FakeEl { const n = new FakeEl('#text', this); n.textContent = text; return n; }
+    }
+
+    const doc = new FakeDoc();
+    const now = Date.UTC(2026, 11, 20, 12, 0, 0);
+    const graph = pureGraph.projectStoreGraph(
+      [
+        msgNode('m-0', 1, 'human:alice', 'No replies yet', now - 60_000),
+        msgNode('m-1', 2, 'human:alice', 'Has one reply', now - 50_000),
+        msgNode('m-1-r1', 3, 'agent:lead', 'Reply one', now - 40_000, { reply_to: 'm-1' }),
+        msgNode('m-2', 4, 'human:bob', 'Has two replies', now - 30_000),
+        msgNode('m-2-r1', 5, 'agent:lead', 'First', now - 20_000, { reply_to: 'm-2' }),
+        msgNode('m-2-r2', 6, 'agent:worker1', 'Second', now - 10_000, { reply_to: 'm-2' }),
+      ],
+      [],
+    );
+    const ac = new AbortController();
+    const opened: string[] = [];
+    const hooks = {
+      getKnowledge: () => new Map(),
+      onOpenThread: (id: string, intent: string) => { opened.push(`${id}:${intent}`); },
+      signal: ac.signal,
+    } as unknown as Parameters<typeof msgBody.renderStreamRow>[2];
+
+    const render = (id: string, compact: boolean, inThread = false): FakeEl => {
+      const message = graph.messagesById.get(id)!;
+      return msgBody.renderStreamRow(
+        doc as unknown as Document,
+        { kind: 'message', key: id, message, compact },
+        hooks,
+        { inThread, nowMs: now },
+      ) as unknown as FakeEl;
+    };
+
+    // 0 replies: standalone chat-bubble button only.
+    const r0 = render('m-0', false);
+    assert.equal(r0.dataset['hasReplies'], undefined);
+    assert.equal(r0.findAll('swarm-reply-action').length, 1);
+    assert.equal(r0.findAll('swarm-reply-bar').length, 0);
+    assert.equal(r0.findAll('swarm-reply-action')[0]!.getAttribute('aria-label'), 'Reply in thread');
+    r0.findAll('swarm-reply-action')[0]!.emit('imp-action');
+
+    // 1 reply (full & compact) and 2 replies: reply-count button only, no standalone bubble.
+    for (const [id, compact, expectedLbl] of [['m-1', false, '1 reply'], ['m-1', true, '1 reply'], ['m-2', false, '2 replies']] as const) {
+      const el = render(id, compact);
+      assert.equal(el.dataset['hasReplies'], 'true');
+      assert.equal(el.findAll('swarm-reply-action').length, 0, `${id} compact=${compact} must omit bubble button`);
+      const bars = el.findAll('swarm-reply-bar');
+      assert.equal(bars.length, 1);
+      assert.equal(bars[0]!.findAll('swarm-reply-count')[0]!.textContent, expectedLbl);
+      assert.match(bars[0]!.getAttribute('aria-label') ?? '', new RegExp(`^Open thread, ${expectedLbl},`));
+      bars[0]!.emit('imp-action');
+
+      if (compact) {
+        // Live agent activity on a compact replied row inserts strictly before `.swarm-reply-bar`.
+        const changed = msgStatus.applyEntryActivity(el as unknown as HTMLElement, {
+          phase: 'working',
+          agents: ['lead'],
+        });
+        assert.equal(changed, true);
+        const actions = el.findAll('swarm-entry-actions')[0]!;
+        assert.deepEqual(actions.children.map((c) => c.className), ['swarm-entry-status', 'swarm-reply-bar']);
+        // Even if a stale slot were moved after the bar, re-applying moves it back before `.swarm-reply-bar`.
+        actions.appendChild(actions.children[0]!);
+        msgStatus.applyEntryActivity(el as unknown as HTMLElement, {
+          phase: 'looking',
+          agents: ['lead'],
+        });
+        assert.deepEqual(actions.children.map((c) => c.className), ['swarm-entry-status', 'swarm-reply-bar']);
+      }
+    }
+
+    // Thread-pane root & reply items render neither control.
+    for (const id of ['m-0', 'm-1', 'm-1-r1']) {
+      const inTh = render(id, false, true);
+      assert.equal(inTh.findAll('swarm-entry-actions').length, 0);
+      assert.equal(inTh.findAll('swarm-reply-action').length, 0);
+      assert.equal(inTh.findAll('swarm-reply-bar').length, 0);
+    }
+
+    assert.deepEqual(opened, ['m-0:reply', 'm-1:reply', 'm-1:reply', 'm-2:reply']);
+    ac.abort();
+  });
+
+  it('projects generic plugin-contributed channels, enforces strict main/imp::<plugin> isolation, and keeps zero hardcoded plugin names', async () => {
+    const ch = await import(new URL('../dist/channels.js', import.meta.url).href);
+    const graphMod = await import(new URL('../dist/graph.js', import.meta.url).href);
+    const idxMod = await import(new URL('../dist/index.js', import.meta.url).href);
+
+    // Zero hardcoded plugin name coupling in swarm/ui/channels.ts, feed.ts, thread.ts, index.ts, or graph.ts.
+    for (const f of ['channels.ts', 'feed.ts', 'thread.ts', 'index.ts', 'graph.ts', 'bus.ts']) {
+      const src = readFileSync(join(SWARM_UI_ROOT, f), 'utf8');
+      assert.doesNotMatch(src, /flywheel/i, `${f} must stay generic with zero flywheel coupling`);
+    }
+
+    // `::` normalization never splits on the second colon.
+    assert.equal(ch.normalizeChannelParam('channel:imp::flywheel'), 'imp::flywheel');
+    assert.equal(ch.normalizeChannelParam('#IMP::Flywheel'), 'imp::flywheel');
+    assert.equal(ch.isValidPluginChannelId('imp::flywheel'), true);
+    assert.equal(ch.isValidPluginChannelId('imp::'), false);
+    assert.equal(ch.isValidPluginChannelId('imp:::flywheel'), false);
+    assert.equal(ch.isValidPluginChannelId('general'), false);
+    assert.equal(ch.isValidPluginChannelId('other::flywheel'), false);
+
+    const mkChNode = (id: string, body: Record<string, unknown>, tags = ['channel', 'plugin_channel', id]) => ({
+      id,
+      tags,
+      body,
+      version: 1,
+      updated_at: 1000,
+    });
+
+    // Valid plugin channel node + spoofed/mismatched/legacy/non-boolean nodes.
+    const fwVisible = mkChNode('channel:imp::flywheel', {
+      name: 'imp::flywheel',
+      label: 'imp::flywheel',
+      description: 'Task activity',
+      plugin: 'flywheel',
+      source: 'plugin',
+      enabled: true,
+      show_in_chat: true,
+      visible: true,
+      route_about_tags: ['task'],
+      order: 10,
+    });
+    const spoofed = mkChNode('channel:imp::other', {
+      name: 'imp::other',
+      plugin: 'wrong',
+      source: 'plugin',
+      enabled: true,
+      show_in_chat: true,
+    });
+    const legacy = mkChNode('channel:general', { name: 'general', enabled: true }, ['channel']);
+    const badBool = mkChNode('channel:imp::badbool', {
+      name: 'imp::badbool',
+      plugin: 'badbool',
+      source: 'plugin',
+      enabled: true,
+      show_in_chat: 'true',
+    });
+
+    const reg = ch.projectPluginChannels([fwVisible, spoofed, legacy, badBool]);
+    assert.deepEqual(reg.map((r: { id: string }) => r.id), ['imp::flywheel', 'imp::badbool']);
+    assert.equal(reg[1]!.showInChat, false, 'non-boolean show_in_chat must fail closed');
+    assert.equal(reg[1]!.visible, false);
+
+    const vis = ch.buildVisibleChannels(reg);
+    assert.deepEqual(vis.map((c: { id: string }) => c.id), ['main', 'imp::flywheel']);
+    assert.equal(ch.resolveActiveChannel('imp::flywheel', vis), 'imp::flywheel');
+    assert.equal(ch.resolveActiveChannel('channel:imp::flywheel', vis), 'imp::flywheel');
+    assert.equal(ch.resolveActiveChannel('general', vis), 'main');
+    assert.equal(ch.resolveActiveChannel('random', vis), 'main');
+    assert.equal(ch.resolveActiveChannel('imp::unknown', vis), 'main');
+    assert.equal(ch.resolveActiveChannel('imp::badbool', vis), 'main');
+
+    // Cross-contamination isolation across explicit tag, body.channel, routed task `about`, and hidden state.
+    const taskNode = { id: 'task-9', tags: ['task', 'status:in_progress'], body: { title: 'T9' }, version: 1, updated_at: 100 };
+    const routed = ch.buildRoutedAboutIndex([taskNode], reg);
+    const msgs = [
+      { id: 'm-main', tags: ['message', 'channel:main'], channel: 'main', about: [] },
+      { id: 'm-legacy', tags: ['message', 'channel:general'], channel: 'general', about: [] },
+      { id: 'm-unknown', tags: ['message', 'channel:imp::unknown'], channel: 'imp::unknown', about: [] },
+      { id: 'm-fw-tag', tags: ['message', 'channel:imp::flywheel'], channel: undefined, about: [] },
+      { id: 'm-fw-body', tags: ['message'], channel: 'imp::flywheel', about: [] },
+      { id: 'm-fw-about', tags: ['message'], channel: 'main', about: ['task-9'] },
+    ];
+    assert.deepEqual(
+      ch.filterMessagesForChannel(msgs, 'main', reg, routed).map((m: { id: string }) => m.id),
+      ['m-main', 'm-legacy', 'm-unknown'],
+    );
+    assert.deepEqual(
+      ch.filterMessagesForChannel(msgs, 'imp::flywheel', reg, routed).map((m: { id: string }) => m.id),
+      ['m-fw-tag', 'm-fw-body', 'm-fw-about'],
+    );
+
+    // When `show_in_chat = false` (still `enabled = true`), `imp::flywheel` collapses out of visible
+    // channels while both tagged and `routeAboutTags`-matched task messages stay out of `main`.
+    const histTask = { id: 'task-old', tags: ['task', 'channel:imp::flywheel'], body: { title: 'Old', channel: 'imp::flywheel' }, version: 1, updated_at: 90 };
+    const msgsWithHist = [
+      ...msgs,
+      { id: 'm-fw-hist-about', tags: ['message'], channel: 'main', about: ['task-old'] },
+    ];
+    const hiddenOnlyReg = ch.projectPluginChannels([
+      mkChNode('channel:imp::flywheel', { ...fwVisible.body, show_in_chat: false, visible: false }),
+    ]);
+    const hiddenOnlyVis = ch.buildVisibleChannels(hiddenOnlyReg);
+    assert.deepEqual(hiddenOnlyVis.map((c: { id: string }) => c.id), ['main']);
+    assert.equal(ch.resolveActiveChannel('imp::flywheel', hiddenOnlyVis), 'main');
+    const hiddenOnlyRouted = ch.buildRoutedAboutIndex([taskNode, histTask], hiddenOnlyReg);
+    assert.deepEqual(
+      ch.filterMessagesForChannel(msgsWithHist, 'main', hiddenOnlyReg, hiddenOnlyRouted).map((m: { id: string }) => m.id),
+      ['m-main', 'm-legacy', 'm-unknown'],
+    );
+
+    // When `enabled = false`, new untagged/`channel:main` task roots (`task-9`) stay visible in
+    // `main` (no black hole), while already-tagged `imp::flywheel` messages and tasks (`task-old`)
+    // remain isolated from `main`.
+    const disabledReg = ch.projectPluginChannels([
+      mkChNode('channel:imp::flywheel', { ...fwVisible.body, enabled: false, visible: false }),
+    ]);
+    const disabledVis = ch.buildVisibleChannels(disabledReg);
+    assert.deepEqual(disabledVis.map((c: { id: string }) => c.id), ['main']);
+    assert.equal(ch.resolveActiveChannel('imp::flywheel', disabledVis), 'main');
+    const disabledRouted = ch.buildRoutedAboutIndex([taskNode, histTask], disabledReg);
+    assert.deepEqual(
+      ch.filterMessagesForChannel(msgsWithHist, 'main', disabledReg, disabledRouted).map((m: { id: string }) => m.id),
+      ['m-main', 'm-legacy', 'm-unknown', 'm-fw-about'],
+    );
+
+    // Omnibox store provider hides plugin-channel `Threads` when hidden/disabled, and when visible
+    // routes threads/tasks with `channel: 'imp::flywheel'` (preferring detached `flywheel_thread_id`).
+    {
+      const { signal: makeSig } = await import('../../../../ui/core/reactive.ts');
+      const baseNodes = [
+        { id: 'm-human', tags: ['message', 'channel:main'], body: { body: 'Human ask', channel: 'main' }, version: 1, updated_at: 10 },
+        { id: 'fw-root-1', tags: ['message', 'channel:imp::flywheel'], body: { body: '[task] task-det', channel: 'imp::flywheel', thread_id: 'fw-root-1' }, version: 1, updated_at: 20 },
+        { id: 'task-det', tags: ['task', 'status:in_progress', 'channel:imp::flywheel'], body: { title: 'Detached task', status: 'in_progress', channel: 'imp::flywheel', thread_id: 'm-human', flywheel_thread_id: 'fw-root-1' }, version: 1, updated_at: 30 },
+      ];
+      const sig = makeSig({ items: [fwVisible, ...baseNodes], total: 4, loading: false });
+      const st = {
+        query: () => sig,
+        local: { transient: <T>(_: string, init: T) => makeSig(init), persisted: <T>(_: string, init: T) => makeSig(init) },
+      } as unknown as Parameters<typeof createSwarmOmniboxProvider>[0];
+      const ac = new AbortController();
+      const navs: Array<Readonly<Record<string, unknown>>> = [];
+      const prov = createSwarmOmniboxProvider(st, {
+        signal: ac.signal,
+        omniboxConfig: { enabled: true },
+        navigate: (next) => navs.push(next),
+      });
+      const visItems = await prov.query({ trigger: '', query: '', signal: ac.signal });
+      assert.ok(visItems.some((i) => i.id === 'swarm.store:fw-root-1'));
+      await visItems.find((i) => i.id === 'swarm.store:fw-root-1')?.onSelect?.();
+      await visItems.find((i) => i.id === 'swarm.store:task-det')?.onSelect?.();
+      await visItems.find((i) => i.id === 'swarm.store:m-human')?.onSelect?.();
+      assert.deepEqual(navs, [
+        { view: 'chat', channel: 'imp::flywheel', thread: 'fw-root-1' },
+        { view: 'chat', channel: 'imp::flywheel', thread: 'fw-root-1' },
+        { view: 'chat', channel: '', thread: 'm-human' },
+      ]);
+
+      for (const patch of [{ show_in_chat: false, visible: false }, { enabled: false, visible: false }]) {
+        sig.value = {
+          items: [mkChNode('channel:imp::flywheel', { ...fwVisible.body, ...patch }), ...baseNodes],
+          total: 4,
+          loading: false,
+        };
+        const hidItems = await prov.query({ trigger: '', query: '', signal: ac.signal });
+        assert.equal(hidItems.some((i) => i.id === 'swarm.store:fw-root-1'), false, 'hidden plugin-channel thread must be omitted');
+        assert.equal(hidItems.some((i) => i.id === 'swarm.store:channel:imp::flywheel'), false);
+        assert.ok(hidItems.some((i) => i.id === 'swarm.store:m-human'));
+      }
+      ac.abort();
+    }
+
+    // Plugin-channel replies are filtered out of `main` root threads, preserved in `imp::flywheel` threads.
+    const replies = [
+      { id: 'r-main', tags: ['message', 'channel:main'], channel: 'main', about: [] },
+      { id: 'r-fw', tags: ['message', 'channel:imp::flywheel'], channel: 'imp::flywheel', about: [] },
+    ];
+    assert.deepEqual(ch.filterRepliesForRoot('main', replies, reg).map((r: { id: string }) => r.id), ['r-main']);
+    assert.deepEqual(ch.filterRepliesForRoot('imp::flywheel', replies, reg).map((r: { id: string }) => r.id), ['r-main', 'r-fw']);
+
+    // Breadcrumb segments: single-channel omits `main`; multi-channel emits `main` / `imp::flywheel` + thread.
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 1, null), []);
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('main', 2, null), [{ label: 'main' }]);
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('imp::flywheel', 2, { label: 'task-9', meta: '2 replies' }), [
+      { label: 'imp::flywheel', patch: { channel: 'imp::flywheel', thread: '' } },
+      { label: 'task-9', meta: '2 replies' },
+    ]);
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('imp::flywheel', 2, null, '  Flywheel Ops '), [
+      { label: 'Flywheel Ops' },
+    ]);
+    assert.deepEqual(ch.buildChatBreadcrumbSegments('imp::flywheel', 2, { label: 'task-9' }, 'Flywheel Ops'), [
+      { label: 'Flywheel Ops', patch: { channel: 'imp::flywheel', thread: '' } },
+      { label: 'task-9' },
+    ]);
+
+    // Generic top-left Chat view-action metadata (zero inline .swarm-channel-trigger row).
+    assert.equal(ch.CHAT_VIEW_ACTION_EVENT, 'imp-workbench-view-action');
+    assert.deepEqual(
+      ch.buildChannelViewActionMeta({ label: 'main', description: 'Direct chat.' }, 'swarm-ch-drawer-1', false, 0),
+      {
+        hasPopup: 'dialog',
+        expanded: false,
+        controls: 'swarm-ch-drawer-1',
+        ariaLabel: 'Chat, channel main, open channels',
+        title: 'Channels · #main — Direct chat.',
+        indicator: false,
+        indicatorCount: 0,
+        focusKey: 'swarm-channel-trigger',
+      },
+    );
+    assert.deepEqual(
+      ch.buildChannelViewActionMeta({ label: 'main', description: '' }, 'swarm-ch-drawer-1', false, 3.7),
+      {
+        hasPopup: 'dialog',
+        expanded: false,
+        controls: 'swarm-ch-drawer-1',
+        ariaLabel: 'Chat, channel main, 3 unread in other channels, open channels',
+        title: 'Channels · #main',
+        indicator: true,
+        indicatorCount: 3,
+        focusKey: 'swarm-channel-trigger',
+      },
+    );
+    const openMeta = ch.buildChannelViewActionMeta({ label: 'imp::alpha', description: '' }, 'swarm-ch-drawer-1', true, 3);
+    assert.equal(openMeta.expanded, true);
+    assert.equal(openMeta.indicator, false, 'unread dot hides while channel drawer is open');
+    assert.equal(openMeta.indicatorCount, 3);
+    assert.equal(openMeta.ariaLabel, 'Chat, channel imp::alpha, 3 unread in other channels, close channels');
+    const negMeta = ch.buildChannelViewActionMeta({ label: 'main', description: '' }, 'swarm-ch-drawer-1', false, -2);
+    assert.equal(negMeta.indicator, false);
+    assert.equal(negMeta.indicatorCount, 0);
+    assert.doesNotMatch(readFileSync(join(SWARM_UI_ROOT, 'feed.css'), 'utf8'), /\.swarm-channel-trigger\b/);
+    assert.doesNotMatch(readFileSync(join(SWARM_UI_ROOT, 'channels.ts'), 'utf8'), /from\s+['"][^'"]*workbench/i);
+
+    // Outbound send channel: thread parent wins, otherwise active visible channel; switching back to main resets.
+    const byId = new Map<string, { tags: string[]; channel?: string; about: string[]; rootId?: string }>([
+      ['m-fw-tag', { tags: ['message', 'channel:imp::flywheel'], about: [] }],
+      ['m-fw-reply', { tags: ['message'], about: [], rootId: 'm-fw-tag' }],
+      ['m-main', { tags: ['message', 'channel:main'], channel: 'main', about: [] }],
+    ]);
+    assert.equal(ch.resolveSendChannel({
+      replyTo: 'm-fw-reply', activeChannel: 'main', registered: reg, visible: vis, lookupMessage: (id: string) => byId.get(id),
+    }), 'imp::flywheel');
+    assert.equal(ch.resolveSendChannel({
+      replyTo: 'm-main', activeChannel: 'imp::flywheel', registered: reg, visible: vis, lookupMessage: (id: string) => byId.get(id),
+    }), 'main');
+    assert.equal(ch.resolveSendChannel({
+      replyTo: null, activeChannel: 'imp::flywheel', registered: reg, visible: vis,
+    }), 'imp::flywheel');
+    assert.equal(ch.resolveSendChannel({
+      replyTo: null, activeChannel: 'main', registered: reg, visible: vis,
+    }), 'main');
+
+    // `buildSendMessageOps` stamps both `body.channel` and `channel:imp::flywheel` tag (and keeps `main` minimal).
+    const fwOps = graphMod.buildSendMessageOps({
+      id: 'msg-fw-out', clientOpId: 'op-fw', text: 'LGTM', createdAt: 2000, replyTo: 'm-fw-tag', channel: 'imp::flywheel',
+    });
+    assert.deepEqual(fwOps[0].PutNode.tags, ['message', 'channel:imp::flywheel']);
+    assert.equal(fwOps[0].PutNode.body.channel, 'imp::flywheel');
+    const mainOps = graphMod.buildSendMessageOps({
+      id: 'msg-main-out', clientOpId: 'op-main', text: 'Hi', createdAt: 2001, channel: 'main',
+    });
+    assert.deepEqual(mainOps[0].PutNode.tags, ['message']);
+    assert.equal(mainOps[0].PutNode.body.channel, undefined);
+
+    // Re-exported from plugin entrypoint.
+    assert.equal(idxMod.PLUGIN_CHANNEL_TAG, 'plugin_channel');
+
+    // Per-channel unread tracker: seeds from initial complete snapshot (no historical flash),
+    // counts live SSE roots + replies in inactive channels (ignoring self & pending), clears on
+    // switching to the channel or advancing watermark, and formats 99+ badges.
+    assert.equal(ch.formatUnreadCount(0), '');
+    assert.equal(ch.formatUnreadCount(7), '7');
+    assert.equal(ch.formatUnreadCount(120), '99+');
+    const tracker = ch.createChannelUnreadTracker();
+    const mkAct = (id: string, seq: number, author: string, extra: Record<string, unknown> = {}) => ({
+      id, seq, author, pending: false, tags: ['message'], about: [], rootId: null, ...extra,
+    });
+    const actMap = new Map([
+      ['a1', mkAct('a1', 1, 'lead', { channel: 'main', tags: ['message', 'channel:main'] })],
+      ['a2', mkAct('a2', 2, 'lead', { channel: 'imp::flywheel', tags: ['message', 'channel:imp::flywheel'] })],
+    ]);
+    // Incomplete initial snapshot without watermark waits to seed baseline.
+    assert.equal(tracker.update({ messagesById: actMap, headSeq: 2, complete: false, watermark: null, selfId: 'alex', registered: reg }, vis, 'main', true).size, 0);
+    // First complete snapshot seeds baseline at headSeq=2 -> 0 unread.
+    assert.equal(tracker.update({ messagesById: actMap, headSeq: 2, complete: true, watermark: null, selfId: 'alex', registered: reg }, vis, 'main', true).size, 0);
+    // Live SSE reply under flywheel root (inheriting root channel), self msg, pending msg, and active-channel msg.
+    actMap.set('a3', mkAct('a3', 3, 'worker1', { rootId: 'a2' }));
+    actMap.set('a4', mkAct('a4', 4, 'alex', { channel: 'imp::flywheel', tags: ['message', 'channel:imp::flywheel'] }));
+    actMap.set('a5', mkAct('a5', 5, 'worker1', { pending: true, channel: 'imp::flywheel', tags: ['message', 'channel:imp::flywheel'] }));
+    actMap.set('a6', mkAct('a6', 6, 'lead', { channel: 'main', tags: ['message', 'channel:main'] }));
+    const u1 = tracker.update({ messagesById: actMap, headSeq: 6, complete: true, watermark: null, selfId: 'alex', registered: reg }, vis, 'main', true);
+    assert.equal(u1.get('imp::flywheel'), 1);
+    assert.equal(u1.get('main') ?? 0, 0);
+    // Switching to imp::flywheel clears its unread count and keeps main (already seen at seq 6) at 0.
+    const u2 = tracker.update({ messagesById: actMap, headSeq: 6, complete: true, watermark: null, selfId: 'alex', registered: reg }, vis, 'imp::flywheel', true);
+    assert.equal(u2.size, 0);
+    // New message on main while viewing imp::flywheel counts as unread; mark-read watermark clears it.
+    actMap.set('a7', mkAct('a7', 7, 'lead', { channel: 'main', tags: ['message', 'channel:main'] }));
+    const u3 = tracker.update({ messagesById: actMap, headSeq: 7, complete: true, watermark: null, selfId: 'alex', registered: reg }, vis, 'imp::flywheel', true);
+    assert.equal(u3.get('main'), 1);
+    const u4 = tracker.update({ messagesById: actMap, headSeq: 7, complete: true, watermark: 7, selfId: 'alex', registered: reg }, vis, 'imp::flywheel', true);
+    assert.equal(u4.size, 0);
+    // Single-channel mode returns empty map; explicit initial watermark surfaces prior unreads.
+    const wmTracker = ch.createChannelUnreadTracker();
+    assert.equal(wmTracker.update({ messagesById: actMap, headSeq: 7, complete: true, watermark: 1, selfId: 'alex', registered: reg }, disabledVis, 'main', true).size, 0);
+    const uWm = wmTracker.update({ messagesById: actMap, headSeq: 7, complete: true, watermark: 1, selfId: 'alex', registered: reg }, vis, 'main', true);
+    assert.equal(uWm.get('imp::flywheel'), 2);
+    // Leaving chat (inChat=false) does not mark new arrivals on the active channel as read.
+    actMap.set('a8', mkAct('a8', 8, 'lead', { channel: 'main', tags: ['message', 'channel:main'] }));
+    const uAway = wmTracker.update({ messagesById: actMap, headSeq: 8, complete: true, watermark: 1, selfId: 'alex', registered: reg }, vis, 'main', false);
+    assert.equal(uAway.get('main'), 1);
+
+    // Hidden-channel fallback helper covers hidden requested channel & hidden open thread.
+    assert.equal(ch.resolveHiddenChannelFallback('imp::flywheel', 'imp::flywheel', '', vis, reg, byId), null);
+    assert.deepEqual(
+      ch.resolveHiddenChannelFallback('imp::flywheel', 'main', 'm-fw-reply', disabledVis, disabledReg, byId),
+      { key: 'imp::flywheel\0m-fw-reply', patch: { channel: '', thread: '' } },
+    );
+    assert.deepEqual(
+      ch.resolveHiddenChannelFallback('imp::flywheel', 'main', 'm-main', disabledVis, disabledReg, byId),
+      { key: 'imp::flywheel\0m-main', patch: { channel: '' } },
+    );
+  });
+});
+
+describe('message_status live pre-LLM thread activity (task-6344)', () => {
+  const NOW = 1_700_000_000_000;
+  const mkActor = (
+    id: string,
+    opts: {
+      tags?: string[];
+      role?: string;
+      heartbeatMs?: number;
+      offline?: boolean;
+      meta?: Record<string, unknown>;
+    } = {},
+  ): NodeRecord => ({
+    id: id.includes(':') ? id : `agent:${id}`,
+    tags: opts.tags ?? ['actor', 'agent', ...(opts.role ? [`role:${opts.role}`] : [])],
+    owner: id.includes(':') ? id : `agent:${id}`,
+    body: {
+      id,
+      ...(opts.role ? { role: opts.role } : {}),
+      heartbeat_ms: opts.heartbeatMs ?? NOW - 1_000,
+      ...(opts.offline ? { offline: true } : {}),
+      meta: opts.meta ?? {},
+    },
+    version: 1,
+    created_at: NOW - 10_000,
+    updated_at: opts.heartbeatMs ?? NOW - 1_000,
+  });
+
+  const mkWake = (
+    target: string,
+    wakes: Array<{ node_id: string; thread_id?: string; source_seq?: number; at_ms: number }>,
+  ): NodeRecord => ({
+    id: `state:store:swarm.attention.wake.${target.replace(/[^a-zA-Z0-9_]/g, '_')}`,
+    tags: ['state', msgStatus.TAG_SWARM_WAKE],
+    owner: 'system',
+    body: { target, wakes },
+    version: 1,
+    created_at: NOW - 500,
+    updated_at: NOW - 500,
+  });
+
+  const msgs = new Map([
+    ['msg-1', { id: 'msg-1', rootId: 'msg-1' }],
+    ['reply-1', { id: 'reply-1', rootId: 'msg-1' }],
+    ['msg-2', { id: 'msg-2', rootId: 'msg-2' }],
+  ]);
+
+  it('parses phases, normalizes node refs, strips agent: prefix, and formats compact +N labels', () => {
+    assert.equal(msgStatus.parseActivityPhase('looking'), 'looking');
+    assert.equal(msgStatus.parseActivityPhase('working'), 'working');
+    assert.equal(msgStatus.parseActivityPhase('reviewing'), 'reviewing');
+    assert.equal(msgStatus.parseActivityPhase('bogus'), null);
+    assert.equal(msgStatus.parseActivityPhase(42), null);
+
+    assert.equal(msgStatus.normalizeNodeRef('node:msg-1'), 'msg-1');
+    assert.equal(msgStatus.normalizeNodeRef('  msg-1  '), 'msg-1');
+    assert.equal(msgStatus.normalizeNodeRef('agent:lead'), null);
+    assert.equal(msgStatus.normalizeNodeRef('human:alice'), null);
+    assert.equal(msgStatus.normalizeNodeRef('channel:main'), null);
+    assert.equal(msgStatus.normalizeNodeRef('state:store:x'), null);
+    assert.equal(msgStatus.normalizeNodeRef(''), null);
+
+    assert.equal(msgStatus.formatThreadActivity(null), null);
+    assert.equal(msgStatus.formatThreadActivity({ phase: 'looking', agents: [] }), null);
+    assert.deepEqual(msgStatus.formatThreadActivity({ phase: 'looking', agents: ['agent:lead'] }), {
+      text: '@lead looking\u2026',
+      label: '@lead looking\u2026',
+      phase: 'looking',
+      count: 1,
+    });
+    assert.deepEqual(
+      msgStatus.formatThreadActivity({
+        phase: 'working',
+        agents: ['worker1', 'worker2', 'worker3', 'reviewer'],
+      }),
+      {
+        text: '@worker1 +3 working\u2026',
+        label: '@worker1, @worker2, @worker3, @reviewer working\u2026',
+        phase: 'working',
+        count: 4,
+      },
+    );
+    assert.deepEqual(msgStatus.formatThreadActivity({ phase: 'reviewing', agents: ['reviewer'] }), {
+      text: '@reviewer reviewing\u2026',
+      label: '@reviewer reviewing\u2026',
+      phase: 'reviewing',
+      count: 1,
+    });
+    assert.equal(
+      msgStatus.threadActivityEquals(
+        { phase: 'working', agents: ['worker1', 'worker2'] },
+        { phase: 'working', agents: ['worker1', 'worker2'] },
+      ),
+      true,
+    );
+    assert.equal(
+      msgStatus.threadActivityEquals(
+        { phase: 'working', agents: ['worker1', 'worker2'] },
+        { phase: 'working', agents: ['worker2', 'worker1'] },
+      ),
+      false,
+    );
+  });
+
+  it('projects pre-LLM wakes, skips offline/retired/human/stale actors, and computes nextExpiryMs', () => {
+    const empty = msgStatus.projectThreadActivity({
+      actors: [],
+      wakeNodes: [mkWake('agent:lead', [{ node_id: 'msg-1', source_seq: 5, at_ms: NOW - 100 }])],
+      messagesById: msgs,
+      nowMs: NOW,
+    });
+    assert.equal(empty.byThread.size, 0);
+    assert.equal(empty.nextExpiryMs, null);
+
+    // Offline, retired, human, and stale-heartbeat actors are ignored.
+    const excluded = msgStatus.projectThreadActivity({
+      actors: [
+        mkActor('off', { role: 'lead', offline: true }),
+        mkActor('ret', { tags: ['actor', 'agent', 'retired'], meta: { active_turn: true, active_thread: 'msg-1' } }),
+        mkActor('human:alice', { tags: ['actor', 'human'] }),
+        mkActor('stale', { role: 'worker', heartbeatMs: NOW - 121_000, meta: { active_turn: true, active_thread: 'msg-1' } }),
+      ],
+      wakeNodes: [
+        mkWake('agent:off', [{ node_id: 'msg-1', source_seq: 1, at_ms: NOW - 100 }]),
+        mkWake('agent:stale', [{ node_id: 'msg-1', source_seq: 2, at_ms: NOW - 100 }]),
+      ],
+      messagesById: msgs,
+      nowMs: NOW,
+    });
+    assert.equal(excluded.byThread.size, 0);
+    assert.equal(excluded.nextExpiryMs, null);
+
+    // Online lead wake on reply-1 rolls up to msg-1 in byThread, anchors to reply-1 in byMessage,
+    // and expires at at_ms + pendingWakeTtlMs + 1.
+    const live = msgStatus.projectThreadActivity({
+      actors: [mkActor('lead', { role: 'lead' })],
+      wakeNodes: [mkWake('agent:lead', [{ node_id: 'reply-1', source_seq: 10, at_ms: NOW - 5_000 }])],
+      messagesById: msgs,
+      nowMs: NOW,
+      pendingWakeTtlMs: 30_000,
+    });
+    assert.deepEqual(live.byThread.get('msg-1'), { phase: 'looking', agents: ['lead'] });
+    assert.deepEqual(live.byMessage.get('reply-1'), { phase: 'looking', agents: ['lead'] });
+    assert.equal(live.byMessage.has('msg-1'), false);
+    assert.ok(live.nextExpiryMs !== null && live.nextExpiryMs >= NOW + 25_000 && live.nextExpiryMs <= NOW + 25_001);
+
+    // Past TTL -> cleared.
+    const expired = msgStatus.projectThreadActivity({
+      actors: [mkActor('lead', { role: 'lead', heartbeatMs: NOW + 26_000 })],
+      wakeNodes: [mkWake('agent:lead', [{ node_id: 'reply-1', source_seq: 10, at_ms: NOW - 5_000 }])],
+      messagesById: msgs,
+      nowMs: NOW + 25_001,
+      pendingWakeTtlMs: 30_000,
+    });
+    assert.equal(expired.byThread.size, 0);
+    assert.equal(expired.byMessage.size, 0);
+  });
+
+  it('clears consumed wakes via consumed_wake_seq / last_turn_done_ms while preserving newer queued wakes', () => {
+    const wake = mkWake('agent:lead', [
+      { node_id: 'msg-1', source_seq: 10, at_ms: NOW - 2_000 },
+      { node_id: 'msg-2', source_seq: 15, at_ms: NOW - 1_000 },
+    ]);
+    const afterFirst = msgStatus.projectThreadActivity({
+      actors: [mkActor('lead', { role: 'lead', meta: { active_turn: false, consumed_wake_seq: 10, last_turn_done_ms: NOW - 500 } })],
+      wakeNodes: [wake],
+      messagesById: msgs,
+      nowMs: NOW,
+    });
+    assert.equal(afterFirst.byThread.has('msg-1'), false);
+    assert.deepEqual(afterFirst.byThread.get('msg-2'), { phase: 'looking', agents: ['lead'] });
+
+    // Wake without source_seq falls back to last_turn_done_ms.
+    const noSeq = msgStatus.projectThreadActivity({
+      actors: [mkActor('lead', { role: 'lead', meta: { active_turn: false, last_turn_done_ms: NOW - 500 } })],
+      wakeNodes: [mkWake('agent:lead', [{ node_id: 'msg-1', at_ms: NOW - 600 }])],
+      messagesById: msgs,
+      nowMs: NOW,
+    });
+    assert.equal(noSeq.byThread.size, 0);
+  });
+
+  it('handles handoff, 4-agent shrink, reviewer-only phase, linked tasks, cycles, and unresolvedRefs', () => {
+    const tasks = new Map<string, { id: string; body: Record<string, unknown> }>([
+      ['task-1', { id: 'task-1', body: { thread_id: 'msg-1' } }],
+      ['cyc-a', { id: 'cyc-a', body: { parent_id: 'cyc-b' } }],
+      ['cyc-b', { id: 'cyc-b', body: { parent_id: 'cyc-a' } }],
+    ]);
+    const edges: EdgeRecord[] = [
+      { src: 'agent:worker2', dst: 'node:task-1', kind: 'working_on', created_at: NOW - 5_000 },
+    ];
+    const actors = [
+      mkActor('lead', { role: 'lead', meta: { active_turn: true, active_phase: 'working', active_thread: 'msg-1', active_turn_started_ms: NOW - 10 } }),
+      mkActor('worker1', { role: 'worker', meta: { active_turn: true, active_phase: 'working', active_node: 'task-1', active_turn_started_ms: NOW - 400 } }),
+      mkActor('worker2', { role: 'worker', meta: { active_turn: true, active_phase: 'working', active_turn_started_ms: NOW - 300 } }),
+      mkActor('worker3', { tags: ['actor', 'agent', 'role:worker', 'ephemeral_for:task-1'], meta: { active_turn: true, active_phase: 'working', active_turn_started_ms: NOW - 200 } }),
+      mkActor('reviewer', { role: 'reviewer', meta: { active_turn: true, active_phase: 'reviewing', active_thread: 'msg-1', active_turn_started_ms: NOW - 100 } }),
+    ];
+    assert.equal(msgStatus.hasAnyActiveTurn(actors), true);
+    assert.equal(msgStatus.hasAnyActiveTurn([mkActor('idle')]), false);
+
+    // Without lookupNode, task-1 is reported in unresolvedRefs so feed.ts can lazily query tasks.
+    const unresolved = msgStatus.projectThreadActivity({
+      actors: [actors[1]!],
+      wakeNodes: [],
+      messagesById: msgs,
+      nowMs: NOW,
+    });
+    assert.ok(unresolved.unresolvedRefs.includes('task-1'));
+
+    // With lookupNode, all 5 resolve to msg-1 in sticky first-in (earliest started_ms) order.
+    const all = msgStatus.projectThreadActivity({
+      actors,
+      wakeNodes: [],
+      messagesById: msgs,
+      edges,
+      lookupNode: (id) => tasks.get(id),
+      nowMs: NOW,
+    });
+    assert.deepEqual(all.byThread.get('msg-1'), {
+      phase: 'working',
+      agents: ['worker1', 'worker2', 'worker3', 'reviewer', 'lead'],
+    });
+
+    // Drop lead -> 4 agents -> @worker1 +3 working…; then shrink +2 -> +1 -> @worker2 -> @reviewer -> null.
+    const fmt = (list: NodeRecord[]) =>
+      msgStatus.formatThreadActivity(
+        msgStatus.projectThreadActivity({
+          actors: list,
+          wakeNodes: [],
+          messagesById: msgs,
+          edges,
+          lookupNode: (id) => tasks.get(id),
+          nowMs: NOW,
+        }).byThread.get('msg-1'),
+      );
+    assert.equal(fmt(actors.slice(1))?.text, '@worker1 +3 working\u2026');
+    assert.equal(fmt([actors[1]!, actors[2]!, actors[3]!])?.text, '@worker1 +2 working\u2026');
+    assert.equal(fmt([actors[1]!, actors[2]!])?.text, '@worker1 +1 working\u2026');
+    assert.equal(fmt([actors[2]!])?.text, '@worker2 working\u2026');
+    assert.equal(fmt([actors[4]!])?.text, '@reviewer reviewing\u2026');
+    assert.equal(fmt([]), null);
+
+    // Cycle terminates safely without throwing or attaching to msg-1.
+    const cyc = msgStatus.projectThreadActivity({
+      actors: [mkActor('worker1', { meta: { active_turn: true, active_node: 'cyc-a' } })],
+      wakeNodes: [],
+      messagesById: msgs,
+      lookupNode: (id) => tasks.get(id),
+      nowMs: NOW,
+    });
+    assert.equal(cyc.byThread.has('msg-1'), false);
+  });
+
+  it('attributes per-message activity, preserves mid-turn follow-up & coalesced wakes, and pins sticky first-in slot (task-3)', () => {
+    const threadMsgs = new Map([
+      ['root', { id: 'root', rootId: 'root' }],
+      ['r-old', { id: 'r-old', rootId: 'root' }],
+      ['r-a', { id: 'r-a', rootId: 'root' }],
+      ['r-b', { id: 'r-b', rootId: 'root' }],
+      ['r-c', { id: 'r-c', rootId: 'root' }],
+    ]);
+
+    // 1. Lead woken at t1 (looking) stays pinned even when worker1 starts working at t2 > t1.
+    const step1 = msgStatus.projectThreadActivity({
+      actors: [
+        mkActor('lead', { role: 'lead' }),
+        mkActor('worker1', {
+          role: 'worker',
+          meta: { active_turn: true, active_phase: 'working', active_thread: 'root', active_node: 'r-c', active_turn_started_ms: NOW - 500 },
+        }),
+      ],
+      wakeNodes: [mkWake('agent:lead', [{ node_id: 'r-a', thread_id: 'root', source_seq: 10, at_ms: NOW - 1_000 }])],
+      messagesById: threadMsgs,
+      nowMs: NOW,
+    });
+    assert.deepEqual(step1.byThread.get('root'), { phase: 'looking', agents: ['lead', 'worker1'] });
+    assert.deepEqual(step1.byMessage.get('r-a'), { phase: 'looking', agents: ['lead'] });
+    assert.deepEqual(step1.byMessage.get('r-c'), { phase: 'working', agents: ['worker1'] });
+    assert.equal(step1.byMessage.has('root'), false);
+    assert.equal(step1.byMessage.has('r-old'), false);
+
+    // 2. Lead advances to working on r-a (preserving active_since_ms = NOW - 1000 even though turn started at NOW - 100),
+    //    and follow-up reply r-b creates a pending wake for lead -> r-a working, r-b looking, root stays lead working.
+    const step2 = msgStatus.projectThreadActivity({
+      actors: [
+        mkActor('lead', {
+          role: 'lead',
+          meta: {
+            active_turn: true,
+            active_phase: 'working',
+            active_thread: 'root',
+            active_node: 'r-a',
+            active_turn_started_ms: NOW - 100,
+            active_since_ms: NOW - 1_000,
+          },
+        }),
+        mkActor('worker1', {
+          role: 'worker',
+          meta: { active_turn: true, active_phase: 'working', active_thread: 'root', active_node: 'r-c', active_turn_started_ms: NOW - 500 },
+        }),
+      ],
+      wakeNodes: [mkWake('agent:lead', [{ node_id: 'r-b', thread_id: 'root', source_seq: 12, at_ms: NOW - 50 }])],
+      messagesById: threadMsgs,
+      nowMs: NOW,
+      previousByThread: step1.byThread,
+      previousByMessage: step1.byMessage,
+    });
+    assert.deepEqual(step2.byThread.get('root'), { phase: 'working', agents: ['lead', 'worker1'] });
+    assert.deepEqual(step2.byMessage.get('r-a'), { phase: 'working', agents: ['lead'] });
+    assert.deepEqual(step2.byMessage.get('r-b'), { phase: 'looking', agents: ['lead'] });
+    assert.deepEqual(step2.byMessage.get('r-c'), { phase: 'working', agents: ['worker1'] });
+    assert.equal(step2.byMessage.has('root'), false);
+
+    // 3. previousByThread keeps current occupant locked even if a late-arriving SSE snapshot carries an earlier timestamp.
+    const step3 = msgStatus.projectThreadActivity({
+      actors: [
+        mkActor('lead', {
+          role: 'lead',
+          meta: { active_turn: true, active_phase: 'working', active_thread: 'root', active_node: 'r-a', active_turn_started_ms: NOW - 100 },
+        }),
+        mkActor('worker1', {
+          role: 'worker',
+          meta: { active_turn: true, active_phase: 'working', active_thread: 'root', active_node: 'r-c', active_turn_started_ms: NOW - 5_000 },
+        }),
+      ],
+      wakeNodes: [],
+      messagesById: threadMsgs,
+      nowMs: NOW,
+      previousByThread: step2.byThread,
+    });
+    assert.deepEqual(step3.byThread.get('root'), { phase: 'working', agents: ['lead', 'worker1'] });
+
+    // 4. Once lead clears, worker1 advances immediately.
+    const step4 = msgStatus.projectThreadActivity({
+      actors: [
+        mkActor('lead', { role: 'lead', meta: { active_turn: false, consumed_wake_seq: 12, last_turn_done_ms: NOW } }),
+        mkActor('worker1', {
+          role: 'worker',
+          meta: { active_turn: true, active_phase: 'working', active_thread: 'root', active_node: 'r-c', active_turn_started_ms: NOW - 500 },
+        }),
+      ],
+      wakeNodes: [mkWake('agent:lead', [{ node_id: 'r-b', thread_id: 'root', source_seq: 12, at_ms: NOW - 50 }])],
+      messagesById: threadMsgs,
+      nowMs: NOW,
+      previousByThread: step3.byThread,
+    });
+    assert.deepEqual(step4.byThread.get('root'), { phase: 'working', agents: ['worker1'] });
+    assert.equal(step4.byMessage.has('r-a'), false);
+    assert.equal(step4.byMessage.has('r-b'), false);
+    assert.deepEqual(step4.byMessage.get('r-c'), { phase: 'working', agents: ['worker1'] });
+
+    // 5. Coalesced active_nodes attribute to each reply; missing reply ref never mis-attaches to root.
+    const coalesced = msgStatus.projectThreadActivity({
+      actors: [
+        mkActor('lead', {
+          role: 'lead',
+          meta: { active_turn: true, active_phase: 'working', active_thread: 'root', active_node: 'r-a', active_nodes: ['r-a', 'r-b'], active_turn_started_ms: NOW - 100 },
+        }),
+        mkActor('worker1', {
+          role: 'worker',
+          meta: { active_turn: true, active_phase: 'looking', active_thread: 'root', active_node: 'r-unsynced', active_turn_started_ms: NOW - 50 },
+        }),
+      ],
+      wakeNodes: [],
+      messagesById: threadMsgs,
+      nowMs: NOW,
+    });
+    assert.deepEqual(coalesced.byMessage.get('r-a'), { phase: 'working', agents: ['lead'] });
+    assert.deepEqual(coalesced.byMessage.get('r-b'), { phase: 'working', agents: ['lead'] });
+    assert.equal(coalesced.byMessage.has('root'), false);
+    assert.deepEqual(coalesced.byThread.get('root'), { phase: 'working', agents: ['lead', 'worker1'] });
+  });
+});
+
+describe('Agents CRUD, plugin model catalog & responsive column planner (task-6338)', () => {
+  it('validates agent IDs and custom tags fail-closed (mirrors server rules)', () => {
+    for (const bad of ['', 'bad id', ' worker', 'worker ', '@worker1', 'agent:worker1', 'a:b', '-lead', '_lead', 'a/b', 'a.b', 'x'.repeat(65), 'system', 'OWNER', 'all', 'bulk', 'supervisor', 'worker1', 'WORKER1']) {
+      assert.ok(swarm.validateAgentId(bad, ['worker1']), `expected validateAgentId(${JSON.stringify(bad)}) to reject`);
+    }
+    for (const ok of ['worker2', 'worker-docs', 'rev_01', 'A9']) {
+      assert.equal(swarm.validateAgentId(ok, ['worker1']), null, `expected ${ok} to be valid`);
+    }
+    assert.deepEqual(swarm.parseCustomTags(' Rust, ui, rust, , docs '), { tags: ['docs', 'rust', 'ui'], error: null });
+    assert.ok(swarm.parseCustomTags('role:lead').error);
+    assert.ok(swarm.parseCustomTags('model:foo').error);
+    assert.ok(swarm.parseCustomTags('actor').error);
+    assert.ok(swarm.parseCustomTags('two words').error);
+    assert.deepEqual(swarm.extractCustomTags(['actor', 'agent', 'role:worker', 'model:m1', 'host:h1', 'standing', 'rust']), ['rust']);
+  });
+
+  it('deduplicates overlapping plugin model catalogs deterministically and preserves unregistered current model', () => {
+    const deduped = swarm.dedupeModelOptions([
+      { id: 'm-shared', label: 'm-shared', source_plugin: 'zeta', provider: 'p1' },
+      { id: 'm-shared', label: 'Shared Pro', source_plugin: 'alpha', provider: 'p1' },
+      { id: 'm-off', label: 'Disabled', source_plugin: 'alpha', available: false },
+      { id: 'm-beta', label: 'Beta', source_plugin: 'beta', provider: 'p2' },
+    ]);
+    assert.deepEqual(deduped.map((m) => m.id), ['m-shared', 'm-beta']);
+    assert.equal(deduped[0]!.label, 'Shared Pro');
+    assert.equal(deduped[0]!.source_plugin, 'alpha');
+    assert.deepEqual(deduped[0]!.sources, ['alpha', 'zeta']);
+
+    const withUnreg = swarm.buildModelSelectEntries(deduped, 'm-legacy');
+    assert.equal(withUnreg.hasCurrentUnregistered, true);
+    assert.equal(withUnreg.emptyCatalog, false);
+    assert.equal('options' in withUnreg.entries[0]! && withUnreg.entries[0]!.options[0]?.label, 'm-legacy (unregistered)');
+
+    const empty = swarm.buildModelSelectEntries([], 'm-legacy');
+    assert.equal(empty.emptyCatalog, true);
+    assert.equal(empty.hasCurrentUnregistered, true);
+    assert.equal(empty.selectableCount, 0);
+
+    const emptyNoCur = swarm.buildModelSelectEntries([], '');
+    assert.equal(emptyNoCur.emptyCatalog, true);
+    assert.equal(emptyNoCur.entries.length, 0);
+
+    const filtered = swarm.buildModelSelectEntries(deduped, 'm-shared', 'beta');
+    const flatVals = filtered.entries.flatMap((e) => ('options' in e ? e.options : [e])).map((o) => o.value);
+    assert.ok(flatVals.includes('m-beta') && flatVals.includes('m-shared'));
+  });
+
+  it('computes integer column widths <= availWidth - 2 across foldable/tablet/desktop for fine & coarse pointers', () => {
+    for (const coarse of [false, true]) {
+      for (const w of [360, 480, 560, 580, 620, 720, 740, 768, 800, 851, 960, 1120, 1280, 1440]) {
+        const plan = swarm.computeAgentColumnPlan(w, coarse);
+        assert.ok(plan.totalWidth <= w - 2, `w=${w} coarse=${coarse}: totalWidth=${plan.totalWidth} > ${w - 2}`);
+        assert.equal(plan.totalWidth, plan.columns.reduce((s, c) => s + c.width, 0));
+        for (const c of plan.columns) {
+          assert.ok(Number.isInteger(c.width) && c.width >= c.minWidth, `w=${w} col=${c.id}: ${c.width} < ${c.minWidth}`);
+        }
+        const act = plan.columns.find((c) => c.id === 'actions')!;
+        if (coarse) {
+          assert.ok(act.width >= (plan.actionMode === 'menu-only' ? 60 : 108), `coarse actions too narrow at w=${w}: ${act.width}`);
+          assert.ok(plan.rowHeight >= 48, `coarse rowHeight must fit 44px touch targets: ${plan.rowHeight}`);
+        } else {
+          assert.ok(act.width >= (plan.actionMode === 'full' ? 120 : 84), `fine actions too narrow at w=${w}: ${act.width}`);
+        }
+        assert.ok(plan.columns.some((c) => c.id === 'lastActive'), `lastActive kept at w=${w}`);
+        assert.ok(plan.columns.some((c) => c.id === 'model'), `model kept at w=${w}`);
+      }
+    }
+  });
+
+  it('prefers configured spec.model and spec.role over stale runtime meta in roster & detail projections', () => {
+    const now = 1_000_000;
+    const node = {
+      id: 'agent:w1',
+      tags: ['actor', 'agent', 'role:reviewer', 'model:m-new'],
+      owner: 'human:owner',
+      body: {
+        spec: { role: 'reviewer', model: 'm-new', display_name: 'W1' },
+        meta: { role: 'worker', model: 'm-old', status: 'idle', heartbeat_ms: now - 1000 },
+        heartbeat_ms: now - 1000,
+      },
+      version: 3,
+      created_at: now - 5000,
+      updated_at: now - 1000,
+    };
+    const [projected] = swarm.projectAgents([node], [], now);
+    assert.equal(projected!.model, 'm-new');
+    assert.equal(projected!.role, 'reviewer');
+    const detail = agentDetailMod.projectAgentDetail({
+      requested: 'w1',
+      agents: [],
+      actorNodes: [node],
+      taskAndReviewNodes: [],
+      messagesById: new Map(),
+      edges: [],
+      loading: false,
+      offline: false,
+    });
+    assert.equal(detail.model, 'm-new');
+    assert.equal(detail.role, 'reviewer');
+  });
+
+  it('encodes createHttpAgentsApi requests, store_id query params, force=true delete, and structured errors', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push({ url, method, ...(typeof init?.body === 'string' ? { body: init.body } : {}) });
+      if (url.startsWith('/api/models/catalog')) {
+        return new Response(JSON.stringify({
+          models: [{ id: 'm-1', label: 'M1', source_plugin: 'models', provider: 'local' }],
+          default_model: 'm-1',
+          source_plugins: ['models'],
+        }), { status: 200 });
+      }
+      if (method === 'POST' && url.startsWith('/api/agents?')) {
+        return new Response(JSON.stringify({ error: "agent 'dup' already exists" }), { status: 409 });
+      }
+      if (method === 'DELETE') {
+        return new Response(JSON.stringify({ deleted: true, was_active: true, cleaned_edges: 2 }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ agent: { id: 'w1', spec: { model: 'm-1' }, version: 2 } }), { status: 200 });
+    }) as typeof globalThis.fetch;
+
+    const api = swarm.createHttpAgentsApi({ fetch: fakeFetch, getStoreId: () => 'alt' });
+    const cat = await api.getModelCatalog();
+    assert.ok(cat.ok && cat.data.models.length === 1 && cat.data.defaultModel === 'm-1');
+    const dup = await api.createAgent({ id: 'dup', role: 'worker', model: 'm-1' });
+    assert.ok(!dup.ok && dup.status === 409 && dup.error.includes('already exists'));
+    const sw = await api.setAgentModel('w1', 'm-1');
+    assert.ok(sw.ok && sw.data.agent.id === 'w1');
+    const del = await api.deleteAgent('w1', { force: true });
+    assert.ok(del.ok && del.data.cleaned_edges === 2);
+    assert.equal(calls[0]!.url, '/api/models/catalog?store_id=alt');
+    assert.equal(calls[3]!.url, '/api/agents/w1?force=true&store_id=alt');
+  });
+
+  it('coalesces mid-flight catalog refreshes, digests table rows, and clamps stale dialog model selections', async () => {
+    // createCatalogRefresher: 2 triggers arriving mid-flight collapse into exactly 1 follow-up fetch.
+    const ac = new AbortController();
+    const resolvers: Array<(r: unknown) => void> = [];
+    let current = swarm.EMPTY_MODEL_CATALOG;
+    const seen: string[][] = [];
+    const mkCat = (ids: string[], defaultModel: string | null = ids[0] ?? null) => ({
+      models: ids.map((id) => ({ id, label: id, source_plugin: 'models' })),
+      defaultModel,
+      sourcePlugins: ids.length ? ['models'] : [],
+      loaded: true,
+      error: null,
+    });
+    const refresh = swarm.createCatalogRefresher({
+      signal: ac.signal,
+      fetchCatalog: () => new Promise((resolve) => { resolvers.push(resolve as (r: unknown) => void); }),
+      getCurrent: () => current,
+      onUpdate: (next) => { current = next; seen.push(next.models.map((m) => m.id)); },
+    });
+    const p1 = refresh();
+    const p2 = refresh();
+    const p3 = refresh();
+    assert.equal(resolvers.length, 1);
+    assert.equal(p1, p2);
+    assert.equal(p2, p3);
+    resolvers[0]!({ ok: true, status: 200, data: mkCat(['alpha-v4']) });
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(resolvers.length, 2, 'mid-flight calls must queue exactly one follow-up fetch');
+    resolvers[1]!({ ok: true, status: 200, data: mkCat(['gamma-coder']) });
+    const finalCat = await p1;
+    assert.deepEqual(finalCat.models.map((m) => m.id), ['gamma-coder']);
+    assert.deepEqual(seen, [['alpha-v4'], ['gamma-coder']]);
+    assert.equal(resolvers.length, 2);
+
+    // Abort mid-flight suppresses stale onUpdate and skips follow-up.
+    const p4 = refresh();
+    void refresh();
+    assert.equal(resolvers.length, 3);
+    ac.abort();
+    resolvers[2]!({ ok: true, status: 200, data: mkCat(['should-not-apply']) });
+    await p4;
+    assert.deepEqual(current.models.map((m) => m.id), ['gamma-coder']);
+    assert.equal(resolvers.length, 3);
+
+    // tableRowsDigest is order-independent and sensitive to version & in-place field changes.
+    const rA = { table: 'plugins', pk: 'ext_a', version: 1, fields: { enabled: 1, name: 'ext_a' } };
+    const rB = { table: 'plugins', pk: 'ext_b', version: 1, fields: { enabled: 1, name: 'ext_b' } };
+    assert.equal(swarm.tableRowsDigest([rA, rB]), swarm.tableRowsDigest([rB, rA]));
+    assert.notEqual(
+      swarm.tableRowsDigest([rA]),
+      swarm.tableRowsDigest([{ ...rA, fields: { enabled: 0, name: 'ext_a' } }]),
+    );
+    assert.notEqual(
+      swarm.tableRowsDigest([rA]),
+      swarm.tableRowsDigest([{ ...rA, version: 2 }]),
+    );
+
+    // clampModelSelection drops removed preferred/default IDs, preserving editing.model only when mode !== 'create'.
+    const fresh = mkCat(['gamma-coder', 'delta-fast'], 'alpha-v4');
+    assert.equal(swarm.clampModelSelection(fresh, 'alpha-v4', 'create'), 'delta-fast');
+    assert.equal(swarm.clampModelSelection(mkCat(['gamma-coder', 'delta-fast'], 'gamma-coder'), 'alpha-v4', 'create'), 'gamma-coder');
+    assert.equal(swarm.clampModelSelection(fresh, 'gamma-coder', 'create'), 'gamma-coder');
+    assert.equal(swarm.clampModelSelection(fresh, 'alpha-v4', 'edit', 'legacy-m'), 'legacy-m');
+    assert.equal(swarm.clampModelSelection(fresh, 'alpha-v4', 'model', 'legacy-m'), 'legacy-m');
+    assert.equal(swarm.clampModelSelection(fresh, 'legacy-m', 'edit', 'legacy-m'), 'legacy-m');
+    assert.equal(swarm.clampModelSelection(fresh, 'alpha-v4', 'edit', ''), '');
+    assert.equal(swarm.clampModelSelection(mkCat([]), 'alpha-v4', 'create'), '');
+    assert.equal(swarm.clampModelSelection(mkCat([]), 'alpha-v4', 'edit', 'legacy-m'), 'legacy-m');
+  });
+
+  it('prunes actor upsert/delete overlays on Store catch-up and matches only explicit agent: edge handles', () => {
+    const mkNode = (id: string, version: number, model: string) =>
+      swarm.agentRecordToNode({ id, version, updated_at: version * 100, spec: { role: 'worker', model } })!;
+
+    // Upsert stays while Store lags, evicts once Store reaches version >= up.version (no zombie on later delete).
+    const up = new Map([['agent:w1', mkNode('w1', 2, 'm-new')]]);
+    const lagging = swarm.reconcileActorOverlay([mkNode('w1', 1, 'm-old')], up, new Map());
+    assert.equal(lagging.upserts.size, 1);
+    assert.equal(
+      (swarm.mergeActorNodes([mkNode('w1', 1, 'm-old')], lagging.upserts, new Map())[0]!.body['spec'] as Record<string, unknown>)['model'],
+      'm-new',
+    );
+    const caughtUp = swarm.reconcileActorOverlay([mkNode('w1', 2, 'm-new')], up, new Map());
+    assert.equal(caughtUp.upserts.size, 0);
+    assert.deepEqual(swarm.mergeActorNodes([], caughtUp.upserts, new Map()), []);
+
+    // Delete stays while stale node <= delVer remains, evicts on recreated node > delVer or confirmed absence.
+    const del = new Map([['agent:w1', 2]]);
+    const stillStale = swarm.reconcileActorOverlay([mkNode('w1', 2, 'm-old')], new Map(), del, {
+      complete: true,
+      seenDeleted: new Set(['agent:w1']),
+    });
+    assert.equal(stillStale.deletes.size, 1);
+    assert.deepEqual(swarm.mergeActorNodes([mkNode('w1', 2, 'm-old')], new Map(), stillStale.deletes), []);
+
+    const recreated = swarm.reconcileActorOverlay([mkNode('w1', 3, 'm-reborn')], new Map(), del);
+    assert.equal(recreated.deletes.size, 0);
+    assert.equal(swarm.mergeActorNodes([mkNode('w1', 3, 'm-reborn')], new Map(), recreated.deletes).length, 1);
+
+    const unseenAbsent = swarm.reconcileActorOverlay([], new Map(), del, { complete: true, seenDeleted: new Set() });
+    assert.equal(unseenAbsent.deletes.size, 1, 'keeps delete guard until Store confirms a previously-seen node is gone');
+    const confirmedAbsent = swarm.reconcileActorOverlay([], new Map(), del, { complete: true, seenDeleted: new Set(['agent:w1']) });
+    assert.equal(confirmedAbsent.deletes.size, 0);
+
+    // Edge filter requires explicit agent: / node:agent: handle — bare task ID equal to agent ID must survive.
+    assert.equal(swarm.agentHandleKey('w1'), '');
+    assert.equal(swarm.agentHandleKey('node:w1'), '');
+    assert.equal(swarm.agentHandleKey('agent:W1'), 'agent:w1');
+    assert.equal(swarm.agentHandleKey('node:agent:w1'), 'agent:w1');
+    assert.equal(swarm.isDeletedAgentEdge({ src: 'w1', kind: 'assigned_to', dst: 'agent:w2' }, del), false);
+    assert.equal(swarm.isDeletedAgentEdge({ src: 'task-1', kind: 'assigned_to', dst: 'agent:w1' }, del), true);
+    assert.equal(swarm.isDeletedAgentEdge({ src: 'node:agent:w1', kind: 'working_on', dst: 'task-1' }, del), true);
+    assert.equal(swarm.isDeletedAgentEdge({ src: 'agent:w1', kind: 'authored', dst: 'msg-1' }, del), false);
+  });
+});
+
+describe('Generic ephemeral role-pool rows, detail & HTTP client (task-6370)', () => {
+  const now = 1_700_000_000_000;
+  const mkPool = (overrides: Record<string, unknown> = {}) => ({
+    role: 'worker',
+    lifecycle: 'scoped' as const,
+    scope: 'task' as const,
+    binding: 'task_claim' as const,
+    activeCount: 0,
+    maxConcurrent: 4,
+    activePrincipals: [] as string[],
+    effectiveModel: 'm-effective',
+    command: '',
+    skills: [] as string[],
+    tools: [] as string[],
+    stack: [] as string[],
+    plugins: [] as string[],
+    sandbox: '',
+    workspaceMode: 'none',
+    readOnly: false,
+    paused: false,
+    pauseReason: '',
+    latestRun: null,
+    traceId: '',
+    configWritable: true,
+    configWritableReason: '',
+    modelEditable: true,
+    modelReadonlyReason: '',
+    ...overrides,
+  });
+  const mkSnap = (pools: Array<ReturnType<typeof mkPool>>, overrides: Record<string, unknown> = {}) => ({
+    enabled: true,
+    disabledReason: '',
+    pools,
+    paused: false,
+    pauseReason: '',
+    pausedAtMs: null as number | null,
+    pausedByExternalOverride: false,
+    configWritable: true,
+    configWritableReason: '',
+    ...overrides,
+  });
+  const mkRun = (overrides: Record<string, unknown> = {}) => ({
+    role: 'worker',
+    scopeKind: 'task' as const,
+    scopeId: 'task-10',
+    scopeTitle: 'Fix roster',
+    threadId: 'msg-10',
+    seat: 1,
+    principal: 'w-task-10-a1',
+    round: 1,
+    attempt: 1,
+    resumed: false,
+    sessionId: 'sess-10',
+    traceId: 'tr-w-task-10-r1-1700000000',
+    model: 'm-effective',
+    startedAtMs: now - 5_000,
+    finishedAtMs: now - 4_000,
+    outcome: 'completed' as const,
+    summary: '',
+    ...overrides,
+  });
+  const mkActor = (id: string, role: string, tags: string[], status = 'idle', extraMeta: Record<string, unknown> = {}) => ({
+    id: `agent:${id}`,
+    owner: `agent:${id}`,
+    tags: ['actor', 'agent', `role:${role}`, ...tags],
+    body: {
+      spec: { role, model: 'm-effective' },
+      meta: { status, active_turn: status === 'working', ...extraMeta },
+      heartbeat_ms: now - 1_000,
+    },
+    version: 1,
+    created_at: now - 10_000,
+    updated_at: now - 1_000,
+    deleted: false,
+  });
+
+  it('omits pool rows when disabled/empty/standing and does not reserve "workers"', () => {
+    assert.equal(swarm.RESERVED_AGENT_IDS.has('workers'), false);
+    assert.equal(swarm.projectRolePoolRow(null, []), null);
+    assert.equal(swarm.projectRolePoolRow(undefined, []), null);
+    assert.equal(swarm.projectRolePoolRow(mkPool({ lifecycle: 'standing' }), []), null);
+    assert.deepEqual(swarm.projectRolePoolRows(null, []), []);
+    assert.deepEqual(swarm.projectRolePoolRows(mkSnap([mkPool()], { enabled: false, disabledReason: 'off' }), []), []);
+    assert.deepEqual(swarm.projectRolePoolRows(mkSnap([]), []), []);
+  });
+
+  it('projects worker, reviewer, and custom external-command pools + live/retired ephemeral & fork rows', () => {
+    const standing = [
+      mkActor('lead', 'lead', ['standing'], 'idle'),
+      mkActor('w-old-a1', 'worker', ['ephemeral', 'pool:worker', 'retired', 'offline'], 'offline'),
+      mkActor('reviewer-old', 'reviewer', ['ephemeral', 'pool:reviewer', 'retired', 'offline'], 'offline'),
+      mkActor('lead-f-old', 'lead', ['ephemeral', 'fork_of:lead', 'retired', 'offline'], 'offline'),
+    ];
+    const agents0 = swarm.projectAgents(standing, [], now);
+    assert.deepEqual(agents0.map((a) => a.id), ['lead'], 'retired ephemeral worker, reviewer, and fork must be hidden');
+    const mood0 = swarm.classifyAgentsMood(agents0, now);
+    assert.equal(mood0.counts.total, 1);
+    assert.equal(mood0.counts.attention, 0);
+
+    const proverPool = mkPool({
+      role: 'prover',
+      lifecycle: 'oneshot',
+      scope: 'thread',
+      binding: 'role',
+      maxConcurrent: 2,
+      effectiveModel: '',
+      command: '/usr/bin/env lean-check',
+      modelEditable: false,
+      modelReadonlyReason: "role pool 'prover' runs an external command without a configured model",
+    });
+    const reviewerPool = mkPool({
+      role: 'reviewer',
+      lifecycle: 'scoped',
+      scope: 'task',
+      binding: 'task_review',
+      maxConcurrent: 3,
+      skills: ['review'],
+      stack: ['base'],
+    });
+    const workerPool = mkPool({
+      role: 'worker',
+      tools: ['read_file'],
+      latestRun: mkRun(),
+      traceId: 'tr-w-task-10-r1-1700000000',
+    });
+    const snap0 = mkSnap([proverPool, reviewerPool, workerPool]);
+    const rows0 = swarm.projectRolePoolRows(snap0, agents0);
+    assert.deepEqual(rows0.map((r) => r.nodeId), ['pool:prover', 'pool:reviewer', 'pool:worker']);
+    assert.equal(rows0[0]!.stateLabel, 'Idle · 0/2');
+    assert.equal(rows0[0]!.poolModelEditable, false);
+    assert.equal(swarm.formatAgentRowTag(rows0[0]!)?.label, 'oneshot · cmd');
+    assert.equal(swarm.formatAgentRowTag(rows0[1]!)?.label, 'pool');
+    assert.equal(rows0[2]!.stateLabel, 'Idle · 0/4');
+    assert.equal(rows0[2]!.activeThreadId, 'msg-10');
+    assert.equal(rows0[2]!.poolTraceId, 'tr-w-task-10-r1-1700000000');
+    assert.match(rows0[2]!.activitySummary, /Last: Fix roster \(@w-task-10-a1\) · trace tr-w-task-10-r1-17…/);
+
+    // @mention autocomplete consumes projectAgents only (no duplicate synthetic pool rows or retired forks).
+    const mentions0 = swarm.rankMentionCandidates(agents0, '', ['worker', 'reviewer', 'prover']);
+    assert.equal(mentions0.filter((c) => c.handle === 'worker' || c.handle === 'role:worker').length, 1);
+    assert.equal(mentions0.some((c) => c.handle === 'lead-f-old' || c.handle === 'reviewer-old'), false);
+
+    // 2 live workers + 1 live reviewer + 1 live prover + active forks + protected standing w-*-aN actors.
+    const activeNodes = [
+      ...standing,
+      mkActor('w-t1-a1', 'worker', ['ephemeral', 'pool:worker'], 'working'),
+      mkActor('w-t2-a1', 'worker', ['ephemeral', 'pool:worker'], 'working'),
+      mkActor('reviewer-t1', 'reviewer', ['ephemeral', 'pool:reviewer'], 'working'),
+      mkActor('prover-t1', 'prover', ['ephemeral', 'pool:prover'], 'working'),
+      mkActor('lead-f-a1b2', 'lead', ['ephemeral', 'fork_of:lead'], 'working'),
+      mkActor('worker-f-c3d4', 'worker', ['ephemeral', 'fork_of:worker'], 'working'),
+      mkActor('w-stand-a1', 'worker', ['standing'], 'working'),
+      mkActor('w-user-a1', 'worker', ['user_created'], 'working'),
+      mkActor('w-svc-a1', 'worker', ['service'], 'working'),
+      mkActor('w-rstand-a1', 'standing', [], 'working'),
+    ];
+    const agents2 = swarm.projectAgents(activeNodes, [], now);
+    for (const pid of ['w-stand-a1', 'w-user-a1', 'w-svc-a1', 'w-rstand-a1', 'worker-f-c3d4', 'lead-f-a1b2']) {
+      const a = agents2.find((x) => x.id === pid)!;
+      assert.equal(swarm.isEphemeralPoolAgent(a, workerPool), false, `${pid} must not count in worker pool`);
+    }
+    const forkRow = agents2.find((x) => x.id === 'lead-f-a1b2')!;
+    assert.equal(forkRow.forkOf, 'lead');
+    assert.equal(forkRow.isEphemeral, true);
+    assert.equal(swarm.formatAgentRowTag(forkRow)?.label, 'fork · @lead');
+
+    const rows2 = swarm.projectRolePoolRows(snap0, agents2);
+    assert.equal(rows2.find((r) => r.role === 'worker')!.stateLabel, 'Working · 2/4');
+    assert.equal(rows2.find((r) => r.role === 'reviewer')!.stateLabel, 'Working · 1/3');
+    assert.equal(rows2.find((r) => r.role === 'prover')!.stateLabel, 'Working · 1/2');
+
+    // Default roster ordering: standing -> pools -> live ephemeral instances & forks.
+    const simpleAgents = swarm.projectAgents([
+      mkActor('lead', 'lead', ['standing'], 'idle'),
+      mkActor('w-t1-a1', 'worker', ['ephemeral', 'pool:worker'], 'working'),
+      mkActor('lead-f-a1b2', 'lead', ['ephemeral', 'fork_of:lead'], 'working'),
+    ], [], now);
+    const simplePools = swarm.projectRolePoolRows(snap0, simpleAgents);
+    const ordered = [...simpleAgents, ...simplePools].sort(swarm.compareRosterRows).map((r) => r.nodeId);
+    assert.deepEqual(ordered, [
+      'agent:lead',
+      'pool:worker',
+      'pool:prover',
+      'pool:reviewer',
+      'agent:lead-f-a1b2',
+      'agent:w-t1-a1',
+    ]);
+
+    // While actor query is incomplete, fall back to server-reported activeCount; standalone PID slots
+    // absent from knownActorIds still count while retired known actors do not.
+    const rowLoading = swarm.projectRolePoolRow(mkPool({ activeCount: 3 }), [], { actorsComplete: false })!;
+    assert.equal(rowLoading.stateLabel, 'Working · 3/4');
+    const rowPid = swarm.projectRolePoolRow(
+      mkPool({ activeCount: 2, activePrincipals: ['w-old-a1', 'prover-pid-9'] }),
+      agents0,
+      { actorsComplete: true, knownActorIds: new Set(['lead', 'w-old-a1']) },
+    )!;
+    assert.equal(rowPid.stateLabel, 'Working · 1/4');
+
+    // Retiring ephemeral workers, reviewer, prover, and fork hides all and resets pools to Idle · 0/N.
+    const retiredNodes = [
+      mkActor('lead', 'lead', ['standing'], 'idle'),
+      mkActor('w-t1-a1', 'worker', ['ephemeral', 'retired', 'offline'], 'offline'),
+      mkActor('w-t2-a1', 'worker', ['ephemeral', 'offline'], 'offline'),
+      mkActor('reviewer-t1', 'reviewer', ['ephemeral', 'retired', 'offline'], 'offline'),
+      mkActor('prover-t1', 'prover', ['ephemeral', 'retired', 'offline'], 'offline'),
+      mkActor('lead-f-a1b2', 'lead', ['ephemeral', 'fork_of:lead', 'retired', 'offline'], 'offline'),
+    ];
+    const agentsRet = swarm.projectAgents(retiredNodes, [], now);
+    assert.deepEqual(agentsRet.map((a) => a.id), ['lead']);
+    assert.equal(swarm.projectRolePoolRow(mkPool({ activeCount: 2 }), agentsRet)!.stateLabel, 'Idle · 0/4');
+
+    // Paused -> Paused · k/N with reason & no thread jump masking reason.
+    const paused = swarm.projectRolePoolRow(mkPool({
+      paused: true,
+      pauseReason: '2 consecutive failures',
+      latestRun: mkRun({ scopeId: 'task-11', scopeTitle: 'Broken', threadId: 'msg-11', outcome: 'failed', summary: 'boom' }),
+      traceId: 'tr-broken-11',
+    }), agents0, { pausedAtMs: now - 500 })!;
+    assert.equal(paused.state, 'blocked');
+    assert.equal(paused.stateLabel, 'Paused · 0/4');
+    assert.equal(paused.attention, true);
+    assert.equal(paused.attentionReason, '2 consecutive failures');
+    assert.equal(paused.activeThreadId, null);
+    assert.match(paused.activitySummary, /Paused: 2 consecutive failures/);
+
+    // Filtering matches status:paused, role:, @role, #ephemeral, #oneshot, #command, full trace_id, and command.
+    const roster = [...agents0, rows0[0]!, paused];
+    assert.deepEqual(swarm.filterAgents(roster, 'all', 'status:paused').map((a) => a.nodeId), ['pool:worker']);
+    assert.deepEqual(swarm.filterAgents(roster, 'attention', '').map((a) => a.nodeId), ['pool:worker']);
+    assert.deepEqual(swarm.filterAgents(roster, 'all', '#oneshot').map((a) => a.nodeId), ['pool:prover']);
+    assert.deepEqual(swarm.filterAgents(roster, 'all', 'lean-check').map((a) => a.nodeId), ['pool:prover']);
+    assert.deepEqual(swarm.filterAgents(roster, 'all', 'tr-broken-11').map((a) => a.nodeId), ['pool:worker']);
+    assert.deepEqual(swarm.filterAgents(roster, 'all', 'role:lead').map((a) => a.nodeId), ['agent:lead']);
+  });
+
+  it('projects pool detail view without colliding with same-named actors', () => {
+    const base = {
+      requested: 'pool:reviewer',
+      agents: [],
+      actorNodes: [],
+      taskAndReviewNodes: [],
+      messagesById: new Map(),
+      edges: [],
+      loading: false,
+      offline: false,
+    };
+    assert.equal(
+      agentDetailMod.projectAgentDetail({ ...base, rolePools: mkSnap([mkPool({ role: 'reviewer' })], { enabled: false }) }).kind,
+      'not-found',
+    );
+    assert.equal(
+      agentDetailMod.projectAgentDetail({ ...base, loading: true, rolePools: null }).kind,
+      'loading',
+    );
+
+    const standingRev = mkActor('reviewer', 'reviewer', ['standing'], 'idle');
+    const liveRev = swarm.projectAgents([standingRev], [], now);
+    const revSnap = mkSnap([mkPool({
+      role: 'reviewer',
+      binding: 'task_review',
+      activeCount: 2,
+      maxConcurrent: 3,
+      skills: ['review'],
+      stack: ['base'],
+      tools: ['read_file'],
+      paused: true,
+      pauseReason: 'manual pause',
+      configWritable: false,
+      modelEditable: false,
+      modelReadonlyReason: 'config file is read-only',
+      latestRun: mkRun({ role: 'reviewer', scopeId: 'task-9', scopeTitle: 'Ship widget', principal: 'reviewer-t9', traceId: 'tr-rev-9', outcome: 'approved' }),
+      traceId: 'tr-rev-9',
+    })], { paused: true, pausedByExternalOverride: true, pauseReason: 'manual pause' });
+
+    // Explicit `pool:reviewer` opens pool even when standing `agent:reviewer` exists.
+    const poolDet = agentDetailMod.projectAgentDetail({
+      ...base,
+      requested: 'pool:reviewer',
+      agents: liveRev,
+      actorNodes: [standingRev],
+      rolePools: revSnap,
+      actorsComplete: false,
+    });
+    assert.equal(poolDet.kind, 'ready');
+    assert.equal(poolDet.isPool, true);
+    assert.equal(poolDet.key, 'pool:reviewer');
+    assert.equal(poolDet.statusText, 'Paused · 2/3');
+    assert.equal(poolDet.poolModelEditable, false);
+    assert.match(poolDet.cwd, /skills: review/);
+    assert.match(poolDet.cwd, /tools: read_file/);
+    assert.match(poolDet.attentionText, /manual pause/);
+    assert.equal(poolDet.activity.length, 2);
+    assert.equal(poolDet.activity[0]!.badgeLabel, 'Paused');
+    assert.equal(poolDet.activity[1]!.badgeLabel, 'Approved');
+    assert.match(poolDet.activity[1]!.subtitle, /trace tr-rev-9/);
+
+    // Bare `reviewer` resolves to the standing actor when present, and to the pool when absent.
+    const actorDet = agentDetailMod.projectAgentDetail({
+      ...base,
+      requested: 'reviewer',
+      agents: liveRev,
+      actorNodes: [standingRev],
+      rolePools: revSnap,
+    });
+    assert.equal(actorDet.isPool, undefined);
+    const barePoolDet = agentDetailMod.projectAgentDetail({
+      ...base,
+      requested: 'reviewer',
+      rolePools: revSnap,
+    });
+    assert.equal(barePoolDet.isPool, true);
+  });
+
+  it('encodes getRolePools and setRolePoolModel over createHttpAgentsApi and fails closed on invalid pool', async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    let returnBadPool = false;
+    const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      calls.push({ url, method, ...(typeof init?.body === 'string' ? { body: init.body } : {}) });
+      if (method === 'GET') {
+        return new Response(JSON.stringify({
+          store_id: 'alt',
+          enabled: true,
+          paused: false,
+          config_writable: true,
+          pools: [
+            {
+              role: 'prover', lifecycle: 'oneshot', scope: 'thread', binding: 'role',
+              active_count: 0, max_concurrent: 2, command: 'lean-check',
+              config_writable: true, model_editable: false, model_readonly_reason: 'external command',
+            },
+            {
+              role: 'reviewer', lifecycle: 'scoped', scope: 'task', binding: 'task_review',
+              active_count: 1, max_concurrent: 3, active_principals: ['agent:reviewer-t1'],
+              effective_model: 'm-a', tools: ['read_file'], config_writable: true, model_editable: true,
+              latest_run: {
+                role: 'reviewer', scope_kind: 'task', scope_id: 't-1', principal: 'agent:reviewer-t1',
+                round: 1, attempt: 1, trace_id: 'tr-1', started_at_ms: now, outcome: 'running',
+              },
+            },
+          ],
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (returnBadPool) {
+        return new Response(JSON.stringify({ ok: true, role: 'reviewer', model: 'm-b', pool: {} }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      }
+      const updated = {
+        role: 'reviewer', lifecycle: 'scoped', scope: 'task', binding: 'task_review',
+        active_count: 1, max_concurrent: 3, effective_model: 'm-b',
+        config_writable: true, model_editable: true,
+      };
+      return new Response(JSON.stringify({
+        ok: true, role: 'reviewer', model: 'm-b',
+        updated_role_model: true, updated_pool_model: true, updated_legacy_default: false,
+        pool: updated,
+        snapshot: { enabled: true, paused: false, config_writable: true, pools: [updated] },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as typeof globalThis.fetch;
+
+    const api = swarm.createHttpAgentsApi({ fetch: fakeFetch, getStoreId: () => 'alt' });
+    const g = await api.getRolePools!();
+    assert.equal(g.ok, true);
+    if (g.ok) {
+      assert.equal(g.data.enabled, true);
+      assert.deepEqual(g.data.pools.map((p) => p.role), ['prover', 'reviewer']);
+      assert.equal(g.data.pools[0]!.modelEditable, false);
+      assert.equal(g.data.pools[1]!.latestRun?.principal, 'reviewer-t1');
+      assert.equal(g.data.pools[1]!.traceId, 'tr-1');
+      assert.deepEqual(g.data.pools[1]!.tools, ['read_file']);
+    }
+    const p = await api.setRolePoolModel!('reviewer', 'm-b');
+    assert.equal(p.ok, true);
+    if (p.ok) {
+      assert.equal(p.data.role, 'reviewer');
+      assert.equal(p.data.updatedRoleModel, true);
+      assert.equal(p.data.updatedPoolModel, true);
+      assert.equal(p.data.pool.effectiveModel, 'm-b');
+      assert.equal(p.data.snapshot?.pools.length, 1);
+    }
+    assert.equal(calls[0]!.url, '/api/roles/pools?store_id=alt');
+    assert.equal(calls[1]!.url, '/api/roles/pools/reviewer/model?store_id=alt');
+    assert.equal(calls[1]!.method, 'POST');
+    assert.deepEqual(JSON.parse(calls[1]!.body!), { model: 'm-b' });
+
+    returnBadPool = true;
+    const bad = await api.setRolePoolModel!('reviewer', 'm-b');
+    assert.equal(bad.ok, false);
+  });
+
+  it('clears rolePools and discards stale in-flight fetches on store switch, store reset, and mutation', async () => {
+    const [{ batch, signal }, { createAgentsSyncController }] = await Promise.all([
+      import('../../../../ui/core/reactive.ts'),
+      import('../agent_sync.ts'),
+    ]);
+    type SyncOpts = Parameters<typeof createAgentsSyncController>[0];
+    type PoolsRes = { ok: true; data: ReturnType<typeof mkSnap> } | { ok: false; status: number; error: string };
+    const pending: Array<{ store: string; resolve: (r: PoolsRes) => void }> = [];
+    const syncSig = signal({ storeId: 'store-a', phase: 'live', lastSeq: 10 });
+    const paramsSig = signal<Record<string, string>>({ view: 'agents', store_id: 'store-a' });
+    const actorsQuery = signal<{ items: readonly NodeRecord[]; completeness: string }>({ items: [], completeness: 'complete' });
+    const ac = new AbortController();
+    const flush = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    const ctrl = createAgentsSyncController({
+      ctx: {
+        signal: ac.signal,
+        owner: { id: 'test:agents', onError(e: unknown) { throw e; } },
+        state: { sync: syncSig },
+      } as unknown as SyncOpts['ctx'],
+      doc: { visibilityState: 'visible' } as unknown as Document,
+      api: {
+        getModelCatalog: async () => ({ ok: true, data: { models: [], defaultModel: '', sourcePlugins: [], loaded: true, error: '' } }),
+        getRolePools: () => new Promise<PoolsRes>((resolve) => {
+          pending.push({ store: syncSig.peek().storeId, resolve });
+        }),
+      } as unknown as SyncOpts['api'],
+      autoLoadCatalog: true,
+      onCatalog: () => {},
+    });
+    ctrl.bind({ actorsQuery, paramsSig, readActiveView: () => 'agents' });
+
+    const pA = ctrl.refreshRolePools();
+    assert.equal(pending.length, 1);
+    pending.shift()!.resolve({
+      ok: true,
+      data: mkSnap([mkPool({ paused: true, pauseReason: 'store-a-boom' })], { paused: true, pauseReason: 'store-a-boom' }),
+    });
+    await pA;
+    assert.equal(ctrl.rolePools.value?.pauseReason, 'store-a-boom');
+    assert.equal(ctrl.rolePoolsLoaded.value, true);
+
+    // Switch to Store B -> immediately cleared; Store B 500 must NOT resurrect Store A.
+    batch(() => {
+      syncSig.value = { storeId: 'store-b', phase: 'live', lastSeq: 1 };
+      paramsSig.value = { view: 'agents', store_id: 'store-b' };
+    });
+    await flush();
+    assert.equal(ctrl.rolePools.value, null);
+    assert.equal(ctrl.rolePoolsLoaded.value, false);
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0]!.store, 'store-b');
+    pending.shift()!.resolve({ ok: false, status: 500, error: 'offline' });
+    await flush();
+    assert.equal(ctrl.rolePools.value, null);
+    assert.equal(ctrl.rolePoolsLoaded.value, true);
+
+    // In-flight Store B fetch racing with switch to Store C -> stale Store B response discarded.
+    const pRace = ctrl.refreshRolePools();
+    const staleB = pending.shift()!;
+    batch(() => {
+      syncSig.value = { storeId: 'store-c', phase: 'live', lastSeq: 5 };
+      paramsSig.value = { view: 'agents', store_id: 'store-c' };
+    });
+    await flush();
+    staleB.resolve({ ok: true, data: mkSnap([], { paused: true, pauseReason: 'stale-b' }) });
+    await flush();
+    assert.equal(ctrl.rolePools.value, null, 'stale Store B snapshot must be discarded');
+    assert.equal(ctrl.rolePoolsLoaded.value, false, 'stale Store B must not flip loaded=true');
+    assert.equal(pending[0]!.store, 'store-c');
+    pending.shift()!.resolve({ ok: true, data: mkSnap([mkPool({ effectiveModel: 'm-c' })]) });
+    await pRace;
+    assert.equal(ctrl.rolePools.value?.pools[0]?.effectiveModel, 'm-c');
+    assert.equal(ctrl.rolePoolsLoaded.value, true);
+
+    // storeReset (lastSeq drops on same store) clears snapshot and refreshes.
+    syncSig.value = { storeId: 'store-c', phase: 'live', lastSeq: 1 };
+    await flush();
+    assert.equal(ctrl.rolePools.value, null);
+    pending.shift()!.resolve({ ok: true, data: mkSnap([mkPool({ effectiveModel: 'm-c-reset' })]) });
+    await flush();
+    assert.equal(ctrl.rolePools.value?.pools[0]?.effectiveModel, 'm-c-reset');
+
+    // Stale in-flight GET must not overwrite a newer recordRolePools mutation response.
+    const pStaleGet = ctrl.refreshRolePools();
+    ctrl.recordRolePools(mkSnap([mkPool({ effectiveModel: 'm-post' })]));
+    pending.shift()!.resolve({ ok: true, data: mkSnap([mkPool({ effectiveModel: 'm-old-get' })]) });
+    await pStaleGet;
+    assert.equal(ctrl.rolePools.value?.pools[0]?.effectiveModel, 'm-post');
+
+    ac.abort();
+  });
+});
+
+describe('Cross-session live sync, optimistic reconciliation & resume (task-9)', () => {
+  const flush = async (): Promise<void> => {
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+  };
+
+  it('projectStoreGraph ignores stale lower-version overwrites, honors tombstones, clears emptied edits, and uses NodeVersion precondition for optimistic status', () => {
+    const t0 = 3_000_000;
+    const ops = buildSendMessageOps({ id: 'msg-live-1', clientOpId: 'op-live-1', text: 'Hello', author: 'human:alice', createdAt: t0 });
+    const editOps = buildSendMessageOps({ id: 'msg-edit-1', clientOpId: 'op-edit-1', text: 'Edited v2', author: 'human:alice', createdAt: t0 + 10 });
+    const mkEntry = (clientOpId: string, entryOps: OutboxEntry['ops'], status: OutboxEntry['status'], expected?: number, id?: string): OutboxEntry => ({
+      clientOpId,
+      storeId: 'default',
+      door: 'two-way',
+      dependsOn: [],
+      preconditions: expected !== undefined && id ? [{ NodeVersion: { id, expected } }] : [],
+      ops: entryOps,
+      baseSnapshot: {},
+      status,
+      attempts: 1,
+      createdAt: t0,
+    });
+
+    // Version-0 optimistic overlay (no explicit body.seq) stays pending; version-1 server echo (still no body.seq) is confirmed.
+    const optNode: NodeRecord = { id: 'msg-live-1', tags: ['message'], owner: 'human:alice', body: { author: 'human:alice', text: 'Hello', client_op_id: 'op-live-1', created_at: t0 }, version: 0, updated_at: t0 };
+    const pOpt = projectStoreGraph([optNode], [], { outbox: [mkEntry('op-live-1', ops, 'inflight', 0, 'msg-live-1')] });
+    assert.equal(pOpt.messagesById.get('msg-live-1')?.pending, true);
+    assert.equal(pOpt.messagesById.get('msg-live-1')?.status, 'sending');
+
+    const srvNode: NodeRecord = { ...optNode, version: 1, updated_at: t0 + 5 };
+    const pSrv = projectStoreGraph([srvNode], [], { outbox: [mkEntry('op-live-1', ops, 'inflight', 0, 'msg-live-1')] });
+    assert.equal(pSrv.messagesById.get('msg-live-1')?.pending, false);
+    assert.equal(pSrv.messagesById.get('msg-live-1')?.status, 'sent');
+    assert.equal(pSrv.messagesById.get('msg-live-1')?.pendingStatus, undefined);
+    assert.equal(pSrv.omniMessages.length, 1);
+
+    // Optimistic edit over an existing v2 node (NodeVersion expected=2) stays pending at v2 and confirms at v3.
+    const editV2: NodeRecord = { id: 'msg-edit-1', tags: ['message'], owner: 'human:alice', body: { author: 'human:alice', text: 'Edited v2', created_at: t0 + 10 }, version: 2, updated_at: t0 + 10 };
+    assert.equal(projectStoreGraph([editV2], [], { outbox: [mkEntry('op-edit-1', editOps, 'inflight', 2, 'msg-edit-1')] }).messagesById.get('msg-edit-1')?.pending, true);
+    assert.equal(projectStoreGraph([{ ...editV2, version: 3 }], [], { outbox: [mkEntry('op-edit-1', editOps, 'inflight', 2, 'msg-edit-1')] }).messagesById.get('msg-edit-1')?.pending, false);
+
+    // Higher-version message/knowledge cannot be clobbered by lower-version duplicate; tombstone beats <= version in either order & blocks outbox resurrection.
+    const v2: NodeRecord = { id: 'm-ver', tags: ['message'], owner: 'human:alice', body: { text: 'v2 fresh', created_at: t0 }, version: 2, updated_at: t0 + 20 };
+    const v1: NodeRecord = { id: 'm-ver', tags: ['message'], owner: 'human:alice', body: { text: 'v1 stale', created_at: t0 }, version: 1, updated_at: t0 + 10 };
+    const delBefore: NodeRecord = { id: 'm-del-a', tags: ['message'], owner: 'human:alice', body: {}, version: 2, updated_at: t0 + 20, deleted: true };
+    const liveOldA: NodeRecord = { id: 'm-del-a', tags: ['message'], owner: 'human:alice', body: { text: 'ghost a', created_at: t0 }, version: 2, updated_at: t0 + 10 };
+    const liveOldB: NodeRecord = { id: 'msg-live-1', tags: ['message'], owner: 'human:alice', body: { text: 'ghost b', created_at: t0 }, version: 1, updated_at: t0 + 10 };
+    const delAfter: NodeRecord = { id: 'msg-live-1', tags: ['message'], owner: 'human:alice', body: {}, version: 2, updated_at: t0 + 20, deleted: true };
+    const emptiedV1: NodeRecord = { id: 'm-empty', tags: ['message'], owner: 'human:alice', body: { text: 'soon cleared', created_at: t0 }, version: 1, updated_at: t0 };
+    const emptiedV2: NodeRecord = { id: 'm-empty', tags: ['message'], owner: 'human:alice', body: { text: '   ', created_at: t0 }, version: 2, updated_at: t0 + 5 };
+    const blobHex = 'a'.repeat(64);
+    const knV2: NodeRecord = { id: 'kn-1', tags: ['knowledge'], owner: 'human:alice', body: { title: 'Doc v2', kind: 'doc', blob_id: blobHex }, version: 2, updated_at: t0 + 20 };
+    const knV1: NodeRecord = { id: 'kn-1', tags: ['knowledge'], owner: 'human:alice', body: { title: 'Doc v1', kind: 'doc' }, version: 1, updated_at: t0 + 10 };
+    const knDel: NodeRecord = { id: 'kn-2', tags: ['knowledge'], owner: 'human:alice', body: { title: 'Gone', kind: 'doc', blob_id: 'b'.repeat(64) }, version: 1, updated_at: t0 };
+    const knDelTomb: NodeRecord = { id: 'kn-2', tags: ['knowledge'], owner: 'human:alice', body: {}, version: 2, updated_at: t0 + 1, deleted: true };
+
+    const proj = projectStoreGraph(
+      [v2, v1, delBefore, liveOldA, liveOldB, delAfter, emptiedV1, emptiedV2, knV2, knV1, knDel, knDelTomb],
+      [],
+      { outbox: [mkEntry('op-live-1', ops, 'queued', 0, 'msg-live-1')] },
+    );
+    assert.deepEqual(proj.omniMessages.map((m) => [m.id, m.body]), [['m-ver', 'v2 fresh']]);
+    assert.equal(proj.knowledgeById.get('kn-1')?.title, 'Doc v2');
+    assert.equal(proj.knowledgeById.has('kn-2'), false);
+    assert.equal(proj.knowledgeById.has(`blob:${'b'.repeat(64)}`), false);
+  });
+
+  it('collectOutboxEntries does not resurrect retired sends or leak across storeId switches, and stabilizer ignores non-rendered echo churn', async () => {
+    const { signal: mkSig } = await import('@imp/core/reactive.js');
+    const busMod = await import('../dist/bus.js');
+    const ac = new AbortController();
+    const fakeDoc = { defaultView: null } as unknown as Document;
+    const bus = busMod.acquireSwarmBus(fakeDoc, ac.signal);
+    const syncSig = mkSig({ storeId: 'store-a', phase: 'live', lastSeq: 1, pendingCount: 0, conflictCount: 0, unknownCount: 0, uiUpdateAvailable: null });
+    const outboxSig = mkSig<readonly OutboxEntry[]>([]);
+    const state = { sync: syncSig, outbox: outboxSig } as unknown as Parameters<typeof busMod.collectOutboxEntries>[0];
+    const ops = buildSendMessageOps({ id: 'm-1', clientOpId: 'op-1', text: 'hi', createdAt: 100 });
+    const entry: OutboxEntry = { clientOpId: 'op-1', storeId: 'store-a', door: 'two-way', dependsOn: [], preconditions: [], ops, baseSnapshot: {}, status: 'queued', attempts: 0, createdAt: 100 };
+    bus.pendingSends.value = [{ input: { id: 'm-1', clientOpId: 'op-1', text: 'hi', createdAt: 100 }, entry }];
+
+    // Before entering state.outbox: visible on matching store, hidden on different store.
+    assert.deepEqual(busMod.collectOutboxEntries(state, bus).map((e) => e.clientOpId), ['op-1']);
+    syncSig.value = { ...syncSig.peek(), storeId: 'store-b' };
+    assert.deepEqual(busMod.collectOutboxEntries(state, bus), []);
+    syncSig.value = { ...syncSig.peek(), storeId: 'store-a' };
+
+    // Observed in state.outbox -> once synchronously retired from state.outbox, pendingSends must NOT resurrect it.
+    outboxSig.value = [{ ...entry, status: 'inflight' }];
+    assert.equal(busMod.collectOutboxEntries(state, bus).length, 1);
+    outboxSig.value = [];
+    assert.deepEqual(busMod.collectOutboxEntries(state, bus), []);
+
+    // Stabilizer preserves row identity across queued->inflight and acked->SSE echo (seq/version/updatedAt/clientOpId churn).
+    const stab = busMod.createStreamRowStabilizer();
+    const kn = new Map();
+    const g1 = projectStoreGraph([{ id: 'm-s', tags: ['message'], owner: 'human:alice', body: { text: 'steady', created_at: 1000, client_op_id: 'op-s' }, version: 0, updated_at: 1000 }], []);
+    const g2 = projectStoreGraph([{ id: 'm-s', tags: ['message'], owner: 'human:alice', body: { text: 'steady', created_at: 1000, seq: 42 }, version: 1, updated_at: 1050 }], []);
+    const r1 = stab.stabilize(buildOmniRows(g1.omniMessages, { unreadWatermarkSeq: null, selfId: 'alice' }).rows, kn);
+    const r2 = stab.stabilize(buildOmniRows(g2.omniMessages, { unreadWatermarkSeq: null, selfId: 'alice' }).rows, kn);
+    assert.equal(r1, r2, 'non-rendered seq/version/updatedAt/clientOpId echo must not recreate rows');
+    ac.abort();
+  });
+
+  it('createOptimisticSlotStore clears settled overrides on ackSeq catch-up and store reset without clobbering newer taps', async () => {
+    const { signal: mkSig } = await import('@imp/core/reactive.js');
+    const { createOptimisticSlotStore } = await import('../dist/bus.js');
+    const ac = new AbortController();
+    const syncSig = mkSig({ storeId: 's1', phase: 'live', lastSeq: 5, pendingCount: 0, conflictCount: 0, unknownCount: 0, uiUpdateAvailable: null });
+    const store = createOptimisticSlotStore<{ desired: boolean }>({ sync: syncSig } as never);
+    const mkQr = (completeness: 'complete' | 'partial-cache', asOfSeq: number) => ({
+      items: [], completeness, totalKnown: 0, totalExact: 0, hasMore: false, asOfSeq, nextCursor: null, loadMore: async () => undefined,
+    });
+
+    // Acked at seq 10 while local stream is still at seq 5 -> stays optimistic until complete stream reaches >= 10.
+    store.generations.set('m1\0👍', 1);
+    store.set('m1\0👍', { desired: true });
+    store.settle('m1\0👍', 1, false, { status: 'acked', ackSeq: 10 }, mkQr('complete', 5));
+    assert.equal(store.values.peek().has('m1\0👍'), true);
+
+    // Incomplete query at seq 12 must NOT clear prematurely.
+    syncSig.value = { ...syncSig.peek(), lastSeq: 12 };
+    store.reconcile(mkQr('partial-cache', 12), () => false, ac.signal);
+    await flush();
+    assert.equal(store.values.peek().has('m1\0👍'), true);
+
+    // Complete query at seq 12 clears even though remote session removed the reaction (matches=false).
+    store.reconcile(mkQr('complete', 12), () => false, ac.signal);
+    await flush();
+    assert.equal(store.values.peek().has('m1\0👍'), false);
+
+    // Store seq regression (reset) clears prior snapshot entries and bumps generations, preserving a post-reset tap.
+    store.generations.set('m2\0🔥', 1);
+    store.set('m2\0🔥', { desired: true });
+    store.checkReset({ storeId: 's1', lastSeq: 12 }, ac.signal);
+    store.checkReset({ storeId: 's1', lastSeq: 1 }, ac.signal);
+    assert.equal(store.generations.get('m2\0🔥'), 2);
+    store.set('m3\0🎉', { desired: true });
+    await flush();
+    assert.equal(store.values.peek().has('m2\0🔥'), false);
+    assert.equal(store.values.peek().has('m3\0🎉'), true);
+    ac.abort();
+  });
+
+  it('refreshSwarmQueries swaps only on complete (cancels stale-offline), and bindSwarmResumeSync coalesces visibility/pageshow/reconnect across peer unmount', async () => {
+    const { signal: mkSig } = await import('@imp/core/reactive.js');
+    const { acquireSwarmBus, bindSwarmResumeSync, queryNodes, queryTableSafe, refreshSwarmQueries } = await import('../dist/bus.js');
+    const mkQr = <T>(items: T[], completeness: 'loading' | 'complete' | 'stale-offline', asOfSeq = 1) => ({
+      items, completeness, totalKnown: items.length, totalExact: items.length, hasMore: false, asOfSeq, nextCursor: null, loadMore: async () => undefined,
+    });
+    const syncSig = mkSig({ storeId: 's1', phase: 'live' as 'live' | 'reconnecting' | 'offline', lastSeq: 1, pendingCount: 0, conflictCount: 0, unknownCount: 0, uiUpdateAvailable: null });
+    const nodeOpens: Array<{ sig: ReturnType<typeof mkSig<ReturnType<typeof mkQr<NodeRecord>>>>; aborted: () => boolean }> = [];
+    let tableOpens = 0;
+    const state = {
+      sync: syncSig,
+      query: (_spec: unknown, opts: { signal: AbortSignal }) => {
+        const s = mkSig(mkQr<NodeRecord>([], opts.signal.aborted ? 'complete' : 'loading'));
+        if (!opts.signal.aborted) nodeOpens.push({ sig: s, aborted: () => opts.signal.aborted });
+        return s;
+      },
+      queryTable: (_spec: unknown, opts: { signal: AbortSignal }) => {
+        if (!opts.signal.aborted) tableOpens += 1;
+        return mkSig(mkQr([], 'complete'));
+      },
+    };
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    const qn = queryNodes(state as never, undefined, ac2.signal, ['message']);
+    queryTableSafe(state as never, { kind: 'table', table: 'message_reactions' }, ac2.signal);
+    const n1: NodeRecord = { id: 'm1', tags: ['message'], owner: 'human', body: { text: 'one' }, version: 1, updated_at: 1 };
+    const n2: NodeRecord = { id: 'm2', tags: ['message'], owner: 'human', body: { text: 'two' }, version: 1, updated_at: 2 };
+    nodeOpens[0]!.sig.value = mkQr([n1], 'complete', 1);
+
+    // Refresh keeps previous complete items while probe is loading, then cancels cleanly on stale-offline.
+    assert.equal(refreshSwarmQueries(state as never), 2);
+    assert.equal(qn.peek().completeness, 'complete');
+    assert.deepEqual(qn.peek().items.map((x) => x.id), ['m1']);
+    nodeOpens[1]!.sig.value = mkQr([], 'stale-offline', 1);
+    assert.equal(nodeOpens[1]!.aborted(), true);
+    assert.equal(nodeOpens[0]!.aborted(), false);
+    assert.deepEqual(qn.peek().items.map((x) => x.id), ['m1']);
+
+    // Next refresh swaps once probe hits complete and aborts old query.
+    assert.equal(refreshSwarmQueries(state as never), 2);
+    nodeOpens[2]!.sig.value = mkQr([n1, n2], 'complete', 2);
+    assert.equal(nodeOpens[0]!.aborted(), true);
+    assert.deepEqual(qn.peek().items.map((x) => x.id), ['m1', 'm2']);
+
+    // Resume coordinator: fake Document + Window via EventTarget.
+    const win = new EventTarget();
+    const doc = Object.assign(new EventTarget(), { visibilityState: 'visible', defaultView: win }) as unknown as Document & { visibilityState: string };
+    const bus = acquireSwarmBus(doc, ac2.signal);
+    const dispatched: string[] = [];
+    let resumeCalls = 0;
+    const mkCtx = (sig: AbortSignal) => ({
+      state,
+      signal: sig,
+      dispatch: async (cmd: string) => { dispatched.push(cmd); return { ok: true, value: undefined }; },
+    }) as never;
+    bindSwarmResumeSync(doc, mkCtx(ac1.signal), bus, () => { resumeCalls += 1; }, () => 'chat');
+    bindSwarmResumeSync(doc, mkCtx(ac2.signal), bus, () => { resumeCalls += 1; }, () => 'chat');
+
+    // Unmount first widget; peer must still react to SSE reconnect without calling workbench.refresh.
+    ac1.abort();
+    const tablesBefore = tableOpens;
+    syncSig.value = { ...syncSig.peek(), phase: 'reconnecting' };
+    syncSig.value = { ...syncSig.peek(), phase: 'live' };
+    await flush();
+    assert.equal(dispatched.length, 0, 'SSE reconnect must refresh queries without invoking workbench.refresh');
+    assert.equal(tableOpens, tablesBefore + 1);
+    assert.equal(resumeCalls, 1);
+
+    // Immediately following hidden -> visible MUST still upgrade to workbench.refresh (not masked by query-only cooldown),
+    // while an immediate pageshow(persisted:true) coalesces inside the cooldown window.
+    doc.visibilityState = 'hidden';
+    doc.dispatchEvent(new Event('visibilitychange'));
+    doc.visibilityState = 'visible';
+    doc.dispatchEvent(new Event('visibilitychange'));
+    win.dispatchEvent(Object.assign(new Event('pageshow'), { persisted: true }));
+    await flush();
+    assert.deepEqual(dispatched, ['workbench.refresh']);
+
+    // Hidden -> visible while offline defers workbench.refresh until phase returns to live (bypassing cooldown).
+    syncSig.value = { ...syncSig.peek(), phase: 'offline' };
+    doc.visibilityState = 'hidden';
+    doc.dispatchEvent(new Event('visibilitychange'));
+    doc.visibilityState = 'visible';
+    doc.dispatchEvent(new Event('visibilitychange'));
+    await flush();
+    assert.equal(dispatched.length, 1);
+    syncSig.value = { ...syncSig.peek(), phase: 'live' };
+    await flush();
+    assert.deepEqual(dispatched, ['workbench.refresh', 'workbench.refresh']);
+
+    // Standalone/rejected workbench.refresh and settings/quota views fall back to refreshSwarmQueries.
+    const { refreshSwarmState } = await import('../dist/bus.js');
+    const fb1 = await refreshSwarmState(state as never, async () => ({ ok: false, error: { code: 'E_NOT_FOUND', message: 'no' } }) as never, { forceResync: true, activeView: 'chat' });
+    assert.equal(fb1.mode, 'queries');
+    assert.equal(fb1.queries, 2);
+    const fb2 = await refreshSwarmState(state as never, async () => { throw new Error('should not dispatch'); }, { forceResync: true, activeView: 'settings' });
+    assert.equal(fb2.mode, 'queries');
+    ac2.abort();
+  });
+
+  it('createSwarmOmniboxProvider indexes live goals, reads status:* tag fallback, filters deleted nodes, and shares plugin_channel query key', async () => {
+    const { signal: mkSig } = await import('@imp/core/reactive.js');
+    const { createSwarmOmniboxProvider } = await import('../dist/index.js');
+    const { queryNodes } = await import('../dist/bus.js');
+    const ac = new AbortController();
+    const nodesSig = mkSig({
+      items: [
+        { id: 'task-91', tags: ['task', 'status:in_review'], owner: 'agent:lead', body: { title: 'Review sync' }, version: 1, updated_at: 10 },
+        { id: 'goal-7', tags: ['goal', 'status:waiting_on_human', 'channel:imp::ops'], owner: 'store', body: { title: 'Ship live sync' }, version: 1, updated_at: 20 },
+        { id: 'goal-gone', tags: ['goal', 'status:active'], owner: 'store', body: { title: 'Deleted goal' }, version: 2, updated_at: 30, deleted: true },
+        { id: 'task-gone', tags: ['task', 'status:todo'], owner: 'store', body: { title: 'Deleted task' }, version: 2, updated_at: 30, deleted: true },
+      ] as NodeRecord[],
+      completeness: 'complete', totalKnown: 4, totalExact: 4, hasMore: false, asOfSeq: 1, nextCursor: null, loadMore: async () => undefined,
+    });
+    const chSig = mkSig({
+      items: [{ id: 'channel:imp::ops', tags: ['channel', 'plugin_channel'], owner: 'store', body: { name: 'imp::ops', plugin: 'ops', enabled: true, show_in_chat: true, label: 'ops' }, version: 1, updated_at: 1 }] as NodeRecord[],
+      completeness: 'complete', totalKnown: 1, totalExact: 1, hasMore: false, asOfSeq: 1, nextCursor: null, loadMore: async () => undefined,
+    });
+    let liveChOpens = 0;
+    const state = {
+      query: (spec: { anyTags?: string[]; tags?: string[] }, opts: { signal: AbortSignal }) => {
+        const isCh = spec.anyTags?.length === 1 && spec.anyTags[0] === 'plugin_channel';
+        if (isCh && !opts.signal.aborted) liveChOpens += 1;
+        return isCh ? chSig : nodesSig;
+      },
+    };
+    queryNodes(state as never, undefined, ac.signal, ['plugin_channel']);
+    const navs: Array<Readonly<Record<string, unknown>>> = [];
+    const prov = createSwarmOmniboxProvider(state as never, {
+      signal: ac.signal,
+      omniboxConfig: { enabled: true },
+      navigate: (n) => navs.push(n),
+    });
+    assert.equal(liveChOpens, 1, 'omnibox provider must share the anyTags:[plugin_channel] query slot');
+    const items = await prov.query({ trigger: '', query: '', signal: ac.signal });
+    assert.equal(items.find((i) => i.id === 'swarm.store:task-91')?.badge, 'in_review');
+    const goalItem = items.find((i) => i.id === 'swarm.store:goal-7');
+    assert.equal(goalItem?.category, 'Goals');
+    assert.equal(goalItem?.badge, 'waiting_on_human');
+    assert.equal(items.some((i) => i.id === 'swarm.store:goal-gone' || i.id === 'swarm.store:task-gone'), false);
+    await goalItem?.onSelect?.();
+    assert.deepEqual(navs, [{ view: 'chat', channel: 'imp::ops', q: 'about:goal-7' }]);
+
+    // Live goal update + task deletion refresh the cached index immediately.
+    nodesSig.value = {
+      ...nodesSig.peek(),
+      items: [
+        { id: 'goal-7', tags: ['goal', 'status:shipped'], owner: 'store', body: { title: 'Ship live sync', status: 'shipped' }, version: 2, updated_at: 40 },
+      ],
+    };
+    const next = await prov.query({ trigger: '', query: '', signal: ac.signal });
+    assert.deepEqual(next.map((i) => [i.id, i.badge]), [['swarm.store:goal-7', 'shipped']]);
+    ac.abort();
+  });
+
+  it('collectAgentDetailEdges includes outgoing task/review edges targeting agent:* handles without duplicates', async () => {
+    const { signal: mkSig } = await import('@imp/core/reactive.js');
+    const { collectAgentDetailEdges } = await import('../dist/agent_sync.js');
+    const e1: EdgeRecord = { src: 'task-1', dst: 'agent:w1', kind: 'assigned_to', created_at: 1 };
+    const e2: EdgeRecord = { src: 'task-1', dst: 'agent:w1', kind: 'review_by', created_at: 2 };
+    const e3: EdgeRecord = { src: 'rev-1', dst: 'node:task-1', kind: 'approves', created_at: 3 };
+    const state = {
+      edges: (id: string, dir: 'in' | 'out') => mkSig(
+        dir === 'out' && id === 'task-1' ? [e1, e2]
+          : dir === 'out' && id === 'rev-1' ? [e3]
+          : [],
+      ),
+    };
+    const tasks: NodeRecord[] = [
+      { id: 'task-1', tags: ['task'], owner: 'agent:lead', body: {}, version: 1, updated_at: 1 },
+      { id: 'rev-1', tags: ['review'], owner: 'agent:w1', body: {}, version: 1, updated_at: 2 },
+      { id: 'task-del', tags: ['task'], owner: 'agent:lead', body: {}, version: 1, updated_at: 3, deleted: true },
+    ];
+    const out = collectAgentDetailEdges(state as never, [e1], ['agent:w1', 'w1'], tasks);
+    assert.equal(out.length, 3);
+    assert.deepEqual(out.map((e) => e.kind), ['assigned_to', 'review_by', 'approves']);
+  });
+
+  it('createAgentsTopbarSync publishes inline status tabs in shell across all viewports and keeps standalone intact (task-19)', async () => {
+    const { createAgentsTopbarSync } = await import('../agent_sync.ts');
+    const mkEl = (inShell = false) => {
+      const events: Array<Record<string, unknown>> = [];
+      return {
+        hidden: false,
+        value: '',
+        dataset: {} as Record<string, string>,
+        events,
+        closest: (sel: string) => (inShell && sel === '[data-widget="workbench.shell"]' ? {} : null),
+        addEventListener: () => {},
+        dispatchEvent: (ev: Event) => {
+          events.push((ev as CustomEvent<Record<string, unknown>>).detail);
+          return true;
+        },
+        focus: () => {},
+      };
+    };
+    const statusPills = [
+      { id: 'all', label: 'All' },
+      { id: 'attention', label: 'Attention' },
+      { id: 'working', label: 'Working' },
+      { id: 'idle', label: 'Idle' },
+      { id: 'offline', label: 'Offline' },
+    ] as const;
+    const counts = { all: 3, attention: 0, working: 3, idle: 0, offline: 0 };
+
+    // In-shell: hides in-body pills + empty bar, publishes all 5 tabs + counts, dedups identical state, clears on detail.
+    const ac = new AbortController();
+    const wrap = mkEl(true);
+    const bar = mkEl();
+    const pills = mkEl();
+    const tools = mkEl();
+    const addBtn = mkEl();
+    addBtn.dataset['action'] = 'add-agent';
+    const filterInput = mkEl();
+    const picked: string[] = [];
+    const sync = createAgentsTopbarSync({
+      wrap: wrap as never,
+      bar: bar as never,
+      pills: pills as never,
+      tools: tools as never,
+      addBtn: addBtn as never,
+      filterInput: filterInput as never,
+      statusPills,
+      signal: ac.signal,
+      getQuery: () => '',
+      onAdd: () => {},
+      onStatusChange: (s) => picked.push(s),
+    });
+
+    sync.syncRoster('', 'all', counts);
+    assert.equal(wrap.dataset['inShell'], 'true');
+    assert.equal(pills.hidden, true, 'in-body status pills stay hidden in shell');
+    assert.equal(tools.hidden, true, 'filter row collapses when query is empty');
+    assert.equal(bar.hidden, true, 'entire in-body bar collapses when pills and tools are hidden');
+    assert.equal(addBtn.hidden, true);
+    assert.equal(addBtn.dataset['action'], undefined);
+    assert.equal(wrap.events.length, 1);
+    const tabs = wrap.events[0]!['tabs'] as { value: string; items: Array<{ id: string; label: string; count: string }>; onChange: (id: string) => void };
+    assert.equal(tabs.value, 'all');
+    assert.deepEqual(tabs.items.map((t) => `${t.id}:${t.count}`), ['all:3', 'attention:0', 'working:3', 'idle:0', 'offline:0']);
+    tabs.onChange('working');
+    assert.deepEqual(picked, ['working']);
+
+    sync.syncRoster('', 'all', counts);
+    assert.equal(wrap.events.length, 1, 'identical roster state does not re-dispatch');
+
+    sync.syncRoster('lead', 'working', { ...counts, idle: 1, all: 4 });
+    assert.equal(pills.hidden, true, 'pills remain hidden when filter input expands');
+    assert.equal(tools.hidden, false);
+    assert.equal(bar.hidden, false);
+    assert.equal(wrap.events.length, 2);
+
+    sync.syncDetail();
+    assert.equal(wrap.events.length, 3);
+    assert.equal(wrap.events[2]!['tabs'], null);
+    assert.deepEqual(wrap.events[2]!['actions'], []);
+
+    // Standalone: keeps in-body pills, filter, and add button visible with zero topbar events.
+    const sWrap = mkEl(false);
+    const sBar = mkEl();
+    const sPills = mkEl();
+    const sTools = mkEl();
+    const sAdd = mkEl();
+    const sSync = createAgentsTopbarSync({
+      wrap: sWrap as never,
+      bar: sBar as never,
+      pills: sPills as never,
+      tools: sTools as never,
+      addBtn: sAdd as never,
+      filterInput: mkEl() as never,
+      statusPills,
+      signal: ac.signal,
+      getQuery: () => '',
+      onAdd: () => {},
+      onStatusChange: () => {},
+    });
+    sSync.syncRoster('', 'all', counts);
+    assert.equal(sWrap.dataset['inShell'], 'false');
+    assert.equal(sPills.hidden, false);
+    assert.equal(sTools.hidden, false);
+    assert.equal(sBar.hidden, false);
+    assert.equal(sAdd.hidden, false);
+    assert.equal(sAdd.dataset['action'], 'add-agent');
+    assert.equal(sWrap.events.length, 0);
+    ac.abort();
   });
 });

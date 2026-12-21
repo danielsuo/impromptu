@@ -1,9 +1,9 @@
 //! Resource `(action, target)` scoping, lexical path/shell/domain matching, and target
 //! extraction for [`super::ToolPolicy`].
 
-use impromptu_host::config::fold_lex_path;
-use impromptu_host::config::guard::{extract_shell_clauses, tokenize_clause, unquote_word};
-use impromptu_host::ToolCall;
+use impromptu_core::config::fold_lex_path;
+use impromptu_shell::path_guard::{extract_shell_clauses, tokenize_clause, unquote_word};
+use impromptu_turn::ToolCall;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::path::Path;
@@ -148,7 +148,7 @@ impl ResourceScopeRule {
             return false;
         }
         if let Some(t) = self.tool.as_deref() {
-            if !impromptu_host::glob_match(t, tool_name) {
+            if !impromptu_turn::glob_match(t, tool_name) {
                 return false;
             }
         }
@@ -245,7 +245,7 @@ fn path_matches_pattern(pattern: &str, raw_target: &str, allow_mode: bool) -> bo
     if pat == "**" {
         return !target.starts_with('/');
     }
-    impromptu_host::glob_match(&pat, &target)
+    impromptu_turn::glob_match(&pat, &target)
 }
 
 fn is_env_assign_tok(tok: &str) -> bool {
@@ -358,7 +358,7 @@ pub fn rules_allow_access(
     if access.action == ResourceAction::Exec {
         let prefixes: Vec<&str> = for_action
             .iter()
-            .filter(|r| r.tool.as_deref().is_none_or(|t| impromptu_host::glob_match(t, tool_name)))
+            .filter(|r| r.tool.as_deref().is_none_or(|t| impromptu_turn::glob_match(t, tool_name)))
             .filter_map(|r| match &r.target {
                 ResourceTarget::CommandPrefix { prefix } => Some(prefix.as_str()),
                 _ => None,
@@ -414,5 +414,5 @@ fn domain_matches(pattern: &str, raw_target: &str) -> bool {
     if let Some(suffix) = pat.strip_prefix("*.") {
         return host.ends_with(&format!(".{suffix}"));
     }
-    impromptu_host::glob_match(&pat, &host)
+    impromptu_turn::glob_match(&pat, &host)
 }

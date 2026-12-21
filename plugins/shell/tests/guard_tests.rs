@@ -1,4 +1,4 @@
-use impromptu_host::{ContextToolExt, ContextTurnExt};
+use impromptu_turn::{ContextToolExt, ContextTurnExt};
 use crate::*;
 
 static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

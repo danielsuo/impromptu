@@ -20,6 +20,10 @@ impl impromptu::UiBackend for EmbeddedUi {
         &self.0
     }
 
+    fn rpc_contract_methods(&self) -> Vec<impromptu_core::rpc::MethodSpec> {
+        vec![impromptu_ui::rpc::widget_action_method_spec()]
+    }
+
     async fn run_subcommand(
         &self,
         store: Option<&Path>,

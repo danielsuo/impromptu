@@ -27,7 +27,9 @@ Ship the smallest complete daily-driver workbench that makes observing agents, s
 
 ### 0.2 Clean Composition Over `ui/{theme, core, components}`
 
-MVP Workbench introduces **zero** parallel infrastructure and obeys every import-matrix and naming invariant of `ui/{theme, core, components}` and `developing-impromptu`:
+MVP Workbench introduces **zero** parallel infrastructure and obeys every
+import-matrix and naming invariant of `ui/{theme, core, components}` and the
+unified `flywheel` skill (`plugins/flywheel/skills/flywheel/SKILL.md`):
 
 1. **Strict DAG:** `plugins/{workbench,models,swarm}/ui/*` import only `@imp/theme`, `@imp/core`, `@imp/components` (and `@imp/components/*`), plus intra-plugin `./*`. Zero `plugins/<p>/ui/* -> plugins/<q>/ui/*` edges, zero direct `fetch`/`EventSource`/`WebSocket`/`localStorage` calls (all I/O flows through `WidgetContext.state` and `core.dispatch`), zero `window.__IMP_*` globals, zero third-party packages, and zero `*Plugin` Rust struct names (bare domain nouns: `Workbench`, `Models`, `Gemini`, `QuotaGuard`, `Swarm`, `Feedback`, `FeedbackFlywheel`).
 2. **Styling & motion craft:** Every widget stylesheet lives in `@layer widgets` (`<= 4 KiB` gz per plugin) and sets layout arrangement only, consuming the 44 public semantic `--imp-*` OKLCH tokens. Zero hardcoded hex/RGB/OKLCH literals, zero `!important`, zero unlayered selectors. All transitions are compositor-only (`transform`, `opacity`, `clip-path`) driven by `ui/core/motion.ts` critically damped springs, preserve press-scale floors (`>= 0.97` buttons, `>= 0.99` wide rows), honor `prefers-reduced-motion: reduce` (`--imp-motion-scale: 0`), enforce `font-variant-numeric: tabular-nums lining-nums` on every counter/percentage/timer/table column, and switch across all shipped themes (`default`, `warm-paper`, `terminal` in light and dark, plus orthogonal `contrast: more`) in a single paint.
@@ -342,6 +344,7 @@ export interface ChromeSlotContribution {
 | `settings` | `bottom-actions` / `100` | `plugins/workbench` (`workbench.settings`) | `settings` (gear) | Quiet amber dot only when `pending_restart_keys.length > 0` | `param.view = 'settings'` | `Settings` (or `Settings · restart pending`) |
 
 **Hard invariants:**
+
 1. **Zero coupling & graceful disable:** Disabling `[plugins.models].enabled = false` omits `quota` (zero error; `?view=quota` shows `<imp-state-card state="empty">` linking to `Settings`). Disabling `[plugins.swarm].enabled = false` omits `agents` and continues serving solo Omni-Chat in `chat`. Disabling `[plugins.feedback].enabled = false` with no `[ui.feedback].script` disables `feedback` cleanly (preserving the 4-slot mobile grid alignment; pressing `Mod+Shift+f` surfaces a quiet `Feedback disabled · Open Settings` `<imp-toast>`, never a silent no-op or `500`). Third-party plugins never silently add default chrome icons unless explicitly enabled in `config.toml` or a custom layout; their views remain immediately reachable via `/` in `workbench.omnibox`.
 2. **Navigation, mobile `repeat(4, 1fr)` grid & keyboard collapse:** Active view icon sets `aria-current="page"` and `data-active="true"`. Clicking top-right `quota` or `agents` ALWAYS switches to `Quota` or `Agents` immediately (never hijacked by hover tooltip/popover); `ArrowLeft`/`ArrowRight` roves across each bar and `ArrowDown` opens a slot's keyboard-inspectable popover (`Escape` restores focus). On `< 768 px`, the 4 bottom icon controls (`back`, `chat`, `feedback`, `settings`) sit in a `grid-template-columns: repeat(4, 1fr)` row below the Omnibox with centered `>= 44×44 px` touch hit targets and `padding-bottom: env(safe-area-inset-bottom)`, hiding (`inert`) whenever `--imp-inset-kb > 0` so the Omnibox rests flush on the virtual keyboard.
 
@@ -424,6 +427,7 @@ Replaces `ui/components/feedback_{fab,modal}.ts` (`1,898` LOC) and decouples the
 | `Mod+Shift+p` | `⌘⇧P` | `Ctrl+Shift+P` | `workbench.omnibox.focus` | `true` | Focuses `workbench.omnibox` input at saved caret (if already focused, selects input text so typing `/` or prose starts immediately) |
 
 **Explicitly zero other global bindings by default:**
+
 - `ShortcutsConfig::default()` (`ui/src/shortcuts.rs`) reduces to `focus_omni = "Mod+Shift+p"`, `open_feedback = "Mod+Shift+f"`, and `bindings: BTreeMap<String, String> = {}` (empty). Legacy default chords `Mod+Shift+a`, `Mod+;`, `Mod+Shift+r`, `Mod+,`, `Mod+]`, `Mod+[`, `Mod+k`, `Mod+1..9`, `Mod+Backslash`, `?`, bare `/`, `g *`, and `Space w *` are **not** bound in v0 (preserving every native browser shortcut including `Mod+Shift+r` reload, `Mod+f` find-in-page, `Mod+c/v/x/a/z`, and `Space` page scroll).
 - Standard component-local WAI-ARIA keys remain active strictly inside their focused component or active focus scope (never as global hotkeys):
   - `Escape`: dismisses the single topmost transient layer via `core/focus.ts` (`completion popover` → `hover/keyboard popover or tooltip` → `confirm-gate` → `dialog` / `drawer` → `open thread pane` → `omnibox / command mode`; no-op at root).
@@ -433,12 +437,18 @@ Replaces `ui/components/feedback_{fab,modal}.ts` (`1,898` LOC) and decouples the
   - `Backspace`: when `omnibox` input is focused, empty (`""`), non-composing, and has a removable target chip (`Thread #<shortId>`), dismisses chip to `omni`.
 - **`<imp-frame>` keyboard escape hatch:** Focused sandboxed frames bubble unconsumed `focus_omni` (`Mod+Shift+p`), `open_feedback` (`Mod+Shift+f`), and root-level `Escape` via `frame.key_bubble` so embedded widgets never trap keyboard focus (WCAG 2.1.2).
 - **Zero-code extensibility via user `config.toml`:** Because `ui/core/key.ts` runs the full 1–4 stroke prefix-trie engine underneath, users can rebind or unbind (`""`) either default key or add any single-stroke or multi-stroke chord later in `[ui.shortcuts]` without changing a line of code:
-  ```toml
-  [ui.shortcuts]
-  # Optional user overrides (defaults: focus_omni = "Mod+Shift+p", open_feedback = "Mod+Shift+f")
-  bindings = { "workbench.view.chat" = "g c", "workbench.view.quota" = "g q", "workbench.view.agents" = "g a" }
-  ```
-  `validate_shortcuts` validates every binding against the canonical 1–4 stroke chord BNF, rejects duplicate `(chord, when)` collisions and bare-key `allowInEditable` bindings, accepts legacy `toggle_omni` / `toggle_feedback` keys on read without forcing a rewrite, and `<imp-which-key>` lazy-loads automatically if `bindings` contains any `>= 2`-stroke sequence.
+
+    ```toml
+    [ui.shortcuts]
+    # Optional user overrides (defaults: focus_omni = "Mod+Shift+p", open_feedback = "Mod+Shift+f")
+    bindings = { "workbench.view.chat" = "g c", "workbench.view.quota" = "g q", "workbench.view.agents" = "g a" }
+    ```
+
+    `validate_shortcuts` validates every binding against the canonical 1–4
+    stroke chord BNF, rejects duplicate `(chord, when)` collisions and bare-key
+    `allowInEditable` bindings, accepts legacy `toggle_omni` / `toggle_feedback`
+    keys on read without forcing a rewrite, and `<imp-which-key>` lazy-loads
+    automatically if `bindings` contains any `>= 2`-stroke sequence.
 
 ---
 
@@ -554,6 +564,7 @@ export interface SettingsSnapshot {
 ```
 
 **Schema ownership rules:**
+
 1. **Single source of truth for defaults:** Core sections (`general` root keys, `[ui]`, `[ui.shortcuts]`, `[ui.feedback]`, `[upgrade]`) derive defaults and types from the exact Rust config structs (`UiConfig`, `ShortcutsConfig`, `UiFeedbackTomlConfig`, `UpgradeConfig`). Every plugin owns its own domain table (`store` → `[store]`/`[[stores]]`, `models` → `[models]`/`[models.policy]`/`[models.retry]`/`[models.entries]` + `gemini` & `quota_guard` groups, `swarm` → `[swarm]`/`[roles]` + policy groups, `skills` → `[skills]`, `services` → `[tools]`/`[tool_policy]` + `rbac`, `feedback` → `feedback` & `feedback_flywheel`, `telemetry`, `tape`, `knowledge`, `compaction`, `cron`, `fs`/`safe_fs`, `shell`/`safe_shell`/`loop_breaker`, `net`/`safe_net`, `mcp`, `workspace`, `workbench`, plus any installed downstream or user plugin). A unit test asserts every plugin's `config_schema` defaults match `serde` deserialization of `{}`.
 2. **Automatic secret promotion:** Any field with `"x-secret": true` OR whose leaf key matches `host/src/config/redact.rs` `is_sensitive_key_name()` (including `api_key`, `auth_token`, `*_token`, `*_secret`, `*_password`, `private_key`, `authorization`) is unconditionally forced to `control: 'secret'`, hiding raw values in `GET /api/settings`, redacted raw TOML preview, `config.updated` events, and WebMCP state.
 3. **One-way guard classification:** Fields that widen network/trust boundaries (`ui.allow_remote`, `ui.allow_unauthenticated`, `ui.auth_token`, `upgrade.allow_remote`, `upgrade.apply_cmd`, `plugins.paths`, `tools.paths`, `tools.env_passthrough`, clearing a secret, or setting `enabled = false` on any `groupKind === 'policy'` group) carry `door: 'one-way'` and require human `isTrusted` confirmation in `<imp-confirm-gate>`. Non-security preferences carry `door: 'two-way'` with instant undo.
@@ -579,6 +590,7 @@ export interface SettingsPatchRequest {
 ```
 
 **Exact atomic write invariants (`host::config::patch_user_config_toml`):**
+
 1. **Auth & taint gate:** Rejects unauthenticated, non-admin (`require_ui_roster_admin`), and untrusted/tainted requests with `403`. Rejects mutations to `pinned` groups (`enabled = false`) and `env`/`cli`-locked paths (`op: 'set'`) with `409 E_SETTING_LOCKED` (an `op: 'unset'` clearing a shadowed `userValue` under an `env`/`cli` lock IS permitted). Secret writes require a browser-originated human request (rejected for WebMCP/agent callers).
 2. **Optimistic file-hash CAS:** Acquires the per-path config write mutex, reads raw UTF-8 bytes of `user_config_path` (treating `ErrorKind::NotFound` as `""`), and verifies `sha256(raw) == req.baseHash`. On mismatch (e.g. concurrent edit in `$EDITOR` or another process), returns `409 E_CONFIG_CHANGED` with the fresh `SettingsSnapshot` — zero silent overwrite.
 3. **Format- & comment-preserving AST edit (`toml_edit::DocumentMut`):**
@@ -682,18 +694,21 @@ export type QuotaSeverity = 'ok' | 'stale' | 'warn' | 'danger';
 
 **Step 1 — Active-relevance filter (zero false alarms on unused/unmetered/disabled buckets):**  
 A bucket `b` participates in the topbar rollup **iff** all four hold:
+
 1. `b.providerEnabled === true` and `b.meta.hidden !== true`.
 2. `regime(b) ∈ { 'windowed_pool', 'shared_guardrail', 'rate_ceiling' }` (`unmetered` and `unknown` are strictly excluded).
 3. At least one member model is active (`in_config`, default/fallback/virtual-route target, `active_agents_count > 0`, `assigned_agents_count > 0`, or `mine_requests_24h > 0`). Zero-traffic unconfigured buckets NEVER light up the topbar pill.
 4. For `circuitOpenUntilMs > nowMs`, at least one active agent, default model, or configured route without an unthrottled same-group fallback references `b`.
 
 **Step 2 — Freshness & stale-sample honesty:**
+
 - `ageMs = max(0, nowMs - b.updated_ms)` against `staleAfterMs = b.meta.staleAfterMs ?? 900_000` (`15 min`).
 - If `b.updated_ms <= 0 || ageMs > staleAfterMs`, mark `isStale = true`:
   - If `b.reset_time_ms != null && b.reset_time_ms <= nowMs`, the quota window has already rolled over since the last sample — return `severity: 'stale'` (never false `danger` from a pre-reset stale snapshot).
   - If `b.reset_time_ms == null || b.reset_time_ms > nowMs`, evaluate last-known severity below and set `isStale = true` (`"14% · stale 22m ago"` in popover); cap purely burn-projected escalation at `'stale'` when `ageMs > staleAfterMs`.
 
 **Step 3 — Per-bucket severity thresholds & burn-rate projection:**
+
 - **Reliable burn rate (`burnPctPerHr`):** Computed from `quota_samples` in `[nowMs - 3_600_000, nowMs]` (`compute_burn_pct_per_hr_1h`), gated on `>= 2` samples spanning `>= 10 min` and net drop `>= 1.0%` (suppressing noisy extrapolation from a single burst). `etaHrs = burnPctPerHr >= 0.5 ? remainingPct / burnPctPerHr : Infinity`; `resetHrs = reset_time_ms > nowMs ? (reset_time_ms - nowMs) / 3_600_000 : null`; `projectedAtResetPct = resetHrs != null && isFinite(etaHrs) ? remainingPct - burnPctPerHr * resetHrs : null`.
 - **`windowed_pool`:**
   - `danger`: `remainingPct <= 10.0` · OR `circuitOpenUntilMs > nowMs` · OR (`userQuota429Count1h >= 3 && userQuota429Pct1h >= 5.0`) · OR (`remainingPct <= 25.0 && resetHrs != null && resetHrs >= 0.25 && etaHrs <= min(1.0, 0.5 * resetHrs)`).
@@ -710,6 +725,7 @@ A bucket `b` participates in the topbar rollup **iff** all four hold:
 - **Anti-flicker hysteresis:** Clearing `danger -> warn` requires `remainingPct >= 12.0` (or `maxProx < 0.95` and `!wouldTrigger`); clearing `warn -> ok` requires `remainingPct >= 28.0` and `(projectedAtResetPct == null || projectedAtResetPct >= 10.0)` (or `maxProx < 0.75`), or crossing `reset_time_ms`.
 
 **Step 4 — Topbar rollup & hover popover:**
+
 - Deterministic rollup across eligible buckets `E`: `'danger'` if `∃b ∈ E: b.severity === 'danger'`; else `'warn'` if `∃b ∈ E: b.severity === 'warn'`; else `'stale'` if `E.length > 0 && ((∀b ∈ E: b.severity === 'stale') || (∃b ∈ E: b.severity === 'stale' && (b.isDefaultOrFallback || b.activeAgentsCount > 0)))`; else `'ok'`.
 - Top-right icon-only status format (zero visible text label): `ok` → quiet muted gauge icon (zero overlay); `stale` → gauge icon + `◌` (`neutral` ring); `warn` → `warn`-toned gauge icon + CVD-safe `▲` marker; `danger` → `danger`-toned gauge icon + CVD-safe `●` marker. Always sets complete dynamic `aria-label` and `<imp-tooltip>` (e.g. `Quota · danger, 7% left` or `Quota · warning, 18% left`), and clicking the icon opens `?view=quota`.
 - Hover / `ArrowDown` `<imp-popover>` (`max-width: 340 px`): lists up to `5` non-`ok` pools sorted by `(severity desc, etaHrs asc, remainingPct asc)` showing pool title, compact `<imp-meter>`, exact reason (`7% left · ~42m at 10%/h · resets 3h 10m` or `Slot 3 · 0.91× input tok/s cap`), active agent count, sample age (`Updated 2m ago` or `Stale · 26m ago`), and a `Refresh now` footer action when stale. Clicking any row opens `?view=quota&tab=<models|slots>&focus=<bucket_key>`.
@@ -779,6 +795,7 @@ plugins/swarm/ui/
 Upgrades `ui/widgets/pet/` into `plugins/swarm/ui/agents_pet.{ts,css}`, rendering an icon-only animated cat pet glyph (with dynamic `aria-label` + `<imp-tooltip>`, optional hover/`ArrowDown` `<imp-popover>`, and click opening `?view=agents`) in the passive top-right `agents` slot (zero visible text/count clutter next to the icon; static pose under `prefers-reduced-motion: reduce`). Zero `localStorage` (uses `state.local.persisted('swarm.pet.quiet', false)`), zero `window.*` globals, and pure `--imp-*` token fills.
 
 **Step 1 — Deterministic per-agent state classification (`classifyAgent(agent, nowMs)`):**
+
 1. `error`: `status ∈ {'error', 'failed', 'crashed', 'dead'}` or non-empty `last_error`.
 2. `throttled`: `status ∈ {'throttled', 'rate_limited', 'cooldown', 'backoff'}` or `cooldown_until > nowMs` or (`!offline && recent_429_count > 0`).
 3. `blocked`: `waiting_on_human === true` or `status === 'needs_decision'`.

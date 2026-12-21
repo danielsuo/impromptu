@@ -4,8 +4,8 @@ use super::{
     build_headers, http_client, normalize_model_id, resolve_api_key, validate_gemini_config,
     versioned_base_url, GeminiConfig, GeminiError, MODEL_PREFIX_SLASH,
 };
-use impromptu_host::config::redact_secrets;
-use impromptu_host::JsonSchema;
+use impromptu_core::redact::redact_secrets;
+use impromptu_turn::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;

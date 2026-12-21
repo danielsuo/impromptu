@@ -436,6 +436,187 @@ function applyAppearanceValue(path: AppearanceSettingPath, value: unknown): void
   }
 }
 
+/** Cache-busting logo geometry/rasterization revision (matches `LOGO_ASSET_REV` in `ui/src/logo.rs`). */
+export const LOGO_ASSET_REV = 'r2';
+/** Canonical optically centered slab-serif monospace lowercase `i` body path on the 64x64 grid (matches `ui/src/logo.rs`). */
+export const LOGO_GLYPH_BODY_PATH = 'M21 24H37V43H45V49H21V43H29V30H21Z';
+/** Canonical tittle dot rectangle on the 64x64 grid (matches `ui/src/logo.rs`). */
+export const LOGO_GLYPH_DOT = Object.freeze({ x: 29, y: 11, width: 8, height: 8, rx: 2 });
+const LOGO_PNG_ICON_PATHS: ReadonlySet<string> = new Set([
+  '/icon-192.png',
+  '/icon-512.png',
+  '/icon-512-maskable.png',
+]);
+const LOGO_SVG_NS = 'http://www.w3.org/2000/svg';
+const LOGO_HEX_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const LOGO_CTRL_RE = /[\u0000-\u001f\u007f]/;
+const LOGO_LOW_CONTRAST_RATIO = 3;
+const LOGO_DARK_BG_LUM_MAX = 0.15;
+const LOGO_LIGHT_BG_LUM_MIN = 0.72;
+const LOGO_FG_PATH = 'ui.logo_fg';
+const LOGO_BG_PATH = 'ui.logo_bg';
+
+/** Strictly normalizes `#RGB` or `#RRGGBB` (optional surrounding ASCII spaces) to lowercase `#rrggbb`. */
+export function normalizeLogoHexColor(raw: string): string | null {
+  if (LOGO_CTRL_RE.test(raw)) return null;
+  const trimmed = raw.replace(/^ +| +$/g, '');
+  const m = LOGO_HEX_RE.exec(trimmed);
+  if (!m) return null;
+  const digits = m[1]!.toLowerCase();
+  if (digits.length === 3) {
+    return `#${digits[0]}${digits[0]}${digits[1]}${digits[1]}${digits[2]}${digits[2]}`;
+  }
+  return `#${digits}`;
+}
+
+function logoRelativeLuminance(normalizedHex: string): number {
+  const lin = (offset: number): number => {
+    const s = Number(`0x${normalizedHex.slice(offset, offset + 2)}`) / 255;
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * lin(1) + 0.7152 * lin(3) + 0.0722 * lin(5);
+}
+
+/** Computes WCAG 2.1 contrast ratio between two `#RGB`/`#RRGGBB` colors, or `null` if invalid. */
+export function logoContrastRatio(fgRaw: string, bgRaw: string): number | null {
+  const fg = normalizeLogoHexColor(fgRaw);
+  const bg = normalizeLogoHexColor(bgRaw);
+  if (!fg || !bg) return null;
+  const a = logoRelativeLuminance(fg);
+  const b = logoRelativeLuminance(bg);
+  const hi = Math.max(a, b);
+  const lo = Math.min(a, b);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** Returns the `<fg6>-<bg6>-<rev>` cache-busting query token matching `ui/src/logo.rs`. */
+export function logoCacheKey(fgRaw: string, bgRaw: string): string | null {
+  const fg = normalizeLogoHexColor(fgRaw);
+  const bg = normalizeLogoHexColor(bgRaw);
+  if (!fg || !bg) return null;
+  return `${fg.slice(1)}-${bg.slice(1)}-${LOGO_ASSET_REV}`;
+}
+
+function updateLogoRingAttrs(ring: Element, normalizedBg: string): void {
+  const lum = logoRelativeLuminance(normalizedBg);
+  if (lum < LOGO_DARK_BG_LUM_MAX) {
+    ring.setAttribute('stroke', 'white');
+    ring.setAttribute('stroke-opacity', '0.16');
+  } else if (lum > LOGO_LIGHT_BG_LUM_MIN) {
+    ring.setAttribute('stroke', 'black');
+    ring.setAttribute('stroke-opacity', '0.14');
+  } else {
+    ring.setAttribute('stroke', 'none');
+    ring.setAttribute('stroke-opacity', '0');
+  }
+}
+
+function paintLogoMarkSvg(svg: Element, normalizedFg: string, normalizedBg: string): void {
+  svg.setAttribute('data-logo-fg', normalizedFg);
+  svg.setAttribute('data-logo-bg', normalizedBg);
+  for (const el of svg.querySelectorAll('[data-logo-part="bg"]')) el.setAttribute('fill', normalizedBg);
+  for (const el of svg.querySelectorAll('[data-logo-part="fg"]')) el.setAttribute('fill', normalizedFg);
+  for (const el of svg.querySelectorAll('[data-logo-part="ring"]')) updateLogoRingAttrs(el, normalizedBg);
+}
+
+function createLogoMarkSvg(doc: Document, sizePx: number): SVGSVGElement {
+  const svg = doc.createElementNS(LOGO_SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 64 64');
+  svg.setAttribute('width', String(sizePx));
+  svg.setAttribute('height', String(sizePx));
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', 'Logo preview');
+  svg.setAttribute('data-imp-logo-mark', 'preview');
+
+  const bgRect = doc.createElementNS(LOGO_SVG_NS, 'rect');
+  bgRect.setAttribute('width', '64');
+  bgRect.setAttribute('height', '64');
+  bgRect.setAttribute('rx', '14');
+  bgRect.setAttribute('data-logo-part', 'bg');
+
+  const ringRect = doc.createElementNS(LOGO_SVG_NS, 'rect');
+  ringRect.setAttribute('x', '0.75');
+  ringRect.setAttribute('y', '0.75');
+  ringRect.setAttribute('width', '62.5');
+  ringRect.setAttribute('height', '62.5');
+  ringRect.setAttribute('rx', '13.25');
+  ringRect.setAttribute('fill', 'none');
+  ringRect.setAttribute('stroke-width', '1.5');
+  ringRect.setAttribute('data-logo-part', 'ring');
+
+  const dotRect = doc.createElementNS(LOGO_SVG_NS, 'rect');
+  dotRect.setAttribute('x', String(LOGO_GLYPH_DOT.x));
+  dotRect.setAttribute('y', String(LOGO_GLYPH_DOT.y));
+  dotRect.setAttribute('width', String(LOGO_GLYPH_DOT.width));
+  dotRect.setAttribute('height', String(LOGO_GLYPH_DOT.height));
+  dotRect.setAttribute('rx', String(LOGO_GLYPH_DOT.rx));
+  dotRect.setAttribute('data-logo-part', 'fg');
+
+  const bodyPath = doc.createElementNS(LOGO_SVG_NS, 'path');
+  bodyPath.setAttribute('d', LOGO_GLYPH_BODY_PATH);
+  bodyPath.setAttribute('data-logo-part', 'fg');
+
+  svg.append(bgRect, ringRect, dotRect, bodyPath);
+  return svg;
+}
+
+/** Updates `<link rel="icon">`, `<link rel="apple-touch-icon">`, and any in-app `[data-imp-logo-mark]`. */
+export function applyLogoColorsToDocument(fgRaw: string, bgRaw: string, targetDoc?: Document): boolean {
+  const fg = normalizeLogoHexColor(fgRaw);
+  const bg = normalizeLogoHexColor(bgRaw);
+  if (!fg || !bg) return false;
+  const d = targetDoc ?? (typeof document !== 'undefined' ? document : undefined);
+  if (!d) return false;
+  const key = `${fg.slice(1)}-${bg.slice(1)}-${LOGO_ASSET_REV}`;
+  const svgHref = `/favicon.svg?v=${key}`;
+  const iconLinks = d.querySelectorAll('link[rel="icon"]');
+  if (iconLinks.length > 0) {
+    for (const link of iconLinks) {
+      const type = (link.getAttribute('type') ?? '').toLowerCase();
+      const href = link.getAttribute('href') ?? '';
+      const basePath = href.split('?')[0] ?? '';
+      if (type === 'image/x-icon' || basePath === '/favicon.ico' || href.includes('favicon.ico')) {
+        link.setAttribute('href', `/favicon.ico?v=${key}`);
+      } else if (type === 'image/png' && LOGO_PNG_ICON_PATHS.has(basePath)) {
+        link.setAttribute('href', `${basePath}?v=${key}`);
+      } else {
+        link.setAttribute('type', 'image/svg+xml');
+        link.setAttribute('sizes', 'any');
+        link.setAttribute('href', svgHref);
+      }
+    }
+  } else if (d.head) {
+    const link = d.createElement('link');
+    link.setAttribute('rel', 'icon');
+    link.setAttribute('type', 'image/svg+xml');
+    link.setAttribute('sizes', 'any');
+    link.setAttribute('href', svgHref);
+    d.head.append(link);
+  }
+  for (const link of d.querySelectorAll('link[rel="apple-touch-icon"]')) {
+    link.setAttribute('href', `/apple-touch-icon.png?v=${key}`);
+  }
+  for (const img of d.querySelectorAll('img[data-imp-logo-mark]')) {
+    img.setAttribute('src', svgHref);
+  }
+  for (const svg of d.querySelectorAll('svg[data-imp-logo-mark]')) {
+    paintLogoMarkSvg(svg, fg, bg);
+  }
+  return true;
+}
+
+function resolveLogoFieldHex(field: SettingFieldView | null): string | null {
+  if (!field) return null;
+  if (typeof field.effectiveValue === 'string') {
+    const norm = normalizeLogoHexColor(field.effectiveValue);
+    if (norm) return norm;
+  }
+  if (typeof field.defaultValue === 'string') {
+    return normalizeLogoHexColor(field.defaultValue);
+  }
+  return null;
+}
+
 /** Applies live hot-reloadable UI & Workbench preferences from a `SettingsSnapshot` in a single frame. */
 export function applyLiveSnapshotEffects(
   snapshot: SettingsSnapshot,
@@ -482,6 +663,14 @@ export function applyLiveSnapshotEffects(
     setUserPrefs(prefs);
   }
 
+  const logoFgField = findSettingField(snapshot, LOGO_FG_PATH);
+  const logoBgField = findSettingField(snapshot, LOGO_BG_PATH);
+  if (shouldApply(logoFgField) || shouldApply(logoBgField)) {
+    const fg = resolveLogoFieldHex(logoFgField);
+    const bg = resolveLogoFieldHex(logoBgField);
+    if (fg && bg) applyLogoColorsToDocument(fg, bg);
+  }
+
   hooks.applyShortcuts(extractShortcutOverrides(snapshot));
   hooks.setPendingRestart(snapshot.pendingRestartKeys);
 
@@ -490,6 +679,8 @@ export function applyLiveSnapshotEffects(
   const hasScript = typeof fbScript?.effectiveValue === 'string' && fbScript.effectiveValue.trim().length > 0;
   if (fbGroup && typeof fbGroup.effectiveValue === 'boolean') {
     hooks.setFeedbackEnabled(fbGroup.effectiveValue || hasScript);
+  } else if (hasScript) {
+    hooks.setFeedbackEnabled(true);
   }
 
   const fbShot = findSettingField(snapshot, 'plugins.workbench.feedback_include_screenshot');
@@ -576,13 +767,21 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   const modBtnLabel = doc.createTextNode('Modified (0)');
   modBtn.append(modBtnLabel);
 
+  const inShell = Boolean(root.closest('[data-widget="workbench.shell"]'));
+  page.dataset['inShell'] = inShell ? 'true' : 'false';
+  let tomlTriggerEl: HTMLButtonElement | null = null;
+
   const tomlBtn = doc.createElement('imp-button') as ImpButton;
   tomlBtn.size = 'sm';
   tomlBtn.variant = 'ghost';
   tomlBtn.dataset['action'] = 'view-toml';
   tomlBtn.textContent = 'View TOML';
 
-  bar.append(filterInput, modBtn, tomlBtn);
+  if (inShell) {
+    bar.append(filterInput, modBtn);
+  } else {
+    bar.append(filterInput, modBtn, tomlBtn);
+  }
 
   const fileRow = doc.createElement('div');
   fileRow.className = 'imp-wb-settings-file';
@@ -678,7 +877,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
 
   interface UndoInfo {
     readonly path: string;
-    readonly restoreOp: SettingsPatchOp;
+    readonly restoreOps: readonly SettingsPatchOp[];
     readonly label: string;
   }
 
@@ -696,6 +895,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   let commitDraining = false;
   let queuedBaseSnapshot: SettingsSnapshot | null = null;
   let deferredRender = false;
+  let lastLocalSnap: SettingsSnapshot | null = null;
   let lastRenderQuery = '';
   let lastRenderModOnly = false;
   let lastRenderSection = '';
@@ -772,6 +972,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       queuedBaseSnapshot = res.snapshot;
       if (commitQueue.length === 0) {
         queuedBaseSnapshot = null;
+        lastLocalSnap = res.snapshot;
         opts.snapshot.value = res.snapshot;
         opts.onSnapshotCommitted(res.snapshot, res.changedPaths);
       }
@@ -782,7 +983,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
           tone: 'neutral',
           durationMs: 5000,
           undo: async () => {
-            await commitOps([ui.restoreOp], undefined, item.errorOwnerPath);
+            await commitOps(ui.restoreOps, undefined, item.errorOwnerPath);
           },
           document: doc,
         });
@@ -913,7 +1114,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       canUndo
         ? {
             path: field.path,
-            restoreOp: { op: 'set', path: field.path, value: prevValue },
+            restoreOps: [{ op: 'set', path: field.path, value: prevValue }],
             label: `Reset ${field.title}`,
           }
         : undefined,
@@ -958,7 +1159,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       canUndo
         ? {
             path: leafPath,
-            restoreOp: { op: 'set', path: leafPath, value: prevLeaf },
+            restoreOps: [{ op: 'set', path: leafPath, value: prevLeaf }],
             label: `Removed ${key} from ${field.title}`,
           }
         : undefined,
@@ -1330,6 +1531,269 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     return wrap;
   };
 
+  const buildLogoRow = (
+    fgField: SettingFieldView,
+    bgField: SettingFieldView,
+    snap: SettingsSnapshot,
+  ): HTMLElement => {
+    const anyModified = fgField.modified || bgField.modified;
+    const row = doc.createElement('div');
+    row.className = 'imp-wb-setting-row imp-wb-logo-row';
+    row.dataset['settingGroup'] = 'ui.logo';
+    row.dataset['modified'] = anyModified ? 'true' : 'false';
+
+    const defaultFg = typeof fgField.defaultValue === 'string' ? normalizeLogoHexColor(fgField.defaultValue) ?? '' : '';
+    const defaultBg = typeof bgField.defaultValue === 'string' ? normalizeLogoHexColor(bgField.defaultValue) ?? '' : '';
+    let draftFg = resolveLogoFieldHex(fgField) ?? defaultFg;
+    let draftBg = resolveLogoFieldHex(bgField) ?? defaultBg;
+
+    const infoWrap = doc.createElement('div');
+    infoWrap.className = 'imp-wb-logo-info';
+
+    const previewWrap = doc.createElement('div');
+    previewWrap.className = 'imp-wb-logo-preview';
+    previewWrap.dataset['part'] = 'logo-preview';
+    const previewSvg = createLogoMarkSvg(doc, 44);
+    previewWrap.append(previewSvg);
+
+    const info = doc.createElement('div');
+    info.className = 'imp-wb-setting-info';
+
+    const titleLine = doc.createElement('div');
+    titleLine.className = 'imp-wb-setting-title-line';
+    const titleEl = doc.createElement('span');
+    titleEl.className = 'imp-wb-setting-title';
+    titleEl.textContent = 'Logo';
+    titleLine.append(titleEl);
+
+    const seenProv = new Set<string>();
+    for (const f of [fgField, bgField]) {
+      const prov = provenanceBadgeSpec(f);
+      if (!prov || seenProv.has(prov.label)) continue;
+      seenProv.add(prov.label);
+      const b = doc.createElement('imp-badge') as ImpBadge;
+      b.size = 'sm';
+      b.tone = prov.tone;
+      b.dataset['part'] = 'provenance';
+      b.textContent = prov.label;
+      titleLine.append(b);
+    }
+
+    const keysLine = doc.createElement('div');
+    keysLine.className = 'imp-wb-logo-keys';
+    for (const f of [fgField, bgField]) {
+      const keyBtn = doc.createElement('button');
+      keyBtn.type = 'button';
+      keyBtn.className = 'imp-wb-setting-key';
+      keyBtn.textContent = f.path;
+      keyBtn.setAttribute('aria-label', `Copy key ${f.path}`);
+      keyBtn.addEventListener('click', () => {
+        void copyText(f.path).then((ok) => {
+          if (ok) toast({ title: `Copied ${f.path}`, tone: 'neutral', durationMs: 1800, document: doc });
+        });
+      });
+      keysLine.append(keyBtn);
+    }
+
+    const desc = doc.createElement('p');
+    desc.className = 'imp-wb-setting-desc';
+    desc.textContent = 'Monospace lowercase i icon for browser tabs and the installed app.';
+
+    const contrastEl = doc.createElement('p');
+    contrastEl.className = 'imp-wb-logo-contrast';
+    contrastEl.dataset['part'] = 'logo-contrast';
+
+    const syncPreview = (): void => {
+      if (draftFg && draftBg) paintLogoMarkSvg(previewSvg, draftFg, draftBg);
+      const ratio = logoContrastRatio(draftFg, draftBg);
+      if (ratio === null) {
+        contrastEl.dataset['lowContrast'] = 'false';
+        contrastEl.textContent = '';
+        return;
+      }
+      const formatted = `${ratio.toFixed(1)}:1`;
+      if (ratio < LOGO_LOW_CONTRAST_RATIO) {
+        contrastEl.dataset['lowContrast'] = 'true';
+        contrastEl.textContent = `Low contrast (${formatted}) — may be hard to read.`;
+      } else {
+        contrastEl.dataset['lowContrast'] = 'false';
+        contrastEl.textContent = anyModified && defaultFg && defaultBg
+          ? `Contrast ${formatted} · Default ${defaultFg} on ${defaultBg}`
+          : `Contrast ${formatted}`;
+      }
+    };
+    syncPreview();
+
+    info.append(titleLine, keysLine, desc, contrastEl);
+    for (const f of [fgField, bgField]) {
+      const err = fieldErrors.get(f.path);
+      if (!err) continue;
+      const errEl = doc.createElement('p');
+      errEl.className = 'imp-wb-setting-err';
+      errEl.dataset['settingError'] = f.path;
+      errEl.setAttribute('role', 'alert');
+      errEl.textContent = `${f.title}: ${err}`;
+      info.append(errEl);
+    }
+    infoWrap.append(previewWrap, info);
+
+    const ctl = doc.createElement('div');
+    ctl.className = 'imp-wb-setting-ctl imp-wb-logo-ctl';
+    const fileWritable = snap.file.writable;
+
+    const specs: ReadonlyArray<{
+      readonly field: SettingFieldView;
+      readonly label: string;
+      readonly ariaPrefix: string;
+      readonly fallback: string;
+      readonly isFg: boolean;
+    }> = [
+      { field: fgField, label: 'Text', ariaPrefix: 'Logo text color', fallback: defaultFg, isFg: true },
+      { field: bgField, label: 'Background', ariaPrefix: 'Logo background color', fallback: defaultBg, isFg: false },
+    ];
+
+    for (const spec of specs) {
+      const { field } = spec;
+      const disabledReason = !fileWritable
+        ? (snap.file.path ? `Read-only configuration (${snap.file.path})` : 'Configuration file is read-only')
+        : field.locked
+          ? (field.lockReason?.trim() || `Locked by ${field.source}`)
+          : '';
+      const disabled = disabledReason.length > 0;
+      let lastCommitted = resolveLogoFieldHex(field) ?? spec.fallback;
+
+      const fieldRow = doc.createElement('div');
+      fieldRow.className = 'imp-wb-logo-field';
+      fieldRow.dataset['settingPath'] = field.path;
+      fieldRow.dataset['settingControl'] = field.control;
+      fieldRow.dataset['settingSource'] = field.source;
+      fieldRow.dataset['modified'] = field.modified ? 'true' : 'false';
+      fieldRow.dataset['locked'] = field.locked ? 'true' : 'false';
+
+      const labelEl = doc.createElement('span');
+      labelEl.className = 'imp-wb-logo-label';
+      labelEl.textContent = spec.label;
+
+      const inputsWrap = doc.createElement('span');
+      inputsWrap.className = 'imp-wb-logo-inputs';
+      if (disabledReason) {
+        fieldRow.title = disabledReason;
+        inputsWrap.title = disabledReason;
+      }
+
+      const picker = doc.createElement('input');
+      picker.type = 'color';
+      picker.className = 'imp-wb-logo-picker';
+      picker.dataset['settingColor'] = field.path;
+      picker.setAttribute('aria-label', `${spec.ariaPrefix} picker`);
+      if (lastCommitted) picker.value = lastCommitted;
+      picker.disabled = disabled;
+      if (disabledReason) picker.title = disabledReason;
+
+      const hexInp = doc.createElement('imp-input') as ImpInput;
+      hexInp.size = 'sm';
+      hexInp.type = 'text';
+      hexInp.className = 'imp-wb-logo-hex';
+      hexInp.dataset['settingInput'] = field.path;
+      hexInp.setAttribute('aria-label', spec.ariaPrefix);
+      if (spec.fallback) hexInp.placeholder = spec.fallback;
+      hexInp.value = lastCommitted;
+      hexInp.disabled = disabled;
+      if (disabledReason) hexInp.title = disabledReason;
+
+      const setDraft = (hex: string): void => {
+        if (spec.isFg) draftFg = hex;
+        else draftBg = hex;
+        syncPreview();
+      };
+
+      const commitColor = (raw: string): void => {
+        if (disabled) return;
+        if (raw.trim() === '') {
+          hexInp.value = lastCommitted;
+          if (lastCommitted) {
+            picker.value = lastCommitted;
+            setDraft(lastCommitted);
+          }
+          if (fieldErrors.delete(field.path)) render();
+          return;
+        }
+        const norm = normalizeLogoHexColor(raw);
+        if (!norm) {
+          fieldErrors.set(field.path, 'Use a hex color such as #RGB or #RRGGBB.');
+          render();
+          return;
+        }
+        hexInp.value = norm;
+        picker.value = norm;
+        setDraft(norm);
+        if (norm === lastCommitted) {
+          if (fieldErrors.delete(field.path)) render();
+          return;
+        }
+        lastCommitted = norm;
+        void setFieldValue(field, norm);
+      };
+
+      picker.addEventListener('input', () => {
+        const norm = normalizeLogoHexColor(picker.value);
+        if (!norm) return;
+        hexInp.value = norm;
+        setDraft(norm);
+      });
+      picker.addEventListener('change', () => { commitColor(picker.value); });
+
+      hexInp.addEventListener('imp-input', () => {
+        const norm = normalizeLogoHexColor(hexInp.value);
+        if (!norm) return;
+        picker.value = norm;
+        setDraft(norm);
+      });
+      hexInp.addEventListener('imp-change', () => { commitColor(hexInp.value); });
+      hexInp.addEventListener('keydown', (ev: KeyboardEvent) => {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          commitColor(hexInp.value);
+        }
+      });
+
+      inputsWrap.append(picker, hexInp);
+      fieldRow.append(labelEl, inputsWrap);
+      ctl.append(fieldRow);
+    }
+
+    const resettable = [fgField, bgField].filter(
+      (f) => fileWritable && (f.modified || f.userValue !== undefined) && (!f.locked || f.userValue !== undefined),
+    );
+    if (resettable.length > 0) {
+      const actions = doc.createElement('div');
+      actions.className = 'imp-wb-logo-actions';
+      const resetBtn = doc.createElement('imp-button') as ImpButton;
+      resetBtn.size = 'sm';
+      resetBtn.variant = 'ghost';
+      resetBtn.dataset['settingReset'] = 'ui.logo';
+      resetBtn.setAttribute('aria-label', 'Reset logo colors to default');
+      resetBtn.textContent = 'Reset to default';
+      resetBtn.addEventListener('click', () => {
+        const ops: SettingsPatchOp[] = resettable.map((f) => ({ op: 'unset', path: f.path }));
+        const restoreOps: SettingsPatchOp[] = resettable
+          .filter((f) => f.userValue !== undefined && !containsRedactedPlaceholder(f.userValue))
+          .map((f) => ({ op: 'set', path: f.path, value: f.userValue }));
+        void commitOps(
+          ops,
+          restoreOps.length > 0
+            ? { path: 'ui.logo', restoreOps, label: 'Reset logo colors' }
+            : undefined,
+        );
+      });
+      actions.append(resetBtn);
+      ctl.append(actions);
+    }
+
+    row.append(infoWrap, ctl);
+    return row;
+  };
+
   const buildFieldRow = (field: SettingFieldView): HTMLElement => {
     const row = doc.createElement('div');
     row.className = 'imp-wb-setting-row';
@@ -1432,7 +1896,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     return row;
   };
 
-  const render = (): void => {
+  const render = (deferFocusedInput = false): void => {
     const snap = opts.snapshot.peek();
     const q = opts.query.peek();
     const modOnly = opts.modifiedOnly.peek();
@@ -1549,6 +2013,34 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       }
       return;
     }
+    const activeEl = deferFocusedInput && filtersUnchanged ? doc.activeElement : null;
+    const isEditingField =
+      activeEl !== null &&
+      content.contains(activeEl) &&
+      (activeEl.tagName === 'TEXTAREA' ||
+        (activeEl as HTMLElement).isContentEditable === true ||
+        (activeEl.tagName === 'INPUT' &&
+          !['checkbox', 'radio', 'button', 'submit', 'reset'].includes(
+            (activeEl as HTMLInputElement).type,
+          )));
+    if (isEditingField) {
+      if (!deferredRender) {
+        deferredRender = true;
+        activeEl.addEventListener(
+          'blur',
+          () => {
+            if (deferredRender && !opts.signal.aborted) {
+              deferredRender = false;
+              queueMicrotask(() => {
+                if (!opts.signal.aborted) render(true);
+              });
+            }
+          },
+          { once: true, signal: opts.signal },
+        );
+      }
+      return;
+    }
     deferredRender = false;
     lastRenderQuery = q;
     lastRenderModOnly = modOnly;
@@ -1613,7 +2105,18 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
         if (sec.enabledField && (!modOnly || sec.enabledField.modified)) {
           secEl.append(buildFieldRow(sec.enabledField));
         }
+        let logoRendered = false;
         for (const field of sec.fields) {
+          if (field.path === LOGO_FG_PATH || field.path === LOGO_BG_PATH) {
+            if (logoRendered) continue;
+            const fgField = findSettingField(snap, LOGO_FG_PATH);
+            const bgField = findSettingField(snap, LOGO_BG_PATH);
+            if (fgField && bgField) {
+              logoRendered = true;
+              secEl.append(buildLogoRow(fgField, bgField, snap));
+              continue;
+            }
+          }
           secEl.append(buildFieldRow(field));
         }
         catEl.append(secEl);
@@ -1684,7 +2187,7 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
       rawCode = null;
       rawPathLabel = null;
       dlg.remove();
-      tomlBtn.focus();
+      (tomlTriggerEl ?? tomlBtn).focus();
     }, { once: true });
     dlg.show();
     await refreshRawIfOpen();
@@ -1702,11 +2205,34 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
     void openRawTomlDialog();
   }, { signal: opts.signal });
 
+  if (inShell) {
+    page.dispatchEvent(new CustomEvent('imp-workbench-view-actions', {
+      bubbles: true,
+      detail: {
+        view: 'settings',
+        signal: opts.signal,
+        actions: [
+          {
+            id: 'view-toml',
+            icon: 'file',
+            action: 'view-toml',
+            ariaLabel: 'View TOML',
+            title: 'View TOML',
+            hasPopup: 'dialog',
+            onActivate: () => { void openRawTomlDialog(); },
+            onTriggerChange: (el: HTMLButtonElement | null) => { tomlTriggerEl = el; },
+          },
+        ],
+      },
+    }));
+  }
+
   const reload = async (): Promise<void> => {
     try {
       const snap = await opts.api.getSettings();
       loadError = null;
       conflictState = null;
+      lastLocalSnap = snap;
       opts.snapshot.value = snap;
       opts.onSnapshotCommitted(snap, []);
       void refreshRawIfOpen();
@@ -1717,11 +2243,13 @@ export function mountWorkbenchSettings(root: HTMLElement, opts: WorkbenchSetting
   };
 
   const stopRender = effect(() => {
-    void opts.snapshot.value;
+    const snap = opts.snapshot.value;
     void opts.query.value;
     void opts.modifiedOnly.value;
     void opts.section.value;
-    untrack(render);
+    const isExternal = snap !== null && snap !== lastLocalSnap;
+    lastLocalSnap = null;
+    untrack(() => render(isExternal));
   });
 
   opts.signal.addEventListener('abort', () => {

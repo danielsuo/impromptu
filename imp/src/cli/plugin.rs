@@ -5,10 +5,9 @@ mod scaffold;
 
 use super::plugin_toml::read_config_plugin_entries;
 use super::{OutputFormat, PluginCommand};
-use impromptu_host::config::{default_config_path, resolve_path};
-use impromptu_host::plugin::{
-    protocol_schema, validate_and_load_plugin_path, Capability, PluginManifest, PluginSpec,
-};
+use impromptu_core::config::{default_config_path, resolve_path};
+use impromptu_core::plugin::{validate_and_load_plugin_path, Capability, PluginManifest, PluginSpec};
+use impromptu_turn::plugin::protocol_schema;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -33,6 +32,7 @@ pub async fn run_plugin_command(
     cmd: &PluginCommand,
     cfg: Option<&Path>,
     fmt: OutputFormat,
+    extra_rpc_methods: &[impromptu_core::rpc::MethodSpec],
 ) -> Result<(), String> {
     match cmd {
         PluginCommand::Schema => cmd_schema(),
@@ -126,7 +126,7 @@ pub async fn run_plugin_command(
                 emit_issues: emit_issues.clone(),
                 json_out: *json || fmt == OutputFormat::Json,
             };
-            super::plugin_compat::cmd_compat(&args, cfg).await
+            super::plugin_compat::cmd_compat(&args, cfg, extra_rpc_methods).await
         }
     }
 }
@@ -186,8 +186,8 @@ pub(super) fn derive_capabilities_from_manifest(manifest: &PluginManifest) -> De
         .tables
         .iter()
         .map(|t| match t {
-            impromptu_host::plugin::TableItem::Access(a) => a.name.clone(),
-            impromptu_host::plugin::TableItem::Decl(d) => d.name.clone(),
+            impromptu_core::plugin::TableItem::Access(a) => a.name.clone(),
+            impromptu_core::plugin::TableItem::Decl(d) => d.name.clone(),
         })
         .collect::<BTreeSet<_>>()
         .into_iter()

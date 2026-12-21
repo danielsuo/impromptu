@@ -1,0 +1,2659 @@
+//! Integration & unit tests for the generic `[swarm.pools.<role>]` role-pool primitive:
+//! 1. Full multi-round `worker` + `reviewer` lifecycle (`todo -> R1 work -> in_review -> R1 review
+//!    (changes) -> R2 work (SAME tape `--resume`) -> in_review -> R2 review (SAME tape `--resume`,
+//!    approve) -> approved -> both EphemeralRetired -> done`) with zero standing `agent:reviewer`.
+//! 2. Parallel reviews bounded by `max_concurrent`, multi-seat `required_approvals = 2`,
+//!    self-review prohibition, explicit live standing reviewer pin, and `enabled = false`.
+//! 3. Custom `prover` role (custom `skills`/`stack`/`plugins`/`config`) and arbitrary external
+//!    `command = [...]` `oneshot` role (`allow_custom_cmd = false`) with zero code changes.
+//! 4. Crash / verdict-less exit fallback to fresh `-a2` tape (no `--resume`), retry-cap escalation,
+//!    and terminal (`cancelled`/`blocked`) retirement.
+//! 5. `TaskDispatcher` restart mid-review preserving a live PID (no double-spawn) and recovering a
+//!    dead PID.
+//! 6. `read_role_pools_snapshot` + `set_role_pool_model` (TOML comment/formatting preservation,
+//!    symlink intact, case-insensitive `[roles.<Role>]`, JSON fallback, protected/read-only
+//!    rejection, and live hot-reload on next spawn).
+//! 7. Legacy `[swarm.task_dispatch]` backward compatibility, `skip_serializing_if` rollback safety,
+//!    and `max_forks` / `supports_fork` schema alignment.
+
+use async_trait::async_trait;
+use impromptu_core::{Context, Event, Plugin};
+use impromptu_store::{
+    format_state_node_id, in_memory_store, Caller, CommitOp, Handle, Node, NodePutReq, Store,
+};
+use impromptu_swarm::edges::{task_review, ReviewVerdict, TaskReviewReq};
+use impromptu_swarm::{
+    actor_get, actor_upsert_host_spawn, agent_list, build_pool_child_spec,
+    classify_actor_lifecycle, discover_principal_tape, read_role_pools_snapshot,
+    resolve_resume_target, resolve_role_pools, set_role_pool_model, status_of, ActorBridge,
+    ActorBridgeConfig, ActorLifecycle, ActorUpsertReq, AgentStopArgs, CanaryPromotionGate,
+    ChildSpec, DispatchLedger, GateError, PoolBinding, PoolScope, PoolSpawnRequest,
+    PromotionReceipt, RemoteHandle, RemoteTransport, RoleLifecycle, RolePoolConfig,
+    RolePoolConfigError, RoleSlotState, RunOutcome, Spawn, SpawnConfig, SpawnWorkspace, Swarm,
+    TaskDispatchConfig, TaskDispatchRecord, TaskDispatcher, WorkspaceMode, EDGE_APPROVES,
+    EDGE_REQUESTS_CHANGES, EDGE_REVIEW_BY, EVENT_ROLE_COMPLETED, EVENT_ROLE_ESCALATED,
+    STATE_TASK_DISPATCH_PAUSE, TAG_OFFLINE, TAG_RETIRED,
+};
+use impromptu_workspace::{Workspace, WorkspaceConfig};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+fn open_store_with_swarm(config_path: Option<&Path>) -> Store {
+    let store = in_memory_store();
+    let mut swarm = Swarm::default();
+    if let Some(cp) = config_path {
+        swarm.review_gate = swarm.review_gate.with_config_path(Some(cp.to_path_buf())).unwrap();
+    }
+    store.install_hook_plugin(&swarm).expect("install Swarm store rules");
+    store
+}
+
+fn put_task(
+    store: &Store,
+    id: &str,
+    status: &str,
+    priority: i64,
+    tags: &[&str],
+    body_extra: Value,
+) {
+    let mut node_tags = vec!["task".to_string(), format!("status:{status}")];
+    for t in tags {
+        node_tags.push((*t).to_string());
+    }
+    let mut body = json!({
+        "title": format!("Task {id}"),
+        "description": format!("Execute {id}"),
+        "status": status,
+        "priority": priority,
+        "channel": "main",
+        "created_ms": 1_000 + priority,
+    });
+    if let (Some(dst), Some(src)) = (body.as_object_mut(), body_extra.as_object()) {
+        for (k, v) in src {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+    store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq { id: Some(id.into()), tags: node_tags, body, expected_version: None },
+        )
+        .unwrap();
+}
+
+fn set_task_status(store: &Store, actor: &str, id: &str, new_status: &str) {
+    let cur = store.node_get(id).unwrap().expect("task exists");
+    let mut tags: Vec<String> =
+        cur.tags.into_iter().filter(|t| !t.starts_with("status:")).collect();
+    tags.push(format!("status:{new_status}"));
+    let mut body = cur.body;
+    body["status"] = json!(new_status);
+    store
+        .node_put(
+            &Caller::new(actor),
+            NodePutReq {
+                id: Some(id.into()),
+                tags,
+                body,
+                expected_version: Some(cur.version),
+            },
+        )
+        .unwrap();
+}
+
+fn task_status(store: &Store, id: &str) -> String {
+    let n = store.node_get(id).unwrap().expect("task exists");
+    status_of(&n.tags, &n.body).unwrap_or_default()
+}
+
+fn write_executable(path: &Path, script: &str) {
+    fs::write(path, script).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+/// Writes a fake `imp` binary that records one invocation file per launch (argv, cwd, selected
+/// `IMP_*` env vars), creates/appends a `.jsonl` tape under
+/// `$XDG_STATE_HOME/impromptu/trajectories/2026-12-20/<principal>.jsonl`, optionally waits for a
+/// hold file to disappear, and exits with an optional exit-code file value.
+fn write_fake_imp(dir: &Path) -> (PathBuf, PathBuf) {
+    let log_dir = dir.join("invocations");
+    fs::create_dir_all(&log_dir).unwrap();
+    let bin = dir.join("fake-imp.sh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+LOG_DIR="{log_dir}"
+PRINCIPAL=""
+RESUME=""
+CONFIG=""
+CFG_COUNT=0
+SKILLS_COUNT=0
+prev=""
+expect_val=0
+for a in "$@"; do
+  if [ "$expect_val" = "1" ]; then
+    if [ "$prev" = "--principal" ]; then PRINCIPAL="$a"; fi
+    if [ "$prev" = "--resume" ]; then RESUME="$a"; fi
+    if [ "$prev" = "--config" ]; then CONFIG="$a"; fi
+    expect_val=0
+    prev=""
+    continue
+  fi
+  case "$a" in
+    --system|--system=*|--tools|--tools=*)
+      echo "error: unexpected argument '$a' found" >&2
+      exit 2
+      ;;
+    --config)
+      CFG_COUNT=$((CFG_COUNT + 1))
+      if [ "$CFG_COUNT" -gt 1 ]; then echo "error: --config cannot be used multiple times" >&2; exit 2; fi
+      prev="$a"; expect_val=1
+      ;;
+    --config=*)
+      CFG_COUNT=$((CFG_COUNT + 1))
+      if [ "$CFG_COUNT" -gt 1 ]; then echo "error: --config cannot be used multiple times" >&2; exit 2; fi
+      CONFIG="${{a#--config=}}"
+      ;;
+    --skills)
+      SKILLS_COUNT=$((SKILLS_COUNT + 1))
+      if [ "$SKILLS_COUNT" -gt 1 ]; then echo "error: --skills cannot be used multiple times" >&2; exit 2; fi
+      prev="$a"; expect_val=1
+      ;;
+    --skills=*)
+      SKILLS_COUNT=$((SKILLS_COUNT + 1))
+      if [ "$SKILLS_COUNT" -gt 1 ]; then echo "error: --skills cannot be used multiple times" >&2; exit 2; fi
+      ;;
+    --principal|--role|--model|--stack|--resume|--store|--stores|--fork|-p|--prompt)
+      prev="$a"; expect_val=1
+      ;;
+    *)
+      prev=""
+      ;;
+  esac
+done
+ROUND="${{IMP_ROUND:-1}}"
+OUT="$LOG_DIR/${{PRINCIPAL}}-r${{ROUND}}-$$.log"
+CFG_COPY=""
+if [ -n "$CONFIG" ] && [ -f "$CONFIG" ]; then
+  CFG_COPY="$LOG_DIR/${{PRINCIPAL}}-r${{ROUND}}-$$.config.toml"
+  cp "$CONFIG" "$CFG_COPY"
+fi
+{{
+  echo "PID=$$"
+  echo "CWD=$(pwd)"
+  echo "PRINCIPAL=$PRINCIPAL"
+  echo "RESUME=$RESUME"
+  echo "CONFIG=$CONFIG"
+  echo "CONFIG_COPY=$CFG_COPY"
+  echo "IMP_POOL_ROLE=${{IMP_POOL_ROLE:-}}"
+  echo "IMP_SCOPE_ID=${{IMP_SCOPE_ID:-}}"
+  echo "IMP_ROUND=${{IMP_ROUND:-}}"
+  echo "IMP_ATTEMPT=${{IMP_ATTEMPT:-}}"
+  echo "IMP_POOL_TRACE_ID=${{IMP_POOL_TRACE_ID:-}}"
+  echo "IMP_SESSION_ID=${{IMP_SESSION_ID:-}}"
+  echo "IMP_ROLE_PLUGINS=${{IMP_ROLE_PLUGINS:-}}"
+  for a in "$@"; do
+    printf 'ARG=%s\n' "$a"
+  done
+}} > "$OUT"
+if [ -n "${{XDG_STATE_HOME:-}}" ] && [ -n "$PRINCIPAL" ]; then
+  TDIR="$XDG_STATE_HOME/impromptu/trajectories/2026-12-20"
+  mkdir -p "$TDIR"
+  if [ -f "$LOG_DIR/pid-tape-${{PRINCIPAL}}" ]; then
+    TAPE="${{RESUME:-$TDIR/imp-$$-1.jsonl}}"
+  else
+    TAPE="${{RESUME:-$TDIR/$PRINCIPAL.jsonl}}"
+  fi
+  printf '{{"round":%s,"principal":"%s"}}\n' "$ROUND" "$PRINCIPAL" >> "$TAPE"
+  if [ -f "$LOG_DIR/nested-cli-${{PRINCIPAL}}" ]; then
+    sleep 0.02
+    printf '{{"nested":true,"round":%s}}\n' "$ROUND" > "$TDIR/imp-99999${{ROUND}}-1.jsonl"
+    sleep 0.02
+    : > "$TDIR/imp-88888${{ROUND}}-1.jsonl"
+  fi
+fi
+HOLD="$LOG_DIR/hold-${{PRINCIPAL}}"
+while [ -f "$HOLD" ]; do
+  sleep 0.02
+done
+RC_FILE="$LOG_DIR/rc-${{PRINCIPAL}}"
+if [ -f "$RC_FILE" ]; then
+  exit "$(cat "$RC_FILE")"
+fi
+exit 0
+"#,
+        log_dir = log_dir.display()
+    );
+    write_executable(&bin, &script);
+    (bin, log_dir)
+}
+
+fn read_invocation_logs(log_dir: &Path, prefix: &str) -> Vec<String> {
+    let mut files: Vec<PathBuf> = fs::read_dir(log_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix) && n.ends_with(".log"))
+        })
+        .collect();
+    files.sort();
+    files.into_iter().map(|p| fs::read_to_string(p).unwrap()).collect()
+}
+
+fn log_field(log: &str, key: &str) -> Option<String> {
+    let want = format!("{key}=");
+    log.lines().find_map(|l| l.strip_prefix(&want).map(str::to_string))
+}
+
+fn log_args(log: &str) -> Vec<String> {
+    log.lines().filter_map(|l| l.strip_prefix("ARG=").map(str::to_string)).collect()
+}
+
+async fn wait_until_stopped(spawn: &Spawn, principal: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if !spawn.handle().is_running(principal) {
+            // Give async finalize_exit a brief tick to finish recording last_exit/Store tags.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for '{principal}' to stop");
+}
+
+struct RecordingRemote {
+    spawned: Mutex<Vec<ChildSpec>>,
+}
+
+impl RecordingRemote {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { spawned: Mutex::new(Vec::new()) })
+    }
+
+    fn take(&self) -> Vec<ChildSpec> {
+        std::mem::take(&mut *self.spawned.lock().unwrap())
+    }
+}
+
+#[async_trait]
+impl RemoteTransport for RecordingRemote {
+    fn schemes(&self) -> &[&str] {
+        &["mock"]
+    }
+
+    async fn spawn(&self, _parent: &str, spec: &ChildSpec) -> Result<RemoteHandle, String> {
+        self.spawned.lock().unwrap().push(spec.clone());
+        Ok(RemoteHandle { endpoint: format!("mock://{}", spec.principal), metadata: json!({}) })
+    }
+
+    async fn send(
+        &self,
+        _principal: &str,
+        _handle: &RemoteHandle,
+        _event: Event,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn stop(
+        &self,
+        _principal: &str,
+        _handle: &RemoteHandle,
+        _grace: Duration,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+struct ToggleCanaryGate {
+    hold: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl CanaryPromotionGate for ToggleCanaryGate {
+    async fn verify_and_promote(&self, _task: &Node) -> Result<PromotionReceipt, GateError> {
+        if self.hold.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(GateError::TempFail("holding at approved for inspection".into()));
+        }
+        Ok(PromotionReceipt {
+            canary_passed: true,
+            promoted: true,
+            rolled_back: false,
+            ..Default::default()
+        })
+    }
+}
+
+fn build_proc_supervisor(
+    store: Store,
+    root: &TempDir,
+    imp_binary: PathBuf,
+    config_path: Option<PathBuf>,
+    with_workspace: bool,
+) -> (Spawn, ActorBridge, Context) {
+    let sc = SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        persistent: false,
+        default_scheme: "proc".into(),
+        imp_binary,
+        config_path,
+        allow_custom_cmd: false,
+        state_dir: Some(root.path().join("spawn_state")),
+        ..SpawnConfig::default()
+    };
+    let spawn = Spawn::new(sc);
+    let bridge = ActorBridge::new(ActorBridgeConfig::new(store, spawn.handle()));
+    let mut ctx = Context::new();
+    if with_workspace {
+        Workspace::new(WorkspaceConfig {
+            root_dir: root.path().join("workspaces"),
+            ..WorkspaceConfig::default()
+        })
+        .register(&mut ctx)
+        .unwrap();
+    }
+    spawn.register(&mut ctx).unwrap();
+    bridge.register(&mut ctx).unwrap();
+    (spawn, bridge, ctx)
+}
+
+fn build_mock_supervisor(
+    store: Store,
+    root: &TempDir,
+    config_path: Option<PathBuf>,
+) -> (Spawn, ActorBridge, Arc<RecordingRemote>, Context) {
+    let remote = RecordingRemote::new();
+    let sc = SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        persistent: false,
+        default_scheme: "mock".into(),
+        config_path,
+        allow_custom_cmd: false,
+        state_dir: Some(root.path().join("spawn_state")),
+        remotes: vec![Arc::clone(&remote) as Arc<dyn RemoteTransport>],
+        ..SpawnConfig::default()
+    };
+    let spawn = Spawn::new(sc);
+    let bridge = ActorBridge::new(ActorBridgeConfig::new(store, spawn.handle()));
+    let mut ctx = Context::new();
+    spawn.register(&mut ctx).unwrap();
+    bridge.register(&mut ctx).unwrap();
+    (spawn, bridge, remote, ctx)
+}
+
+async fn stop_mock(spawn: &Spawn, principal: &str) {
+    spawn
+        .handle()
+        .tool_stop(AgentStopArgs {
+            principal: principal.into(),
+            delete: Some(false),
+            reason: Some("done".into()),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn full_multi_round_worker_and_reviewer_resume_same_tape_and_retire() {
+    let root = TempDir::new().unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let cfg_path = root.path().join("swarm.toml");
+    let src_dir = root.path().join("src_repo");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[roles.worker]
+system_prompt = "STATIC_WORKER_PROMPT"
+model = "model-worker-v1"
+
+[roles.reviewer]
+system_prompt = "STATIC_REVIEWER_PROMPT"
+model = "model-reviewer-v1"
+
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+require_review_approval = true
+
+[swarm.pools.lead]
+lifecycle = "standing"
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+scope = "task"
+binding = "task_claim"
+max_concurrent = 4
+system_prompt = "STATIC_WORKER_PROMPT"
+workspace_mode = "isolated"
+
+[swarm.pools.worker.workspace]
+backend = "tempdir"
+source_cwd = "{src}"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+scope = "task"
+binding = "task_review"
+max_concurrent = 4
+system_prompt = "STATIC_REVIEWER_PROMPT"
+workspace_mode = "inherit"
+"#,
+            src = src_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let store = open_store_with_swarm(Some(&cfg_path));
+    // Confirm zero standing `agent:reviewer` exists anywhere in the Store.
+    assert!(actor_get(&store, "reviewer").unwrap().is_none());
+
+    let (spawn, _bridge, _ctx) =
+        build_proc_supervisor(store.clone(), &root, fake_imp, Some(cfg_path.clone()), true);
+    let mut cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    cfg.canary_retry_backoff_ms = 1;
+    let gate = Arc::new(ToggleCanaryGate { hold: std::sync::atomic::AtomicBool::new(true) });
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg)
+        .unwrap()
+        .with_canary_gate(Arc::clone(&gate) as Arc<dyn CanaryPromotionGate>);
+
+    // 1. todo -> R1 worker spawns as `worker-t1` (fresh tape, no `--resume`).
+    put_task(&store, "t1", "todo", 1, &["core"], json!({}));
+    let s1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s1.dispatched.len(), 1);
+    let w_id = s1.dispatched[0].worker_id.clone();
+    assert_eq!(w_id, "worker-t1");
+    wait_until_stopped(&spawn, &w_id).await;
+
+    let w_r1_logs = read_invocation_logs(&log_dir, "worker-t1-r1-");
+    assert_eq!(w_r1_logs.len(), 1);
+    assert_eq!(log_field(&w_r1_logs[0], "RESUME").as_deref(), Some(""));
+    let w_r1_cwd = log_field(&w_r1_logs[0], "CWD").unwrap();
+    let w_tape = root
+        .path()
+        .join("spawn_state/worker-t1/impromptu/trajectories/2026-12-20/worker-t1.jsonl");
+    assert!(w_tape.is_file(), "expected R1 worker tape at {}", w_tape.display());
+
+    // 2. Worker moves task to `in_review` -> sweep reconciles R1 worker (HandedOff, resumable)
+    //    and spawns R1 reviewer `reviewer-t1` inheriting the exact task workspace cwd.
+    set_task_status(&store, &w_id, "t1", "in_review");
+    let s2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s2.role_dispatched.len(), 1);
+    let r_entry = &s2.role_dispatched[0];
+    assert_eq!(r_entry.role, "reviewer");
+    assert_eq!(r_entry.principal, "reviewer-t1");
+    assert_eq!(r_entry.round, 1);
+    assert!(!r_entry.resumed);
+    let r_id = r_entry.principal.clone();
+    wait_until_stopped(&spawn, &r_id).await;
+
+    let r_r1_logs = read_invocation_logs(&log_dir, "reviewer-t1-r1-");
+    assert_eq!(r_r1_logs.len(), 1);
+    assert_eq!(log_field(&r_r1_logs[0], "RESUME").as_deref(), Some(""));
+    assert_eq!(
+        fs::canonicalize(log_field(&r_r1_logs[0], "CWD").unwrap()).unwrap(),
+        fs::canonicalize(&w_r1_cwd).unwrap(),
+        "reviewer must inherit task workspace cwd"
+    );
+    let r_tape = root
+        .path()
+        .join("spawn_state/reviewer-t1/impromptu/trajectories/2026-12-20/reviewer-t1.jsonl");
+    assert!(r_tape.is_file(), "expected R1 reviewer tape at {}", r_tape.display());
+
+    // 3. R1 reviewer requests changes via real `task_review` -> task returns to `in_progress`.
+    task_review(
+        &store,
+        &Caller::new(&r_id),
+        TaskReviewReq {
+            task_id: "t1".into(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("Please handle empty input".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(task_status(&store, "t1"), "in_progress");
+
+    // 4. Sweep resumes SAME `worker-t1` on the EXACT same R1 `.jsonl` tape!
+    let s3 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s3.dispatched.len(), 1, "expected R2 worker resume, report={s3:?}");
+    assert_eq!(s3.dispatched[0].worker_id, "worker-t1");
+    assert!(s3.failed.is_empty(), "clean R1->R2 handoff must not count as failure");
+    wait_until_stopped(&spawn, &w_id).await;
+
+    let w_r2_logs = read_invocation_logs(&log_dir, "worker-t1-r2-");
+    assert_eq!(w_r2_logs.len(), 1);
+    assert_eq!(
+        log_field(&w_r2_logs[0], "RESUME").as_deref(),
+        Some(w_tape.to_string_lossy().as_ref()),
+        "R2 worker must pass --resume <exact R1 worker tape>"
+    );
+    assert_eq!(
+        fs::read_to_string(&w_tape).unwrap().lines().count(),
+        2,
+        "R2 worker must append to the exact same tape file"
+    );
+
+    // 5. Worker returns task to `in_review` -> sweep resumes SAME `reviewer-t1` on exact R1 tape!
+    set_task_status(&store, &w_id, "t1", "in_review");
+    let s4 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s4.role_dispatched.len(), 1, "expected R2 reviewer resume, report={s4:?}");
+    assert_eq!(s4.role_dispatched[0].principal, "reviewer-t1");
+    assert_eq!(s4.role_dispatched[0].round, 2);
+    assert!(s4.role_dispatched[0].resumed);
+    wait_until_stopped(&spawn, &r_id).await;
+
+    let r_r2_logs = read_invocation_logs(&log_dir, "reviewer-t1-r2-");
+    assert_eq!(r_r2_logs.len(), 1);
+    assert_eq!(
+        log_field(&r_r2_logs[0], "RESUME").as_deref(),
+        Some(r_tape.to_string_lossy().as_ref()),
+        "R2 reviewer must pass --resume <exact R1 reviewer tape>"
+    );
+    assert_eq!(fs::read_to_string(&r_tape).unwrap().lines().count(), 2);
+
+    // Byte-identical static `system_prompt` materialized in the single `--config` overlay across
+    // R1 and R2 (never emitted as invalid `--system`, no task ID or round leaked).
+    let sys_of = |log: &str, role: &str| -> String {
+        let args = log_args(log);
+        assert!(!args.iter().any(|a| a == "--system" || a == "--tools"), "args={args:?}");
+        assert_eq!(args.iter().filter(|a| *a == "--config").count(), 1, "args={args:?}");
+        let cfg_copy = log_field(log, "CONFIG_COPY").expect("overlay config snapshot");
+        let parsed: Value = impromptu_core::config::try_load_config(Path::new(&cfg_copy)).unwrap();
+        parsed["roles"][role]["system_prompt"].as_str().expect("role system_prompt").to_string()
+    };
+    assert_eq!(sys_of(&w_r1_logs[0], "worker"), "STATIC_WORKER_PROMPT");
+    assert_eq!(sys_of(&w_r2_logs[0], "worker"), sys_of(&w_r1_logs[0], "worker"));
+    assert_eq!(sys_of(&r_r1_logs[0], "reviewer"), "STATIC_REVIEWER_PROMPT");
+    assert_eq!(sys_of(&r_r2_logs[0], "reviewer"), sys_of(&r_r1_logs[0], "reviewer"));
+
+    // 6. R2 reviewer approves -> `approved` -> both worker & reviewer are `EphemeralRetired`.
+    task_review(
+        &store,
+        &Caller::new(&r_id),
+        TaskReviewReq {
+            task_id: "t1".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("LGTM".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(task_status(&store, "t1"), "approved");
+
+    // Verify `approved` retirement while canary gate holds `t1` at `status:approved`.
+    let s5 = dispatcher.run_once().await.unwrap();
+    assert!(s5.role_dispatched.is_empty());
+    assert_eq!(task_status(&store, "t1"), "approved");
+    let now_ms = 9_999_999_999_000;
+    for pid in [&w_id, &r_id] {
+        let actor = actor_get(&store, pid).unwrap().expect("retained retired actor at approved");
+        assert!(actor.tags.iter().any(|t| t == TAG_OFFLINE), "{pid} missing offline tag");
+        assert!(actor.tags.iter().any(|t| t == TAG_RETIRED), "{pid} missing retired tag");
+        assert_eq!(classify_actor_lifecycle(&actor, 120, now_ms), ActorLifecycle::EphemeralRetired);
+    }
+
+    // Check run receipts (4 total: w R1, r R1, w R2, r R2) with trace_id + session_id + outcomes.
+    let ledger = dispatcher.load_ledger().unwrap();
+    let rec = &ledger.tasks["t1"];
+    assert_eq!(rec.runs.len(), 4, "runs={:?}", rec.runs);
+    assert!(rec.runs.iter().all(|r| !r.trace_id.is_empty() && r.session_id.is_some()));
+    assert_eq!(rec.runs[0].outcome, RunOutcome::HandedOff);
+    assert!(!rec.runs[0].resumed);
+    assert_eq!(rec.runs[1].outcome, RunOutcome::ChangesRequested);
+    assert!(!rec.runs[1].resumed);
+    assert_eq!(rec.runs[2].outcome, RunOutcome::HandedOff);
+    assert!(rec.runs[2].resumed);
+    assert_eq!(rec.runs[3].outcome, RunOutcome::Approved);
+    assert!(rec.runs[3].resumed);
+    assert!(rec.role_slots.values().all(|s| s.retired && !s.active && !s.resumable));
+
+    // 7. Promote `approved -> done` via canary gate; no standing `agent:reviewer` ever existed.
+    gate.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let s6 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s6.promoted, vec!["t1"]);
+    assert_eq!(task_status(&store, "t1"), "done");
+    assert!(actor_get(&store, "reviewer").unwrap().is_none());
+    let still_active: Vec<_> = agent_list(&store, None, None)
+        .unwrap()
+        .into_iter()
+        .filter(|a| classify_actor_lifecycle(a, 120, now_ms) == ActorLifecycle::EphemeralActive)
+        .collect();
+    assert!(still_active.is_empty(), "leaked active ephemeral actors: {still_active:?}");
+
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn parallel_reviews_multi_seat_self_review_and_pinned_standing_reviewer() {
+    let root = TempDir::new().unwrap();
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "mock"
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+binding = "task_claim"
+max_concurrent = 2
+model = "w-model"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 2
+model = "r-model"
+"#,
+    )
+    .unwrap();
+
+    let store = open_store_with_swarm(Some(&cfg_path));
+    let (spawn, _bridge, remote, _ctx) =
+        build_mock_supervisor(store.clone(), &root, Some(cfg_path.clone()));
+    let cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    // 3 tasks hit `in_review` simultaneously with `max_concurrent = 2`.
+    put_task(&store, "p1", "in_review", 1, &[], json!({}));
+    put_task(&store, "p2", "in_review", 2, &[], json!({}));
+    put_task(&store, "p3", "in_review", 3, &[], json!({}));
+
+    let r1 = dispatcher.run_once().await.unwrap();
+    let spawned_ids: Vec<&str> = r1.role_dispatched.iter().map(|d| d.principal.as_str()).collect();
+    assert_eq!(spawned_ids, vec!["reviewer-p1", "reviewer-p2"]);
+    assert_eq!(r1.role_deferred_cap, vec!["reviewer:p3"]);
+    assert!(actor_get(&store, "reviewer").unwrap().is_none());
+
+    // Finish p1 with approval -> p3 spawns on next sweep.
+    task_review(
+        &store,
+        &Caller::new("reviewer-p1"),
+        TaskReviewReq {
+            task_id: "p1".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    stop_mock(&spawn, "reviewer-p1").await;
+
+    let r2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(
+        r2.role_dispatched.iter().map(|d| d.principal.as_str()).collect::<Vec<_>>(),
+        vec!["reviewer-p3"]
+    );
+    for (tid, rid) in [("p2", "reviewer-p2"), ("p3", "reviewer-p3")] {
+        task_review(
+            &store,
+            &Caller::new(rid),
+            TaskReviewReq {
+                task_id: tid.into(),
+                verdict: ReviewVerdict::Approve,
+                comment: None,
+                store: None,
+            },
+        )
+        .unwrap();
+        stop_mock(&spawn, rid).await;
+    }
+    let _ = remote.take();
+
+    // Multi-seat `required_approvals = 2` spawns `reviewer-ms-1` and `reviewer-ms-2`.
+    put_task(&store, "ms", "in_review", 1, &[], json!({ "required_approvals": 2 }));
+    let r3 = dispatcher.run_once().await.unwrap();
+    assert_eq!(
+        r3.role_dispatched.iter().map(|d| d.principal.as_str()).collect::<Vec<_>>(),
+        vec!["reviewer-ms-1", "reviewer-ms-2"]
+    );
+    // 1st approval leaves task `in_review` and must NOT re-spawn seat 1.
+    task_review(
+        &store,
+        &Caller::new("reviewer-ms-1"),
+        TaskReviewReq {
+            task_id: "ms".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    stop_mock(&spawn, "reviewer-ms-1").await;
+    assert_eq!(task_status(&store, "ms"), "in_review");
+    let r4 = dispatcher.run_once().await.unwrap();
+    assert!(r4.role_dispatched.is_empty());
+    // 2nd approval reaches quorum -> `approved`.
+    task_review(
+        &store,
+        &Caller::new("reviewer-ms-2"),
+        TaskReviewReq {
+            task_id: "ms".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    stop_mock(&spawn, "reviewer-ms-2").await;
+    assert_eq!(task_status(&store, "ms"), "approved");
+
+    // Self-review prohibition: if `dispatched_worker` collides with `reviewer-sr`, disambiguate to
+    // `reviewer-sr-a2`, and `ReviewGate` ignores/blocks self-approval by `dispatched_worker`.
+    put_task(
+        &store,
+        "sr",
+        "in_review",
+        1,
+        &[],
+        json!({ "dispatched_worker": "reviewer-sr", "required_approvals": 1 }),
+    );
+    let r5 = dispatcher.run_once().await.unwrap();
+    assert_eq!(
+        r5.role_dispatched.iter().map(|d| d.principal.as_str()).collect::<Vec<_>>(),
+        vec!["reviewer-sr-a2"]
+    );
+    // Self-approval attempt by `reviewer-sr` must not advance `sr` to `approved`.
+    let _ = task_review(
+        &store,
+        &Caller::new("reviewer-sr"),
+        TaskReviewReq {
+            task_id: "sr".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: None,
+            store: None,
+        },
+    );
+    assert_eq!(task_status(&store, "sr"), "in_review");
+    stop_mock(&spawn, "reviewer-sr-a2").await;
+    set_task_status(&store, "lead", "sr", "cancelled");
+
+    // Explicit live standing reviewer pin suppresses ephemeral reviewer spawn (1/1), and spawns
+    // only the remaining 1 seat when `required_approvals = 2`.
+    actor_upsert_host_spawn(
+        &store,
+        &Caller::new("custom-reviewer"),
+        ActorUpsertReq {
+            id: Some("custom-reviewer".into()),
+            tags: vec!["standing".into()],
+            handles: vec!["role:reviewer".into()],
+            ..Default::default()
+        },
+        &["role:reviewer".into()],
+    )
+    .unwrap();
+    put_task(&store, "pin1", "in_review", 1, &[], json!({ "required_approvals": 1 }));
+    put_task(&store, "pin2", "in_review", 2, &[], json!({ "required_approvals": 2 }));
+    for tid in ["pin1", "pin2"] {
+        store
+            .commit_as(
+                &Caller::new("lead"),
+                &[],
+                &[CommitOp::PutEdge {
+                    actor: "agent:lead".into(),
+                    src: tid.into(),
+                    dst: Handle::parse("agent:custom-reviewer").unwrap(),
+                    kind: Some(EDGE_REVIEW_BY.into()),
+                }],
+            )
+            .unwrap();
+    }
+    let r6 = dispatcher.run_once().await.unwrap();
+    assert_eq!(
+        r6.role_dispatched.iter().map(|d| d.scope_id.as_str()).collect::<Vec<_>>(),
+        vec!["pin2"],
+        "pin1 satisfied by live standing reviewer; pin2 needs 1 ephemeral seat"
+    );
+
+    // `enabled = false` is a no-op.
+    let disabled_cfg = TaskDispatchConfig { enabled: false, ..TaskDispatchConfig::default() };
+    let disabled_disp = TaskDispatcher::new(store.clone(), spawn.handle(), disabled_cfg).unwrap();
+    put_task(&store, "noop", "in_review", 1, &[], json!({}));
+    let r7 = disabled_disp.run_once().await.unwrap();
+    assert!(r7.dispatched.is_empty() && r7.role_dispatched.is_empty());
+
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn custom_prover_and_arbitrary_external_oneshot_command_work_with_zero_code_changes() {
+    let root = TempDir::new().unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let prover_cfg = root.path().join("prover.toml");
+    fs::write(
+        &prover_cfg,
+        r#"
+custom_marker = "kept"
+
+[plugins]
+disabled = ["proof-check", "other"]
+
+[roles.Prover.skills]
+paths = ["old-skill"]
+enforce_allowed_tools = true
+"#,
+    )
+    .unwrap();
+
+    let ext_log_dir = root.path().join("ext_logs");
+    fs::create_dir_all(&ext_log_dir).unwrap();
+    let ext_bin = root.path().join("external-auditor.sh");
+    write_executable(
+        &ext_bin,
+        &format!(
+            r#"#!/bin/sh
+set -eu
+OUT="{ext_dir}/run-${{IMP_ROUND:-0}}-$$.log"
+{{
+  echo "ROLE=${{IMP_POOL_ROLE:-}}"
+  echo "SCOPE_KIND=${{IMP_SCOPE_KIND:-}}"
+  echo "SCOPE_ID=${{IMP_SCOPE_ID:-}}"
+  echo "TRACE=${{IMP_POOL_TRACE_ID:-}}"
+  echo "RESUME=${{IMP_RESUME_SESSION:-}}"
+  echo "CUSTOM_KEY=${{CUSTOM_KEY:-}}"
+  echo "HAS_PROMPT=$([ -n "${{IMP_PROMPT:-}}" ] && echo yes || echo no)"
+  for a in "$@"; do printf 'ARG=%s\n' "$a"; done
+}} > "$OUT"
+"#,
+            ext_dir = ext_log_dir.display()
+        ),
+    );
+
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+
+[roles.restricted.tool_policy]
+allow = ["read_file"]
+
+[swarm.pools.prover]
+lifecycle = "scoped"
+scope = "task"
+binding = "role"
+on_status = "in_review"
+max_concurrent = 1
+model = "prover-model"
+system_prompt = "STATIC_PROVER_PROMPT"
+skills = ["lean4", "coq"]
+tools = ["read_file", "node_get"]
+stack = ["formal", "base"]
+plugins = ["proof-check"]
+config = "{prover_cfg}"
+
+[swarm.pools.auditor]
+lifecycle = "oneshot"
+scope = "thread"
+binding = "role"
+max_concurrent = 1
+command = ["{ext_bin}", "--flag"]
+args = ["--extra"]
+env = {{ CUSTOM_KEY = "ok" }}
+"#,
+            prover_cfg = prover_cfg.display(),
+            ext_bin = ext_bin.display(),
+        ),
+    )
+    .unwrap();
+
+    let store = open_store_with_swarm(Some(&cfg_path));
+    // Note: `allow_custom_cmd = false` on SpawnConfig!
+    let (spawn, _bridge, _ctx) =
+        build_proc_supervisor(store.clone(), &root, fake_imp, Some(cfg_path.clone()), false);
+
+    // Direct untrusted `spawn()` with custom `cmd` must STILL be rejected.
+    let untrusted = spawn
+        .handle()
+        .spawn(ChildSpec {
+            target: "proc://rogue".into(),
+            principal: "rogue".into(),
+            cmd: Some(vec!["/bin/sh".into(), "-c".into(), "true".into()]),
+            ..Default::default()
+        })
+        .await;
+    assert!(untrusted.is_err(), "untrusted custom cmd must remain blocked");
+
+    let cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    // Hold prover-k1 so we can prove `max_concurrent = 1` defers k2.
+    // Route k1 via `pool:prover` tag (unprivileged `agent:lead` safe under ProtectedWrites) and
+    // k2 via `body.role = "prover"`.
+    let hold_k1 = log_dir.join("hold-prover-k1");
+    fs::write(&hold_k1, "1").unwrap();
+    put_task(&store, "k1", "in_review", 1, &["pool:prover"], json!({}));
+    put_task(&store, "k2", "in_review", 2, &[], json!({ "role": "prover" }));
+
+    // Create a thread node and emit a `role:auditor` wake event.
+    store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some("post-99".into()),
+                tags: vec!["post".into()],
+                body: json!({ "title": "Audit request", "text": "Check invariants" }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    store
+        .emit_event(
+            &Caller::new("lead"),
+            "wake",
+            "role:auditor",
+            Some(json!({ "thread_id": "post-99" })),
+        )
+        .unwrap();
+
+    let s1 = dispatcher.run_once().await.unwrap();
+    let dispatched: Vec<(&str, &str)> =
+        s1.role_dispatched.iter().map(|d| (d.role.as_str(), d.principal.as_str())).collect();
+    assert!(dispatched.contains(&("prover", "prover-k1")), "dispatched={dispatched:?}");
+    assert!(dispatched.contains(&("auditor", "auditor-post-99-r1")), "dispatched={dispatched:?}");
+    assert_eq!(s1.role_deferred_cap, vec!["prover:k2"]);
+
+    wait_until_stopped(&spawn, "auditor-post-99-r1").await;
+    let ext_r1 = read_invocation_logs(&ext_log_dir, "run-1-");
+    assert_eq!(ext_r1.len(), 1);
+    assert_eq!(log_args(&ext_r1[0]), vec!["--flag", "--extra"], "no imp flags injected");
+    assert_eq!(log_field(&ext_r1[0], "ROLE").as_deref(), Some("auditor"));
+    assert_eq!(log_field(&ext_r1[0], "SCOPE_KIND").as_deref(), Some("thread"));
+    assert_eq!(log_field(&ext_r1[0], "SCOPE_ID").as_deref(), Some("post-99"));
+    assert_eq!(log_field(&ext_r1[0], "CUSTOM_KEY").as_deref(), Some("ok"));
+    assert_eq!(log_field(&ext_r1[0], "HAS_PROMPT").as_deref(), Some("yes"));
+    assert!(!log_field(&ext_r1[0], "TRACE").unwrap().is_empty());
+
+    // Release prover-k1, check its argv (single `--config <overlay>`, `--stack formal,base`,
+    // zero `--system`/`--tools`/`--skills` flags) and the materialized `0600` overlay TOML.
+    fs::remove_file(&hold_k1).unwrap();
+    wait_until_stopped(&spawn, "prover-k1").await;
+    let p_logs = read_invocation_logs(&log_dir, "prover-k1-r1-");
+    assert_eq!(p_logs.len(), 1);
+    let p_args = log_args(&p_logs[0]);
+    let cfg_positions: Vec<usize> =
+        p_args.iter().enumerate().filter(|(_, a)| *a == "--config").map(|(i, _)| i).collect();
+    assert_eq!(cfg_positions.len(), 1, "must not duplicate --config: {p_args:?}");
+    assert!(
+        !p_args.iter().any(|a| matches!(a.as_str(), "--system" | "--tools" | "--skills")),
+        "must not emit invalid/duplicate CLI flags: {p_args:?}"
+    );
+    let overlay_path = PathBuf::from(&p_args[cfg_positions[0] + 1]);
+    assert_ne!(overlay_path, prover_cfg, "overlay must not overwrite base prover.toml");
+    assert_eq!(fs::metadata(&overlay_path).unwrap().permissions().mode() & 0o777, 0o600);
+    let overlay_val: Value = impromptu_core::config::try_load_config(&overlay_path).unwrap();
+    assert_eq!(overlay_val["custom_marker"].as_str(), Some("kept"));
+    assert!(overlay_val["roles"]["prover"].is_null(), "must patch existing [roles.Prover] CI");
+    assert_eq!(overlay_val["roles"]["Prover"]["system_prompt"].as_str(), Some("STATIC_PROVER_PROMPT"));
+    assert_eq!(overlay_val["roles"]["Prover"]["skills"]["paths"], json!(["lean4", "coq"]));
+    assert_eq!(
+        overlay_val["roles"]["Prover"]["skills"]["enforce_allowed_tools"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(overlay_val["plugins"]["proof-check"]["enabled"].as_bool(), Some(true));
+    assert_eq!(overlay_val["plugins"]["disabled"], json!(["other"]));
+    let loaded_tp =
+        impromptu_services::load_role_tool_policy_from_path(Some(&overlay_path), Some("prover"))
+            .unwrap()
+            .expect("role tool_policy loaded");
+    assert_eq!(loaded_tp.allow, vec!["read_file", "node_get"]);
+    let stack_pos = p_args.iter().position(|a| a == "--stack").expect("--stack");
+    assert_eq!(p_args[stack_pos + 1], "formal,base");
+    assert_eq!(log_field(&p_logs[0], "IMP_ROLE_PLUGINS").as_deref(), Some(""));
+
+    // Untrusted `spawn()` cannot enable plugins via `meta.plugins` and cannot widen an existing
+    // `[roles.<role>.tool_policy].allow` list (disjoint tools clamp to `deny = ["*"]`).
+    spawn
+        .handle()
+        .spawn(ChildSpec {
+            target: "proc://clamped-1".into(),
+            principal: "clamped-1".into(),
+            role: Some("restricted".into()),
+            tools: Some(vec!["read_file".into(), "run_shell_command".into()]),
+            meta: json!({ "plugins": ["evil"] }),
+            keep_alive: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_until_stopped(&spawn, "clamped-1").await;
+    let c1_log = &read_invocation_logs(&log_dir, "clamped-1-r1-")[0];
+    let c1_cfg = PathBuf::from(log_field(c1_log, "CONFIG").unwrap());
+    let c1_val: Value = impromptu_core::config::try_load_config(&c1_cfg).unwrap();
+    assert!(c1_val["plugins"]["evil"].is_null(), "untrusted meta.plugins must be ignored");
+    assert_eq!(c1_val["roles"]["restricted"]["tool_policy"]["allow"], json!(["read_file"]));
+
+    spawn
+        .handle()
+        .spawn(ChildSpec {
+            target: "proc://clamped-2".into(),
+            principal: "clamped-2".into(),
+            role: Some("restricted".into()),
+            tools: Some(vec!["run_shell_command".into()]),
+            keep_alive: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    wait_until_stopped(&spawn, "clamped-2").await;
+    let c2_log = &read_invocation_logs(&log_dir, "clamped-2-r1-")[0];
+    let c2_cfg = PathBuf::from(log_field(c2_log, "CONFIG").unwrap());
+    let c2_val: Value = impromptu_core::config::try_load_config(&c2_cfg).unwrap();
+    assert_eq!(c2_val["roles"]["restricted"]["tool_policy"]["allow"], json!(["read_file"]));
+    assert_eq!(c2_val["roles"]["restricted"]["tool_policy"]["deny"], json!(["*"]));
+
+    // Emit a 2nd wake on `post-99`: `oneshot` auditor must spawn a FRESH `-r2` (never resumed),
+    // while `prover-k2` now runs and `auditor-post-99-r1` is `EphemeralRetired`.
+    store
+        .emit_event(
+            &Caller::new("lead"),
+            "wake",
+            "role:auditor",
+            Some(json!({ "thread_id": "post-99" })),
+        )
+        .unwrap();
+    let s2 = dispatcher.run_once().await.unwrap();
+    let dispatched2: Vec<(&str, &str, bool)> = s2
+        .role_dispatched
+        .iter()
+        .map(|d| (d.role.as_str(), d.principal.as_str(), d.resumed))
+        .collect();
+    assert!(dispatched2.contains(&("prover", "prover-k2", false)), "{dispatched2:?}");
+    assert!(dispatched2.contains(&("auditor", "auditor-post-99-r2", false)), "{dispatched2:?}");
+
+    wait_until_stopped(&spawn, "prover-k2").await;
+    wait_until_stopped(&spawn, "auditor-post-99-r2").await;
+    let _ = dispatcher.run_once().await.unwrap();
+
+    let ext_r2 = read_invocation_logs(&ext_log_dir, "run-2-");
+    assert_eq!(ext_r2.len(), 1);
+    assert_eq!(log_field(&ext_r2[0], "RESUME").as_deref(), Some(""));
+
+    let now_ms = 9_999_999_999_000;
+    let aud_actor = actor_get(&store, "auditor-post-99-r2").unwrap().unwrap();
+    assert_eq!(classify_actor_lifecycle(&aud_actor, 120, now_ms), ActorLifecycle::EphemeralRetired);
+    let ledger = dispatcher.load_ledger().unwrap();
+    assert_eq!(ledger.thread_scopes["post-99"].runs.len(), 2);
+    assert!(ledger.thread_scopes["post-99"].runs.iter().all(|r| !r.trace_id.is_empty()));
+    assert_eq!(ledger.latest_runs["auditor"].outcome, RunOutcome::Completed);
+    assert_eq!(ledger.latest_runs["prover"].outcome, RunOutcome::Completed);
+    let completed_thread_events: Vec<_> = store
+        .events_since(0, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EVENT_ROLE_COMPLETED && e.target == "node:post-99")
+        .collect();
+    assert_eq!(completed_thread_events.len(), 2, "thread-scoped runs must emit EVENT_ROLE_COMPLETED");
+
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn crash_and_verdictless_exit_spawn_fresh_a2_tape_and_escalate_at_cap() {
+    let root = TempDir::new().unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+max_consecutive_failures = 2
+escalation_target = "role:lead"
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+binding = "task_claim"
+max_concurrent = 2
+workspace_mode = "none"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 2
+max_consecutive_failures = 2
+"#,
+    )
+    .unwrap();
+
+    let store = open_store_with_swarm(Some(&cfg_path));
+    let (spawn, _bridge, _ctx) =
+        build_proc_supervisor(store.clone(), &root, fake_imp, Some(cfg_path.clone()), false);
+    let cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    // 1. Verdict-less reviewer exit -> fresh `reviewer-rv-a2` (NO `--resume` despite R1 tape!)
+    put_task(&store, "rv", "in_review", 1, &["ui"], json!({}));
+    let s1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s1.role_dispatched[0].principal, "reviewer-rv");
+    wait_until_stopped(&spawn, "reviewer-rv").await;
+
+    // Make attempt 2 exit non-zero (still no verdict).
+    fs::write(log_dir.join("rc-reviewer-rv-a2"), "7").unwrap();
+    let s2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s2.role_failed, vec!["reviewer:rv"]);
+    assert!(s2.role_escalated.is_empty());
+    assert_eq!(s2.role_dispatched.len(), 1);
+    assert_eq!(s2.role_dispatched[0].principal, "reviewer-rv-a2");
+    assert!(!s2.role_dispatched[0].resumed);
+    wait_until_stopped(&spawn, "reviewer-rv-a2").await;
+
+    let a2_logs = read_invocation_logs(&log_dir, "reviewer-rv-a2-r2-");
+    assert_eq!(a2_logs.len(), 1);
+    assert_eq!(log_field(&a2_logs[0], "RESUME").as_deref(), Some(""));
+
+    // Failure #2 hits retry cap -> parked + `EVENT_ROLE_ESCALATED` to `role:lead`, no `-a3`.
+    let s3 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s3.role_failed, vec!["reviewer:rv"]);
+    assert_eq!(s3.role_escalated, vec!["reviewer:rv"]);
+    assert!(s3.role_dispatched.is_empty());
+    let evs = store.events_since(0, Some(500)).unwrap();
+    assert!(evs.iter().any(|e| e.kind == EVENT_ROLE_ESCALATED && e.target == "role:lead"));
+
+    // 2. Worker crashes mid-`in_progress` -> fresh `worker-wk-a2` (NO `--resume` despite R1 tape!).
+    fs::write(log_dir.join("rc-worker-wk"), "1").unwrap();
+    put_task(&store, "wk", "todo", 1, &["core"], json!({}));
+    let w1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(w1.dispatched.len(), 1, "report={w1:?}");
+    assert_eq!(w1.dispatched[0].worker_id, "worker-wk");
+    wait_until_stopped(&spawn, "worker-wk").await;
+
+    let w2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(w2.dispatched.len(), 1);
+    assert_eq!(w2.dispatched[0].worker_id, "worker-wk-a2");
+    wait_until_stopped(&spawn, "worker-wk-a2").await;
+    let wk_a2_logs = read_invocation_logs(&log_dir, "worker-wk-a2-");
+    assert_eq!(wk_a2_logs.len(), 1);
+    assert_eq!(log_field(&wk_a2_logs[0], "RESUME").as_deref(), Some(""));
+
+    // 3. Cancelling `wk` retires its slot cleanly.
+    set_task_status(&store, "lead", "wk", "cancelled");
+    let _ = dispatcher.run_once().await.unwrap();
+    let ledger = dispatcher.load_ledger().unwrap();
+    assert!(ledger.tasks["wk"].role_slots.values().all(|s| s.retired && !s.resumable));
+
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn dispatcher_restart_mid_review_respects_live_pid_and_recovers_dead_pid() {
+    let root = TempDir::new().unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 2
+"#,
+    )
+    .unwrap();
+
+    let store = open_store_with_swarm(Some(&cfg_path));
+    let hold = log_dir.join("hold-reviewer-live");
+    fs::write(&hold, "1").unwrap();
+
+    let (spawn1, _bridge1, _ctx1) = build_proc_supervisor(
+        store.clone(),
+        &root,
+        fake_imp.clone(),
+        Some(cfg_path.clone()),
+        false,
+    );
+    let cfg1 = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let disp1 = TaskDispatcher::new(store.clone(), spawn1.handle(), cfg1).unwrap();
+    put_task(&store, "live", "in_review", 1, &[], json!({}));
+    let s1 = disp1.run_once().await.unwrap();
+    assert_eq!(s1.role_dispatched.len(), 1);
+    let pid = disp1.load_ledger().unwrap().tasks["live"].role_slots["reviewer#1"]
+        .pid
+        .expect("proc reviewer records pid");
+    assert!(impromptu_swarm::is_live_non_zombie_pid(pid));
+
+    // Simulate a fresh supervisor (`spawn2` has no in-memory entry for `reviewer-live`).
+    let (spawn2, _bridge2, _ctx2) =
+        build_proc_supervisor(store.clone(), &root, fake_imp, Some(cfg_path.clone()), false);
+    let cfg2 = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let disp2 = TaskDispatcher::new(store.clone(), spawn2.handle(), cfg2).unwrap();
+
+    // While `pid` is still alive, `disp2` must NOT double-spawn!
+    let s2 = disp2.run_once().await.unwrap();
+    assert!(s2.role_dispatched.is_empty(), "must not double-spawn live PID: {s2:?}");
+    assert!(s2.role_failed.is_empty());
+
+    // Terminate the held reviewer via `spawn1` and confirm `disp2` recovers with `-a2`.
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    wait_until_stopped(&spawn1, "reviewer-live").await;
+    let _ = fs::remove_file(&hold);
+
+    let s3 = disp2.run_once().await.unwrap();
+    assert_eq!(s3.role_dispatched.len(), 1, "expected replacement after dead PID: {s3:?}");
+    assert_eq!(s3.role_dispatched[0].principal, "reviewer-live-a2");
+    wait_until_stopped(&spawn2, "reviewer-live-a2").await;
+
+    spawn1.handle().shutdown_all().await;
+    spawn2.handle().shutdown_all().await;
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_until_pid_dead(pid: u32) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if !impromptu_swarm::is_live_non_zombie_pid(pid) {
+            let _ = nix::sys::wait::waitpid(
+                nix::unistd::Pid::from_raw(pid as i32),
+                Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+            );
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for pid {pid} to exit");
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_tape(root: &Path, principal: &str) -> PathBuf {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if let Some((_, p)) =
+            discover_principal_tape(Some(&root.join("spawn_state")), principal, "proc", None)
+        {
+            if fs::metadata(&p).is_ok_and(|m| m.len() > 0) {
+                return p;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for non-empty tape for '{principal}'");
+}
+
+#[cfg(target_os = "linux")]
+struct PidReapGuard(Vec<u32>);
+
+#[cfg(target_os = "linux")]
+impl Drop for PidReapGuard {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            if impromptu_swarm::is_live_non_zombie_pid(pid) {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid as i32),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+            }
+            let _ = nix::sys::wait::waitpid(
+                nix::unistd::Pid::from_raw(pid as i32),
+                Some(nix::sys::wait::WaitPidFlag::WNOHANG),
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn graceful_restart_preserves_scoped_workers_and_reviewer_and_readopts_cleanly() {
+    use std::os::unix::io::AsRawFd;
+
+    let root = TempDir::new().unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+max_concurrent_tasks = 4
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+binding = "task_claim"
+max_concurrent = 4
+workspace_mode = "none"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 2
+"#,
+    )
+    .unwrap();
+
+    // Simulate the `:7700` UI listening socket opened BEFORE spawning pool children.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    let listen_fd_target = fs::read_link(format!("/proc/self/fd/{}", listener.as_raw_fd())).unwrap();
+
+    let store = open_store_with_swarm(Some(&cfg_path));
+    for name in ["worker-w1", "worker-w2", "reviewer-rev1", "standing-helper", "worker-w3"] {
+        fs::write(log_dir.join(format!("hold-{name}")), "1").unwrap();
+    }
+
+    let (spawn1, _bridge1, _ctx1) = build_proc_supervisor(
+        store.clone(),
+        &root,
+        fake_imp.clone(),
+        Some(cfg_path.clone()),
+        false,
+    );
+    let cfg1 = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let disp1 = TaskDispatcher::new(store.clone(), spawn1.handle(), cfg1).unwrap();
+
+    // Spawn 1 non-detached standing proc:// child + 2 scoped workers + 1 scoped reviewer.
+    let helper_res = spawn1
+        .handle()
+        .spawn(ChildSpec {
+            target: "proc://standing-helper".into(),
+            principal: "standing-helper".into(),
+            role: Some("helper".into()),
+            prompt: Some("stand by".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let helper_pid = helper_res["pid"].as_u64().expect("helper pid") as u32;
+
+    put_task(&store, "w1", "todo", 1, &[], json!({"file_scopes": ["src/w1.rs"]}));
+    put_task(&store, "w2", "todo", 1, &[], json!({"file_scopes": ["src/w2.rs"]}));
+    put_task(&store, "rev1", "in_review", 1, &[], json!({"file_scopes": ["src/rev1.rs"]}));
+    let s1 = disp1.run_once().await.unwrap();
+    assert_eq!(s1.dispatched.len(), 2, "s1={s1:?}");
+    assert_eq!(s1.role_dispatched.len(), 1, "s1={s1:?}");
+
+    let ledger1 = disp1.load_ledger().unwrap();
+    let w1_pid = ledger1.tasks["w1"].role_slots["worker#1"].pid.expect("w1 pid");
+    let w2_pid = ledger1.tasks["w2"].role_slots["worker#1"].pid.expect("w2 pid");
+    let r1_pid = ledger1.tasks["rev1"].role_slots["reviewer#1"].pid.expect("r1 pid");
+    let _guard = PidReapGuard(vec![helper_pid, w1_pid, w2_pid, r1_pid]);
+
+    let w1_tape = wait_for_tape(root.path(), "worker-w1").await;
+    let _w2_tape = wait_for_tape(root.path(), "worker-w2").await;
+    let r1_tape = wait_for_tape(root.path(), "reviewer-rev1").await;
+
+    // Verify detached pool env contract + CLOEXEC (none inherited the listening socket fd).
+    for (name, pid) in [("worker-w1", w1_pid), ("worker-w2", w2_pid), ("reviewer-rev1", r1_pid)] {
+        let env = fs::read(format!("/proc/{pid}/environ")).unwrap();
+        assert!(
+            impromptu_swarm::environ_is_detached_pool_child(&env),
+            "{name} (pid {pid}) must carry detached pool env"
+        );
+        assert_eq!(impromptu_swarm::environ_value(&env, "IMP_DIE_WITH_PARENT"), Some("0"));
+        for entry in fs::read_dir(format!("/proc/{pid}/fd")).unwrap().flatten() {
+            let link = fs::read_link(entry.path()).unwrap_or_default();
+            assert_ne!(link, listen_fd_target, "{name} leaked parent listening socket fd!");
+        }
+    }
+
+    // Simulate graceful promote/restart shutdown of old lead (`app.shutdown`).
+    spawn1.handle().shutdown_for_restart().await;
+    drop(disp1);
+    drop(spawn1);
+    drop(listener);
+
+    // Listening port is immediately reusable while all 3 detached pool children stay alive.
+    let _rebound = std::net::TcpListener::bind(listen_addr)
+        .expect("detached pool children must not hold parent listening socket open");
+    assert!(
+        !impromptu_swarm::is_live_non_zombie_pid(helper_pid),
+        "non-detached standing proc:// child must be stopped on restart"
+    );
+    for (name, pid) in [("worker-w1", w1_pid), ("worker-w2", w2_pid), ("reviewer-rev1", r1_pid)] {
+        assert!(
+            impromptu_swarm::is_live_non_zombie_pid(pid),
+            "{name} (pid {pid}) must survive graceful restart shutdown"
+        );
+        let actor = actor_get(&store, name).unwrap().expect("actor node exists");
+        assert!(
+            !actor.tags.iter().any(|t| t == TAG_OFFLINE),
+            "{name} must not be marked offline when detached for restart: {:?}",
+            actor.tags
+        );
+    }
+
+    // Seed two stale ephemeral sentinel actors (sorting before and after `reviewer-*`/`worker-*`)
+    // whose `meta.pid` collides with live `w1_pid` under a stale `trace_id` (PID-recycling case).
+    for sentinel in ["a-stale-recycled", "z-stale-recycled"] {
+        actor_upsert_host_spawn(
+            &store,
+            &Caller::new(sentinel),
+            ActorUpsertReq {
+                id: Some(sentinel.into()),
+                tags: vec!["actor".into(), "ephemeral".into()],
+                meta: Some(json!({
+                    "parent_agent_id": "lead",
+                    "ephemeral": true,
+                    "pid": w1_pid,
+                    "trace_id": "stale-recycled-trace",
+                })),
+                ..Default::default()
+            },
+            &["actor".to_string()],
+        )
+        .unwrap();
+    }
+
+    // Boot fresh persistent supervisor + ActorBridge (`persistent: true`,
+    // `poll_control_events: true`) so `reconcile_persisted_children_on_boot` actually runs, just
+    // like production `lead`.
+    let spawn2 = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        persistent: true,
+        default_scheme: "proc".into(),
+        imp_binary: fake_imp,
+        config_path: Some(cfg_path.clone()),
+        allow_custom_cmd: false,
+        state_dir: Some(root.path().join("spawn_state")),
+        ..SpawnConfig::default()
+    });
+    let mut ab_cfg2 = ActorBridgeConfig::new(store.clone(), spawn2.handle());
+    ab_cfg2.poll_control_events = true;
+    let bridge2 = ActorBridge::new(ab_cfg2);
+    let mut ctx2 = Context::new();
+    spawn2.register(&mut ctx2).unwrap();
+    bridge2.register(&mut ctx2).unwrap();
+    let stop_ctx2 = Arc::new(tokio::sync::Notify::new());
+    let stop_ctx2_src = Arc::clone(&stop_ctx2);
+    ctx2.source(move |sink, _| {
+        let notify = Arc::clone(&stop_ctx2_src);
+        async move {
+            notify.notified().await;
+            sink.push(Event::new("shutdown", Value::Null));
+        }
+    });
+    let ctx2_task = tokio::spawn(async move { ctx2.run().await });
+
+    // Wait until boot reconciliation retires BOTH recycled-PID sentinels, proving the full boot
+    // sweep completed and rejected mismatched `IMP_POOL_TRACE_ID`.
+    let boot_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let both_retired = ["a-stale-recycled", "z-stale-recycled"].iter().all(|id| {
+            actor_get(&store, id).unwrap().is_some_and(|a| {
+                a.tags.iter().any(|t| t == TAG_OFFLINE) && a.tags.iter().any(|t| t == TAG_RETIRED)
+            })
+        });
+        if both_retired {
+            break;
+        }
+        assert!(Instant::now() < boot_dl, "timed out waiting for ActorBridge boot reconcile");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    for name in ["worker-w1", "worker-w2", "reviewer-rev1"] {
+        let actor = actor_get(&store, name).unwrap().expect("actor node exists");
+        assert!(
+            !actor.tags.iter().any(|t| t == TAG_OFFLINE || t == TAG_RETIRED),
+            "ActorBridge boot reconcile must NOT retire live detached pool child {name}: {:?}",
+            actor.tags
+        );
+    }
+
+    let cfg2 = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let disp2 = TaskDispatcher::new(store.clone(), spawn2.handle(), cfg2).unwrap();
+
+    let s2 = disp2.run_once().await.unwrap();
+    assert!(s2.dispatched.is_empty(), "must not double-spawn live workers: {s2:?}");
+    assert!(s2.role_dispatched.is_empty(), "must not double-spawn live reviewer: {s2:?}");
+    assert!(s2.failed.is_empty() && s2.role_failed.is_empty(), "unexpected failure: {s2:?}");
+    let ledger2 = disp2.load_ledger().unwrap();
+    assert_eq!(ledger2.tasks["w1"].dispatch_attempts, 1);
+    assert_eq!(ledger2.tasks["w2"].dispatch_attempts, 1);
+
+    // PID-reuse guard: wrong trace id must refuse to signal adopted live worker `w2`.
+    assert!(!impromptu_swarm::terminate_pool_child_pid(
+        w2_pid,
+        "wrong-trace-id",
+        Duration::from_millis(200),
+    ));
+    assert!(impromptu_swarm::is_live_non_zombie_pid(w2_pid));
+
+    // `w1` finishes turn -> `in_review`; `rev1` approves; `w2` is cancelled while still running.
+    set_task_status(&store, "worker-w1", "w1", "in_review");
+    task_review(
+        &store,
+        &Caller::new("reviewer-rev1"),
+        TaskReviewReq {
+            task_id: "rev1".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("LGTM".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    set_task_status(&store, "lead", "w2", "cancelled");
+    let _ = fs::remove_file(log_dir.join("hold-worker-w1"));
+    let _ = fs::remove_file(log_dir.join("hold-reviewer-rev1"));
+    wait_until_pid_dead(w1_pid).await;
+    wait_until_pid_dead(r1_pid).await;
+
+    let s3 = disp2.run_once().await.unwrap();
+    assert!(s3.failed.is_empty() && s3.role_failed.is_empty(), "s3={s3:?}");
+    assert!(
+        !impromptu_swarm::is_live_non_zombie_pid(w2_pid),
+        "cancelling task w2 must terminate adopted live PID {w2_pid}"
+    );
+    let ledger3 = disp2.load_ledger().unwrap();
+    let w1_slot = &ledger3.tasks["w1"].role_slots["worker#1"];
+    assert_eq!(ledger3.tasks["w1"].dispatch_attempts, 1);
+    assert_eq!(w1_slot.last_outcome, Some(RunOutcome::HandedOff));
+    assert!(w1_slot.resumable);
+    assert_eq!(w1_slot.tape_path.as_deref(), Some(w1_tape.to_string_lossy().as_ref()));
+    let r1_slot = &ledger3.tasks["rev1"].role_slots["reviewer#1"];
+    assert_eq!(r1_slot.last_outcome, Some(RunOutcome::Approved));
+    assert_eq!(r1_slot.tape_path.as_deref(), Some(r1_tape.to_string_lossy().as_ref()));
+    assert!(r1_slot.retired);
+    assert!(
+        s3.retired_principals.iter().any(|p| p == "reviewer-rev1")
+            || s3.reaped_workers.iter().any(|p| p == "reviewer-rev1"),
+        "expected reviewer-rev1 retired/reaped in s3={s3:?}"
+    );
+    match actor_get(&store, "reviewer-rev1").unwrap() {
+        Some(actor) => assert_eq!(
+            classify_actor_lifecycle(&actor, 120, impromptu_swarm::now_epoch_ms()),
+            ActorLifecycle::EphemeralRetired
+        ),
+        // Without a canary gate, `approved` promotes straight to `done` and reaps the actor node.
+        None => assert_eq!(task_status(&store, "rev1"), "done"),
+    }
+    assert_eq!(
+        classify_actor_lifecycle(
+            &actor_get(&store, "worker-w1").unwrap().unwrap(),
+            120,
+            impromptu_swarm::now_epoch_ms(),
+        ),
+        ActorLifecycle::EphemeralRetired
+    );
+
+    // Explicit full `shutdown_all` STILL reaps detached `proc://` pool children cleanly.
+    put_task(&store, "w3", "todo", 1, &[], json!({"file_scopes": ["src/w3.rs"]}));
+    let s4 = disp2.run_once().await.unwrap();
+    assert_eq!(s4.dispatched.len(), 1, "s4={s4:?}");
+    let w3_pid = disp2.load_ledger().unwrap().tasks["w3"].role_slots["worker#1"]
+        .pid
+        .expect("w3 pid");
+    let _guard3 = PidReapGuard(vec![w3_pid]);
+    let _ = wait_for_tape(root.path(), "worker-w3").await;
+    // Explicit full `shutdown_all` STILL reaps detached `proc://` pool children cleanly.
+    // First stop `ctx2` cleanly (fires `app.shutdown` -> `shutdown_for_restart`, keeping `w3` alive).
+    stop_ctx2.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), ctx2_task)
+        .await
+        .expect("ctx2 shutdown timed out")
+        .expect("ctx2 task panicked")
+        .expect("ctx2.run returned error");
+    assert!(
+        impromptu_swarm::is_live_non_zombie_pid(w3_pid),
+        "ctx2 app.shutdown must keep detached pool child w3 alive"
+    );
+    spawn2.handle().shutdown_all().await;
+    assert!(
+        !impromptu_swarm::is_live_non_zombie_pid(w3_pid),
+        "explicit shutdown_all must terminate detached pool child w3 (pid {w3_pid})"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn clean_sigterm_on_scoped_worker_resumes_tape_once_without_infinite_loop() {
+    let root = TempDir::new().unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+binding = "task_claim"
+max_concurrent = 2
+workspace_mode = "none"
+"#,
+    )
+    .unwrap();
+
+    let store = open_store_with_swarm(Some(&cfg_path));
+    fs::write(log_dir.join("hold-worker-sig1"), "1").unwrap();
+    let (spawn, _bridge, _ctx) =
+        build_proc_supervisor(store.clone(), &root, fake_imp, Some(cfg_path.clone()), false);
+    let cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let disp = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    put_task(&store, "sig1", "todo", 1, &[], json!({"file_scopes": ["src/sig1.rs"]}));
+    let s1 = disp.run_once().await.unwrap();
+    assert_eq!(s1.dispatched.len(), 1);
+    let pid1 = disp.load_ledger().unwrap().tasks["sig1"].role_slots["worker#1"]
+        .pid
+        .expect("sig1 pid1");
+    let tape1 = wait_for_tape(root.path(), "worker-sig1").await;
+
+    // First clean SIGTERM with a non-empty tape: resume same principal + same tape!
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid1 as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    wait_until_stopped(&spawn, "worker-sig1").await;
+
+    let s2 = disp.run_once().await.unwrap();
+    assert!(s2.failed.is_empty(), "clean SIGTERM must not count as failure: {s2:?}");
+    assert_eq!(s2.dispatched.len(), 1, "expected resumed worker-sig1: {s2:?}");
+    assert_eq!(s2.dispatched[0].worker_id, "worker-sig1");
+    let ledger2 = disp.load_ledger().unwrap();
+    let slot2 = &ledger2.tasks["sig1"].role_slots["worker#1"];
+    assert_eq!(slot2.attempt, 1);
+    assert_eq!(slot2.round, 2);
+    let pid2 = slot2.pid.expect("sig1 pid2");
+
+    // Wait for round-2 invocation log and confirm `--resume <tape1>` + continuation prompt.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let logs = loop {
+        let l = read_invocation_logs(&log_dir, "worker-sig1");
+        if l.len() >= 2 {
+            break l;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for round-2 log");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        log_field(&logs[1], "RESUME").as_deref(),
+        Some(tape1.to_string_lossy().as_ref()),
+        "round 2 must pass --resume with prior tape: {}",
+        logs[1]
+    );
+    assert!(
+        logs[1].contains("interrupted"),
+        "round 2 prompt should describe interrupted continuation, not review changes: {}",
+        logs[1]
+    );
+
+    // Second consecutive SIGTERM without a supervisor restart must NOT loop-resume forever.
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid2 as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    );
+    wait_until_stopped(&spawn, "worker-sig1").await;
+    let _ = fs::remove_file(log_dir.join("hold-worker-sig1"));
+
+    let s3 = disp.run_once().await.unwrap();
+    assert_eq!(s3.failed.len(), 1, "second consecutive SIGTERM must record failure: {s3:?}");
+
+    // Intentional parent/operator `agent_stop(delete: false)` (SIGTERM with `stopped_by_parent`)
+    // must NOT trigger `clean_sigterm` auto-resume.
+    fs::write(log_dir.join("hold-worker-sig2"), "1").unwrap();
+    put_task(&store, "sig2", "todo", 1, &[], json!({"file_scopes": ["src/sig2.rs"]}));
+    let s4 = disp.run_once().await.unwrap();
+    assert!(s4.dispatched.iter().any(|d| d.worker_id == "worker-sig2"), "s4={s4:?}");
+    let _ = wait_for_tape(root.path(), "worker-sig2").await;
+    spawn
+        .handle()
+        .tool_stop(AgentStopArgs {
+            principal: "worker-sig2".into(),
+            delete: Some(false),
+            reason: Some("operator_stop".into()),
+        })
+        .await
+        .unwrap();
+    let _ = fs::remove_file(log_dir.join("hold-worker-sig2"));
+    let s5 = disp.run_once().await.unwrap();
+    assert!(
+        s5.failed.iter().any(|id| id == "sig2"),
+        "parent-stopped worker must not auto-resume as clean_sigterm: {s5:?}"
+    );
+    assert!(
+        !s5.dispatched.iter().any(|d| d.worker_id == "worker-sig2"),
+        "parent-stopped worker must not resume same principal: {s5:?}"
+    );
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn snapshot_and_set_role_pool_model_preserve_comments_symlinks_and_hot_reload() {
+    let root = TempDir::new().unwrap();
+    let real_cfg = root.path().join("dotfiles/live_swarm.toml");
+    fs::create_dir_all(real_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &real_cfg,
+        r#"# Top-level operator comment — MUST survive!
+[roles.Reviewer] # mixed-case role key
+model = "rev-old" # inline reviewer comment
+skills = ["review"]
+
+[roles.worker]
+model = "wrk-old"
+
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "mock"
+default_worker_model = "wrk-old"
+
+[swarm.pools.lead]
+lifecycle = "standing"
+max_forks = 3
+supports_fork = true
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+binding = "task_claim"
+max_concurrent = 4
+model = "wrk-old"
+workspace_mode = "none"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 3
+model = "rev-old"
+stack = ["base"]
+
+[swarm.pools.auditor]
+lifecycle = "oneshot"
+scope = "thread"
+command = ["/usr/bin/env", "auditor"]
+"#,
+    )
+    .unwrap();
+    let link_cfg = root.path().join("live_swarm.toml");
+    std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+
+    let store = open_store_with_swarm(Some(&link_cfg));
+    let (spawn, _bridge, remote, _ctx) =
+        build_mock_supervisor(store.clone(), &root, Some(link_cfg.clone()));
+    let cfg = TaskDispatchConfig::from_config_path(Some(&link_cfg)).unwrap();
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    // Snapshot is deterministically BTreeMap-ordered and excludes standing `lead`.
+    let snap = read_role_pools_snapshot(&store, Some(&link_cfg), &[], Some("lead"), 120, 1_000)
+        .unwrap();
+    assert!(snap.enabled);
+    assert!(snap.config_writable);
+    let keys: Vec<&str> = snap.pools.keys().map(String::as_str).collect();
+    assert_eq!(keys, vec!["auditor", "reviewer", "worker"]);
+    assert_eq!(snap.pools["reviewer"].effective_model.as_deref(), Some("rev-old"));
+    assert_eq!(snap.pools["reviewer"].max_concurrent, 3);
+    assert_eq!(snap.pools["reviewer"].skills, vec!["review"]);
+    assert_eq!(snap.pools["reviewer"].stack, vec!["base"]);
+    assert!(snap.pools["reviewer"].model_editable);
+    assert!(snap.pools["reviewer"].model_readonly_reason.is_none());
+    assert!(snap.pools["auditor"].command.as_deref().unwrap().contains("auditor"));
+    assert!(snap.pools["auditor"].effective_model.is_none());
+    assert!(!snap.pools["auditor"].model_editable);
+    assert!(snap.pools["auditor"].model_readonly_reason.as_deref().is_some_and(|r| !r.is_empty()));
+
+    // Protected path rejected & reports `config_writable = false` with explicit reason.
+    let protected = vec![real_cfg.clone()];
+    let prot_snap =
+        read_role_pools_snapshot(&store, Some(&link_cfg), &protected, Some("lead"), 120, 1_000)
+            .unwrap();
+    assert!(!prot_snap.config_writable);
+    assert!(prot_snap.config_writable_reason.as_deref().is_some_and(|r| r.contains("protected")));
+    assert!(!prot_snap.pools["reviewer"].model_editable);
+    assert!(matches!(
+        set_role_pool_model(&link_cfg, &protected, "reviewer", "rev-new"),
+        Err(RolePoolConfigError::ReadOnly(_))
+    ));
+
+    // Error cases: empty model, unknown role, standing role, external-command-only, missing file.
+    assert!(matches!(
+        set_role_pool_model(&link_cfg, &[], "reviewer", "   "),
+        Err(RolePoolConfigError::Invalid(_))
+    ));
+    assert!(matches!(
+        set_role_pool_model(&link_cfg, &[], "nonexistent", "m"),
+        Err(RolePoolConfigError::UnknownRole(_))
+    ));
+    assert!(matches!(
+        set_role_pool_model(&link_cfg, &[], "lead", "m"),
+        Err(RolePoolConfigError::Standing(_))
+    ));
+    assert!(matches!(
+        set_role_pool_model(&link_cfg, &[], "auditor", "m"),
+        Err(RolePoolConfigError::ExternalCommandOnly(_))
+    ));
+    assert!(matches!(
+        set_role_pool_model(&root.path().join("missing.toml"), &[], "reviewer", "m"),
+        Err(RolePoolConfigError::NotFound(_))
+    ));
+
+    // Patch `reviewer` through symlink: preserves comments, symlink, and mixed-case `[roles.Reviewer]`.
+    let upd_r = set_role_pool_model(&link_cfg, &[], "REVIEWER", "rev-new").unwrap();
+    assert_eq!(upd_r.role, "reviewer");
+    assert_eq!(upd_r.model, "rev-new");
+    assert!(upd_r.updated_role_model && upd_r.updated_pool_model);
+    assert!(fs::symlink_metadata(&link_cfg).unwrap().file_type().is_symlink());
+    let text = fs::read_to_string(&real_cfg).unwrap();
+    assert!(text.contains("# Top-level operator comment — MUST survive!"));
+    assert!(text.contains("[roles.Reviewer] # mixed-case role key"));
+    assert!(!text.contains("[roles.reviewer]"), "must patch existing mixed-case table in place");
+    assert!(text.contains("rev-new"));
+
+    // Patch `worker`: also updates legacy `default_worker_model`.
+    let upd_w = set_role_pool_model(&link_cfg, &[], "worker", "wrk-new").unwrap();
+    assert!(upd_w.updated_legacy_default);
+
+    // Live hot-reload on the EXISTING `TaskDispatcher` (no restart!).
+    put_task(&store, "hr-w", "todo", 1, &["core"], json!({}));
+    put_task(&store, "hr-r", "in_review", 1, &["ui"], json!({}));
+    let rep = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep.dispatched.len(), 1, "report={rep:?}");
+    assert_eq!(rep.role_dispatched.len(), 1);
+    let spawned = remote.take();
+    let models: BTreeMap<String, Option<String>> =
+        spawned.into_iter().map(|s| (s.role.unwrap_or_default(), s.model)).collect();
+    assert_eq!(models.get("worker").and_then(|m| m.as_deref()), Some("wrk-new"));
+    assert_eq!(models.get("reviewer").and_then(|m| m.as_deref()), Some("rev-new"));
+
+    // Snapshot reflects active_count, latest_run + trace_id, and external pause override.
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let pause_id = format_state_node_id("agent:lead", STATE_TASK_DISPATCH_PAUSE).unwrap();
+    store
+        .node_put(
+            &Caller::new("lead"),
+            NodePutReq {
+                id: Some(pause_id),
+                tags: vec!["state".into()],
+                body: json!({ "paused": true, "reason": "maintenance window", "updated_at_ms": now_ms }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let snap2 =
+        read_role_pools_snapshot(&store, Some(&link_cfg), &[], Some("lead"), 120, now_ms).unwrap();
+    assert_eq!(snap2.pools["reviewer"].active_count, 1);
+    assert!(snap2.pools["reviewer"].trace_id.is_some());
+    assert!(snap2.pools["reviewer"].latest_run.is_some());
+    assert!(snap2.paused && snap2.pools["reviewer"].paused);
+    assert_eq!(snap2.pause_reason.as_deref(), Some("maintenance window"));
+
+    // JSON fallback + disabled config rejection.
+    let json_cfg = root.path().join("swarm.json");
+    fs::write(
+        &json_cfg,
+        serde_json::to_string_pretty(&json!({
+            "roles": { "Reviewer": { "model": "j-old" } },
+            "swarm": {
+                "task_dispatch": { "enabled": true },
+                "pools": { "reviewer": { "lifecycle": "scoped", "binding": "task_review", "model": "j-old" } }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let upd_j = set_role_pool_model(&json_cfg, &[], "reviewer", "j-new").unwrap();
+    assert!(upd_j.updated_role_model && upd_j.updated_pool_model);
+    let j_val: Value = serde_json::from_str(&fs::read_to_string(&json_cfg).unwrap()).unwrap();
+    assert_eq!(j_val["roles"]["Reviewer"]["model"], "j-new");
+    assert_eq!(j_val["swarm"]["pools"]["reviewer"]["model"], "j-new");
+
+    let dis_cfg = root.path().join("disabled.toml");
+    fs::write(&dis_cfg, "[swarm.task_dispatch]\nenabled = false\n").unwrap();
+    assert!(matches!(
+        set_role_pool_model(&dis_cfg, &[], "worker", "m"),
+        Err(RolePoolConfigError::Disabled)
+    ));
+
+    // Read-only file & read-only parent directory fail closed with `ReadOnly` (skip if root).
+    if !nix::unistd::geteuid().is_root() {
+        let ro_file = root.path().join("ro.toml");
+        fs::copy(&real_cfg, &ro_file).unwrap();
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(matches!(
+            set_role_pool_model(&ro_file, &[], "reviewer", "x"),
+            Err(RolePoolConfigError::ReadOnly(_))
+        ));
+        fs::set_permissions(&ro_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let ro_dir = root.path().join("ro_dir");
+        fs::create_dir_all(&ro_dir).unwrap();
+        let in_ro_dir = ro_dir.join("cfg.toml");
+        fs::copy(&real_cfg, &in_ro_dir).unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let res = set_role_pool_model(&in_ro_dir, &[], "reviewer", "x");
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(res, Err(RolePoolConfigError::ReadOnly(_))), "got {res:?}");
+    }
+
+    spawn.handle().shutdown_all().await;
+}
+
+#[test]
+fn backward_compat_rollback_serde_schema_and_inproc_tape_discovery() {
+    // 1. Omitting `[swarm.pools]` synthesizes legacy `worker` `TaskClaim` pool.
+    let legacy = TaskDispatchConfig {
+        enabled: true,
+        default_worker_role: "worker".into(),
+        default_worker_model: Some("legacy-m".into()),
+        max_concurrent_tasks: 5,
+        dev_workspace: Some(SpawnWorkspace { backend: Some("jj".into()), ..Default::default() }),
+        ..Default::default()
+    };
+    let resolved = resolve_role_pools(&legacy);
+    assert_eq!(resolved.len(), 1);
+    let w = &resolved["worker"];
+    assert_eq!(w.lifecycle, RoleLifecycle::Scoped);
+    assert_eq!(w.binding, PoolBinding::TaskClaim);
+    assert_eq!(w.max_concurrent, 5);
+    assert_eq!(w.effective_model(&legacy).as_deref(), Some("legacy-m"));
+    assert_eq!(w.workspace_mode, WorkspaceMode::Isolated);
+    assert_eq!(
+        impromptu_swarm::pool_principal_for_scope(w, "task-42", 1, 1, 1, 1),
+        "w-task-42-a1"
+    );
+
+    // 2. Default `TaskDispatchConfig`, `TaskDispatchRecord`, and `DispatchLedger` omit new empty
+    //    fields for `.prev` rollback safety under `deny_unknown_fields`.
+    let td_json = serde_json::to_value(TaskDispatchConfig::default()).unwrap();
+    assert!(td_json.get("pools").is_none());
+    let rec_json = serde_json::to_value(TaskDispatchRecord::default()).unwrap();
+    assert!(rec_json.get("role_slots").is_none());
+    assert!(rec_json.get("runs").is_none());
+    let led_json = serde_json::to_value(DispatchLedger::default()).unwrap();
+    assert!(led_json.get("thread_scopes").is_none());
+    assert!(led_json.get("latest_runs").is_none());
+    assert!(led_json.get("pending_role_wakes").is_none());
+    assert!(led_json.get("role_event_cursor").is_none());
+
+    // 3. `RolePoolConfig` schema alignment (`max_forks`, `supports_fork`, `deny_unknown_fields`).
+    let standing: RolePoolConfig = serde_json::from_value(json!({
+        "lifecycle": "standing",
+        "max_forks": 4,
+        "supports_fork": true,
+    }))
+    .unwrap();
+    standing.validate("lead").unwrap();
+    assert_eq!(standing.max_forks, 4);
+    assert!(standing.supports_fork);
+    let default_ser = serde_json::to_value(RolePoolConfig::default()).unwrap();
+    assert!(default_ser.get("supports_fork").is_none());
+    assert!(default_ser.get("max_forks").is_none());
+    assert!(serde_json::from_value::<RolePoolConfig>(json!({ "bogus_key": 1 })).is_err());
+
+    let bad_standing = RolePoolConfig {
+        lifecycle: RoleLifecycle::Standing,
+        binding: PoolBinding::TaskReview,
+        ..Default::default()
+    };
+    assert!(bad_standing.validate("reviewer").is_err());
+    let bad_zero = RolePoolConfig { max_concurrent: Some(0), ..Default::default() };
+    assert!(bad_zero.validate("worker").is_err());
+
+    // 4. Static system prompt stays byte-identical across two distinct scopes.
+    let mut cfg = TaskDispatchConfig::default();
+    cfg.pools.insert(
+        "reviewer".into(),
+        RolePoolConfig {
+            lifecycle: RoleLifecycle::Scoped,
+            binding: PoolBinding::TaskReview,
+            system_prompt: Some("EXACT_STATIC_PREFIX".into()),
+            ..Default::default()
+        },
+    );
+    let pools = resolve_role_pools(&cfg);
+    let rp = &pools["reviewer"];
+    let make_spec = |tid: &str| {
+        build_pool_child_spec(PoolSpawnRequest {
+            pool: rp,
+            scope_kind: PoolScope::Task,
+            scope_id: tid,
+            principal: &format!("reviewer-{tid}"),
+            seat: 1,
+            round: 1,
+            attempt: 1,
+            trace_id: "tr-1",
+            session_id: &format!("reviewer-{tid}"),
+            resume_target: None,
+            model: Some("m"),
+            prompt: format!("Review {tid}"),
+            cwd: None,
+            workspace: None,
+            reused_workspace_id: None,
+            pending_cl: None,
+            file_scopes: &[],
+            channel: None,
+            extra_tags: &[],
+        })
+        .unwrap()
+    };
+    let sp_a = make_spec("task-a");
+    let sp_b = make_spec("task-b");
+    assert_eq!(sp_a.system_prompt, sp_b.system_prompt);
+    assert_eq!(sp_a.system_prompt.as_deref(), Some("EXACT_STATIC_PREFIX"));
+    assert_ne!(sp_a.prompt, sp_b.prompt);
+
+    // 5. `inproc` tape discovery finds `<state_dir>/trajectories/<day>/<principal>.jsonl`.
+    let tmp = TempDir::new().unwrap();
+    let agents_dir = tmp.path().join("agents");
+    let traj_dir = tmp.path().join("trajectories/2026-12-20");
+    fs::create_dir_all(&agents_dir).unwrap();
+    fs::create_dir_all(&traj_dir).unwrap();
+    let tape = traj_dir.join("reviewer-t9.jsonl");
+    fs::write(&tape, "{}\n").unwrap();
+    let found =
+        discover_principal_tape(Some(&agents_dir), "reviewer-t9", "inproc", None).unwrap();
+    assert_eq!(found.0, "reviewer-t9");
+    assert_eq!(found.1, tape);
+
+    // 6. Table-form `[roles.<role>.skills]` (`{ paths = [...] }`) works for both explicit pools
+    //    and legacy synthesized pools (carrying `skills`/`stack`/`config`), and rejects bad `paths`.
+    let legacy_cfg_path = tmp.path().join("legacy_table_skills.toml");
+    fs::write(
+        &legacy_cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+
+[roles.Worker]
+stack = ["base", "rust"]
+config = "/tmp/worker-override.toml"
+
+[roles.Worker.skills]
+paths = ["/skills/a", "/skills/b"]
+enforce_allowed_tools = true
+"#,
+    )
+    .unwrap();
+    let loaded_legacy = TaskDispatchConfig::from_config_path(Some(&legacy_cfg_path)).unwrap();
+    let lw = &loaded_legacy.resolved_pools()["worker"];
+    assert_eq!(lw.skills, vec!["/skills/a", "/skills/b"]);
+    assert_eq!(lw.stack, vec!["base", "rust"]);
+    assert_eq!(lw.config.as_deref(), Some(Path::new("/tmp/worker-override.toml")));
+    assert!(serde_json::to_value(&loaded_legacy).unwrap().get("role_worker_skills").is_none());
+    assert!(
+        serde_json::to_value(&loaded_legacy).unwrap().get("default_required_approvals").is_none()
+    );
+
+    let bad_skills_path = tmp.path().join("bad_table_skills.toml");
+    fs::write(
+        &bad_skills_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+[roles.worker.skills]
+paths = "not-an-array"
+[swarm.pools.worker]
+binding = "task_claim"
+"#,
+    )
+    .unwrap();
+    assert!(TaskDispatchConfig::from_config_path(Some(&bad_skills_path)).is_err());
+
+    // 7. `RolePoolConfig.tools` deserializes and omits when empty (`post-129222`).
+    let empty_pool_json = serde_json::to_value(RolePoolConfig::default()).unwrap();
+    assert!(empty_pool_json.get("tools").is_none());
+    let with_tools: RolePoolConfig =
+        serde_json::from_value(json!({ "tools": ["read_file", "edit_file"] })).unwrap();
+    assert_eq!(with_tools.tools, vec!["read_file", "edit_file"]);
+}
+
+#[tokio::test]
+async fn proc_tape_discovery_ignores_empty_and_nested_child_cli_tapes() {
+    // Unit: 0-byte tapes are skipped, `*-<pid>-*` beats newer child-PID tapes, `== principal`
+    // beats arbitrary newer tapes when PID is absent, and fallback picks newest non-empty `.jsonl`.
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let tdir = state_dir.join("worker-u1/impromptu/trajectories/2026-12-20");
+    fs::create_dir_all(&tdir).unwrap();
+
+    let empty_only = tdir.join("imp-100-1.jsonl");
+    fs::write(&empty_only, "").unwrap();
+    assert_eq!(discover_principal_tape(Some(&state_dir), "worker-u1", "proc", Some(100)), None);
+    let empty_slot = RoleSlotState {
+        lifecycle: RoleLifecycle::Scoped,
+        principal: "worker-u1".into(),
+        resumable: true,
+        tape_path: Some(empty_only.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    assert_eq!(resolve_resume_target(&empty_slot, Some(&state_dir), "proc", false), None);
+
+    let real_pid_tape = tdir.join("imp-1428205-1.jsonl");
+    fs::write(&real_pid_tape, "{\"turn\":1}\n").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let child_nonempty = tdir.join("imp-1972136-1.jsonl");
+    fs::write(&child_nonempty, "{\"subcmd\":true}\n").unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let child_empty = tdir.join("imp-1972135-1.jsonl");
+    fs::write(&child_empty, "").unwrap();
+
+    // With spawned PID, picks the real PID tape even though child tapes have newer mtimes.
+    let picked =
+        discover_principal_tape(Some(&state_dir), "worker-u1", "proc", Some(1428205)).unwrap();
+    assert_eq!(picked.1, real_pid_tape);
+    // Partial PID substring must not match (`142820` != `1428205`).
+    let fallback =
+        discover_principal_tape(Some(&state_dir), "worker-u1", "proc", Some(142820)).unwrap();
+    assert_eq!(fallback.1, child_nonempty, "must skip newer 0-byte tape");
+
+    // End-to-end R1 -> R2 -> R3: `fake-imp` writes `imp-$$-1.jsonl` plus newer non-empty and
+    // 0-byte nested-CLI sibling tapes on EVERY round; R2 and R3 must both resume R1's exact tape.
+    let root = TempDir::new().unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 2
+model = "rev-m"
+"#,
+    )
+    .unwrap();
+    let store = open_store_with_swarm(Some(&cfg_path));
+    let (spawn, _bridge, _ctx) =
+        build_proc_supervisor(store.clone(), &root, fake_imp, Some(cfg_path.clone()), false);
+    let cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    fs::write(log_dir.join("pid-tape-reviewer-tp1"), "1").unwrap();
+    fs::write(log_dir.join("nested-cli-reviewer-tp1"), "1").unwrap();
+    put_task(&store, "tp1", "in_review", 1, &[], json!({}));
+
+    let s1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s1.role_dispatched[0].principal, "reviewer-tp1");
+    wait_until_stopped(&spawn, "reviewer-tp1").await;
+    let r1_log = &read_invocation_logs(&log_dir, "reviewer-tp1-r1-")[0];
+    let r1_pid = log_field(r1_log, "PID").unwrap();
+    let expected_tape = spawn
+        .handle()
+        .config()
+        .state_dir
+        .unwrap()
+        .join(format!("reviewer-tp1/impromptu/trajectories/2026-12-20/imp-{r1_pid}-1.jsonl"));
+    assert!(expected_tape.is_file());
+
+    for round in [2u32, 3u32] {
+        task_review(
+            &store,
+            &Caller::new("reviewer-tp1"),
+            TaskReviewReq {
+                task_id: "tp1".into(),
+                verdict: ReviewVerdict::Changes,
+                comment: Some(format!("fix before r{round}")),
+                store: None,
+            },
+        )
+        .unwrap();
+        let _ = dispatcher.run_once().await.unwrap();
+        set_task_status(&store, "lead", "tp1", "in_review");
+        let sr = dispatcher.run_once().await.unwrap();
+        assert_eq!(sr.role_dispatched.len(), 1, "round {round}: {sr:?}");
+        assert_eq!(sr.role_dispatched[0].round, round);
+        assert!(sr.role_dispatched[0].resumed);
+        wait_until_stopped(&spawn, "reviewer-tp1").await;
+        let r_log = &read_invocation_logs(&log_dir, &format!("reviewer-tp1-r{round}-"))[0];
+        assert_eq!(
+            log_field(r_log, "RESUME").as_deref(),
+            Some(expected_tape.to_string_lossy().as_ref()),
+            "round {round} must resume exact R1 PID tape, not nested CLI sibling"
+        );
+    }
+    assert_eq!(fs::read_to_string(&expected_tape).unwrap().lines().count(), 3);
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn superseded_reviewer_verdict_edges_retracted_under_protected_writes() {
+    let root = TempDir::new().unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[plugins.review_gate]
+default_required_approvals = 2
+
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+max_consecutive_failures = 3
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 4
+model = "rev-m"
+"#,
+    )
+    .unwrap();
+    let store = open_store_with_swarm(Some(&cfg_path));
+    let (spawn, _bridge, _ctx) =
+        build_proc_supervisor(store.clone(), &root, fake_imp, Some(cfg_path.clone()), false);
+    let cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    assert_eq!(cfg.default_required_approvals, 2);
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    // 1. R1 `changes` -> R2 crash (no verdict) -> R3 `-a2` `approve` -> `approved` (no deadlock).
+    put_task(&store, "rot1", "in_review", 1, &[], json!({ "required_approvals": 1 }));
+    let s1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s1.role_dispatched[0].principal, "reviewer-rot1");
+    wait_until_stopped(&spawn, "reviewer-rot1").await;
+
+    task_review(
+        &store,
+        &Caller::new("reviewer-rot1"),
+        TaskReviewReq {
+            task_id: "rot1".into(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("R1 changes".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    // Prove ProtectedWrites rejects non-human third-party deletion of `requests_changes`.
+    let bad_del = store.commit_as(
+        &Caller::new("lead"),
+        &[],
+        &[CommitOp::DeleteEdge {
+            actor: "agent:lead".into(),
+            src: "agent:reviewer-rot1".into(),
+            dst: Handle::parse("node:rot1").unwrap(),
+            kind: Some(EDGE_REQUESTS_CHANGES.into()),
+        }],
+    );
+    assert!(bad_del.is_err(), "ProtectedWrites must block lead from deleting reviewer verdict");
+
+    let _ = dispatcher.run_once().await.unwrap();
+    // Return to `in_review`, make R2 `reviewer-rot1` crash with exit 1 and no verdict.
+    fs::write(log_dir.join("rc-reviewer-rot1"), "1").unwrap();
+    set_task_status(&store, "lead", "rot1", "in_review");
+    let s2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s2.role_dispatched[0].principal, "reviewer-rot1");
+    assert_eq!(s2.role_dispatched[0].round, 2);
+    wait_until_stopped(&spawn, "reviewer-rot1").await;
+    fs::remove_file(log_dir.join("rc-reviewer-rot1")).unwrap();
+
+    // R3 rotates to fresh `reviewer-rot1-a2` and retracts `reviewer-rot1`'s `requests_changes`.
+    let s3 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s3.role_dispatched.len(), 1, "s3={s3:?}");
+    assert_eq!(s3.role_dispatched[0].principal, "reviewer-rot1-a2");
+    assert!(!s3.role_dispatched[0].resumed);
+    assert!(
+        store
+            .edge_list_kind(
+                Some("agent:reviewer-rot1"),
+                Some("node:rot1"),
+                Some(EDGE_REQUESTS_CHANGES),
+            )
+            .unwrap()
+            .is_empty(),
+        "superseded reviewer's requests_changes edge must be retracted"
+    );
+    wait_until_stopped(&spawn, "reviewer-rot1-a2").await;
+
+    task_review(
+        &store,
+        &Caller::new("reviewer-rot1-a2"),
+        TaskReviewReq {
+            task_id: "rot1".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("R3 LGTM".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(task_status(&store, "rot1"), "approved", "must not deadlock on old changes edge");
+
+    // 2. `[plugins.review_gate].default_required_approvals = 2` (omitted on task body) spawns 2
+    //    seats; retracting seat 1's `approves` edge re-runs seat 1; reopening an `approved` task
+    //    rotates its retired reviewer and retracts the old `approves` edge (no double-count).
+    let _ = dispatcher.run_once().await.unwrap();
+    set_task_status(&store, "lead", "rot1", "in_progress");
+    let _ = dispatcher.run_once().await.unwrap();
+    set_task_status(&store, "lead", "rot1", "in_review");
+    let s_reopen = dispatcher.run_once().await.unwrap();
+    assert_eq!(s_reopen.role_dispatched.len(), 1, "s_reopen={s_reopen:?}");
+    assert_eq!(s_reopen.role_dispatched[0].principal, "reviewer-rot1-a3");
+    assert!(
+        store
+            .edge_list_kind(Some("agent:reviewer-rot1-a2"), Some("node:rot1"), Some(EDGE_APPROVES))
+            .unwrap()
+            .is_empty(),
+        "reopened rotation must retract prior approves edge"
+    );
+    wait_until_stopped(&spawn, "reviewer-rot1-a3").await;
+    set_task_status(&store, "lead", "rot1", "cancelled");
+
+    put_task(&store, "def2", "in_review", 1, &[], json!({}));
+    let sd1 = dispatcher.run_once().await.unwrap();
+    let mut seats: Vec<&str> = sd1.role_dispatched.iter().map(|d| d.principal.as_str()).collect();
+    seats.sort();
+    assert_eq!(seats, vec!["reviewer-def2-1", "reviewer-def2-2"]);
+    wait_until_stopped(&spawn, "reviewer-def2-1").await;
+    wait_until_stopped(&spawn, "reviewer-def2-2").await;
+    task_review(
+        &store,
+        &Caller::new("reviewer-def2-1"),
+        TaskReviewReq {
+            task_id: "def2".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("seat 1 ok".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    let _ = dispatcher.run_once().await.unwrap();
+    // Retract seat 1's `approves` edge -> seat 1 must re-run (resumed).
+    store
+        .commit_as(
+            &Caller::new("agent:reviewer-def2-1"),
+            &[],
+            &[CommitOp::DeleteEdge {
+                actor: "agent:reviewer-def2-1".into(),
+                src: "agent:reviewer-def2-1".into(),
+                dst: Handle::parse("node:def2").unwrap(),
+                kind: Some(EDGE_APPROVES.into()),
+            }],
+        )
+        .unwrap();
+    let sd2 = dispatcher.run_once().await.unwrap();
+    assert!(
+        sd2.role_dispatched
+            .iter()
+            .any(|d| d.principal == "reviewer-def2-1" && d.round == 2 && d.resumed),
+        "retracted approves edge must re-run seat 1: {sd2:?}"
+    );
+    wait_until_stopped(&spawn, "reviewer-def2-1").await;
+
+    // 3. `oneshot` 2-seat review pool: seat 1 approves, seat 2 requests changes, task re-enters
+    //    `in_review` -> seat 1 rotates `r1 -> r2` and retracts `r1`'s `approves` edge so seat 1
+    //    cannot satisfy 2/2 alone.
+    let os_root = TempDir::new().unwrap();
+    let (os_imp, _) = write_fake_imp(os_root.path());
+    let os_cfg_path = os_root.path().join("swarm.toml");
+    fs::write(
+        &os_cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+
+[swarm.pools.reviewer]
+lifecycle = "oneshot"
+binding = "task_review"
+max_concurrent = 4
+model = "rev-m"
+"#,
+    )
+    .unwrap();
+    let os_store = open_store_with_swarm(Some(&os_cfg_path));
+    let (os_spawn, _b2, _c2) =
+        build_proc_supervisor(os_store.clone(), &os_root, os_imp, Some(os_cfg_path.clone()), false);
+    let os_cfg = TaskDispatchConfig::from_config_path(Some(&os_cfg_path)).unwrap();
+    let os_disp = TaskDispatcher::new(os_store.clone(), os_spawn.handle(), os_cfg).unwrap();
+    put_task(&os_store, "os1", "in_review", 1, &[], json!({ "required_approvals": 2 }));
+    let o1 = os_disp.run_once().await.unwrap();
+    assert_eq!(o1.role_dispatched.len(), 2);
+    wait_until_stopped(&os_spawn, "reviewer-os1-1-r1").await;
+    wait_until_stopped(&os_spawn, "reviewer-os1-2-r1").await;
+    task_review(
+        &os_store,
+        &Caller::new("reviewer-os1-1-r1"),
+        TaskReviewReq {
+            task_id: "os1".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    task_review(
+        &os_store,
+        &Caller::new("reviewer-os1-2-r1"),
+        TaskReviewReq {
+            task_id: "os1".into(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("fix".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    let _ = os_disp.run_once().await.unwrap();
+    set_task_status(&os_store, "lead", "os1", "in_review");
+    let o2 = os_disp.run_once().await.unwrap();
+    let mut o2_ids: Vec<&str> = o2.role_dispatched.iter().map(|d| d.principal.as_str()).collect();
+    o2_ids.sort();
+    assert_eq!(o2_ids, vec!["reviewer-os1-1-r2", "reviewer-os1-2-r2"]);
+    wait_until_stopped(&os_spawn, "reviewer-os1-1-r2").await;
+    wait_until_stopped(&os_spawn, "reviewer-os1-2-r2").await;
+    task_review(
+        &os_store,
+        &Caller::new("reviewer-os1-1-r2"),
+        TaskReviewReq {
+            task_id: "os1".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        task_status(&os_store, "os1"),
+        "in_review",
+        "rotated seat 1 must not satisfy 2/2 with orphaned r1 approves edge"
+    );
+    task_review(
+        &os_store,
+        &Caller::new("reviewer-os1-2-r2"),
+        TaskReviewReq {
+            task_id: "os1".into(),
+            verdict: ReviewVerdict::Approve,
+            comment: None,
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(task_status(&os_store, "os1"), "approved");
+
+    os_spawn.handle().shutdown_all().await;
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn reconcile_survives_8192_event_truncation_and_seeds_role_cursor() {
+    let root = TempDir::new().unwrap();
+    let (fake_imp, log_dir) = write_fake_imp(root.path());
+    let cfg_path = root.path().join("swarm.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "proc"
+max_concurrent_tasks = 4
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+binding = "task_claim"
+workspace_mode = "none"
+max_concurrent = 4
+model = "w-m"
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 4
+model = "r-m"
+"#,
+    )
+    .unwrap();
+    let store = open_store_with_swarm(Some(&cfg_path));
+    let (spawn, _bridge, _ctx) =
+        build_proc_supervisor(store.clone(), &root, fake_imp, Some(cfg_path.clone()), false);
+    let cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    // Emit a historical `role:auditor` event BEFORE any `auditor` pool is enabled.
+    store
+        .emit_event(
+            &Caller::new("lead"),
+            "wake",
+            "role:auditor",
+            Some(json!({ "thread_id": "old-thread" })),
+        )
+        .unwrap();
+
+    // Keep an old task's worker slot open at a low `dispatch_seq` (disjoint `file_scopes` so
+    // `fresh` is not held back by the default global lock).
+    let hold_old = log_dir.join("hold-worker-old");
+    fs::write(&hold_old, "1").unwrap();
+    put_task(&store, "old", "todo", 1, &[], json!({ "file_scopes": ["old.rs"] }));
+    let s0 = dispatcher.run_once().await.unwrap();
+    assert_eq!(s0.dispatched.len(), 1);
+    assert_eq!(s0.dispatched[0].worker_id, "worker-old");
+
+    // Push `head_seq` > 8,192 events past `worker-old`'s `dispatch_seq` in fast batches.
+    let lead = Caller::new("lead");
+    for _ in 0..17 {
+        let ops: Vec<CommitOp> = (0..500)
+            .map(|_| CommitOp::EmitEvent {
+                kind: "noise.tick".into(),
+                target: "node:noise".into(),
+                actor: "agent:lead".into(),
+                payload: json!({}),
+            })
+            .collect();
+        store.commit_as(&lead, &[], &ops).unwrap();
+    }
+    assert!(store.head_seq().unwrap() > 8_500);
+
+    // (a1) Newer task `fresh`: worker finishes, moves `in_review`, receives `changes` back to
+    // `in_progress` all before the next sweep -> must be classified as `HandedOff` and resumed.
+    put_task(&store, "fresh", "todo", 1, &[], json!({ "file_scopes": ["fresh.rs"] }));
+    // (a2) Newer task `frev`: reviewer finishes, records `changes`, task cycles back to
+    // `in_review` between sweeps -> must detect `verdict_seq` + re-entry and resume R2.
+    put_task(&store, "frev", "in_review", 1, &[], json!({ "file_scopes": ["frev.rs"] }));
+    let s1 = dispatcher.run_once().await.unwrap();
+    assert!(s1.dispatched.iter().any(|d| d.worker_id == "worker-fresh"), "s1={s1:?}");
+    assert!(s1.role_dispatched.iter().any(|d| d.principal == "reviewer-frev"), "s1={s1:?}");
+    wait_until_stopped(&spawn, "worker-fresh").await;
+    wait_until_stopped(&spawn, "reviewer-frev").await;
+
+    set_task_status(&store, "worker-fresh", "fresh", "in_review");
+    task_review(
+        &store,
+        &Caller::new("human:alice"),
+        TaskReviewReq {
+            task_id: "fresh".into(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("tweak".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(task_status(&store, "fresh"), "in_progress");
+
+    task_review(
+        &store,
+        &Caller::new("reviewer-frev"),
+        TaskReviewReq {
+            task_id: "frev".into(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("r1 fix".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    set_task_status(&store, "lead", "frev", "in_review");
+
+    let s2 = dispatcher.run_once().await.unwrap();
+    assert!(
+        s2.dispatched.iter().any(|d| d.worker_id == "worker-fresh" && d.resumed),
+        "fresh worker must resume (not crash-fail) despite >8192 events since old slot: {s2:?}"
+    );
+    assert!(
+        s2.role_dispatched
+            .iter()
+            .any(|d| d.principal == "reviewer-frev" && d.round == 2 && d.resumed),
+        "fresh reviewer must detect between-sweep re-entry despite >8192 events: {s2:?}"
+    );
+    wait_until_stopped(&spawn, "worker-fresh").await;
+    wait_until_stopped(&spawn, "reviewer-frev").await;
+
+    // (b) Enabling a `binding = "role"` pool on the already-initialized ledger must seed
+    // `role_event_cursor` to `head_seq` without replaying the historical `old-thread` wake.
+    let pre_ledger = dispatcher.load_ledger().unwrap();
+    assert!(pre_ledger.active_boot_token.is_some());
+    assert_eq!(pre_ledger.role_event_cursor, 0);
+
+    let mut cfg_with_auditor = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    cfg_with_auditor.pools.insert(
+        "auditor".into(),
+        RolePoolConfig {
+            lifecycle: RoleLifecycle::Oneshot,
+            scope: PoolScope::Thread,
+            binding: PoolBinding::Role,
+            max_concurrent: Some(2),
+            model: Some("aud-m".into()),
+            ..Default::default()
+        },
+    );
+    let head_before = store.head_seq().unwrap();
+    let disp2 = TaskDispatcher::new(store.clone(), spawn.handle(), cfg_with_auditor).unwrap();
+    let s3 = disp2.run_once().await.unwrap();
+    assert!(
+        !s3.role_dispatched.iter().any(|d| d.role == "auditor"),
+        "must not replay historical role:auditor event: {s3:?}"
+    );
+    assert!(disp2.load_ledger().unwrap().role_event_cursor >= head_before);
+
+    // Subsequent `role:auditor` wake IS dispatched.
+    store
+        .emit_event(
+            &Caller::new("lead"),
+            "wake",
+            "role:auditor",
+            Some(json!({ "thread_id": "new-thread" })),
+        )
+        .unwrap();
+    let s4 = disp2.run_once().await.unwrap();
+    assert!(
+        s4.role_dispatched
+            .iter()
+            .any(|d| d.role == "auditor" && d.principal == "auditor-new-thread-r1"),
+        "new role:auditor event must dispatch: {s4:?}"
+    );
+    wait_until_stopped(&spawn, "auditor-new-thread-r1").await;
+
+    fs::remove_file(&hold_old).unwrap();
+    wait_until_stopped(&spawn, "worker-old").await;
+    spawn.handle().shutdown_all().await;
+}

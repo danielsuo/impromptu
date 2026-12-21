@@ -11,9 +11,9 @@ use super::{
 };
 use crate::{is_headless, AgentCli, EngineCommand, EventRouter, DEFAULT_COMMAND_TIMEOUT_SECS};
 use impromptu_core::Context;
-use impromptu_host::config as ic;
-use impromptu_host::plugin::PluginSpec;
-use impromptu_host::{ContextTurnExt};
+use impromptu_core::config as ic;
+use impromptu_core::plugin::PluginSpec;
+use impromptu_turn::ContextTurnExt;
 use impromptu_services::services::AgentServices;
 use impromptu_services::GetInput;
 use impromptu_swarm::StoreWireResult;
@@ -96,8 +96,8 @@ pub(crate) fn init_agent_context(
         _ => None,
     };
     let mut ctx = Context::default();
-    impromptu_host::process::arm_parent_death_signal(&ctx.cancel);
-    impromptu_host::install_host_hooks(&mut ctx);
+    impromptu_core::child::arm_parent_death_signal(&ctx.cancel);
+    impromptu_turn::install_host_hooks(&mut ctx);
     ctx.set_system_prompt(DEFAULT_AGENT_SYSTEM_PROMPT);
     services.apply_diagnostics(bin, &mut ctx);
     let cmd_timeout = o.timeout.unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS).max(1);
@@ -117,7 +117,7 @@ pub(crate) fn init_agent_context(
         }
     }
     {
-        let mut cli_ov = ic::CliSettingsOverrides::default();
+        let mut cli_ov = impromptu_services::settings::CliSettingsOverrides::default();
         if let Some(ref m) = cli.model {
             cli_ov.push("models.default", json!(m), "--model");
         }

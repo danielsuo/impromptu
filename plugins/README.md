@@ -60,7 +60,7 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
 ## 3. Out-of-Process (OOP) `plugin.toml` Contract
 
 -   **Discovery**: `[plugins].paths` / `[plugins].roots` and `[plugins.*]`
-    `allow` / `tables_allow` ACLs (`host/src/plugin/`).
+    `allow` / `tables_allow` ACLs (`core/src/plugin/`).
 -   **External Registry & CI Compat**: `plugins/registry.toml` registers
     external `plugin.toml` sources (`imp plugin registry {add,remove,list,
     validate}`); `imp plugin compat` checks manifests and `MethodSpec`s against
@@ -87,6 +87,12 @@ Guide for extending Impromptu (`imp`) across `core/src/`, in-process
     `FeedbackStatus`), idempotent `P0` flywheel task promotion (`promotes` /
     `addresses`), `done -> resolved` back-sync, and `feedback_{submit,list,
     promote,resolve}` tools.
+-   **`flywheel`** (`plugins/flywheel/`): Store-scoped `plugin.toml` +
+    `Flywheel` / `LandingGate` / `WorkspaceCleaner` (`impromptu-flywheel`,
+    `inproc` + `oop`) owning Impromptu's self-hosting flywheel: the fail-closed
+    landing gate, automatic & on-demand ephemeral worker / agent-state-dir /
+    clean-workspace / scratch self-cleanup (`flywheel_cleanup`), and the unified
+    `flywheel` development & UI skill (`skills/flywheel/`).
 -   **`fs`** (`plugins/fs/`): Non-native `plugin.toml` (`impromptu-fs`)
     providing `Fs` (`read_file`, `edit_file`, `glob`, `grep`), pluggable
     `ReadOperations`, `would_refuse`, head+tail spillover, `notify` file watcher

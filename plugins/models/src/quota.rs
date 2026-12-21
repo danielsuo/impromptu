@@ -1,7 +1,7 @@
 //! Typed `Model.meta` helpers, `quota_buckets`, and `quota_samples` ORM tables (`plugins/models`).
 
-use impromptu_host::config::{redact_json, redact_secrets};
-use impromptu_host::JsonSchema;
+use impromptu_core::redact::{redact_json, redact_secrets};
+use impromptu_turn::JsonSchema;
 
 const TELEMETRY_DB_FILENAME: &str = "telemetry.db";
 use impromptu_store::{

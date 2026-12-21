@@ -1,19 +1,28 @@
 //! Behavioral tests for `core::emit` `Func`-backed `http`/`https`/`unix` handlers,
 //! `impromptu-net` NDJSON/ExecPlugins ingress, multi-host placement routing, and HTTP limits.
 
-use impromptu_host::{ContextTurnExt, FuncToolExt, InputTurnExt};
+use impromptu_turn::{ContextTurnExt, FuncToolExt, InputTurnExt};
 mod placement_test;
 mod watchdog_test;
 
 use agent_test_common::{reply_calls as step, reply_text, tc, MockModel};
 use impromptu_core::emit::{EmitRouter, EmitStatus};
-use impromptu_host::plugin::{
-    CmdField, EmitMsg, ExecPlugins, HelloParams, HelloReply, PluginManifest, ShutdownParams,
-    CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_EMIT, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_core::plugin::{
+    CmdField,
+    EmitMsg,
+    HelloParams,
+    HelloReply,
+    PluginManifest,
+    ShutdownParams,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_EMIT,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use impromptu_core::{Context, Event, Output};
-use impromptu_host::ModelReply;
+use impromptu_turn::ModelReply;
 use impromptu_net::{
     self as net, spawn_source_watchdog_loop, BoundedFallbackCache, CachePushOutcome, CachedEvent,
     EmitMsgSink, NetEventsConfig, ServerState, SourceWatchdog, SourceWatchdogConfig,

@@ -16,14 +16,19 @@ use crate::virtual_model::{
     DeclarativeVirtualModel, RouteReason, VirtualModelState, EVENT_MODEL_FORK, STATE_MODELS_BRANCH,
 };
 use impromptu_core::{Func, Output, StateFn, StatePutFn};
-use impromptu_host::config::{redact_secrets, resolve_role_and_swarm_models, try_load_config};
-use impromptu_host::plugin::{
-    EventHandleResult, EventParams, ModelCompleteParams, ModelCompleteResult, ModelDecl,
-    ModelRpcError, PluginBuilder, PluginPeerSlot,
+use impromptu_core::config::{resolve_role_and_swarm_models, try_load_config};
+use impromptu_core::redact::redact_secrets;
+use impromptu_core::plugin::{EventParams, ModelDecl, PluginPeerSlot};
+use impromptu_turn::plugin::{
+    EventHandleResult,
+    ModelCompleteParams,
+    ModelCompleteResult,
+    ModelRpcError,
+    PluginBuilder,
 };
-use impromptu_host::process::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
-use impromptu_host::{FuncToolExt, InputTurnExt, Message, ModelReply, OutputTurnExt, StreamChunk};
+use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use impromptu_turn::{FuncToolExt, InputTurnExt, Message, ModelReply, OutputTurnExt, StreamChunk};
 use impromptu_store::{open_store_target, Store};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -373,8 +378,8 @@ async fn run_advisor_cmd(
     Ok(rep)
 }
 
-fn active_oop_events(g: &ModelsRuntimeState) -> Vec<impromptu_host::plugin::CallbackDecl> {
-    use impromptu_host::plugin::{CallbackDecl, CallbackMode, StateView};
+fn active_oop_events(g: &ModelsRuntimeState) -> Vec<impromptu_core::plugin::CallbackDecl> {
+    use impromptu_core::plugin::{CallbackDecl, CallbackMode, StateView};
     let m = g.models_enabled;
     let gem = g.gemini_enabled;
     let q = g.quota_guard.is_some();
@@ -465,7 +470,7 @@ fn resolve_active_model_runtime(g: &ModelsRuntimeState) -> Arc<ActiveModelRuntim
 
 fn apply_models_group_configs(
     g: &mut ModelsRuntimeState,
-    group_configs: &std::collections::BTreeMap<String, impromptu_host::plugin::GroupConfigEntry>,
+    group_configs: &std::collections::BTreeMap<String, impromptu_core::plugin::GroupConfigEntry>,
 ) -> Result<Vec<String>, RpcError> {
     if !group_configs.is_empty() {
         // Phase 1: validate every enabled group's config BEFORE mutating `g` so any `-32602`
@@ -737,7 +742,7 @@ fn active_oop_models(g: &ModelsRuntimeState) -> Vec<ModelDecl> {
     out
 }
 
-fn active_oop_tools(g: &ModelsRuntimeState) -> Vec<impromptu_host::plugin::ToolDecl> {
+fn active_oop_tools(g: &ModelsRuntimeState) -> Vec<impromptu_core::plugin::ToolDecl> {
     let mut out = Vec::new();
     if g.gemini_enabled {
         out.push(gemini_discover_tool_decl());
@@ -892,7 +897,7 @@ fn build_models_plugin_inner(seeded_gemini: Option<GeminiRuntime>) -> PluginBuil
                 return Some(Func::tool_typed_null_safe_with_door::<GeminiDiscoverArgs, _, _>(
                     TOOL_GEMINI_DISCOVER,
                     crate::gemini::TOOL_GEMINI_DISCOVER_DESC,
-                    impromptu_host::DoorClass::Read,
+                    impromptu_turn::DoorClass::Read,
                     move |args: GeminiDiscoverArgs, _| {
                         let st = Arc::clone(&st);
                         let rt = gem_rt.clone();
@@ -1017,7 +1022,7 @@ fn build_models_plugin_inner(seeded_gemini: Option<GeminiRuntime>) -> PluginBuil
             reply.events = active_oop_events(&g);
             Ok(())
         })
-        .on_config_reload(move |params: impromptu_host::plugin::ConfigReloadParams| {
+        .on_config_reload(move |params: impromptu_core::plugin::ConfigReloadParams| {
             let st = Arc::clone(&s_reload);
             async move {
                 let (active_groups, tools, events) = {
@@ -1027,7 +1032,7 @@ fn build_models_plugin_inner(seeded_gemini: Option<GeminiRuntime>) -> PluginBuil
                     let events = active_oop_events(&g);
                     (active, tools, events)
                 };
-                Ok(impromptu_host::plugin::ConfigReloadResult {
+                Ok(impromptu_core::plugin::ConfigReloadResult {
                     ok: true,
                     active_groups,
                     tools,
@@ -1840,11 +1845,15 @@ mod tests {
     use super::*;
     use crate::models::list_active_models;
     use crate::quota::{list_quota_buckets, query_quota_history};
-    use impromptu_host::plugin::{
-        HelloParams, HostContext, METHOD_EVENT_HANDLE, METHOD_MODEL_COMPLETE, METHOD_PLUGIN_HELLO,
+    use impromptu_core::plugin::{
+        HelloParams,
+        HostContext,
+        METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
-    use impromptu_host::Message;
+    use impromptu_turn::plugin::METHOD_MODEL_COMPLETE;
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::Message;
     use impromptu_store::open_store_path;
     use tokio::io::BufReader;
 
@@ -1982,7 +1991,7 @@ mod tests {
 
     #[tokio::test]
     async fn oop_models_catalog_delta_refresh_and_rehello_store_target_switch() {
-        use impromptu_host::plugin::{
+        use crate::catalog_rpc::{
             CatalogBucketEntry, CatalogDelta, CatalogModelEntry, CatalogSampleEntry,
             CatalogUsageEvent,
         };
@@ -2112,8 +2121,11 @@ mod tests {
             quota_mark_key, QuotaBudget, QuotaGuard, EVENT_TRACE_QUOTA_COOLDOWN,
             EVENT_TRACE_QUOTA_WARNING, MODELS_NAME, QUOTA_GUARD_NAME, STATE_QUOTA_BUDGET,
         };
-        use impromptu_host::plugin::{
-            ConfigReloadParams, ConfigReloadResult, GroupConfigEntry, METHOD_CONFIG_RELOAD,
+        use impromptu_core::plugin::{
+            ConfigReloadParams,
+            ConfigReloadResult,
+            GroupConfigEntry,
+            METHOD_CONFIG_RELOAD,
         };
         use serde_json::json;
         use std::collections::BTreeMap;
@@ -2194,7 +2206,7 @@ mod tests {
         assert_eq!(res.emit[0].kind, EVENT_TRACE_QUOTA_COOLDOWN);
 
         assert!(
-            matches!(res.decision, Some(impromptu_host::StepDecision::Park(_))),
+            matches!(res.decision, Some(impromptu_turn::StepDecision::Park(_))),
             "exhausted OOP 429 must return StepDecision::Park, got {:?}",
             res.decision
         );
@@ -2213,7 +2225,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(parked.decision, Some(impromptu_host::StepDecision::Park(_))),
+            matches!(parked.decision, Some(impromptu_turn::StepDecision::Park(_))),
             "default-on OOP quota_guard must proactively park cooled model, got {:?}",
             parked.decision
         );
@@ -2272,8 +2284,8 @@ mod tests {
     #[tokio::test]
     async fn oop_quota_guard_syncs_shared_store_marks_clears_watermarks_and_swap_caller() {
         use crate::policy::{quota_cleared_key, quota_mark_key, EVENT_QUOTA_CLEARED};
-        use impromptu_host::plugin::{StateGetParams, METHOD_STATE_GET};
-        use impromptu_host::StepDecision;
+        use impromptu_core::plugin::{StateGetParams, METHOD_STATE_GET};
+        use impromptu_turn::StepDecision;
         use std::collections::BTreeMap;
         use std::sync::Mutex;
 
@@ -2292,7 +2304,7 @@ mod tests {
                     async move {
                         let p: StateGetParams = serde_json::from_value(raw).unwrap();
                         let val = st_c.lock().unwrap().get(&p.key).cloned();
-                        Ok(impromptu_host::plugin::StateGetResult { value: val })
+                        Ok(impromptu_core::plugin::StateGetResult { value: val })
                     }
                 })
                 .unwrap();

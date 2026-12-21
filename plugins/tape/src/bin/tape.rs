@@ -1,6 +1,6 @@
 //! Standalone `impromptu-tape` NDJSON plugin and diagnostics CLI entrypoint.
 
-use impromptu_host::plugin::maybe_handle_build_info_flag;
+use impromptu_core::plugin::maybe_handle_build_info_flag;
 use impromptu_tape::stdio_plugin::run_stdio_plugin;
 use impromptu_tape::{diagnose_friction, format_friction_report, FrictionDiagnosisInput};
 

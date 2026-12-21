@@ -24,23 +24,6 @@
       block-size: 100%;
     }
 
-    /* Stationary clip keeps scrollHeight/scrollbar locked while inner surface rubber-bands. */
-    .imp-feed-clip {
-      display: flex;
-      flex-direction: column;
-      min-inline-size: 0;
-      min-block-size: 100%;
-      overflow: clip;
-    }
-
-    .imp-feed-bounce {
-      display: flex;
-      flex-direction: column;
-      flex: 1 0 auto;
-      min-inline-size: 0;
-      min-block-size: 100%;
-    }
-
     .imp-feed-log {
       display: flex;
       flex-direction: column;

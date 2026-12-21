@@ -547,11 +547,11 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                     "stale ?layout=mvp deep link did not canonicalize",
                 )
 
-                # 3. `/guardrails` redirects cleanly to canonical `/?view=guardrails` (no `layout=mvp`) and parses as quota/guardrails.
+                # 3. `/guardrails` redirects to `/?view=guardrails` (no `layout=mvp`) and normalizes to quota/slots.
                 await call("Page.navigate", {"url": f"{base_url}/guardrails"})
                 await wait_for(
-                    "location.pathname === '/' && !location.search.includes('layout=') && window.__impWorkbench?.params?.value?.view === 'quota' && window.__impWorkbench?.params?.value?.tab === 'guardrails'",
-                    "/guardrails did not redirect to canonical /?view=guardrails",
+                    "location.pathname === '/' && !location.search.includes('layout=') && window.__impWorkbench?.params?.value?.view === 'quota' && window.__impWorkbench?.params?.value?.tab === 'slots'",
+                    "/guardrails did not normalize to canonical /?view=quota&tab=slots",
                 )
 
                 # 4. Responsive viewports (desktop, tablet, mobile) render with zero horizontal overflow.
@@ -607,10 +607,11 @@ async fn models_workbench_dark_cls_and_sse_stability_cdp() {
             "display_name": id,
             "provider": "primary",
             "surface": "primary:prod",
-            "bucket_key": if i % 2 == 0 { "primary:prod:pool-a" } else { "primary:edge:pool-b" },
+            "bucket_id": if i % 2 == 0 { "pool-a" } else { "pool-b" },
             "status": if i % 11 == 0 { "degraded" } else { "live" },
             "available": true,
             "meta": {
+                "bucket_key": if i % 2 == 0 { "primary:prod:pool-a" } else { "primary:edge:pool-b" },
                 "usage_summary": {
                     "source": "collector",
                     "w1h": { "requests": (i % 15) + 1, "rpm": ((i % 15) as f64) / 60.0, "tokens_in": 1200, "tokens_out": 300, "total_tokens": 1500 },
@@ -1024,6 +1025,7 @@ async fn quota_live_sse_streaming_and_interactive_refresh_e2e_cdp() {
         Arc,
     };
 
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("store.db");
     let store = impromptu_store::open_store_target(&db.display().to_string(), None).unwrap();
@@ -1205,6 +1207,32 @@ async fn quota_live_sse_streaming_and_interactive_refresh_e2e_cdp() {
                             })),
                         )
                         .unwrap();
+                } else if phase == "9" || phase == "9_release" {
+                    store_bg
+                        .emit_event(
+                            &caller,
+                            QUOTA_REFRESH_STARTED_EVENT,
+                            QUOTA_EVENT_TARGET,
+                            Some(json!({ "request_seq": rseq, "force": true })),
+                        )
+                        .unwrap();
+                    let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while std::time::Instant::now() < wait_until && !stop_tok.load(Ordering::Relaxed) {
+                        if std::fs::read_to_string(&phase_bg).unwrap_or_default().trim() == "9_release" {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    }
+                    let ts = epoch_ms() + 2_000;
+                    write_quota_refresh_snapshot(&store_bg, 0.94, 15_000.0, ts);
+                    store_bg
+                        .emit_event(
+                            &caller,
+                            QUOTA_UPDATED_EVENT,
+                            QUOTA_EVENT_TARGET,
+                            Some(json!({ "models": 4, "buckets": 2, "ts_ms": ts, "request_seq": rseq })),
+                        )
+                        .unwrap();
                 }
                 // phase == "5": intentionally emit nothing to verify honest `no_collector` notice.
             }
@@ -1325,6 +1353,10 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                     if (!view) return null;
                     const sr = (view.shadowRoot || view) || view;
                     const btn = sr.querySelector('[data-part="refresh"]');
+                    const topBtn = document.querySelector('#pane-topbar [data-action="refresh-quota"]');
+                    const topIcon = topBtn?.querySelector(':scope > imp-icon');
+                    const topSvg = topIcon?.querySelector('svg');
+                    const topbar = document.querySelector('#pane-topbar');
                     const inlineErr = sr.querySelector('[data-part="inline-error"]');
                     const content = sr.querySelector('[data-part="content"]');
                     const plot = findDeep(sr, 'imp-plot');
@@ -1335,13 +1367,30 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                         contentHidden: Boolean(content?.hidden),
                         text: (sr.textContent || '').replace(/\\s+/g, ' ').trim(),
                         refreshLabel: (btn?.textContent || '').trim(),
-                        refreshBusy: btn?.getAttribute('aria-busy') || '',
+                        refreshBusy: (btn?.getAttribute('aria-busy') === 'true' || btn?.hasAttribute('loading')) ? 'true' : 'false',
+                        refreshAriaBusy: btn?.getAttribute('aria-busy'),
+                        refreshAriaLabel: btn?.getAttribute('aria-label') || '',
+                        inViewRefreshDisplay: btn ? getComputedStyle(btn).display : '',
+                        topRefreshBusy: topBtn?.getAttribute('aria-busy') === 'true' ? 'true' : 'false',
+                        topRefreshAriaBusy: topBtn?.getAttribute('aria-busy'),
+                        topRefreshAriaDisabled: topBtn?.getAttribute('aria-disabled'),
+                        topRefreshDisabled: Boolean(topBtn?.disabled),
+                        topRefreshLoading: topBtn?.dataset?.loading || '',
+                        topRefreshAriaLabel: topBtn?.getAttribute('aria-label') || '',
+                        topRefreshRect: topBtn ? (() => { const r = topBtn.getBoundingClientRect(); return { w: r.width, h: r.height }; })() : null,
+                        topRefreshIconAnim: topIcon ? getComputedStyle(topIcon).animationName : '',
+                        topRefreshIconWidth: topSvg ? topSvg.getBoundingClientRect().width : 0,
+                        topRefreshFocused: Boolean(topBtn && document.activeElement === topBtn),
+                        topbarOverflow: topbar ? topbar.scrollWidth - topbar.clientWidth : 0,
+                        docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                        compactSlots: view.hasAttribute('data-compact-slots'),
+                        horizOverflow: view.scrollWidth - view.clientWidth,
                         inlineErrHidden: inlineErr ? Boolean(inlineErr.hidden) : true,
                         inlineErrText: inlineErr && !inlineErr.hidden ? (inlineErr.textContent || '').trim() : '',
                         hasPlot: Boolean(plot),
                         pillLabel: pillBtn?.getAttribute('aria-label') || (pillRoot?.textContent || '').trim(),
                         flashes: window.__quotaEmptyFlashes || [],
-                        poolArias: (() => { const out = []; const q = [sr]; while (q.length) { const n = q.shift(); for (const b of (n.querySelectorAll?.('[data-part=\"pool-toggle\"]') || [])) out.push(b.getAttribute('aria-label') || ''); for (const el of (n.querySelectorAll?.('*') || [])) if (el.shadowRoot) q.push(el.shadowRoot); } return out; })(),
+                        epRowCount: sr.querySelectorAll('[data-part="ep-row"]').length,
                     };
                 })()"""
 
@@ -1350,9 +1399,29 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                 await call("Network.enable")
                 await call("Page.navigate", {"url": f"{local_url}/?view=quota"})
 
+                # Bare /?view=quota defaults to the Slots tab when a shared-slot guardrail bucket is present.
+                init_slots = await wait_for("initial default Slots quota view", lambda: ev(f"""(() => {{
+                    const s = {SNAP_JS};
+                    const v = document.querySelector('imp-models-quota-view');
+                    return s && !s.contentHidden && v && v.scope === 'shared-slot' && s.text.includes('Slot Alpha') ? s : null;
+                }})()"""))
+                assert "tab=" not in (await ev("location.search")), await ev("location.search")
+                assert "Slot Alpha" in init_slots["text"]
+
+                # Explicitly switch to Models -> emits tab=models and must remain on Models across live SSE updates.
+                await ev("""(() => {
+                    const topBtn = document.querySelector('#pane-topbar [data-part="view-tabs"] [role="tab"][data-tab-id="models"]');
+                    if (topBtn) { topBtn.click(); return; }
+                    const v = document.querySelector('imp-models-quota-view');
+                    const tabs = v.querySelector('[data-part="scope-tabs"]');
+                    const btn = tabs.querySelector('[role="tab"][data-tab-id="models"], [role="tab"][data-value="models"]');
+                    if (btn) btn.click();
+                    else tabs.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'models' }, bubbles: true }));
+                })()""")
+
                 init = await wait_for("initial stale quota view", lambda: ev(f"""(() => {{
                     const s = {SNAP_JS};
-                    return s && !s.contentHidden && s.text.includes('Primary Live Pool') ? s : null;
+                    return s && !s.contentHidden && location.search.includes('tab=models') && s.text.includes('Primary Live Pool') ? s : null;
                 }})()"""))
                 assert "Stale" in init["text"] or "expired" in init["text"].lower(), (
                     f"expected stale/expired initial state in {init['text'][-400:]}"
@@ -1393,7 +1462,7 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                     return s && s.text.includes('62%') && (s.text.toLowerCase().includes('just now') || s.text.includes('0m')) ? s : null;
                 }})()"""))
                 assert after_sse["flashes"] == [], f"empty flash during SSE: {after_sse['flashes']}"
-                assert after_sse["hasPlot"], "expected <imp-plot> rendered"
+                assert after_sse["epRowCount"] >= 1, "expected model endpoint row rendered"
                 assert after_sse["pillLabel"] != init["pillLabel"], (
                     f"topbar quota pill must update live: before={init['pillLabel']!r} after={after_sse['pillLabel']!r}"
                 )
@@ -1517,17 +1586,17 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                     "offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1,
                 })
                 await ev("window.dispatchEvent(new Event('online'))")
-                # Both offline-lag model rows (`seq + 1`, `seq + 2`) must surface on reconnect (`(3 models)`).
+                # Both offline-lag model rows (`seq + 1`, `seq + 2`) must surface on reconnect (3 model rows).
                 await wait_for("offline-lag-1 + offline-lag-2 after online reconnect (3 models)", lambda: ev(f"""(() => {{
                     const s = {SNAP_JS};
-                    return s && (s.poolArias || []).some((a) => a.includes('(3 models)')) ? s : null;
+                    return s && s.epRowCount === 3 ? s : null;
                 }})()"""))
-                # Pure live SSE delta at `seq + 3 == old lastTxSeq` (no quota.updated) must apply (`(4 models)`).
+                # Pure live SSE delta at `seq + 3 == old lastTxSeq` (no quota.updated) must apply (4 model rows).
                 with open(phase_file, "w") as f:
                     f.write("7")
                 await wait_for("post-online live SSE delta seq+3 (4 models, zero dropped deltas)", lambda: ev(f"""(() => {{
                     const s = {SNAP_JS};
-                    return s && (s.poolArias || []).some((a) => a.includes('(4 models)')) ? s : null;
+                    return s && s.epRowCount === 4 ? s : null;
                 }})()"""))
                 # Subsequent injected quota table delta on the reconnected stream must also apply (`94%`).
                 with open(phase_file, "w") as f:
@@ -1536,6 +1605,97 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
                     const s = {SNAP_JS};
                     return s && s.text.includes('94%') && s.inlineErrHidden ? s : null;
                 }})()"""))
+
+                # Phase 9 (task-17): mobile 443x862 in-shell `/?view=quota&tab=slots&window=5m`
+                # topbar Refresh via Enter shows visible spinning icon, >=44px target, 0 overflow,
+                # stays focusable (aria-disabled, no focus drop), deduplicates concurrent click/Space,
+                # preserves slot-card DOM while busy, and updates live slot telemetry (6% -> 60%).
+                await call("Emulation.setDeviceMetricsOverride", {
+                    "width": 443, "height": 862, "deviceScaleFactor": 2, "mobile": True,
+                })
+                await call("Page.navigate", {"url": f"{local_url}/?view=quota&tab=slots&window=5m"})
+                slots_init = await wait_for("mobile tab=slots view", lambda: ev(f"""(() => {{
+                    const s = {SNAP_JS};
+                    return s && s.compactSlots && s.topRefreshRect && s.text.includes('Slot Alpha') && s.text.includes('6%') ? s : null;
+                }})()"""))
+                assert slots_init["inViewRefreshDisplay"] == "none", slots_init["inViewRefreshDisplay"]
+                assert slots_init["topRefreshRect"]["w"] >= 44 and slots_init["topRefreshRect"]["h"] >= 44, slots_init["topRefreshRect"]
+                assert slots_init["topRefreshIconWidth"] >= 12, slots_init["topRefreshIconWidth"]
+                assert slots_init["topRefreshAriaLabel"] == "Refresh quota", slots_init["topRefreshAriaLabel"]
+                assert slots_init["horizOverflow"] <= 1 and slots_init["topbarOverflow"] <= 1 and slots_init["docOverflow"] <= 1, slots_init
+                with open(phase_file, "w") as f:
+                    f.write("9")
+                focused_before = await ev("""(() => {
+                    const view = document.querySelector('imp-models-quota-view');
+                    window.__t17Card = view.querySelector('[data-part="slot-card"]');
+                    const btn = document.querySelector('#pane-topbar [data-action="refresh-quota"]');
+                    window.__t17TopBtn = btn;
+                    btn.focus();
+                    return { focused: document.activeElement === btn, activeTag: document.activeElement?.tagName, disabled: btn.disabled, tabIndex: btn.tabIndex };
+                })()""")
+                assert focused_before["focused"], f"could not focus topbar refresh button: {focused_before!r}"
+                shot_dir = os.environ.get("QUOTA_SCREENSHOT_DIR", "").strip()
+                async def save_shot(name):
+                    if not shot_dir:
+                        return
+                    import base64
+                    os.makedirs(shot_dir, exist_ok=True)
+                    res = await call("Page.captureScreenshot", {"format": "png"})
+                    with open(os.path.join(shot_dir, name), "wb") as sf:
+                        sf.write(base64.b64decode(res["data"]))
+                await ev("document.documentElement.dataset.theme = 'terminal'; document.documentElement.dataset.scheme = 'light';")
+                await save_shot("task17_inshell_443x862_terminal_light_idle.png")
+                # Blink activates a native <button> on Enter via keypress (`char` with text='\r').
+                await call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "text": "\r"})
+                await call("Input.dispatchKeyEvent", {"type": "char", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13, "text": "\r"})
+                await call("Input.dispatchKeyEvent", {"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "nativeVirtualKeyCode": 13})
+                slots_busy = await wait_for("mobile tab=slots topbar refresh spinning", lambda: ev(f"""(() => {{
+                    const s = {SNAP_JS};
+                    return s && s.topRefreshBusy === 'true' && s.topRefreshLoading === 'true' ? s : null;
+                }})()"""), timeout_s=5.0)
+                # Duplicate click + Space while busy must coalesce into the single in-flight request.
+                await ev("document.querySelector('#pane-topbar [data-action=\"refresh-quota\"]').click()")
+                await call("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": " ", "code": "Space", "windowsVirtualKeyCode": 32, "nativeVirtualKeyCode": 32, "text": " "})
+                await call("Input.dispatchKeyEvent", {"type": "char", "key": " ", "code": "Space", "windowsVirtualKeyCode": 32, "nativeVirtualKeyCode": 32, "text": " "})
+                await call("Input.dispatchKeyEvent", {"type": "keyUp", "key": " ", "code": "Space", "windowsVirtualKeyCode": 32, "nativeVirtualKeyCode": 32})
+                assert slots_busy["topRefreshIconAnim"] == "imp-wb-spin", slots_busy
+                assert slots_busy["topRefreshIconWidth"] >= 12, slots_busy
+                assert not slots_busy["topRefreshDisabled"], slots_busy
+                assert slots_busy["topRefreshAriaDisabled"] == "true", slots_busy
+                assert slots_busy["topRefreshAriaLabel"] == "Refreshing quota…", slots_busy
+                assert slots_busy["topRefreshFocused"], "focus lost while refreshing mobile tab=slots"
+                # Allow `models.refresh` and `quota.refresh.started` SSE deltas (poll_ms=25) to arrive while busy.
+                await asyncio.sleep(0.15)
+                same_nodes = await ev("""({
+                    hadCard: Boolean(window.__t17Card),
+                    card: Boolean(window.__t17Card) && document.querySelector('imp-models-quota-view [data-part="slot-card"]') === window.__t17Card,
+                    btn: document.querySelector('#pane-topbar [data-action="refresh-quota"]') === window.__t17TopBtn,
+                })""")
+                assert same_nodes["hadCard"] and same_nodes["card"], f"slot card DOM node replaced when entering refreshing state: {same_nodes!r}"
+                assert same_nodes["btn"], "topbar refresh button replaced when entering refreshing state"
+                await save_shot("task17_inshell_443x862_terminal_light_busy.png")
+                with open(phase_file, "w") as f:
+                    f.write("9_release")
+                slots_done = await wait_for("mobile tab=slots refresh completion (60%)", lambda: ev(f"""(() => {{
+                    const s = {SNAP_JS};
+                    return s && s.topRefreshBusy === 'false' && s.refreshBusy === 'false' && s.text.includes('60%') ? s : null;
+                }})()"""))
+                assert slots_done["topRefreshAriaBusy"] is None, slots_done["topRefreshAriaBusy"]
+                assert slots_done["topRefreshAriaDisabled"] is None, slots_done["topRefreshAriaDisabled"]
+                assert slots_done["topRefreshLoading"] == "", slots_done["topRefreshLoading"]
+                assert slots_done["refreshAriaBusy"] is None, slots_done["refreshAriaBusy"]
+                assert slots_done["topRefreshFocused"], "focus lost after mobile tab=slots refresh completed"
+                assert slots_done["horizOverflow"] <= 1 and slots_done["topbarOverflow"] <= 1 and slots_done["docOverflow"] <= 1, slots_done
+                await save_shot("task17_inshell_443x862_terminal_light_done.png")
+                await call("Emulation.setDeviceMetricsOverride", {
+                    "width": 375, "height": 812, "deviceScaleFactor": 2, "mobile": True,
+                })
+                await ev("document.documentElement.dataset.scheme = 'dark';")
+                await asyncio.sleep(0.05)
+                slots_375 = await ev(SNAP_JS)
+                assert slots_375["topRefreshRect"]["w"] >= 44 and slots_375["topRefreshRect"]["h"] >= 44, slots_375["topRefreshRect"]
+                assert slots_375["horizOverflow"] <= 1 and slots_375["topbarOverflow"] <= 1 and slots_375["docOverflow"] <= 1, slots_375
+                await save_shot("task17_inshell_375x812_terminal_dark_done.png")
 
                 assert after_online["flashes"] == [], f"empty flashes recorded: {after_online['flashes']}"
                 assert console_errors == [], f"console/page errors: {console_errors}"
@@ -1579,7 +1739,7 @@ with tempfile.TemporaryDirectory(dir=tmp_base, ignore_cleanup_errors=True) as pr
     );
     assert_eq!(
         refresh_count.load(Ordering::SeqCst),
-        3,
-        "rapid double-click in phase 2 must coalesce into 1 single-flight models.refresh (total 3 across phases 2, 3, 5)"
+        4,
+        "rapid double-click in phase 2 and Enter+click in phase 9 must coalesce into 1 single-flight models.refresh each (total 4 across phases 2, 3, 5, 9)"
     );
 }

@@ -617,7 +617,7 @@ async fn plugin_graph_contracts_cascade_toggle_config_hot_reload() {
     std::fs::create_dir_all(&quota_dir).unwrap();
     let reload_log = tmp.path().join("reload_log.jsonl");
     let reload_method_json =
-        serde_json::to_string(&impromptu_host::plugin::rpc::plugin_methods()).unwrap();
+        serde_json::to_string(&impromptu_turn::plugin::rpc::plugin_methods()).unwrap();
     let hello_json = serde_json::json!({
         "rpc_version": 1,
         "name": "live_quota",
@@ -768,7 +768,7 @@ additionalProperties = false
     let live_store = impromptu_store::in_memory_store();
     // Register lightweight live Store hook groups matching the 4-group Swarm wake/review/dag
     // closure so `/api/plugin_groups/toggle` mutates both `config.toml` and the live Store hooks.
-    use impromptu_host::{EntityScope, FuncContractExt};
+    use impromptu_core::contracts::{EntityScope, FuncContractExt};
     struct StubStoreGroup(&'static str, &'static str, &'static [&'static str]);
     impl impromptu_core::Plugin for StubStoreGroup {
         fn name(&self) -> &str {
@@ -1166,7 +1166,7 @@ async fn unsplit_and_multigroup_agent_group_toggle_config_reload_and_store_merge
             std::env::var_os("TEST_SRCDIR").and_then(|s| walk(std::path::Path::new(&s), 8))
         })
         .expect("workspace plugins/ directory");
-    let store_spec = impromptu_host::plugin::load_spec_from_path_with_default_grant(
+    let store_spec = impromptu_core::plugin::load_spec_from_path_with_default_grant(
         &ws_plugins.join("store"),
         None,
         true,
@@ -1177,15 +1177,15 @@ async fn unsplit_and_multigroup_agent_group_toggle_config_reload_and_store_merge
     agent_ctx.install(&mem_store).unwrap();
     let mut merged = impromptu_services::ContractGraph::new().with_host_bridge_producers();
     merged.ingest_spec(&store_spec, true, None);
-    merged.ingest_context(&agent_ctx, impromptu_host::EntityScope::Agent);
+    merged.ingest_context(&agent_ctx, impromptu_core::contracts::EntityScope::Agent);
     let sc = merged
-        .group(impromptu_host::EntityScope::Agent, "store_client")
+        .group(impromptu_core::contracts::EntityScope::Agent, "store_client")
         .expect("canonical store_client group");
     assert_eq!(sc.source, impromptu_services::ContractSource::Merged);
     assert_eq!(sc.emit_schemes, vec!["store"]);
     assert!(
         merged
-            .group(impromptu_host::EntityScope::Agent, "store")
+            .group(impromptu_core::contracts::EntityScope::Agent, "store")
             .is_none(),
         "Agent scope must not create a duplicate 'store' group alongside 'store_client'"
     );
@@ -1220,7 +1220,7 @@ async fn unsplit_and_multigroup_agent_group_toggle_config_reload_and_store_merge
                 "rpc_version": 1,
                 "name": name,
                 "version": "0.1.0",
-                "methods": impromptu_host::plugin::rpc::plugin_methods(),
+                "methods": impromptu_turn::plugin::rpc::plugin_methods(),
             })
             .to_string(),
         )
@@ -1650,7 +1650,7 @@ mode = "async"
         .expect("opt_live row");
     assert_eq!(opt_row["enabled"], false);
     assert_eq!(opt_row["details"]["groups"][0]["enabled"], false);
-    let d_opt = impromptu_host::plugin::discover_config_and_root_plugins(
+    let d_opt = impromptu_core::plugin::discover_config_and_root_plugins(
         Some(&cfg_path),
         std::slice::from_ref(&opt_dir),
     )

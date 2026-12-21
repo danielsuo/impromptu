@@ -24,7 +24,7 @@ UI panes/windows.
 
 For full external host boundary specs, read `docs/APP_HOST_CONTRACT.md`. For
 crate DAG rules and protected-path locks, read `ARCHITECTURE.md` and
-`skills/developing-impromptu/SKILL.md`.
+`plugins/flywheel/skills/flywheel/SKILL.md`.
 
 --------------------------------------------------------------------------------
 
@@ -77,7 +77,7 @@ declarative zero-Rust extensions before adding Rust crates:
 | Live Store dashboard / feed / board | `ui_construct` + Tier-2 declarative `ViewSpec` | `POST /api/ui/construct` + `~/.config/impromptu/ui/widgets/` (`ui/skills/ui-construct/SKILL.md`) |
 | Custom window / split layout | `.layout.json` / `.json` layout or `ui_construct` | `[windows].paths` or `~/.config/impromptu/ui/layouts/` (`ui/skills/create-layout/SKILL.md`) |
 | Custom interactive pane (zero UI rebuild) | Tier-3 `[[widgets]]` (`mode = "iframe"` `/widget_frame` or `mode = "module"`) | `[panes].paths`, `~/.config/impromptu/ui/{widgets,components}/`, or `plugin.toml` (`window.IMP_WIDGET` / `@imp/*`) |
-| Stateful daemon / custom model / custom Store table | OOP `plugin.toml` (`cmd` + `core::rpc` v1) | `[plugins].paths` / `[plugins].roots` (`plugins/README.md`) |
+| Stateful daemon / custom model / custom Store table | OOP `plugin.toml` (`cmd` + `core::rpc` v1) | `[[stack]]` layer `plugins/<name>/` (`base` -> `user`; `plugins/README.md`) |
 
 <!-- mdformat on -->
 
@@ -147,7 +147,7 @@ imp plugin compat ./path/to/my-plugin --live
 ## 4. Verification Before Finishing
 
 Scale checks to what you touched (see `skills/verify/SKILL.md` and
-`skills/developing-impromptu/SKILL.md`):
+`plugins/flywheel/skills/flywheel/SKILL.md`):
 
 ```bash
 # Always after docs, skills, or plugin manifests:

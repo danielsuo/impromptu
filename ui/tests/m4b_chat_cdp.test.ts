@@ -432,11 +432,13 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       stage.appendChild(omni2);
       const aAfterReload = omni2.value;
 
-      // Submit to target A clears A draft without touching B draft.
+      // Submit to target A clears A draft and blurs editor without touching B draft.
       const submits = [];
       omni2.addEventListener('imp-action', (e) => { if (e.detail.id === 'submit') submits.push(e.detail); });
+      omni2.inputElement.focus();
       omni2.inputElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
       const aClearedAfterSend = omni2.value;
+      const blurredAfterSend = document.activeElement !== omni2.inputElement;
       omni2.target = { id: 'thread-b', label: 'Thread B' };
       const bUntouched = omni2.value;
       // Clear target pill returns to root target.
@@ -494,13 +496,14 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
         firstAborted, secondLive, popupTopLayer, optionsBefore, optionsAfter,
         activeBeforeId, activeAfterId, activeAfterIdx, activeDescBefore, activeDescAfter,
         updatedChord, ranTheme, ranHidden, ranReset, mentionOpen, afterMention,
-        pillShown, bInitial, aRestored, bRestored, aAfterReload, submits, aClearedAfterSend, bUntouched, backAtRoot,
+        pillShown, bInitial, aRestored, bRestored, aAfterReload, submits, aClearedAfterSend, blurredAfterSend, bUntouched, backAtRoot,
         esc0, esc1, esc2, esc3, modalOpened0ms, modalSubmits,
         drivableOk: [r1.ok, r2.ok, r3.ok, r4.ok], clearedVal, undoneClear, drvKind,
       };
     })()`);
 
-    assert.equal(res['rootPlaceholder'], 'Message · / commands · @ mention · # items · : jump');
+    assert.equal(res['rootPlaceholder'], 'Message · / · @ · # · :');
+    assert.equal(res['blurredAfterSend'], true, 'successful Enter submit must blur omnibox input');
     assert.equal((res['rootPlaceholder'] as string).includes('>'), false, 'zero > terminal prompt in placeholder');
     assert.equal(res['rootPillHidden'], true);
     assert.equal(res['sameTickFocus'], true, 'Mod+Shift+p must focus in 0ms same tick');
@@ -663,14 +666,14 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     assert.equal(res['modDidSend'], true);
   });
 
-  it('Edge 2b: <imp-omnibox> placeholder shows real triggers on wide widths, truncates cleanly on narrow widths, and hides on first char / block markdown', async () => {
+  it('Edge 2b: <imp-omnibox> placeholder fits unclipped across 320-1440px widths with all 4 sigils, and hides on first char / block markdown', async () => {
     const res = await cdp!.eval<Record<string, unknown>>(`(async () => {
       const stage = document.getElementById('stage');
       stage.replaceChildren();
       const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
       const canvas = document.createElement('canvas');
       const ctx = canvas.getContext('2d');
-      const widths = [320, 390, 443, 851, 1440];
+      const widths = [320, 360, 390, 443, 851, 1440];
       const byWidth = {};
       for (const w of widths) {
         const wrap = document.createElement('div');
@@ -721,7 +724,7 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     })()`);
 
     const byWidth = res['byWidth'] as Record<string, Record<string, unknown>>;
-    for (const w of [320, 390, 443, 851, 1440]) {
+    for (const w of [320, 360, 390, 443, 851, 1440]) {
       const m = byWidth[String(w)]!;
       const ph = String(m['placeholder']);
       assert.ok((m['barH'] as number) <= 52, `${w}px: resting omnibox height must stay <= 52px, got ${m['barH']}`);
@@ -732,10 +735,8 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       assert.equal(m['emptyAttr'], true, `${w}px: empty resting input must carry data-empty`);
       for (const sym of ['/', '@', '#', ':']) assert.ok(ph.includes(sym), `${w}px: placeholder missing ${sym}`);
       assert.equal(ph.includes('>'), false, `${w}px: zero > prompt in placeholder`);
+      assert.ok((m['textW'] as number) <= (m['inpW'] as number), `${w}px must fit full placeholder (textW=${m['textW']} > inpW=${m['inpW']})`);
     }
-    assert.ok((byWidth['320']!['textW'] as number) > (byWidth['320']!['inpW'] as number), '320px narrow input must truncate placeholder cleanly');
-    assert.ok((byWidth['851']!['textW'] as number) <= (byWidth['851']!['inpW'] as number), `851px must fit full placeholder (textW=${byWidth['851']!['textW']} > inpW=${byWidth['851']!['inpW']})`);
-    assert.ok((byWidth['1440']!['textW'] as number) <= (byWidth['1440']!['inpW'] as number), '1440px must fit full placeholder');
     assert.equal(res['emptyBefore'], true);
     assert.equal(res['emptyOnChar'], false, 'placeholder must hide on first character');
     assert.equal(res['emptyOnQuote'], false, 'placeholder must hide on blockquote markdown');
@@ -1972,30 +1973,41 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     assert.equal(securityAndShortcuts['imeVal'], 'plain only');
   });
 
-  it('task-6274: <imp-feed> 120Hz spring rubber-band overscroll (touch, wheel top+bottom, short feed, momentum, reversal, reduced motion, 0px settle)', async (t) => {
+  it('task-6336: native OS overscroll across <imp-scroll>, <imp-feed>, overlays & Workbench scrollers (0 preventDefault, 0 synthetic transform, overscrollBehaviorY=contain, opt-in onRefresh)', async (t) => {
     if (!cdp) return t.skip('Chrome unavailable');
+    const extraCss = [
+      'ui/components/sheet.css',
+      'ui/components/drawer.css',
+      'ui/components/list.css',
+      'ui/components/select.css',
+      'ui/components/popover.css',
+      'ui/components/menu.css',
+      'ui/components/tabs.css',
+      'ui/components/nav_stack.css',
+      'plugins/workbench/ui/settings.css',
+      'plugins/workbench/ui/feedback.css',
+      'plugins/workbench/ui/shell.css',
+      'plugins/models/ui/quota.css',
+      'plugins/swarm/ui/feed.css',
+    ].map((rel) => readFileSync(join(ROOT_DIR, rel), 'utf8')).join('\n');
+
     const r = await cdp.eval<Record<string, unknown>>(`(async () => {
       const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
-      const parseY = (tf) => {
-        if (!tf || tf === 'none') return 0;
-        const m3 = tf.match(/matrix3d\\(([^)]+)\\)/);
-        if (m3) return Number(m3[1].split(',')[13]) || 0;
-        const m2 = tf.match(/matrix\\(([^)]+)\\)/);
-        if (m2) return Number(m2[1].split(',')[5]) || 0;
-        const mt = tf.match(/translate3d\\([^,]+,\\s*([^,]+?)px/);
-        return mt ? (Number(mt[1]) || 0) : 0;
-      };
       const mkTouch = (el, id, x, y) => new Touch({ identifier: id, target: el, clientX: x, clientY: y });
-      const fireTouch = (el, type, ts) => el.dispatchEvent(new TouchEvent(type, { bubbles: true, cancelable: true, touches: ts, targetTouches: ts, changedTouches: ts }));
-      const sampleDuring = async (el, ms) => {
-        const vals = [];
-        const end = performance.now() + ms;
-        while (performance.now() < end) {
-          vals.push(Math.round(parseY(getComputedStyle(el).transform) * 100) / 100);
-          await new Promise((res) => requestAnimationFrame(() => res(null)));
-        }
-        return vals;
+      const fireTouch = (el, type, ts) => {
+        const ev = new TouchEvent(type, { bubbles: true, cancelable: true, touches: ts, targetTouches: ts, changedTouches: ts });
+        el.dispatchEvent(ev);
+        return ev.defaultPrevented;
       };
+      const fireWheel = (el, deltaY, deltaMode = 0) => {
+        const ev = new WheelEvent('wheel', { deltaY, deltaMode, bubbles: true, cancelable: true });
+        el.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      };
+
+      const styleEl = document.createElement('style');
+      styleEl.textContent = ${JSON.stringify(extraCss)};
+      document.head.appendChild(styleEl);
 
       const stage = document.getElementById('stage');
       stage.replaceChildren();
@@ -2006,195 +2018,150 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       await sleep(120);
 
       const sc = feed.querySelector('imp-scroll');
-      const clip = feed.querySelector('.imp-feed-clip');
-      const bounce = feed.querySelector('.imp-feed-bounce');
       const log = feed.querySelector('.imp-feed-log');
-      if (!sc || !clip || !bounce || !log) throw new Error('missing bounce DOM');
-
-      const clipOverflow = getComputedStyle(clip).overflowY;
-      const scScrollHBefore = sc.scrollHeight;
+      if (!sc || !log) throw new Error('missing feed DOM');
+      const hasSyntheticWrappers = Boolean(feed.querySelector('.imp-feed-clip, .imp-feed-bounce, [data-overscroll-clip], [data-overscroll-target]'));
       const maxS = sc.scrollHeight - sc.clientHeight;
-      const restingGap = Math.round((sc.getBoundingClientRect().bottom - log.getBoundingClientRect().bottom + sc.scrollTop) * 100) / 100;
 
-      // 1. Touch pull past bottom + smooth spring-back (zero instant snap, exact 0px settle).
+      // 1. Bottom & top boundary touch pull + wheel with onRefresh == null: 0 preventDefault, 0 synthetic transform/will-change.
       sc.scrollTop = maxS;
-      await sleep(30);
+      await sleep(20);
       fireTouch(sc, 'touchstart', [mkTouch(sc, 1, 200, 300)]);
-      fireTouch(sc, 'touchmove', [mkTouch(sc, 1, 200, 220)]);
-      const botPull1 = parseY(getComputedStyle(bounce).transform);
-      fireTouch(sc, 'touchmove', [mkTouch(sc, 1, 200, 80)]);
-      const botPull2 = parseY(getComputedStyle(bounce).transform);
-      const botScTf = sc.style.transform;
-      const botWcActive = bounce.style.willChange;
-      const botScrollHDelta = Math.abs(sc.scrollHeight - scScrollHBefore);
-      fireTouch(sc, 'touchend', []);
-      const botSpringSamples = await sampleDuring(bounce, 420);
-      const botSettledTf = bounce.style.transform;
-      const botSettledWc = bounce.style.willChange;
-      const botSettledAttr = sc.getAttribute('data-overscroll');
-
-      // 2. Touch pull past top + spring-back.
-      sc.scrollTop = 0;
-      await sleep(30);
-      fireTouch(sc, 'touchstart', [mkTouch(sc, 2, 200, 80)]);
-      fireTouch(sc, 'touchmove', [mkTouch(sc, 2, 200, 260)]);
-      const topPull = parseY(getComputedStyle(bounce).transform);
-      fireTouch(sc, 'touchend', []);
-      const topSpringSamples = await sampleDuring(bounce, 420);
-      const topSettledTf = bounce.style.transform;
-      const topSettledWc = bounce.style.willChange;
-
-      // 3. Wheel overscroll at BOTH top & bottom (px & line deltaMode) + opposite reversal.
-      sc.scrollTop = maxS;
-      sc.dispatchEvent(new WheelEvent('wheel', { deltaY: 40, deltaMode: 0, bubbles: true }));
-      sc.dispatchEvent(new WheelEvent('wheel', { deltaY: 40, deltaMode: 0, bubbles: true }));
-      const wheelBotY = parseY(getComputedStyle(bounce).transform);
-      // Reverse immediately with upward wheel.
-      sc.dispatchEvent(new WheelEvent('wheel', { deltaY: -40, deltaMode: 0, bubbles: true }));
-      await sleep(420);
-      const wheelBotSettled = bounce.style.transform;
-
-      sc.scrollTop = 0;
-      sc.dispatchEvent(new WheelEvent('wheel', { deltaY: -3, deltaMode: 1, bubbles: true }));
-      const wheelTopLineY = parseY(getComputedStyle(bounce).transform);
-      await sleep(500);
-      const wheelTopSettled = bounce.style.transform;
-
-      // 4. Mid-feed scrolling produces exact 0px overscroll transform.
-      sc.scrollTop = Math.round(maxS / 2);
-      sc.dispatchEvent(new WheelEvent('wheel', { deltaY: 60, deltaMode: 0, bubbles: true }));
-      const midFeedY = parseY(getComputedStyle(bounce).transform);
-      const midFeedWc = bounce.style.willChange;
-
-      // 5. Passive momentum arrival at top edge after user fling triggers soft spring bounce and settles to 0px.
-      sc.scrollTop = 120;
-      sc.dispatchEvent(new Event('scroll'));
-      fireTouch(sc, 'touchend', []);
-      await sleep(16);
-      sc.scrollTop = 0;
-      sc.dispatchEvent(new Event('scroll'));
-      const momSamples = await sampleDuring(bounce, 420);
-      const momPeak = Math.max(...momSamples);
-      const momSettledTf = bounce.style.transform;
-
-      // 6. Reduced motion (data-motion='reduce' and 'reduced') produces exact 0px bounce.
-      const checkReduced = (mode) => {
-        document.documentElement.setAttribute('data-motion', mode);
-        sc.scrollTop = 0;
-        fireTouch(sc, 'touchstart', [mkTouch(sc, 3, 200, 80)]);
-        fireTouch(sc, 'touchmove', [mkTouch(sc, 3, 200, 260)]);
-        const ty = parseY(getComputedStyle(bounce).transform);
-        fireTouch(sc, 'touchend', []);
-        sc.dispatchEvent(new WheelEvent('wheel', { deltaY: -60, deltaMode: 0, bubbles: true }));
-        const wy = parseY(getComputedStyle(bounce).transform);
-        return { ty, wy };
+      const botMove1Prevented = fireTouch(sc, 'touchmove', [mkTouch(sc, 1, 200, 220)]);
+      const botMove2Prevented = fireTouch(sc, 'touchmove', [mkTouch(sc, 1, 200, 80)]);
+      const botTransforms = {
+        scInlineTf: sc.style.transform, scInlineWc: sc.style.willChange, scCompTf: getComputedStyle(sc).transform,
+        logInlineTf: log.style.transform, logInlineWc: log.style.willChange, logCompTf: getComputedStyle(log).transform,
+        overscrollAttr: sc.getAttribute('data-overscroll'),
       };
-      const red1 = checkReduced('reduce');
-      const red2 = checkReduced('reduced');
-      document.documentElement.removeAttribute('data-motion');
+      fireTouch(sc, 'touchend', []);
+      const wheelBotPrevented = fireWheel(sc, 60, 0);
 
-      // 7. Short feed still rubber-bands and settles to 0px.
+      sc.scrollTop = 0;
+      await sleep(20);
+      fireTouch(sc, 'touchstart', [mkTouch(sc, 2, 200, 80)]);
+      const topMovePrevented = fireTouch(sc, 'touchmove', [mkTouch(sc, 2, 200, 260)]);
+      const topTransforms = {
+        scInlineTf: sc.style.transform, scInlineWc: sc.style.willChange, scCompTf: getComputedStyle(sc).transform,
+        logInlineTf: log.style.transform, logInlineWc: log.style.willChange, logCompTf: getComputedStyle(log).transform,
+        overscrollAttr: sc.getAttribute('data-overscroll'),
+      };
+      fireTouch(sc, 'touchend', []);
+      const wheelTopPxPrevented = fireWheel(sc, -60, 0);
+      const wheelTopLinePrevented = fireWheel(sc, -3, 1);
+
+      // 2. Short feed (1 item, at both top & bottom) also never prevents default or injects transforms.
       const shortFeed = document.createElement('imp-feed');
       shortFeed.style.cssText = 'display:flex;width:440px;height:400px;';
       shortFeed.items = [{ id: 's-1', author: 'a', body: 'One short message' }];
       stage.appendChild(shortFeed);
-      await sleep(80);
+      await sleep(60);
       const ssc = shortFeed.querySelector('imp-scroll');
-      const sb = shortFeed.querySelector('.imp-feed-bounce');
-      ssc.dispatchEvent(new WheelEvent('wheel', { deltaY: -50, deltaMode: 0, bubbles: true }));
-      const shortTopY = parseY(getComputedStyle(sb).transform);
-      await sleep(460);
-      const shortSettledTf = sb.style.transform;
+      fireTouch(ssc, 'touchstart', [mkTouch(ssc, 3, 200, 240)]);
+      const shortBotPrevented = fireTouch(ssc, 'touchmove', [mkTouch(ssc, 3, 200, 80)]);
+      fireTouch(ssc, 'touchend', []);
+      fireTouch(ssc, 'touchstart', [mkTouch(ssc, 4, 200, 80)]);
+      const shortTopPrevented = fireTouch(ssc, 'touchmove', [mkTouch(ssc, 4, 200, 260)]);
+      fireTouch(ssc, 'touchend', []);
+      const shortTf = ssc.style.transform;
+      shortFeed.remove();
 
-      // 8. Pinned streaming appends & programmatic jumpToLatest() / scrollToBottom() produce 0px bounce and cancel active bounce.
-      const streamMaxS = sc.scrollHeight - sc.clientHeight;
-      sc.scrollTop = streamMaxS;
-      await sleep(30);
-      fireTouch(sc, 'touchend', []); // Simulate recent user gesture to verify double-guard.
-      let streamMaxAbsY = 0;
-      const baseItems = [...feed.items];
-      for (let k = 0; k < 4; k++) {
-        baseItems.push({ id: 'stream-' + k, author: 'a', body: 'Streamed reply chunk ' + k + ' with extra height line 1 and line 2 to grow scrollHeight.' });
-        feed.items = [...baseItems];
-        await sleep(45);
-        streamMaxAbsY = Math.max(streamMaxAbsY, Math.abs(parseY(getComputedStyle(bounce).transform)));
-      }
-      const streamTf = bounce.style.transform;
-
-      // Scroll ~200px above bottom, start a bounce offset, then verify jumpToLatest() cancels & produces 0px.
-      const jumpStartMax = sc.scrollHeight - sc.clientHeight;
-      sc.scrollTop = Math.max(0, jumpStartMax - 200);
-      sc.dispatchEvent(new Event('scroll'));
-      await sleep(20);
-      fireTouch(sc, 'touchstart', [mkTouch(sc, 4, 200, 300)]);
-      fireTouch(sc, 'touchmove', [mkTouch(sc, 4, 200, 180)]);
+      // 3. Opt-in onRefresh wired: top downward pull triggers refresh() with 0 preventDefault, bottom pull has 0 preventDefault & no refresh, clearing onRefresh = null tears down cleanly.
+      let refreshCount = 0;
+      feed.onRefresh = async () => { refreshCount++; };
+      sc.scrollTop = maxS;
+      fireTouch(sc, 'touchstart', [mkTouch(sc, 5, 200, 300)]);
+      const ptrBotPrevented = fireTouch(sc, 'touchmove', [mkTouch(sc, 5, 200, 80)]);
       fireTouch(sc, 'touchend', []);
-      sc.scrollTop = jumpStartMax;
-      sc.dispatchEvent(new WheelEvent('wheel', { deltaY: 60, deltaMode: 0, bubbles: true }));
-      const preJumpAbsY = Math.abs(parseY(getComputedStyle(bounce).transform));
-      sc.scrollTop = Math.max(0, jumpStartMax - 200);
-      feed.jumpToLatest();
-      const jumpAfterSamples = await sampleDuring(bounce, 250);
-      const jumpMaxAbsY = Math.max(...jumpAfterSamples.map(Math.abs));
-      const jumpSettledTf = bounce.style.transform;
+      await sleep(10);
+      const refreshAfterBot = refreshCount;
 
-      // Same check for direct sc.scrollToBottom() from ~200px above bottom after a user touchend.
-      const scBotMax = sc.scrollHeight - sc.clientHeight;
-      sc.scrollTop = Math.max(0, scBotMax - 200);
-      sc.dispatchEvent(new Event('scroll'));
+      sc.scrollTop = 0;
+      fireTouch(sc, 'touchstart', [mkTouch(sc, 6, 200, 60)]);
+      const ptrTopPrevented = fireTouch(sc, 'touchmove', [mkTouch(sc, 6, 200, 240)]);
       fireTouch(sc, 'touchend', []);
-      await sleep(16);
-      sc.scrollToBottom();
-      const scBotSamples = await sampleDuring(bounce, 250);
-      const scBotMaxAbsY = Math.max(...scBotSamples.map(Math.abs));
-      const scBotSettledTf = bounce.style.transform;
+      await sleep(10);
+      const refreshAfterTop = refreshCount;
+      const ptrInlineTf = sc.style.transform;
 
+      feed.onRefresh = null;
+      fireTouch(sc, 'touchstart', [mkTouch(sc, 7, 200, 60)]);
+      const ptrAfterClearPrevented = fireTouch(sc, 'touchmove', [mkTouch(sc, 7, 200, 240)]);
+      fireTouch(sc, 'touchend', []);
+      await sleep(10);
+      const refreshAfterClear = refreshCount;
+
+      // 4. Verify computedStyle.overscrollBehaviorY === 'contain' (never 'none') across all scroll surfaces.
+      const surfaces = {};
+      surfaces['imp-scroll'] = getComputedStyle(sc).overscrollBehaviorY;
+      surfaces['imp-feed-scroller'] = getComputedStyle(feed.scrollerElement).overscrollBehaviorY;
+
+      const probeHost = document.createElement('div');
+      stage.appendChild(probeHost);
+      const checkSurface = (name, build) => {
+        const target = build(probeHost);
+        surfaces[name] = getComputedStyle(target).overscrollBehaviorY;
+      };
+      checkSurface('imp-dialog', (h) => { const d = document.createElement('imp-dialog'); const s = document.createElement('dialog'); s.className = 'imp-dialog-surface'; d.appendChild(s); h.appendChild(d); return s; });
+      checkSurface('imp-sheet', (h) => { const el = document.createElement('imp-sheet'); h.appendChild(el); return el; });
+      checkSurface('imp-drawer', (h) => { const el = document.createElement('imp-drawer'); h.appendChild(el); return el; });
+      checkSurface('imp-list', (h) => { const el = document.createElement('imp-list'); h.appendChild(el); return el; });
+      checkSurface('imp-select', (h) => { const el = document.createElement('imp-select'); const p = document.createElement('div'); p.className = 'imp-select-popup'; el.appendChild(p); h.appendChild(el); return p; });
+      checkSurface('imp-popover', (h) => { const el = document.createElement('imp-popover'); h.appendChild(el); return el; });
+      checkSurface('imp-menu', (h) => { const el = document.createElement('imp-menu'); h.appendChild(el); return el; });
+      checkSurface('imp-tabs-vertical', (h) => { const el = document.createElement('imp-tabs'); el.dataset.orientation = 'vertical'; const tl = document.createElement('div'); tl.setAttribute('role', 'tablist'); el.appendChild(tl); h.appendChild(el); return tl; });
+      checkSurface('imp-nav-stack-view', (h) => { const el = document.createElement('imp-nav-stack'); const v = document.createElement('div'); v.dataset.part = 'view'; el.appendChild(v); h.appendChild(el); return v; });
+      checkSurface('wb-settings', (h) => { const el = document.createElement('div'); el.className = 'imp-wb-settings'; h.appendChild(el); return el; });
+      checkSurface('wb-solo-scroll', (h) => { const el = document.createElement('div'); el.className = 'imp-wb-solo-scroll'; h.appendChild(el); return el; });
+      checkSurface('wb-feedback-form', (h) => { const el = document.createElement('div'); el.className = 'imp-wb-fb-form'; h.appendChild(el); return el; });
+      checkSurface('models-quota', (h) => { const el = document.createElement('imp-models-quota-view'); h.appendChild(el); return el; });
+      checkSurface('swarm-aux-dialog', (h) => { const el = document.createElement('div'); el.className = 'swarm-aux-dialog-body'; h.appendChild(el); return el; });
+
+      styleEl.remove();
       stage.replaceChildren();
       return {
-        clipOverflow, botPull1, botPull2, botScTf, botWcActive, botScrollHDelta,
-        botSpringNonZero: botSpringSamples.filter((v) => v < -0.5).length,
-        botSettledTf, botSettledWc, botSettledAttr,
-        topPull, topSpringNonZero: topSpringSamples.filter((v) => v > 0.5).length,
-        topSettledTf, topSettledWc,
-        wheelBotY, wheelBotSettled, wheelTopLineY, wheelTopSettled,
-        midFeedY, midFeedWc, momPeak, momSettledTf,
-        red1, red2, shortTopY, shortSettledTf, restingGap,
-        streamMaxAbsY, streamTf, preJumpAbsY, jumpMaxAbsY, jumpSettledTf, scBotMaxAbsY, scBotSettledTf,
+        hasSyntheticWrappers,
+        botMove1Prevented, botMove2Prevented, topMovePrevented,
+        wheelBotPrevented, wheelTopPxPrevented, wheelTopLinePrevented,
+        botTransforms, topTransforms,
+        shortBotPrevented, shortTopPrevented, shortTf,
+        ptrBotPrevented, refreshAfterBot, ptrTopPrevented, refreshAfterTop, ptrInlineTf,
+        ptrAfterClearPrevented, refreshAfterClear,
+        surfaces,
       };
     })()`);
 
-    assert.equal(r['clipOverflow'], 'clip');
-    assert.ok((r['botPull1'] as number) < -5, 'bottom pull step 1 moves up');
-    assert.ok((r['botPull2'] as number) < (r['botPull1'] as number) && (r['botPull2'] as number) >= -72, 'monotonically damped <= 72px');
-    assert.equal(r['botScTf'], '', '<imp-scroll> itself must stay locked');
-    assert.equal(r['botWcActive'], 'transform', 'will-change promoted during bounce');
-    assert.equal(r['botScrollHDelta'], 0, 'scrollHeight invariant during bounce');
-    assert.ok((r['botSpringNonZero'] as number) >= 2, 'smooth non-zero spring frames on bottom release');
-    assert.equal(r['botSettledTf'], '');
-    assert.equal(r['botSettledWc'], '');
-    assert.equal(r['botSettledAttr'], null);
-    assert.ok((r['topPull'] as number) > 5 && (r['topPull'] as number) <= 72);
-    assert.ok((r['topSpringNonZero'] as number) >= 2, 'smooth non-zero spring frames on top release');
-    assert.equal(r['topSettledTf'], '');
-    assert.equal(r['topSettledWc'], '');
-    assert.ok((r['wheelBotY'] as number) < -5 && (r['wheelBotY'] as number) >= -72, 'bottom wheel overscroll works');
-    assert.equal(r['wheelBotSettled'], '');
-    assert.ok((r['wheelTopLineY'] as number) > 5 && (r['wheelTopLineY'] as number) <= 72, 'line-mode wheel overscroll works');
-    assert.equal(r['wheelTopSettled'], '');
-    assert.equal(r['midFeedY'], 0);
-    assert.equal(r['midFeedWc'], '');
-    assert.ok((r['momPeak'] as number) > 1 && (r['momPeak'] as number) <= 72, 'momentum boundary arrival bounces cleanly');
-    assert.equal(r['momSettledTf'], '');
-    assert.deepEqual(r['red1'], { ty: 0, wy: 0 });
-    assert.deepEqual(r['red2'], { ty: 0, wy: 0 });
-    assert.ok((r['shortTopY'] as number) > 5 && (r['shortTopY'] as number) <= 72);
-    assert.equal(r['shortSettledTf'], '');
-    assert.equal(r['streamMaxAbsY'], 0, 'pinned streaming appends must produce 0px bounce');
-    assert.equal(r['streamTf'], '');
-    assert.ok((r['preJumpAbsY'] as number) > 5, 'active bounce present before jumpToLatest');
-    assert.equal(r['jumpMaxAbsY'], 0, 'jumpToLatest must cancel active bounce & produce 0px bounce');
-    assert.equal(r['jumpSettledTf'], '');
-    assert.equal(r['scBotMaxAbsY'], 0, 'scrollToBottom from ~200px above must produce 0px bounce');
-    assert.equal(r['scBotSettledTf'], '');
+    assert.equal(r['hasSyntheticWrappers'], false, 'no .imp-feed-clip / .imp-feed-bounce / [data-overscroll-*] wrappers');
+    assert.equal(r['botMove1Prevented'], false, 'bottom touchmove step 1 must not call preventDefault()');
+    assert.equal(r['botMove2Prevented'], false, 'bottom touchmove step 2 must not call preventDefault()');
+    assert.equal(r['topMovePrevented'], false, 'top touchmove must not call preventDefault()');
+    assert.equal(r['wheelBotPrevented'], false, 'bottom wheel must not call preventDefault()');
+    assert.equal(r['wheelTopPxPrevented'], false, 'top px wheel must not call preventDefault()');
+    assert.equal(r['wheelTopLinePrevented'], false, 'top line wheel must not call preventDefault()');
+    assert.deepEqual(r['botTransforms'], {
+      scInlineTf: '', scInlineWc: '', scCompTf: 'none',
+      logInlineTf: '', logInlineWc: '', logCompTf: 'none',
+      overscrollAttr: null,
+    });
+    assert.deepEqual(r['topTransforms'], {
+      scInlineTf: '', scInlineWc: '', scCompTf: 'none',
+      logInlineTf: '', logInlineWc: '', logCompTf: 'none',
+      overscrollAttr: null,
+    });
+    assert.equal(r['shortBotPrevented'], false);
+    assert.equal(r['shortTopPrevented'], false);
+    assert.equal(r['shortTf'], '');
+    assert.equal(r['ptrBotPrevented'], false, 'bottom pull with onRefresh wired must not call preventDefault()');
+    assert.equal(r['refreshAfterBot'], 0, 'bottom pull must not fire onRefresh');
+    assert.equal(r['ptrTopPrevented'], false, 'top pull with onRefresh wired stays passive (0 preventDefault)');
+    assert.equal(r['refreshAfterTop'], 1, 'top downward pull triggers opt-in onRefresh');
+    assert.equal(r['ptrInlineTf'], '');
+    assert.equal(r['ptrAfterClearPrevented'], false);
+    assert.equal(r['refreshAfterClear'], 1, 'clearing onRefresh = null tears down listener cleanly');
+
+    const surfaces = r['surfaces'] as Record<string, string>;
+    for (const [name, val] of Object.entries(surfaces)) {
+      assert.equal(val, 'contain', `${name} overscrollBehaviorY must be 'contain' (got '${val}')`);
+    }
   });
 });

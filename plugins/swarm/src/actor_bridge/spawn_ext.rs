@@ -16,11 +16,11 @@ use crate::spawn::{
 use crate::tools::register_swarm_domain_tools;
 use async_trait::async_trait;
 use impromptu_core::{Context, Event, Func, StateFn};
-use impromptu_host::config::{match_role_entry, try_load_config_section};
-use impromptu_host::ContextTurnExt;
+use impromptu_core::config::{match_role_entry, try_load_config_section};
+use impromptu_turn::ContextTurnExt;
 use impromptu_store::{
-    AttachedStore, Caller, CommitOp, OpenedStore, Store, StoreOpenParams, StoreServerOpener,
-    StoreRouter, StoreSlot, DEFAULT_STORE_ALIAS, STORE_AUTH_TOKEN_ENV, STORE_SOCKET_ENV,
+    AttachedStore, Caller, OpenedStore, Store, StoreOpenParams, StoreRouter, StoreServerOpener,
+    StoreSlot, DEFAULT_STORE_ALIAS, STORE_AUTH_TOKEN_ENV, STORE_SOCKET_ENV,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -75,8 +75,14 @@ impl SpawnExtension for ActorBridge {
             .tags
             .iter()
             .filter(|t| {
-                !matches!(t.as_str(), TAG_ACTOR | TAG_AGENT | TAG_OFFLINE | TAG_STATUS_STARTING)
-                    && !t.starts_with("role:")
+                !matches!(
+                    t.as_str(),
+                    TAG_ACTOR
+                        | TAG_AGENT
+                        | TAG_OFFLINE
+                        | TAG_STATUS_STARTING
+                        | super::watchdog::TAG_PAGED_OUT
+                ) && !t.starts_with("role:")
             })
             .cloned()
             .collect();
@@ -121,6 +127,8 @@ impl SpawnExtension for ActorBridge {
             if !roles.is_empty()
                 && match_role_entry(&roles, Some(r)).is_none()
                 && !matches!(r, "worker" | "lead" | "reviewer")
+                && !crate::role_fork::config_declares_pool_role(cp, r)?
+                && self.role_fork.config().policy_for_role(Some(r)).is_none()
             {
                 return Err(format!("unknown role '{r}' (not defined in [roles])"));
             }
@@ -213,6 +221,15 @@ impl SpawnExtension for ActorBridge {
 
         // Mint child-scoped HMAC auth token strictly in env (never in `argv`).
         let mut env = BTreeMap::new();
+        let mut extra_args = Vec::new();
+        if let Some(pending) = self.role_fork.take_pending_launch(&resolved.principal) {
+            for (k, v) in pending.env {
+                if k != STORE_AUTH_TOKEN_ENV && k != crate::process::ENV_STORE_ADMIN_TOKEN {
+                    env.insert(k, v);
+                }
+            }
+            extra_args = pending.extra_args;
+        }
         if let Some(ref sock) = self.cfg.store_socket {
             env.insert(STORE_SOCKET_ENV.into(), sock.to_string_lossy().into_owned());
         }
@@ -222,7 +239,7 @@ impl SpawnExtension for ActorBridge {
 
         Ok(BeforeSpawnPatch {
             env,
-            extra_args: Vec::new(),
+            extra_args,
             resolved_spec: Some(resolved),
         })
     }
@@ -273,7 +290,7 @@ impl SpawnExtension for ActorBridge {
         )?;
         let mut sp = child_ctx.system_prompt();
         if !sp.trim().is_empty() && !sp.contains(super::REPLY_BOUNDARY_PROMPT) {
-            impromptu_host::config::append_system_prompt(&mut sp, super::REPLY_BOUNDARY_PROMPT);
+            impromptu_core::config::append_system_prompt(&mut sp, super::REPLY_BOUNDARY_PROMPT);
             crate::spawn::apply_inproc_system_prompt(child_ctx, sp);
         }
         Ok(())
@@ -325,15 +342,16 @@ impl SpawnExtension for ActorBridge {
                 &delegated_tags,
             )?;
             let cid = canonical_actor_id(&spec_c.principal)?;
-            let _ = st.commit_as(
-                &Caller::new(&spec_c.principal),
-                &[],
-                &[CommitOp::RemoveTags {
-                    id: cid,
-                    tags: vec![TAG_STATUS_STARTING.into()],
-                    actor: spec_c.principal.clone(),
-                }],
-            );
+            let caller = Caller::new(&spec_c.principal);
+            if let Err(err) = super::watchdog::remove_actor_tags_host(
+                st,
+                &caller,
+                &cid,
+                vec![TAG_STATUS_STARTING.into(), super::watchdog::TAG_PAGED_OUT.into()],
+            ) {
+                eprintln!("[swarm] failed clearing startup/paged_out tags on '{cid}': {err}");
+            }
+            this.reset_page_in_retry_backoff(&cid);
             this.take_fresh_spawn_principal(&spec_c.principal);
             Ok(())
         })
@@ -379,14 +397,12 @@ impl SpawnExtension for ActorBridge {
                 }
             }
             if let Ok(cid) = canonical_actor_id(&p) {
-                let _ = st.commit_as(
-                    &Caller::new(&p),
-                    &[],
-                    &[CommitOp::RemoveTags {
-                        id: cid,
-                        tags: vec![TAG_STATUS_STARTING.into()],
-                        actor: p.clone(),
-                    }],
+                let caller = Caller::new(&p);
+                let _ = super::watchdog::remove_actor_tags_host(
+                    &st,
+                    &caller,
+                    &cid,
+                    vec![TAG_STATUS_STARTING.into()],
                 );
             }
             mark_actor_offline(&st, &p);
@@ -410,27 +426,32 @@ impl SpawnExtension for ActorBridge {
                 r != super::watchdog::REASON_IDLE_PAGE_OUT && r != "parent_shutdown"
             });
         let stop_reason = info.stop_reason.clone();
-        tokio::task::spawn_blocking(move || {
+        let info_c = info.clone();
+        let (report, fork_plan) = tokio::task::spawn_blocking(move || {
             let active_work = actor_active_node_ids(&this.cfg.store, &principal);
             let bare = strip_agent_prefix(&principal);
             let cid = canonical_actor_id(bare).unwrap_or_else(|_| format!("agent:{bare}"));
+            let existing_actor = actor_get(&this.cfg.store, bare).ok().flatten();
+            let is_fork = this.role_fork.is_tracked_fork(bare)
+                || crate::role_fork::is_fork_spec(&info_c.spec)
+                || existing_actor.as_ref().is_some_and(crate::role_fork::is_fork_actor);
             if delete {
+                this.cancel_page_in_retry(&cid);
                 let del_caller = Caller::new(bare);
                 let _ = actor_delete(&this.cfg.store, &del_caller, bare);
                 for ex in &this.cfg.extra_stores {
                     let _ = actor_delete(ex, &del_caller, bare);
                 }
             } else {
-                let _ = this.cfg.store.commit_as(
-                    &Caller::new(&principal),
-                    &[],
-                    &[CommitOp::RemoveTags {
-                        id: cid,
-                        tags: vec![TAG_STATUS_STARTING.into()],
-                        actor: principal.clone(),
-                    }],
+                let exit_caller = Caller::new(bare);
+                let _ = super::watchdog::remove_actor_tags_host(
+                    &this.cfg.store,
+                    &exit_caller,
+                    &cid,
+                    vec![TAG_STATUS_STARTING.into()],
                 );
                 if is_manual_stop {
+                    this.cancel_page_in_retry(&cid);
                     let stop_caller = Caller::new(bare);
                     let _ = actor_patch_meta(
                         &this.cfg.store,
@@ -439,6 +460,9 @@ impl SpawnExtension for ActorBridge {
                         [(META_MANUALLY_STOPPED.into(), Some(json!(true)))],
                         None,
                     );
+                    if let Err(err) = super::watchdog::clear_paged_out_meta(&this.cfg.store, bare) {
+                        eprintln!("[swarm] failed clearing paged_out on '{bare}': {err}");
+                    }
                     for ex in &this.cfg.extra_stores {
                         let _ = actor_patch_meta(
                             ex,
@@ -447,38 +471,74 @@ impl SpawnExtension for ActorBridge {
                             [(META_MANUALLY_STOPPED.into(), Some(json!(true)))],
                             None,
                         );
+                        let _ = super::watchdog::clear_paged_out_meta(ex, bare);
                     }
                 }
-                let retire_ephemeral = !is_page_out
-                    && actor_get(&this.cfg.store, bare)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|a| {
-                            is_ephemeral_actor(&a) && !super::watchdog::is_paged_out_actor(&a)
-                        });
-                if retire_ephemeral {
+                if is_fork {
                     let retire_caller = Caller::new(bare);
-                    let reason = stop_reason.as_deref().or(Some("exited"));
-                    let _ = mark_actor_retired_as(
+                    let reason = stop_reason.as_deref().or(Some("fork_exited"));
+                    if let Err(err) = crate::role_fork::retire_fork_actor(
                         &this.cfg.store,
                         Some(&retire_caller),
                         bare,
                         reason,
-                    );
+                    ) {
+                        eprintln!("[role_fork] failed retiring fork '{bare}': {err}");
+                    }
                     for ex in &this.cfg.extra_stores {
-                        let _ = mark_actor_retired_as(ex, Some(&retire_caller), bare, reason);
+                        let _ = crate::role_fork::retire_fork_actor(
+                            ex,
+                            Some(&retire_caller),
+                            bare,
+                            reason,
+                        );
                     }
                 } else {
-                    mark_actor_offline(&this.cfg.store, &principal);
-                    for ex in &this.cfg.extra_stores {
-                        mark_actor_offline(ex, &principal);
+                    let retire_ephemeral = !is_page_out
+                        && actor_get(&this.cfg.store, bare)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|a| {
+                                is_ephemeral_actor(&a) && !super::watchdog::is_paged_out_actor(&a)
+                            });
+                    if retire_ephemeral {
+                        let retire_caller = Caller::new(bare);
+                        let reason = stop_reason.as_deref().or(Some("exited"));
+                        let _ = mark_actor_retired_as(
+                            &this.cfg.store,
+                            Some(&retire_caller),
+                            bare,
+                            reason,
+                        );
+                        for ex in &this.cfg.extra_stores {
+                            let _ = mark_actor_retired_as(ex, Some(&retire_caller), bare, reason);
+                        }
+                    } else {
+                        mark_actor_offline(&this.cfg.store, &principal);
+                        for ex in &this.cfg.extra_stores {
+                            mark_actor_offline(ex, &principal);
+                        }
                     }
                 }
             }
-            AfterExitReport { active_work, suppress_wake: false }
+            let plan = if is_fork {
+                this.role_fork.finalize_fork_exit_sync(
+                    &this.cfg.store,
+                    &info_c,
+                    existing_actor.as_ref(),
+                )
+            } else {
+                None
+            };
+            let suppress_wake = plan.is_some();
+            (AfterExitReport { active_work, suppress_wake }, plan)
         })
         .await
-        .unwrap_or_default()
+        .unwrap_or_else(|_| (AfterExitReport::default(), None));
+        if let Some(plan) = fork_plan {
+            self.deliver_fork_exit_plan(plan).await;
+        }
+        report
     }
 
     async fn request_graceful_stop(
@@ -620,7 +680,7 @@ impl StoreServerOpener for InprocSharedStoreOpener {
     fn open(
         &self,
         _params: &StoreOpenParams,
-    ) -> Result<OpenedStore, impromptu_host::rpc::RpcError> {
+    ) -> Result<OpenedStore, impromptu_core::rpc::RpcError> {
         Ok(OpenedStore {
             backend: Arc::clone(self.store.backend()),
             backend_name: "inproc-rpc".into(),
@@ -641,7 +701,7 @@ fn rebind_inproc_child_store(
     role: Option<&str>,
     warm_state_seed: HashMap<String, Value>,
 ) -> Result<(), String> {
-    use impromptu_host::FuncToolExt as _;
+    use impromptu_turn::FuncToolExt as _;
 
     let bare = strip_agent_prefix(principal);
     let canonical = canonical_actor_id(bare)?;

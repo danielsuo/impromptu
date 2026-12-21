@@ -10,6 +10,31 @@ import { defineIcon } from './icon.js';
 import { defineMarkdown } from './markdown.js';
 import { emitImp, makeEl, makeIcon, upgradeProps } from './omnibox.js';
 const STATUSES = new Set(['sending', 'sent', 'streaming', 'failed', 'edited']);
+const GENERIC_HUMAN_AUTHOR_RE = /^(?:human|owner|local|user|you)$/i;
+/** Formats a message author handle for display, stripping principal prefixes and `@domain` suffixes. */
+function displayMessageAuthor(doc, raw) {
+    const s = (typeof raw === 'string' ? raw : '').trim();
+    if (!s || /\s/.test(s))
+        return s;
+    const resolveFallback = () => {
+        const metaUser = (doc.querySelector('meta[name="imp-user-name"]')?.getAttribute('content') ?? '')
+            .trim().replace(/^@+/, '').split('@')[0].toLowerCase().replace(/[^a-z0-9._-]/g, '');
+        return metaUser && !GENERIC_HUMAN_AUTHOR_RE.test(metaUser) ? metaUser : 'user';
+    };
+    if (s.includes(':')) {
+        if (/^human:/i.test(s)) {
+            const h = s.slice(6).trim().replace(/^@+/, '').split('@')[0].toLowerCase().replace(/[^a-z0-9._-]/g, '');
+            return !h || GENERIC_HUMAN_AUTHOR_RE.test(h) ? resolveFallback() : h;
+        }
+        if (/^(?:agent|system|store):/i.test(s))
+            return s.replace(/^(?:agent|system|store):/i, '') || s;
+    }
+    if (s.includes('@')) {
+        const h = s.replace(/^@+/, '').split('@')[0].toLowerCase().replace(/[^a-z0-9._-]/g, '');
+        return h ? (GENERIC_HUMAN_AUTHOR_RE.test(h) ? resolveFallback() : h) : s;
+    }
+    return GENERIC_HUMAN_AUTHOR_RE.test(s) ? resolveFallback() : s;
+}
 export function normalizeMessageTime(raw) {
     if (raw === null || raw === undefined || raw === '')
         return { iso: '', label: '' };
@@ -210,7 +235,9 @@ export class ImpMessage extends HTMLElement {
     _sync() {
         if (!this._head)
             return;
-        const author = this.author, st = this.status, pend = this.pending || st === 'sending';
+        const author = displayMessageAuthor(this.ownerDocument, this.author);
+        const st = this.status;
+        const pend = this.pending || st === 'sending';
         const taint = this.tainted, failed = st === 'failed', streaming = st === 'streaming', replies = this.replyCount;
         this._av.name = author || '–';
         this._av.src = this.avatar;

@@ -3,7 +3,7 @@
 use crate::{
     compact_slice, msgs_bytes, sys_text, threshold_for, tok, CompactionConfig,
 };
-use impromptu_host::{Message, Model, TurnState as State};
+use impromptu_turn::{Message, Model, TurnState as State};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -127,7 +127,7 @@ pub async fn run_btw(
         return Err("cancelled".into());
     }
     let prepared = build_btw_model_request(st, cfg, req)?;
-    let mut sink = |_chunk: impromptu_host::StreamChunk| {};
+    let mut sink = |_chunk: impromptu_turn::StreamChunk| {};
     let reply = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err("cancelled".into()),

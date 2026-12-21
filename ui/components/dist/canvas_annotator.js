@@ -2,7 +2,7 @@
 // @generated
 // <imp-canvas-annotator> — Domain-free DPR 2D <canvas> screenshot/image markup with irreversible redact & non-destructive crop (ui/SPEC.md §7.3 #94).
 import { attachDrivable } from '../core/drivable.js';
-import { registerEscapePreemptor } from '../core/focus.js';
+import { isElementInert, registerEscapePreemptor } from '../core/focus.js';
 import { isSafeUrl } from '../core/format.js';
 import { isPlainObject } from '../core/mount.js';
 import { attachPress } from '../core/press.js';
@@ -158,7 +158,7 @@ export class ImpCanvasAnnotator extends Host {
         this._pal = paletteFromTheme(getResolvedTheme());
         this._ensureDom(ac.signal);
         onThemeChange((t) => { this._pal = paletteFromTheme(t); this._render(); }, { signal: ac.signal });
-        registerEscapePreemptor(() => (this._textPos !== null || this._pointerId !== null) && (this._cancelActive(true), true), ac.signal);
+        registerEscapePreemptor(() => !isElementInert(this) && (this._textPos !== null || this._pointerId !== null) && (this._cancelActive(true), true), ac.signal);
         if (typeof ResizeObserver === 'function' && this._stage) {
             this._ro?.disconnect();
             this._ro = new ResizeObserver(() => this._render());
@@ -553,10 +553,13 @@ export class ImpCanvasAnnotator extends Host {
         if (!cv || !st || !img)
             return;
         const v = this._view(), dpr = clamp(this.ownerDocument.defaultView?.devicePixelRatio || 1, 1, 4);
-        const maxH = this.hasAttribute('data-fit-stage') && st.clientHeight > 0 ? st.clientHeight : 520;
-        const fit = Math.min(1, Math.max(64, st.clientWidth || v.w) / v.w, maxH / v.h);
+        const fs = this.hasAttribute('data-fit-stage');
+        const maxH = fs && st.clientHeight > 0 ? st.clientHeight : 520;
+        const fit = Math.min(1, Math.max(fs ? 1 : 64, st.clientWidth || v.w) / v.w, maxH / v.h);
         const cssW = Math.max(1, Math.round(v.w * fit)), cssH = Math.max(1, Math.round(v.h * fit));
-        const pxW = Math.max(1, Math.round(cssW * dpr)), pxH = Math.max(1, Math.round(cssH * dpr));
+        const rs = fs ? Math.min(Math.max(dpr, v.w / cssW, v.h / cssH), Math.max(dpr, 2_560 / Math.max(cssW, cssH))) : dpr;
+        const pxW = Math.max(1, Math.round(cssW * rs));
+        const pxH = Math.max(1, Math.round(cssH * rs));
         if (cv.width !== pxW)
             cv.width = pxW;
         if (cv.height !== pxH)

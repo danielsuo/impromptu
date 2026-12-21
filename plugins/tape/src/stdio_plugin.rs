@@ -9,26 +9,44 @@ use crate::lightbulb::{
 };
 pub use crate::plugin_rpc::{
     build_tape_plugin, run_plugin_io, run_stdio_plugin, TapeBranchSummaryParams,
-    TapeBranchSummaryResult, TapeRewindParams, TapeSinceSeqResult, TapeSkillUsageResult,
+    TapeBranchSummaryResult, TapeLatestSeqParams, TapeLatestSeqResult, TapeRewindParams,
+    TapeSinceSeqParams, TapeSinceSeqResult, TapeSkillUsageParams, TapeSkillUsageResult,
+    METHOD_TAPE_LATEST_SEQ, METHOD_TAPE_SINCE_SEQ, METHOD_TAPE_SKILL_USAGE,
 };
 use crate::replay::{inject_branch_summary_message, reconstruct_branch_from_path};
 use crate::trace_db::{traces_db_path_for_store, TraceDb, TrajectoryRecorder};
 use crate::{
-    non_empty, read_tape_log, summarize_abandoned_branch, Subscription, TapeBranchSummary,
-    TapeRecorder, TapeRewindResult, TapeTargetSpec,
+    non_empty, read_compact_tape_log, summarize_abandoned_branch, BranchResume, Subscription,
+    TapeBranchSummary, TapeRecorder, TapeRewindResult, TapeTargetSpec,
 };
-use impromptu_host::config::state_dir;
-use impromptu_host::plugin::{
-    contract_method_spec, CallbackDecl, CallbackDelivery, CallbackMode, EmitMsg, EventHandleResult,
-    GroupConfigEntry, HelloParams, OnTimeout, StateMeta, StateView,
-    TapeSinceSeqParams, TapeSkillUsageParams, CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD,
-    METHOD_EVENT_HANDLE, METHOD_EVENT_OBSERVE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
-    METHOD_TAPE_LATEST_SEQ, METHOD_TAPE_SINCE_SEQ, METHOD_TAPE_SKILL_USAGE, METHOD_TOOLS_LIST,
+use impromptu_core::config::state_dir;
+use impromptu_core::plugin::{
+    CallbackDecl,
+    CallbackDelivery,
+    CallbackMode,
+    EmitMsg,
+    GroupConfigEntry,
+    HelloParams,
+    OnTimeout,
+    StateMeta,
+    StateView,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_CONFIG_RELOAD,
+    METHOD_EVENT_HANDLE,
+    METHOD_EVENT_OBSERVE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{
-    MethodSpec, RpcError, RpcErrorCode, RPC_CANCEL_METHOD, RPC_METHODS_METHOD,
+use impromptu_turn::plugin::{contract_method_spec, EventHandleResult};
+use impromptu_core::rpc::{
+    MethodSpec,
+    RpcError,
+    RpcErrorCode,
+    RPC_CANCEL_METHOD,
+    RPC_METHODS_METHOD,
 };
-use impromptu_host::{JsonSchema, Message, StatePatch, TurnState as State};
+use impromptu_turn::{JsonSchema, Message, StatePatch, TurnState as State};
 use impromptu_store::{RpcStoreOpener, Store, StoreOpener, StoreTarget};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -144,12 +162,12 @@ pub fn tape_plugin_methods() -> Vec<MethodSpec> {
         METHOD_EVENT_OBSERVE,
         RPC_METHODS_METHOD,
         RPC_CANCEL_METHOD,
-        METHOD_TAPE_LATEST_SEQ,
     ]
     .into_iter()
     .map(|m| contract_method_spec(m).unwrap_or_else(|| panic!("missing contract method spec: {m}")))
     .collect();
     specs.extend([
+        MethodSpec::rpc::<TapeLatestSeqParams, TapeLatestSeqResult>(METHOD_TAPE_LATEST_SEQ),
         MethodSpec::rpc::<TapeSinceSeqParams, TapeSinceSeqResult>(METHOD_TAPE_SINCE_SEQ),
         MethodSpec::rpc::<TapeSkillUsageParams, TapeSkillUsageResult>(METHOD_TAPE_SKILL_USAGE),
         MethodSpec::rpc::<FrictionDiagnosisInput, FrictionDiagnosisReport>(
@@ -261,7 +279,7 @@ impl TapeEnvConfig {
 
     pub fn from_env_map(env: &std::collections::BTreeMap<String, String>) -> Self {
         let env_str = |k: &str| {
-            impromptu_host::plugin::env_or_process(env, k)
+            impromptu_core::plugin::env_or_process(env, k)
                 .and_then(|v| non_empty(&v).map(str::to_string))
         };
         let env_path = |k: &str| env_str(k).map(PathBuf::from);
@@ -351,32 +369,39 @@ impl TapeEnvConfig {
         Ok(())
     }
 
-    fn resolve_target(&self, agent_id: &str) -> Result<Option<TapeTargetSpec>, String> {
+    fn resolve_target(
+        &self,
+        agent_id: &str,
+    ) -> Result<(Option<TapeTargetSpec>, Option<BranchResume>), String> {
         if self.disabled {
-            return Ok(None);
+            return Ok((None, None));
         }
         if let Some(p) = &self.tape_path {
             let branch_summary = match (self.branch_summary, &self.parent_tape) {
                 (true, Some(pt)) => {
+                    let compact = read_compact_tape_log(pt)?;
                     let s = summarize_abandoned_branch(
-                        &read_tape_log(pt)?,
+                        &compact.log,
                         self.parent_node_id.as_deref(),
                     )?;
                     s.has_content().then_some(s)
                 }
                 _ => None,
             };
-            return Ok(Some(TapeTargetSpec {
-                path: p.clone(),
-                is_append: self.append,
-                parent_tape: self.parent_tape.clone(),
-                parent_node_id: self.parent_node_id.clone(),
-                restore_on_turn_start: self.restore_on_turn_start,
-                branch_summary,
-            }));
+            return Ok((
+                Some(TapeTargetSpec {
+                    path: p.clone(),
+                    is_append: self.append,
+                    parent_tape: self.parent_tape.clone(),
+                    parent_node_id: self.parent_node_id.clone(),
+                    restore_on_turn_start: self.restore_on_turn_start,
+                    branch_summary,
+                }),
+                None,
+            ));
         }
         let Some(dir) = &self.state_dir else {
-            return Ok(None);
+            return Ok((None, None));
         };
         let bm = crate::BranchMode::resolve_with_summary(
             dir,
@@ -386,16 +411,23 @@ impl TapeEnvConfig {
         )?;
         let session = self.session.as_deref().or_else(|| non_empty(agent_id)).unwrap_or("agent");
         let target = bm.prepare_tape_target(dir, session)?;
-        if self.prune && matches!(bm, crate::BranchMode::Fresh) {
-            // Run retention pruning off the `plugin/hello` critical path so scanning a large cold
-            // `blobs/` directory never blocks a tokio worker or trips `handshake_timeout_ms`.
-            let prune_dir = dir.clone();
-            let prune_cfg = self.cfg_path.clone();
-            spawn_startup_prune_with(dir, move || {
-                crate::prune_tapes_on_startup("tape", &prune_dir, prune_cfg.as_deref());
-            });
-        }
-        Ok(Some(target))
+        let resolved_branch = match bm {
+            crate::BranchMode::Fresh => {
+                if self.prune {
+                    // Run retention pruning off the `plugin/hello` critical path so scanning a
+                    // large cold `blobs/` directory never blocks a tokio worker or trips
+                    // `handshake_timeout_ms`.
+                    let prune_dir = dir.clone();
+                    let prune_cfg = self.cfg_path.clone();
+                    spawn_startup_prune_with(dir, move || {
+                        crate::prune_tapes_on_startup("tape", &prune_dir, prune_cfg.as_deref());
+                    });
+                }
+                None
+            }
+            crate::BranchMode::Resume(br) | crate::BranchMode::Fork(br) => Some(br),
+        };
+        Ok((Some(target), resolved_branch))
     }
 }
 
@@ -435,6 +467,7 @@ pub struct TapePluginRuntime {
     pub(crate) recorder: Option<TapeRecorder>,
     pub(crate) tape_path: Option<PathBuf>,
     pub(crate) trajectory: Option<TrajectoryRecorder>,
+    pub(crate) pending_trajectory: Option<(PathBuf, String)>,
     pub(crate) pending_restore_messages: Option<Vec<Message>>,
     pub(crate) pending_branch_meta: Option<crate::TapeBranchMeta>,
     pub(crate) branch_summary: Option<TapeBranchSummary>,
@@ -466,20 +499,29 @@ impl TapePluginRuntime {
         }
         let stop = CancellationToken::new();
         let mut init_error = None;
-        let target = match cfg.resolve_target(hello_agent_id) {
-            Ok(t) => t,
+        let (target, resolved_branch) = match cfg.resolve_target(hello_agent_id) {
+            Ok(pair) => pair,
             Err(e) => {
                 init_error = Some(e);
-                None
+                (None, None)
             }
         };
         let tape_path = target.as_ref().map(|t| t.path.clone());
         let mut branch_summary = target.as_ref().and_then(|t| t.branch_summary.clone());
         let mut pending_restore_messages = None;
         if let Some(tgt) = target.as_ref().filter(|t| t.restore_on_turn_start) {
-            let restore_path = tgt.parent_tape.as_deref().or(Some(tgt.path.as_path()));
-            if let Some(rp) = restore_path {
-                match reconstruct_branch_from_path(rp, tgt.parent_node_id.as_deref()) {
+            // Reuse the `BranchResume` already reconstructed by `BranchMode::resolve_with_summary`
+            // instead of re-reading and re-decoding the parent tape a second time in `plugin/hello`.
+            let restored = match resolved_branch {
+                Some(br) => Some(Ok(br)),
+                None => tgt
+                    .parent_tape
+                    .as_deref()
+                    .or(Some(tgt.path.as_path()))
+                    .map(|rp| reconstruct_branch_from_path(rp, tgt.parent_node_id.as_deref())),
+            };
+            if let Some(res) = restored {
+                match res {
                     Ok(br) => {
                         let mut msgs = (*br.state.messages).clone();
                         if branch_summary.is_none() {
@@ -505,17 +547,11 @@ impl TapePluginRuntime {
             .and_then(non_empty)
             .or_else(|| non_empty(hello_agent_id))
             .map(str::to_owned);
-        let trajectory = if tape_enabled {
-            match (cfg.store_path.as_deref(), traj_id) {
-                (Some(sp), Some(id)) => match TraceDb::open(traces_db_path_for_store(sp)) {
-                    Ok(db) => Some(TrajectoryRecorder::new(db, id, stop.clone())),
-                    Err(e) => {
-                        eprintln!("[tape] traces.db {}: {e}", sp.display());
-                        None
-                    }
-                },
-                _ => None,
-            }
+        // Defer `TraceDb::open` (which runs `PRAGMA busy_timeout=5000` + WAL/schema init under
+        // `retry_sqlite_busy`) off the synchronous `plugin/hello` path onto the first trajectory
+        // event via `spawn_blocking`, so a contended `traces.db` cannot trip `handshake_timeout_ms`.
+        let pending_trajectory = if tape_enabled {
+            cfg.store_path.clone().zip(traj_id)
         } else {
             None
         };
@@ -533,7 +569,8 @@ impl TapePluginRuntime {
         Self {
             recorder,
             tape_path,
-            trajectory,
+            trajectory: None,
+            pending_trajectory,
             pending_restore_messages,
             pending_branch_meta: None,
             branch_summary,
@@ -590,6 +627,23 @@ impl TapePluginRuntime {
         self.pending_restore_messages = None;
         self.pending_branch_meta = rewound;
         Ok(())
+    }
+
+    async fn ensure_trajectory(&mut self) {
+        if self.trajectory.is_some() {
+            return;
+        }
+        let Some((sp, id)) = self.pending_trajectory.take() else {
+            return;
+        };
+        let db_path = traces_db_path_for_store(&sp);
+        match tokio::task::spawn_blocking(move || TraceDb::open(db_path)).await {
+            Ok(Ok(db)) => {
+                self.trajectory = Some(TrajectoryRecorder::new(db, id, self.stop.clone()));
+            }
+            Ok(Err(e)) => eprintln!("[tape] traces.db {}: {e}", sp.display()),
+            Err(e) => eprintln!("[tape] traces.db {}: {e}", sp.display()),
+        }
     }
 
     async fn ensure_lightbulb_store(&mut self) {
@@ -672,6 +726,17 @@ impl TapePluginRuntime {
                 }
             }
         }
+        let force_stop = kind == EVENT_TURN_DONE
+            && payload["status"] == "preempted"
+            && payload["force_stop"].as_bool() == Some(true);
+        if kind == EVENT_APP_SHUTDOWN || force_stop {
+            if let Some(ref st) = self.attached_store {
+                st.cancel_reconnect();
+            }
+        }
+        if force_stop {
+            return (lb_state_patch, lb_emit);
+        }
         let dry_run = payload.get("dry_run").and_then(Value::as_bool) == Some(true);
         if kind == EVENT_TURN_DONE && !dry_run {
             self.ensure_lightbulb_store().await;
@@ -719,12 +784,13 @@ impl TapePluginRuntime {
                 _ => {}
             }
         }
-        if let Some(traj) = &self.trajectory {
-            if TAPE_TRAJECTORY_EVENTS.contains(&kind) {
-                traj.handle(kind, turn, payload, state).await;
-            }
-            if kind == EVENT_APP_SHUTDOWN {
-                traj.flush_all().await;
+        if kind == EVENT_APP_SHUTDOWN
+            || (kind == EVENT_TURN_DONE
+                && payload["status"] == "preempted"
+                && payload["force_stop"].as_bool() == Some(true))
+        {
+            if let Some(ref st) = self.attached_store {
+                st.cancel_reconnect();
             }
         }
         if kind == EVENT_TURN_DONE || kind == EVENT_APP_SHUTDOWN {
@@ -732,6 +798,17 @@ impl TapePluginRuntime {
                 if let Err(e) = rec.flush() {
                     self.init_error.get_or_insert(e);
                 }
+            }
+        }
+        if TAPE_TRAJECTORY_EVENTS.contains(&kind) {
+            self.ensure_trajectory().await;
+        }
+        if let Some(traj) = &self.trajectory {
+            if TAPE_TRAJECTORY_EVENTS.contains(&kind) {
+                traj.handle(kind, turn, payload, state).await;
+            }
+            if kind == EVENT_APP_SHUTDOWN {
+                traj.flush_all().await;
             }
         }
     }

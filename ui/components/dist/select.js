@@ -420,7 +420,7 @@ export class ImpSelect extends HTMLElement {
             e.stopImmediatePropagation();
             this.hide();
         } }, { signal: sc.signal });
-        this.ownerDocument.addEventListener('pointerdown', (e) => { const t = e.target instanceof Element ? e.target : null; if (t && !this.contains(t) && !getResponderChain(t).includes(pop))
+        this.ownerDocument.addEventListener('pointerdown', (e) => { const t = e.target instanceof Element ? e.target : null; if (t && !t.closest('[data-imp-preserve-overlays]') && !this.contains(t) && !getResponderChain(t).includes(pop))
             this.hide(); }, { capture: true, signal: sc.signal });
     }
     _deactivate() { delete this._pop?.dataset['impEsc']; this._btn?.removeAttribute('aria-activedescendant'); this._syncBtn(); this._scopeAc?.abort(); this._scopeAc = null; this._sig.set(false); }

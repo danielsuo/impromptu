@@ -7,9 +7,10 @@ use crate::{
     DEFAULT_MAX_MODEL_RETRIES, TURN_DONE_EVENT, TURN_ERROR_EVENT, TURN_START_EVENT,
 };
 use impromptu_core::{state_get, Context, Func, Output, Plugin};
-use impromptu_host::config::{try_load_config, try_load_config_section};
-use impromptu_host::plugin::resolve_named_plugin_group;
-use impromptu_host::{annotate_contract, OutputTurnExt, StepDecision};
+use impromptu_core::config::{try_load_config, try_load_config_section};
+use crate::plugin::resolve_named_plugin_group;
+use impromptu_core::annotate_contract;
+use crate::{OutputTurnExt, StepDecision};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -286,7 +287,7 @@ impl Plugin for TurnRetry {
     }
 
     fn register(&self, ctx: &mut Context) -> Result<(), String> {
-        use impromptu_host::ContextTurnExt;
+        use crate::ContextTurnExt;
         ctx.extensions.insert(self.clone());
         if let Some(mut obj) = ctx
             .plugin_state_get(crate::TURN_STATE_KEY)

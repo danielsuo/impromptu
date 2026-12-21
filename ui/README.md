@@ -29,10 +29,10 @@ ES2022 frontend engine (`ui/SPEC.md`), implementing `impromptu::UiBackend` via
 host (`ui/src/`):
 
 1.  **`ui/theme/` (`@imp/theme`)**: 44 semantic OKLCH tokens across `default`,
-    `warm-paper`, and `terminal` themes (`light`/`dark` + `data-contrast="more"`
-    + `forced-colors`), cascade layers (`layers.css`, `reset.css`, `scales.css`,
-    `tokens.css`, `base.css`), and synchronous zero-FOUC theme bootstrap
-    (`theme.ts`).
+    `warm-paper`, `terminal`, and `terminal-one-dark` (default, dark scheme)
+    themes (`light`/`dark` + `data-contrast="more"` + `forced-colors`), cascade
+    layers (`layers.css`, `reset.css`, `scales.css`, `tokens.css`, `base.css`),
+    and synchronous zero-FOUC theme bootstrap (`theme.ts`).
 2.  **`ui/core/` (`@imp/core`)**: Headless reactive signals (`reactive.ts`),
     3-stratum local-first Store sync + outbox (`queue.ts`, `state.ts`, `idb.ts`),
     transports (`transports/{store,sse_worker,frame,memory}.ts`), input & focus
@@ -73,8 +73,10 @@ or `--ui` / `--ui-port`.
     `GET /api/auth/status`), content-hashed `/assets/<sha16>/ui/*` &
     `/plugin-assets/<plugin>/<sha16>/ui/*` serving, SSE `/api/events`, and
     `GET /` canonical Workbench HTML + PWA assets (`/manifest.webmanifest`,
-    `/icon.svg`, `/icon-*.png`, `/apple-touch-icon.png`, `/favicon.ico`,
-    `/sw.js`). `/guardrails` redirects `303` to `/?view=guardrails`.
+    `/favicon.svg`, `/icon.svg`, `/icon-*.png`, `/apple-touch-icon.png`,
+    `/favicon.ico` rendered dynamically by `src/logo.rs` from `[ui].logo_fg` /
+    `[ui].logo_bg`, and `/sw.js`). `/guardrails` redirects `303` to
+    `/?view=guardrails`.
 -   `src/frame.rs`, `src/surface_verify.rs`, `src/ui_construct.rs`,
     `src/widget_sandbox.d.ts`: Hardened opaque `/widget_frame` sandbox host
     (`default-src 'none'`, `connect-src 'none'`, per-request CSP nonce),

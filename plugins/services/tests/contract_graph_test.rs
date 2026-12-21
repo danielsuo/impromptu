@@ -4,13 +4,18 @@
 //! config patching, runtime undeclared-emit detection, and workspace manifest strict audit.
 
 use impromptu_core::{Context, Event, Func, Output, Plugin};
-use impromptu_host::config::{load_config_json, set_plugin_group_config, set_plugin_groups_enabled};
-use impromptu_host::plugin::{
-    detect_undeclared_emits_in_callback, load_spec_from_path_with_default_grant,
-    ContextContractExt, EntityScope, FuncContractExt, PluginContractMeta, PluginGroupKind,
-    PluginSpec,
+use impromptu_core::config::load_config_json;
+use impromptu_services::plugin_config::{set_plugin_group_config, set_plugin_groups_enabled};
+use impromptu_core::contracts::{
+    detect_undeclared_emits_in_callback,
+    ContextContractExt,
+    EntityScope,
+    FuncContractExt,
+    PluginContractMeta,
+    PluginGroupKind,
 };
-use impromptu_host::{annotate_contract, annotate_contract_with_lifecycle};
+use impromptu_core::plugin::{load_spec_from_path_with_default_grant, PluginSpec};
+use impromptu_core::{annotate_contract, annotate_contract_with_lifecycle};
 use impromptu_services::{
     ContractFindingKind, ContractGraph, ContractSeverity, PluginGroupContract, ToggleCheckError,
 };
@@ -805,11 +810,15 @@ window_ms = 2000
 
 #[test]
 fn unsplit_agent_toggle_precedence_reserved_keys_and_config_stripping() {
-    use impromptu_host::plugin::{
-        RESERVED_PLUGINS_TABLE_KEYS, discover_config_root_and_builtin_plugins_tolerant,
-        exec::apply_host_and_config, host::compute_spec_hash, load_plugins_from_config,
-        load_spec_from_path_with_default_grant, rpc::HostContext,
+    use impromptu_core::plugin::{
+        RESERVED_PLUGINS_TABLE_KEYS,
+        discover_config_root_and_builtin_plugins_tolerant,
+        load_plugins_from_config,
+        load_spec_from_path_with_default_grant,
+        HostContext,
     };
+    use impromptu_core::plugin::exec::apply_host_and_config;
+    use impromptu_services::plugin_host::compute_spec_hash;
     use std::collections::BTreeMap;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1043,7 +1052,7 @@ mode = "async"
         "parameter-only [plugins.opt_off] must not auto-enable default_enabled=false plugin"
     );
     assert!(
-        impromptu_host::plugin::load_store_plugins_from_config(Some(&opt_cfg))
+        impromptu_core::plugin::load_store_plugins_from_config(Some(&opt_cfg))
             .unwrap()
             .is_empty(),
         "parameter-only [plugins.opt_store_hook] must not auto-enable default_enabled=false plugin"
@@ -1076,14 +1085,14 @@ mode = "async"
     let d_opt_on = discover_config_root_and_builtin_plugins_tolerant(Some(&opt_cfg), &[], &[]);
     assert!(d_opt_on.plugins.iter().find(|(s, _, _)| s.name == "opt_off").unwrap().1);
     let opt_store_loaded =
-        impromptu_host::plugin::load_store_plugins_from_config(Some(&opt_cfg)).unwrap();
+        impromptu_core::plugin::load_store_plugins_from_config(Some(&opt_cfg)).unwrap();
     assert_eq!(opt_store_loaded.len(), 1);
     assert_eq!(opt_store_loaded[0].name, "opt_store_hook");
 }
 
 #[test]
 fn multi_group_spec_separates_primary_only_disable_from_whole_binary_disable() {
-    use impromptu_host::plugin::{is_spec_enabled_in_config, parse_plugin_manifest_str};
+    use impromptu_core::plugin::{is_spec_enabled_in_config, parse_plugin_manifest_str};
     use std::path::Path;
 
     let raw = r#"
@@ -1165,7 +1174,7 @@ on = ["app.start"]
         }
     });
     assert!(is_spec_enabled_in_config(&pkg_spec, pkg_sibling_on.as_object(), None, None));
-    let resolved_sib = impromptu_host::plugin::resolve_spec_group_configs(
+    let resolved_sib = impromptu_core::plugin::resolve_spec_group_configs(
         &pkg_spec,
         pkg_sibling_on.as_object(),
         None,
@@ -1180,11 +1189,15 @@ on = ["app.start"]
 #[test]
 fn store_client_relay_exec_plugins_suppression_and_scoped_undeclared_emits() {
     use impromptu_core::{Context, Func, Output};
-    use impromptu_host::plugin::{
-        ContextContractExt, ExecPlugins, FuncContractExt, PluginContractMeta,
-        detect_undeclared_emits_in_callback, detect_undeclared_emits_in_callback_scoped,
-        load_spec_from_path_with_default_grant, parse_plugin_manifest_str,
+    use impromptu_core::contracts::{
+        ContextContractExt,
+        FuncContractExt,
+        PluginContractMeta,
+        detect_undeclared_emits_in_callback,
+        detect_undeclared_emits_in_callback_scoped,
     };
+    use impromptu_core::plugin::{load_spec_from_path_with_default_grant, parse_plugin_manifest_str};
+    use impromptu_turn::plugin::ExecPlugins;
     use impromptu_services::ContractSource;
     use std::path::Path;
 
@@ -1298,10 +1311,15 @@ mode = "async"
 
 #[test]
 fn store_scope_plugin_and_group_configs_ignore_top_level_host_sections() {
-    use impromptu_host::plugin::{
-        collect_disabled_group_names, exec::apply_host_and_config, is_spec_enabled_in_config,
-        parse_plugin_manifest_str, ExecPlugins, HostContext, PluginPolicyConfig,
+    use impromptu_core::plugin::{
+        collect_disabled_group_names,
+        is_spec_enabled_in_config,
+        parse_plugin_manifest_str,
+        HostContext,
+        PluginPolicyConfig,
     };
+    use impromptu_core::plugin::exec::apply_host_and_config;
+    use impromptu_turn::plugin::ExecPlugins;
 
     let tmp = tempfile::tempdir().unwrap();
     let swarm_dir = tmp.path().join("swarm");
@@ -1427,7 +1445,7 @@ timeout_secs = 45
     )
     .unwrap();
 
-    let root = impromptu_host::config::load_config_json(&cfg_path).unwrap();
+    let root = impromptu_core::config::load_config_json(&cfg_path).unwrap();
     let root_obj = root.as_object();
     let store_disabled = collect_disabled_group_names(root_obj, "store");
     assert_eq!(
@@ -1549,8 +1567,10 @@ enabled = false
 
 #[test]
 fn unified_plugins_routes_dual_scope_and_isolates_agent_vs_store_hosts() {
-    use impromptu_host::plugin::{
-        load_plugins_from_config, load_store_plugins_from_config, HostContext,
+    use impromptu_core::plugin::{
+        load_plugins_from_config,
+        load_store_plugins_from_config,
+        HostContext,
     };
     use std::collections::BTreeSet;
 
@@ -1668,7 +1688,7 @@ grant_manifest = true
     )
     .unwrap();
     let mut store_exec =
-        impromptu_host::plugin::ExecPlugins::from_store_config_with_roots(
+        impromptu_turn::plugin::ExecPlugins::from_store_config_with_roots(
             Some(&split_cfg),
             &[dual_fb.clone(), agent_only.clone()],
         )
@@ -1682,15 +1702,17 @@ grant_manifest = true
     let fb_root = store_exec.specs().iter().find(|s| s.name == "feedback").unwrap();
     assert!(fb_root.group_configs.contains_key("feedback_flywheel"));
     assert!(!fb_root.group_configs.contains_key("feedback"));
-    assert!(fb_root.allowed.allows(impromptu_host::plugin::Capability::EventsBlocking));
+    assert!(fb_root.allowed.allows(impromptu_core::plugin::Capability::EventsBlocking));
 }
 
 #[test]
 fn plugin_contracts_enforce_consumes_producers_and_table_ownership() {
-    use impromptu_host::plugin::{
-        discover_config_and_root_plugins_tolerant, load_plugins_from_config, load_spec_from_path,
-        ExecPlugins,
+    use impromptu_core::plugin::{
+        discover_config_and_root_plugins_tolerant,
+        load_plugins_from_config,
+        load_spec_from_path,
     };
+    use impromptu_turn::plugin::ExecPlugins;
     use impromptu_services::{
         check_plugin_contracts_with_producers, validate_plugin_contracts,
     };

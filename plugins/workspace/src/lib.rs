@@ -21,14 +21,21 @@ pub use tempdir::{TempDir, BACKEND_TEMPDIR};
 
 use git_worktree::integrated_head_meta_key;
 use impromptu_core::{lock_or_recover, Context, Func, Input, Output, Plugin};
-use impromptu_host::config::{parse_toml_str, try_load_config_section};
-use impromptu_host::plugin::{
-    find_builtin_plugin_bin, find_builtin_plugin_dir, plugin_spec_from_manifest, policy_for_plugin,
-    tool_decl_from_func, ConfigReloadResult, GroupConfigEntry, PluginBuilder, PluginManifest,
+use impromptu_core::config::{parse_toml_str, try_load_config_section};
+use impromptu_core::plugin::{
+    find_builtin_plugin_bin,
+    find_builtin_plugin_dir,
+    plugin_spec_from_manifest,
+    policy_for_plugin,
+    ConfigReloadResult,
+    GroupConfigEntry,
+    PluginManifest,
     PluginSpec,
 };
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
-use impromptu_host::{annotate_contract, ContextToolExt, DoorClass, FuncToolExt};
+use impromptu_turn::plugin::{tool_decl_from_func, PluginBuilder};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use impromptu_core::annotate_contract;
+use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -681,7 +688,7 @@ pub fn builtin_plugin_spec(cfg_path: Option<&Path>) -> Option<PluginSpec> {
     let has_env_bin = std::env::var_os("IMP_WORKSPACE_BIN").is_some_and(|v| !v.is_empty());
     let use_inproc = policy.cmd.is_none()
         && !has_env_bin
-        && impromptu_host::plugin::has_builtin_plugin(PLUGIN_NAME);
+        && impromptu_core::plugin::has_builtin_plugin(PLUGIN_NAME);
     let bin = if policy.cmd.is_some() || use_inproc {
         None
     } else {
@@ -706,6 +713,6 @@ pub fn builtin_plugin_spec(cfg_path: Option<&Path>) -> Option<PluginSpec> {
 }
 
 /// Returns the static `tool_decl_from_func` descriptors for the six `workspace_*` tools.
-pub fn workspace_tool_decls(ws: &Workspace) -> Vec<impromptu_host::plugin::ToolDecl> {
+pub fn workspace_tool_decls(ws: &Workspace) -> Vec<impromptu_core::plugin::ToolDecl> {
     ws.tools().iter().map(|f| tool_decl_from_func(f, None)).collect()
 }

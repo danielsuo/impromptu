@@ -3,8 +3,9 @@
 
 use crate::client::{wire_client, NetEventsConfig};
 use impromptu_core::{Context, Func, Output, Plugin};
-use impromptu_host::config::is_loopback_host;
-use impromptu_host::{annotate_contract, JsonSchema, ToolCall};
+use impromptu_core::config::is_loopback_host;
+use impromptu_core::annotate_contract;
+use impromptu_turn::{JsonSchema, ToolCall};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,10 +50,11 @@ impl Plugin for Net {
     }
 
     fn register(&self, ctx: &mut Context) -> Result<(), String> {
-        use impromptu_host::{ContextContractExt, EntityScope, PluginContractMeta};
+        use impromptu_core::{EntityScope, PluginContractMeta};
+        use impromptu_core::contracts::ContextContractExt;
         ctx.declare_plugin_contract(
             PluginContractMeta::new(NET_NAME, EntityScope::Agent)
-                .kind(impromptu_host::plugin::PluginGroupKind::Capability)
+                .kind(impromptu_core::contracts::PluginGroupKind::Capability)
                 .binary("impromptu-net")
                 .emit_schemes(&["http", "https", "ws", "wss"])
                 .lifecycle_emits(&["external", "net.request.before"]),

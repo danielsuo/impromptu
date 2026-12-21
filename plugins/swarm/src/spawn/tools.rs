@@ -13,7 +13,7 @@ use super::{
 };
 use crate::process::{opt_trimmed, validate_child_id};
 use impromptu_core::{Context, Event, Func, Output};
-use impromptu_host::{ContextToolExt, DoorClass, FuncToolExt};
+use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -27,7 +27,7 @@ fn sync_if_parent(h: &SpawnHandle, ctx: Option<&Context>) {
 
 pub(super) fn register_spawn_tools(h: &SpawnHandle, ctx: &mut Context) {
     let h1 = h.clone();
-    ctx.tool(impromptu_host::annotate_contract(
+    ctx.tool(impromptu_core::annotate_contract(
         Func::tool_typed_with_door::<AgentSpawnArgs, _, _>(
             "agent_spawn",
             "Spawn or register an actor whose topology is inferred from its target URI (inproc://, proc://, stdio://, unix://, http(s)://, ui://, or registered remote scheme).",
@@ -50,7 +50,7 @@ pub(super) fn register_spawn_tools(h: &SpawnHandle, ctx: &mut Context) {
     ));
 
     let h2 = h.clone();
-    ctx.tool(impromptu_host::annotate_contract(
+    ctx.tool(impromptu_core::annotate_contract(
         Func::tool_typed_with_door::<AgentStartArgs, _, _>(
             "agent_start",
             "Start or restart an existing child agent from its saved specification.",
@@ -73,7 +73,7 @@ pub(super) fn register_spawn_tools(h: &SpawnHandle, ctx: &mut Context) {
     ));
 
     let h3 = h.clone();
-    ctx.tool(impromptu_host::annotate_contract(
+    ctx.tool(impromptu_core::annotate_contract(
         Func::tool_typed_with_door::<AgentStopArgs, _, _>(
             "agent_stop",
             "Stop a running child agent gracefully (SIGTERM -> SIGKILL) and optionally delete it.",
@@ -91,7 +91,7 @@ pub(super) fn register_spawn_tools(h: &SpawnHandle, ctx: &mut Context) {
     ));
 
     let h4 = h.clone();
-    ctx.tool(impromptu_host::annotate_contract(
+    ctx.tool(impromptu_core::annotate_contract(
         Func::tool_typed_with_door::<AgentReloadArgs, _, _>(
             "agent_reload",
             "Perform a rolling graceful drain and restart of supervised child agents, preserving specs.",
@@ -261,6 +261,7 @@ impl SpawnHandle {
             tags: clean_opt_list(args.tags).unwrap_or_default(),
             meta: args.meta.unwrap_or(Value::Null),
             reset_circuit: false,
+            detach_on_shutdown: false,
         };
         self.spawn_spec_with_ctx(spec, false, caller_ctx).await
     }
@@ -331,7 +332,14 @@ impl SpawnHandle {
         };
         let delete = args.delete.unwrap_or(false);
         let reason = opt_trimmed(args.reason.as_deref()).unwrap_or_else(|| "agent_stop".into());
-        self.stop_internal(&principal, delete, &reason, false).await
+        let res = self.stop_internal(&principal, delete, &reason, false).await;
+        if res.is_ok()
+            && (delete || !matches!(reason.as_str(), "parent_shutdown" | "idle_page_out"))
+        {
+            let state_dir = self.config().state_dir;
+            crate::checkpoint::remove_checkpoint_for_principal(state_dir.as_deref(), &principal);
+        }
+        res
     }
 }
 

@@ -11,10 +11,11 @@
 //! `ModelDecl` parsing, and negative verification that `verifiers/doctor.sh --strict`
 //! rejects seeded boundary/door/state-view violations.
 
-use impromptu_host::config::assets::{is_pane_decl_file, parse_pane_decl_file};
-use impromptu_host::config::{discover_assets_from_paths, parse_toml_str};
-use impromptu_host::plugin::{discover_config_and_root_plugins, Capability, PluginManifest, StateView, WidgetMode};
-use impromptu_host::DoorClass;
+use impromptu_core::stack::{is_pane_decl_file, parse_pane_decl_file};
+use impromptu_core::config::parse_toml_str;
+use impromptu_core::stack::discover_assets_from_paths;
+use impromptu_core::plugin::{discover_config_and_root_plugins, Capability, PluginManifest, StateView, WidgetMode};
+use impromptu_turn::DoorClass;
 use impromptu_services::validate_plugin_contracts_with_producers;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -202,7 +203,7 @@ tables = ["litmus_notes"]
     assert!(provider.allowed.allows(Capability::Models));
     assert!(provider.allowed.allows(Capability::Tools));
     assert_eq!(provider.tools.len(), 1);
-    assert_eq!(provider.tools[0].door, Some(DoorClass::Read));
+    assert_eq!(provider.tools[0].door.as_deref(), Some(DoorClass::Read.as_str()));
 
     let notes = specs.iter().find(|s| s.name == "litmus_notes").expect("litmus_notes");
     assert!(notes.allowed.allows(Capability::Tables));
@@ -211,7 +212,7 @@ tables = ["litmus_notes"]
     assert_eq!(notes.tables.len(), 1);
     assert_eq!(notes.tables[0].name, "litmus_notes");
     assert_eq!(notes.tools.len(), 1);
-    assert_eq!(notes.tools[0].door, Some(DoorClass::TwoWay));
+    assert_eq!(notes.tools[0].door.as_deref(), Some(DoorClass::TwoWay.as_str()));
     assert_eq!(notes.callbacks.len(), 1);
     assert_eq!(notes.callbacks[0].state, StateView::Meta);
 
@@ -288,10 +289,17 @@ fn doctor_gates_reject_seeded_vendor_url_missing_door_and_hot_full_state() {
     )
     .unwrap();
     std::fs::write(root.join("core/Cargo.toml"), "[package]\nname = \"impromptu_core\"\n").unwrap();
-    std::fs::write(root.join("core/src/lib.rs"), "pub trait Plugin {}\n").unwrap();
-    std::fs::create_dir_all(root.join("host/src")).unwrap();
-    std::fs::write(root.join("host/Cargo.toml"), "[package]\nname = \"impromptu_host\"\n").unwrap();
-    std::fs::write(root.join("host/src/lib.rs"), "pub enum StateView { None, Full }\n").unwrap();
+    std::fs::write(
+        root.join("core/src/lib.rs"),
+        "pub trait Plugin {}\npub enum StateView { None, Full }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(root.join("core/src/plugin")).unwrap();
+    std::fs::write(
+        root.join("core/src/plugin/protocol.rs"),
+        "pub struct ToolDecl;\npub struct EmitMsg;\n",
+    )
+    .unwrap();
     std::fs::create_dir_all(root.join("imp/src")).unwrap();
     std::fs::write(
         root.join("imp/README.md"),

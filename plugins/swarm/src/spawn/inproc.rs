@@ -13,10 +13,11 @@ use crate::process::{
 use impromptu_core::{
     lock_or_recover, matches_event, Context, Event, EventQueue, Func, Input, Output,
 };
-use impromptu_host::config::{append_system_prompt, resolve_path};
-use impromptu_host::plugin::{ExecPlugins, InstalledPluginSpecs, PluginReloadHandle};
-use impromptu_host::process::is_sensitive_env_var;
-use impromptu_host::{ContextTurnExt, FuncToolExt};
+use impromptu_core::config::{append_system_prompt, resolve_path};
+use impromptu_core::plugin::{InstalledPluginSpecs, PluginReloadHandle};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_core::child::is_sensitive_env_var;
+use impromptu_turn::{ContextTurnExt, FuncToolExt};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -426,7 +427,7 @@ fn load_root_and_role_prompts(
     cp: &Path,
     role: &str,
 ) -> Result<(Option<String>, Option<String>), String> {
-    let root = impromptu_host::config::load_config_json(cp)?;
+    let root = impromptu_core::config::load_config_json(cp)?;
     let root_prompt = read_prompt_fields(&root, "config")?;
     let Some(raw_roles) = root.get("roles") else {
         return Ok((root_prompt, None));
@@ -434,7 +435,7 @@ fn load_root_and_role_prompts(
     let Some(roles) = raw_roles.as_object() else {
         return Err("invalid config.toml 'roles': expected table".into());
     };
-    let role_prompt = match impromptu_host::config::match_role_iter(roles.iter(), Some(role)) {
+    let role_prompt = match impromptu_core::config::match_role_iter(roles.iter(), Some(role)) {
         Some(entry) => read_prompt_fields(entry, &format!("[roles.{role}]"))?,
         None => None,
     };
@@ -465,7 +466,7 @@ fn resolve_inproc_role_system_prompt(
     let cfg_path_owned = cfg
         .config_path
         .clone()
-        .or_else(|| impromptu_host::config::config_path(&child_ctx.trusted()));
+        .or_else(|| impromptu_core::config::config_path(&child_ctx.trusted()));
     let (root_prompt, role_prompt) = match cfg_path_owned.as_deref().filter(|p| p.is_file()) {
         Some(cp) => load_root_and_role_prompts(cp, role)?,
         None => (None, None),
@@ -522,7 +523,13 @@ async fn rebind_inproc_child_tape(
     tape_spec.host.principal = Some(spec.principal.clone());
     tape_spec.host.is_subagent = true;
     tape_spec.host.spawn_depth = child_depth as usize;
-    tape_spec.host.trace_id = None;
+    tape_spec.host.trace_id = spec
+        .meta
+        .get("trace_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     if let Some(ref m) = spec.model {
         tape_spec.host.model = Some(m.clone());
         tape_spec.env.insert("IMP_TAPE_MODEL".into(), m.clone());
@@ -535,12 +542,17 @@ async fn rebind_inproc_child_tape(
     if tape_spec.config.is_null() {
         tape_spec.config = json!({});
     }
+    let resume_target = extract_extra_arg_value(&spec.extra_args, "--resume");
     if let Some(obj) = tape_spec.config.as_object_mut() {
         obj.insert("session".into(), json!(&spec.principal));
         obj.insert("prune".into(), json!(false));
-        obj.insert("restore_on_turn_start".into(), json!(false));
-        for key in ["resume", "fork", "tape_path", "mode"] {
+        for key in ["resume", "fork", "tape_path", "mode", "restore_on_turn_start"] {
             obj.remove(key);
+        }
+        if let Some(target) = resume_target {
+            obj.insert("resume".into(), json!(target));
+        } else {
+            obj.insert("restore_on_turn_start".into(), json!(false));
         }
     }
     let mut exec = ExecPlugins::from_specs(vec![tape_spec])
@@ -551,6 +563,22 @@ async fn rebind_inproc_child_tape(
     child_ctx.funcs.retain(|f| f.name != TAPE_FUNC);
     exec.register(child_ctx);
     Ok(Some(reload))
+}
+
+fn extract_extra_arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut it = args.iter();
+    let mut found = None;
+    while let Some(arg) = it.next() {
+        if arg == flag {
+            found = it.next().map(String::as_str).map(str::trim).filter(|s| !s.is_empty());
+        } else if let Some(rest) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('=')) {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                found = Some(trimmed);
+            }
+        }
+    }
+    found
 }
 
 /// Resets an `inproc://` child `Context` for `InprocForkMode::Cold`: clears inherited conversation
@@ -583,21 +611,21 @@ fn apply_inproc_role_tool_stripping(
     parent_is_lead: bool,
     child_ctx: &mut Context,
 ) -> Result<(), String> {
-    use impromptu_host::allows_tool_patterns as matches_pat;
-    use impromptu_host::RolePolicyHook;
+    use impromptu_turn::allows_tool_patterns as matches_pat;
+    use impromptu_turn::RolePolicyHook;
 
     let role = spec.role.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let cfg_path_owned = cfg
         .config_path
         .clone()
-        .or_else(|| impromptu_host::config::config_path(&child_ctx.trusted()));
+        .or_else(|| impromptu_core::config::config_path(&child_ctx.trusted()));
     let cfg_file = cfg_path_owned.as_deref().filter(|p| p.is_file());
 
     let mut explicit_sup_allow: BTreeSet<&'static str> = BTreeSet::new();
     let mut sup_deny: BTreeSet<&'static str> = BTreeSet::new();
 
     if let Some(r) = role {
-        if let Some(allow_list) = impromptu_host::config::match_role_entry(&cfg.role_tools, Some(r))
+        if let Some(allow_list) = impromptu_core::config::match_role_entry(&cfg.role_tools, Some(r))
         {
             let non_wild: Vec<String> =
                 allow_list.iter().filter(|p| p.trim() != "*").cloned().collect();
@@ -658,15 +686,15 @@ fn apply_inproc_role_tool_stripping(
 fn load_role_allow_deny_from_config(
     cp: &std::path::Path,
     role: Option<&str>,
-) -> Result<Option<impromptu_host::RoleToolFilter>, String> {
-    let root = impromptu_host::config::load_config_json(cp)?;
+) -> Result<Option<impromptu_turn::RoleToolFilter>, String> {
+    let root = impromptu_core::config::load_config_json(cp)?;
     let Some(raw_roles) = root.get("roles") else {
         return Ok(None);
     };
     let Some(roles) = raw_roles.as_object() else {
         return Err("invalid config.toml 'roles': expected table".into());
     };
-    let Some(entry) = impromptu_host::config::match_role_iter(roles.iter(), role) else {
+    let Some(entry) = impromptu_core::config::match_role_iter(roles.iter(), role) else {
         return Ok(None);
     };
     let Some(raw_tp) = entry.get("tool_policy") else {
@@ -707,7 +735,7 @@ fn load_role_allow_deny_from_config(
             })
             .collect()
     };
-    Ok(Some(impromptu_host::RoleToolFilter {
+    Ok(Some(impromptu_turn::RoleToolFilter {
         allow: parse_str_list("allow")?,
         deny: parse_str_list("deny")?,
     }))
@@ -832,12 +860,12 @@ async fn apply_inproc_child_model(
     let has_swap_handler =
         child_ctx.funcs.iter().any(|f| !f.is_tool() && matches_event(&f.on, "model.swap"));
     if !has_swap_handler {
-        if let Some(slot) = child_ctx.extensions.get::<impromptu_host::plugin::ActiveModelSlot>() {
+        if let Some(slot) = child_ctx.extensions.get::<impromptu_turn::plugin::ActiveModelSlot>() {
             slot.set(Some(target.to_string()));
         }
         return Ok(());
     }
-    let slot = child_ctx.extensions.get::<impromptu_host::plugin::ActiveModelSlot>();
+    let slot = child_ctx.extensions.get::<impromptu_turn::plugin::ActiveModelSlot>();
     let current_id = slot.as_ref().and_then(|s| s.get()).or_else(|| {
         child_ctx
             .turn_state()
@@ -961,7 +989,7 @@ async fn run_inproc_driver_loop(
                     return;
                 }
                 let driver_ev = normalize_inproc_driver_event(ev);
-                let ends_after = !keep_alive && impromptu_host::event_triggers_turn(&driver_ev);
+                let ends_after = !keep_alive && impromptu_turn::event_triggers_turn(&driver_ev);
                 let turn_finished = oneshot_done.notified();
                 sink.push(driver_ev);
                 if ends_after {

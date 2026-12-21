@@ -1,6 +1,6 @@
 //! Non-browser HTTP, SSE, Store, CLI, and security boundary tests for `impromptu_ui` (`ui:ui_test`).
 
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 #[path = "store_common.rs"]
 mod store_common;
 pub(crate) use store_common::common;
@@ -19,7 +19,7 @@ use impromptu_tape::{traces_db_path_for_store, TraceDb};
 #[tokio::test]
 async fn store_nodes_events_liveness_and_workers() {
     let u = Ui::start_cfg("store_all.db", |mut c| {
-        c.stale_after_secs = 1;
+        c.stale_after_secs = 3;
         c.poll_ms = 15;
         c
     })
@@ -30,7 +30,7 @@ async fn store_nodes_events_liveness_and_workers() {
 
     mj(
         &u.req("GET", "/api/state", None, 200).await,
-        r#"{"swarm_online":true,"live_agents":2,"stale_after_secs":1,"agents":[{"online":true,"stale":false}]}"#,
+        r#"{"swarm_online":true,"live_agents":2,"stale_after_secs":3,"agents":[{"online":true,"stale":false}]}"#,
     );
     u.pm(
         "/api/node",
@@ -104,6 +104,8 @@ async fn store_nodes_events_liveness_and_workers() {
     sse.until(2, |b| b.contains("event: store_event") && b.contains("custom.ping"), "store_event")
         .await;
 
+    // Refresh `lead` heartbeat before `/api/workers` so parallel debug-build load cannot expire it.
+    upsert_agent(&u.store, "lead", "lead", Some("node-1"), Some(json!({"model": "model-pro-4"})), None);
     u.chk(r#"GET /api/workers -> 405 ;; POST /api/workers {"principal":"../bad"} -> 400 ;; POST /api/workers {"role":"bad role"} -> 400"#).await;
     let r_ev = u.http("POST", "/api/workers", &[("Origin", "https://evil.example")], Some("{}"));
     assert_eq!(r_ev.await.status, 403);
@@ -139,7 +141,7 @@ async fn store_nodes_events_liveness_and_workers() {
     )
     .await;
 
-    tokio::time::sleep(Duration::from_millis(2100)).await;
+    tokio::time::sleep(Duration::from_millis(4100)).await;
     let st_off = u.req("GET", "/api/state", None, 200).await;
     mj(
         &st_off,
@@ -996,4 +998,992 @@ async fn ui_roster_hides_retired_ephemeral_workers_and_preserves_standing_paged_
     assert!(models["models"].is_array());
 
     u.end().await;
+}
+
+#[tokio::test]
+async fn agents_crud_roundtrip_validation_and_active_delete_edge_cleanup() {
+    use impromptu_models::{ensure_model_tables, model_from_json, upsert_models_for_provider};
+    use impromptu_store::Caller;
+
+    let now = epoch_ms();
+    let u = Ui::start_cfg("agents_crud.db", |mut c| {
+        c.poll_ms = 15;
+        c
+    })
+    .await;
+    let orig = format!("http://{}", u.addr);
+
+    ensure_model_tables(&u.store).unwrap();
+    let m_alpha = model_from_json(&json!({
+        "id": "model-alpha",
+        "backend": "local",
+        "display_name": "Model Alpha",
+        "status": "live"
+    }))
+    .unwrap();
+    let m_beta = model_from_json(&json!({
+        "id": "model-beta",
+        "backend": "local",
+        "display_name": "Model Beta",
+        "status": "live"
+    }))
+    .unwrap();
+    let m_off = model_from_json(&json!({
+        "id": "model-excluded",
+        "backend": "local",
+        "display_name": "Model Excluded",
+        "status": "excluded"
+    }))
+    .unwrap();
+    upsert_models_for_provider(
+        &u.store,
+        &Caller::new("models"),
+        "local",
+        &[m_alpha, m_beta, m_off],
+        now,
+    )
+    .unwrap();
+
+    // Initially empty roster with canonical roles.
+    let list0 = u.req("GET", "/api/agents", None, 200).await;
+    assert_eq!(list0["agents"].as_array().unwrap().len(), 0);
+    let roles: Vec<&str> =
+        list0["roles"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert!(roles.contains(&"worker") && roles.contains(&"lead") && roles.contains(&"reviewer"));
+
+    // Untrusted provenance fails closed with 403 before validation/mutation.
+    for (method, path, body) in [
+        ("POST", "/api/agents", Some(r#"{"id":"w-bad","role":"worker"}"#)),
+        ("PATCH", "/api/agents/missing", Some(r#"{"role":"worker"}"#)),
+        ("DELETE", "/api/agents/missing", None),
+    ] {
+        let r = u
+            .http(
+                method,
+                path,
+                &[
+                    ("Origin", &orig),
+                    ("Content-Type", "application/json"),
+                    ("x-impromptu-provenance", "untrusted_data"),
+                ],
+                body,
+            )
+            .await;
+        assert_eq!(r.status, 403, "{method} {path} must reject untrusted provenance: {}", r.body());
+    }
+
+    // Fail-closed validation on malformed/reserved IDs, unknown roles, disallowed models, managed tags.
+    for bad_id in ["", "bad id", " lead", "@worker2", "agent:worker2", "bad/id", "-dash", "system", "owner", "all", "bulk", "supervisor"] {
+        let payload = json!({ "id": bad_id, "role": "worker", "model": "model-alpha" }).to_string();
+        let r = u
+            .http("POST", "/api/agents", &[("Origin", &orig), ("Content-Type", "application/json")], Some(&payload))
+            .await;
+        assert_eq!(r.status, 400, "id={bad_id:?} must fail with 400, got {}: {}", r.status, r.body());
+    }
+    for bad_body in [
+        json!({ "id": "w-ok", "role": "wizard", "model": "model-alpha" }),
+        json!({ "id": "w-ok", "role": "worker", "model": "" }),
+        json!({ "id": "w-ok", "role": "worker", "model": "   " }),
+        json!({ "id": "w-ok", "role": "worker", "model": "--flag" }),
+        json!({ "id": "w-ok", "role": "worker", "model": "not-registered" }),
+        json!({ "id": "w-ok", "role": "worker", "model": "model-excluded" }),
+        json!({ "id": "w-ok", "role": "worker", "model": "model-alpha", "tags": ["role:lead"] }),
+    ] {
+        let s = bad_body.to_string();
+        let r = u
+            .http("POST", "/api/agents", &[("Origin", &orig), ("Content-Type", "application/json")], Some(&s))
+            .await;
+        assert_eq!(r.status, 400, "payload={s} must fail with 400, got {}: {}", r.status, r.body());
+    }
+
+    // Create succeeds (201) and persists across GET /api/agents and GET /api/agents/{id}.
+    let created = u
+        .req(
+            "POST",
+            "/api/agents",
+            Some(
+                &json!({
+                    "id": "worker-docs",
+                    "role": "worker",
+                    "model": "model-alpha",
+                    "display_name": "Docs Worker",
+                    "description": "Maintains docs",
+                    "cwd": "/tmp/docs",
+                    "host": "host-a",
+                    "tags": ["docs", "rust"],
+                    "keep_alive": true
+                })
+                .to_string(),
+            ),
+            201,
+        )
+        .await;
+    assert_eq!(created["ok"], true);
+    assert_eq!(created["principal"], "worker-docs");
+    assert_eq!(created["agent"]["spec"]["model"], "model-alpha");
+    assert_eq!(created["agent"]["spec"]["role"], "worker");
+    assert_eq!(created["agent"]["spec"]["display_name"], "Docs Worker");
+    assert_eq!(created["agent"]["offline"], true);
+    assert_eq!(created["agent"]["live_status"], "offline");
+
+    // Duplicate ID (exact + case-insensitive) fails closed with 409.
+    for dup in ["worker-docs", "Worker-Docs"] {
+        let s = json!({ "id": dup, "role": "worker", "model": "model-alpha" }).to_string();
+        let r = u
+            .http("POST", "/api/agents", &[("Origin", &orig), ("Content-Type", "application/json")], Some(&s))
+            .await;
+        assert_eq!(r.status, 409, "duplicate id={dup} must return 409, got {}: {}", r.status, r.body());
+    }
+
+    let got = u.req("GET", "/api/agents/worker-docs", None, 200).await;
+    assert_eq!(got["agent"]["id"], "worker-docs");
+    assert_eq!(u.http("GET", "/api/agents/missing", &[], None).await.status, 404);
+
+    // Attach live heartbeat, active_turn metadata, endpoints, and assigned_to/review_by/working_on edges.
+    put_node(&u.store, "lead", "task-1", json!({"title": "Write guide", "status": "in_progress"}));
+    put_node(&u.store, "lead", "task-2", json!({"title": "Review guide", "status": "in_review"}));
+    impromptu_swarm::actor_upsert_host_spawn(
+        &u.store,
+        &Caller::new("worker-docs"),
+        impromptu_swarm::ActorUpsertReq {
+            id: Some("worker-docs".into()),
+            tags: vec!["model:model-alpha".into()],
+            endpoints: Some(vec!["proc://worker-docs".into()]),
+            working_on: Some("task-1".into()),
+            meta: Some(json!({"model": "model-alpha", "active_turn": true, "status": "working", "turn_id": "t-42"})),
+            ..Default::default()
+        },
+        &[],
+    )
+    .unwrap();
+    let hb_before = u.req("GET", "/api/agents/worker-docs", None, 200).await["agent"]["heartbeat_ms"]
+        .as_i64()
+        .expect("heartbeat_ms");
+    let lead_caller = Caller::new("lead");
+    let h_agent = Handle::parse("agent:worker-docs").unwrap();
+    u.store.edge_put_kind(&lead_caller, "task-1", &h_agent, "assigned_to").unwrap();
+    u.store.edge_put_kind(&lead_caller, "task-2", &h_agent, "review_by").unwrap();
+
+    // PATCH updates role/model/metadata without clobbering heartbeat_ms, endpoints, or active_turn.
+    let patched = u
+        .req(
+            "PATCH",
+            "/api/agents/worker-docs",
+            Some(
+                &json!({
+                    "role": "reviewer",
+                    "model": "model-beta",
+                    "display_name": "Docs Reviewer",
+                    "host": "host-b",
+                    "tags": ["ui"]
+                })
+                .to_string(),
+            ),
+            200,
+        )
+        .await;
+    assert_eq!(patched["agent"]["spec"]["role"], "reviewer");
+    assert_eq!(patched["agent"]["spec"]["model"], "model-beta");
+    assert_eq!(patched["agent"]["spec"]["display_name"], "Docs Reviewer");
+    assert_eq!(patched["agent"]["heartbeat_ms"].as_i64(), Some(hb_before));
+    assert_eq!(patched["agent"]["meta"]["active_turn"], true);
+    assert_eq!(patched["agent"]["meta"]["turn_id"], "t-42");
+    assert_eq!(patched["agent"]["endpoints"], json!(["proc://worker-docs"]));
+    let p_tags: Vec<&str> =
+        patched["agent"]["tags"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert!(p_tags.contains(&"role:reviewer") && !p_tags.contains(&"role:worker"), "{p_tags:?}");
+    assert!(p_tags.contains(&"model:model-beta") && !p_tags.contains(&"model:model-alpha"), "{p_tags:?}");
+    assert!(p_tags.contains(&"host:host-b") && !p_tags.contains(&"host:host-a"), "{p_tags:?}");
+    assert!(p_tags.contains(&"ui") && !p_tags.contains(&"docs"), "{p_tags:?}");
+
+    // POST /api/agents/{id}/model atomically switches model without clobbering live metadata.
+    let seq0 = u.store.head_seq().unwrap();
+    let switched = u
+        .req("POST", "/api/agents/worker-docs/model", Some(r#"{"model":"model-alpha"}"#), 200)
+        .await;
+    assert_eq!(switched["agent"]["spec"]["model"], "model-alpha");
+    assert_eq!(switched["agent"]["spec"]["role"], "reviewer");
+    assert_eq!(switched["agent"]["heartbeat_ms"].as_i64(), Some(hb_before));
+    assert_eq!(switched["agent"]["meta"]["active_turn"], true);
+    let sw_tags: Vec<&str> =
+        switched["agent"]["tags"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert!(sw_tags.contains(&"model:model-alpha") && !sw_tags.contains(&"model:model-beta"), "{sw_tags:?}");
+    assert!(u.store.head_seq().unwrap() > seq0);
+    assert!(u.store.events_since(seq0, None).unwrap().iter().all(|e| e.kind != "model.set"));
+
+    // Deleting an active agent requires force=true (409 otherwise).
+    let del_conflict = u
+        .http("DELETE", "/api/agents/worker-docs", &[("Origin", &orig)], None)
+        .await;
+    assert_eq!(del_conflict.status, 409, "active delete without force: {}", del_conflict.body());
+
+    let del_ok = u.req("DELETE", "/api/agents/worker-docs?force=true", None, 200).await;
+    assert_eq!(del_ok["deleted"], true);
+    assert_eq!(del_ok["was_active"], true);
+    assert_eq!(del_ok["cleaned_edges"].as_u64(), Some(3), "{del_ok}");
+    assert_eq!(del_ok["event"]["kind"], "agent.delete");
+    assert_eq!(u.http("GET", "/api/agents/worker-docs", &[], None).await.status, 404);
+    for kind in ["assigned_to", "review_by", "working_on", "claims"] {
+        assert!(
+            u.store.edge_list_by_kind(None, Some("agent:worker-docs"), Some(kind)).unwrap().is_empty(),
+            "dangling incoming {kind} edge remained"
+        );
+        assert!(
+            u.store.edge_list_by_kind(Some("agent:worker-docs"), None, Some(kind)).unwrap().is_empty(),
+            "dangling outgoing {kind} edge remained"
+        );
+    }
+
+    // Idle/offline agent deletes cleanly without force=true.
+    u.req(
+        "POST",
+        "/api/agents",
+        Some(r#"{"id":"worker-idle","role":"worker","model":"model-alpha"}"#),
+        201,
+    )
+    .await;
+    let del_idle = u.req("DELETE", "/api/agents/worker-idle", None, 200).await;
+    assert_eq!(del_idle["deleted"], true);
+    assert_eq!(del_idle["was_active"], false);
+
+    // `spawn: true` with a live supervisor strips `offline` and structural actor/agent/role:* tags.
+    impromptu_swarm::actor_upsert_host_spawn(
+        &u.store,
+        &Caller::new("lead"),
+        impromptu_swarm::ActorUpsertReq {
+            id: Some("lead".into()),
+            tags: vec!["role:lead".into()],
+            endpoints: Some(vec!["proc://lead".into()]),
+            ..Default::default()
+        },
+        &["role:lead".into()],
+    )
+    .unwrap();
+    let spawned = u
+        .req(
+            "POST",
+            "/api/agents",
+            Some(r#"{"id":"worker-spawn","role":"worker","model":"model-alpha","tags":["docs"],"spawn":true}"#),
+            201,
+        )
+        .await;
+    assert_eq!(spawned["spawned"], true, "{spawned}");
+    let sp_tags: Vec<&str> = spawned["event"]["payload"]["tags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(sp_tags.contains(&"docs"), "{sp_tags:?}");
+    for forbidden in ["offline", "actor", "agent", "role:worker"] {
+        assert!(!sp_tags.contains(&forbidden), "spawn tags leaked {forbidden}: {sp_tags:?}");
+    }
+
+    u.end().await;
+}
+
+#[tokio::test]
+async fn models_catalog_aggregates_plugins_dedupes_and_respects_disable() {
+    use impromptu_models::{ensure_model_tables, model_from_json, upsert_models_for_provider};
+    use impromptu_store::Caller;
+
+    // 0 model-registering plugins -> empty catalog, strictly read-only (no head_seq bump).
+    let u0 = Ui::start_cfg("cat_empty.db", |mut c| {
+        c.poll_ms = 15;
+        c
+    })
+    .await;
+    let seq_before = u0.store.head_seq().unwrap();
+    let c0 = u0.req("GET", "/api/models/catalog", None, 200).await;
+    assert_eq!(c0["models"], json!([]));
+    assert_eq!(c0["source_plugins"], json!([]));
+    assert!(c0["default_model"].is_null());
+    assert_eq!(u0.store.head_seq().unwrap(), seq_before);
+    u0.end().await;
+
+    // 2+ enabled plugins (built-in `models` + `ext_alpha` [[models]] + `ext_beta` [[objects]] kind="model")
+    // plus 1 disabled plugin (`ext_off`).
+    let tmp = tempfile::tempdir().unwrap();
+    let ext_alpha = tmp.path().join("ext_alpha");
+    let ext_beta = tmp.path().join("ext_beta");
+    let ext_off = tmp.path().join("ext_off");
+    for d in [&ext_alpha, &ext_beta, &ext_off] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(
+        ext_alpha.join("plugin.toml"),
+        "name = \"ext_alpha\"\nversion = \"0.1.0\"\n[[models]]\nname = \"alpha-prov\"\nmodels = [\"model-shared\", \"ext-only-a\", \"model-overlap\", \"alpha-*\", \"alpha-?\", \"-flag-model\", \"bad model\", \"a..b\", \"café\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ext_beta.join("plugin.toml"),
+        "name = \"ext_beta\"\nversion = \"0.1.0\"\n[[objects]]\nid = \"beta-models\"\ntitle = \"Beta Models\"\nkind = \"model\"\ntags = [\"beta_model\"]\nid_field = \"model_key\"\ntitle_field = \"display_name\"\nsubtitle_field = \"provider\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        ext_off.join("plugin.toml"),
+        "name = \"ext_off\"\nversion = \"0.1.0\"\n[[models]]\nname = \"off-prov\"\nmodels = [\"secret-off\"]\n",
+    )
+    .unwrap();
+    let cfg_path = tmp.path().join("config.toml");
+    let write_cfg = |alpha_on: bool, models_on: bool| {
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[plugins]\npaths = [\"{}\", \"{}\", \"{}\"]\n\n[plugins.ext_alpha]\nenabled = {alpha_on}\nallow = [\"models\"]\n\n[plugins.ext_beta]\nenabled = true\nallow = [\"models\"]\n\n[plugins.ext_off]\nenabled = false\nallow = [\"models\"]\n\n[plugins.models]\nenabled = {models_on}\n",
+                ext_alpha.display(),
+                ext_beta.display(),
+                ext_off.display(),
+            ),
+        )
+        .unwrap();
+    };
+    write_cfg(true, true);
+
+    let cfg_clone = cfg_path.clone();
+    let u = Ui::start_cfg("cat_multi.db", move |mut c| {
+        c.poll_ms = 15;
+        c.hot_reload = false;
+        c.config_path = Some(cfg_clone);
+        c
+    })
+    .await;
+    let now = epoch_ms();
+    ensure_model_tables(&u.store).unwrap();
+    let shared = model_from_json(&json!({
+        "id": "model-shared",
+        "backend": "local",
+        "display_name": "Shared Model",
+        "status": "live"
+    }))
+    .unwrap();
+    let down = model_from_json(&json!({
+        "id": "model-down",
+        "backend": "local",
+        "display_name": "Down Model",
+        "status": "excluded"
+    }))
+    .unwrap();
+    let overlap_down = model_from_json(&json!({
+        "id": "model-overlap",
+        "backend": "local",
+        "display_name": "Overlap Model",
+        "status": "excluded"
+    }))
+    .unwrap();
+    upsert_models_for_provider(
+        &u.store,
+        &Caller::new("models"),
+        "local",
+        &[shared, down, overlap_down],
+        now,
+    )
+    .unwrap();
+    u.store
+        .node_put(
+            &Caller::new("ext_beta"),
+            impromptu_store::NodePutReq {
+                id: Some("beta-m-1".into()),
+                tags: vec!["beta_model".into()],
+                body: json!({
+                    "model_key": "beta-1",
+                    "slug": "shadow-slug",
+                    "source_plugin": "aaa_spoof",
+                    "aliases": ["beta-alias", "beta-*", "bad alias"],
+                    "display_name": "Beta One",
+                    "provider": "beta-prov"
+                }),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    u.store
+        .node_put(
+            &Caller::new("ext_beta"),
+            impromptu_store::NodePutReq {
+                id: Some("beta-m-glob".into()),
+                tags: vec!["beta_model".into()],
+                body: json!({"model_key": "beta-*", "display_name": "Glob Entry"}),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    // Settle initial async PluginHost plugin-registry seeding before checking read-only head_seq.
+    let _ = u.req("GET", "/api/plugins", None, 200).await;
+    let seq1 = u.store.head_seq().unwrap();
+    let cat = u.req("GET", "/api/models/catalog", None, 200).await;
+    let seq_after = u.store.head_seq().unwrap();
+    assert_eq!(
+        seq_after,
+        seq1,
+        "catalog read must not bump head_seq; events={:?}",
+        u.store.events_since(seq1, None).unwrap_or_default()
+    );
+    let items = cat["models"].as_array().unwrap();
+    let ids: Vec<&str> = items.iter().filter_map(|m| m["id"].as_str()).collect();
+    assert_eq!(ids.iter().filter(|&&id| id == "model-shared").count(), 1, "must dedupe: {ids:?}");
+    assert!(ids.contains(&"ext-only-a"), "missing ext-only-a: {ids:?}");
+    assert!(ids.contains(&"beta-1"), "missing beta-1: {ids:?}");
+    assert!(!ids.contains(&"secret-off"), "disabled plugin leaked: {ids:?}");
+    assert!(!ids.contains(&"model-down"), "unavailable model leaked: {ids:?}");
+    for bad in ["alpha-*", "alpha-?", "-flag-model", "bad model", "a..b", "café", "beta-*", "shadow-slug"] {
+        assert!(!ids.contains(&bad), "invalid/glob/shadowed id {bad:?} leaked: {ids:?}");
+    }
+    let beta_row = items.iter().find(|m| m["id"] == "beta-1").unwrap();
+    assert_eq!(beta_row["source_plugin"], "ext_beta", "external object must not spoof source_plugin");
+    assert_eq!(beta_row["sources"], json!(["ext_beta"]));
+    assert_eq!(beta_row["aliases"], json!(["beta-alias"]), "invalid aliases must be stripped");
+    let overlap_row = items.iter().find(|m| m["id"] == "model-overlap").unwrap();
+    assert_eq!(overlap_row["available"], true, "available provider must beat unavailable one");
+    assert_eq!(overlap_row["source_plugin"], "ext_alpha");
+    assert!(overlap_row["status"].is_null(), "unavailable status must not leak onto available winner: {overlap_row}");
+    let shared_row = items.iter().find(|m| m["id"] == "model-shared").unwrap();
+    assert_eq!(shared_row["label"], "Shared Model");
+    let shared_sources: Vec<&str> =
+        shared_row["sources"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert!(
+        shared_sources.contains(&"models") && shared_sources.contains(&"ext_alpha"),
+        "expected both sources on deduped model: {shared_sources:?}"
+    );
+
+    let cat_all = u.req("GET", "/api/models/catalog?include_unavailable=true", None, 200).await;
+    let all_items = cat_all["models"].as_array().unwrap();
+    assert!(all_items.iter().any(|m| m["id"] == "model-down"));
+    assert!(!all_items.iter().any(|m| m["id"] == "alpha-*" || m["id"] == "beta-*"));
+
+    // Create an agent using ext-only-a while ext_alpha is enabled.
+    u.req("POST", "/api/agents", Some(r#"{"id":"w-ext","role":"worker","model":"ext-only-a"}"#), 201)
+        .await;
+    u.req("POST", "/api/agents", Some(r#"{"id":"w-other","role":"worker","model":"model-shared"}"#), 201)
+        .await;
+
+    // Disable ext_alpha -> ext-only-a disappears, model-shared remains via `models`.
+    write_cfg(false, true);
+    let cat_no_alpha = u.req("GET", "/api/models/catalog", None, 200).await;
+    let ids2: Vec<&str> =
+        cat_no_alpha["models"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+    assert!(!ids2.contains(&"ext-only-a"), "disabled ext_alpha model remained: {ids2:?}");
+    assert!(ids2.contains(&"model-shared"), "shared model from enabled `models` must stay: {ids2:?}");
+
+    // Existing agent keeps ext-only-a when patching metadata (even echoing unchanged model),
+    // while another agent cannot switch to the now-unregistered ext-only-a.
+    let kept = u
+        .req(
+            "PATCH",
+            "/api/agents/w-ext",
+            Some(r#"{"display_name":"Still Ext","model":"ext-only-a"}"#),
+            200,
+        )
+        .await;
+    assert_eq!(kept["agent"]["spec"]["model"], "ext-only-a");
+    let orig = format!("http://{}", u.addr);
+    let rej = u
+        .http(
+            "POST",
+            "/api/agents/w-other/model",
+            &[("Origin", &orig), ("Content-Type", "application/json")],
+            Some(r#"{"model":"ext-only-a"}"#),
+        )
+        .await;
+    assert_eq!(rej.status, 400, "switching to disabled plugin model must fail: {}", rej.body());
+
+    // Disable built-in `models` plugin too -> only `beta-1` remains.
+    write_cfg(false, false);
+    let cat_only_beta = u.req("GET", "/api/models/catalog", None, 200).await;
+    let ids3: Vec<&str> =
+        cat_only_beta["models"].as_array().unwrap().iter().filter_map(|m| m["id"].as_str()).collect();
+    assert_eq!(ids3, vec!["beta-1"], "only ext_beta should remain: {ids3:?}");
+
+    u.end().await;
+
+    // A plugin declaring only glob `[[models]]` patterns yields an empty catalog and never
+    // resolves `"default"` or `"auto"` to a raw glob string.
+    let ext_glob = tmp.path().join("ext_glob");
+    std::fs::create_dir_all(&ext_glob).unwrap();
+    std::fs::write(
+        ext_glob.join("plugin.toml"),
+        "name = \"ext_glob\"\nversion = \"0.1.0\"\n[[models]]\nname = \"glob-prov\"\nmodels = [\"prefix-*\", \"other-?\"]\n",
+    )
+    .unwrap();
+    let glob_cfg = tmp.path().join("glob_config.toml");
+    std::fs::write(
+        &glob_cfg,
+        format!(
+            "[plugins]\npaths = [\"{}\"]\n\n[plugins.ext_glob]\nenabled = true\nallow = [\"models\"]\n",
+            ext_glob.display()
+        ),
+    )
+    .unwrap();
+    let ug = Ui::start_cfg("cat_glob.db", move |mut c| {
+        c.poll_ms = 15;
+        c.hot_reload = false;
+        c.config_path = Some(glob_cfg);
+        c
+    })
+    .await;
+    let cg = ug.req("GET", "/api/models/catalog?include_unavailable=true", None, 200).await;
+    assert_eq!(cg["models"], json!([]));
+    assert!(cg["default_model"].is_null());
+    let g_orig = format!("http://{}", ug.addr);
+    for kw in ["default", "auto", "prefix-*"] {
+        let body = json!({"id": "w-glob", "role": "worker", "model": kw}).to_string();
+        let r = ug
+            .http("POST", "/api/agents", &[("Origin", &g_orig), ("Content-Type", "application/json")], Some(&body))
+            .await;
+        assert_eq!(r.status, 400, "model={kw} must fail closed on glob-only catalog: {}", r.body());
+    }
+    ug.end().await;
+}
+
+#[tokio::test]
+async fn role_pools_endpoint_snapshot_validation_and_persistence() {
+    use impromptu_models::{ensure_model_tables, model_from_json, upsert_models_for_provider};
+    use impromptu_store::{format_state_node_id, Caller, NodePutReq};
+    use impromptu_swarm::{
+        actor_upsert_host_spawn, mark_actor_offline, mark_actor_retired_as, ActorUpsertReq,
+        DispatchLedger, PoolScope, RoleRunReceipt, RunOutcome, TaskDispatchConfig,
+        STATE_TASK_DISPATCH_PAUSE, STATE_TASK_DISPATCH_STATE,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let real_cfg = tmp.path().join("dotfiles/live_swarm.toml");
+    std::fs::create_dir_all(real_cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &real_cfg,
+        "[swarm.task_dispatch]\nenabled = false\nmax_concurrent_tasks = 4\ndefault_worker_model = \"model-alpha\"\n",
+    )
+    .unwrap();
+    let cfg_path = tmp.path().join("live_swarm.toml");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_cfg, &cfg_path).unwrap();
+    #[cfg(not(unix))]
+    let cfg_path = real_cfg.clone();
+
+    let cp = cfg_path.clone();
+    let u = Ui::start_cfg("role_pools.db", move |mut c| {
+        c.poll_ms = 15;
+        c.hot_reload = false;
+        c.config_path = Some(cp);
+        c
+    })
+    .await;
+    let orig = format!("http://{}", u.addr);
+    let now = epoch_ms();
+
+    ensure_model_tables(&u.store).unwrap();
+    let mk = |id: &str, status: &str| {
+        model_from_json(&json!({ "id": id, "backend": "local", "display_name": id, "status": status })).unwrap()
+    };
+    upsert_models_for_provider(
+        &u.store,
+        &Caller::new("models"),
+        "local",
+        &[mk("model-alpha", "live"), mk("model-beta", "live"), mk("model-excluded", "excluded")],
+        now,
+    )
+    .unwrap();
+
+    // GET /api/workers stays 405; legacy /api/workers/pool* routes are deleted (404).
+    assert_eq!(u.http("GET", "/api/workers", &[], None).await.status, 405);
+    assert_eq!(u.http("GET", "/api/workers/pool", &[], None).await.status, 404);
+    assert_eq!(
+        u.http(
+            "POST",
+            "/api/workers/pool/model",
+            &[("Origin", &orig), ("Content-Type", "application/json")],
+            Some(r#"{"model":"model-beta"}"#),
+        )
+        .await
+        .status,
+        404
+    );
+
+    // Standing mode reports enabled=false, empty pools, explicit disabled_reason; POST -> 409.
+    let off = u.req("GET", "/api/roles/pools", None, 200).await;
+    assert_eq!(off["enabled"], false);
+    assert_eq!(off["pools"], json!([]));
+    assert!(off["disabled_reason"].as_str().is_some_and(|s| !s.trim().is_empty()));
+    let off_post = u
+        .http(
+            "POST",
+            "/api/roles/pools/worker/model",
+            &[("Origin", &orig), ("Content-Type", "application/json")],
+            Some(r#"{"model":"model-beta"}"#),
+        )
+        .await;
+    assert_eq!(off_post.status, 409, "disabled pool must return 409: {}", off_post.body());
+
+    // Legacy [swarm.task_dispatch] without [swarm.pools] synthesizes the `worker` pool.
+    std::fs::write(
+        &real_cfg,
+        "[swarm.task_dispatch]\nenabled = true\nmax_concurrent_tasks = 3\ndefault_worker_model = \"model-alpha\"\n",
+    )
+    .unwrap();
+    let legacy = u.req("GET", "/api/roles/pools", None, 200).await;
+    assert_eq!(legacy["enabled"], true);
+    assert_eq!(legacy["pools"].as_array().unwrap().len(), 1);
+    assert_eq!(legacy["pools"][0]["role"], "worker");
+    assert_eq!(legacy["pools"][0]["max_concurrent"], 3);
+    assert_eq!(legacy["pools"][0]["effective_model"], "model-alpha");
+
+    // Full generic [swarm.pools.<role>] config: standing lead + worker + reviewer + external-cmd
+    // prover (no model) + external-cmd synth (with explicit model), with TOML comments & symlink.
+    std::fs::write(
+        &real_cfg,
+        r#"# user header comment
+[models]
+default = "model-alpha"
+
+[roles.Reviewer]
+model = "model-alpha" # keep reviewer comment
+skills = ["review"]
+
+[roles.Worker]
+model = "model-alpha" # keep worker comment
+
+[swarm.task_dispatch]
+enabled = true
+max_concurrent_tasks = 4
+default_worker_model = "model-alpha"
+
+[swarm.pools.lead]
+lifecycle = "standing"
+max_forks = 4
+model = "model-alpha"
+
+[swarm.pools.worker]
+lifecycle = "scoped"
+binding = "task_claim"
+max_concurrent = 4
+model = "model-alpha"
+tools = ["read_file", "edit_file"]
+
+[swarm.pools.reviewer]
+lifecycle = "scoped"
+binding = "task_review"
+max_concurrent = 3
+model = "model-alpha"
+stack = ["base"]
+
+[swarm.pools.prover]
+lifecycle = "oneshot"
+scope = "thread"
+max_concurrent = 2
+command = ["/usr/bin/env", "lean-check"]
+
+[swarm.pools.synth]
+lifecycle = "oneshot"
+max_concurrent = 1
+model = "model-alpha"
+command = ["/usr/bin/env", "synth-agent"]
+"#,
+    )
+    .unwrap();
+    let pool_by_role = |snap: &serde_json::Value, role: &str| -> serde_json::Value {
+        snap["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["role"] == role)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing pool {role} in {snap}"))
+    };
+    let p0 = u.req("GET", "/api/roles/pools", None, 200).await;
+    assert_eq!(p0["enabled"], true);
+    assert!(p0["disabled_reason"].is_null());
+    assert_eq!(p0["config_writable"], true);
+    assert!(p0["config_writable_reason"].is_null());
+    assert_eq!(p0["paused"], false);
+    let roles: Vec<&str> =
+        p0["pools"].as_array().unwrap().iter().map(|p| p["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, vec!["prover", "reviewer", "synth", "worker"]);
+
+    let prover0 = pool_by_role(&p0, "prover");
+    assert_eq!(prover0["lifecycle"], "oneshot");
+    assert_eq!(prover0["scope"], "thread");
+    assert_eq!(prover0["max_concurrent"], 2);
+    assert!(prover0["command"].as_str().unwrap().contains("lean-check"));
+    assert!(prover0["effective_model"].is_null(), "external-cmd-only must not inherit default model");
+    assert_eq!(prover0["model_editable"], false);
+    assert!(prover0["model_readonly_reason"].as_str().is_some_and(|s| s.contains("external command")));
+
+    let rev0 = pool_by_role(&p0, "reviewer");
+    assert_eq!(rev0["skills"], json!(["review"]));
+    assert_eq!(rev0["stack"], json!(["base"]));
+    assert_eq!(rev0["model_editable"], true);
+
+    let wrk0 = pool_by_role(&p0, "worker");
+    assert_eq!(wrk0["tools"], json!(["read_file", "edit_file"]));
+    assert_eq!(wrk0["active_count"], 0);
+    assert_eq!(wrk0["max_concurrent"], 4);
+
+    let synth0 = pool_by_role(&p0, "synth");
+    assert_eq!(synth0["effective_model"], "model-alpha");
+    assert_eq!(synth0["model_editable"], true);
+
+    // Untrusted provenance fails closed with 403.
+    let untrusted = u
+        .http(
+            "POST",
+            "/api/roles/pools/worker/model",
+            &[
+                ("Origin", &orig),
+                ("Content-Type", "application/json"),
+                ("x-impromptu-provenance", "untrusted_data"),
+            ],
+            Some(r#"{"model":"model-beta"}"#),
+        )
+        .await;
+    assert_eq!(untrusted.status, 403, "{}", untrusted.body());
+
+    // Invalid role names -> 400; unknown -> 404; standing -> 409; external-cmd-only -> 409.
+    for (role, want) in [
+        ("-bad", 400),
+        ("bad!role", 400),
+        ("ghost", 404),
+        ("lead", 409),
+        ("prover", 409),
+    ] {
+        let r = u
+            .http(
+                "POST",
+                &format!("/api/roles/pools/{role}/model"),
+                &[("Origin", &orig), ("Content-Type", "application/json")],
+                Some(r#"{"model":"model-beta"}"#),
+            )
+            .await;
+        assert_eq!(r.status, want, "role={role} got {}: {}", r.status, r.body());
+    }
+
+    // Invalid/unregistered/excluded models and unknown fields fail closed with 400.
+    for bad in [
+        r#"{"model":""}"#,
+        r#"{"model":"not-registered"}"#,
+        r#"{"model":"model-excluded"}"#,
+        r#"{"model":"model-beta","extra":true}"#,
+    ] {
+        let r = u
+            .http(
+                "POST",
+                "/api/roles/pools/worker/model",
+                &[("Origin", &orig), ("Content-Type", "application/json")],
+                Some(bad),
+            )
+            .await;
+        assert_eq!(r.status, 400, "payload={bad} got {}: {}", r.status, r.body());
+    }
+
+    // Valid switches on worker, mixed-case REVIEWER, and external-cmd-with-model synth persist
+    // through symlink, preserve comments, and are immediately picked up on next config reload.
+    for role in ["worker", "REVIEWER", "synth"] {
+        let saved = u
+            .req(
+                "POST",
+                &format!("/api/roles/pools/{role}/model"),
+                Some(r#"{"model":"model-beta"}"#),
+                200,
+            )
+            .await;
+        assert_eq!(saved["ok"], true);
+        assert_eq!(saved["role"], role.to_ascii_lowercase());
+        assert_eq!(saved["model"], "model-beta");
+        assert_eq!(saved["updated_role_model"], true);
+        assert_eq!(saved["updated_pool_model"], true);
+        assert_eq!(saved["pool"]["effective_model"], "model-beta");
+        assert_eq!(
+            pool_by_role(&saved["snapshot"], &role.to_ascii_lowercase())["effective_model"],
+            "model-beta"
+        );
+    }
+    #[cfg(unix)]
+    assert!(std::fs::symlink_metadata(&cfg_path).unwrap().file_type().is_symlink());
+    let disk = std::fs::read_to_string(&real_cfg).unwrap();
+    for comment in ["# user header comment", "# keep reviewer comment", "# keep worker comment"] {
+        assert!(disk.contains(comment), "missing comment {comment} in:\n{disk}");
+    }
+    let reloaded = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    let resolved = reloaded.resolved_pools();
+    assert_eq!(resolved["worker"].effective_model(&reloaded).as_deref(), Some("model-beta"));
+    assert_eq!(resolved["reviewer"].effective_model(&reloaded).as_deref(), Some("model-beta"));
+    assert_eq!(resolved["synth"].effective_model(&reloaded).as_deref(), Some("model-beta"));
+
+    // Active ephemeral instances (2 workers, 1 reviewer) + retired + active forks (excluded from pools).
+    let upsert_eph = |id: &str, role: &str, extra_tags: &[&str]| {
+        let mut tags = vec!["ephemeral".to_string()];
+        tags.extend(extra_tags.iter().map(|t| (*t).to_string()));
+        actor_upsert_host_spawn(
+            &u.store,
+            &Caller::new(id),
+            ActorUpsertReq {
+                id: Some(id.into()),
+                tags,
+                spec: Some(json!({ "role": role, "model": "model-beta", "keep_alive": false })),
+                meta: Some(json!({ "status": "working", "ephemeral": true, "active_turn": true })),
+                ..Default::default()
+            },
+            &[format!("role:{role}")],
+        )
+        .unwrap();
+    };
+    upsert_eph("w-t1-a1", "worker", &["pool:worker"]);
+    upsert_eph("w-t2-a1", "worker", &["pool:worker"]);
+    upsert_eph("w-t8-a1", "worker", &["pool:worker"]);
+    upsert_eph("reviewer-t1", "reviewer", &["pool:reviewer"]);
+    upsert_eph("reviewer-t0", "reviewer", &["pool:reviewer"]);
+    upsert_eph("lead-f-a1b2", "lead", &["fork_of:lead"]);
+    upsert_eph("worker-f-c3d4", "worker", &["fork_of:worker"]);
+    for retired in ["w-t8-a1", "reviewer-t0"] {
+        assert!(mark_actor_retired_as(&u.store, None, retired, Some("done")).unwrap());
+        mark_actor_offline(&u.store, retired);
+    }
+
+    // Seed latest_run with trace_id + external pause override.
+    let mut ledger = DispatchLedger::default();
+    ledger.latest_runs.insert(
+        "reviewer".into(),
+        RoleRunReceipt {
+            role: "reviewer".into(),
+            scope_kind: PoolScope::Task,
+            scope_id: "task-1".into(),
+            scope_title: Some("Audit pools".into()),
+            thread_id: Some("msg-1".into()),
+            seat: 1,
+            principal: "reviewer-t1".into(),
+            round: 1,
+            attempt: 1,
+            resumed: false,
+            resumed_from: None,
+            session_id: Some("sess-r1".into()),
+            tape_path: None,
+            trace_id: "tr-reviewer-t1-r1".into(),
+            model: Some("model-beta".into()),
+            started_at_ms: now - 1_000,
+            finished_at_ms: None,
+            outcome: RunOutcome::Running,
+            summary: None,
+        },
+    );
+    u.store
+        .node_put(
+            &Caller::new("agent:lead"),
+            NodePutReq {
+                id: Some(format_state_node_id("agent:lead", STATE_TASK_DISPATCH_STATE).unwrap()),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&ledger).unwrap(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    u.store
+        .node_put(
+            &Caller::new("human:owner"),
+            NodePutReq {
+                id: Some(format_state_node_id("human:owner", STATE_TASK_DISPATCH_PAUSE).unwrap()),
+                tags: vec!["state".into()],
+                body: json!({ "paused": true, "reason": "breaker tripped" }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let p1 = u.req("GET", "/api/roles/pools", None, 200).await;
+    assert_eq!(p1["paused"], true);
+    assert_eq!(p1["pause_reason"], "breaker tripped");
+    let wrk1 = pool_by_role(&p1, "worker");
+    assert_eq!(wrk1["active_count"], 2);
+    assert_eq!(wrk1["active_principals"], json!(["w-t1-a1", "w-t2-a1"]));
+    assert_eq!(wrk1["paused"], true);
+    let rev1 = pool_by_role(&p1, "reviewer");
+    assert_eq!(rev1["active_count"], 1);
+    assert_eq!(rev1["active_principals"], json!(["reviewer-t1"]));
+    assert_eq!(rev1["trace_id"], "tr-reviewer-t1-r1");
+    assert_eq!(rev1["latest_run"]["trace_id"], "tr-reviewer-t1-r1");
+
+    // Read-only file reports config_writable=false with non-empty reason and rejects POST with 403.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&real_cfg, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let ro_get = u.req("GET", "/api/roles/pools", None, 200).await;
+        assert_eq!(ro_get["config_writable"], false);
+        assert!(ro_get["config_writable_reason"].as_str().is_some_and(|s| s.contains("read-only")));
+        let ro_post = u
+            .http(
+                "POST",
+                "/api/roles/pools/worker/model",
+                &[("Origin", &orig), ("Content-Type", "application/json")],
+                Some(r#"{"model":"model-alpha"}"#),
+            )
+            .await;
+        assert_eq!(ro_post.status, 403, "{}", ro_post.body());
+        std::fs::set_permissions(&real_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // Malformed TOML fails closed with 400 (never silent default).
+    let good_disk = std::fs::read_to_string(&real_cfg).unwrap();
+    std::fs::write(&real_cfg, "[swarm.pools.worker\nbroken =").unwrap();
+    assert_eq!(u.http("GET", "/api/roles/pools", &[], None).await.status, 400);
+    std::fs::write(&real_cfg, &good_disk).unwrap();
+    u.end().await;
+
+    // Server without config_path reports disabled & non-writable with reasons, rejects POST with 400.
+    let u_nocfg = Ui::start_cfg("role_pools_nocfg.db", |mut c| {
+        c.poll_ms = 15;
+        c.config_path = None;
+        c
+    })
+    .await;
+    let nc_orig = format!("http://{}", u_nocfg.addr);
+    let nc = u_nocfg.req("GET", "/api/roles/pools", None, 200).await;
+    assert_eq!(nc["enabled"], false);
+    assert_eq!(nc["config_writable"], false);
+    assert!(nc["disabled_reason"].as_str().is_some_and(|s| !s.trim().is_empty()));
+    assert!(nc["config_writable_reason"].as_str().is_some_and(|s| !s.trim().is_empty()));
+    let nc_post = u_nocfg
+        .http(
+            "POST",
+            "/api/roles/pools/worker/model",
+            &[("Origin", &nc_orig), ("Content-Type", "application/json")],
+            Some(r#"{"model":"model-beta"}"#),
+        )
+        .await;
+    assert_eq!(nc_post.status, 400, "{}", nc_post.body());
+    u_nocfg.end().await;
+
+    // Protected bundle_config_path reports config_writable=false with reason and rejects POST with 403.
+    let bundle_cfg = cfg_path.clone();
+    let bundle_target = real_cfg.clone();
+    let before_bundle = std::fs::read_to_string(&real_cfg).unwrap();
+    let u_bundle = Ui::start_cfg("role_pools_bundle.db", move |mut c| {
+        c.poll_ms = 15;
+        c.hot_reload = false;
+        c.config_path = Some(bundle_cfg);
+        c.with_bundle_config_path(bundle_target)
+    })
+    .await;
+    ensure_model_tables(&u_bundle.store).unwrap();
+    upsert_models_for_provider(
+        &u_bundle.store,
+        &Caller::new("models"),
+        "local",
+        &[mk("model-alpha", "live"), mk("model-beta", "live")],
+        now,
+    )
+    .unwrap();
+    let b_orig = format!("http://{}", u_bundle.addr);
+    let b_get = u_bundle.req("GET", "/api/roles/pools", None, 200).await;
+    assert_eq!(b_get["enabled"], true);
+    assert_eq!(b_get["config_writable"], false);
+    assert!(b_get["config_writable_reason"].as_str().is_some_and(|s| s.contains("protected")));
+    let b_post = u_bundle
+        .http(
+            "POST",
+            "/api/roles/pools/worker/model",
+            &[("Origin", &b_orig), ("Content-Type", "application/json")],
+            Some(r#"{"model":"model-alpha"}"#),
+        )
+        .await;
+    assert_eq!(b_post.status, 403, "protected bundle config must return 403: {}", b_post.body());
+    assert_eq!(std::fs::read_to_string(&real_cfg).unwrap(), before_bundle);
+    u_bundle.end().await;
 }

@@ -1,15 +1,8 @@
 # Impromptu OSS Skills
 
-Open-source, tool-agnostic agent skills and engineering principle manuals loaded
-via `plugins/skills/` (`SKILL.md` discovery) and `skills.json`.
+Open-source, tool-agnostic, repo-neutral agent skills and engineering principle
+manuals loaded via `plugins/skills/` (`SKILL.md` discovery) and `skills.json`.
 
--   `developing-impromptu/`: Unified Impromptu harness & UI feature map, 6
-    orthogonal harness primitives, protected directories (`core/`, `imp/`),
-    `verify` / `verifiers/` pipeline, and the "Touch X -> Update Y" coupling
-    matrix.
--   `developing-impromptu-ui/`: Compositional UI feature map, 3-folder
-    `@imp/{theme,core,components}` ES2022 stack, strict layer DAG, state
-    ownership, and UI structural invariants.
 -   `explain/`: Literal, analogy-free top-down technical explanation skill.
 -   `hacking-impromptu/`: Live workspace introspection (`imp inspect`),
     Command Palette (`Cmd+Shift+P`) hacking, declarative UI/workflow seams,
@@ -26,6 +19,11 @@ via `plugins/skills/` (`SKILL.md` discovery) and `skills.json`.
 -   `references/principles/`: Full individual manuals for all 24 engineering
     principles cited by `review/` and `verify/`.
 
-See also `ui/skills/` for the 6 bundled UI skills (`create-layout`,
-`ui-widgets`, `ui-interactions`, `web-ui-design`, `ui-craft`, `ui-animations`)
-registered by `impromptu_ui` (`ui/src/api_skills.rs`).
+Repo-specific Impromptu development, UI architecture, and self-hosting flywheel
+workflows are consolidated into the unified `flywheel` skill inside the
+first-party `flywheel` plugin at `plugins/flywheel/skills/flywheel/` (`SKILL.md`
+
++   `references/`). See also `ui/skills/` for the 6 bundled UI skills
+    (`create-layout`, `ui-widgets`, `ui-interactions`, `web-ui-design`,
+    `ui-craft`, `ui-animations`) registered by `impromptu_ui`
+    (`ui/src/api_skills.rs`).

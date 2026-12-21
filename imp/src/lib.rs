@@ -45,8 +45,9 @@ pub use wiring::{
 
 use clap::Parser;
 use impromptu_core::{Context, IMP_VERSION};
-use impromptu_host::config as ic;
-use impromptu_host::plugin::{ModelDecl, PluginModel, PluginSpec};
+use impromptu_core::config as ic;
+use impromptu_core::plugin::{ModelDecl, PluginSpec};
+use impromptu_models::PluginModel;
 use impromptu_store::Store;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -198,7 +199,7 @@ impl Agent {
     }
 
     pub async fn run(mut self) -> Result<(), String> {
-        if impromptu_host::plugin::maybe_handle_build_info_flag(env!("CARGO_PKG_NAME"), IMP_VERSION)
+        if impromptu_core::plugin::maybe_handle_build_info_flag(env!("CARGO_PKG_NAME"), IMP_VERSION)
         {
             return Ok(());
         }
@@ -209,7 +210,7 @@ impl Agent {
         if cli.resume.is_some() && cli.opts.fork.is_some() {
             return Err("--resume and --fork are mutually exclusive".into());
         }
-        if let Some(res) = cli::dispatch_cli_command(&cli).await {
+        if let Some(res) = cli::dispatch_cli_command(&cli, self.ui.as_deref()).await {
             return res;
         }
         if let EngineCommand::Inspect(ref args) = cmd {
@@ -282,7 +283,7 @@ impl Agent {
         // settings endpoint receives live `config/reload` slots + bootstrap plugin overrides once
         // `wire_plugins_and_models` prepares OOP plugins.
         ctx.extensions
-            .insert(impromptu_host::plugin::PluginReloadHandle::default());
+            .insert(impromptu_core::plugin::PluginReloadHandle::default());
         let (has_ui_bg, ui_srv) =
             widgets::wire_ui(ui_preset.as_deref(), ui_detached, &cli.opts, ui_target, idle, &mut ctx).await?;
         let bootstrap_opts = build_bootstrap_opts(BootstrapBuildOpts {
@@ -353,7 +354,14 @@ impl Agent {
         if let Some(srv) = ui_srv {
             srv.shutdown().await;
         }
-        let res = res.inspect_err(|err| err_relay.iter().for_each(|r| r.notify_fatal_exit(err)));
+        let res = match res {
+            Err(ref err) if impromptu_swarm::checkpoint::is_checkpointed_pause_error(&ctx, err) => {
+                Ok(())
+            }
+            other => {
+                other.inspect_err(|err| err_relay.iter().for_each(|r| r.notify_fatal_exit(err)))
+            }
+        };
         drop(err_relay);
         drop(w);
         drop(ctx);
@@ -371,7 +379,8 @@ pub async fn execute_engine_command(
         return run_store_server(listen.as_deref()).await;
     }
     if let EngineCommand::Plugin { command } = cmd {
-        return cli::plugin::run_plugin_command(&command, opts.cfg_path, opts.output_format).await;
+        return cli::plugin::run_plugin_command(&command, opts.cfg_path, opts.output_format, &[])
+            .await;
     }
     if let EngineCommand::Inspect(args) = cmd {
         let mut synth = AgentCli::parse_from(["imp"]);

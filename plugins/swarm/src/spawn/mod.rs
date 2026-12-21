@@ -132,11 +132,22 @@ struct ExternalEntry {
 
 type HookFn = Arc<Func>;
 
+#[cfg(feature = "store")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecordedExit {
+    pub(crate) clean: bool,
+    pub(crate) exit_code: Option<i32>,
+    pub(crate) summary: String,
+    pub(crate) stopped_by_parent: bool,
+}
+
 struct SpawnShared {
     cfg: RwLock<SpawnConfig>,
     active: Mutex<BTreeMap<String, ManagedEntry>>,
     externals: Mutex<BTreeMap<String, ExternalEntry>>,
     saved_specs: Mutex<BTreeMap<String, ChildSpec>>,
+    #[cfg(feature = "store")]
+    last_exits: Mutex<BTreeMap<String, RecordedExit>>,
     hook_state: Mutex<BTreeMap<String, Value>>,
     lifecycle_funcs: RwLock<Vec<HookFn>>,
     base_ctx: RwLock<Option<Context>>,
@@ -167,6 +178,8 @@ impl Spawn {
             active: Mutex::new(BTreeMap::new()),
             externals: Mutex::new(BTreeMap::new()),
             saved_specs: Mutex::new(BTreeMap::new()),
+            #[cfg(feature = "store")]
+            last_exits: Mutex::new(BTreeMap::new()),
             hook_state: Mutex::new(BTreeMap::new()),
             lifecycle_funcs: RwLock::new(Vec::new()),
             base_ctx: RwLock::new(None),
@@ -196,10 +209,11 @@ impl Plugin for Spawn {
 
     fn register(&self, ctx: &mut Context) -> Result<(), String> {
         {
-            use impromptu_host::{ContextContractExt, EntityScope, PluginContractMeta};
+            use impromptu_core::{EntityScope, PluginContractMeta};
+            use impromptu_core::contracts::ContextContractExt;
             ctx.declare_plugin_contract(
                 PluginContractMeta::new("spawn", EntityScope::Agent)
-                    .kind(impromptu_host::plugin::PluginGroupKind::Capability)
+                    .kind(impromptu_core::contracts::PluginGroupKind::Capability)
                     .binary("impromptu-swarm")
                     .description("URI-inferred child agent and subprocess spawner (inproc://, proc://, stdio://, agent:// routing and spawn.* lifecycle).")
                     .emit_schemes(&[
@@ -230,7 +244,7 @@ impl Plugin for Spawn {
 
 fn register_lifecycle_and_source(h: &SpawnHandle, ctx: &mut Context) {
     let h_esc = h.clone();
-    ctx.func(impromptu_host::annotate_contract(
+    ctx.func(impromptu_core::annotate_contract(
         Func::on(
             "spawn.escalation",
             [EVENT_LOOP_BREAKER_ESCALATE, EVENT_TURN_ERROR],
@@ -252,7 +266,7 @@ fn register_lifecycle_and_source(h: &SpawnHandle, ctx: &mut Context) {
     ));
 
     let h_life = h.clone();
-    ctx.func(impromptu_host::annotate_contract(
+    ctx.func(impromptu_core::annotate_contract(
         Func::on(
             "spawn.lifecycle",
             ["app.start", "turn.start", "turn.done", "app.shutdown"],
@@ -260,7 +274,7 @@ fn register_lifecycle_and_source(h: &SpawnHandle, ctx: &mut Context) {
                 let h = h_life.clone();
                 async move {
                     match inp.event.kind.as_str() {
-                        "app.shutdown" => h.shutdown_all().await,
+                        "app.shutdown" => h.shutdown_for_restart().await,
                         "turn.done" => {
                             h.shared.turns_done.fetch_add(1, Ordering::Release);
                         }

@@ -14,29 +14,58 @@
       font-family: var(--imp-font-sans);
     }
 
+    .swarm-feed-bar {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      inline-size: 100%;
+      min-inline-size: 0;
+      max-inline-size: min(100%, 760px);
+      margin-inline: auto;
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      box-sizing: border-box;
+      border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+    }
+
     .swarm-feed-pills {
-      position: absolute;
-      inset-block-start: var(--imp-space-2);
-      inset-inline-end: var(--imp-space-3);
-      z-index: var(--imp-z-raised);
+      flex: 0 1 auto;
       display: inline-flex;
       align-items: center;
       gap: var(--imp-space-1);
-      max-inline-size: calc(100% - var(--imp-space-6));
+      min-inline-size: 0;
+      max-inline-size: 100%;
+      margin-inline-start: auto;
     }
 
-    .swarm-feed-pills[hidden],
-    .swarm-feed-state[hidden],
-    .swarm-feed-stream[hidden],
-    imp-button[hidden] {
-      display: none;
+    .swarm-filter-pill {
+      flex: 0 1 auto;
+      min-inline-size: 0;
+      max-inline-size: 100%;
+    }
+
+    @media (any-pointer: coarse) {
+      .swarm-filter-pill {
+        min-inline-size: min(100%, var(--imp-touch-min));
+      }
+    }
+
+    .swarm-mark-read-btn {
+      flex: 0 0 auto;
     }
 
     .swarm-filter-pill-text {
+      flex: 0 1 auto;
+      min-inline-size: 0;
       max-inline-size: 24ch;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+
+    :scope [hidden] {
+      display: none;
     }
 
     .swarm-feed-stream {
@@ -63,10 +92,66 @@
     }
   }
 
+  @scope (.swarm-channel-drawer) {
+    :scope {
+      overflow: hidden;
+      scrollbar-gutter: auto;
+    }
+
+    :scope [hidden] {
+      display: none;
+    }
+
+    .swarm-channel-list {
+      flex: 1 1 auto;
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-3);
+      min-inline-size: 0;
+      min-block-size: 0;
+      overflow-x: hidden;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+
+    .swarm-channel-group {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-0h);
+      min-inline-size: 0;
+    }
+
+    .swarm-channel-group-label {
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
+      color: var(--imp-fg-subtle);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-semibold);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      user-select: none;
+    }
+
+    .swarm-channel-row {
+      touch-action: pan-y;
+    }
+
+    .swarm-channel-row:focus-visible {
+      outline-offset: -2px;
+    }
+
+    .swarm-channel-row:is([data-selected], [data-has-unread]) [data-part='title'] {
+      font-weight: var(--imp-fw-semibold);
+    }
+
+    .swarm-channel-row[data-selected] .swarm-channel-hash {
+      color: var(--imp-accent-text);
+    }
+  }
+
   @scope (.swarm-entry) to (imp-frame) {
     :scope {
       position: relative;
-      display: block;
       min-inline-size: 0;
       padding-block: var(--imp-space-1);
       padding-inline: var(--imp-space-4);
@@ -83,25 +168,28 @@
 
     :scope[data-compact='true'] {
       display: grid;
-      grid-template-columns: var(--imp-space-8) minmax(0, 1fr);
+      grid-template-columns: var(--imp-space-8) minmax(0, 1fr) auto;
       column-gap: var(--imp-space-2);
       align-items: baseline;
       padding-block: var(--imp-space-0h);
     }
 
-    .swarm-compact-time {
+    .swarm-compact-time,
+    .swarm-entry-status {
       font-size: var(--imp-fs-2xs);
-      line-height: var(--imp-lh-row);
-      color: var(--imp-fg-subtle);
       font-variant-numeric: tabular-nums lining-nums;
       white-space: nowrap;
       overflow: hidden;
-      opacity: 0;
       user-select: none;
     }
 
-    :scope[data-compact='true']:hover .swarm-compact-time,
-    :scope[data-compact='true']:focus-within .swarm-compact-time {
+    .swarm-compact-time {
+      line-height: var(--imp-lh-row);
+      color: var(--imp-fg-subtle);
+      opacity: 0;
+    }
+
+    :scope[data-compact='true']:is(:hover, :focus-within) .swarm-compact-time {
       opacity: 1;
     }
 
@@ -122,7 +210,7 @@
       border: var(--imp-border-width) solid var(--imp-border-subtle);
       border-radius: var(--imp-radius-md);
       background: var(--imp-surface-1);
-      overflow: hidden;
+      overflow: clip;
     }
 
     .swarm-mention-chip,
@@ -150,10 +238,7 @@
       border-color: var(--imp-border-subtle);
     }
 
-    .swarm-mention-chip:focus-visible,
-    .swarm-link-chip:focus-visible,
-    .swarm-reply-bar:focus-visible,
-    .swarm-att-thumb:focus-visible {
+    :is(.swarm-mention-chip, .swarm-link-chip, .swarm-att-thumb):focus-visible {
       outline: 2px solid var(--imp-focus-ring);
       outline-offset: 2px;
     }
@@ -202,35 +287,47 @@
       object-fit: cover;
     }
 
-    /* Whisper-quiet 0px-shift action overlay; always accessible on focus-within and coarse touch. */
+    /* Inline reply / `N replies` pill in a dedicated trailing grid column: 0px hover shift, 0 prose overlap. */
+    :scope[data-has-actions='true'] > .swarm-imp-message {
+      grid-template-columns: auto minmax(0, 1fr) auto;
+    }
+
     .swarm-entry-actions {
-      position: absolute;
-      inset-block-start: var(--imp-space-1);
-      inset-inline-end: var(--imp-space-3);
+      position: static;
+      grid-column: 3;
+      grid-row: 1 / span 2;
+      align-self: start;
       display: inline-flex;
       align-items: center;
-      gap: var(--imp-space-0h);
+      gap: 0;
+      padding: 0;
+      overflow: clip;
       background: var(--imp-surface-2);
       border: var(--imp-border-width) solid var(--imp-border-subtle);
       border-radius: var(--imp-radius-md);
+      box-shadow: none;
       opacity: 0;
       pointer-events: none;
       transition: opacity var(--imp-duration-fast) var(--imp-ease-standard);
     }
 
-    :scope:hover .swarm-entry-actions,
-    :scope:focus-within .swarm-entry-actions {
+    :scope:is(:hover, :focus-within, [data-has-replies='true'], [data-has-activity='true']) .swarm-entry-actions {
       opacity: 1;
       pointer-events: auto;
     }
 
-    @media (pointer: coarse) {
+    :scope[data-compact='true'] > .swarm-entry-actions {
+      grid-row: 1;
+      align-self: start;
+      margin-inline-end: var(--imp-space-3);
+    }
+
+    @media (any-pointer: coarse) {
       .swarm-entry-actions {
         opacity: 1;
         pointer-events: auto;
       }
 
-      .swarm-reply-bar,
       .swarm-mention-chip,
       .swarm-link-chip {
         min-block-size: var(--imp-touch-min);
@@ -238,39 +335,57 @@
       }
     }
 
-    .swarm-reply-bar {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--imp-space-2);
-      margin-block-start: var(--imp-space-1);
-      margin-inline-start: var(--imp-space-10);
-      padding-block: var(--imp-space-0h);
-      padding-inline: var(--imp-space-2);
-      border: var(--imp-border-width) solid transparent;
-      border-radius: var(--imp-radius-sm);
-      background: transparent;
-      color: var(--imp-accent-text);
-      font-family: inherit;
-      font-size: var(--imp-fs-xs);
-      font-weight: var(--imp-fw-medium);
-      font-variant-numeric: tabular-nums lining-nums;
-      cursor: pointer;
+    /* Mobile (< 768px): keep the inline reply pill on the header row so prose keeps full width. */
+    @media (max-width: 47.99rem) {
+      .swarm-entry-actions {
+        grid-row: 1;
+        align-self: center;
+      }
+
+      .imp-message-header {
+        row-gap: 0;
+      }
+
+      :scope > .swarm-imp-message > :is(.imp-message-body, .swarm-msg-body) {
+        grid-column: 2 / -1;
+      }
     }
 
-    .swarm-reply-bar:hover {
-      background: var(--imp-state-hover);
-      border-color: var(--imp-border-subtle);
-    }
-
-    .swarm-reply-avatars {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--imp-space-0h);
-    }
-
-    .swarm-reply-last {
+    .swarm-entry-status {
+      flex: 1 1 0;
+      min-inline-size: 0;
+      max-inline-size: 28ch;
+      margin-inline-start: auto;
+      text-align: end;
       color: var(--imp-fg-muted);
-      font-weight: var(--imp-fw-regular);
+      text-overflow: ellipsis;
+    }
+
+    .swarm-entry-actions > .swarm-entry-status {
+      flex: 0 1 auto;
+      padding-inline: var(--imp-space-2);
+    }
+
+    :scope[data-compact='true'] > .swarm-entry-status {
+      grid-column: 3;
+      grid-row: 1;
+      max-inline-size: 20ch;
+      margin-inline-end: var(--imp-space-3);
+    }
+
+    .swarm-entry-actions > imp-button {
+      border-radius: 0;
+      outline-offset: -2px;
+    }
+
+    .swarm-reply-bar {
+      color: var(--imp-accent-text);
+      font-size: var(--imp-fs-xs);
+      font-variant-numeric: tabular-nums lining-nums;
+    }
+
+    .swarm-entry-actions > .swarm-entry-status:not([hidden]) + .swarm-reply-bar {
+      border-inline-start: var(--imp-border-width) solid var(--imp-border-subtle);
     }
 
     .swarm-fail-bar {
@@ -284,9 +399,8 @@
       color: var(--imp-danger);
     }
 
-    :scope[data-compact='true'] .swarm-reply-bar,
     :scope[data-compact='true'] .swarm-fail-bar {
-      grid-column: 2;
+      grid-column: 2 / -1;
       margin-inline-start: 0;
     }
   }
@@ -301,7 +415,7 @@
       padding-block: var(--imp-space-1);
       padding-inline: var(--imp-space-4);
       border: 0;
-      background: transparent;
+      background: none;
       color: var(--imp-fg-muted);
       font-family: var(--imp-font-sans);
       font-size: var(--imp-fs-xs);
@@ -377,8 +491,12 @@
       flex-direction: column;
       gap: var(--imp-space-3);
       min-inline-size: 0;
+      max-inline-size: 100%;
       max-block-size: 70dvh;
-      overflow-y: auto;
+      overflow: clip auto;
+      overscroll-behavior-y: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
     }
 
     .swarm-aux-missing {
@@ -402,7 +520,6 @@
     .swarm-aux-image {
       display: block;
       max-inline-size: 100%;
-      block-size: auto;
       border-radius: var(--imp-radius-md);
     }
   }
@@ -442,9 +559,7 @@
   }
 
   @media (forced-colors: active) {
-    .swarm-entry .swarm-mention-chip,
-    .swarm-entry .swarm-link-chip,
-    .swarm-entry .swarm-embed-frame {
+    .swarm-entry :is(.swarm-mention-chip, .swarm-link-chip, .swarm-embed-frame) {
       border-color: ButtonText;
     }
   }

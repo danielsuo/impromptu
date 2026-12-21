@@ -2,7 +2,7 @@
 
 use crate::contract;
 use impromptu_core::{state_get, StateFn};
-use impromptu_host::TurnState;
+use crate::TurnState;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

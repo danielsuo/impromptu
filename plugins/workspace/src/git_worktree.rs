@@ -8,7 +8,7 @@ use crate::backend::{
 };
 use crate::registry::WorkspaceRegistry;
 use async_trait::async_trait;
-use impromptu_host::process::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
+use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs;

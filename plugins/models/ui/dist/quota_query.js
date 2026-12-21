@@ -110,7 +110,7 @@ function modelMatchesTerm(m, term) {
 }
 /** Filters sorted buckets by free text, `pool:`, `provider:`, `regime:`, `status:`, `model:`, and deep-linked model IDs. */
 export function filterQuotaBuckets(snapshot, opts) {
-    const scope = opts?.scope ?? 'all';
+    const scope = opts?.scope;
     const base = opts?.includeHidden ? snapshot.buckets : snapshot.visibleBuckets;
     const rawQuery = (opts?.query ?? '').trim();
     const tokens = rawQuery ? rawQuery.split(/\s+/).filter(Boolean) : [];
@@ -167,12 +167,7 @@ export function filterQuotaBuckets(snapshot, opts) {
     for (const bucket of base) {
         if (opts?.activeOnly && !bucket.isActive)
             continue;
-        if (scope === 'guardrails') {
-            if (bucket.guardrail === null && bucket.regime !== 'shared_guardrail' && bucket.slotDetail == null && bucket.scopeCategory !== 'shared-slot') {
-                continue;
-            }
-        }
-        else if (scope !== 'all' && bucket.scopeCategory !== scope) {
+        if (scope === 'shared-slot' && bucket.scopeCategory !== 'shared-slot') {
             continue;
         }
         if (!filters.every((fn) => fn(bucket)))
@@ -673,7 +668,7 @@ export function createModelsOmniboxProvider(getSnapshot, opts) {
                         door: 'read',
                         scoreBoost: 90,
                         ...(opts?.onOpenQuota
-                            ? { onSelect: () => opts.onOpenQuota('all') }
+                            ? { onSelect: () => opts.onOpenQuota() }
                             : { commandId: 'models.quota.open' }),
                     };
                     const refreshItem = {
@@ -702,7 +697,7 @@ export function createModelsOmniboxProvider(getSnapshot, opts) {
                             door: 'read',
                             scoreBoost: 88,
                             ...(opts?.onOpenQuota
-                                ? { onSelect: () => opts.onOpenQuota('guardrails') }
+                                ? { onSelect: () => opts.onOpenQuota('shared-slot') }
                                 : { commandId: 'models.guardrails.open' }),
                         });
                     }
@@ -711,7 +706,7 @@ export function createModelsOmniboxProvider(getSnapshot, opts) {
                 for (const b of snap.buckets) {
                     if (b.hidden)
                         continue;
-                    const scope = b.sharingScope === 'shared_pool' ? (b.guardrail ? 'guardrails' : 'shared-slot') : 'per-user';
+                    const scope = b.scopeCategory === 'shared-slot' ? 'shared-slot' : 'models';
                     const badge = b.guardrail ? 'Guardrail' : b.sharingScope === 'shared_pool' ? 'Slot' : 'Pool';
                     const statusTxt = b.remainingPct !== null ? `${formatPct1(b.remainingPct)} left` : b.freshnessText;
                     cmds.push({

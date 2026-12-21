@@ -1,12 +1,16 @@
 //! Contract, schema-parity, live `config/reload`, and `default.layout.json` tests for `Workbench`.
 
 use impromptu_core::{Context, Plugin};
-use impromptu_host::config::validate_json_schema;
-use impromptu_host::plugin::{
-    ConfigReloadParams, GroupConfigEntry, HelloParams, LayoutItem, PluginManifest,
+use impromptu_core::rpc::validate_json_schema;
+use impromptu_core::plugin::{
+    ConfigReloadParams,
+    GroupConfigEntry,
+    HelloParams,
+    LayoutItem,
+    PluginManifest,
     CORE_PLUGIN_RPC_VERSION,
 };
-use impromptu_host::rpc::Request;
+use impromptu_core::rpc::Request;
 use impromptu_workbench::{
     run_plugin_io, Workbench, WorkbenchConfig, WorkbenchRuntime, WorkbenchView,
     BUILTIN_GLOBAL_CHORDS, DEFAULT_DRAFT_LIMIT, DEFAULT_LAYOUT_JSON, EMBEDDED_UI_ASSETS,
@@ -82,6 +86,11 @@ fn default_layout_and_builtin_chords_satisfy_mvp_invariants() {
     {
         assert_eq!(doc["params"][param]["url"], json!(true), "missing url param {param}");
     }
+    assert_eq!(
+        doc["params"]["tab"]["default"],
+        json!(""),
+        "tab default must remain empty so bare ?view=quota delegates default tab selection to models.quota"
+    );
     let root = &doc["root"];
     assert_eq!(root["tag"], json!("imp-shell"));
     let children = root["children"].as_array().expect("shell children");

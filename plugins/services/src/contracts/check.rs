@@ -4,7 +4,7 @@ use super::{
     EntityScope, PluginGroupContract, event_patterns_overlap, is_graph_state_key,
     is_kernel_event, normalize_scheme, state_key_patterns_overlap,
 };
-use impromptu_host::plugin::manifest::is_reserved_core_table;
+use impromptu_core::plugin::is_reserved_core_table;
 use std::collections::{BTreeMap, BTreeSet};
 
 type OwnerMap = BTreeMap<String, (usize, String)>;

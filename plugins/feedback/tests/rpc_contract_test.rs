@@ -9,13 +9,25 @@ use impromptu_feedback::{
     METHOD_FEEDBACK_RESOLVE, METHOD_FEEDBACK_SUBMIT, METHOD_FEEDBACK_SYNC, PLUGIN_NAME,
     RPC_VERSION,
 };
-use impromptu_host::plugin::{
-    parse_plugin_manifest_str, validate_hello_methods, validate_hello_surface_methods, HostContext,
-    PluginPolicyConfig, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_STATE_GET,
-    METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    parse_plugin_manifest_str,
+    validate_hello_surface_methods,
+    HostContext,
+    PluginPolicyConfig,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_STATE_GET,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{
-    MethodSpec, RpcError, RpcErrorCode, RpcPeer, RpcRegistry, RPC_METHODS_METHOD,
+use impromptu_turn::plugin::validate_hello_methods;
+use impromptu_core::rpc::{
+    MethodSpec,
+    RpcError,
+    RpcErrorCode,
+    RpcPeer,
+    RpcRegistry,
+    RPC_METHODS_METHOD,
 };
 use impromptu_store::{
     run_unix_store_server, Caller, CommitOp, MemoryBackend, NodePutReq, OpenedStore, Precondition,

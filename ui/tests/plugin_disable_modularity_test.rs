@@ -379,3 +379,408 @@ finally:
 
     ui.end().await;
 }
+
+fn strip_js_comments_preserving_strings(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                out.push(b' ');
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                out.push(b' ');
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    if bytes[i] == b'\n' {
+                        out.push(b'\n');
+                    }
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            q @ (b'\'' | b'"' | b'`') => {
+                out.push(q);
+                i += 1;
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    out.push(c);
+                    i += 1;
+                    if c == b'\\' && i < bytes.len() {
+                        out.push(bytes[i]);
+                        i += 1;
+                    } else if c == q {
+                        break;
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_relative_esm_imports(src: &str) -> Vec<String> {
+    let clean = strip_js_comments_preserving_strings(src);
+    let bytes = clean.as_bytes();
+    let mut tokens: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' || c == b'`' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if bytes[i] == c {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            tokens.push(clean[start..i].to_string());
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' || c == b'$' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            tokens.push(clean[start..i].to_string());
+            continue;
+        }
+        tokens.push((c as char).to_string());
+        i += 1;
+    }
+
+    let unquote = |tok: &str| -> Option<String> {
+        if tok.len() >= 2 && (tok.starts_with('\'') || tok.starts_with('"')) {
+            Some(tok[1..tok.len() - 1].to_string())
+        } else {
+            None
+        }
+    };
+
+    let mut specs = Vec::new();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let prev = idx.checked_sub(1).map(|p| tokens[p].as_str()).unwrap_or("");
+        if tokens[idx] == "import" && prev != "." {
+            if let Some(s) = tokens.get(idx + 1).and_then(|t| unquote(t)) {
+                specs.push(s);
+                idx += 2;
+                continue;
+            }
+            if tokens.get(idx + 1).map(String::as_str) == Some("(") {
+                if let Some(s) = tokens.get(idx + 2).and_then(|t| unquote(t)) {
+                    specs.push(s);
+                    idx += 3;
+                    continue;
+                }
+            }
+            let mut j = idx + 1;
+            while j < tokens.len() && tokens[j] != ";" {
+                if tokens[j] == "from" {
+                    if let Some(s) = tokens.get(j + 1).and_then(|t| unquote(t)) {
+                        specs.push(s);
+                        j += 2;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            idx = j;
+            continue;
+        }
+        if tokens[idx] == "export" && prev != "." {
+            let mut j = idx + 1;
+            if tokens.get(j).map(String::as_str) == Some("type") {
+                j += 1;
+            }
+            if matches!(tokens.get(j).map(String::as_str), Some("{" | "*")) {
+                let mut depth = 0usize;
+                while j < tokens.len() && tokens[j] != ";" {
+                    match tokens[j].as_str() {
+                        "{" => depth += 1,
+                        "}" => depth = depth.saturating_sub(1),
+                        "from" if depth == 0 => {
+                            if let Some(s) = tokens.get(j + 1).and_then(|t| unquote(t)) {
+                                specs.push(s);
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    specs
+        .into_iter()
+        .filter(|s| s.starts_with("./") || s.starts_with("../"))
+        .collect()
+}
+
+fn resolve_rel_asset_path(from_asset: &str, spec: &str) -> Result<String, String> {
+    let clean = spec.split(['?', '#']).next().unwrap_or("");
+    let mut parts: Vec<&str> = from_asset.split('/').collect();
+    parts.pop();
+    for seg in clean.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(format!("escaping import `{spec}` in `{from_asset}`"));
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn find_embedded_asset_gaps(
+    plugin: &str,
+    assets: &[(&str, &[u8])],
+    disk_dist_files: &[String],
+) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut gaps = Vec::new();
+    for (k, bytes) in assets {
+        if !seen.insert(*k) {
+            gaps.push(format!("{plugin}: duplicate EMBEDDED_UI_ASSETS key `{k}`"));
+        }
+        if bytes.is_empty() {
+            gaps.push(format!("{plugin}: empty EMBEDDED_UI_ASSETS entry `{k}`"));
+        }
+    }
+    for rel in disk_dist_files {
+        if !seen.contains(rel.as_str()) {
+            gaps.push(format!("{plugin}: missing ui/dist file `{rel}`"));
+        }
+    }
+    for (k, bytes) in assets {
+        if !k.ends_with(".js") {
+            continue;
+        }
+        let src = std::str::from_utf8(bytes).expect("embedded JS must be UTF-8");
+        for spec in extract_relative_esm_imports(src) {
+            match resolve_rel_asset_path(k, &spec) {
+                Ok(target) => {
+                    if !seen.contains(target.as_str()) {
+                        gaps.push(format!(
+                            "{plugin}: `{k}` imports `{spec}` -> `{target}` missing from EMBEDDED_UI_ASSETS"
+                        ));
+                    }
+                }
+                Err(err) => gaps.push(format!("{plugin}: {err}")),
+            }
+        }
+    }
+    gaps
+}
+
+fn plugins_root_dir() -> std::path::PathBuf {
+    let cargo_plugins = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("repo root")
+        .join("plugins");
+    if cargo_plugins.join("swarm/ui/dist").is_dir() {
+        return cargo_plugins;
+    }
+    if let Ok(srcdir) = std::env::var("TEST_SRCDIR") {
+        let ws = std::env::var("TEST_WORKSPACE").unwrap_or_else(|_| "_main".into());
+        let mut stack = vec![std::path::Path::new(&srcdir).join(ws)];
+        while let Some(dir) = stack.pop() {
+            if dir.join("plugins/swarm/ui/dist").is_dir() {
+                return dir.join("plugins");
+            }
+            if let Ok(rd) = std::fs::read_dir(&dir) {
+                for entry in rd.flatten() {
+                    if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                        stack.push(entry.path());
+                    }
+                }
+            }
+        }
+    }
+    panic!("could not locate plugins/*/ui/dist directory");
+}
+
+#[tokio::test]
+async fn all_embedded_plugin_ui_assets_cover_dist_and_relative_imports_and_serve_http_200() {
+    let plugins_dir = plugins_root_dir();
+    type AssetSlice = &'static [(&'static str, &'static [u8])];
+    let packs: &[(&str, AssetSlice)] = &[
+        ("models", impromptu_models::EMBEDDED_UI_ASSETS),
+        ("speech2text", impromptu_speech2text::EMBEDDED_UI_ASSETS),
+        ("swarm", impromptu_swarm::EMBEDDED_UI_ASSETS),
+        ("workbench", impromptu_workbench::EMBEDDED_UI_ASSETS),
+    ];
+
+    // Verify `plugins/swarm/src/lib.rs` keeps `EMBEDDED_UI_ASSETS` sorted and embeds `ui/dist/channels.js`.
+    let swarm_keys: Vec<&str> = impromptu_swarm::EMBEDDED_UI_ASSETS
+        .iter()
+        .map(|(k, _)| *k)
+        .collect();
+    assert!(
+        swarm_keys.contains(&"ui/dist/channels.js"),
+        "swarm EMBEDDED_UI_ASSETS must include ui/dist/channels.js"
+    );
+    let mut swarm_sorted = swarm_keys.clone();
+    swarm_sorted.sort_unstable();
+    assert_eq!(
+        swarm_keys, swarm_sorted,
+        "swarm EMBEDDED_UI_ASSETS keys must remain sorted"
+    );
+
+    let mut per_plugin_dist: std::collections::BTreeMap<&str, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (plugin, assets) in packs {
+        let dist_dir = plugins_dir.join(plugin).join("ui/dist");
+        let mut disk_dist: Vec<String> = std::fs::read_dir(&dist_dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", dist_dir.display()))
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && matches!(p.extension().and_then(|s| s.to_str()), Some("js" | "css"))
+            })
+            .map(|p| {
+                format!(
+                    "ui/dist/{}",
+                    p.file_name().and_then(|n| n.to_str()).expect("utf8 name")
+                )
+            })
+            .collect();
+        disk_dist.sort();
+        assert!(
+            !disk_dist.is_empty(),
+            "{plugin}: expected non-empty ui/dist/*.{{js,css}}"
+        );
+        let gaps = find_embedded_asset_gaps(plugin, assets, &disk_dist);
+        assert!(
+            gaps.is_empty(),
+            "{plugin} EMBEDDED_UI_ASSETS drift detected:\n{}",
+            gaps.join("\n")
+        );
+        per_plugin_dist.insert(*plugin, disk_dist);
+    }
+
+    // Fail-closed self-check: omitting `ui/dist/channels.js` catches both dist and ESM-import gaps.
+    let without_channels: Vec<(&str, &[u8])> = impromptu_swarm::EMBEDDED_UI_ASSETS
+        .iter()
+        .copied()
+        .filter(|(k, _)| *k != "ui/dist/channels.js")
+        .collect();
+    let simulated_gaps =
+        find_embedded_asset_gaps("swarm", &without_channels, &per_plugin_dist["swarm"]);
+    assert!(
+        simulated_gaps
+            .iter()
+            .any(|g| g.contains("missing ui/dist file `ui/dist/channels.js`"))
+            && simulated_gaps
+                .iter()
+                .any(|g| g.contains("imports `./channels.js` -> `ui/dist/channels.js`")),
+        "expected fail-closed detection for missing channels.js, got {simulated_gaps:?}"
+    );
+
+    // Serve strictly from `embedded_plugin_assets` with zero on-disk `plugins/<p>/ui/dist` fallback
+    // (`speech2text` embeds UI files only and supplies `plugin.toml` without any `ui/` tree).
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let isolated_builtins = tmp.path().join("empty_builtins");
+    let s2t_manifest_only = isolated_builtins.join("speech2text");
+    std::fs::create_dir_all(&s2t_manifest_only).expect("mkdir");
+    std::fs::write(
+        s2t_manifest_only.join("plugin.toml"),
+        std::fs::read(plugins_dir.join("speech2text/plugin.toml")).expect("speech2text plugin.toml"),
+    )
+    .expect("write speech2text manifest");
+    let empty_user_plugins = tmp.path().join("empty_user_plugins");
+    std::fs::create_dir_all(&empty_user_plugins).expect("mkdir");
+
+    let (ui, _, _) = Ui::start_seeded(
+        "embedded_plugin_assets_complete",
+        |_, _| {},
+        |mut cfg| {
+            cfg.plugin_roots = vec![empty_user_plugins.clone()];
+            cfg.hot_reload = false;
+            cfg.with_builtin_plugin_roots([isolated_builtins.clone()])
+                .with_embedded_plugin_assets(
+                    packs
+                        .iter()
+                        .map(|(plugin, assets)| impromptu_ui::EmbeddedPluginAssetPack {
+                            plugin,
+                            assets,
+                        })
+                        .collect::<Vec<_>>(),
+                )
+        },
+    )
+    .await;
+
+    let mvp = ui.req("GET", "/api/mvp/plugins", None, 200).await;
+    let enabled = mvp["enabled"].as_array().expect("enabled array");
+
+    for (plugin, assets) in packs {
+        let entry = enabled
+            .iter()
+            .find(|p| p["name"] == *plugin)
+            .unwrap_or_else(|| panic!("embedded `{plugin}` missing from /api/mvp/plugins: {mvp}"));
+        let entry_url = entry["entryUrl"].as_str().expect("entryUrl");
+        let base = entry_url
+            .strip_suffix("/ui/dist/index.js")
+            .unwrap_or_else(|| panic!("unexpected entryUrl for `{plugin}`: {entry_url}"));
+        assert!(
+            base.starts_with(&format!("/plugin-assets/{plugin}/")),
+            "unexpected base `{base}` for `{plugin}`"
+        );
+
+        let mut must_serve: std::collections::BTreeSet<String> =
+            per_plugin_dist[plugin].iter().cloned().collect();
+        for (k, bytes) in *assets {
+            if k.ends_with(".js") || k.ends_with(".css") || k.ends_with(".json") {
+                must_serve.insert((*k).to_string());
+            }
+            if k.ends_with(".js") {
+                let src = std::str::from_utf8(bytes).expect("utf8 js");
+                for spec in extract_relative_esm_imports(src) {
+                    must_serve.insert(resolve_rel_asset_path(k, &spec).expect("valid rel import"));
+                }
+            }
+        }
+
+        for rel in &must_serve {
+            let url = format!("{base}/{rel}");
+            let resp = raw_http(ui.addr, "GET", &url, &[], None).await;
+            assert_eq!(
+                resp.status, 200,
+                "embedded `{plugin}` returned HTTP {} for `{url}` (zero on-disk fallback)",
+                resp.status
+            );
+            assert!(!resp.body().is_empty(), "empty body for `{url}`");
+        }
+    }
+
+    ui.end().await;
+}

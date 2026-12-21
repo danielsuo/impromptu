@@ -182,12 +182,68 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       for (const name of M4A) {
         const js = readFileSync(join(COMP_DIR, 'dist', `${name}.js`), 'utf8');
         for (const m of js.matchAll(/\bfrom\s+['"]([^'"]+)['"]/g)) {
-          assert.match(m[1]!, /^(?:\.\.\/core|\.)\/[a-z_]+\.js$/, `${name}.js unexpected import specifier ${m[1]}`);
+          assert.match(m[1]!, /^\.\.\/core\/[a-z_]+\.js$/, `${name}.js unexpected import specifier ${m[1]}`);
         }
       }
     } finally {
       hook.deregister();
       if (!hadHtml) delete g['HTMLElement'];
+    }
+  });
+
+  it('task-6336: deletes custom JS scroll_bounce hijack and enforces native OS overscroll CSS invariants across scrollers', () => {
+    assert.equal(existsSync(join(COMP_DIR, 'scroll_bounce.ts')), false, 'scroll_bounce.ts must be deleted');
+    assert.equal(existsSync(join(COMP_DIR, 'dist', 'scroll_bounce.js')), false, 'dist/scroll_bounce.js must be deleted');
+    const manifest = JSON.parse(readFileSync(join(UI_DIR, 'dist', 'asset_manifest.json'), 'utf8')) as {
+      assets: Record<string, unknown>;
+    };
+    assert.equal('ui/components/scroll_bounce.js' in manifest.assets, false, 'asset_manifest.json must not pack scroll_bounce.js');
+
+    const scrollTs = stripComments(readFileSync(join(COMP_DIR, 'scroll.ts'), 'utf8'));
+    assert.equal(/scroll_bounce|attachSpringOverscroll|attachOverscroll/.test(scrollTs), false, 'scroll.ts must not attach JS overscroll bounce');
+    assert.equal(/passive\s*:\s*false/.test(scrollTs), false, 'scroll.ts must never attach non-passive touch listeners');
+    assert.equal(/preventDefault\s*\(/.test(scrollTs), false, 'scroll.ts must never call preventDefault() on scroll/touch');
+    assert.equal(/translate3d|willChange/.test(scrollTs), false, 'scroll.ts must not apply synthetic JS transform/willChange');
+
+    const rootDir = resolve(UI_DIR, '..');
+    const scrollCssFiles = [
+      'ui/components/scroll.css',
+      'ui/components/list.css',
+      'ui/components/dialog.css',
+      'ui/components/sheet.css',
+      'ui/components/drawer.css',
+      'ui/components/select.css',
+      'ui/components/popover.css',
+      'ui/components/menu.css',
+      'ui/components/tabs.css',
+      'ui/components/nav_stack.css',
+      'ui/components/composer.css',
+      'ui/components/toolbar.css',
+      'plugins/workbench/ui/settings.css',
+      'plugins/workbench/ui/bottombar.css',
+      'plugins/workbench/ui/feedback.css',
+      'plugins/workbench/ui/shell.css',
+      'plugins/models/ui/quota.css',
+      'plugins/swarm/ui/feed.css',
+    ];
+    for (const rel of scrollCssFiles) {
+      const full = join(rootDir, rel);
+      assert.ok(existsSync(full), `missing scroll CSS file ${rel}`);
+      const css = stripComments(readFileSync(full, 'utf8'));
+      for (const m of css.matchAll(/([^{};]+)\{([^{}]*)\}/g)) {
+        const sel = m[1]!.trim();
+        const body = m[2]!;
+        if (/overflow(?:-[xy]|-block|-inline)?\s*:\s*(?:auto|scroll)\b/.test(body)) {
+          assert.equal(
+            /overscroll-behavior(?:-y|-block)?\s*:\s*none\b/.test(body),
+            false,
+            `${rel} (${sel}) must never set overscroll-behavior(-y): none on a scrollable container`,
+          );
+        }
+      }
+      assert.match(css, /-webkit-overflow-scrolling\s*:\s*touch\s*;/, `${rel} missing -webkit-overflow-scrolling: touch`);
+      assert.match(css, /overscroll-behavior(?:-[xy])?\s*:\s*contain\s*;/, `${rel} missing overscroll-behavior(-y/-x): contain`);
+      assert.match(css, /touch-action\s*:\s*pan-(?:y|x|x\s+pan-y)\s*;/, `${rel} missing clean pan-* touch-action`);
     }
   });
 });

@@ -2,7 +2,7 @@ use super::{
     default_true, extend_unique, normalize_scheme, push_unique, ContractSource, EntityScope,
     FuncContract, WidgetContract,
 };
-use impromptu_host::plugin::manifest::PluginGroupKind;
+use impromptu_core::contracts::PluginGroupKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;

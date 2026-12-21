@@ -846,7 +846,7 @@ impl Plugin for GoalSync {
             return Ok(());
         }
         let cfg = self.clone();
-        ctx.func(impromptu_host::annotate_contract(
+        ctx.func(impromptu_core::annotate_contract(
             Func::on(
                 GOAL_SYNC_NAME,
                 [EVENT_STORE_COMMIT_BEFORE, EVENT_STORE_COMMIT_AFTER, EVENT_CRON_TICK],

@@ -1,13 +1,23 @@
 //! Contract tests for `plugins/mcp/` (`MethodSpec` catalog, `plugin.toml` parity,
 //! `Value::Null` defaulting, schema bounds, and live `impromptu-mcp` NDJSON wire checks).
 
-use impromptu_host::plugin::{
-    parse_plugin_manifest_str, validate_hello_methods, validate_hello_surface_methods,
-    HelloParams, HelloReply, PluginPolicyConfig, ShutdownParams, ToolCallParams, ToolCallResult,
-    ToolsListParams, ToolsListResult, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
-    METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    parse_plugin_manifest_str,
+    validate_hello_surface_methods,
+    HelloParams,
+    HelloReply,
+    PluginPolicyConfig,
+    ShutdownParams,
+    ToolCallParams,
+    ToolsListParams,
+    ToolsListResult,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{MethodSpec, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
+use impromptu_turn::plugin::{validate_hello_methods, ToolCallResult};
+use impromptu_core::rpc::{MethodSpec, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
 use impromptu_mcp::{
     build_mcp_plugin, mcp_host_methods, mcp_plugin_methods, methods, notification_event_kind,
     McpConfig, McpManager, EVENT_MCP_NOTIFICATION, EVENT_MCP_PROMPTS_CHANGED,

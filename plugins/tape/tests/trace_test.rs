@@ -1,4 +1,4 @@
-use impromptu_host::{ContextToolExt, ContextTurnExt, OutputTurnExt};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, OutputTurnExt};
 use crate::common::*;
 use impromptu_tape::trace_db::{TraceDb, TraceEntry};
 use impromptu_tape::{TapeTrajectory, MAX_TRACE_PREVIEW_BYTES};

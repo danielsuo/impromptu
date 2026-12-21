@@ -18,15 +18,16 @@ use contract::{
     EVENT_TOOL_DONE, EVENT_TURN_DENIED, EVENT_TURN_DONE, EVENT_TURN_START, PLUGIN_NAME,
     PLUGIN_VERSION, TABLE_MODELS, TABLE_USAGE,
 };
-use impromptu_host::config::{
-    opt_trimmed, redact_json, redact_secrets, resolve_path, state_dir, try_load_config_section,
-};
+use impromptu_core::config::{opt_trimmed, resolve_path, state_dir, try_load_config_section};
+use impromptu_core::redact::{redact_json, redact_secrets};
 use impromptu_core::lock_or_recover;
-use impromptu_host::plugin::{
-    EmitMsg, EventHandleResult, EventParams, PluginBuilder, PluginPeerSlot, StoreTableFormat,
-    StoreTableGetParams, StoreTablePutParams, METHOD_STORE_TABLE_GET, METHOD_STORE_TABLE_PUT,
+use impromptu_core::plugin::{EmitMsg, EventParams, PluginPeerSlot};
+use impromptu_turn::plugin::{EventHandleResult, PluginBuilder};
+use impromptu_store::rpc::{
+    StoreTableFormat, StoreTableGetParams, StoreTablePutParams, METHOD_STORE_TABLE_GET,
+    METHOD_STORE_TABLE_PUT,
 };
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -49,7 +50,7 @@ pub const TELEMETRY_DB_FILENAME: &str = "telemetry.db";
 
 /// Resolves the sibling `telemetry.db` path adjacent to a Store file path.
 pub fn telemetry_db_path_for_store(store_path: &Path) -> PathBuf {
-    impromptu_host::config::sibling_db_path_for_store(store_path, TELEMETRY_DB_FILENAME)
+    impromptu_core::config::sibling_db_path_for_store(store_path, TELEMETRY_DB_FILENAME)
 }
 
 pub use backfill::{
@@ -172,15 +173,15 @@ impl Telemetry {
         }
         drop(usage);
         let agent_fallback = || {
-            impromptu_host::plugin::env_or_process(&self.env, "IMP_AGENT_ID")
-                .or_else(|| impromptu_host::plugin::env_or_process(&self.env, "SWARM_AGENT_ID"))
-                .or_else(|| impromptu_host::plugin::env_or_process(&self.env, "IMP_PRINCIPAL"))
+            impromptu_core::plugin::env_or_process(&self.env, "IMP_AGENT_ID")
+                .or_else(|| impromptu_core::plugin::env_or_process(&self.env, "SWARM_AGENT_ID"))
+                .or_else(|| impromptu_core::plugin::env_or_process(&self.env, "IMP_PRINCIPAL"))
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         };
         let model_fallback = || {
-            impromptu_host::plugin::env_or_process(&self.env, "IMP_MODEL")
-                .or_else(|| impromptu_host::plugin::env_or_process(&self.env, "IMP_TAPE_MODEL"))
+            impromptu_core::plugin::env_or_process(&self.env, "IMP_MODEL")
+                .or_else(|| impromptu_core::plugin::env_or_process(&self.env, "IMP_TAPE_MODEL"))
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
         };
@@ -334,10 +335,10 @@ impl TelemetryRuntime {
 
     fn from_hello(
         cfg_path: Option<&Path>,
-        hello: Option<&impromptu_host::plugin::HelloParams>,
+        hello: Option<&impromptu_core::plugin::HelloParams>,
         env: &BTreeMap<String, String>,
     ) -> Result<Self, RpcError> {
-        use impromptu_host::plugin::env_or_process;
+        use impromptu_core::plugin::env_or_process;
         let hello_cfg = match hello {
             Some(h) => {
                 let parsed: TelemetryPluginConfig = parse_null_default(h.config.clone())
@@ -456,7 +457,7 @@ impl TelemetryRuntime {
 }
 
 fn env_bool(env: &BTreeMap<String, String>, key: &str) -> Option<bool> {
-    let raw = impromptu_host::plugin::env_or_process(env, key)?;
+    let raw = impromptu_core::plugin::env_or_process(env, key)?;
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
@@ -616,15 +617,15 @@ fn plugin_builder_with_runtime(
     (builder, usage_tx, usage_worker)
 }
 
-fn is_store_unattached_or_denied(err: &impromptu_host::rpc::RpcError) -> bool {
+fn is_store_unattached_or_denied(err: &impromptu_core::rpc::RpcError) -> bool {
     matches!(
         err.error_code(),
-        Some(impromptu_host::rpc::RpcErrorCode::Forbidden | impromptu_host::rpc::RpcErrorCode::NotFound)
+        Some(impromptu_core::rpc::RpcErrorCode::Forbidden | impromptu_core::rpc::RpcErrorCode::NotFound)
     ) || err.message.contains("Store is not configured")
 }
 
 async fn store_table_get_flat(
-    peer: &impromptu_host::rpc::RpcPeer,
+    peer: &impromptu_core::rpc::RpcPeer,
     table: &str,
     pk: &str,
 ) -> Option<Value> {
@@ -664,7 +665,7 @@ async fn persist_step_usage_via_rpc(
         None
     } else {
         peer.call(
-            impromptu_host::plugin::METHOD_STATE_GET,
+            impromptu_core::plugin::METHOD_STATE_GET,
             json!({ "key": format!("node:agent:{clean_agent}") }),
             Some(Duration::from_secs(2)),
             None,

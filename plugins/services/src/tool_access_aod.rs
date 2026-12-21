@@ -1,7 +1,7 @@
 //! Dynamic Access-on-Demand (`request_tool_access`), runtime `ToolGrant` evaluation,
 //! `Inbox` fallback/resolution, and workspace `OneWay` reversibility classification.
 
-use impromptu_host::{ContextTurnExt, ContextToolExt, FuncToolExt};
+use impromptu_turn::{ContextTurnExt, ContextToolExt, FuncToolExt};
 use super::{
     ensure_tool_grant_table, grant_tool_access, list_active_tool_grants, tool_node_id,
     GrantToolAccessReq, PreflightRefusalCode, PreflightVerdict, ToolAccessPolicy, ToolGrant,
@@ -11,14 +11,14 @@ use crate::elevations::{eval_rbac_runtime_allow_at, RuntimeAllowEval};
 use crate::inbox::{
     create_inbox_node_and_emit, InboxCreateSpec, INBOX_KIND_TOOL_ACCESS_REQUEST, INBOX_NODE_KIND,
 };
-use impromptu_host::config::guard::{extract_shell_clauses, tokenize_clause, unquote_word};
+use impromptu_shell::path_guard::{extract_shell_clauses, tokenize_clause, unquote_word};
 use impromptu_core::{lock_or_recover, Context, Func, Output};
 use crate::input::{run_get_input, GetInput, InputRequest, InputResponse, NO_TTY};
 use crate::policy::{
     anti_circumvention_denial, has_unquoted_redirection_or_unclosed_quote, ResourceAction,
     ResourceScopeRule, ResourceTarget, RuntimeAllowFn, RuntimeGrantQuery, ToolResourceAccess,
 };
-use impromptu_host::DoorClass;
+use impromptu_turn::DoorClass;
 use impromptu_store::{
     human_caller, next_numbered_id, validate_id, validate_non_empty, Caller, CommitOp,
     Precondition, Store,
@@ -617,7 +617,7 @@ async fn preflight_aod_in_context(
     let Some(access_policy) = ctx.extensions.get::<ToolAccessPolicy>() else {
         return Ok(None);
     };
-    let probe = impromptu_host::ToolCall {
+    let probe = impromptu_turn::ToolCall {
         id: String::new(),
         name: registered_name.clone(),
         args: build_aod_probe_args(&registered_name, action, target),
@@ -625,7 +625,7 @@ async fn preflight_aod_in_context(
     };
     let extracted = crate::policy::extract_tool_resource_access(&probe);
     let inferred_action = extracted.as_ref().map(|a| a.action).or(action).or_else(|| {
-        let sentinel = impromptu_host::ToolCall {
+        let sentinel = impromptu_turn::ToolCall {
             id: String::new(),
             name: registered_name.clone(),
             args: build_aod_probe_args(&registered_name, None, Some("__aod_probe__")),

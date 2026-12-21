@@ -6,12 +6,12 @@
 //! reload) and emits a `kind = "ui.construct"` Store event that `ui/src/sse.rs` pushes with
 //! zero debounce over `/api/events` as `event: ui_construct`.
 
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
 use crate::surface_verify::verify_view_spec_json;
-use impromptu_host::config::canonical_root_check;
-use impromptu_host::plugin::is_valid_plugin_ident;
+use impromptu_core::stack::canonical_root_check;
+use impromptu_core::plugin::is_valid_plugin_ident;
 use impromptu_core::{Context, Func, Output};
-use impromptu_host::DoorClass;
+use impromptu_turn::DoorClass;
 use impromptu_store::{Caller, NodePutReq, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};

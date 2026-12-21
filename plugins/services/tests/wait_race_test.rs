@@ -1,9 +1,9 @@
 //! Hermetic tests for zero-token `wait_race` (shell commands vs Store event streams) and
 //! clean PGID reaping via `core::process::run_command_pgid`.
 
-use impromptu_host::FuncToolExt;
+use impromptu_turn::FuncToolExt;
 use impromptu_core::Input;
-use impromptu_host::DoorClass;
+use impromptu_turn::DoorClass;
 use impromptu_services::{
     truncate_utf8_bytes, wait_race, wait_race_tool, wait_race_tool_with_spill, wait_store_tool,
     WaitRaceOutcome, WaitRaceRequest, WaitRaceWinner,

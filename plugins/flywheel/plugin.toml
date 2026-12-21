@@ -1,0 +1,198 @@
+name = "flywheel"
+version = "0.1.0"
+rpc_version = 1
+description = "Fast-landing change flywheel, fail-closed landing gate, automatic worker/agent-state-dir/workspace/tmp self-cleanup, and unified Impromptu flywheel skill."
+cmd = ["impromptu-flywheel"]
+handshake = true
+handshake_timeout_ms = 5000
+consumes = ["store.commit.before", "store.commit.after"]
+emits = ["trace.flywheel_landing_blocked", "trace.flywheel_cleanup"]
+# Colocated skills under `skills/*/SKILL.md` are auto-discovered by the plugin manifest loader.
+
+[capabilities]
+allow = ["tools", "skills", "events.blocking", "events.emit"]
+emit_allow = [
+    "store.commit.apply",
+    "trace.flywheel_landing_blocked",
+    "trace.flywheel_cleanup",
+]
+allow_in_subagent = true
+
+[config_schema]
+type = "object"
+additionalProperties = false
+"x-section" = "flywheel"
+"x-category" = "plugins"
+"x-title" = "Flywheel"
+"x-description" = "Fast-landing change gate, isolated workspace/verify/landing/promotion hooks, imp::flywheel channel, and automatic self-cleanup."
+"x-order" = 45
+
+[config_schema.properties]
+enabled = { type = "boolean", default = true, title = "Enable flywheel", description = "Enable the flywheel landing gate, imp::flywheel channel, and cleanup policies.", "x-reload" = "hot" }
+show_in_chat = { type = "boolean", default = true, title = "Show in chat", description = "Show the imp::flywheel task activity channel in Chat.", "x-reload" = "hot" }
+require_submitted_on_done = { type = "boolean", default = true, title = "Require submitted change on done", description = "Block closing a task with pending_cl as status:done without a verified submitted_cl unless hold_pending or an exempt resolution is set.", "x-reload" = "hot" }
+require_dev_gate = { type = ["boolean", "null"], title = "Require dev gate", description = "Require a dev_verified receipt before closing code tasks as status:done (defaults to true when promotion.dev_url is configured, false otherwise).", "x-reload" = "hot" }
+default_required_approvals = { type = "integer", minimum = 0, maximum = 10, default = 1, title = "Default required approvals", description = "Default single-pass approval quorum for flywheel code tasks.", "x-reload" = "hot" }
+
+[[config_schema."x-channels"]]
+id = "imp::flywheel"
+label = "imp::flywheel"
+description = "Flywheel task lifecycle threads, plans, CLs, reviews, promotion gates, and cleanup."
+group = "flywheel_channel"
+visibility_key = "show_in_chat"
+enabled_key = "enabled"
+default_visible = true
+route_about_tags = ["task"]
+order = 10
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "flywheel.workspace"
+"x-category" = "plugins"
+"x-title" = "Flywheel Workspace"
+"x-description" = "Isolated per-task workspace backend and lifecycle commands."
+"x-order" = 46
+
+[config_schema."x-sections".properties]
+mode = { type = "string", enum = ["worktree", "custom", "none"], default = "worktree", title = "Workspace mode", description = "Isolated workspace mode: git worktree, custom command hooks, or none.", "x-reload" = "hot" }
+root = { type = ["string", "null"], minLength = 1, title = "Workspace root", description = "Directory confining isolated per-task workspaces; cleanup refuses paths outside this root.", "x-reload" = "hot" }
+create_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Create command", description = "Optional argv command creating an isolated workspace (receives FLYWHEEL_TASK_ID and FLYWHEEL_WORKSPACE_PATH).", "x-reload" = "hot", "x-advanced" = true }
+status_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Status command", description = "Optional argv command verifying workspace cleanliness (must exit 0 with empty stdout before deletion).", "x-reload" = "hot", "x-advanced" = true }
+remove_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Remove command", description = "Optional argv command removing a verified-clean isolated workspace.", "x-reload" = "hot", "x-advanced" = true }
+stale_ttl_secs = { type = "integer", minimum = 0, default = 86400, title = "Stale workspace TTL (seconds)", description = "Age threshold before unattached clean workspaces under workspace.root are pruned.", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "flywheel.verify"
+"x-category" = "plugins"
+"x-title" = "Flywheel Verify"
+"x-description" = "Fast inner-loop and full verification command slots."
+"x-order" = 47
+
+[config_schema."x-sections".properties]
+fast_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Fast verify command", description = "Fast inner-loop verification argv run before draft upload.", "x-reload" = "hot" }
+test_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Test command", description = "Full test verification argv run before landing.", "x-reload" = "hot" }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "flywheel.landing"
+"x-category" = "plugins"
+"x-title" = "Flywheel Landing"
+"x-description" = "Draft upload, submit, and submission verification command slots."
+"x-order" = 48
+
+[config_schema."x-sections".properties]
+upload_draft_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Upload draft command", description = "Optional argv command uploading a pending draft change.", "x-reload" = "hot", "x-advanced" = true }
+submit_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Submit command", description = "Optional argv command submitting an approved change.", "x-reload" = "hot", "x-advanced" = true }
+verify_submitted_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Verify submitted command", description = "Optional argv command verifying submitted_cl before status:done is allowed (receives FLYWHEEL_TASK_ID and FLYWHEEL_SUBMITTED_CL).", "x-reload" = "hot", "x-advanced" = true }
+eval_extract_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Eval extract command", description = "Optional argv command harvesting multi-feedback completed tasks into eval bundles (receives FLYWHEEL_TASK_ID and FLYWHEEL_SUBMITTED_CL).", "x-reload" = "hot", "x-advanced" = true }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "flywheel.promotion"
+"x-category" = "plugins"
+"x-title" = "Flywheel Promotion"
+"x-description" = "Optional isolated dev -> main server promotion endpoints and hooks."
+"x-order" = 49
+
+[config_schema."x-sections".properties]
+dev_url = { type = ["string", "null"], minLength = 1, title = "Dev server URL", description = "Optional isolated dev server URL; setting this enables the dev_verified gate by default.", "x-reload" = "hot" }
+main_url = { type = ["string", "null"], minLength = 1, title = "Main server URL", description = "Optional live main server URL promoted only after dev verification passes.", "x-reload" = "hot" }
+stage_dev_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Stage dev command", description = "Optional argv command deploying a candidate build to dev_url.", "x-reload" = "hot", "x-advanced" = true }
+promote_main_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Promote main command", description = "Optional argv command atomically promoting a verified build to main_url.", "x-reload" = "hot", "x-advanced" = true }
+rollback_cmd = { type = ["array", "null"], items = { type = "string", minLength = 1 }, title = "Rollback command", description = "Optional argv command rolling back main_url on promotion failure.", "x-reload" = "hot", "x-advanced" = true }
+
+[[config_schema."x-sections"]]
+type = "object"
+additionalProperties = false
+"x-section" = "flywheel.cleanup"
+"x-category" = "plugins"
+"x-title" = "Flywheel Cleanup"
+"x-description" = "Automatic and on-demand worker, workspace, and scratch directory cleanup settings."
+"x-order" = 50
+
+[config_schema."x-sections".properties]
+reap_ephemeral_workers = { type = "boolean", default = true, title = "Reap ephemeral workers", description = "Mark finished ephemeral task workers offline+retired when their bound tasks complete (never touches standing or busy workers).", "x-reload" = "hot" }
+agent_state_root = { type = ["string", "null"], minLength = 1, title = "Agent state root", description = "Optional per-agent state root (e.g. ~/.local/state/impromptu/agents) whose dead ephemeral worker subdirectories are removed when reaped (strictly confined, never touches standing or live workers).", "x-reload" = "hot" }
+remove_clean_workspaces = { type = "boolean", default = true, title = "Remove clean workspaces", description = "Remove completed task workspaces strictly inside workspace.root after verifying zero uncommitted or untracked changes.", "x-reload" = "hot" }
+prune_tmp_dirs = { type = "boolean", default = true, title = "Prune task scratch directories", description = "Remove closed-task scratch directories matching tmp_prefixes with no live holder PIDs past grace age.", "x-reload" = "hot" }
+tmp_prefixes = { type = "array", items = { type = "string", minLength = 1 }, default = ["/tmp/imp-task-", "/tmp/impromptu-task-"], title = "Scratch directory prefixes", description = "Allowed absolute path prefixes for task-scoped temporary directories.", "x-reload" = "hot" }
+tmp_grace_secs = { type = "integer", minimum = 0, default = 300, title = "Scratch grace period (seconds)", description = "Minimum age in seconds before a closed-task scratch directory is pruned.", "x-reload" = "hot" }
+preserve_dirty = { type = "boolean", default = true, title = "Preserve dirty workspaces", description = "Always preserve workspaces with uncommitted/untracked edits or failing status checks.", "x-reload" = "hot" }
+
+[[groups]]
+name = "flywheel"
+scope = "agent"
+kind = "capability"
+default_enabled = true
+description = "On-demand idempotent flywheel_cleanup tool and bundled flywheel skill."
+tools = ["flywheel_cleanup"]
+
+[[groups]]
+name = "landing_gate"
+scope = "store"
+kind = "policy"
+default_enabled = true
+description = "Fail-closed store.commit.before policy blocking status:done on unsubmitted pending_cl or missing dev_verified receipts."
+requires = ["store"]
+on = ["store.commit.before"]
+emits = ["trace.flywheel_landing_blocked"]
+state_reads = ["node:*"]
+
+[[groups.callbacks]]
+pattern = "store.commit.before"
+mode = "blocking"
+state = "full"
+
+[[groups]]
+name = "cleanup"
+scope = "store"
+kind = "policy"
+default_enabled = true
+description = "Automatic store.commit.after self-cleanup reaping finished ephemeral workers, clean workspaces, and closed-task scratch dirs."
+requires = ["store"]
+on = ["store.commit.after"]
+emits = ["trace.flywheel_cleanup"]
+state_reads = ["node:*", "nodes?*", "edges?*"]
+
+[[groups.callbacks]]
+pattern = "store.commit.after"
+mode = "blocking"
+state = "full"
+
+[[groups]]
+name = "flywheel_channel"
+scope = "store"
+kind = "policy"
+default_enabled = true
+description = "Registers and populates the imp::flywheel channel with flywheel task root threads, transitions, and replies."
+requires = ["store"]
+on = ["store.commit.after"]
+state_reads = ["node:*", "nodes?*", "edges?*"]
+
+[[groups.callbacks]]
+pattern = "store.commit.after"
+mode = "blocking"
+state = "full"
+
+[[tools]]
+name = "flywheel_cleanup"
+description = "Idempotently reap finished ephemeral task workers, remove verified-clean completed workspaces inside workspace.root, and prune closed-task scratch directories."
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+
+[tools.parameters.properties.task_id]
+type = ["string", "null"]
+description = "Optional specific completed task ID to clean up; omit to sweep all eligible finished ephemeral workers, clean workspaces, and scratch directories."
+
+[tools.parameters.properties.dry_run]
+type = "boolean"
+default = false
+description = "Preview cleanup actions without mutating Store nodes or deleting filesystem directories."

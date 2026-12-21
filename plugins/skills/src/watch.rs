@@ -1,7 +1,10 @@
 //! Live `SKILL.md` validation, `ConfigWatch`-backed hot-reload, and last-known-good rollback.
 
-use crate::{discover_skill_assets, parse_skill_markdown, LoadedSkill, Skill};
-use impromptu_host::config::watch::{combine_stat_keys, ConfigWatch, FileStatKey, WatchEvent};
+use crate::{
+    compose_loaded_skill, discover_skill_assets, load_raw_skills_with_origin_checked,
+    parse_skill_markdown, LoadedSkill, Skill,
+};
+use impromptu_core::watch::{combine_stat_keys, ConfigWatch, FileStatKey, WatchEvent};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -105,10 +108,10 @@ impl SkillCatalogWatch {
                 let mut by_name: BTreeMap<String, LoadedSkill> = BTreeMap::new();
                 let mut all_errors = Vec::new();
                 for root in &roots {
-                    match load_skills_checked(root, &[], "watch") {
+                    match load_raw_skills_with_origin_checked(root, &[], "watch") {
                         Ok(items) => {
                             for ls in items {
-                                by_name.insert(ls.skill.name.clone(), ls);
+                                compose_loaded_skill(&mut by_name, ls, true, &mut all_errors);
                             }
                         }
                         Err(errs) => all_errors.extend(errs),

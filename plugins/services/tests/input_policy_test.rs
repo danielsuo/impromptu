@@ -1,12 +1,12 @@
 //! Core tests for [`GetInput`] and native [`ToolPolicy`] dispatch gating.
 
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, OutputTurnExt};
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, OutputTurnExt};
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod common;
 
 use common::{reply_calls, reply_text, run_turn, tc, with_test_turn_driver, MockModel};
 use impromptu_core::{Context, Event, Func, Output};
-use impromptu_host::{allows_tool_patterns, glob_match, ModelReply, Part, ToolCall};
+use impromptu_turn::{allows_tool_patterns, glob_match, ModelReply, Part, ToolCall};
 use impromptu_services::{
     parse_terminal_input_line, ContextPolicyExt, GetInput, InputHandler, InputRequest,
     InputResponse, ToolPolicy,
@@ -251,7 +251,7 @@ async fn core_tool_policy_enforces_allow_deny_check_and_skill_patterns() {
 
 #[tokio::test] // allow_core_test
 async fn core_door_class_enforces_max_door_and_one_way_confirmation() {
-    use impromptu_host::DoorClass;
+    use impromptu_turn::DoorClass;
 
     // 1. `max_door = Read` hides TwoWay and OneWay from model schemas and blocks calls.
     let policy_ro = ToolPolicy::default().with_max_door(DoorClass::Read);
@@ -357,7 +357,7 @@ async fn core_door_class_enforces_max_door_and_one_way_confirmation() {
 
 #[tokio::test]
 async fn resource_scoping_blocks_path_shell_net_bypasses_and_emits_anti_circumvention() {
-    use impromptu_host::{DoorClass, TurnState as State};
+    use impromptu_turn::{DoorClass, TurnState as State};
     use impromptu_services::{ResourceScopeRule, RoleToolPolicyConfig};
 
     let cfg: RoleToolPolicyConfig = serde_json::from_value(json!({
@@ -479,7 +479,7 @@ async fn resource_scoping_blocks_path_shell_net_bypasses_and_emits_anti_circumve
 
 #[tokio::test]
 async fn tainted_state_clamps_to_read_monotonically_and_runtime_allow_respects_hard_blocks() {
-    use impromptu_host::{DoorClass, TurnState as State, StatePatch};
+    use impromptu_turn::{DoorClass, TurnState as State, StatePatch};
     use impromptu_services::ResourceScopeRule;
 
     // Runtime grant can escalate soft max_door / allow_resources blocks, never deny or taint.

@@ -3,9 +3,11 @@
 // Pure capability-driven quota risk, hysteresis, topbar pill & KPI projection (todo/WORKBENCH.md §§4.2-4.4).
 import { MISSING_VALUE, formatDate, formatNumber, formatPercent, formatSI } from '@imp/core/format.js';
 import { ACTIVE_AGENT_STATUSES, BURN_WINDOW_MS, DEFAULT_DIAL_DANGER_PCT, DEFAULT_DIAL_WARN_PCT, DEFAULT_QUOTA_STALE_AFTER_MS, DIM_KEYS, DIM_LABELS, HEALTH_RANK, RESET_PASSED_LABEL, UNAVAILABLE_STATUSES, USAGE_5M_DANGER_PCT, USAGE_5M_WARN_PCT, WINDOW_5M_MS, WINDOW_5M_SKEW_MS, WINDOW_15M_MS, WINDOW_24H_MS, WINDOW_MS, boolOf, buildQuotaTarget, cleanNonNegCount, cleanPercent, cleanUnitFraction, compareBucketsByRisk, computeBurnPctPerHr1h, finiteNum, formatAgeText, formatCompactPct, formatPct1, formatShortDuration, isBetterMetric5m, isRecord, isSafeRecordKey, makePillState, nonNegNum, normalizeWindowId, parseGuardrail, parseJsonRecord, parseMetrics5m, parseQuotaDialSignal, pillMarkers, posTimestamp, projectBucketCapProximity, projectBucketMetrics5m, projectQuotaDialSignal, providerBucketIdKey, resolveConfiguredPillOverride, resolvePoolKind, resolveQuotaRegime, resolveSharingScope, round2, round4, sanitizeHttpUrl, sanitizeSourceLinks, strOf, } from './quota_schema.js';
+import { parseModelEndpointMeta } from './quota_endpoints.js';
 import { collectModelSlotsAndSynthesizeBuckets, isSlotUserTelemetryKnown, resolveBucketSlotDetail, } from './quota_slots.js';
 export * from './quota_schema.js';
 export * from './quota_slots.js';
+export * from './quota_endpoints.js';
 function healthToSeverity(h) {
     if (h === 'blocked' || h === 'exhausted' || h === 'danger')
         return 'danger';
@@ -723,6 +725,7 @@ export function evaluateQuotaRisk(input, opts) {
             requestsWindow: mu?.reqWin ?? 0,
             tokensWindow: mu?.tokWin ?? 0,
             cacheHitPct: mu && mu.inWin > 0 ? round2((mu.cachedWin / mu.inWin) * 100) : null,
+            endpoint: parseModelEndpointMeta(r, meta),
         };
         models.push(projected);
         if (explicitBucketKey) {
@@ -1318,7 +1321,7 @@ export function evaluateQuotaRisk(input, opts) {
         b.regime === 'shared_guardrail' ||
         b.slotDetail != null ||
         b.scopeCategory === 'shared-slot').length;
-    const availableFilters = perUser > 0 && sharedSlot > 0 ? ['all', 'per-user', 'shared-slot'] : [];
+    const availableFilters = ['shared-slot', 'models'];
     return {
         nowMs,
         windowId,
@@ -1343,4 +1346,15 @@ export function evaluateQuotaRisk(input, opts) {
         kpi: buildKpiSummary(visibleBuckets),
         hysteresis: nextHysteresis,
     };
+}
+/**
+ * Returns true when at least one visible bucket represents a real shared slot or guardrail pool
+ * (not merely a `poolKind: 'model'` bucket tagged `shared_pool`), so bare `?view=quota` lands on
+ * the compact `Slots` tab only when slot/guardrail telemetry is actually present.
+ */
+export function hasSharedSlotDefault(snap) {
+    return snap.visibleBuckets.some((b) => b.poolKind === 'slot' ||
+        b.regime === 'shared_guardrail' ||
+        b.guardrail !== null ||
+        b.slotDetail != null);
 }

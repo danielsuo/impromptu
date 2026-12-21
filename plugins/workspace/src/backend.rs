@@ -2,8 +2,8 @@
 
 use async_trait::async_trait;
 use impromptu_core::Input;
-use impromptu_host::ContextTurnExt;
-use impromptu_host::config::state_dir;
+use impromptu_turn::ContextTurnExt;
+use impromptu_core::config::state_dir;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

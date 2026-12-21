@@ -1,10 +1,16 @@
 //! `impromptu-shell` `core::rpc` contract constants, typed schemas, and `MethodSpec` catalog.
 
-use impromptu_host::plugin::{
-    contract_method_spec, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_EMIT, METHOD_EVENT_HANDLE,
-    METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_EMIT,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
+use impromptu_turn::plugin::contract_method_spec;
+use impromptu_core::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -115,7 +121,7 @@ pub fn shell_plugin_methods() -> Vec<MethodSpec> {
         METHOD_TOOLS_LIST,
         METHOD_TOOLS_CALL,
         METHOD_EVENT_HANDLE,
-        impromptu_host::plugin::METHOD_CONFIG_RELOAD,
+        impromptu_core::plugin::METHOD_CONFIG_RELOAD,
         RPC_METHODS_METHOD,
         RPC_CANCEL_METHOD,
     ]

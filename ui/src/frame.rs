@@ -4,7 +4,8 @@
 //! nonced private `MessageChannel` bootstrap.
 
 use crate::asset_pack::{
-    fill_os_csprng, is_sha16, load_asset_manifest, AssetManifest, CspNonce,
+    fill_os_csprng, is_sha16, load_asset_manifest_for_overlay, AssetManifest, CspNonce,
+    UiAssetOverlay,
 };
 use crate::auth::is_https_request;
 use crate::server::{blocking, hdr, json_ok, ApiErr, AppState};
@@ -16,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use impromptu_core::lock_or_recover;
-use impromptu_host::plugin::is_valid_plugin_ident;
+use impromptu_core::plugin::is_valid_plugin_ident;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -448,8 +449,9 @@ let port=null,fid='',caps=Object.freeze({{capabilities:Object.freeze([]),tainted
 const readyP=new Promise((r)=>{{resReady=r;}});
 const q=[],rpcP=new Map(),mcpP=new Map(),tools=new Map(),thSubs=new Set(),sySubs=new Set(),msgSubs=new Set(),mcpSubs=new Set();
 const TOK_RE=/^--imp-[a-z0-9-]+$/,ID_RE=/^[a-z][a-z0-9-]{{0,31}}$/,BAD_CSS=/[;{{}}\r\n\\]|url\s*\(|@import|expression\s*\(/i;
+const BASE_CSS='@layer base{{html,body{{margin:0;box-sizing:border-box;min-inline-size:0;max-inline-size:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}}html{{inline-size:100%;}}pre{{box-sizing:border-box;min-inline-size:0;max-inline-size:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}}:where(div,section,article,figure,main,aside){{min-inline-size:0;}}:where(div,section,article,figure):has(>table),:where([style*="overflow-x:auto" i],[style*="overflow-x: auto" i],[style*="overflow-x:scroll" i],[style*="overflow-x: scroll" i],[style*="overflow:auto" i],[style*="overflow: auto" i],[style*="overflow:scroll" i],[style*="overflow: scroll" i]){{box-sizing:border-box;max-inline-size:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}}}}';
 let sheet=null;
-try{{sheet=new CSSStyleSheet();doc.adoptedStyleSheets=[sheet];}}catch{{}}
+try{{sheet=new CSSStyleSheet();sheet.replaceSync(BASE_CSS);doc.adoptedStyleSheets=[sheet];}}catch{{}}
 const keepSheet=()=>{{if(!sheet)return;try{{const a=doc.adoptedStyleSheets;if(a[0]!==sheet)doc.adoptedStyleSheets=[sheet,...a.filter((x)=>x!==sheet)];}}catch{{}}}};
 const num=(v,lo,hi,fb)=>typeof v==='number'&&Number.isFinite(v)?Math.round(Math.min(hi,Math.max(lo,v))*1e3)/1e3:fb;
 const applyTheme=(t)=>{{
@@ -467,7 +469,7 @@ const applyTheme=(t)=>{{
   if(t.dir==='rtl'||t.dir==='ltr')root.setAttribute('dir',t.dir);
   const vars=t.tokens&&typeof t.tokens==='object'?t.tokens:(t.styles&&t.styles.variables&&typeof t.styles.variables==='object'?t.styles.variables:null);
   if(sheet){{
-    let css=':root{{color-scheme:'+sc+';--imp-density:'+dn+';--imp-text-scale:'+ts+';--imp-motion-scale:'+ms+';';
+    let css=BASE_CSS+':root{{color-scheme:'+sc+';--imp-density:'+dn+';--imp-text-scale:'+ts+';--imp-motion-scale:'+ms+';';
     if(vars){{for(const k of Object.keys(vars)){{const v=vars[k];if(TOK_RE.test(k)&&typeof v==='string'&&v.length<=256&&!BAD_CSS.test(v))css+=k+':'+v+';';}}}}
     css+='}}';
     try{{sheet.replaceSync(css);keepSheet();}}catch{{}}
@@ -589,7 +591,11 @@ pub fn render_frame_document(spec: &FrameDocumentSpec<'_>) -> String {
     let bootstrap = render_bootstrap_js(spec.origin, spec.init_nonce, spec.protocol);
     let safe_title = escape_html(spec.title);
     let mut theme_links = format!("  <link rel=\"stylesheet\" href=\"{theme_css}\" crossorigin>\n");
-    for extra_theme in ["ui/theme/themes/warm-paper.css", "ui/theme/themes/terminal.css"] {
+    for extra_theme in [
+        "ui/theme/themes/warm-paper.css",
+        "ui/theme/themes/terminal.css",
+        "ui/theme/themes/terminal-one-dark.css",
+    ] {
         if spec.manifest.assets.contains_key(extra_theme) {
             theme_links.push_str(&format!(
                 "  <link rel=\"stylesheet\" href=\"{}/assets/{}/{extra_theme}\" crossorigin>\n",
@@ -677,9 +683,9 @@ async fn handle_post_frame(
         return Err(ApiErr(StatusCode::PAYLOAD_TOO_LARGE, "frame source exceeds 256 KiB".into()));
     }
 
-    let frontend_dir = s.cfg.frontend_dir.clone();
+    let overlay = UiAssetOverlay::from_config(&s.cfg);
     let manifest = blocking(move || {
-        load_asset_manifest(frontend_dir.as_deref())
+        load_asset_manifest_for_overlay(&overlay)
             .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))
     })
     .await?;
@@ -747,9 +753,9 @@ async fn handle_get_frame(
         return frame_err(StatusCode::FORBIDDEN, "frame origin mismatch");
     }
 
-    let frontend_dir = s.cfg.frontend_dir.clone();
+    let overlay = UiAssetOverlay::from_config(&s.cfg);
     let Ok(Ok(manifest)) =
-        tokio::task::spawn_blocking(move || load_asset_manifest(frontend_dir.as_deref())).await
+        tokio::task::spawn_blocking(move || load_asset_manifest_for_overlay(&overlay)).await
     else {
         return frame_err(StatusCode::INTERNAL_SERVER_ERROR, "asset manifest unavailable");
     };
@@ -926,6 +932,11 @@ mod tests {
         assert!(html.contains("ev.stopImmediatePropagation()"));
         assert!(html.contains("ev.origin!==ORIGIN"));
         assert!(html.contains("Demo &lt;frame&gt;"));
+        assert!(html.contains("html,body{margin:0;"));
+        assert!(html.contains("overscroll-behavior-x:contain;touch-action:pan-x pan-y"));
+        assert!(html.contains("-webkit-overflow-scrolling:touch"));
+        assert!(html.contains(":has(>table)"));
+        assert!(html.contains("BASE_CSS+':root{color-scheme:'"));
 
         let imap = build_frame_importmap_json("http://127.0.0.1:7700", m);
         assert!(!imap.contains('<'));

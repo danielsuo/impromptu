@@ -18,7 +18,7 @@ live `config/reload`).
     `any_tags` (any), `has_param`, `predicate` (bounded read-only JS boolean
     expression over `tool` with zero host bindings), `include_schema` (default
     `true`), `limit` (`1..=100`, default `20`), and `offset`.
-    -   *Tag sources*: `impromptu_host`'s `ToolDecl` does not yet carry a
+    -   *Tag sources*: `impromptu_core`'s `ToolDecl` does not yet carry a
         dedicated `tags` field, so OOP `tools/list` extracts tags from
         `parameters["x-tags"]` and `parameters["tags"]`. In-process `CodeMode`
         additionally reads `Func::meta["tags"]`, `tool_schema["tags"]`, and

@@ -14,7 +14,7 @@ mod ops;
 pub use adapters::*;
 pub use ops::*;
 
-use impromptu_host::config::{resolve_config_path, try_load_config_section};
+use impromptu_core::config::{resolve_config_path, try_load_config_section};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;

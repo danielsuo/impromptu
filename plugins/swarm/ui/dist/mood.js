@@ -2,13 +2,15 @@
 // @generated
 // Pure 7-state per-agent & 4-mood cat pet classifier with >= 1.5 s working hysteresis + @mention ranking (WORKBENCH.md §§5.2.3, 5.5, 5.6).
 // Zero DOM dependencies, zero I/O, zero cross-plugin imports.
-import { formatCompactSpan } from './tokens.js';
+import { formatCompactSpan, isGenericHumanHandle, normalizeUserHandle } from './tokens.js';
 export const DEFAULT_WORKING_HOLD_MS = 1_500;
 export const DEFAULT_STALE_AFTER_MS = 180_000;
 export const DEFAULT_OFFLINE_TTL_MS = 300_000;
 export const MAX_REASON_CHARS = 72;
 const EDGE_WORKING_ON = 'working_on';
 const IDENT_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/i;
+/** Prefix used on synthetic role-pool `nodeId`s and unambiguous detail deep links (`pool:<role>`). */
+export const ROLE_POOL_KEY_PREFIX = 'pool:';
 const STATE_ORDER = {
     error: 0, throttled: 1, blocked: 2, stale: 3, working: 4, idle: 5, offline: 6,
 };
@@ -50,18 +52,54 @@ function matchScore(candidate, role, q) {
     return -1;
 }
 /** Ranks `@mention` candidates: matching online agents first, then offline agents, then `@role:<role>` (§2.3). */
-export function rankMentionCandidates(agents, rawQuery, extraRoles = []) {
-    const q = rawQuery.trim().replace(/^@/, '').toLowerCase();
+export function rankMentionCandidates(agents, rawQuery, extraRoles = [], humanHandles = []) {
+    const q = rawQuery.trim().replace(/^@+/, '').toLowerCase();
     const roleOnly = q.startsWith('role:');
     const online = [];
     const offline = [];
     const roles = new Map();
+    const agentIds = new Set();
+    // Collapse duplicate/unnormalized Store agent entries (`foo`, `@foo`, `agent:foo`, `@agent:foo`)
+    // before tallying role live counts so stale duplicates never emit extra rows or inflate counts.
+    const preferAgent = (a, b) => {
+        const aOn = a.state !== 'offline';
+        const bOn = b.state !== 'offline';
+        if (aOn !== bOn)
+            return aOn;
+        const aAt = a.lastActiveMs ?? -1;
+        const bAt = b.lastActiveMs ?? -1;
+        if (aAt !== bAt)
+            return aAt > bAt;
+        if (a.version !== b.version)
+            return a.version > b.version;
+        return STATE_ORDER[a.state] <= STATE_ORDER[b.state];
+    };
+    const dedupedAgents = new Map();
+    for (const raw of agents) {
+        const cleanId = raw.id.trim().replace(/^(?:@+|agent:)+/i, '').trim();
+        if (!cleanId || /^role:/i.test(cleanId))
+            continue;
+        const norm = cleanId === raw.id ? raw : { ...raw, id: cleanId, nodeId: `agent:${cleanId}` };
+        const key = cleanId.toLowerCase();
+        const prev = dedupedAgents.get(key);
+        if (!prev) {
+            dedupedAgents.set(key, norm);
+            continue;
+        }
+        const [win, lose] = preferAgent(norm, prev) ? [norm, prev] : [prev, norm];
+        dedupedAgents.set(key, {
+            ...win,
+            role: win.role || lose.role,
+            avatar: win.avatar || lose.avatar,
+        });
+    }
     for (const r of extraRoles) {
-        const clean = r.trim().toLowerCase();
+        const clean = r.trim().replace(/^(?:@+|role:)+/i, '').trim().toLowerCase();
         if (clean && IDENT_RE.test(clean))
             roles.set(clean, 0);
     }
-    for (const a of agents) {
+    for (const a of dedupedAgents.values()) {
+        agentIds.add(a.id.toLowerCase());
         if (a.role) {
             const rk = a.role.toLowerCase();
             roles.set(rk, (roles.get(rk) ?? 0) + (a.state !== 'offline' ? 1 : 0));
@@ -95,7 +133,9 @@ export function rankMentionCandidates(agents, rawQuery, extraRoles = []) {
     const roleSub = roleOnly ? q.slice(5) : q;
     for (const [role, liveCount] of roles) {
         const target = `role:${role}`;
-        const sc = roleOnly ? matchScore(role, '', roleSub) : Math.max(matchScore(target, '', q), matchScore(role, '', q));
+        const sc = roleOnly
+            ? matchScore(role, '', roleSub)
+            : Math.max(matchScore(role, '', q), q && 'role:'.startsWith(q) ? 60 : -1);
         if (sc < 0)
             continue;
         roleItems.push({
@@ -113,11 +153,41 @@ export function rankMentionCandidates(agents, rawQuery, extraRoles = []) {
         });
     }
     roleItems.sort(byRank);
-    // Strict tier boost so downstream omnibox fuzzy sorting always preserves online > offline > @role.
+    const humanItems = [];
+    if (!roleOnly && humanHandles.length > 0) {
+        const seenHumans = new Set();
+        for (const raw of humanHandles) {
+            const h = normalizeUserHandle(raw);
+            if (!h || isGenericHumanHandle(h) || seenHumans.has(h) || agentIds.has(h))
+                continue;
+            seenHumans.add(h);
+            const sc = matchScore(h, 'user', q);
+            if (sc < 0)
+                continue;
+            humanItems.push({
+                id: `human:${h}`,
+                handle: h,
+                insertText: `@${h} `,
+                label: `@${h}`,
+                role: 'user',
+                state: 'idle',
+                online: true,
+                isRole: false,
+                isHuman: true,
+                avatar: '',
+                description: 'User',
+                rank: sc * 10,
+            });
+        }
+        humanItems.sort(byRank);
+    }
+    // Wide tier spacing keeps online > offline > @role > people above fuzzy+frecency bonuses
+    // while preserving within-tier exact/prefix `c.rank` (0..1003) ahead of role-only keyword hits.
     const tiered = [
-        ...online.map((c, i) => ({ ...c, rank: 3_000 - i })),
-        ...offline.map((c, i) => ({ ...c, rank: 2_000 - i })),
-        ...roleItems.map((c, i) => ({ ...c, rank: 1_000 - i })),
+        ...online.map((c) => ({ ...c, rank: 30_000 + c.rank })),
+        ...offline.map((c) => ({ ...c, rank: 20_000 + c.rank })),
+        ...roleItems.map((c) => ({ ...c, rank: 10_000 + c.rank })),
+        ...humanItems.map((c) => ({ ...c, rank: 5_000 + c.rank })),
     ];
     return tiered;
 }
@@ -224,6 +294,36 @@ function isTaskDispatchWorkerId(id) {
     return /^w-.+-a\d+$/.test(id);
 }
 /**
+ * Mirrors `is_protected_standing_actor` in `plugins/swarm/src/actors.rs`: explicit standing,
+ * service, and user-created markers always protect an actor; otherwise explicit ephemeral markers
+ * (including `ephemeral_for:*` and `fork_of:*`) override default standing role names so pooled
+ * reviewers and prefix forks retire cleanly out of the active roster.
+ */
+function hasHardStandingMarker(role, markers) {
+    const lowRole = role.trim().toLowerCase();
+    return lowRole === 'standing'
+        || lowRole === 'service'
+        || markers.some((t) => t === 'standing'
+            || t === 'service'
+            || t === 'role:standing'
+            || t === 'role:service'
+            || t === 'user_created');
+}
+function isProtectedStanding(role, markers, explicitEphemeral, keepAlive = false) {
+    if (hasHardStandingMarker(role, markers))
+        return true;
+    if (explicitEphemeral)
+        return false;
+    const lowRole = role.trim().toLowerCase();
+    if (lowRole === 'lead'
+        || lowRole === 'reviewer'
+        || lowRole === 'chat'
+        || markers.some((t) => t === 'role:lead' || t === 'role:reviewer' || t === 'role:chat')) {
+        return true;
+    }
+    return keepAlive;
+}
+/**
  * Collects normalized lowercase marker tags from node tags, handles, meta, and spec.
  * @param {!Object} node
  * @param {?Object} meta
@@ -268,22 +368,11 @@ function isEphemeralRetiredRow(id, node, role, input, meta, spec, nowMs, opts) {
     const explicitEphemeral = meta?.['ephemeral'] === true
         || metaLifecycle === 'ephemeral'
         || asStr(meta?.['ephemeral_for']).length > 0
-        || markers.some((t) => t === 'ephemeral' || t.startsWith('ephemeral_for:'));
-    const lowRole = role.trim().toLowerCase();
-    const protectedStanding = lowRole === 'lead'
-        || lowRole === 'reviewer'
-        || lowRole === 'chat'
-        || markers.some((t) => t === 'standing'
-            || t === 'service'
-            || t === 'role:standing'
-            || t === 'role:service'
-            || t === 'user_created'
-            || t === 'role:lead'
-            || t === 'role:reviewer'
-            || t === 'role:chat')
-        || (spec?.['keep_alive'] === true && !explicitEphemeral);
-    if (protectedStanding)
+        || asStr(meta?.['fork_of']).length > 0
+        || markers.some((t) => t === 'ephemeral' || t.startsWith('ephemeral_for:') || t.startsWith('fork_of:'));
+    if (isProtectedStanding(role, markers, explicitEphemeral, spec?.['keep_alive'] === true)) {
         return false;
+    }
     const ephemeral = explicitEphemeral || isTaskDispatchWorkerId(id);
     if (!ephemeral)
         return false;
@@ -357,8 +446,9 @@ export function projectAgents(nodes, edges, nowMs, opts = {}) {
             }
             displayTags.push(t);
         }
-        const role = asStr(pick('role')) || tagRole || 'worker';
-        const model = asStr(pick('model'));
+        // Configured `spec` overrides take precedence over runtime `meta` (matches store_wiring.rs).
+        const role = asStr(b['role'] ?? spec?.['role']) || tagRole || asStr(meta?.['role']) || 'worker';
+        const model = asStr(b['model'] ?? spec?.['model'] ?? meta?.['model']);
         const bucketKey = asStr(pick('bucket_key') ?? pick('bucketKey')) || model;
         const rawRisk = asStr(pick('pool_risk') ?? pick('poolRisk'));
         const poolUsed = asNum(pick('pool_used') ?? pick('poolUsed'));
@@ -402,7 +492,28 @@ export function projectAgents(nodes, edges, nowMs, opts = {}) {
         };
         if (isEphemeralRetiredRow(id, node, role, input, meta, spec, nowMs, opts))
             continue;
-        out.push(toClassifiedAgent(input, nowMs, opts, opts.activityById?.get(id)));
+        const markers = collectMarkerTags(node, meta, spec);
+        const metaLifecycle = asStr(meta?.['lifecycle']).toLowerCase();
+        const forkRaw = asStr(meta?.['fork_of'])
+            || (markers.find((t) => t.startsWith('fork_of:'))?.slice('fork_of:'.length) ?? '');
+        const forkOf = forkRaw.trim().replace(/^@+/, '').replace(/^agent:/i, '').trim();
+        const explicitEphemeral = meta?.['ephemeral'] === true
+            || metaLifecycle === 'ephemeral'
+            || asStr(meta?.['ephemeral_for']).length > 0
+            || forkOf.length > 0
+            || markers.some((t) => t === 'ephemeral' || t.startsWith('ephemeral_for:'));
+        const isEphemeral = !isProtectedStanding(role, markers, explicitEphemeral, spec?.['keep_alive'] === true)
+            && (explicitEphemeral || isTaskDispatchWorkerId(id));
+        const poolRole = asStr(meta?.['pool_role']).toLowerCase();
+        const classified = toClassifiedAgent(input, nowMs, opts, opts.activityById?.get(id));
+        out.push(isEphemeral || poolRole || forkOf
+            ? {
+                ...classified,
+                ...(isEphemeral ? { isEphemeral: true } : {}),
+                ...(poolRole ? { poolRole } : {}),
+                ...(forkOf ? { forkOf } : {}),
+            }
+            : classified);
     }
     out.sort(compareClassifiedAgents);
     return out;
@@ -531,8 +642,199 @@ function matchesStatusBucket(a, bucket) {
         case 'throttled':
         case 'blocked':
         case 'stale': return a.state === bucket;
+        case 'paused': return a.isPool === true && a.state === 'blocked';
         default: return a.state === bucket;
     }
+}
+/**
+ * Returns true when `agent` is a live (non-offline) ephemeral instance belonging to `pool`
+ * (excluding `fork_of:*` standing prefix forks, mirroring `role_pool.rs::actor_matches_pool`).
+ */
+export function isEphemeralPoolAgent(agent, pool) {
+    if (agent.isPool || agent.state === 'offline')
+        return false;
+    const wantRole = pool.role.trim().toLowerCase();
+    if (!wantRole)
+        return false;
+    const markers = agent.tags.map((raw) => raw.trim().toLowerCase());
+    if (agent.forkOf || markers.some((t) => t.startsWith('fork_of:')))
+        return false;
+    const explicitEphemeral = agent.isEphemeral === true
+        || markers.some((t) => t === 'ephemeral' || t.startsWith('ephemeral_for:'));
+    if (isProtectedStanding(agent.role, markers, explicitEphemeral))
+        return false;
+    const isLegacyWorker = isTaskDispatchWorkerId(agent.id);
+    if (!explicitEphemeral && !isLegacyWorker)
+        return false;
+    if (agent.poolRole)
+        return agent.poolRole.trim().toLowerCase() === wantRole;
+    const poolTags = markers.filter((t) => t.startsWith(ROLE_POOL_KEY_PREFIX));
+    if (poolTags.length > 0)
+        return poolTags.includes(`${ROLE_POOL_KEY_PREFIX}${wantRole}`);
+    const agentRole = agent.role.trim().toLowerCase();
+    if (agentRole)
+        return agentRole === wantRole;
+    return pool.binding === 'task_claim' && isLegacyWorker;
+}
+/**
+ * Counts live ephemeral instances for `pool`, combining live Store actor rows with any
+ * server-reported standalone local-PID principals that have not registered an Actor node.
+ */
+export function countActivePoolInstances(pool, liveAgents, opts = {}) {
+    const activeAgents = liveAgents.filter((a) => isEphemeralPoolAgent(a, pool));
+    if (opts.actorsComplete === false) {
+        return { activeAgents, activeCount: Math.max(0, Math.floor(pool.activeCount)) };
+    }
+    if (!opts.knownActorIds) {
+        return { activeAgents, activeCount: activeAgents.length };
+    }
+    const ids = new Set(activeAgents.map((a) => a.id.toLowerCase()));
+    for (const p of pool.activePrincipals) {
+        const clean = p.trim().replace(/^agent:/i, '').toLowerCase();
+        if (clean && !opts.knownActorIds.has(clean))
+            ids.add(clean);
+    }
+    return { activeAgents, activeCount: ids.size };
+}
+/** Compact label & tooltip for a synthetic role-pool row or an active `fork_of:*` prefix fork. */
+export function formatAgentRowTag(row) {
+    if (row.isPool) {
+        const lifecycle = row.poolLifecycle ?? 'scoped';
+        const scope = row.poolScope ?? 'task';
+        const hasCmd = Boolean(row.poolCommand);
+        const isOneshot = lifecycle === 'oneshot';
+        const label = isOneshot && hasCmd ? 'oneshot · cmd' : (hasCmd ? 'cmd' : (isOneshot ? 'oneshot' : 'pool'));
+        const title = hasCmd
+            ? `External command (${lifecycle}, ${scope}): ${row.poolCommand}`
+            : `Ephemeral ${lifecycle} ${row.role} pool (${scope})`;
+        return { label, title };
+    }
+    if (row.forkOf) {
+        return {
+            label: `fork · @${row.forkOf}`,
+            title: `Ephemeral prefix fork of @${row.forkOf}`,
+        };
+    }
+    return null;
+}
+/** Default roster ordering when pools are visible: standing -> pools -> live ephemeral/forks. */
+export function compareRosterRows(a, b) {
+    const tier = (r) => (r.isPool ? 1 : (r.isEphemeral ? 2 : 0));
+    return (tier(a) - tier(b)) || compareClassifiedAgents(a, b);
+}
+/**
+ * Projects one synthetic `@<role>` pool row for a configured non-standing `[swarm.pools.<role>]`
+ * entry. Kept separate from `projectAgents` and `classifyAgentsMood` so pool rows never inflate
+ * the rail active-agent badge, status-pill counts, or `@` omnibox autocomplete.
+ */
+export function projectRolePoolRow(pool, liveAgents, opts = {}) {
+    if (!pool)
+        return null;
+    const role = pool.role.trim().toLowerCase();
+    if (!role || (pool.lifecycle !== 'scoped' && pool.lifecycle !== 'oneshot'))
+        return null;
+    const max = Number.isFinite(pool.maxConcurrent) && pool.maxConcurrent >= 1
+        ? Math.floor(pool.maxConcurrent)
+        : 1;
+    const { activeAgents, activeCount } = countActivePoolInstances(pool, liveAgents, opts);
+    const model = pool.effectiveModel.trim();
+    const command = pool.command.trim();
+    const reason = pool.pauseReason.trim() || 'Dispatch circuit breaker open';
+    const latest = pool.latestRun;
+    const traceId = (pool.traceId || latest?.traceId || '').trim();
+    const shortTrace = traceId ? (traceId.length > 18 ? `${traceId.slice(0, 18)}…` : traceId) : '';
+    const latestLabel = latest ? (latest.scopeTitle || latest.scopeId) : '';
+    const latestParts = [];
+    if (latest && latestLabel) {
+        latestParts.push(`Last: ${latestLabel}${latest.principal ? ` (@${latest.principal})` : ''}`);
+    }
+    if (shortTrace)
+        latestParts.push(`trace ${shortTrace}`);
+    const latestText = latestParts.join(' · ');
+    let state;
+    let stateLabel;
+    let attention = false;
+    let attentionReason = '';
+    let activitySummary;
+    if (pool.paused) {
+        state = 'blocked';
+        stateLabel = `Paused · ${activeCount}/${max}`;
+        attention = true;
+        attentionReason = reason;
+        activitySummary = latestText ? `Paused: ${reason} · ${latestText}` : `Paused: ${reason}`;
+    }
+    else if (activeCount > 0) {
+        state = 'working';
+        stateLabel = `Working · ${activeCount}/${max}`;
+        activitySummary = latestText || `${activeCount} of ${max} ephemeral slots active`;
+    }
+    else {
+        state = 'idle';
+        stateLabel = `Idle · 0/${max}`;
+        activitySummary = latestText
+            || (command ? `Runs ${command} · up to ${max} concurrent` : `Spawns on demand · up to ${max} concurrent`);
+    }
+    let lastActiveMs = null;
+    const bump = (ts) => {
+        if (typeof ts === 'number' && Number.isFinite(ts) && ts > 0) {
+            lastActiveMs = lastActiveMs === null ? ts : Math.max(lastActiveMs, ts);
+        }
+    };
+    bump(latest?.finishedAtMs);
+    bump(latest?.startedAtMs);
+    if (pool.paused)
+        bump(opts.pausedAtMs);
+    for (const w of activeAgents)
+        bump(w.lastActiveMs);
+    const readonlyReason = (pool.modelReadonlyReason || pool.configWritableReason).trim();
+    const tags = ['ephemeral', 'pool', pool.lifecycle, ...(command ? ['command'] : [])];
+    return {
+        id: role,
+        nodeId: `${ROLE_POOL_KEY_PREFIX}${role}`,
+        role,
+        state,
+        stateLabel,
+        attention,
+        attentionReason,
+        model,
+        bucketKey: model,
+        poolRisk: null,
+        host: '',
+        avatar: '',
+        tags: Object.freeze(tags),
+        endpoints: Object.freeze([]),
+        activeForm: '',
+        workingOn: '',
+        lastActiveMs,
+        activeThreadId: !pool.paused && latest?.threadId ? latest.threadId : null,
+        activeMessageId: null,
+        activitySummary,
+        recentMessageIds: Object.freeze([]),
+        version: 0,
+        isPool: true,
+        poolLifecycle: pool.lifecycle,
+        poolScope: pool.scope,
+        ...(command ? { poolCommand: command } : {}),
+        ...(traceId ? { poolTraceId: traceId } : {}),
+        poolWritable: pool.configWritable,
+        poolModelEditable: pool.modelEditable,
+        ...(readonlyReason ? { poolReadonlyReason: readonlyReason } : {}),
+    };
+}
+/** Projects all configured non-standing pool rows from a `GET /api/roles/pools` snapshot. */
+export function projectRolePoolRows(snapshot, liveAgents, opts = {}) {
+    if (!snapshot || !snapshot.enabled)
+        return [];
+    const out = [];
+    for (const pool of snapshot.pools) {
+        const row = projectRolePoolRow(pool, liveAgents, {
+            ...opts,
+            pausedAtMs: snapshot.pausedAtMs,
+        });
+        if (row)
+            out.push(row);
+    }
+    return out;
 }
 /** Filters & priority-sorts classified agents by status pill and tokenized query (`status:`, `role:`, `model:`, `tag:`, `host:`, `@id`, free text). */
 export function filterAgents(agents, statusFilter = 'all', rawQuery = '') {
@@ -578,6 +880,9 @@ export function filterAgents(agents, statusFilter = 'all', rawQuery = '') {
                     || a.stateLabel.toLowerCase().includes(tok)
                     || a.attentionReason.toLowerCase().includes(tok)
                     || a.activitySummary.toLowerCase().includes(tok)
+                    || (a.poolCommand?.toLowerCase().includes(tok) ?? false)
+                    || (a.poolTraceId?.toLowerCase().includes(tok) ?? false)
+                    || (a.forkOf?.toLowerCase().includes(tok) ?? false)
                     || a.tags.some((t) => t.toLowerCase().includes(tok));
                 if (!hit)
                     return false;

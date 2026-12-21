@@ -42,6 +42,7 @@ import { type ImpButton, defineButton } from '@imp/components/button';
 import { type ImpConfirmGate, defineConfirmGate } from '@imp/components/confirm_gate';
 import type { FrameHostBridge } from '@imp/components/frame';
 import { defineIcon } from '@imp/components/icon';
+import { isInHorizontalScroller } from '@imp/components/nav_stack';
 import type { OmniboxItem, OmniboxProvider } from '@imp/components/omnibox';
 import { type ImpPane, definePane } from '@imp/components/pane';
 import { type ImpShell, defineShell } from '@imp/components/shell';
@@ -51,6 +52,7 @@ import { toast } from '@imp/components/toast';
 
 import { type MountedWorkbenchBottombar, mountWorkbenchBottombar } from './bottombar';
 import {
+  FEEDBACK_BUTTON_ID,
   type FeedbackSubmitOutcome,
   type FeedbackSubmitRequest,
   type WorkbenchFeedbackController,
@@ -58,6 +60,9 @@ import {
   scrubSecrets,
 } from './feedback';
 import {
+  AttachmentSourceError,
+  type AttachmentSourceItem,
+  type AttachmentSourceListResult,
   type CommitReplyOutcome,
   DEFAULT_DRAFT_LIMIT,
   type DraftPersistence,
@@ -67,15 +72,20 @@ import {
   type MessageOutbox,
   type MountedWorkbenchOmnibox,
   type OmniboxAttachment,
+  type OmniboxAttachmentSource,
   type OutboxPersistence,
   type SlashAliasSpec,
+  type WorkbenchAttachmentSourceContribution,
   type WorkbenchOmniboxTarget,
   createBrowserDraftPersistence,
   createBrowserOutboxPersistence,
   createDraftStore,
   createMessageOutbox,
   formatThreadShortId,
+  mergeAttachmentSources,
   mountWorkbenchOmnibox,
+  normalizeMentionCandidates,
+  parseAttachmentSourceDescriptor,
 } from './omnibox';
 import {
   type MountedWorkbenchSettings,
@@ -90,17 +100,72 @@ import {
   findSettingField,
   mountWorkbenchSettings,
 } from './settings';
-import { type ChromeRegion, type ChromeSlotContribution, mountWorkbenchTopbar } from './topbar';
+import {
+  type BreadcrumbAction,
+  type BreadcrumbPopupKind,
+  type BreadcrumbSegment,
+  type ChromeRegion,
+  type ChromeSlotContribution,
+  type TopbarViewAction,
+  type TopbarViewTabItem,
+  type TopbarViewTabs,
+  mountWorkbenchTopbar,
+} from './topbar';
 
 export type WorkbenchViewId = 'chat' | 'quota' | 'agents' | 'settings';
 
+/** Single segment published by a detail view to enrich the Workbench top-bar breadcrumb. */
+export interface WorkbenchDetailBreadcrumbSegment {
+  readonly label: string;
+  readonly title?: string;
+  readonly meta?: string;
+  readonly patch?: Partial<WorkbenchParams>;
+}
+
+/** CustomEvent detail dispatched via `imp-workbench-breadcrumb` to resolve human-readable leaf titles. */
+export interface WorkbenchDetailBreadcrumbEventDetail {
+  readonly view: WorkbenchViewId;
+  readonly keys?: readonly string[];
+  readonly model?: string;
+  readonly segments: readonly WorkbenchDetailBreadcrumbSegment[];
+}
+
+/** Bubbling CustomEvent name allowing a mounted view widget to bind its root topbar breadcrumb button. */
+export const WORKBENCH_VIEW_ACTION_EVENT = 'imp-workbench-view-action' as const;
+
+/** CustomEvent detail dispatched via `imp-workbench-view-action` to register or clear a root view action. */
+export interface WorkbenchViewActionEventDetail {
+  readonly view: WorkbenchViewId;
+  readonly action: BreadcrumbAction | null;
+  readonly signal?: AbortSignal;
+}
+
+/** Bubbling CustomEvent name allowing a mounted view widget to publish inline `#pane-topbar` actions and depth-1 tabs. */
+export const WORKBENCH_VIEW_ACTIONS_EVENT = 'imp-workbench-view-actions' as const;
+
+/** Normalized per-view topbar toolbar state (right-aligned icon actions + optional inline depth-1 tabs). */
+export interface WorkbenchViewToolbar {
+  readonly actions: readonly TopbarViewAction[];
+  readonly tabs: TopbarViewTabs | null;
+}
+
+/** CustomEvent detail dispatched via `imp-workbench-view-actions` to register or clear per-view topbar controls. */
+export interface WorkbenchViewActionsEventDetail {
+  readonly view: WorkbenchViewId;
+  readonly actions?: readonly TopbarViewAction[] | null;
+  readonly tabs?: TopbarViewTabs | null;
+  readonly signal?: AbortSignal;
+}
+
 export interface WorkbenchParams {
   readonly view: WorkbenchViewId;
+  readonly channel: string;
   readonly thread: string;
   readonly tab: string;
   readonly scope: string;
   readonly window: string;
   readonly focus: string;
+  readonly agent: string;
   readonly pool: string;
   readonly model: string;
   readonly section: string;
@@ -113,11 +178,13 @@ export const WORKBENCH_VIEW_IDS: readonly WorkbenchViewId[] = Object.freeze(['ch
 
 export const DEFAULT_WORKBENCH_PARAMS: WorkbenchParams = Object.freeze({
   view: 'chat',
+  channel: '',
   thread: '',
-  tab: 'models',
+  tab: '',
   scope: '',
   window: '24h',
   focus: '',
+  agent: '',
   pool: '',
   model: '',
   section: '',
@@ -160,6 +227,7 @@ export interface WorkbenchPluginContribution {
   readonly chrome?: readonly ChromeSlotContribution[];
   readonly commands?: readonly CommandSpec[];
   readonly omniboxProviders?: readonly OmniboxProvider[];
+  readonly attachmentSources?: readonly WorkbenchAttachmentSourceContribution[];
 }
 
 export interface WorkbenchPluginOmniboxConfig {
@@ -250,7 +318,25 @@ function parseWorkbenchPluginManifest(json: unknown): WorkbenchPluginManifest {
   const disabled = Array.isArray(json['disabled'])
     ? json['disabled'].filter((x): x is string => typeof x === 'string')
     : [];
-  return { enabled, disabled };
+  const userName = typeof json['user_name'] === 'string' && json['user_name'].trim()
+    ? json['user_name'].trim()
+    : (isRecord(json['viewer']) && typeof json['viewer']['user_name'] === 'string'
+      ? json['viewer']['user_name'].trim()
+      : undefined);
+  const attachmentSources: readonly OmniboxAttachmentSource[] | undefined = Array.isArray(json['attachmentSources'])
+    ? Object.freeze(
+        json['attachmentSources'].flatMap((raw) => {
+          const parsed = parseAttachmentSourceDescriptor(raw);
+          return parsed ? [parsed] : [];
+        }),
+      )
+    : undefined;
+  return {
+    enabled,
+    disabled,
+    ...(attachmentSources !== undefined ? { attachmentSources } : {}),
+    ...(userName ? { userName } : {}),
+  };
 }
 
 function readInlinePluginManifest(doc: Document): WorkbenchPluginManifest | null {
@@ -268,6 +354,8 @@ function readInlinePluginManifest(doc: Document): WorkbenchPluginManifest | null
 export interface WorkbenchPluginManifest {
   readonly enabled: readonly WorkbenchPluginEntry[];
   readonly disabled: readonly string[];
+  readonly attachmentSources?: readonly OmniboxAttachmentSource[];
+  readonly userName?: string;
 }
 
 export interface FeedMessageItem {
@@ -391,8 +479,23 @@ export interface WorkbenchBackend {
     readonly attachments: readonly OmniboxAttachment[];
   }): Promise<CommitReplyOutcome>;
   uploadBlob(file: File): Promise<OmniboxAttachment>;
+  fetchAttachmentSources(): Promise<readonly OmniboxAttachmentSource[]>;
+  listAttachmentSourceItems(
+    source: { readonly plugin: string; readonly id: string },
+    query: { readonly path: string; readonly query: string; readonly limit: number; readonly signal?: AbortSignal },
+  ): Promise<AttachmentSourceListResult>;
+  attachSourceItem(
+    source: { readonly plugin: string; readonly id: string },
+    itemId: string,
+    signal?: AbortSignal,
+  ): Promise<OmniboxAttachment>;
+  uploadSourceAttachment(
+    source: { readonly plugin: string; readonly id: string },
+    file: File,
+    signal?: AbortSignal,
+  ): Promise<OmniboxAttachment>;
   submitFeedback(req: FeedbackSubmitRequest): Promise<FeedbackSubmitOutcome>;
-  fetchBootstrap(opts?: { readonly includeMessages?: boolean }): Promise<{
+  fetchBootstrap(opts?: { readonly includeMessages?: boolean; readonly viewerUserName?: string }): Promise<{
     readonly uiVersion?: string;
     readonly lastSeq?: number;
     readonly mentions: readonly MentionCandidate[];
@@ -473,6 +576,8 @@ export interface WorkbenchHandle {
   readonly feedback: WorkbenchFeedbackController;
   readonly settingsSnapshot: Signal<SettingsSnapshot | null>;
   readonly disabledPlugins: ReadonlySignal<readonly string[]>;
+  readonly attachmentSources: ReadonlySignal<readonly OmniboxAttachmentSource[]>;
+  refreshAttachmentSources(): Promise<void>;
   setParams(patch: Partial<WorkbenchParams>, opts?: { readonly history?: 'push' | 'replace' }): void;
   navigateView(view: WorkbenchViewId, extra?: Partial<WorkbenchParams>): void;
   goBack(): boolean;
@@ -495,12 +600,323 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function toAttachmentSourceError(status: number, obj: Record<string, unknown>, fallback: string): AttachmentSourceError {
+  const message = typeof obj['error'] === 'string' && obj['error'].trim() ? obj['error'].trim() : fallback;
+  const code = typeof obj['code'] === 'string' && obj['code'].trim() ? obj['code'].trim() : undefined;
+  const reason = typeof obj['reason'] === 'string' && obj['reason'].trim() ? obj['reason'].trim() : undefined;
+  return new AttachmentSourceError(message, {
+    status,
+    ...(code ? { code } : {}),
+    ...(reason ? { reason } : {}),
+  });
+}
+
 function isNetworkError(err: unknown): boolean {
   return err instanceof TypeError || (err instanceof DOMException && err.name === 'NetworkError');
 }
 
 export function isWorkbenchViewId(raw: string): raw is WorkbenchViewId {
   return raw === 'chat' || raw === 'quota' || raw === 'agents' || raw === 'settings';
+}
+
+function formatAgentCrumbLabel(raw: string): string {
+  const clean = raw.trim().replace(/^@+/, '').replace(/^agent:/i, '').trim().replace(/^@+/, '');
+  return clean ? `@${clean}` : raw.trim();
+}
+
+function formatSettingsSectionLabel(sectionId: string, snap: SettingsSnapshot | null): string {
+  const clean = sectionId.trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  const matched = snap?.sections.find((s) => s.id.toLowerCase() === lower);
+  if (matched?.title) return matched.title;
+  return clean.replace(/[-_]+/g, ' ').replace(/\b[a-z]/g, (c) => c.toUpperCase());
+}
+
+/** Validates and normalizes an untrusted `imp-workbench-view-action` `action` payload at the shell boundary. */
+export function parseWorkbenchViewAction(raw: unknown): BreadcrumbAction | null {
+  if (!isRecord(raw) || typeof raw['onActivate'] !== 'function') return null;
+  const rawPopup = raw['hasPopup'];
+  const hasPopup: BreadcrumbPopupKind | undefined =
+    rawPopup === 'dialog' || rawPopup === 'menu' || rawPopup === 'listbox' ? rawPopup : undefined;
+  const expanded = typeof raw['expanded'] === 'boolean' ? raw['expanded'] : undefined;
+  const str = (k: string): string | undefined => {
+    const v = raw[k];
+    return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+  };
+  const controls = str('controls');
+  const ariaLabel = str('ariaLabel');
+  const title = str('title');
+  const focusKey = str('focusKey');
+  const indicator = typeof raw['indicator'] === 'boolean' ? raw['indicator'] : undefined;
+  const rawCount = raw['indicatorCount'];
+  const indicatorCount = typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= 0
+    ? Math.floor(rawCount)
+    : undefined;
+  const onTriggerChange = typeof raw['onTriggerChange'] === 'function'
+    ? (raw['onTriggerChange'] as (trigger: HTMLButtonElement | null) => void)
+    : undefined;
+  return Object.freeze({
+    onActivate: raw['onActivate'] as (trigger: HTMLButtonElement) => void,
+    ...(hasPopup !== undefined ? { hasPopup } : {}),
+    ...(expanded !== undefined ? { expanded } : {}),
+    ...(controls !== undefined ? { controls } : {}),
+    ...(ariaLabel !== undefined ? { ariaLabel } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(indicator !== undefined ? { indicator } : {}),
+    ...(indicatorCount !== undefined ? { indicatorCount } : {}),
+    ...(focusKey !== undefined ? { focusKey } : {}),
+    ...(onTriggerChange !== undefined ? { onTriggerChange } : {}),
+  });
+}
+
+function sameViewAction(a: BreadcrumbAction | undefined, b: BreadcrumbAction): boolean {
+  return Boolean(
+    a
+    && a.onActivate === b.onActivate
+    && a.hasPopup === b.hasPopup
+    && a.expanded === b.expanded
+    && a.controls === b.controls
+    && a.ariaLabel === b.ariaLabel
+    && a.title === b.title
+    && a.indicator === b.indicator
+    && a.indicatorCount === b.indicatorCount
+    && a.focusKey === b.focusKey
+    && a.onTriggerChange === b.onTriggerChange,
+  );
+}
+
+const EMPTY_VIEW_ACTIONS: readonly TopbarViewAction[] = Object.freeze([]);
+
+/** Validates and normalizes an untrusted `imp-workbench-view-actions` payload at the shell boundary. */
+export function parseWorkbenchViewActions(raw: unknown): WorkbenchViewToolbar | null {
+  if (!isRecord(raw)) return null;
+  const rawActions = raw['actions'];
+  const actions: TopbarViewAction[] = [];
+  if (rawActions !== undefined && rawActions !== null) {
+    if (!Array.isArray(rawActions)) return null;
+    const seen = new Set<string>();
+    for (const item of rawActions) {
+      if (!isRecord(item) || typeof item['onActivate'] !== 'function') continue;
+      const str = (k: string): string | undefined => {
+        const v = item[k];
+        return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+      };
+      const id = str('id');
+      const icon = str('icon');
+      const ariaLabel = str('ariaLabel');
+      if (!id || !icon || !ariaLabel || seen.has(id)) continue;
+      seen.add(id);
+      const rawPopup = item['hasPopup'];
+      const hasPopup: BreadcrumbPopupKind | undefined =
+        rawPopup === 'dialog' || rawPopup === 'menu' || rawPopup === 'listbox' ? rawPopup : undefined;
+      const title = str('title');
+      const action = str('action');
+      const part = str('part');
+      const controls = str('controls');
+      const disabled = typeof item['disabled'] === 'boolean' ? item['disabled'] : undefined;
+      const loading = typeof item['loading'] === 'boolean' ? item['loading'] : undefined;
+      const active = typeof item['active'] === 'boolean' ? item['active'] : undefined;
+      const pressed = typeof item['pressed'] === 'boolean' ? item['pressed'] : undefined;
+      const expanded = typeof item['expanded'] === 'boolean' ? item['expanded'] : undefined;
+      const indicator = typeof item['indicator'] === 'boolean' ? item['indicator'] : undefined;
+      const onTriggerChange = typeof item['onTriggerChange'] === 'function'
+        ? (item['onTriggerChange'] as (trigger: HTMLButtonElement | null) => void)
+        : undefined;
+      actions.push(Object.freeze({
+        id,
+        icon,
+        ariaLabel,
+        onActivate: item['onActivate'] as (trigger: HTMLButtonElement) => void,
+        ...(title !== undefined ? { title } : {}),
+        ...(action !== undefined ? { action } : {}),
+        ...(part !== undefined ? { part } : {}),
+        ...(disabled !== undefined ? { disabled } : {}),
+        ...(loading !== undefined ? { loading } : {}),
+        ...(active !== undefined ? { active } : {}),
+        ...(pressed !== undefined ? { pressed } : {}),
+        ...(hasPopup !== undefined ? { hasPopup } : {}),
+        ...(expanded !== undefined ? { expanded } : {}),
+        ...(controls !== undefined ? { controls } : {}),
+        ...(indicator !== undefined ? { indicator } : {}),
+        ...(onTriggerChange !== undefined ? { onTriggerChange } : {}),
+      }));
+    }
+  }
+
+  let tabs: TopbarViewTabs | null = null;
+  const rawTabs = raw['tabs'];
+  if (rawTabs !== undefined && rawTabs !== null) {
+    if (!isRecord(rawTabs) || typeof rawTabs['onChange'] !== 'function' || !Array.isArray(rawTabs['items'])) {
+      return null;
+    }
+    const ariaLabel = typeof rawTabs['ariaLabel'] === 'string' && rawTabs['ariaLabel'].trim()
+      ? rawTabs['ariaLabel'].trim()
+      : 'View sections';
+    const value = typeof rawTabs['value'] === 'string' ? rawTabs['value'] : '';
+    const items: TopbarViewTabItem[] = [];
+    const seenTabs = new Set<string>();
+    for (const t of rawTabs['items']) {
+      if (!isRecord(t)) continue;
+      const id = typeof t['id'] === 'string' && t['id'].trim() ? t['id'].trim() : '';
+      const label = typeof t['label'] === 'string' && t['label'].trim() ? t['label'].trim() : '';
+      if (!id || !label || seenTabs.has(id)) continue;
+      seenTabs.add(id);
+      const count = typeof t['count'] === 'string' && t['count'].trim() ? t['count'].trim() : undefined;
+      items.push(Object.freeze({ id, label, ...(count !== undefined ? { count } : {}) }));
+    }
+    if (items.length > 0) {
+      tabs = Object.freeze({
+        ariaLabel,
+        value,
+        items: Object.freeze(items),
+        onChange: rawTabs['onChange'] as (id: string) => void,
+      });
+    }
+  }
+
+  return Object.freeze({
+    actions: actions.length > 0 ? Object.freeze(actions) : EMPTY_VIEW_ACTIONS,
+    tabs,
+  });
+}
+
+function sameViewToolbar(a: WorkbenchViewToolbar | undefined, b: WorkbenchViewToolbar): boolean {
+  if (!a || a.actions.length !== b.actions.length) return false;
+  for (let i = 0; i < a.actions.length; i++) {
+    const x = a.actions[i]!;
+    const y = b.actions[i]!;
+    if (
+      x.id !== y.id
+      || x.icon !== y.icon
+      || x.ariaLabel !== y.ariaLabel
+      || x.title !== y.title
+      || x.action !== y.action
+      || x.part !== y.part
+      || x.disabled !== y.disabled
+      || x.loading !== y.loading
+      || x.active !== y.active
+      || x.pressed !== y.pressed
+      || x.hasPopup !== y.hasPopup
+      || x.expanded !== y.expanded
+      || x.controls !== y.controls
+      || x.indicator !== y.indicator
+      || x.onActivate !== y.onActivate
+      || x.onTriggerChange !== y.onTriggerChange
+    ) {
+      return false;
+    }
+  }
+  const ta = a.tabs;
+  const tb = b.tabs;
+  if (ta === null || tb === null) return ta === tb;
+  if (
+    ta.ariaLabel !== tb.ariaLabel
+    || ta.value !== tb.value
+    || ta.onChange !== tb.onChange
+    || ta.items.length !== tb.items.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < ta.items.length; i++) {
+    const x = ta.items[i]!;
+    const y = tb.items[i]!;
+    if (x.id !== y.id || x.label !== y.label || x.count !== y.count) return false;
+  }
+  return true;
+}
+
+/** Pure breadcrumb resolver for `#pane-topbar` across list and detail routes. */
+export function buildWorkbenchBreadcrumbs(
+  p: WorkbenchParams,
+  overrides: Readonly<Partial<Record<WorkbenchViewId, WorkbenchDetailBreadcrumbEventDetail>>>,
+  settingsSnap: SettingsSnapshot | null,
+  actions: {
+    readonly onPopDetail: (view: WorkbenchViewId) => void;
+    readonly onPatchParams: (patch: Partial<WorkbenchParams>) => void;
+  },
+  viewActions?: Readonly<Partial<Record<WorkbenchViewId, BreadcrumbAction>>>,
+): readonly BreadcrumbSegment[] {
+  const rootAction = viewActions?.[p.view];
+  const makeRoot = (label: string, fallbackActivate?: () => void): BreadcrumbSegment => {
+    if (rootAction) return { label, action: rootAction };
+    return fallbackActivate ? { label, onActivate: fallbackActivate } : { label };
+  };
+  const matchOverride = (
+    v: WorkbenchViewId,
+    routeKeys: readonly string[],
+    modelKey = '',
+  ): readonly WorkbenchDetailBreadcrumbSegment[] | null => {
+    const ov = overrides[v];
+    if (!ov || ov.segments.length === 0) return null;
+    if (ov.keys && ov.keys.length > 0 && routeKeys.length > 0) {
+      const ovKeys = new Set(ov.keys.map((k) => k.trim().toLowerCase()).filter(Boolean));
+      const matched = routeKeys.some((rk) => ovKeys.has(rk.trim().toLowerCase()));
+      if (!matched) return null;
+    }
+    if (modelKey && ov.model !== undefined && ov.model.trim().toLowerCase() !== modelKey.trim().toLowerCase()) {
+      return null;
+    }
+    return ov.segments;
+  };
+
+  const mapTail = (segs: readonly WorkbenchDetailBreadcrumbSegment[]): readonly BreadcrumbSegment[] =>
+    segs.map((seg, idx) => ({
+      label: seg.label,
+      ...(seg.title ? { title: seg.title } : {}),
+      ...(seg.meta ? { meta: seg.meta } : {}),
+      ...(idx < segs.length - 1 && seg.patch
+        ? { onActivate: () => actions.onPatchParams(seg.patch!) }
+        : {}),
+    }));
+
+  if (p.view === 'agents') {
+    const raw = p.agent || p.focus;
+    if (!raw) return [makeRoot('Agents')];
+    const clean = raw.replace(/^@+/, '').replace(/^agent:/i, '').trim().replace(/^@+/, '') || raw;
+    const ov = matchOverride('agents', [raw, clean, `@${clean}`]);
+    const tail = ov ?? [{ label: formatAgentCrumbLabel(raw) }];
+    return [makeRoot('Agents', () => actions.onPopDetail('agents')), ...mapTail(tail)];
+  }
+
+  if (p.view === 'quota') {
+    const rawPool = p.focus || p.pool;
+    const rawModel = p.model;
+    if (!rawPool && !rawModel) return [makeRoot('Quota')];
+    const ov = matchOverride('quota', rawPool ? [rawPool] : [], rawModel);
+    const fallback: readonly WorkbenchDetailBreadcrumbSegment[] =
+      rawPool && rawModel && rawPool !== rawModel
+        ? [{ label: rawPool, patch: { focus: rawPool, model: '' } }, { label: rawModel }]
+        : [{ label: rawModel || rawPool }];
+    return [makeRoot('Quota', () => actions.onPopDetail('quota')), ...mapTail(ov ?? fallback)];
+  }
+
+  if (p.view === 'chat') {
+    if (!p.thread) {
+      const ov = matchOverride('chat', [`channel:${p.channel || 'main'}`]);
+      if (!ov) return [makeRoot('Chat')];
+      return [
+        makeRoot('Chat', () => actions.onPatchParams({ channel: '', thread: '' })),
+        ...mapTail(ov),
+      ];
+    }
+    const ov = matchOverride('chat', [p.thread]);
+    const tail = ov ?? (p.channel
+      ? [{ label: p.channel, patch: { channel: p.channel, thread: '' } }, { label: 'Thread' }]
+      : [{ label: 'Thread' }]);
+    const onRoot = p.channel
+      ? () => actions.onPatchParams({ channel: '', thread: '' })
+      : () => actions.onPopDetail('chat');
+    return [makeRoot('Chat', onRoot), ...mapTail(tail)];
+  }
+
+  if (p.view === 'settings') {
+    if (!p.section) return [makeRoot('Settings')];
+    const label = formatSettingsSectionLabel(p.section, settingsSnap);
+    return [makeRoot('Settings', () => actions.onPopDetail('settings')), { label }];
+  }
+
+  return [{ label: 'Impromptu' }];
 }
 
 export function parseWorkbenchParams(
@@ -511,13 +927,17 @@ export function parseWorkbenchParams(
   const isGuardrailsAlias = rawView === 'guardrails';
   const view: WorkbenchViewId = isGuardrailsAlias ? 'quota' : isWorkbenchViewId(rawView) ? rawView : fallbackView;
   const rawTab = (search.get('tab') ?? '').trim();
+  const rawChannel = (search.get('channel') ?? DEFAULT_WORKBENCH_PARAMS.channel).trim();
+  const channel = rawChannel.toLowerCase() === 'main' ? '' : rawChannel;
   return Object.freeze({
     view,
+    channel,
     thread: (search.get('thread') ?? DEFAULT_WORKBENCH_PARAMS.thread).trim(),
     tab: rawTab || (isGuardrailsAlias ? 'guardrails' : DEFAULT_WORKBENCH_PARAMS.tab),
     scope: (search.get('scope') ?? DEFAULT_WORKBENCH_PARAMS.scope).trim(),
     window: (search.get('window') ?? DEFAULT_WORKBENCH_PARAMS.window).trim() || DEFAULT_WORKBENCH_PARAMS.window,
     focus: (search.get('focus') ?? DEFAULT_WORKBENCH_PARAMS.focus).trim(),
+    agent: (search.get('agent') ?? DEFAULT_WORKBENCH_PARAMS.agent).trim(),
     pool: (search.get('pool') ?? DEFAULT_WORKBENCH_PARAMS.pool).trim(),
     model: (search.get('model') ?? DEFAULT_WORKBENCH_PARAMS.model).trim(),
     section: (search.get('section') ?? DEFAULT_WORKBENCH_PARAMS.section).trim(),
@@ -635,6 +1055,401 @@ export function createAuthRequiredHandler(opts: AuthRequiredHandlerOptions): () 
   };
 }
 
+export const AUTO_RELOAD_STORAGE_KEY = 'imp.ui.lastAutoReloadBuildId';
+const HOT_RELOAD_SW_CACHE_PREFIX = 'imp-sw-v1:';
+const RESUME_VERSION_CHECK_MIN_MS = 1_500;
+
+export interface HotReloadVersionInfo {
+  readonly uiBuildId: string;
+  readonly cssBuildId?: string;
+}
+
+export interface HotReloadServerChangeInfo {
+  readonly cssOnly?: boolean;
+  readonly cssBuildId?: string;
+}
+
+export type HotReloadOutcome = 'noop' | 'css_swapped' | 'reloading' | 'deferred' | 'loop_guarded';
+
+export interface HotReloadControllerOptions {
+  readonly loadedBuildId: string;
+  readonly hasExplicitLoadedId: boolean;
+  readonly isBusy: () => boolean;
+  readonly flushDraft: () => void;
+  readonly swapStylesheets: (cssBuildId: string) => void;
+  readonly performReload: () => Promise<void>;
+  readonly updateAvailable: Signal<string | null>;
+  readonly storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null;
+  readonly fetchVersion?: () => Promise<HotReloadVersionInfo | null>;
+  readonly now?: () => number;
+}
+
+export interface HotReloadController {
+  readonly loadedBuildId: () => string;
+  handleServerBuild(serverBuildId: string, info?: HotReloadServerChangeInfo): HotReloadOutcome;
+  manualReload(): Promise<void>;
+  checkVersionOnResume(force?: boolean): Promise<HotReloadOutcome>;
+}
+
+function readStorageKey(
+  storage: Pick<Storage, 'getItem'> | null | undefined,
+  key: string,
+): string | null {
+  try {
+    return storage?.getItem(key) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStorageKey(
+  storage: Pick<Storage, 'setItem'> | null | undefined,
+  key: string,
+  val: string,
+): void {
+  try {
+    storage?.setItem(key, val);
+  } catch {
+    // Ignore private-mode / sandboxed storage errors.
+  }
+}
+
+function removeStorageKey(
+  storage: Pick<Storage, 'removeItem'> | null | undefined,
+  key: string,
+): void {
+  try {
+    storage?.removeItem(key);
+  } catch {
+    // Ignore private-mode / sandboxed storage errors.
+  }
+}
+
+/**
+ * Swaps same-origin `<link rel="stylesheet">` tags in `doc.head` in-place with a cache-busting
+ * `?v=<cssBuildId>` query parameter, removing the superseded `<link>` after load (or 500ms fallback)
+ * so CSS/theme-only hot-reload updates paint with zero FOUC and zero input interruption.
+ */
+export function swapStylesheetsInPlace(doc: Document, cssBuildId: string): number {
+  const token = cssBuildId.trim();
+  if (!token || !doc.head) return 0;
+  const origin = doc.defaultView?.location?.origin || '';
+  const links = Array.from(doc.head.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'));
+  let swapped = 0;
+  for (const oldLink of links) {
+    if (oldLink.dataset['impCssSwapping'] === '1') continue;
+    const rawHref = oldLink.getAttribute('href')?.trim();
+    if (!rawHref) continue;
+    let nextHref: string;
+    try {
+      const base = origin || 'http://localhost';
+      const u = new URL(rawHref, base);
+      if (origin && u.origin !== origin) continue;
+      u.searchParams.set('v', token);
+      nextHref = rawHref.startsWith('http://') || rawHref.startsWith('https://')
+        ? u.href
+        : `${u.pathname}${u.search}${u.hash}`;
+    } catch {
+      continue;
+    }
+    const nextLink = doc.createElement('link');
+    nextLink.rel = 'stylesheet';
+    nextLink.href = nextHref;
+    for (const attr of Array.from(oldLink.attributes)) {
+      if (attr.name.startsWith('data-imp-') && attr.name !== 'data-imp-css-swapping') {
+        nextLink.setAttribute(attr.name, attr.value);
+      }
+    }
+    oldLink.dataset['impCssSwapping'] = '1';
+    let removed = false;
+    const cleanup = (): void => {
+      if (removed) return;
+      removed = true;
+      oldLink.remove();
+    };
+    nextLink.addEventListener('load', cleanup, { once: true });
+    nextLink.addEventListener('error', cleanup, { once: true });
+    setTimeout(cleanup, 500);
+    oldLink.after(nextLink);
+    swapped += 1;
+  }
+  return swapped;
+}
+
+const boundedWait = <T>(p: Promise<T>, ms: number, fallback: T): Promise<T> =>
+  Promise.race([p.catch(() => fallback), new Promise<T>((r) => setTimeout(() => r(fallback), ms))]);
+
+const sendSwClearCaches = (sw: ServiceWorker | null | undefined, ms = 120): Promise<void> =>
+  new Promise((resolve) => {
+    if (!sw) {
+      resolve();
+      return;
+    }
+    const mc = new MessageChannel();
+    const timer = setTimeout(() => {
+      mc.port1.close();
+      resolve();
+    }, ms);
+    mc.port1.onmessage = () => {
+      clearTimeout(timer);
+      mc.port1.close();
+      resolve();
+    };
+    try {
+      sw.postMessage({ type: 'CLEAR_CACHES' }, [mc.port2]);
+    } catch {
+      clearTimeout(timer);
+      mc.port1.close();
+      resolve();
+    }
+  });
+
+/**
+ * Updates any registered ServiceWorkers, clears stale `imp-sw-v1:` runtime caches (if present),
+ * and reloads the current URL cleanly. Safe with or without ServiceWorker / CacheStorage support.
+ */
+export async function clearSwCachesAndReload(opts: {
+  readonly serviceWorker?: ServiceWorkerContainer | null;
+  readonly caches?: CacheStorage | null;
+  readonly reload: () => void;
+}): Promise<void> {
+  const swc = opts.serviceWorker;
+  const cs = opts.caches;
+  const tasks: Promise<unknown>[] = [];
+  if (swc) {
+    tasks.push(sendSwClearCaches(swc.controller, 120));
+    if (typeof swc.getRegistrations === 'function') {
+      tasks.push(
+        boundedWait(swc.getRegistrations(), 250, [] as readonly ServiceWorkerRegistration[]).then(
+          (regs) =>
+            boundedWait(
+              Promise.all(
+                regs.map((r) => {
+                  const updates: Promise<unknown>[] = [r.update().catch(() => undefined)];
+                  if (r.active && r.active !== swc.controller) {
+                    updates.push(sendSwClearCaches(r.active, 100));
+                  }
+                  return Promise.all(updates);
+                }),
+              ),
+              350,
+              undefined,
+            ),
+        ),
+      );
+    }
+  }
+  if (cs && typeof cs.keys === 'function') {
+    tasks.push(
+      boundedWait(cs.keys(), 200, [] as string[]).then((keys) =>
+        boundedWait(
+          Promise.all(
+            keys
+              .filter((k) => k.startsWith(HOT_RELOAD_SW_CACHE_PREFIX))
+              .map((k) => cs.delete(k).catch(() => false)),
+          ),
+          250,
+          undefined,
+        ),
+      ),
+    );
+  }
+  await boundedWait(Promise.all(tasks), 550, undefined);
+  opts.reload();
+}
+
+export interface ObserveServiceWorkerUpdatesOptions {
+  readonly serviceWorker?: ServiceWorkerContainer | null;
+  readonly isCurrentVersion?: (version: string) => boolean;
+  readonly onUpdateReady: (version: string) => void;
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * Passively observes an existing ServiceWorkerContainer (without registering a worker) for
+ * `UPDATE_READY` broadcasts (from `ui/core/sw.ts`) and waiting/newly-installed registrations so
+ * the Workbench surfaces its single upper-right reload icon when an updated worker is ready.
+ */
+export function observeServiceWorkerUpdates(opts: ObserveServiceWorkerUpdatesOptions): void {
+  const swc = opts.serviceWorker;
+  const sig = opts.signal;
+  if (!swc || sig?.aborted) return;
+  const listenerOpts = sig ? { signal: sig } : undefined;
+  const notify = (raw: string): void => {
+    if (sig?.aborted) return;
+    const version = raw.trim();
+    if (!version || opts.isCurrentVersion?.(version)) return;
+    opts.onUpdateReady(version);
+  };
+  if (typeof swc.addEventListener === 'function') {
+    swc.addEventListener(
+      'message',
+      (ev: MessageEvent) => {
+        const data: unknown = ev.data;
+        if (isRecord(data) && data['type'] === 'UPDATE_READY' && typeof data['uiVersion'] === 'string') {
+          notify(data['uiVersion']);
+        }
+      },
+      listenerOpts,
+    );
+  }
+  if (typeof swc.getRegistrations !== 'function') return;
+  const watchWorker = (worker: ServiceWorker | null | undefined): void => {
+    if (!worker || sig?.aborted) return;
+    const check = (): void => {
+      if (worker.state === 'installed' && swc.controller) {
+        notify('sw-waiting');
+      }
+    };
+    check();
+    if (
+      worker.state !== 'installed' &&
+      worker.state !== 'activated' &&
+      worker.state !== 'redundant' &&
+      typeof worker.addEventListener === 'function'
+    ) {
+      worker.addEventListener('statechange', check, listenerOpts);
+    }
+  };
+  const watchRegistration = (reg: ServiceWorkerRegistration): void => {
+    if (sig?.aborted) return;
+    if (reg.waiting && swc.controller) {
+      notify('sw-waiting');
+    }
+    watchWorker(reg.installing);
+    if (typeof reg.addEventListener === 'function') {
+      reg.addEventListener('updatefound', () => watchWorker(reg.installing), listenerOpts);
+    }
+  };
+  void Promise.resolve()
+    .then(() => swc.getRegistrations())
+    .then((regs) => {
+      if (sig?.aborted) return;
+      for (const reg of regs) watchRegistration(reg);
+    })
+    .catch(() => undefined);
+}
+
+const HEX16_RE = /^[0-9a-f]{16}$/;
+
+/**
+ * Returns true when both IDs are 16-hex composite `<non_css_8hex><css_8hex>` fingerprints whose
+ * non-CSS prefix is identical and only the CSS suffix changed.
+ */
+export function isCssOnlyBuildChange(loadedBuildId: string, serverBuildId: string): boolean {
+  return (
+    HEX16_RE.test(loadedBuildId) &&
+    HEX16_RE.test(serverBuildId) &&
+    loadedBuildId.slice(0, 8) === serverBuildId.slice(0, 8) &&
+    loadedBuildId.slice(8, 16) !== serverBuildId.slice(8, 16)
+  );
+}
+
+/**
+ * Coordinates automatic live hot-reload on server `ui_build_id` change with:
+ * 1. `sessionStorage` loop-guard (`AUTO_RELOAD_STORAGE_KEY`) preventing infinite reload loops.
+ * 2. In-place stylesheet `<link>` swap on `cssOnly` updates (zero reload, zero focus loss).
+ * 3. Busy-state deferral when typing in omnibox/inputs or inside open dialogs/feedback annotator,
+ *    persisting drafts and surfacing a subtle one-tap `Reload` indicator.
+ * 4. Throttled `/api/version` check on `visibilitychange` when resuming a backgrounded mobile PWA.
+ */
+export function createHotReloadController(opts: HotReloadControllerOptions): HotReloadController {
+  let currentBuildId = opts.loadedBuildId.trim();
+  let latched = opts.hasExplicitLoadedId && currentBuildId.length > 0;
+  let reloading = false;
+  let resumeInflight = false;
+  let lastResumeCheckMs = 0;
+  let serverPendingBuildId: string | null = null;
+  const attemptedInMem = new Set<string>();
+  const nowFn = opts.now ?? (() => Date.now());
+
+  if (latched && readStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY) === currentBuildId) {
+    removeStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY);
+  }
+
+  const handleServerBuild = (
+    rawServerBuildId: string,
+    info?: HotReloadServerChangeInfo,
+  ): HotReloadOutcome => {
+    const serverBuildId = rawServerBuildId.trim();
+    if (!serverBuildId || reloading) return 'noop';
+    if (!latched) {
+      currentBuildId = serverBuildId;
+      latched = true;
+      return 'noop';
+    }
+    if (serverBuildId === currentBuildId) {
+      if (readStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY) === currentBuildId) {
+        removeStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY);
+      }
+      if (serverPendingBuildId !== null && opts.updateAvailable.peek() === serverPendingBuildId) {
+        opts.updateAvailable.value = null;
+      }
+      serverPendingBuildId = null;
+      return 'noop';
+    }
+    const cssOnly = info?.cssOnly ?? isCssOnlyBuildChange(currentBuildId, serverBuildId);
+    if (cssOnly && opts.updateAvailable.peek() === null) {
+      opts.swapStylesheets(info?.cssBuildId?.trim() || serverBuildId);
+      currentBuildId = serverBuildId;
+      return 'css_swapped';
+    }
+    const lastAuto = readStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY);
+    if (lastAuto === serverBuildId || attemptedInMem.has(serverBuildId)) {
+      serverPendingBuildId = serverBuildId;
+      opts.updateAvailable.value = serverBuildId;
+      return 'loop_guarded';
+    }
+    if (opts.isBusy()) {
+      opts.flushDraft();
+      serverPendingBuildId = serverBuildId;
+      opts.updateAvailable.value = serverBuildId;
+      return 'deferred';
+    }
+    attemptedInMem.add(serverBuildId);
+    writeStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY, serverBuildId);
+    reloading = true;
+    opts.flushDraft();
+    void opts.performReload();
+    return 'reloading';
+  };
+
+  const manualReload = async (): Promise<void> => {
+    if (reloading) return;
+    reloading = true;
+    removeStorageKey(opts.storage, AUTO_RELOAD_STORAGE_KEY);
+    opts.flushDraft();
+    await opts.performReload();
+  };
+
+  const checkVersionOnResume = async (force = false): Promise<HotReloadOutcome> => {
+    if (reloading || resumeInflight || !opts.fetchVersion) return 'noop';
+    const t = nowFn();
+    if (!force && t - lastResumeCheckMs < RESUME_VERSION_CHECK_MIN_MS) return 'noop';
+    lastResumeCheckMs = t;
+    resumeInflight = true;
+    try {
+      const ver = await opts.fetchVersion();
+      if (!ver || !ver.uiBuildId) return 'noop';
+      return handleServerBuild(
+        ver.uiBuildId,
+        ver.cssBuildId ? { cssBuildId: ver.cssBuildId } : undefined,
+      );
+    } catch {
+      return 'noop';
+    } finally {
+      resumeInflight = false;
+    }
+  };
+
+  return {
+    loadedBuildId: () => currentBuildId,
+    handleServerBuild,
+    manualReload,
+    checkVersionOnResume,
+  };
+}
+
 export function createMemoryUrlDriver(initialSearch = ''): WorkbenchUrlDriver {
   let current = new URLSearchParams(initialSearch.startsWith('?') ? initialSearch.slice(1) : initialSearch);
   const stack: string[] = [current.toString()];
@@ -679,7 +1494,104 @@ function resolveAnnotatorCssUrl(doc: Document, explicit?: string): string {
   return /^[0-9a-f]{16}$/.test(hash) ? `/assets/${hash}/ui/components/canvas_annotator.css` : '';
 }
 
-function parseFeedMessage(raw: unknown): FeedMessageItem | null {
+const GENERIC_HUMAN_AUTHORS: ReadonlySet<string> = new Set([
+  '',
+  'human',
+  'owner',
+  'local',
+  'user',
+  'you',
+]);
+
+function resolveViewerAuthorFallback(viewerUserName?: string): string {
+  const trimmed = typeof viewerUserName === 'string' ? viewerUserName.trim() : '';
+  if (!trimmed || /^(?:agent|role|system|store|node):/i.test(trimmed)) return 'user';
+  const noPrefix = trimmed.replace(/^human:/i, '').trim().replace(/^@+/, '').trim();
+  const handle = (noPrefix.includes('@') ? (noPrefix.split('@')[0] ?? '') : noPrefix).trim();
+  return !handle || GENERIC_HUMAN_AUTHORS.has(handle.toLowerCase()) ? 'user' : handle;
+}
+
+function resolveFeedMessageAuthor(rawAuthor: string, viewerUserName?: string): {
+  readonly author: string;
+  readonly isGenericHuman: boolean;
+} {
+  const fallback = resolveViewerAuthorFallback(viewerUserName);
+  const trimmed = rawAuthor.trim();
+  if (!trimmed) return { author: fallback, isGenericHuman: true };
+  if (/^(?:agent|system|store):/i.test(trimmed)) {
+    const idx = trimmed.indexOf(':');
+    const stripped = trimmed.slice(idx + 1).trim();
+    return {
+      author: stripped || trimmed.slice(0, idx).toLowerCase(),
+      isGenericHuman: false,
+    };
+  }
+  if (/^human:/i.test(trimmed)) {
+    const handle = trimmed.replace(/^human:/i, '').trim().replace(/^@+/, '').trim();
+    const generic = !handle || GENERIC_HUMAN_AUTHORS.has(handle.toLowerCase());
+    return { author: generic ? fallback : handle, isGenericHuman: generic };
+  }
+  const generic = GENERIC_HUMAN_AUTHORS.has(trimmed.toLowerCase());
+  return { author: generic ? fallback : trimmed, isGenericHuman: generic };
+}
+
+const genericHumanFeedMessages = new WeakSet<FeedMessageItem>();
+
+function parseAgentMention(n: unknown): MentionCandidate | null {
+  if (!isRecord(n) || n['deleted'] === true) return null;
+  const body = isRecord(n['body']) ? n['body'] : {};
+  const meta = isRecord(body['meta']) ? body['meta'] : {};
+  const spec = isRecord(body['spec']) ? body['spec'] : {};
+  const tags = Array.isArray(n['tags']) ? n['tags'].filter((t): t is string => typeof t === 'string') : [];
+  if ((typeof n['id'] === 'string' && n['id'].startsWith('human:')) || tags.includes('human')) return null;
+  const rawId =
+    (typeof body['name'] === 'string' && body['name'])
+    || (typeof n['id'] === 'string' ? n['id'] : '');
+  const id = rawId.trim().replace(/^(?:@+|agent:|human:)+/i, '').trim();
+  if (!id) return null;
+  const roleTag = tags.find((t) => t.startsWith('role:'))?.slice(5) ?? '';
+  const role = (
+    (typeof body['role'] === 'string' && body['role'])
+    || (typeof meta['role'] === 'string' && meta['role'])
+    || (typeof spec['role'] === 'string' && spec['role'])
+    || roleTag
+  ).trim();
+  const status = (
+    (typeof body['status'] === 'string' && body['status'])
+    || (typeof meta['status'] === 'string' ? meta['status'] : '')
+  ).trim();
+  const offline = Boolean(body['offline'])
+    || Boolean(meta['offline'])
+    || Boolean(meta['manually_stopped'])
+    || status === 'offline'
+    || status === 'stopped'
+    || tags.includes('offline')
+    || tags.includes('stopped');
+  return {
+    id,
+    kind: 'agent',
+    online: !offline,
+    ...(role ? { role } : {}),
+    ...(status ? { status } : {}),
+  };
+}
+
+function withRoleMentions(rawAgents: readonly MentionCandidate[]): readonly MentionCandidate[] {
+  const dedupedAgents = normalizeMentionCandidates(rawAgents);
+  const roleMentions: MentionCandidate[] = [];
+  for (const a of dedupedAgents) {
+    if (a.kind === 'agent' && a.role) {
+      roleMentions.push({ id: `role:${a.role.toLowerCase()}`, kind: 'role', role: a.role.toLowerCase(), online: a.online !== false });
+    }
+  }
+  return normalizeMentionCandidates([...dedupedAgents, ...roleMentions]);
+}
+
+/**
+ * Parses a raw Store message node into a normalized solo-fallback feed item,
+ * resolving agent/system/store/human attribution and viewer fallback handles.
+ */
+export function parseFeedMessage(raw: unknown, viewerUserName?: string): FeedMessageItem | null {
   if (!isRecord(raw) || typeof raw['id'] !== 'string') return null;
   const body = isRecord(raw['body']) ? raw['body'] : raw;
   const text =
@@ -696,23 +1608,27 @@ function parseFeedMessage(raw: unknown): FeedMessageItem | null {
     (typeof body['thread_id'] === 'string' && body['thread_id']) ||
     replyTo ||
     '';
-  const author =
-    (typeof body['from'] === 'string' && body['from']) ||
-    (typeof body['author'] === 'string' && body['author']) ||
-    (typeof raw['created_by'] === 'string' && raw['created_by']) ||
+  const rawAuthor =
+    (typeof body['from'] === 'string' && body['from'].trim()) ||
+    (typeof body['author'] === 'string' && body['author'].trim()) ||
+    (typeof raw['created_by'] === 'string' && raw['created_by'].trim()) ||
+    (typeof raw['owner'] === 'string' && raw['owner'].trim()) ||
     'user';
   const createdMs =
     typeof raw['created_at'] === 'number'
       ? raw['created_at']
       : (typeof body['created_ms'] === 'number' ? body['created_ms'] : 0);
-  return Object.freeze({
+  const resolved = resolveFeedMessageAuthor(rawAuthor, viewerUserName);
+  const item: FeedMessageItem = Object.freeze({
     id: raw['id'],
     threadId,
     replyTo,
-    author: author.replace(/^(?:human|agent):/, ''),
+    author: resolved.author,
     body: text,
     createdMs,
   });
+  if (resolved.isGenericHuman) genericHumanFeedMessages.add(item);
+  return item;
 }
 
 export function createHttpWorkbenchBackend(
@@ -869,6 +1785,130 @@ export function createHttpWorkbenchBackend(
         size: typeof obj['size_bytes'] === 'number' ? obj['size_bytes'] : file.size,
       });
     },
+    async fetchAttachmentSources(): Promise<readonly OmniboxAttachmentSource[]> {
+      const res = await fetchImpl('/api/attachments/sources', {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+      });
+      const json: unknown = await res.json().catch(() => ({}));
+      const obj = isRecord(json) ? json : {};
+      if (!res.ok || !Array.isArray(obj['sources'])) {
+        throw toAttachmentSourceError(res.status, obj, `Failed to load attachment sources (${res.status}).`);
+      }
+      return Object.freeze(
+        obj['sources'].flatMap((raw) => {
+          const parsed = parseAttachmentSourceDescriptor(raw);
+          return parsed ? [parsed] : [];
+        }),
+      );
+    },
+    async listAttachmentSourceItems(source, query): Promise<AttachmentSourceListResult> {
+      const qs = new URLSearchParams();
+      if (query.path) qs.set('path', query.path);
+      if (query.query) qs.set('q', query.query);
+      if (query.limit > 0) qs.set('limit', String(query.limit));
+      const base = `/api/attachments/sources/${encodeURIComponent(source.plugin)}/${encodeURIComponent(source.id)}/items`;
+      const url = qs.size > 0 ? `${base}?${qs.toString()}` : base;
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { accept: 'application/json' },
+        ...(query.signal ? { signal: query.signal } : {}),
+      });
+      const json: unknown = await res.json().catch(() => ({}));
+      const obj = isRecord(json) ? json : {};
+      if (!res.ok || obj['ok'] === false) {
+        throw toAttachmentSourceError(res.status, obj, `Could not list items (${res.status}).`);
+      }
+      const items: AttachmentSourceItem[] = Array.isArray(obj['items'])
+        ? obj['items'].filter(isRecord).flatMap((it) => {
+            const id = typeof it['id'] === 'string' ? it['id'] : '';
+            const label = typeof it['label'] === 'string' ? it['label'] : id;
+            const kind = it['kind'] === 'dir' ? 'dir' : (it['kind'] === 'file' ? 'file' : null);
+            if (!id || !kind) return [];
+            const subtitle = typeof it['subtitle'] === 'string' && it['subtitle'] ? it['subtitle'] : undefined;
+            const sizeBytes = typeof it['size_bytes'] === 'number' && Number.isFinite(it['size_bytes'])
+              ? it['size_bytes']
+              : (typeof it['sizeBytes'] === 'number' && Number.isFinite(it['sizeBytes']) ? it['sizeBytes'] : undefined);
+            const mimeType = typeof it['mime_type'] === 'string' && it['mime_type']
+              ? it['mime_type']
+              : (typeof it['mimeType'] === 'string' && it['mimeType'] ? it['mimeType'] : undefined);
+            return [Object.freeze({
+              id,
+              label,
+              ...(subtitle ? { subtitle } : {}),
+              kind,
+              ...(sizeBytes !== undefined ? { sizeBytes } : {}),
+              ...(mimeType ? { mimeType } : {}),
+            })];
+          })
+        : [];
+      const parentPath = typeof obj['parentPath'] === 'string'
+        ? obj['parentPath']
+        : (typeof obj['parent_path'] === 'string' ? obj['parent_path'] : null);
+      return Object.freeze({
+        path: typeof obj['path'] === 'string' ? obj['path'] : '',
+        parentPath,
+        items: Object.freeze(items),
+        truncated: obj['truncated'] === true,
+      });
+    },
+    async attachSourceItem(source, itemId, sig): Promise<OmniboxAttachment> {
+      const url = `/api/attachments/sources/${encodeURIComponent(source.plugin)}/${encodeURIComponent(source.id)}/attach`;
+      const res = await fetchImpl(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', accept: 'application/json' },
+        body: JSON.stringify({ item_id: itemId }),
+        ...(sig ? { signal: sig } : {}),
+      });
+      const json: unknown = await res.json().catch(() => ({}));
+      const obj = isRecord(json) ? json : {};
+      const blobId = typeof obj['id'] === 'string' ? obj['id'] : (typeof obj['blobId'] === 'string' ? obj['blobId'] : '');
+      if (!res.ok || !blobId) {
+        throw toAttachmentSourceError(res.status, obj, `Could not attach item (${res.status}).`);
+      }
+      return Object.freeze({
+        blobId,
+        name: typeof obj['filename'] === 'string' ? obj['filename'] : (itemId.split('/').pop() || 'attachment'),
+        mime: typeof obj['mime_type'] === 'string' ? obj['mime_type'] : 'application/octet-stream',
+        size: typeof obj['size_bytes'] === 'number' ? obj['size_bytes'] : 0,
+      });
+    },
+    async uploadSourceAttachment(source, file, sig): Promise<OmniboxAttachment> {
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        throw new AttachmentSourceError(`${file.name || 'File'} exceeds 2 MiB attachment limit.`, {
+          status: 413,
+          code: 'too_large',
+          reason: 'too_large',
+        });
+      }
+      const qs = new URLSearchParams({ filename: file.name || 'attachment' });
+      const url = `/api/attachments/sources/${encodeURIComponent(source.plugin)}/${encodeURIComponent(source.id)}/upload?${qs.toString()}`;
+      const res = await fetchImpl(url, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'content-type': file.type || 'application/octet-stream',
+          accept: 'application/json',
+        },
+        body: file,
+        ...(sig ? { signal: sig } : {}),
+      });
+      const json: unknown = await res.json().catch(() => ({}));
+      const obj = isRecord(json) ? json : {};
+      const blobId = typeof obj['id'] === 'string' ? obj['id'] : (typeof obj['blobId'] === 'string' ? obj['blobId'] : '');
+      if (!res.ok || !blobId) {
+        throw toAttachmentSourceError(res.status, obj, `Upload failed (${res.status}).`);
+      }
+      return Object.freeze({
+        blobId,
+        name: typeof obj['filename'] === 'string' ? obj['filename'] : (file.name || 'attachment'),
+        mime: typeof obj['mime_type'] === 'string' ? obj['mime_type'] : (file.type || 'application/octet-stream'),
+        size: typeof obj['size_bytes'] === 'number' ? obj['size_bytes'] : file.size,
+      });
+    },
     async submitFeedback(req: FeedbackSubmitRequest): Promise<FeedbackSubmitOutcome> {
       try {
         const res = await fetchImpl('/api/feedback', {
@@ -920,43 +1960,14 @@ export function createHttpWorkbenchBackend(
       const snap = isRecord(json) && isRecord(json['Snapshot']) ? json['Snapshot'] : null;
       const results = snap && Array.isArray(snap['results']) ? snap['results'] : [];
 
-      const mentions: MentionCandidate[] = [];
-      const seenAgents = new Set<string>();
-      const roles = new Set<string>();
+      const rawMentions: MentionCandidate[] = [];
       const r0 = isRecord(results[0]) ? results[0] : null;
       const rawAgents = r0 && Array.isArray(r0['Nodes']) ? r0['Nodes'] : [];
       for (const n of rawAgents) {
-        if (!isRecord(n)) continue;
-        const body = isRecord(n['body']) ? n['body'] : {};
-        const spec = isRecord(body['spec']) ? body['spec'] : {};
-        const tags = Array.isArray(n['tags']) ? n['tags'].filter((t): t is string => typeof t === 'string') : [];
-        const rawId =
-          (typeof body['name'] === 'string' && body['name'])
-          || (typeof n['id'] === 'string' ? n['id'] : '');
-        const id = rawId.replace(/^(?:agent|human):/, '').trim();
-        if (!id || seenAgents.has(id)) continue;
-        if ((typeof n['id'] === 'string' && n['id'].startsWith('human:')) || tags.includes('human')) continue;
-        seenAgents.add(id);
-        const roleTag = tags.find((t) => t.startsWith('role:'))?.slice(5) ?? '';
-        const role = (
-          (typeof body['role'] === 'string' && body['role'])
-          || (typeof spec['role'] === 'string' && spec['role'])
-          || roleTag
-        ).trim();
-        const status = typeof body['status'] === 'string' ? body['status'].trim() : '';
-        const offline = Boolean(body['offline']) || status === 'offline' || status === 'stopped' || tags.includes('stopped');
-        mentions.push({
-          id,
-          kind: 'agent',
-          online: !offline,
-          ...(role ? { role } : {}),
-          ...(status ? { status } : {}),
-        });
-        if (role && !roles.has(role)) {
-          roles.add(role);
-          mentions.push({ id: `role:${role}`, kind: 'role', role, online: true });
-        }
+        const parsed = parseAgentMention(n);
+        if (parsed) rawMentions.push(parsed);
       }
+      const mentions = withRoleMentions(rawMentions);
 
       const messages: FeedMessageItem[] = [];
       if (includeMessages) {
@@ -964,7 +1975,7 @@ export function createHttpWorkbenchBackend(
         const rawNodes = r1 && Array.isArray(r1['Nodes']) ? r1['Nodes'] : [];
         for (const n of rawNodes) {
           if (!isRecord(n)) continue;
-          const parsed = parseFeedMessage(n);
+          const parsed = parseFeedMessage(n, bootOpts?.viewerUserName);
           if (parsed) messages.push(parsed);
         }
         messages.sort((a, b) => a.createdMs - b.createdMs || a.id.localeCompare(b.id));
@@ -1033,8 +2044,11 @@ export function createHttpWorkbenchBackend(
           // Ignore non-JSON frames.
         }
       };
-      // `ui/src/sse.rs` emits named `store_event` and `resync` SSE frames (never unnamed default events).
+      // `ui/src/sse.rs` emits named `store_event`, `plugin_status`, and `resync` SSE frames (never unnamed default events).
       es.addEventListener('store_event', handleFrame);
+      es.addEventListener('plugin_status', () => {
+        handlers.onEvent({ kind: 'plugin_status' });
+      });
       es.addEventListener('resync', (ev: Event) => {
         const raw = (ev as MessageEvent<unknown>).data;
         let seq: number | undefined;
@@ -1084,7 +2098,7 @@ const CORE_SLASH_ALIASES: readonly SlashAliasSpec[] = [
     requiresPlugin: 'models',
     parseArgs: (raw: string) => {
       const arg = raw.trim().toLowerCase();
-      if (arg === 'models' || arg === 'slots' || arg === 'guardrails') return { tab: arg };
+      if (arg === 'models' || arg === 'all' || arg === 'slots' || arg === 'guardrails') return { tab: arg };
       if (arg === 'guardrail') return { tab: 'guardrails' };
       return {};
     },
@@ -1132,7 +2146,7 @@ const CORE_SLASH_ALIASES: readonly SlashAliasSpec[] = [
     slash: 'theme',
     title: '/theme',
     commandId: 'workbench.theme.set',
-    description: 'Switch theme or color scheme (default, warm-paper, terminal, light, dark, system)',
+    description: 'Switch theme or color scheme (default, warm-paper, terminal, terminal-one-dark, light, dark, system)',
     icon: 'sun',
     parseArgs: (raw: string) => (raw ? { value: raw.toLowerCase() } : {}),
   },
@@ -1192,6 +2206,7 @@ const CORE_SLASH_ALIASES: readonly SlashAliasSpec[] = [
   { slash: 'swap', title: '/swap', commandId: 'workbench.layout.swap', description: 'Swap Chat feed and thread panes', icon: 'arrow-right' },
   { slash: 'float', title: '/float', commandId: 'workbench.layout.float', description: 'Toggle floating thread pane', icon: 'edit' },
   { slash: 'refresh', title: '/refresh', commandId: 'workbench.refresh', description: 'Refresh active surface', icon: 'refresh-cw' },
+  { slash: 'reload', title: '/reload', commandId: 'workbench.reload', description: 'Reload UI and clear stale caches', icon: 'refresh-cw' },
   { slash: 'mark-read', title: '/mark-read', commandId: 'workbench.chat.mark_read', description: 'Clear unread mention indicator', icon: 'check', requiresPlugin: 'swarm' },
   { slash: 'undo', title: '/undo', commandId: 'ui.undo', description: 'Undo last reversible change', icon: 'arrow-left' },
   { slash: 'redo', title: '/redo', commandId: 'ui.redo', description: 'Redo last undone change', icon: 'arrow-right' },
@@ -1229,9 +2244,18 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const params = signal<WorkbenchParams>(parseWorkbenchParams(initialSearch));
   const view = computed<WorkbenchViewId>(() => params.value.view);
   const thread = computed<string>(() => params.value.thread);
-  const navStack = signal<readonly WorkbenchParams[]>([]);
+  interface NavStackEntry {
+    readonly params: WorkbenchParams;
+    readonly scrollTop: number;
+  }
+  const navStack = signal<readonly NavStackEntry[]>([]);
+  const hasDetailRoute = (p: WorkbenchParams): boolean =>
+    (p.view === 'chat' && p.thread.length > 0)
+    || (p.view === 'agents' && (p.agent.length > 0 || p.focus.length > 0))
+    || (p.view === 'quota' && (p.focus.length > 0 || p.pool.length > 0 || p.model.length > 0))
+    || (p.view === 'settings' && p.section.length > 0);
   const canGoBack = computed<boolean>(
-    () => navStack.value.length > 0 || (params.value.view === 'chat' && params.value.thread.length > 0),
+    () => navStack.value.length > 0 || hasDetailRoute(params.value),
   );
   const chipDismissed = signal<boolean>(false);
   const unreadMention = signal<boolean>(false);
@@ -1240,26 +2264,257 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   const pendingRestartKeys = signal<readonly string[]>([]);
   const pendingRestartCount = computed<number>(() => pendingRestartKeys.value.length);
   const settingsSnapshot = signal<SettingsSnapshot | null>(null);
+  const sanitizeViewerUserName = (raw: string | null | undefined): string => {
+    const clean = (raw ?? '').trim().replace(/^@+/, '').replace(/^(?:human|agent):/i, '').trim();
+    return clean;
+  };
+  const userNameMetaEl = doc.querySelector('meta[name="imp-user-name"]');
+  const viewerFromHeader = userNameMetaEl?.getAttribute('data-source') === 'header';
+  const initialUserNameMeta = sanitizeViewerUserName(userNameMetaEl?.getAttribute('content'));
+  const viewerUserName = signal<string>(initialUserNameMeta);
   const initialDisabledMeta = (doc.querySelector('meta[name="imp-disabled-plugins"]')?.getAttribute('content') ?? '')
     .split(',')
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
   const disabledPlugins = signal<readonly string[]>(Object.freeze(initialDisabledMeta));
   let feedbackPluginEnabled = !initialDisabledMeta.includes('feedback');
+  if (!feedbackPluginEnabled) feedbackEnabled.value = false;
   const syncPhase = signal<'live' | 'reconnecting' | 'offline'>('live');
   const lastSeq = signal<number>(0);
   const viewportWidth = signal<number>(win?.innerWidth ?? 1440);
   const viewportMode = signal<ViewportTier>(resolveViewportTier(win?.innerWidth ?? 1440));
   const keyboardOpen = signal<boolean>(false);
-  let uiVersion = options.uiVersion ?? (doc.querySelector('meta[name="imp-asset-manifest"]')?.getAttribute('content') ?? 'mvp');
+  const initialBuildMeta = doc.querySelector('meta[name="imp-ui-build-id"]')?.getAttribute('content')?.trim() ?? '';
+  const initialManifestMeta = doc.querySelector('meta[name="imp-asset-manifest"]')?.getAttribute('content')?.trim() ?? '';
+  const hasExplicitLoadedBuildId = Boolean(options.uiVersion || initialBuildMeta || initialManifestMeta);
+  const loadedUiBuildId = options.uiVersion ?? (initialBuildMeta || initialManifestMeta || 'mvp');
+  let uiVersion = loadedUiBuildId;
+  const updateAvailableBuildId = signal<string | null>(null);
+  let feedbackOpenPeek: () => boolean = () => false;
+  let omniboxHostEl: HTMLElement | null = null;
+
+  const isUserBusyForReload = (): boolean => {
+    if (feedbackOpenPeek()) return true;
+    const openModal = doc.querySelector(
+      'dialog[open], imp-dialog[open], imp-confirm-gate[open], imp-drawer[open], [role="dialog"]:not([hidden])',
+    );
+    if (openModal) return true;
+    const ae = doc.activeElement;
+    if (ae instanceof HTMLElement) {
+      if (omniboxHostEl?.contains(ae)) return true;
+      const tag = ae.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || ae.isContentEditable) return true;
+    }
+    const omniInput = omniboxHostEl?.querySelector<HTMLInputElement | HTMLTextAreaElement>('textarea, input');
+    if (omniInput && omniInput.value.trim().length > 0) return true;
+    return false;
+  };
+
+  const hotReload = createHotReloadController({
+    loadedBuildId: loadedUiBuildId,
+    hasExplicitLoadedId: hasExplicitLoadedBuildId,
+    isBusy: isUserBusyForReload,
+    flushDraft: () => {
+      omniboxRef?.flushActiveDraft();
+    },
+    swapStylesheets: (cssBuildId) => {
+      swapStylesheetsInPlace(doc, cssBuildId);
+    },
+    performReload: async () => {
+      await clearSwCachesAndReload({
+        serviceWorker: win?.navigator?.serviceWorker ?? null,
+        caches: win?.caches ?? null,
+        reload: () => {
+          if (win && !options.url) {
+            try {
+              win.location.reload();
+            } catch {
+              /* ignore non-navigable harnesses */
+            }
+          }
+        },
+      });
+    },
+    updateAvailable: updateAvailableBuildId,
+    storage: (() => {
+      try {
+        return win?.sessionStorage ?? null;
+      } catch {
+        return null;
+      }
+    })(),
+    fetchVersion: async () => {
+      if (ac.signal.aborted || typeof globalThis.fetch !== 'function') return null;
+      const r = await globalThis.fetch('/api/version', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+        signal: ac.signal,
+      });
+      if (!r.ok) return null;
+      const d: unknown = await r.json().catch(() => null);
+      if (!isRecord(d)) return null;
+      const id =
+        (typeof d['ui_build_id'] === 'string' && d['ui_build_id'].trim()) ||
+        (typeof d['asset_manifest_hash'] === 'string' && d['asset_manifest_hash'].trim()) ||
+        '';
+      if (!id) return null;
+      const cssId = typeof d['css_build_id'] === 'string' ? d['css_build_id'].trim() : '';
+      return cssId ? { uiBuildId: id, cssBuildId: cssId } : { uiBuildId: id };
+    },
+  });
+
+  observeServiceWorkerUpdates({
+    serviceWorker: win?.navigator?.serviceWorker ?? null,
+    isCurrentVersion: (ver) =>
+      ver === hotReload.loadedBuildId() ||
+      (initialBuildMeta.length > 0 && ver === initialBuildMeta) ||
+      (initialManifestMeta.length > 0 && ver === initialManifestMeta),
+    onUpdateReady: (ver) => {
+      updateAvailableBuildId.value = ver;
+    },
+    signal: ac.signal,
+  });
 
   const widgetRegistry = signal<Readonly<Record<string, WorkbenchWidgetMount>>>(Object.freeze({}));
   const pluginsSettled = signal<boolean>(options.loadPlugins === false);
   const bootstrapSettled = signal<boolean>(false);
   const chromeSlots = signal<readonly ChromeSlotContribution[]>([]);
   const extraProviders = signal<readonly OmniboxProvider[]>([]);
+  const explicitMentions = signal<boolean>(options.initialMentions !== undefined);
+  const manifestAttachmentSources = signal<readonly OmniboxAttachmentSource[]>(Object.freeze([]));
+  const pluginAttachmentSources = signal<readonly OmniboxAttachmentSource[]>(Object.freeze([]));
+  const attachmentSources = computed(() =>
+    mergeAttachmentSources(manifestAttachmentSources.value, pluginAttachmentSources.value, disabledPlugins.value),
+  );
+  let attSourcesSeq = 0;
+  const canFetchAttachmentSources =
+    options.loadPlugins !== false || typeof options.backend?.fetchAttachmentSources === 'function';
+  const refreshAttachmentSources = async (): Promise<void> => {
+    if (!canFetchAttachmentSources || ac.signal.aborted) return;
+    const seq = ++attSourcesSeq;
+    try {
+      const next = await backend.fetchAttachmentSources();
+      if (ac.signal.aborted || seq !== attSourcesSeq) return;
+      let nextDisabled: readonly string[] | null = null;
+      if (pluginAttachmentSources.peek().length > 0 && options.loadPlugins !== false && !options.backend?.fetchAttachmentSources) {
+        const manifest = await backend.fetchPluginManifest();
+        if (ac.signal.aborted || seq !== attSourcesSeq) return;
+        if (manifest.attachmentSources !== undefined) {
+          nextDisabled = Object.freeze([...manifest.disabled]);
+        }
+      }
+      batch(() => {
+        const baseDisabled = nextDisabled ?? disabledPlugins.peek();
+        if (next.length > 0 && baseDisabled.length > 0) {
+          const activeNames = new Set<string>();
+          for (const s of next) {
+            activeNames.add(s.plugin);
+            if (s.group) activeNames.add(s.group);
+          }
+          const filtered = baseDisabled.filter((name) => !activeNames.has(name));
+          if (filtered.length !== disabledPlugins.peek().length || nextDisabled !== null) {
+            disabledPlugins.value = Object.freeze(filtered);
+          }
+        } else if (nextDisabled !== null) {
+          disabledPlugins.value = nextDisabled;
+        }
+        manifestAttachmentSources.value = Object.freeze([...next]);
+      });
+    } catch {
+      // Preserve last known attachment sources on transient refresh failure.
+    }
+  };
   const mentionCandidates = signal<readonly MentionCandidate[]>(options.initialMentions ?? []);
   const feedMessages = signal<readonly FeedMessageItem[]>([]);
+  const agentMentionNodeIds = new Map<string, string>();
+  const removeFeedMessage = (id: string): void => {
+    const cur = feedMessages.peek();
+    if (cur.length === 0 || !cur.some((m) => m.id === id)) return;
+    feedMessages.value = cur.filter((m) => m.id !== id);
+  };
+  const upsertFeedMessage = (raw: unknown): void => {
+    const parsed = parseFeedMessage(raw, viewerUserName.peek() || undefined);
+    if (!parsed) {
+      if (isRecord(raw) && typeof raw['id'] === 'string') removeFeedMessage(raw['id']);
+      return;
+    }
+    const cur = feedMessages.peek();
+    const idx = cur.findIndex((m) => m.id === parsed.id);
+    if (idx >= 0) {
+      const prev = cur[idx]!;
+      const nextItem = parsed.createdMs === 0 && prev.createdMs > 0
+        ? Object.freeze({ ...parsed, createdMs: prev.createdMs })
+        : parsed;
+      if (nextItem !== parsed && genericHumanFeedMessages.has(parsed)) {
+        genericHumanFeedMessages.add(nextItem);
+      }
+      if (
+        prev.author === nextItem.author &&
+        prev.body === nextItem.body &&
+        prev.threadId === nextItem.threadId &&
+        prev.replyTo === nextItem.replyTo &&
+        prev.createdMs === nextItem.createdMs
+      ) {
+        return;
+      }
+      const next = [...cur];
+      next[idx] = nextItem;
+      next.sort((a, b) => a.createdMs - b.createdMs || a.id.localeCompare(b.id));
+      feedMessages.value = next;
+      return;
+    }
+    const next = [...cur, parsed];
+    next.sort((a, b) => a.createdMs - b.createdMs || a.id.localeCompare(b.id));
+    feedMessages.value = next;
+  };
+  const sameMentions = (a: readonly MentionCandidate[], b: readonly MentionCandidate[]): boolean =>
+    a.length === b.length && a.every((x, i) => {
+      const y = b[i]!;
+      return x.id === y.id && x.kind === y.kind && x.online === y.online && x.role === y.role && x.status === y.status;
+    });
+  const removeAgentMention = (nodeId: string): void => {
+    const mapped = agentMentionNodeIds.get(nodeId);
+    agentMentionNodeIds.delete(nodeId);
+    if (explicitMentions.peek()) return;
+    const targetId = (mapped ?? nodeId.trim().replace(/^(?:@+|agent:|human:)+/i, '').trim()).toLowerCase();
+    if (!targetId) return;
+    const cur = mentionCandidates.peek();
+    const agents = cur.filter((m) => m.kind === 'agent');
+    const kept = agents.filter((m) => m.id.toLowerCase() !== targetId);
+    if (kept.length === agents.length) return;
+    const next = withRoleMentions(kept);
+    if (!sameMentions(cur, next)) mentionCandidates.value = next;
+  };
+  const applyNodeToShellSignals = (node: { readonly id: string; readonly tags: readonly string[]; readonly body: unknown; readonly owner?: string; readonly deleted?: boolean }): void => {
+    if (node.deleted) {
+      removeFeedMessage(node.id);
+      removeAgentMention(node.id);
+      return;
+    }
+    if (node.tags.includes('message')) {
+      if (!hasSwarmPlugin()) upsertFeedMessage(node);
+    } else {
+      removeFeedMessage(node.id);
+    }
+    if (node.tags.includes('actor') && node.tags.includes('agent')) {
+      if (!explicitMentions.peek()) {
+        const parsed = parseAgentMention(node);
+        if (!parsed) {
+          removeAgentMention(node.id);
+        } else {
+          const prevMapped = agentMentionNodeIds.get(node.id)?.toLowerCase();
+          agentMentionNodeIds.set(node.id, parsed.id);
+          const cur = mentionCandidates.peek();
+          const key = parsed.id.toLowerCase();
+          const agents = cur.filter((m) => m.kind === 'agent' && m.id.toLowerCase() !== key && m.id.toLowerCase() !== prevMapped);
+          const next = withRoleMentions([...agents, parsed]);
+          if (!sameMentions(cur, next)) mentionCandidates.value = next;
+        }
+      }
+    } else if (agentMentionNodeIds.has(node.id) || node.id.startsWith('agent:')) {
+      removeAgentMention(node.id);
+    }
+  };
   const threadOriginButtons = new Map<string, HTMLElement>();
 
   const focusOmniChord = signal<string>(DEFAULT_FOCUS_OMNI_CHORD);
@@ -1475,12 +2730,23 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       signal: ac.signal,
       ...(workerUrl ? { workerUrl } : { useSharedWorker: false }),
       onAuthRequired,
+      onUiVersion: (ver) => {
+        uiVersion = ver;
+        hotReload.handleServerBuild(ver);
+      },
     });
     storeTransport = tr;
     let injectedAt: { storeUid: string; seq: number } | null = null;
+    let clearActiveSuppress: (() => void) | null = null;
     return {
       read: async (storeId, req, sig) => {
-        const res = await tr.read(storeId, req, sig);
+        let res;
+        try {
+          res = await tr.read(storeId, req, sig);
+        } catch (err) {
+          clearActiveSuppress?.();
+          throw err;
+        }
         if (
           req.kind === 'table' &&
           res.kind === 'table' &&
@@ -1521,8 +2787,6 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         };
         const resyncThis = (): void => {
           if (sig.aborted) return;
-          suppressUntilResync = true;
-          txOffset = 0;
           quotaRowDigests.clear();
           onEvent({
             kind: 'resync',
@@ -1547,9 +2811,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           });
           return true;
         };
+        const clearSuppress = (): void => { suppressUntilResync = false; };
+        clearActiveSuppress = clearSuppress;
         emitTransportResync = resyncThis;
         emitQuotaTableOps = injectOps;
         sig.addEventListener('abort', () => {
+          if (clearActiveSuppress === clearSuppress) clearActiveSuppress = null;
           if (emitTransportResync === resyncThis) emitTransportResync = null;
           if (emitQuotaTableOps === injectOps) emitQuotaTableOps = null;
         }, { once: true });
@@ -1563,7 +2830,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           if (ev.kind === 'hello') {
             const isInitialConnectHello = !hasHello;
             suppressUntilResync = false;
-            if (isInitialConnectHello && appliedSeq === 0) appliedSeq = ev.headSeq;
+            if (isInitialConnectHello && unboundColdBoot) appliedSeq = ev.headSeq;
             const prevAppliedSeq = appliedSeq;
             const willResync =
               (Boolean(latestMeta.storeUid) && ev.storeUid !== latestMeta.storeUid) ||
@@ -1726,6 +2993,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             if (!isBootCatchup) {
               void refreshSettingsFromEvent([]);
               void hydrateBootstrap();
+              void refreshAttachmentSources();
             }
             const swallowTrailingSync = helloTriggeredSync !== null
               && ev.reason === helloTriggeredSync.reason
@@ -1766,10 +3034,29 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
             if (syncPhase.peek() !== 'live') syncPhase.value = 'live';
             let edgeTouched = false;
             for (const op of ev.ops) {
-              if (op.kind === 'delete_node') {
+              if (op.kind === 'put_node') {
+                applyNodeToShellSignals(op.node);
+              } else if (op.kind === 'set_tags') {
+                if (!op.tags.includes('message')) removeFeedMessage(op.id);
+                const isAgent = op.tags.includes('actor') && op.tags.includes('agent');
+                if (!isAgent && (agentMentionNodeIds.has(op.id) || op.id.startsWith('agent:'))) {
+                  removeAgentMention(op.id);
+                }
+                const cached = state.node(op.id).peek();
+                if (cached) {
+                  applyNodeToShellSignals({ ...cached, tags: op.tags });
+                } else if (
+                  (!hasSwarmPlugin() && op.tags.includes('message')) ||
+                  (!explicitMentions.peek() && isAgent)
+                ) {
+                  void hydrateBootstrap();
+                }
+              } else if (op.kind === 'delete_node') {
                 const nid = op.id;
                 if (edgeFetchInflight > 0) edgeInflightOps.push(() => { delSnapEdge(nid); });
                 if (delSnapEdge(nid)) edgeTouched = true;
+                removeFeedMessage(nid);
+                removeAgentMention(nid);
                 notifyThreadRemoved(nid);
               } else if (op.kind === 'delete_edge') {
                 const { src, dst, edgeKind } = op;
@@ -1797,6 +3084,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
                   ? rawPaths.filter((x: unknown): x is string => typeof x === 'string')
                   : [];
                 void refreshSettingsFromEvent(changed);
+                void refreshAttachmentSources();
+              } else if (
+                (op.kind === 'emit_event' && op.eventKind.startsWith('plugin.')) ||
+                (op.kind === 'table_put' && op.row.table === 'plugins') ||
+                ((op.kind === 'table_patch' || op.kind === 'table_delete') && op.table === 'plugins')
+              ) {
+                void refreshAttachmentSources();
               } else if (
                 op.kind === 'emit_event' &&
                 (op.eventKind === 'quota.updated' ||
@@ -1920,8 +3214,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     doc.addEventListener(
       'visibilitychange',
       () => {
-        if (doc.visibilityState === 'visible' && Date.now() - lastBgPollMs >= QUOTA_BG_POLL_MS) {
-          runBgPoll();
+        if (doc.visibilityState === 'visible') {
+          void hotReload.checkVersionOnResume();
+          if (Date.now() - lastBgPollMs >= QUOTA_BG_POLL_MS) {
+            runBgPoll();
+          }
         }
       },
       { signal: ac.signal },
@@ -2118,13 +3415,15 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
   keyEngineRef = keyEngine;
 
   const paramsToJsonObject = (p: WorkbenchParams): JsonObject => {
-    const out: Record<string, string> = { view: p.view };
+    const out: Record<string, string> = { view: p.view, channel: p.channel, thread: p.thread };
     for (const key of [
-      'thread', 'tab', 'scope', 'window', 'focus', 'pool', 'model', 'section', 'status', 'q', 'modified',
+      'tab', 'scope', 'window', 'focus', 'agent', 'pool', 'model', 'section', 'status', 'q', 'modified',
     ] as const) {
       const val = p[key];
       if (val) out[key] = val;
     }
+    const viewer = viewerUserName.peek();
+    if (viewer) out['selfId'] = viewer;
     return out;
   };
 
@@ -2140,15 +3439,57 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }
   };
 
+  const sameParams = (a: WorkbenchParams, b: WorkbenchParams): boolean =>
+    (Object.keys(DEFAULT_WORKBENCH_PARAMS) as Array<keyof WorkbenchParams>).every((k) => a[k] === b[k]);
+
+  const findViewScrollContainer = (p: WorkbenchParams): HTMLElement | null => {
+    if (p.view === 'chat') {
+      const host = p.thread ? root.querySelector('#pane-thread') : root.querySelector('#pane-feed');
+      return host?.querySelector<HTMLElement>('imp-virtual-list, .imp-wb-solo-scroll, imp-scroll, [data-part="scroll"]') ?? null;
+    }
+    if (p.view === 'agents') {
+      const host = root.querySelector('#agents');
+      if (p.agent || p.focus) {
+        return host?.querySelector<HTMLElement>('.swarm-agent-detail') ?? null;
+      }
+      return host?.querySelector<HTMLElement>(
+        '.swarm-agents-list:not([hidden]), .swarm-agents-table:not([hidden]), imp-virtual-list:not([hidden]), imp-scroll:not([hidden])',
+      ) ?? null;
+    }
+    if (p.view === 'quota') {
+      return root.querySelector<HTMLElement>('#quota imp-models-quota-view');
+    }
+    if (p.view === 'settings') {
+      return root.querySelector<HTMLElement>('#settings .imp-wb-settings');
+    }
+    return null;
+  };
+
+  const restoreScrollTop = (p: WorkbenchParams, scrollTop: number): void => {
+    const apply = (): void => {
+      const sc = findViewScrollContainer(p);
+      if (sc && sc.scrollTop !== scrollTop) {
+        sc.scrollTop = scrollTop;
+      }
+    };
+    queueMicrotask(apply);
+    if (win && typeof win.requestAnimationFrame === 'function') {
+      win.requestAnimationFrame(apply);
+    }
+  };
+
   const setParams = (patch: Partial<WorkbenchParams>, opts?: { readonly history?: 'push' | 'replace' }): void => {
     const prev = params.peek();
+    const rawNextChannel = patch.channel !== undefined ? patch.channel.trim() : prev.channel;
     const next: WorkbenchParams = Object.freeze({
       view: patch.view !== undefined && isWorkbenchViewId(patch.view) ? patch.view : prev.view,
+      channel: rawNextChannel.toLowerCase() === 'main' ? '' : rawNextChannel,
       thread: patch.thread !== undefined ? patch.thread.trim() : prev.thread,
       tab: patch.tab !== undefined ? (patch.tab.trim() || DEFAULT_WORKBENCH_PARAMS.tab) : prev.tab,
       scope: patch.scope !== undefined ? patch.scope.trim() : prev.scope,
       window: patch.window !== undefined ? (patch.window.trim() || DEFAULT_WORKBENCH_PARAMS.window) : prev.window,
       focus: patch.focus !== undefined ? patch.focus.trim() : prev.focus,
+      agent: patch.agent !== undefined ? patch.agent.trim() : prev.agent,
       pool: patch.pool !== undefined ? patch.pool.trim() : prev.pool,
       model: patch.model !== undefined ? patch.model.trim() : prev.model,
       section: patch.section !== undefined ? patch.section.trim() : prev.section,
@@ -2156,12 +3497,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       q: patch.q !== undefined ? patch.q : prev.q,
       modified: patch.modified !== undefined ? patch.modified.trim() : prev.modified,
     });
-    const same = (Object.keys(DEFAULT_WORKBENCH_PARAMS) as (keyof WorkbenchParams)[]).every((k) => prev[k] === next[k]);
-    if (same) {
+    if (sameParams(prev, next)) {
       if (patch.thread !== undefined && next.thread) chipDismissed.value = false;
       return;
     }
     const mode = opts?.history ?? 'push';
+    const prevScrollTop = findViewScrollContainer(prev)?.scrollTop ?? 0;
     if (next.view !== prev.view) {
       omniboxRef?.element.closeModal();
     }
@@ -2170,7 +3511,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     }
     batch(() => {
       if (mode === 'push') {
-        navStack.value = [...navStack.peek().slice(-47), prev];
+        navStack.value = [...navStack.peek().slice(-47), Object.freeze({ params: prev, scrollTop: prevScrollTop })];
+      } else {
+        const stack = navStack.peek();
+        const top = stack[stack.length - 1];
+        if (top && sameParams(top.params, next)) {
+          navStack.value = stack.slice(0, -1);
+        }
       }
       if (next.thread !== prev.thread || next.view !== prev.view) chipDismissed.value = false;
       params.value = next;
@@ -2189,10 +3536,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const prev = params.peek();
     const resetTransient: Partial<WorkbenchParams> = nextView !== prev.view || !extra
       ? {
+          ...(nextView === 'chat' && prev.view === 'chat' && !extra ? { thread: '' } : {}),
           tab: DEFAULT_WORKBENCH_PARAMS.tab,
           scope: DEFAULT_WORKBENCH_PARAMS.scope,
           window: DEFAULT_WORKBENCH_PARAMS.window,
           focus: DEFAULT_WORKBENCH_PARAMS.focus,
+          agent: DEFAULT_WORKBENCH_PARAMS.agent,
           pool: DEFAULT_WORKBENCH_PARAMS.pool,
           model: DEFAULT_WORKBENCH_PARAMS.model,
           section: DEFAULT_WORKBENCH_PARAMS.section,
@@ -2214,7 +3563,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     chipDismissed.value = false;
     setParams({ view: 'chat', thread: id }, { history: 'push' });
     if (opts?.focusOmnibox) {
-      queueMicrotask(() => omnibox.focus(false));
+      queueMicrotask(() => { omnibox.element.closeModal(); omnibox.focus(false); });
     }
   };
 
@@ -2225,15 +3574,21 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     omnibox.flushActiveDraft();
     const stack = navStack.peek();
     const top = stack[stack.length - 1];
+    let restoreScroll: number | null = null;
     batch(() => {
       chipDismissed.value = false;
-      if (top && top.view === cur.view && top.thread === '') {
+      if (top && top.params.view === cur.view && top.params.thread === '') {
         navStack.value = stack.slice(0, -1);
+        restoreScroll = top.scrollTop;
       }
       params.value = Object.freeze({ ...cur, thread: '' });
     });
-    urlDriver.write(serializeWorkbenchParams(urlDriver.read(), params.peek()), 'push');
-    syncMountedWidgetParams(params.peek());
+    const next = params.peek();
+    urlDriver.write(serializeWorkbenchParams(urlDriver.read(), next), 'push');
+    syncMountedWidgetParams(next);
+    if (restoreScroll !== null) {
+      restoreScrollTop(next, restoreScroll);
+    }
     const origin = threadOriginButtons.get(closingId);
     threadOriginButtons.delete(closingId);
     if (origin && origin.isConnected) {
@@ -2246,7 +3601,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     const stack = navStack.peek();
     const cur = params.peek();
     if (stack.length > 0) {
-      const prev = stack[stack.length - 1]!;
+      const prevEntry = stack[stack.length - 1]!;
+      const prev = prevEntry.params;
       omnibox.flushActiveDraft();
       const closingThread = cur.thread && !prev.thread ? cur.thread : '';
       batch(() => {
@@ -2258,6 +3614,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       keyEngine.setContext('view.id', prev.view);
       urlDriver.write(serializeWorkbenchParams(urlDriver.read(), prev), 'push');
       syncMountedWidgetParams(prev);
+      restoreScrollTop(prev, prevEntry.scrollTop);
       if (closingThread) {
         const origin = threadOriginButtons.get(closingThread);
         threadOriginButtons.delete(closingThread);
@@ -2268,8 +3625,75 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (cur.view === 'chat' && cur.thread) {
       return closeThread();
     }
+    if (cur.view === 'agents' && (cur.agent || cur.focus)) {
+      const next = Object.freeze({ ...cur, agent: '', focus: '' });
+      params.value = next;
+      urlDriver.write(serializeWorkbenchParams(urlDriver.read(), next), 'push');
+      syncMountedWidgetParams(next);
+      return true;
+    }
+    if (cur.view === 'quota' && (cur.focus || cur.pool || cur.model)) {
+      const next = Object.freeze({ ...cur, focus: '', pool: '', model: '' });
+      params.value = next;
+      urlDriver.write(serializeWorkbenchParams(urlDriver.read(), next), 'push');
+      syncMountedWidgetParams(next);
+      return true;
+    }
+    if (cur.view === 'settings' && cur.section) {
+      const next = Object.freeze({ ...cur, section: '' });
+      params.value = next;
+      urlDriver.write(serializeWorkbenchParams(urlDriver.read(), next), 'push');
+      syncMountedWidgetParams(next);
+      return true;
+    }
     return false;
   };
+
+  const detailBreadcrumbOverrides = signal<Partial<Record<WorkbenchViewId, WorkbenchDetailBreadcrumbEventDetail>>>({});
+  const viewActions = signal<Partial<Record<WorkbenchViewId, BreadcrumbAction>>>({});
+  const viewToolbars = signal<Partial<Record<WorkbenchViewId, WorkbenchViewToolbar>>>({});
+
+  const popDetailView = (targetView: WorkbenchViewId): void => {
+    const cur = params.peek();
+    if (cur.view !== targetView) {
+      navigateView(targetView);
+      return;
+    }
+    const stack = navStack.peek();
+    const top = stack[stack.length - 1];
+    if (top && top.params.view === targetView && !hasDetailRoute(top.params)) {
+      goBack();
+      return;
+    }
+    if (targetView === 'chat') {
+      closeThread();
+      return;
+    }
+    if (targetView === 'agents') {
+      setParams({ agent: '', focus: '' }, { history: 'push' });
+      return;
+    }
+    if (targetView === 'quota') {
+      setParams({ focus: '', pool: '', model: '' }, { history: 'push' });
+      return;
+    }
+    if (targetView === 'settings') {
+      setParams({ section: '' }, { history: 'push' });
+    }
+  };
+
+  const breadcrumbs = computed<readonly BreadcrumbSegment[]>(() =>
+    buildWorkbenchBreadcrumbs(
+      params.value,
+      detailBreadcrumbOverrides.value,
+      settingsSnapshot.value,
+      {
+        onPopDetail: popDetailView,
+        onPatchParams: (patch) => setParams(patch, { history: 'push' }),
+      },
+      viewActions.value,
+    ),
+  );
 
   urlDriver.subscribe(() => {
     const prev = params.peek();
@@ -2317,7 +3741,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
               id: res.messageId,
               threadId: tid,
               replyTo: tid,
-              author: 'you',
+              author: viewerUserName.peek() || 'you',
               body: rec.body,
               createdMs: rec.createdMs,
               clientOpId: rec.clientOpId,
@@ -2328,6 +3752,18 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       return res;
     },
     onFailed: (rec) => {
+      if (rec.attachments.length > 0) {
+        omnibox.restoreDraft(rec.target, rec.body, rec.attachments);
+        outbox.dismissFailed(rec.clientOpId);
+        toast({
+          title: `Send failed: ${rec.error ?? 'rejected'}`,
+          message: 'Draft and attachments preserved.',
+          tone: 'danger',
+          durationMs: 6000,
+          document: doc,
+        });
+        return;
+      }
       toast({
         title: `Send failed: ${rec.error ?? 'rejected'}`,
         tone: 'danger',
@@ -2555,10 +3991,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     );
   }, { signal: ac.signal });
 
-  // Mobile left-edge swipe-back on the focused thread pane.
+  // Mobile left-edge swipe-back on the focused thread pane (yields to horizontal scrollers & frames).
   let swipeStart: { readonly x: number; readonly y: number; readonly id: number } | null = null;
   threadPane.addEventListener('pointerdown', (ev: PointerEvent) => {
     if (viewportWidth.peek() >= MOBILE_BREAKPOINT_PX || !params.peek().thread) return;
+    if (ev.pointerType && !ev.isPrimary) return;
+    if (isInHorizontalScroller(threadPane, ev.target)) return;
     const rect = threadPane.getBoundingClientRect();
     if (ev.clientX - rect.left <= 28) {
       swipeStart = { x: ev.clientX, y: ev.clientY, id: ev.pointerId };
@@ -2573,7 +4011,9 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       goBack();
     }
   }, { signal: ac.signal, passive: true });
-  threadPane.addEventListener('pointercancel', () => { swipeStart = null; }, { signal: ac.signal, passive: true });
+  threadPane.addEventListener('pointercancel', (ev: PointerEvent) => {
+    if (swipeStart && swipeStart.id === ev.pointerId) swipeStart = null;
+  }, { signal: ac.signal, passive: true });
 
   viewsEl.append(chatSplit, peekEdgeBtn, quotaPane, agentsPane, settingsPane);
 
@@ -2611,29 +4051,204 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     openSettings: () => navigateView('settings', { q: 'feedback' }),
     signal: ac.signal,
   });
+  feedbackOpenPeek = () => feedback.open.peek();
 
   const feedbackChordLabel = computed<string>(() => {
     const c = openFeedbackChord.value;
     return c ? formatChord(c, platform) : '';
   });
 
+  viewsEl.addEventListener(
+    'imp-workbench-detail',
+    (ev) => {
+      const raw = (ev as CustomEvent<unknown>).detail;
+      if (!isRecord(raw) || typeof raw['view'] !== 'string' || !isWorkbenchViewId(raw['view'])) return;
+      const targetView = raw['view'];
+      const rawSegs = Array.isArray(raw['segments']) ? raw['segments'] : [];
+      const segments: WorkbenchDetailBreadcrumbSegment[] = [];
+      for (const item of rawSegs) {
+        if (!isRecord(item) || typeof item['label'] !== 'string') continue;
+        const label = item['label'].trim();
+        if (!label) continue;
+        const title = typeof item['title'] === 'string' && item['title'].trim() ? item['title'].trim() : undefined;
+        const meta = typeof item['meta'] === 'string' && item['meta'].trim() ? item['meta'].trim() : undefined;
+        const patch = isRecord(item['patch']) ? (item['patch'] as Partial<WorkbenchParams>) : undefined;
+        segments.push({
+          label,
+          ...(title ? { title } : {}),
+          ...(meta ? { meta } : {}),
+          ...(patch ? { patch } : {}),
+        });
+      }
+      const keys = Array.isArray(raw['keys'])
+        ? raw['keys'].filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
+        : undefined;
+      const model = typeof raw['model'] === 'string' ? raw['model'].trim() : undefined;
+      const nextEntry: WorkbenchDetailBreadcrumbEventDetail = Object.freeze({
+        view: targetView,
+        ...(keys ? { keys: Object.freeze(keys) } : {}),
+        ...(model !== undefined ? { model } : {}),
+        segments: Object.freeze(segments),
+      });
+      const prev = detailBreadcrumbOverrides.peek()[targetView];
+      if (JSON.stringify(prev ?? null) === JSON.stringify(nextEntry)) return;
+      detailBreadcrumbOverrides.value = {
+        ...detailBreadcrumbOverrides.peek(),
+        [targetView]: nextEntry,
+      };
+    },
+    { signal: ac.signal },
+  );
+
+  const viewActionSignals = new Map<WorkbenchViewId, { readonly signal: AbortSignal; readonly onAbort: () => void }>();
+  const clearViewActionSignal = (targetView: WorkbenchViewId): void => {
+    const prev = viewActionSignals.get(targetView);
+    if (!prev) return;
+    prev.signal.removeEventListener('abort', prev.onAbort);
+    viewActionSignals.delete(targetView);
+  };
+  const setViewAction = (targetView: WorkbenchViewId, next: BreadcrumbAction | null, regSignal?: AbortSignal): void => {
+    if (next && regSignal?.aborted) return;
+    const curMap = viewActions.peek();
+    const prev = curMap[targetView];
+    if (!next) {
+      const bound = viewActionSignals.get(targetView)?.signal;
+      if (regSignal && bound && bound !== regSignal) return;
+      clearViewActionSignal(targetView);
+      if (!prev) return;
+      const copy = { ...curMap };
+      delete copy[targetView];
+      viewActions.value = copy;
+      return;
+    }
+    if (viewActionSignals.get(targetView)?.signal !== regSignal) {
+      clearViewActionSignal(targetView);
+      if (regSignal) {
+        const onAbort = (): void => {
+          if (viewActionSignals.get(targetView)?.signal !== regSignal) return;
+          setViewAction(targetView, null);
+        };
+        viewActionSignals.set(targetView, { signal: regSignal, onAbort });
+        regSignal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+    if (sameViewAction(prev, next)) return;
+    viewActions.value = { ...curMap, [targetView]: next };
+  };
+  ac.signal.addEventListener('abort', () => {
+    for (const v of [...viewActionSignals.keys()]) clearViewActionSignal(v);
+  }, { once: true });
+
+  viewsEl.addEventListener(
+    WORKBENCH_VIEW_ACTION_EVENT,
+    (ev) => {
+      const raw = (ev as CustomEvent<unknown>).detail;
+      if (!isRecord(raw) || typeof raw['view'] !== 'string' || !isWorkbenchViewId(raw['view'])) return;
+      const targetView = raw['view'];
+      const rawAction = raw['action'];
+      const regSignal = raw['signal'] instanceof AbortSignal ? raw['signal'] : undefined;
+      if (rawAction === null || rawAction === undefined) {
+        setViewAction(targetView, null, regSignal);
+        return;
+      }
+      const parsed = parseWorkbenchViewAction(rawAction);
+      if (!parsed) return;
+      setViewAction(targetView, parsed, regSignal);
+    },
+    { signal: ac.signal },
+  );
+
+  const viewToolbarSignals = new Map<WorkbenchViewId, { readonly signal: AbortSignal; readonly onAbort: () => void }>();
+  const clearViewToolbarSignal = (targetView: WorkbenchViewId): void => {
+    const prev = viewToolbarSignals.get(targetView);
+    if (!prev) return;
+    prev.signal.removeEventListener('abort', prev.onAbort);
+    viewToolbarSignals.delete(targetView);
+  };
+  const setViewToolbar = (targetView: WorkbenchViewId, next: WorkbenchViewToolbar | null, regSignal?: AbortSignal): void => {
+    const isEmpty = !next || (next.actions.length === 0 && next.tabs === null);
+    if (!isEmpty && regSignal?.aborted) return;
+    const curMap = viewToolbars.peek();
+    const prev = curMap[targetView];
+    if (isEmpty) {
+      const bound = viewToolbarSignals.get(targetView)?.signal;
+      if (regSignal && bound && bound !== regSignal) return;
+      clearViewToolbarSignal(targetView);
+      if (!prev) return;
+      const copy = { ...curMap };
+      delete copy[targetView];
+      viewToolbars.value = copy;
+      return;
+    }
+    if (viewToolbarSignals.get(targetView)?.signal !== regSignal) {
+      clearViewToolbarSignal(targetView);
+      if (regSignal) {
+        const onAbort = (): void => {
+          if (viewToolbarSignals.get(targetView)?.signal !== regSignal) return;
+          setViewToolbar(targetView, null);
+        };
+        viewToolbarSignals.set(targetView, { signal: regSignal, onAbort });
+        regSignal.addEventListener('abort', onAbort, { once: true });
+      }
+    }
+    if (sameViewToolbar(prev, next)) return;
+    viewToolbars.value = { ...curMap, [targetView]: next };
+  };
+  ac.signal.addEventListener('abort', () => {
+    for (const v of [...viewToolbarSignals.keys()]) clearViewToolbarSignal(v);
+  }, { once: true });
+
+  viewsEl.addEventListener(
+    WORKBENCH_VIEW_ACTIONS_EVENT,
+    (ev) => {
+      const raw = (ev as CustomEvent<unknown>).detail;
+      if (!isRecord(raw) || typeof raw['view'] !== 'string' || !isWorkbenchViewId(raw['view'])) return;
+      const targetView = raw['view'];
+      const regSignal = raw['signal'] instanceof AbortSignal ? raw['signal'] : undefined;
+      const parsed = parseWorkbenchViewActions(raw);
+      if (!parsed) return;
+      setViewToolbar(targetView, parsed, regSignal);
+    },
+    { signal: ac.signal },
+  );
+
+  const activeViewActions = computed<readonly TopbarViewAction[]>(
+    () => viewToolbars.value[view.value]?.actions ?? EMPTY_VIEW_ACTIONS,
+  );
+  const activeViewTabs = computed<TopbarViewTabs | null>(
+    () => viewToolbars.value[view.value]?.tabs ?? null,
+  );
+
   mountWorkbenchTopbar(topbarPane, {
     view,
+    breadcrumbs,
+    viewActions: activeViewActions,
+    viewTabs: activeViewTabs,
     slots: chromeSlots,
     navigateView: (vid) => {
       if (isWorkbenchViewId(vid)) navigateView(vid);
     },
     dispatcher,
     signal: ac.signal,
+    updateAvailable: updateAvailableBuildId,
+    onReload: () => {
+      void hotReload.manualReload();
+    },
+    feedback: {
+      enabled: feedbackEnabled,
+      open: feedback.open,
+      opening: feedback.opening,
+      queuedCount: feedback.queuedCount,
+      chord: feedbackChordLabel,
+      onOpen: (trigger, source) =>
+        dispatcher.dispatch('workbench.feedback.open', undefined, { source, target: trigger }),
+    },
   });
 
   const bottombar = mountWorkbenchBottombar(bottombarPane, {
     view,
     canGoBack,
     unreadMention,
-    feedbackEnabled,
-    feedbackQueuedCount: feedback.queuedCount,
-    feedbackChord: feedbackChordLabel,
     pendingRestartCount,
     keyboardOpen,
     slots: chromeSlots,
@@ -2647,6 +4262,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       shell.measure();
     },
   });
+  omniboxHostEl = bottombar.omniboxHost;
 
   const omnibox = mountWorkbenchOmnibox(bottombar.omniboxHost, {
     view,
@@ -2658,9 +4274,22 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     keyEngine,
     state,
     slashAliases: CORE_SLASH_ALIASES,
-    isPluginDisabled: (plugin) => disabledPlugins.peek().includes(plugin),
-    getMentionCandidates: () => mentionCandidates.value,
+    isPluginDisabled: (plugin) => disabledPlugins.value.includes(plugin),
+    getMentionCandidates: () => {
+      const list = mentionCandidates.value;
+      // Yield passive one-shot bootstrap mentions once a live plugin '@' provider registers.
+      if (!explicitMentions.value && extraProviders.value.some((p) => p.triggers?.includes('@'))) {
+        return [];
+      }
+      return list;
+    },
     extraProviders,
+    attachmentSources,
+    attachmentClient: {
+      listItems: (source, query) => backend.listAttachmentSourceItems(source, query),
+      attachItem: (source, itemId, sig) => backend.attachSourceItem(source, itemId, sig),
+      uploadFile: (source, file, sig) => backend.uploadSourceAttachment(source, file, sig),
+    },
     uploadAttachment: (file) => backend.uploadBlob(file),
     jumpToChat: (tid) => {
       if (tid) {
@@ -2788,7 +4417,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       door: 'two-way',
       capabilities: [],
       expose: { omnibox: false, webmcp: 'never' },
-      run: () => { omnibox.focus(true); },
+      run: () => { omnibox.element.closeModal(); omnibox.focus(false); },
     },
     {
       id: 'workbench.feedback.open',
@@ -2797,7 +4426,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       category: 'Workbench',
       door: 'two-way',
       capabilities: [],
-      run: async () => feedback.openDialog(),
+      run: async (_args, ctx) => {
+        const trigger = ctx.target instanceof HTMLElement && ctx.target.id === FEEDBACK_BUTTON_ID
+          ? ctx.target
+          : null;
+        return feedback.openDialog(trigger);
+      },
     },
     {
       id: 'ui.report_issue',
@@ -2807,7 +4441,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       door: 'two-way',
       capabilities: [],
       expose: { omnibox: false, webmcp: 'never' },
-      run: async () => feedback.openDialog(),
+      run: async (_args, ctx) => {
+        const trigger = ctx.target instanceof HTMLElement && ctx.target.id === FEEDBACK_BUTTON_ID
+          ? ctx.target
+          : null;
+        return feedback.openDialog(trigger);
+      },
     },
     {
       id: 'workbench.nav.back',
@@ -2835,11 +4474,13 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       door: 'two-way',
       capabilities: [],
       run: (args) => {
-        const tab = typeof args['tab'] === 'string' ? args['tab'] : undefined;
-        const focus = typeof args['focus'] === 'string' ? args['focus'] : undefined;
+        const tab = typeof args['tab'] === 'string' ? args['tab'].trim() : '';
+        const focus = typeof args['focus'] === 'string' ? args['focus'].trim() : '';
         navigateView(
           'quota',
-          tab || focus ? { ...(tab ? { tab } : {}), ...(focus ? { focus } : {}) } : undefined,
+          tab || focus
+            ? { ...(tab ? { tab, scope: '' } : {}), focus, pool: '', model: '' }
+            : undefined,
         );
       },
     },
@@ -2902,13 +4543,16 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         const targetView: WorkbenchViewId = isWorkbenchViewId(rawView) ? rawView : cur.view;
         const patch: Partial<Record<keyof WorkbenchParams, string>> = {};
         for (const key of [
-          'thread', 'tab', 'scope', 'window', 'focus', 'pool', 'model', 'section', 'status', 'q', 'modified',
+          'channel', 'thread', 'tab', 'scope', 'window', 'focus', 'agent', 'pool', 'model', 'section', 'status', 'q', 'modified',
         ] as const) {
           const val = args[key];
           if (typeof val === 'string') patch[key] = val;
           else if (val === null) patch[key] = '';
         }
         const history: 'push' | 'replace' = args['replace'] === true ? 'replace' : 'push';
+        if (patch.thread && chatLayout.peek().threadCollapsed) {
+          applyChatLayout({ ...chatLayout.peek(), threadCollapsed: false });
+        }
         if (targetView !== cur.view) {
           navigateView(targetView, patch as Partial<WorkbenchParams>, { history });
         } else {
@@ -3031,7 +4675,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     {
       id: 'workbench.theme.set',
       title: 'Switch theme',
-      description: 'Change theme (default, warm-paper, terminal) or color scheme (light, dark, system).',
+      description: 'Change theme (default, warm-paper, terminal, terminal-one-dark) or color scheme (light, dark, system).',
       category: 'Appearance',
       door: 'two-way',
       capabilities: [],
@@ -3250,9 +4894,23 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         else if (cur === 'quota') {
           await runModelsRefresh();
         } else {
-          await hydrateBootstrap();
+          await Promise.all([
+            hydrateBootstrap(),
+            liveSync ? hydrateEdgeSnapshot(lastSeq.peek(), true) : Promise.resolve(),
+          ]);
           emitTransportResync?.();
         }
+      },
+    },
+    {
+      id: 'workbench.reload',
+      title: 'Reload UI',
+      description: 'Clear stale caches and reload the latest Impromptu UI.',
+      category: 'Workbench',
+      door: 'two-way',
+      capabilities: [],
+      run: async () => {
+        await hotReload.manualReload();
       },
     },
     {
@@ -3311,6 +4969,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     if (p.view === 'chat' && p.thread) {
       ev.preventDefault();
       closeThread();
+    } else if (
+      (p.view === 'agents' && (p.agent || p.focus))
+      || (p.view === 'quota' && (p.focus || p.pool || p.model))
+    ) {
+      ev.preventDefault();
+      goBack();
     }
   }, { signal: ac.signal });
 
@@ -3428,55 +5092,105 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       }
 
       untrack(() => {
-        stream.replaceChildren();
-      for (const msg of roots) {
-        const row = doc.createElement('article');
-        row.className = 'imp-wb-solo-msg';
-        row.dataset['messageId'] = msg.id;
+        const prevTop = scroll.scrollTop;
+        const atBottom = scroll.scrollHeight - scroll.clientHeight - prevTop <= 24;
+        const existingMsgs = new Map<string, HTMLElement>();
+        const existingPending = new Map<string, HTMLElement>();
+        for (const child of Array.from(stream.children)) {
+          const el = child as HTMLElement;
+          const mid = el.dataset['messageId'];
+          const pid = el.dataset['pendingOp'];
+          if (mid) existingMsgs.set(mid, el);
+          else if (pid) existingPending.set(pid, el);
+        }
+        const desired: HTMLElement[] = [];
+        for (const msg of roots) {
+          let row = existingMsgs.get(msg.id);
+          if (row) {
+            const authorEl = row.querySelector('.imp-wb-solo-msg-author');
+            if (authorEl && authorEl.textContent !== msg.author) authorEl.textContent = msg.author;
+            const bodyEl = row.querySelector('.imp-wb-solo-msg-body');
+            if (bodyEl && bodyEl.textContent !== msg.body) bodyEl.textContent = msg.body;
+          } else {
+            row = doc.createElement('article');
+            row.className = 'imp-wb-solo-msg';
+            row.dataset['messageId'] = msg.id;
 
-        const head = doc.createElement('div');
-        head.className = 'imp-wb-solo-msg-head';
-        const author = doc.createElement('span');
-        author.className = 'imp-wb-solo-msg-author';
-        author.textContent = msg.author;
+            const head = doc.createElement('div');
+            head.className = 'imp-wb-solo-msg-head';
+            const author = doc.createElement('span');
+            author.className = 'imp-wb-solo-msg-author';
+            author.textContent = msg.author;
 
-        const replyBtn = doc.createElement('imp-button') as ImpButton;
-        replyBtn.size = 'sm';
-        replyBtn.variant = 'ghost';
-        replyBtn.dataset['replyTo'] = msg.id;
-        replyBtn.setAttribute('aria-label', 'Reply in thread');
-        replyBtn.textContent = 'Reply';
-        replyBtn.addEventListener('click', () => openThread(msg.id, { focusOmnibox: true }));
+            const replyBtn = doc.createElement('imp-button') as ImpButton;
+            replyBtn.size = 'sm';
+            replyBtn.variant = 'ghost';
+            replyBtn.dataset['replyTo'] = msg.id;
+            replyBtn.setAttribute('aria-label', 'Reply in thread');
+            replyBtn.textContent = 'Reply';
+            replyBtn.addEventListener('click', () => openThread(msg.id, { focusOmnibox: true }));
 
-        head.append(author, replyBtn);
-        const body = doc.createElement('p');
-        body.className = 'imp-wb-solo-msg-body';
-        body.textContent = msg.body;
-        row.append(head, body);
-        stream.append(row);
-      }
+            head.append(author, replyBtn);
+            const body = doc.createElement('p');
+            body.className = 'imp-wb-solo-msg-body';
+            body.textContent = msg.body;
+            row.append(head, body);
+          }
+          desired.push(row);
+        }
 
-      for (const rec of pending) {
-        const row = doc.createElement('article');
-        row.className = 'imp-wb-solo-msg';
-        row.dataset['pendingOp'] = rec.clientOpId;
-        row.dataset['pending'] = 'true';
-        const head = doc.createElement('div');
-        head.className = 'imp-wb-solo-msg-head';
-        const author = doc.createElement('span');
-        author.className = 'imp-wb-solo-msg-author';
-        author.textContent = 'you';
-        const b = doc.createElement('imp-badge') as ImpBadge;
-        b.size = 'sm';
-        b.tone = rec.status === 'failed' ? 'danger' : 'neutral';
-        b.textContent = rec.status === 'failed' ? 'Failed' : 'Queued';
-        head.append(author, b);
-        const body = doc.createElement('p');
-        body.className = 'imp-wb-solo-msg-body';
-        body.textContent = rec.body;
-        row.append(head, body);
-        stream.append(row);
-      }
+        const pendingAuthor = viewerUserName.value || 'you';
+        for (const rec of pending) {
+          const tone = rec.status === 'failed' ? 'danger' : 'neutral';
+          const label = rec.status === 'failed' ? 'Failed' : 'Queued';
+          let row = existingPending.get(rec.clientOpId);
+          if (row) {
+            const authorEl = row.querySelector('.imp-wb-solo-msg-author');
+            if (authorEl && authorEl.textContent !== pendingAuthor) authorEl.textContent = pendingAuthor;
+            const badgeEl = row.querySelector('imp-badge') as ImpBadge | null;
+            if (badgeEl) {
+              if (badgeEl.tone !== tone) badgeEl.tone = tone;
+              if (badgeEl.textContent !== label) badgeEl.textContent = label;
+            }
+            const bodyEl = row.querySelector('.imp-wb-solo-msg-body');
+            if (bodyEl && bodyEl.textContent !== rec.body) bodyEl.textContent = rec.body;
+          } else {
+            row = doc.createElement('article');
+            row.className = 'imp-wb-solo-msg';
+            row.dataset['pendingOp'] = rec.clientOpId;
+            row.dataset['pending'] = 'true';
+            const head = doc.createElement('div');
+            head.className = 'imp-wb-solo-msg-head';
+            const author = doc.createElement('span');
+            author.className = 'imp-wb-solo-msg-author';
+            author.textContent = pendingAuthor;
+            const b = doc.createElement('imp-badge') as ImpBadge;
+            b.size = 'sm';
+            b.tone = tone;
+            b.textContent = label;
+            head.append(author, b);
+            const body = doc.createElement('p');
+            body.className = 'imp-wb-solo-msg-body';
+            body.textContent = rec.body;
+            row.append(head, body);
+          }
+          desired.push(row);
+        }
+
+        const keep = new Set(desired);
+        for (const child of Array.from(stream.children)) {
+          if (!keep.has(child as HTMLElement)) child.remove();
+        }
+        for (let i = 0; i < desired.length; i++) {
+          const want = desired[i]!;
+          const cur = stream.children[i];
+          if (cur !== want) stream.insertBefore(want, cur ?? null);
+        }
+        if (atBottom && scroll.scrollHeight > scroll.clientHeight) {
+          scroll.scrollTop = scroll.scrollHeight;
+        } else if (prevTop > 0 && scroll.scrollTop !== prevTop) {
+          scroll.scrollTop = prevTop;
+        }
       });
     });
     sig.addEventListener('abort', stop, { once: true });
@@ -3512,28 +5226,67 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       title.textContent = 'Thread';
       const items = feedMessages.value.filter((m) => m.id === tid || m.replyTo === tid || m.threadId === tid);
       const pending = outbox.items.value.filter((r) => r.target.kind === 'thread' && r.target.threadId === tid);
-      list.replaceChildren();
-      for (const m of items) {
-        const row = doc.createElement('article');
-        row.className = 'imp-wb-solo-msg';
-        row.dataset['messageId'] = m.id;
-        const body = doc.createElement('p');
-        body.className = 'imp-wb-solo-msg-body';
-        body.textContent = m.body;
-        row.append(body);
-        list.append(row);
-      }
-      for (const rec of pending) {
-        const row = doc.createElement('article');
-        row.className = 'imp-wb-solo-msg';
-        row.dataset['pendingOp'] = rec.clientOpId;
-        row.dataset['pending'] = 'true';
-        const body = doc.createElement('p');
-        body.className = 'imp-wb-solo-msg-body';
-        body.textContent = rec.body;
-        row.append(body);
-        list.append(row);
-      }
+      untrack(() => {
+        const prevTop = scroll.scrollTop;
+        const atBottom = scroll.scrollHeight - scroll.clientHeight - prevTop <= 24;
+        const existingMsgs = new Map<string, HTMLElement>();
+        const existingPending = new Map<string, HTMLElement>();
+        for (const child of Array.from(list.children)) {
+          const el = child as HTMLElement;
+          const mid = el.dataset['messageId'];
+          const pid = el.dataset['pendingOp'];
+          if (mid) existingMsgs.set(mid, el);
+          else if (pid) existingPending.set(pid, el);
+        }
+        const desired: HTMLElement[] = [];
+        for (const m of items) {
+          let row = existingMsgs.get(m.id);
+          if (row) {
+            const bodyEl = row.querySelector('.imp-wb-solo-msg-body');
+            if (bodyEl && bodyEl.textContent !== m.body) bodyEl.textContent = m.body;
+          } else {
+            row = doc.createElement('article');
+            row.className = 'imp-wb-solo-msg';
+            row.dataset['messageId'] = m.id;
+            const body = doc.createElement('p');
+            body.className = 'imp-wb-solo-msg-body';
+            body.textContent = m.body;
+            row.append(body);
+          }
+          desired.push(row);
+        }
+        for (const rec of pending) {
+          let row = existingPending.get(rec.clientOpId);
+          if (row) {
+            const bodyEl = row.querySelector('.imp-wb-solo-msg-body');
+            if (bodyEl && bodyEl.textContent !== rec.body) bodyEl.textContent = rec.body;
+          } else {
+            row = doc.createElement('article');
+            row.className = 'imp-wb-solo-msg';
+            row.dataset['pendingOp'] = rec.clientOpId;
+            row.dataset['pending'] = 'true';
+            const body = doc.createElement('p');
+            body.className = 'imp-wb-solo-msg-body';
+            body.textContent = rec.body;
+            row.append(body);
+          }
+          desired.push(row);
+        }
+        const keep = new Set(desired);
+        for (const child of Array.from(list.children)) {
+          if (!keep.has(child as HTMLElement)) child.remove();
+        }
+        for (let i = 0; i < desired.length; i++) {
+          const want = desired[i]!;
+          const cur = list.children[i];
+          if (cur !== want) list.insertBefore(want, cur ?? null);
+        }
+        if (atBottom && scroll.scrollHeight > scroll.clientHeight) {
+          scroll.scrollTop = scroll.scrollHeight;
+        } else if (prevTop > 0 && scroll.scrollTop !== prevTop) {
+          scroll.scrollTop = prevTop;
+        }
+      });
     });
     sig.addEventListener('abort', stop, { once: true });
     return stop;
@@ -3577,6 +5330,32 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
       setFeedbackIncludeScreenshot: (on) => { feedbackIncludeShot.value = on; },
       setDraftLimit: (n) => { drafts.setLimit(n); },
     });
+    if (!initialHydrate && changedPaths?.some((p) => p.startsWith('plugins.'))) {
+      void refreshAttachmentSources();
+    }
+    const userNameField = findSettingField(snap, 'ui.user_name');
+    const userNameChanged = Boolean(changedPaths?.includes('ui.user_name'));
+    if (userNameField && (!viewerFromHeader || userNameChanged)) {
+      const eff = typeof userNameField.effectiveValue === 'string'
+        ? sanitizeViewerUserName(userNameField.effectiveValue)
+        : '';
+      const nextUser = eff || initialUserNameMeta;
+      if (nextUser !== viewerUserName.peek()) {
+        viewerUserName.value = nextUser;
+        const curMsgs = feedMessages.peek();
+        if (curMsgs.some((m) => genericHumanFeedMessages.has(m))) {
+          const nextFallback = resolveViewerAuthorFallback(nextUser);
+          feedMessages.value = curMsgs.map((m) => {
+            if (!genericHumanFeedMessages.has(m) || m.author === nextFallback) return m;
+            const updated: FeedMessageItem = Object.freeze({ ...m, author: nextFallback });
+            genericHumanFeedMessages.add(updated);
+            return updated;
+          });
+        }
+        doc.querySelector('meta[name="imp-user-name"]')?.setAttribute('content', nextUser);
+        syncMountedWidgetParams(params.peek());
+      }
+    }
     if (initialHydrate && !hadExplicitView) {
       const defView = findSettingField(snap, 'plugins.workbench.default_view');
       if (
@@ -3638,8 +5417,15 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     layoutIndexItems.value = Object.freeze(items);
   };
   if (inlinePluginManifest) {
+    if (!viewerUserName.peek() && inlinePluginManifest.userName) {
+      const cleanInlineUser = sanitizeViewerUserName(inlinePluginManifest.userName);
+      if (cleanInlineUser) viewerUserName.value = cleanInlineUser;
+    }
     registerManifestLayouts(inlinePluginManifest.enabled, inlinePluginManifest.disabled);
     disabledPlugins.value = Object.freeze([...inlinePluginManifest.disabled]);
+    if (inlinePluginManifest.attachmentSources !== undefined) {
+      manifestAttachmentSources.value = Object.freeze([...inlinePluginManifest.attachmentSources]);
+    }
     if (inlinePluginManifest.disabled.includes('feedback')) {
       feedbackPluginEnabled = false;
       feedbackEnabled.value = computeFeedbackAllowed(settingsSnapshot.peek(), false);
@@ -3724,13 +5510,19 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     bootstrapNeedsMessagesRetry = false;
     const run = (async (): Promise<void> => {
       try {
-        const data = await backend.fetchBootstrap({ includeMessages });
+        const viewer = viewerUserName.peek();
+        const data = await backend.fetchBootstrap(
+          viewer ? { includeMessages, viewerUserName: viewer } : { includeMessages },
+        );
         if (ac.signal.aborted) return;
         if (includeMessages) bootstrapIncludedMessages = true;
         if (data.uiVersion) uiVersion = data.uiVersion;
-        if (typeof data.lastSeq === 'number' && data.lastSeq > lastSeq.peek()) lastSeq.value = data.lastSeq;
-        if (options.initialMentions === undefined) mentionCandidates.value = data.mentions;
-        if (data.messages.length > 0) feedMessages.value = data.messages;
+        const prevSeq = lastSeq.peek();
+        if (typeof data.lastSeq === 'number' && data.lastSeq > prevSeq) lastSeq.value = data.lastSeq;
+        if (!explicitMentions.peek()) mentionCandidates.value = data.mentions;
+        if (data.messages.length > 0 || (includeMessages && typeof data.lastSeq === 'number' && data.lastSeq >= prevSeq)) {
+          feedMessages.value = data.messages;
+        }
       } catch {
         // Tolerate offline bootstrap cleanly.
       } finally {
@@ -3817,6 +5609,24 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         extraProviders.value = extraProviders.peek().filter((p) => !added.includes(p));
       });
     }
+    if (contribution.attachmentSources && contribution.attachmentSources.length > 0) {
+      const added: OmniboxAttachmentSource[] = [];
+      for (const raw of contribution.attachmentSources) {
+        const plugin = (raw.plugin ?? contribution.plugin).trim();
+        const id = raw.id.trim();
+        const label = raw.label.trim();
+        if (!plugin || !id || !label) continue;
+        added.push(Object.freeze({ ...raw, plugin, id, label, key: `${plugin}:${id}` }));
+      }
+      if (added.length > 0) {
+        pluginAttachmentSources.value = Object.freeze([...pluginAttachmentSources.peek(), ...added]);
+        cleanups.push(() => {
+          pluginAttachmentSources.value = Object.freeze(
+            pluginAttachmentSources.peek().filter((s) => !added.includes(s)),
+          );
+        });
+      }
+    }
     return () => {
       for (const fn of cleanups) fn();
     };
@@ -3841,6 +5651,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     feedback,
     settingsSnapshot,
     disabledPlugins,
+    attachmentSources,
+    refreshAttachmentSources,
     setParams,
     navigateView,
     goBack,
@@ -3850,7 +5662,12 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     registerWidget,
     registerChromeSlot,
     registerPlugin,
-    setMentionCandidates: (c) => { mentionCandidates.value = [...c]; },
+    setMentionCandidates: (c) => {
+      batch(() => {
+        explicitMentions.value = true;
+        mentionCandidates.value = [...c];
+      });
+    },
     activeBindings,
     applyShortcutOverrides,
     setOnline: (online) => {
@@ -4257,6 +6074,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     settingsVersion,
     routingVersion: settingsVersion,
     getSetting: getSettingEffectiveValue,
+    getViewerUserName: () => viewerUserName.peek(),
     frameBridge,
     navigate(next: Readonly<Record<string, unknown>>, opts?: { readonly replace?: boolean }): void {
       const args: Record<string, unknown> = { ...next };
@@ -4546,6 +6364,11 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
         if (ac.signal.aborted) return;
         registerManifestLayouts(manifest.enabled, manifest.disabled);
         disabledPlugins.value = Object.freeze([...manifest.disabled]);
+        if (manifest.attachmentSources !== undefined) {
+          manifestAttachmentSources.value = Object.freeze([...manifest.attachmentSources]);
+        } else {
+          void refreshAttachmentSources();
+        }
         feedbackPluginEnabled = !manifest.disabled.includes('feedback');
         if (manifest.disabled.includes('feedback')) {
           feedbackEnabled.value = computeFeedbackAllowed(settingsSnapshot.peek(), false);
@@ -4564,6 +6387,8 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           void hydrateBootstrap();
         }
       });
+  } else if (typeof options.backend?.fetchAttachmentSources === 'function') {
+    void refreshAttachmentSources();
   }
 
   if (options.connectEvents !== false && !liveSync) {
@@ -4595,12 +6420,57 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
           if (evt.kind === 'resync') {
             void hydrateBootstrap();
           }
+          void refreshAttachmentSources();
+        } else if (
+          evt.kind === 'plugin_status' ||
+          (typeof evt.kind === 'string' && evt.kind.startsWith('plugin.')) ||
+          ((evt.kind === 'table.put' || evt.kind === 'table.patch' || evt.kind === 'table.deleted') &&
+            evt.payload?.['table'] === 'plugins')
+        ) {
+          void refreshAttachmentSources();
+        } else if (evt.kind === 'node.put' && isRecord(evt.payload)) {
+          const id = typeof evt.payload['id'] === 'string' && evt.payload['id']
+            ? evt.payload['id']
+            : (typeof evt.target === 'string' ? evt.target : '');
+          const tags = Array.isArray(evt.payload['tags'])
+            ? evt.payload['tags'].filter((t): t is string => typeof t === 'string')
+            : [];
+          if (id && isRecord(evt.payload['body'])) {
+            applyNodeToShellSignals({
+              id,
+              tags,
+              body: evt.payload['body'],
+              ...(typeof evt.payload['owner'] === 'string' ? { owner: evt.payload['owner'] } : {}),
+            });
+          } else if (
+            (!hasSwarmPlugin() && tags.includes('message')) ||
+            (!explicitMentions.peek() && tags.includes('actor') && tags.includes('agent'))
+          ) {
+            void hydrateBootstrap();
+          }
+        } else if ((evt.kind === 'node.tags_added' || evt.kind === 'node.tags_removed') && isRecord(evt.payload)) {
+          const id = typeof evt.payload['id'] === 'string' ? evt.payload['id'] : '';
+          const tags = Array.isArray(evt.payload['tags'])
+            ? evt.payload['tags'].filter((t): t is string => typeof t === 'string')
+            : [];
+          if (id && !tags.includes('message')) removeFeedMessage(id);
+          const isAgent = tags.includes('actor') && tags.includes('agent');
+          if (id && !isAgent && (agentMentionNodeIds.has(id) || id.startsWith('agent:'))) {
+            removeAgentMention(id);
+          }
+          if ((!hasSwarmPlugin() && tags.includes('message')) || (!explicitMentions.peek() && isAgent)) {
+            void hydrateBootstrap();
+          }
         } else if (evt.kind === 'node.deleted') {
           const deletedId =
             typeof evt.payload?.['id'] === 'string' && evt.payload['id']
               ? evt.payload['id']
               : (typeof evt.target === 'string' ? evt.target : '');
-          if (deletedId) notifyThreadRemoved(deletedId);
+          if (deletedId) {
+            removeFeedMessage(deletedId);
+            removeAgentMention(deletedId);
+            notifyThreadRemoved(deletedId);
+          }
         }
       },
     }, ac.signal);

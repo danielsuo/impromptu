@@ -1,8 +1,8 @@
 //! Behavioral tests for `compaction` (`step.start` / `step.done` proactive compaction +
 //! `model.error` retry + `StatePatch`).
 
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, InputTurnExt, OutputTurnExt};
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, InputTurnExt, OutputTurnExt};
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod common;
 
 use common::{reply_text, MockModel};
@@ -11,7 +11,7 @@ use impromptu_compaction::{
     DEFAULT_COMPACT_TOKENS,
 };
 use impromptu_core::{Context, Event, Func, Output};
-use impromptu_host::{Message, ModelReply, ToolCall, ToolResult};
+use impromptu_turn::{Message, ModelReply, ToolCall, ToolResult};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
@@ -788,7 +788,7 @@ async fn parse_btw_command_and_run_btw_are_ephemeral_and_read_only() {
     for i in 0..8 {
         m.extend(tp(i, 2500));
     }
-    let mut st = impromptu_host::TurnState {
+    let mut st = impromptu_turn::TurnState {
         system_prompt: "base-sys".into(),
         messages: Arc::new(m.clone()),
         tool_specs: vec![json!({"name": "run_shell_command"})],
@@ -901,7 +901,7 @@ fn compaction_strategies_benchmark_and_cache_preserving_tool_boundaries() {
     assert_eq!(out_msgs[0], msgs[0]);
 
     // 3. Proactive step.done pins `prefix_anchor` and step.start respects dynamic strategy overlay.
-    let mut st = impromptu_host::TurnState {
+    let mut st = impromptu_turn::TurnState {
         system_prompt: cases[0].system_prompt.clone(),
         tool_specs: cases[0].tools.clone(),
         messages: Arc::new(msgs[..4].to_vec()),
@@ -930,7 +930,7 @@ fn compaction_strategies_benchmark_and_cache_preserving_tool_boundaries() {
 #[test]
 fn context_breakdown_reports_anchored_tokens_tools_and_roles() {
     use impromptu_compaction::{context_breakdown, COMPACTION_STATE_KEY};
-    use impromptu_host::TurnState as State;
+    use impromptu_turn::TurnState as State;
 
     let mut st = State {
         system_prompt: "system instructions here".into(),
@@ -985,7 +985,7 @@ fn compact_with_focus_preserves_focus_highlights_redacts_secrets_and_updates_rot
     use impromptu_compaction::{
         compact_with_focus, COMPACTION_ROTATION_KEY, COMPACTION_STATE_KEY,
     };
-    use impromptu_host::TurnState as State;
+    use impromptu_turn::TurnState as State;
 
     let tmp = tempfile::tempdir().unwrap();
     let hist = tmp.path().join("manual.jsonl");
@@ -1048,7 +1048,7 @@ fn compact_with_focus_preserves_focus_highlights_redacts_secrets_and_updates_rot
 #[test]
 fn compact_with_focus_noop_preserves_hook_state_on_short_conversation() {
     use impromptu_compaction::{compact_with_focus, COMPACTION_STATE_KEY};
-    use impromptu_host::TurnState as State;
+    use impromptu_turn::TurnState as State;
 
     let mut st = State {
         messages: Arc::new(vec![
@@ -1074,7 +1074,7 @@ fn default_cache_preserving_retains_high_kv_prefix_hit_across_multi_turn_compact
         handle_step_done, handle_step_start, tool_pairing_is_valid, CompactionStrategy,
         COMPACTION_STATE_KEY,
     };
-    use impromptu_host::TurnState as State;
+    use impromptu_turn::TurnState as State;
 
     assert_eq!(
         CompactionConfig::default().strategy,
@@ -1187,8 +1187,11 @@ fn default_cache_preserving_retains_high_kv_prefix_hit_across_multi_turn_compact
         mid_idx,
         Message::user("focus_token_alpha check sqlite compaction boundary"),
     );
-    focus_msgs.extend(tp(99, 900));
-    focus_msgs.extend(tp(100, 900));
+    // Proactive compaction leaves ~40% headroom (~1.9k of 4k), so grow the middle/tail back near
+    // ~3.4k tokens before `/compact [focus]` halves it (`target_thresh = eff_tok / 2`).
+    for idx in 99..=103 {
+        focus_msgs.extend(tp(idx, 900));
+    }
     st.messages = Arc::new(focus_msgs);
     let focus_res = impromptu_compaction::compact_with_focus(
         &CompactionConfig {
@@ -1228,7 +1231,7 @@ fn large_budget_cache_preserving_avoids_99pct_pin_thrashing_above_8k() {
     use impromptu_compaction::{
         handle_step_done, handle_step_start, tool_pairing_is_valid, COMPACTION_STATE_KEY,
     };
-    use impromptu_host::TurnState as State;
+    use impromptu_turn::TurnState as State;
 
     // Production-scale threshold (> 8_192 tokens) where `thresh - 2048` would pin ~99% and thrash.
     let cfg = CompactionConfig {
@@ -1448,4 +1451,492 @@ fn cache_preserving_resets_used_pinned_when_prepending_user_turn_before_leading_
             "subsequent used_pinned2={used_pinned2} split a tool-call pair"
         );
     }
+}
+
+#[test]
+fn meta_mode_thinking_signatures_and_read_heavy_turns_avoid_false_thrash_guard() {
+    use impromptu_compaction::contract::{CompactParams, CompactionPluginState};
+    use impromptu_compaction::{
+        compact_slice_with_strategy_and_pinned, tool_pairing_is_valid, CompactionRuntime,
+        CompactionStrategy, COMPACTION_STATE_KEY,
+    };
+    use impromptu_core::plugin::StateView;
+    use impromptu_turn::plugin::build_callback_event_params;
+    use impromptu_turn::TurnState as State;
+
+    // 1. StateMeta must ignore opaque call/message signatures, unsigned thoughts, and
+    //    double-counted system_prompt, while still counting signed replayed thoughts.
+    let sys_text = "S".repeat(40_000);
+    let mut base = State {
+        system_prompt: sys_text.clone(),
+        messages: Arc::new(vec![
+            Message { role: "system".into(), content: sys_text.clone(), ..Default::default() },
+            Message::user("investigate task-8"),
+        ]),
+        ..Default::default()
+    };
+    let meta_base = build_callback_event_params(
+        "compaction",
+        StateView::Meta,
+        "step.start",
+        1,
+        &json!({}),
+        &base,
+        None,
+    )
+    .state_meta
+    .unwrap();
+    assert!(
+        meta_base.approx_bytes < 41_000,
+        "system_prompt must not be double-counted when messages[0] is system: {}",
+        meta_base.approx_bytes
+    );
+    let mut with_unsigned = (*base.messages).clone();
+    with_unsigned.push(Message {
+        role: "model".into(),
+        thought: "T".repeat(60_000),
+        calls: vec![ToolCall {
+            id: "c0".into(),
+            name: "read_file".into(),
+            args: json!({"path": "a.rs"}),
+            signature: Some("G".repeat(100_000)),
+        }],
+        ..Default::default()
+    });
+    base.messages = Arc::new(with_unsigned);
+    let meta_unsigned = build_callback_event_params(
+        "compaction",
+        StateView::Meta,
+        "step.start",
+        1,
+        &json!({}),
+        &base,
+        None,
+    )
+    .state_meta
+    .unwrap();
+    assert!(
+        meta_unsigned.approx_bytes - meta_base.approx_bytes < 500,
+        "unsigned thought + call.signature must not inflate StateMeta: {} vs {}",
+        meta_unsigned.approx_bytes,
+        meta_base.approx_bytes
+    );
+    let mut with_signed = (*base.messages).clone();
+    with_signed.push(Message {
+        role: "model".into(),
+        thought: "R".repeat(20_000),
+        signature: Some("Z".repeat(80_000)),
+        ..Default::default()
+    });
+    base.messages = Arc::new(with_signed);
+    let meta_signed = build_callback_event_params(
+        "compaction",
+        StateView::Meta,
+        "step.start",
+        1,
+        &json!({}),
+        &base,
+        None,
+    )
+    .state_meta
+    .unwrap();
+    let signed_delta = meta_signed.approx_bytes - meta_unsigned.approx_bytes;
+    assert!(
+        (20_000..21_000).contains(&signed_delta),
+        "signed thought should be counted while opaque signature is excluded: delta={signed_delta}"
+    );
+
+    // 2. Reproduce live `worker-task-8` OOP `state = "meta"` 2-phase flow (thresh = 256k):
+    //    ~60 KB unsigned thought + ~100 KB opaque call.signature per step. Actual `tokens_in`
+    //    crosses 256k once at step 16 (278k), then stays at 124k..193k through step 31.
+    //    Pre-fix: `pre_est` blew up to 451.7k (step 24) and 410.1k (step 31) and tripped the
+    //    3-compaction thrash guard while real `tokens_in` was only 185.5k / 193.1k.
+    let rt = CompactionRuntime::from_config(CompactionConfig {
+        threshold_tokens: Some(DEFAULT_COMPACT_TOKENS),
+        strategy: CompactionStrategy::CachePreserving,
+        ..Default::default()
+    });
+    let mut st = State {
+        turns: 1,
+        system_prompt: sys_text.clone(),
+        messages: Arc::new(vec![
+            Message { role: "system".into(), content: sys_text, ..Default::default() },
+            Message::user("diagnose and fix task-8"),
+        ]),
+        ..Default::default()
+    };
+    let mut compactions = Vec::new();
+    for step in 1..=31usize {
+        let start_ev = build_callback_event_params(
+            "compaction",
+            StateView::Meta,
+            "step.start",
+            1,
+            &json!({"model": "test-thinking-model"}),
+            &st,
+            None,
+        );
+        let res = rt
+            .handle_event_with_meta(
+                "step.start",
+                start_ev.payload.clone(),
+                start_ev.state.clone(),
+                start_ev.state_meta.as_ref(),
+            )
+            .unwrap();
+        if let Some(p) = res.patch {
+            st.apply_patch(p);
+        }
+        if res.compact {
+            let cres = rt
+                .handle_compact(CompactParams {
+                    kind: Some("step.start".into()),
+                    payload: Some(start_ev.payload),
+                    state: Some(serde_json::to_value(&st).unwrap()),
+                    ..Default::default()
+                })
+                .unwrap();
+            if let Some(p) = cres.patch {
+                let before = st
+                    .plugin_state
+                    .get(COMPACTION_STATE_KEY)
+                    .and_then(|v| v.get("compaction_count"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                st.apply_patch(p);
+                let after = st
+                    .plugin_state
+                    .get(COMPACTION_STATE_KEY)
+                    .and_then(|v| v.get("compaction_count"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if after > before {
+                    compactions.push(step);
+                }
+            }
+        }
+
+        // Model responds with large unsigned thought + opaque signature + read_file call.
+        let read_len = if step <= 15 { 68_000 } else { 20_000 };
+        let msgs = Arc::make_mut(&mut st.messages);
+        msgs.push(Message {
+            role: "model".into(),
+            thought: "t".repeat(60_000),
+            calls: vec![ToolCall {
+                id: format!("r{step}"),
+                name: "read_file".into(),
+                args: json!({"path": format!("src/f{step}.rs")}),
+                signature: Some("s".repeat(100_000)),
+            }],
+            ..Default::default()
+        });
+        let actual_in: u64 = match step {
+            1..=14 => 20_000 + (step as u64) * 15_000,
+            15 => 278_000,
+            16..=23 => 124_000 + ((step - 16) as u64) * 8_000,
+            24 => 185_526,
+            25..=30 => 150_000 + ((step - 25) as u64) * 7_000,
+            _ => 193_131,
+        };
+        let done_payload = json!({
+            "model": "test-thinking-model",
+            "tokens_in": actual_in,
+            "tokens_out": 1_200,
+        });
+        let done_ev = build_callback_event_params(
+            "compaction",
+            StateView::Meta,
+            "step.done",
+            1,
+            &done_payload,
+            &st,
+            None,
+        );
+        let dres = rt
+            .handle_event_with_meta(
+                "step.done",
+                done_ev.payload,
+                done_ev.state,
+                done_ev.state_meta.as_ref(),
+            )
+            .unwrap();
+        if let Some(p) = dres.patch {
+            st.apply_patch(p);
+        }
+        // Tool result appended after `step.done` (before next `step.start`).
+        Arc::make_mut(&mut st.messages).push(Message {
+            role: "user".into(),
+            results: vec![ToolResult {
+                id: format!("r{step}"),
+                name: "read_file".into(),
+                output: Ok("x".repeat(read_len)),
+                parts: vec![],
+            }],
+            ..Default::default()
+        });
+    }
+    assert_eq!(
+        compactions,
+        vec![16],
+        "expected exactly 1 compaction at step 16 (no false triggers at 185k/193k), got {compactions:?}"
+    );
+    // `meta_anchor` must stay in-memory and never violate `CompactionPluginState`'s
+    // `deny_unknown_fields` wire schema (rollback safety).
+    let persisted = st.plugin_state.get(COMPACTION_STATE_KEY).unwrap().clone();
+    let parsed: CompactionPluginState = serde_json::from_value(persisted).unwrap();
+    assert_eq!(parsed.compaction_count, 1);
+
+    // 3. Reproduce `worker-task-6` / `worker-task-6-a2` headroom squeeze: proactive
+    //    `CachePreserving` compaction at 283k / 256k where Tier-1 elision alone stays above 60%
+    //    must continue into Tier-2 and leave >= 35% headroom (<= 165k, not 253k or 208k).
+    let mut heavy = vec![Message::user("audit all modules for task-6")];
+    for i in 0..30 {
+        heavy.push(Message {
+            role: "model".into(),
+            content: "m".repeat(22_000),
+            calls: vec![ToolCall {
+                id: format!("h{i}"),
+                name: "read_file".into(),
+                args: json!({"path": format!("mod_{i}.rs")}),
+                signature: None,
+            }],
+            ..Default::default()
+        });
+        heavy.push(Message {
+            role: "user".into(),
+            results: vec![ToolResult {
+                id: format!("h{i}"),
+                name: "read_file".into(),
+                output: Ok("d".repeat(16_000)),
+                parts: vec![],
+            }],
+            ..Default::default()
+        });
+    }
+    let cfg = CompactionConfig {
+        threshold_tokens: Some(DEFAULT_COMPACT_TOKENS),
+        strategy: CompactionStrategy::CachePreserving,
+        ..Default::default()
+    };
+    let (out, freed, after, _) = compact_slice_with_strategy_and_pinned(
+        4_096,
+        &heavy,
+        283_000,
+        DEFAULT_COMPACT_TOKENS as u32,
+        false,
+        &cfg,
+        0,
+    );
+    assert!(freed > 0 && tool_pairing_is_valid(&out));
+    assert!(
+        after <= 165_000,
+        "proactive CachePreserving at 283k/256k must leave >=35% headroom (<=165k), got {after}"
+    );
+}
+
+#[tokio::test] // allow_core_test
+async fn stuck_read_only_compaction_loop_still_trips_thrash_guard() {
+    use common::{reply_calls, tc};
+    use impromptu_compaction::{CompactionRuntime, CompactionStrategy};
+    use impromptu_core::EventQueue;
+    use impromptu_turn::{run_turn_loop_with, Turn, TurnConfig};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let step = Arc::new(AtomicUsize::new(0));
+    let step_c = Arc::clone(&step);
+    let model = Arc::new(MockModel::dynamic(move |_| {
+        let i = step_c.fetch_add(1, Ordering::SeqCst);
+        reply_calls(vec![tc(&format!("loop-{i}"), "read_file", json!({"path": format!("{i}.rs")}))])
+    }));
+    let rt = CompactionRuntime::from_config(CompactionConfig {
+        threshold_tokens: Some(16_000),
+        strategy: CompactionStrategy::CachePreserving,
+        ..Default::default()
+    });
+    let turn_cfg = TurnConfig::default(); // max_compactions_per_turn == 3
+    let read_spec = json!({
+        "name": "read_file",
+        "description": "read a file",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+    });
+    let mut ctx = Context::with_model(model).with(|c| {
+        Turn::new(turn_cfg.clone()).register(c);
+        impromptu_turn::TurnRetry::default().register(c);
+        c.tool(Func::tool(read_spec, |_| async {
+            Ok(Output::text("z".repeat(32_000)))
+        }));
+    });
+    ctx.install(&rt).unwrap();
+    let q = EventQueue::default();
+    q.push(Event::new("external", json!({"source": "cli", "text": "keep reading forever"})));
+    q.push(Event::new("shutdown", Value::Null));
+    ctx.event_queue = Some(q);
+
+    let err = run_turn_loop_with(&mut ctx, turn_cfg).await.unwrap_err();
+    assert!(
+        err.contains("compaction thrash guard tripped: 3 compaction(s) without write progress"),
+        "expected genuine stuck read-only loop to trip thrash guard, got: {err}"
+    );
+    assert!(step.load(Ordering::SeqCst) < 30, "guard must stop loop in bounded steps");
+}
+
+#[test]
+fn cache_preserving_tier2_does_not_fold_only_prior_marker_and_preserves_summary() {
+    use impromptu_compaction::{
+        compact_slice_with_strategy_and_pinned, tool_pairing_is_valid, CompactionStrategy,
+    };
+
+    let prior_marker = concat!(
+        "[Compacted history] Folded 10 middle messages after 3-msg prefix (10 kept below).\n\n",
+        "<checkpoint_summary>\n",
+        "### User Directives\n",
+        "- keep existing API stable\n",
+        "### Files Modified & Read\n",
+        "- [read] ui/theme/theme.ts\n",
+        "- [read] ui/src/asset_pack.rs\n",
+        "### Key Commands\n",
+        "- `grep -n theme ui/`\n",
+        "### Tool Summary\n",
+        "- Dropped turns: 10, tool_calls: 12, tool_errors: 0\n",
+        "</checkpoint_summary>",
+    );
+    let read_pair = |id: &str, path: &str, thought: String, out: String| -> [Message; 2] {
+        let mut call_msg = m_msg(thought);
+        call_msg.calls = vec![ToolCall {
+            id: id.into(),
+            name: "read_file".into(),
+            args: json!({"file_path": path}),
+            signature: None,
+        }];
+        let res_msg = Message {
+            role: "user".into(),
+            results: vec![ToolResult {
+                id: id.into(),
+                name: "read_file".into(),
+                output: Ok(out),
+                parts: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        [call_msg, res_msg]
+    };
+
+    // Mirrors worker-task-21 compaction #4: raw_cut lands on msgs[5] (ToolResult), so
+    // backward alignment previously stepped back to pinned + 1 (folding ONLY msgs[3], the
+    // prior marker, and wiping its checkpoint summary to `tool_calls: 0`).
+    let mut msgs = vec![
+        Message::user("p".repeat(12_000)),
+        m_msg("q".repeat(1_000)),
+        Message::user("r".repeat(1_000)),
+        Message::user(prior_marker),
+    ];
+    msgs.extend(read_pair("c0", "ui/src/server.rs", "t".repeat(4_000), "s".repeat(1_000)));
+    msgs.extend(read_pair("c1", "ui/src/auth.rs", String::new(), "a".repeat(20_000)));
+    // 4-message tail preserved verbatim.
+    msgs.extend(read_pair("c2", "ui/src/tail1.rs", String::new(), "x".repeat(1_800)));
+    msgs.extend(read_pair("c3", "ui/src/tail2.rs", String::new(), "y".repeat(1_800)));
+
+    let cfg = CompactionConfig {
+        threshold_tokens: Some(10_000),
+        strategy: CompactionStrategy::CachePreserving,
+        ..Default::default()
+    };
+    let (out, freed, after, used_pinned) =
+        compact_slice_with_strategy_and_pinned(0, &msgs, 10_500, 10_000, false, &cfg, 3);
+    assert!(freed > 0 && tool_pairing_is_valid(&out));
+    assert_eq!(used_pinned, 3);
+    assert!(
+        out.len() < msgs.len(),
+        "must fold past the lone prior marker instead of replacing 1 marker with 1 marker ({} -> {})",
+        msgs.len(),
+        out.len()
+    );
+    assert!(after <= 6_500, "expected proactive headroom near 60%, got {after}");
+    let marker = &out[3].content;
+    assert!(!marker.contains("Folded 1 middle messages"), "marker-only fold: {marker}");
+    assert!(!marker.contains("tool_calls: 0"), "wiped tool calls: {marker}");
+    assert!(marker.contains("keep existing API stable"), "lost prior directive: {marker}");
+    assert!(marker.contains("ui/theme/theme.ts"), "lost prior file entry: {marker}");
+    assert!(marker.contains("grep -n theme ui/"), "lost prior command: {marker}");
+    assert!(marker.contains("ui/src/server.rs"), "missing newly folded file: {marker}");
+
+    // Tier-1 elision stub explicitly attributes truncation to context compaction (not batch size).
+    let elided_auth = out
+        .iter()
+        .flat_map(|m| &m.results)
+        .find(|r| r.id == "c1")
+        .and_then(|r| r.output.as_ref().ok())
+        .expect("c1 tool result remains in middle window");
+    assert!(
+        elided_auth.starts_with("[elided ")
+            && elided_auth.contains("during context compaction; preview:\n"),
+        "unexpected Tier-1 elision stub: {elided_auth}"
+    );
+}
+
+#[test]
+fn cache_preserving_tier2_folds_to_max_cut_and_shrinks_prefix_when_headroom_starved() {
+    use impromptu_compaction::{
+        compact_slice_with_strategy_and_pinned, tool_pairing_is_valid, CompactionStrategy,
+    };
+
+    let cfg = CompactionConfig {
+        threshold_tokens: Some(10_000),
+        strategy: CompactionStrategy::CachePreserving,
+        ..Default::default()
+    };
+
+    // Case A (mirrors worker-task-17/18): pinned + tail is ~65% of thresh (above 60% target,
+    // below 80% shrink ceiling). Must fold all the way to max_cut instead of stopping at the
+    // first cut barely <= thresh, while keeping the locked prefix intact.
+    let mut msgs_a = vec![Message::user("p".repeat(18_000))];
+    for i in 0..6 {
+        if i % 2 == 0 {
+            msgs_a.push(m_msg("m".repeat(3_000)));
+        } else {
+            msgs_a.push(Message::user("u".repeat(3_000)));
+        }
+    }
+    for i in 0..4 {
+        if i % 2 == 0 {
+            msgs_a.push(m_msg("t".repeat(2_000)));
+        } else {
+            msgs_a.push(Message::user("v".repeat(2_000)));
+        }
+    }
+    let (out_a, freed_a, after_a, pinned_a) =
+        compact_slice_with_strategy_and_pinned(0, &msgs_a, 10_500, 10_000, false, &cfg, 1);
+    assert!(freed_a > 0 && tool_pairing_is_valid(&out_a));
+    assert_eq!(pinned_a, 1, "prefix should stay pinned when >=20% headroom remains");
+    assert!(
+        after_a <= 7_500,
+        "must fold to max_cut instead of stopping barely below thresh, got {after_a}"
+    );
+
+    // Case B: locked pinned prefix (26 KB) + tail (10 KB) = 90% of thresh (> 80% ceiling) even
+    // after folding the entire middle window. Proactive compaction must shrink pinned_prefix.
+    let mut msgs_b = vec![
+        Message::user("a".repeat(1_000)),
+        m_msg("b".repeat(12_000)),
+        Message::user("c".repeat(13_000)),
+    ];
+    for i in 0..4 {
+        if i % 2 == 0 {
+            msgs_b.push(m_msg("m".repeat(2_000)));
+        } else {
+            msgs_b.push(Message::user("u".repeat(2_000)));
+        }
+    }
+    for i in 0..4 {
+        if i % 2 == 0 {
+            msgs_b.push(m_msg("t".repeat(2_500)));
+        } else {
+            msgs_b.push(Message::user("v".repeat(2_500)));
+        }
+    }
+    let (out_b, freed_b, after_b, pinned_b) =
+        compact_slice_with_strategy_and_pinned(0, &msgs_b, 10_500, 10_000, false, &cfg, 3);
+    assert!(freed_b > 0 && tool_pairing_is_valid(&out_b));
+    assert!(pinned_b < 3, "expected oversized locked prefix to shrink, got {pinned_b}");
+    assert!(after_b <= 6_500, "expected shrunk prefix to restore headroom, got {after_b}");
 }

@@ -2,6 +2,7 @@
 // @generated
 // Slide-over pool, shared-slot guardrail, provenance & member-model detail drawer (todo/WORKBENCH.md §4.2).
 import { MISSING_VALUE, formatNumber, formatPercent, formatRate, formatSI } from '@imp/core/format.js';
+import { resolveViewportTier } from '@imp/core/layout.js';
 import { defineBadge } from '@imp/components/badge.js';
 import { defineButton } from '@imp/components/button.js';
 import '@imp/components/drawer.js';
@@ -140,6 +141,7 @@ export class ImpModelsQuotaDrawer extends ImpElement {
     #headerEl = null;
     #bodyEl = null;
     #refreshBtn = null;
+    #refreshLabel = null;
     #closeBtn = null;
     #snapshot = null;
     #bucketKey = null;
@@ -180,12 +182,25 @@ export class ImpModelsQuotaDrawer extends ImpElement {
         if (b?.dominantDim)
             this.#seriesDim = b.dominantDim;
         if (this.isConnected) {
+            this.#syncMobileDocked();
             this.#render();
             this.#drawer?.show();
             if (focusModelId)
                 this.#scrollToModel(focusModelId);
         }
         this.bumpEpoch();
+    }
+    #syncMobileDocked() {
+        const win = this.ownerDocument.defaultView;
+        const inShell = Boolean(this.closest('[data-widget="workbench.shell"]'));
+        const docked = inShell && resolveViewportTier(win?.innerWidth ?? 1280) === 'mobile';
+        this.dataset['mobileDocked'] = docked ? 'true' : 'false';
+        if (this.#drawer) {
+            const nextPin = docked ? 'docked' : 'none';
+            if (this.#drawer.pin !== nextPin) {
+                this.#drawer.pin = nextPin;
+            }
+        }
     }
     updateSnapshot(snapshot) {
         this.#snapshot = snapshot;
@@ -205,6 +220,8 @@ export class ImpModelsQuotaDrawer extends ImpElement {
         defineTabs();
         if (!this.#drawer)
             this.#buildDom();
+        this.#syncMobileDocked();
+        this.ownerDocument.defaultView?.addEventListener('resize', () => this.#syncMobileDocked(), { passive: true, signal });
         this.#drawer.addEventListener('imp-close', (ev) => {
             const prev = this.#opener;
             this.#opener = null;
@@ -225,14 +242,23 @@ export class ImpModelsQuotaDrawer extends ImpElement {
             });
             this.bumpEpoch();
         }, { signal });
-        this.#refreshBtn.addEventListener('click', () => {
+        this.#refreshBtn.addEventListener('imp-action', () => {
             if (!this.refreshing)
                 this.emit('imp-quota-refresh', { source: 'drawer' });
         }, { signal });
         this.#closeBtn.addEventListener('click', () => this.close(), { signal });
         this.effect(() => {
-            if (this.#refreshBtn)
-                this.#refreshBtn.loading = this.refreshing;
+            const busy = this.refreshing;
+            if (this.#refreshBtn) {
+                this.#refreshBtn.loading = busy;
+                const label = busy ? 'Refreshing quota…' : 'Refresh quota';
+                this.#refreshBtn.setAttribute('aria-label', label);
+                this.#refreshBtn.title = label;
+            }
+            if (this.#refreshLabel)
+                this.#refreshLabel.textContent = busy ? 'Refreshing…' : 'Refresh';
+        });
+        this.effect(() => {
             const ro = this.readOnly;
             this.toggleAttribute('data-read-only', ro);
             if (this.open && this.#snapshot && this.#bucketKey)
@@ -346,13 +372,18 @@ export class ImpModelsQuotaDrawer extends ImpElement {
         const refreshBtn = doc.createElement('imp-button');
         refreshBtn.variant = 'outline';
         refreshBtn.size = 'sm';
+        refreshBtn.setAttribute('data-part', 'drawer-refresh');
+        refreshBtn.setAttribute('aria-label', 'Refresh quota');
+        refreshBtn.title = 'Refresh quota';
         const refIcon = doc.createElement('imp-icon');
         refIcon.setAttribute('name', 'refresh-cw');
         refIcon.setAttribute('size', 'sm');
         const refText = doc.createElement('span');
+        refText.setAttribute('data-part', 'refresh-label');
         refText.textContent = 'Refresh';
         refreshBtn.append(refIcon, refText);
         const closeBtn = doc.createElement('imp-button');
+        closeBtn.setAttribute('data-part', 'drawer-close');
         closeBtn.variant = 'secondary';
         closeBtn.size = 'sm';
         closeBtn.textContent = 'Close';
@@ -363,6 +394,7 @@ export class ImpModelsQuotaDrawer extends ImpElement {
         this.#headerEl = header;
         this.#bodyEl = body;
         this.#refreshBtn = refreshBtn;
+        this.#refreshLabel = refText;
         this.#closeBtn = closeBtn;
     }
     #buildDrawerWinTabs(doc, bucket, active) {

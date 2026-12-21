@@ -1,5 +1,5 @@
 //! Concrete container (`docker` / `podman` / OCI runtime) and remote SSH [`ReadOperations`]
-//! backends built atop `impromptu_host::process::run_command_pgid`.
+//! backends built atop `impromptu_core::child::run_command_pgid`.
 //!
 //! Security invariants:
 //! - Workspace-root containment: relative paths resolve strictly inside `workdir` / `remote_root`;
@@ -19,12 +19,12 @@ use crate::fs::{format_text_content, EditMode};
 use async_trait::async_trait;
 use globset::Glob;
 use impromptu_core::Output;
-use impromptu_host::process::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
-pub use impromptu_host::remote::{
+use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
+pub use impromptu_shell::remote_spec::{
     posix_shell_quote, validate_posix_root, ContainerBackend, ContainerTarget, RemoteSshSpec,
 };
-use impromptu_host::remote::{has_ctl_bytes, join_remote_subpath};
-use impromptu_host::ToolCall;
+use impromptu_shell::remote_spec::{has_ctl_bytes, join_remote_subpath};
+use impromptu_turn::ToolCall;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Component, Path, PathBuf};

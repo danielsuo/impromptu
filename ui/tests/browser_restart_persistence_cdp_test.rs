@@ -15,6 +15,7 @@ async fn http_json(
 
 #[tokio::test]
 async fn dev_rebuild_api_and_sse_stream_gate_auth_config_and_logs() {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     use impromptu_ui::upgrade::DevConfig;
     use serde_json::Value;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

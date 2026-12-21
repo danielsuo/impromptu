@@ -79,6 +79,7 @@ async fn healthz_readyz_probes_and_sw_versioning() {
     cfg.port = 0;
     cfg.auth_token = Some("super-secret-probe-token".into());
     cfg.poll_ms = 25;
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     let srv = start_server(cfg).await.unwrap();
     let addr = srv.addr();
 
@@ -126,13 +127,15 @@ async fn healthz_readyz_probes_and_sw_versioning() {
     assert_eq!(rz_obj["boot_id"].as_str(), Some(boot_id));
     assert_eq!(rz_obj["ui_version"].as_str(), Some(ui_version));
 
-    // 4. GET /sw.js serves the v2 Service Worker controller with no-cache, Service-Worker-Allowed: /,
+    // 4. GET /sw.js serves the v2 Service Worker controller with no-store, Service-Worker-Allowed: /,
     //    and strict bypass/deny guards (no raw placeholders).
     let sw = raw_http(addr, "GET", "/sw.js", &[], None).await;
     assert_eq!(sw.status, 200);
-    assert_eq!(
-        header_val(&sw.headers, "cache-control"),
-        Some("no-cache"),
+    assert!(
+        header_val(&sw.headers, "cache-control")
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("no-store"),
         "unexpected /sw.js headers: {}",
         sw.headers
     );
@@ -447,6 +450,7 @@ async fn llms_txt_and_custom_elements_json_serve_deterministic_cem_and_respect_a
     cfg.port = 0;
     cfg.auth_token = Some(token.into());
     cfg.poll_ms = 50;
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     let srv = start_server(cfg).await.unwrap();
     let addr = srv.addr();
 
@@ -575,4 +579,793 @@ async fn llms_txt_and_custom_elements_json_serve_deterministic_cem_and_respect_a
     assert_eq!(header_val(&llms_open.headers, "x-content-type-options"), Some("nosniff"));
     assert_eq!(header_val(&cem_open.headers, "x-content-type-options"), Some("nosniff"));
     srv2.shutdown().await;
+}
+
+/// End-to-end live hot-reload integration test (task-6314: AC1, AC2, EC4, EC5):
+/// - Strict `no-store` Cache-Control on `/`, `/sw.js`, `/manifest.webmanifest`, `/api/version`.
+/// - External symlinked plugin UI dir is included in `ui_build_id` and watched live (EC5).
+/// - CSS-only edit rotates only the `<css_8hex>` suffix of `ui_build_id` and emits SSE
+///   `event: frontend_reload` with `css_only: true`.
+/// - Rapid burst of JS edits coalesces via debounce (EC4) and emits `frontend_reload` with
+///   `css_only: false` and a rotated `<non_css_8hex>` prefix.
+#[cfg(unix)]
+#[tokio::test]
+async fn live_hot_reload_watcher_css_only_debounce_and_symlink_plugins() {
+    use tokio::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("hot_reload.db");
+    let _seed = impromptu_store::open_store_path(&db).unwrap();
+
+    // EC5: External plugin UI directory reached via a symlink.
+    let real_plugins = tmp.path().join("real_plugins");
+    let real_ext_ui = real_plugins.join("ext_demo").join("ui");
+    std::fs::create_dir_all(&real_ext_ui).unwrap();
+    let css_path = real_ext_ui.join("style.css");
+    let js_path = real_ext_ui.join("panel.js");
+    std::fs::write(&css_path, ".ext-demo { color: var(--imp-fg); }\n").unwrap();
+    std::fs::write(&js_path, "export const v = 1;\n").unwrap();
+    let symlink_plugins = tmp.path().join("linked_plugins");
+    std::os::unix::fs::symlink(&real_plugins, &symlink_plugins).unwrap();
+
+    let mut cfg = ServerConfig::new(&db);
+    cfg.port = 0;
+    cfg.hot_reload = true;
+    cfg.poll_ms = 25;
+    cfg.plugin_roots = vec![symlink_plugins];
+    let srv = start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    // AC1: strict no-store headers and matching ui_build_id between `/` and `/api/version`.
+    let ver1_res = raw_http(addr, "GET", "/api/version", &[], None).await;
+    assert_eq!(ver1_res.status, 200);
+    assert!(
+        header_val(&ver1_res.headers, "cache-control")
+            .unwrap_or("")
+            .contains("no-store")
+    );
+    let ver1: Value = serde_json::from_str(ver1_res.body()).unwrap();
+    let id1 = ver1["ui_build_id"].as_str().expect("ui_build_id").to_string();
+    assert_eq!(id1.len(), 16, "composite 16-hex ui_build_id: {id1}");
+    assert_eq!(ver1["ui_version"].as_str(), Some(id1.as_str()));
+    assert_eq!(ver1["hot_reload_watching"], Value::Bool(true));
+
+    let root1 = raw_http(addr, "GET", "/", &[], None).await;
+    assert_eq!(root1.status, 200);
+    assert!(
+        header_val(&root1.headers, "cache-control")
+            .unwrap_or("")
+            .contains("no-store")
+    );
+    assert!(
+        root1
+            .body()
+            .contains(&format!(r#"<meta name="imp-ui-build-id" content="{id1}">"#)),
+        "GET / missing matching imp-ui-build-id meta tag for {id1}"
+    );
+    let manifest_res = raw_http(addr, "GET", "/manifest.webmanifest", &[], None).await;
+    assert_eq!(manifest_res.status, 200);
+    assert!(
+        header_val(&manifest_res.headers, "cache-control")
+            .unwrap_or("")
+            .contains("no-store")
+    );
+
+    // Open a live SSE stream to `/api/events` and wait for `event: hello`.
+    let mut reader = open_sse_stream(addr).await;
+
+    let hello = read_sse_event(&mut reader, "hello").await;
+    assert_eq!(hello["ui_version"].as_str(), Some(id1.as_str()));
+    assert_eq!(hello["ui_build_id"].as_str(), Some(id1.as_str()));
+
+    // 1. CSS-only edit through symlinked plugin dir -> `css_only: true`, same non-CSS 8-hex prefix!
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    std::fs::write(&css_path, ".ext-demo { color: var(--imp-accent); }\n").unwrap();
+    let css_ev = read_sse_event(&mut reader, "frontend_reload").await;
+    let id2 = css_ev["ui_build_id"].as_str().expect("css ui_build_id").to_string();
+    assert_eq!(css_ev["css_only"], Value::Bool(true), "CSS edit must flag css_only: {css_ev}");
+    assert_eq!(&id1[..8], &id2[..8], "CSS-only edit must keep non-CSS 8-hex prefix stable");
+    assert_ne!(&id1[8..], &id2[8..], "CSS-only edit must rotate CSS 8-hex suffix");
+
+    // 2. EC4: Rapid burst of 5 JS writes coalesces and rotates the non-CSS 8-hex prefix (`css_only: false`).
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    for i in 2..=6 {
+        std::fs::write(&js_path, format!("export const v = {i};\n")).unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let js_ev = read_sse_event(&mut reader, "frontend_reload").await;
+    let id3 = js_ev["ui_build_id"].as_str().expect("js ui_build_id").to_string();
+    assert_eq!(js_ev["css_only"], Value::Bool(false), "JS edit must flag css_only=false: {js_ev}");
+    assert_ne!(&id2[..8], &id3[..8], "JS edit must rotate non-CSS 8-hex prefix");
+
+    // `/api/version` and `/` immediately serve the fresh `id3` build fingerprint.
+    let ver3_res = raw_http(addr, "GET", "/api/version", &[], None).await;
+    let ver3: Value = serde_json::from_str(ver3_res.body()).unwrap();
+    assert_eq!(ver3["ui_build_id"].as_str(), Some(id3.as_str()));
+    let root3 = raw_http(addr, "GET", "/", &[], None).await;
+    assert!(
+        root3
+            .body()
+            .contains(&format!(r#"<meta name="imp-ui-build-id" content="{id3}">"#)),
+        "GET / must reflect latest ui_build_id {id3}"
+    );
+
+    srv.shutdown().await;
+}
+
+#[cfg(unix)]
+async fn open_sse_stream(
+    addr: std::net::SocketAddr,
+) -> tokio::io::BufReader<tokio::net::TcpStream> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!("GET /api/events HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+    }
+    reader
+}
+
+#[cfg(unix)]
+async fn read_sse_event(
+    reader: &mut tokio::io::BufReader<tokio::net::TcpStream>,
+    want_event: &str,
+) -> Value {
+    use tokio::io::AsyncBufReadExt;
+    tokio::time::timeout(tokio::time::Duration::from_secs(5), async {
+        let mut cur_ev = String::new();
+        let mut cur_data = String::new();
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "SSE stream closed before {want_event}");
+            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            if let Some(ev) = trimmed.strip_prefix("event:") {
+                cur_ev = ev.trim().to_string();
+            } else if let Some(data) = trimmed.strip_prefix("data:") {
+                if !cur_data.is_empty() {
+                    cur_data.push('\n');
+                }
+                cur_data.push_str(data.trim());
+            } else if trimmed.is_empty() {
+                if cur_ev == want_event && !cur_data.is_empty() {
+                    return serde_json::from_str::<Value>(&cur_data)
+                        .expect("valid SSE JSON payload");
+                }
+                cur_ev.clear();
+                cur_data.clear();
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for SSE event '{want_event}'"))
+}
+
+fn test_embedded_plugin_packs() -> Vec<impromptu_ui::EmbeddedPluginAssetPack> {
+    static CORE_ASSETS: &[(&str, &[u8])] = &[
+        ("ui/dist/index.js", b"export const core = 'embedded';\n"),
+        ("ui/panel.css", b".demo-core { opacity: 0.1; }\n"),
+    ];
+    static EXTRA_ASSETS: &[(&str, &[u8])] = &[
+        ("ui/dist/index.js", b"export const extra = 'embedded';\n"),
+        ("ui/widget.css", b".demo-extra { opacity: 0.2; }\n"),
+    ];
+    vec![
+        impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "demo_core",
+            assets: CORE_ASSETS,
+        },
+        impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "demo_extra",
+            assets: EXTRA_ASSETS,
+        },
+    ]
+}
+
+fn plugin_sha16(mvp_json: &Value, name: &str) -> Option<String> {
+    mvp_json["enabled"]
+        .as_array()?
+        .iter()
+        .find(|p| p["name"].as_str() == Some(name))
+        .and_then(|p| p["sha16"].as_str())
+        .map(str::to_string)
+}
+
+#[tokio::test]
+async fn ui_assets_overlay_unset_and_absent_preserve_embedded_serving() {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let tmp = TempDir::new().unwrap();
+    let db_unset = tmp.path().join("unset.db");
+    let db_absent = tmp.path().join("absent.db");
+    let _ = impromptu_store::open_store_path(&db_unset).unwrap();
+    let _ = impromptu_store::open_store_path(&db_absent).unwrap();
+
+    // Verify `IMP_UI_ASSETS_ROOT` env binding on `ServerConfig::new`.
+    let env_target = tmp.path().join("env-overlay");
+    agent_test_common::with_env(impromptu_ui::UI_ASSETS_ROOT_ENV, None, || {
+        assert_eq!(ServerConfig::new(&db_unset).ui_assets_root, None);
+    });
+    agent_test_common::with_env(
+        impromptu_ui::UI_ASSETS_ROOT_ENV,
+        Some(env_target.to_str().unwrap()),
+        || {
+            assert_eq!(
+                ServerConfig::new(&db_unset).ui_assets_root.as_deref(),
+                Some(env_target.as_path())
+            );
+        },
+    );
+
+    let mut cfg_unset = ServerConfig::new(&db_unset)
+        .with_ui_assets_root(None)
+        .with_embedded_plugin_assets(test_embedded_plugin_packs());
+    cfg_unset.port = 0;
+    cfg_unset.hot_reload = false;
+    cfg_unset.allow_unauthenticated = true;
+
+    // Even with a decoy `frontend_dir`, an absent `ui_assets_root` stays isolated and serves
+    // the exact compiled-in embedded bytes.
+    let decoy_ui = tmp.path().join("decoy_ui");
+    std::fs::create_dir_all(decoy_ui.join("dist")).unwrap();
+    std::fs::write(decoy_ui.join("dist/theme.css"), "/* DECOY_SHOULD_NOT_LEAK */\n").unwrap();
+    let mut cfg_absent = ServerConfig::new(&db_absent)
+        .with_ui_assets_root(Some(tmp.path().join("not-yet-staged")))
+        .with_embedded_plugin_assets(test_embedded_plugin_packs());
+    cfg_absent.port = 0;
+    cfg_absent.hot_reload = false;
+    cfg_absent.allow_unauthenticated = true;
+    cfg_absent.frontend_dir = Some(decoy_ui);
+
+    let srv_unset = start_server(cfg_unset).await.unwrap();
+    let srv_absent = start_server(cfg_absent).await.unwrap();
+    let (au, aa) = (srv_unset.addr(), srv_absent.addr());
+
+    let vu: Value =
+        serde_json::from_str(raw_http(au, "GET", "/api/version", &[], None).await.body()).unwrap();
+    let va: Value =
+        serde_json::from_str(raw_http(aa, "GET", "/api/version", &[], None).await.body()).unwrap();
+    assert_eq!(vu["ui_version"], va["ui_version"]);
+    assert_eq!(vu["asset_manifest_hash"], va["asset_manifest_hash"]);
+    let hash = vu["asset_manifest_hash"].as_str().unwrap();
+
+    for path in [
+        format!("/assets/{hash}/ui/theme.css"),
+        format!("/assets/{hash}/ui/boot.js"),
+        "/manifest.webmanifest".to_string(),
+    ] {
+        let ru = raw_http(au, "GET", &path, &[], None).await;
+        let ra = raw_http(aa, "GET", &path, &[], None).await;
+        assert_eq!(ru.status, 200, "unset {path}");
+        assert_eq!(ra.status, 200, "absent {path}");
+        assert_eq!(ru.body(), ra.body(), "body parity for {path}");
+        assert_eq!(
+            header_val(&ru.headers, "etag"),
+            header_val(&ra.headers, "etag"),
+            "etag parity for {path}"
+        );
+        assert!(!ra.body().contains("DECOY_SHOULD_NOT_LEAK"));
+    }
+
+    srv_unset.shutdown().await;
+    srv_absent.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ui_assets_overlay_live_updates_css_js_plugin_and_sse_without_restart() {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("overlay.db");
+    let _ = impromptu_store::open_store_path(&db).unwrap();
+
+    // Point `ui_assets_root` at an atomic-swap symlink path that does not exist yet.
+    let overlay_link = tmp.path().join("ui-assets");
+    let rel_a = tmp.path().join("rel-a");
+    let rel_b = tmp.path().join("rel-b");
+
+    let mut cfg = ServerConfig::new(&db)
+        .with_ui_assets_root(Some(overlay_link.clone()))
+        .with_ui_assets_plugin_subdirs([PathBuf::from("plugins"), PathBuf::from("extra/plugins")])
+        .with_embedded_plugin_assets(test_embedded_plugin_packs());
+    cfg.port = 0;
+    cfg.hot_reload = false; // Must work with zero restart even under --no-hot-reload.
+    cfg.allow_unauthenticated = true;
+    cfg.poll_ms = 25;
+
+    let srv = start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    let rz0: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/readyz", &[], None).await.body()).unwrap();
+    let boot_id = rz0["boot_id"].as_str().unwrap().to_string();
+    let v0 = rz0["ui_version"].as_str().unwrap().to_string();
+    let ver0: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/api/version", &[], None).await.body())
+            .unwrap();
+    let h0 = ver0["asset_manifest_hash"].as_str().unwrap().to_string();
+    let css0 = raw_http(addr, "GET", &format!("/assets/{h0}/ui/theme.css"), &[], None).await;
+    assert_eq!(css0.status, 200);
+    let etag_css0 = header_val(&css0.headers, "etag").unwrap().to_string();
+
+    // Prime `/api/state` cache before mutating the overlay.
+    let st0: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/api/state", &[], None).await.body()).unwrap();
+    assert_eq!(st0["ui_version"].as_str(), Some(v0.as_str()));
+
+    let mut sse = open_sse_stream(addr).await;
+    let hello = read_sse_event(&mut sse, "hello").await;
+    assert_eq!(hello["ui_version"].as_str(), Some(v0.as_str()));
+
+    // 1. Stage `rel_a` with an overlaid `ui/dist/theme.css` and symlink `ui-assets -> rel_a`.
+    std::fs::create_dir_all(rel_a.join("ui/dist")).unwrap();
+    let css_v1 = ":root { --imp-overlay-marker: 111; }\n";
+    std::fs::write(rel_a.join("ui/dist/theme.css"), css_v1).unwrap();
+    std::os::unix::fs::symlink(&rel_a, &overlay_link).unwrap();
+
+    // Immediate (no sleep!) `/readyz`, `/healthz`, `/api/version`, `/api/state` flip.
+    let rz1: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/readyz", &[], None).await.body()).unwrap();
+    let v1 = rz1["ui_version"].as_str().unwrap().to_string();
+    assert_eq!(rz1["boot_id"].as_str(), Some(boot_id.as_str()), "no restart");
+    assert_ne!(v1, v0, "CSS overlay must flip /readyz ui_version");
+    assert_eq!(&v1[..8], &v0[..8], "CSS-only overlay keeps non-CSS prefix");
+
+    let hz1: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/healthz", &[], None).await.body()).unwrap();
+    assert_eq!(hz1["ui_version"].as_str(), Some(v1.as_str()));
+    let st1: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/api/state", &[], None).await.body()).unwrap();
+    assert_eq!(st1["ui_version"].as_str(), Some(v1.as_str()));
+
+    let ver1: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/api/version", &[], None).await.body())
+            .unwrap();
+    let h1 = ver1["asset_manifest_hash"].as_str().unwrap().to_string();
+    assert_ne!(h1, h0);
+    let css1 = raw_http(addr, "GET", &format!("/assets/{h1}/ui/theme.css"), &[], None).await;
+    assert_eq!(css1.status, 200);
+    assert_eq!(css1.body(), css_v1);
+    let etag_css1 = header_val(&css1.headers, "etag").unwrap().to_string();
+    assert_ne!(etag_css1, etag_css0);
+    let css1_304 = raw_http(
+        addr,
+        "GET",
+        &format!("/assets/{h1}/ui/theme.css"),
+        &[("If-None-Match", &etag_css1)],
+        None,
+    )
+    .await;
+    assert_eq!(css1_304.status, 304);
+    let bundle1 = raw_http(addr, "GET", &format!("/assets/{h1}/ui/bundle.css"), &[], None).await;
+    assert_eq!(bundle1.status, 200);
+    assert!(bundle1.body().contains("--imp-overlay-marker: 111"));
+    let wf1 = raw_http(addr, "GET", "/widget_frame", &[], None).await;
+    assert_eq!(wf1.status, 200);
+    assert!(wf1.body().contains("--imp-overlay-marker: 111"));
+    let sw1 = raw_http(addr, "GET", "/sw.js", &[], None).await;
+    assert_eq!(sw1.status, 200);
+    assert!(sw1.body().contains("imp-sw-v1:"));
+    assert!(!sw1.body().contains("__IMP_ASSET_MANIFEST_HASH__"));
+
+    // SSE pushes `frontend_reload` with the new `ui_version` even when `hot_reload = false`.
+    let ev1 = read_sse_event(&mut sse, "frontend_reload").await;
+    assert_eq!(ev1["ui_version"].as_str(), Some(v1.as_str()));
+    assert_eq!(ev1["css_only"], Value::Bool(true));
+
+    // 2. Same-length immediate in-place overwrite exercises the racy-mtime guard.
+    let css_v1b = ":root { --imp-overlay-marker: 222; }\n";
+    assert_eq!(css_v1b.len(), css_v1.len());
+    std::fs::write(rel_a.join("ui/dist/theme.css"), css_v1b).unwrap();
+    let rz1b: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/readyz", &[], None).await.body()).unwrap();
+    let v1b = rz1b["ui_version"].as_str().unwrap().to_string();
+    assert_ne!(v1b, v1, "same-length rapid CSS overwrite must flip ui_version");
+    let ver1b: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/api/version", &[], None).await.body())
+            .unwrap();
+    let h1b = ver1b["asset_manifest_hash"].as_str().unwrap().to_string();
+    let css1b = raw_http(addr, "GET", &format!("/assets/{h1b}/ui/theme.css"), &[], None).await;
+    assert_eq!(css1b.body(), css_v1b);
+    assert_ne!(header_val(&css1b.headers, "etag").unwrap(), etag_css1);
+
+    // 3. Edit `ui/dist/boot.js` -> rotates non-CSS prefix, serves new JS + ETag, 404s old hash.
+    let js0 = raw_http(addr, "GET", &format!("/assets/{h1b}/ui/boot.js"), &[], None).await;
+    let etag_js0 = header_val(&js0.headers, "etag").unwrap().to_string();
+    let js_v2 = "export const overlayBoot = 'v2';\n";
+    std::fs::write(rel_a.join("ui/dist/boot.js"), js_v2).unwrap();
+    let st2: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/api/state", &[], None).await.body()).unwrap();
+    let v2 = st2["ui_version"].as_str().unwrap().to_string();
+    assert_ne!(&v2[..8], &v1b[..8], "JS edit must rotate non-CSS prefix");
+    let ver2: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/api/version", &[], None).await.body())
+            .unwrap();
+    let h2 = ver2["asset_manifest_hash"].as_str().unwrap().to_string();
+    let js2 = raw_http(addr, "GET", &format!("/assets/{h2}/ui/boot.js"), &[], None).await;
+    assert_eq!(js2.status, 200);
+    assert_eq!(js2.body(), js_v2);
+    assert_ne!(header_val(&js2.headers, "etag").unwrap(), etag_js0);
+    assert_eq!(
+        raw_http(addr, "GET", &format!("/assets/{h1b}/ui/boot.js"), &[], None)
+            .await
+            .status,
+        404
+    );
+
+    // 4. Atomic symlink swap to `rel_b` overlaying both `plugins/*` and `extra/plugins/*`
+    //    (without needing `plugin.toml` copied into the staged asset directory).
+    std::fs::create_dir_all(rel_b.join("plugins/demo_core/ui/dist")).unwrap();
+    std::fs::write(
+        rel_b.join("plugins/demo_core/ui/dist/index.js"),
+        "export const core = 'overlaid';\n",
+    )
+    .unwrap();
+    std::fs::write(
+        rel_b.join("plugins/demo_core/ui/panel.css"),
+        ".demo-core { opacity: 0.99; }\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(rel_b.join("ui/core/dist")).unwrap();
+    std::fs::write(
+        rel_b.join("ui/core/dist/sw.js"),
+        "export const OVERLAY_SW = '__IMP_ASSET_MANIFEST_HASH__';\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(rel_b.join("extra/plugins/demo_extra/ui/dist")).unwrap();
+    std::fs::write(
+        rel_b.join("extra/plugins/demo_extra/ui/dist/index.js"),
+        "export const extra = 'overlaid-extra';\n",
+    )
+    .unwrap();
+    let tmp_link = tmp.path().join("ui-assets.next");
+    std::os::unix::fs::symlink(&rel_b, &tmp_link).unwrap();
+    std::fs::rename(&tmp_link, &overlay_link).unwrap();
+
+    let rz3: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/readyz", &[], None).await.body()).unwrap();
+    assert_eq!(rz3["boot_id"].as_str(), Some(boot_id.as_str()));
+    assert_ne!(rz3["ui_version"].as_str(), Some(v2.as_str()));
+    let ver3: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/api/version", &[], None).await.body())
+            .unwrap();
+    let h3 = ver3["asset_manifest_hash"].as_str().unwrap().to_string();
+    let sw3 = raw_http(addr, "GET", "/sw.js", &[], None).await;
+    assert_eq!(sw3.status, 200);
+    assert_eq!(sw3.body(), format!("export const OVERLAY_SW = '{h3}';\n"));
+
+    let mvp: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/mvp/plugins", &[], None)
+            .await
+            .body(),
+    )
+    .unwrap();
+    let core_sha = plugin_sha16(&mvp, "demo_core").expect("demo_core bundle");
+    let extra_sha = plugin_sha16(&mvp, "demo_extra").expect("demo_extra bundle");
+    let p_css = raw_http(
+        addr,
+        "GET",
+        &format!("/plugin-assets/demo_core/{core_sha}/ui/panel.css"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(p_css.status, 200);
+    assert_eq!(p_css.body(), ".demo-core { opacity: 0.99; }\n");
+    let p_extra = raw_http(
+        addr,
+        "GET",
+        &format!("/plugin-assets/demo_extra/{extra_sha}/ui/dist/index.js"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(p_extra.status, 200);
+    assert_eq!(p_extra.body(), "export const extra = 'overlaid-extra';\n");
+
+    srv.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ui_assets_overlay_rejects_traversal_symlinks_and_non_assets_with_404() {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let tmp = TempDir::new().unwrap();
+    let db = tmp.path().join("sec.db");
+    let _ = impromptu_store::open_store_path(&db).unwrap();
+
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(outside.join("ui/dist")).unwrap();
+    let secret = outside.join("secret.txt");
+    std::fs::write(&secret, "TOP_SECRET_OUTSIDE_ROOT").unwrap();
+    std::fs::write(outside.join("ui/dist/index.js"), "TOP_SECRET_PLUGIN").unwrap();
+
+    let root = tmp.path().join("overlay");
+    std::fs::create_dir_all(root.join("ui/dist")).unwrap();
+    std::fs::create_dir_all(root.join("ui/static")).unwrap();
+    std::fs::create_dir_all(root.join("ui/src")).unwrap();
+    std::fs::write(root.join("ui/src/lib.rs"), "pub fn secret_rs() {}").unwrap();
+    std::fs::write(root.join("ui/Cargo.toml"), "[package]\nname = 'secret'\n").unwrap();
+    std::fs::write(root.join("ui/dist/unlisted.js"), "/* not in manifest */").unwrap();
+    std::os::unix::fs::symlink(&secret, root.join("ui/dist/theme.css")).unwrap();
+    std::os::unix::fs::symlink(&secret, root.join("ui/static/manifest.webmanifest")).unwrap();
+
+    std::fs::create_dir_all(root.join("plugins/demo_core/ui/dist")).unwrap();
+    std::fs::write(
+        root.join("plugins/demo_core/ui/dist/index.js"),
+        "export const ok = true;\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("plugins/demo_core/ui/secret.rs"), "fn nope() {}").unwrap();
+    std::fs::write(root.join("plugins/demo_core/ui/secret.toml"), "k = 'v'\n").unwrap();
+    std::os::unix::fs::symlink(&secret, root.join("plugins/demo_core/ui/leak.css")).unwrap();
+
+    // Symlinked plugin directory must fail closed (404, no fallback to embedded `demo_extra`).
+    std::os::unix::fs::symlink(&outside, root.join("plugins/demo_extra")).unwrap();
+    // Unregistered plugin directory must never be exposed.
+    std::fs::create_dir_all(root.join("plugins/unregistered/ui/dist")).unwrap();
+    std::fs::write(
+        root.join("plugins/unregistered/ui/dist/index.js"),
+        "export const evil = 1;\n",
+    )
+    .unwrap();
+
+    // Record embedded `demo_extra` sha16 first to prove symlinked overlay does not fall back to it.
+    let mut cfg_emb = ServerConfig::new(tmp.path().join("emb.db"))
+        .with_ui_assets_root(None)
+        .with_embedded_plugin_assets(test_embedded_plugin_packs());
+    cfg_emb.port = 0;
+    cfg_emb.hot_reload = false;
+    cfg_emb.allow_unauthenticated = true;
+    let srv_emb = start_server(cfg_emb).await.unwrap();
+    let mvp_emb: Value = serde_json::from_str(
+        raw_http(srv_emb.addr(), "GET", "/api/mvp/plugins", &[], None)
+            .await
+            .body(),
+    )
+    .unwrap();
+    let emb_extra_sha = plugin_sha16(&mvp_emb, "demo_extra").unwrap();
+    srv_emb.shutdown().await;
+
+    let mut cfg = ServerConfig::new(&db)
+        .with_ui_assets_root(Some(root))
+        .with_embedded_plugin_assets(test_embedded_plugin_packs());
+    cfg.port = 0;
+    cfg.hot_reload = false;
+    cfg.allow_unauthenticated = true;
+    let srv = start_server(cfg).await.unwrap();
+    let addr = srv.addr();
+
+    let ver: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/api/version", &[], None).await.body())
+            .unwrap();
+    let hash = ver["asset_manifest_hash"].as_str().unwrap();
+    let mvp: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/mvp/plugins", &[], None)
+            .await
+            .body(),
+    )
+    .unwrap();
+    let core_sha = plugin_sha16(&mvp, "demo_core").expect("demo_core still present");
+    assert_eq!(plugin_sha16(&mvp, "demo_extra"), None, "symlinked plugin rejected");
+    assert_eq!(plugin_sha16(&mvp, "unregistered"), None, "unregistered plugin hidden");
+
+    let forbidden_paths = [
+        format!("/assets/{hash}/ui/theme.css"),
+        format!("/assets/{hash}/ui/unlisted.js"),
+        format!("/assets/{hash}/ui/src/lib.rs"),
+        format!("/assets/{hash}/ui/Cargo.toml"),
+        format!("/assets/{hash}/ui/../../outside/secret.txt"),
+        format!("/assets/{hash}/ui/%2e%2e/Cargo.toml"),
+        format!("/assets/{hash}/ui/boot.js%00.css"),
+        format!("/assets/{hash}/ui/..\\Cargo.toml"),
+        "/manifest.webmanifest".to_string(),
+        format!("/plugin-assets/demo_core/{core_sha}/ui/leak.css"),
+        format!("/plugin-assets/demo_core/{core_sha}/ui/secret.rs"),
+        format!("/plugin-assets/demo_core/{core_sha}/ui/secret.toml"),
+        format!("/plugin-assets/demo_core/{core_sha}/ui/../../outside/secret.txt"),
+        format!("/plugin-assets/demo_core/{core_sha}/ui/%2e%2e/secret.toml"),
+        format!("/plugin-assets/demo_extra/{emb_extra_sha}/ui/dist/index.js"),
+        format!("/plugin-assets/unregistered/{core_sha}/ui/dist/index.js"),
+    ];
+    for path in forbidden_paths {
+        let resp = raw_http(addr, "GET", &path, &[], None).await;
+        assert_eq!(resp.status, 404, "expected 404 for {path}, got {}", resp.status);
+        assert!(!resp.body().contains("TOP_SECRET"), "leaked secret on {path}");
+    }
+
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn ui_assets_overlay_absent_isolates_embedded_plugins_from_disk_paths_and_hashes_dist_meta() {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    let tmp = TempDir::new().unwrap();
+
+    // Mirror `~/.local/share/impromptu-demo/plugins -> <workspace>/plugins`: a symlinked parent
+    // whose child plugin dirs are regular directories (so `lstat` on `plugins/demo_core` passes).
+    let real_plugins = tmp.path().join("workspace/plugins");
+    let disk_core = real_plugins.join("demo_core");
+    let disk_oop = real_plugins.join("oop_extra");
+    std::fs::create_dir_all(disk_core.join("ui/dist")).unwrap();
+    std::fs::write(
+        disk_core.join("plugin.toml"),
+        "name = \"demo_core\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        disk_core.join("ui/dist/index.js"),
+        "export const core = 'UNSTAGED_DISK_LEAK';\n",
+    )
+    .unwrap();
+    std::fs::write(
+        disk_core.join("ui/panel.css"),
+        ".demo-core { content: 'UNSTAGED_DISK_V1'; }\n",
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(disk_oop.join("ui/dist")).unwrap();
+    std::fs::write(
+        disk_oop.join("plugin.toml"),
+        "name = \"oop_extra\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        disk_oop.join("ui/dist/index.js"),
+        "export const oop = 'from_disk';\n",
+    )
+    .unwrap();
+
+    let link_plugins = tmp.path().join("linked_plugins");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_plugins, &link_plugins).unwrap();
+    #[cfg(not(unix))]
+    let link_plugins = real_plugins.clone();
+
+    let cfg_path = tmp.path().join("config.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[plugins]\npaths = [\"{}\", \"{}\"]\n\n[plugins.demo_core]\nenabled = true\n\n[plugins.oop_extra]\nenabled = true\n",
+            link_plugins.join("demo_core").display(),
+            link_plugins.join("oop_extra").display(),
+        ),
+    )
+    .unwrap();
+
+    // Baseline server with `ui_assets_root = None`: on-disk `[plugins].paths` wins for `demo_core`.
+    let db_unset = tmp.path().join("unset.db");
+    let _ = impromptu_store::open_store_path(&db_unset).unwrap();
+    let mut cfg_unset = ServerConfig::new(&db_unset)
+        .with_ui_assets_root(None)
+        .with_embedded_plugin_assets(test_embedded_plugin_packs());
+    cfg_unset.port = 0;
+    cfg_unset.hot_reload = false;
+    cfg_unset.allow_unauthenticated = true;
+    cfg_unset.config_path = Some(cfg_path.clone());
+    let srv_unset = start_server(cfg_unset).await.unwrap();
+    let mvp_unset: Value = serde_json::from_str(
+        raw_http(srv_unset.addr(), "GET", "/api/mvp/plugins", &[], None)
+            .await
+            .body(),
+    )
+    .unwrap();
+    let disk_core_sha = plugin_sha16(&mvp_unset, "demo_core").expect("unset demo_core");
+    let unset_js = raw_http(
+        srv_unset.addr(),
+        "GET",
+        &format!("/plugin-assets/demo_core/{disk_core_sha}/ui/dist/index.js"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(unset_js.status, 200);
+    assert!(unset_js.body().contains("UNSTAGED_DISK_LEAK"));
+    srv_unset.shutdown().await;
+
+    // Server with `ui_assets_root` set to an absent directory: embedded `demo_core` MUST stay
+    // isolated from un-staged `[plugins].paths`, while non-embedded `oop_extra` still loads.
+    let overlay_root = tmp.path().join("ui-assets-absent");
+    let db_iso = tmp.path().join("iso.db");
+    let _ = impromptu_store::open_store_path(&db_iso).unwrap();
+    let mut cfg_iso = ServerConfig::new(&db_iso)
+        .with_ui_assets_root(Some(overlay_root.clone()))
+        .with_embedded_plugin_assets(test_embedded_plugin_packs());
+    cfg_iso.port = 0;
+    cfg_iso.poll_ms = 25;
+    cfg_iso.hot_reload = false;
+    cfg_iso.allow_unauthenticated = true;
+    cfg_iso.config_path = Some(cfg_path);
+    cfg_iso.plugin_roots = vec![link_plugins.join("demo_core"), link_plugins.join("oop_extra")];
+    let srv_iso = start_server(cfg_iso).await.unwrap();
+    let addr = srv_iso.addr();
+
+    let mvp_iso: Value = serde_json::from_str(
+        raw_http(addr, "GET", "/api/mvp/plugins", &[], None)
+            .await
+            .body(),
+    )
+    .unwrap();
+    let emb_core_sha = plugin_sha16(&mvp_iso, "demo_core").expect("isolated demo_core");
+    assert_ne!(emb_core_sha, disk_core_sha, "must not advertise un-staged disk sha16");
+    let emb_js = raw_http(
+        addr,
+        "GET",
+        &format!("/plugin-assets/demo_core/{emb_core_sha}/ui/dist/index.js"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(emb_js.status, 200);
+    assert!(emb_js.body().contains("embedded"));
+    assert!(!emb_js.body().contains("UNSTAGED_DISK_LEAK"));
+
+    // Direct request for the un-staged disk sha16 must 404.
+    let leak_resp = raw_http(
+        addr,
+        "GET",
+        &format!("/plugin-assets/demo_core/{disk_core_sha}/ui/dist/index.js"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(leak_resp.status, 404);
+
+    // Non-embedded OOP plugin remains served from disk.
+    let oop_sha = plugin_sha16(&mvp_iso, "oop_extra").expect("oop_extra bundle");
+    let oop_js = raw_http(
+        addr,
+        "GET",
+        &format!("/plugin-assets/oop_extra/{oop_sha}/ui/dist/index.js"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(oop_js.status, 200);
+    assert!(oop_js.body().contains("from_disk"));
+
+    // Mutating un-staged disk `demo_core` must NOT flip `/readyz` `ui_version`.
+    let r0: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/readyz", &[], None).await.body()).unwrap();
+    let v0 = r0["ui_version"].as_str().unwrap().to_string();
+    std::fs::write(
+        disk_core.join("ui/panel.css"),
+        ".demo-core { content: 'UNSTAGED_DISK_V2_MID_SYNC'; }\n",
+    )
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let r1: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/readyz", &[], None).await.body()).unwrap();
+    assert_eq!(r1["ui_version"].as_str(), Some(v0.as_str()));
+
+    // Populating `ui/dist/llms.txt` and `ui/dist/custom-elements.json` inside the overlay flips
+    // `/readyz` `ui_version` (non-CSS channel).
+    std::fs::create_dir_all(overlay_root.join("ui/dist")).unwrap();
+    std::fs::write(overlay_root.join("ui/dist/llms.txt"), "# llms v1\n").unwrap();
+    let r2: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/readyz", &[], None).await.body()).unwrap();
+    let v2 = r2["ui_version"].as_str().unwrap().to_string();
+    assert_ne!(v2, v0, "llms.txt must affect ui_version");
+
+    std::fs::write(
+        overlay_root.join("ui/dist/custom-elements.json"),
+        "{\"schemaVersion\":\"1.0.0\"}\n",
+    )
+    .unwrap();
+    let r3: Value =
+        serde_json::from_str(raw_http(addr, "GET", "/readyz", &[], None).await.body()).unwrap();
+    let v3 = r3["ui_version"].as_str().unwrap().to_string();
+    assert_ne!(v3, v2, "custom-elements.json must affect ui_version");
+
+    srv_iso.shutdown().await;
 }

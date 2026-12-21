@@ -10,8 +10,8 @@ name = "impromptu-workspace"
 path = "src/bin/impromptu_workspace.rs"
 
 [dependencies]
+impromptu_turn.workspace = true
 impromptu_core.workspace = true
-impromptu_host.workspace = true
 async-trait.workspace = true
 hex.workspace = true
 schemars.workspace = true

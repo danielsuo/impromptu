@@ -12,10 +12,14 @@ use impromptu_feedback::{
     FeedbackStatus, FeedbackStatusReq, FeedbackSubmitReq, FeedbackSyncReq, EDGE_KIND_ADDRESSES,
     EDGE_KIND_PROMOTES, FEEDBACK_NODE_KIND, TASK_SOURCE_HUMAN_FEEDBACK,
 };
-use impromptu_host::plugin::{
-    EventParams, HelloParams, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_core::plugin::{
+    EventParams,
+    HelloParams,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use impromptu_store::{
     open_store_path, Caller, CommitOp, MemoryBackend, NodePutReq, Precondition, Store,
     StoreBackend, StoreHooks,
@@ -591,7 +595,7 @@ async fn inproc_feedback_plugin_tools_and_turn_start_work() {
     });
 
     let peer = RpcPeer::spawn(BufReader::new(cr), cw, RpcRegistry::new());
-    let hello: impromptu_host::plugin::HelloReply = serde_json::from_value(
+    let hello: impromptu_core::plugin::HelloReply = serde_json::from_value(
         peer.call(
             METHOD_PLUGIN_HELLO,
             serde_json::to_value(HelloParams {
@@ -609,7 +613,7 @@ async fn inproc_feedback_plugin_tools_and_turn_start_work() {
     .unwrap();
     assert!(hello.tools.iter().any(|t| t.name == "feedback_submit"));
 
-    let ev1: impromptu_host::plugin::EventHandleResult = serde_json::from_value(
+    let ev1: impromptu_turn::plugin::EventHandleResult = serde_json::from_value(
         peer.call(
             METHOD_EVENT_HANDLE,
             serde_json::to_value(EventParams {
@@ -981,7 +985,7 @@ async fn turn_start_fences_untrusted_titles_and_caps_surfaced_state() {
     for i in 0..300 {
         prior_ids.push(format!("fb-old-{i:03}"));
     }
-    let ev: impromptu_host::plugin::EventHandleResult = serde_json::from_value(
+    let ev: impromptu_turn::plugin::EventHandleResult = serde_json::from_value(
         peer.call(
             METHOD_EVENT_HANDLE,
             serde_json::to_value(EventParams {

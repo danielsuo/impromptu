@@ -1244,7 +1244,38 @@ fn plugin_compat_live_drift_autofix_git_fetch_and_baseline_schema_check() {
         eprintln!("skipping git --fetch subtest: git not available in PATH");
     }
 
-    // 3. `--baseline-schema` detects breaking host/baseline protocol regression.
+    // 3. `--baseline-schema` accepts the frozen v1 contract (including domain RPCs owned by
+    //    built-in plugins and the UI backend) and detects breaking protocol regressions.
+    let v1_baseline = fs_manifest
+        .ancestors()
+        .nth(3)
+        .expect("workspace root above plugins/fs/plugin.toml")
+        .join("core/tests/rpc_schema_v1.json");
+    assert!(v1_baseline.is_file(), "missing {}", v1_baseline.display());
+    let v1_ok = run_imp(
+        &home,
+        &xdg_data,
+        &xdg_cfg,
+        &[
+            "plugin",
+            "compat",
+            drift_dir.to_str().unwrap(),
+            "--baseline-schema",
+            v1_baseline.to_str().unwrap(),
+            "--json",
+        ],
+        None,
+    );
+    assert!(
+        v1_ok.status.success(),
+        "compat against core/tests/rpc_schema_v1.json failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&v1_ok.stdout),
+        String::from_utf8_lossy(&v1_ok.stderr)
+    );
+    let v1_json: Value = serde_json::from_slice(&v1_ok.stdout).unwrap();
+    assert_eq!(v1_json["schema_compatible"], true);
+    assert_eq!(v1_json["schema_errors"], serde_json::json!([]));
+
     let bad_baseline = tmp.path().join("bad-baseline.json");
     std::fs::write(
         &bad_baseline,
@@ -1597,7 +1628,7 @@ state_reads = ["custom.unwritten_key"]
         String::from_utf8_lossy(&chk_after_cron.stdout),
         String::from_utf8_lossy(&chk_after_cron.stderr)
     );
-    let disc_after = impromptu_host::plugin::discover_config_root_and_builtin_plugins_tolerant(
+    let disc_after = impromptu_core::plugin::discover_config_root_and_builtin_plugins_tolerant(
         Some(&cfg),
         &[],
         &[repo_root.join("plugins/cron")],

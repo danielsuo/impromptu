@@ -1,21 +1,26 @@
 //! Unified headless startup services initialization (`AgentServices::init`) and structured
 //! non-fatal [`StartupDiagnostic`] collection shared across `imp`, downstream binaries, and `ui/`.
 
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 use crate::plugin_bridge::{prune_retired_builtin_plugins, seed_plugins_into_store};
 use impromptu_store::{
     is_memory_target, is_remote_store_target, parse_store_override,
     resolve_shared_store_socket_path, resolve_store_db_path, RpcStoreOpener, Store, StoreConfig,
     StoreOpener, StoreTarget, DEFAULT_STORE_ALIAS, STORE_SOCKET_ENV,
 };
-use impromptu_host::config::{
-    opt_trimmed, resolve_config_path, resolve_path, resolve_role_and_swarm_models, try_load_config,
+use impromptu_core::config::{
+    opt_trimmed,
+    resolve_config_path,
+    resolve_path,
+    resolve_role_and_swarm_models,
+    try_load_config,
 };
 use crate::contracts::{
     discover_config_and_root_plugins_with_contracts,
     discover_config_root_and_builtin_plugins_with_contracts,
 };
-use impromptu_host::plugin::{ExecPlugins, PluginDiscoveryIssue, PluginSpec};
+use impromptu_core::plugin::{PluginDiscoveryIssue, PluginSpec};
+use impromptu_turn::plugin::ExecPlugins;
 use impromptu_core::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -309,7 +314,7 @@ impl AgentServices {
 
     pub fn collect_config_and_plugin_diagnostics(
         cfg_path: Option<&Path>,
-        plugin_issues: Vec<impromptu_host::plugin::PluginDiscoveryIssue>,
+        plugin_issues: Vec<impromptu_core::plugin::PluginDiscoveryIssue>,
     ) -> Vec<StartupDiagnostic> {
         let mut diagnostics = Vec::new();
         let resolved_cfg = resolve_config_path(cfg_path);
@@ -454,7 +459,7 @@ impl AgentServices {
                 };
                 std::fs::read_to_string(&mf)
                     .ok()
-                    .is_some_and(|txt| impromptu_host::config::manifest_declares_store_scope(&txt))
+                    .is_some_and(|txt| impromptu_core::config::manifest_declares_store_scope(&txt))
             })
             .cloned()
             .collect();
@@ -500,7 +505,7 @@ impl AgentServices {
             let disable_protected_writes = match load_cfg.filter(|p| p.is_file()) {
                 Some(p) => {
                     let resolve_pw = || -> Result<bool, String> {
-                        let entry = impromptu_host::plugin::resolve_named_plugin_group(
+                        let entry = impromptu_core::plugin::resolve_named_plugin_group(
                             root.as_object(),
                             "store",
                             "protected_writes",

@@ -7,1095 +7,1008 @@ export class StateError extends Error {
     code;
     constructor(code) { super(code); this.code = code; }
 }
-const RANK = { acked: 0, queued: 1, inflight: 2, failed: 3, unknown: 4, conflict: 5 };
-const CMP_MASK = { lt: 1, eq: 2, lte: 3, gt: 4, ne: 5, gte: 6 };
-const safe = (p) => Promise.resolve(p).catch(() => undefined);
-const throwErr = (code) => { throw new StateError(code); };
-const isRecord = (v) => !!v && typeof v === 'object' && !Array.isArray(v);
-const fieldsOf = (v) => (v?.body ?? v?.fields);
-const keyOf = (p) => p.table != null ? `row:${p.table}:${JSON.stringify(p.pk)}` : p.id ? `node:${p.id}` : undefined;
-const scopeOf = (k) => (k?.[0] === 'n' ? '*' : k?.[0] === 'r' ? k.slice(4, k.indexOf(':', 4)) : '');
-function deepEqual(a, b) {
-    if (Object.is(a, b))
-        return true;
-    if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b))
-        return false;
-    const ka = Object.keys(a);
-    return ka.length === Object.keys(b).length && ka.every((k) => Object.hasOwn(b, k) && deepEqual(a[k], b[k]));
-}
-function opInfo(op) {
-    const tag = Object.keys(op)[0], p = op[tag];
-    return [tag, p, keyOf(p), (p.patch ?? p.fields)];
-}
-const makePut = (p, data, tags) => p.table != null
-    ? { TablePut: { table: p.table, pk: p.pk, values: data } }
-    : { PutNode: { id: p.id, ...(tags?.length && { tags }), body: data } };
-const versionPre = (p, expected) => p.table != null
+const U = undefined, N = null, G = globalThis, O = Object, K = O.keys, H = O.hasOwn, SC = structuredClone, isA = Array.isArray, mx = Math.max, mn = Math.min, OW = 'one-way', AR = 'auth_required', GE = 'gap_exceeded', SH = 'schema_changed', TC = 'store_changed', PC = 'precondition', RC = 'reconnecting', UK = 'unknown', OF = 'offline', IF = 'inflight', QD = 'queued', LV = 'live', RK = { acked: 0, queued: 1, inflight: 2, failed: 3, unknown: 4, conflict: 5 }, CM = { lt: 1, eq: 2, lte: 3, gt: 4, ne: 5, gte: 6 }, safe = (p) => Promise.resolve(p).catch(() => U), clr = (t) => (clearTimeout(t), U), die = (c) => { throw new StateError(c); }, isS = (v) => typeof v === 'string', isO = (v) => !!v && typeof v === 'object' && !isA(v), fOf = (v) => (v?.body ?? v?.fields), kOf = (p) => p.table != N ? `row:${p.table}:${JSON.stringify(p.pk)}` : p.id ? `node:${p.id}` : U, sOf = (k) => k?.[0] === 'n' ? '*' : k?.[0] === 'r' ? k.slice(4, k.indexOf(':', 4)) : '', eq = (a, b) => {
+    if (O.is(a, b))
+        return !0;
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || isA(a) !== isA(b))
+        return !1;
+    let ka = K(a);
+    return ka.length === K(b).length && ka.every((k) => H(b, k) && eq(a[k], b[k]));
+}, oOf = (op) => {
+    let t = K(op)[0], p = op[t];
+    return [t, p, kOf(p), (p.patch ?? p.fields)];
+}, mkPut = (p, d, tags) => p.table != N
+    ? { TablePut: { table: p.table, pk: p.pk, values: d } }
+    : { PutNode: { id: p.id, ...(tags?.length && { tags }), body: d } }, vPre = (p, expected) => p.table != N
     ? { TableVersion: { table: p.table, pk: p.pk, expected } }
-    : { NodeVersion: { id: p.id, expected } };
-function pickFields(src, mask, out = {}) {
-    if (src)
-        for (const k of Object.keys(mask))
-            if (Object.hasOwn(src, k))
-                out[k] = src[k];
+    : { NodeVersion: { id: p.id, expected } }, pick = (s, m, out = {}) => {
+    if (s)
+        for (let k of K(m))
+            if (H(s, k))
+                out[k] = s[k];
     return out;
-}
-// RFC 7396 JSON Merge Patch; `compose` retains null tombstones and refuses scalar->object folds.
-function mergePatch(target, patch, compose) {
-    if (!isRecord(patch))
-        return patch;
-    const out = isRecord(target) ? { ...target } : {};
-    for (const k of Object.keys(patch)) {
-        const v = patch[k];
-        if (!compose && v === null)
+}, 
+// RFC 7396 JSON Merge Patch; `cp` retains null tombstones and refuses scalar->object folds.
+mp = (t, p, cp) => {
+    if (!isO(p))
+        return p;
+    let out = isO(t) ? { ...t } : {};
+    for (let k of K(p)) {
+        let v = p[k];
+        if (!cp && v === N)
             delete out[k];
-        else if (!isRecord(v))
+        else if (!isO(v))
             out[k] = v;
-        else if (compose && !isRecord(out[k])) {
-            if (Object.hasOwn(out, k))
+        else if (cp && !isO(out[k])) {
+            if (H(out, k))
                 return;
             out[k] = v;
         }
         else {
-            const m = mergePatch(out[k], v, compose);
+            let m = mp(out[k], v, cp);
             if (!m)
                 return;
             out[k] = m;
         }
     }
     return out;
-}
-const typeOrder = (v) => (v === null ? 0 : typeof v === 'boolean' ? 1 : typeof v === 'number' ? 2 : 3);
-const compareScalar = (a, b) => typeOrder(a) - typeOrder(b) || (a > b ? 1 : a < b ? -1 : 0);
-function applyStep(cur, tag, p, updated_at, version = cur?.version ?? 0) {
-    if (/delete/i.test(tag))
+}, tOrd = (v) => v === N ? 0 : ' bns'.indexOf((typeof v)[0]), cmp = (a, b) => tOrd(a) - tOrd(b) || +(a > b) - +(a < b), step = (cur, tg, p, updated_at, version = cur?.version ?? 0) => {
+    if (/delete/i.test(tg))
         return;
-    const tags = p.tags && normalizeTags(p.tags), n = cur, row = p.values ?? p.fields;
+    let tags = p.tags && normalizeTags(p.tags), n = cur, row = p.values ?? p.fields;
     if (p.body)
         return { id: p.id, tags: tags ?? n?.tags ?? [], owner: n?.owner ?? '', body: p.body, version, updated_at };
     if (row)
-        return (p.values || cur) && { table: p.table, pk: p.pk, fields: { ...(p.fields && fieldsOf(cur)), ...row }, version };
+        return (p.values || cur) && { table: p.table, pk: p.pk, fields: { ...(p.fields && fOf(cur)), ...row }, version };
     if (p.patch)
-        return n && { ...n, body: mergePatch(n.body, p.patch), version, updated_at };
-    if (n && tags)
-        return { ...n, tags: tag === 'set_tags' ? tags : tag === 'AddTags' ? normalizeTags([...n.tags, ...tags]) : n.tags.filter((t) => !tags.includes(t)), version, updated_at };
-    return;
-}
-let lastMs = 0, lastSeq12 = 0;
+        return n && { ...n, body: mp(n.body, p.patch), version, updated_at };
+    return n && tags ? { ...n, tags: tg === 'set_tags' ? tags : tg === 'AddTags' ? normalizeTags([...n.tags, ...tags]) : n.tags.filter((t) => !tags.includes(t)), version, updated_at } : U;
+}, stepAt = (c, tg, p, at) => step(c, tg, p, mx(c?.updated_at ?? 0, at)), mkS = (e, own) => ({ e, rb: 0, na: 0, own, ws: [] }), pad = (n, w) => n.toString(16).padStart(w, '0');
+let lMs = 0, lSq = 0;
 export function mintUuidV7(ms = Date.now()) {
-    const t = Math.max(0, Math.trunc(ms)), rnd = crypto.randomUUID();
-    if (t > lastMs) {
-        lastMs = t;
-        lastSeq12 = parseInt(rnd.slice(15, 18), 16);
+    let t = mx(0, Math.trunc(ms)), r = crypto.randomUUID();
+    if (t > lMs) {
+        lMs = t;
+        lSq = parseInt(r.slice(15, 18), 16);
     }
-    else if (!(lastSeq12 = (lastSeq12 + 1) & 0xfff))
-        lastMs++;
-    const hex = lastMs.toString(16).padStart(12, '0');
-    return `${hex.slice(0, 8)}-${hex.slice(8)}-7${lastSeq12.toString(16).padStart(3, '0')}${rnd.slice(18)}`;
+    else if (!(lSq = (lSq + 1) & 0xfff))
+        lMs++;
+    let h = pad(lMs, 12);
+    return `${h.slice(0, 8)}-${h.slice(8)}-7${pad(lSq, 3)}${r.slice(18)}`;
 }
 export function normalizeTags(tags) {
-    const out = new Set();
-    for (const raw of tags) {
-        const s = raw.toLowerCase().replace(/-?\s+-?/g, '-').replace(/^-+|-+$/g, '');
-        if (s.length <= 128 && !s.includes('://') && /^[\w./-]+(:[\w./-]+)*$/.test(s))
+    let out = new Set();
+    for (let r of tags) {
+        let s = r.toLowerCase().replace(/-?\s+-?/g, '-').replace(/^-+|-+$/g, '');
+        if (s.length <= 128 && !s.includes('://') && /^[\w./-]+(::?[\w./-]+)*$/.test(s))
             out.add(s);
     }
     return [...out].sort();
 }
-export const applyMergePatch = (t, p) => mergePatch(t, p);
-export function sqlLike(text, pattern) {
-    let i = 0, j = 0, star = -1, match = 0;
-    while (i < text.length) {
-        if (pattern[j] === '%') {
-            star = j++;
-            match = i;
+export const applyMergePatch = (t, p) => mp(t, p);
+export function sqlLike(t, p) {
+    let i = 0, j = 0, s = -1, m = 0;
+    while (i < t.length) {
+        if (p[j] === '%') {
+            s = j++;
+            m = i;
         }
-        else if (pattern[j] === '\\' ? text[i] === pattern[++j] : pattern[j] === '_' || text[i] === pattern[j]) {
+        else if (p[j] === '\\' ? t[i] === p[++j] : p[j] === '_' || t[i] === p[j]) {
             i++;
             j++;
         }
-        else if (star < 0)
-            return false;
+        else if (s < 0)
+            return !1;
         else {
-            j = star + 1;
-            i = ++match;
+            j = s + 1;
+            i = ++m;
         }
     }
-    while (pattern[j] === '%')
+    while (p[j] === '%')
         j++;
-    return j === pattern.length;
+    return j === p.length;
 }
-export function createState(opts) {
-    const { transport, storeId = 'default', storage, now = Date.now, random = Math.random } = opts;
-    const url = opts.url !== undefined ? opts.url : (globalThis.location ? {
+export function createState(cfg) {
+    let { transport: tr, storeId = 'default', storage: stg, now = Date.now, random: rnd = Math.random } = cfg, url = cfg.url !== U ? cfg.url : G.location ? {
         read: (k) => new URL(location.href).searchParams.get(k),
-        write(k, v) { const u = new URL(location.href); v == null ? u.searchParams.delete(k) : u.searchParams.set(k, v); history.replaceState(history.state, '', u); },
-    } : null);
-    const queue = opts.queue ?? createQueue(), tab = mintUuidV7(now()), life = new AbortController(), lifeSig = life.signal;
-    const slots = [], queries = new Set();
-    const entities = new Map(), snaps = new Map(), edges = new Map();
-    const aliases = new Map(), locals = new Map();
-    const cells = new Map();
-    const outbox = signal([]), sync = signal(null, { equals: deepEqual });
-    let channel = opts.channelFactory === undefined ? (globalThis.BroadcastChannel ? new BroadcastChannel(`imp-state:${storeId}`) : null) : opts.channelFactory?.(`imp-state:${storeId}`) ?? null;
-    let localDb = Object.create(null), storeUid = null, uiUpdate = storeUid;
-    let schemaVersion = opts.schemaVersion ?? 1, gen = 0, seq = 0, closed = 0;
-    let cpDirty = false, hydrated = false, draining = false, drainAgain = false, isRemote = false;
-    let raw = 'hydrating', phase = raw;
-    let maskTimer, retryTimer = maskTimer, cpTimer = maskTimer, resyncing;
-    let connAc, inflight, dirty;
-    const listen = (t, ev, fn, once = false) => t?.addEventListener?.(ev, fn, { once, signal: lifeSig });
-    const postTab = (msg) => { try {
-        channel?.postMessage(msg);
+        write(k, v) { let u = new URL(location.href); v == N ? u.searchParams.delete(k) : u.searchParams.set(k, v); history.replaceState(history.state, '', u); },
+    } : N, qu = cfg.queue ?? createQueue(), tab = mintUuidV7(now()), life = new AbortController(), lSig = life.signal, sl = [], qs = new Set(), en = new Map(), sn = new Map(), ed = new Map(), dSq = new Map(), al = new Map(), lc = new Map(), cs = new Map(), rBuf = [], hyd = new Map(), outbox = signal([]), sync = signal(N, { equals: eq }), cn = `imp-state:${storeId}`, ch = cfg.channelFactory === U ? (G.BroadcastChannel ? new BroadcastChannel(cn) : N) : cfg.channelFactory?.(cn) ?? N, ldb = O.create(N), storeUid = N, uiUp = N, schemaVersion = cfg.schemaVersion ?? 1, gen = 0, seq = 0, cl = 0, cpD = !1, hy = !1, drn = !1, drn2 = !1, rem = !1, rFail = !1, raw = 'hydrating', phase = raw, mT, rT, cT, rsy, cAc, inf, dt, on = (t, ev, fn, once = !1) => t?.addEventListener?.(ev, fn, { once, signal: lSig }), post = (m) => { try {
+        ch?.postMessage(m);
     }
-    catch { } };
-    const isLive = () => !closed && hydrated && !resyncing && raw === 'live';
-    const canonical = (id = '') => {
-        for (let n = 0; n <= aliases.size && aliases.has(id); n++)
-            id = aliases.get(id);
-        return id;
-    };
-    const findSlot = (id) => (id ? slots.find((s) => s.entry.clientOpId === canonical(id)) : undefined);
-    const ensureSlot = (id) => (closed ? throwErr('E_DISPOSED') : findSlot(id));
-    const stillAt = (g, s, id, rank = 2) => !closed && g === gen && s.entry.clientOpId === id && RANK[s.entry.status] === rank && slots.includes(s);
-    const awaitSlot = (s, run) => new Promise((res, rej) => { s.waiters.push([res, rej]); if (run)
-        kick(); });
-    const readUrl = (key, fb) => {
-        const v = url?.read(key);
+    catch { } }, okG = (g) => !cl && g === gen, rd = (q, s = lSig) => tr.read(storeId, q, s), live = () => !cl && hy && !rsy && raw === LV, can = (id = '') => { for (let n = 0; n <= al.size && al.has(id); n++)
+        id = al.get(id); return id; }, fSl = (id) => id ? sl.find((s) => s.e.clientOpId === can(id)) : U, eSl = (id) => cl ? die('E_DISPOSED') : fSl(id), atSl = (g, s, id, r = 2) => okG(g) && s.e.clientOpId === id && RK[s.e.status] === r && sl.includes(s), wSl = (s, run) => new Promise((res, rej) => { s.ws.push([res, rej]); if (run)
+        kick(); }), rUrl = (k, fb) => {
+        let v = url?.read(k);
         try {
-            return v == null || typeof fb === 'string' ? (v ?? fb) : JSON.parse(v);
+            return v == N || isS(fb) ? (v ?? fb) : JSON.parse(v);
         }
         catch {
             return fb ?? v;
         }
-    };
-    const publishSync = (withOutbox) => {
-        if (withOutbox)
-            outbox.value = slots.map((s) => s.entry);
+    }, pub = (ob) => {
+        if (ob)
+            outbox.value = sl.map((s) => s.e);
         let pendingCount = 0, conflictCount = 0, unknownCount = 0;
-        for (const { entry } of slots) {
-            const r = RANK[entry.status];
-            if (r > 4)
-                conflictCount++;
-            else if (r > 3)
-                unknownCount++;
-            else if (r)
-                pendingCount++;
+        for (let { e } of sl) {
+            let r = RK[e.status];
+            r > 4 ? conflictCount++ : r > 3 ? unknownCount++ : r && pendingCount++;
         }
-        sync.value = { storeId, phase, lastSeq: seq, pendingCount, conflictCount, unknownCount, uiUpdateAvailable: uiUpdate, authRequired: raw === 'auth_required' };
-    };
-    const flushViews = (filter) => {
-        if (filter !== null)
-            for (const c of cells.values())
-                if (!filter || filter.has(c.group))
-                    c.sig.value = c.read();
-        for (const q of queries)
-            if (!filter || filter.has(`?${q.scope}`))
-                q.publish();
-    };
-    const setPhase = (next, silent) => {
-        const mask = next === 'reconnecting' && silent, delay = mask && raw === 'live' ? (opts.reconnectMaskMs ?? 2000) : 0;
-        raw = next;
-        if (delay > 0)
-            maskTimer = setTimeout(() => { maskTimer = undefined; if (raw === next && !closed)
-                setPhase(next); }, delay);
-        else if (!mask || !maskTimer) {
-            clearTimeout(maskTimer);
-            maskTimer = undefined;
-            phase = next === 'auth_required' ? 'offline' : next;
+        sync.value = { storeId, phase, lastSeq: seq, pendingCount, conflictCount, unknownCount, uiUpdateAvailable: uiUp, authRequired: raw === AR };
+    }, flV = (f) => {
+        if (f !== N)
+            for (let c of cs.values())
+                if (!f || f.has(c.g))
+                    c.s.value = c.r();
+        for (let q of qs)
+            if (!f || f.has(q))
+                q.pb();
+    }, setP = (nx, sil) => {
+        let mk = nx === RC && sil, dl = mk && raw === LV ? (cfg.reconnectMaskMs ?? 2e3) : 0;
+        raw = nx;
+        if (dl > 0)
+            mT = setTimeout(() => { mT = U; if (raw === nx && !cl)
+                setP(nx); }, dl);
+        else if (!mk || !mT) {
+            mT = clr(mT);
+            phase = nx === AR ? OF : nx;
         }
-        publishSync();
-        flushViews(null);
-    };
-    const depRank = (ids, self, seen = new Set([self])) => {
+        pub();
+        flV(N);
+    }, dRk = (ids, self, seen = new Set([self])) => {
         let hi = 0;
         for (let id of ids) {
-            if (seen.has((id = canonical(id))))
+            if (seen.has(id = can(id)))
                 return 9;
-            const p = findSlot(id);
+            let p = fSl(id);
             if (p) {
                 seen.add(id);
-                hi = Math.max(hi, RANK[p.entry.status], depRank(p.entry.dependsOn, self, seen));
+                hi = mx(hi, RK[p.e.status], dRk(p.e.dependsOn, self, seen));
                 seen.delete(id);
             }
         }
         return hi;
-    };
-    const forOverlay = (fn) => {
-        for (const { entry: e } of slots) {
-            if (e.door !== 'one-way' && RANK[e.status] < 3 && (RANK[e.status] > 0 || seq < e.ackSeq) && depRank(e.dependsOn, e.clientOpId) < 3) {
-                for (const op of e.ops) {
-                    const [tag, p, k] = opInfo(op);
-                    fn(e.createdAt, tag, p, k);
+    }, ovl = (fn) => {
+        for (let { e } of sl)
+            if (e.door !== OW && RK[e.status] < 3 && (RK[e.status] > 0 || seq < e.ackSeq) && dRk(e.dependsOn, e.clientOpId) < 3) {
+                for (let op of e.ops) {
+                    let [tg, p, k] = oOf(op);
+                    fn(e.createdAt, tg, p, k);
                 }
             }
-        }
-    };
-    const entityAt = (key) => {
-        let cur = entities.get(key);
-        forOverlay((at, tag, p, k) => { if (k === key)
-            cur = applyStep(cur, tag, p, Math.max(cur?.updated_at ?? 0, at)); });
-        return cur;
-    };
-    const markEdge = (src, dst) => { dirty?.add(`e:${src}`); if (dst.startsWith('node:'))
-        dirty?.add(`e:${dst.slice(5)}`); };
-    const putEdge = (map, e) => { map.set(`${e.src}\0${e.kind}\0${e.dst}`, e); if (map === edges)
-        markEdge(e.src, e.dst); };
-    const removeEdges = (map, src, dst, kind) => {
-        for (const [k, e] of map)
-            if (dst ? e.src === src && e.dst === dst && (kind == null || e.kind === kind) : e.src === src || e.dst === `node:${src}`) {
-                map.delete(k);
-                if (map === edges)
-                    markEdge(e.src, e.dst);
+    }, eAt = (key) => {
+        let c = en.get(key);
+        ovl((at, tg, p, k) => { if (k === key)
+            c = stepAt(c, tg, p, at); });
+        return c;
+    }, mE = (s, d) => { dt?.add('e:' + s).add('e:' + d).add('e:' + d.replace(/^node:/, '')); }, pE = (m, e) => { m.set(`${e.src}\0${e.kind}\0${e.dst}`, e); if (m === ed)
+        mE(e.src, e.dst); }, rmE = (m, s, d, kd) => {
+        for (let [k, e] of m)
+            if (d ? e.src === s && e.dst === d && (kd == N || e.kind === kd) : e.src === s || e.dst === 'node:' + s) {
+                m.delete(k);
+                if (m === ed)
+                    mE(e.src, e.dst);
             }
-    };
-    const markKey = (k, changed) => {
-        if (!dirty)
+    }, mK = (k, fs, sel) => {
+        if (!dt)
             return;
-        dirty.add(k);
-        for (const q of queries)
-            if (q.scope === scopeOf(k)) {
-                if (!changed && isRemote)
-                    q.total = null;
-                if (!changed || changed.some((f) => q.watched.has(f)))
-                    dirty.add(`?${q.scope}`);
+        dt.add(k);
+        for (let q of qs)
+            if (q.sc === sOf(k)) {
+                if (!fs && rem)
+                    q.tot = N;
+                if (!fs || (sel && q.wt ? fs.some((f) => q.wt.has(f)) : fs.length))
+                    dt.add(q);
             }
-    };
-    const deleteEntity = (k) => { const prev = entities.get(k); if (prev) {
-        snaps.set(k, prev);
-        entities.delete(k);
-        markKey(k);
-    } };
-    const markOps = (ops) => {
-        for (const op of ops) {
-            const [tag, p, k, patch] = opInfo(op);
-            if (patch)
-                markKey(k, Object.keys(patch));
-            else if (p.src != null)
-                markEdge(p.src, p.dst);
+    }, dE = (k) => { let pv = en.get(k); if (pv) {
+        sn.set(k, pv);
+        en.delete(k);
+        mK(k);
+    } }, mOps = (ops) => {
+        for (let op of ops) {
+            let [tg, p, k, pt] = oOf(op);
+            if (pt)
+                mK(k, K(pt), tg === 'TablePatch');
+            else if (p.src != N)
+                mE(p.src, p.dst);
             else if (k) {
-                markKey(k);
-                if (tag === 'DeleteNode' && p.id) {
-                    dirty?.add(`e:${p.id}`);
-                    const ref = `node:${p.id}`;
-                    for (const e of edges.values())
+                mK(k);
+                if (tg === 'DeleteNode' && p.id) {
+                    dt?.add('e:' + p.id);
+                    let ref = 'node:' + p.id;
+                    for (let e of ed.values())
                         if (e.src === p.id || e.dst === ref)
-                            markEdge(e.src, e.dst);
-                    for (const o of slots)
-                        for (const x of o.entry.ops) {
-                            const ep = opInfo(x)[1];
+                            mE(e.src, e.dst);
+                    for (let o of sl)
+                        for (let x of o.e.ops) {
+                            let ep = oOf(x)[1];
                             if (ep.src === p.id || ep.dst === ref)
-                                markEdge(ep.src, ep.dst);
+                                mE(ep.src, ep.dst);
                         }
                 }
             }
         }
-    };
-    const withDirty = (fn, remote = false) => {
-        if (dirty)
+    }, wD = (fn, r = !1) => {
+        if (dt)
             return fn();
-        const set = (dirty = new Set());
-        isRemote = remote;
+        let set = dt = new Set();
+        rem = r;
         try {
-            batch(() => { fn(); flushViews(set); });
+            batch(() => { fn(); flV(set); });
         }
         finally {
-            dirty = undefined;
-            isRemote = false;
+            dt = U;
+            rem = !1;
         }
-    };
-    const retain = (e) => (e && !RANK[e.status] && ((e.door === 'one-way') || seq >= e.ackSeq) ? null : (e ?? null));
-    const saveOutbox = () => hydrated && !closed && safe(storage?.saveOutbox(slots.map((s) => s.entry)));
-    const putSlot = async (s, next, done, final = s.entry, to, bc = true) => {
-        const { ops, clientOpId: id } = s.entry;
-        withDirty(() => {
-            if (next)
-                s.entry = next;
+    }, ret = (e) => e && !RK[e.status] && (e.door === OW || seq >= e.ackSeq) ? N : (e ?? N), sOb = () => hy && !cl && safe(stg?.saveOutbox(sl.map((s) => s.e))), pSl = async (s, nx, done, final = s.e, to, bc = !0) => {
+        let { ops, clientOpId: id } = s.e;
+        wD(() => {
+            if (nx)
+                s.e = nx;
             else {
-                const i = slots.indexOf(s);
+                let i = sl.indexOf(s);
                 if (i >= 0)
-                    slots.splice(i, 1);
-                s.entry = final;
+                    sl.splice(i, 1);
+                s.e = final;
             }
             if (to && to !== id)
-                aliases.set(id, to);
-            publishSync(true);
-            markOps(ops);
-            if (next)
-                markOps(next.ops);
-            for (const o of slots)
-                if (o.entry.dependsOn.length)
-                    markOps(o.entry.ops);
+                al.set(id, to);
+            pub(!0);
+            mOps(ops);
+            if (nx)
+                mOps(nx.ops);
+            for (let o of sl)
+                if (o.e.dependsOn.length)
+                    mOps(o.e.ops);
         });
         if (done)
-            for (const [res] of s.waiters.splice(0))
-                res(next ?? final);
+            for (let [res] of s.ws.splice(0))
+                res(nx ?? final);
         if (bc)
-            postTab({ tab, id, entry: next, final, to });
-        await saveOutbox();
-    };
-    const updateSlot = (s, patch, done) => {
-        const f = { ...s.entry, ...patch };
-        return putSlot(s, done ? retain(f) : f, done, f);
-    };
-    const ackSlot = (s, ackSeq = s.entry.ackSeq ?? seq) => updateSlot(s, { status: 'acked', ackSeq }, true);
-    const failSlot = (s, kind, message = kind, conflict) => updateSlot(s, { status: conflict ? 'conflict' : 'failed', ...(conflict && { conflict }), error: { kind, message } }, true);
-    const requeueSlot = async (s, patch, wait) => {
-        const { ackSeq: _a, conflict: _c, error: _e, ...rest } = s.entry, id = mintUuidV7(now());
-        s.nextAt = 0;
-        await putSlot(s, { ...rest, status: 'queued', attempts: 0, ...patch, clientOpId: id }, false, s.entry, id);
-        return wait && isLive() && !depRank(s.entry.dependsOn, s.entry.clientOpId) ? awaitSlot(s, true) : s.entry;
-    };
-    const putEntity = (rec, fromRead) => {
-        const k = keyOf(rec), prev = entities.get(k);
-        if (fromRead && (prev?.version ?? 0) > (rec.version ?? 0))
+            post({ tab, id, entry: nx, final, to });
+        await sOb();
+    }, uSl = (s, pt, done) => { let f = { ...s.e, ...pt }; return pSl(s, done ? ret(f) : f, done, f); }, aSl = (s, ackSeq = s.e.ackSeq ?? seq) => uSl(s, { status: 'acked', ackSeq }, !0), xSl = (s, kind, message = kind, conflict) => uSl(s, { status: conflict ? 'conflict' : 'failed', ...(conflict && { conflict }), error: { kind, message } }, !0), qSl = async (s, pt, wait) => {
+        let { ackSeq: _a, conflict: _c, error: _e, ...rest } = s.e, id = mintUuidV7(now());
+        s.na = 0;
+        await pSl(s, { ...rest, status: QD, attempts: 0, ...pt, clientOpId: id }, !1, s.e, id);
+        return wait && live() && !dRk(s.e.dependsOn, s.e.clientOpId) ? wSl(s, !0) : s.e;
+    }, pEnt = (rec, sel, asOf) => {
+        let k = kOf(rec), pv = en.get(k);
+        if ((asOf && asOf < dSq.get(k)) || pv?.version > rec.version)
             return;
         if (rec.deleted)
-            return deleteEntity(k);
-        const isNode = 'body' in rec, val = isNode ? { ...structuredClone(rec), tags: normalizeTags(rec.tags) } : structuredClone(rec);
-        const a = fieldsOf(prev), b = fieldsOf(val), pn = prev, vn = val;
-        entities.delete(k);
-        entities.set(k, val);
-        const changed = a && (!isNode || (pn.owner === vn.owner && deepEqual(pn.tags, vn.tags)))
-            ? [...Object.keys({ ...a, ...b }).filter((f) => !deepEqual(a[f], b[f])), ...(isNode && pn.updated_at !== vn.updated_at ? ['\0u'] : [])] : undefined;
-        markKey(k, changed);
-    };
-    const evict = () => {
-        const cap = opts.maxRecords ?? 10000, pinned = new Set();
-        for (const s of slots)
-            for (const op of s.entry.ops)
-                pinned.add(opInfo(op)[2]);
-        for (const k of snaps.keys())
-            if (!pinned.has(k))
-                snaps.delete(k);
-        if (entities.size <= cap)
+            return dE(k);
+        let isN = 'body' in rec, val = SC(rec);
+        if (isN)
+            val.tags = normalizeTags(rec.tags);
+        let a = fOf(pv), b = fOf(val), pn = pv, vn = val;
+        en.delete(k);
+        en.set(k, val);
+        mK(k, a && (!isN || (pn.owner === vn.owner && eq(pn.tags, vn.tags)))
+            ? (sel ? K(b).filter((f) => !eq(a[f], b[f])) : eq(pv, val) ? [] : ['']) : U, sel);
+    }, evict = () => {
+        let cap = cfg.maxRecords ?? 1e4, pin = new Set();
+        for (let s of sl)
+            for (let op of s.e.ops)
+                pin.add(oOf(op)[2]);
+        for (let k of sn.keys())
+            if (!pin.has(k))
+                sn.delete(k);
+        for (let k of dSq.keys())
+            if (dSq.size > cap)
+                dSq.delete(k);
+            else
+                break;
+        if (en.size <= cap)
             return;
-        for (const c of cells.values())
-            pinned.add(c.group);
-        for (const q of queries)
-            for (const item of q.items)
-                pinned.add(keyOf(item));
-        for (const k of entities.keys())
-            if (entities.size > cap && !pinned.has(k))
-                entities.delete(k);
-    };
-    const flushCheckpoint = async () => {
-        clearTimeout(cpTimer);
-        cpTimer = undefined;
-        if (!cpDirty || !storage || !hydrated || closed)
+        for (let c of cs.values())
+            pin.add(c.g);
+        for (let q of qs)
+            for (let i of q.it)
+                pin.add(kOf(i));
+        for (let k of en.keys())
+            if (en.size > cap && !pin.has(k))
+                en.delete(k);
+    }, flushCheckpoint = async () => {
+        cT = clr(cT);
+        if (!cpD || !stg || !hy || cl)
             return;
-        cpDirty = false;
-        const nodes = [], rows = [];
-        for (const v of entities.values())
+        cpD = !1;
+        let nodes = [], rows = [];
+        for (let v of en.values())
             ('body' in v ? nodes : rows).push(v);
-        await safe(storage.saveCheckpoint({ meta: { storeId, storeUid, schemaVersion, lastSeq: seq, lastTxSeq: ingestor.lastTxSeq, updatedAt: now() }, nodes, rows, edges: [...edges.values()] }));
-    };
-    const armCheckpoint = () => {
-        if (storage && hydrated && !closed) {
-            cpDirty = true;
-            cpTimer ??= setTimeout(() => { cpTimer = undefined; queue.schedule('P2', flushCheckpoint, { key: `cp:${storeId}` }); }, opts.checkpointDebounceMs ?? 1000);
+        await safe(stg.saveCheckpoint({ meta: { storeId, storeUid, schemaVersion, lastSeq: seq, lastTxSeq: ing.lastTxSeq, updatedAt: now() }, nodes, rows, edges: [...ed.values()] }));
+    }, armCp = () => {
+        if (stg && hy && !cl) {
+            cpD = !0;
+            cT ??= setTimeout(() => { cT = U; qu.schedule('P2', flushCheckpoint, { key: 'cp:' + storeId }); }, cfg.checkpointDebounceMs ?? 1e3);
         }
-    };
-    const retire = (echoed) => {
-        let any = false;
-        for (const s of [...slots]) {
-            const r = RANK[s.entry.status];
-            if ((!r && seq >= s.entry.ackSeq) || (echoed?.includes(s.entry.clientOpId) && (!r || r === 4 || (r === 2 && s !== inflight)))) {
-                any = true;
-                void ackSlot(s);
+    }, retire = (echo) => {
+        let any = !1;
+        for (let s of [...sl]) {
+            let r = RK[s.e.status];
+            if ((!r && seq >= s.e.ackSeq) || (echo?.includes(s.e.clientOpId) && (!r || r === 4 || (r === 2 && s !== inf)))) {
+                any = !0;
+                void aSl(s);
             }
         }
         return any;
-    };
-    const applyRead = (r, q, paged) => {
+    }, tOk = (s, ts) => (!s.tags || s.tags.every((t) => ts.includes(t))) && (!s.anyTags?.length || s.anyTags.some((t) => ts.includes(t))) && !s.excludeTags?.some((t) => ts.includes(t)), aRd = (r, q, pg) => {
         if ('items' in r) {
-            for (const item of r.items)
-                putEntity(item, true);
+            for (let i of r.items)
+                pEnt(i, !1, r.asOfSeq);
             if (q) {
-                q.loaded = true;
-                q.hasMore = r.hasMore;
-                q.cursor = r.nextCursor;
-                if (!paged || r.totalExact != null)
-                    q.total = r.totalExact;
+                q.ld = !0;
+                q.hm = r.hasMore;
+                q.cur = r.nextCursor;
+                if (!pg || r.totalExact != N)
+                    q.tot = r.totalExact;
             }
         }
         else if ('node' in r) {
             if (r.node)
-                putEntity(r.node, true);
+                pEnt(r.node, !1, r.asOfSeq);
         }
         else if ('edges' in r)
-            for (const e of r.edges)
-                putEdge(edges, e);
-    };
-    const ingestor = queue.createIngestor({
-        maxHoldMs: opts.gapHoldMs ?? 500,
-        onGap: () => { void resync('gap_exceeded'); },
-        onApply: ({ payload: ev }) => !closed && withDirty(() => {
-            for (const op of ev.ops) {
-                const b = op;
-                const k = keyOf(b), next = b.node ?? b.row ?? (k && applyStep(entities.get(k), op.kind, b, b.updated_at ?? 0, b.version));
-                if (next)
-                    putEntity(next);
+            for (let e of r.edges)
+                pE(ed, e);
+    }, runH = (hk, g, fn) => {
+        let n = hyd.get(hk);
+        hyd.set(hk, n ? 2 : 1);
+        if (!n)
+            void fn().finally(() => { let m = hyd.get(hk) > 1; hyd.delete(hk); if (m && okG(g))
+                runH(hk, g, fn); });
+    }, fill = (q, g) => safe(rd(q)).then((r) => { if (r && okG(g))
+        wD(() => aRd(r), !0); }), pushD = (d) => ing.push({ txSeq: d.txSeq, lastSeq: d.lastSeq, payload: d }), ldAll = () => { for (let q of qs)
+        if (!q.ld)
+            void q.load(); }, ing = qu.createIngestor({
+        maxHoldMs: cfg.gapHoldMs ?? 500,
+        onGap: () => { void resync(GE); },
+        onApply: ({ payload: ev }) => !cl && wD(() => {
+            for (let op of ev.ops) {
+                let b = op, t = b.table, rk = kOf(b), np = +b.pk, ak = t != N && !en.has(rk) && '' + np === b.pk && Number.isSafeInteger(np) ? `row:${t}:${np}` : U, k = ak && en.has(ak) ? ak : rk, nx = b.node ?? b.row ?? (k && step(en.get(k), op.kind, k === ak ? { ...b, pk: np } : b, b.updated_at ?? 0, b.version));
+                if (nx)
+                    pEnt(nx, op.kind === 'table_patch');
                 else if (b.edge)
-                    putEdge(edges, b.edge);
+                    pE(ed, b.edge);
                 else if (op.kind === 'delete_edge')
-                    removeEdges(edges, b.src, b.dst, b.edgeKind);
+                    rmE(ed, b.src, b.dst, b.edgeKind);
                 else if (k && op.kind.includes('delete')) {
-                    deleteEntity(k);
+                    for (let x of [k, ak])
+                        if (x)
+                            dSq.set(x, mx(dSq.get(x) ?? 0, ev.lastSeq));
+                    dE(k);
                     if (b.id)
-                        removeEdges(edges, b.id);
+                        rmE(ed, b.id);
+                }
+                else if (k) {
+                    let g = gen, hc = [...cs.values()].some((c) => c.g === k || c.g === ak);
+                    if (b.id && (hc || [...qs].some((q) => q.sc === '*' && (!b.tags || tOk(q.sp, normalizeTags(b.tags))))))
+                        runH(k, g, () => fill({ kind: 'node', id: b.id }, g));
+                    else if (t != N) {
+                        let fs = K(b.fields ?? {}), mq = [...qs].filter((q) => q.sc === t && (!q.wt || fs.some((f) => q.wt.has(f))));
+                        if (hc || mq.length)
+                            runH('r:' + t, g, () => hc ? fill({ kind: 'table', table: t }, g) : Promise.all(mq.map((q) => q.load())));
+                    }
                 }
             }
-            seq = Math.max(seq, ev.lastSeq);
-            retire(ev.echoedOpIds) ? kick() : publishSync();
-            queue.schedule('P2', evict, { key: `ev:${storeId}` });
-            armCheckpoint();
-        }, true),
-    });
-    const probe = async (s, g = gen) => {
-        const id = s?.entry.clientOpId, r = id && stillAt(g, s, id, 4) && await safe(transport.probeOp?.(storeId, id, lifeSig));
-        if (r && stillAt(g, s, id, 4) && r.status !== 'pending' && r.status !== 'unknown') {
-            await (r.committed || r.status === 'committed' ? ackSlot(s, r.seq ?? r.headSeq) : failSlot(s, 'backend', r.error ?? r.status));
+            seq = mx(seq, ev.lastSeq);
+            retire(ev.echoedOpIds) ? kick() : pub();
+            qu.schedule('P2', evict, { key: 'ev:' + storeId });
+            armCp();
+        }, !0),
+    }), probe = async (s, g = gen) => {
+        const id = s?.e.clientOpId, r = id && atSl(g, s, id, 4) && await safe(tr.probeOp?.(storeId, id, lSig));
+        if (r && atSl(g, s, id, 4) && r.status !== 'pending' && r.status !== UK) {
+            await (r.committed || r.status === 'committed' ? aSl(s, r.seq ?? r.headSeq) : xSl(s, 'backend', r.error ?? r.status));
         }
-    };
-    const resume = (g = gen) => { for (const s of slots)
-        void probe(s, g); kick(); };
-    const resync = (reason, nextUid, head = 0, tx, fromHello, nextSchema) => {
-        const g = gen;
-        const run = (resyncing ?? safe()).then(async () => {
-            if (closed || g !== gen)
+    }, resume = (g = gen) => { for (let s of sl)
+        void probe(s, g); kick(); }, resync = (reason, nUid, head = 0, tx, fH, nSc) => {
+        let g = gen;
+        if (reason !== GE)
+            rBuf.length = 0;
+        let run = (rsy ?? safe()).then(async () => {
+            if (!okG(g))
                 return;
-            const changed = reason === 'store_changed', seen = new Set(), qList = [...queries], reqs = [];
-            const schemaAdv = nextSchema != null && nextSchema !== schemaVersion;
-            if (changed)
-                for (const s of [...slots])
-                    if (RANK[s.entry.status] < 3) {
-                        await failSlot(s, 'precondition', reason, { serverVersion: 0, serverFields: {}, reason });
-                    }
-            if (closed || g !== gen)
+            let chg = reason === TC, seen = new Set(), qL = [...qs], reqs = [], sAdv = nSc != N && nSc !== schemaVersion;
+            if (chg)
+                for (let s of [...sl])
+                    if (RK[s.e.status] < 3)
+                        await xSl(s, PC, reason, { serverVersion: 0, serverFields: {}, reason });
+            if (!okG(g))
                 return;
-            for (const q of qList) {
-                const sp = q.spec;
-                if (sp.limit == null && (sp.kind === 'nodes' ? !sp.tags?.length && !sp.anyTags?.length && !sp.excludeTags?.length && sp.owner == null : !sp.filters?.length))
-                    seen.add(q.scope);
+            for (let { sp, sc } of qL) {
+                if (sp.limit == N && (sp.kind === 'nodes' ? !sp.tags?.length && !sp.anyTags?.length && !sp.excludeTags?.length && sp.owner == N : !sp.filters?.length))
+                    seen.add(sc);
                 reqs.push(sp);
             }
-            for (const { group } of cells.values()) {
-                if (group[0] === 'n' && seen.has('*'))
+            for (let { g: gr } of cs.values()) {
+                if (gr[0] === 'n' && seen.has('*'))
                     continue;
-                const k = group[0] === 'r' ? scopeOf(group) : group;
-                if (!seen.has(k) && seen.add(k))
-                    group[0] === 'e'
-                        ? reqs.push({ kind: 'edges', nodeId: k.slice(2), dir: 'out' }, { kind: 'edges', nodeId: k.slice(2), dir: 'in' })
-                        : reqs.push(group[0] === 'n' ? { kind: 'node', id: k.slice(5) } : { kind: 'table', table: k });
-            }
-            const got = await safe(Promise.all(reqs.map((r) => transport.read(storeId, r, lifeSig))));
-            if ((changed || reason === 'schema_changed') && (got || changed) && !closed && g === gen)
-                await safe(storage?.clearRemoteCache());
-            if (closed || g !== gen)
-                return;
-            if (!got) {
-                for (const q of queries) {
-                    q.loaded = false;
-                    q.total = null;
+                let k = gr[0] === 'r' ? sOf(gr) : gr;
+                if (!seen.has(k) && seen.add(k)) {
+                    if (gr[0] === 'e')
+                        for (let dir of ['out', 'in'])
+                            reqs.push({ kind: 'edges', nodeId: k.slice(2), dir });
+                    else
+                        reqs.push(gr[0] === 'n' ? { kind: 'node', id: k.slice(5) } : { kind: 'table', table: k });
                 }
-                if (!changed)
-                    return flushViews(null);
             }
-            const prevSeq = seq, prevUid = storeUid;
+            let got = await safe(Promise.all(reqs.map((r) => rd(r))));
+            if ((chg || reason === SH) && (got || chg) && okG(g))
+                await safe(stg?.clearRemoteCache());
+            if (!okG(g))
+                return;
+            if (rFail = !got) {
+                for (let q of qs) {
+                    q.ld = !1;
+                    q.tot = N;
+                }
+                if (!chg)
+                    return flV(N);
+            }
+            let pSeq = seq, pUid = storeUid;
             batch(() => {
-                if (nextUid)
-                    storeUid = nextUid;
-                if (got && schemaAdv)
-                    schemaVersion = nextSchema;
-                entities.clear();
-                edges.clear();
-                seq = got ? Math.max(reason === 'gap_exceeded' ? seq : 0, head, ...got.map((r, i) => (applyRead(r, qList[i]), r.asOfSeq))) : head;
-                if (fromHello && raw !== 'offline' && raw !== 'auth_required') {
-                    clearTimeout(maskTimer);
-                    maskTimer = undefined;
-                    raw = phase = 'live';
+                if (nUid)
+                    storeUid = nUid;
+                if (got && sAdv)
+                    schemaVersion = nSc;
+                en.clear();
+                ed.clear();
+                dSq.clear();
+                let rs = got ? got.map((r, i) => (aRd(r, qL[i]), r.asOfSeq)) : [];
+                seq = got ? mx(reason === GE ? seq : 0, head, rs.length ? mn(...rs) : 0) : head;
+                if (fH && raw !== OF && raw !== AR) {
+                    mT = clr(mT);
+                    raw = phase = LV;
                 }
                 retire();
-                publishSync();
-                flushViews();
+                pub();
+                flV();
             });
-            ingestor.reset(tx ?? seq);
-            const canReconnect = reason === 'schema_changed' ? !fromHello && got && schemaAdv : !fromHello || seq !== prevSeq || storeUid !== prevUid;
-            if (tx == null && canReconnect)
-                connect();
+            let bt = tx ?? seq, same = seq === pSeq && storeUid === pUid, rec = reason === SH ? !fH && got && sAdv : (!fH || !same) && !(reason === 'cursor_ahead' && same && seq > head);
+            ing.reset(bt);
+            if (rsy === run)
+                for (let d of rBuf.splice(0))
+                    if (d.txSeq > bt && (tx != N || d.txSeq === d.lastSeq))
+                        pushD(d);
+            if (tx == N && rec)
+                conn();
             evict();
-            armCheckpoint();
-            if (fromHello && (tx != null || !canReconnect))
+            armCp();
+            if (fH && (tx != N || !rec))
                 resume(g);
         }).finally(() => {
-            if (resyncing === run) {
-                resyncing = undefined;
-                if (isLive()) {
-                    for (const q of queries)
-                        if (!q.loaded)
-                            void q.load();
+            if (rsy === run) {
+                rsy = U;
+                rBuf.splice(0).forEach(pushD);
+                if (live()) {
+                    ldAll();
                     kick();
                 }
             }
         });
-        return (resyncing = run);
-    };
-    const connect = () => {
-        connAc?.abort();
-        if (closed || raw === 'auth_required')
+        return rsy = run;
+    }, conn = () => {
+        cAc?.abort();
+        if (cl || raw === AR)
             return;
-        const ac = (connAc = new AbortController()), g = gen;
-        transport.connect({ storeId, storeUid, sinceSeq: seq, schemaVersion }, (ev) => {
-            if (closed || g !== gen || ac.signal.aborted)
+        let ac = cAc = new AbortController(), g = gen;
+        tr.connect({ storeId, storeUid, sinceSeq: seq, schemaVersion }, (ev) => {
+            if (!okG(g) || ac.signal.aborted)
                 return;
             if (ev.kind === 'status') {
-                setPhase(ev.state, ev.silent !== false);
-                if (ev.state === 'live')
+                setP(ev.state, ev.silent !== !1);
+                if (ev.state === LV)
                     resume(g);
                 return;
             }
             if (ev.storeId && ev.storeId !== storeId)
                 return;
             if (ev.kind === 'delta')
-                return void ingestor.push({ txSeq: ev.txSeq, lastSeq: ev.lastSeq, payload: ev });
-            const isHello = ev.kind === 'hello', head = ev.headSeq ?? 0;
-            if (isHello && opts.currentUiVersion && ev.uiVersion && ev.uiVersion !== opts.currentUiVersion)
-                uiUpdate = ev.uiVersion;
-            const reason = !isHello ? ev.reason : storeUid && ev.storeUid && ev.storeUid !== storeUid ? 'store_changed'
-                : (ev.schemaVersion ?? schemaVersion) !== schemaVersion ? 'schema_changed'
-                    : seq > head ? 'cursor_ahead' : seq < (ev.eventsFloorSeq ?? 0) ? 'gap_exceeded' : null;
-            if (reason)
-                return void resync(reason, ev.storeUid, head, ev.lastTxSeq, isHello, ev.schemaVersion);
+                return void (rsy ? rBuf.push(ev) : pushD(ev));
+            const isH = ev.kind === 'hello', head = ev.headSeq ?? 0;
+            if (isH && cfg.currentUiVersion && ev.uiVersion && ev.uiVersion !== cfg.currentUiVersion)
+                uiUp = ev.uiVersion;
+            let rsn = !isH ? ev.reason : storeUid && ev.storeUid && ev.storeUid !== storeUid ? TC
+                : (ev.schemaVersion ?? schemaVersion) !== schemaVersion ? SH
+                    : seq > head ? 'cursor_ahead' : seq < (ev.eventsFloorSeq ?? 0) ? GE : N;
+            if (rsn)
+                return void resync(rsn, ev.storeUid, head, ev.lastTxSeq, isH, ev.schemaVersion);
+            let cold = !storeUid && !seq && ![...qs].some((q) => q.ld);
             if (ev.storeUid)
                 storeUid = ev.storeUid;
-            if (ev.lastTxSeq != null && (!seq || seq === head))
-                ingestor.reset(ev.lastTxSeq);
-            batch(() => { setPhase('live'); for (const q of queries)
-                q.loaded ? q.publish() : void q.load(); });
-            armCheckpoint();
+            if (ev.lastTxSeq != N && (cold || seq === head)) {
+                ing.reset(ev.lastTxSeq);
+                if (cold)
+                    seq = head;
+            }
+            batch(() => { setP(LV); for (let q of qs)
+                q.ld ? q.pb() : void q.load(); });
+            armCp();
             resume(g);
         }, ac.signal);
-    };
-    const prepare = (src, autoPre, explicit, remoteOnly) => {
-        const ops = [], base = {}, pre = explicit ? structuredClone([...explicit]) : [], seen = new Set();
-        for (const rawOp of src) {
-            let op = structuredClone(rawOp);
-            let [tag, p, k, patch] = opInfo(op);
-            if (tag === 'PutNode' && !p.id) {
+    }, prep = (src, aPre, exp, rOnly) => {
+        let ops = [], base = {}, pre = exp ? SC([...exp]) : [], seen = new Set();
+        for (let ro of src) {
+            let op = SC(ro), [tg, p, k, pt] = oOf(op);
+            if (tg === 'PutNode' && !p.id) {
                 p = { ...p, id: mintUuidV7(now()) };
-                op = makePut(p, p.body, p.tags);
+                op = mkPut(p, p.body, p.tags);
                 k = `node:${p.id}`;
             }
             ops.push(op);
             if (!k)
                 continue;
-            const remote = entities.get(k), cur = remoteOnly ? remote : entityAt(k);
-            if (patch) {
+            let rm = en.get(k), cur = rOnly ? rm : eAt(k);
+            if (pt) {
                 if (cur)
-                    snaps.set(k, cur);
-                base[k] = pickFields(fieldsOf(cur), patch, { ...base[k] });
+                    sn.set(k, cur);
+                base[k] = pick(fOf(cur), pt, { ...base[k] });
             }
             else if (p.tags && !p.body)
                 base[k] = { ...base[k], __tags: cur?.tags ?? [] };
-            if (autoPre && !seen.has(k) && seen.add(k))
-                pre.push(versionPre(p, remote?.version ?? 0));
+            if (aPre && !seen.has(k) && seen.add(k))
+                pre.push(vPre(p, rm?.version ?? 0));
         }
         return { ops, base, pre };
-    };
-    const drain = async (g) => {
-        while (isLive() && g === gen) {
-            const t = now();
-            let nextAt = Infinity, s;
-            for (const r of slots) {
-                const e = r.entry, st = RANK[e.status], ow = (e.door === 'one-way');
-                if ((st === 1 || st === 2) && ((ow && st === 2) || ((!ow || (r.owned && !e.attempts)) && !depRank(e.dependsOn, e.clientOpId)))) {
-                    if (r.nextAt <= t) {
+    }, drain = async (g) => {
+        while (live() && g === gen) {
+            let t = now(), na = Infinity, s;
+            for (let r of sl) {
+                let e = r.e, st = RK[e.status], ow = e.door === OW;
+                if ((st === 1 || st === 2) && ((ow && st === 2) || ((!ow || (r.own && !e.attempts)) && !dRk(e.dependsOn, e.clientOpId)))) {
+                    if (r.na <= t) {
                         s = r;
                         break;
                     }
-                    nextAt = Math.min(nextAt, r.nextAt);
+                    na = mn(na, r.na);
                 }
             }
-            clearTimeout(retryTimer);
-            retryTimer = !s && nextAt < Infinity ? setTimeout(kick, nextAt - t) : undefined;
-            if (!s)
+            rT = clr(rT);
+            if (!s) {
+                if (na < Infinity)
+                    rT = setTimeout(kick, na - t);
                 return;
-            const e = s.entry, id = e.clientOpId, oneWay = (e.door === 'one-way'), age = t - e.createdAt;
-            const haltUnknown = async (doProbe = true) => { await updateSlot(s, { status: 'unknown' }, true); if (doProbe)
+            }
+            let e = s.e, id = e.clientOpId, ow = e.door === OW, age = t - e.createdAt, hUnk = async (dp = !0) => { await uSl(s, { status: UK }, !0); if (dp)
                 await probe(s, g); };
-            if (oneWay && e.status === 'inflight') {
-                await haltUnknown();
+            if (ow && e.status === IF) {
+                await hUnk();
                 continue;
             }
-            if (oneWay && age > 900_000) {
-                await failSlot(s, 'validation', 'stale');
+            if (ow && age > 9e5) {
+                await xSl(s, 'validation', 'stale');
                 continue;
             }
-            const pre = !oneWay && !e.attempts && !e.preconditions.length && age > 86_400_000 ? prepare(e.ops, true, undefined, true).pre : e.preconditions;
-            inflight = s;
-            await updateSlot(s, { preconditions: pre, status: 'inflight', attempts: e.attempts + 1 });
-            const res = stillAt(g, s, id) && await transport.commit({ storeId, clientOpId: id, preconditions: pre, ops: e.ops }, lifeSig)
-                .catch((err) => ({ ok: false, kind: 'network', message: String(err), sent: true }));
-            inflight = undefined;
-            if (!res || !stillAt(g, s, id))
+            let pre = !ow && !e.attempts && !e.preconditions.length && age > 864e5 ? prep(e.ops, !0, U, !0).pre : e.preconditions;
+            inf = s;
+            await uSl(s, { preconditions: pre, status: IF, attempts: e.attempts + 1 });
+            let res = atSl(g, s, id) && await tr.commit({ storeId, clientOpId: id, preconditions: pre, ops: e.ops }, lSig)
+                .catch((err) => ({ ok: !1, kind: 'network', message: String(err), sent: !0 }));
+            inf = U;
+            if (!res || !atSl(g, s, id))
                 continue;
             if (res.ok) {
-                await ackSlot(s, res.headSeq);
+                await aSl(s, res.headSeq);
                 continue;
             }
-            if (res.kind === 'precondition') {
-                const { serverNode: sn, serverRow: sr } = res, nextPre = [];
-                withDirty(() => { if (sn)
-                    putEntity(sn, true); if (sr)
-                    putEntity(sr, true); });
-                let converged = !oneWay, sv = res.serverVersion ?? 0, sf = null, reason = res.message || 'conflict', rebased = false;
-                for (const op of e.ops) {
-                    const [tag, p, k, patch] = opInfo(op), tagList = !patch && !p.body && p.tags, p0 = pre.length === 1 ? opInfo(pre[0]) : undefined;
-                    let deleted = !!k && e.ops.length === 1 && (k[0] === 'n' ? sn : sr) === null && (res.serverVersion === 0 || (p0?.[0].endsWith('Version') && p0[2] === k));
-                    if (k?.[0] === 'n' && !deleted && sn?.id !== p.id) {
-                        const r = await safe(transport.read(storeId, { kind: 'node', id: p.id }, lifeSig));
-                        if (!stillAt(g, s, id))
+            if (res.kind === PC) {
+                let { serverNode: sN, serverRow: sR } = res, nPre = [], conv = !ow, sv = res.serverVersion ?? 0, sf = N, reason = res.message || 'conflict', reb = !1;
+                wD(() => { if (sN)
+                    pEnt(sN); if (sR)
+                    pEnt(sR); });
+                for (let op of e.ops) {
+                    let [tg, p, k, pt] = oOf(op), tL = !pt && !p.body && p.tags, p0 = pre.length === 1 ? oOf(pre[0]) : U, del = !!k && e.ops.length === 1 && (k[0] === 'n' ? sN : sR) === N && (res.serverVersion === 0 || (p0?.[0].endsWith('Version') && p0[2] === k));
+                    if (k?.[0] === 'n' && !del && sN?.id !== p.id) {
+                        let r = await safe(rd({ kind: 'node', id: p.id }));
+                        if (!atSl(g, s, id))
                             return;
                         if (r && 'node' in r)
-                            r.node && !r.node.deleted ? withDirty(() => putEntity(r.node, true)) : (deleted = true);
+                            r.node && !r.node.deleted ? wD(() => pEnt(r.node)) : (del = !0);
                     }
-                    if (deleted)
-                        withDirty(() => deleteEntity(k));
-                    const rec = k && !deleted ? entities.get(k) : undefined, sb = fieldsOf(rec), bs = k ? e.baseSnapshot[k] : undefined, st = rec?.tags;
-                    const staleRow = k?.[0] === 'r' && sr === undefined && (res.serverVersion ?? 0) > (rec?.version ?? 0);
-                    sv = staleRow ? res.serverVersion : (rec?.version ?? (deleted ? 0 : sv));
-                    const clean = !oneWay && !staleRow && !!sb && (patch
-                        ? Object.keys(patch).every((f) => deepEqual(sb[f], p.patch && patch[f] === null ? undefined : mergePatch(sb[f], patch[f])) || ((converged = false), deepEqual(bs?.[f], sb[f])))
-                        : !!tagList && normalizeTags(tagList).every((z) => (tag === 'AddTags') === st.includes(z) || ((converged = false), !!bs?.['__tags']?.includes(z) === st.includes(z))));
-                    if (!clean) {
-                        sf = !sb ? (p.body || p.values ? {} : ((reason = 'deleted'), { __deleted: true })) : patch ? pickFields(sb, patch) : tagList ? { tags: st } : sb;
+                    if (del)
+                        wD(() => dE(k));
+                    let rec = k && !del ? en.get(k) : U, sb = fOf(rec), bs = k ? e.baseSnapshot[k] : U, st = rec?.tags, stR = k?.[0] === 'r' && sR === U && (res.serverVersion ?? 0) > (rec?.version ?? 0);
+                    sv = stR ? res.serverVersion : (rec?.version ?? (del ? 0 : sv));
+                    let ok = !ow && !stR && !!sb && (pt
+                        ? K(pt).every((f) => eq(sb[f], p.patch && pt[f] === N ? U : mp(sb[f], pt[f])) || ((conv = !1), eq(bs?.[f], sb[f])))
+                        : !!tL && normalizeTags(tL).every((z) => (tg === 'AddTags') === st.includes(z) || ((conv = !1), !!bs?.__tags?.includes(z) === st.includes(z))));
+                    if (!ok) {
+                        sf = !sb ? (p.body || p.values ? {} : ((reason = 'deleted'), { __deleted: !0 })) : pt ? pick(sb, pt) : tL ? { tags: st } : sb;
                         break;
                     }
                 }
-                if (!stillAt(g, s, id))
+                if (!atSl(g, s, id))
                     return;
-                if (!sf && converged) {
-                    await ackSlot(s);
+                if (!sf && conv) {
+                    await aSl(s);
                     continue;
                 }
-                if (!sf && s.rebases < 2)
-                    for (const c of pre) {
-                        const [ct, cb, ck] = opInfo(c), v = ck && ct.endsWith('Version') ? entities.get(ck)?.version ?? cb.expected : -1;
+                if (!sf && s.rb < 2)
+                    for (let c of pre) {
+                        let [ct, cb, ck] = oOf(c), v = ck && ct.endsWith('Version') ? en.get(ck)?.version ?? cb.expected : -1;
                         if (v < 0) {
-                            rebased = false;
+                            reb = !1;
                             break;
                         }
                         if (v !== cb.expected)
-                            rebased = true;
-                        nextPre.push(versionPre(cb, v));
+                            reb = !0;
+                        nPre.push(vPre(cb, v));
                     }
-                await (rebased ? (s.rebases++, requeueSlot(s, { preconditions: nextPre })) : failSlot(s, 'precondition', reason, { serverVersion: sv, serverFields: sf ?? {}, reason }));
+                await (reb ? (s.rb++, qSl(s, { preconditions: nPre })) : xSl(s, PC, reason, { serverVersion: sv, serverFields: sf ?? {}, reason }));
                 continue;
             }
-            const k = res.kind, retry = k === 'backend' || k === 'network' || k === 'unknown', unk = oneWay && (k === 'unknown' || res.sent !== false);
-            if (k === 'auth_required') {
-                await updateSlot(s, unk ? { status: 'unknown' } : { status: 'queued', ...(res.sent === false && { attempts: e.attempts }) }, unk);
-                return setPhase(k);
+            let k = res.kind, retry = k === 'backend' || k === 'network' || k === UK, unk = ow && (k === UK || res.sent !== !1);
+            if (k === AR) {
+                await uSl(s, unk ? { status: UK } : { status: QD, ...(res.sent === !1 && { attempts: e.attempts }) }, unk);
+                return setP(k);
             }
-            if (!retry || (oneWay && !unk)) {
-                await failSlot(s, (retry ? 'backend' : k), res.message);
+            if (!retry || (ow && !unk)) {
+                await xSl(s, (retry ? 'backend' : k), res.message);
                 continue;
             }
-            if (oneWay) {
-                await haltUnknown(k !== 'network');
+            if (ow) {
+                await hUnk(k !== 'network');
                 continue;
             }
-            s.nextAt = now() + (res.retryAfterMs ?? Math.trunc(random() * Math.min(30_000, (opts.retryBaseMs ?? 250) * 2 ** Math.min(10, e.attempts))));
-            await updateSlot(s, { status: 'queued', error: { kind: 'backend', message: res.message } });
+            s.na = now() + (res.retryAfterMs ?? Math.trunc(rnd() * mn(3e4, (cfg.retryBaseMs ?? 250) * 2 ** mn(10, e.attempts))));
+            await uSl(s, { status: QD, error: { kind: 'backend', message: res.message } });
         }
-    };
-    const kick = () => {
-        if (!isLive())
+    }, kick = () => {
+        if (!live())
             return;
-        if (draining) {
-            drainAgain = true;
+        if (drn) {
+            drn2 = !0;
             return;
         }
-        draining = true;
-        drainAgain = false;
-        const g = gen, name = `imp-ob:${storeId}`, run = () => drain(g);
-        void safe(opts.locks?.withLock(name, 5000, run)
-            ?? globalThis.navigator?.locks?.request(name, { signal: AbortSignal.timeout(5000) }, run).catch((e) => (e?.name === 'TimeoutError' ? run() : undefined))
-            ?? run()).finally(() => { draining = false; if (drainAgain)
+        drn = !0;
+        drn2 = !1;
+        let g = gen, nm = 'imp-ob:' + storeId, run = () => drain(g);
+        void safe(cfg.locks?.withLock(nm, 5e3, run)
+            ?? G.navigator?.locks?.request(nm, { signal: AbortSignal.timeout(5e3) }, run).catch((e) => e?.name === 'TimeoutError' ? run() : U)
+            ?? run()).finally(() => { drn = !1; if (drn2)
             kick(); });
-    };
-    const setPersisted = (key, val, keep) => {
-        val === undefined && !keep ? delete localDb[key] : (localDb[key] = val);
-        const h = locals.get(`p${key}`);
+    }, setL = (k, v, keep) => {
+        v === U && !keep ? delete ldb[k] : (ldb[k] = v);
+        let h = lc.get('p' + k);
         if (h)
-            h[0].value = val === undefined ? h[1] : val;
-    };
-    const wipe = (purge) => {
-        if (purge && !closed)
-            closed = 1;
-        if (channel) {
-            channel.onmessage = null;
+            h[0].value = v === U ? h[1] : v;
+    }, wipe = (purge) => {
+        if (purge && !cl)
+            cl = 1;
+        if (ch) {
+            ch.onmessage = N;
             if (purge)
-                postTab({ tab, purge });
-            channel.close();
-            channel = null;
+                post({ tab, purge });
+            ch.close();
+            ch = N;
         }
         gen++;
-        connAc?.abort();
-        clearTimeout(maskTimer);
-        clearTimeout(retryTimer);
-        clearTimeout(cpTimer);
-        connAc = maskTimer = retryTimer = cpTimer = undefined;
-        cpDirty = false;
-        seq = 0;
-        storeUid = null;
-        localDb = Object.create(null);
-        ingestor.reset(0);
-        entities.clear();
-        snaps.clear();
-        edges.clear();
-        aliases.clear();
-        for (const q of queries) {
-            q.loaded = q.hasMore = false;
-            q.cursor = q.total = null;
+        cAc?.abort();
+        cAc = mT = clr(mT);
+        rT = clr(rT);
+        cT = clr(cT);
+        cpD = rFail = !1;
+        seq = rBuf.length = 0;
+        storeUid = N;
+        ldb = O.create(N);
+        ing.reset(0);
+        for (let m of [en, sn, ed, dSq, al, hyd])
+            m.clear();
+        for (let q of qs) {
+            q.ld = q.hm = !1;
+            q.cur = q.tot = N;
         }
-        const err = new StateError('E_DISPOSED');
-        for (const s of slots.splice(0))
-            for (const w of s.waiters)
+        let err = new StateError('E_DISPOSED');
+        for (let s of sl.splice(0))
+            for (let w of s.ws)
                 w[1](err);
-        for (const [k, [sig, fb]] of locals) {
+        for (let [k, [sig, fb]] of lc) {
             if (purge && k[0] === 'u')
-                url?.write(k.slice(1), null);
+                url?.write(k.slice(1), N);
             if (purge || k[0] !== 'u')
                 sig.value = fb;
         }
-        publishSync(true);
-        flushViews();
-    };
-    const onOnline = () => {
-        if (closed || !hydrated || raw === 'auth_required')
+        pub(!0);
+        flV();
+    }, onUp = () => {
+        if (cl || !hy || raw === AR)
             return;
-        if (raw !== 'live') {
-            setPhase('reconnecting', true);
-            connect();
+        if (raw !== LV) {
+            setP(RC, !0);
+            conn();
         }
-        for (const s of slots)
-            s.nextAt = 0;
+        else if (!rsy)
+            rFail ? void resync(GE) : ldAll();
+        for (let s of sl)
+            s.na = 0;
         kick();
-    };
-    const liveQuery = (spec, { signal: sig }) => {
-        const isNodes = spec.kind === 'nodes', scope = isNodes ? '*' : spec.table;
-        const nf = (isNodes && spec.orderBy?.field) || 'updated_at';
-        const nd = ((isNodes && spec.orderBy?.dir) || (nf === 'id' ? 'asc' : 'desc')) === 'asc' ? 1 : -1;
-        const filters = isNodes ? [] : spec.filters ?? [], tOrder = isNodes ? [] : spec.orderBy ?? [];
-        const order = isNodes ? [[nf, nd], ['id', nd]] : [...tOrder.map((o) => [o.col, o.dir === 'asc' ? 1 : -1]), ['', 1]];
-        const watched = new Set(isNodes ? (nf.startsWith('body.') ? [nf.slice(5)] : nf === 'updated_at' ? ['\0u'] : []) : [...filters, ...tOrder].map((x) => x.col));
-        const sortKey = (v, f) => {
-            const r = !f ? v.pk : isNodes && !f.startsWith('body.') ? v[f] : fieldsOf(v)[isNodes ? f.slice(5) : f];
-            return typeof r === 'object' ? null : (r ?? null);
-        };
-        let limit = spec.limit;
-        const load = async (cursor) => {
-            const g = gen, r = queries.has(q) && await safe(transport.read(storeId, cursor ? { ...spec, cursor } : spec, sig));
-            if (r && !closed && g === gen && queries.has(q))
-                withDirty(() => {
-                    if (cursor && limit != null && 'items' in r)
-                        limit += r.items.length;
-                    applyRead(r, q, !!cursor);
-                    q.publish();
+    }, lQ = (sp, { signal: sig }) => {
+        const isN = sp.kind === 'nodes';
+        let sc = isN ? '*' : sp.table, nf = (isN && sp.orderBy?.field) || 'updated_at', nd = ((isN && sp.orderBy?.dir) || (nf === 'id' ? 'asc' : 'desc')) === 'asc' ? 1 : -1, flt = isN ? [] : sp.filters ?? [], tO = isN ? [] : sp.orderBy ?? [], ord = isN ? [[nf, nd], ['id', nd]] : [...tO.map((o) => [o.col, o.dir === 'asc' ? 1 : -1]), ['', 1]], wt = flt.length ? new Set([...flt, ...tO].map((x) => x.col)) : U, sK = (v, f) => {
+            let r = !f ? v.pk : isN && !f.startsWith('body.') ? v[f] : fOf(v)[isN ? f.slice(5) : f];
+            return typeof r === 'object' ? N : (r ?? N);
+        }, lim = sp.limit, load = async (cursor) => {
+            let g = gen, r = qs.has(q) && await safe(rd(cursor ? { ...sp, cursor } : sp, sig));
+            if (r && okG(g) && qs.has(q))
+                wD(() => {
+                    if (cursor && lim != N && 'items' in r)
+                        lim += r.items.length;
+                    aRd(r, q, !!cursor);
+                    q.pb();
                 });
-        };
-        const compute = () => {
-            const map = new Map(), all = [];
-            let pending = false;
-            for (const [k, v] of entities)
-                if (scopeOf(k) === scope)
+        }, comp = () => {
+            let map = new Map(), all = [], pend = !1;
+            for (let [k, v] of en)
+                if (sOf(k) === sc)
                     map.set(k, v);
-            forOverlay((at, tag, p, k) => {
-                if (k && scopeOf(k) === scope) {
-                    const c = map.get(k), next = applyStep(c, tag, p, Math.max(c?.updated_at ?? 0, at));
-                    pending = true;
-                    next ? map.set(k, next) : map.delete(k);
+            ovl((at, tg, p, k) => {
+                if (k && sOf(k) === sc) {
+                    let nx = stepAt(map.get(k), tg, p, at);
+                    pend = !0;
+                    nx ? map.set(k, nx) : map.delete(k);
                 }
             });
-            for (const v of map.values()) {
-                const tags = v.tags, row = fieldsOf(v);
-                const ok = isNodes
-                    ? (spec.owner == null || v.owner === spec.owner) && (!spec.tags || spec.tags.every((t) => tags.includes(t)))
-                        && (!spec.anyTags?.length || spec.anyTags.some((t) => tags.includes(t))) && !spec.excludeTags?.some((t) => tags.includes(t))
-                    : filters.every((f) => {
-                        const fv = row[f.col] ?? null, op = f.op;
-                        return 'vals' in f ? fv !== null && f.vals.includes(fv)
-                            : !('val' in f) ? (fv === null) === (op === 'is_null')
-                                : op === 'like' ? typeof fv === 'string' && typeof f.val === 'string' && sqlLike(fv, f.val)
-                                    : fv === null || f.val === null ? op === 'ne' && fv !== f.val
-                                        : !!(CMP_MASK[op] & (1 << (compareScalar(fv, f.val) + 1)));
+            for (let v of map.values()) {
+                let row = fOf(v), ok = isN
+                    ? (sp.owner == N || v.owner === sp.owner) && tOk(sp, v.tags)
+                    : flt.every((f) => {
+                        let fv = row[f.col] ?? N, op = f.op;
+                        return 'vals' in f ? fv !== N && f.vals.includes(fv)
+                            : !('val' in f) ? (fv === N) === (op === 'is_null')
+                                : op === 'like' ? isS(fv) && isS(f.val) && sqlLike(fv, f.val)
+                                    : fv === N || f.val === N ? op === 'ne' && fv !== f.val
+                                        : !!(CM[op] & (1 << (cmp(fv, f.val) + 1)));
                     });
                 if (ok)
                     all.push(v);
             }
-            all.sort((a, b) => { for (const [f, d] of order) {
-                const c = compareScalar(sortKey(a, f), sortKey(b, f));
+            all.sort((a, b) => { for (let [f, d] of ord) {
+                let c = cmp(sK(a, f), sK(b, f));
                 if (c)
                     return c * d;
             } return 0; });
-            const items = (q.items = limit == null ? all : all.slice(0, Math.max(0, limit | 0))), n = items.length;
-            const hasMore = all.length > n || !!q.hasMore, complete = !!(q.loaded && (raw === 'live' || maskTimer));
-            const hasAny = !!(q.loaded || entities.size || slots.length);
+            let items = (q.it = lim == N ? all : all.slice(0, mx(0, lim | 0))), n = items.length, hasMore = all.length > n || !!q.hm, done = !!(q.ld && (raw === LV || mT)), has = !!(q.ld || en.size || sl.length);
             return {
-                items, totalKnown: n, hasMore, asOfSeq: seq, nextCursor: hasMore ? q.cursor : null,
-                completeness: complete ? 'complete' : hasAny && raw === 'offline' ? 'stale-offline' : !hasAny && raw === 'hydrating' ? 'loading' : 'partial-cache',
-                totalExact: complete ? (!pending && q.total != null ? q.total : hasMore ? null : n) : null,
-                loadMore: () => (q.hasMore && q.cursor ? load(q.cursor) : Promise.resolve()),
+                items, totalKnown: n, hasMore, asOfSeq: seq, nextCursor: hasMore ? q.cur : N,
+                completeness: done ? 'complete' : has && raw === OF ? 'stale-offline' : !has && raw === 'hydrating' ? 'loading' : 'partial-cache',
+                totalExact: done ? (!pend && q.tot != N ? q.tot : hasMore ? N : n) : N,
+                loadMore: () => q.hm && q.cur ? load(q.cur) : safe(),
             };
-        };
-        const q = { scope, spec, watched, items: [], cursor: null, total: null, publish: () => { if (queries.has(q))
-                out.value = compute(); }, load };
-        const out = signal(untrack(compute), { equals: (a, b) => deepEqual({ ...a, asOfSeq: 0, loadMore: 0 }, { ...b, asOfSeq: 0, loadMore: 0 }) });
-        if (!closed && !sig.aborted) {
-            queries.add(q);
-            listen(sig, 'abort', () => queries.delete(q), true);
-            if (raw === 'live' && !resyncing)
+        }, q = { sc, sp, wt, it: [], cur: N, tot: N, pb: () => { if (qs.has(q))
+                out.value = comp(); }, load }, out = signal(untrack(comp), { equals: (a, b) => eq({ ...a, asOfSeq: 0, loadMore: 0 }, { ...b, asOfSeq: 0, loadMore: 0 }) });
+        if (!cl && !sig.aborted) {
+            qs.add(q);
+            on(sig, 'abort', () => qs.delete(q), !0);
+            if (raw === LV && !rsy)
                 void load();
         }
         return out;
-    };
-    const lazyCell = (id, group, read) => ({
+    }, lC = (id, g, r) => ({
         get value() {
             if (!isTracking())
-                return read();
-            const c = cells.get(id) ?? { group, read, sig: signal(0, {
-                    equals: deepEqual,
-                    onWatched(init) { cells.set(id, c); init(read()); },
-                    onUnwatched() { if (cells.get(id) === c)
-                        cells.delete(id); },
-                }) };
-            const v = c.sig.value;
-            return cells.get(id) === c ? v : read();
+                return r();
+            let c = cs.get(id) ?? { g, r, s: signal(0, {
+                    equals: eq,
+                    onWatched(init) { cs.set(id, c); init(r()); },
+                    onUnwatched() { if (cs.get(id) === c)
+                        cs.delete(id); },
+                }) }, v = c.s.value;
+            return cs.get(id) === c ? v : r();
         },
-        peek: read,
-    });
-    const selectEntity = (k, field) => lazyCell(field !== undefined ? `${k}\0${field}` : k, k, () => (field !== undefined ? fieldsOf(entityAt(k))?.[field] : entityAt(k)));
-    publishSync();
-    const onUrl = () => batch(() => { for (const [k, [sig, fb]] of locals)
+        peek: r,
+    }), selE = (k, f) => lC(f === U ? k : `${k}\0${f}`, k, () => (f === U ? eAt(k) : fOf(eAt(k))?.[f])), onUrl = () => batch(() => { for (let [k, [sig, fb]] of lc)
         if (k[0] === 'u')
-            sig.value = readUrl(k.slice(1), fb); });
-    url?.subscribe ? listen(lifeSig, 'abort', url.subscribe(onUrl)) : listen(url ? globalThis : undefined, 'popstate', onUrl);
-    if (channel)
-        channel.onmessage = ({ data }) => {
-            const m = data;
-            if (closed || !m || m.tab === tab)
+            sig.value = rUrl(k.slice(1), fb); }), rmSl = (s) => pSl(s, N, !0).then(kick);
+    pub();
+    url?.subscribe ? on(lSig, 'abort', url.subscribe(onUrl)) : on(url ? G : U, 'popstate', onUrl);
+    if (ch)
+        ch.onmessage = ({ data }) => {
+            let m = data;
+            if (cl || !m || m.tab === tab)
                 return;
             if (m.purge)
                 return void api.purgeAll();
-            if (m.key != null)
-                return setPersisted(m.key, m.val);
-            const s = findSlot(m.id) ?? findSlot(m.entry?.clientOpId), src = m.entry ?? m.final;
-            const next = m.entry ? retain(m.entry) : m.final && !RANK[m.final.status] ? retain(m.final) : null;
-            if (s ? s !== inflight : m.entry && next) {
-                void putSlot(s ?? (slots[slots.length] = { entry: next, rebases: 0, nextAt: 0, waiters: [] }), next, !m.entry || !RANK[m.entry.status] || RANK[m.entry.status] > 2, src, m.to, false);
+            if (m.key != N)
+                return setL(m.key, m.val);
+            let s = fSl(m.id) ?? fSl(m.entry?.clientOpId), nx = ret(m.entry || (m.final && !RK[m.final.status] ? m.final : N));
+            if (s ? s !== inf : m.entry && nx) {
+                void pSl(s ?? (sl[sl.length] = mkS(nx)), nx, !m.entry || !RK[m.entry.status] || RK[m.entry.status] > 2, m.entry ?? m.final, m.to, !1);
             }
             else if (m.to && m.id && m.to !== m.id)
-                aliases.set(m.id, m.to);
+                al.set(m.id, m.to);
             kick();
         };
-    listen(globalThis, 'online', onOnline);
-    listen(globalThis, 'offline', () => { if (!closed)
-        setPhase('offline'); });
-    listen(globalThis, 'pagehide', () => { void flushCheckpoint(); });
-    listen(globalThis.document, 'visibilitychange', () => { if (globalThis.document?.visibilityState === 'visible')
-        onOnline(); });
-    const ready = safe(storage?.load()).then(async (dump) => {
-        const meta = dump?.meta, stale = !!(meta && meta.schemaVersion !== schemaVersion);
-        if (stale && !closed && !gen)
-            await safe(storage?.clearRemoteCache());
-        if (closed || gen)
+    for (let [ev, fn] of [['online', onUp], ['offline', () => { if (!cl)
+                setP(OF); }], ['pagehide', () => { void flushCheckpoint(); }], ['pageshow', onUp]])
+        on(G, ev, fn);
+    on(G.document, 'visibilitychange', () => { if (G.document?.visibilityState === 'visible')
+        onUp(); });
+    let ready = safe(stg?.load()).then(async (d) => {
+        let meta = d?.meta, stale = !!(meta && meta.schemaVersion !== schemaVersion);
+        if (stale && okG(0))
+            await safe(stg?.clearRemoteCache());
+        if (!okG(0))
             return;
-        const early = slots.splice(0), earlyIds = new Set(early.map((s) => canonical(s.entry.clientOpId)));
-        let dirtyOb = early.length > 0;
+        let early = sl.splice(0), eIds = new Set(early.map((s) => can(s.e.clientOpId))), dOb = early.length > 0;
         batch(() => {
-            if (dump) {
-                for (const k of Object.keys(dump.localPersisted))
-                    if (!Object.hasOwn(localDb, k))
-                        setPersisted(k, dump.localPersisted[k]);
+            if (d) {
+                for (let k of K(d.localPersisted))
+                    if (!H(ldb, k))
+                        setL(k, d.localPersisted[k]);
                 if (!stale && (!meta || meta.storeId === storeId)) {
                     if (meta) {
-                        storeUid = meta.storeUid ?? null;
+                        storeUid = meta.storeUid ?? N;
                         seq = meta.lastSeq;
-                        ingestor.reset(meta.lastTxSeq);
+                        ing.reset(meta.lastTxSeq);
                     }
-                    for (const rec of [...dump.nodes, ...dump.rows])
-                        putEntity(rec);
-                    for (const e of dump.edges)
-                        putEdge(edges, e);
+                    for (let r of [...d.nodes, ...d.rows])
+                        pEnt(r);
+                    for (let e of d.edges)
+                        pE(ed, e);
                 }
-                for (const e of dump.outbox)
-                    if (e.storeId === storeId && !earlyIds.has(canonical(e.clientOpId)) && !findSlot(e.clientOpId)) {
-                        const unk = (e.door === 'one-way') && e.status === 'inflight';
+                for (let e of d.outbox)
+                    if (e.storeId === storeId && !eIds.has(can(e.clientOpId)) && !fSl(e.clientOpId)) {
+                        let unk = e.door === OW && e.status === IF;
                         if (unk)
-                            dirtyOb = true;
-                        slots.push({ entry: unk ? { ...e, status: 'unknown' } : e, rebases: 0, nextAt: 0, waiters: [] });
+                            dOb = !0;
+                        sl.push(mkS(unk ? { ...e, status: UK } : e));
                     }
             }
-            for (const k of Object.keys(localDb))
-                if (localDb[k] === undefined)
-                    delete localDb[k];
-            slots.push(...early);
-            hydrated = true;
+            for (let k of K(ldb))
+                if (ldb[k] === U)
+                    delete ldb[k];
+            sl.push(...early);
+            hy = !0;
             evict();
             if (retire())
-                dirtyOb = true;
-            publishSync(true);
-            flushViews();
+                dOb = !0;
+            pub(!0);
+            flV();
         });
-        if (dirtyOb)
-            await saveOutbox();
-        if (!closed && !gen)
-            connect();
-    });
-    const dropSlot = (s) => putSlot(s, null, true).then(kick);
-    const api = {
+        if (dOb)
+            await sOb();
+        if (okG(0))
+            conn();
+    }), api = {
         ready, sync, outbox,
-        node: (id) => selectEntity(`node:${id}`),
-        nodeField: (id, field) => selectEntity(`node:${id}`, field),
-        row: (table, pk) => selectEntity(keyOf({ table, pk })),
-        rowField: (table, pk, col) => selectEntity(keyOf({ table, pk }), col),
-        edges: (id, dir = 'out', kind) => lazyCell(`e:${id}\0${dir}\0${kind == null ? '*' : `=${kind}`}`, `e:${id}`, () => {
-            const map = new Map(edges);
-            forOverlay((at, tag, p) => {
-                if (tag === 'PutEdge')
-                    putEdge(map, { src: p.src, dst: p.dst, kind: p.kind ?? '', created_at: at });
-                else if (tag === 'DeleteEdge')
-                    removeEdges(map, p.src, p.dst, p.kind);
-                else if (tag === 'DeleteNode')
-                    removeEdges(map, p.id);
+        node: (id) => selE(`node:${id}`),
+        nodeField: (id, f) => selE(`node:${id}`, f),
+        row: (table, pk) => selE(kOf({ table, pk })),
+        rowField: (table, pk, f) => selE(kOf({ table, pk }), f),
+        edges: (id, dir = 'out', kind) => lC(`e:${id}\0${dir}\0${kind == N ? '*' : '=' + kind}`, 'e:' + id, () => {
+            let map = new Map(ed), dst = /^(human|agent|role|node):/.test(id) ? id : 'node:' + id;
+            ovl((at, tg, p) => {
+                if (tg === 'PutEdge')
+                    pE(map, { src: p.src, dst: p.dst, kind: p.kind ?? '', created_at: at });
+                else if (tg === 'DeleteEdge')
+                    rmE(map, p.src, p.dst, p.kind);
+                else if (tg === 'DeleteNode')
+                    rmE(map, p.id);
             });
-            return [...map.keys()].sort().map((k) => map.get(k)).filter((e) => (dir === 'in' ? e.dst === `node:${id}` : e.src === id) && (kind == null || e.kind === kind));
+            return [...map.keys()].sort().map((k) => map.get(k)).filter((e) => (dir === 'in' ? e.dst === dst : e.src === id) && (kind == N || e.kind === kind));
         }),
-        query: liveQuery,
-        queryTable: liveQuery,
+        query: lQ,
+        queryTable: lQ,
         async mutate(tx) {
-            ensureSlot();
-            const cid = tx.clientOpId, oneWay = (tx.door === 'one-way'), id = cid ?? mintUuidV7(now()), existing = findSlot(id), dependsOn = [...new Set(tx.dependsOn)];
-            if (!tx.ops.length || (cid != null && !/^(?!\.\.?$)[\w.:-]{1,128}$/.test(cid)))
-                throwErr('E_INVALID_OP');
-            if (oneWay && raw !== 'live')
-                throwErr(raw === 'auth_required' ? 'E_AUTH_REQUIRED' : 'E_OFFLINE_ONE_WAY');
-            if (existing)
-                return RANK[existing.entry.status] > 0 && RANK[existing.entry.status] < 3 ? awaitSlot(existing) : existing.entry;
-            if (depRank(dependsOn, id) > 8)
-                throwErr('E_CYCLE_DEP');
-            if (slots.length >= 10000)
-                throwErr('E_OUTBOX_FULL');
-            const { ops, base, pre } = prepare(tx.ops, !tx.preconditions && !oneWay, tx.preconditions);
-            if (!oneWay && !tx.preconditions && !dependsOn.length && ops.length === 1) {
-                const [tag, , k, patch] = opInfo(ops[0]);
-                let prev;
+            eSl();
+            let cid = tx.clientOpId, ow = tx.door === OW, id = cid ?? mintUuidV7(now()), ex = fSl(id), dependsOn = [...new Set(tx.dependsOn)];
+            if (!tx.ops.length || (cid != N && !/^(?!\.\.?$)[\w.:-]{1,128}$/.test(cid)))
+                die('E_INVALID_OP');
+            if (ow && raw !== LV)
+                die(raw === AR ? 'E_AUTH_REQUIRED' : 'E_OFFLINE_ONE_WAY');
+            if (ex)
+                return RK[ex.e.status] > 0 && RK[ex.e.status] < 3 ? wSl(ex) : ex.e;
+            if (dRk(dependsOn, id) > 8)
+                die('E_CYCLE_DEP');
+            if (sl.length >= 1e4)
+                die('E_OUTBOX_FULL');
+            let { ops, base, pre } = prep(tx.ops, !tx.preconditions && !ow, tx.preconditions);
+            if (!ow && !tx.preconditions && !dependsOn.length && ops.length === 1) {
+                let [tg, , k, pt] = oOf(ops[0]), pv;
                 if (k)
-                    for (let i = slots.length - 1; i >= 0 && !prev; i--)
-                        if (slots[i].entry.ops.some((o) => opInfo(o)[2] === k))
-                            prev = slots[i];
-                const pe = prev?.entry;
-                if (prev && pe && pe.door !== 'one-way' && pe.status === 'queued' && !pe.attempts && pe.ops.length === 1 && !pe.dependsOn.length) {
-                    const [pt, pp, , pPatch] = opInfo(pe.ops[0]), isPut = pp.body || pp.values, pb = pe.baseSnapshot[k], pid = pe.clientOpId;
-                    if (isPut && tag.includes('Delete') && !entities.has(k) && pe.preconditions.every((c) => !opInfo(c)[1].expected)
-                        && !slots.some((o) => o.entry.dependsOn.some((d) => canonical(d) === pid))) {
-                        aliases.set(id, pid);
-                        void ackSlot(prev);
-                        return prev.entry;
+                    for (let i = sl.length - 1; i >= 0 && !pv; i--)
+                        if (sl[i].e.ops.some((o) => oOf(o)[2] === k))
+                            pv = sl[i];
+                let pe = pv?.e;
+                if (pv && pe && pe.door !== OW && pe.status === QD && !pe.attempts && pe.ops.length === 1 && !pe.dependsOn.length) {
+                    let [ptg, pp, , pp2] = oOf(pe.ops[0]), iP = pp.body || pp.values, pb = pe.baseSnapshot[k], pid = pe.clientOpId;
+                    if (iP && tg.includes('Delete') && !en.has(k) && pe.preconditions.every((c) => !oOf(c)[1].expected)
+                        && !sl.some((o) => o.e.dependsOn.some((d) => can(d) === pid))) {
+                        al.set(id, pid);
+                        void aSl(pv);
+                        return pv.e;
                     }
-                    const folded = patch && (isPut || pt === tag) && mergePatch((pp.body ?? pp.values ?? pPatch), patch, !pp.body);
-                    if (isRecord(folded)) {
-                        const kb = isPut ? pb : { ...base[k], ...pb };
-                        if (!isPut && pPatch)
-                            for (const f of Object.keys(pPatch))
-                                if (!pb || !Object.hasOwn(pb, f))
+                    let fd = pt && (iP || ptg === tg) && mp((pp.body ?? pp.values ?? pp2), pt, !pp.body);
+                    if (isO(fd)) {
+                        let kb = iP ? pb : { ...base[k], ...pb };
+                        if (!iP && pp2)
+                            for (let f of K(pp2))
+                                if (!pb || !H(pb, f))
                                     delete kb[f];
-                        aliases.set(id, pid);
-                        const nextOp = isPut ? makePut(pp, folded, pp.tags) : { [pt]: { ...pp, [pp.patch ? 'patch' : 'fields']: folded } };
-                        void updateSlot(prev, { baseSnapshot: { ...pe.baseSnapshot, ...(kb && { [k]: kb }) }, ops: [nextOp] });
-                        return awaitSlot(prev, true);
+                        al.set(id, pid);
+                        let no = iP ? mkPut(pp, fd, pp.tags) : { [ptg]: { ...pp, [pp.patch ? 'patch' : 'fields']: fd } };
+                        void uSl(pv, { baseSnapshot: { ...pe.baseSnapshot, ...(kb && { [k]: kb }) }, ops: [no] });
+                        return wSl(pv, !0);
                     }
                 }
             }
-            const slot = { entry: { clientOpId: id, storeId, door: tx.door, dependsOn, preconditions: pre, ops, baseSnapshot: base, status: 'queued', attempts: 0, createdAt: now() }, rebases: 0, nextAt: 0, owned: true, waiters: [] };
-            slots.push(slot);
-            void putSlot(slot, slot.entry);
-            return awaitSlot(slot, true);
+            let s = mkS({ clientOpId: id, storeId, door: tx.door, dependsOn, preconditions: pre, ops, baseSnapshot: base, status: QD, attempts: 0, createdAt: now() }, !0);
+            sl.push(s);
+            void pSl(s, s.e);
+            return wSl(s, !0);
         },
         async resolveConflict(cid, choice) {
-            const s = ensureSlot(cid);
-            if (!s || s.entry.status !== 'conflict')
+            let s = eSl(cid);
+            if (!s || s.e.status !== 'conflict')
                 return;
             if (choice === 'take-server')
-                return dropSlot(s);
-            const src = choice === 'keep-mine' ? s.entry.ops.map((op) => {
-                const [, p, k, patch] = opInfo(op), snap = k ? snaps.get(k) : undefined;
-                return k && patch && !entities.has(k) ? makePut(p, mergePatch((fieldsOf(snap) ?? s.entry.baseSnapshot[k]) ?? {}, patch, !p.patch), snap?.tags) : op;
+                return rmSl(s);
+            let src = choice === 'keep-mine' ? s.e.ops.map((op) => {
+                let [, p, k, pt] = oOf(op), sp = k ? sn.get(k) : U;
+                return k && pt && !en.has(k) ? mkPut(p, mp((fOf(sp) ?? s.e.baseSnapshot[k]) ?? {}, pt, !p.patch), sp?.tags) : op;
             }) : choice.merged;
             if (!src.length)
-                throwErr('E_INVALID_OP');
-            const { ops, base, pre } = prepare(src, true, undefined, true);
-            s.rebases = 0;
-            await requeueSlot(s, { ops, baseSnapshot: base, preconditions: pre }, true);
+                die('E_INVALID_OP');
+            let { ops, base, pre } = prep(src, !0, U, !0);
+            s.rb = 0;
+            await qSl(s, { ops, baseSnapshot: base, preconditions: pre }, !0);
         },
-        dismissOp(cid) { const s = findSlot(cid); if (!closed && s && RANK[s.entry.status] > 2 && RANK[s.entry.status] < 5)
-            void dropSlot(s); },
-        checkUnknown: async (cid) => { await probe(findSlot(cid)); return findSlot(cid)?.entry; },
-        async retryUnknown(cid) { const s = ensureSlot(cid); return s?.entry.status === 'unknown' ? ((s.owned = true), requeueSlot(s, { createdAt: now() }, true)) : s?.entry; },
-        resumeAuth() { if (!closed && raw === 'auth_required') {
-            setPhase('reconnecting');
-            connect();
+        dismissOp(cid) { let s = fSl(cid); if (!cl && s && RK[s.e.status] > 2 && RK[s.e.status] < 5)
+            void rmSl(s); },
+        checkUnknown: async (cid) => { await probe(fSl(cid)); return fSl(cid)?.e; },
+        async retryUnknown(cid) { let s = eSl(cid); return s?.e.status === UK ? ((s.own = !0), qSl(s, { createdAt: now() }, !0)) : s?.e; },
+        resumeAuth() { if (!cl && raw === AR) {
+            setP(RC);
+            conn();
         } },
-        local(scope, key, fallback) {
-            const c = scope[0];
-            let h = locals.get(c + key);
+        local(scope, key, fb) {
+            let c = scope[0], h = lc.get(c + key);
             if (!h) {
-                const def = structuredClone(fallback);
-                locals.set(c + key, (h = [signal(c === 'p' && localDb[key] !== undefined ? localDb[key] : c === 'u' ? readUrl(key, def) : def, { equals: deepEqual }), def]));
+                let def = SC(fb);
+                lc.set(c + key, h = [signal(c === 'p' && ldb[key] !== U ? ldb[key] : c === 'u' ? rUrl(key, def) : def, { equals: eq }), def]);
             }
-            const [sig, def] = h;
+            let [sig, def] = h;
             return {
                 get value() { return sig.value; },
                 set value(val) {
-                    const copy = structuredClone(val), stored = deepEqual(copy, def) ? undefined : copy;
-                    sig.value = copy;
+                    let cp = SC(val), sv = eq(cp, def) ? U : cp;
+                    sig.value = cp;
                     if (c === 'p') {
-                        setPersisted(key, stored, !hydrated);
-                        if (!closed) {
-                            void safe(storage?.saveLocal(key, stored));
-                            postTab({ tab, key, val: stored });
+                        setL(key, sv, !hy);
+                        if (!cl) {
+                            void safe(stg?.saveLocal(key, sv));
+                            post({ tab, key, val: sv });
                         }
                     }
-                    else if (c === 'u' && !closed)
-                        url?.write(key, stored === undefined ? null : typeof def === 'string' && typeof stored === 'string' ? stored : JSON.stringify(stored));
+                    else if (c === 'u' && !cl)
+                        url?.write(key, sv === U ? N : isS(def) && isS(sv) ? sv : JSON.stringify(sv));
                 },
                 peek: () => sig.peek(),
             };
         },
         flushCheckpoint,
         async purgeAll() {
-            batch(() => { wipe(true); setPhase('offline'); });
+            batch(() => { wipe(!0); setP(OF); });
             try {
-                globalThis.sessionStorage?.clear();
+                G.sessionStorage?.clear();
             }
             catch { }
-            await safe(storage?.purge());
-            await safe(opts.onPurge?.());
+            await safe(stg?.purge());
+            await safe(cfg.onPurge?.());
         },
         dispose() {
-            if (closed > 1)
+            if (cl > 1)
                 return;
-            closed = 2;
+            cl = 2;
             life.abort();
-            queries.clear();
-            cells.clear();
+            qs.clear();
+            cs.clear();
             wipe();
-            ingestor.dispose();
-            storage?.close();
-            if (!opts.queue)
-                queue.dispose();
+            ing.dispose();
+            stg?.close();
+            if (!cfg.queue)
+                qu.dispose();
         },
     };
     return api;

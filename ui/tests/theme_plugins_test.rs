@@ -5,7 +5,7 @@
 
 mod common;
 
-use impromptu_host::plugin::{parse_plugin_manifest_str, PluginPolicyConfig};
+use impromptu_core::plugin::{parse_plugin_manifest_str, PluginPolicyConfig};
 use impromptu_ui::{start_server, ServerConfig};
 use serde_json::Value;
 use std::path::Path;
@@ -178,6 +178,7 @@ grant_manifest = true
     cfg.hot_reload = false;
     cfg.config_path = Some(cfg_path.clone());
     cfg.plugin_roots = vec![plugins_dir.clone()];
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     let srv = start_server(cfg).await.unwrap();
     let addr = srv.addr();
 
@@ -227,6 +228,7 @@ async fn tokens_css_purity_and_accent_derivation() {
     let mut cfg = ServerConfig::new(&db_path);
     cfg.bind = "127.0.0.1:0".into();
     cfg.hot_reload = false;
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     let srv = start_server(cfg).await.unwrap();
     let addr = srv.addr();
 

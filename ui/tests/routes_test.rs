@@ -1,6 +1,28 @@
 use crate::common::*;
-use impromptu_ui::{is_loopback_host, resolve_frontend_dir, ServerConfig};
+use impromptu_ui::{is_loopback_host, resolve_frontend_dir, ServerConfig, ServerHandle};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+async fn start_wildcard_server(mut cfg: ServerConfig) -> ServerHandle {
+    cfg.port = 0;
+    let mut last_err = match impromptu_ui::start_server(cfg.clone()).await {
+        Ok(srv) => return srv,
+        Err(e) if e.contains("Address already in use") => e,
+        Err(e) => panic!("start_server({}:0) failed: {e}", cfg.bind),
+    };
+    // Wildcard 0.0.0.0:0 can hit EADDRINUSE when a shared host saturates
+    // ip_local_port_range (32768..=60999) on a non-loopback interface; fall
+    // back to an unbound port below the ephemeral range.
+    let start = (std::process::id() % 4000) as u16;
+    for offset in 0..256u16 {
+        cfg.port = 24_000 + (start + offset) % 4000;
+        match impromptu_ui::start_server(cfg.clone()).await {
+            Ok(srv) => return srv,
+            Err(e) if e.contains("Address already in use") => last_err = e,
+            Err(e) => panic!("start_server({}:{}) failed: {e}", cfg.bind, cfg.port),
+        }
+    }
+    panic!("start_server({}) exhausted fallback ports: {last_err}", cfg.bind);
+}
 
 #[tokio::test]
 async fn pwa_shell_security_and_cli() {
@@ -19,7 +41,8 @@ async fn pwa_shell_security_and_cli() {
             b"",
         ),
         ("/sw.js", "text/javascript; charset=utf-8", b""),
-        ("/icon.svg", "image/svg+xml; charset=utf-8", b""),
+        ("/favicon.svg", "image/svg+xml; charset=utf-8", b"<svg "),
+        ("/icon.svg", "image/svg+xml; charset=utf-8", b"<svg "),
         ("/icon-192.png", "image/png", png),
         ("/icon-512.png", "image/png", png),
         ("/icon-512-maskable.png", "image/png", png),
@@ -42,9 +65,8 @@ async fn pwa_shell_security_and_cli() {
         );
         assert!(
             !h.contains("access-control-allow-origin")
-                && (!matches!(p, "/" | "/manifest.webmanifest")
-                    || h.contains("cache-control: no-store"))
-                && (p != "/sw.js" || h.contains("cache-control: no-cache")),
+                && (!matches!(p, "/" | "/manifest.webmanifest" | "/sw.js")
+                    || h.contains("cache-control: no-store")),
             "{p}: headers={h}"
         );
         let hd = u.http("HEAD", p, &[], None).await;
@@ -163,7 +185,7 @@ async fn pwa_shell_security_and_cli() {
     }
     mj(
         &u.req("GET", "/manifest.webmanifest", None, 200).await,
-        r##"{"name":"Impromptu","short_name":"Impromptu","start_url":"/","theme_color":"#fbfbfa","background_color":"#fbfbfa"}"##,
+        r##"{"name":"Impromptu","short_name":"Impromptu","start_url":"/","theme_color":"#282c34","background_color":"#282c34"}"##,
     );
     // Cookie-driven SSR parity for / and /manifest.webmanifest (for Chrome WebAPK fetcher & first-paint SSR).
     let ssr_root = u
@@ -199,7 +221,7 @@ async fn pwa_shell_security_and_cli() {
         &ssr_mf_val,
         r##"{"theme_color":"#050607","background_color":"#050607"}"##,
     );
-    // Malformed / prototype-like cookie safely falls back to default light #fbfbfa.
+    // Malformed / prototype-like cookie safely falls back to default terminal-one-dark #282c34.
     let bad_root = u
         .http(
             "GET",
@@ -211,7 +233,7 @@ async fn pwa_shell_security_and_cli() {
     assert_eq!(bad_root.status, 200);
     check_html(
         bad_root.body(),
-        r##"<meta name="color-scheme" content="light dark"> ;; <meta name="theme-color" content="#fbfbfa">"##,
+        r##"data-theme="terminal-one-dark" ;; data-scheme="dark" ;; <meta name="color-scheme" content="dark"> ;; <meta name="theme-color" content="#282c34">"##,
         r#"data-theme="constructor""#,
     );
     let sw = u.http("GET", "/sw.js", &[], None).await;
@@ -255,7 +277,7 @@ async fn pwa_shell_security_and_cli() {
     rcfg.port = 0;
     rcfg.allow_remote = true;
     rcfg.auth_token = Some("rem-secret-tok".into());
-    let srv = start_server(rcfg).await.unwrap();
+    let srv = start_wildcard_server(rcfg).await;
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), srv.addr().port());
     let hr = [
         ("Host", "remote.example"),
@@ -362,7 +384,7 @@ async fn pwa_shell_security_and_cli() {
     no_auth_cfg.port = 0;
     no_auth_cfg.allow_remote = true;
     no_auth_cfg.allow_unauthenticated = true;
-    let no_auth_srv = start_server(no_auth_cfg).await.unwrap();
+    let no_auth_srv = start_wildcard_server(no_auth_cfg).await;
     let na_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), no_auth_srv.addr().port());
     assert_eq!(
         raw_http(
@@ -972,12 +994,18 @@ fn frontend_and_backend_route_coverage() {
         for entry in std::fs::read_dir(dir).unwrap() {
             let p = entry.unwrap().path();
             if p.is_dir() {
-                if p.file_name().and_then(|n| n.to_str()) == Some("dist") {
+                if matches!(p.file_name().and_then(|n| n.to_str()), Some("dist" | "tests")) {
                     continue;
                 }
                 collect_ts_sources(&p, out);
             } else if matches!(p.extension().and_then(|e| e.to_str()), Some("ts" | "tsx")) {
-                out.push(p);
+                let is_test = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".test.ts") || n.ends_with(".test.tsx"));
+                if !is_test {
+                    out.push(p);
+                }
             }
         }
     }
@@ -989,6 +1017,41 @@ fn frontend_and_backend_route_coverage() {
         let mut i = 0;
         while i < bytes.len() {
             let q = bytes[i];
+            // Skip line/block comments so JSDoc references like `` `/api/agents*` `` are ignored.
+            // Require a comment-starting delimiter before `/` so `http://` and regex `\-/*` stay intact.
+            let comment_start = i == 0
+                || matches!(bytes[i - 1], b' ' | b'\t' | b'\n' | b'\r' | b'{' | b'}' | b';' | b')');
+            if q == b'/' && comment_start && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'/' {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if bytes[i + 1] == b'*' {
+                    i += 2;
+                    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+            }
+            if (q == b'\'' || q == b'"')
+                && !prefixes.iter().any(|p| src[i + 1..].starts_with(p))
+            {
+                i += 1;
+                while i < bytes.len() && bytes[i] != q && bytes[i] != b'\n' {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                i = (i + 1).min(bytes.len());
+                continue;
+            }
             if (q == b'\'' || q == b'"' || q == b'`')
                 && prefixes.iter().any(|p| src[i + 1..].starts_with(p))
             {
@@ -4220,9 +4283,11 @@ async fn m0b_immutable_assets_plugin_isolation_cors_and_symlink_confinement() {
             find_header(&hr_sw.headers, "service-worker-allowed"),
             Some("/")
         );
-        assert_eq!(
-            find_header(&hr_sw.headers, "cache-control"),
-            Some("no-cache")
+        assert!(
+            find_header(&hr_sw.headers, "cache-control")
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .contains("no-store")
         );
         assert_eq!(
             hr_sw.body(),
@@ -4257,7 +4322,7 @@ async fn m0b_immutable_assets_plugin_isolation_cors_and_symlink_confinement() {
     rcfg.auth_token = Some("m0b-remote-token".into());
     rcfg.plugin_roots = all_plugin_roots;
     rcfg.config_path = Some(cfg_toml);
-    let srv = impromptu_ui::start_server(rcfg).await.unwrap();
+    let srv = start_wildcard_server(rcfg).await;
     let raddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), srv.addr().port());
     let pub_boot = raw_http(
         raddr,
@@ -4345,7 +4410,7 @@ async fn m0b_v2_shell_nonced_csp_version_and_sw_headers() {
             Some("text/html; charset=utf-8")
         );
         let cc = find_header(&res.headers, "cache-control").expect("Cache-Control");
-        assert_eq!(cc, "no-store");
+        assert!(cc.contains("no-store"), "expected no-store on /: {cc}");
         assert!(!cc.contains("immutable"));
         assert_eq!(
             find_header(&res.headers, "x-content-type-options"),
@@ -4408,9 +4473,12 @@ async fn m0b_v2_shell_nonced_csp_version_and_sw_headers() {
             "--imp-text-scale",
             "data-motion",
             "viewport-fit=cover, interactive-widget=resizes-content",
-            "<meta name=\"color-scheme\" content=\"light dark\">",
-            "<meta name=\"theme-color\" content=\"#fbfbfa\">",
-            "<link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png\">",
+            "<meta name=\"color-scheme\" content=\"dark\">",
+            "<meta name=\"theme-color\" content=\"#282c34\">",
+            "<link rel=\"icon\" href=\"/icon-192.png?v=fafaf9-18181b-r2\" type=\"image/png\" sizes=\"192x192\">",
+            "<link rel=\"icon\" href=\"/icon-512.png?v=fafaf9-18181b-r2\" type=\"image/png\" sizes=\"512x512\">",
+            "<link rel=\"icon\" href=\"/favicon.svg?v=fafaf9-18181b-r2\" type=\"image/svg+xml\" sizes=\"any\">",
+            "<link rel=\"apple-touch-icon\" href=\"/apple-touch-icon.png?v=fafaf9-18181b-r2\" sizes=\"180x180\">",
             "<meta name=\"mobile-web-app-capable\" content=\"yes\">",
             "<meta name=\"apple-mobile-web-app-capable\" content=\"yes\">",
             "<meta name=\"apple-mobile-web-app-status-bar-style\" content=\"black-translucent\">",
@@ -4462,9 +4530,10 @@ async fn m0b_v2_shell_nonced_csp_version_and_sw_headers() {
     // Canonical `/` serves the nonced Workbench shell with top-level hardening headers.
     let root = u.http("GET", "/", &[], None).await;
     assert_eq!(root.status, 200);
-    assert_eq!(
-        find_header(&root.headers, "cache-control"),
-        Some("no-store")
+    assert!(
+        find_header(&root.headers, "cache-control")
+            .unwrap_or("")
+            .contains("no-store")
     );
     assert_eq!(
         find_header(&root.headers, "x-content-type-options"),
@@ -4559,9 +4628,10 @@ async fn m0b_v2_shell_nonced_csp_version_and_sw_headers() {
         find_header(&sw_res.headers, "service-worker-allowed"),
         Some("/")
     );
-    assert_eq!(
-        find_header(&sw_res.headers, "cache-control"),
-        Some("no-cache")
+    assert!(
+        find_header(&sw_res.headers, "cache-control")
+            .unwrap_or("")
+            .contains("no-store")
     );
     assert_eq!(
         find_header(&sw_res.headers, "x-content-type-options"),
@@ -4940,13 +5010,12 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
         let root = fix.path();
         std::fs::write(
             root.join("Cargo.toml"),
-            "[workspace]\nmembers = [\"core\", \"host\", \"imp\"]\n",
+            "[workspace]\nmembers = [\"core\", \"imp\"]\n",
         )
         .unwrap();
         std::fs::write(root.join("AGENTS.md"), "# Agents\n").unwrap();
         for dir in [
-            "core/src",
-            "host/src",
+            "core/src/plugin",
             "imp/src",
             "plugins",
             "verifiers",
@@ -4979,7 +5048,6 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
         }
         for (pkg, name) in [
             ("core", "impromptu-core"),
-            ("host", "impromptu-host"),
             ("imp", "impromptu"),
         ] {
             std::fs::write(
@@ -4988,6 +5056,11 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
             )
             .unwrap();
         }
+        std::fs::write(
+            root.join("core/src/plugin/protocol.rs"),
+            "pub struct ToolDecl;\npub struct EmitMsg;\n",
+        )
+        .unwrap();
         std::fs::write(root.join("README.md"), "# Fixture\n").unwrap();
         std::fs::write(
             root.join("core/README.md"),
@@ -5034,12 +5107,17 @@ assert got_css == css_want, f"{got_css!r} != {css_want!r}"
     for f in ["Cargo.toml", "AGENTS.md"] {
         std::fs::copy(repo_root.join(f), root.join(f)).unwrap();
     }
-    for dir in ["core/src", "host/src", "imp/src", "plugins"] {
+    for dir in ["core/src/plugin", "imp/src", "plugins"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
-    for rel in ["core/Cargo.toml", "host/Cargo.toml", "imp/Cargo.toml"] {
+    for rel in ["core/Cargo.toml", "imp/Cargo.toml"] {
         std::fs::copy(repo_root.join(rel), root.join(rel)).unwrap();
     }
+    std::fs::write(
+        root.join("core/src/plugin/protocol.rs"),
+        "pub struct ToolDecl;\npub struct EmitMsg;\n",
+    )
+    .unwrap();
     std::fs::write(root.join("README.md"), "# Fixture\n").unwrap();
     std::fs::write(
         root.join("core/README.md"),
@@ -6428,6 +6506,8 @@ async fn manifest_webmanifest_tracks_configured_theme_and_query() {
         ("theme=warm-paper&scheme=dark", "#17130f"),
         ("theme=terminal&scheme=light", "#f2f5f4"),
         ("theme=terminal&scheme=dark", "#0c1110"),
+        ("theme=terminal-one-dark&scheme=light", "#f3f4f6"),
+        ("theme=terminal-one-dark&scheme=dark", "#282c34"),
         ("theme=terminal&scheme=light&contrast=more", "#ffffff"),
         ("theme=terminal&scheme=dark&contrast=more", "#050607"),
     ] {
@@ -6438,4 +6518,322 @@ async fn manifest_webmanifest_tracks_configured_theme_and_query() {
         assert_eq!(qbody["theme_color"], expected, "theme_color for {q}");
     }
     srv.shutdown().await;
+}
+
+/// Live headless Chrome CDP regression test for task-6314:
+/// (1) `ui_build_id` change on live SSE event auto-reloads cleanly when idle (1x, zero loop)
+///     while preserving URL (`/?view=settings`).
+/// (2) `ui_build_id` change while typing in an input does NOT interrupt/drop user input and
+///     surfaces the one-tap Reload indicator (`data-update-available="true"`).
+/// (3) Settings topbar `Reload` button at `443x862` and `1440x900` has `>=36px` touch target,
+///     `0px` horizontal overflow/clip, and triggers a clean reload to the latest build.
+#[tokio::test]
+async fn hot_reload_live_chrome_cdp_auto_reload_busy_defer_and_settings_button() {
+    let plug_tmp = tempfile::tempdir().expect("tempdir");
+    let ext_ui = plug_tmp.path().join("ext_hr/ui");
+    std::fs::create_dir_all(&ext_ui).unwrap();
+    let js_path = ext_ui.join("panel.js");
+    std::fs::write(&js_path, "export const rev = 1;\n").unwrap();
+    let pr = plug_tmp.path().to_path_buf();
+
+    let u = Ui::start_cfg("hot_reload_cdp.db", move |c| {
+        let mut c = c.with_embedded_plugin_assets([impromptu_ui::EmbeddedPluginAssetPack {
+            plugin: "workbench",
+            assets: impromptu_workbench::EMBEDDED_UI_ASSETS,
+        }]);
+        c.hot_reload = true;
+        c.poll_ms = 25;
+        c.plugin_roots.push(pr);
+        c
+    })
+    .await;
+
+    let settings_url = format!("http://{}/?view=settings", u.addr);
+    let js_path_str = js_path.to_string_lossy().to_string();
+
+    let py = r#"
+import asyncio, json, os, subprocess, sys, tempfile, time, urllib.request, websockets
+
+settings_url, js_path = sys.argv[1:3]
+chrome = os.environ.get("CHROME_BIN") or "/usr/bin/google-chrome"
+swarm_tmp = os.environ.get("SWARM_TMP_ROOT") or os.environ.get("TEST_TMPDIR") or f"/tmp/swarm-{os.getuid()}"
+os.makedirs(swarm_tmp, exist_ok=True)
+
+with tempfile.TemporaryDirectory(dir=swarm_tmp, ignore_cleanup_errors=True) as prof:
+    proc = subprocess.Popen(
+        [
+            chrome,
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--remote-debugging-port=0",
+            f"--user-data-dir={prof}",
+            "--window-size=443,862",
+            "about:blank",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        port = None
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            pf = os.path.join(prof, "DevToolsActivePort")
+            if os.path.exists(pf):
+                with open(pf) as f:
+                    first = f.readline().strip()
+                if first.isdigit():
+                    port = int(first)
+                    break
+            time.sleep(0.05)
+        assert port, "Chrome DevToolsActivePort did not appear"
+
+        targets = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list").read())
+        ws_url = next(t["webSocketDebuggerUrl"] for t in targets if t.get("type") == "page")
+
+        async def run():
+            async with websockets.connect(ws_url, max_size=16 * 1024 * 1024) as ws:
+                seq = 0
+                pending = {}
+                load_events = 0
+
+                async def reader():
+                    nonlocal load_events
+                    async for raw in ws:
+                        msg = json.loads(raw)
+                        if "id" in msg and msg["id"] in pending:
+                            pending.pop(msg["id"]).set_result(msg)
+                        elif msg.get("method") == "Page.loadEventFired":
+                            load_events += 1
+
+                reader_task = asyncio.create_task(reader())
+
+                async def cdp(method, params=None):
+                    nonlocal seq
+                    seq += 1
+                    fut = asyncio.get_running_loop().create_future()
+                    pending[seq] = fut
+                    await ws.send(json.dumps({"id": seq, "method": method, "params": params or {}}))
+                    res = await asyncio.wait_for(fut, timeout=15)
+                    if "error" in res:
+                        raise RuntimeError(f"CDP {method} error: {res['error']}")
+                    return res.get("result", {})
+
+                async def ev(expr):
+                    r = await cdp("Runtime.evaluate", {"expression": expr, "awaitPromise": True, "returnByValue": True})
+                    if "exceptionDetails" in r:
+                        raise RuntimeError(f"JS error: {r['exceptionDetails']}")
+                    return r.get("result", {}).get("value")
+
+                async def wait_ready():
+                    for _ in range(120):
+                        ok = await ev(
+                            "Boolean(document.querySelector('[data-action=\"reload-ui\"]') && "
+                            "document.querySelector('meta[name=\"imp-ui-build-id\"]')?.content)"
+                        )
+                        if ok:
+                            return
+                        await asyncio.sleep(0.05)
+                    diag = await ev("({ html: document.body.innerHTML.slice(0, 800), meta: document.querySelector('meta[name=\"imp-ui-build-id\"]')?.content ?? null })")
+                    raise AssertionError(f"Workbench Settings topbar reload button did not mount: {diag}")
+
+                await cdp("Page.enable")
+                await cdp("Runtime.enable")
+                await cdp("Emulation.setDeviceMetricsOverride", {
+                    "width": 443, "height": 862, "deviceScaleFactor": 1, "mobile": True
+                })
+                await cdp("Page.navigate", {"url": settings_url})
+                await wait_ready()
+                # Let SSE hello settle.
+                await asyncio.sleep(0.35)
+
+                # (3a) Verify 443x862 Settings topbar Refresh button is always visible, icon-only, and up to date.
+                m443 = await ev("""(() => {
+                    const btn = document.querySelector('[data-action="reload-ui"]');
+                    const pip = btn.querySelector('[data-part="update-indicator"]');
+                    const fb = document.querySelector('#imp-wb-feedback-btn');
+                    const r = btn.getBoundingClientRect();
+                    const fbr = fb ? fb.getBoundingClientRect() : null;
+                    return {
+                        id: document.querySelector('meta[name="imp-ui-build-id"]').content,
+                        hidden: btn.hidden,
+                        display: getComputedStyle(btn).display,
+                        text: (btn.innerText || btn.textContent || '').trim(),
+                        label: btn.getAttribute('aria-label') || '',
+                        upd: btn.dataset.updateReady || '',
+                        pipHidden: Boolean(pip && pip.hidden),
+                        beforeFb: !fb || (btn.nextElementSibling === fb && r.right <= fbr.left + 0.5),
+                        w: r.width, h: r.height, left: r.left, right: r.right,
+                        scrollW: document.documentElement.scrollWidth,
+                        innerW: window.innerWidth,
+                        href: location.search,
+                    };
+                })()""")
+                assert not m443["hidden"] and m443["display"] != "none", m443
+                assert m443["text"] == "" and m443["label"] == "Refresh", m443
+                assert m443["upd"] == "" and m443["pipHidden"] and m443["beforeFb"], m443
+                assert m443["w"] >= 44 and m443["h"] >= 44, f"touch target < 44px: {m443}"
+                assert m443["right"] <= 443.5, f"button clipped right: {m443}"
+                assert m443["scrollW"] <= 443, f"horizontal overflow at 443px: {m443}"
+                id1 = m443["id"]
+                shot_path = os.environ.get("IMP_CAPTURE_SETTINGS_PNG")
+                if shot_path:
+                    import base64
+                    await ev("document.documentElement.dataset.theme='terminal';document.documentElement.dataset.scheme='dark';")
+                    await asyncio.sleep(0.15)
+                    png_res = await cdp("Page.captureScreenshot", {"format": "png"})
+                    with open(shot_path, "wb") as sf:
+                        sf.write(base64.b64decode(png_res["data"]))
+
+                # (1) Idle auto-reload: edit watched plugin JS -> reloads ONCE, preserves ?view=settings, updates build id.
+                await ev("window.__IMP_IDLE_MARKER = 'before';")
+                loads_before = load_events
+                with open(js_path, "w") as f:
+                    f.write("export const rev = 2;\n")
+
+                deadline_r1 = time.time() + 8.0
+                id2 = id1
+                while time.time() < deadline_r1:
+                    if load_events > loads_before:
+                        await wait_ready()
+                        id2 = await ev("document.querySelector('meta[name=\"imp-ui-build-id\"]')?.content || ''")
+                        if id2 and id2 != id1:
+                            break
+                    await asyncio.sleep(0.08)
+                assert id2 != id1, f"expected auto-reload from {id1}, loads {loads_before}->{load_events}"
+                loads_after_r1 = load_events
+                # Verify zero infinite loop over 650ms idle dwell + URL preserved + real reload cleared marker.
+                await asyncio.sleep(0.65)
+                assert load_events == loads_after_r1, f"reload looped: {loads_after_r1} -> {load_events}"
+                state_r1 = await ev("({ marker: window.__IMP_IDLE_MARKER ?? null, search: location.search })")
+                assert state_r1["marker"] is None, state_r1
+                assert "view=settings" in state_r1["search"], state_r1
+
+                # (2) Busy deferral: focus & type in Settings search input, trigger another JS build change.
+                await ev("""(() => {
+                    const inp = document.querySelector('input[type="search"], input[type="text"], input:not([type])');
+                    if (!inp) throw new Error('no settings input found');
+                    inp.focus();
+                    inp.value = 'keep-my-draft-6314';
+                    inp.dispatchEvent(new Event('input', { bubbles: true }));
+                    window.__IMP_BUSY_MARKER = 'alive';
+                })()""")
+                loads_busy = load_events
+                with open(js_path, "w") as f:
+                    f.write("export const rev = 3;\n")
+
+                # Wait for updateAvailable indicator without reloading.
+                busy_ok = False
+                deadline_busy = time.time() + 5.0
+                while time.time() < deadline_busy:
+                    st = await ev("""(() => {
+                        const btn = document.querySelector('[data-action="reload-ui"]');
+                        const inp = document.querySelector('input[type="search"], input[type="text"], input:not([type])');
+                        return {
+                            marker: window.__IMP_BUSY_MARKER ?? null,
+                            val: inp ? inp.value : '',
+                            upd: btn ? (btn.dataset.updateReady || '') : '',
+                            hidden: btn ? btn.hidden : true,
+                        };
+                    })()""")
+                    if st.get("upd") == "true":
+                        busy_ok = True
+                        assert st["marker"] == "alive", st
+                        assert st["val"] == "keep-my-draft-6314", st
+                        assert not st["hidden"], st
+                        break
+                    await asyncio.sleep(0.08)
+                assert busy_ok, "expected data-update-ready='true' while typing"
+                assert load_events == loads_busy, f"must not auto-reload while typing: {loads_busy}->{load_events}"
+
+                # (3b) Verify visible icon-only update-ready geometry at 443x862 and 1440x900, then click to reload.
+                u443 = await ev("""(() => {
+                    const btn = document.querySelector('[data-action="reload-ui"]');
+                    const r = btn.getBoundingClientRect();
+                    return {
+                        hidden: btn.hidden,
+                        text: (btn.innerText || btn.textContent || '').trim(),
+                        label: btn.getAttribute('aria-label') || '',
+                        w: r.width, h: r.height, right: r.right,
+                        scrollW: document.documentElement.scrollWidth,
+                    };
+                })()""")
+                assert not u443["hidden"] and u443["text"] == "" and u443["label"] == "Reload to update", u443
+                assert u443["w"] >= 44 and u443["h"] >= 44, f"touch target < 44px: {u443}"
+                assert u443["right"] <= 443.5, f"button clipped right: {u443}"
+                assert u443["scrollW"] <= 443, f"horizontal overflow at 443px: {u443}"
+
+                await cdp("Emulation.setDeviceMetricsOverride", {
+                    "width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False
+                })
+                await asyncio.sleep(0.15)
+                u1440 = await ev("""(() => {
+                    const btn = document.querySelector('[data-action="reload-ui"]');
+                    const r = btn.getBoundingClientRect();
+                    return {
+                        hidden: btn.hidden,
+                        text: (btn.innerText || btn.textContent || '').trim(),
+                        w: r.width, h: r.height, right: r.right,
+                        scrollW: document.documentElement.scrollWidth,
+                    };
+                })()""")
+                assert not u1440["hidden"] and u1440["text"] == "", u1440
+                assert u1440["w"] >= 32 and u1440["h"] >= 32, u1440
+                assert u1440["right"] <= 1440.5, u1440
+                assert u1440["scrollW"] <= 1440, u1440
+
+                await ev("document.querySelector('[data-action=\"reload-ui\"]').click();")
+                deadline_click = time.time() + 8.0
+                id3 = id2
+                while time.time() < deadline_click:
+                    if load_events > loads_busy:
+                        await wait_ready()
+                        id3 = await ev("document.querySelector('meta[name=\"imp-ui-build-id\"]')?.content || ''")
+                        if id3 and id3 != id2:
+                            break
+                    await asyncio.sleep(0.08)
+                assert id3 != id2, f"manual Reload button did not advance build id from {id2}"
+
+                # (3c) After reloading into rev 3, Refresh button stays visible and clears update-ready state at 1440x900 with 0 overflow.
+                await asyncio.sleep(0.15)
+                m1440 = await ev("""(() => {
+                    const btn = document.querySelector('[data-action="reload-ui"]');
+                    const pip = btn.querySelector('[data-part="update-indicator"]');
+                    const r = btn.getBoundingClientRect();
+                    return {
+                        hidden: btn.hidden,
+                        display: getComputedStyle(btn).display,
+                        text: (btn.innerText || btn.textContent || '').trim(),
+                        label: btn.getAttribute('aria-label') || '',
+                        upd: btn.dataset.updateReady || '',
+                        pipHidden: Boolean(pip && pip.hidden),
+                        w: r.width, h: r.height, right: r.right,
+                        scrollW: document.documentElement.scrollWidth,
+                    };
+                })()""")
+                assert not m1440["hidden"] and m1440["display"] != "none", m1440
+                assert m1440["text"] == "" and m1440["label"] == "Refresh", m1440
+                assert m1440["upd"] == "" and m1440["pipHidden"], m1440
+                assert m1440["w"] >= 32 and m1440["h"] >= 32, m1440
+                assert m1440["right"] <= 1440.5, m1440
+                assert m1440["scrollW"] <= 1440, m1440
+
+                reader_task.cancel()
+
+        asyncio.run(run())
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+"#;
+
+    let out = crate::common::run_cdp_python_script(py, &[&settings_url, &js_path_str]).await;
+    u.end().await;
+    if let Some(out) = out {
+        assert!(
+            out.status.success(),
+            "hot_reload_live_chrome_cdp failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

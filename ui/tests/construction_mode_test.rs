@@ -3,7 +3,7 @@
 //! choreography in `view_spec.ts` & `stage.ts`, Settings/Command Palette toggles,
 //! `[ui].construction_mode` config, and `prefersReducedMotion()` support.
 
-use impromptu_host::{ContextToolExt, ContextTurnExt};
+use impromptu_turn::{ContextToolExt, ContextTurnExt};
 #[allow(dead_code)]
 mod common;
 
@@ -142,7 +142,7 @@ async fn ui_construct_tool_and_skill_registered_on_child_agent_context() {
     let doors = ctx.tool_doors();
     assert_eq!(
         doors.get(impromptu_ui::UI_CONSTRUCT_TOOL_NAME),
-        Some(&impromptu_host::DoorClass::TwoWay)
+        Some(&impromptu_turn::DoorClass::TwoWay)
     );
     let __st = ctx.turn_state(); let bundled = __st.plugin_state
         .get(impromptu_skills::BundledSkills::KEY)

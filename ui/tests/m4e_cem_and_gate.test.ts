@@ -287,7 +287,7 @@ describe('M4-E CEM 2.1.0, /llms.txt, doctor.sh #10h, boot budget & dev gallery g
         `llms.txt missing semantic token ${token}`,
       );
     }
-    for (const theme of ['default', 'warm-paper', 'terminal']) {
+    for (const theme of ['default', 'warm-paper', 'terminal', 'terminal-one-dark']) {
       assert.ok(
         llmsTxt.includes(theme),
         `llms.txt missing built-in theme ${theme}`,

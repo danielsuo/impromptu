@@ -265,7 +265,7 @@ export class ImpPopover extends HTMLElement {
         } }, { signal: sc.signal });
         this.ownerDocument.addEventListener('pointerdown', (e) => {
             const t = e.target instanceof Element ? e.target : null;
-            if (t && !this.contains(t) && !this._resolveAnchor()?.contains(t) && !getResponderChain(t).includes(this))
+            if (t && !t.closest('[data-imp-preserve-overlays]') && !this.contains(t) && !this._resolveAnchor()?.contains(t) && !getResponderChain(t).includes(this))
                 this.hide();
         }, { capture: true, signal: sc.signal });
     }
@@ -322,7 +322,8 @@ export class ImpPopover extends HTMLElement {
             }, { passive: true, signal: corAc.signal });
         }, { signal: sig });
         anc.addEventListener('focusin', () => { stop(); this.show(); }, { signal: sig });
-        anc.addEventListener('focusout', (e) => { const r = e.relatedTarget instanceof Node ? e.relatedTarget : null; if (!r || (!this.contains(r) && !anc.contains(r)))
+        anc.addEventListener('focusout', (e) => { const r = e.relatedTarget instanceof Node ? e.relatedTarget : null; if (isElementInert(this) || (r instanceof Element && r.closest('[data-imp-preserve-overlays]')))
+            return; if (!r || (!this.contains(r) && !anc.contains(r)))
             this.hide(); }, { signal: sig });
     }
     _bindChord() {

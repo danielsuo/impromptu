@@ -1,10 +1,9 @@
 //! Enriched plugin manifest inspection, dependency graph construction, and disable-impact analysis.
 
-use impromptu_host::config::{load_config_json, parse_toml_str, try_load_config};
-use impromptu_host::plugin::{
-    is_reserved_core_table, Capability, EntityScope, FuncContract, ModelDecl, PluginManifest,
-    PluginRuntimeStatus, PluginSpec, TableAccess,
-};
+use impromptu_core::config::{load_config_json, parse_toml_str, try_load_config};
+use impromptu_core::contracts::{EntityScope, FuncContract};
+use impromptu_core::plugin::{is_reserved_core_table, Capability, ModelDecl, PluginManifest, PluginSpec, TableAccess};
+use impromptu_services::plugin_host::PluginRuntimeStatus;
 use impromptu_services::plugin_bridge::PluginRecord;
 use impromptu_services::{
     event_patterns_overlap, extend_unique, is_graph_state_key, is_kernel_event,
@@ -399,13 +398,13 @@ fn build_plugin_details(
         .iter()
         .map(|cb| {
             let mode_str = match cb.mode {
-                impromptu_host::plugin::CallbackMode::Blocking => "blocking",
-                impromptu_host::plugin::CallbackMode::Async => "async",
-                impromptu_host::plugin::CallbackMode::Observe => "observe",
+                impromptu_core::plugin::CallbackMode::Blocking => "blocking",
+                impromptu_core::plugin::CallbackMode::Async => "async",
+                impromptu_core::plugin::CallbackMode::Observe => "observe",
             };
             let delivery_str = match cb.delivery {
-                impromptu_host::plugin::CallbackDelivery::Default => "default",
-                impromptu_host::plugin::CallbackDelivery::Reliable => "reliable",
+                impromptu_core::plugin::CallbackDelivery::Default => "default",
+                impromptu_core::plugin::CallbackDelivery::Reliable => "reliable",
             };
             PluginCallbackDetail {
                 pattern: cb.pattern.clone(),
@@ -426,8 +425,8 @@ fn build_plugin_details(
         .iter()
         .map(|w| {
             let mode = match w.mode {
-                Some(impromptu_host::plugin::WidgetMode::Iframe) => "iframe",
-                Some(impromptu_host::plugin::WidgetMode::Spec) => "spec",
+                Some(impromptu_core::plugin::WidgetMode::Iframe) => "iframe",
+                Some(impromptu_core::plugin::WidgetMode::Spec) => "spec",
                 _ => "module",
             };
             PluginWidgetDetail {
@@ -554,7 +553,7 @@ fn is_group_config_disabled(
     scope: EntityScope,
     group: &str,
 ) -> bool {
-    !impromptu_host::plugin::is_plugin_name_enabled_in_config(
+    !impromptu_core::plugin::is_plugin_name_enabled_in_config(
         root_cfg,
         scope.as_str(),
         group,

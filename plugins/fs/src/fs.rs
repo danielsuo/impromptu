@@ -13,12 +13,12 @@ use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{sinks::UTF8, BinaryDetection, SearcherBuilder};
 use ignore::WalkBuilder;
 use impromptu_core::{Func, Output};
-use impromptu_host::spill::{
+use impromptu_shell::spill::{
     ceil_char_boundary, default_tool_output_spill_dir, ensure_private_spill_dir,
     floor_char_boundary, line_spans, prune_spill_dir, verify_private_dir, write_private_spill_file,
 };
-use impromptu_host::{FuncToolExt, OutputTurnExt, Part, ToolCall};
-use impromptu_host::err_if;
+use impromptu_turn::{FuncToolExt, OutputTurnExt, Part, ToolCall};
+use impromptu_core::err_if;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -33,7 +33,7 @@ const MAX_SEARCH_COLLECT_BYTES: usize = 8 * 1024 * 1024;
 const SPILL_NOTICE_RESERVE: usize = 420;
 const SPILL_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
 const SPILL_MAX_FILES: usize = 256;
-const SKIP_DIRS: &[&str] = &["target", "node_modules", "__pycache__", ".git"];
+pub(crate) const SKIP_DIRS: &[&str] = &["target", "node_modules", "__pycache__", ".git"];
 const MEDIA_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "pdf", "mp3", "wav", "ogg", "flac",
     "mp4", "webm",
@@ -64,9 +64,9 @@ pub(crate) fn resolve_unjailed_path(working_dir: Option<&Path>, raw: &str) -> Re
         PathBuf::from(raw)
     };
     if expanded.is_absolute() {
-        impromptu_host::config::fold_lex_path(&expanded, None)
+        impromptu_core::config::fold_lex_path(&expanded, None)
     } else if let Some(wd) = working_dir {
-        impromptu_host::config::fold_lex_path(&wd.join(expanded), None)
+        impromptu_core::config::fold_lex_path(&wd.join(expanded), None)
     } else {
         Ok(expanded)
     }
@@ -248,7 +248,7 @@ pub(crate) fn format_text_content(
     Output::text(out)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, impromptu_host::JsonSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, impromptu_turn::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EditMode {
     Create,
@@ -298,7 +298,7 @@ pub(crate) fn edit_file_sync(working_dir: Option<&Path>, a: EditArgs) -> Result<
     Ok(msg)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, impromptu_host::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, impromptu_turn::JsonSchema)]
 #[serde(default)]
 pub struct SearchScopePolicy {
     pub blocked_roots: Vec<String>,
@@ -604,7 +604,7 @@ async fn check_backend_refusal(
 }
 
 fn ctx_trusted_path(inp: &impromptu_core::Input, key: &str) -> Option<PathBuf> {
-    use impromptu_host::ContextTurnExt as _;
+    use impromptu_turn::ContextTurnExt as _;
     inp.ctx
         .as_ref()?
         .trusted()
@@ -666,7 +666,7 @@ pub(crate) fn read_file_tool_with_backend(
             }
         }
     })
-    .with_door(impromptu_host::DoorClass::Read)
+    .with_door(impromptu_turn::DoorClass::Read)
 }
 
 pub fn edit_file_tool_in(r: Option<PathBuf>) -> Func {
@@ -701,7 +701,7 @@ pub(crate) fn edit_file_tool_with_backend(
             Ok(Output::text(msg))
         }
     })
-    .with_door(impromptu_host::DoorClass::TwoWay)
+    .with_door(impromptu_turn::DoorClass::TwoWay)
 }
 
 pub(crate) fn search_tools(
@@ -753,7 +753,7 @@ pub(crate) fn search_tools(
             }
         },
     )
-    .with_door(impromptu_host::DoorClass::Read);
+    .with_door(impromptu_turn::DoorClass::Read);
     let grep = Func::tool_typed(
         TOOL_GREP,
         "Bounded .gitignore-aware regex grep.",
@@ -805,6 +805,6 @@ pub(crate) fn search_tools(
             }
         },
     )
-    .with_door(impromptu_host::DoorClass::Read);
+    .with_door(impromptu_turn::DoorClass::Read);
     [glob, grep]
 }

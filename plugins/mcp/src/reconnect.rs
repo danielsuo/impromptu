@@ -3,7 +3,7 @@
 use crate::config::{compute_backoff_delay_ms, McpReconnectConfig, McpServerConfig};
 use crate::manager::{ConnectedServer, McpManager, SHUTDOWN_UNSUBSCRIBE_TIMEOUT};
 use crate::transport::{McpNotification, McpTransport, McpTransportDrop};
-use impromptu_host::config::redact::redact_secrets;
+use impromptu_core::redact::redact_secrets;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};

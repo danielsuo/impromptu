@@ -1,17 +1,27 @@
 //! Integration and unit tests for Store-backed runtime `cron_trigger` nodes, per-tenant
 //! `Source` listener registration/isolation, deterministic pre-filters, and OOP RPC/tools.
 
-use impromptu_host::ContextTurnExt;
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::ContextTurnExt;
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod common;
 
 use common::MockModel;
-use impromptu_host::plugin::{
-    EmitMsg, EventParams, ExecPlugins, HelloParams, HelloReply, HostContext, PluginManifest,
-    ShutdownParams, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_EMIT, METHOD_EVENT_OBSERVE,
-    METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_core::plugin::{
+    EmitMsg,
+    EventParams,
+    HelloParams,
+    HelloReply,
+    HostContext,
+    PluginManifest,
+    ShutdownParams,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_EMIT,
+    METHOD_EVENT_OBSERVE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use impromptu_core::{Context, Input};
 use impromptu_cron::filter::CronFilter;
 use impromptu_cron::trigger::{

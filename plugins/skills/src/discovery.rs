@@ -10,18 +10,26 @@ use crate::handlers::{
     BundledSkills, ChannelPromptFiles, DynamicSkillPaths, RoleSkillBindings, Skills, SkillsConfig,
 };
 use crate::isolation;
-use crate::markdown::{is_skill_md, parse_skill_markdown, read_skill_md, LoadedSkill, Skill};
+use crate::markdown::{
+    compose_skill_overlay, is_skill_md, parse_skill_markdown, read_skill_md, src_str, LoadedSkill,
+    Skill, SkillOverlayMode,
+};
 use crate::sync;
 use crate::watch;
-use impromptu_core::Context;
-use impromptu_host::config::guard::check_credential_path;
-use impromptu_host::config::{
-    asset_allowed, config_path, discover_assets_from_paths, has_ext_ci, resolve_path,
-    resolve_path_with_roots, try_load_config_section,
+use impromptu_core::stack::{
+    asset_allowed, discover_assets_from_paths, has_ext_ci, DiscoveredAsset,
 };
-use impromptu_host::ContextTurnExt;
+use impromptu_core::Context;
+use impromptu_shell::path_guard::check_credential_path;
+use impromptu_core::config::{
+    config_path,
+    resolve_path,
+    resolve_path_with_roots,
+    try_load_config_section,
+};
+use impromptu_turn::ContextTurnExt;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -51,7 +59,7 @@ fn check_skill_dir(dir: &Path, root: &Path) -> Result<PathBuf, String> {
 pub(crate) fn discover_skill_assets(
     target: &Path,
     roots: &[(&str, &Path)],
-) -> Vec<impromptu_host::config::DiscoveredAsset> {
+) -> Vec<DiscoveredAsset> {
     discover_assets_from_paths(
         &[target.to_string_lossy().into_owned()],
         None,
@@ -63,7 +71,129 @@ pub(crate) fn discover_skill_assets(
     .unwrap_or_default()
 }
 
-pub(crate) fn load_skills_with_origin_checked(
+fn combine_content_hashes(base: Option<&str>, overlay: Option<&str>) -> Option<String> {
+    match (base, overlay) {
+        (Some(b), Some(o)) => Some(sync::raw_content_digest(&format!("{b}\n{o}"))),
+        (Some(b), None) => Some(b.to_string()),
+        (None, Some(o)) => Some(o.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn overlay_already_attached(base: &Skill, overlay_path: &Path) -> bool {
+    if overlay_path.as_os_str().is_empty() {
+        return false;
+    }
+    let canon = canon_or_self(overlay_path);
+    base.overlay_paths
+        .iter()
+        .any(|existing| canon_or_self(existing) == canon)
+}
+
+fn merge_loaded_overlay(base: &mut LoadedSkill, incoming: LoadedSkill) {
+    if overlay_already_attached(&base.skill, &incoming.skill.path) {
+        return;
+    }
+    let incoming_hash = incoming.content_hash;
+    compose_skill_overlay(&mut base.skill, incoming.skill);
+    base.content_hash =
+        combine_content_hashes(base.content_hash.as_deref(), incoming_hash.as_deref());
+}
+
+fn orphan_append_error(skill: &Skill) -> String {
+    format!(
+        "{}: skill '{}' declares mode: append but no base skill '{}' exists in lower layers",
+        src_str(skill),
+        skill.name,
+        skill.name
+    )
+}
+
+fn same_canonical_path(a: &Path, b: &Path) -> bool {
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
+        return false;
+    }
+    let ca = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let cb = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    ca == cb
+}
+
+/// Applies `incoming` onto `by` in bottom-to-top precedence order:
+/// - [`SkillOverlayMode::Replace`] replaces any existing entry of the same name.
+/// - [`SkillOverlayMode::Append`] composes additively onto the existing base entry (idempotent on
+///   canonical overlay path), or records a validation error when `strict_md` is true and no base
+///   entry exists.
+pub(crate) fn compose_loaded_skill(
+    by: &mut BTreeMap<String, LoadedSkill>,
+    incoming: LoadedSkill,
+    strict_md: bool,
+    md_errors: &mut Vec<String>,
+) {
+    if incoming.skill.name.is_empty() {
+        return;
+    }
+    match incoming.skill.mode {
+        SkillOverlayMode::Replace => {
+            // Re-scanning the exact same canonical base file (e.g. a directory listed in
+            // `paths` that is also scanned as `<workspace>/skills`) must not wipe overlays
+            // already composed on top of it.
+            if let Some(existing) = by.get(&incoming.skill.name) {
+                if same_canonical_path(&existing.skill.path, &incoming.skill.path) {
+                    return;
+                }
+            }
+            by.insert(incoming.skill.name.clone(), incoming);
+        }
+        SkillOverlayMode::Append => {
+            if let Some(base) = by.get_mut(&incoming.skill.name) {
+                merge_loaded_overlay(base, incoming);
+            } else if strict_md {
+                md_errors.push(orphan_append_error(&incoming.skill));
+            }
+        }
+    }
+}
+
+fn compose_ordered_skills(
+    raw: Vec<LoadedSkill>,
+    strict_md: bool,
+) -> Result<Vec<LoadedSkill>, Vec<String>> {
+    let mut out: Vec<LoadedSkill> = Vec::new();
+    let mut idx_by_name: HashMap<String, usize> = HashMap::new();
+    let mut errs: Vec<String> = Vec::new();
+    for incoming in raw {
+        if incoming.skill.name.is_empty() {
+            continue;
+        }
+        match incoming.skill.mode {
+            SkillOverlayMode::Replace => {
+                if let Some(&idx) = idx_by_name.get(&incoming.skill.name) {
+                    if !same_canonical_path(&out[idx].skill.path, &incoming.skill.path) {
+                        out[idx] = incoming;
+                    }
+                } else {
+                    let idx = out.len();
+                    idx_by_name.insert(incoming.skill.name.clone(), idx);
+                    out.push(incoming);
+                }
+            }
+            SkillOverlayMode::Append => {
+                if let Some(&idx) = idx_by_name.get(&incoming.skill.name) {
+                    merge_loaded_overlay(&mut out[idx], incoming);
+                } else if strict_md {
+                    errs.push(orphan_append_error(&incoming.skill));
+                }
+            }
+        }
+    }
+    if errs.is_empty() {
+        Ok(out)
+    } else {
+        Err(errs)
+    }
+}
+
+pub(crate) fn load_raw_skills_with_origin_checked(
     target: &Path,
     roots: &[(&str, &Path)],
     origin: &str,
@@ -89,7 +219,6 @@ pub(crate) fn load_skills_with_origin_checked(
         &is_skill_md,
     )
     .map_err(|e| vec![e])?;
-    let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut errs = Vec::new();
     for asset in discovered {
@@ -110,14 +239,12 @@ pub(crate) fn load_skills_with_origin_checked(
                 ) {
                     continue;
                 }
-                if seen.insert(skill.name.clone()) {
-                    out.push(LoadedSkill {
-                        skill,
-                        origin: origin.into(),
-                        via: via.clone(),
-                        content_hash: Some(sync::raw_content_digest(&raw)),
-                    });
-                }
+                out.push(LoadedSkill {
+                    skill,
+                    origin: origin.into(),
+                    via: via.clone(),
+                    content_hash: Some(sync::raw_content_digest(&raw)),
+                });
             }
             Err(e) => errs.push(e),
         }
@@ -129,7 +256,16 @@ pub(crate) fn load_skills_with_origin_checked(
     }
 }
 
-fn load_skills_with_origin(
+pub(crate) fn load_skills_with_origin_checked(
+    target: &Path,
+    roots: &[(&str, &Path)],
+    origin: &str,
+) -> Result<Vec<LoadedSkill>, Vec<String>> {
+    let raw = load_raw_skills_with_origin_checked(target, roots, origin)?;
+    compose_ordered_skills(raw, true)
+}
+
+fn load_raw_skills_with_origin(
     target: &Path,
     roots: &[(&str, &Path)],
     origin: &str,
@@ -156,7 +292,6 @@ fn load_skills_with_origin(
     ) else {
         return Vec::new();
     };
-    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for asset in discovered {
         let Some(skill) = read_skill_md(&asset.path) else {
@@ -170,16 +305,23 @@ fn load_skills_with_origin(
         ) {
             continue;
         }
-        if seen.insert(skill.name.clone()) {
-            out.push(LoadedSkill {
-                skill,
-                origin: origin.into(),
-                via: via.clone(),
-                content_hash: None,
-            });
-        }
+        out.push(LoadedSkill {
+            skill,
+            origin: origin.into(),
+            via: via.clone(),
+            content_hash: None,
+        });
     }
     out
+}
+
+fn load_skills_with_origin(
+    target: &Path,
+    roots: &[(&str, &Path)],
+    origin: &str,
+) -> Vec<LoadedSkill> {
+    let raw = load_raw_skills_with_origin(target, roots, origin);
+    compose_ordered_skills(raw, false).unwrap_or_default()
 }
 
 pub fn load_skills_with_roots(target: &Path, roots: &[(&str, &Path)]) -> Vec<Skill> {
@@ -932,8 +1074,8 @@ pub fn validate_and_discover_skill_path(
         let skill = watch::validate_skill_markdown(&canon, &raw)?;
         return Ok((canon, vec![skill]));
     }
-    let loaded =
-        load_skills_with_origin_checked(&canon, &[], "validate").map_err(|errs| errs.join("; "))?;
+    let loaded = load_raw_skills_with_origin_checked(&canon, &[], "validate")
+        .map_err(|errs| errs.join("; "))?;
     let skills: Vec<Skill> = loaded.into_iter().map(|ls| ls.skill).collect();
     if skills.is_empty() {
         return Err(format!("no valid SKILL.md found at '{}'", canon.display()));
@@ -953,7 +1095,7 @@ fn load_dir_skills(
     md_errors: &mut Vec<String>,
 ) -> Vec<LoadedSkill> {
     if strict_md {
-        match load_skills_with_origin_checked(dir, refs, origin) {
+        match load_raw_skills_with_origin_checked(dir, refs, origin) {
             Ok(v) => v,
             Err(errs) => {
                 md_errors.extend(errs);
@@ -961,13 +1103,15 @@ fn load_dir_skills(
             }
         }
     } else {
-        load_skills_with_origin(dir, refs, origin)
+        load_raw_skills_with_origin(dir, refs, origin)
     }
 }
 
 fn apply_non_isolated_global_overrides(
     by: &mut BTreeMap<String, LoadedSkill>,
     ws_for_verifiers: Option<&Path>,
+    strict_md: bool,
+    md_errors: &mut Vec<String>,
 ) {
     let Some(wv) = ws_for_verifiers else {
         return;
@@ -979,12 +1123,12 @@ fn apply_non_isolated_global_overrides(
         return;
     }
     for d in [wv.join(".agents/skills"), wv.join("skills")] {
-        for ls in load_skills_with_origin(&d, &[], "workspace") {
+        for ls in load_raw_skills_with_origin(&d, &[], "workspace") {
             if by
                 .get(&ls.skill.name)
                 .is_some_and(|e| isolation::is_host_global_config_path(&e.skill.path))
             {
-                by.insert(ls.skill.name.clone(), ls);
+                compose_loaded_skill(by, ls, strict_md, md_errors);
             }
         }
     }
@@ -1205,9 +1349,7 @@ impl Skills {
         let mut by = BTreeMap::new();
         for p in inp.role_paths {
             for ls in load_dir_skills(p, inp.refs, "role", inp.strict_md, md_errors) {
-                if !ls.skill.name.is_empty() {
-                    by.entry(ls.skill.name.clone()).or_insert(ls);
-                }
+                compose_loaded_skill(&mut by, ls, inp.strict_md, md_errors);
             }
         }
         load_role_bound_store_skills(
@@ -1226,21 +1368,8 @@ impl Skills {
             .collect();
         if !unresolved.is_empty() {
             // Do not propagate parse errors from unrelated unbound skills in shared directories;
-            // only surface errors when a bound skill itself fails to load.
+            // walk bottom-to-top so bound skills compose any stack-layer `mode: append` overlays.
             let mut ignored_errs = Vec::new();
-            for p in inp
-                .shared_paths
-                .iter()
-                .map(|(_, p)| p)
-                .chain(inp.bundled_paths.iter())
-            {
-                for mut ls in load_dir_skills(p, inp.refs, "role_skills", false, &mut ignored_errs) {
-                    if unresolved.contains(ls.skill.name.as_str()) {
-                        ls.origin = "role_skills".into();
-                        by.entry(ls.skill.name.clone()).or_insert(ls);
-                    }
-                }
-            }
             for skill in inp.ex_skills {
                 if unresolved.contains(skill.name.as_str()) {
                     let ls = LoadedSkill {
@@ -1250,7 +1379,19 @@ impl Skills {
                         origin: "role_skills".into(),
                         content_hash: None,
                     };
-                    by.entry(ls.skill.name.clone()).or_insert(ls);
+                    compose_loaded_skill(&mut by, ls, false, &mut ignored_errs);
+                }
+            }
+            for p in inp
+                .bundled_paths
+                .iter()
+                .chain(inp.shared_paths.iter().map(|(_, p)| p))
+            {
+                for mut ls in load_dir_skills(p, inp.refs, "role_skills", false, &mut ignored_errs) {
+                    if unresolved.contains(ls.skill.name.as_str()) {
+                        ls.origin = "role_skills".into();
+                        compose_loaded_skill(&mut by, ls, false, &mut ignored_errs);
+                    }
                 }
             }
             for d in inp
@@ -1261,7 +1402,7 @@ impl Skills {
                 for mut ls in load_dir_skills(&d, &[], "role_skills", false, &mut ignored_errs) {
                     if unresolved.contains(ls.skill.name.as_str()) {
                         ls.origin = "role_skills".into();
-                        by.insert(ls.skill.name.clone(), ls);
+                        compose_loaded_skill(&mut by, ls, false, &mut ignored_errs);
                     }
                 }
             }
@@ -1340,18 +1481,10 @@ impl Skills {
                 return Ok(None);
             }
             let mut by = BTreeMap::new();
-            let ordered = shared_paths
-                .iter()
-                .map(|(orig, p)| (*orig, p))
-                .chain(role_paths.iter().map(|p| ("role", p)))
-                .chain(bundled_paths.iter().map(|p| ("bundled", p)));
-            for (orig, p) in ordered {
-                for ls in load_dir_skills(p, &refs, orig, strict_md, &mut md_errors) {
-                    if !ls.skill.name.is_empty() {
-                        by.entry(ls.skill.name.clone()).or_insert(ls);
-                    }
-                }
-            }
+            // Bottom-to-top precedence (matching `[[stack]]` & `SkillCatalogWatch`):
+            // inline bundled -> bundled plugin paths -> role paths -> configured/store paths -> workspace.
+            // Within each list, later entries have higher precedence (`mode: replace` shadows;
+            // `mode: append` composes additively onto the existing base skill).
             for skill in ex.skills {
                 if !skill.name.is_empty() {
                     let ls = LoadedSkill {
@@ -1361,7 +1494,17 @@ impl Skills {
                         origin: "bundled".into(),
                         content_hash: None,
                     };
-                    by.entry(ls.skill.name.clone()).or_insert(ls);
+                    compose_loaded_skill(&mut by, ls, strict_md, &mut md_errors);
+                }
+            }
+            let ordered = bundled_paths
+                .iter()
+                .map(|p| ("bundled", p))
+                .chain(role_paths.iter().map(|p| ("role", p)))
+                .chain(shared_paths.iter().map(|(orig, p)| (*orig, p)));
+            for (orig, p) in ordered {
+                for ls in load_dir_skills(p, &refs, orig, strict_md, &mut md_errors) {
+                    compose_loaded_skill(&mut by, ls, strict_md, &mut md_errors);
                 }
             }
             for d in ws
@@ -1369,14 +1512,19 @@ impl Skills {
                 .flat_map(|w| [w.join(".agents/skills"), w.join("skills")])
             {
                 for ls in load_dir_skills(&d, &[], "workspace", strict_md, &mut md_errors) {
-                    by.insert(ls.skill.name.clone(), ls);
+                    compose_loaded_skill(&mut by, ls, strict_md, &mut md_errors);
                 }
             }
             // In non-isolated sessions without explicit `[skills].workspace`, only override skills
             // loaded from host-global user config directories so repo `skills/` never leaks into
             // unrelated workspace-free sessions.
             if !isolated && ws.is_none() && self.paths.is_empty() {
-                apply_non_isolated_global_overrides(&mut by, ws_for_verifiers.as_deref());
+                apply_non_isolated_global_overrides(
+                    &mut by,
+                    ws_for_verifiers.as_deref(),
+                    strict_md,
+                    &mut md_errors,
+                );
             }
             by
         };

@@ -2,8 +2,8 @@
 
 use crate::policy::DoorConfirmFn;
 use impromptu_core::{Context, Func, Input, Output};
-use impromptu_host::config::validate_json_schema;
-use impromptu_host::{ContextToolExt, DoorClass, FuncToolExt, OutputTurnExt, Part};
+use impromptu_core::rpc::validate_json_schema;
+use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt, OutputTurnExt, Part};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -15,7 +15,7 @@ use std::time::Duration;
 
 pub const NO_TTY: &str = "get_input requires a terminal or host InputHandler";
 
-pub use impromptu_host::err_if;
+pub use impromptu_core::err_if;
 
 fn check_mime(mime: &str, star: bool) -> Result<(), String> {
     let ok = |x: &str| {

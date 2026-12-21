@@ -1,30 +1,35 @@
 //! Store agent lifecycle wiring, spec registration, and Store-routed Actor tools.
 
 use super::review_reconcile::{InReviewReconcileConfig, InReviewReconciler};
+use super::ActorBridge;
 use crate::actors::{
-    actor_get, actor_handles_for, actor_patch_meta, actor_upsert, actor_upsert_host_spawn,
+    actor_get, actor_handles_for, actor_upsert, actor_upsert_host_spawn,
     agent_list, eval_actor_liveness, mark_actor_offline, set_working_on, strip_agent_prefix,
-    touch_actor_heartbeat, ActorUpsertReq,
+    touch_actor_heartbeat, Actor, ActorUpsertReq,
 };
-use crate::edges::{configure_swarm_store, with_swarm_watch_defaults};
+use crate::edges::{configure_swarm_store, with_swarm_watch_defaults, DEFAULT_STALE_AFTER_SECS};
 use crate::process::{depth_from_env, opt_trimmed, parent_from_env};
 use crate::review_gate::DEFAULT_REVIEWER_ROLE_TAG;
 use crate::spawn::PROC_SCHEME;
 use crate::task_dag::NodeWatch;
 use crate::tools::register_swarm_domain_tools;
-use impromptu_core::{lock_or_recover, Context, Func, Input, Output};
-use impromptu_host::config::{
-    append_system_prompt, config_path, match_role_entry, resolve_path, try_load_config_section,
+use impromptu_core::{lock_or_recover, Context, Event, EventQueue, Func, Input, Output};
+use impromptu_core::config::{
+    append_system_prompt,
+    config_path,
+    match_role_entry,
+    resolve_path,
+    try_load_config_section,
 };
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 use impromptu_store::{
     caller_for_store_ctx, ensure_store_daemon, epoch_now_ms, is_memory_target,
     is_remote_store_target, parse_store_override, parse_stores_value,
     resolve_shared_store_socket_path, store_tool_routed, watcher::STEER_EVENT_KIND, AttachedStore,
     Caller, EphemeralStore, EphemeralStoreDir, EphemeralStoreMode, RpcStoreOpener, Store,
-    StoreAdapter, StoreAttachment, StoreConfig, StoreOpener, StoreRouter, StoreSlot, StoreTarget,
-    StoreWatcherHooks, DEFAULT_STORE_ALIAS, DEFAULT_STORE_EVENT_KIND, STORE_AUTH_TOKEN_ENV,
-    STORE_SOCKET_ENV,
+    StoreAdapter, StoreAttachment, StoreConfig, StoreEvent, StoreOpener, StoreRouter, StoreSlot,
+    StoreTarget, StoreWatcher, StoreWatcherConfig, StoreWatcherHooks, DEFAULT_STORE_ALIAS,
+    DEFAULT_STORE_EVENT_KIND, STORE_AUTH_TOKEN_ENV, STORE_SOCKET_ENV,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -32,7 +37,35 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
+
+/// Shared slot installed in `ctx.extensions` when a standing role has `max_forks > 0`, then bound
+/// by [`ActorBridge::register`] so the wrapped `StoreWatcher` intercepts `wake.deliver` through the
+/// exact same [`crate::role_fork::RoleForkCoordinator`] as `relay_wake_deliver`.
+#[derive(Clone, Default)]
+pub(super) struct RoleForkWatcherSlot(Arc<RwLock<Option<ActorBridge>>>);
+
+impl RoleForkWatcherSlot {
+    pub(super) fn bind(&self, bridge: ActorBridge) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = Some(bridge);
+    }
+
+    fn get(&self) -> Option<ActorBridge> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[derive(Clone)]
+struct ForkAwareWatcherSpec {
+    alias: String,
+    store: Store,
+    principal: String,
+    cfg: StoreWatcherConfig,
+    shutdown_targets: Vec<String>,
+    control_kinds: Vec<String>,
+    cursor: Option<Arc<DeferredWatcherCursor>>,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoreAgentSpec {
@@ -172,8 +205,33 @@ impl DeferredWatcherCursor {
         }
     }
 
+    fn max_delivered_in_turn(&self) -> Option<u64> {
+        lock_or_recover(&self.state).delivered_in_turn.iter().copied().max()
+    }
+
     fn discard_turn(&self) {
         lock_or_recover(&self.state).delivered_in_turn.clear();
+    }
+
+    /// Acknowledges a single `seq` intercepted outside the trunk's turn loop (e.g. routed to a
+    /// prefix fork or deduplicated against a direct `parent_sink` push) and advances the persisted
+    /// cursor up to the next still-unacked turn event.
+    fn ack_seq(&self, store: &Store, principal: &str, seq: u64) -> Result<(), String> {
+        let target = {
+            let mut st = lock_or_recover(&self.state);
+            st.unacked.remove(&seq);
+            st.delivered_in_turn.remove(&seq);
+            let safe = match st.unacked.first().copied() {
+                Some(oldest) => oldest.saturating_sub(1),
+                None => st.staged_head,
+            };
+            (safe > st.committed).then_some(safe)
+        };
+        if let Some(safe) = target {
+            let persisted = self.persist_monotonic(store, principal, safe)?;
+            self.observe_persisted(persisted);
+        }
+        Ok(())
     }
 
     fn commit_turn(&self, store: &Store, principal: &str) -> Result<(), String> {
@@ -288,9 +346,40 @@ pub fn register_agent_spec(
     if let Some(c) = s.cwd.as_deref() {
         spec["cwd"] = json!(c.display().to_string());
     }
-    let (old, mut meta) = ex.as_ref().map_or_else(|| (vec![], json!({})), |a| (a.handles_list(), a.meta.clone()));
+    let (mut old, mut meta) = ex.as_ref().map_or_else(|| (vec![], json!({})), |a| (a.handles_list(), a.meta.clone()));
+    old.retain(|h| !h.trim().eq_ignore_ascii_case(super::watchdog::TAG_PAGED_OUT));
     if let Some(obj) = meta.as_object_mut() {
-        obj.remove("active_turn");
+        super::watchdog::clear_paged_out_meta_map(obj);
+        let was_active =
+            obj.get(crate::activity::META_ACTIVE_TURN).and_then(Value::as_bool) == Some(true);
+        let prev_active_seq =
+            obj.get(crate::activity::META_ACTIVE_WAKE_SEQ).and_then(Value::as_u64).unwrap_or(0);
+        if !ex.as_ref().is_some_and(crate::role_fork::is_fork_actor) {
+            crate::activity::clear_active_turn_meta(obj);
+        }
+        if ex.is_some() {
+            let prev_consumed = obj
+                .get(crate::activity::META_CONSUMED_WAKE_SEQ)
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cursor_seq =
+                crate::edges::watcher_cursor_get(store, principal).ok().flatten().unwrap_or(0);
+            let next_consumed =
+                prev_consumed.max(cursor_seq).max(if was_active { prev_active_seq } else { 0 });
+            if next_consumed > prev_consumed {
+                obj.insert(crate::activity::META_CONSUMED_WAKE_SEQ.into(), json!(next_consumed));
+            }
+            if was_active {
+                let now_ms = store.now_ms();
+                let prev_done = obj
+                    .get(crate::activity::META_LAST_TURN_DONE_MS)
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if now_ms > prev_done {
+                    obj.insert(crate::activity::META_LAST_TURN_DONE_MS.into(), json!(now_ms));
+                }
+            }
+        }
     }
     let hs = actor_handles_for(Some(principal), role, &old);
     if let Some(m) = model {
@@ -332,9 +421,10 @@ pub fn register_agent_spec(
         }
         dt
     };
+    let caller = Caller::new(principal);
     actor_upsert_host_spawn(
         store,
-        &Caller::new(principal),
+        &caller,
         ActorUpsertReq {
             id: Some(principal.into()),
             handles: hs,
@@ -344,8 +434,27 @@ pub fn register_agent_spec(
             ..Default::default()
         },
         &delegated_tags,
-    )
-    .map(|_| ())
+    )?;
+    if let Some(ref existing) = ex {
+        let stale_tags: Vec<String> = existing
+            .tags
+            .iter()
+            .filter(|t| t.trim().eq_ignore_ascii_case(super::watchdog::TAG_PAGED_OUT))
+            .cloned()
+            .collect();
+        if !stale_tags.is_empty() {
+            let _ = store.commit_as(
+                &caller,
+                &[],
+                &[impromptu_store::CommitOp::RemoveTags {
+                    id: existing.id.clone(),
+                    tags: stale_tags,
+                    actor: caller.principal.clone(),
+                }],
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -414,7 +523,7 @@ pub fn register_agent_tools(ctx: &mut Context, tools: &StoreRouter) {
     );
     if let Some(f) = ctx.funcs.iter_mut().rfind(|f| f.name == "agent_upsert") {
         if let Some(meta) = f.meta.as_object_mut() {
-            meta.insert("door".into(), json!(impromptu_host::DoorClass::OneWay.as_str()));
+            meta.insert("door".into(), json!(impromptu_turn::DoorClass::OneWay.as_str()));
         }
     }
     store_tool_routed(
@@ -537,8 +646,12 @@ fn wire_single_attachment(
         let st = oc.opener.open(&target)?.with_caller(att.caller());
         (sp, st)
     };
+    let mut is_fork_principal = crate::role_fork::is_fork_process_env();
     if let Some(p) = att_p.as_deref() {
         let ex = actor_get(&store, p)?;
+        if ex.as_ref().is_some_and(crate::role_fork::is_fork_actor) {
+            is_fork_principal = true;
+        }
         if att.primary || oc.res_m.is_none() {
             let ex_m = ex.as_ref().and_then(|a| {
                 opt_trimmed(a.spec["model"].as_str()).or_else(|| opt_trimmed(a.meta["model"].as_str()))
@@ -549,7 +662,9 @@ fn wire_single_attachment(
     configure_swarm_store(&store);
     let mut deferred_cursor = None;
     let mut reconcile_in_review = false;
-    let watcher = att.watcher_enabled().then(|| {
+    // Ephemeral prefix forks handle only their single `-p` wake and must never start a background
+    // `StoreWatcher` (even if `[store].watch = true` in shared `config.toml`).
+    let watcher = (!is_fork_principal && att.watcher_enabled()).then(|| {
         let mut w = att.to_watcher_config();
         w.filter = with_swarm_watch_defaults(w.filter);
         let deferred = w.turn.then(|| Arc::new(DeferredWatcherCursor::default()));
@@ -730,6 +845,64 @@ pub fn wire_store_agent_lifecycle(
     let watcher_bg = wired.iter().any(|w| w.watcher_bg);
     let attach_nw =
         resolve_node_watch_from_file(cfg_p.as_deref(), primary_role.as_deref(), watcher_bg)?;
+    let role_fork_cfg = crate::role_fork::RoleForkConfig::from_config_path(cfg_p.as_deref())?;
+    let mut fork_watchers: Vec<ForkAwareWatcherSpec> = Vec::new();
+    if role_fork_cfg.is_enabled_for_role(primary_role.as_deref())
+        && !crate::role_fork::is_fork_process_env()
+    {
+        for (att_cfg, att_item) in atts.iter().zip(attached.iter_mut()) {
+            if !att_item.primary {
+                continue;
+            }
+            let Some(ref p) = att_item.principal else {
+                continue;
+            };
+            let Some(mut wcfg) = att_item.watcher.take() else {
+                continue;
+            };
+            let eff_targets = att_cfg.effective_watch_targets();
+            if (!wcfg.filter.targets.is_empty() && !wcfg.filter.targets.iter().any(|t| t == "*"))
+                || (wcfg.filter.targets.is_empty()
+                    && wcfg.filter.kinds.is_empty()
+                    && wcfg.filter.mentions.is_empty()
+                    && wcfg.filter.tags.is_empty())
+            {
+                for t in &eff_targets {
+                    if !wcfg.filter.targets.iter().any(|x| x == t) {
+                        wcfg.filter.targets.push(t.clone());
+                    }
+                }
+            }
+            let mut shut = eff_targets;
+            if let Ok(canon) = impromptu_store::backend::canonical_caller_principal(p) {
+                if !shut.iter().any(|x| x == &canon) {
+                    shut.push(canon);
+                }
+            }
+            if let Some(ref r) = att_item.role {
+                let rt = if r.starts_with("role:") { r.clone() } else { format!("role:{r}") };
+                if !shut.iter().any(|x| x == &rt) {
+                    shut.push(rt);
+                }
+            }
+            for t in &wcfg.filter.targets {
+                if !shut.iter().any(|x| x == t) {
+                    shut.push(t.clone());
+                }
+            }
+            let control_kinds = wcfg.filter.control_kinds.clone().unwrap_or_else(Vec::new);
+            let cursor = cursor_map.get(&att_item.alias).cloned();
+            fork_watchers.push(ForkAwareWatcherSpec {
+                alias: att_item.alias.clone(),
+                store: att_item.store.clone(),
+                principal: p.clone(),
+                cfg: wcfg,
+                shutdown_targets: shut,
+                control_kinds,
+                cursor,
+            });
+        }
+    }
     StoreAdapter::from_attached(attached)?.register(ctx);
     if attach_nw {
         for ws in wired.iter().filter(|w| w.watcher_bg) {
@@ -742,11 +915,24 @@ pub fn wire_store_agent_lifecycle(
     register_agent_tools(ctx, &store_tools);
     register_swarm_domain_tools(ctx, &store_tools);
     let mut sp = ctx.system_prompt();
-    append_system_prompt(&mut sp, REPLY_BOUNDARY_PROMPT);
-    ctx.set_system_prompt(sp);
+    if !sp.contains(REPLY_BOUNDARY_PROMPT) {
+        append_system_prompt(&mut sp, REPLY_BOUNDARY_PROMPT);
+        ctx.set_system_prompt(sp);
+    }
 
     let cursors = Arc::new(cursor_map);
     let turn_active = Arc::new(AtomicBool::new(false));
+    if !fork_watchers.is_empty() {
+        let slot = RoleForkWatcherSlot::default();
+        ctx.extensions.insert(slot.clone());
+        for spec in fork_watchers {
+            let slot_c = slot.clone();
+            let ta = Arc::clone(&turn_active);
+            ctx.source(move |sink, stop| {
+                run_fork_aware_watcher(spec.clone(), slot_c.clone(), Arc::clone(&ta), sink, stop)
+            });
+        }
+    }
     for (ws, principal) in reconcile_targets {
         let ta = Arc::clone(&turn_active);
         let cs = Arc::clone(&cursors);
@@ -782,9 +968,10 @@ pub fn wire_store_agent_lifecycle(
     let life_stores = wired.clone();
     let life_cursors = Arc::clone(&cursors);
     let life_turn_active = Arc::clone(&turn_active);
+    let life_phase_promoted = Arc::new(AtomicBool::new(false));
     ctx.on(
         "agent-store-lifecycle",
-        ["turn.start", "turn.done", "app.shutdown"],
+        ["turn.start", "tool.call", "turn.error", "turn.done", "app.shutdown"],
         move |inp, _| {
             if inp.ctx.as_ref().is_some_and(|c| c.trusted().contains_key("spawn_id")) {
                 return Box::pin(async { Ok(Output::default()) })
@@ -796,10 +983,50 @@ pub fn wire_store_agent_lifecycle(
                 life_stores.clone(),
                 Arc::clone(&life_cursors),
                 Arc::clone(&life_turn_active),
+                Arc::clone(&life_phase_promoted),
                 inp,
             ))
         },
     );
+
+    if let Some(ref p) = primary_principal {
+        if !ctx.trusted().contains_key("spawn_id")
+            && ctx.extensions.get::<crate::checkpoint::PauseCheckpointHandle>().is_none()
+        {
+            let pause_stores: Vec<Store> = wired.iter().map(|ws| ws.store.clone()).collect();
+            let on_pause: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                for st in &pause_stores {
+                    st.cancel_reconnect();
+                }
+            });
+            if let Some(mut ckpt_cfg) =
+                crate::checkpoint::PauseCheckpointConfig::from_env(p, Some(on_pause))
+            {
+                if crate::checkpoint::is_detached_pool_child_env() {
+                    let lease = crate::checkpoint::supervisor_lease_from_env()?;
+                    let bare_self = strip_agent_prefix(p);
+                    let supervisor_principal = parent_from_env()
+                        .map(|s| strip_agent_prefix(&s).to_string())
+                        .filter(|s| !s.is_empty() && s != bare_self);
+                    let has_external_target = store_socket.is_some()
+                        || (!ephemeral && supervisor_principal.is_some());
+                    if has_external_target {
+                        if let Some(primary) = pri {
+                            let probe = build_supervisor_lease_probe(
+                                primary.store.clone(),
+                                store_socket.clone(),
+                                supervisor_principal,
+                            );
+                            ckpt_cfg.supervisor_lease = Some(
+                                crate::checkpoint::SupervisorLeaseConfig::new(lease, probe),
+                            );
+                        }
+                    }
+                }
+                let _ = crate::checkpoint::install_pause_checkpoint(ctx, ckpt_cfg);
+            }
+        }
+    }
 
     Ok(StoreWireResult {
         watcher_bg,
@@ -812,6 +1039,115 @@ pub fn wire_store_agent_lifecycle(
         store_socket,
         ephemeral,
         ephemeral_dirs,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_proc_starttime_ticks(pid: u32) -> Option<u64> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, after_comm) = raw.rsplit_once(')')?;
+    let mut fields = after_comm.split_whitespace();
+    let state = fields.next()?;
+    if matches!(state, "Z" | "X" | "x") {
+        return None;
+    }
+    // Field 3 is `state` (consumed above); field 22 (`starttime`) is 19 fields later (index 18).
+    fields.nth(18)?.parse::<u64>().ok()
+}
+
+fn is_supervisor_actor_live(
+    actor: &Actor,
+    now_ms: i64,
+    observed_pid: &Mutex<Option<(u32, u64, u64)>>,
+) -> bool {
+    let (online, _stale, _age) = eval_actor_liveness(actor, DEFAULT_STALE_AFTER_SECS, now_ms);
+    if !online {
+        return false;
+    }
+    if let Some(pid) = actor
+        .meta
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
+    {
+        if !crate::role_pool::is_live_non_zombie_pid(pid) {
+            return false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let Some(cur_start) = read_proc_starttime_ticks(pid) else {
+                return false;
+            };
+            let mut guard = lock_or_recover(observed_pid);
+            if let Some((prev_pid, prev_start, prev_ver)) = *guard {
+                if prev_pid == pid && prev_ver == actor.version && prev_start != cur_start {
+                    return false;
+                }
+            }
+            *guard = Some((pid, cur_start, actor.version));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = observed_pid;
+    }
+    true
+}
+
+/// Builds a single-in-flight supervisor/Store liveness probe for detached pool children.
+///
+/// Checks `store_socket` connectability first (failing fast in `< 1ms` without entering the
+/// blocking pool when the shared store daemon is down), then verifies `supervisor_principal`'s
+/// Actor row (online, fresh heartbeat, live non-zombie `meta.pid`, and in-memory PID-reuse guard)
+/// so an orphaned `store.db.sock` without a live supervisor still expires the lease.
+fn build_supervisor_lease_probe(
+    store: Store,
+    store_socket: Option<PathBuf>,
+    supervisor_principal: Option<String>,
+) -> crate::checkpoint::SupervisorProbeFn {
+    struct ClearInFlight(Arc<AtomicBool>);
+    impl Drop for ClearInFlight {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+
+    let in_flight = Arc::new(AtomicBool::new(false));
+    let observed_pid: Arc<Mutex<Option<(u32, u64, u64)>>> = Arc::new(Mutex::new(None));
+    Arc::new(move || {
+        let store = store.clone();
+        let sock = store_socket.clone();
+        let sup = supervisor_principal.clone();
+        let flag = Arc::clone(&in_flight);
+        let obs = Arc::clone(&observed_pid);
+        Box::pin(async move {
+            #[cfg(unix)]
+            if let Some(ref path) = sock {
+                if tokio::net::UnixStream::connect(path).await.is_err() {
+                    return false;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = sock;
+
+            if flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                return false;
+            }
+            let guard = ClearInFlight(flag);
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                match sup {
+                    Some(ref principal) => match actor_get(&store, principal) {
+                        Ok(Some(actor)) => {
+                            is_supervisor_actor_live(&actor, epoch_now_ms(), &obs)
+                        }
+                        Ok(None) | Err(_) => false,
+                    },
+                    None => store.head_seq().is_ok(),
+                }
+            })
+            .await
+            .unwrap_or(false)
+        })
     })
 }
 
@@ -1036,12 +1372,23 @@ async fn handle_presence_lifecycle(
     stores: Vec<WiredStore>,
     cursors: Arc<CursorMap>,
     turn_active: Arc<AtomicBool>,
+    phase_promoted: Arc<AtomicBool>,
     inp: Input,
 ) -> Result<Output, String> {
     let kind = inp.event.kind.clone();
     let payload = inp.event.payload.clone();
-    if kind == "turn.start" {
+    if kind == "tool.call" {
+        // Promote `looking` -> `working`/`reviewing` at most once per active turn.
+        if !turn_active.load(Ordering::Acquire)
+            || phase_promoted
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return Ok(Output::default());
+        }
+    } else if kind == "turn.start" {
         turn_active.store(true, Ordering::Release);
+        phase_promoted.store(false, Ordering::Release);
     }
     let force_stop = kind == "turn.done"
         && payload["status"] == "preempted"
@@ -1056,6 +1403,7 @@ async fn handle_presence_lifecycle(
     }
     let clr = kind == "app.shutdown" || force_stop;
     let clear_turn_active = kind == "turn.done" || kind == "app.shutdown";
+    let reset_promoted = clear_turn_active || kind == "turn.error";
     let trusted = inp.ctx().map(|c| c.trusted().clone());
     let _ = tokio::task::spawn_blocking(move || {
         for ws in stores {
@@ -1067,6 +1415,7 @@ async fn handle_presence_lifecycle(
                 || def.principal.clone(),
                 |t| caller_for_store_ctx(t, Some(&ws.alias), None, &def).principal,
             );
+            let delivered_max = cursors.get(&ws.alias).and_then(|c| c.max_delivered_in_turn());
             if kind == "turn.done" {
                 if let Some(cursor) = cursors.get(&ws.alias) {
                     // Graceful mid-turn `shutdown` emits `turn.done` with `status = "completed"`
@@ -1081,37 +1430,184 @@ async fn handle_presence_lifecycle(
             }
             if clr {
                 mark_actor_offline(&ws.store, &p);
-            } else if kind == "turn.start" || kind == "turn.done" {
-                let clean = strip_agent_prefix(&p);
-                if !clean.is_empty() {
-                    let active = (kind == "turn.start").then(|| json!(true));
-                    let prev_turn_ms = actor_get(&ws.store, clean)
-                        .ok()
-                        .flatten()
-                        .and_then(|a| {
-                            a.meta.get(super::watchdog::META_LAST_TURN_MS).and_then(Value::as_i64)
-                        })
-                        .unwrap_or(0);
-                    let last_turn_ms = epoch_now_ms().max(prev_turn_ms);
-                    let _ = actor_patch_meta(
-                        &ws.store,
-                        &Caller::new(clean),
-                        clean,
-                        [
-                            ("active_turn".into(), active),
-                            (super::watchdog::META_LAST_TURN_MS.into(), Some(json!(last_turn_ms))),
-                        ],
-                        None,
-                    );
-                }
+            } else if kind == "turn.start" {
+                let _ = crate::activity::record_turn_start(&ws.store, &p, &payload, delivered_max);
+            } else if kind == "tool.call" {
+                let _ = crate::activity::promote_turn_activity(&ws.store, &p);
+            } else if kind == "turn.done" || kind == "turn.error" {
+                let _ = crate::activity::record_turn_end(&ws.store, &p, delivered_max);
             } else {
                 touch_heartbeat_throttled(&ws.store, &p, 0);
             }
         }
     })
     .await;
+    if reset_promoted {
+        phase_promoted.store(false, Ordering::Release);
+    }
     if clear_turn_active {
         turn_active.store(false, Ordering::Release);
     }
     Ok(Output::default())
+}
+
+async fn run_fork_aware_watcher(
+    spec: ForkAwareWatcherSpec,
+    slot: RoleForkWatcherSlot,
+    turn_active: Arc<AtomicBool>,
+    sink: EventQueue,
+    stop: CancellationToken,
+) {
+    let raw_q = EventQueue::default();
+    let watcher = StoreWatcher::new(spec.store.clone(), spec.cfg)
+        .with_alias(&spec.alias)
+        .with_turn_active(turn_active);
+    let watcher_task = tokio::spawn(watcher.run(raw_q.clone(), stop.clone()));
+    let self_canon = impromptu_store::backend::canonical_caller_principal(&spec.principal)
+        .unwrap_or_else(|_| format!("agent:{}", spec.principal));
+    loop {
+        while let Some(ev) = raw_q.try_pop() {
+            if stop.is_cancelled() {
+                break;
+            }
+            if should_suppress_for_fork(&spec.store, &slot, &self_canon, &ev).await {
+                if let (Some(ref cursor), Some(seq)) =
+                    (&spec.cursor, ev.payload.get("seq").and_then(Value::as_u64))
+                {
+                    let c = Arc::clone(cursor);
+                    let st = spec.store.clone();
+                    let p = spec.principal.clone();
+                    let _ = tokio::task::spawn_blocking(move || c.ack_seq(&st, &p, seq)).await;
+                }
+                continue;
+            }
+            let shutdown_ev = maybe_build_shutdown_event(
+                &ev,
+                &spec.alias,
+                &spec.principal,
+                &spec.shutdown_targets,
+                &spec.control_kinds,
+            );
+            sink.push(ev);
+            if let Some(sev) = shutdown_ev {
+                sink.push(sev);
+            }
+        }
+        if stop.is_cancelled() {
+            break;
+        }
+        let notified = raw_q.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if raw_q.has_pending(|_| true) {
+            continue;
+        }
+        tokio::select! {
+            _ = stop.cancelled() => break,
+            _ = notified => {}
+        }
+    }
+    let _ = watcher_task.await;
+}
+
+async fn should_suppress_for_fork(
+    store: &Store,
+    slot: &RoleForkWatcherSlot,
+    self_canon: &str,
+    ev: &Event,
+) -> bool {
+    if ev.kind != DEFAULT_STORE_EVENT_KIND && ev.kind != STEER_EVENT_KIND {
+        return false;
+    }
+    let inner_kind = ev.payload.get("kind").and_then(Value::as_str).unwrap_or("");
+    if inner_kind != crate::attention_cap::EVENT_WAKE_DELIVER {
+        return false;
+    }
+    let Some(bridge) = slot.get() else {
+        return false;
+    };
+    let seq = ev.payload.get("seq").and_then(Value::as_u64).unwrap_or(0);
+    let store_ev: Option<StoreEvent> = if ev.kind == DEFAULT_STORE_EVENT_KIND {
+        super::relay::parse_wrapped_store_event(&ev.payload)
+    } else if seq > 0 {
+        // Mid-turn `steer` previews omit raw `StoreEvent::payload`; load the authoritative event.
+        let st = store.clone();
+        tokio::task::spawn_blocking(move || {
+            st.events_since(seq.saturating_sub(1), Some(4))
+                .ok()
+                .and_then(|list| list.into_iter().find(|e| e.seq == seq))
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let Some(sev) = store_ev else {
+        return false;
+    };
+    let target = sev
+        .payload
+        .get("target")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(sev.target.as_str())
+        .trim();
+    if target != self_canon {
+        return false;
+    }
+    if sev
+        .payload
+        .get(crate::role_fork::PAYLOAD_FORK_DISPATCH_ID)
+        .and_then(Value::as_str)
+        .is_some_and(|id| bridge.role_fork().was_dispatch_pushed(id))
+    {
+        return true;
+    }
+    match bridge.decide_self_wake(&sev).await {
+        Ok(decision) => decision.suppresses_trunk_delivery(),
+        Err(err) => {
+            eprintln!("[role_fork] watcher wake routing failed for {self_canon}: {err}");
+            false
+        }
+    }
+}
+
+fn maybe_build_shutdown_event(
+    ev: &Event,
+    alias: &str,
+    principal: &str,
+    targets: &[String],
+    control_kinds: &[String],
+) -> Option<Event> {
+    if ev.kind != DEFAULT_STORE_EVENT_KIND || control_kinds.is_empty() {
+        return None;
+    }
+    let kind = opt_trimmed(ev.payload["kind"].as_str()).unwrap_or_default();
+    if !control_kinds.iter().any(|k| k.eq_ignore_ascii_case(&kind)) {
+        return None;
+    }
+    let tgt = opt_trimmed(ev.payload["target"].as_str()).unwrap_or_default();
+    let actor = opt_trimmed(ev.payload["actor"].as_str()).unwrap_or_default();
+    let matched = targets_principal_local(&tgt, principal)
+        || (actor != principal
+            && !tgt.is_empty()
+            && (tgt == "*" || targets.iter().any(|t| t == &tgt || t == "*")));
+    if !matched {
+        return None;
+    }
+    let force = ev.payload["payload"]["force"].as_bool().unwrap_or(false);
+    let mut pl = json!({ "force": force, "reason": format!("store shutdown by {actor}") });
+    if alias != DEFAULT_STORE_ALIAS {
+        pl["store"] = json!(alias);
+    }
+    Some(Event::new("shutdown", pl).with_priority(1))
+}
+
+fn targets_principal_local(target: &str, principal: &str) -> bool {
+    let (t, p) = (target.trim(), principal.trim());
+    !p.is_empty()
+        && (t == p
+            || t.strip_prefix("agent:") == Some(p)
+            || p.strip_prefix("agent:") == Some(t))
 }

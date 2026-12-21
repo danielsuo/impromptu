@@ -6,15 +6,28 @@ use crate::placement::{
     WorkspaceLeaseLock,
 };
 use crate::watchdog::{SourceStreamState, WatchdogSnapshot};
-pub use impromptu_host::plugin::{
-    contract_method_spec, ConfigReloadParams, ConfigReloadResult, EventHandleResult, EventParams,
-    HelloParams, HelloReply, ShutdownParams, ToolCallParams, ToolCallResult, ToolsListResult,
-    CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD, METHOD_EVENT_EMIT, METHOD_EVENT_HANDLE,
-    METHOD_EVENT_OBSERVE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL,
+pub use impromptu_core::plugin::{
+    ConfigReloadParams,
+    ConfigReloadResult,
+    EventParams,
+    HelloParams,
+    HelloReply,
+    ShutdownParams,
+    ToolCallParams,
+    ToolsListResult,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_CONFIG_RELOAD,
+    METHOD_EVENT_EMIT,
+    METHOD_EVENT_HANDLE,
+    METHOD_EVENT_OBSERVE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
     METHOD_TOOLS_LIST,
 };
-pub use impromptu_host::rpc::{CancelParams, MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
-use impromptu_host::{JsonSchema, Part};
+pub use impromptu_turn::plugin::{contract_method_spec, EventHandleResult, ToolCallResult};
+pub use impromptu_core::rpc::{CancelParams, MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
+use impromptu_turn::{JsonSchema, Part};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;

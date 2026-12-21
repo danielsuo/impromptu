@@ -1,7 +1,7 @@
 //! Pure hybrid fuzzy search index hydrated from [`impromptu_store::Store`] and
 //! incrementally synchronized via [`Store::events_since`].
 
-use impromptu_host::JsonSchema;
+use impromptu_turn::JsonSchema;
 use impromptu_store::{Node, NodeQuery, Store, StoreEventKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

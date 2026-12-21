@@ -1,12 +1,14 @@
 //! Typed `MethodSpec` contract, `plugin.toml` schema sync, and live `:impromptu-fs` NDJSON
 //! parity tests (`kn-020037` / `PluginBuilder` convention).
 
-use impromptu_host::plugin::{
-    parse_plugin_manifest_str, validate_hello_methods, validate_hello_surface_methods,
+use impromptu_core::plugin::{
+    parse_plugin_manifest_str,
+    validate_hello_surface_methods,
     PluginPolicyConfig,
 };
-use impromptu_host::rpc::{MethodSpec, RPC_METHODS_METHOD};
-use impromptu_host::{schema_for, DoorClass};
+use impromptu_turn::plugin::validate_hello_methods;
+use impromptu_core::rpc::{MethodSpec, RPC_METHODS_METHOD};
+use impromptu_turn::{schema_for, DoorClass};
 use impromptu_fs::contract::{
     self, EditArgs, FsChangeBatch, GlobArgs, GrepArgs, ListWatchesArgs, ListWatchesResult,
     ReadArgs, UnwatchArgs, UnwatchResult, WatchArgs, WatchResult, EVENT_FS_CHANGED, PLUGIN_NAME,
@@ -101,7 +103,7 @@ fn contract_methods_schemas_and_plugin_toml_are_in_sync() {
             .iter()
             .find(|t| t.name == *name)
             .unwrap_or_else(|| panic!("plugin.toml missing tool '{name}'"));
-        assert_eq!(m.door, Some(*door), "door mismatch for '{name}'");
+        assert_eq!(m.door.as_deref(), Some(door.as_str()), "door mismatch for '{name}'");
         assert_eq!(
             m.parameters,
             normalize_toml_schema(expected_schema.clone()),

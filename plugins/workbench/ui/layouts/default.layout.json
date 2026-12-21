@@ -10,9 +10,10 @@
     "params": {
       "view":     { "default": "chat",   "url": true },
       "thread":   { "default": "",       "url": true },
-      "tab":      { "default": "models", "url": true },
+      "tab":      { "default": "",       "url": true },
       "window":   { "default": "24h",    "url": true },
       "focus":    { "default": "",       "url": true },
+      "agent":    { "default": "",       "url": true },
       "section":  { "default": "",       "url": true },
       "status":   { "default": "all",    "url": true },
       "q":        { "default": "",       "url": true },

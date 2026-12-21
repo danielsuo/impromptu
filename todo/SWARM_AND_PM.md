@@ -155,7 +155,7 @@ flywheels, proactive pulse loops, and project-management boundaries
         (agentic multimodal screenshot/walkthrough inspection + whole-system
         Trust Ring coupling, duplication, and messiness checks), grounded
         directly in canonical Visual/Code style references
-        (`skills/developing-impromptu*/`, `skills/review/`,
+        (`plugins/flywheel/skills/`, `skills/review/`,
         `docs/CONCENTRIC_TRUST_RINGS.md`).
     -   Enforce **fixed-point stability** (`0` spurious churn or duplicate
         tickets across unchanged builds/stores, firing only when commits,

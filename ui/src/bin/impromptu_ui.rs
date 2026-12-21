@@ -36,7 +36,8 @@ struct Cli {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> Result<(), String> {
-    if impromptu_host::plugin::maybe_handle_build_info_flag(
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
+    if impromptu_core::plugin::maybe_handle_build_info_flag(
         env!("CARGO_PKG_NAME"),
         env!("CARGO_PKG_VERSION"),
     ) {

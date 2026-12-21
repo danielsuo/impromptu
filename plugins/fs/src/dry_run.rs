@@ -6,8 +6,8 @@ use crate::contract::{
 };
 use crate::policy::SafeFs;
 use crate::Fs;
-use impromptu_host::ToolAuthorizer;
-use impromptu_host::{DoorClass, ToolCall, TurnState as State};
+use impromptu_turn::ToolAuthorizer;
+use impromptu_turn::{DoorClass, ToolCall, TurnState as State};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

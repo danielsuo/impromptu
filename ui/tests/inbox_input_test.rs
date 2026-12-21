@@ -1,7 +1,7 @@
 //! Integration & Chrome CDP tests for Track #7 (`CL-7B`):
 //! CAS-guarded `POST /api/inbox/{id}/respond`, `GET /api/inbox`, and `input-prompt` UI.
 
-use impromptu_host::OutputTurnExt;
+use impromptu_turn::OutputTurnExt;
 #[allow(
     dead_code,
     unused_imports,
@@ -18,7 +18,7 @@ mod common;
 use agent_test_common::http::raw_http;
 use common::*;
 use impromptu_core::{Context, Input};
-use impromptu_host::Part;
+use impromptu_turn::Part;
 use impromptu_services::input_bridge::{parse_inbox_input_response, store_get_input_handler};
 use impromptu_store::CommitOp;
 use serde_json::{json, Value};

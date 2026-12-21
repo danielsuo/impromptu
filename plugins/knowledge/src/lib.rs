@@ -27,18 +27,45 @@ pub use tools::{
 };
 
 use impromptu_core::{lock_or_recover, Context, Func, Input, Output, Plugin};
-use impromptu_host::plugin::{
-    contract_method_spec, find_builtin_plugin_bin, parse_agent_state, CallbackDecl, CallbackMode,
-    EventHandleResult, EventParams, HelloParams, HostContext, OnTimeout, PluginBuilder, StateView,
-    CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO,
-    METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    find_builtin_plugin_bin,
+    CallbackDecl,
+    CallbackMode,
+    EventParams,
+    HelloParams,
+    HostContext,
+    OnTimeout,
+    StateView,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_CONFIG_RELOAD,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{
-    MethodSpec, RpcError, RpcErrorCode, RPC_CANCEL_METHOD, RPC_METHODS_METHOD,
+use impromptu_turn::plugin::{
+    contract_method_spec,
+    parse_agent_state,
+    EventHandleResult,
+    PluginBuilder,
 };
-use impromptu_host::{
-    ContextToolExt, ContextTurnExt, DoorClass, FuncToolExt, InputTurnExt, JsonSchema,
-    OutputTurnExt, StatePatch,
+use impromptu_core::rpc::{
+    MethodSpec,
+    RpcError,
+    RpcErrorCode,
+    RPC_CANCEL_METHOD,
+    RPC_METHODS_METHOD,
+};
+use impromptu_turn::{
+    ContextToolExt,
+    ContextTurnExt,
+    DoorClass,
+    FuncToolExt,
+    InputTurnExt,
+    JsonSchema,
+    OutputTurnExt,
+    StatePatch,
 };
 use impromptu_store::{Caller, RpcStoreOpener, Store, StoreOpener, StoreTarget};
 use serde::{Deserialize, Serialize};
@@ -375,7 +402,7 @@ impl Plugin for Knowledge {
     }
 
     fn register(&self, ctx: &mut Context) -> Result<(), String> {
-        impromptu_host::install_host_hooks(ctx);
+        impromptu_turn::install_host_hooks(ctx);
         let trusted = ctx.trusted();
         let host = HostContext {
             config_path: trusted
@@ -569,7 +596,7 @@ fn build_plugin_from_slot(slot: EngineSlot) -> PluginBuilder {
             }
             Ok(())
         })
-        .on_config_reload(move |params: impromptu_host::plugin::ConfigReloadParams| {
+        .on_config_reload(move |params: impromptu_core::plugin::ConfigReloadParams| {
             let slot_reload = slot_reload.clone();
             let enabled_reload = Arc::clone(&enabled_reload);
             async move {
@@ -585,7 +612,7 @@ fn build_plugin_from_slot(slot: EngineSlot) -> PluginBuilder {
                 if *g {
                     active_groups.push(PLUGIN_NAME.to_string());
                 }
-                Ok(impromptu_host::plugin::ConfigReloadResult {
+                Ok(impromptu_core::plugin::ConfigReloadResult {
                     ok: true,
                     active_groups,
                     ..Default::default()

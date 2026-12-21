@@ -11,10 +11,18 @@ use crate::virtual_model::{
     STATE_TAPE_META,
 };
 use impromptu_core::{Context, Func, Input, Output, StateFn};
-use impromptu_host::plugin::ToolDecl;
-use impromptu_host::{
-    annotate_contract, schema_for, ContextToolExt, ContextTurnExt, DoorClass, FuncToolExt,
-    InputTurnExt, Message, Model, ModelReply,
+use impromptu_core::plugin::ToolDecl;
+use impromptu_core::annotate_contract;
+use impromptu_turn::{
+    schema_for,
+    ContextToolExt,
+    ContextTurnExt,
+    DoorClass,
+    FuncToolExt,
+    InputTurnExt,
+    Message,
+    Model,
+    ModelReply,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -296,7 +304,7 @@ pub fn advisor_tool_decl() -> ToolDecl {
         name: ADVISOR_TOOL_NAME.to_string(),
         description: ADVISOR_TOOL_DESCRIPTION.to_string(),
         parameters: advisor_parameters_schema(),
-        door: Some(DoorClass::Read),
+        door: Some(DoorClass::Read.as_str().to_string()),
         ..Default::default()
     }
 }
@@ -736,7 +744,7 @@ async fn resolve_call_scope(
 
 /// Checks that `oop` has an explicit [`ModelDecl`] or registered `fallback_plugin` matching
 /// `spec` (rejecting [`OopModelRouter::pick`]'s silent `entries.first()` fallback on unknown IDs).
-fn oop_router_matches(oop: &impromptu_host::plugin::OopModelRouter, spec: &str) -> bool {
+fn oop_router_matches(oop: &crate::OopModelRouter, spec: &str) -> bool {
     let t = spec.trim();
     if t.is_empty() {
         return false;
@@ -753,14 +761,14 @@ fn oop_router_matches(oop: &impromptu_host::plugin::OopModelRouter, spec: &str) 
         scheme
             .is_some_and(|sc| decl.schemes.iter().any(|s| s != "*" && s.eq_ignore_ascii_case(sc)))
             || decl.models.iter().any(|pat| {
-                impromptu_host::glob_match(pat, t) || impromptu_host::glob_match(pat, bare)
+                impromptu_turn::glob_match(pat, t) || impromptu_turn::glob_match(pat, bare)
             })
     })
 }
 
 fn strict_oop_model(c: &Context, target: &str) -> Option<Arc<dyn Model>> {
     let m = c.model()?;
-    let oop = m.as_any()?.downcast_ref::<impromptu_host::plugin::OopModelRouter>()?;
+    let oop = m.as_any()?.downcast_ref::<crate::OopModelRouter>()?;
     oop_router_matches(oop, target)
         .then(|| oop.pick(Some(target)).map(|(_, pm)| Arc::new(pm) as Arc<dyn Model>))
         .flatten()
@@ -880,7 +888,7 @@ impl Advisor {
                             cancel,
                         },
                         move |msgs, call_cancel| async move {
-                            let mut sink = |_: impromptu_host::StreamChunk| {};
+                            let mut sink = |_: impromptu_turn::StreamChunk| {};
                             if let Some(m) = direct {
                                 m.complete_cancellable(&msgs, &[], call_cancel, &mut sink).await
                             } else if let Some(router) = ctx_router {
@@ -935,7 +943,7 @@ impl Advisor {
                 ));
             } else if ctx.model().is_some_and(|m| {
                 m.as_any()
-                    .and_then(|a| a.downcast_ref::<impromptu_host::plugin::OopModelRouter>())
+                    .and_then(|a| a.downcast_ref::<crate::OopModelRouter>())
                     .is_some_and(|oop| !oop_router_matches(oop, target))
             }) {
                 return Err(format!(

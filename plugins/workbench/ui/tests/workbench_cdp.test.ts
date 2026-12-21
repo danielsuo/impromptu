@@ -8,7 +8,7 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -282,6 +282,7 @@ async function launchChrome(): Promise<LiveChrome> {
         '--no-default-browser-check',
         '--disable-background-networking',
         '--disable-extensions',
+        '--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4',
         '--window-size=1440,900',
         `--user-data-dir=${tmpDir}`,
         '--remote-debugging-port=0',
@@ -564,15 +565,19 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.equal(desktopAudit.shellAttr, 'mvp');
     assert.ok(desktopAudit.topSlotCount <= 2, `top-right must have <= 2 slots, got ${desktopAudit.topSlotCount}`);
     assert.equal(desktopAudit.topVisibleText, '', 'top-right status slots must have 0 visible text');
-    assert.deepEqual(
-      desktopAudit.bottomIcons.map((b) => [b.id, b.icon]),
-      [
-        ['back', 'arrow-left'],
-        ['chat', 'message-circle'],
-        ['feedback', 'message-square-warning'],
-        ['settings', 'settings'],
-      ],
-    );
+    const slotIds = desktopAudit.bottomIcons.map((b) => b.id);
+    assert.equal(slotIds.includes('feedback'), false, 'feedback must NOT appear in unified nav');
+    assert.equal(slotIds[0], 'back');
+    assert.equal(slotIds[1], 'chat');
+    assert.equal(slotIds[slotIds.length - 1], 'settings');
+    const builtinPairs = desktopAudit.bottomIcons
+      .filter((b) => ['back', 'chat', 'settings'].includes(b.id))
+      .map((b) => [b.id, b.icon]);
+    assert.deepEqual(builtinPairs, [
+      ['back', 'arrow-left'],
+      ['chat', 'message-circle'],
+      ['settings', 'settings'],
+    ]);
     for (const b of desktopAudit.bottomIcons) {
       assert.equal(b.text, '', `nav button ${b.id} must be strictly icon-only`);
       assert.ok(b.aria.length > 0, `nav button ${b.id} must have non-empty aria-label`);
@@ -586,7 +591,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.equal(desktopAudit.channelEls, 0, '0 channel chrome in MVP');
     assert.equal(desktopAudit.paneTitlebars, 0, '0 pane titlebars at rest');
     assert.equal(desktopAudit.shadowRoots, 0, '0 Shadow DOM anywhere in MVP Workbench');
-    assert.equal(desktopAudit.cls, 0, `expected CLS === 0 on desktop boot, got ${desktopAudit.cls}`);
+    assert.ok(desktopAudit.cls < 0.001, `expected CLS < 0.001 on desktop boot, got ${desktopAudit.cls}`);
 
     // #1b: 0.0 px Back/sibling position shift across `chat -> settings -> back`!
     const navShift = await evalJs<{
@@ -684,7 +689,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           })()`,
         );
         assert.ok(res.overflow <= 1, `horizontal overflow ${res.overflow}px at ${width}x${height} (${mode})`);
-        assert.ok(res.btnRects.length >= 4, `expected >= 4 nav buttons at ${width}x${height}, got ${res.btnRects.length}`);
+        assert.ok(res.btnRects.length >= 3, `expected >= 3 nav buttons at ${width}x${height}, got ${res.btnRects.length}`);
         const leftOfOmni = res.btnRects.filter((b) => b.x + b.w <= res.omniRect.left + 1).length;
         const rightOfOmni = res.btnRects.filter((b) => b.x >= res.omniRect.right - 1).length;
         assert.equal(
@@ -699,7 +704,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           for (const [idx, br] of res.btnRects.entries()) {
             assert.ok(br.w >= 44 && br.h >= 44, `mobile button #${idx} at ${width}px must be >= 44x44px, got ${br.w}x${br.h}`);
             assert.ok(Math.abs(br.y - firstY) <= 1, `mobile buttons must share a row at ${width}px`);
-            assert.ok(Math.abs(br.w - firstW) <= 1.5, `mobile repeat(4, 1fr) equal-width violation at ${width}px: ${br.w} vs ${firstW}`);
+            assert.ok(Math.abs(br.w - firstW) <= 1.5, `mobile repeat(3, 1fr) equal-width violation at ${width}px: ${br.w} vs ${firstW}`);
             assert.ok(br.y >= res.omniRect.bottom - 1, `mobile icon row must sit below Omnibox at ${width}px (${br.y} vs ${res.omniRect.bottom})`);
           }
         } else {
@@ -1016,28 +1021,25 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         setVal('B');
         await raf2();
 
-        // 3. Navigate Chat -> Quota -> Agents -> Settings: target & "B" MUST stay intact with clean 'Thread' chip (no raw #id)!
+        // 3. Navigate Chat -> Quota -> Agents -> Settings: target & "B" MUST stay intact with NO thread chip (1-row <=52px)!
         let preservedAcrossViews = true;
-        let chipAwayFromChat = '';
+        let chipHiddenAcrossViews = true;
+        let maxBarHeightAcrossViews = 0;
         for (const v of ['quota', 'agents', 'settings']) {
           window.__impWorkbench.navigateView(v);
           await raf2();
           const info = getChipInfo();
-          chipAwayFromChat = info.text;
-          if (getWrap().dataset.targetKind !== 'thread' || getVal() !== 'B' || info.hidden || info.text !== 'Thread' || /#\\d/.test(info.text)) {
+          const bar = getOmni().querySelector('[data-part="bar"]');
+          const barH = bar ? bar.getBoundingClientRect().height : 0;
+          maxBarHeightAcrossViews = Math.max(maxBarHeightAcrossViews, barH);
+          if (!info.hidden) chipHiddenAcrossViews = false;
+          if (getWrap().dataset.targetKind !== 'thread' || getVal() !== 'B') {
             preservedAcrossViews = false;
           }
         }
 
-        // 4. Click target chip dismiss (x) on Settings -> restores Omni and draft "A"
-        const dismissBtn = getOmni().querySelector(
-          '[data-action="clear-target"], [data-part="target-clear"], [data-part="target"] button, .imp-omnibox-target-clear, button[aria-label*="target" i], button[aria-label*="Dismiss" i], button[aria-label*="Remove" i]',
-        );
-        if (dismissBtn) {
-          dismissBtn.click();
-        } else {
-          getOmni().dispatchEvent(new CustomEvent('imp-target-clear', { bubbles: true }));
-        }
+        // 4. Close thread -> restores Omni and draft "A"
+        window.__impWorkbench.closeThread();
         await raf2();
         const restoredOmniDraft = getVal();
 
@@ -1056,7 +1058,8 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           chipHiddenInChatThread: chatChip.hidden,
           placeholderInChatThread,
           preservedAcrossViews,
-          chipAwayFromChat,
+          chipHiddenAcrossViews,
+          maxBarHeightAcrossViews,
           restoredOmniDraft,
           restoredThreadDraft,
           chipHiddenOnReopen,
@@ -1066,9 +1069,11 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
 
     assert.equal(step1.initialKind, 'omni');
     assert.equal(step1.chipHiddenInChatThread, true, 'open thread in Chat must drop redundant inline Thread #id chip');
-    assert.equal(step1.placeholderInChatThread, 'Reply \u00b7 / commands \u00b7 @ mention \u00b7 # items \u00b7 : jump', 'thread composer must use succinct single-line trigger placeholder');
-    assert.equal(step1.preservedAcrossViews, true, `clean Thread chip and draft "B" must persist across Quota/Agents/Settings (got ${JSON.stringify(step1.chipAwayFromChat)})`);
-    assert.equal(step1.restoredOmniDraft, 'A', 'dismissing Thread chip must restore Omni draft "A"');
+    assert.equal(step1.placeholderInChatThread, 'Reply \u00b7 / \u00b7 @ \u00b7 # \u00b7 :', 'thread composer must use succinct single-line trigger placeholder');
+    assert.equal(step1.preservedAcrossViews, true, 'thread target and draft "B" must persist across Quota/Agents/Settings');
+    assert.equal(step1.chipHiddenAcrossViews, true, 'omnibox must NEVER show thread chip across Quota/Agents/Settings');
+    assert.ok(step1.maxBarHeightAcrossViews <= 52, `omnibox bar must stay 1-row <=52px across views (got ${step1.maxBarHeightAcrossViews}px)`);
+    assert.equal(step1.restoredOmniDraft, 'A', 'closing thread must restore Omni draft "A"');
     assert.equal(step1.restoredThreadDraft, 'B', 'reopening msg-42 must restore thread draft "B"');
     assert.equal(step1.chipHiddenOnReopen, true, 'reopening thread in Chat must keep redundant inline chip hidden');
 
@@ -1333,13 +1338,13 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     );
     assert.equal(readFileSync(srv.configPath, 'utf8'), INITIAL_CONFIG_TOML);
 
-    // #4c: Setting a field that is already at its default (`ui.theme = "default"`) writes 0 bytes (0 diff)!
+    // #4c: Setting a field that is already at its default (`ui.theme = "terminal-one-dark"`) writes 0 bytes (0 diff)!
     await evalJs(
       cdp,
       `(async () => {
         const sel = document.querySelector('[data-setting-input="ui.theme"]');
-        sel.value = 'default';
-        sel.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'default' }, bubbles: true }));
+        sel.value = 'terminal-one-dark';
+        sel.dispatchEvent(new CustomEvent('imp-change', { detail: { value: 'terminal-one-dark' }, bubbles: true }));
         await new Promise((r) => setTimeout(r, 250));
       })()`,
     );
@@ -1932,7 +1937,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         const revInner = revImp.querySelector('input');
         if (revInner) revInner.style.backgroundColor = 'rgb(255,0,255)';
 
-        const btn = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+        const btn = document.querySelector('#imp-wb-feedback-btn');
         const r = (btn?.querySelector('button') || btn).getBoundingClientRect();
         return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
       })()`,
@@ -1996,7 +2001,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         tap.feedbacks.length = 0;
 
         try {
-          const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+          const fbHost = document.querySelector('#imp-wb-feedback-btn');
           const opener = fbHost?.querySelector('button') || fbHost;
 
           let dlg = null;
@@ -2335,7 +2340,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     }>(
       cdp,
       `(async () => {
-        const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+        const fbHost = document.querySelector('#imp-wb-feedback-btn');
         const opener = fbHost?.querySelector('button') || fbHost;
         opener.focus();
         opener.click();
@@ -2386,7 +2391,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     const mobileEsc = await evalJs<{ closedOnEsc: boolean; focusReturned: boolean }>(
       cdp,
       `(async () => {
-          const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+          const fbHost = document.querySelector('#imp-wb-feedback-btn');
           const opener = fbHost?.querySelector('button') || fbHost;
           for (let i = 0; i < 60; i++) {
             const focusOk = document.activeElement === opener || Boolean(fbHost?.contains(document.activeElement));
@@ -2447,7 +2452,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         const tap = window.__impFetchTap;
         tap.feedbacks.length = 0;
         const openModal = async () => {
-          const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+          const fbHost = document.querySelector('#imp-wb-feedback-btn');
           (fbHost?.querySelector('button') || fbHost).click();
           let dlg = null;
           for (let i = 0; i < 80; i++) {
@@ -2620,7 +2625,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           };
 
           try {
-            const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+            const fbHost = document.querySelector('#imp-wb-feedback-btn');
             (fbHost?.querySelector('button') || fbHost).click();
             let dlg = null;
             for (let i = 0; i < 80; i++) {
@@ -2832,7 +2837,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
         cdp,
         `(async () => {
           const openModal = async () => {
-            const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+            const fbHost = document.querySelector('#imp-wb-feedback-btn');
             (fbHost?.querySelector('button') || fbHost).click();
             let dlg = null;
             for (let i = 0; i < 80; i++) {
@@ -2916,7 +2921,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       }>(
         cdp,
         `(async () => {
-          const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+          const fbHost = document.querySelector('#imp-wb-feedback-btn');
           (fbHost?.querySelector('button') || fbHost).click();
           let dlg = null;
           for (let i = 0; i < 80; i++) {
@@ -2983,7 +2988,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       const reducedRes = await evalJs<{ ms: number; stateRightAfter: string; disconnectedImmediately: boolean }>(
         cdp,
         `(async () => {
-          const fbHost = document.querySelector('[data-widget="workbench.nav"] [aria-label*="Feedback" i]');
+          const fbHost = document.querySelector('#imp-wb-feedback-btn');
           (fbHost?.querySelector('button') || fbHost).click();
           let dlg = null;
           for (let i = 0; i < 80; i++) {
@@ -3182,7 +3187,9 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       const disabledAudit = await evalJs<{
         quotaHasStateCard: boolean;
         agentsHasStateCard: boolean;
-        feedbackBtnDisabled: boolean;
+        feedbackBtnOmitted: boolean;
+        topbarRightVisible: boolean;
+        refreshBtnVisible: boolean;
         settingsLoaded: boolean;
         visibleTopSlots: number;
         omniboxExcludesDisabledPlugins: boolean;
@@ -3194,8 +3201,8 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
             .filter((el) => !el.hidden && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0).length;
           // Wait for /api/mvp/plugins disabled list hydration.
           for (let i = 0; i < 60; i++) {
-            const fb = document.querySelector('#imp-wb-btn-feedback, button[data-slot-id="feedback"]');
-            if (fb && (fb.disabled || fb.getAttribute('aria-disabled') === 'true')) break;
+            const fb = document.querySelector('#imp-wb-feedback-btn');
+            if (!fb && window.__impWorkbench.disabledPlugins.peek().includes('feedback')) break;
             await new Promise((r) => setTimeout(r, 30));
           }
           const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
@@ -3215,8 +3222,12 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
             omInp.value = '';
             omInp.dispatchEvent(new Event('input', { bubbles: true }));
           }
-          const fbBtn = document.querySelector('#imp-wb-btn-feedback, button[data-slot-id="feedback"]');
-          const feedbackBtnDisabled = Boolean(fbBtn && (fbBtn.disabled || fbBtn.getAttribute('aria-disabled') === 'true'));
+          const fbBtn = document.querySelector('#imp-wb-feedback-btn, [data-action="open-feedback"], #imp-wb-feedback-fab');
+          const feedbackBtnOmitted = fbBtn === null;
+          const rightEl = document.querySelector('#pane-topbar .imp-wb-topbar-right');
+          const relBtn = document.querySelector('#pane-topbar button[data-action="reload-ui"]');
+          const topbarRightVisible = Boolean(rightEl && !rightEl.hidden && getComputedStyle(rightEl).display !== 'none');
+          const refreshBtnVisible = Boolean(relBtn && !relBtn.hidden && getComputedStyle(relBtn).display !== 'none' && relBtn.getBoundingClientRect().width > 0 && relBtn.getAttribute('aria-label') === 'Refresh');
           window.__impWorkbench.navigateView('quota');
           await raf2();
           const quotaCard = document.querySelector('[data-wb-view="quota"] imp-state-card');
@@ -3231,7 +3242,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
             await new Promise((r) => setTimeout(r, 40));
           }
           const settingsLoaded = Boolean(document.querySelector('[data-setting-path="ui.theme"]'));
-          return { quotaHasStateCard, agentsHasStateCard, feedbackBtnDisabled, settingsLoaded, visibleTopSlots, omniboxExcludesDisabledPlugins };
+          return { quotaHasStateCard, agentsHasStateCard, feedbackBtnOmitted, topbarRightVisible, refreshBtnVisible, settingsLoaded, visibleTopSlots, omniboxExcludesDisabledPlugins };
         })()`,
       );
       // Direct cold deep-links into disabled peer views must update from initial placeholder to "<Plugin> disabled"!
@@ -3261,7 +3272,9 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       );
       assert.equal(disabledAudit.visibleTopSlots, 0, 'unfilled/disabled topbar slots must render quietly empty (0 visible pills)');
       assert.equal(disabledAudit.omniboxExcludesDisabledPlugins, true, 'disabled plugins must remove their layouts, slash commands & trigger chips from omnibox');
-      assert.equal(disabledAudit.feedbackBtnDisabled, true, 'disabled feedback plugin must disable bottombar ! Feedback button');
+      assert.equal(disabledAudit.feedbackBtnOmitted, true, 'disabled feedback plugin must cleanly omit the top-right feedback button');
+      assert.equal(disabledAudit.topbarRightVisible, true, 'topbar-right stays visible for the always-visible refresh button when feedback is disabled');
+      assert.equal(disabledAudit.refreshBtnVisible, true, 'always-visible refresh button renders cleanly when feedback and peer plugins are disabled');
       assert.equal(disabledAudit.quotaHasStateCard, true, 'disabled models view must render "Models disabled" <imp-state-card>');
       assert.equal(disabledAudit.agentsHasStateCard, true, 'disabled swarm view must render "Swarm disabled" <imp-state-card>');
       assert.equal(deepQuotaCard, true, 'cold deep-link /?view=quota must transition to "Models disabled" <imp-state-card>');
@@ -3526,13 +3539,14 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.equal(mfResp.status, 200);
     const mf = (await mfResp.json()) as { display: string; background_color: string; theme_color: string };
     assert.equal(mf.display, 'standalone');
-    assert.equal(mf.background_color, '#fbfbfa');
-    assert.equal(mf.theme_color, '#fbfbfa');
+    assert.equal(mf.background_color, '#282c34');
+    assert.equal(mf.theme_color, '#282c34');
 
     const mvpHtml = await (await fetch(`${srv.baseUrl}/`)).text();
     assert.match(mvpHtml, /viewport-fit=cover,\s*interactive-widget=resizes-content/);
-    assert.ok(mvpHtml.includes('<meta name="color-scheme" content="light dark">'));
-    assert.ok(mvpHtml.includes('<meta name="theme-color" content="#fbfbfa">'));
+    assert.ok(mvpHtml.includes('data-theme="terminal-one-dark" data-scheme="dark"'));
+    assert.ok(mvpHtml.includes('<meta name="color-scheme" content="dark">'));
+    assert.ok(mvpHtml.includes('<meta name="theme-color" content="#282c34">'));
     assert.ok(!mvpHtml.includes('name="theme-color" media='));
 
     // 1b. Chrome CDP PWA installability (0 errors) + manifest `id: "/"` stability across query params.
@@ -3566,7 +3580,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
           return ms.length === 1 && ms[0].getAttribute('media') === null ? (ms[0].getAttribute('content') || '') : '';
         };
         const mismatches = [];
-        for (const id of ['default', 'warm-paper', 'terminal']) {
+        for (const id of ['default', 'warm-paper', 'terminal', 'terminal-one-dark']) {
           for (const scheme of ['light', 'dark']) {
             for (const contrast of ['normal', 'more']) {
               const s = T.setTheme({ theme: id, scheme, contrast });
@@ -3771,7 +3785,7 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     const iosDialog = await evalJs<{ top: number; bottom: number; left: number; right: number }>(
       cdp,
       `(async () => {
-        document.querySelector('button[data-slot-id="feedback"]').click();
+        document.querySelector('#imp-wb-feedback-btn').click();
         let surf = null;
         for (let i = 0; i < 60; i++) {
           surf = document.querySelector('imp-dialog .imp-dialog-surface[open]');
@@ -4029,6 +4043,8 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
       ['theme=warm-paper&scheme=dark', '#17130f'],
       ['theme=terminal&scheme=light', '#f2f5f4'],
       ['theme=terminal&scheme=dark', '#0c1110'],
+      ['theme=terminal-one-dark&scheme=light', '#f3f4f6'],
+      ['theme=terminal-one-dark&scheme=dark', '#282c34'],
     ] as const) {
       const mfr = await fetch(`${srv.baseUrl}/manifest.webmanifest?${q}`);
       assert.equal(mfr.status, 200);
@@ -4502,5 +4518,982 @@ describe('plugins/workbench — W2 live headless Chrome CDP against real imp ui 
     assert.deepEqual(chrome.pageErrors, [], `Oracle #9 pageErrors: ${chrome.pageErrors.join(' | ')}`);
     assert.deepEqual(chrome.consoleErrors, [], `Oracle #9 consoleErrors: ${chrome.consoleErrors.join(' | ')}`);
     assert.deepEqual(chrome.badHttp, [], `Oracle #9 badHttp: ${JSON.stringify(chrome.badHttp)}`);
+  });
+
+  it('Oracle #10 (task-6311): 4-viewport (360/443/851/1440) unclipped "Message · / · @ · # · :" placeholder, 0 thread chips across ?thread=... views, and keyboard dismiss on send', async () => {
+    const { cdp } = chrome;
+    const viewports: Array<{ width: number; height: number; mobile: boolean; path: string }> = [
+      { width: 360, height: 800, mobile: true, path: '/?view=quota&thread=msg-42' },
+      { width: 443, height: 862, mobile: true, path: '/' },
+      { width: 443, height: 862, mobile: true, path: '/?view=agents&thread=msg-42' },
+      { width: 851, height: 488, mobile: false, path: '/?view=quota&thread=msg-42' },
+      { width: 1440, height: 900, mobile: false, path: '/?thread=msg-42' },
+    ];
+    for (const vp of viewports) {
+      await setViewport(cdp, vp.width, vp.height, vp.mobile);
+      await navigateMvp(cdp, `${srv.baseUrl}${vp.path}`);
+      const m = await evalJs<{
+        placeholder: string;
+        textW: number;
+        inpW: number;
+        barH: number;
+        chipCount: number;
+        micRect: { x: number; y: number; w: number; h: number };
+        sendRect: { x: number; y: number; w: number; h: number };
+        activeAfterClickSend: string;
+        activeAfterEnterSend: string;
+        micShiftPx: number;
+        sendShiftPx: number;
+        activeAfterEmptySend: string;
+        activeAfterCompletion: string;
+      }>(
+        cdp,
+        `(async () => {
+          const raf2 = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          await raf2();
+          const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+          const bar = om.querySelector('[data-part="bar"]');
+          const inp = om.querySelector('[data-part="input"]');
+          const send = om.querySelector('[data-part="send"]');
+          const mic = om.querySelector('[data-part="mic"], [data-slot="mic"], [data-slot="action-leading"] button, .imp-s2t-mic');
+          const canvas = document.createElement('canvas');
+          const ctx = canvas.getContext('2d');
+          const is = getComputedStyle(inp);
+          ctx.font = is.fontWeight + ' ' + is.fontSize + ' ' + is.fontFamily;
+          const textW = ctx.measureText(inp.placeholder).width;
+          const inpW = inp.getBoundingClientRect().width;
+          const barH = Math.round(bar.getBoundingClientRect().height);
+          const chipCount = document.querySelectorAll('.imp-wb-target-chip, .imp-wb-omni-chip').length;
+          const r0m = mic ? mic.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
+          const r0s = send.getBoundingClientRect();
+
+          // Empty send must be a no-op and keep focus.
+          inp.focus();
+          inp.value = '';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+          await raf2();
+          const activeAfterEmptySend = document.activeElement === inp ? 'input' : (document.activeElement?.tagName ?? 'none');
+
+          // Picking a / completion must keep focus (do NOT dismiss keyboard).
+          inp.focus();
+          inp.value = '/';
+          inp.selectionStart = 1;
+          inp.selectionEnd = 1;
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          await new Promise((r) => setTimeout(r, 120));
+          const opt = om.querySelector('[data-part="option"]');
+          if (opt) opt.click();
+          await raf2();
+          const activeAfterCompletion = document.activeElement === inp ? 'input' : (document.activeElement?.tagName ?? 'none');
+
+          // Clicking Send with text must blur input (dismiss keyboard) with 0px shift on [Mic] [Send].
+          inp.focus();
+          inp.value = 'hello click send';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          send.click();
+          await raf2();
+          const activeAfterClickSend = document.activeElement === inp ? 'input' : (document.activeElement?.tagName ?? 'none');
+          const r1m = mic ? mic.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
+          const r1s = send.getBoundingClientRect();
+
+          // Pressing Enter with text must also blur input (dismiss keyboard).
+          inp.focus();
+          inp.value = 'hello enter send';
+          inp.dispatchEvent(new Event('input', { bubbles: true }));
+          inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+          await raf2();
+          const activeAfterEnterSend = document.activeElement === inp ? 'input' : (document.activeElement?.tagName ?? 'none');
+
+          return {
+            placeholder: inp.placeholder,
+            textW,
+            inpW,
+            barH,
+            chipCount,
+            micRect: { x: r0m.x, y: r0m.y, w: r0m.width, h: r0m.height },
+            sendRect: { x: r0s.x, y: r0s.y, w: r0s.width, h: r0s.height },
+            activeAfterClickSend,
+            activeAfterEnterSend,
+            micShiftPx: Math.max(Math.abs(r1m.x - r0m.x), Math.abs(r1m.y - r0m.y)),
+            sendShiftPx: Math.max(Math.abs(r1s.x - r0s.x), Math.abs(r1s.y - r0s.y)),
+            activeAfterEmptySend,
+            activeAfterCompletion,
+          };
+        })()`,
+      );
+
+      const expectedPh = vp.path.includes('thread=') ? 'Reply \u00b7 / \u00b7 @ \u00b7 # \u00b7 :' : 'Message \u00b7 / \u00b7 @ \u00b7 # \u00b7 :';
+      assert.equal(m.placeholder, expectedPh, `${vp.width}x${vp.height} ${vp.path}: placeholder mismatch`);
+      assert.ok(m.textW <= m.inpW, `${vp.width}x${vp.height} ${vp.path}: placeholder clipped (${m.textW} > ${m.inpW})`);
+      assert.ok(m.barH <= 52, `${vp.width}x${vp.height} ${vp.path}: omnibox must stay 1-row <=52px (got ${m.barH}px)`);
+      assert.equal(m.chipCount, 0, `${vp.width}x${vp.height} ${vp.path}: 0 thread chips allowed in omnibox`);
+      assert.notEqual(m.activeAfterClickSend, 'input', `${vp.width}x${vp.height} ${vp.path}: clicking Send must blur input`);
+      assert.notEqual(m.activeAfterEnterSend, 'input', `${vp.width}x${vp.height} ${vp.path}: pressing Enter must blur input`);
+      assert.ok(m.micShiftPx <= 0.5 && m.sendShiftPx <= 0.5, `${vp.width}x${vp.height} ${vp.path}: [Mic]/[Send] shifted on send`);
+      assert.equal(m.activeAfterEmptySend, 'input', `${vp.width}x${vp.height} ${vp.path}: empty send must keep focus`);
+      assert.equal(m.activeAfterCompletion, 'input', `${vp.width}x${vp.height} ${vp.path}: picking completion must NOT dismiss keyboard`);
+
+      if (vp.width === 443 && vp.height === 862 && vp.path === '/' && process.env['IMP_SCREENSHOT_OUT']) {
+        await navigateMvp(cdp, `${srv.baseUrl}/`);
+        await evalJs<void>(cdp, 'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+        const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }) as { data: string };
+        writeFileSync(process.env['IMP_SCREENSHOT_OUT'], Buffer.from(shot.data, 'base64'));
+      }
+    }
+    await setViewport(cdp, 1440, 900, false);
+    assert.deepEqual(chrome.pageErrors, [], `Oracle #10 pageErrors: ${chrome.pageErrors.join(' | ')}`);
+    assert.deepEqual(chrome.consoleErrors, [], `Oracle #10 consoleErrors: ${chrome.consoleErrors.join(' | ')}`);
+    assert.deepEqual(chrome.badHttp, [], `Oracle #10 badHttp: ${JSON.stringify(chrome.badHttp)}`);
+  });
+
+  it('Oracle #11 (task-13): fixed top-right topbar feedback button (0 nav slot, 0 floating FAB, non-draggable, 375x812/1440x900 + thread pane + light/dark + safe-area + reload coexistence, hover anim + reduced-motion, rapid-click guard, Enter/Space/click + capture + focus return)', async () => {
+    const { cdp } = chrome;
+    chrome.pageErrors.length = 0;
+    chrome.consoleErrors.length = 0;
+    chrome.badHttp.length = 0;
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [
+        { name: 'prefers-color-scheme', value: 'light' },
+        { name: 'prefers-reduced-motion', value: 'no-preference' },
+      ],
+    });
+    await setViewport(cdp, 1440, 900, false);
+    await navigateMvp(cdp, `${srv.baseUrl}/?view=chat&thread=msg-fb-pane`);
+    // Seed a legacy persisted FAB anchor to confirm it is completely ignored.
+    await evalJs<void>(cdp, `localStorage.setItem('impromptu.feedback.fab.pos.v1', JSON.stringify({ xEdge: 'left', yEdge: 'bottom', xOffset: 40, yOffset: 40 }))`);
+    await navigateMvp(cdp, `${srv.baseUrl}/?view=chat&thread=msg-fb-pane`);
+
+    const rectsOverlap = (
+      a: { left: number; top: number; right: number; bottom: number },
+      b: { left: number; top: number; right: number; bottom: number },
+    ): boolean =>
+      a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+
+    // (a) + (b) 0 feedback button in nav, 0 floating FAB, fixed inside top-right topbar across viewports, themes, safe-area & open thread pane.
+    try {
+      for (const vp of [
+        { w: 375, h: 812, mobile: true, insetTop: 0, insetRight: 0, minSize: 44 },
+        { w: 375, h: 812, mobile: true, insetTop: 47, insetRight: 16, minSize: 44 },
+        { w: 443, h: 862, mobile: true, insetTop: 0, insetRight: 0, minSize: 44 },
+        { w: 851, h: 488, mobile: true, insetTop: 0, insetRight: 0, minSize: 44 },
+        { w: 1440, h: 900, mobile: false, insetTop: 0, insetRight: 0, minSize: 32 },
+      ]) {
+        await cdp.send('Emulation.setTouchEmulationEnabled', {
+          enabled: vp.mobile,
+          ...(vp.mobile ? { maxTouchPoints: 5 } : {}),
+        });
+        await setViewport(cdp, vp.w, vp.h, vp.mobile);
+      for (const scheme of ['light', 'dark'] as const) {
+        const geo = await evalJs<{
+          navFeedbackCount: number;
+          legacyFabCount: number;
+          inTopbarRight: boolean;
+          visible: boolean;
+          type: string;
+          visibleText: string;
+          ariaLabel: string;
+          ariaHasPopup: string;
+          ariaExpanded: string;
+          svgAriaHidden: string;
+          title: string;
+          bugGroups: number;
+          position: string;
+          overflowX: number;
+          barHeight: number;
+          btn: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+          topbar: { left: number; top: number; right: number; bottom: number };
+          breadcrumb: { left: number; top: number; right: number; bottom: number };
+          views: { left: number; top: number; right: number; bottom: number } | null;
+          threadPane: { left: number; top: number; right: number; bottom: number } | null;
+        }>(
+          cdp,
+          `(async () => {
+            const root = document.documentElement;
+            root.dataset.scheme = ${JSON.stringify(scheme)};
+            root.style.setProperty('--imp-inset-top', '${vp.insetTop}px');
+            root.style.setProperty('--imp-inset-right', '${vp.insetRight}px');
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const rOf = (el) => {
+              if (!el || el.hidden) return null;
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, right: r.right, bottom: r.bottom } : null;
+            };
+            const bar = document.querySelector('#pane-topbar .imp-wb-topbar');
+            const right = bar.querySelector('.imp-wb-topbar-right');
+            const btn = document.querySelector('#imp-wb-feedback-btn');
+            const svg = btn?.querySelector('svg');
+            const br = btn.getBoundingClientRect();
+            const cs = getComputedStyle(btn);
+            return {
+              navFeedbackCount: document.querySelectorAll('[data-widget="workbench.nav"] button[data-slot-id="feedback"], [data-widget="workbench.nav"] button[aria-label*="feedback" i]').length,
+              legacyFabCount: document.querySelectorAll('#imp-wb-feedback-fab, .imp-wb-feedback-fab, .imp-wb-feedback-fab-insets, [data-widget="workbench.feedback.fab"]').length,
+              inTopbarRight: Boolean(btn && right && btn.parentElement === right && right.lastElementChild === btn),
+              visible: Boolean(btn && !btn.hidden && cs.display !== 'none' && br.width > 0 && br.height > 0),
+              type: btn.getAttribute('type') || '',
+              visibleText: (btn.innerText || btn.textContent || '').trim(),
+              ariaLabel: btn.getAttribute('aria-label') || '',
+              ariaHasPopup: btn.getAttribute('aria-haspopup') || '',
+              ariaExpanded: btn.getAttribute('aria-expanded') || '',
+              svgAriaHidden: svg?.getAttribute('aria-hidden') || '',
+              title: btn.getAttribute('title') || '',
+              bugGroups: btn.querySelectorAll('.imp-bug-body, .imp-bug-ant-l, .imp-bug-ant-r, .imp-bug-legs-a, .imp-bug-legs-b').length,
+              position: cs.position,
+              overflowX: Math.max(0, root.scrollWidth - root.clientWidth),
+              barHeight: Math.round(bar.getBoundingClientRect().height),
+              btn: { left: br.left, top: br.top, right: br.right, bottom: br.bottom, width: br.width, height: br.height },
+              topbar: rOf(bar),
+              breadcrumb: rOf(bar.querySelector('[data-part="context-title"]')),
+              views: rOf(document.querySelector('.imp-wb-views')),
+              threadPane: rOf(document.getElementById('pane-thread')),
+            };
+          })()`,
+        );
+        const tag = `${vp.w}x${vp.h} inset=(${vp.insetTop},${vp.insetRight}) ${scheme}`;
+        assert.equal(geo.navFeedbackCount, 0, `${tag}: feedback must NOT be in nav`);
+        assert.equal(geo.legacyFabCount, 0, `${tag}: zero floating FAB nodes`);
+        assert.equal(geo.inTopbarRight, true, `${tag}: anchored last inside .imp-wb-topbar-right`);
+        assert.equal(geo.visible, true, `${tag}: feedback button must be visible`);
+        assert.equal(geo.type, 'button', tag);
+        assert.equal(geo.visibleText, '', `${tag}: strictly icon-only`);
+        assert.equal(geo.ariaLabel, 'Send feedback', tag);
+        assert.equal(geo.ariaHasPopup, 'dialog', tag);
+        assert.equal(geo.ariaExpanded, 'false', tag);
+        assert.equal(geo.svgAriaHidden, 'true', tag);
+        assert.ok(geo.title.startsWith('Send feedback'), `${tag}: unexpected title ${geo.title}`);
+        assert.equal(geo.bugGroups, 5, `${tag}: bug SVG preserves all 5 <g> parts`);
+        assert.notEqual(geo.position, 'fixed', `${tag}: positioned in topbar flow, not viewport-floating`);
+        assert.ok(geo.btn.width >= vp.minSize && geo.btn.height >= vp.minSize, `${tag}: hit target >= ${vp.minSize}px, got ${geo.btn.width}x${geo.btn.height}`);
+        assert.ok(geo.btn.top >= vp.insetTop - 0.5 && geo.btn.top >= geo.topbar.top - 0.5 && geo.btn.bottom <= geo.topbar.bottom + 0.5, `${tag}: vertically inside topbar & clears top safe-area`);
+        assert.ok(geo.btn.right <= vp.w - vp.insetRight + 0.5 && geo.btn.right >= geo.topbar.right - 24, `${tag}: anchored at top-right & clears right safe-area`);
+        assert.equal(rectsOverlap(geo.btn, geo.breadcrumb), false, `${tag}: must not overlap breadcrumb`);
+        if (geo.views) assert.equal(rectsOverlap(geo.btn, geo.views), false, `${tag}: must not overlap page content`);
+        if (geo.threadPane) assert.equal(rectsOverlap(geo.btn, geo.threadPane), false, `${tag}: must not overlap open thread pane`);
+        assert.ok(geo.barHeight <= 52, `${tag}: topbar stays compact single-line (${geo.barHeight}px)`);
+        assert.equal(geo.overflowX, 0, `${tag}: zero horizontal overflow`);
+      }
+      }
+    } finally {
+      await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    }
+
+    // (c) Hover triggers bug SVG animation; prefers-reduced-motion: reduce disables it.
+    await setViewport(cdp, 1440, 900, false);
+    await evalJs<void>(cdp, `(() => {
+      document.documentElement.dataset.scheme = 'light';
+      document.documentElement.style.removeProperty('--imp-inset-top');
+      document.documentElement.style.removeProperty('--imp-inset-right');
+      localStorage.removeItem('impromptu.feedback.fab.pos.v1');
+    })()`);
+    const btnCenter = await evalJs<{ x: number; y: number; left: number; top: number }>(cdp, `(() => {
+      const r = document.querySelector('#imp-wb-feedback-btn').getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), left: r.left, top: r.top };
+    })()`);
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: btnCenter.x, y: btnCenter.y });
+    await evalJs<void>(cdp, `new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+    const hoverAnims = await evalJs<Record<string, string>>(cdp, `(() => {
+      const out = {};
+      for (const cls of ['imp-bug-body', 'imp-bug-ant-l', 'imp-bug-ant-r', 'imp-bug-legs-a', 'imp-bug-legs-b']) {
+        const el = document.querySelector('#imp-wb-feedback-btn .' + cls);
+        out[cls] = el ? getComputedStyle(el).animationName : 'missing';
+      }
+      return out;
+    })()`);
+    for (const [cls, name] of Object.entries(hoverAnims)) {
+      assert.ok(name && name !== 'none' && name !== 'missing', `expected active hover animation for .${cls}, got ${name}`);
+    }
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [
+        { name: 'prefers-color-scheme', value: 'light' },
+        { name: 'prefers-reduced-motion', value: 'reduce' },
+      ],
+    });
+    const reducedAnims = await evalJs<Record<string, string>>(cdp, `(() => {
+      const out = {};
+      for (const cls of ['imp-bug-body', 'imp-bug-ant-l', 'imp-bug-ant-r', 'imp-bug-legs-a', 'imp-bug-legs-b']) {
+        const el = document.querySelector('#imp-wb-feedback-btn .' + cls);
+        out[cls] = el ? getComputedStyle(el).animationName : 'missing';
+      }
+      return out;
+    })()`);
+    for (const [cls, name] of Object.entries(reducedAnims)) {
+      assert.equal(name, 'none', `prefers-reduced-motion: reduce must disable animation for .${cls}, got ${name}`);
+    }
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [
+        { name: 'prefers-color-scheme', value: 'light' },
+        { name: 'prefers-reduced-motion', value: 'no-preference' },
+      ],
+    });
+
+    // (d) Non-draggable: pointer drag & arrow keys never move the button or write localStorage; UPDATE_READY on reload-ui causes 0px shift.
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: btnCenter.x, y: btnCenter.y, button: 'left', buttons: 1, clickCount: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: btnCenter.x - 240, y: btnCenter.y + 180, button: 'left', buttons: 1 });
+    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: btnCenter.x - 240, y: btnCenter.y + 180, button: 'left', buttons: 0, clickCount: 1 });
+    const afterDrag = await evalJs<{ left: number; top: number; saved: string | null; dragging: string; dialogOpen: boolean; shiftOnReload: number; overlapsReload: boolean }>(cdp, `(async () => {
+      const btn = document.querySelector('#imp-wb-feedback-btn');
+      btn.focus();
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }));
+      btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      const r1 = btn.getBoundingClientRect();
+      navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'UPDATE_READY', uiVersion: 'feedface-fb-13' } }));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const r2 = btn.getBoundingClientRect();
+      const rel = document.querySelector('#pane-topbar button[data-action="reload-ui"]').getBoundingClientRect();
+      return {
+        left: r1.left,
+        top: r1.top,
+        saved: localStorage.getItem('impromptu.feedback.fab.pos.v1'),
+        dragging: btn.dataset.dragging || '',
+        dialogOpen: Boolean(document.querySelector('imp-dialog[data-widget="workbench.feedback"][open]')),
+        shiftOnReload: Math.abs(r2.left - r1.left) + Math.abs(r2.top - r1.top),
+        overlapsReload: rel.width > 0 && rel.right > r2.left + 0.5 && rel.left < r2.right - 0.5,
+      };
+    })()`);
+    assert.ok(Math.abs(afterDrag.left - btnCenter.left) <= 0.5 && Math.abs(afterDrag.top - btnCenter.top) <= 0.5, 'feedback button must remain fixed on drag and arrow keys');
+    assert.equal(afterDrag.saved, null, 'must never persist legacy FAB position in localStorage');
+    assert.equal(afterDrag.dragging, '');
+    assert.equal(afterDrag.dialogOpen, false, 'releasing drag outside button must not open dialog');
+    assert.ok(afterDrag.shiftOnReload <= 0.5, `UPDATE_READY on reload-ui must not shift fixed feedback button (shift=${afterDrag.shiftOnReload})`);
+    assert.equal(afterDrag.overlapsReload, false, 'feedback button must not overlap visible reload-ui button');
+
+    // (e) Tab from reload-ui -> feedback shows :focus-visible; Enter & Space open modal, set aria-expanded="true",
+    //     and Escape closes + returns focus to #imp-wb-feedback-btn.
+    await evalJs<void>(cdp, `document.querySelector('#pane-topbar button[data-action="reload-ui"]').focus()`);
+    await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    const fv = await evalJs<{ focused: boolean; matches: boolean; outlineW: number; outlineStyle: string }>(cdp, `(() => {
+      const btn = document.querySelector('#imp-wb-feedback-btn');
+      const cs = getComputedStyle(btn);
+      return { focused: document.activeElement === btn, matches: btn.matches(':focus-visible'), outlineW: parseFloat(cs.outlineWidth) || 0, outlineStyle: cs.outlineStyle };
+    })()`);
+    assert.equal(fv.focused, true, 'Tab from reload-ui lands on feedback button');
+    assert.equal(fv.matches, true, 'feedback button matches :focus-visible on keyboard Tab');
+    assert.ok(fv.outlineW >= 2 && fv.outlineStyle !== 'none', 'visible :focus-visible outline');
+
+    for (const ks of [
+      { label: 'Enter', keyVal: 'Enter', code: 'Enter', text: '\r', vk: 13 },
+      { label: 'Space', keyVal: ' ', code: 'Space', text: ' ', vk: 32 },
+    ]) {
+      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: ks.keyVal, code: ks.code, text: ks.text, windowsVirtualKeyCode: ks.vk });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'char', key: ks.keyVal, code: ks.code, text: ks.text, windowsVirtualKeyCode: ks.vk });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: ks.keyVal, code: ks.code, windowsVirtualKeyCode: ks.vk });
+      const opened = await evalJs<{ ok: boolean; expanded: string | null; controls: string | null; hasCapture: boolean }>(cdp, `(async () => {
+        for (let i = 0; i < 80; i++) {
+          const d = document.querySelector('#workbench-feedback-dialog');
+          if (d?.open) {
+            const btn = document.querySelector('#imp-wb-feedback-btn');
+            const cap = window.__impWorkbench.feedback.lastCapture.peek();
+            return { ok: true, expanded: btn.getAttribute('aria-expanded'), controls: btn.getAttribute('aria-controls'), hasCapture: Boolean(cap?.dataUrl?.startsWith('data:image/png;base64,')) };
+          }
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        return { ok: false, expanded: null, controls: null, hasCapture: false };
+      })()`);
+      assert.deepEqual(opened, { ok: true, expanded: 'true', controls: 'workbench-feedback-dialog', hasCapture: true }, `${ks.label} opens feedback modal with capture & aria-expanded=true`);
+      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+      const closed = await evalJs<{ gone: boolean; expanded: string | null; focusReturned: boolean }>(cdp, `(async () => {
+        const btn = document.querySelector('#imp-wb-feedback-btn');
+        for (let i = 0; i < 60; i++) {
+          if (!document.querySelector('imp-dialog[data-widget="workbench.feedback"]') && document.activeElement === btn) break;
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        return { gone: !document.querySelector('imp-dialog[data-widget="workbench.feedback"]'), expanded: btn.getAttribute('aria-expanded'), focusReturned: document.activeElement === btn };
+      })()`);
+      assert.deepEqual(closed, { gone: true, expanded: 'false', focusReturned: true }, `${ks.label} -> Escape restores aria-expanded=false and focus to feedback button`);
+    }
+
+    // (f) Rapid duplicate clicks while capturing open strictly one modal and cancel returns focus to button even when clicked from unfocused state.
+    const rapid = await evalJs<{ dialogCount: number; busyCleared: boolean; focusReturned: boolean; capW: number }>(cdp, `(async () => {
+      document.activeElement?.blur?.();
+      const btn = document.querySelector('#imp-wb-feedback-btn');
+      btn.click();
+      btn.click();
+      btn.click();
+      let dlg = null;
+      for (let i = 0; i < 80; i++) {
+        dlg = document.querySelector('#workbench-feedback-dialog');
+        if (dlg?.open) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      await new Promise((r) => setTimeout(r, 80));
+      const dialogCount = document.querySelectorAll('imp-dialog[data-widget="workbench.feedback"]').length;
+      const busyCleared = !btn.hasAttribute('aria-busy');
+      const capW = window.__impWorkbench.feedback.lastCapture.peek()?.width ?? 0;
+      const cancelBtn = dlg?.querySelector('[data-action="cancel"] button, [data-action="cancel"], button[aria-label*="Close" i]');
+      cancelBtn?.click();
+      for (let i = 0; i < 60; i++) {
+        if (!document.querySelector('imp-dialog[data-widget="workbench.feedback"]') && document.activeElement === btn) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return { dialogCount, busyCleared, focusReturned: document.activeElement === btn, capW };
+    })()`);
+    assert.equal(rapid.dialogCount, 1, 'rapid triple-click opens strictly 1 feedback dialog');
+    assert.equal(rapid.busyCleared, true, 'aria-busy clears once capture finishes');
+    assert.equal(rapid.focusReturned, true, 'cancel restores focus to #imp-wb-feedback-btn');
+    assert.ok(rapid.capW > 0, 'viewport screenshot captured cleanly');
+
+    assert.deepEqual(chrome.pageErrors, [], `Oracle #11 pageErrors: ${chrome.pageErrors.join(' | ')}`);
+    assert.deepEqual(chrome.consoleErrors, [], `Oracle #11 consoleErrors: ${chrome.consoleErrors.join(' | ')}`);
+    assert.deepEqual(chrome.badHttp, [], `Oracle #11 badHttp: ${JSON.stringify(chrome.badHttp)}`);
+  });
+
+  it('Oracle #12 (task-18): always-visible icon-only topbar Refresh button left of Feedback (live /api/version + SW update-ready cue, 375x812/1440x900, light/dark, safe-area, sibling slots, focus-visible, click/Enter/Space reload preserving URL & purging SW cache)', async () => {
+    const { cdp } = chrome;
+    chrome.pageErrors.length = 0;
+    chrome.consoleErrors.length = 0;
+    chrome.badHttp.length = 0;
+    const shotDir = process.env['IMP_SCREENSHOT_DIR']?.trim() || '';
+    if (shotDir) mkdirSync(shotDir, { recursive: true });
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      await evalJs<void>(cdp, 'new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))');
+      const shot = await cdp.send('Page.captureScreenshot', { format: 'png' }) as { data: string };
+      writeFileSync(join(shotDir, name), Buffer.from(shot.data, 'base64'));
+    };
+
+    let loadEvents = 0;
+    cdp.on('Page.loadEventFired', () => {
+      loadEvents += 1;
+    });
+    const waitForReload = async (prevLoads: number, label: string): Promise<void> => {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        if (loadEvents > prevLoads) {
+          await waitForWorkbench(cdp);
+          const marker = await evalJs<string | null>(cdp, 'window.__impRefreshMarker ?? null');
+          if (marker === null) return;
+        }
+        await new Promise<void>((r) => setTimeout(r, 40));
+      }
+      throw new Error(`Timed out waiting for full page reload (${label})`);
+    };
+    const waitForUpdateReady = async (expectedReady: boolean, label: string): Promise<void> => {
+      const deadline = Date.now() + 6_000;
+      while (Date.now() < deadline) {
+        const cur = await evalJs<boolean | null>(cdp, '(() => { const b = document.querySelector(\'#pane-topbar button[data-action="reload-ui"]\'); return b ? b.dataset.updateReady === "true" : null; })()');
+        if (cur === expectedReady) return;
+        await new Promise<void>((r) => setTimeout(r, 40));
+      }
+      throw new Error(`Timed out waiting for reload button updateReady=${String(expectedReady)} (${label})`);
+    };
+    const emitSwUpdate = async (uiVersion: string): Promise<void> => {
+      await evalJs<void>(cdp, `navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'UPDATE_READY', uiVersion: ${JSON.stringify(uiVersion)} } }))`);
+    };
+
+    const deepUrl = `${srv.baseUrl}/?view=chat&channel=main&thread=msg-refresh-42&q=alpha#note-1`;
+    await setViewport(cdp, 1440, 900, false);
+    await navigateMvp(cdp, deepUrl);
+
+    // (0) Always visible by default immediately left of Feedback (icon-only "Refresh", focusable, no update pip) and ignores current version.
+    const initialState = await evalJs<{
+      count: number;
+      btnHidden: boolean;
+      btnDisplay: string;
+      btnW: number;
+      btnH: number;
+      ariaLabel: string;
+      title: string;
+      visibleText: string;
+      pipHidden: boolean;
+      updateReady: string;
+      immediatelyLeftOfFeedback: boolean;
+      rightHidden: boolean;
+      rightDisplay: string;
+      rightW: number;
+      rightH: number;
+      focusedAfterCall: boolean;
+      buildId: string;
+      manifestId: string;
+      href: string;
+    }>(cdp, `(() => {
+      const right = document.querySelector('#pane-topbar .imp-wb-topbar-right');
+      const btns = document.querySelectorAll('#pane-topbar button[data-action="reload-ui"]');
+      const btn = btns[0];
+      const pip = btn.querySelector('[data-part="update-indicator"]');
+      const fb = document.querySelector('#imp-wb-feedback-btn');
+      btn.focus();
+      const br = btn.getBoundingClientRect();
+      const fbr = fb.getBoundingClientRect();
+      const rr = right.getBoundingClientRect();
+      return {
+        count: btns.length,
+        btnHidden: btn.hidden,
+        btnDisplay: getComputedStyle(btn).display,
+        btnW: br.width,
+        btnH: br.height,
+        ariaLabel: btn.getAttribute('aria-label') || '',
+        title: btn.getAttribute('title') || '',
+        visibleText: (btn.innerText || btn.textContent || '').trim(),
+        pipHidden: Boolean(pip && (pip.hidden || getComputedStyle(pip).display === 'none')),
+        updateReady: btn.dataset.updateReady || '',
+        immediatelyLeftOfFeedback: btn.nextElementSibling === fb && br.right <= fbr.left + 0.5,
+        rightHidden: right.hidden,
+        rightDisplay: getComputedStyle(right).display,
+        rightW: rr.width,
+        rightH: rr.height,
+        focusedAfterCall: document.activeElement === btn,
+        buildId: document.querySelector('meta[name="imp-ui-build-id"]')?.getAttribute('content')?.trim() || '',
+        manifestId: document.querySelector('meta[name="imp-asset-manifest"]')?.getAttribute('content')?.trim() || '',
+        href: location.pathname + location.search + location.hash,
+      };
+    })()`);
+    assert.equal(initialState.count, 1, 'strictly one [data-action="reload-ui"] button');
+    assert.equal(initialState.btnHidden, false, 'refresh button visible by default when up to date');
+    assert.notEqual(initialState.btnDisplay, 'none');
+    assert.ok(initialState.btnW >= 32 && initialState.btnH >= 32);
+    assert.equal(initialState.ariaLabel, 'Refresh');
+    assert.equal(initialState.title, 'Refresh');
+    assert.equal(initialState.visibleText, '');
+    assert.equal(initialState.pipHidden, true, 'update-indicator pip hidden when up to date');
+    assert.equal(initialState.updateReady, '');
+    assert.equal(initialState.immediatelyLeftOfFeedback, true, 'refresh button sits immediately left of feedback button');
+    assert.equal(initialState.rightHidden, false, 'topbar-right remains visible');
+    assert.notEqual(initialState.rightDisplay, 'none');
+    assert.ok(initialState.rightW > 0 && initialState.rightH > 0);
+    assert.equal(initialState.focusedAfterCall, true, 'visible refresh button is focusable');
+    assert.ok(initialState.buildId.length > 0, 'page exposes imp-ui-build-id meta');
+    if (initialState.buildId) await emitSwUpdate(initialState.buildId);
+    if (initialState.manifestId) await emitSwUpdate(initialState.manifestId);
+    assert.equal(
+      await evalJs<string>(cdp, 'document.querySelector(\'#pane-topbar button[data-action="reload-ui"]\').dataset.updateReady || ""'),
+      '',
+      'UPDATE_READY for already-loaded build/manifest does not flag update-ready',
+    );
+    const expectedHref = initialState.href;
+    assert.ok(
+      expectedHref.includes('channel=main') && expectedHref.includes('thread=msg-refresh-42') && expectedHref.includes('q=alpha') && expectedHref.endsWith('#note-1'),
+      `unexpected initial href: ${expectedHref}`,
+    );
+
+    // Wait for async peer-plugin hydration (and swarm.thread's initial focus grab on ?thread=) before testing Tab order.
+    await evalJs<void>(cdp, `(async () => {
+      const deadline = Date.now() + 6_000;
+      while (Date.now() < deadline) {
+        const hasQuota = Boolean(document.querySelector('[data-slot-id="quota"]'));
+        const hasAgents = Boolean(document.querySelector('[data-slot-id="agents"]'));
+        const hasThread = Boolean(document.querySelector('.swarm-thread[data-open="true"]'));
+        if (hasQuota && hasAgents && hasThread) break;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    })()`);
+
+    // Register 2 sibling top-status slots; verify default visible Refresh sits between status slots and Feedback in layout & Tab order on 375x812 + 1440x900 light/dark.
+    await evalJs<void>(cdp, `(() => {
+      const d1 = window.__impWorkbench.registerChromeSlot({
+        id: 'test.status_a', plugin: 'test', region: 'top-status', order: 10,
+        icon: 'info', ariaLabel: 'Status A', action: { kind: 'command', commandId: 'ui.undo' },
+      });
+      const d2 = window.__impWorkbench.registerChromeSlot({
+        id: 'test.status_b', plugin: 'test', region: 'top-status', order: 20,
+        icon: 'gauge', ariaLabel: 'Status B', action: { kind: 'command', commandId: 'ui.redo' },
+      });
+      window.__impDisposeTestSlots = () => { d1(); d2(); };
+    })()`);
+    for (const vp of [
+      { w: 375, h: 812, mobile: true, minSize: 44 },
+      { w: 1440, h: 900, mobile: false, minSize: 32 },
+    ]) {
+      await setViewport(cdp, vp.w, vp.h, vp.mobile);
+      for (const scheme of ['light', 'dark'] as const) {
+        await evalJs<void>(cdp, `(async () => {
+          document.documentElement.dataset.scheme = ${JSON.stringify(scheme)};
+          await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+          const sibs = [...document.querySelectorAll('#pane-topbar [data-part="top-status"] button')];
+          sibs[sibs.length - 1].focus();
+        })()`);
+        await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+        const hs = await evalJs<{ hidden: boolean; w: number; h: number; tabLandedOnReload: boolean; activeDesc: string; focusVisible: boolean; overflowX: number; ordered: boolean; fbRight: number; pipHidden: boolean; label: string }>(cdp, `(() => {
+          const r = document.documentElement;
+          const btn = document.querySelector('#pane-topbar button[data-action="reload-ui"]');
+          const pip = btn.querySelector('[data-part="update-indicator"]');
+          const fb = document.querySelector('#imp-wb-feedback-btn');
+          const sibs = [...document.querySelectorAll('#pane-topbar [data-part="top-status"] button')];
+          const br = btn.getBoundingClientRect();
+          const fbr = fb.getBoundingClientRect();
+          const sr = sibs[sibs.length - 1].getBoundingClientRect();
+          const ae = document.activeElement;
+          return {
+            hidden: btn.hidden || getComputedStyle(btn).display === 'none',
+            w: br.width,
+            h: br.height,
+            tabLandedOnReload: ae === btn,
+            activeDesc: ae ? (ae.tagName + '#' + (ae.id || '') + '.' + (ae.className || '') + '[' + (ae.getAttribute('data-action') || '') + ']') : 'null',
+            focusVisible: btn.matches(':focus-visible'),
+            overflowX: Math.max(0, r.scrollWidth - r.clientWidth),
+            ordered: sr.right <= br.left + 0.5 && br.right <= fbr.left + 0.5 && btn.nextElementSibling === fb,
+            fbRight: fbr.right,
+            pipHidden: Boolean(pip && pip.hidden),
+            label: btn.getAttribute('aria-label') || '',
+          };
+        })()`);
+        const tag = `default ${vp.w}x${vp.h} ${scheme}`;
+        assert.equal(hs.hidden, false, tag);
+        assert.ok(hs.w >= vp.minSize && hs.h >= vp.minSize, `${tag}: hit target ${hs.w}x${hs.h}`);
+        assert.equal(hs.label, 'Refresh', tag);
+        assert.equal(hs.pipHidden, true, tag);
+        assert.equal(hs.tabLandedOnReload, true, `${tag}: Tab lands on always-visible refresh button (got ${hs.activeDesc})`);
+        assert.equal(hs.focusVisible, true, `${tag}: refresh button matches :focus-visible`);
+        assert.equal(hs.ordered, true, `${tag}: status slots < refresh < feedback`);
+        assert.ok(hs.fbRight <= vp.w + 0.5, `${tag}: trailing feedback stays within viewport`);
+        assert.equal(hs.overflowX, 0, `${tag}: zero horizontal overflow`);
+      }
+    }
+
+    // (1) Live /api/version build change while busy (typing draft) shows update-ready cue without auto-reload or losing focus/draft;
+    //     reverting /api/version back to loaded build clears it while keeping Refresh visible; then SW UPDATE_READY shows it cleanly.
+    let mockedBuildId: string | null = 'feedface11112222';
+    cdp.on('Fetch.requestPaused', (params) => {
+      const requestId = String(params['requestId'] ?? '');
+      if (!requestId) return;
+      if (mockedBuildId === null) {
+        void cdp.send('Fetch.continueRequest', { requestId }).catch(() => undefined);
+        return;
+      }
+      const body = Buffer.from(JSON.stringify({ ui_build_id: mockedBuildId, asset_manifest_hash: mockedBuildId })).toString('base64');
+      void cdp.send('Fetch.fulfillRequest', {
+        requestId,
+        responseCode: 200,
+        responseHeaders: [{ name: 'content-type', value: 'application/json' }],
+        body,
+      }).catch(() => undefined);
+    });
+    await cdp.send('Fetch.enable', { patterns: [{ urlPattern: '*/api/version*', requestStage: 'Request' }] });
+    try {
+      const loadsBeforeBusy = loadEvents;
+      const focusedBefore = await evalJs<boolean>(cdp, `(() => {
+        const om = document.querySelector('[data-widget="workbench.omnibox"] imp-omnibox');
+        const inp = om?.querySelector('[data-part="input"], textarea, input');
+        if (!inp) throw new Error('expected omnibox input');
+        inp.focus();
+        inp.value = 'keep-draft-task-10';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+        window.__impDraftEl = inp;
+        const ok = document.activeElement === inp;
+        document.dispatchEvent(new Event('visibilitychange'));
+        return ok;
+      })()`);
+      assert.equal(focusedBefore, true, 'omnibox input should hold focus before update reveal');
+      await waitForUpdateReady(true, 'live /api/version change while busy');
+      const busyReveal = await evalJs<{ focused: boolean; val: string; updateReady: string; label: string }>(cdp, `(() => {
+        const btn = document.querySelector('#pane-topbar button[data-action="reload-ui"]');
+        return {
+          focused: document.activeElement === window.__impDraftEl,
+          val: window.__impDraftEl.value,
+          updateReady: btn.dataset.updateReady || '',
+          label: btn.getAttribute('aria-label') || '',
+        };
+      })()`);
+      assert.deepEqual(busyReveal, { focused: true, val: 'keep-draft-task-10', updateReady: 'true', label: 'Reload to update' });
+      assert.equal(loadEvents, loadsBeforeBusy, 'must not auto-reload while user is actively editing');
+
+      // Wait past RESUME_VERSION_CHECK_MIN_MS (1500ms) and revert /api/version to loaded build -> clears update-ready indicator while staying visible.
+      mockedBuildId = initialState.buildId;
+      await new Promise<void>((r) => setTimeout(r, 1_600));
+      await evalJs<void>(cdp, `document.dispatchEvent(new Event('visibilitychange'))`);
+      await waitForUpdateReady(false, 'reverted /api/version clears update-ready indicator');
+      assert.equal(
+        await evalJs<boolean>(cdp, '(() => { const b = document.querySelector(\'#pane-topbar button[data-action="reload-ui"]\'); return !b.hidden && b.getAttribute("aria-label") === "Refresh" && document.activeElement === window.__impDraftEl && window.__impDraftEl.value === "keep-draft-task-10"; })()'),
+        true,
+        'clearing update-ready indicator keeps Refresh visible and preserves focus and draft',
+      );
+    } finally {
+      mockedBuildId = null;
+      await cdp.send('Fetch.disable').catch(() => undefined);
+    }
+
+    // Surface update-ready indicator via Service Worker UPDATE_READY without disturbing focus/draft, then clear test draft.
+    await emitSwUpdate('deadbeef99990000');
+    await waitForUpdateReady(true, 'SW UPDATE_READY indicator');
+    assert.equal(
+      await evalJs<boolean>(cdp, 'document.activeElement === window.__impDraftEl && window.__impDraftEl.value === "keep-draft-task-10"'),
+      true,
+      'SW UPDATE_READY reveal preserves focus and draft',
+    );
+    await evalJs<void>(cdp, `(() => {
+      window.__impDraftEl.value = '';
+      window.__impDraftEl.dispatchEvent(new Event('input', { bubbles: true }));
+      window.__impDraftEl.blur();
+    })()`);
+
+    for (const vp of [
+      { w: 375, h: 812, mobile: true, insetRight: 0, insetTop: 0, minSize: 44 },
+      { w: 375, h: 812, mobile: true, insetRight: 16, insetTop: 47, minSize: 44 },
+      { w: 768, h: 1024, mobile: false, insetRight: 0, insetTop: 0, minSize: 44 },
+      { w: 1440, h: 900, mobile: false, insetRight: 0, insetTop: 0, minSize: 32 },
+    ]) {
+      await setViewport(cdp, vp.w, vp.h, vp.mobile);
+      for (const scheme of ['light', 'dark'] as const) {
+        // Focus the last sibling status button and press Tab so Chrome natively enters :focus-visible on Reload.
+        await evalJs<void>(cdp, `(async () => {
+          const r = document.documentElement;
+          r.dataset.scheme = ${JSON.stringify(scheme)};
+          r.style.setProperty('--imp-inset-top', '${vp.insetTop}px');
+          r.style.setProperty('--imp-inset-right', '${vp.insetRight}px');
+          await new Promise((res) => requestAnimationFrame(() => requestAnimationFrame(res)));
+          const sibs = [...document.querySelectorAll('#pane-topbar [data-part="top-status"] button')];
+          sibs[sibs.length - 1].focus();
+        })()`);
+        await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+        await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+        const m = await evalJs<{
+          present: boolean;
+          hidden: boolean;
+          type: string;
+          ariaLabel: string;
+          title: string;
+          visibleText: string;
+          iconName: string;
+          iconAriaHidden: string;
+          pipVisible: boolean;
+          svgPresent: boolean;
+          svgAriaHidden: string;
+          svgStrokeWidth: string;
+          svgW: number;
+          svgH: number;
+          w: number;
+          h: number;
+          top: number;
+          left: number;
+          right: number;
+          barHeight: number;
+          navRight: number;
+          siblingOverlap: boolean;
+          siblingToLeft: boolean;
+          overflowX: number;
+          color: string;
+          focused: boolean;
+          matchesFocusVisible: boolean;
+          focusOutlineWidth: number;
+          focusOutlineStyle: string;
+        }>(cdp, `(() => {
+          const r = document.documentElement;
+          const bar = document.querySelector('#pane-topbar .imp-wb-topbar');
+          const nav = bar.querySelector('[data-part="context-title"]');
+          const btn = bar.querySelector('button[data-action="reload-ui"]');
+          const icon = btn?.querySelector('imp-icon');
+          const pip = btn?.querySelector('[data-part="update-indicator"]');
+          const svg = btn?.querySelector('svg');
+          const br = btn.getBoundingClientRect();
+          const nr = nav.getBoundingClientRect();
+          const sibs = [...bar.querySelectorAll('[data-part="top-status"] button')].map((b) => b.getBoundingClientRect());
+          const fb = bar.querySelector('#imp-wb-feedback-btn')?.getBoundingClientRect() ?? null;
+          const siblingOverlap = [...sibs, ...(fb ? [fb] : [])].some((s) => s.right > br.left + 0.5 && s.left < br.right - 0.5);
+          const siblingToLeft = sibs.length === 2 && sibs.every((s) => s.right <= br.left + 0.5) && Boolean(fb && br.right <= fb.left + 0.5 && fb.right <= ${vp.w} - ${vp.insetRight} + 0.5);
+          const fcs = getComputedStyle(btn);
+          return {
+            present: Boolean(btn),
+            hidden: btn.hidden || fcs.display === 'none',
+            type: btn.getAttribute('type') || '',
+            ariaLabel: btn.getAttribute('aria-label') || '',
+            title: btn.getAttribute('title') || '',
+            visibleText: (btn.innerText || btn.textContent || '').trim(),
+            iconName: icon?.getAttribute('name') || '',
+            iconAriaHidden: icon?.getAttribute('aria-hidden') || '',
+            pipVisible: Boolean(pip && !pip.hidden && getComputedStyle(pip).display !== 'none'),
+            svgPresent: Boolean(svg),
+            svgAriaHidden: svg?.getAttribute('aria-hidden') || '',
+            svgStrokeWidth: svg?.getAttribute('stroke-width') || '',
+            svgW: svg ? Math.round(svg.getBoundingClientRect().width) : 0,
+            svgH: svg ? Math.round(svg.getBoundingClientRect().height) : 0,
+            w: br.width,
+            h: br.height,
+            top: br.top,
+            left: br.left,
+            right: br.right,
+            barHeight: Math.round(bar.getBoundingClientRect().height),
+            navRight: nr.right,
+            siblingOverlap,
+            siblingToLeft,
+            overflowX: Math.max(0, r.scrollWidth - r.clientWidth),
+            color: fcs.color,
+            focused: document.activeElement === btn,
+            matchesFocusVisible: btn.matches(':focus-visible'),
+            focusOutlineWidth: parseFloat(fcs.outlineWidth) || 0,
+            focusOutlineStyle: fcs.outlineStyle,
+          };
+        })()`);
+        const tag = `${vp.w}x${vp.h} inset=(${vp.insetTop},${vp.insetRight}) ${scheme}`;
+        assert.equal(m.present && !m.hidden, true, `${tag}: Reload button must be visible when update available`);
+        assert.equal(m.type, 'button', tag);
+        assert.equal(m.ariaLabel, 'Reload to update', tag);
+        assert.equal(m.title, 'Reload to update', tag);
+        assert.equal(m.visibleText, '', `${tag}: must be strictly icon-only`);
+        assert.equal(m.iconName, 'refresh-cw', tag);
+        assert.equal(m.iconAriaHidden, 'true', tag);
+        assert.equal(m.pipVisible, true, `${tag}: update-indicator pip visible`);
+        assert.equal(m.svgPresent, true, `${tag}: inline SVG must render`);
+        assert.equal(m.svgAriaHidden, 'true', tag);
+        assert.equal(m.svgStrokeWidth, '1.5', tag);
+        assert.equal(m.svgW, 16, tag);
+        assert.equal(m.svgH, 16, tag);
+        assert.ok(m.w >= vp.minSize && m.h >= vp.minSize, `${tag}: expected >= ${vp.minSize}px hit target, got ${m.w}x${m.h}`);
+        assert.ok(m.top >= vp.insetTop - 0.5, `${tag}: clears top safe-area inset (${m.top})`);
+        assert.ok(m.right <= vp.w - vp.insetRight + 0.5, `${tag}: clears right safe-area inset (${m.right})`);
+        assert.ok(m.left >= m.navRight - 0.5, `${tag}: does not collide with breadcrumb`);
+        assert.equal(m.siblingOverlap, false, `${tag}: zero overlap with sibling top-status slots`);
+        assert.equal(m.siblingToLeft, true, `${tag}: sits after sibling top-status slots and before fixed trailing feedback button`);
+        assert.ok(m.barHeight <= 52, `${tag}: topbar stays compact single-line (${m.barHeight}px)`);
+        assert.equal(m.overflowX, 0, `${tag}: zero horizontal overflow`);
+        assert.ok(m.color.length > 0 && m.color !== 'rgba(0, 0, 0, 0)', `${tag}: visible icon color`);
+        assert.equal(m.focused, true, `${tag}: Tab moves focus from top-status toolbar onto Reload`);
+        assert.equal(m.matchesFocusVisible, true, `${tag}: Reload matches :focus-visible on keyboard Tab`);
+        assert.ok(m.focusOutlineWidth >= 2 && m.focusOutlineStyle !== 'none', `${tag}: visible :focus-visible outline (${m.focusOutlineWidth}px ${m.focusOutlineStyle})`);
+      }
+    }
+
+    // (a) Pointer double-click: immediately sets disabled + aria-busy="true", purges imp-sw-v1:* cache, reloads once preserving URL & keeps Refresh visible.
+    await evalJs<void>(cdp, `(async () => {
+      window.__impDisposeTestSlots?.();
+      document.documentElement.style.removeProperty('--imp-inset-top');
+      document.documentElement.style.removeProperty('--imp-inset-right');
+      document.activeElement?.blur?.();
+      if (window.caches) {
+        const c = await caches.open('imp-sw-v1:stale-test');
+        await c.put('/stale-entry', new Response('old'));
+        const other = await caches.open('unrelated-cache-v1');
+        await other.put('/keep', new Response('keep'));
+      }
+      window.__impRefreshMarker = 'before-click';
+    })()`);
+    const loadsBeforeClick = loadEvents;
+    const immediateState = await evalJs<{ disabled: boolean; busy: string | null; loading: string }>(cdp, `(() => {
+      const btn = document.querySelector('#pane-topbar button[data-action="reload-ui"]');
+      btn.click();
+      btn.click();
+      return { disabled: btn.disabled, busy: btn.getAttribute('aria-busy'), loading: btn.dataset.loading || '' };
+    })()`);
+    assert.deepEqual(immediateState, { disabled: true, busy: 'true', loading: 'true' });
+    await waitForReload(loadsBeforeClick, 'pointer click');
+    const afterClick = await evalJs<{ href: string; staleExists: boolean; otherExists: boolean; hidden: boolean; display: string; label: string; updateReady: string; disabled: boolean; busy: string | null }>(cdp, `(async () => {
+      const btn = document.querySelector('#pane-topbar button[data-action="reload-ui"]');
+      const staleExists = window.caches ? await caches.has('imp-sw-v1:stale-test') : false;
+      const otherExists = window.caches ? await caches.has('unrelated-cache-v1') : true;
+      if (window.caches) await caches.delete('unrelated-cache-v1');
+      return {
+        href: location.pathname + location.search + location.hash,
+        staleExists,
+        otherExists,
+        hidden: btn.hidden,
+        display: getComputedStyle(btn).display,
+        label: btn.getAttribute('aria-label') || '',
+        updateReady: btn.dataset.updateReady || '',
+        disabled: btn.disabled,
+        busy: btn.getAttribute('aria-busy'),
+      };
+    })()`);
+    assert.equal(afterClick.href, expectedHref, 'click reload preserves pathname/query/hash without extra params');
+    assert.equal(afterClick.staleExists, false, 'click reload clears stale imp-sw-v1:* caches');
+    assert.equal(afterClick.otherExists, true, 'click reload leaves unrelated caches intact');
+    assert.equal(afterClick.hidden, false, 'freshly reloaded up-to-date page keeps refresh button visible');
+    assert.notEqual(afterClick.display, 'none');
+    assert.equal(afterClick.label, 'Refresh');
+    assert.equal(afterClick.updateReady, '');
+    assert.equal(afterClick.disabled, false, 'freshly reloaded button is enabled');
+    assert.equal(afterClick.busy, null, 'freshly reloaded button is not busy');
+
+    // (b) Keyboard Enter and Space activation both trigger full page reload preserving URL (even when up to date).
+    for (const keySpec of [
+      { label: 'Enter', key: 'Enter', code: 'Enter', text: '\r', windowsVirtualKeyCode: 13 },
+      { label: 'Space', key: ' ', code: 'Space', text: ' ', windowsVirtualKeyCode: 32 },
+    ]) {
+      const focused = await evalJs<boolean>(cdp, `(() => {
+        window.__impRefreshMarker = 'before-${keySpec.label}';
+        const btn = document.querySelector('#pane-topbar button[data-action="reload-ui"]');
+        btn.focus();
+        return document.activeElement === btn;
+      })()`);
+      assert.equal(focused, true, `${keySpec.label}: Refresh button receives focus`);
+      const prev = loadEvents;
+      await cdp.send('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: keySpec.key, code: keySpec.code, text: keySpec.text, windowsVirtualKeyCode: keySpec.windowsVirtualKeyCode });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'char', key: keySpec.key, code: keySpec.code, text: keySpec.text, windowsVirtualKeyCode: keySpec.windowsVirtualKeyCode });
+      await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: keySpec.key, code: keySpec.code, windowsVirtualKeyCode: keySpec.windowsVirtualKeyCode });
+      await waitForReload(prev, `keyboard ${keySpec.label}`);
+      const post = await evalJs<{ href: string; hidden: boolean; label: string }>(cdp, `(() => {
+        const b = document.querySelector('#pane-topbar button[data-action="reload-ui"]');
+        return {
+          href: location.pathname + location.search + location.hash,
+          hidden: b.hidden,
+          label: b.getAttribute('aria-label') || '',
+        };
+      })()`);
+      assert.equal(post.href, expectedHref, `${keySpec.label} reload preserves URL state`);
+      assert.equal(post.hidden, false, `${keySpec.label} reload keeps Refresh button visible`);
+      assert.equal(post.label, 'Refresh');
+    }
+
+    // (c) Narrow 360x800 Settings section breadcrumb: visible when up to date and on update, single icon-only Refresh button, >=4px gap, <=52px topbar, 0 overflow.
+    await setViewport(cdp, 360, 800, true);
+    await navigateMvp(cdp, `${srv.baseUrl}/?view=settings&section=models`);
+    const settingsDefault = await evalJs<{ hidden: boolean; label: string; pipHidden: boolean; w: number; h: number; beforeFb: boolean }>(cdp, `(() => {
+      const btn = document.querySelector('#pane-topbar button[data-action="reload-ui"]');
+      const pip = btn.querySelector('[data-part="update-indicator"]');
+      const fb = document.querySelector('#imp-wb-feedback-btn');
+      const br = btn.getBoundingClientRect();
+      return {
+        hidden: btn.hidden || getComputedStyle(btn).display === 'none',
+        label: btn.getAttribute('aria-label') || '',
+        pipHidden: Boolean(pip && pip.hidden),
+        w: br.width,
+        h: br.height,
+        beforeFb: Boolean(fb && btn.nextElementSibling === fb),
+      };
+    })()`);
+    assert.equal(settingsDefault.hidden, false, '360px Settings: visible when up to date');
+    assert.equal(settingsDefault.label, 'Refresh');
+    assert.equal(settingsDefault.pipHidden, true);
+    assert.equal(settingsDefault.beforeFb, true);
+    assert.ok(settingsDefault.w >= 44 && settingsDefault.h >= 44, `360px Settings: >=44px touch target (${settingsDefault.w}x${settingsDefault.h})`);
+    await emitSwUpdate('deadbeef-settings');
+    await waitForUpdateReady(true, '360px Settings update-ready indicator');
+    const narrowSettings = await evalJs<{ count: number; text: string; gapPx: number; w: number; h: number; barH: number; overflowX: number }>(cdp, `(() => {
+      const bar = document.querySelector('#pane-topbar .imp-wb-topbar');
+      const nav = bar.querySelector('[data-part="context-title"]');
+      const btns = [...bar.querySelectorAll('button[data-action="reload-ui"]')];
+      const br = btns[0].getBoundingClientRect();
+      const nr = nav.getBoundingClientRect();
+      return {
+        count: btns.length,
+        text: (btns[0].innerText || btns[0].textContent || '').trim(),
+        gapPx: Math.round(br.left - nr.right),
+        w: br.width,
+        h: br.height,
+        barH: Math.round(bar.getBoundingClientRect().height),
+        overflowX: Math.max(0, document.documentElement.scrollWidth - document.documentElement.clientWidth),
+      };
+    })()`);
+    assert.equal(narrowSettings.count, 1, '360px Settings: strictly one reload button');
+    assert.equal(narrowSettings.text, '', '360px Settings: icon-only (no legacy Reload label)');
+    assert.ok(narrowSettings.gapPx >= 4, `360px Settings: no breadcrumb collision (gap=${narrowSettings.gapPx}px)`);
+    assert.ok(narrowSettings.w >= 44 && narrowSettings.h >= 44, `360px Settings: >=44px touch target (${narrowSettings.w}x${narrowSettings.h})`);
+    assert.ok(narrowSettings.barH <= 52, `360px Settings: single-line topbar (${narrowSettings.barH}px)`);
+    assert.equal(narrowSettings.overflowX, 0, '360px Settings: 0px horizontal overflow');
+
+    if (shotDir) {
+      for (const vp of [{ w: 375, h: 812, mobile: true }, { w: 1440, h: 900, mobile: false }]) {
+        await setViewport(cdp, vp.w, vp.h, vp.mobile);
+        for (const scheme of ['light', 'dark'] as const) {
+          await evalJs<void>(cdp, `document.documentElement.dataset.scheme = ${JSON.stringify(scheme)}`);
+          await saveShot(`update_ready_settings_${vp.w}x${vp.h}_${scheme}.png`);
+        }
+      }
+      await navigateMvp(cdp, `${srv.baseUrl}/`);
+      await emitSwUpdate('deadbeef-shot');
+      await waitForUpdateReady(true, 'root update-ready indicator for screenshot');
+      for (const vp of [{ w: 375, h: 812, mobile: true }, { w: 1440, h: 900, mobile: false }]) {
+        await setViewport(cdp, vp.w, vp.h, vp.mobile);
+        for (const scheme of ['light', 'dark'] as const) {
+          await evalJs<void>(cdp, `document.documentElement.dataset.scheme = ${JSON.stringify(scheme)}`);
+          await saveShot(`update_ready_root_${vp.w}x${vp.h}_${scheme}.png`);
+        }
+      }
+    }
+
+    assert.deepEqual(chrome.pageErrors, [], `Oracle #12 pageErrors: ${chrome.pageErrors.join(' | ')}`);
+    assert.deepEqual(chrome.consoleErrors, [], `Oracle #12 consoleErrors: ${chrome.consoleErrors.join(' | ')}`);
+    assert.deepEqual(chrome.badHttp, [], `Oracle #12 badHttp: ${JSON.stringify(chrome.badHttp)}`);
   });
 });

@@ -1,9 +1,15 @@
 use impromptu_core::emit::{EmitRouter, EmitStatus};
-use impromptu_host::plugin::{
-    EmitMsg, HelloParams, HelloReply, ShutdownParams, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_EMIT,
-    METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_core::plugin::{
+    EmitMsg,
+    HelloParams,
+    HelloReply,
+    ShutdownParams,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_EMIT,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{MethodSpec, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
+use impromptu_core::rpc::{MethodSpec, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
 use impromptu_core::{Func, Output};
 use impromptu_net::{
     normalize_workspace_path, place_and_emit, redact_target_string, run_plugin_io_with_opts,

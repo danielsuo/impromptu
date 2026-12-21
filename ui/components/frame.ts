@@ -207,7 +207,7 @@ export class ImpFrame extends Host {
   private _srcHtml: string | undefined; private _srcModule: string | undefined; private _srcUrl: string | undefined;
   private _protocol: FrameProtocol | undefined; private _bridge: FrameHostBridge | undefined;
   private _caps: CapabilityManifest = DEFAULT_FRAME_CAPABILITIES; private _maxHeight: number | 'fill' = DEFAULT_FRAME_MAX_HEIGHT;
-  private _status: FrameStatus = 'empty'; private _height = 160; private _lastResizeAt = -1e9; private _callSeq = 0;
+  private _status: FrameStatus = 'empty'; private _height = 160; private _lastResizeAt = -1e9; private _callSeq = 0; private _rt: ReturnType<typeof setTimeout> | undefined; private _ph = 0;
   private _mcpInit = false; private _refl = false; private _routing = false; private _inFrame = false;
   private _ac: AbortController | null = null; private _genAc: AbortController | null = null; private _toolsAc: AbortController | null = null;
   private _mo: MutationObserver | null = null; private _port: MessagePort | null = null; private _iframe: HTMLIFrameElement | null = null;
@@ -355,7 +355,7 @@ export class ImpFrame extends Host {
     if (this._afterEl) this._afterEl.tabIndex = ti;
   }
   private _teardownFrame(): void {
-    this._toolsAc?.abort(); this._toolsAc = null;
+    clearTimeout(this._rt); this._rt = undefined; this._toolsAc?.abort(); this._toolsAc = null;
     this._tools = []; this._toolSpecs = []; this._guestState = undefined; this._mcpInit = false; this._themeSig = ''; this._setInFrame(false);
     for (const [, rej, clr] of this._pendingCalls.values()) { clr(); rej(new Error('Frame disconnected')); }
     this._pendingCalls.clear();
@@ -452,10 +452,12 @@ export class ImpFrame extends Host {
     this._themeSig = sig;
     this._post(this.protocol === 'mcp-apps' && this._mcpInit ? { jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: buildMcpHostContext(payload, this._maxHeight) } : { v: 1, type: 'host.theme', theme: payload });
   }
-  private _applyResize(rawHeight: number): void {
-    const now = performance.now();
-    if (this._maxHeight === 'fill' || now - this._lastResizeAt < FRAME_RESIZE_INTERVAL_MS) return;
-    [this._lastResizeAt, this._height] = [now, clampFrameHeight(rawHeight, this._maxHeight, this._height)];
+  private _applyResize(h: number): void {
+    if (this._maxHeight === 'fill') return;
+    const now = performance.now(); const w = this._lastResizeAt + FRAME_RESIZE_INTERVAL_MS - now;
+    if (w > 0) { this._ph = h; this._rt ??= setTimeout(() => { this._rt = undefined; if (this._ac) this._applyResize(this._ph); }, w + 1); return; }
+    clearTimeout(this._rt); this._rt = undefined;
+    [this._lastResizeAt, this._height] = [now, clampFrameHeight(h, this._maxHeight, this._height)];
     this.style.setProperty('--_frame-h', `${this._height}px`);
     this._emit('imp-resize', { frameId: this._frameId, height: this._height });
     this._drv?.bumpEpoch();

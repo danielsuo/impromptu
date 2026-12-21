@@ -1,6 +1,6 @@
 //! Standalone `impromptu-knowledge` NDJSON plugin entrypoint.
 
-use impromptu_host::plugin::maybe_handle_build_info_flag;
+use impromptu_core::plugin::maybe_handle_build_info_flag;
 use impromptu_knowledge::run_stdio_plugin;
 
 #[tokio::main(flavor = "current_thread")]

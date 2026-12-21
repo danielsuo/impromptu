@@ -2,13 +2,10 @@
 
 use super::super::AgentCli;
 use impromptu_core::Context;
-use impromptu_host::config::{
-    default_config_path, match_role_entry, opt_trimmed, state_dir, try_load_config,
-};
-use impromptu_host::plugin::{
-    is_store_backend_plugin, Capability, ExecPlugins, PluginSpec, ToolDecl,
-};
-use impromptu_host::rpc::MethodSpec;
+use impromptu_core::config::{default_config_path, match_role_entry, opt_trimmed, state_dir, try_load_config};
+use impromptu_core::plugin::{is_store_backend_plugin, Capability, PluginSpec, ToolDecl};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_core::rpc::MethodSpec;
 use impromptu_services::plugin_bridge::table_decl_to_spec;
 use impromptu_services::services::{AgentServices, AgentServicesInitOpts};
 use impromptu_services::{
@@ -324,7 +321,7 @@ pub(super) async fn dispatch_dry_run_tool_call_policies(
     policy: &ToolPolicy,
     tool_name: &str,
     args: &Value,
-    door: impromptu_host::DoorClass,
+    door: impromptu_turn::DoorClass,
 ) -> Vec<String> {
     let mut policy_specs = Vec::new();
     for (spec, enabled, _) in &services.oop_plugins.discovered {
@@ -332,7 +329,7 @@ pub(super) async fn dispatch_dry_run_tool_call_policies(
             continue;
         }
         let handles_tool_call = spec.callbacks.iter().any(|cb| {
-            matches!(cb.mode, impromptu_host::plugin::CallbackMode::Blocking)
+            matches!(cb.mode, impromptu_core::plugin::CallbackMode::Blocking)
                 && spec.is_callback_enabled_by_groups(&cb.pattern)
                 && event_matches_pattern(&cb.pattern, "tool.call")
         });
@@ -340,10 +337,10 @@ pub(super) async fn dispatch_dry_run_tool_call_policies(
             continue;
         }
         let mut s = spec.clone();
-        if impromptu_host::plugin::lookup_builtin_for_spec(&s).is_none() {
+        if impromptu_core::plugin::lookup_builtin_for_spec(&s).is_none() {
             if let Some(first) = s.cmd.first().cloned() {
                 if !first.contains('/') {
-                    if let Some(resolved) = impromptu_host::plugin::resolve_bare_plugin_exe(&first)
+                    if let Some(resolved) = impromptu_core::plugin::resolve_bare_plugin_exe(&first)
                     {
                         s.cmd[0] = resolved.display().to_string();
                     } else {

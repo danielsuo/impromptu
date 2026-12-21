@@ -1032,7 +1032,7 @@ async fn reset_circuit_is_one_shot_respects_active_pause_and_claim_clears_stale_
 async fn human_owned_viewport_task_dispatches_via_inproc_preserves_owner_and_acquires_lock() {
     use agent_test_common::{reply_calls, reply_text, tc, MockModel};
     use impromptu_core::{Func, Output};
-    use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt};
+    use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
     use impromptu_swarm::EVENT_TASK_DISPATCHED;
     use impromptu_turn::Turn;
     use tokio::sync::Notify;
@@ -1688,7 +1688,7 @@ async fn claim_precondition_failed_preserves_concurrent_claim_lock_and_status() 
 #[tokio::test]
 async fn inproc_worker_idle_without_handoff_exits_and_reclaims_wip_slot() {
     use agent_test_common::MockModel;
-    use impromptu_host::ContextTurnExt;
+    use impromptu_turn::ContextTurnExt;
     use impromptu_turn::Turn;
 
     let root = TempDir::new().unwrap();
@@ -1708,7 +1708,7 @@ async fn inproc_worker_idle_without_handoff_exits_and_reclaims_wip_slot() {
     })
     .register(&mut parent)
     .expect("register Workspace");
-    parent.set_model(Arc::clone(&model) as Arc<dyn impromptu_host::Model>);
+    parent.set_model(Arc::clone(&model) as Arc<dyn impromptu_turn::Model>);
     parent.install(&Turn::default()).expect("install Turn");
 
     let spawn = Spawn::new(SpawnConfig {
@@ -1823,7 +1823,7 @@ async fn inproc_worker_idle_without_handoff_exits_and_reclaims_wip_slot() {
 async fn inproc_worker_clean_handoff_to_in_review_exits_and_awaits_approved_gate() {
     use agent_test_common::{reply_calls, reply_text, tc, MockModel};
     use impromptu_core::{Func, Output};
-    use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt};
+    use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
     use impromptu_turn::Turn;
     use std::sync::atomic::AtomicBool;
 
@@ -3597,7 +3597,7 @@ async fn proc_scheme_spawns_parallel_overlapping_workers_with_isolated_cwd_and_w
 async fn task_dispatch_inproc_worker_uses_cold_fork_worker_prompt_and_spawn_env() {
     use agent_test_common::{reply_calls, reply_text, tc, MockModel};
     use impromptu_core::{Func, Output};
-    use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, Message};
+    use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, Message};
     use impromptu_swarm::REPLY_BOUNDARY_PROMPT;
     use impromptu_turn::Turn;
     use tokio::sync::Notify;
@@ -3814,6 +3814,7 @@ async fn submit_before_promote_persists_submitted_cl_and_enforces_dev_verified_g
         worker_target_scheme: "mock".into(),
         dev_workspace: None,
         max_consecutive_failures: 4,
+        max_canary_failures: 4,
         max_global_canary_failures: 4,
         canary_retry_backoff_ms: 0,
         submit_cmd: Some(vec!["/bin/sh".into(), "-c".into(), submit_script]),
@@ -4135,7 +4136,7 @@ async fn retry_carries_pending_cl_and_reuses_existing_workspace() {
 #[tokio::test]
 async fn gc_stale_workspaces_only_removes_clean_terminal_or_superseded_and_never_forces() {
     use impromptu_core::{Func, Output};
-    use impromptu_host::{ContextToolExt, DoorClass, FuncToolExt};
+    use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt};
     use impromptu_swarm::TaskDispatchRecord;
 
     let root = TempDir::new().unwrap();
@@ -4800,4 +4801,944 @@ async fn supervisor_restart_recovery_retires_and_deletes_ephemeral_worker_with_t
     assert!(!impromptu_swarm::is_roster_visible_actor(&shared_actor, 120, store.now_ms()));
 
     sh.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn dispatch_disambiguates_preexisting_workspaces_without_failure_or_clobber_and_preserves_pending_cl(
+) {
+    use impromptu_core::EventQueue;
+    use impromptu_turn::{ContextToolExt, ToolCall};
+
+    let root = TempDir::new().unwrap();
+    let store = in_memory_store();
+    let (spawn, _bridge, remote, ctx) = build_supervisor(store.clone(), &root, true);
+    let shutdown = spawn.handle().config().shutdown;
+
+    let precreate = |name: &str| {
+        let mut c = ctx.clone();
+        let sd = shutdown.clone();
+        let name = name.to_string();
+        async move {
+            let res = c
+                .invoke_tool_checked(
+                    ToolCall {
+                        id: format!("pre-{name}"),
+                        name: "workspace_create".into(),
+                        args: json!({ "backend": "tempdir", "name": name }),
+                        signature: None,
+                    },
+                    0,
+                    0,
+                    &EventQueue::default(),
+                    &sd,
+                )
+                .await
+                .unwrap()
+                .output
+                .unwrap();
+            let v: Value = serde_json::from_str(&res).unwrap();
+            std::path::PathBuf::from(v["path"].as_str().unwrap())
+        }
+    };
+
+    // Pre-create orphan/prior-epoch workspaces: dirty a1, clean a1-r1, and dirty a2.
+    let pre_a1 = precreate("dev-task-7-a1").await;
+    let pre_a1_r1 = precreate("dev-task-7-a1-r1").await;
+    let pre_a2 = precreate("dev-task-7-a2").await;
+    std::fs::write(pre_a1.join("sentinel.txt"), "do-not-touch-a1").unwrap();
+    std::fs::write(pre_a2.join("sentinel.txt"), "do-not-touch-a2").unwrap();
+
+    // Also keep a clean dev-task-8-a1 to prove legacy-name GC never deletes a collided clean ws.
+    let pre_t8_a1 = precreate("dev-task-8-a1").await;
+
+    put_task(&store, "task-7", "todo", 0, &["ui"], json!({}));
+    put_task(&store, "task-8", "todo", 1, &["store"], json!({}));
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 4,
+        max_consecutive_failures: 2,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: Some(SpawnWorkspace {
+            backend: Some("tempdir".into()),
+            fork: false,
+            ..Default::default()
+        }),
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    let rep1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep1.dispatched.len(), 2, "{rep1:?}");
+    let ledger1 = dispatcher.load_ledger().unwrap();
+    let rec7 = &ledger1.tasks["task-7"];
+    assert_eq!(rec7.consecutive_failures, 0);
+    assert_eq!(rec7.dispatch_attempts, 1);
+    assert_eq!(rec7.last_worker.as_deref(), Some("w-task-7-a1"));
+    assert_eq!(rec7.last_workspace_id.as_deref(), Some("dev-task-7-a1-r2"));
+    assert!(rec7.collided_workspace_ids.contains("dev-task-7-a1"));
+    assert!(rec7.collided_workspace_ids.contains("dev-task-7-a1-r1"));
+    let t7 = store.node_get("task-7").unwrap().unwrap();
+    assert_eq!(t7.body["workspace_id"], json!("dev-task-7-a1-r2"));
+    assert!(t7.body.get("last_dispatch_error").is_none());
+
+    let rec8 = &ledger1.tasks["task-8"];
+    assert_eq!(rec8.consecutive_failures, 0);
+    assert_eq!(rec8.last_workspace_id.as_deref(), Some("dev-task-8-a1-r1"));
+    assert!(rec8.collided_workspace_ids.contains("dev-task-8-a1"));
+
+    // Pre-existing workspaces were neither deleted nor mutated.
+    assert_eq!(std::fs::read_to_string(pre_a1.join("sentinel.txt")).unwrap(), "do-not-touch-a1");
+    assert!(pre_a1_r1.is_dir());
+    assert_eq!(std::fs::read_to_string(pre_a2.join("sentinel.txt")).unwrap(), "do-not-touch-a2");
+    assert!(pre_t8_a1.is_dir());
+
+    // Record pending_cl on task-7, remove its attempt-1 workspace directory so attempt 2 must
+    // allocate a fresh workspace (colliding with pre-existing dev-task-7-a2), and stop w-task-7-a1.
+    let ws7_a1_path = std::path::PathBuf::from(rec7.last_workspace_path.as_deref().unwrap());
+    impromptu_swarm::edges::task_update(
+        &store,
+        &Caller::new("agent:w-task-7-a1"),
+        impromptu_swarm::edges::TaskUpdateReq {
+            task_id: "task-7".into(),
+            pending_cl: Some("cl/7707".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&ws7_a1_path).unwrap();
+    spawn
+        .handle()
+        .tool_stop(impromptu_swarm::AgentStopArgs {
+            principal: "w-task-7-a1".into(),
+            delete: Some(false),
+            reason: Some("simulated exit".into()),
+        })
+        .await
+        .unwrap();
+
+    // Mark task-8 done and stop its worker so workspace GC runs on task-8 in the same sweep.
+    put_task(
+        &store,
+        "task-8",
+        "done",
+        1,
+        &["store"],
+        json!({ "submitted_cl": 8808, "workspace_id": "dev-task-8-a1-r1" }),
+    );
+    spawn
+        .handle()
+        .tool_stop(impromptu_swarm::AgentStopArgs {
+            principal: "w-task-8-a1".into(),
+            delete: Some(false),
+            reason: Some("done".into()),
+        })
+        .await
+        .unwrap();
+
+    let rep2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep2.dispatched.len(), 1, "{rep2:?}");
+    assert_eq!(rep2.dispatched[0].worker_id, "w-task-7-a2");
+    let ledger2 = dispatcher.load_ledger().unwrap();
+    let rec7_2 = &ledger2.tasks["task-7"];
+    // Only the worker exit counts (1), NOT the dev-task-7-a2 workspace collision (which would have
+    // tripped max_consecutive_failures == 2 and parked task-7).
+    assert_eq!(rec7_2.consecutive_failures, 1);
+    assert!(!rec7_2.parked);
+    assert_eq!(rec7_2.last_workspace_id.as_deref(), Some("dev-task-7-a2-r1"));
+    assert_eq!(rec7_2.pending_cl.as_deref(), Some("cl/7707"));
+    assert!(rec7_2.collided_workspace_ids.contains("dev-task-7-a2"));
+
+    let spec_a2 = remote
+        .spawned
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.principal == "w-task-7-a2")
+        .cloned()
+        .unwrap();
+    assert_eq!(spec_a2.env.get("IMP_PENDING_CL").map(String::as_str), Some("cl/7707"));
+    assert_eq!(spec_a2.meta["pending_cl"], json!("cl/7707"));
+    assert_eq!(spec_a2.meta["workspace_id"], json!("dev-task-7-a2-r1"));
+    assert!(spec_a2.prompt.as_deref().unwrap_or("").contains("cl/7707"));
+
+    // Clean collided dev-task-8-a1 and all pre-existing task-7 workspaces remain untouched, while
+    // task-8's own workspace dev-task-8-a1-r1 is eligible for GC.
+    assert!(pre_t8_a1.is_dir(), "GC must never delete a collided pre-existing workspace");
+    assert!(!rep2.gc_removed_workspaces.contains(&"dev-task-8-a1".to_string()));
+    assert!(rep2.gc_removed_workspaces.contains(&"dev-task-8-a1-r1".to_string()), "{rep2:?}");
+    assert_eq!(std::fs::read_to_string(pre_a1.join("sentinel.txt")).unwrap(), "do-not-touch-a1");
+    assert!(pre_a1_r1.is_dir());
+    assert_eq!(std::fs::read_to_string(pre_a2.join("sentinel.txt")).unwrap(), "do-not-touch-a2");
+
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn dispatch_disambiguates_prefixed_backend_collision_for_long_task_id_and_fails_other_errors() {
+    use impromptu_core::{Func, Output};
+    use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt};
+
+    let root = TempDir::new().unwrap();
+    let store = in_memory_store();
+    let (spawn, _bridge, _remote, mut ctx) = build_supervisor(store.clone(), &root, false);
+
+    let ws_root = root.path().join("mock_ws");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let seen_names: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen_names);
+    let ws_root_c = ws_root.clone();
+    ctx.tool(
+        Func::tool(
+            json!({"name": "workspace_create", "description": "create", "parameters": {"type": "object"}}),
+            move |inp| {
+                let seen_c = Arc::clone(&seen_c);
+                let ws_root_c = ws_root_c.clone();
+                async move {
+                    let name = inp.event.payload["name"].as_str().unwrap().to_string();
+                    seen_c.lock().unwrap().push(name.clone());
+                    if name.contains("t-perm") {
+                        return Err("permission denied creating sandbox".into());
+                    }
+                    if name.contains("t-branch") {
+                        return Err(
+                            "tool 'workspace_create': fatal: a branch named 'fixed' already exists"
+                                .into(),
+                        );
+                    }
+                    if name.contains("t-post") {
+                        return Err(format!(
+                            "principal already exists (workspace '{name}' remains at '/tmp/{name}'; reuse via cwd or remove via workspace_gc)"
+                        ));
+                    }
+                    if !name.ends_with("-r1") {
+                        return Err(format!(
+                            "plugin 'vcs' tool 'workspace_create': rpc error -32603: invalid workspace input: client 'imp_{name}' already exists at '/tmp/imp_{name}'"
+                        ));
+                    }
+                    let path = ws_root_c.join(&name);
+                    std::fs::create_dir_all(&path).unwrap();
+                    Ok(Output::text(
+                        json!({
+                            "id": name,
+                            "uri": format!("workspace://vcs/{name}"),
+                            "backend": "vcs",
+                            "path": path.display().to_string(),
+                        })
+                        .to_string(),
+                    ))
+                }
+            },
+        )
+        .with_door(DoorClass::OneWay),
+    );
+    spawn.handle().sync_context(&ctx);
+
+    let long_id = format!("task-{}", "very-long-segment-".repeat(5));
+    put_task(&store, &long_id, "todo", 0, &["ui"], json!({}));
+    put_task(&store, "t-perm", "todo", 1, &["store"], json!({}));
+    put_task(&store, "t-branch", "todo", 2, &[], json!({ "file_scopes": ["branch.rs"] }));
+    put_task(&store, "t-post", "todo", 3, &[], json!({ "file_scopes": ["post.rs"] }));
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 4,
+        max_consecutive_failures: 2,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: Some(SpawnWorkspace {
+            backend: Some("vcs".into()),
+            fork: false,
+            ..Default::default()
+        }),
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+    let rep = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep.dispatched.len(), 1, "{rep:?}");
+    assert_eq!(rep.dispatched[0].task_id, long_id);
+
+    let ledger = dispatcher.load_ledger().unwrap();
+    let long_rec = &ledger.tasks[&long_id];
+    assert_eq!(long_rec.consecutive_failures, 0);
+    let chosen = long_rec.last_workspace_id.as_deref().unwrap();
+    assert!(chosen.ends_with("-r1"), "{chosen}");
+    assert!(chosen.len() <= 64, "workspace id too long ({}): {chosen}", chosen.len());
+
+    // Non-collision, fixed-branch, and post-provision launch errors are NOT retried as workspace
+    // collisions and DO increment failures.
+    for tid in ["t-perm", "t-branch", "t-post"] {
+        let calls = seen_names.lock().unwrap().iter().filter(|n| n.contains(tid)).count();
+        assert_eq!(calls, 1, "expected single attempt for {tid}");
+        assert_eq!(ledger.tasks[tid].consecutive_failures, 1, "for {tid}");
+    }
+
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn dispatch_surfaces_worker_last_turn_error_and_updates_last_dispatch_error_on_circuit_open() {
+    let root = TempDir::new().unwrap();
+    let store = in_memory_store();
+    let (spawn, _bridge, remote, _ctx) = build_supervisor(store.clone(), &root, false);
+
+    put_task(&store, "t-err", "todo", 0, &["ui"], json!({}));
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_consecutive_failures: 2,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    let set_turn_err = |principal: &str, msg: &str| {
+        let aid = format!("agent:{principal}");
+        let mut node = store.node_get(&aid).unwrap().unwrap();
+        node.body["meta"]["last_turn_error"] = json!({
+            "turn": 1,
+            "status": "error",
+            "error": msg,
+        });
+        store
+            .node_put(
+                &Caller::new(&aid),
+                NodePutReq {
+                    id: Some(aid),
+                    tags: node.tags,
+                    body: node.body,
+                    expected_version: None,
+                },
+            )
+            .unwrap();
+    };
+
+    let rep1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep1.dispatched.len(), 1);
+    set_turn_err("w-t-err-a1", "first failure detail");
+    spawn
+        .handle()
+        .tool_stop(impromptu_swarm::AgentStopArgs {
+            principal: "w-t-err-a1".into(),
+            delete: Some(false),
+            reason: Some("exit 1".into()),
+        })
+        .await
+        .unwrap();
+
+    let rep2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(rep2.dispatched.len(), 1);
+    let prompt2 = remote.spawned.lock().unwrap()[1].prompt.clone().unwrap_or_default();
+    assert!(prompt2.contains("first failure detail"), "{prompt2}");
+
+    let thrash =
+        "[compaction thrash guard tripped: 3 compaction(s) without write progress in turn 1 (limit 3)]";
+    set_turn_err("w-t-err-a2", thrash);
+    spawn
+        .handle()
+        .tool_stop(impromptu_swarm::AgentStopArgs {
+            principal: "w-t-err-a2".into(),
+            delete: Some(false),
+            reason: Some("exit 2".into()),
+        })
+        .await
+        .unwrap();
+
+    let _rep3 = dispatcher.run_once().await.unwrap();
+    let task = store.node_get("t-err").unwrap().unwrap();
+    assert_eq!(task.body["status"], json!("blocked"));
+    assert_eq!(task.body["circuit_open"], json!(true));
+    assert!(
+        task.body["parked_reason"].as_str().unwrap_or("").contains(thrash),
+        "parked_reason={}",
+        task.body["parked_reason"]
+    );
+    assert!(
+        task.body["last_dispatch_error"].as_str().unwrap_or("").contains(thrash),
+        "last_dispatch_error={}",
+        task.body["last_dispatch_error"]
+    );
+    let ledger = dispatcher.load_ledger().unwrap();
+    assert!(
+        ledger.tasks["t-err"].last_error.as_deref().unwrap_or("").contains(thrash),
+        "{:?}",
+        ledger.tasks["t-err"]
+    );
+    let events = store.events_since(0, Some(500)).unwrap();
+    let circuit_ev = events
+        .iter()
+        .rev()
+        .find(|e| e.kind == EVENT_TASK_CIRCUIT_OPEN)
+        .expect("circuit_open event");
+    assert!(
+        circuit_ev.payload["reason"].as_str().unwrap_or("").contains(thrash),
+        "{circuit_ev:?}"
+    );
+
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn dispatch_hot_reloads_worker_model_and_retains_last_valid_on_malformed_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("live_swarm.toml");
+    std::fs::write(
+        &cfg_path,
+        r#"
+[models]
+default = "model-fallback-1"
+
+[swarm.task_dispatch]
+enabled = true
+max_concurrent_tasks = 8
+worker_target_scheme = "mock"
+default_worker_model = "model-v1"
+"#,
+    )
+    .unwrap();
+
+    let store = open_memory_store_with_swarm();
+    let remote = RecordingRemote::new();
+    let spawn = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        default_scheme: "mock".into(),
+        config_path: None, // Exercise explicit with_config_path wiring (as used by ActorBridge).
+        remotes: vec![remote.clone()],
+        ..SpawnConfig::default()
+    });
+    let mut ctx = Context::default();
+    ctx.install(&spawn).unwrap();
+    ctx.install(&ActorBridge::new(ActorBridgeConfig::new(store.clone(), spawn.handle()))).unwrap();
+
+    let mut initial_cfg = TaskDispatchConfig::from_config_path(Some(&cfg_path)).unwrap();
+    initial_cfg.dev_workspace = None;
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), initial_cfg)
+        .unwrap()
+        .with_config_path(Some(cfg_path.clone()));
+
+    let dispatch_one = |id: &str, idx: usize| {
+        let store = store.clone();
+        let dispatcher = dispatcher.clone();
+        let remote = remote.clone();
+        let id = id.to_string();
+        async move {
+            put_task(&store, &id, "todo", 1, &[], json!({ "file_scopes": [format!("f{idx}.rs")] }));
+            let rep = dispatcher.run_once().await.unwrap();
+            assert_eq!(rep.dispatched.len(), 1, "for {id}: {rep:?}");
+            let spawned = remote.spawned.lock().unwrap();
+            spawned[idx].model.clone()
+        }
+    };
+
+    // 1. Initial model from startup config.
+    assert_eq!(dispatch_one("t-1", 0).await.as_deref(), Some("model-v1"));
+
+    // 2. Edit default_worker_model (same byte length, same tick) -> picked up on next sweep.
+    std::fs::write(
+        &cfg_path,
+        r#"
+[models]
+default = "model-fallback-1"
+
+[swarm.task_dispatch]
+enabled = true
+max_concurrent_tasks = 8
+worker_target_scheme = "mock"
+default_worker_model = "model-v2"
+"#,
+    )
+    .unwrap();
+    assert_eq!(dispatch_one("t-2", 1).await.as_deref(), Some("model-v2"));
+
+    // 3. Malformed TOML -> warning logged, last valid ("model-v2") retained.
+    std::fs::write(&cfg_path, "[swarm.task_dispatch\nbroken =").unwrap();
+    assert_eq!(dispatch_one("t-3", 2).await.as_deref(), Some("model-v2"));
+
+    // 4. Invalid [models].default type -> retained.
+    std::fs::write(
+        &cfg_path,
+        r#"
+[models]
+default = 123
+
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "mock"
+"#,
+    )
+    .unwrap();
+    assert_eq!(dispatch_one("t-4", 3).await.as_deref(), Some("model-v2"));
+
+    // 5. Unknown field in [swarm.task_dispatch] -> retained.
+    std::fs::write(
+        &cfg_path,
+        r#"
+[swarm.task_dispatch]
+enabled = true
+worker_target_scheme = "mock"
+default_worker_model = "model-bad"
+unknown_key = true
+"#,
+    )
+    .unwrap();
+    assert_eq!(dispatch_one("t-5", 4).await.as_deref(), Some("model-v2"));
+
+    // 6. Transient empty/truncated file -> retained.
+    std::fs::write(&cfg_path, "   \n").unwrap();
+    assert_eq!(dispatch_one("t-6", 5).await.as_deref(), Some("model-v2"));
+
+    // 7. Removing default_worker_model falls back to updated [models].default.
+    std::fs::write(
+        &cfg_path,
+        r#"
+[models]
+default = "model-fallback-2"
+
+[swarm.task_dispatch]
+enabled = true
+max_concurrent_tasks = 8
+worker_target_scheme = "mock"
+"#,
+    )
+    .unwrap();
+    assert_eq!(dispatch_one("t-7", 6).await.as_deref(), Some("model-fallback-2"));
+
+    spawn.handle().shutdown_all().await;
+}
+
+#[tokio::test]
+async fn post_submit_canary_failure_decoupled_from_presubmit_failures_retries_and_recovers() {
+    let root = TempDir::new().unwrap();
+    let store = in_memory_store();
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+    let self_caller = Caller::new(&spawn.handle().config().self_principal);
+    let state_id = format_state_node_id(&self_caller.principal, STATE_TASK_DISPATCH_STATE).unwrap();
+
+    let submit_mode = root.path().join("submit_mode");
+    let canary_mode = root.path().join("canary_mode");
+    let log_file = root.path().join("calls.log");
+    std::fs::write(&submit_mode, "fail").unwrap();
+    std::fs::write(&canary_mode, "fail").unwrap();
+
+    let submit_script = format!(
+        "echo \"submit:$IMP_TASK_ID:$IMP_PENDING_CL\" >> '{log}'; \
+         if [ \"$(cat '{mode}')\" = 'fail' ]; then echo 'CheckLint failed' >&2; exit 1; fi; \
+         echo '{{\"submitted_cl\": 7005, \"summary\": \"submitted 7005\"}}'",
+        log = log_file.display(),
+        mode = submit_mode.display(),
+    );
+    let canary_script = format!(
+        "echo \"canary:$IMP_TASK_ID:$IMP_SUBMITTED_CL\" >> '{log}'; \
+         if [ \"$(cat '{mode}')\" = 'fail' ]; then echo 'transient forge flake' >&2; exit 1; fi; \
+         echo 'canary ok'",
+        log = log_file.display(),
+        mode = canary_mode.display(),
+    );
+    let promote_script = format!(
+        "echo \"promote:$IMP_TASK_ID:$IMP_SUBMITTED_CL\" >> '{log}'; \
+         echo 'promote: 1 binary -> bin dev_verified=[cl=cl/7005 sha=abc123]'",
+        log = log_file.display(),
+    );
+
+    put_task(&store, "t-flake", "approved", 1, &["ui"], json!({ "pending_cl": "7001" }));
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        max_consecutive_failures: 2,
+        max_canary_failures: 2,
+        max_global_canary_failures: 2,
+        canary_retry_backoff_ms: 60_000,
+        submit_cmd: Some(vec!["/bin/sh".into(), "-c".into(), submit_script]),
+        canary_verify_cmd: Some(vec!["/bin/sh".into(), "-c".into(), canary_script]),
+        lkg_promote_cmd: Some(vec!["/bin/sh".into(), "-c".into(), promote_script]),
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg).unwrap();
+
+    // 1. Pre-submit failure -> consecutive_failures = 1, canary_failures = 0, global = 0.
+    let r1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(r1.failed, vec!["t-flake"]);
+    assert!(r1.circuit_opened.is_empty());
+    assert!(!r1.global_circuit_open);
+    let l1 = dispatcher.load_ledger().unwrap();
+    assert_eq!(l1.tasks["t-flake"].consecutive_failures, 1);
+    assert_eq!(l1.tasks["t-flake"].canary_failures, 0);
+    assert_eq!(l1.global_canary_failures, 0);
+
+    // 2. Simulate worker fix + re-approval and clear submit backoff.
+    let n1 = store.node_get("t-flake").unwrap().unwrap();
+    assert!(n1.has_tag("status:in_progress"));
+    assert_eq!(n1.body["pending_cl"], json!("7001"));
+    let mut tags: Vec<String> = n1.tags.into_iter().filter(|t| !t.starts_with("status:")).collect();
+    tags.push("status:approved".into());
+    let mut body = n1.body.clone();
+    body["status"] = json!("approved");
+    store
+        .node_put(
+            &self_caller,
+            NodePutReq {
+                id: Some("t-flake".into()),
+                tags,
+                body,
+                expected_version: Some(n1.version),
+            },
+        )
+        .unwrap();
+    let mut clear_backoff = dispatcher.load_ledger().unwrap();
+    clear_backoff.tasks.get_mut("t-flake").unwrap().next_retry_at_ms = Some(0);
+    store
+        .node_put(
+            &self_caller,
+            NodePutReq {
+                id: Some(state_id.clone()),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&clear_backoff).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+
+    // 3. Submit succeeds (7005), 1st post-submit canary fails -> MUST NOT park or trip global breaker.
+    std::fs::write(&submit_mode, "ok").unwrap();
+    let seq_before = store.head_seq().unwrap();
+    let r2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(r2.failed, vec!["t-flake"]);
+    assert!(r2.circuit_opened.is_empty(), "must not park on 1st post-submit canary flake: {r2:?}");
+    assert!(!r2.global_circuit_open, "global breaker must stay closed on 1st canary flake");
+    let n2 = store.node_get("t-flake").unwrap().unwrap();
+    assert!(n2.has_tag("status:approved"), "tags={:?}", n2.tags);
+    assert!(!n2.has_tag("parked"));
+    assert!(!n2.has_tag("circuit-open"));
+    assert_eq!(n2.body["submitted_cl"], json!(7005));
+    assert!(n2.body.get("pending_cl").is_none());
+    assert_eq!(n2.body["consecutive_failures"], json!(1));
+    assert_eq!(n2.body["canary_failures"], json!(1));
+    assert!(n2.body["last_canary_error"].as_str().unwrap().contains("transient forge flake"));
+    let next_retry = n2.body["next_canary_retry_at_ms"].as_i64().unwrap();
+    assert!(next_retry >= r2.swept_at_ms + 60_000);
+
+    let l2 = dispatcher.load_ledger().unwrap();
+    assert_eq!(l2.tasks["t-flake"].consecutive_failures, 1);
+    assert_eq!(l2.tasks["t-flake"].canary_failures, 1);
+    assert!(!l2.tasks["t-flake"].parked);
+    assert_eq!(l2.global_canary_failures, 1);
+    assert!(!l2.circuit_open);
+    let evs2 = store.events_since(seq_before, Some(100)).unwrap();
+    assert!(!evs2.iter().any(|e| e.kind == EVENT_TASK_CIRCUIT_OPEN));
+
+    // 4. Immediate sweep inside canary_retry_backoff_ms does not spin-retry.
+    let r3 = dispatcher.run_once().await.unwrap();
+    assert!(r3.failed.is_empty() && r3.promoted.is_empty());
+
+    // 5. After backoff elapses, 2nd canary + promote succeed -> status:done & counters reset.
+    let mut ready = dispatcher.load_ledger().unwrap();
+    ready.tasks.get_mut("t-flake").unwrap().next_retry_at_ms = Some(0);
+    store
+        .node_put(
+            &self_caller,
+            NodePutReq {
+                id: Some(state_id),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&ready).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    std::fs::write(&canary_mode, "ok").unwrap();
+    let r4 = dispatcher.run_once().await.unwrap();
+    assert_eq!(r4.promoted, vec!["t-flake"]);
+    assert!(!r4.global_circuit_open);
+    let n4 = store.node_get("t-flake").unwrap().unwrap();
+    assert!(n4.has_tag("status:done"));
+    assert_eq!(n4.body["submitted_cl"], json!(7005));
+    assert_eq!(n4.body["canary_failures"], json!(0));
+    assert!(n4.body.get("last_canary_error").is_none());
+    let l4 = dispatcher.load_ledger().unwrap();
+    assert_eq!(l4.tasks["t-flake"].consecutive_failures, 0);
+    assert_eq!(l4.tasks["t-flake"].canary_failures, 0);
+    assert_eq!(l4.global_canary_failures, 0);
+    assert!(!l4.circuit_open);
+
+    // submit_cmd ran once on pre-submit failure and once on success (never re-submitted on retry).
+    let calls = std::fs::read_to_string(&log_file).unwrap();
+    let lines: Vec<&str> = calls.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "submit:t-flake:7001",
+            "submit:t-flake:7001",
+            "canary:t-flake:7005",
+            "canary:t-flake:7005",
+            "promote:t-flake:7005",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn post_submit_persistent_canary_failure_parks_opens_global_breaker_and_escalates_urgently() {
+    // Config validation + rollback-safe default omission.
+    let bad_cfg = TaskDispatchConfig { max_canary_failures: 0, ..TaskDispatchConfig::default() };
+    assert!(bad_cfg.validate().is_err());
+    let default_json = serde_json::to_value(TaskDispatchConfig::default()).unwrap();
+    assert!(
+        default_json.get("max_canary_failures").is_none(),
+        "default max_canary_failures should be omitted for rollback compatibility"
+    );
+    let custom_cfg = TaskDispatchConfig { max_canary_failures: 3, ..TaskDispatchConfig::default() };
+    let custom_json = serde_json::to_value(&custom_cfg).unwrap();
+    assert_eq!(custom_json["max_canary_failures"], json!(3));
+    let round_trip: TaskDispatchConfig = serde_json::from_value(custom_json).unwrap();
+    assert_eq!(round_trip.max_canary_failures, 3);
+    assert_eq!(impromptu_swarm::task_dispatch::DEFAULT_MAX_CANARY_FAILURES, 2);
+
+    let root = TempDir::new().unwrap();
+    let store = in_memory_store();
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+    let self_caller = Caller::new(&spawn.handle().config().self_principal);
+    let state_id = format_state_node_id(&self_caller.principal, STATE_TASK_DISPATCH_STATE).unwrap();
+
+    // Seed pre-submit consecutive_failures = 1.
+    let mut seeded = DispatchLedger::default();
+    seeded.tasks.insert(
+        "t-broken".into(),
+        impromptu_swarm::TaskDispatchRecord { consecutive_failures: 1, ..Default::default() },
+    );
+    store
+        .node_put(
+            &self_caller,
+            NodePutReq {
+                id: Some(state_id.clone()),
+                tags: vec!["state".into()],
+                body: serde_json::to_value(&seeded).unwrap(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    put_task(&store, "t-broken", "approved", 1, &["swarm"], json!({ "pending_cl": "8001" }));
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        max_consecutive_failures: 2,
+        max_canary_failures: 2,
+        max_global_canary_failures: 2,
+        canary_retry_backoff_ms: 0,
+        escalation_target: "role:lead".into(),
+        auto_clear_circuit_on_upgrade: true,
+        promotion_rev: Some("rev-1".into()),
+        submit_cmd: Some(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo '{\"submitted_cl\": 8005}'".into(),
+        ]),
+        canary_verify_cmd: Some(vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "echo 'persistent canary breakage' >&2; exit 1".into(),
+        ]),
+        lkg_promote_cmd: Some(vec!["/bin/sh".into(), "-c".into(), "echo ok".into()]),
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone()).unwrap();
+
+    // Strike 1: stays approved, global breaker closed.
+    let r1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(r1.failed, vec!["t-broken"]);
+    assert!(!r1.global_circuit_open);
+    assert_eq!(dispatcher.load_ledger().unwrap().tasks["t-broken"].canary_failures, 1);
+
+    // Strike 2: parks task status:blocked preserving submitted_cl, opens global breaker, escalates.
+    let seq_before = store.head_seq().unwrap();
+    let r2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(r2.circuit_opened, vec!["t-broken"]);
+    assert!(r2.global_circuit_open);
+
+    let parked = store.node_get("t-broken").unwrap().unwrap();
+    assert!(parked.has_tag("status:blocked"));
+    assert!(parked.has_tag("parked"));
+    assert!(parked.has_tag("circuit-open"));
+    assert_eq!(parked.body["submitted_cl"], json!(8005));
+    assert!(parked.body.get("pending_cl").is_none());
+    assert_eq!(parked.body["parked_stage"], json!("canary"));
+    assert_eq!(parked.body["consecutive_failures"], json!(1));
+    assert_eq!(parked.body["canary_failures"], json!(2));
+    assert!(parked.body.get("next_canary_retry_at_ms").is_none());
+    assert!(parked.body["last_canary_error"]
+        .as_str()
+        .unwrap()
+        .contains("persistent canary breakage"));
+
+    let evs = store.events_since(seq_before, Some(100)).unwrap();
+    let esc = evs
+        .iter()
+        .find(|e| e.kind == EVENT_TASK_CIRCUIT_OPEN && e.payload["task_id"] == json!("t-broken"))
+        .expect("expected urgent EVENT_TASK_CIRCUIT_OPEN escalation");
+    assert_eq!(esc.target, "role:lead");
+    assert_eq!(esc.payload["urgent"], json!(true));
+    assert_eq!(esc.payload["severity"], json!("urgent"));
+    assert_eq!(esc.payload["submitted_cl"], json!(8005));
+    assert_eq!(esc.payload["canary_failures"], json!(2));
+    assert_eq!(esc.payload["max_canary_failures"], json!(2));
+    let retry_instr = esc.payload["retry_instruction"].as_str().unwrap();
+    assert!(retry_instr.contains("IMP_TASK_ID=t-broken IMP_SUBMITTED_CL=8005"), "{retry_instr}");
+    assert!(retry_instr.contains("reset_circuit"), "{retry_instr}");
+    assert!(retry_instr.contains(STATE_TASK_DISPATCH_PAUSE), "{retry_instr}");
+    assert!(retry_instr.contains(STATE_TASK_DISPATCH_STATE), "{retry_instr}");
+    assert!(retry_instr.contains("status:approved"), "{retry_instr}");
+    assert!(esc.payload["text"].as_str().unwrap().contains("[urgent][escalation]"));
+
+    // Upgrade auto-clear resets canary_failures back to 0 and promotes once the gate is fixed.
+    let mut cfg_v2 = cfg;
+    cfg_v2.promotion_rev = Some("rev-2".into());
+    cfg_v2.canary_verify_cmd = Some(vec!["/bin/sh".into(), "-c".into(), "echo ok".into()]);
+    cfg_v2.lkg_promote_cmd = Some(vec![
+        "/bin/sh".into(),
+        "-c".into(),
+        "echo 'dev_verified=[cl=cl/8005 sha=def456]'".into(),
+    ]);
+    let disp_v2 = TaskDispatcher::new(store.clone(), spawn.handle(), cfg_v2).unwrap();
+    let r3 = disp_v2.run_once().await.unwrap();
+    assert_eq!(r3.promoted, vec!["t-broken"]);
+    assert!(!r3.global_circuit_open);
+    let l3 = disp_v2.load_ledger().unwrap();
+    assert_eq!(l3.tasks["t-broken"].canary_failures, 0);
+    assert_eq!(l3.global_canary_failures, 0);
+
+    // Per-task exhaustion with max_canary_failures=1 < max_global_canary_failures=2 parks the task
+    // and escalates urgently WITHOUT opening the global breaker on the 1st canary failure.
+    put_task(&store, "t-single", "approved", 1, &["core"], json!({ "submitted_cl": 8010 }));
+    let cfg_single = TaskDispatchConfig {
+        enabled: true,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        max_canary_failures: 1,
+        max_global_canary_failures: 2,
+        canary_retry_backoff_ms: 0,
+        canary_verify_cmd: Some(vec!["/bin/sh".into(), "-c".into(), "exit 1".into()]),
+        ..TaskDispatchConfig::default()
+    };
+    let disp_single = TaskDispatcher::new(store.clone(), spawn.handle(), cfg_single).unwrap();
+    let r_single = disp_single.run_once().await.unwrap();
+    assert_eq!(r_single.circuit_opened, vec!["t-single"]);
+    assert!(!r_single.global_circuit_open);
+    assert!(!disp_single.load_ledger().unwrap().circuit_open);
+    assert_eq!(disp_single.load_ledger().unwrap().global_canary_failures, 1);
+}
+
+#[test]
+fn extract_task_file_scopes_maps_plugins_verifiers_and_discovers_repo_layers() {
+    use impromptu_swarm::task_dispatch::extract_task_file_scopes_in_repo;
+
+    let sorted = |mut v: Vec<String>| {
+        v.sort();
+        v
+    };
+
+    let store = in_memory_store();
+    put_task(&store, "t-wb", "todo", 1, &["swarm", "workbench", "ui"], json!({}));
+    let wb = store.node_get("t-wb").unwrap().unwrap();
+    assert_eq!(
+        sorted(extract_task_file_scopes(&wb)),
+        vec!["plugins/swarm/**", "plugins/workbench/**", "ui/**"]
+    );
+
+    put_task(&store, "t-fw", "todo", 1, &["flywheel", "verifiers"], json!({}));
+    let fw = store.node_get("t-fw").unwrap().unwrap();
+    assert_eq!(sorted(extract_task_file_scopes(&fw)), vec!["plugins/flywheel/**", "verifiers/**"]);
+
+    put_task(
+        &store,
+        "t-misc",
+        "todo",
+        1,
+        &["plugins/workbench", "plugins/registry.toml", "skills", "docs", "eval"],
+        json!({}),
+    );
+    let misc = store.node_get("t-misc").unwrap().unwrap();
+    assert_eq!(
+        sorted(extract_task_file_scopes(&misc)),
+        vec![
+            "docs/**",
+            "eval/**",
+            "plugins/registry.toml",
+            "plugins/skills/**",
+            "plugins/workbench/**",
+            "skills/**",
+        ]
+    );
+
+    put_task(&store, "t-unscoped", "todo", 1, &["velocity", "p0"], json!({}));
+    let unscoped = store.node_get("t-unscoped").unwrap().unwrap();
+    assert_eq!(extract_task_file_scopes(&unscoped), vec!["**"]);
+
+    // Dynamic OSS-pure discovery under a repo root with a downstream stack layer (`vendor/`).
+    let repo = TempDir::new().unwrap();
+    for rel in [
+        "plugins/swarm",
+        "plugins/custom_plug",
+        "vendor/plugins/swarm",
+        "vendor/plugins/chat_bridge",
+        "vendor/swarm",
+        "vendor/deploy",
+        "todo",
+        "target",
+        ".hidden/plugins/secret",
+    ] {
+        std::fs::create_dir_all(repo.path().join(rel)).unwrap();
+    }
+    put_task(
+        &store,
+        "t-dyn",
+        "todo",
+        1,
+        &[
+            "swarm",
+            "custom-plug",
+            "chat-bridge",
+            "deploy",
+            "todo",
+            "target",
+            "secret",
+            "../escape",
+        ],
+        json!({}),
+    );
+    let dyn_node = store.node_get("t-dyn").unwrap().unwrap();
+    assert_eq!(
+        sorted(extract_task_file_scopes_in_repo(&dyn_node, Some(repo.path()))),
+        vec![
+            "plugins/custom_plug/**",
+            "plugins/swarm/**",
+            "vendor/deploy/**",
+            "vendor/plugins/chat_bridge/**",
+            "vendor/plugins/swarm/**",
+            "vendor/swarm/**",
+        ]
+    );
+
+    // plan_dispatch_cycle feeds dev_workspace.source_cwd into dynamic scope extraction.
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        dev_workspace: Some(SpawnWorkspace {
+            backend: Some("tempdir".into()),
+            source_cwd: Some(repo.path().to_path_buf()),
+            fork: true,
+            ..Default::default()
+        }),
+        ..TaskDispatchConfig::default()
+    };
+    let plan = plan_dispatch_cycle(
+        1_000,
+        &cfg,
+        &[dyn_node],
+        &LockIndex::default(),
+        &[],
+        &HashSet::new(),
+        &DispatchLedger::default(),
+    );
+    assert_eq!(plan.dispatches.len(), 1);
+    assert!(plan.dispatches[0].scopes.contains(&"vendor/deploy/**".to_string()));
+    assert!(plan.dispatches[0].scopes.contains(&"plugins/custom_plug/**".to_string()));
 }

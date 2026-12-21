@@ -38,19 +38,94 @@ impl<T: TermOps> Drop for RawModeGuard<T> {
     }
 }
 
+/// Saved Unix terminal mode returned by [`enter_raw_stdin`].
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+struct RawStdinMode(nix::sys::termios::Termios);
+
+/// Puts standard input into unbuffered raw mode and returns the prior state for [`restore_stdin`].
+#[cfg(unix)]
+fn enter_raw_stdin() -> Result<RawStdinMode, String> {
+    use nix::sys::termios::{
+        tcgetattr, tcsetattr, InputFlags, LocalFlags, SetArg, SpecialCharacterIndices,
+    };
+    use std::os::fd::AsFd;
+    let stdin = std::io::stdin();
+    let orig = tcgetattr(stdin.as_fd()).map_err(|e| format!("tcgetattr: {e}"))?;
+    let mut raw = orig.clone();
+    raw.input_flags
+        .remove(InputFlags::IXON | InputFlags::ICRNL | InputFlags::INLCR | InputFlags::IGNCR);
+    raw.local_flags
+        .remove(LocalFlags::ICANON | LocalFlags::ECHO | LocalFlags::ISIG | LocalFlags::IEXTEN);
+    raw.control_chars[SpecialCharacterIndices::VMIN as usize] = 1;
+    raw.control_chars[SpecialCharacterIndices::VTIME as usize] = 0;
+    tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &raw).map_err(|e| format!("tcsetattr: {e}"))?;
+    Ok(RawStdinMode(orig))
+}
+
+/// Restores standard input attributes previously captured by [`enter_raw_stdin`].
+#[cfg(unix)]
+fn restore_stdin(saved: &RawStdinMode) -> Result<(), String> {
+    use nix::sys::termios::{tcsetattr, SetArg};
+    use std::os::fd::AsFd;
+    let stdin = std::io::stdin();
+    tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &saved.0)
+        .map_err(|e| format!("tcsetattr restore: {e}"))
+}
+
+/// Result of a bounded standard-input readiness poll.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StdinPoll {
+    Ready,
+    Timeout,
+    Hup,
+}
+
+/// Polls standard input for readable bytes for up to `timeout_ms` milliseconds.
+#[cfg(unix)]
+fn poll_stdin_readable(timeout_ms: u16) -> Result<StdinPoll, String> {
+    use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+    use std::os::fd::AsFd;
+    let stdin = std::io::stdin();
+    let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
+    match poll(&mut fds, PollTimeout::from(timeout_ms)) {
+        Ok(0) | Err(nix::errno::Errno::EINTR) => Ok(StdinPoll::Timeout),
+        Ok(_) => {
+            let rev = fds[0].revents().unwrap_or(PollFlags::empty());
+            if rev.contains(PollFlags::POLLIN) {
+                Ok(StdinPoll::Ready)
+            } else if rev.contains(PollFlags::POLLHUP) {
+                Ok(StdinPoll::Hup)
+            } else if rev.intersects(PollFlags::POLLERR | PollFlags::POLLNVAL) {
+                Err("tty stdin poll error".into())
+            } else {
+                Ok(StdinPoll::Timeout)
+            }
+        }
+        Err(e) => Err(format!("poll tty stdin: {e}")),
+    }
+}
+
+/// Returns `true` when `err` is Unix `EIO` (e.g. PTY master closed).
+#[cfg(unix)]
+fn is_io_eio(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(nix::errno::Errno::EIO as i32)
+}
+
 #[cfg(unix)]
 struct NixTermOps;
 
 #[cfg(unix)]
 impl TermOps for NixTermOps {
-    type Saved = impromptu_host::process::RawStdinMode;
+    type Saved = RawStdinMode;
 
     fn enter_raw(&self) -> Result<Self::Saved, String> {
-        impromptu_host::process::enter_raw_stdin()
+        enter_raw_stdin()
     }
 
     fn restore(&self, saved: &Self::Saved) -> Result<(), String> {
-        impromptu_host::process::restore_stdin(saved)
+        restore_stdin(saved)
     }
 }
 
@@ -172,7 +247,6 @@ fn read_next_key_blocking(
     decoder: &mut AnsiKeyDecoder,
     stop_flag: &AtomicBool,
 ) -> Result<Option<KeyEvent>, String> {
-    use impromptu_host::process::{is_io_eio, poll_stdin_readable, StdinPoll};
     use std::io::Read;
 
     if let Some(k) = decoder.pop_queued() {

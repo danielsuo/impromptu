@@ -251,6 +251,8 @@ export class ImpFrame extends Host {
     _height = 160;
     _lastResizeAt = -1e9;
     _callSeq = 0;
+    _rt;
+    _ph = 0;
     _mcpInit = false;
     _refl = false;
     _routing = false;
@@ -523,6 +525,8 @@ export class ImpFrame extends Host {
             this._afterEl.tabIndex = ti;
     }
     _teardownFrame() {
+        clearTimeout(this._rt);
+        this._rt = undefined;
         this._toolsAc?.abort();
         this._toolsAc = null;
         this._tools = [];
@@ -705,11 +709,20 @@ export class ImpFrame extends Host {
         this._themeSig = sig;
         this._post(this.protocol === 'mcp-apps' && this._mcpInit ? { jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: buildMcpHostContext(payload, this._maxHeight) } : { v: 1, type: 'host.theme', theme: payload });
     }
-    _applyResize(rawHeight) {
-        const now = performance.now();
-        if (this._maxHeight === 'fill' || now - this._lastResizeAt < FRAME_RESIZE_INTERVAL_MS)
+    _applyResize(h) {
+        if (this._maxHeight === 'fill')
             return;
-        [this._lastResizeAt, this._height] = [now, clampFrameHeight(rawHeight, this._maxHeight, this._height)];
+        const now = performance.now();
+        const w = this._lastResizeAt + FRAME_RESIZE_INTERVAL_MS - now;
+        if (w > 0) {
+            this._ph = h;
+            this._rt ??= setTimeout(() => { this._rt = undefined; if (this._ac)
+                this._applyResize(this._ph); }, w + 1);
+            return;
+        }
+        clearTimeout(this._rt);
+        this._rt = undefined;
+        [this._lastResizeAt, this._height] = [now, clampFrameHeight(h, this._maxHeight, this._height)];
         this.style.setProperty('--_frame-h', `${this._height}px`);
         this._emit('imp-resize', { frameId: this._frameId, height: this._height });
         this._drv?.bumpEpoch();

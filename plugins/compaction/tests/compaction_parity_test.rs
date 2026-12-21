@@ -5,7 +5,7 @@
 //! 4. Persistent per-model `learned_model_caps` clamping future `step.start` without oscillation.
 //! 5. Explicit `compaction.done` emission on OOP/in-proc runtimes strictly when `freed_tokens > 0`.
 
-#[path = "../../../host/tests/common/mod.rs"]
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod common;
 
 use common::MockModel;
@@ -17,11 +17,17 @@ use impromptu_compaction::{
     COMPACTION_STATE_KEY, MAX_CHECKPOINT_SUMMARY_BYTES, MAX_COMPACTED_HEAD_BYTES,
 };
 use impromptu_core::{Context, Event, Output};
-use impromptu_host::plugin::{
-    CompactParams, ExecPlugins, HostContext, PluginManifest, StateMeta,
-};
-use impromptu_host::{
-    ContextTurnExt, Message, ModelReply, StatePatch, ToolCall, ToolResult, TurnState as State,
+use impromptu_compaction::contract::CompactParams;
+use impromptu_core::plugin::{HostContext, PluginManifest, StateMeta};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_turn::{
+    ContextTurnExt,
+    Message,
+    ModelReply,
+    StatePatch,
+    ToolCall,
+    ToolResult,
+    TurnState as State,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -973,10 +979,12 @@ async fn oop_subprocess_emits_compaction_done_and_hot_reloads_role_thresholds() 
     let mut ctx = Context::with_model(Arc::new(MockModel::dynamic(move |_| {
         let mut n = ci.lock().unwrap();
         *n += 1;
-        if *n == 2 {
-            text_reply(&"r".repeat(12_000), 300)
-        } else {
-            text_reply("ok", 300)
+        // Report realistic `tokens_in` matching the ~5k seed (turn 1) and post-compaction history
+        // (turns 2-3): OOP `state = "meta"` anchors to `tokens_in` in parity with in-proc mode.
+        match *n {
+            1 => text_reply("ok", 5_000),
+            2 => text_reply(&"r".repeat(12_000), 1_200),
+            _ => text_reply("ok", 1_200),
         }
     })))
     .with(|c| {

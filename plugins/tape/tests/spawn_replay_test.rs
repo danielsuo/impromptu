@@ -1,7 +1,7 @@
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, InputTurnExt, OutputTurnExt};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, InputTurnExt, OutputTurnExt};
 use crate::common::*;
-use impromptu_host::rpc::validate_json_schema;
-use impromptu_host::schema_for;
+use impromptu_core::rpc::validate_json_schema;
+use impromptu_turn::schema_for;
 use impromptu_tape::Tape;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -201,7 +201,7 @@ async fn imp_call_typed_output_recovers_from_invalid_args_and_replays_cleanly() 
     assert!(out == VerdictOut { passed: true, score: 95 } && ctx.turn_state().messages.is_empty());
     assert_eq!(*seen.lock().unwrap(), vec![Some("trace-call-42".into()); 2]);
     let r = reqs.reqs();
-    let bad = |x: &impromptu_host::ToolResult| {
+    let bad = |x: &impromptu_turn::ToolResult| {
         x.output.as_ref().is_err_and(|e| e.contains("Invalid arguments"))
     };
     assert!(r.len() == 2 && r[1].iter().flat_map(|m| &m.results).any(bad));

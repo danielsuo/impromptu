@@ -4,14 +4,26 @@
 use crate::contract::{is_reserved_tool, CodeModeError, ErrorCode, ToolDescriptor};
 use crate::search::{descriptor_from_decl, descriptor_from_func};
 use impromptu_core::{lock_or_recover, Context, Event, EventQueue, Output};
-use impromptu_host::plugin::{
-    PluginPeerSlot, ToolCallParams, ToolCallResult, ToolsListParams, ToolsListResult,
-    METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    PluginPeerSlot,
+    ToolCallParams,
+    ToolsListParams,
+    ToolsListResult,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
-use impromptu_host::{
-    ContextToolExt, ContextTurnExt, FuncToolExt, NestedSideEffects, OutputTurnExt, StatePatch,
-    ToolCall, TurnDirective, TurnMutation,
+use impromptu_turn::plugin::ToolCallResult;
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use impromptu_turn::{
+    ContextToolExt,
+    ContextTurnExt,
+    FuncToolExt,
+    NestedSideEffects,
+    OutputTurnExt,
+    StatePatch,
+    ToolCall,
+    TurnDirective,
+    TurnMutation,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;

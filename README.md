@@ -1,9 +1,9 @@
 # Impromptu
 
-Minimal, composable Rust agent harness built on a pure event kernel (`core/`),
-layered host contracts (`host/`), decoupled plugins (`plugins/*`), durable
-`Store` coordination, replayable `Tape`s, and out-of-process UI and eval
-tooling.
+Minimal, composable Rust agent harness built directly as `imp = core + plugins`:
+an LLM-free event and plugin substrate (`core/`), decoupled plugins (`plugins/*`
+in `base` with `[[stack]]` layer overrides), durable `Store` coordination,
+replayable `Tape`s, and out-of-process UI and eval tooling.
 
 ## The Bar
 
@@ -18,10 +18,13 @@ tooling.
 
 ## Architecture
 
--   **Small primitives, effortless composition:** Minimal event kernel
-    (`core/`) + runtime contracts (`host/`) + orthogonal `plugins/*`,
-    inward-only dependencies, capability separate from policy
-    (`docs/CODE_STYLE.md`, `docs/CONCENTRIC_TRUST_RINGS.md`).
+-   **Small primitives, effortless composition:** Pure non-LLM event & plugin
+    kernel (`core/`) + orthogonal `plugins/*` in an acyclic crate DAG,
+    capability separate from policy (`docs/CODE_STYLE.md`,
+    `docs/CONCENTRIC_TRUST_RINGS.md`).
+-   **Unified `[[stack]]` customization:** Ordered `{ label, path }` layers
+    (`base` -> `user` -> ...) containing `config.toml` + `plugins/<name>/` with
+    one merge rule: add if absent, replace whole `<name>` unit on conflict.
 -   **Durable, replayable, fail-closed:** Transactional `Store`, replayable
     `Tape`s, side-effect-free `imp inspect`, explicit capability grants,
     deterministic verification and eval gates.
@@ -46,11 +49,12 @@ tooling.
     benchmark prompt, model, or harness changes across isolated `tasks ×
     candidates × trials` grids (`eval/`).
 
-## API (3 Layers)
+## API (`imp = core + plugins`)
 
-Impromptu exposes a three-layer architecture:
+Impromptu exposes a two-part architecture (`core` + `plugins/*`) assembled by
+thin `imp/` and `ui/` entrypoints:
 
-1.  **Core Event Kernel (`core/` — `impromptu_core`)**:
+1.  **Core Event & Plugin Kernel (`core/` — `impromptu_core`)**:
     -   **Six flat primitives**: `Context`, `Event` (`EventQueue`), `Func`,
         `Source`, `core::emit` (`EmitRouter`, `SchemeRouter`), and fallible
         `Plugin`.
@@ -59,36 +63,39 @@ Impromptu exposes a three-layer architecture:
         rollback on error) or delegates turn loops to an installed `RunDriver`,
         composing capabilities via `Context::install` / `Context::with`,
         `Extensions`, and `StateFn`.
-2.  **Host & External Plugin Contract (`host/` — `impromptu_host`)**:
-    -   **Contracts & supervision**: Turn/model/tool/policy types (`Model`,
-        `ModelSlot`, `TurnDirective`, `ToolPolicy`, `GetInput`), layered config
-        watching (`host::config`), PGID-tracked child execution
-        (`host::process`), and JSON-RPC 2.0 / MCP NDJSON wire (`host::rpc`,
-        exportable via `imp plugin schema`).
+    -   **LLM-free substrate**: `[[stack]]` config/asset loading
+        (`core::config`, `core::stack`), secret redaction (`core::redact`), file
+        watching (`core::watch`), PGID-tracked child execution (`core::child`),
+        JSON-RPC 2.0 / MCP NDJSON wire (`core::rpc`), and manifest-driven
+        `plugin.toml` supervision (`core::plugin` + `RuntimeBridge`).
+2.  **Composable Plugins, CLI & UI (`plugins/*` + `imp/` + `ui/`)**:
+    -   **Turn & service layers**: `plugins/turn/` (`impromptu_turn`: `Model`,
+        `ModelSlot`, `DoorClass`, `Turn` `RunDriver`, `TurnRuntimeBridge`,
+        `ExecPlugins`, `model/complete` RPC) and `plugins/services/`
+        (`impromptu_services`: `PluginHost`, `AgentServices`,
+        `StorePluginBridge`, `ToolPolicy`, `Rbac`, settings patcher).
+    -   **Capability crates (`plugins/*`, all in `base`)**: `store` (SQLite WAL
+        +   CAS `Store` & ORM), `swarm` (agent spawning & coordination),
+            `models`, `skills`, `fs`, `shell`, `net`, `cron`, `mcp`,
+            `knowledge`, `feedback`, `flywheel`, `compaction`, `tape`,
+            `telemetry`, `speech2text`, `codemode`, `workbench`, and
+            `workspace`.
     -   **Folder manifest (`plugin.toml`)**: Declares `capabilities`
-        (`[plugins.<name>].allow`), `[[skills]]`, `[[tools]]`, `[[callbacks]]` /
-        `[[events]]`, `[[widgets]]`, `[[commands]]`, `[[layouts]]`,
-        `[[themes]]`, `[[tables]]`, and `[[models]]`.
-    -   **Widget bridge (`/widget_frame`)**: Sandboxed iframe bridge exposing
-        `IMP_WIDGET.{action,emit,store,table,onUpdate}` under strict CSP.
-3.  **Composable Plugins, CLI & UI (`plugins/*` + `imp/` + `ui/`)**:
-    -   **Capability crates (`plugins/*`)**: `store` (SQLite WAL + CAS `Store`
-        & ORM), `swarm` (agent spawning & coordination), `services` (shared
-        bootstrap & plugin bridge), `turn` (`Turn` loop `RunDriver`), `models`,
-        `skills`, `fs`, `shell`, `net`, `cron`, `mcp`, `gemini`, `knowledge`,
-        `feedback`, `compaction`, `tape`, `telemetry`, and `workspace`.
-    -   **Thin assembly (`imp/` + `ui/`)**: Composes `core` + `host` +
-        `plugins/*` into the runnable `imp` CLI and loopback-first HTTP+SSE
-        inspector (`ui/`).
+        (`[plugins.<name>].allow`), `[[groups]]`, `[[skills]]`, `[[tools]]`,
+        `[[callbacks]]` / `[[events]]`, `[[widgets]]`, `[[commands]]`,
+        `[[layouts]]`, `[[themes]]`, `[[tables]]`, and `[[models]]`.
+    -   **Thin assembly (`imp/` + `ui/`)**: Composes `core` + `plugins/*` into
+        the runnable `imp` CLI and loopback-first HTTP+SSE inspector (`ui/` +
+        sandboxed `/widget_frame` bridge).
 
 ## Workspace Layout
 
--   `core/` (`impromptu_core`): Pure non-LLM single-lane event microkernel.
--   `host/` (`impromptu_host`): Agent contracts, config/process/policy
-    substrate, JSON-RPC 2.0 wire, and `plugin.toml` supervision.
--   `plugins/` (`plugins/*`): Modular capabilities (`compaction`, `cron`,
-    `feedback`, `fs`, `gemini`, `knowledge`, `mcp`, `models`, `net`, `services`,
-    `shell`, `skills`, `store`, `swarm`, `tape`, `telemetry`, `turn`,
+-   `core/` (`impromptu_core`): Pure non-LLM single-lane event microkernel and
+    plugin/RPC/config/`[[stack]]`/child/redact/watch substrate.
+-   `plugins/` (`plugins/*`): Modular capabilities & policies in `base`
+    (`codemode`, `compaction`, `cron`, `feedback`, `flywheel`, `fs`,
+    `knowledge`, `mcp`, `models`, `net`, `services`, `shell`, `skills`,
+    `speech2text`, `store`, `swarm`, `tape`, `telemetry`, `turn`, `workbench`,
     `workspace`).
 -   `imp/` (`impromptu` + `imp`): Runnable OSS runtime and thin CLI (`run`,
     `emit`, `serve`, `repl`, `ui`, `plugin`, `inspect`, `upgrade`).
@@ -101,13 +108,12 @@ Impromptu exposes a three-layer architecture:
     `test.sh`, `mutants.sh`) and pre-push OSS audit
     (`verifiers/pre_push_audit.sh`).
 
-See `ARCHITECTURE.md` for the layered crate DAG and "Touch X -> Update Y" sync
-matrix; `core/README.md`, `host/README.md`, `plugins/README.md`,
-`imp/README.md`, `ui/README.md`, `eval/README.md`, and
-`verifiers/README.md` for per-crate guides; `docs/WORKFLOWS.md` for workflow
-composition; `docs/APP_HOST_CONTRACT.md` for external hosts;
-`docs/CODE_STYLE.md` and `docs/CONCENTRIC_TRUST_RINGS.md` for invariants; and
-`TODO.md` for the roadmap.
+See `ARCHITECTURE.md` for the acyclic crate DAG and "Touch X -> Update Y" sync
+matrix; `core/README.md`, `plugins/README.md`, `imp/README.md`, `ui/README.md`,
+`eval/README.md`, and `verifiers/README.md` for per-crate guides;
+`docs/WORKFLOWS.md` for workflow composition; `docs/APP_HOST_CONTRACT.md` for
+external hosts; `docs/CODE_STYLE.md` and `docs/CONCENTRIC_TRUST_RINGS.md` for
+invariants; and `TODO.md` for the roadmap.
 
 ## Quick Start
 

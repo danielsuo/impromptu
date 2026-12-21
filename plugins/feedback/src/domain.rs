@@ -2,7 +2,7 @@
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
-use impromptu_store::backend::epoch_now_ms;
+use impromptu_store::backend::{canonical_caller_principal, epoch_now_ms, next_node_id};
 use impromptu_store::{
     normalize_tags, opt_trimmed_str, validate_id, Caller, CommitError, CommitOp, Node, NodePutReq,
     Precondition, Store,
@@ -14,6 +14,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 pub const FEEDBACK_NODE_KIND: &str = "feedback";
+pub const FEEDBACK_MESSAGE_TAG: &str = "message";
+pub const FEEDBACK_MESSAGE_EVENT: &str = "message";
+const MAX_FEEDBACK_CHANNEL_LEN: usize = 64;
 pub const MAX_TITLE_CHARS: usize = 16_384;
 pub const MAX_BODY_CHARS: usize = 16_384;
 pub const MAX_TRIAGE_NOTE_CHARS: usize = 4_096;
@@ -902,6 +905,34 @@ pub struct NewFeedback<'a> {
     pub attachments: Vec<FeedbackAttachment>,
     pub scopes: &'a [String],
     pub hook: Option<Value>,
+    /// Optional target channel name (e.g. `main` or `imp::<plugin>`). When set, the feedback node
+    /// is persisted as a first-class root `message` in `channel:<name>` and emits a `message` event.
+    pub channel: Option<&'a str>,
+    /// Optional canonical author principal (e.g. `human:<handle>`) recorded on `body.author` when
+    /// `channel` is set; defaults to the canonical caller principal.
+    pub author: Option<&'a str>,
+}
+
+fn validate_channel_tag(raw: &str) -> Result<(String, String), String> {
+    if raw.chars().any(char::is_control) {
+        return Err("feedback channel must not contain control characters".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_FEEDBACK_CHANNEL_LEN {
+        return Err(format!(
+            "feedback channel must be 1..={MAX_FEEDBACK_CHANNEL_LEN} bytes"
+        ));
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("feedback channel must not contain whitespace".into());
+    }
+    let tag = impromptu_store::backend::normalize_tag(&format!("channel:{trimmed}"))?;
+    let canonical = tag
+        .strip_prefix("channel:")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("invalid feedback channel '{trimmed}'"))?
+        .to_string();
+    Ok((canonical, tag))
 }
 
 /// Persists a `feedback` node with pre-validated `FeedbackAttachment` entries.
@@ -915,6 +946,7 @@ pub fn submit_feedback_with_attachments(
     let body = validate_optional_bounded_text("body", Some(input.body), MAX_BODY_CHARS)?;
     let context = normalize_feedback_context(Some(input.context), input.scopes)?;
     let attachments = sanitize_feedback_attachments(store_id, input.attachments)?;
+    let channel_pair = input.channel.map(validate_channel_tag).transpose()?;
     let now_ms = epoch_now_ms();
     let text = format_feedback_text(&title, &body, &context);
 
@@ -922,6 +954,10 @@ pub fn submit_feedback_with_attachments(
         FEEDBACK_NODE_KIND.to_string(),
         FeedbackStatus::Open.tag().to_string(),
     ];
+    if let Some((_, ref channel_tag)) = channel_pair {
+        tags.push(FEEDBACK_MESSAGE_TAG.to_string());
+        tags.push(channel_tag.clone());
+    }
     if !attachments.is_empty() {
         tags.push("has-attachments".into());
     }
@@ -958,17 +994,58 @@ pub fn submit_feedback_with_attachments(
         }
     }
 
-    let node = store
-        .node_put(
-            caller,
-            NodePutReq {
-                id: None,
-                expected_version: None,
+    let node = if let Some((channel, _)) = channel_pair {
+        let actor = canonical_caller_principal(&caller.principal)?;
+        let author = opt_trimmed_str(input.author)
+            .map(str::to_string)
+            .unwrap_or_else(|| actor.clone());
+        if let Some(m) = fb_body.as_object_mut() {
+            m.insert("channel".into(), Value::String(channel.clone()));
+            m.insert("author".into(), Value::String(author.clone()));
+            m.insert("created_at".into(), json!(now_ms));
+        }
+        let node_id = next_node_id(store.now_ms());
+        let event_payload = json!({
+            "tags": tags,
+            "message_id": node_id,
+            "author": author,
+            "body": text,
+            "channel": channel,
+        });
+        let ops = [
+            CommitOp::PutNode {
+                id: Some(node_id.clone()),
                 tags,
+                owner: actor.clone(),
                 body: fb_body,
             },
-        )
-        .map_err(|e| e.to_string())?;
+            CommitOp::EmitEvent {
+                kind: FEEDBACK_MESSAGE_EVENT.into(),
+                actor: actor.clone(),
+                target: node_id,
+                payload: event_payload,
+            },
+        ];
+        let res = store
+            .commit_as(&Caller::new(actor), &[], &ops)
+            .map_err(|e| e.to_string())?;
+        res.nodes
+            .into_iter()
+            .next()
+            .ok_or_else(|| "feedback node missing after commit".to_string())?
+    } else {
+        store
+            .node_put(
+                caller,
+                NodePutReq {
+                    id: None,
+                    expected_version: None,
+                    tags,
+                    body: fb_body,
+                },
+            )
+            .map_err(|e| e.to_string())?
+    };
     Ok(feedback_node_to_item(store_id, &node))
 }
 
@@ -1232,6 +1309,8 @@ impl FeedbackEngine {
                 attachments,
                 scopes: &req.scopes,
                 hook: None,
+                channel: None,
+                author: None,
             },
         )
     }

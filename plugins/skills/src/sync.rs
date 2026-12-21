@@ -5,8 +5,11 @@ use crate::contract::{
     MAX_PINNED_SKILLS_TOTAL_BYTES, MAX_PINNED_SKILL_BYTES, PINNED_SKILLS_TOTAL_TRUNCATED_MARKER,
     PINNED_SKILL_TRUNCATED_MARKER,
 };
-use crate::discovery::{read_bounded_utf8_file, resolve_pinned_skill_path};
-use crate::markdown::parse_skill_markdown_with_body;
+use crate::discovery::{canon_or_self, read_bounded_utf8_file, resolve_confined_relative_file};
+use crate::markdown::{
+    append_body_segment, compact, format_overlay_paths, parse_skill_markdown_with_body,
+    SkillOverlayMode,
+};
 use crate::{
     render_skills_prompt, src_str, trunc, LoadedSkill, Skill, SkillGuardState, SkillTurnUsage,
     SkillsState,
@@ -56,6 +59,8 @@ pub struct SkillsSyncState {
     pub rolled_back: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_reload_error: Option<String>,
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub pending_bust_cache: bool,
 }
 
 impl SkillsSyncState {
@@ -130,6 +135,20 @@ pub fn render_pinned_skills_block(
     role: Option<&str>,
     roots: &[PathBuf],
 ) -> Result<Option<RenderedPinnedSkills>, String> {
+    render_pinned_skills_block_with_overlays(entries, role, roots, &BTreeMap::new())
+}
+
+pub(crate) struct CatalogPinnedSource {
+    pub base_path: PathBuf,
+    pub overlay_paths: Vec<PathBuf>,
+}
+
+pub(crate) fn render_pinned_skills_block_with_overlays(
+    entries: &[PinnedSkillConfig],
+    role: Option<&str>,
+    roots: &[PathBuf],
+    catalog_sources: &BTreeMap<String, CatalogPinnedSource>,
+) -> Result<Option<RenderedPinnedSkills>, String> {
     validate_pinned_skills(entries)?;
 
     let mut resolved = Vec::new();
@@ -140,12 +159,91 @@ pub fn render_pinned_skills_block(
             continue;
         }
         let rel = validate_confined_relative_path("pinned_skills path", &entry.path, true)?;
-        let canon = resolve_pinned_skill_path(&rel, roots)?;
+        let mut root_matches: Vec<(PathBuf, Skill, String, bool)> = Vec::new();
+        let mut seen_root_cand = HashSet::new();
+        for root in roots {
+            if let Some(cand) = resolve_confined_relative_file(
+                "pinned_skills path",
+                &rel,
+                std::slice::from_ref(root),
+                true,
+            )? {
+                if seen_root_cand.insert(cand.clone()) {
+                    let (raw, clipped) = read_bounded_utf8_file(&cand, read_cap)?;
+                    let (cand_skill, cand_body) = parse_skill_markdown_with_body(&cand, &raw)?;
+                    root_matches.push((cand, cand_skill, cand_body, clipped));
+                }
+            }
+        }
+        if root_matches.is_empty() {
+            return Err(format!(
+                "invalid pinned_skills path '{rel}': file not found in allowed skill roots"
+            ));
+        }
+        let (canon, skill, mut raw_body, mut file_clipped) = if let Some(base_idx) = root_matches
+            .iter()
+            .position(|(_, sk, _, _)| sk.mode == SkillOverlayMode::Replace)
+        {
+            root_matches.remove(base_idx)
+        } else {
+            let (first_canon, first_skill, _, _) = &root_matches[0];
+            if let Some(cat_base) = catalog_sources
+                .get(&first_skill.name)
+                .map(|src| &src.base_path)
+                .filter(|p| !p.as_os_str().is_empty() && p.is_file())
+            {
+                let base_canon = canon_or_self(cat_base);
+                let (base_raw, base_clipped) = read_bounded_utf8_file(&base_canon, read_cap)?;
+                let (base_skill, base_body) = parse_skill_markdown_with_body(&base_canon, &base_raw)?;
+                if base_skill.mode == SkillOverlayMode::Append {
+                    return Err(format!(
+                        "{}: pinned skill '{}' uses mode: append without a base skill",
+                        first_canon.display(),
+                        first_skill.name
+                    ));
+                }
+                (base_canon, base_skill, base_body, base_clipped)
+            } else {
+                return Err(format!(
+                    "{}: pinned skill '{}' uses mode: append without a base skill",
+                    first_canon.display(),
+                    first_skill.name
+                ));
+            }
+        };
         if !seen_canon.insert(canon.clone()) {
             continue;
         }
-        let (raw, file_clipped) = read_bounded_utf8_file(&canon, read_cap)?;
-        let (skill, raw_body) = parse_skill_markdown_with_body(&canon, &raw)?;
+
+        let mut seen_ov = HashSet::new();
+        seen_ov.insert(canon.clone());
+        let mut attached_overlays: Vec<PathBuf> = Vec::new();
+        // Authoritative bottom-to-top catalog overlays come first so multi-layer stacks
+        // (`base -> org -> workspace`) preserve exact discovery order even when `confined_roots`
+        // lists `workspace` before base roots.
+        if let Some(cat_src) = catalog_sources.get(&skill.name) {
+            for ov_path in &cat_src.overlay_paths {
+                let ov_canon = canon_or_self(ov_path);
+                if seen_ov.insert(ov_canon) {
+                    let (ov_raw, ov_clipped) = read_bounded_utf8_file(ov_path, read_cap)?;
+                    let (_, ov_body) = parse_skill_markdown_with_body(ov_path, &ov_raw)?;
+                    attached_overlays.push(ov_path.clone());
+                    file_clipped |= ov_clipped;
+                    append_body_segment(&mut raw_body, &ov_body);
+                }
+            }
+        }
+        for (cand, ov_skill, ov_body, ov_clipped) in root_matches {
+            if ov_skill.mode == SkillOverlayMode::Append
+                && ov_skill.name == skill.name
+                && seen_ov.insert(cand.clone())
+            {
+                attached_overlays.push(cand);
+                file_clipped |= ov_clipped;
+                append_body_segment(&mut raw_body, &ov_body);
+            }
+        }
+
         let body = escape_pinned_skill_close_tag(&raw_body);
         let over_per_skill = body.len() > MAX_PINNED_SKILL_BYTES || file_clipped;
         let capped_body = if over_per_skill {
@@ -158,7 +256,13 @@ pub fn render_pinned_skills_block(
         } else {
             body
         };
-        resolved.push((skill.name, rel, capped_body, over_per_skill));
+        resolved.push((
+            skill.name,
+            rel,
+            attached_overlays,
+            capped_body,
+            over_per_skill,
+        ));
     }
 
     if resolved.is_empty() {
@@ -171,10 +275,15 @@ pub fn render_pinned_skills_block(
     let total_marker_nl = format!("{PINNED_SKILLS_TOTAL_TRUNCATED_MARKER}\n");
     let total_count = resolved.len();
 
-    for (idx, (name, rel, body, per_skill_trunc)) in resolved.into_iter().enumerate() {
+    for (idx, (name, rel, attached_overlays, body, per_skill_trunc)) in
+        resolved.into_iter().enumerate()
+    {
         let has_more = idx + 1 < total_count;
+        let ov_attr = format_overlay_paths(&attached_overlays)
+            .map(|joined| format!(" overlays=\"{}\"", xml_attr_escape(&joined)))
+            .unwrap_or_default();
         let open = format!(
-            "<pinned_skill name=\"{}\" path=\"{}\">\n",
+            "<pinned_skill name=\"{}\" path=\"{}\"{ov_attr}>\n",
             xml_attr_escape(&name),
             xml_attr_escape(&rel)
         );
@@ -239,7 +348,7 @@ pub(crate) fn uncovered_tools(skills: &[&LoadedSkill], frozen: &[String]) -> Vec
     }
     let mut out = Vec::new();
     for t in skills.iter().flat_map(|ls| &ls.skill.allowed_tools) {
-        let covered = impromptu_host::allows_tool_patterns(frozen, t);
+        let covered = impromptu_turn::allows_tool_patterns(frozen, t);
         if !covered && !out.contains(t) {
             out.push(t.clone());
         }
@@ -295,6 +404,12 @@ pub(crate) fn catalog_content_digest(skills: &[LoadedSkill]) -> String {
             }
             h = (h ^ 0xff).wrapping_mul(0x0100_0000_01b3);
         }
+        for ov in &s.overlay_paths {
+            for &b in ov.to_string_lossy().as_bytes() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+            h = (h ^ 0xfc).wrapping_mul(0x0100_0000_01b3);
+        }
         for t in s
             .tags
             .iter()
@@ -328,26 +443,166 @@ fn content_hash_map(skills: &[LoadedSkill]) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Concise directive appended inside `<skills_delta reloaded="...">` so agents re-read updated
+/// `SKILL.md` files from disk instead of relying on an earlier in-context copy.
+pub const RELOADED_SKILLS_REREAD_CUE: &str =
+    "Reloaded skills changed on disk; re-read each reloaded SKILL.md from disk before acting instead of relying on an earlier in-context copy.";
+
+/// Returns `true` when `user_input` begins with the explicit `/skills reload --bust-cache`
+/// slash command (case-insensitive `/skills reload`, flag tokens immediately following `reload`).
+pub fn parse_skills_reload_bust_cache(user_input: &str) -> bool {
+    let mut toks = user_input.split_whitespace();
+    if !toks
+        .next()
+        .is_some_and(|t| t.eq_ignore_ascii_case("/skills"))
+    {
+        return false;
+    }
+    if !toks
+        .next()
+        .is_some_and(|t| t.eq_ignore_ascii_case("reload"))
+    {
+        return false;
+    }
+    for tok in toks {
+        if tok == "--bust-cache" {
+            return true;
+        }
+        if !tok.starts_with('-') {
+            break;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReloadedSkillDelta {
+    pub name: String,
+    pub path: Option<String>,
+    pub overlay_paths: Vec<String>,
+    pub updated_description: Option<String>,
+}
+
+impl ReloadedSkillDelta {
+    fn format_attr_entry(&self) -> String {
+        let mut details = Vec::new();
+        if let Some(path) = self.path.as_deref() {
+            details.push(format!("path: {path}"));
+        }
+        if !self.overlay_paths.is_empty() {
+            details.push(format!("overlays: [{}]", self.overlay_paths.join(", ")));
+        }
+        if let Some(desc) = self.updated_description.as_deref() {
+            details.push(format!("description: {desc}"));
+        }
+        if details.is_empty() {
+            self.name.clone()
+        } else {
+            format!("{} ({})", self.name, details.join("; "))
+        }
+    }
+}
+
+pub(crate) struct StateSyncInput<'a> {
+    pub existing_sync: Option<SkillsSyncState>,
+    pub st: SkillsState,
+    pub full_catalog: &'a [LoadedSkill],
+    pub active: &'a [LoadedSkill],
+    pub hints: Vec<String>,
+    pub lock_session: bool,
+    pub bust_cache: bool,
+    pub rollback_error: Option<String>,
+}
+
+fn collect_allowed_patterns(active: &[LoadedSkill], injected_skills: &[String]) -> Vec<String> {
+    let mut patterns = Vec::new();
+    for p in active
+        .iter()
+        .filter(|ls| ls.skill.is_model_invocable() || injected_skills.contains(&ls.skill.name))
+        .flat_map(|ls| &ls.skill.allowed_tools)
+    {
+        if !patterns.contains(p) {
+            patterns.push(p.clone());
+        }
+    }
+    patterns
+}
+
+fn collect_reloaded_deltas(
+    prev_catalog: &[LoadedSkill],
+    prev_sent: &BTreeMap<String, Option<String>>,
+    active: &[LoadedSkill],
+    current_map: &BTreeMap<String, Option<String>>,
+) -> Vec<ReloadedSkillDelta> {
+    let prev_hashes = content_hash_map(prev_catalog);
+    let prev_descs: BTreeMap<&str, String> = prev_catalog
+        .iter()
+        .map(|ls| (ls.skill.name.as_str(), compact(&ls.skill.description)))
+        .collect();
+    let curr_by_name: BTreeMap<&str, &LoadedSkill> = active
+        .iter()
+        .map(|ls| (ls.skill.name.as_str(), ls))
+        .collect();
+    let mut out = Vec::new();
+    for (name, ls) in curr_by_name {
+        if prev_sent.get(name) != current_map.get(name) {
+            continue;
+        }
+        let curr_hash = catalog_content_digest(std::slice::from_ref(ls));
+        if prev_hashes.get(name) == Some(&curr_hash) {
+            continue;
+        }
+        let curr_desc = compact(&ls.skill.description);
+        let updated_description = (!curr_desc.is_empty()
+            && prev_descs.get(name).map(String::as_str) != Some(curr_desc.as_str()))
+        .then_some(curr_desc);
+        let overlay_paths: Vec<String> = ls
+            .skill
+            .overlay_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        out.push(ReloadedSkillDelta {
+            name: name.to_string(),
+            path: path_opt(&ls.skill),
+            overlay_paths,
+            updated_description,
+        });
+    }
+    out
+}
+
 pub(crate) fn build_skills_delta_note(
     prev: &BTreeMap<String, Option<String>>,
     curr: &BTreeMap<String, Option<String>>,
     locked_tools: &[String],
 ) -> Option<String> {
-    build_skills_delta_note_with_reloaded(prev, curr, locked_tools, &[])
+    build_skills_delta_note_with_reloaded(prev, curr, locked_tools, &[], &BTreeMap::new())
 }
 
 fn build_skills_delta_note_with_reloaded(
     prev: &BTreeMap<String, Option<String>>,
     curr: &BTreeMap<String, Option<String>>,
     locked_tools: &[String],
-    reloaded: &[String],
+    reloaded: &[ReloadedSkillDelta],
+    active_overlays: &BTreeMap<String, Vec<String>>,
 ) -> Option<String> {
     let enabled: Vec<String> = curr
         .iter()
         .filter(|(k, v)| prev.get(*k) != Some(*v))
         .map(|(k, p)| {
-            p.as_deref()
-                .map_or_else(|| k.clone(), |path| format!("{k} (path: {path})"))
+            let mut details = Vec::new();
+            if let Some(path) = p.as_deref() {
+                details.push(format!("path: {path}"));
+            }
+            if let Some(ovs) = active_overlays.get(k).filter(|v| !v.is_empty()) {
+                details.push(format!("overlays: [{}]", ovs.join(", ")));
+            }
+            if details.is_empty() {
+                k.clone()
+            } else {
+                format!("{k} ({})", details.join("; "))
+            }
         })
         .collect();
     let disabled: Vec<String> = prev
@@ -369,9 +624,13 @@ fn build_skills_delta_note_with_reloaded(
         ));
     }
     if !reloaded.is_empty() {
+        let formatted: Vec<String> = reloaded
+            .iter()
+            .map(ReloadedSkillDelta::format_attr_entry)
+            .collect();
         attrs.push(format!(
             "reloaded=\"{}\"",
-            xml_attr_escape(&reloaded.join(", "))
+            xml_attr_escape(&formatted.join(", "))
         ));
     }
     if !locked_tools.is_empty() {
@@ -383,38 +642,68 @@ fn build_skills_delta_note_with_reloaded(
     if attrs.is_empty() {
         return None;
     }
-    if locked_tools.is_empty() {
+    let mut body_notes = Vec::new();
+    if !reloaded.is_empty() {
+        body_notes.push(RELOADED_SKILLS_REREAD_CUE);
+    }
+    if !locked_tools.is_empty() {
+        body_notes.push(
+            "Tool allowlist is locked at turn 1 under enforce_allowed_tools; locked tools require a new session or skills/reload with bust_cache=true.",
+        );
+    }
+    if body_notes.is_empty() {
         Some(format!("<skills_delta {}/>", attrs.join(" ")))
     } else {
         Some(format!(
-            "<skills_delta {}>Tool allowlist is locked at turn 1 under enforce_allowed_tools; locked tools require a new session.</skills_delta>",
-            attrs.join(" ")
+            "<skills_delta {}>{}</skills_delta>",
+            attrs.join(" "),
+            body_notes.join(" ")
         ))
     }
 }
 
-pub(crate) fn build_state_sync(
-    existing_sync: Option<SkillsSyncState>,
-    mut st: SkillsState,
-    full_catalog: &[LoadedSkill],
-    active: &[LoadedSkill],
-    hints: Vec<String>,
-    lock_session: bool,
-    rollback_error: Option<String>,
-) -> BuildStateOut {
+pub(crate) fn build_state_sync(inp: StateSyncInput<'_>) -> BuildStateOut {
+    let StateSyncInput {
+        existing_sync,
+        mut st,
+        full_catalog,
+        active,
+        hints,
+        lock_session,
+        bust_cache,
+        rollback_error,
+    } = inp;
     let current_map: BTreeMap<String, Option<String>> = active
         .iter()
         .map(|ls| (ls.skill.name.clone(), path_opt(&ls.skill)))
+        .collect();
+    let active_overlays: BTreeMap<String, Vec<String>> = active
+        .iter()
+        .filter(|ls| !ls.skill.overlay_paths.is_empty())
+        .map(|ls| {
+            (
+                ls.skill.name.clone(),
+                ls.skill
+                    .overlay_paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect(),
+            )
+        })
         .collect();
     let current_digest = selection_digest(&current_map);
     let current_content_digest = catalog_content_digest(full_catalog);
     let (sync, sync_dirty, delta) = match existing_sync {
         Some(mut sync) => {
-            // Keep session prefix & tool schemas frozen across turns 2..N.
-            st.allowed_patterns = sync.frozen_allowed_patterns.clone();
-            st.enforce_allowed = sync.frozen_enforce_allowed;
             if let Some(err) = rollback_error {
+                // Roll back cleanly to last-known-good catalog and keep frozen prefix/tools intact.
+                st.allowed_patterns = sync.frozen_allowed_patterns.clone();
+                st.enforce_allowed = sync.frozen_enforce_allowed;
                 let gen = sync.reload_generation.max(1);
+                let was_pending = sync.pending_bust_cache;
+                if bust_cache {
+                    sync.pending_bust_cache = true;
+                }
                 let err_changed =
                     !sync.rolled_back || sync.last_reload_error.as_deref() != Some(err.as_str());
                 sync.rolled_back = true;
@@ -428,8 +717,55 @@ pub(crate) fn build_state_sync(
                         xml_attr_escape(&err)
                     )
                 });
-                (Some(sync), err_changed, note)
+                let dirty = err_changed || (sync.pending_bust_cache != was_pending);
+                (Some(sync), dirty, note)
+            } else if bust_cache {
+                // Explicit opt-in cache bust: refresh frozen <available_skills> index and
+                // allowed_patterns in place without requiring a process restart.
+                st.allowed_patterns = collect_allowed_patterns(active, &st.injected_skills);
+                let content_dirty = !sync.catalog_digest.is_empty()
+                    && current_content_digest != sync.catalog_digest;
+                let reloaded = if content_dirty {
+                    collect_reloaded_deltas(
+                        &sync.last_good_catalog,
+                        &sync.last_sent_skills,
+                        active,
+                        &current_map,
+                    )
+                } else {
+                    Vec::new()
+                };
+                let delta = (!reloaded.is_empty())
+                    .then(|| {
+                        build_skills_delta_note_with_reloaded(
+                            &current_map,
+                            &current_map,
+                            &[],
+                            &reloaded,
+                            &active_overlays,
+                        )
+                    })
+                    .flatten();
+                let active_skills: Vec<Skill> = active.iter().map(|ls| ls.skill.clone()).collect();
+                sync.frozen_index = render_skills_prompt(&active_skills).trim().to_string();
+                sync.frozen_allowed_patterns = st.allowed_patterns.clone();
+                sync.frozen_enforce_allowed = st.enforce_allowed;
+                sync.reload_generation = sync.reload_generation.max(1).saturating_add(1);
+                sync.last_sent_selection_digest = current_digest;
+                sync.last_sent_skills = current_map;
+                sync.catalog_digest = current_content_digest;
+                sync.last_good_catalog = full_catalog.to_vec();
+                sync.pending_bust_cache = false;
+                sync.rolled_back = false;
+                sync.last_reload_error = None;
+                st.reload_generation = sync.reload_generation;
+                st.rolled_back = false;
+                st.reload_error = None;
+                (Some(sync), true, delta)
             } else {
+                // Default zero-prefix-bust path: keep turn-1 prefix & tool schemas frozen across turns 2..N.
+                st.allowed_patterns = sync.frozen_allowed_patterns.clone();
+                st.enforce_allowed = sync.frozen_enforce_allowed;
                 let selection_dirty = current_digest != sync.last_sent_selection_digest;
                 let content_dirty = !sync.catalog_digest.is_empty()
                     && current_content_digest != sync.catalog_digest;
@@ -437,33 +773,27 @@ pub(crate) fn build_state_sync(
                 let needs_seed = (sync.last_good_catalog.is_empty() && !full_catalog.is_empty())
                     || sync.catalog_digest.is_empty();
                 let dirty = selection_dirty || content_dirty || recovered;
-                let locked = if selection_dirty && sync.frozen_enforce_allowed {
-                    let newly_enabled: Vec<&LoadedSkill> = active
-                        .iter()
-                        .filter(|ls| {
-                            sync.last_sent_skills.get(&ls.skill.name) != Some(&path_opt(&ls.skill))
-                        })
-                        .collect();
-                    uncovered_tools(&newly_enabled, &sync.frozen_allowed_patterns)
+                let reloaded = if content_dirty {
+                    collect_reloaded_deltas(
+                        &sync.last_good_catalog,
+                        &sync.last_sent_skills,
+                        active,
+                        &current_map,
+                    )
                 } else {
                     Vec::new()
                 };
-                let reloaded: Vec<String> = if content_dirty {
-                    let prev_hashes = content_hash_map(&sync.last_good_catalog);
-                    let curr_hashes = content_hash_map(active);
-                    curr_hashes
+                let locked = if (selection_dirty || !reloaded.is_empty())
+                    && sync.frozen_enforce_allowed
+                {
+                    let changed_skills: Vec<&LoadedSkill> = active
                         .iter()
-                        .filter(|(k, v)| {
-                            sync.last_sent_skills.get(*k) == current_map.get(*k)
-                                && prev_hashes.get(*k) != Some(*v)
+                        .filter(|ls| {
+                            sync.last_sent_skills.get(&ls.skill.name) != Some(&path_opt(&ls.skill))
+                                || reloaded.iter().any(|r| r.name == ls.skill.name)
                         })
-                        .map(|(k, _)| {
-                            current_map
-                                .get(k)
-                                .and_then(|p| p.as_deref())
-                                .map_or_else(|| k.clone(), |p| format!("{k} (path: {p})"))
-                        })
-                        .collect()
+                        .collect();
+                    uncovered_tools(&changed_skills, &sync.frozen_allowed_patterns)
                 } else {
                     Vec::new()
                 };
@@ -473,6 +803,7 @@ pub(crate) fn build_state_sync(
                         &current_map,
                         &locked,
                         &reloaded,
+                        &active_overlays,
                     )
                 } else {
                     None
@@ -498,17 +829,7 @@ pub(crate) fn build_state_sync(
             }
         }
         None => {
-            for p in active
-                .iter()
-                .filter(|ls| {
-                    ls.skill.is_model_invocable() || st.injected_skills.contains(&ls.skill.name)
-                })
-                .flat_map(|ls| &ls.skill.allowed_tools)
-            {
-                if !st.allowed_patterns.contains(p) {
-                    st.allowed_patterns.push(p.clone());
-                }
-            }
+            st.allowed_patterns = collect_allowed_patterns(active, &st.injected_skills);
             st.reload_generation = 1;
             let sync = lock_session.then(|| {
                 let active_skills: Vec<Skill> = active.iter().map(|ls| ls.skill.clone()).collect();
@@ -564,11 +885,20 @@ pub(crate) fn build_skill_hints(
             )
         };
         let mode = if let Some(ref p) = p_opt {
-            hints.push(format!(
-                "<skill_hint name=\"{}\" trigger=\"{trigger}\" path=\"{}\">Use read_file to read instructions on demand.{lock_note}</skill_hint>",
-                xml_attr_escape(&s.name),
-                xml_attr_escape(p)
-            ));
+            if let Some(ov_joined) = format_overlay_paths(&s.overlay_paths) {
+                hints.push(format!(
+                    "<skill_hint name=\"{}\" trigger=\"{trigger}\" path=\"{}\" overlays=\"{}\">Use read_file to read instructions and each overlay SKILL.md on demand.{lock_note}</skill_hint>",
+                    xml_attr_escape(&s.name),
+                    xml_attr_escape(p),
+                    xml_attr_escape(&ov_joined)
+                ));
+            } else {
+                hints.push(format!(
+                    "<skill_hint name=\"{}\" trigger=\"{trigger}\" path=\"{}\">Use read_file to read instructions on demand.{lock_note}</skill_hint>",
+                    xml_attr_escape(&s.name),
+                    xml_attr_escape(p)
+                ));
+            }
             "hinted"
         } else if let Some(b) = s.body.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
             let body = if b.chars().count() > 16_000 {

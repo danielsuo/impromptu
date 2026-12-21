@@ -1,6 +1,6 @@
 // <imp-tooltip> — WCAG 1.4.13 Top-Layer hint: 400ms cold, 0ms warm handoff & single-level Esc (ui/SPEC.md §7.3 #93).
 import { type Placement, attachFloating } from '../core/floating';
-import { registerEscapePreemptor } from '../core/focus';
+import { isElementInert, registerEscapePreemptor } from '../core/focus';
 import { formatChord } from '../core/key';
 import { WARM_HANDOFF_MS, presence } from '../core/motion';
 
@@ -147,8 +147,8 @@ export class ImpTooltip extends HTMLElement {
     activeTip = this; this.toggleAttribute('data-warm', warm);
     this._openAc?.abort(); const sc = (this._openAc = new AbortController());
     this.hidden = false; topOn(this); this._place(); this._sig.set(true);
-    registerEscapePreemptor(() => (this.open ? (this.hide(), true) : false), sc.signal);
-    this.ownerDocument.addEventListener('keydown', (e) => { if (this.open && isEsc(e)) { e.preventDefault(); e.stopImmediatePropagation(); this.hide(); } }, { capture: true, signal: sc.signal });
+    registerEscapePreemptor(() => (this.open && !isElementInert(this) ? (this.hide(), true) : false), sc.signal);
+    this.ownerDocument.addEventListener('keydown', (e) => { if (this.open && !isElementInert(this) && isEsc(e)) { e.preventDefault(); e.stopImmediatePropagation(); this.hide(); } }, { capture: true, signal: sc.signal });
   }
   private _deactivate(): void {
     if (activeTip === this) { activeTip = null; lastClosedAt = clk(); }

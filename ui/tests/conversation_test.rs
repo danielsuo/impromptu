@@ -121,3 +121,127 @@ async fn conversation_routes_require_auth_when_remote_token_configured() {
     assert_eq!(ok_get.status, 200);
     assert!(ok_get.body().contains("authed hello"));
 }
+
+#[tokio::test]
+async fn viewer_username_bootstrap_header_override_and_wake_router_human_post() {
+    let u = Ui::start_cfg("viewer_user.db", |c| c.with_human_user("cfguser")).await;
+
+    // 1. Default shell, /api/state, and /api/ui/plugins expose configured user_name + viewer.
+    let shell_default = raw_http(u.addr, "GET", "/", &[], None).await;
+    assert_eq!(shell_default.status, 200);
+    assert!(
+        shell_default
+            .body()
+            .contains(r#"<meta name="imp-user-name" content="cfguser">"#),
+        "expected imp-user-name meta in shell HTML: {}",
+        &shell_default.body()[..shell_default.body().len().min(800)]
+    );
+    assert!(shell_default.body().contains(r#""user_name":"cfguser""#));
+
+    let st_default = u.req("GET", "/api/state", None, 200).await;
+    assert_eq!(st_default["user_name"], "cfguser");
+    assert_eq!(st_default["viewer"]["user_name"], "cfguser");
+    assert_eq!(st_default["viewer"]["principal"], "human:cfguser");
+
+    let pl_default = u.req("GET", "/api/mvp/plugins", None, 200).await;
+    assert_eq!(pl_default["user_name"], "cfguser");
+    assert_eq!(pl_default["viewer"]["user_name"], "cfguser");
+
+    // 2. Authenticated/proxy request header overrides configured user & OS $USER and strips @domain.
+    let proxy_hdrs = [("X-Forwarded-User", "  Jdoe@example.com  ")];
+    let shell_hdr = raw_http(u.addr, "GET", "/", &proxy_hdrs, None).await;
+    assert_eq!(shell_hdr.status, 200);
+    assert!(
+        shell_hdr
+            .body()
+            .contains(r#"<meta name="imp-user-name" content="jdoe" data-source="header">"#),
+        "expected header-sourced imp-user-name meta"
+    );
+    assert!(shell_hdr.body().contains(r#""user_name":"jdoe""#));
+
+    let st_hdr = raw_http(u.addr, "GET", "/api/state", &proxy_hdrs, None).await;
+    assert_eq!(st_hdr.status, 200);
+    let st_hdr_json: serde_json::Value = serde_json::from_str(st_hdr.body()).unwrap();
+    assert_eq!(st_hdr_json["user_name"], "jdoe");
+    assert_eq!(st_hdr_json["viewer"]["user_name"], "jdoe");
+    assert_eq!(st_hdr_json["viewer"]["principal"], "human:jdoe");
+
+    // 3. Human message committed via /api/commit with body.author="human:jdoe" keeps a canonical
+    //    `human:*` owner/principal so WakeRouter still delivers `human_post` wakes to channel lead.
+    let now = epoch_ms();
+    let commit_body = json!({
+        "ops": [
+            {
+                "PutNode": {
+                    "id": "msg-jdoe-1",
+                    "tags": ["message"],
+                    "body": {
+                        "body": "Hello from jdoe",
+                        "author": "human:jdoe",
+                        "channel": "main",
+                        "created_at": now
+                    }
+                }
+            }
+        ]
+    })
+    .to_string();
+    let commit_resp = raw_http(
+        u.addr,
+        "POST",
+        "/api/commit",
+        &[("content-type", "application/json"), ("x-forwarded-user", "jdoe@example.com")],
+        Some(&commit_body),
+    )
+    .await;
+    assert_eq!(commit_resp.status, 200, "commit failed: {}", commit_resp.body());
+    let node = u.store.node_get("msg-jdoe-1").unwrap().unwrap();
+    assert!(impromptu_store::is_human_principal(&node.owner), "owner={}", node.owner);
+    assert_eq!(node.body["author"], "human:jdoe");
+    assert!(impromptu_store::is_human_principal(node.body["author"].as_str().unwrap()));
+
+    // Verify WakeRouter recognizes the committed principal + body as a `human_post` and wakes `lead`.
+    let hook_store = impromptu_store::in_memory_store();
+    impromptu_swarm::configure_swarm_store(&hook_store);
+    hook_store.install_hook_plugin(&impromptu_swarm::WakeRouter::default()).unwrap();
+    hook_store
+        .install_hook_plugin(&impromptu_swarm::AttentionCap {
+            enabled: true,
+            window_ms: 0,
+            max_open_ideas_per_scope: 20,
+            deliver_leading_edge: true,
+        })
+        .unwrap();
+    let admin = impromptu_store::Caller::human("admin").unwrap();
+    impromptu_swarm::actor_upsert(
+        &hook_store,
+        &admin,
+        impromptu_swarm::ActorUpsertReq {
+            id: Some("lead".into()),
+            handles: vec!["agent:lead".into(), "role:lead".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    hook_store
+        .node_put(
+            &impromptu_store::Caller::new(node.owner.clone()),
+            impromptu_store::NodePutReq {
+                id: Some("msg-jdoe-wake".into()),
+                tags: vec!["message".into()],
+                body: node.body.clone(),
+                expected_version: None,
+            },
+        )
+        .unwrap();
+    let evs = hook_store.events_since(0, None).unwrap();
+    let lead_woke = evs.iter().any(|ev| {
+        ev.kind == impromptu_swarm::EVENT_WAKE_DELIVER
+            && ev.target == "agent:lead"
+            && ev.payload["reason"].as_str() == Some("human_post")
+    });
+    assert!(
+        lead_woke,
+        "expected WakeRouter to deliver human_post wake to agent:lead; evs={evs:?}"
+    );
+}

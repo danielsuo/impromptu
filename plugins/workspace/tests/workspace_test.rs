@@ -3,12 +3,18 @@
 
 use async_trait::async_trait;
 use impromptu_core::{CancellationToken, Context, EventQueue, Plugin};
-use impromptu_host::config::parse_toml_str;
-use impromptu_host::plugin::{
-    plugin_spec_from_manifest, ConfigReloadParams, ExecPlugins, GroupConfigEntry, HostContext,
-    PluginManifest, PluginPolicyConfig, PluginSpec,
+use impromptu_core::config::parse_toml_str;
+use impromptu_core::plugin::{
+    plugin_spec_from_manifest,
+    ConfigReloadParams,
+    GroupConfigEntry,
+    HostContext,
+    PluginManifest,
+    PluginPolicyConfig,
+    PluginSpec,
 };
-use impromptu_host::{ContextToolExt, ToolCall};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_turn::{ContextToolExt, ToolCall};
 use impromptu_workspace::{
     now_epoch_ms, plugin_builder, run_stdio_plugin_with_io, MergeStrategy, RuntimeCwd, Workspace,
     WorkspaceBackend, WorkspaceConfig, WorkspaceCreateReq, WorkspaceDiff, WorkspaceDiffReq,

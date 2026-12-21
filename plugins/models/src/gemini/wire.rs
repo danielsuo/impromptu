@@ -4,7 +4,7 @@ use super::{
     parse_retry_after_duration_ms, retry::parse_retry_after_header_ms, GeminiConfig, GeminiError,
     GeminiModelPricing, GeminiQuotaHint, GeminiUsage,
 };
-use impromptu_host::{ChunkSink, Message, ModelReply, Part, StreamChunk, ToolCall, ToolResult};
+use impromptu_turn::{ChunkSink, Message, ModelReply, Part, StreamChunk, ToolCall, ToolResult};
 use reqwest::header::HeaderMap;
 use serde_json::{json, Map, Value};
 use std::time::Instant;

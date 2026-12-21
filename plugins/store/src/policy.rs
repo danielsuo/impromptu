@@ -30,6 +30,9 @@ pub struct ProtectedWritesRules {
     pub non_delegable_tags: BTreeSet<String>,
     pub delegable_tag_prefixes: Vec<String>,
     pub mutable_tag_prefixes: Vec<String>,
+    /// Non-protected tag prefixes that the internal privileged `"store"` principal (in addition to
+    /// `human:*`, never `agent:*`) may remove even when originally sourced by `human:*`.
+    pub store_mutable_tag_prefixes: Vec<String>,
     pub self_target_event_prefixes: Vec<String>,
 }
 
@@ -60,6 +63,11 @@ impl ProtectedWritesRules {
                 self.mutable_tag_prefixes.push(p);
             }
         }
+        for p in other.store_mutable_tag_prefixes {
+            if !self.store_mutable_tag_prefixes.contains(&p) {
+                self.store_mutable_tag_prefixes.push(p);
+            }
+        }
         for p in other.self_target_event_prefixes {
             if !self.self_target_event_prefixes.contains(&p) {
                 self.self_target_event_prefixes.push(p);
@@ -72,11 +80,11 @@ impl ProtectedWritesRules {
 /// safety-classification tag prefixes, and privileged `role:*` delegation ceilings.
 pub fn host_protected_writes_rules() -> ProtectedWritesRules {
     ProtectedWritesRules {
-        protected_node_tags: ["tool", "disabled", "pinned", "status:suspended"]
+        protected_node_tags: ["tool", "disabled", "pinned", "status:suspended", "plugin_channel"]
             .into_iter()
             .map(str::to_string)
             .collect(),
-        protected_node_id_prefixes: vec!["tool:".to_string()],
+        protected_node_id_prefixes: vec!["tool:".to_string(), "channel:imp::".to_string()],
         protected_tag_prefixes: [
             "risk:",
             "door:",
@@ -99,6 +107,7 @@ pub fn host_protected_writes_rules() -> ProtectedWritesRules {
         non_delegable_tags: PRIVILEGED_ROLE_TAGS.iter().map(|s| (*s).to_string()).collect(),
         delegable_tag_prefixes: vec!["role:".to_string()],
         mutable_tag_prefixes: vec!["status:".to_string()],
+        store_mutable_tag_prefixes: vec!["channel:".to_string()],
         self_target_event_prefixes: vec!["supervisor:".to_string()],
     }
 }
@@ -134,6 +143,7 @@ pub struct ProtectedWrites {
     pub privileged_role_tags: BTreeSet<String>,
     pub delegable_tag_prefixes: Vec<String>,
     pub mutable_tag_prefixes: Vec<String>,
+    pub store_mutable_tag_prefixes: Vec<String>,
     pub self_target_event_prefixes: Vec<String>,
 }
 
@@ -149,6 +159,7 @@ impl From<ProtectedWritesRules> for ProtectedWrites {
             privileged_role_tags: r.non_delegable_tags,
             delegable_tag_prefixes: r.delegable_tag_prefixes,
             mutable_tag_prefixes: r.mutable_tag_prefixes,
+            store_mutable_tag_prefixes: r.store_mutable_tag_prefixes,
             self_target_event_prefixes: r.self_target_event_prefixes,
         }
     }
@@ -192,6 +203,11 @@ impl ProtectedWrites {
                 self.mutable_tag_prefixes.push(p);
             }
         }
+        for p in rules.store_mutable_tag_prefixes {
+            if !self.store_mutable_tag_prefixes.contains(&p) {
+                self.store_mutable_tag_prefixes.push(p);
+            }
+        }
         for p in rules.self_target_event_prefixes {
             if !self.self_target_event_prefixes.contains(&p) {
                 self.self_target_event_prefixes.push(p);
@@ -220,6 +236,16 @@ impl ProtectedWrites {
             && !self.is_protected_tag(&clean)
             && self
                 .mutable_tag_prefixes
+                .iter()
+                .any(|p| !p.is_empty() && clean.starts_with(p.to_ascii_lowercase().as_str()))
+    }
+
+    pub fn is_store_mutable_tag(&self, tag: &str) -> bool {
+        let clean = tag.trim().to_ascii_lowercase();
+        !clean.is_empty()
+            && !self.is_protected_tag(&clean)
+            && self
+                .store_mutable_tag_prefixes
                 .iter()
                 .any(|p| !p.is_empty() && clean.starts_with(p.to_ascii_lowercase().as_str()))
     }
@@ -472,7 +498,7 @@ impl ProtectedWrites {
                                     if !is_human {
                                         let entries = lookup_tag_entries(nid, state).await?;
                                         for tag in &removed {
-                                            if self.is_mutable_tag(tag) {
+                                            if self.is_mutable_tag(tag) || (is_store && self.is_store_mutable_tag(tag)) {
                                                 continue;
                                             }
                                             if entries.iter().any(|e| {
@@ -710,7 +736,7 @@ impl ProtectedWrites {
                     if !is_human {
                         let entries = lookup_tag_entries(nid, state).await?;
                         for tag in &norm_tags {
-                            if self.is_mutable_tag(tag) {
+                            if self.is_mutable_tag(tag) || (is_store && self.is_store_mutable_tag(tag)) {
                                 continue;
                             }
                             if entries.iter().any(|e| {
@@ -886,7 +912,7 @@ impl Plugin for ProtectedWrites {
             },
         )
         .with_priority(PROTECTED_WRITES_PRIORITY);
-        let func = impromptu_host::annotate_contract(
+        let func = impromptu_core::annotate_contract(
             func,
             "Enforce protected-tag write rules on Store pre-commits.",
             &[],

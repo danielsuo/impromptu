@@ -11,8 +11,10 @@ use super::plugin_compat_schema::{
 use super::plugin_registry::{load_and_validate_registry, resolve_registry_path};
 use check::{check_plugin_dir, find_baseline_schema_path};
 use patch::{build_issue_payload, build_unified_diff};
-use impromptu_host::config::write_file_atomic;
-use impromptu_host::plugin::{protocol_schema, CORE_PLUGIN_RPC_VERSION};
+use impromptu_core::config::write_file_atomic;
+use impromptu_core::plugin::CORE_PLUGIN_RPC_VERSION;
+use impromptu_core::rpc::MethodSpec;
+use impromptu_turn::plugin::protocol_schema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -219,8 +221,35 @@ fn render_compat_sweep(sweep: &CompatSweepReport, json_out: bool) -> Result<(), 
     Ok(())
 }
 
-pub(super) async fn cmd_compat(args: &CompatArgs, cfg: Option<&Path>) -> Result<(), String> {
-    let host_schema = protocol_schema();
+fn assembled_protocol_schema(extra_rpc_methods: &[MethodSpec]) -> Result<Value, String> {
+    let mut schema = protocol_schema();
+    let Some(methods) = schema.get_mut("rpc_methods").and_then(Value::as_array_mut) else {
+        return Ok(schema);
+    };
+    let mut seen: BTreeSet<String> = methods
+        .iter()
+        .filter_map(|m| m.get("method").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    for spec in crate::builtins::oss_builtin_contract_methods()
+        .into_iter()
+        .chain(extra_rpc_methods.iter().cloned())
+    {
+        if seen.insert(spec.method.clone()) {
+            methods.push(
+                serde_json::to_value(spec)
+                    .map_err(|e| format!("failed to serialize RPC MethodSpec: {e}"))?,
+            );
+        }
+    }
+    Ok(schema)
+}
+
+pub(super) async fn cmd_compat(
+    args: &CompatArgs,
+    cfg: Option<&Path>,
+    extra_rpc_methods: &[MethodSpec],
+) -> Result<(), String> {
+    let host_schema = assembled_protocol_schema(extra_rpc_methods)?;
     let mut schema_errors = Vec::new();
     if let Some(baseline_path) = find_baseline_schema_path(args.baseline_schema.as_deref()) {
         let raw = std::fs::read_to_string(&baseline_path)

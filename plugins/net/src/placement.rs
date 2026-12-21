@@ -6,10 +6,10 @@ pub use crate::workspace_lock::{
     normalize_workspace_path, WorkspaceLeaseLock, WorkspaceLockTable, DEFAULT_LEASE_TTL_MS,
     MAX_LEASE_TTL_MS,
 };
-use impromptu_host::config::redact_secrets;
+use impromptu_core::redact::redact_secrets;
 use impromptu_core::emit::{EmitReceipt, EmitRouter, EmitStatus};
 use impromptu_core::{Context, Event};
-use impromptu_host::{JsonSchema, Part};
+use impromptu_turn::{JsonSchema, Part};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -740,7 +740,7 @@ where
     let owns_lease = reservation.owns_lease();
     let target = apply_bearer_token(sel.target.clone(), params.bearer_token.as_deref());
     let to = Duration::from_secs(params.timeout_secs.unwrap_or(60).max(1));
-    let ev = impromptu_host::EventPartsExt::with_parts(
+    let ev = impromptu_turn::EventPartsExt::with_parts(
         Event::new(params.kind.clone(), params.payload.clone()).with_priority(params.priority),
         params.parts.clone(),
     );

@@ -57,7 +57,7 @@ pub fn strip_cmd_wrappers(seg: &str) -> Vec<&str> {
     toks[i..].to_vec()
 }
 
-pub use impromptu_host::config::guard::current_uid;
+pub use crate::path_guard::current_uid;
 
 fn push_pid_and_pgid(pids: &mut Vec<u32>, pid: u32) {
     if pid == 0 {
@@ -128,7 +128,7 @@ pub fn protected_process_pids(extra: &[u32]) -> Vec<u32> {
     pids
 }
 
-pub(crate) use impromptu_host::config::guard::{
+pub(crate) use crate::path_guard::{
     extract_shell_clauses, tokenize_clause, unquote_word,
 };
 

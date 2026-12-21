@@ -1,7 +1,7 @@
 //! Typed `[plugins.mcp]` configuration parsing, identifier validation, and TLS/env guards.
 
-use impromptu_host::config::redact::redact_secrets;
-use impromptu_host::plugin::DoorClass;
+use impromptu_core::redact::redact_secrets;
+use impromptu_turn::plugin::DoorClass;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

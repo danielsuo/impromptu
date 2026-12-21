@@ -4,7 +4,6 @@ use crate::multistore::{
     mounted_stores_json, resolve_stores_filter, tag_value_store_id, MountedStore,
 };
 use crate::server::{blocking, hdr, parse_u64, req_str, ActiveStore, ApiErr, AppState};
-use crate::compute_ui_version;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::header::{self, HeaderName};
 use axum::http::{HeaderMap, StatusCode};
@@ -14,7 +13,7 @@ use impromptu_store::{
 };
 use crate::trace_rpc::TraceEntry;
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
@@ -26,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::io::Read as _;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static FRAME_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -556,13 +555,15 @@ pub(crate) async fn handle_widget_frame(
 ) -> Result<Response, ApiErr> {
     let origin =
         crate::frame::resolve_request_origin_with(&headers, s.cfg.allow_remote).map_err(ApiErr::bad)?;
-    let frontend_dir = s.cfg.frontend_dir.clone();
-    let manifest = blocking(move || {
-        crate::asset_pack::load_asset_manifest(frontend_dir.as_deref())
-            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))
+    let overlay = crate::asset_pack::UiAssetOverlay::from_config(&s.cfg);
+    let (manifest, theme_css) = blocking(move || {
+        let m = crate::asset_pack::load_asset_manifest_for_overlay(&overlay)
+            .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let css = crate::asset_pack::read_theme_css(&overlay);
+        Ok::<_, ApiErr>((m, css))
     })
     .await?;
-    let safe_css = include_str!("../dist/theme.css").replace("</", "<\\/");
+    let safe_css = theme_css.replace("</", "<\\/");
     let importmap_json = crate::frame::build_frame_importmap_json(&origin, &manifest);
     let nonce = generate_frame_nonce();
     let csp = build_widget_frame_csp(&nonce, &origin, &manifest.asset_manifest_hash);
@@ -595,7 +596,16 @@ fn spawn_sse<Fut: Future<Output = Result<(), ()>> + Send + 'static>(
         .interval(Duration::from_secs(15))
         .text("keepalive");
     let sse = Sse::new(ReceiverStream::new(rx)).keep_alive(ka);
-    ([(HeaderName::from_static("x-accel-buffering"), "no")], sse).into_response()
+    let mut res = sse.into_response();
+    res.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    res.headers_mut().insert(
+        HeaderName::from_static("x-accel-buffering"),
+        header::HeaderValue::from_static("no"),
+    );
+    res
 }
 
 fn parse_sse_since(qs: Option<&str>, hdrs: &HeaderMap) -> Result<Option<u64>, ApiErr> {
@@ -623,7 +633,7 @@ async fn sse_send(
 
 pub(crate) fn spawn_trace_tailer(
     mut active_rx: watch::Receiver<ActiveStore>,
-    plugin_host: std::sync::Arc<impromptu_host::plugin::PluginHost>,
+    plugin_host: std::sync::Arc<impromptu_services::plugin_host::PluginHost>,
     trace_tx: broadcast::Sender<TraceEntry>,
     trace_wake: Arc<Notify>,
     trace_ready: watch::Sender<u64>,
@@ -734,20 +744,70 @@ fn parse_cursor_vector(raw: &str) -> Result<HashMap<String, RequestedStoreCursor
 fn parse_sse_cursors_and_since(
     q: &HashMap<String, String>,
     hdrs: &HeaderMap,
+    single_store: bool,
 ) -> Result<(Option<u64>, HashMap<String, RequestedStoreCursor>), ApiErr> {
+    let last_id = hdr(hdrs, "last-event-id").map(str::trim).filter(|s| !s.is_empty());
+    let (last_since, last_vec) = match last_id {
+        Some(raw) if raw.contains('.') => (None, Some(parse_cursor_vector(raw)?)),
+        Some(raw) => (Some(parse_u64("Last-Event-ID", raw)?), None),
+        None => (None, None),
+    };
     if let Some(raw_vec) = opt_trimmed(q.get("cursors").map(String::as_str)) {
-        return Ok((None, parse_cursor_vector(&raw_vec)?));
-    }
-    if let Some(since_raw) = q.get("since").map(String::as_str) {
-        return Ok((Some(parse_u64("since query", since_raw)?), HashMap::new()));
-    }
-    if let Some(last_id) = hdr(hdrs, "last-event-id").map(str::trim).filter(|s| !s.is_empty()) {
-        if last_id.contains('.') {
-            return Ok((None, parse_cursor_vector(last_id)?));
+        let mut cursors = parse_cursor_vector(&raw_vec)?;
+        if let Some(lv) = last_vec {
+            for (sid, lc) in lv {
+                match cursors.get_mut(&sid) {
+                    Some(cur) if cur.store_uid == lc.store_uid || cur.store_uid.is_none() => {
+                        cur.since = match (cur.since, lc.since) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (a, b) => a.or(b),
+                        };
+                        if cur.store_uid.is_none() {
+                            cur.store_uid = lc.store_uid;
+                        }
+                        if lc.schema_version.is_some() {
+                            cur.schema_version = lc.schema_version;
+                        }
+                    }
+                    _ => {
+                        cursors.insert(sid, lc);
+                    }
+                }
+            }
+        } else if let Some(lid) = last_since {
+            if cursors.len() == 1 && single_store {
+                if let Some(cur) = cursors.values_mut().next() {
+                    cur.since = Some(cur.since.map_or(lid, |s| s.max(lid)));
+                }
+            }
         }
-        return Ok((Some(parse_u64("Last-Event-ID", last_id)?), HashMap::new()));
+        return Ok((None, cursors));
     }
-    Ok((None, HashMap::new()))
+    let since_param = match (
+        q.get("since").map(String::as_str),
+        q.get("since_seq").map(String::as_str),
+    ) {
+        (Some(a), Some(b)) => {
+            let (sa, sb) = (parse_u64("since query", a)?, parse_u64("since_seq query", b)?);
+            if sa != sb {
+                return Err(ApiErr::bad("conflicting since and since_seq query parameters"));
+            }
+            Some(sa)
+        }
+        (Some(a), None) => Some(parse_u64("since query", a)?),
+        (None, Some(b)) => Some(parse_u64("since_seq query", b)?),
+        (None, None) => None,
+    };
+    if let Some(s) = since_param {
+        if let Some(lv) = last_vec {
+            return Ok((Some(s), lv));
+        }
+        return Ok((Some(last_since.map_or(s, |lid| s.max(lid))), HashMap::new()));
+    }
+    if let Some(lv) = last_vec {
+        return Ok((None, lv));
+    }
+    Ok((last_since, HashMap::new()))
 }
 
 struct SseStoreCursor {
@@ -759,15 +819,15 @@ struct SseStoreCursor {
     pending_expected_uid: Option<String>,
     pending_expected_schema: Option<u64>,
     fence_schema: bool,
-    needs_initial_drain: bool,
+    dirty: Arc<AtomicBool>,
     cancel: CancellationToken,
 }
 
 fn spawn_store_push_bridge(
-    store_id: String,
     store: &Store,
     hf: Option<&[Handle]>,
-    wake_tx: mpsc::Sender<String>,
+    dirty: Arc<AtomicBool>,
+    wake: Arc<Notify>,
     parent_stop: &CancellationToken,
 ) -> CancellationToken {
     let cancel = parent_stop.child_token();
@@ -780,7 +840,9 @@ fn spawn_store_push_bridge(
                     _ = tok.cancelled() => break,
                     msg = push_sub.recv() => {
                         if msg.is_none() { break; }
-                        let _ = wake_tx.try_send(store_id.clone());
+                        while push_sub.try_recv().is_some() {}
+                        dirty.store(true, Ordering::Release);
+                        wake.notify_one();
                     }
                 }
             }
@@ -791,15 +853,15 @@ fn spawn_store_push_bridge(
 
 struct SseCursors {
     entries: Vec<SseStoreCursor>,
-    wake_tx: mpsc::Sender<String>,
+    wake: Arc<Notify>,
     stream_stop: CancellationToken,
 }
 
 impl SseCursors {
-    fn new(wake_tx: mpsc::Sender<String>, stream_stop: CancellationToken) -> Self {
+    fn new(wake: Arc<Notify>, stream_stop: CancellationToken) -> Self {
         Self {
             entries: Vec::new(),
-            wake_tx,
+            wake,
             stream_stop,
         }
     }
@@ -845,27 +907,22 @@ impl SseCursors {
             } else {
                 None
             };
-            let (last_seq, pending_expected_uid, pending_expected_schema, needs_initial_drain) =
-                match req_cur {
-                    Some(rc) => {
-                        let has_req = rc.since.is_some()
-                            || rc.store_uid.is_some()
-                            || rc.schema_version.is_some();
-                        (
-                            rc.since.unwrap_or(meta.head_seq),
-                            rc.store_uid,
-                            rc.schema_version,
-                            has_req,
-                        )
-                    }
-                    None => (meta.head_seq, None, None, false),
-                };
+            let (last_seq, pending_expected_uid, pending_expected_schema) = match req_cur {
+                Some(rc) => (
+                    rc.since.unwrap_or(meta.head_seq),
+                    rc.store_uid,
+                    rc.schema_version,
+                ),
+                None => (meta.head_seq, None, None),
+            };
             let fence_schema = pending_expected_schema.is_some();
+            // Always drain once after subscribing to close the `sync_meta` -> `subscribe` race.
+            let dirty = Arc::new(AtomicBool::new(true));
             let cancel = spawn_store_push_bridge(
-                m.store_id.clone(),
                 &m.store,
                 c.hf.as_deref(),
-                self.wake_tx.clone(),
+                Arc::clone(&dirty),
+                Arc::clone(&self.wake),
                 &self.stream_stop,
             );
             self.entries.push(SseStoreCursor {
@@ -877,9 +934,12 @@ impl SseCursors {
                 pending_expected_uid,
                 pending_expected_schema,
                 fence_schema,
-                needs_initial_drain,
+                dirty,
                 cancel,
             });
+            if !initial {
+                self.wake.notify_one();
+            }
         }
     }
 }
@@ -1065,6 +1125,8 @@ async fn drain_store_cursor(
             {
                 send_resync_frame(cursor, &fresh, initial_since, max_gap, "gap_exceeded", tx)
                     .await?;
+            } else if fresh.head_seq > cursor.last_seq {
+                cursor.dirty.store(true, Ordering::Release);
             }
         }
     }
@@ -1082,7 +1144,7 @@ struct SseLoopCtx {
     upd_rx: watch::Receiver<crate::upgrade::UpdateStatus>,
     upg_ev_rx: broadcast::Receiver<(String, serde_json::Value)>,
     trace_rx: broadcast::Receiver<TraceEntry>,
-    plugin_host: std::sync::Arc<impromptu_host::plugin::PluginHost>,
+    plugin_host: std::sync::Arc<impromptu_services::plugin_host::PluginHost>,
     plugin_status_rx: watch::Receiver<u64>,
     stores_filter: Option<Vec<String>>,
     primary_store_id: String,
@@ -1095,7 +1157,8 @@ struct SseLoopCtx {
     init_cursors: HashMap<String, RequestedStoreCursor>,
     hf: Option<Vec<Handle>>,
     agent_filter: Option<String>,
-    fe_dir: Option<std::path::PathBuf>,
+    watch_scope: crate::hot_reload::UiWatchScope,
+    last_fp: crate::hot_reload::UiBuildFingerprint,
     hot_reload: bool,
     poll: Duration,
     hello: serde_json::Value,
@@ -1108,15 +1171,18 @@ async fn run_sse_loop(
     tx: mpsc::Sender<Result<Event, Infallible>>,
 ) -> Result<(), ()> {
     let stream_stop = c.stop.child_token();
-    let (wake_tx, mut wake_rx) = mpsc::channel::<String>(128);
-    let mut cursors = SseCursors::new(wake_tx, stream_stop.clone());
+    let _stop_guard = stream_stop.clone().drop_guard();
+    let wake = Arc::new(Notify::new());
+    let mut cursors = SseCursors::new(Arc::clone(&wake), stream_stop.clone());
     cursors.sync(&c.init_mounted, &c, true);
     sse_send(&tx, None, "hello", &c.hello).await?;
     sse_send(&tx, None, "ready", &c.ready).await?;
     for cur in &mut cursors.entries {
-        if cur.needs_initial_drain {
-            cur.needs_initial_drain = false;
+        if cur.dirty.swap(false, Ordering::AcqRel) {
             drain_store_cursor(cur, c.hf.as_deref(), &tx).await?;
+            if cur.dirty.load(Ordering::Acquire) {
+                wake.notify_one();
+            }
         }
     }
     loop {
@@ -1136,7 +1202,7 @@ async fn run_sse_loop(
                     let Ok(meta) = blocking(move || Ok(next_store.sync_meta()?)).await else { break };
                     let cur_mounted = c.mounted_rx.borrow_and_update().clone();
                     cursors.sync(&cur_mounted, &c, false);
-                    let wake_tx_cl = cursors.wake_tx.clone();
+                    let wake_cl = Arc::clone(&cursors.wake);
                     let stop_cl = cursors.stream_stop.clone();
                     if let Some(cur) = cursors.entries.iter_mut().find(|x| x.store_id == c.active_store_id) {
                         cur.cancel.cancel();
@@ -1144,11 +1210,12 @@ async fn run_sse_loop(
                         cur.store_uid = meta.store_uid.clone();
                         cur.schema_version = meta.schema_version;
                         cur.last_seq = meta.head_seq;
+                        cur.dirty.store(true, Ordering::Release);
                         cur.cancel = spawn_store_push_bridge(
-                            cur.store_id.clone(),
                             &cur.store,
                             c.hf.as_deref(),
-                            wake_tx_cl,
+                            Arc::clone(&cur.dirty),
+                            wake_cl,
                             &stop_cl,
                         );
                     }
@@ -1162,6 +1229,7 @@ async fn run_sse_loop(
                         "events_floor_seq": meta.events_floor_seq,
                     });
                     sse_send(&tx, None, "store_changed", &chg).await?;
+                    wake.notify_one();
                 }
             }
             res = c.mounted_rx.changed() => {
@@ -1171,9 +1239,17 @@ async fn run_sse_loop(
             }
             res = c.fe_rx.changed() => {
                 if res.is_err() { break; }
+                let generation = *c.fe_rx.borrow_and_update();
+                let next_fp = crate::hot_reload::compute_ui_build_fingerprint_scope(&c.watch_scope);
+                let css_only = next_fp.css_build_id != c.last_fp.css_build_id
+                    && next_fp.non_css_build_id == c.last_fp.non_css_build_id;
+                c.last_fp = next_fp.clone();
                 let ev = json!({
-                    "generation": *c.fe_rx.borrow_and_update(),
-                    "ui_version": compute_ui_version(c.fe_dir.as_deref()),
+                    "generation": generation,
+                    "ui_version": next_fp.ui_build_id,
+                    "ui_build_id": next_fp.ui_build_id,
+                    "css_build_id": next_fp.css_build_id,
+                    "css_only": css_only,
                     "hot_reload": c.hot_reload,
                 });
                 sse_send(&tx, None, "frontend_reload", &ev).await?;
@@ -1210,15 +1286,24 @@ async fn run_sse_loop(
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            Some(first_sid) = wake_rx.recv() => {
-                let mut dirty = HashSet::from([first_sid]);
-                while let Ok(sid) = wake_rx.try_recv() { dirty.insert(sid); }
+            _ = wake.notified() => {
                 for cur in &mut cursors.entries {
-                    if dirty.contains(&cur.store_id) { drain_store_cursor(cur, c.hf.as_deref(), &tx).await?; }
+                    if cur.dirty.swap(false, Ordering::AcqRel) {
+                        drain_store_cursor(cur, c.hf.as_deref(), &tx).await?;
+                        if cur.dirty.load(Ordering::Acquire) {
+                            wake.notify_one();
+                        }
+                    }
                 }
             }
             _ = tokio::time::sleep(c.poll) => {
-                for cur in &mut cursors.entries { drain_store_cursor(cur, c.hf.as_deref(), &tx).await?; }
+                for cur in &mut cursors.entries {
+                    cur.dirty.store(false, Ordering::Release);
+                    drain_store_cursor(cur, c.hf.as_deref(), &tx).await?;
+                    if cur.dirty.load(Ordering::Acquire) {
+                        wake.notify_one();
+                    }
+                }
             }
         }
     }
@@ -1262,7 +1347,11 @@ pub(crate) async fn handle_get_events(
     let active = rx.borrow().clone();
     let init_mounted = mounted_rx.borrow_and_update().clone();
     let _ = *fe_rx.borrow_and_update();
-    let (init_since, init_cursors) = parse_sse_cursors_and_since(&q, &headers)?;
+    let single_store = stores_filter
+        .as_ref()
+        .map_or(init_mounted.len(), Vec::len)
+        == 1;
+    let (init_since, init_cursors) = parse_sse_cursors_and_since(&q, &headers, single_store)?;
     let init_store_uid = opt_trimmed(q.get("store_uid").map(String::as_str));
     let init_schema_version = opt_trimmed(q.get("schema_version").map(String::as_str))
         .as_deref()
@@ -1327,7 +1416,8 @@ pub(crate) async fn handle_get_events(
     let init_upd = crate::api_ops::snapshot_update_status(&state);
     let mut plugin_status_rx = state.plugin_host.subscribe_status();
     let _ = *plugin_status_rx.borrow_and_update();
-    let ui_version = compute_ui_version(state.cfg.frontend_dir.as_deref());
+    let watch_scope = crate::hot_reload::UiWatchScope::from_server_config(&state.cfg);
+    let init_fp = crate::hot_reload::compute_ui_build_fingerprint_scope(&watch_scope);
     let max_gap = sse_resync_max_gap();
     let stores_sync: Vec<serde_json::Value> = init_mounted
         .iter()
@@ -1350,7 +1440,9 @@ pub(crate) async fn handle_get_events(
         "events_floor_seq": primary_meta.events_floor_seq,
         "max_gap": max_gap,
         "boot_id": state.boot_id,
-        "ui_version": ui_version,
+        "ui_version": init_fp.ui_build_id,
+        "ui_build_id": init_fp.ui_build_id,
+        "css_build_id": init_fp.css_build_id,
         "stores": stores_sync,
     });
     let ready = json!({
@@ -1362,7 +1454,9 @@ pub(crate) async fn handle_get_events(
         "active_store_id": active.store_id,
         "mounted_stores": mounted_stores_json(&init_mounted, &active.store_id),
         "boot_id": state.boot_id,
-        "ui_version": ui_version,
+        "ui_version": init_fp.ui_build_id,
+        "ui_build_id": init_fp.ui_build_id,
+        "css_build_id": init_fp.css_build_id,
         "hot_reload": state.cfg.hot_reload,
         "allow_restart": state.cfg.allow_restart,
         "construction_mode": crate::effective_construction_mode(&state.cfg),
@@ -1414,7 +1508,8 @@ pub(crate) async fn handle_get_events(
         init_cursors,
         hf,
         agent_filter,
-        fe_dir: state.cfg.frontend_dir.clone(),
+        watch_scope,
+        last_fp: init_fp,
         hot_reload: state.cfg.hot_reload,
         poll: Duration::from_millis(state.cfg.poll_ms),
         hello,
@@ -1528,7 +1623,7 @@ mod tests {
             pending_expected_uid: None,
             pending_expected_schema: None,
             fence_schema: false,
-            needs_initial_drain: false,
+            dirty: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
         };
         drain_store_cursor(&mut cursor, None, &tx).await.unwrap();
@@ -1569,7 +1664,7 @@ mod tests {
             pending_expected_uid: None,
             pending_expected_schema: None,
             fence_schema: false,
-            needs_initial_drain: false,
+            dirty: Arc::new(AtomicBool::new(false)),
             cancel: CancellationToken::new(),
         };
         let filter = vec![Handle::parse("agent:someone-else").unwrap()];

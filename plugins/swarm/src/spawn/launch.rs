@@ -18,7 +18,7 @@ use super::{
 };
 use crate::process::{now_epoch_ms, opt_trimmed, validate_child_id};
 use impromptu_core::{lock_or_recover, Context, Event, EventQueue};
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, ToolCall};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, ToolCall};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -42,6 +42,7 @@ struct BeforeStageCtx<'a> {
     is_reload: bool,
     target_explicit: bool,
     inproc_explicit: bool,
+    trusted_custom_cmd: Option<&'a (String, Option<Vec<String>>)>,
     caller_ctx: Option<&'a Context>,
 }
 
@@ -55,6 +56,8 @@ struct LaunchTopologyArgs<'a> {
     hook_cwd: Option<PathBuf>,
     ext_env: BTreeMap<String, String>,
     ext_args: Vec<String>,
+    host_configured: bool,
+    trusted_plugins: Vec<String>,
     provisioned_workspace: Option<&'a ProvisionedWorkspace>,
     caller_ctx: Option<&'a Context>,
 }
@@ -74,6 +77,15 @@ struct FinalizeSpawnArgs<'a> {
 impl SpawnHandle {
     pub async fn spawn(&self, spec: ChildSpec) -> Result<Value, String> {
         self.spawn_spec_with_ctx(spec, false, None).await
+    }
+
+    /// Host-only entry point for operator-configured `[swarm.pools.<role>]` specs. Allows the
+    /// exact pre-hook `cmd` / `stdio://` target declared in host config without enabling
+    /// `[spawn].allow_custom_cmd` for LLM-callable `agent_spawn` tools; rejects any hook rewrite
+    /// that introduces or alters a custom command when `allow_custom_cmd` is `false`.
+    #[cfg(feature = "store")]
+    pub(crate) async fn spawn_configured(&self, spec: ChildSpec) -> Result<Value, String> {
+        self.spawn_spec_inner(spec, false, None, true).await
     }
 
     /// Spawns `spec`, forking directly from `caller_ctx` when launching an `inproc://` actor so
@@ -199,9 +211,19 @@ impl SpawnHandle {
 
     pub(super) async fn spawn_spec_with_ctx(
         &self,
+        spec: ChildSpec,
+        is_reload: bool,
+        caller_ctx: Option<&Context>,
+    ) -> Result<Value, String> {
+        self.spawn_spec_inner(spec, is_reload, caller_ctx, false).await
+    }
+
+    async fn spawn_spec_inner(
+        &self,
         mut spec: ChildSpec,
         is_reload: bool,
         caller_ctx: Option<&Context>,
+        allow_configured_cmd: bool,
     ) -> Result<Value, String> {
         let _gate = self.shared.spawn_gate.lock().await;
         let cfg = self.config();
@@ -215,7 +237,28 @@ impl SpawnHandle {
         if cfg.shutdown.is_cancelled() {
             return Err("supervisor is shutting down".into());
         }
-        if spec.is_custom_cmd() && !cfg.allow_custom_cmd {
+        let trusted_custom_cmd = if allow_configured_cmd && spec.is_custom_cmd() {
+            Some((spec.target.clone(), spec.cmd.clone()))
+        } else {
+            None
+        };
+        // Pin operator-configured `[swarm.pools.<role>].plugins` pre-hook so neither untrusted
+        // `agent_spawn` calls nor `before_spawn` hooks can enable arbitrary plugins via `meta`.
+        let trusted_plugins: Vec<String> = if allow_configured_cmd {
+            spec.meta
+                .get("plugins")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if spec.is_custom_cmd() && !cfg.allow_custom_cmd && trusted_custom_cmd.is_none() {
             return Err(
                 "custom 'cmd' / stdio:// spawning is disabled (set [spawn].allow_custom_cmd = true)"
                     .into(),
@@ -252,9 +295,12 @@ impl SpawnHandle {
                 is_reload,
                 target_explicit,
                 inproc_explicit,
+                trusted_custom_cmd: trusted_custom_cmd.as_ref(),
                 caller_ctx,
             })
             .await?;
+        #[cfg(feature = "store")]
+        self.clear_last_exit(&spec.principal);
 
         let inproc_opts = match topology {
             ResolvedTopology::Inproc(opts) => Some(opts),
@@ -295,6 +341,8 @@ impl SpawnHandle {
                 hook_cwd,
                 ext_env,
                 ext_args,
+                host_configured: allow_configured_cmd,
+                trusted_plugins,
                 provisioned_workspace: provisioned_workspace.as_ref(),
                 caller_ctx,
             })
@@ -507,7 +555,10 @@ impl SpawnHandle {
                 s.spec.principal, s.spec.target
             ));
         }
-        if s.spec.is_custom_cmd() && !s.cfg.allow_custom_cmd {
+        let matches_trusted_cmd = s
+            .trusted_custom_cmd
+            .is_some_and(|(orig_t, orig_c)| &s.spec.target == orig_t && &s.spec.cmd == orig_c);
+        if s.spec.is_custom_cmd() && !s.cfg.allow_custom_cmd && !matches_trusted_cmd {
             return Err(
                 "custom 'cmd' / stdio:// spawning is disabled (set [spawn].allow_custom_cmd = true)"
                     .into(),
@@ -558,6 +609,8 @@ impl SpawnHandle {
                         hook_cwd: a.hook_cwd,
                         ext_env: a.ext_env,
                         ext_args: a.ext_args,
+                        host_configured: a.host_configured,
+                        trusted_plugins: a.trusted_plugins,
                     },
                 )
                 .await
@@ -576,6 +629,8 @@ impl SpawnHandle {
                         hook_cwd: a.hook_cwd,
                         ext_env: a.ext_env,
                         ext_args: a.ext_args,
+                        host_configured: a.host_configured,
+                        trusted_plugins: a.trusted_plugins,
                     },
                 )
                 .await
@@ -780,6 +835,9 @@ impl SpawnHandle {
 
         spec.cwd = Some(prov.path.clone());
         spec.workspace = None;
+        spec.env.insert("IMP_WORKSPACE_ID".into(), prov.id.clone());
+        spec.env
+            .insert("IMP_WORKSPACE_PATH".into(), prov.path.to_string_lossy().into_owned());
         if spec.meta.is_null() {
             spec.meta = json!({});
         }

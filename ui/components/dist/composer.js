@@ -3,7 +3,7 @@
 // <imp-composer> — Multi-line auto-growing reply composer with drafts, @// combobox & attachments (ui/SPEC.md §7.3 #64).
 import { attachDrivable } from '../core/drivable.js';
 import { attachFloating } from '../core/floating.js';
-import { registerEscapePreemptor } from '../core/focus.js';
+import { isElementInert, registerEscapePreemptor } from '../core/focus.js';
 import { formatBytes } from '../core/format.js';
 import { presence } from '../core/motion.js';
 import { attachPress } from '../core/press.js';
@@ -235,7 +235,7 @@ export class ImpComposer extends HTMLElement {
         this._fileIn.accept = this.accept;
         presence(this._popup, this._popOpen, { keepAlive: true, effect, signal: sig, onExited: () => { if (!this._popOpen.peek())
                 hidePopoverSafe(this._popup); } });
-        registerEscapePreemptor(() => !this._composing && this._popOpen.peek() && (this._dismissPopup(), true), sig);
+        registerEscapePreemptor(() => !this._composing && !isElementInert(this) && this._popOpen.peek() && (this._dismissPopup(), true), sig);
         attachPress(this._pillClr, { signal: sig, onPress: () => this._clearTarget() });
         attachPress(this._attachBtn, { signal: sig, onPress: () => { if (!this.disabled && !this.loading)
                 this._fileIn?.click(); } });
@@ -278,7 +278,7 @@ export class ImpComposer extends HTMLElement {
         } }, { signal: sig });
         pop.addEventListener('click', (ev) => { const hit = this._matches[rowIdx(ev)]; if (hit)
             this._pickMention(hit); }, { signal: sig });
-        doc.addEventListener('pointerdown', (ev) => { if (this._popOpen.peek() && !this.contains(ev.target))
+        doc.addEventListener('pointerdown', (ev) => { if (this._popOpen.peek() && !this.contains(ev.target) && !(ev.target instanceof Element && ev.target.closest('[data-imp-preserve-overlays]')))
             this._dismissPopup(); }, { capture: true, signal: sig });
     }
     _syncTarget() { syncTargetPill(this._pill, this._pillTxt, this._pillClr, this._target); }

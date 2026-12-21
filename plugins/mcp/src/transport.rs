@@ -3,8 +3,8 @@
 
 use crate::config::{expand_env_ref, validate_http_url, McpServerConfig, MAX_RPC_FRAME_BYTES};
 use crate::protocol::{JsonRpcIncoming, JsonRpcNotification, JsonRpcRequest};
-use impromptu_host::config::redact::redact_secrets;
-use impromptu_host::process::ChildProcessGroup;
+use impromptu_core::redact::redact_secrets;
+use impromptu_core::child::ChildProcessGroup;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CONTENT_TYPE};
 use serde_json::Value;
 use std::collections::HashMap;

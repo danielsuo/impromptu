@@ -42,321 +42,316 @@ export interface StoreTransportOptions {
 }
 export interface StoreTransport extends SyncTransport { readonly tabId: string; readonly mode: 'shared-worker' | 'direct'; readonly uiVersion: string | null; connectMany(cursors: readonly SyncCursor[], onEvent: (ev: InboundSyncEvent) => void, signal: AbortSignal): void; resumeAuth(): void; close(): void; }
 
-const FOP: Record<string, string> = { eq: 'Eq', ne: 'Ne', gt: 'Gt', gte: 'Gte', lt: 'Lt', lte: 'Lte' };
-const isO = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
-const isS = (v: unknown): v is string => typeof v === 'string';
-const isQ = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
-const hdrQ = (r: Response, k: string): number | undefined => { const v = r.headers.get(k)?.trim(); if (!v || !/^\d+$/.test(v)) return undefined; const n = Number(v); return isQ(n) ? n : undefined; };
 const E400 = Symbol();
-const rid = (): string => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`;
-const httpErr = (m: string, status: number): Error & { status: number } => Object.assign(new Error(m), { status });
-export const isValidClientOpId = (id: string): boolean => id !== '.' && id !== '..' && /^[A-Za-z0-9._:-]{1,128}$/.test(id);
+let G = globalThis, isA = Array.isArray, arr = (v: unknown): unknown[] => isA(v) ? v : [],
+  isO = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !isA(v),
+  isS = (v: unknown): v is string => typeof v === 'string',
+  isQ = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0,
+  setIf = (o: Record<string, unknown>, k: string, v: unknown, ok: (x: unknown) => boolean = (x) => x !== undefined): void => { if (ok(v)) o[k] = v; },
+  isN = (v: unknown): v is number => typeof v === 'number', isPk = (v: unknown): v is string | number => isS(v) || isN(v),
+  isVis = (): boolean => G.document?.visibilityState !== 'hidden', isAuth = (s: number, m: string): boolean => s === 401 || (s === 403 && !/permission denied|veto/i.test(m)),
+  hdrQ = (r: Response, k: string): number | undefined => { let v = r.headers.get(k)?.trim(), n = v && /^\d+$/.test(v) ? +v : -1; return isQ(n) ? n : undefined; },
+  rid = (): string => G.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`,
+  mkErr = <T extends object>(m: string, x: T): Error & T => Object.assign(new Error(m), x),
+  rJson = (r: Response): Promise<unknown> => r.json().catch(() => null),
+  toSql = (v: SqlScalar): unknown => v === null ? 'Null' : isS(v) ? { Text: v } : typeof v === 'boolean' ? { Bool: v } : Number.isSafeInteger(v) ? { Int: v } : { Real: v },
+  mapV = <A, B>(o: Readonly<Record<string, A>>, fn: (v: A) => B): Record<string, B> => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, fn(v)])),
+  unSql = (v: unknown): SqlScalar => v === null || v === 'Null' ? null : isPk(v) || typeof v === 'boolean' ? v
+    : isO(v) ? ('Json' in v ? JSON.stringify(v.Json) : (v.Text ?? v.Int ?? v.Real ?? v.Bool ?? null) as SqlScalar) : null,
+  asNode = (v: unknown): NodeRecord | null => isO(v) && isS(v.id) && isO(v.body) && isQ(v.version)
+    ? { id: v.id, tags: arr(v.tags).filter(isS), owner: isS(v.owner) ? v.owner : '', body: v.body as JsonObject, version: v.version, updated_at: isN(v.updated_at) ? v.updated_at : 0 } : null,
+  asRow = (table: string, v: unknown, pkHint?: string | number, pkCol?: string): TableRowRecord | null => {
+    let cols = isO(v) ? (isO(v.columns) ? v.columns : isO(v.fields) ? v.fields : null) : null;
+    if (!cols) return null;
+    let fields = mapV(cols, unSql), raw = pkHint ?? (pkCol && pkCol in fields ? fields[pkCol] : 'id' in fields ? fields.id : fields[Object.keys(fields)[0] ?? '']),
+      pk = isPk(raw) ? raw : String(raw ?? '');
+    return { table, pk, fields, ...(isO(v) && isQ(v.version) && { version: v.version }) };
+  },
+  encRead = (q: TransportReadQuery): unknown => {
+    if (q.kind === 'node') return { Node: { id: q.id } };
+    if (q.kind === 'table_get') return { TableGet: { table: q.table, pk: toSql(q.pk) } };
+    if (q.kind === 'edges') return { Edges: { src: q.dir === 'out' ? q.nodeId : null, dst: q.dir === 'in' ? (/^(human|agent|role|node):/.test(q.nodeId) ? q.nodeId : `node:${q.nodeId}`) : null, ...(q.edgeKind && { kind: q.edgeKind }) } };
+    if (q.kind === 'tag_counts') return { TagCounts: q.prefix ? { prefix: q.prefix } : {} };
+    if (q.kind === 'sync_meta') return 'SyncMeta';
+    if (q.kind === 'snapshot') return { Snapshot: { reads: q.reads.map(encRead) } };
+    if (q.kind === 'nodes') {
+      let o: Record<string, unknown> = {};
+      if (q.owner) o.owner = q.owner; if (q.tags?.length) o.tags = q.tags; if (q.anyTags?.length) o.any_tags = q.anyTags; if (q.excludeTags?.length) o.exclude_tags = q.excludeTags;
+      if (!q.orderBy && !q.cursor && isQ(q.limit)) o.limit = q.limit + 1;
+      return { Nodes: o };
+    }
+    let filters: { column: string; op: unknown }[] = [], like = false;
+    for (let f of q.filters ?? []) {
+      if (f.op === 'like') like = true;
+      else filters.push({ column: f.col, op: f.op === 'is_null' ? 'IsNull' : f.op === 'is_not_null' ? 'IsNotNull' : f.op === 'in' ? { In: f.vals.map(toSql) } : { [f.op[0]!.toUpperCase() + f.op.slice(1)]: toSql(f.val) } });
+    }
+    return { TableQuery: { table: q.table, query: { filters, order_by: (q.orderBy ?? []).map((o) => ({ column: o.col, desc: o.dir === 'desc' })), ...(!like && !q.cursor && isQ(q.limit) && { limit: q.limit + 1 }) } } };
+  },
+  page = <T>(xs: T[], cur: string | undefined, lim: number | undefined) => {
+    let off = cur && /^\d+$/.test(cur) ? +cur : 0, s = off ? xs.slice(off) : xs, more = isQ(lim) && s.length > lim;
+    return { items: more ? s.slice(0, lim) : s, hasMore: more, nextCursor: more ? String(off + lim!) : null, totalExact: more ? null : xs.length };
+  },
+  decRead = (q: TransportReadQuery, d: unknown, asOfSeq: number, h: ReadSyncHeaders): TransportReadResult => {
+    if (!isO(d)) throw new Error('Invalid read response');
+    if (q.kind === 'node') return { kind: 'node', node: asNode(d.Node), asOfSeq, ...h };
+    if (q.kind === 'table_get') { let r = asRow(q.table, d.TableRow, q.pk); return { kind: 'table', items: r ? [r] : [], totalExact: r ? 1 : 0, hasMore: false, nextCursor: null, asOfSeq, ...h }; }
+    if (q.kind === 'edges') return { kind: 'edges', edges: arr(d.Edges).flatMap((e): EdgeRecord[] => isO(e) && isS(e.src) && isS(e.dst) ? [{ src: e.src, dst: e.dst as Handle, kind: isS(e.kind) ? e.kind : '', created_at: isN(e.created_at) ? e.created_at : 0 }] : []), asOfSeq, ...h };
+    if (q.kind === 'tag_counts') { let counts: Record<string, number> = {}; for (let x of arr(d.TagCounts)) if (isO(x) && isS(x.tag) && isN(x.count)) counts[x.tag] = x.count; return { kind: 'tag_counts', counts, asOfSeq, ...h }; }
+    let mh = (m: Record<string, unknown>) => ({ storeUid: isS(m.store_uid) ? m.store_uid : h.storeUid ?? '', schemaVersion: isQ(m.schema_version) ? m.schema_version : h.schemaVersion ?? 0, eventsFloorSeq: isQ(m.events_floor_seq) ? m.events_floor_seq : h.eventsFloorSeq ?? 0 });
+    if (q.kind === 'sync_meta') { let m = isO(d.SyncMeta) ? d.SyncMeta : {}; return { kind: 'sync_meta', ...mh(m), asOfSeq: isQ(m.head_seq) ? m.head_seq : asOfSeq }; }
+    if (q.kind === 'snapshot') {
+      if (!isO(d.Snapshot)) throw new Error('Invalid snapshot');
+      let s = d.Snapshot, sq = isQ(s.seq) ? s.seq : asOfSeq, rs = arr(s.results), sh = mh(s);
+      return { kind: 'snapshot', ...sh, asOfSeq: sq, results: q.reads.map((rq, i) => decRead(rq, rs[i], sq, sh)) };
+    }
+    if (q.kind === 'nodes') {
+      let xs = arr(d.Nodes).map(asNode).filter((n): n is NodeRecord => !!n);
+      if (q.orderBy) { let { field: f, dir } = q.orderBy, m = dir === 'desc' ? -1 : 1, g = (n: NodeRecord) => f === 'id' ? n.id : f === 'updated_at' ? n.updated_at : n.body[f.slice(5)]; xs.sort((a, b) => { let x = g(a) ?? '', y = g(b) ?? ''; return x === y ? 0 : x < y ? -m : m; }); }
+      return { kind: 'nodes', ...page(xs, q.cursor, q.limit), asOfSeq, ...h };
+    }
+    let xs = arr(d.TableRows).map((x) => asRow(q.table, x, undefined, q.pkCol)).filter((r): r is TableRowRecord => !!r);
+    for (let f of q.filters ?? []) if (f.op === 'like') xs = xs.filter((r) => isS(r.fields[f.col]) && isS(f.val) && sqlLike(r.fields[f.col] as string, f.val));
+    return { kind: 'table', ...page(xs, q.cursor, q.limit), asOfSeq, ...h };
+  },
+  encOp = (o: CommitOp): unknown => 'TablePut' in o ? { TablePut: { ...o.TablePut, pk: toSql(o.TablePut.pk), values: mapV(o.TablePut.values, toSql) } }
+    : 'TablePatch' in o ? { TablePatch: { ...o.TablePatch, pk: toSql(o.TablePatch.pk), fields: mapV(o.TablePatch.fields, toSql) } }
+    : 'TableDelete' in o ? { TableDelete: { ...o.TableDelete, pk: toSql(o.TableDelete.pk) } } : o;
+
+export const isValidClientOpId = (id: string): boolean => /^(?!\.\.?$)[\w.:-]{1,128}$/.test(id);
 
 export function sqlLike(t: string, p: string): boolean {
   let i = 0, j = 0, s = -1, m = 0;
   while (i < t.length) {
-    if (j < p.length && p[j] === '\\' && j + 1 < p.length && t[i] === p[j + 1]) { i++; j += 2; }
-    else if (j < p.length && p[j] !== '\\' && (p[j] === '_' || p[j] === t[i])) { i++; j++; }
-    else if (j < p.length && p[j] === '%') { s = j++; m = i; }
-    else if (s >= 0) { j = s + 1; i = ++m; } else return false;
+    if (p[j] === '%') { s = j++; m = i; }
+    else if (p[j] === '\\' ? t[i] === p[++j] : p[j] === '_' || t[i] === p[j]) { i++; j++; }
+    else if (s < 0) return false;
+    else { j = s + 1; i = ++m; }
   }
   while (p[j] === '%') j++;
   return j === p.length;
 }
 
-const toSql = (v: SqlScalar): unknown => v === null ? 'Null' : isS(v) ? { Text: v } : typeof v === 'boolean' ? { Bool: v } : Number.isSafeInteger(v) ? { Int: v } : { Real: v };
-const mapSql = (m: Readonly<Record<string, SqlScalar>>): Record<string, unknown> => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, toSql(v)]));
-const unSql = (v: unknown): SqlScalar => v === null || v === 'Null' ? null : isS(v) || typeof v === 'number' || typeof v === 'boolean' ? v
-  : isO(v) ? ('Json' in v ? JSON.stringify(v['Json']) : (['Text', 'Int', 'Real', 'Bool'].map((k) => v[k]).find((x) => x !== undefined) as SqlScalar ?? null)) : null;
-const asNode = (v: unknown): NodeRecord | null => isO(v) && isS(v['id']) && isO(v['body']) && isQ(v['version'])
-  ? { id: v['id'], tags: Array.isArray(v['tags']) ? v['tags'].filter(isS) : [], owner: isS(v['owner']) ? v['owner'] : '', body: v['body'] as JsonObject, version: v['version'], updated_at: typeof v['updated_at'] === 'number' ? v['updated_at'] : 0 } : null;
-const asRow = (table: string, v: unknown, pkHint?: string | number, pkCol?: string): TableRowRecord | null => {
-  const cols = isO(v) ? (isO(v['columns']) ? v['columns'] : isO(v['fields']) ? v['fields'] : null) : null;
-  if (!cols) return null;
-  const fields: Record<string, SqlScalar> = {}; for (const [k, x] of Object.entries(cols)) fields[k] = unSql(x);
-  const raw = pkHint ?? (pkCol && pkCol in fields ? fields[pkCol] : 'id' in fields ? fields['id'] : fields[Object.keys(fields)[0] ?? '']);
-  const pk = isS(raw) || typeof raw === 'number' ? raw : String(raw ?? '');
-  return isO(v) && isQ(v['version']) ? { table, pk, fields, version: v['version'] } : { table, pk, fields };
-};
-const encRead = (q: TransportReadQuery): unknown => {
-  if (q.kind === 'node') return { Node: { id: q.id } };
-  if (q.kind === 'table_get') return { TableGet: { table: q.table, pk: toSql(q.pk) } };
-  if (q.kind === 'edges') return { Edges: { src: q.dir === 'out' ? q.nodeId : null, dst: q.dir === 'in' ? (/^(?:human|agent|role|node):/.test(q.nodeId) ? q.nodeId : `node:${q.nodeId}`) : null, ...(q.edgeKind ? { kind: q.edgeKind } : {}) } };
-  if (q.kind === 'tag_counts') return { TagCounts: q.prefix ? { prefix: q.prefix } : {} };
-  if (q.kind === 'sync_meta') return 'SyncMeta';
-  if (q.kind === 'snapshot') return { Snapshot: { reads: q.reads.map(encRead) } };
-  if (q.kind === 'nodes') {
-    const o: Record<string, unknown> = {};
-    if (q.owner) o['owner'] = q.owner; if (q.tags?.length) o['tags'] = q.tags; if (q.anyTags?.length) o['any_tags'] = q.anyTags; if (q.excludeTags?.length) o['exclude_tags'] = q.excludeTags;
-    if (!q.orderBy && !q.cursor && isQ(q.limit)) o['limit'] = q.limit + 1;
-    return { Nodes: o };
-  }
-  const filters: { column: string; op: unknown }[] = []; let like = false;
-  for (const f of q.filters ?? []) {
-    if (f.op === 'like') like = true;
-    else if (f.op === 'is_null') filters.push({ column: f.col, op: 'IsNull' });
-    else if (f.op === 'is_not_null') filters.push({ column: f.col, op: 'IsNotNull' });
-    else filters.push({ column: f.col, op: f.op === 'in' ? { In: f.vals.map(toSql) } : { [FOP[f.op]!]: toSql(f.val) } });
-  }
-  return { TableQuery: { table: q.table, query: { filters, order_by: (q.orderBy ?? []).map((o) => ({ column: o.col, desc: o.dir === 'desc' })), ...(!like && !q.cursor && isQ(q.limit) ? { limit: q.limit + 1 } : {}) } } };
-};
-const page = <T>(xs: T[], cur: string | undefined, lim: number | undefined) => {
-  const off = cur && /^\d+$/.test(cur) ? Number(cur) : 0, s = off ? xs.slice(off) : xs, more = isQ(lim) && s.length > lim;
-  return { items: more ? s.slice(0, lim) : s, hasMore: more, nextCursor: more ? String(off + lim!) : null, totalExact: more ? null : xs.length };
-};
-const decRead = (q: TransportReadQuery, d: unknown, asOfSeq: number, h: ReadSyncHeaders): TransportReadResult => {
-  if (!isO(d)) throw new Error('Invalid read response');
-  if (q.kind === 'node') return { kind: 'node', node: asNode(d['Node']), asOfSeq, ...h };
-  if (q.kind === 'table_get') { const r = asRow(q.table, d['TableRow'], q.pk); return { kind: 'table', items: r ? [r] : [], totalExact: r ? 1 : 0, hasMore: false, nextCursor: null, asOfSeq, ...h }; }
-  if (q.kind === 'edges') return { kind: 'edges', edges: (Array.isArray(d['Edges']) ? d['Edges'] : []).flatMap((e): EdgeRecord[] => isO(e) && isS(e['src']) && isS(e['dst']) ? [{ src: e['src'], dst: e['dst'] as Handle, kind: isS(e['kind']) ? e['kind'] : '', created_at: typeof e['created_at'] === 'number' ? e['created_at'] : 0 }] : []), asOfSeq, ...h };
-  if (q.kind === 'tag_counts') { const counts: Record<string, number> = {}; for (const x of Array.isArray(d['TagCounts']) ? d['TagCounts'] : []) if (isO(x) && isS(x['tag']) && typeof x['count'] === 'number') counts[x['tag']] = x['count']; return { kind: 'tag_counts', counts, asOfSeq, ...h }; }
-  if (q.kind === 'sync_meta') { const m = isO(d['SyncMeta']) ? d['SyncMeta'] : {}; return { kind: 'sync_meta', storeUid: isS(m['store_uid']) ? m['store_uid'] : h.storeUid ?? '', schemaVersion: isQ(m['schema_version']) ? m['schema_version'] : h.schemaVersion ?? 0, asOfSeq: isQ(m['head_seq']) ? m['head_seq'] : asOfSeq, eventsFloorSeq: isQ(m['events_floor_seq']) ? m['events_floor_seq'] : h.eventsFloorSeq ?? 0 }; }
-  if (q.kind === 'snapshot') {
-    if (!isO(d['Snapshot'])) throw new Error('Invalid snapshot');
-    const s = d['Snapshot'], sq = isQ(s['seq']) ? s['seq'] : asOfSeq, rs = Array.isArray(s['results']) ? s['results'] : [];
-    const sh = { storeUid: isS(s['store_uid']) ? s['store_uid'] : h.storeUid ?? '', schemaVersion: isQ(s['schema_version']) ? s['schema_version'] : h.schemaVersion ?? 0, eventsFloorSeq: isQ(s['events_floor_seq']) ? s['events_floor_seq'] : h.eventsFloorSeq ?? 0 };
-    return { kind: 'snapshot', ...sh, asOfSeq: sq, results: q.reads.map((rq, i) => decRead(rq, rs[i], sq, sh)) };
-  }
-  if (q.kind === 'nodes') {
-    const xs = (Array.isArray(d['Nodes']) ? d['Nodes'] : []).map(asNode).filter((n): n is NodeRecord => !!n);
-    if (q.orderBy) { const { field: f, dir } = q.orderBy, m = dir === 'desc' ? -1 : 1, g = (n: NodeRecord) => f === 'id' ? n.id : f === 'updated_at' ? n.updated_at : n.body[f.slice(5)]; xs.sort((a, b) => { const x = g(a) ?? '', y = g(b) ?? ''; return x === y ? 0 : x < y ? -m : m; }); }
-    return { kind: 'nodes', ...page(xs, q.cursor, q.limit), asOfSeq, ...h };
-  }
-  let xs = (Array.isArray(d['TableRows']) ? d['TableRows'] : []).map((x) => asRow(q.table, x, undefined, q.pkCol)).filter((r): r is TableRowRecord => !!r);
-  for (const f of q.filters ?? []) if (f.op === 'like') xs = xs.filter((r) => isS(r.fields[f.col]) && isS(f.val) && sqlLike(r.fields[f.col] as string, f.val));
-  return { kind: 'table', ...page(xs, q.cursor, q.limit), asOfSeq, ...h };
-};
-const encOp = (o: CommitOp): unknown => 'TablePut' in o ? { TablePut: { ...o.TablePut, pk: toSql(o.TablePut.pk), values: mapSql(o.TablePut.values) } }
-  : 'TablePatch' in o ? { TablePatch: { ...o.TablePatch, pk: toSql(o.TablePatch.pk), fields: mapSql(o.TablePatch.fields) } }
-  : 'TableDelete' in o ? { TableDelete: { ...o.TableDelete, pk: toSql(o.TableDelete.pk) } } : o;
-
 export function createStoreTransport(o: StoreTransportOptions = {}): StoreTransport {
-  const base = (o.baseUrl ?? '').replace(/\/+$/, ''), tabId = o.tabId ?? rid(), fx = o.fetch ?? globalThis.fetch.bind(globalThis);
-  const url = (p: string, sid: string): string => !sid || sid === 'default' ? `${base}${p}` : `${base}${p}?store_id=${encodeURIComponent(sid)}`;
-  const wantSw = o.useSharedWorker !== false && o.workerUrl !== null && (!!o.createSharedWorker || (!o.createEventSource && typeof SharedWorker === 'function'));
-  let mode: 'shared-worker' | 'direct' = wantSw ? 'shared-worker' : 'direct', swFail = false, uiVer: string | null = null, auth = false, closed = false;
-  let br: { send(m: SseClientMsg): void; close(): void } | null = null;
-  const subs = new Set<{ stores: Map<string, WireStoreCursor>; emit(e: InboundSyncEvent): void; reset(): void; push(e: WireStoreEvent): void }>();
-
-  const onAuth = (): void => { if (auth) return; auth = true; br?.send({ type: 'pause_auth' }); for (const s of [...subs]) s.emit({ kind: 'status', state: 'auth_required' }); try { o.onAuthRequired?.(); } catch { /* isolate */ } };
-  const onVer = (v: string): void => { if (v && v !== uiVer) { uiVer = v; try { o.onUiVersion?.(v); } catch { /* isolate */ } } };
-  const onMsg = (m: SseWorkerMsg): void => {
-    if (closed) return;
-    if (m.type === 'ping') br?.send({ type: 'pong', tabId });
-    else if (m.type === 'ui_version') onVer(m.uiVersion);
-    else if (m.type === 'ui_drive_req') { if (m.tabId === tabId && isO(m.payload)) try { o.onDriveRequest?.(m.payload as JsonObject); } catch { /* isolate */ } }
-    else if (m.type === 'status') {
-      if (m.state === 'auth_required') { onAuth(); return; }
-      if (auth) return;
-      for (const s of [...subs]) s.emit(m.silent === undefined ? { kind: 'status', state: m.state } : { kind: 'status', state: m.state, silent: m.silent });
-    } else if (m.type === 'hello') {
-      if (auth) return;
-      if (m.hello.uiVersion) onVer(m.hello.uiVersion);
-      const byId = new Map((m.hello.stores ?? []).map((x) => [x.storeId, x]));
-      const upd = (s: { stores: Map<string, WireStoreCursor> }, x: WireStoreMeta): void => { const c = s.stores.get(x.storeId); if (c) s.stores.set(x.storeId, { storeId: x.storeId, storeUid: c.storeUid ?? x.storeUid, sinceSeq: c.sinceSeq, schemaVersion: c.schemaVersion ?? x.schemaVersion }); };
-      for (const s of [...subs]) {
-        const hits = [...s.stores.keys()].flatMap((k) => { const x = byId.get(k); return x ? [x] : []; });
-        if (hits.length) for (const x of hits) { upd(s, x); s.emit({ kind: 'hello', ...m.hello, ...x }); }
-        else if (s.stores.has(m.hello.storeId)) { upd(s, m.hello); s.emit({ kind: 'hello', ...m.hello }); }
-      }
-    } else if (m.type === 'resync') {
-      if (auth) return;
-      const r = m.resync; bumpGen(r.storeId);
-      for (const s of [...subs]) { const c = s.stores.get(r.storeId); if (c) { s.stores.set(r.storeId, { ...c, storeUid: r.storeUid ?? c.storeUid ?? null, sinceSeq: r.headSeq ?? c.sinceSeq, ...(r.schemaVersion !== undefined ? { schemaVersion: r.schemaVersion } : {}) }); s.reset(); s.emit({ kind: 'resync', ...r }); } }
-    } else if (m.type === 'event') { bumpGen(m.event.storeId); for (const s of [...subs]) if (s.stores.has(m.event.storeId)) s.push(m.event); }
-  };
-  const resub = (): void => {
-    if (closed || auth || !subs.size) return;
-    const b = openBr(), visible = globalThis.document?.visibilityState !== 'hidden', all = new Map<string, WireStoreCursor>();
-    for (const s of subs) for (const [k, c] of s.stores) { const x = all.get(k); if (!x || c.sinceSeq < x.sinceSeq) all.set(k, c); }
-    if (all.size) b.send({ type: 'subscribe', tabId, visible, cursors: [...all.values()] });
-  };
-  const openBr = () => {
-    if (br) return br;
-    if (wantSw && !swFail) try {
-      const u = o.workerUrl ?? `${base}/core/transports/sse_worker.js`, w = o.createSharedWorker ? o.createSharedWorker(u) : new SharedWorker(u, { type: 'module', name: 'imp-sse-v1' });
-      const ac = new AbortController(), c = { send: (m: SseClientMsg) => w.port.postMessage(m), close: () => { ac.abort(); w.onerror = w.port.onmessage = null; try { w.port.postMessage({ type: 'close', tabId }); w.port.close?.(); } catch { /* ignore */ } } };
-      w.onerror = () => { if (!closed && !swFail) { swFail = true; hide(); resub(); } };
-      w.port.onmessage = (e) => { const d = e.data; if (isO(d)) d['type'] === 'locked' && isS(d['tabId']) ? void navigator?.locks?.request(d['tabId'], { signal: ac.signal }, () => { if (!closed && !auth && br === c) { hide(); resub(); } }).catch(() => {}) : onMsg(d as unknown as SseWorkerMsg); };
-      w.port.start?.(); mode = 'shared-worker'; return br = c;
-    } catch { swFail = true; }
-    mode = 'direct';
-    const hub = createSseMuxHub({
-      eventsUrl: `${base}/api/events`, authProbeUrl: `${base}/api/auth/status`, heartbeatMs: 0, createEventSource: o.createEventSource,
-      probeAuth: o.probeAuth ?? ((u) => probeAuthStatus(u, fx)),
-      silentWindowMs: o.silentWindowMs, baseDelayMs: o.baseDelayMs, maxDelayMs: o.maxDelayMs, random: o.random,
-    } as Parameters<typeof createSseMuxHub>[0]);
-    const port: MuxPort = { onmessage: null, postMessage: onMsg }; hub.attachPort(port);
-    return br = { send: (m) => port.onmessage?.({ data: m } as MessageEvent), close: () => hub.dispose() };
-  };
-
-  const retry = (): void => { if (!auth) br?.send({ type: 'retry' }); };
-  const offline = (): void => { if (!auth) for (const s of [...subs]) s.emit({ kind: 'status', state: 'offline' }); };
-  const vis = (): void => { const v = globalThis.document?.visibilityState !== 'hidden'; br?.send({ type: 'visibility', tabId, visible: v }); if (v) retry(); };
-  const hide = (): void => { const c = br; br = null; c?.close(); };
-  const show = (e: Event): void => { if ((e as { persisted?: boolean }).persisted && !br && !auth) resub(); };
-  for (const [ev, fn] of [['online', retry], ['offline', offline], ['pagehide', hide], ['pageshow', show]] as const) globalThis.addEventListener?.(ev, fn);
-  globalThis.document?.addEventListener?.('visibilitychange', vis);
-
   type RawRead = { d: unknown; sq: number; h: ReadSyncHeaders };
-  const authErr = (m = 'Unauthorized'): Error => Object.assign(new Error(m), { name: 'AuthRequiredError' });
-  const abortErr = (): Error => Object.assign(new Error('Aborted'), { name: 'AbortError' });
-  const inflight = new Map<string, { ac: AbortController; n: number; p: Promise<RawRead> }>();
-  const rgen = new Map<string, number>();
-  const bumpGen = (sid: string): void => { rgen.set(sid, (rgen.get(sid) ?? 0) + 1); };
-  const readOnce = async (storeId: string, body: string, signal: AbortSignal): Promise<RawRead> => {
-    const r = await fx(url('/api/read', storeId), { method: 'POST', credentials: 'same-origin', cache: 'no-store', signal, headers: { 'content-type': 'application/json' }, body });
-    if (r.status === 401) { onAuth(); throw authErr(); }
-    const d: unknown = await r.json().catch(() => null);
-    if (!r.ok) { const m = isO(d) && isS(d['error']) ? d['error'] : `read ${r.status}`; if (r.status === 403 && !/permission denied|veto/i.test(m)) { onAuth(); throw authErr(m); } throw httpErr(m, r.status); }
-    const sq = hdrQ(r, 'x-imp-store-seq') ?? 0, sv = hdrQ(r, 'x-imp-store-schema-version'), fl = hdrQ(r, 'x-imp-store-floor-seq'), su = r.headers.get('x-imp-store-uid')?.trim();
-    const h: Record<string, unknown> = {}; if (su) h['storeUid'] = su; if (sv !== undefined) h['schemaVersion'] = sv; if (fl !== undefined) h['eventsFloorSeq'] = fl;
-    return { d, sq, h: h as ReadSyncHeaders };
-  };
-  const read = <Q extends TransportReadQuery>(storeId: string, query: Q, signal: AbortSignal): Promise<ReadResultFor<Q>> => {
-    if (signal.aborted) return Promise.reject(abortErr());
-    const body = JSON.stringify(encRead(query)), key = `${rgen.get(storeId) ?? 0}\0${storeId}\0${body}`;
-    let slot = inflight.get(key);
-    if (!slot) {
-      const ac = new AbortController();
-      const entry = { ac, n: 0, p: null as unknown as Promise<RawRead> };
-      entry.p = readOnce(storeId, body, ac.signal).finally(() => { if (inflight.get(key) === entry) inflight.delete(key); });
-      inflight.set(key, slot = entry);
-    }
-    const cur = slot; cur.n++;
-    return new Promise<ReadResultFor<Q>>((res, rej) => {
-      let done = false;
-      const onAbort = (): void => { if (done) return; done = true; if (--cur.n <= 0) { if (inflight.get(key) === cur) inflight.delete(key); cur.ac.abort(); } rej(abortErr()); };
-      signal.addEventListener('abort', onAbort, { once: true });
-      cur.p.then((w) => {
-        if (done) return; done = true; signal.removeEventListener('abort', onAbort);
-        try { res(decRead(query, w.d, w.sq, w.h) as ReadResultFor<Q>); } catch (e) { rej(e); }
-      }, (e) => { if (!done) { done = true; signal.removeEventListener('abort', onAbort); rej(e); } });
-    });
-  };
-  const toOp = async (ev: WireStoreEvent, sig: AbortSignal): Promise<SyncDeltaOp | null> => {
-    const p = isO(ev.payload) ? ev.payload : {}, k = ev.kind;
-    if (k === 'node.put') {
-      const n = asNode({ ...p, updated_at: p['updated_at'] ?? ev.createdAt }); if (n) return { kind: 'put_node', node: n };
-      const id = isS(p['id']) ? p['id'] : ev.target, r = await read(ev.storeId, { kind: 'node', id }, sig);
-      return r.kind === 'node' && r.node ? { kind: 'put_node', node: r.node } : { kind: 'delete_node', id, ...(isQ(p['version']) ? { version: p['version'] } : {}) };
-    }
-    if (k === 'node.deleted') return { kind: 'delete_node', id: isS(p['id']) ? p['id'] : ev.target, ...(isQ(p['version']) ? { version: p['version'] } : {}) };
-    if (k === 'node.tags_added' || k === 'node.tags_removed') return isS(p['id']) && Array.isArray(p['tags']) && isQ(p['version']) ? { kind: 'set_tags', id: p['id'], tags: p['tags'].filter(isS), version: p['version'], updated_at: ev.createdAt } : null;
-    if (k === 'edge.put' && isS(p['src']) && isS(p['dst'])) return { kind: 'put_edge', edge: { src: p['src'], dst: p['dst'] as Handle, kind: isS(p['kind']) ? p['kind'] : '', created_at: ev.createdAt } };
-    if (k === 'edge.deleted' && isS(p['src']) && isS(p['dst'])) return { kind: 'delete_edge', src: p['src'], dst: p['dst'] as Handle, ...(isS(p['kind']) ? { edgeKind: p['kind'] } : {}) };
-    if ((k === 'table.put' || k === 'table.patch' || k === 'table.deleted') && isS(p['table']) && (isS(p['pk']) || typeof p['pk'] === 'number')) {
-      const table = p['table'], pk = p['pk'];
-      if (k === 'table.deleted') return { kind: 'table_delete', table, pk };
-      if (k === 'table.patch' && isO(p['fields'])) { const fields: Record<string, SqlScalar> = {}; for (const [c, v] of Object.entries(p['fields'])) fields[c] = unSql(v); return { kind: 'table_patch', table, pk, fields, ...(isQ(p['version']) ? { version: p['version'] } : {}) }; }
-      const inl = asRow(table, isO(p['row']) ? p['row'] : p, pk); if (inl) return { kind: 'table_put', row: inl };
-      const intPk = isS(pk) && /^-?\d+$/.test(pk) && Number.isSafeInteger(Number(pk)) ? Number(pk) : null;
-      const getR = (key: string | number, allow400: boolean): Promise<TableRowRecord | null | typeof E400> => read(ev.storeId, { kind: 'table_get', table, pk: key }, sig)
-        .then((r) => r.items[0] ?? null, (e: unknown) => { if (allow400 && isO(e) && e['status'] === 400) return E400; throw e; });
-      const first = await getR(pk, intPk !== null), row = first === E400 ? (await getR(intPk!, false)) as TableRowRecord | null : first;
-      if (!row) return { kind: 'table_delete', table, pk: first === E400 ? intPk! : pk };
-      if (k === 'table.patch' && Array.isArray(p['fields'])) { const fields: Record<string, SqlScalar> = {}; for (const c of p['fields']) if (isS(c) && c in row.fields) fields[c] = row.fields[c]!; return { kind: 'table_patch', table, pk: row.pk, fields, ...(row.version !== undefined ? { version: row.version } : {}) }; }
-      return { kind: 'table_put', row };
-    }
-    return isO(ev.payload) ? { kind: 'emit_event', eventKind: k, target: ev.target, payload: ev.payload as JsonObject } : { kind: 'emit_event', eventKind: k, target: ev.target };
-  };
-
-  const connectMany = (cursors: readonly SyncCursor[], emit: (e: InboundSyncEvent) => void, signal: AbortSignal): void => {
-    if (closed || signal.aborted || !cursors.length) return;
-    let ac = new AbortController(), q = Promise.resolve(), g = 0;
-    const norm: WireStoreCursor[] = cursors.map((c) => ({ storeId: c.storeId, storeUid: c.storeUid ?? c.storeEpoch ?? null, sinceSeq: c.sinceSeq, ...(c.schemaVersion != null ? { schemaVersion: c.schemaVersion } : {}) }));
-    const sub = {
-      stores: new Map(norm.map((c) => [c.storeId, c])), emit,
-      reset() { g++; ac.abort(); ac = new AbortController(); q = Promise.resolve(); },
-      push(ev: WireStoreEvent) {
-        const my = g, sig = ac.signal;
-        q = q.then(async () => {
-          if (my !== g || sig.aborted || signal.aborted || auth) return;
-          try {
-            const op = await toOp(ev, sig);
-            if (my !== g || sig.aborted || signal.aborted || auth) return;
-            const c = sub.stores.get(ev.storeId); if (c && ev.seq > c.sinceSeq) sub.stores.set(ev.storeId, { ...c, sinceSeq: ev.seq });
-            emit({ kind: 'delta', storeId: ev.storeId, txSeq: ev.seq, lastSeq: ev.seq, ops: op ? [op] : [], ...(ev.clientOpId ? { echoedOpIds: [ev.clientOpId] } : {}) });
-          } catch (e) {
-            if (my === g && !sig.aborted && !signal.aborted && !(e instanceof Error && e.name === 'AuthRequiredError')) { sub.reset(); emit({ kind: 'resync', storeId: ev.storeId, reason: 'gap_exceeded' }); }
-          }
-        });
-      },
+  let base = (o.baseUrl ?? '').replace(/\/+$/, ''), tabId = o.tabId ?? rid(), fx = o.fetch ?? G.fetch.bind(G),
+    url = (p: string, sid: string): string => !sid || sid === 'default' ? base + p : `${base}${p}?store_id=${encodeURIComponent(sid)}`,
+    call = (p: string, sid: string, signal: AbortSignal, body?: string) => fx(url(p, sid), { credentials: 'same-origin', cache: 'no-store', signal, ...(body !== undefined && { method: 'POST', headers: { 'content-type': 'application/json' }, body }) }),
+    wantSw = o.useSharedWorker !== false && o.workerUrl !== null && (!!o.createSharedWorker || (!o.createEventSource && typeof SharedWorker === 'function')),
+    mode: 'shared-worker' | 'direct' = wantSw ? 'shared-worker' : 'direct', swFail = false, uiVer: string | null = null, auth = false, closed = false,
+    probing = false, hidAt = isVis() ? 0 : Date.now(),
+    br: { send(m: SseClientMsg): void; close(): void } | null = null,
+    subs = new Set<{ stores: Map<string, WireStoreCursor>; emit(e: InboundSyncEvent): void; reset(): void; push(e: WireStoreEvent): void }>(),
+    inflight = new Map<string, { ac: AbortController; n: number; p: Promise<RawRead> }>(), rgen = new Map<string, number>(),
+    bumpGen = (sid: string): void => { rgen.set(sid, (rgen.get(sid) ?? 0) + 1); },
+    bcast = (e: InboundSyncEvent): void => { for (let s of [...subs]) s.emit(e); },
+    onAuth = (): void => { if (auth) return; auth = true; br?.send({ type: 'pause_auth' }); bcast({ kind: 'status', state: 'auth_required' }); try { o.onAuthRequired?.(); } catch {} },
+    onVer = (v: string): void => { if (v && v !== uiVer) { uiVer = v; try { o.onUiVersion?.(v); } catch {} } },
+    onMsg = (m: SseWorkerMsg): void => {
+      if (closed) return;
+      if (m.type === 'ping') br?.send({ type: 'pong', tabId });
+      else if (m.type === 'ui_version') onVer(m.uiVersion);
+      else if (m.type === 'ui_drive_req') { if (m.tabId === tabId && isO(m.payload)) try { o.onDriveRequest?.(m.payload as JsonObject); } catch {} }
+      else if (m.type === 'status') {
+        if (m.state === 'auth_required') onAuth();
+        else if (!auth) bcast({ kind: 'status', state: m.state, ...(m.silent !== undefined && { silent: m.silent }) });
+      } else if (m.type === 'hello') {
+        if (auth) return;
+        if (m.hello.uiVersion) onVer(m.hello.uiVersion);
+        let byId = new Map((m.hello.stores ?? []).map((x) => [x.storeId, x])),
+          upd = (s: { stores: Map<string, WireStoreCursor> }, x: WireStoreMeta): void => { let c = s.stores.get(x.storeId); if (c) s.stores.set(x.storeId, { storeId: x.storeId, storeUid: c.storeUid ?? x.storeUid, sinceSeq: c.sinceSeq, schemaVersion: c.schemaVersion ?? x.schemaVersion }); };
+        for (let s of [...subs]) {
+          let hits = [...s.stores.keys()].flatMap((k) => byId.get(k) ?? []);
+          if (!hits.length && s.stores.has(m.hello.storeId)) hits = [m.hello];
+          for (let x of hits) { upd(s, x); s.emit({ kind: 'hello', ...m.hello, ...x }); }
+        }
+      } else if (m.type === 'resync') {
+        if (auth) return;
+        let r = m.resync; bumpGen(r.storeId);
+        for (let s of [...subs]) { let c = s.stores.get(r.storeId); if (c) { s.stores.set(r.storeId, { ...c, storeUid: r.storeUid ?? c.storeUid ?? null, sinceSeq: r.headSeq ?? c.sinceSeq, ...(r.schemaVersion !== undefined && { schemaVersion: r.schemaVersion }) }); s.reset(); s.emit({ kind: 'resync', ...r }); } }
+        if (r.reason === 'cursor_ahead' && mode === 'shared-worker') drift();
+      } else if (m.type === 'event') { bumpGen(m.event.storeId); for (let s of [...subs]) if (s.stores.has(m.event.storeId)) s.push(m.event); }
+    },
+    ok = (): boolean => !closed && !auth && subs.size > 0,
+    minC = (): Map<string, WireStoreCursor> => { let m = new Map<string, WireStoreCursor>(); for (let s of subs) for (let [k, c] of s.stores) if ((m.get(k)?.sinceSeq ?? Infinity) > c.sinceSeq) m.set(k, c); return m; },
+    sendSub = (cursors: WireStoreCursor[]) => openBr().send({ type: 'subscribe', tabId, visible: isVis(), cursors }),
+    resub = (): void => { if (ok()) { let all = [...minC().values()]; if (all.length) sendSub(all); } },
+    hide = (): void => { let c = br; br = null; c?.close(); },
+    openBr = () => {
+      if (br) return br;
+      if (wantSw && !swFail) try {
+        let u = o.workerUrl ?? `${base}/core/transports/sse_worker.js`, w = o.createSharedWorker ? o.createSharedWorker(u) : new SharedWorker(u, { type: 'module', name: 'imp-sse-v1' }),
+          ac = new AbortController(), c = { send: (m: SseClientMsg) => w.port.postMessage(m), close: () => { ac.abort(); w.onerror = w.port.onmessage = null; try { w.port.postMessage({ type: 'close', tabId }); w.port.close?.(); } catch {} } };
+        w.onerror = () => { if (!closed && !swFail) { swFail = true; hide(); resub(); } };
+        w.port.onmessage = (e) => { let d = e.data; if (isO(d)) d.type === 'locked' && isS(d.tabId) ? void G.navigator?.locks?.request(d.tabId, { signal: ac.signal }, () => { if (!closed && !auth && br === c) { hide(); resub(); } }).catch(() => {}) : onMsg(d as unknown as SseWorkerMsg); };
+        w.port.start?.(); mode = 'shared-worker'; return br = c;
+      } catch { swFail = true; }
+      mode = 'direct';
+      let hub = createSseMuxHub({ ...o, eventsUrl: base + '/api/events', authProbeUrl: base + '/api/auth/status', heartbeatMs: 0, probeAuth: o.probeAuth ?? ((u) => probeAuthStatus(u, fx)) }),
+        port: MuxPort = { onmessage: null, postMessage: onMsg };
+      hub.attachPort(port);
+      return br = { send: (m) => port.onmessage?.({ data: m } as MessageEvent), close: () => hub.dispose() };
+    },
+    reopen = (): void => { if (!ok()) return; if (!br) return resub(); if (mode === 'shared-worker' && !G.navigator?.locks) { hide(); resub(); } br?.send({ type: 'retry', force: true }); },
+    drift = (): void => {
+      if (!ok() || probing || G.navigator?.onLine === false) return;
+      probing = true; let sig = AbortSignal.timeout(4e3);
+      void Promise.all([...minC().keys()].map(async (id) => {
+        let m = await read(id, { kind: 'sync_meta' }, sig), c = minC().get(id);
+        return !!c && !!(m.storeUid || m.asOfSeq) && (m.asOfSeq !== c.sinceSeq || !!(c.storeUid && m.storeUid && m.storeUid !== c.storeUid) || !!(c.schemaVersion != null && m.schemaVersion && m.schemaVersion !== c.schemaVersion));
+      })).then((ds) => { if (ds.some(Boolean)) reopen(); }, () => {}).finally(() => { probing = false; });
+    },
+    vis = (): void => { let v = isVis(); br?.send({ type: 'visibility', tabId, visible: v }); if (!v) { hidAt ||= Date.now(); return; } let f = hidAt > 0 && Date.now() - hidAt >= 1e4; hidAt = 0; if (ok()) !br ? resub() : f ? reopen() : (br.send({ type: 'retry' }), drift()); },
+    show = (e: Event): void => { let p = !!(e as { persisted?: boolean }).persisted; if (!br) { resub(); if (p && mode === 'shared-worker') drift(); } else if (p) reopen(); },
+    evs = [['online', reopen], ['offline', () => { if (!auth) bcast({ kind: 'status', state: 'offline' }); }], ['pagehide', hide], ['pageshow', show]] as const,
+    authErr = (m = 'Unauthorized'): Error => mkErr(m, { name: 'AuthRequiredError' }),
+    readOnce = async (storeId: string, body: string, signal: AbortSignal): Promise<RawRead> => {
+      let r = await call('/api/read', storeId, signal, body);
+      if (r.status === 401) { onAuth(); throw authErr(); }
+      let d = await rJson(r);
+      if (!r.ok) { let m = isO(d) && isS(d.error) ? d.error : `read ${r.status}`; if (isAuth(r.status, m)) { onAuth(); throw authErr(m); } throw mkErr(m, { status: r.status }); }
+      let h: Record<string, unknown> = {}, hp = 'x-imp-store-';
+      setIf(h, 'storeUid', r.headers.get(hp + 'uid')?.trim() || undefined); setIf(h, 'schemaVersion', hdrQ(r, hp + 'schema-version')); setIf(h, 'eventsFloorSeq', hdrQ(r, hp + 'floor-seq'));
+      return { d, sq: hdrQ(r, hp + 'seq') ?? 0, h: h as ReadSyncHeaders };
+    },
+    read = <Q extends TransportReadQuery>(storeId: string, query: Q, signal: AbortSignal): Promise<ReadResultFor<Q>> => {
+      let ab = () => mkErr('Aborted', { name: 'AbortError' });
+      if (signal.aborted) return Promise.reject(ab());
+      let body = JSON.stringify(encRead(query)), key = `${rgen.get(storeId) ?? 0}\0${storeId}\0${body}`, slot = inflight.get(key);
+      if (!slot) {
+        let ac = new AbortController(), entry = { ac, n: 0, p: null as unknown as Promise<RawRead> };
+        entry.p = readOnce(storeId, body, ac.signal).finally(() => { if (inflight.get(key) === entry) inflight.delete(key); });
+        inflight.set(key, slot = entry);
+      }
+      let cur = slot; cur.n++;
+      return new Promise<ReadResultFor<Q>>((res, rej) => {
+        let done = false,
+          onAbort = (): void => { if (done) return; done = true; if (--cur.n <= 0) { if (inflight.get(key) === cur) inflight.delete(key); cur.ac.abort(); } rej(ab()); },
+          fin = (fn: () => void) => { if (!done) { done = true; signal.removeEventListener('abort', onAbort); fn(); } };
+        signal.addEventListener('abort', onAbort, { once: true });
+        cur.p.then((w) => fin(() => { try { res(decRead(query, w.d, w.sq, w.h) as ReadResultFor<Q>); } catch (e) { rej(e); } }), (e) => fin(() => rej(e)));
+      });
+    },
+    toOp = async (ev: WireStoreEvent, sig: AbortSignal): Promise<SyncDeltaOp | null> => {
+      let p = isO(ev.payload) ? ev.payload : {}, k = ev.kind, ver = isQ(p.version) ? { version: p.version } : {}, id = isS(p.id) ? p.id : ev.target;
+      if (k === 'node.put') {
+        let n = asNode({ ...p, updated_at: p.updated_at ?? ev.createdAt }); if (n) return { kind: 'put_node', node: n };
+        let r = await read(ev.storeId, { kind: 'node', id }, sig);
+        return r.node ? { kind: 'put_node', node: r.node } : { kind: 'delete_node', id, ...ver };
+      }
+      if (k === 'node.deleted') return { kind: 'delete_node', id, ...ver };
+      if (k === 'node.tags_added' || k === 'node.tags_removed') return isS(p.id) && isA(p.tags) && isQ(p.version) ? { kind: 'set_tags', id: p.id, tags: p.tags.filter(isS), version: p.version, updated_at: ev.createdAt } : null;
+      if ((k === 'edge.put' || k === 'edge.deleted') && isS(p.src) && isS(p.dst)) { let ek = isS(p.kind) ? p.kind : '', dst = p.dst as Handle; return k === 'edge.put' ? { kind: 'put_edge', edge: { src: p.src, dst, kind: ek, created_at: ev.createdAt } } : { kind: 'delete_edge', src: p.src, dst, edgeKind: ek }; }
+      if ((k === 'table.put' || k === 'table.patch' || k === 'table.deleted') && isS(p.table) && isPk(p.pk)) {
+        let { table, pk } = p;
+        if (k === 'table.deleted') return { kind: 'table_delete', table, pk };
+        if (k === 'table.patch' && isO(p.fields)) return { kind: 'table_patch', table, pk, fields: mapV(p.fields, unSql), ...ver };
+        let inl = asRow(table, isO(p.row) ? p.row : p, pk); if (inl) return { kind: 'table_put', row: inl };
+        let intPk = '' + +pk === pk && Number.isSafeInteger(+pk) ? +pk : null,
+          getR = (key: string | number, a4: boolean): Promise<TableRowRecord | null | typeof E400> => read(ev.storeId, { kind: 'table_get', table, pk: key }, sig)
+            .then((r) => r.items[0] ?? null, (e: unknown) => { if (a4 && isO(e) && e.status === 400) return E400; throw e; }),
+          first = await getR(pk, intPk !== null), row = first === E400 ? (await getR(intPk!, false)) as TableRowRecord | null : first;
+        if (!row) return { kind: 'table_delete', table, pk: first === E400 ? intPk! : pk };
+        if (k === 'table.patch' && isA(p.fields)) { let fields: Record<string, SqlScalar> = {}; for (let c of p.fields) if (isS(c) && c in row.fields) fields[c] = row.fields[c]!; return { kind: 'table_patch', table, pk: row.pk, fields, ...(row.version !== undefined && { version: row.version }) }; }
+        return { kind: 'table_put', row };
+      }
+      return { kind: 'emit_event', eventKind: k, target: ev.target, ...(isO(ev.payload) && { payload: ev.payload as JsonObject }) };
+    },
+    connectMany = (cursors: readonly SyncCursor[], emit: (e: InboundSyncEvent) => void, signal: AbortSignal): void => {
+      if (closed || signal.aborted || !cursors.length) return;
+      let ac = new AbortController(), q = Promise.resolve(), g = 0,
+        norm: WireStoreCursor[] = cursors.map((c) => ({ storeId: c.storeId, storeUid: c.storeUid ?? c.storeEpoch ?? null, sinceSeq: c.sinceSeq, ...(c.schemaVersion != null && { schemaVersion: c.schemaVersion }) })),
+        sub = {
+          stores: new Map(norm.map((c) => [c.storeId, c])), emit,
+          reset() { g++; ac.abort(); ac = new AbortController(); q = Promise.resolve(); },
+          push(ev: WireStoreEvent) {
+            let my = g, sig = ac.signal, alive = () => my === g && !sig.aborted && !signal.aborted;
+            q = q.then(async () => {
+              if (!alive() || auth) return;
+              try {
+                let op = await toOp(ev, sig);
+                if (!alive() || auth) return;
+                let c = sub.stores.get(ev.storeId); if (c && ev.seq > c.sinceSeq) sub.stores.set(ev.storeId, { ...c, sinceSeq: ev.seq });
+                emit({ kind: 'delta', storeId: ev.storeId, txSeq: ev.seq, lastSeq: ev.seq, ops: op ? [op] : [], ...(ev.clientOpId && { echoedOpIds: [ev.clientOpId] }) });
+              } catch (e) {
+                if (alive() && !(e instanceof Error && e.name === 'AuthRequiredError')) { sub.reset(); emit({ kind: 'resync', storeId: ev.storeId, reason: 'gap_exceeded' }); }
+              }
+            });
+          },
+        };
+      subs.add(sub);
+      auth ? emit({ kind: 'status', state: 'auth_required' }) : sendSub(norm);
+      signal.addEventListener('abort', () => {
+        if (!subs.delete(sub)) return; sub.reset();
+        let rm = [...sub.stores.keys()].filter((k) => ![...subs].some((x) => x.stores.has(k)));
+        if (rm.length) br?.send({ type: 'unsubscribe', tabId, storeIds: rm });
+        if (!subs.size) hide();
+      }, { once: true });
+    },
+    close = (): void => {
+      if (closed) return; closed = true; o.signal?.removeEventListener('abort', close);
+      for (let s of subs) s.reset(); subs.clear(); for (let c of inflight.values()) c.ac.abort(); inflight.clear(); hide();
+      for (let [ev, fn] of evs) G.removeEventListener?.(ev, fn);
+      G.document?.removeEventListener?.('visibilitychange', vis);
     };
-    subs.add(sub);
-    if (auth) emit({ kind: 'status', state: 'auth_required' });
-    else openBr().send({ type: 'subscribe', tabId, visible: globalThis.document?.visibilityState !== 'hidden', cursors: norm });
-    signal.addEventListener('abort', () => {
-      if (!subs.delete(sub)) return; sub.reset();
-      const rm = [...sub.stores.keys()].filter((k) => ![...subs].some((x) => x.stores.has(k)));
-      if (rm.length) br?.send({ type: 'unsubscribe', tabId, storeIds: rm });
-      if (!subs.size) hide();
-    }, { once: true });
-  };
-  const close = (): void => {
-    if (closed) return; closed = true; o.signal?.removeEventListener('abort', close);
-    for (const s of subs) s.reset(); subs.clear(); for (const c of inflight.values()) c.ac.abort(); inflight.clear(); hide();
-    for (const [ev, fn] of [['online', retry], ['offline', offline], ['pagehide', hide], ['pageshow', show]] as const) globalThis.removeEventListener?.(ev, fn);
-    globalThis.document?.removeEventListener?.('visibilitychange', vis);
-  };
-  if (o.signal?.aborted) close(); else o.signal?.addEventListener('abort', close, { once: true });
+  for (let [ev, fn] of evs) G.addEventListener?.(ev, fn);
+  G.document?.addEventListener?.('visibilitychange', vis);
+  o.signal?.aborted ? close() : o.signal?.addEventListener('abort', close, { once: true });
 
   return {
     tabId, get mode() { return mode; }, get uiVersion() { return uiVer; },
     connect: (c, fn, s) => connectMany([c], fn, s), connectMany, read, close,
     resumeAuth() { auth = false; if (br) br.send({ type: 'resume_auth' }); else if (subs.size) { openBr().send({ type: 'resume_auth' }); resub(); } },
     async commit(req, signal) {
-      if (!isValidClientOpId(req.clientOpId)) return { ok: false, kind: 'validation', message: 'Invalid client_op_id', sent: false };
-      if (closed || signal.aborted || globalThis.navigator?.onLine === false) return { ok: false, kind: 'network', message: 'Unavailable', sent: false };
+      let fail = (kind: CommitErrorKind | 'network' | 'auth_required' | 'unknown', message: string, sent = true, x?: object): TransportCommitResult => ({ ok: false, kind, message, sent, ...x });
+      if (!isValidClientOpId(req.clientOpId)) return fail('validation', 'Invalid client_op_id', false);
+      if (closed || signal.aborted || G.navigator?.onLine === false) return fail('network', 'Unavailable', false);
       bumpGen(req.storeId);
       let r: Response;
       try {
-        const preconditions = req.preconditions.map((p) => 'TableVersion' in p ? { TableVersion: { ...p.TableVersion, pk: toSql(p.TableVersion.pk) } } : p);
-        r = await fx(url('/api/commit', req.storeId), { method: 'POST', credentials: 'same-origin', cache: 'no-store', signal, headers: { 'content-type': 'application/json' }, body: JSON.stringify({ client_op_id: req.clientOpId, preconditions, ops: req.ops.map(encOp) }) });
-      } catch (e) { return { ok: false, kind: 'network', message: e instanceof Error ? e.message : 'Network error', sent: true }; }
+        let preconditions = req.preconditions.map((p) => 'TableVersion' in p ? { TableVersion: { ...p.TableVersion, pk: toSql(p.TableVersion.pk) } } : p);
+        r = await call('/api/commit', req.storeId, signal, JSON.stringify({ client_op_id: req.clientOpId, preconditions, ops: req.ops.map(encOp) }));
+      } catch (e) { return fail('network', e instanceof Error ? e.message : 'Network error'); }
       finally { bumpGen(req.storeId); }
-      const raw: unknown = await r.json().catch(() => null), d = isO(raw) ? raw : {};
-      if (r.status === 202) return { ok: false, kind: 'unknown', message: 'pending', sent: true, pending: true };
-      if (r.ok && isQ(d['head_seq'])) {
-        const nodeIds: string[] = [], nv: Record<EntityKey, number> = {}, opPks = new Map<string, (string | number)[]>();
-        for (const op of req.ops) if ('TablePut' in op || 'TablePatch' in op) { const x = 'TablePut' in op ? op.TablePut : op.TablePatch; if (isS(x.pk) || typeof x.pk === 'number') { const a = opPks.get(x.table) ?? []; a.push(x.pk); opPks.set(x.table, a); } }
-        for (const x of Array.isArray(d['nodes']) ? d['nodes'] : []) { const n = asNode(x); if (n) { nodeIds.push(n.id); nv[`node:${n.id}`] = n.version; } }
-        for (const x of Array.isArray(d['table_rows']) ? d['table_rows'] : []) if (isO(x) && isS(x['table'])) {
-          const hint = isS(x['pk']) || typeof x['pk'] === 'number' ? x['pk'] : opPks.get(x['table'])?.shift();
-          const row = asRow(x['table'], x['row'], hint); if (row?.version !== undefined) nv[`row:${row.table}:${JSON.stringify(row.pk)}`] = row.version;
+      let raw = await rJson(r), d = isO(raw) ? raw : {}, s = r.status;
+      if (s === 202) return fail('unknown', 'pending', true, { pending: true });
+      if (r.ok && isQ(d.head_seq)) {
+        let nodeIds: string[] = [], nv: Record<EntityKey, number> = {}, opPks = new Map<string, (string | number)[]>();
+        for (let op of req.ops) if ('TablePut' in op || 'TablePatch' in op) { let x = 'TablePut' in op ? op.TablePut : op.TablePatch; if (isPk(x.pk)) { let a = opPks.get(x.table) ?? []; a.push(x.pk); opPks.set(x.table, a); } }
+        for (let x of arr(d.nodes)) { let n = asNode(x); if (n) { nodeIds.push(n.id); nv[`node:${n.id}`] = n.version; } }
+        for (let x of arr(d.table_rows)) if (isO(x) && isS(x.table)) {
+          let row = asRow(x.table, x.row, isPk(x.pk) ? x.pk : opPks.get(x.table)?.shift()); if (row?.version !== undefined) nv[`row:${row.table}:${JSON.stringify(row.pk)}`] = row.version;
         }
-        const out: Record<string, unknown> = { ok: true, headSeq: d['head_seq'] };
-        if (nodeIds.length) out['nodeIds'] = nodeIds; if (Object.keys(nv).length) out['newVersions'] = nv;
-        if (d['deduped'] === true) out['deduplicated'] = true; if (d['outcome_truncated'] === true) out['outcomeTruncated'] = true;
+        let out: Record<string, unknown> = { ok: true, headSeq: d.head_seq };
+        if (nodeIds.length) out.nodeIds = nodeIds; if (Object.keys(nv).length) out.newVersions = nv;
+        if (d.deduped === true) out.deduplicated = true; if (d.outcome_truncated === true) out.outcomeTruncated = true;
         return out as TransportCommitResult;
       }
-      const message = isS(d['error']) ? d['error'] : `commit ${r.status}`, code = isS(d['code']) ? d['code'] : undefined, s = r.status;
-      if (s === 401 || (s === 403 && !/permission denied|veto/i.test(message))) { onAuth(); return { ok: false, kind: 'auth_required', message, sent: true }; }
-      if (s === 403) return { ok: false, kind: /veto/i.test(message) ? 'vetoed' : 'permission', message, sent: true };
+      let msg = isS(d.error) ? d.error : `commit ${s}`, code = isS(d.code) ? d.code : undefined;
+      if (isAuth(s, msg)) { onAuth(); return fail('auth_required', msg); }
+      if (s === 403) return fail(/veto/i.test(msg) ? 'vetoed' : 'permission', msg);
       if (s === 409) {
-        if (code === 'E_IDEMPOTENCY_MISMATCH' || code === 'E_OP_UNKNOWN') return { ok: false, kind: code === 'E_OP_UNKNOWN' ? 'unknown' : 'idempotency', code, message, sent: true };
-        const rec = (d['server_record'] ?? null) as JsonValue, serverNode = asNode(rec);
-        const tv = req.preconditions.find((p): p is Extract<Precondition, { TableVersion: unknown }> => 'TableVersion' in p)?.TableVersion;
-        const serverRow = !serverNode && tv && (isS(tv.pk) || typeof tv.pk === 'number') ? asRow(tv.table, rec, tv.pk) : null;
-        const out: Record<string, unknown> = { ok: false, kind: 'precondition', code: code ?? 'E_CAS_CONFLICT', message, sent: true, serverRecord: rec, serverNode, serverRow };
-        if (isQ(d['seq'])) out['seq'] = d['seq']; if (isS(d['store_uid'])) out['storeUid'] = d['store_uid']; if (isQ(d['server_version'])) out['serverVersion'] = d['server_version'];
-        return out as TransportCommitResult;
+        if (code === 'E_IDEMPOTENCY_MISMATCH' || code === 'E_OP_UNKNOWN') return fail(code === 'E_OP_UNKNOWN' ? 'unknown' : 'idempotency', msg, true, { code });
+        let serverRecord = (d.server_record ?? null) as JsonValue, serverNode = asNode(serverRecord),
+          tv = req.preconditions.find((p): p is Extract<Precondition, { TableVersion: unknown }> => 'TableVersion' in p)?.TableVersion,
+          serverRow = !serverNode && tv && isPk(tv.pk) ? asRow(tv.table, serverRecord, tv.pk) : null,
+          out: Record<string, unknown> = { code: code ?? 'E_CAS_CONFLICT', serverRecord, serverNode, serverRow };
+        setIf(out, 'seq', d.seq, isQ); setIf(out, 'storeUid', d.store_uid, isS); setIf(out, 'serverVersion', d.server_version, isQ);
+        return fail('precondition', msg, true, out);
       }
-      const ra = r.headers.get('retry-after')?.trim(), rn = ra ? (Number.isFinite(Number(ra)) ? Math.max(0, Math.round(Number(ra) * 1_000)) : Math.max(0, Date.parse(ra) - Date.now())) : NaN;
-      const kind: CommitErrorKind = s === 400 || s === 422 ? 'validation' : s === 508 ? 'depth' : 'backend';
-      return { ok: false, kind, message, sent: true, ...(code ? { code } : {}), ...(Number.isFinite(rn) ? { retryAfterMs: rn } : {}) };
+      let ra = r.headers.get('retry-after')?.trim(), rn = ra ? Math.max(0, Number.isFinite(+ra) ? Math.round(+ra * 1e3) : Date.parse(ra) - Date.now()) : NaN;
+      return fail(s === 400 || s === 422 ? 'validation' : s === 508 ? 'depth' : 'backend', msg, true, { ...(code && { code }), ...(Number.isFinite(rn) && { retryAfterMs: rn }) });
     },
     async probeOp(storeId, clientOpId, signal) {
       if (!isValidClientOpId(clientOpId)) throw new Error('Invalid client_op_id');
-      const r = await fx(url(`/api/ops/${encodeURIComponent(clientOpId)}`, storeId), { credentials: 'same-origin', cache: 'no-store', signal });
+      let r = await call(`/api/ops/${encodeURIComponent(clientOpId)}`, storeId, signal);
       if (r.status === 401 || r.status === 403) { onAuth(); throw authErr(); }
       if (r.status === 404) return { status: 'not_found', committed: false, notFound: true };
-      const d: unknown = await r.json().catch(() => null);
-      if (!r.ok || !isO(d)) throw new Error(isO(d) && isS(d['error']) ? d['error'] : `probe ${r.status}`);
-      const st = d['status'], status: OpProbeStatus = st === 'pending' || st === 'committed' || st === 'rejected' || st === 'unknown' ? st : 'unknown';
-      const out: Record<string, unknown> = { status, committed: status === 'committed' };
-      if (isQ(d['seq'])) out['headSeq'] = d['seq']; if (isS(d['boot_id'])) out['bootId'] = d['boot_id'];
-      if ('outcome' in d) out['outcome'] = d['outcome']; if (isS(d['error'])) out['error'] = d['error'];
+      let d = await rJson(r);
+      if (!r.ok || !isO(d)) throw new Error(isO(d) && isS(d.error) ? d.error : `probe ${r.status}`);
+      let st = d.status, status: OpProbeStatus = st === 'pending' || st === 'committed' || st === 'rejected' ? st : 'unknown',
+        out: Record<string, unknown> = { status, committed: status === 'committed' };
+      setIf(out, 'headSeq', d.seq, isQ); setIf(out, 'bootId', d.boot_id, isS); setIf(out, 'error', d.error, isS);
+      if ('outcome' in d) out.outcome = d.outcome;
       return out as unknown as OpProbeResult;
     },
   };

@@ -219,7 +219,7 @@ fn ensure_turn_tracker(ctx: &mut Context) -> WatcherTurnTracker {
     let tracker = WatcherTurnTracker::default();
     ctx.extensions.insert(tracker.clone());
     let tr = tracker.clone();
-    ctx.func(impromptu_host::annotate_contract(
+    ctx.func(impromptu_core::annotate_contract(
         Func::on(
             "store_watcher.turn_tracker",
             ["turn.start", "turn.parked", "turn.resumed", "turn.done"],
@@ -228,7 +228,7 @@ fn ensure_turn_tracker(ctx: &mut Context) -> WatcherTurnTracker {
                     .ctx
                     .as_ref()
                     .and_then(|c| {
-                        let t = impromptu_host::ContextTurnExt::trusted(c.as_ref());
+                        let t = impromptu_turn::ContextTurnExt::trusted(c.as_ref());
                         opt_trimmed(t.get("spawn_id").and_then(Value::as_str))
                     })
                     .unwrap_or_default();
@@ -986,7 +986,7 @@ impl StoreWatcher {
             (self.cfg.turn && self.turn_active.is_none()).then(|| ensure_turn_tracker(ctx));
         let base = self.clone();
         ctx.source_with_ctx(move |ac, sink, stop| {
-            let trusted = impromptu_host::ContextTurnExt::trusted(ac);
+            let trusted = impromptu_turn::ContextTurnExt::trusted(ac);
             let t = trusted.as_ref();
             let mut w = base.clone();
             let sid = opt_trimmed(t.get("spawn_id").and_then(Value::as_str));

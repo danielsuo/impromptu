@@ -269,7 +269,7 @@ micro-hygiene is clean):
         require disabled/omitted-path coverage for new toggles.
     -   In Impromptu repositories, verify the author completed the Pre-Submit
         Clean-Up & Feature-Modularity Gate in
-        `skills/developing-impromptu/SKILL.md` (§5a) before approving
+        `plugins/flywheel/skills/flywheel/SKILL.md` (§5a) before approving
         merge-queue submission.
 
 --------------------------------------------------------------------------------

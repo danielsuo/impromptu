@@ -5,7 +5,8 @@ use crate::auth::{authority_host, is_http_untrusted, resolve_http_caller};
 use crate::config::validate_combined_config;
 use crate::server::{blocking, hdr, json_ok, AppState};
 use crate::settings::{
-    BUILTIN_UI_THEME_IDS, UI_COLOR_SCHEME_VALUES, UI_CONTRAST_VALUES, UI_DENSITY_VALUES,
+    BUILTIN_UI_THEME_IDS, DEFAULT_UI_COLOR_SCHEME, DEFAULT_UI_THEME_ID, UI_COLOR_SCHEME_VALUES,
+    UI_CONTRAST_VALUES, UI_DENSITY_VALUES,
 };
 use crate::shortcuts::{ShortcutsConfig, SHORTCUT_SCHEMA_KEYS};
 use crate::upgrade::{DevConfig, UpgradeConfig};
@@ -14,19 +15,22 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::Response;
-use impromptu_host::config::{
-    build_config_provenance, build_settings_snapshot, default_config_path, insert_segments,
-    is_bundle_default_config_path, is_loopback_host, opt_trimmed, parse_user_config_toml,
-    patch_user_config_toml, read_user_config_raw, redact_secrets, redact_user_config_toml,
-    split_setting_path, try_load_config, BootSettingsSnapshot, ConfigProvenance, PatchOptions,
-    ProvenanceLayerKind, SettingDiagnostic, SettingOwner, SettingsCatalog, SettingsErrorCode,
-    SettingsFileView, SettingsLayerInput, SettingsPatchError, SettingsPatchRequest,
-    SettingsSnapshot, SnapshotBuildParams, EMPTY_CONFIG_SHA256, MAX_USER_CONFIG_BYTES,
+use impromptu_core::config::{default_config_path, is_bundle_default_config_path, is_loopback_host, match_role_entry, opt_trimmed, try_load_config};
+use impromptu_core::redact::redact_secrets;
+use impromptu_services::settings::{
+    build_config_provenance, build_settings_snapshot, insert_segments, split_setting_path,
+    BootSettingsSnapshot, ConfigProvenance, ProvenanceLayerKind, SettingOwner, SettingsCatalog,
+    SettingsFileView, SettingsLayerInput, SettingsSnapshot, SnapshotBuildParams,
 };
-use impromptu_host::plugin::discovery::load_spec_from_path;
-use impromptu_host::plugin::{PluginHost, PluginReloadHandle, PluginSpec};
+use impromptu_services::settings_patch::{
+    parse_user_config_toml, patch_user_config_toml, read_user_config_raw, redact_user_config_toml,
+    PatchOptions, SettingDiagnostic, SettingsErrorCode, SettingsPatchError, SettingsPatchOp,
+    SettingsPatchRequest, EMPTY_CONFIG_SHA256, MAX_USER_CONFIG_BYTES,
+};
+use impromptu_core::plugin::discovery::load_spec_from_path;
+use impromptu_core::plugin::{PluginReloadHandle, PluginSpec};
+use impromptu_services::plugin_host::PluginHost;
 use impromptu_store::{epoch_now_ms, Caller, DEFAULT_HUMAN_PRINCIPAL};
-use impromptu_host::config::match_role_entry;
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,14 +48,14 @@ pub struct SettingsOverride {
 
 impl std::fmt::Debug for SettingsOverride {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let leaf_is_secret = impromptu_host::config::split_setting_path(&self.path)
+        let leaf_is_secret = impromptu_services::settings::split_setting_path(&self.path)
             .ok()
             .and_then(|s| s.last().cloned())
-            .is_some_and(|k| impromptu_host::config::is_secret_setting_key(&k));
+            .is_some_and(|k| impromptu_services::settings::is_secret_setting_key(&k));
         let safe_value = if leaf_is_secret {
             Value::String("[REDACTED]".into())
         } else {
-            let scrubbed = impromptu_host::config::scrub_nested_secrets(&self.value);
+            let scrubbed = impromptu_services::settings::scrub_nested_secrets(&self.value);
             match scrubbed {
                 Value::String(s) => Value::String(redact_secrets(&s)),
                 other => other,
@@ -184,13 +188,13 @@ pub fn build_core_settings_catalog(plugin_specs: &[PluginSpec]) -> SettingsCatal
             "x-section": "ui",
             "x-category": "appearance",
             "x-title": "Appearance & UI Server",
-            "x-description": "Theme, color scheme, density, contrast, and HTTP UI server listener settings.",
+            "x-description": "Theme, color scheme, density, contrast, logo colors, and HTTP UI server listener settings.",
             "x-order": 10,
             "properties": {
                 "theme": {
                     "type": "string",
                     "enum": theme_ids,
-                    "default": "default",
+                    "default": DEFAULT_UI_THEME_ID,
                     "title": "Theme",
                     "description": "Active visual theme preset.",
                     "x-reload": "hot"
@@ -198,7 +202,7 @@ pub fn build_core_settings_catalog(plugin_specs: &[PluginSpec]) -> SettingsCatal
                 "color_scheme": {
                     "type": "string",
                     "enum": UI_COLOR_SCHEME_VALUES,
-                    "default": "system",
+                    "default": DEFAULT_UI_COLOR_SCHEME,
                     "title": "Color scheme",
                     "description": "Preferred light, dark, or system color scheme.",
                     "x-reload": "hot"
@@ -217,6 +221,20 @@ pub fn build_core_settings_catalog(plugin_specs: &[PluginSpec]) -> SettingsCatal
                     "default": "system",
                     "title": "Contrast",
                     "description": "Accessible contrast preference.",
+                    "x-reload": "hot"
+                },
+                "logo_fg": {
+                    "type": "string",
+                    "default": crate::logo::DEFAULT_LOGO_FG,
+                    "title": "Logo text color",
+                    "description": "Hex color (#RGB or #RRGGBB) for the monospace lowercase i glyph.",
+                    "x-reload": "hot"
+                },
+                "logo_bg": {
+                    "type": "string",
+                    "default": crate::logo::DEFAULT_LOGO_BG,
+                    "title": "Logo background color",
+                    "description": "Hex color (#RGB or #RRGGBB) for the logo tile background.",
                     "x-reload": "hot"
                 },
                 "enabled": {
@@ -415,6 +433,14 @@ pub fn build_core_settings_catalog(plugin_specs: &[PluginSpec]) -> SettingsCatal
             "x-description": "Optional external command invoked when user UI feedback is submitted.",
             "x-order": 25,
             "properties": {
+                "channel": {
+                    "type": ["string", "null"],
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "title": "Feedback channel",
+                    "description": "Optional chat channel where submitted UI feedback is posted as a root message (e.g. main or imp::<plugin>).",
+                    "x-reload": "hot"
+                },
                 "script": {
                     "type": ["string", "null"],
                     "minLength": 1,
@@ -713,7 +739,7 @@ pub(crate) fn collect_plugin_specs_for_settings(
             }
             Some(existing) => {
                 if let Some(ref dyn_schema) = spec.config_schema {
-                    impromptu_host::plugin::merge_dynamic_config_schema(existing, dyn_schema);
+                    impromptu_core::plugin::merge_dynamic_config_schema(existing, dyn_schema);
                 }
                 for lg in &spec.groups {
                     if let Some(ref gschema) = lg.config_schema {
@@ -790,7 +816,7 @@ fn build_overrides_layer(
     for entry in entries {
         if let Ok(segs) = split_setting_path(&entry.path) {
             insert_segments(&mut root, &segs, entry.value.clone());
-            let canonical = impromptu_host::config::join_setting_path(&segs);
+            let canonical = impromptu_services::settings::join_setting_path(&segs);
             labels.insert(canonical, entry.label.clone());
         }
     }
@@ -1445,9 +1471,33 @@ struct SettingsPatchResponse {
 fn is_browser_only_ui_setting(path: &str) -> bool {
     matches!(
         path,
-        "ui.theme" | "ui.color_scheme" | "ui.density" | "ui.contrast"
+        "ui.theme"
+            | "ui.color_scheme"
+            | "ui.density"
+            | "ui.contrast"
+            | "ui.logo_fg"
+            | "ui.logo_bg"
     ) || path == "ui.shortcuts"
         || path.starts_with("ui.shortcuts.")
+}
+
+/// Normalizes valid `#RGB` / `#RRGGBB` `ui.logo_fg` and `ui.logo_bg` patch values to canonical
+/// lowercase `#rrggbb` before applying so equivalent spellings (e.g. `#FAFAF9`) collapse cleanly
+/// against the default. Invalid values pass through so `patch_user_config_toml` preserves error
+/// priority (`ConfigChanged` / `SettingLocked` / `ConfigReadOnly` before `SettingInvalid`).
+fn normalize_logo_patch_ops(ops: &mut [SettingsPatchOp]) {
+    for op in ops {
+        if let SettingsPatchOp::Set { path, value } = op {
+            if matches!(path.as_str(), "ui.logo_fg" | "ui.logo_bg") {
+                if let Some(canon) = value
+                    .as_str()
+                    .and_then(|raw| crate::logo::HexColor::parse(raw).ok())
+                {
+                    *value = Value::String(canon.to_hex());
+                }
+            }
+        }
+    }
 }
 
 /// `PATCH /api/settings` — atomically validates and applies 1..=64 `set`/`unset` operations to
@@ -1511,7 +1561,7 @@ pub(crate) async fn handle_patch_settings(
         );
     }
 
-    let req: SettingsPatchRequest = match serde_json::from_slice(&body) {
+    let mut req: SettingsPatchRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
             return patch_error_response(
@@ -1524,6 +1574,7 @@ pub(crate) async fn handle_patch_settings(
             );
         }
     };
+    normalize_logo_patch_ops(&mut req.ops);
 
     let cfg = s.cfg.clone();
     let host = Arc::clone(&s.plugin_host);
@@ -1771,6 +1822,8 @@ mod tests {
             "ui.color_scheme",
             "ui.density",
             "ui.contrast",
+            "ui.logo_fg",
+            "ui.logo_bg",
             "ui.shortcuts",
             "ui.shortcuts.preset",
             "ui.shortcuts.bindings.\"workbench.view.chat\"",
@@ -1781,6 +1834,7 @@ mod tests {
             "ui.port",
             "ui.bind",
             "ui.enabled",
+            "ui.feedback.channel",
             "ui.feedback.script",
             "plugins.swarm.enabled",
             "plugins.paths",

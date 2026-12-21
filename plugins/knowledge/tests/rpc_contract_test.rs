@@ -1,14 +1,24 @@
 //! Live NDJSON binary & `MethodSpec` contract parity tests for `plugins/knowledge/`.
 
-use impromptu_host::plugin::{
-    parse_plugin_manifest_str, validate_hello_methods, validate_hello_surface_methods,
-    EventHandleResult, EventParams, HelloParams, HelloReply, PluginPolicyConfig, ShutdownParams,
-    ToolCallParams, ToolCallResult, ToolsListParams, ToolsListResult, METHOD_EVENT_HANDLE,
-    METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    parse_plugin_manifest_str,
+    validate_hello_surface_methods,
+    EventParams,
+    HelloParams,
+    HelloReply,
+    PluginPolicyConfig,
+    ShutdownParams,
+    ToolCallParams,
+    ToolsListParams,
+    ToolsListResult,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{
-    MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry, RPC_METHODS_METHOD,
-};
+use impromptu_turn::plugin::{validate_hello_methods, EventHandleResult, ToolCallResult};
+use impromptu_core::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
 use impromptu_knowledge::{
     find_knowledge_bin, knowledge_host_methods, knowledge_plugin_methods, methods, plugin_builder,
     CreateKnowledgeReq, DeleteKnowledgeResp, KnowledgeConfig, KnowledgeReadResult,
@@ -213,7 +223,7 @@ async fn live_ndjson_knowledge_binary_roundtrips_tools_rpcs_and_turn_start() {
                 rpc_version: RPC_VERSION,
                 agent_id: "worker5603".into(),
                 config: serde_json::to_value(KnowledgeConfig::default()).unwrap(),
-                host: impromptu_host::plugin::HostContext {
+                host: impromptu_core::plugin::HostContext {
                     store_target: Some("memory".into()),
                     principal: Some("worker5603".into()),
                     ..Default::default()

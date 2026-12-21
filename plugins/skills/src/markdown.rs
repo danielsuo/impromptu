@@ -4,6 +4,46 @@ use serde::{Deserialize, Serialize};
 use serde_yaml::Value as Yaml;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+/// Composition mode for a `SKILL.md` across stack/search layers.
+///
+/// - [`Self::Replace`] (default when `mode:` is omitted): shadows any lower-precedence skill of
+///   the same name.
+/// - [`Self::Append`]: additively composes onto an existing lower-precedence base skill of the
+///   same name (preserving base frontmatter & body, appending overlay body, unioning additive
+///   lists, and recording the overlay path for progressive-disclosure reads).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SkillOverlayMode {
+    #[default]
+    Replace,
+    Append,
+}
+
+impl SkillOverlayMode {
+    pub fn is_replace(&self) -> bool {
+        matches!(self, Self::Replace)
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "replace" => Ok(Self::Replace),
+            "append" => Ok(Self::Append),
+            other => Err(format!(
+                "invalid skill mode '{other}': expected 'replace' or 'append'"
+            )),
+        }
+    }
+}
+
+impl FromStr for SkillOverlayMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -11,6 +51,12 @@ pub struct Skill {
     pub name: String,
     pub path: PathBuf,
     pub description: String,
+    #[serde(default, skip_serializing_if = "SkillOverlayMode::is_replace")]
+    pub mode: SkillOverlayMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description_append: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlay_paths: Vec<PathBuf>,
     pub version: Option<String>,
     pub author: Option<String>,
     pub license: Option<String>,
@@ -118,6 +164,14 @@ struct SkillFrontmatter {
     name: Option<String>,
     #[serde(deserialize_with = "de_opt_scalar")]
     description: Option<String>,
+    #[serde(default)]
+    mode: Option<Yaml>,
+    #[serde(
+        rename = "description-append",
+        alias = "description_append",
+        deserialize_with = "de_opt_scalar"
+    )]
+    description_append: Option<String>,
     #[serde(deserialize_with = "de_opt_scalar")]
     version: Option<String>,
     #[serde(alias = "authors", deserialize_with = "de_opt_scalar")]
@@ -193,6 +247,19 @@ pub fn parse_skill_markdown(path: impl AsRef<Path>, raw: &str) -> Result<Skill, 
     let fm: SkillFrontmatter = serde_yaml::from_str::<Option<SkillFrontmatter>>(split_fm(raw)?.0)
         .map_err(|e| format!("YAML error in {}: {e}", p.display()))?
         .unwrap_or_default();
+    let mode = match fm.mode {
+        None | Some(Yaml::Null) => SkillOverlayMode::Replace,
+        Some(Yaml::String(s)) => {
+            SkillOverlayMode::parse(&s).map_err(|e| format!("{}: {e}", p.display()))?
+        }
+        Some(other) => {
+            return Err(format!(
+                "{}: invalid skill mode {other:?}: expected 'replace' or 'append'",
+                p.display()
+            ));
+        }
+    };
+    let description_append = fm.description_append.filter(|s| !s.is_empty());
     let fallback_name = p
         .parent()
         .and_then(|d| d.file_name())
@@ -215,6 +282,9 @@ pub fn parse_skill_markdown(path: impl AsRef<Path>, raw: &str) -> Result<Skill, 
             .unwrap_or_else(|| fallback_name.into()),
         path: p,
         description: fm.description.unwrap_or_default(),
+        mode,
+        description_append,
+        overlay_paths: Vec::new(),
         version: fm.version,
         author: fm.author,
         license: fm.license,
@@ -315,6 +385,117 @@ pub(crate) fn src_str(s: &Skill) -> String {
     }
 }
 
+fn union_strings(dst: &mut Vec<String>, src: Vec<String>) {
+    for item in src {
+        if !dst.contains(&item) {
+            dst.push(item);
+        }
+    }
+}
+
+pub(crate) fn append_body_segment(dst: &mut String, extra: &str) {
+    let trimmed = extra.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !dst.trim().is_empty() {
+        let len = dst.trim_end().len();
+        dst.truncate(len);
+        dst.push_str("\n\n");
+    } else {
+        dst.clear();
+    }
+    dst.push_str(trimmed);
+}
+
+/// Additively composes a `mode: append` overlay [`Skill`] onto `base`, preserving `base`'s
+/// identity, frontmatter, and path while appending optional `description_append`, unioning
+/// additive list fields, merging inline bodies, and recording `overlay.path` in `overlay_paths`.
+pub fn compose_skill_overlay(base: &mut Skill, overlay: Skill) {
+    base.mode = SkillOverlayMode::Replace;
+    if let Some(extra) = overlay
+        .description_append
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if base.description.trim().is_empty() {
+            base.description = extra.to_string();
+        } else {
+            base.description = format!("{} {extra}", base.description.trim_end());
+        }
+    } else if base.description.trim().is_empty() && !overlay.description.trim().is_empty() {
+        base.description = overlay.description;
+    }
+
+    union_strings(&mut base.allowed_tools, overlay.allowed_tools);
+    union_strings(&mut base.deny_tools, overlay.deny_tools);
+    union_strings(&mut base.deny_arg_patterns, overlay.deny_arg_patterns);
+    union_strings(&mut base.roles, overlay.roles);
+    union_strings(&mut base.paths, overlay.paths);
+    union_strings(&mut base.tasks, overlay.tasks);
+    union_strings(&mut base.verifiers, overlay.verifiers);
+    union_strings(&mut base.require_verifiers_for, overlay.require_verifiers_for);
+    union_strings(&mut base.tags, overlay.tags);
+    union_strings(&mut base.dependencies, overlay.dependencies);
+    union_strings(&mut base.hooks, overlay.hooks);
+    base.metadata.extend(overlay.metadata);
+
+    if let Some(ov_body) = overlay.body.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
+        let mut combined = base.body.clone().unwrap_or_default();
+        append_body_segment(&mut combined, ov_body);
+        base.body = Some(combined);
+    }
+
+    if !overlay.path.as_os_str().is_empty() {
+        base.overlay_paths.push(overlay.path);
+    }
+    for extra_p in overlay.overlay_paths {
+        if !extra_p.as_os_str().is_empty() {
+            base.overlay_paths.push(extra_p);
+        }
+    }
+}
+
+/// Reads the full composed markdown body of `skill`: the base `SKILL.md` body (or inline
+/// `skill.body`) followed by each attached `mode: append` overlay body in deterministic
+/// bottom-to-top order.
+pub fn read_composed_skill_body(skill: &Skill) -> Result<String, String> {
+    let mut out = if !skill.path.as_os_str().is_empty() {
+        let raw = std::fs::read_to_string(&skill.path)
+            .map_err(|e| format!("{}: read failed: {e}", skill.path.display()))?;
+        let (_, base_body) = parse_skill_markdown_with_body(&skill.path, &raw)?;
+        base_body
+    } else {
+        skill.body.as_deref().unwrap_or("").trim().to_string()
+    };
+
+    for ov_path in &skill.overlay_paths {
+        let raw = std::fs::read_to_string(ov_path)
+            .map_err(|e| format!("{}: read failed: {e}", ov_path.display()))?;
+        let (_, ov_body) = parse_skill_markdown_with_body(ov_path, &raw)?;
+        append_body_segment(&mut out, &ov_body);
+    }
+
+    // If a file-backed base skill also received an inline overlay body, append it after disk overlays.
+    if !skill.path.as_os_str().is_empty() {
+        if let Some(inline_extra) = skill.body.as_deref() {
+            append_body_segment(&mut out, inline_extra);
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn format_overlay_paths(paths: &[PathBuf]) -> Option<String> {
+    (!paths.is_empty()).then(|| {
+        paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    })
+}
+
 pub fn render_skills_prompt(skills: &[Skill]) -> String {
     let inv: Vec<_> = skills.iter().filter(|s| s.is_model_invocable()).collect();
     if inv.is_empty() {
@@ -328,7 +509,10 @@ pub fn render_skills_prompt(skills: &[Skill]) -> String {
         } else {
             "path: "
         };
-        out.push_str(&format!("- {}: {} ({pfx}{})\n", s.name, d, src_str(s)));
+        let overlays = format_overlay_paths(&s.overlay_paths)
+            .map(|joined| format!("; overlays: [{joined}]"))
+            .unwrap_or_default();
+        out.push_str(&format!("- {}: {} ({pfx}{}{overlays})\n", s.name, d, src_str(s)));
     }
     out
 }

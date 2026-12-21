@@ -14,9 +14,32 @@ path = "tests/impromptu_test.rs"
 name = "emit_test"
 path = "tests/emit_test.rs"
 
+[[test]]
+name = "substrate_test"
+path = "tests/substrate_test.rs"
+
+[[test]]
+name = "stack_test"
+path = "tests/stack_test.rs"
+
+[[test]]
+name = "rpc_test"
+path = "tests/rpc_test.rs"
+
 [dependencies]
+dirs.workspace = true
+json5.workspace = true
+nix.workspace = true
+process-wrap.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+shellexpand.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 

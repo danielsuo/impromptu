@@ -782,12 +782,12 @@ impl Rbac {
         let Some(p) = config_path.filter(|p| p.exists()) else {
             return Ok(Self::default());
         };
-        let root_val = impromptu_host::config::load_config_json(p)?;
+        let root_val = impromptu_core::config::load_config_json(p)?;
         let root_obj = root_val.as_object();
         if let Some(obj) = root_obj {
-            impromptu_host::config::reject_legacy_plugin_config_keys(obj, Some(p))?;
+            impromptu_core::config::reject_legacy_plugin_config_keys(obj, Some(p))?;
         }
-        let entry = impromptu_host::plugin::resolve_named_plugin_group(
+        let entry = impromptu_core::plugin::resolve_named_plugin_group(
             root_obj, "store", "rbac", true, None, None,
         )?;
         let mut cfg: RbacConfig = if entry.config.is_null() {
@@ -2285,7 +2285,7 @@ impl impromptu_core::Plugin for Rbac {
             return Ok(());
         }
         let policy = self.clone();
-        let func = impromptu_host::annotate_contract(
+        let func = impromptu_core::annotate_contract(
             impromptu_core::Func::on(
                 RBAC_PLUGIN_NAME,
                 ["store.commit.before"],
@@ -2330,11 +2330,11 @@ fn resolve_oop_rbac_config(
     raw_cfg: &serde_json::Value,
     group_configs: &std::collections::BTreeMap<
         String,
-        impromptu_host::plugin::GroupConfigEntry,
+        impromptu_core::plugin::GroupConfigEntry,
     >,
-) -> Result<Rbac, impromptu_host::rpc::RpcError> {
+) -> Result<Rbac, impromptu_core::rpc::RpcError> {
     use crate::elevations::{ElevationsConfig, ELEVATIONS_NAME};
-    use impromptu_host::rpc::{RpcError, RpcErrorCode};
+    use impromptu_core::rpc::{RpcError, RpcErrorCode};
     let mut rbac = if let Some(entry) = group_configs.get(RBAC_PLUGIN_NAME) {
         let mut r = Rbac::from_config_value(&entry.config)
             .map_err(|m| RpcError::new(RpcErrorCode::InvalidParams, m))?;
@@ -2360,12 +2360,19 @@ fn resolve_oop_rbac_config(
 /// Builds the standalone out-of-process `impromptu-rbac` (`scope = "store"`) plugin enforcing
 /// [`Rbac`] on authoritative `store.commit.before` across `impromptu-store` and
 /// external store RPC daemons with zero domain coupling inside `plugins/store/`.
-pub fn build_rbac_oop_plugin() -> impromptu_host::plugin::PluginBuilder {
-    use impromptu_host::plugin::{
-        CallbackDecl, CallbackMode, ConfigReloadParams, ConfigReloadResult, EventHandleResult,
-        EventParams, HelloParams, PluginBuilder, PluginPeerSlot, StateView,
+pub fn build_rbac_oop_plugin() -> impromptu_turn::plugin::PluginBuilder {
+    use impromptu_core::plugin::{
+        CallbackDecl,
+        CallbackMode,
+        ConfigReloadParams,
+        ConfigReloadResult,
+        EventParams,
+        HelloParams,
+        PluginPeerSlot,
+        StateView,
     };
-    use impromptu_host::rpc::{RpcError, RpcErrorCode};
+    use impromptu_turn::plugin::{EventHandleResult, PluginBuilder};
+    use impromptu_core::rpc::{RpcError, RpcErrorCode};
     use std::sync::{Arc, RwLock};
 
     let cbs = vec![CallbackDecl {

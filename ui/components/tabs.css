@@ -20,10 +20,13 @@
       align-items: center;
       gap: var(--imp-space-1);
       min-inline-size: 0;
+      max-inline-size: 100%;
       padding: max(4px, var(--imp-space-1));
       overflow-x: auto;
       overflow-y: hidden;
       overscroll-behavior-x: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-x pan-y;
       scrollbar-width: none;
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     }
@@ -38,6 +41,8 @@
       overflow-x: hidden;
       overflow-y: auto;
       overscroll-behavior-y: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
       border-block-end: 0;
       border-inline-end: var(--imp-border-width) solid var(--imp-border-subtle);
     }

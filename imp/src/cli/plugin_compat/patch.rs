@@ -6,9 +6,7 @@ use super::super::plugin::{
 use super::super::plugin_check::render_tool_table;
 use super::super::plugin_compat_schema::{CompatCode, CompatFinding, Severity};
 use super::{CompatPluginReport, IssuePayload};
-use impromptu_host::plugin::{
-    validate_and_load_plugin_path, PluginManifest, ToolDecl, CORE_PLUGIN_RPC_VERSION,
-};
+use impromptu_core::plugin::{validate_and_load_plugin_path, PluginManifest, ToolDecl, CORE_PLUGIN_RPC_VERSION};
 use std::path::Path;
 use toml_edit::{ArrayOfTables, DocumentMut, Item};
 
@@ -111,7 +109,7 @@ pub(super) fn generate_fixed_toml(
     }
 
     if findings.iter().any(|f| f.code == CompatCode::MissingCapabilities) {
-        let cap_tbl = impromptu_host::config::parse_config_str(Some("toml"), raw)
+        let cap_tbl = impromptu_core::config::parse_config_str(Some("toml"), raw)
             .ok()
             .and_then(|val| serde_json::from_value::<PluginManifest>(val).ok())
             .map(|manifest| {

@@ -17,10 +17,10 @@ name = "speech2text_test"
 path = "tests/speech2text_test.rs"
 
 [dependencies]
+impromptu_turn.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 impromptu_core.workspace = true
-impromptu_host.workspace = true
 reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true

@@ -229,8 +229,8 @@ describe('Edge case 1: all 5 regimes, numeric clamping, sparse/missing fields & 
     assert.equal(unk.errors429Text, '—');
     assert.equal(unk.topbarEligible, false);
 
-    // Mixed scopes expose all 3 scope filters; topbar stays quiet 'ok' with zero glyph.
-    assert.deepEqual(snap.scopes.availableFilters, ['all', 'per-user', 'shared-slot']);
+    // Quota exposes only the two simplified tabs (Slots + Models); topbar stays quiet 'ok' with zero glyph.
+    assert.deepEqual(snap.scopes.availableFilters, ['shared-slot', 'models']);
     assert.equal(snap.pill.severity, 'ok');
     assert.equal(snap.pill.marker, 'none');
     assert.equal(snap.pill.glyph, undefined);
@@ -239,12 +239,12 @@ describe('Edge case 1: all 5 regimes, numeric clamping, sparse/missing fields & 
     assert.equal(snap.kpi.verified429Count1h, null);
   });
 
-  it('hides scope filter tabs when only a single scope category is present', () => {
+  it('always exposes only Slots and Models scope tabs even for single-scope workspaces', () => {
     const single = evaluateQuotaRisk(
       { buckets: [{ bucket_key: 'a:one', provider: 'a', remaining_fraction: 0.9, updated_ms: NOW - MIN }] },
       { nowMs: NOW },
     );
-    assert.deepEqual(single.scopes.availableFilters, []);
+    assert.deepEqual(single.scopes.availableFilters, ['shared-slot', 'models']);
   });
 });
 
@@ -1282,6 +1282,7 @@ describe('R2 regressions: bucket_id isolation & join, omnibox execution contract
     const ac = new AbortController();
     const selected: string[] = [];
     let opened = 0;
+    const openedScopes: Array<string | undefined> = [];
     let refreshed = 0;
     let ro = false;
     const bound = createModelsOmniboxProvider(() => snap, {
@@ -1289,8 +1290,9 @@ describe('R2 regressions: bucket_id isolation & join, omnibox execution contract
       onSelectModel: (id) => {
         selected.push(id);
       },
-      onOpenQuota: () => {
+      onOpenQuota: (scope) => {
         opened += 1;
+        openedScopes.push(scope);
       },
       onRefresh: () => {
         refreshed += 1;
@@ -1308,6 +1310,7 @@ describe('R2 regressions: bucket_id isolation & join, omnibox execution contract
     await refreshItem.onSelect!();
     assert.deepEqual(selected, ['gemini:gemini-2.5-pro']);
     assert.equal(opened, 1);
+    assert.deepEqual(openedScopes, [undefined], '/quota must omit explicit scope so bare ?view=quota selects its default tab');
     assert.equal(refreshed, 1);
 
     // Read-only / tainted mode disables model mutations while keeping /quota navigation active.
@@ -1424,7 +1427,7 @@ describe('R2 regressions: bucket_id isolation & join, omnibox execution contract
     );
 
     assert.equal(({} as Record<string, unknown>)['severity'], undefined);
-    assert.equal(parseQuotaRoute('?view=quota&__proto__=polluted&tab=models')?.scope, 'all');
+    assert.equal(parseQuotaRoute('?view=quota&__proto__=polluted&tab=models')?.scope, 'models');
     assert.equal(({} as Record<string, unknown>)['__proto__'] !== 'polluted', true);
 
     assert.equal(snap.pill.hasStale, true);
@@ -2502,16 +2505,15 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
       { nowMs: NOW, window: '5m' },
     );
 
-    assert.deepEqual(snap.scopes.availableFilters, ['all', 'per-user', 'shared-slot']);
+    assert.deepEqual(snap.scopes.availableFilters, ['shared-slot', 'models']);
     assert.equal(snap.scopes.perUser, 1);
     assert.equal(snap.scopes.sharedSlot, 3);
     assert.equal(snap.scopes.guardrails, 3);
     assert.equal(snap.buckets.length, 4);
 
-    // Filter tabs: per-user/models (1), shared-slot/slots (3), guardrails (3).
-    assert.equal(filterQuotaBuckets(snap, { scope: 'per-user' }).length, 1);
+    // Bucket filter: shared-slot returns the 3 slot pools; models/unscoped leaves all 4 visible.
     assert.equal(filterQuotaBuckets(snap, { scope: 'shared-slot' }).length, 3);
-    assert.equal(filterQuotaBuckets(snap, { scope: 'guardrails' }).length, 3);
+    assert.equal(filterQuotaBuckets(snap, { scope: 'models' }).length, 4);
 
     const slot1 = snap.buckets.find((b) => b.bucketKey === 'slot:shared-slot-1')!;
     assert.ok(slot1);
@@ -2615,7 +2617,7 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
     const wrappedSnap = evaluateQuotaRisk({ models: wrappedModels, buckets: wrappedBuckets }, { nowMs: NOW + 30 * HR, window: '24h' });
     assert.equal(wrappedSnap.scopes.sharedSlot, 1);
     assert.equal(wrappedSnap.scopes.guardrails, 1);
-    const wrappedSlots = filterQuotaBuckets(wrappedSnap, { scope: 'guardrails' }).map((f) => f.bucket);
+    const wrappedSlots = filterQuotaBuckets(wrappedSnap, { scope: 'shared-slot' }).map((f) => f.bucket);
     assert.equal(wrappedSlots.length, 1);
     assert.equal(wrappedSlots[0]!.bucketKey, 'slot:shared-slot-1');
     const stalePlot = buildQuotaPlotSpec(wrappedSnap, wrappedSlots, { dim: 'input_tps' });
@@ -2725,16 +2727,29 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
     assert.ok(kinds.has('quota_429'));
   });
 
-  it('keeps pure per-user OSS setups clean with zero shared-slot chrome and parses ?view=quota&tab=guardrails cleanly', async () => {
-    const { formatQuotaRoute, parseQuotaParams, parseQuotaRoute } = await import('../dist/index.js');
+  it('keeps pure per-user OSS setups clean and normalizes legacy ?tab=all|user|per-user|rules|guardrails to slots', async () => {
+    const { formatQuotaRoute, hasSharedSlotDefault, isLegacyQuotaTab, parseQuotaParams, parseQuotaRoute } = await import('../dist/index.js');
+    assert.equal(parseQuotaParams({ view: 'quota' }).scope, undefined);
+    assert.equal(parseQuotaParams({ view: 'quota', tab: '' }).scope, undefined);
+    assert.equal(parseQuotaParams({ view: 'quota', tab: 'models' }).scope, 'models');
+    assert.equal(parseQuotaParams({ view: 'quota', tab: 'slots' }).scope, 'shared-slot');
+    for (const legacy of ['all', 'user', 'per-user', 'rules', 'guardrails', 'buckets', 'bucket']) {
+      assert.equal(isLegacyQuotaTab(legacy), true, `expected ${legacy} to be flagged legacy`);
+      assert.equal(parseQuotaParams({ view: 'quota', tab: legacy }).scope, 'shared-slot', `tab=${legacy}`);
+      assert.equal(parseQuotaParams({ view: 'quota', scope: legacy }).scope, 'shared-slot', `scope=${legacy}`);
+    }
+    assert.equal(isLegacyQuotaTab('slots'), false);
+    assert.equal(isLegacyQuotaTab('models'), false);
+    assert.equal(isLegacyQuotaTab(''), false);
     const parsed = parseQuotaParams({ view: 'quota', tab: 'guardrails', window: '24h', focus: 'slot:shared-slot-1' });
-    assert.equal(parsed.scope, 'guardrails');
+    assert.equal(parsed.scope, 'shared-slot');
     assert.equal(parsed.window, '24h');
     assert.equal(parsed.pool, 'slot:shared-slot-1');
-    const route = formatQuotaRoute({ scope: 'guardrails', window: '5m', pool: 'slot:shared-slot-1' });
-    assert.equal(route, '?view=quota&tab=guardrails&window=5m&focus=slot%3Ashared-slot-1');
-    assert.equal(parseQuotaRoute(route).scope, 'guardrails');
+    const route = formatQuotaRoute({ scope: 'shared-slot', window: '5m', pool: 'slot:shared-slot-1' });
+    assert.equal(route, '?view=quota&tab=slots&window=5m&focus=slot%3Ashared-slot-1');
+    assert.equal(parseQuotaRoute(route).scope, 'shared-slot');
     assert.equal(parseQuotaRoute(route).window, '5m');
+    assert.equal(formatQuotaRoute({ scope: 'models', query: 'alpha' }), '?view=quota&tab=models&q=alpha');
 
     const ossOnly = evaluateQuotaRisk(
       {
@@ -2745,9 +2760,44 @@ describe('Shared-slot Quota & Guardrails parity (task-6185)', () => {
       },
       { nowMs: NOW },
     );
-    assert.deepEqual(ossOnly.scopes.availableFilters, []);
+    assert.deepEqual(ossOnly.scopes.availableFilters, ['shared-slot', 'models']);
     assert.equal(ossOnly.scopes.sharedSlot, 0);
     assert.equal(ossOnly.scopes.guardrails, 0);
+    assert.equal(hasSharedSlotDefault(ossOnly), false);
+
+    // Plain model-kind shared_pool buckets do not trigger the compact Slots default.
+    const plainSharedModel = evaluateQuotaRisk(
+      {
+        buckets: [
+          { bucket_key: 'p1:std', display_name: 'Provider 1', provider: 'p1', remaining_fraction: 0.8, updated_ms: NOW - MIN },
+          { bucket_key: 'p2:shared', display_name: 'Provider 2 Shared', provider: 'p2', sharing_scope: 'shared_pool', remaining_fraction: 0.62, updated_ms: NOW - MIN, meta: { poolKind: 'model' } },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(plainSharedModel.scopes.sharedSlot, 1);
+    assert.equal(hasSharedSlotDefault(plainSharedModel), false);
+
+    // Hidden slot buckets do not trigger the default; visible slot/guardrail buckets do.
+    const hiddenSlot = evaluateQuotaRisk(
+      {
+        buckets: [
+          { bucket_key: 'slot:hidden-1', display_name: 'Hidden Slot', provider: 'router', sharing_scope: 'shared_pool', updated_ms: NOW - MIN, meta: { poolKind: 'slot', hidden: true } },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(hasSharedSlotDefault(hiddenSlot), false);
+    const visibleSlot = evaluateQuotaRisk(
+      {
+        buckets: [
+          { bucket_key: 'p1:std', display_name: 'Provider 1', provider: 'p1', remaining_fraction: 0.8, updated_ms: NOW - MIN },
+          { bucket_key: 'slot:alpha-1', display_name: 'Slot Alpha 1', provider: 'router', sharing_scope: 'shared_pool', updated_ms: NOW - MIN, meta: { poolKind: 'slot', regime: 'shared_guardrail' } },
+        ],
+      },
+      { nowMs: NOW },
+    );
+    assert.equal(hasSharedSlotDefault(visibleSlot), true);
 
     // Zero hardcoded provider/internal slot prefixes in plugins/models/ui/*.ts (exclude tests/).
     const tsFiles = readdirSync(UI_DIR).filter((f) => f.endsWith('.ts'));
@@ -3766,5 +3816,327 @@ describe('Quota UX, scroll, aligned-5m freshness & drawer polish (task-6268)', (
     assert.match(quotaCss, /:scope\s*>\s*:not\(imp-models-quota-drawer\)\s*\{\s*flex-shrink:\s*0;\s*\}/s);
     assert.match(drawerCss, /overflow-y:\s*auto;[^}]*touch-action:\s*pan-y;/s);
     assert.match(drawerCss, /:scope\s*>\s*:not\(\.imp-drawer-edge\)\s*\{\s*flex-shrink:\s*0;\s*\}/s);
+  });
+
+  it('task-17: mobile compact-slots Refresh CSS preserves <imp-button> spinner overlay and refresh controls bind imp-action', () => {
+    const quotaCss = readFileSync(join(UI_DIR, 'quota.css'), 'utf8');
+    // Must never hide all direct <span> children of [data-part="refresh"] (hides <span data-part="overlay"> spinner).
+    assert.doesNotMatch(quotaCss, /\[data-part=['"]refresh['"]\]\s*>\s*span\b/);
+    assert.match(
+      quotaCss,
+      /:scope\[data-compact-slots\]\s*\[data-part='refresh'\]\s*>\s*\[data-part='refresh-label'\]\s*\{\s*display:\s*none;\s*\}/,
+    );
+    assert.match(
+      quotaCss,
+      /@media\s*\(max-width:\s*600px\)\s*\{[^}]*\[data-part='refresh'\][^}]*min-block-size:\s*var\(--imp-touch-min\);\s*min-inline-size:\s*var\(--imp-touch-min\);/s,
+    );
+
+    const quotaTs = readFileSync(join(UI_DIR, 'quota.ts'), 'utf8');
+    const drawerTs = readFileSync(join(UI_DIR, 'quota_drawer.ts'), 'utf8');
+    const pillTs = readFileSync(join(UI_DIR, 'quota_pill.ts'), 'utf8');
+    // <imp-button> emits `imp-action` for click, tap, Enter, Space, and drivable press (not `click` on keyboard).
+    assert.match(quotaTs, /this\.#refreshBtn!\.addEventListener\('imp-action'/);
+    assert.match(quotaTs, /inlineRetry\.addEventListener\('imp-action'/);
+    assert.match(quotaTs, /statePrimary\.addEventListener\('imp-action'/);
+    assert.match(drawerTs, /this\.#refreshBtn!\.addEventListener\(\s*'imp-action'/);
+    assert.match(pillTs, /this\.#refreshBtn!\.addEventListener\('imp-action'/);
+    assert.match(pillTs, /this\.#staleRefreshBtn!\.addEventListener\('imp-action'/);
+    // Never overwrite <imp-button>.textContent after connect, which strips its Light-DOM spinner overlay.
+    assert.doesNotMatch(quotaTs, /#statePrimaryBtn!\.textContent\s*=/);
+    assert.doesNotMatch(quotaTs, /#refreshBtn!\.textContent\s*=/);
+    assert.doesNotMatch(drawerTs, /#refreshBtn!\.textContent\s*=/);
+  });
+
+  it('task-6418: projects, summarizes & filters model endpoints (rewrites, dropped_from, probe_detail arrow, transient errors, staleInConfig)', async () => {
+    const { projectModelEndpoints, summarizeModelEndpoints, filterModelEndpoints } = await import('../dist/quota_endpoints.js');
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          { bucket_key: 'alpha:pro', bucket_id: 'pro', display_name: 'Alpha Pro Pool', provider: 'alpha', remaining_fraction: 0.72, reset_time_ms: NOW + 2 * HR, updated_ms: NOW - MIN },
+          { bucket_key: 'beta:free', bucket_id: 'free', display_name: 'Beta Free', provider: 'beta', no_limit: true, updated_ms: NOW - MIN },
+        ],
+        models: [
+          {
+            id: 'alpha:pro-2',
+            display_name: 'Alpha Pro 2',
+            provider: 'alpha',
+            tier: 'frontier',
+            context_tokens: 1_000_000,
+            available: true,
+            status: 'live',
+            last_error: 'connection dropped by peer',
+            meta: {
+              bucket_key: 'alpha:pro',
+              surface: 'api',
+              in_config: true,
+              aliases: ['pro'],
+              dropped_from: ['alpha:pro-1'],
+              serving_path: 'router/pro-2',
+              aggregate_rpm: 42,
+              aggregate_throttle_pct: 1.5,
+              endpoints: [{ surface: 'api', backing_model: 'pro-2-001', transport: 'grpc' }],
+            },
+          },
+          {
+            id: 'alpha:pro-1',
+            display_name: 'Alpha Pro 1',
+            provider: 'alpha',
+            available: false,
+            status: 'deprecated',
+            meta: { in_config: true, rewrites: ['alpha:pro-2'] },
+          },
+          {
+            id: 'alpha:legacy-arrow',
+            display_name: 'Alpha Legacy Arrow',
+            provider: 'alpha',
+            available: false,
+            status: 'unsupported',
+            probe_detail: 'dropped fallback -> alpha:pro-2',
+            meta: { in_config: false },
+          },
+          {
+            id: 'beta:exhausted-cfg',
+            display_name: 'Beta Exhausted',
+            provider: 'beta',
+            available: false,
+            status: 'exhausted',
+            meta: { bucket_key: 'beta:free', in_config: true },
+          },
+          {
+            id: 'beta:embed',
+            display_name: 'Beta Embed',
+            provider: 'beta',
+            available: false,
+            status: 'non_agent',
+            meta: { in_config: false },
+          },
+        ],
+        routing: { defaultModel: 'alpha:pro-2' },
+      },
+      { nowMs: NOW },
+    );
+
+    const rows = projectModelEndpoints(snap);
+    const byId = new Map(rows.map((r) => [r.model.id, r]));
+    // Transient "connection dropped by peer" must NOT flag a live model as dropped.
+    const pro2 = byId.get('alpha:pro-2')!;
+    assert.equal(pro2.status.kind, 'live');
+    assert.equal(pro2.status.isDropped, false);
+    assert.equal(pro2.bucket?.bucketKey, 'alpha:pro');
+    assert.deepEqual(pro2.model.endpoint?.droppedFrom, ['alpha:pro-1']);
+    assert.equal(pro2.throttleText, '1.5% 429');
+
+    // Explicit rewrites & generic probe_detail arrow both produce dropped status + fallbackTarget.
+    const pro1 = byId.get('alpha:pro-1')!;
+    assert.equal(pro1.status.kind, 'dropped');
+    assert.equal(pro1.status.isDropped, true);
+    assert.equal(pro1.fallbackTarget, 'alpha:pro-2');
+    assert.equal(pro1.staleInConfig, true);
+
+    const legacy = byId.get('alpha:legacy-arrow')!;
+    assert.equal(legacy.status.isDropped, true);
+    assert.equal(legacy.fallbackTarget, 'alpha:pro-2');
+    assert.equal(legacy.staleInConfig, false);
+
+    // Temporarily exhausted configured model stays usable (not excluded) and is not flagged staleInConfig.
+    const exh = byId.get('beta:exhausted-cfg')!;
+    assert.equal(exh.status.kind, 'exhausted');
+    assert.equal(exh.status.isExcluded, false);
+    assert.equal(exh.staleInConfig, false);
+
+    const summary = summarizeModelEndpoints(snap, rows);
+    assert.equal(summary.total, 5);
+    assert.equal(summary.usable, 2);
+    assert.equal(summary.configured, 3);
+    assert.equal(summary.dropped, 2);
+    assert.equal(summary.excluded, 3);
+    assert.equal(summary.unavailableInConfig, 1);
+    assert.equal(summary.freshnessText, '2 / 2 pools fresh');
+
+    // Audit chip filter (excluded + config:yes) matches unavailableInConfig 1:1.
+    const auditRows = filterModelEndpoints(rows, { visibility: 'excluded', query: 'config:yes' });
+    assert.deepEqual(auditRows.map((r) => r.model.id), ['alpha:pro-1']);
+    assert.deepEqual(filterModelEndpoints(rows, { visibility: 'usable' }).map((r) => r.model.id), ['alpha:pro-2', 'beta:exhausted-cfg']);
+    assert.deepEqual(filterModelEndpoints(rows, { visibility: 'usable', query: 'status:dropped' }).map((r) => r.model.id), ['alpha:pro-1', 'alpha:legacy-arrow']);
+    assert.deepEqual(filterModelEndpoints(rows, { visibility: 'all', provider: 'beta' }).map((r) => r.model.id), ['beta:exhausted-cfg', 'beta:embed']);
+  });
+
+  it('task-6418: prefers slot:<slotId> over unmetered/unknown base bucket (even with no_limit), keeps metered pools, and tracks droppedExcluded', async () => {
+    const { projectModelEndpoints, summarizeModelEndpoints } = await import('../dist/quota_endpoints.js');
+    const snap = evaluateQuotaRisk(
+      {
+        buckets: [
+          { bucket_key: 'router:base-unmetered', bucket_id: 'base-unmetered', display_name: 'Base Unmetered', provider: 'router', no_limit: true, updated_ms: NOW - MIN },
+          { bucket_key: 'cli:base-unknown', bucket_id: 'base-unknown', display_name: 'Base Unknown', provider: 'cli', no_limit: false, remaining_fraction: null, updated_ms: NOW - MIN },
+          { bucket_key: 'alpha:metered', bucket_id: 'metered', display_name: 'Alpha Metered Pool', provider: 'alpha', no_limit: false, remaining_fraction: 0.65, reset_time_ms: NOW + 2 * HR, updated_ms: NOW - MIN },
+          {
+            bucket_key: 'slot:s-warn',
+            bucket_id: 's-warn',
+            display_name: 'shared-slot-warn',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            no_limit: false,
+            updated_ms: NOW - 20_000,
+            meta: {
+              poolKind: 'slot',
+              regime: 'shared_guardrail',
+              metrics5m: [{ id: 'input_tps', label: 'Input tok/s', usage: 800, level: 1000, pool: 4000, unit: 'tok/s', shareLimit: 0.25, tsMs: NOW - 20_000 }],
+              guardrail: { slotId: 's-warn', endpointOverloaded: false, updatedMs: NOW - 20_000, dims: {} },
+            },
+          },
+          {
+            bucket_key: 'slot:s-blocked',
+            bucket_id: 's-blocked',
+            display_name: 'shared-slot-blocked',
+            provider: 'router',
+            sharing_scope: 'shared_pool',
+            no_limit: false,
+            updated_ms: NOW - 20_000,
+            meta: {
+              poolKind: 'slot',
+              regime: 'shared_guardrail',
+              metrics5m: [{ id: 'qps', label: 'QPS', usage: 5, level: 4, pool: 16, unit: 'req/s', shareLimit: 0.25, tsMs: NOW - 20_000 }],
+              guardrail: {
+                slotId: 's-blocked',
+                endpointOverloaded: true,
+                updatedMs: NOW - 20_000,
+                dims: { qps: { active: true, blocked: true, tripped: true, usage: 5, limit: 4 } },
+              },
+            },
+          },
+        ],
+        models: [
+          {
+            id: 'router:direct-warn',
+            provider: 'router',
+            available: true,
+            status: 'live',
+            no_limit: true,
+            bucket_id: 'base-unmetered',
+            meta: { bucket_key: 'router:base-unmetered', slot_id: 's-warn', in_config: true },
+          },
+          {
+            id: 'router:direct-blocked',
+            provider: 'router',
+            available: true,
+            status: 'live',
+            no_limit: true,
+            bucket_id: 'base-unmetered',
+            meta: { bucket_key: 'router:base-unmetered', slot_id: 's-blocked', in_config: true },
+          },
+          {
+            id: 'cli:wrapped-warn',
+            provider: 'cli',
+            available: true,
+            status: 'live',
+            no_limit: false,
+            bucket_id: 'base-unknown',
+            meta: { bucket_key: 'cli:base-unknown', slot_id: 's-warn', in_config: true },
+          },
+          {
+            id: 'alpha:metered-with-slot',
+            provider: 'alpha',
+            available: true,
+            status: 'live',
+            no_limit: false,
+            bucket_id: 'metered',
+            meta: { bucket_key: 'alpha:metered', slot_id: 's-warn', in_config: true },
+          },
+          {
+            id: 'router:plain-unmetered',
+            provider: 'router',
+            available: true,
+            status: 'live',
+            no_limit: true,
+            bucket_id: 'base-unmetered',
+            meta: { bucket_key: 'router:base-unmetered' },
+          },
+          {
+            id: 'alpha:dropped-still-available',
+            provider: 'alpha',
+            available: true,
+            status: 'live',
+            meta: { rewrites: ['alpha:metered-with-slot'] },
+          },
+          {
+            id: 'alpha:embed-excluded',
+            provider: 'alpha',
+            available: false,
+            status: 'non_agent',
+          },
+        ],
+      },
+      { nowMs: NOW },
+    );
+
+    const rows = projectModelEndpoints(snap);
+    const byId = new Map(rows.map((r) => [r.model.id, r]));
+
+    // (1) Unmetered base bucket + no_limit: true + slot_id -> warn shared_guardrail slot (not Unmetered / Live).
+    const directWarn = byId.get('router:direct-warn')!;
+    assert.equal(directWarn.bucket?.bucketKey, 'slot:s-warn');
+    assert.equal(directWarn.poolLabel, 'shared-slot-warn');
+    assert.equal(directWarn.headroomMode, 'usage5m');
+    assert.equal(directWarn.headroomPct, 80);
+    assert.equal(directWarn.headroomTone, 'warn');
+    assert.notEqual(directWarn.headroomText, 'Unmetered');
+    assert.equal(directWarn.status.kind, 'low');
+
+    // (1b) Unmetered base bucket + no_limit: true + slot_id -> blocked/danger shared_guardrail slot.
+    const directBlocked = byId.get('router:direct-blocked')!;
+    assert.equal(directBlocked.bucket?.bucketKey, 'slot:s-blocked');
+    assert.equal(directBlocked.headroomMode, 'usage5m');
+    assert.equal(directBlocked.headroomPct, 100);
+    assert.equal(directBlocked.headroomTone, 'danger');
+    assert.ok(directBlocked.status.kind === 'blocked' || directBlocked.status.kind === 'danger', `got ${directBlocked.status.kind}`);
+
+    // (2) Unknown base bucket + no_limit: false + slot_id -> shared_guardrail slot.
+    const wrappedWarn = byId.get('cli:wrapped-warn')!;
+    assert.equal(wrappedWarn.bucket?.bucketKey, 'slot:s-warn');
+    assert.equal(wrappedWarn.poolLabel, 'shared-slot-warn');
+    assert.equal(wrappedWarn.headroomMode, 'usage5m');
+    assert.equal(wrappedWarn.headroomPct, 80);
+    assert.equal(wrappedWarn.status.kind, 'low');
+
+    // (3) Explicit metered windowed_pool bucket is preserved even when slot_id is set.
+    const metered = byId.get('alpha:metered-with-slot')!;
+    assert.equal(metered.bucket?.bucketKey, 'alpha:metered');
+    assert.equal(metered.headroomMode, 'remaining');
+    assert.equal(metered.headroomPct, 65);
+
+    // (4) Plain unmetered model without slot_id remains Unmetered.
+    const plain = byId.get('router:plain-unmetered')!;
+    assert.equal(plain.bucket?.bucketKey, 'router:base-unmetered');
+    assert.equal(plain.headroomMode, 'unmetered');
+    assert.equal(plain.headroomText, 'Unmetered');
+
+    // (5) Available-but-dropped model counts in `dropped` without subtracting from non-dropped `excluded`.
+    const summary = summarizeModelEndpoints(snap, rows);
+    assert.equal(summary.dropped, 1);
+    assert.equal(summary.droppedExcluded, 0);
+    assert.equal(summary.excluded, 1);
+    assert.equal(summary.excluded - summary.droppedExcluded, 1);
+  });
+
+  it('task-20: Quota Slots omits hidden pools disclosure and Guardrails button, and places window tabs above slot cards', () => {
+    const quotaTs = readFileSync(join(UI_DIR, 'quota.ts'), 'utf8');
+    const guardrailsTs = readFileSync(join(UI_DIR, 'quota_guardrails.ts'), 'utf8');
+    const quotaCss = readFileSync(join(UI_DIR, 'quota.css'), 'utf8');
+
+    // Hidden pools are strictly excluded from Slots and the legacy hidden-pools disclosure is gone.
+    assert.match(quotaTs, /scope:\s*'shared-slot',\s*includeHidden:\s*false/);
+    assert.doesNotMatch(quotaTs, /hidden-footer|toggle-hidden/);
+
+    // Redundant Slots Guardrails button, unused callback, and bottom footer wrapper/CSS are removed.
+    assert.doesNotMatch(guardrailsTs, /open-guardrails-btn|onChangeScope|slot-compact-foot/);
+    assert.doesNotMatch(quotaTs, /onChangeScope/);
+    assert.doesNotMatch(quotaCss, /slot-compact-foot/);
+    assert.match(quotaCss, /\[data-part='slot-panel-bar'\]/);
+
+    // Compact Slots panel appends the window-tabs header bar before the slot grid, with only Slots + Models tabs.
+    const barIdx = guardrailsTs.indexOf('wrap.append(topBar);');
+    const gridIdx = guardrailsTs.indexOf('wrap.append(grid);');
+    assert.ok(barIdx > 0 && gridIdx > barIdx, 'slot-window-tabs topBar must be appended before slot-grid');
+    assert.doesNotMatch(quotaTs, /id:\s*'(?:all|per-user|guardrails)',\s*label:\s*'(?:All|User|Rules)'/);
   });
 });

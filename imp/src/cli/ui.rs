@@ -10,11 +10,8 @@ pub use drive::UiCliError;
 use super::OutputFormat;
 use clap::Subcommand;
 use drive::{DriveCallOpts, DriveStateOpts};
-use impromptu_host::plugin::{
-    CommandDecl, CommandDescriptor, LayoutDecl, LayoutDescriptor, ManifestCapabilities, WidgetDecl,
-    WidgetDescriptor, WidgetMode,
-};
-use impromptu_host::schema_for;
+use impromptu_core::plugin::{CommandDecl, CommandDescriptor, LayoutDecl, LayoutDescriptor, ManifestCapabilities, WidgetDecl, WidgetDescriptor, WidgetMode};
+use impromptu_turn::schema_for;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 

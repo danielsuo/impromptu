@@ -54,17 +54,16 @@ assert_fail_contains() {
 # so negative & positive mutations run quickly without copying hundreds of Rust crates.
 make_fixture() {
   local dest="$1"
-  mkdir -p "${dest}/core/src" "${dest}/core/tests" "${dest}/host/src" "${dest}/imp/src" \
+  mkdir -p "${dest}/core/src" "${dest}/core/tests" "${dest}/imp/src" \
     "${dest}/plugins/store/src" "${dest}/plugins/store/tests" \
     "${dest}/ui/dist" "${dest}/ui/components/dist" "${dest}/ui/core" \
     "${dest}/ui/theme" "${dest}/ui/static" "${dest}/ui/tests" \
-    "${dest}/skills/developing-impromptu" "${dest}/skills/developing-impromptu-ui/references" \
+    "${dest}/plugins/flywheel/skills/flywheel/references" \
     "${dest}/ui/scripts" "${dest}/verifiers" "${dest}/.github/workflows"
 
   for f in Cargo.toml LICENSE README.md TODO.md; do
     [[ -f "${ROOT}/${f}" ]] && cp -a "${ROOT}/${f}" "${dest}/"
   done
-  cp -a "${ROOT}/host/Cargo.toml" "${dest}/host/Cargo.toml"
   cp -a "${ROOT}/plugins/store/Cargo.toml" "${dest}/plugins/store/Cargo.toml"
   cp -a "${ROOT}/plugins/store/plugin.toml" "${dest}/plugins/store/plugin.toml"
   cp -a "${ROOT}/ui/theme/tokens.css" "${dest}/ui/theme/tokens.css"
@@ -83,12 +82,14 @@ make_fixture() {
   printf '# imp\ncore/README.md plugins/README.md imp/src/lib.rs imp/src/lifecycle.rs imp/src/bin/imp.rs\n' > "${dest}/imp/README.md"
   printf '#[test] fn store_smoke() {}\n' > "${dest}/plugins/store/tests/s_test.rs"
   printf 'pub fn ok() {}\n' > "${dest}/core/src/lib.rs"
-  printf '# Minimal AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `host/` `imp/` `plugins/store/` `verifiers/`\nIMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\nskills/developing-impromptu/SKILL.md skills/developing-impromptu-ui/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n' \
+  mkdir -p "${dest}/core/src/plugin"
+  printf 'pub struct ToolDecl;\npub struct EmitMsg;\n' > "${dest}/core/src/plugin/protocol.rs"
+  printf '# Minimal AGENTS\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `plugins/store/` `verifiers/`\nIMPROMPTU_OWNER_APPROVED_CORE impromptu_core impromptu_store *Plugin\nplugins/flywheel/skills/flywheel/SKILL.md verifiers/doctor.sh verifiers/pre_push_audit.sh\n' \
     > "${dest}/AGENTS.md"
-  printf '# Minimal Skill\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `host/` `imp/` `plugins/store/` `verifiers/`\n' \
-    > "${dest}/skills/developing-impromptu/SKILL.md"
-  printf '# Minimal UI Skill\n' > "${dest}/skills/developing-impromptu-ui/SKILL.md"
-  printf '# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n' > "${dest}/skills/developing-impromptu-ui/references/feature-map.md"
+  printf '# Minimal Flywheel Skill\nContext Event Func Source emit Plugin Node Edge StoreEvent\n`core/` `imp/` `plugins/store/` `verifiers/`\n' \
+    > "${dest}/plugins/flywheel/skills/flywheel/SKILL.md"
+  printf '# Minimal UI Architecture\n' > "${dest}/plugins/flywheel/skills/flywheel/references/ui-architecture.md"
+  printf '# Feature Map\nui/theme/ ui/core/ ui/components/ ui/static/ ui/skills/\n' > "${dest}/plugins/flywheel/skills/flywheel/references/ui-feature-map.md"
   cat > "${dest}/.github/workflows/release.yml" <<'EOF'
 name: Release
 jobs:

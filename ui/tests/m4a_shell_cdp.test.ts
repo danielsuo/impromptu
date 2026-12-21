@@ -787,8 +787,10 @@ describe('M4-A V0 layout & shell — real headless Chrome CDP suite', { skip: !c
       atBottomAfterUp: boolean; scrollJumpOnAppend: number; unread: number; jumpVisible: boolean;
       atBottomAfterManual: boolean; atBottomAfterMethod: boolean; pinEvents: boolean[];
       scrollPadBottom: number;
-      ptrRoot: number; ptrUp: number; ptrScrolled: number; ptrNested: number; ptrBlocked: number; ptrModal: number;
-      reducedTransform: string;
+      ptrRoot: number; ptrUp: number; ptrBot: number; ptrScrolled: number; ptrNested: number; ptrBlocked: number; ptrModal: number; ptrAfterClear: number;
+      ptrTopPrevented: boolean; ptrUpPrevented: boolean; ptrBotPrevented: boolean; ptrClearedPrevented: boolean;
+      overscrollBehaviorY: string; inlineTransform: string; inlineWillChange: string;
+      plainTouchOrWheel: number; plainNonPassive: number;
     }>(`(async () => {
       const st = document.getElementById('stage'); st.replaceChildren();
       const sc = document.createElement('imp-scroll');
@@ -833,25 +835,33 @@ describe('M4-A V0 layout & shell — real headless Chrome CDP suite', { skip: !c
       const recordedPinEvents = [...pinEvents];
       const scrollPadBottom = parseFloat(getComputedStyle(sc).scrollPaddingBottom);
 
-      // Pull-to-refresh touch simulation helper.
+      // Pull-to-refresh touch simulation helper returning whether any touchmove was defaultPrevented.
       const touchDrag = async (target, y0, y1) => {
+        let prevented = false;
         const mkT = (y) => new Touch({ identifier: 1, target, clientX: 120, clientY: y, pageX: 120, pageY: y });
         target.dispatchEvent(new TouchEvent('touchstart', { touches: [mkT(y0)], targetTouches: [mkT(y0)], changedTouches: [mkT(y0)], bubbles: true, cancelable: true }));
         for (let s = 1; s <= 4; s++) {
           const y = y0 + ((y1 - y0) * s) / 4;
-          target.dispatchEvent(new TouchEvent('touchmove', { touches: [mkT(y)], targetTouches: [mkT(y)], changedTouches: [mkT(y)], bubbles: true, cancelable: true }));
+          const mv = new TouchEvent('touchmove', { touches: [mkT(y)], targetTouches: [mkT(y)], changedTouches: [mkT(y)], bubbles: true, cancelable: true });
+          target.dispatchEvent(mv);
+          if (mv.defaultPrevented) prevented = true;
         }
         target.dispatchEvent(new TouchEvent('touchend', { touches: [], targetTouches: [], changedTouches: [mkT(y1)], bubbles: true, cancelable: true }));
         await Promise.resolve(); await Promise.resolve();
+        return prevented;
       };
 
       const first = sc.firstElementChild;
       sc.scrollToTop();
-      await touchDrag(first, 60, 260); // valid downward pull at scrollTop === 0 -> triggers once
+      const ptrTopPrevented = await touchDrag(first, 60, 260); // valid downward pull at scrollTop === 0 -> triggers once, 0 preventDefault
       const ptrRoot = refreshes;
 
-      await touchDrag(first, 220, 60); // upward drag -> must NOT trigger
+      const ptrUpPrevented = await touchDrag(first, 220, 60); // upward drag -> must NOT trigger, 0 preventDefault
       const ptrUp = refreshes;
+
+      sc.scrollTop = sc.scrollHeight - sc.clientHeight; sc.dispatchEvent(new Event('scroll'));
+      const ptrBotPrevented = await touchDrag(first, 260, 60); // bottom upward pull -> 0 preventDefault, native stretch unimpeded
+      const ptrBot = refreshes;
 
       sc.scrollTop = 80; sc.dispatchEvent(new Event('scroll'));
       await touchDrag(first, 60, 260); // scrollTop > 0 -> must NOT trigger
@@ -869,20 +879,35 @@ describe('M4-A V0 layout & shell — real headless Chrome CDP suite', { skip: !c
       await touchDrag(blk, 60, 260); const ptrBlocked = refreshes;
       await touchDrag(modal, 60, 260); const ptrModal = refreshes;
 
-      // Reduced-motion disables rubber-band displacement transform.
-      document.documentElement.dataset.motion = 'reduce';
-      const t0 = new Touch({ identifier: 2, target: first, clientX: 120, clientY: 60, pageX: 120, pageY: 60 });
-      const t1 = new Touch({ identifier: 2, target: first, clientX: 120, clientY: 200, pageX: 120, pageY: 200 });
-      first.dispatchEvent(new TouchEvent('touchstart', { touches: [t0], targetTouches: [t0], changedTouches: [t0], bubbles: true }));
-      first.dispatchEvent(new TouchEvent('touchmove', { touches: [t1], targetTouches: [t1], changedTouches: [t1], bubbles: true, cancelable: true }));
-      const reducedTransform = sc.style.transform;
-      first.dispatchEvent(new TouchEvent('touchend', { touches: [], targetTouches: [], changedTouches: [t1], bubbles: true }));
-      delete document.documentElement.dataset.motion;
+      // Clearing onRefresh = null tears down PTR listener cleanly; top pull no longer fires refresh().
+      sc.onRefresh = null;
+      const ptrClearedPrevented = await touchDrag(first, 60, 260);
+      const ptrAfterClear = refreshes;
+
+      // Native OS overscroll: zero synthetic JS transform/willChange and overscrollBehaviorY === 'contain'.
+      const overscrollBehaviorY = getComputedStyle(sc).overscrollBehaviorY;
+      const inlineTransform = sc.style.transform;
+      const inlineWillChange = sc.style.willChange;
+
+      // Fresh <imp-scroll> without onRefresh attaches ZERO touchstart/touchmove/wheel listeners.
+      const plain = document.createElement('imp-scroll');
+      const attached = [];
+      const origAdd = plain.addEventListener.bind(plain);
+      plain.addEventListener = (type, fn, opts) => {
+        attached.push({ type, passive: typeof opts === 'object' ? opts?.passive : undefined });
+        return origAdd(type, fn, opts);
+      };
+      st.appendChild(plain);
+      const plainTouchOrWheel = attached.filter((e) => e.type.startsWith('touch') || e.type === 'wheel').length;
+      const plainNonPassive = attached.filter((e) => e.passive === false).length;
+      plain.remove();
 
       return {
         pinnedDist, atBottomAfter50, atBottomAfterUp, scrollJumpOnAppend, unread, jumpVisible,
         atBottomAfterManual, atBottomAfterMethod, pinEvents: recordedPinEvents, scrollPadBottom,
-        ptrRoot, ptrUp, ptrScrolled, ptrNested, ptrBlocked, ptrModal, reducedTransform,
+        ptrRoot, ptrUp, ptrBot, ptrScrolled, ptrNested, ptrBlocked, ptrModal, ptrAfterClear,
+        ptrTopPrevented, ptrUpPrevented, ptrBotPrevented, ptrClearedPrevented,
+        overscrollBehaviorY, inlineTransform, inlineWillChange, plainTouchOrWheel, plainNonPassive,
       };
     })()`);
 
@@ -898,11 +923,21 @@ describe('M4-A V0 layout & shell — real headless Chrome CDP suite', { skip: !c
     assert.equal(res.scrollPadBottom, 28);
     assert.equal(res.ptrRoot, 1);
     assert.equal(res.ptrUp, 1);
+    assert.equal(res.ptrBot, 1);
     assert.equal(res.ptrScrolled, 1);
     assert.equal(res.ptrNested, 1);
     assert.equal(res.ptrBlocked, 1);
     assert.equal(res.ptrModal, 1);
-    assert.equal(res.reducedTransform, '');
+    assert.equal(res.ptrAfterClear, 1);
+    assert.equal(res.ptrTopPrevented, false);
+    assert.equal(res.ptrUpPrevented, false);
+    assert.equal(res.ptrBotPrevented, false);
+    assert.equal(res.ptrClearedPrevented, false);
+    assert.equal(res.overscrollBehaviorY, 'contain');
+    assert.equal(res.inlineTransform, '');
+    assert.equal(res.inlineWillChange, '');
+    assert.equal(res.plainTouchOrWheel, 0);
+    assert.equal(res.plainNonPassive, 0);
   });
 
   it('Edge Case #4: <imp-toolbar> overflow+Esc+RTL roving, <imp-statusbar> priority+live, <imp-section group> scoped accordion+lazy+0ms reduce & <imp-stack>', async () => {

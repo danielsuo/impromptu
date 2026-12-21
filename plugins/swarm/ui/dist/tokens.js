@@ -2,6 +2,40 @@
 // @generated
 // Code-fence-safe inline/rich message token parsing, aux/artifact resolution & strict-CSP frame payload builder
 // (WORKBENCH.md §§5.2.3, 5.2.4, 5.3). Pure ES2022, zero DOM dependencies, zero cross-plugin imports.
+const GENERIC_HUMAN_HANDLES = new Set(['', 'human', 'owner', 'local', 'user', 'you']);
+const NON_HUMAN_PREFIX_RE = /^(?:agent|role|system|store|node):/i;
+/** Returns true when `handle` is empty or a generic placeholder (`human`, `owner`, `local`, `user`, `you`). */
+export function isGenericHumanHandle(handle) {
+    return GENERIC_HUMAN_HANDLES.has(handle.trim().toLowerCase());
+}
+/** Normalizes a human handle or email-form principal into a lowercase ASCII display handle. */
+export function normalizeUserHandle(raw) {
+    const trimmed = (typeof raw === 'string' ? raw : '').trim();
+    if (!trimmed || NON_HUMAN_PREFIX_RE.test(trimmed))
+        return '';
+    const noPrefix = trimmed.replace(/^human:/i, '').trim().replace(/^@+/, '');
+    const local = noPrefix.split('@')[0] ?? '';
+    return local.toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 64);
+}
+/** Formats an author string for display, mapping generic human handles to `viewerName` (or `'user'`). */
+export function formatAuthorDisplay(raw, viewerName) {
+    const trimmed = (typeof raw === 'string' ? raw : '').trim();
+    if (!trimmed || /\s/.test(trimmed))
+        return trimmed;
+    const viewerClean = normalizeUserHandle(viewerName ?? '');
+    const effectiveViewer = viewerClean && !isGenericHumanHandle(viewerClean) ? viewerClean : 'user';
+    if (/^human:/i.test(trimmed)) {
+        const h = normalizeUserHandle(trimmed);
+        return !h || isGenericHumanHandle(h) ? effectiveViewer : h;
+    }
+    if (/^(?:agent|system|store):/i.test(trimmed))
+        return trimmed.replace(/^(?:agent|system|store):/i, '') || trimmed;
+    if (trimmed.includes('@')) {
+        const h = normalizeUserHandle(trimmed);
+        return h ? (isGenericHumanHandle(h) ? effectiveViewer : h) : trimmed;
+    }
+    return isGenericHumanHandle(trimmed) ? effectiveViewer : trimmed;
+}
 export const MIN_INLINE_FRAME_PX = 48;
 export const MAX_INLINE_FRAME_PX = 720;
 export const MAX_INLINE_HTML_BYTES = 196_608;
@@ -17,19 +51,52 @@ export function shortMessageId(id) {
         return m[1];
     return id.length <= 10 ? id : id.slice(-8);
 }
-export function normalizePrincipal(raw) {
+/** Resolves a viewer username into a non-generic display handle, falling back to `'user'`. */
+export function resolveViewerHandle(raw) {
+    const clean = normalizeUserHandle(raw ?? '');
+    return clean && !isGenericHumanHandle(clean) ? clean : 'user';
+}
+/** Formats a human message author as a canonical `human:<handle>` principal for Store commits. */
+export function formatHumanPrincipal(raw, fallbackViewer) {
+    const trimmed = (raw ?? '').trim();
+    if (trimmed && /^(?:agent|system|store):/i.test(trimmed))
+        return trimmed;
+    const clean = normalizeUserHandle(trimmed);
+    if (clean && !isGenericHumanHandle(clean))
+        return `human:${clean}`;
+    const viewer = normalizeUserHandle(fallbackViewer ?? '');
+    if (viewer && !isGenericHumanHandle(viewer))
+        return `human:${viewer}`;
+    return 'human:owner';
+}
+/** Normalizes a Store actor/author principal into `{ id, kind }`, substituting `viewerName` for generic human handles. */
+export function normalizePrincipal(raw, viewerName) {
     const s = raw.trim();
     if (!s)
         return { id: 'unknown', kind: 'system' };
     if (s === 'system' || s === 'store' || s.startsWith('system:') || s.startsWith('store:')) {
         return { id: s.replace(/^(?:system|store):/, '') || 'system', kind: 'system' };
     }
-    if (s.startsWith('human:'))
-        return { id: s.slice(6) || 'human', kind: 'human' };
     if (s.startsWith('agent:'))
         return { id: s.slice(6) || 'agent', kind: 'agent' };
-    if (s === 'human' || s === 'user' || s === 'you')
-        return { id: s, kind: 'human' };
+    const viewer = resolveViewerHandle(viewerName);
+    const viewerExplicit = normalizeUserHandle(viewerName ?? '');
+    if (/^human:/i.test(s)) {
+        const handle = normalizeUserHandle(s);
+        return { id: !handle || isGenericHumanHandle(handle) ? viewer : handle, kind: 'human' };
+    }
+    const lower = s.toLowerCase();
+    if (lower === 'human' || lower === 'owner' || lower === 'user' || lower === 'you') {
+        return { id: viewer, kind: 'human' };
+    }
+    if (s.includes('@') && !/\s/.test(s)) {
+        const handle = normalizeUserHandle(s);
+        if (handle)
+            return { id: isGenericHumanHandle(handle) ? viewer : handle, kind: 'human' };
+    }
+    if (viewerExplicit && !isGenericHumanHandle(viewerExplicit) && lower === viewerExplicit) {
+        return { id: viewerExplicit, kind: 'human' };
+    }
     return { id: s, kind: 'agent' };
 }
 /** Formats compact countdown/age (`1m 40s`, `4m`, `2h 5m`, `3d`) for `tabular-nums` readouts. */
@@ -414,6 +481,8 @@ function classifyScriptTag(attrs) {
     const essence = raw.split(';', 1)[0].trim();
     return JS_SCRIPT_MIMES.has(essence) ? 'classic-js' : 'data';
 }
+const HOIST_HSCROLL_RE = /\boverflow(?:-x)?\s*:\s*(?:auto|scroll)\b/i;
+const HOIST_HSCROLL_DEFAULTS = 'min-inline-size:0;max-inline-size:100%;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y';
 /** Hoists inline `style="..."` and strips `on*=` attributes so strict zero-`unsafe-inline` `protocol: 'imp'` CSP has 0 violations. */
 function hoistTagStyles(html, hoisted) {
     const seen = new Map();
@@ -435,7 +504,8 @@ function hoistTagStyles(html, hoisted) {
                 if (idx === undefined) {
                     idx = seen.size;
                     seen.set(joined, idx);
-                    hoisted.push(`[data-sw-s="${idx}"]{${joined}}`);
+                    const rule = HOIST_HSCROLL_RE.test(joined) ? `${HOIST_HSCROLL_DEFAULTS};${joined}` : joined;
+                    hoisted.push(`[data-sw-s="${idx}"]{${rule}}`);
                 }
                 next += ` data-sw-s="${idx}"`;
             }
@@ -483,14 +553,15 @@ export function buildSandboxFramePayload(kind, rawHtml, opts) {
     }
     const baseCss = [
         ':root{--sd-bg:var(--imp-surface-2);--sd-card:var(--imp-surface-1);--sd-soft:var(--imp-surface-3);--sd-fg:var(--imp-fg);--sd-muted:var(--imp-fg-muted);--sd-accent:var(--imp-accent-text);--sd-working:var(--imp-ok);--sd-waiting:var(--imp-warn);--sd-bad:var(--imp-danger);--sd-code:var(--imp-accent-text);--sd-bd:var(--imp-border);--sd-card-bd:var(--imp-border);}',
-        'html,body{margin:0;padding:0;background:transparent;color:var(--imp-fg);font-family:var(--imp-font-sans);font-size:13px;line-height:1.5;}',
-        'body{padding:8px 10px;box-sizing:border-box;inline-size:100%;overflow-x:auto;overflow-y:hidden;}',
+        'html,body{margin:0;padding:0;box-sizing:border-box;min-inline-size:0;inline-size:100%;max-inline-size:100%;background:transparent;color:var(--imp-fg);font-family:var(--imp-font-sans);font-size:13px;line-height:1.5;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}',
+        'body{padding:8px 10px;overflow-y:hidden;}',
+        ':where(div,section,article,figure):has(>table){box-sizing:border-box;min-inline-size:0;max-inline-size:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}',
         'table{border-collapse:collapse;inline-size:100%;font-variant-numeric:tabular-nums lining-nums;}',
         'th,td{padding:6px 8px;border-block-end:var(--imp-border-width) solid var(--imp-border);text-align:start;}',
         'th{color:var(--imp-fg-muted);font-weight:600;font-size:12px;}',
         'code,pre{font-family:var(--imp-font-mono);font-size:12px;}',
         'code{color:var(--sd-code);background:var(--imp-surface-3);padding:1px 5px;border-radius:var(--imp-radius-sm);}',
-        'pre{background:var(--imp-surface-1);border:var(--imp-border-width) solid var(--imp-border);border-radius:var(--imp-radius-md);padding:8px 10px;overflow-x:auto;}',
+        'pre{box-sizing:border-box;min-inline-size:0;max-inline-size:100%;background:var(--imp-surface-1);border:var(--imp-border-width) solid var(--imp-border);border-radius:var(--imp-radius-md);padding:8px 10px;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;touch-action:pan-x pan-y;}',
         'pre code{background:transparent;padding:0;color:inherit;}',
         'a{color:var(--imp-accent-text);}',
         ...styles,
@@ -522,10 +593,12 @@ let lastH=0,pend=0;
 const measure=()=>{
   pend=0;
   const b=document.body,d=document.documentElement;
-  if(!b||!d||!f)return;
+  if(!b||!d||!f||(d.clientWidth===0&&b.clientWidth===0))return;
   const rawH=Math.ceil(Math.max(b.scrollHeight,b.offsetHeight))+2;
   const h=Math.max(MIN,Math.min(MAX,rawH));
-  b.style.overflowY=rawH>MAX?'auto':'hidden';
+  const oy=rawH>MAX?'auto':'hidden';
+  d.style.overflowY=oy;
+  b.style.overflowY=oy;
   if(Math.abs(h-lastH)>=2){lastH=h;try{f.resize(h);}catch{}}
 };
 const sched=()=>{if(!pend)pend=requestAnimationFrame(measure);};

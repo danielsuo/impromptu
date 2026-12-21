@@ -721,6 +721,7 @@ async fn m2c_imp_ui_state_tools_call_end_to_end_and_typed_exit_codes() {
     let _store = impromptu_store::open_store_path(&db).expect("open store");
     let mut cfg = impromptu_ui::ServerConfig::new(&db);
     cfg.port = 0;
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     let srv = impromptu_ui::start_server(cfg).await.expect("start server");
     let addr = srv.addr();
     let base_url = format!("http://{addr}");

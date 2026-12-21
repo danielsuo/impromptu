@@ -1,16 +1,22 @@
 //! Hermetic unit and integration tests for the non-native `shell` plugin (`plugin.toml` +
 //! `impromptu-shell` NDJSON binary).
 
-use impromptu_host::ContextTurnExt;
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::ContextTurnExt;
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod common;
 
 use common::{reply_calls, reply_text, tc, MockModel};
-use impromptu_host::plugin::{
-    load_specs_from_paths, ExecPlugins, HelloParams, HelloReply, ShutdownParams,
-    CORE_PLUGIN_RPC_VERSION, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_core::plugin::{
+    load_specs_from_paths,
+    HelloParams,
+    HelloReply,
+    ShutdownParams,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use impromptu_core::{Context, Event};
 use impromptu_services::{ContextPolicyExt, ToolPolicy};
 use impromptu_shell::{
@@ -33,7 +39,7 @@ async fn shell_plugin_toml_loads_and_executes_shell_over_ndjson() {
     for (k, v) in Shell::in_dir(tmp.path()).to_env() {
         spec.env.insert(k, v);
     }
-    spec.allowed = impromptu_host::plugin::CapabilitySet::from_strings([
+    spec.allowed = impromptu_core::plugin::CapabilitySet::from_strings([
         "tools",
         "events.blocking",
         "events.emit",
@@ -387,7 +393,7 @@ async fn shell_plugin_exposes_dry_run_tool_and_enforces_workspace_jail_over_ndjs
 #[tokio::test]
 async fn oop_shell_multi_group_toggles_safe_shell_sandbox_prefixes_and_loop_breaker_live() {
     use impromptu_core::{CancellationToken, EventQueue};
-    use impromptu_host::{ContextToolExt, ToolCall};
+    use impromptu_turn::{ContextToolExt, ToolCall};
     use impromptu_shell::{probe_sandbox_capabilities, DryRunRefusal, SandboxConfig};
     use std::collections::BTreeMap;
     use std::time::Duration;
@@ -519,7 +525,7 @@ async fn oop_shell_multi_group_toggles_safe_shell_sandbox_prefixes_and_loop_brea
 #[tokio::test] // allow_core_test
 async fn shell_plugin_isolates_concurrent_trusted_cwd_env_and_rejects_untrusted_args() {
     use impromptu_core::{CancellationToken, EventQueue};
-    use impromptu_host::{ContextToolExt, ToolCall};
+    use impromptu_turn::{ContextToolExt, ToolCall};
 
     async fn call(ctx: &mut Context, name: &str, args: Value) -> Result<String, String> {
         let q = EventQueue::default();
@@ -665,4 +671,45 @@ async fn shell_plugin_isolates_concurrent_trusted_cwd_env_and_rejects_untrusted_
     }
 
     reloader.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn shell_plugin_loop_breaker_still_trips_on_command_timeout_streak_over_ndjson() {
+    let lb = LoopBreaker::default().max_streak(2);
+    let spec = builtin_plugin_spec(&Shell::default(), &lb, None, None)
+        .expect("impromptu-shell binary should exist");
+    let mut oop = ExecPlugins::from_specs(vec![spec]);
+    oop.prepare().await.unwrap();
+
+    // `step.start` has `on_timeout = "fail_open"` for `-32003` RPC timeouts, so a `LoopBreaker`
+    // trip (`-32602`) whose message contains `"Command timed out after 1s."` must still abort.
+    let model = Arc::new(MockModel::scripted(vec![
+        reply_calls(vec![tc(
+            "t1",
+            "run_shell_command",
+            json!({"command": "sleep 10", "timeout_seconds": 1}),
+        )]),
+        reply_calls(vec![tc(
+            "t2",
+            "run_shell_command",
+            json!({"command": "sleep 10", "timeout_seconds": 1}),
+        )]),
+        reply_text("must-not-reach"),
+    ]));
+    let mut ctx = Context::with_model(model).with(|c| {
+        oop.register(c);
+        impromptu_turn::Turn::default().register(c);
+    });
+    ctx.source(|sink, _| async move {
+        sink.push(Event::new("external", json!({"source": "test", "text": "go"})));
+        sink.push(Event::new("shutdown", Value::Null));
+    });
+    let err = ctx
+        .run()
+        .await
+        .expect_err("LoopBreaker timeout-streak trip must not be swallowed by on_timeout=fail_open");
+    assert!(
+        err.contains("step aborted") && err.contains("Command timed out after 1s."),
+        "expected LoopBreaker abort message for command timeout streak, got: {err}"
+    );
 }

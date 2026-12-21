@@ -1,7 +1,7 @@
 // Editorial message renderer, nonced <imp-frame> sandbox host & aux:// reader dialog (WORKBENCH.md §§5.1-5.4).
 
 import { formatDate, formatRelativeTime } from '@imp/core/format.js';
-import { type ImpAvatar, defineAvatar } from '@imp/components/avatar.js';
+import { defineAvatar } from '@imp/components/avatar.js';
 import { type ImpBadge, defineBadge } from '@imp/components/badge.js';
 import { type ImpButton, defineButton } from '@imp/components/button.js';
 import { type ImpDialog } from '@imp/components/dialog.js';
@@ -462,9 +462,11 @@ export function renderStreamRow(doc: Document, row: StreamRow, hooks: MessageRen
     || msg.about.length > 0
     || msg.attachments.length > 0;
 
+  let impMsg: ImpMessage | null = null;
   if (!row.compact) {
     // Full editorial entry composed directly over `<imp-message>` (zero duplicate message chrome).
     const im = doc.createElement('imp-message') as ImpMessage;
+    impMsg = im;
     im.className = 'swarm-imp-message';
     im.author = msg.author;
     if (msg.avatar) im.avatar = msg.avatar;
@@ -528,53 +530,64 @@ export function renderStreamRow(doc: Document, row: StreamRow, hooks: MessageRen
     article.appendChild(failBar);
   }
 
-  // Optional reply thread affordance (top-level Omni-Chat messages only): whisper-quiet 0px-shift Reply action + compact N-replies bar.
+  // Optional reply thread affordance (top-level Omni-Chat messages only):
+  // single inline pill showing `N replies` when replied, or the chat-bubble starter at 0 replies.
   if (!opts.inThread && hooks.onOpenThread && !msg.pending && msg.status !== 'failed') {
     const openThread = hooks.onOpenThread;
+    article.dataset['hasActions'] = 'true';
     const actions = doc.createElement('div');
     actions.className = 'swarm-entry-actions';
-    const replyIcon = doc.createElement('imp-button') as ImpButton;
-    replyIcon.className = 'swarm-reply-action';
-    replyIcon.variant = 'ghost';
-    replyIcon.size = 'sm';
-    replyIcon.iconOnly = true;
-    replyIcon.dataset['action'] = 'reply';
-    replyIcon.setAttribute('aria-label', 'Reply in thread');
-    replyIcon.appendChild(makeIconEl(doc, 'message-circle'));
-    replyIcon.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      if (!hooks.signal.aborted) openThread(msg.id, 'reply', article);
-    });
-    actions.appendChild(replyIcon);
-    article.appendChild(actions);
-
+    // Guard on `hooks.signal.aborted` instead of binding `{ signal }` so 50k virtual-scroll
+    // row recycling does not retain abort listeners on the long-lived widget signal.
+    const bindReply = (btn: ImpButton): void => {
+      btn.addEventListener('imp-action', (ev) => {
+        ev.stopPropagation();
+        if (!hooks.signal.aborted) openThread(msg.id, 'reply', article);
+      });
+      btn.addEventListener('click', (ev) => { ev.stopPropagation(); });
+    };
     if (msg.replyCount > 0) {
-      const bar = doc.createElement('button');
-      bar.type = 'button';
+      article.dataset['hasReplies'] = 'true';
+      const bar = doc.createElement('imp-button') as ImpButton;
       bar.className = 'swarm-reply-bar';
+      bar.variant = 'ghost';
+      bar.size = 'sm';
       bar.dataset['action'] = 'open-replies';
       bar.dataset['replyCount'] = String(msg.replyCount);
       const countLbl = msg.replyCount === 1 ? '1 reply' : `${msg.replyCount} replies`;
-      bar.setAttribute('aria-label', `Open thread, ${countLbl}`);
+      const lastRel = msg.lastReplyAt !== null
+        ? formatRelativeTime(msg.lastReplyAt, { now: nowMs, style: 'short' })
+        : '';
+      const metaParts = [
+        ...(msg.replyAuthors.length > 0 ? [`from ${msg.replyAuthors.slice(0, 3).join(', ')}`] : []),
+        ...(lastRel ? [`last reply ${lastRel}`] : []),
+      ];
+      bar.setAttribute(
+        'aria-label',
+        metaParts.length > 0 ? `Open thread, ${countLbl}, ${metaParts.join(', ')}` : `Open thread, ${countLbl}`,
+      );
+      if (metaParts.length > 0) bar.title = `${countLbl} · ${metaParts.join(' · ')}`;
+      bar.appendChild(Object.assign(doc.createElement('span'), { className: 'swarm-reply-count', textContent: countLbl }));
+      bindReply(bar);
+      actions.appendChild(bar);
+    } else {
+      const replyIcon = doc.createElement('imp-button') as ImpButton;
+      replyIcon.className = 'swarm-reply-action';
+      replyIcon.variant = 'ghost';
+      replyIcon.size = 'sm';
+      replyIcon.iconOnly = true;
+      replyIcon.dataset['action'] = 'reply';
+      replyIcon.setAttribute('aria-label', 'Reply in thread');
+      replyIcon.appendChild(makeIconEl(doc, 'message-circle'));
+      bindReply(replyIcon);
+      actions.appendChild(replyIcon);
+    }
 
-      const stack = doc.createElement('span');
-      stack.className = 'swarm-reply-avatars';
-      stack.setAttribute('aria-hidden', 'true');
-      for (const ra of msg.replyAuthors.slice(0, 3)) {
-        const av = doc.createElement('imp-avatar') as ImpAvatar;
-        av.name = ra;
-        av.size = 'sm';
-        stack.appendChild(av);
-      }
-      bar.append(stack, Object.assign(doc.createElement('span'), { className: 'swarm-reply-count', textContent: countLbl }));
-      if (msg.lastReplyAt !== null) {
-        bar.appendChild(Object.assign(doc.createElement('span'), {
-          className: 'swarm-reply-last',
-          textContent: formatRelativeTime(msg.lastReplyAt, { now: nowMs, style: 'short' }),
-        }));
-      }
-      bar.addEventListener('click', (ev) => { ev.stopPropagation(); openThread(msg.id, 'inspect', article); }, { signal: hooks.signal });
-      article.appendChild(bar);
+    if (impMsg) {
+      actions.dataset['slot'] = 'actions';
+      impMsg.appendChild(actions);
+    } else {
+      article.appendChild(actions);
     }
   }
 

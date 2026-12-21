@@ -5,7 +5,7 @@ use crate::conversation::{reply_in_store, ReplyReq};
 use crate::process::opt_trimmed;
 use crate::store_util::has_tag;
 use impromptu_core::{lock_or_recover, Context, Output};
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 use impromptu_store::{Caller, Handle, Store, DEFAULT_HUMAN_PRINCIPAL};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -18,11 +18,16 @@ pub struct ErrorRelay {
     caller: Caller,
     role: Option<String>,
     target: String,
+    pause: Option<crate::checkpoint::PauseCheckpointHandle>,
 }
 
 impl ErrorRelay {
     pub fn notify_fatal_exit(&self, err: &str) {
+        if self.pause.as_ref().is_some_and(|h| h.is_clean_pause_exit()) {
+            return;
+        }
         let _ = set_working_on(&self.store, &self.caller, None);
+        let _ = crate::activity::record_turn_end(&self.store, &self.caller.principal, None);
         emit_worker_err(
             &self.store,
             &self.caller,
@@ -138,6 +143,7 @@ pub fn attach_error_escalation(
                             );
                         }
                     }
+                    let _ = crate::activity::record_turn_end(&st_c, &caller_c.principal, None);
                     set_last_turn_error(
                         &st_c,
                         &caller_c.principal,
@@ -167,7 +173,9 @@ pub fn attach_error_escalation(
                         g.take();
                     }
                 }
-                if *lock_or_recover(&esc_slot) != Some(turn) {
+                let is_force_preempt = st_s == "preempted"
+                    && inp.event.payload["force_stop"].as_bool() == Some(true);
+                if !is_force_preempt && *lock_or_recover(&esc_slot) != Some(turn) {
                     let p_c = caller_c.principal.clone();
                     let _ = tokio::task::spawn_blocking(move || set_last_turn_error(&st_c, &p_c, None)).await;
                 }
@@ -176,7 +184,11 @@ pub fn attach_error_escalation(
         }
     });
 
-    target.map(|t| ErrorRelay { store: st.clone(), caller, role: role_owned, target: t })
+    let pause = ctx
+        .extensions
+        .get::<crate::checkpoint::PauseCheckpointHandle>()
+        .map(|h| (*h).clone());
+    target.map(|t| ErrorRelay { store: st.clone(), caller, role: role_owned, target: t, pause })
 }
 
 fn emit_worker_err(
@@ -221,7 +233,7 @@ fn emit_worker_err(
     }
 }
 
-fn extract_store_trigger_node_id(payload: &Value) -> Option<String> {
+pub(crate) fn extract_store_trigger_node_id(payload: &Value) -> Option<String> {
     let strip_node = |raw: &str| -> Option<String> {
         let s = raw.trim();
         let id = s.strip_prefix("node:").unwrap_or(s);

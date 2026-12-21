@@ -24,6 +24,7 @@
       box-shadow: var(--imp-shadow-3);
       overflow-y: auto;
       overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
       contain: layout style;
       touch-action: pan-y;
       transform: translate3d(var(--_sheet-x, 0px), var(--_sheet-y, 0px), 0);

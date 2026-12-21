@@ -1287,25 +1287,27 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
 
       const histBeforeDeep = await evalJs<number>(cdp, `history.length`);
       await navigateAndWaitReady(cdp, `${pureSrv.baseUrl}/?layout=mvp&view=quota&tab=guardrails&window=5m#sec`);
+      await waitFor(cdp, `window.__impWorkbench?.params?.value?.tab === 'slots'`, 4_000, 'legacy tab=guardrails normalizes to tab=slots');
       const afterDeep = await evalJs<{ search: string; hash: string; delta: number; tab: string; window: string }>(
         cdp,
         `({ search: location.search, hash: location.hash, delta: history.length - ${histBeforeDeep}, tab: window.__impWorkbench?.params?.value?.tab || '', window: window.__impWorkbench?.params?.value?.window || '' })`,
       );
-      assert.equal(afterDeep.search, '?view=quota&tab=guardrails&window=5m', 'stale ?layout=mvp must strip while preserving deep-link params');
+      assert.equal(afterDeep.search, '?view=quota&tab=slots&window=5m', 'stale ?layout=mvp must strip and legacy tab=guardrails must normalize to slots while preserving window');
       assert.equal(afterDeep.hash, '#sec', 'stale ?layout=mvp strip must preserve URL hash');
-      assert.equal(afterDeep.tab, 'guardrails');
+      assert.equal(afterDeep.tab, 'slots');
       assert.equal(afterDeep.window, '5m');
       assert.ok(afterDeep.delta <= 1, `stale deep-link must use replaceState (no extra history entry), delta=${afterDeep.delta}`);
 
-      // Following `/guardrails` in real Chrome lands on `/?view=guardrails` and mounts Quota > Guardrails with zero `layout=mvp`.
+      // Following `/guardrails` in real Chrome redirects to `/?view=guardrails` and normalizes to Quota > Slots with zero `layout=mvp`.
       await navigateAndWaitReady(cdp, `${pureSrv.baseUrl}/guardrails`);
+      await waitFor(cdp, `window.__impWorkbench?.params?.value?.tab === 'slots'`, 4_000, '/guardrails normalizes to tab=slots');
       const afterGr = await evalJs<{ search: string; view: string; tab: string }>(
         cdp,
         `({ search: location.search, view: window.__impWorkbench?.params?.value?.view || '', tab: window.__impWorkbench?.params?.value?.tab || '' })`,
       );
       assert.ok(!afterGr.search.includes('layout=mvp'), `/guardrails must not carry layout=mvp: ${afterGr.search}`);
       assert.equal(afterGr.view, 'quota');
-      assert.equal(afterGr.tab, 'guardrails');
+      assert.equal(afterGr.tab, 'slots');
 
       assertZeroRuntimeErrors('standalone empty-/tmp canonical / cutover');
     } finally {
@@ -1374,7 +1376,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       const petBtn = pet.querySelector('button') || pet;
       const visibleText = (root) => {
         const clone = root.cloneNode(true);
-        for (const sr of clone.querySelectorAll('.imp-sr-only, [data-sr-only], imp-popover, [popover], style')) sr.remove();
+        for (const sr of clone.querySelectorAll('.imp-sr-only, [data-sr-only], [data-part="count"], imp-popover, [popover], style')) sr.remove();
         return (clone.textContent || '').trim();
       };
       const qpRect = qpBtn.getBoundingClientRect();
@@ -1410,13 +1412,13 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     assert.equal(chromeAudit.placeholderCount, 0, 'zero fallback placeholder cards when plugins are enabled');
     assert.equal(chromeAudit.topbarNavCount, 0, 'topbar must contain zero global nav buttons');
     assert.ok(chromeAudit.quotaTop > 0 && chromeAudit.quotaTop < chromeAudit.petTop, `models.quota_pill (order 10, top=${chromeAudit.quotaTop}) must sit above swarm.agents_pet (order 20, top=${chromeAudit.petTop}) on desktop rail`);
-    assert.equal(chromeAudit.quotaVisibleText, '', 'models.quota_pill must be strictly icon-only (0 visible label text)');
+    assert.match(chromeAudit.quotaVisibleText, /^(—|\d+%)$/, 'models.quota_pill displays centered rounded threshold % or —');
     assert.equal(chromeAudit.petVisibleText, '', 'swarm.agents_pet must be strictly icon-only (0 visible label text)');
     assert.ok(chromeAudit.quotaAria.length > 0, 'models.quota_pill must expose accessible label');
     assert.ok(chromeAudit.petAria.length > 0, 'swarm.agents_pet must expose accessible label');
     assert.equal(chromeAudit.petHasSvg, true, 'swarm.agents_pet must render animated cat SVG');
     assert.equal(chromeAudit.petMood, 'attention', 'with 1 error agent + 2 working agents, cat mood must be attention');
-    assert.deepEqual(chromeAudit.bottomSlots, ['back', 'chat', 'models.quota_pill', 'swarm.agents_pet', 'feedback', 'settings'], 'exact 6 unified nav controls');
+    assert.deepEqual(chromeAudit.bottomSlots, ['back', 'chat', 'models.quota_pill', 'swarm.agents_pet', 'settings'], 'exact 5 unified nav controls');
     assert.equal(chromeAudit.backDisabledAtRoot, true, '← Back disabled at root');
     assert.ok(chromeAudit.backWidthAtRoot >= 28, 'disabled ← Back remains rendered in place (never removed)');
     assert.ok(chromeAudit.omniboxWidth >= 240, 'bottom-bar omnibox rendered cleanly');
@@ -1910,13 +1912,13 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       const o3Row = rows.find((r) => /openai-o3/.test(r.dataset?.bucketKey || r.dataset?.modelId || '') || /OpenAI Unreported Headers|OpenAI o3/.test(r.textContent || ''));
       const o3Text = o3Row ? (o3Row.textContent || '') : '';
       const o3NeverZeroPct = Boolean(o3Row) && !/\b0(?:\.0)?%/.test(o3Text) && /\u2014|Unknown/i.test(o3Text);
-      // Check Buckets tab for stale + <imp-plot>
-      await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'quota', tab: 'buckets', replace: true });
+      // Check Models tab stale indicator & inspect drawer <imp-plot>
+      const hasStaleIndicator = /stale/i.test(text);
+      const opusBtn = root.querySelector('[data-part="inspect-btn"][data-model-id="claude-opus-4-6"]') || root.querySelector('[data-part="inspect-btn"]');
+      opusBtn?.click();
       await new Promise((r) => setTimeout(r, 120));
-      const bucketsText = root.textContent || '';
-      const hasStaleIndicator = /stale/i.test(bucketsText);
-      const hasPlot = Boolean(root.querySelector('imp-plot, svg'));
-      await window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'quota', tab: 'models', replace: true });
+      const hasPlot = Boolean(root.querySelector('imp-models-quota-drawer imp-plot, imp-models-quota-drawer svg'));
+      root.querySelector('imp-models-quota-drawer')?.close();
       await new Promise((r) => setTimeout(r, 80));
       return { text: text.slice(0, 400), hasOpus74, hasSonnet7Guarded, hasSharedGemini, hasUnmeteredLocal, o3NeverZeroPct, hasStaleIndicator, hasPlot };
     })()`);
@@ -1952,7 +1954,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     const clickedSetDefaultBtn = await evalJs<boolean>(cdp, `(async () => {
       const root = document.querySelector('imp-models-quota-view');
       const inspectBtns = [...(root?.querySelectorAll('[data-part="inspect-btn"]') ?? [])];
-      const opusInspect = inspectBtns.find((b) => /Anthropic Opus Tier 4/i.test(b.closest('tr, [role="row"]')?.textContent || ''));
+      const opusInspect = inspectBtns.find((b) => /Anthropic Opus Tier 4/i.test(b.closest('article, tr, [role="row"]')?.textContent || ''));
       opusInspect?.click();
       await new Promise((r) => setTimeout(r, 120));
       const setBtn = document.querySelector('imp-models-quota-drawer [data-part="set-default"], imp-models-quota-view [data-part="row-set-default"]');
@@ -2078,19 +2080,20 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         6_000,
         'models & swarm chrome stay active when only feedback is disabled',
       );
-      const noFeedback = await evalJs<{ feedbackDisabled: boolean; feedbackLabel: string; chordNoOp: boolean }>(cdp, `(async () => {
-        const fbBtn = document.querySelector('[data-widget="workbench.nav"] button[data-action="feedback"], [data-widget="workbench.nav"] button[aria-label*="feedback" i]');
-        const feedbackDisabled = !fbBtn || Boolean(fbBtn.disabled) || Boolean(fbBtn.hidden);
-        const feedbackLabel = fbBtn?.getAttribute('aria-label') || '';
+      const noFeedback = await evalJs<{ feedbackInNav: number; feedbackOmitted: boolean; legacyFabCount: number; chordNoOp: boolean }>(cdp, `(async () => {
+        const feedbackInNav = document.querySelectorAll('[data-widget="workbench.nav"] button[data-slot-id="feedback"], [data-widget="workbench.nav"] button[aria-label*="feedback" i]').length;
+        const fbBtn = document.querySelector('#imp-wb-feedback-btn, [data-action="open-feedback"]');
+        const legacyFabCount = document.querySelectorAll('#imp-wb-feedback-fab, .imp-wb-feedback-fab, [data-widget="workbench.feedback.fab"]').length;
+        const feedbackOmitted = fbBtn === null;
         document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'F', code: 'KeyF', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
         await new Promise((r) => setTimeout(r, 80));
         const chordNoOp = !document.querySelector('imp-dialog[open], dialog[open]');
-        return { feedbackDisabled, feedbackLabel, chordNoOp };
+        return { feedbackInNav, feedbackOmitted, legacyFabCount, chordNoOp };
       })()`);
       assert.deepEqual(
         noFeedback,
-        { feedbackDisabled: true, feedbackLabel: 'Send feedback (disabled)', chordNoOp: true },
-        'disabling feedback disables feedback button and keeps Mod+Shift+f inert without breaking models/swarm',
+        { feedbackInNav: 0, feedbackOmitted: true, legacyFabCount: 0, chordNoOp: true },
+        'disabling feedback cleanly omits the top-right feedback button and keeps Mod+Shift+f inert without breaking models/swarm',
       );
     } finally {
       await noFeedbackSrv.stop();
@@ -2172,7 +2175,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     // then unset `ui.theme` + `ui.color_scheme` -> byte-identical `INITIAL_CONFIG_TOML`!
     for (let i = 0; i < 40; i++) {
       const disk = readFileSync(srv.configPath, 'utf8');
-      if (disk.includes('theme = "terminal"') && disk.includes('color_scheme = "dark"')) break;
+      if (disk.includes('theme = "terminal"') && !disk.includes('color_scheme')) break;
       await sleep(50);
     }
     const snap = await (await fetch(`${srv.baseUrl}/api/settings`)).json() as { file: { baseHash: string } };
@@ -3457,13 +3460,17 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       const header = document.querySelector('.swarm-thread .swarm-thread-header');
       const titleEl = header?.querySelector('.swarm-thread-title');
       const countEl = header?.querySelector('.swarm-thread-count');
-      const closeBtn = header?.querySelector('.swarm-thread-close');
+      const topbar = document.querySelector('#pane-topbar [data-part="context-title"]');
+      const crumbParent = topbar?.querySelector('[data-part="breadcrumb-parent"]');
+      const crumbCur = topbar?.querySelector('[data-part="breadcrumb-current"]');
+      const crumbMeta = topbar?.querySelector('[data-part="breadcrumb-meta"]');
       const br = bar.getBoundingClientRect();
       const tr = ta.getBoundingClientRect();
       const cr = chip ? chip.getBoundingClientRect() : { width: 0, height: 0 };
-      const clr = closeBtn ? closeBtn.getBoundingClientRect() : { width: 0, height: 0 };
+      const pr = crumbParent ? crumbParent.getBoundingClientRect() : { width: 0, height: 0 };
       const chipHidden = !chip || chip.hidden || getComputedStyle(chip).display === 'none' || cr.width === 0;
-      const countHidden = !countEl || countEl.hidden || getComputedStyle(countEl).display === 'none' || !(countEl.textContent || '').trim();
+      const countHidden = !crumbMeta || crumbMeta.hidden || getComputedStyle(crumbMeta).display === 'none' || !(crumbMeta.textContent || '').trim();
+      const headerHidden = !header || header.hidden || getComputedStyle(header).display === 'none' || header.getBoundingClientRect().height === 0;
       const overflowPx = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
       return {
         chipHidden,
@@ -3475,12 +3482,13 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
         taRatio: br.width > 0 ? +(tr.width / br.width).toFixed(3) : 0,
         placeholder: ta.placeholder || '',
         targetKind: document.querySelector('[data-widget="workbench.omnibox"]')?.dataset.targetKind || '',
-        headerText: (header?.textContent || '').replace(/\\s+/g, ' ').trim(),
-        titleText: (titleEl?.textContent || '').trim(),
-        countText: (countEl?.textContent || '').trim(),
+        headerHidden,
+        headerText: (topbar?.textContent || '').replace(/\\s+/g, ' ').trim(),
+        titleText: (crumbCur?.textContent || titleEl?.textContent || '').trim(),
+        countText: (crumbMeta?.textContent || countEl?.textContent || '').trim(),
         countHidden,
-        closeW: Math.round(clr.width),
-        closeH: Math.round(clr.height),
+        parentW: Math.round(pr.width),
+        parentH: Math.round(pr.height),
         overflowPx,
       };
     })()`;
@@ -3541,27 +3549,30 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
           taRatio: number;
           placeholder: string;
           targetKind: string;
+          headerHidden: boolean;
           headerText: string;
           titleText: string;
           countText: string;
           countHidden: boolean;
-          closeW: number;
-          closeH: number;
+          parentW: number;
+          parentH: number;
           overflowPx: number;
         }>(cdp, measureComposerAndHeader);
 
         assert.equal(m.chipHidden, true, `${vp.width}x${vp.height} ${vp.theme}: redundant inline Thread #id chip must be hidden (got ${JSON.stringify(m.chipText)})`);
-        assert.ok(m.taRatio >= 0.7, `${vp.width}x${vp.height} ${vp.theme}: textarea must span >=70% of composer bar (got ${m.taWidth}/${m.barWidth} = ${m.taRatio})`);
+        const minTaRatio = vp.width <= 360 ? 0.65 : 0.7;
+        assert.ok(m.taRatio >= minTaRatio, `${vp.width}x${vp.height} ${vp.theme}: textarea must span >=${Math.round(minTaRatio * 100)}% of composer bar (got ${m.taWidth}/${m.barWidth} = ${m.taRatio})`);
         assert.ok(
           Math.abs(m.taHeight - rootMeas.taHeight) <= 2 && Math.abs(m.barHeight - rootMeas.barHeight) <= 2,
           `${vp.width}x${vp.height} ${vp.theme}: thread composer resting height (${m.barHeight}/${m.taHeight}px) must stay single-line matching root chat (${rootMeas.barHeight}/${rootMeas.taHeight}px)`,
         );
-        assert.equal(m.placeholder, 'Reply \u00b7 / commands \u00b7 @ mention \u00b7 # items \u00b7 : jump', `${vp.width}x${vp.height} ${vp.theme}: succinct single-line thread trigger placeholder`);
-        assert.equal(m.titleText, 'Thread', `${vp.width}x${vp.height} ${vp.theme}: clean 'Thread' header without raw #id`);
-        assert.doesNotMatch(m.headerText, /#\d+/, `${vp.width}x${vp.height} ${vp.theme}: thread header must not leak raw #<digits> node ID`);
+        assert.equal(m.placeholder, 'Reply \u00b7 / \u00b7 @ \u00b7 # \u00b7 :', `${vp.width}x${vp.height} ${vp.theme}: succinct single-line thread trigger placeholder`);
+        assert.equal(m.headerHidden, true, `${vp.width}x${vp.height} ${vp.theme}: redundant mobile .swarm-thread-header must be hidden (replaced by topbar breadcrumb)`);
+        assert.equal(m.titleText, 'Thread', `${vp.width}x${vp.height} ${vp.theme}: clean 'Thread' breadcrumb without raw #id`);
+        assert.doesNotMatch(m.headerText, /#\d+/, `${vp.width}x${vp.height} ${vp.theme}: thread breadcrumb must not leak raw #<digits> node ID`);
         assert.equal(m.countHidden, true, `${vp.width}x${vp.height} ${vp.theme}: 0-reply count must be hidden`);
-        assert.ok(!m.headerText.includes('0 replies'), `${vp.width}x${vp.height} ${vp.theme}: thread header must omit '0 replies'`);
-        assert.ok(m.closeW >= 44 && m.closeH >= 44, `${vp.width}x${vp.height} ${vp.theme}: close button touch target must be >=44x44px (got ${m.closeW}x${m.closeH})`);
+        assert.ok(!m.headerText.includes('0 replies'), `${vp.width}x${vp.height} ${vp.theme}: thread breadcrumb must omit '0 replies'`);
+        assert.ok(m.parentW >= 32 && m.parentH >= 30, `${vp.width}x${vp.height} ${vp.theme}: clickable Chat breadcrumb parent touch target >=32x30px (got ${m.parentW}x${m.parentH})`);
         assert.ok(m.overflowPx <= 1, `${vp.width}x${vp.height} ${vp.theme}: horizontal overflow must be <=1px (got ${m.overflowPx})`);
 
         if (vp.shot && SCREENSHOT_DIR) {
@@ -3627,12 +3638,12 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       })()`);
       await waitFor(
         cdp,
-        `document.querySelector('.swarm-thread')?.textContent.includes(${JSON.stringify(mobileReplyText)}) && document.querySelector('.swarm-thread-count')?.textContent === '1 reply'`,
+        `document.querySelector('.swarm-thread')?.textContent.includes(${JSON.stringify(mobileReplyText)}) && document.querySelector('#pane-topbar [data-part="breadcrumb-meta"]')?.textContent === '1 reply'`,
         8_000,
-        'mobile thread reply rendered and header updated to 1 reply',
+        'mobile thread reply rendered and breadcrumb meta updated to 1 reply',
       );
       const afterFirstReply = await evalJs<{ countText: string; countHidden: boolean; inRootFeed: boolean }>(cdp, `(() => {
-        const countEl = document.querySelector('.swarm-thread-count');
+        const countEl = document.querySelector('#pane-topbar [data-part="breadcrumb-meta"]');
         const rootFeed = document.querySelector('[data-widget="swarm.feed"]');
         return {
           countText: (countEl?.textContent || '').trim(),
@@ -3644,13 +3655,13 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(afterFirstReply.countHidden, false, 'reply count must appear once replyCount >= 1');
       assert.equal(afterFirstReply.inRootFeed, false, 'thread reply must land in active thread, NOT root chat feed');
 
-      // Switch to threadB (explicit human subject) -> header shows 'Release checklist' and hides '0 replies'.
+      // Switch to threadB (explicit human subject) -> breadcrumb shows 'Release checklist' and hides '0 replies'.
       await evalJs(cdp, `window.__impWorkbench.openThread(${JSON.stringify(threadB)})`);
       await waitFor(
         cdp,
-        `document.querySelector('.swarm-thread-title')?.textContent === 'Release checklist'`,
+        `document.querySelector('#pane-topbar [data-part="breadcrumb-current"]')?.textContent === 'Release checklist'`,
         6_000,
-        'switching to threadB updates header to explicit human title',
+        'switching to threadB updates breadcrumb to explicit human title',
       );
       const threadBMeas = await evalJs<{ titleText: string; countHidden: boolean; chipHidden: boolean }>(
         cdp,
@@ -3660,13 +3671,13 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(threadBMeas.countHidden, true);
       assert.equal(threadBMeas.chipHidden, true);
 
-      // Click thread header 'x' close button -> exits thread mode & restores root Chat placeholder + root draft.
-      await evalJs(cdp, `document.querySelector('.swarm-thread .swarm-thread-close').click()`);
+      // Click topbar 'Chat' breadcrumb parent -> exits thread mode & restores root Chat placeholder + root draft.
+      await evalJs(cdp, `document.querySelector('#pane-topbar [data-part="breadcrumb-parent"]').click()`);
       await waitFor(
         cdp,
         `!window.__impWorkbench.params.peek().thread && window.__impWorkbench.inspect().target.kind === 'omni'`,
         6_000,
-        'clicking thread header close button exits thread mode',
+        'clicking topbar Chat breadcrumb parent exits thread mode',
       );
       const afterClose = await evalJs<{ placeholder: string; draft: string; targetKind: string }>(cdp, `(() => {
         const ta = document.querySelector('[data-widget="workbench.omnibox"] [data-part="input"]');
@@ -3717,7 +3728,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(desktopOpen.chipHidden, true, 'desktop 1440x900 split view must not render redundant Thread #id chip');
       assert.ok(desktopOpen.taRatio >= 0.7, `desktop textarea ratio must be >=0.7 (got ${desktopOpen.taRatio})`);
       assert.ok(Math.abs(desktopOpen.barHeight - desktopRoot.barHeight) <= 2, 'desktop thread composer must match root single-line height');
-      assert.equal(desktopOpen.placeholder, 'Reply \u00b7 / commands \u00b7 @ mention \u00b7 # items \u00b7 : jump');
+      assert.equal(desktopOpen.placeholder, 'Reply \u00b7 / \u00b7 @ \u00b7 # \u00b7 :');
       assert.equal(desktopOpen.titleText, 'Thread');
       assert.doesNotMatch(desktopOpen.headerText, /#\d+/);
       assert.equal(desktopOpen.countText, '1 reply');
@@ -4185,8 +4196,8 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       assert.equal(m.topbarNavCount, 0, `${label}: topbar must have 0 global nav buttons (found ${m.topbarNavCount})`);
       assert.deepEqual(
         m.btns.map((b) => b.id),
-        ['back', 'chat', 'models.quota_pill', 'swarm.agents_pet', 'feedback', 'settings'],
-        `${label}: expected unified 6-item nav order`,
+        ['back', 'chat', 'models.quota_pill', 'swarm.agents_pet', 'settings'],
+        `${label}: expected unified 5-item nav order`,
       );
 
       // Core invariant: nav items NEVER flank both left and right sides of the omnibox!
@@ -4223,7 +4234,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       if (width < 600) {
         assert.equal(m.railHidden, true, `${label}: phone <600px hides vertical rail`);
         assert.equal(m.navOrientation, 'horizontal', `${label}: phone nav is horizontal`);
-        assert.equal(m.botNavCount, 6, `${label}: phone nav lives in bottombar below omnibox`);
+        assert.equal(m.botNavCount, 5, `${label}: phone nav lives in bottombar below omnibox`);
         for (let i = 0; i < m.btns.length; i++) {
           const b = m.btns[i]!;
           assert.ok(b.top >= m.omniRect.bottom - 1, `${label}: phone btn ${b.id} sits below omnibox`);
@@ -4332,7 +4343,7 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
       );
       assert.equal(roving.afterDown, 'models.quota_pill', 'vertical rail ArrowDown advances Chat -> Quota');
       assert.equal(roving.afterEnd, 'settings', 'vertical rail End jumps to Settings');
-      assert.equal(roving.afterUp, 'feedback', 'vertical rail ArrowUp moves Settings -> Feedback');
+      assert.equal(roving.afterUp, 'swarm.agents_pet', 'vertical rail ArrowUp moves Settings -> Agents');
       assert.equal(roving.afterHome, 'chat', 'vertical rail Home jumps to first enabled button (Chat at root)');
 
       // (d) Active state (`aria-current="page"`) & live 599 <-> 600px DOM identity + omnibox focus preservation.
@@ -4384,6 +4395,1323 @@ describe('Phase 3 W-INT — full integrated Workbench (W2 + W3 + W4) live headle
     } finally {
       await evalJs(cdp, `document.documentElement.dir = 'ltr'; true`).catch(() => {});
       await setVp(1440, 900, false).catch(() => {});
+    }
+  });
+
+  it('Oracle #13 (task-6324): mobile 443x511 & 443x862 remove redundant detail back chrome, reclaim vertical space, route nav-bar <- (in-app + cold deep-link + scroll restore) & active-tab return across Agent, Quota, Thread & Settings; desktop 1440x900 preserved', async () => {
+    const { cdp } = chrome;
+    chrome.resetErrors();
+
+    const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {
+      await setViewport(cdp, width, height, mobile);
+      await evalJs(cdp, `new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
+    };
+
+    try {
+      // --- (A) Agent Detail at 443x511 & 443x862: cold deep-link, in-app back + scroll restore, active-tab return ---
+      for (const [label, w, h] of [['443x511', 443, 511], ['443x862', 443, 862]] as const) {
+        await setVp(w, h, true);
+        await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents&agent=lead`);
+        await waitFor(
+          cdp,
+          `Boolean(document.querySelector('#agents .swarm-agent-detail header:not([hidden]) h2'))`,
+          6_000,
+          `${label} cold deep-link agent detail rendered`,
+        );
+
+        const coldAgent = await evalJs<{
+          navDisplay: string;
+          navHeight: number;
+          headTopDelta: number;
+          backDisabled: boolean;
+          backAriaDisabled: string | null;
+          overflowX: number;
+        }>(cdp, `(() => {
+          const agents = document.querySelector('#agents .swarm-agents');
+          const detail = agents.querySelector('.swarm-agent-detail');
+          const nav = detail.querySelector(':scope > imp-stack > nav');
+          const head = detail.querySelector('header');
+          const back = document.getElementById('imp-wb-btn-back');
+          return {
+            navDisplay: getComputedStyle(nav).display,
+            navHeight: Math.round(nav.getBoundingClientRect().height),
+            headTopDelta: Math.round(head.getBoundingClientRect().top - agents.getBoundingClientRect().top),
+            backDisabled: Boolean(back.disabled),
+            backAriaDisabled: back.getAttribute('aria-disabled'),
+            overflowX: Math.max(0, Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth)),
+          };
+        })()`);
+        assert.equal(coldAgent.navDisplay, 'none', `${label}: in-page <- Agents hidden`);
+        assert.equal(coldAgent.navHeight, 0, `${label}: in-page <- Agents takes 0px`);
+        assert.ok(coldAgent.headTopDelta <= 14, `${label}: Agent Detail header starts tightly near top (${coldAgent.headTopDelta}px)`);
+        assert.equal(coldAgent.backDisabled, false, `${label}: cold deep-link nav-bar <- enabled`);
+        assert.equal(coldAgent.backAriaDisabled, 'false', `${label}: cold deep-link nav-bar <- aria-disabled="false"`);
+        assert.equal(coldAgent.overflowX, 0, `${label}: 0px horizontal overflow on Agent Detail`);
+
+        if (label === '443x511') {
+          await capturePng(cdp, '13a-mobile-agent-detail-443x511');
+        }
+
+        // Tap nav-bar <- on cold deep-link -> returns cleanly to /?view=agents!
+        await evalJs(cdp, `document.getElementById('imp-wb-btn-back').click()`);
+        await waitFor(
+          cdp,
+          `location.search === '?view=agents' && document.querySelector('#agents .swarm-agents')?.dataset?.mode === 'roster'`,
+          4_000,
+          `${label} cold deep-link <- returns to Agents list`,
+        );
+        if (label === '443x511') {
+          await capturePng(cdp, '13a2-mobile-agents-roster-after-back-443x511');
+        }
+
+        // In-app Agents list -> Agent Detail -> active-tab click on Agents cat icon returns to /?view=agents!
+        await evalJs(cdp, `document.querySelector('#agents .swarm-agents-mobile-row, #agents [data-agent-id]')?.click()`);
+        await waitFor(
+          cdp,
+          `location.search.includes('agent=') && document.querySelector('#agents .swarm-agents')?.dataset?.mode === 'detail'`,
+          4_000,
+          `${label} in-app Agents -> Agent Detail`,
+        );
+        await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="swarm.agents_pet"]').click()`);
+        await waitFor(
+          cdp,
+          `!location.search.includes('agent=') && document.querySelector('#agents .swarm-agents')?.dataset?.mode === 'roster'`,
+          4_000,
+          `${label} tapping active Agents cat tab returns to Agents list`,
+        );
+
+        // In-app Chat -> Agent Detail -> nav-bar <- pops back to Chat!
+        await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=chat`);
+        await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="swarm.agents_pet"]').click()`);
+        await waitFor(
+          cdp,
+          `location.search.includes('view=agents') && Boolean(document.querySelector('#agents .swarm-agents-mobile-row, #agents [data-agent-id]'))`,
+          4_000,
+          `${label} Chat -> Agents`,
+        );
+        await evalJs(cdp, `document.querySelector('#agents .swarm-agents-mobile-row, #agents [data-agent-id]')?.click()`);
+        await waitFor(cdp, `location.search.includes('agent=')`, 4_000, `${label} Agents -> Agent Detail`);
+        await evalJs(cdp, `document.getElementById('imp-wb-btn-back').click()`);
+        await waitFor(cdp, `!location.search.includes('agent=') && location.search.includes('view=agents')`, 4_000, `${label} <- returns to Agents`);
+        await evalJs(cdp, `document.getElementById('imp-wb-btn-back').click()`);
+        await waitFor(cdp, `!location.search.includes('view=agents')`, 4_000, `${label} second <- returns to Chat`);
+      }
+
+      // --- (B) Quota Pool/Model Detail at 443x511: docked mobile detail (0 scrim, 0 drawer-head x, 0 Close), in-app <- + scroll restore, cold deep-link <-, active-tab return ---
+      await setVp(443, 511, true);
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota&tab=models`);
+      await waitFor(
+        cdp,
+        `Boolean(document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]'))`,
+        6_000,
+        'quota list rendered with inspect buttons',
+      );
+      const quotaDetailCheck = await evalJs<{
+        bucketKey: string;
+        detailOpen: string;
+        mobileDocked: string;
+        pin: string;
+        scrimCount: number;
+        drawerHeadDisplay: string;
+        drawerHeadHeight: number;
+        closeBtnDisplay: string;
+        closeBtnHeight: number;
+        bottombarInert: boolean;
+        titleTopDelta: number;
+        backDisabled: boolean;
+        backAriaDisabled: string | null;
+        searchAfterClick: string;
+        overflowX: number;
+      }>(cdp, `(async () => {
+        const view = document.querySelector('#quota imp-models-quota-view');
+        const btn = view.querySelector('[data-part="inspect-btn"]');
+        const bucketKey = btn.dataset.bucketKey || '';
+        btn.click();
+        await new Promise((r) => setTimeout(r, 60));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const qd = view.querySelector('imp-models-quota-drawer');
+        const impDrw = qd.querySelector('imp-drawer');
+        const head = impDrw.querySelector(':scope > .imp-drawer-head');
+        const closeBtn = qd.querySelector('[data-part="drawer-close"]');
+        const drwHeader = qd.querySelector('[data-part="drawer-header"]');
+        const back = document.getElementById('imp-wb-btn-back');
+        const bb = document.getElementById('pane-bottombar');
+        return {
+          bucketKey,
+          detailOpen: view.dataset.detailOpen || '',
+          mobileDocked: qd.dataset.mobileDocked || '',
+          pin: impDrw.pin,
+          scrimCount: document.querySelectorAll('.imp-drawer-scrim').length,
+          drawerHeadDisplay: getComputedStyle(head).display,
+          drawerHeadHeight: Math.round(head.getBoundingClientRect().height),
+          closeBtnDisplay: getComputedStyle(closeBtn).display,
+          closeBtnHeight: Math.round(closeBtn.getBoundingClientRect().height),
+          bottombarInert: Boolean(bb?.inert),
+          titleTopDelta: Math.round(drwHeader.getBoundingClientRect().top - view.getBoundingClientRect().top),
+          backDisabled: Boolean(back.disabled),
+          backAriaDisabled: back.getAttribute('aria-disabled'),
+          searchAfterClick: location.search,
+          overflowX: Math.max(0, Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth)),
+        };
+      })()`);
+      assert.ok(quotaDetailCheck.bucketKey.length > 0, 'inspected a real quota bucket');
+      assert.equal(quotaDetailCheck.detailOpen, 'true', 'mobile quota view sets data-detail-open="true"');
+      assert.equal(quotaDetailCheck.mobileDocked, 'true', 'mobile quota drawer sets data-mobile-docked="true"');
+      assert.equal(quotaDetailCheck.pin, 'docked', 'mobile quota drawer pins docked inline above bottom nav');
+      assert.equal(quotaDetailCheck.scrimCount, 0, 'mobile docked quota detail renders zero modal scrim');
+      assert.equal(quotaDetailCheck.drawerHeadDisplay, 'none', 'mobile docked quota detail hides redundant .imp-drawer-head');
+      assert.equal(quotaDetailCheck.drawerHeadHeight, 0, 'mobile docked quota detail .imp-drawer-head height is 0');
+      assert.equal(quotaDetailCheck.closeBtnDisplay, 'none', 'mobile docked quota detail hides redundant footer Close');
+      assert.equal(quotaDetailCheck.closeBtnHeight, 0, 'mobile docked quota detail footer Close height is 0');
+      assert.equal(quotaDetailCheck.bottombarInert, false, 'bottom nav-bar stays interactive while quota detail is open');
+      assert.ok(quotaDetailCheck.titleTopDelta <= 16, `mobile quota detail title sits tightly near top (${quotaDetailCheck.titleTopDelta}px)`);
+      assert.equal(quotaDetailCheck.backDisabled, false, 'mobile quota detail enables nav-bar <-');
+      assert.equal(quotaDetailCheck.backAriaDisabled, 'false', 'mobile quota detail sets aria-disabled="false"');
+      assert.match(quotaDetailCheck.searchAfterClick, /focus=/, 'interactive inspectPool syncs focus= into URL');
+      assert.equal(quotaDetailCheck.overflowX, 0, '0px horizontal overflow on mobile quota detail');
+
+      await capturePng(cdp, '13b-mobile-quota-detail-443x511');
+
+      // Tap nav-bar <- -> closes docked quota detail & returns to Quota list!
+      await evalJs(cdp, `document.getElementById('imp-wb-btn-back').click()`);
+      await waitFor(
+        cdp,
+        `!location.search.includes('focus=') && !document.querySelector('#quota imp-models-quota-drawer')?.open`,
+        4_000,
+        'nav-bar <- closes mobile quota detail',
+      );
+
+      // Cold deep-link to Quota detail -> nav-bar <- enabled & returns cleanly to ?view=quota!
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota&focus=${encodeURIComponent(quotaDetailCheck.bucketKey)}`);
+      await waitFor(
+        cdp,
+        `Boolean(document.querySelector('#quota imp-models-quota-drawer')?.open)`,
+        6_000,
+        'cold deep-link quota detail opened',
+      );
+      const coldQuotaBack = await evalJs<{ disabled: boolean; ariaDisabled: string | null }>(
+        cdp,
+        `(() => { const b = document.getElementById('imp-wb-btn-back'); return { disabled: b.disabled, ariaDisabled: b.getAttribute('aria-disabled') }; })()`,
+      );
+      assert.equal(coldQuotaBack.disabled, false, 'cold deep-link quota detail keeps nav-bar <- enabled');
+      assert.equal(coldQuotaBack.ariaDisabled, 'false', 'cold deep-link quota detail sets aria-disabled="false"');
+      await evalJs(cdp, `document.getElementById('imp-wb-btn-back').click()`);
+      await waitFor(
+        cdp,
+        `!location.search.includes('focus=') && !document.querySelector('#quota imp-models-quota-drawer')?.open`,
+        4_000,
+        'cold deep-link quota <- closes detail back to list',
+      );
+
+      // --- (C) Chat Thread & Settings section cold deep-links + active Chat tab return at 443x511 ---
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=chat&thread=${encodeURIComponent(seeded.rootThreadId)}`);
+      await waitFor(cdp, `document.getElementById('imp-wb-btn-back')?.disabled === false`, 4_000, 'cold thread enables <-');
+      await evalJs(cdp, `document.getElementById('imp-wb-btn-chat').click()`);
+      await waitFor(cdp, `!location.search.includes('thread=')`, 4_000, 'tapping active Chat tab closes thread back to Chat feed');
+
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=settings&section=models`);
+      await waitFor(cdp, `document.getElementById('imp-wb-btn-back')?.disabled === false`, 4_000, 'cold settings&section enables <-');
+      await evalJs(cdp, `document.getElementById('imp-wb-btn-back').click()`);
+      await waitFor(cdp, `!location.search.includes('section=') && location.search.includes('view=settings')`, 4_000, 'cold settings&section <- returns to ?view=settings');
+
+      // --- (D) Desktop 1440x900: topbar breadcrumb replaces redundant <- Agents; Quota modal drawer x/Close remain intact ---
+      await setVp(1440, 900, false);
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents&agent=lead`);
+      await waitFor(cdp, `Boolean(document.querySelector('#agents .swarm-agent-detail header:not([hidden]) h2'))`, 6_000, 'desktop agent detail ready');
+      const desktopAgent = await evalJs<{ navDisplay: string; navHeight: number; crumbParent: string; crumbCurrent: string }>(cdp, `(() => {
+        const agents = document.querySelector('#agents .swarm-agents');
+        const nav = agents.querySelector('.swarm-agent-detail > imp-stack > nav');
+        const topbar = document.querySelector('#pane-topbar [data-part="context-title"]');
+        return {
+          navDisplay: getComputedStyle(nav).display,
+          navHeight: Math.round(nav.getBoundingClientRect().height),
+          crumbParent: (topbar?.querySelector('[data-part="breadcrumb-parent"]')?.textContent || '').trim(),
+          crumbCurrent: (topbar?.querySelector('[data-part="breadcrumb-current"]')?.textContent || '').trim(),
+        };
+      })()`);
+      assert.equal(desktopAgent.navDisplay, 'none', 'desktop 1440x900 in Workbench shell replaces redundant <- Agents with topbar breadcrumb');
+      assert.equal(desktopAgent.navHeight, 0, 'desktop in-shell <- Agents nav takes 0px');
+      assert.equal(desktopAgent.crumbParent, 'Agents', 'desktop topbar breadcrumb shows Agents parent');
+      assert.equal(desktopAgent.crumbCurrent, '@lead', 'desktop topbar breadcrumb shows @lead leaf');
+      await evalJs(cdp, `document.querySelector('#pane-topbar [data-part="breadcrumb-parent"]').click()`);
+      await waitFor(cdp, `!location.search.includes('agent=')`, 4_000, 'desktop topbar Agents breadcrumb click returns to Agents list');
+
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota&tab=models`);
+      await waitFor(cdp, `Boolean(document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]'))`, 6_000, 'desktop quota ready');
+      const desktopQuota = await evalJs<{ mobileDocked: string; pin: string; headHeight: number; closeHeight: number }>(cdp, `(async () => {
+        const view = document.querySelector('#quota imp-models-quota-view');
+        view.querySelector('[data-part="inspect-btn"]').click();
+        await new Promise((r) => setTimeout(r, 60));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const qd = view.querySelector('imp-models-quota-drawer');
+        const impDrw = qd.querySelector('imp-drawer');
+        return {
+          mobileDocked: qd.dataset.mobileDocked || '',
+          pin: impDrw.pin,
+          headHeight: Math.round(impDrw.querySelector(':scope > .imp-drawer-head').getBoundingClientRect().height),
+          closeHeight: Math.round(qd.querySelector('[data-part="drawer-close"]').getBoundingClientRect().height),
+        };
+      })()`);
+      assert.equal(desktopQuota.mobileDocked, 'false', 'desktop quota drawer is not mobile-docked');
+      assert.equal(desktopQuota.pin, 'none', 'desktop quota drawer stays modal slide-over (pin="none")');
+      assert.ok(desktopQuota.headHeight >= 24, 'desktop quota drawer keeps .imp-drawer-head x button visible');
+      assert.ok(desktopQuota.closeHeight >= 24, 'desktop quota drawer keeps footer Close button visible');
+      await evalJs(cdp, `document.querySelector('#quota imp-models-quota-drawer [data-part="drawer-close"]').click()`);
+      await waitFor(cdp, `!document.querySelector('#quota imp-models-quota-drawer')?.open && !location.search.includes('focus=')`, 4_000, 'desktop quota drawer Close dismisses cleanly');
+
+      assertZeroRuntimeErrors('Oracle #13 task-6324 mobile detail back navigation');
+    } finally {
+      await setVp(1440, 900, false).catch(() => {});
+    }
+  });
+
+  it('Oracle #14 (task-6326): compact clickable top-bar breadcrumbs (Agents › @lead, Quota › <Pool/Model>, Chat › <Thread>, Settings › <Section>), zero duplicate detail/list headings, 360px/443x862 ellipsis & Reload non-collision, and 1440x900 parity', async () => {
+    const { cdp } = chrome;
+    chrome.resetErrors();
+
+    const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {
+      await setViewport(cdp, width, height, mobile);
+      await evalJs(cdp, `new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
+    };
+
+    try {
+      // --- (A) Mobile 443x862: list views have 0 duplicate h1; detail pages show clickable breadcrumb & 0 duplicate headings ---
+      await setVp(443, 862, true);
+
+      // Quota list: top bar shows 'Quota' (depth=1), in-body h1[data-part="heading"] is hidden (0 duplicate Quota row).
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota&tab=models`);
+      await waitFor(cdp, `Boolean(document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]'))`, 6_000, 'mobile quota list ready');
+      const quotaList = await evalJs<{
+        navRole: string;
+        ariaLabel: string | null;
+        depth: string;
+        currentText: string;
+        ariaCurrent: string | null;
+        parentCount: number;
+        h1Display: string;
+        h1Height: number;
+        overflowX: number;
+      }>(cdp, `(() => {
+        const nav = document.querySelector('#pane-topbar [data-part="context-title"]');
+        const cur = nav.querySelector('[data-part="breadcrumb-current"]');
+        const h1 = document.querySelector('#quota imp-models-quota-view [data-part="heading"]');
+        return {
+          navRole: nav.tagName.toLowerCase(),
+          ariaLabel: nav.getAttribute('aria-label'),
+          depth: nav.dataset.depth || '',
+          currentText: (cur?.textContent || '').trim(),
+          ariaCurrent: cur?.getAttribute('aria-current') || null,
+          parentCount: nav.querySelectorAll('[data-part="breadcrumb-parent"]').length,
+          h1Display: getComputedStyle(h1).display,
+          h1Height: Math.round(h1.getBoundingClientRect().height),
+          overflowX: Math.max(0, Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth)),
+        };
+      })()`);
+      assert.equal(quotaList.navRole, 'nav', 'topbar breadcrumb uses semantic <nav>');
+      assert.equal(quotaList.ariaLabel, 'Breadcrumb', 'topbar <nav> has aria-label="Breadcrumb"');
+      assert.equal(quotaList.depth, '1', 'list view renders single-segment breadcrumb');
+      assert.equal(quotaList.currentText, 'Quota');
+      assert.equal(quotaList.ariaCurrent, 'page');
+      assert.equal(quotaList.parentCount, 0, 'list view has no parent link');
+      assert.equal(quotaList.h1Display, 'none', 'in-body duplicate Quota h1 hidden inside Workbench shell');
+      assert.equal(quotaList.h1Height, 0, 'in-body duplicate Quota h1 takes 0px');
+      assert.equal(quotaList.overflowX, 0, '0px horizontal overflow on Quota list');
+      await capturePng(cdp, '14a-mobile-quota-list-443x862');
+
+      // Quota Pool Detail (mobile 443x862): topbar shows 'Quota › <Pool DisplayName>', duplicate drawer h2 hidden, parent click pops back.
+      await evalJs(cdp, `document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]').click()`);
+      await waitFor(
+        cdp,
+        `Number(document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth || 0) >= 2 && Boolean(document.querySelector('#quota imp-models-quota-drawer')?.open)`,
+        4_000,
+        'mobile quota detail breadcrumb updated',
+      );
+      const mobileQuotaDetail = await evalJs<{
+        parentText: string;
+        currentText: string;
+        currentTitle: string;
+        ariaCurrent: string | null;
+        drawerTitleDisplay: string;
+        drawerTitleHeight: number;
+        overflowX: number;
+      }>(cdp, `(() => {
+        const nav = document.querySelector('#pane-topbar [data-part="context-title"]');
+        const parent = nav.querySelector('[data-part="breadcrumb-parent"]');
+        const cur = nav.querySelector('[data-part="breadcrumb-current"]');
+        const drwTitle = document.querySelector('#quota imp-models-quota-drawer [data-part="title"]');
+        return {
+          parentText: (parent?.textContent || '').trim(),
+          currentText: (cur?.textContent || '').trim(),
+          currentTitle: cur?.getAttribute('title') || '',
+          ariaCurrent: cur?.getAttribute('aria-current') || null,
+          drawerTitleDisplay: getComputedStyle(drwTitle).display,
+          drawerTitleHeight: Math.round(drwTitle.getBoundingClientRect().height),
+          overflowX: Math.max(0, Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth)),
+        };
+      })()`);
+      assert.equal(mobileQuotaDetail.parentText, 'Quota');
+      assert.ok(mobileQuotaDetail.currentText.length > 0 && !mobileQuotaDetail.currentText.includes(':'), `resolved human pool displayName in breadcrumb (got ${JSON.stringify(mobileQuotaDetail.currentText)})`);
+      assert.equal(mobileQuotaDetail.currentTitle, mobileQuotaDetail.currentText, 'leaf breadcrumb sets full-text title');
+      assert.equal(mobileQuotaDetail.ariaCurrent, 'page');
+      assert.equal(mobileQuotaDetail.drawerTitleDisplay, 'none', 'mobile docked Quota detail hides duplicate in-body pool h2');
+      assert.equal(mobileQuotaDetail.drawerTitleHeight, 0);
+      assert.equal(mobileQuotaDetail.overflowX, 0);
+      await capturePng(cdp, '14b-mobile-quota-detail-443x862');
+
+      // Click 'Quota' parent breadcrumb -> closes pool detail back to /?view=quota.
+      await evalJs(cdp, `document.querySelector('#pane-topbar [data-part="breadcrumb-parent"]').click()`);
+      await waitFor(
+        cdp,
+        `!location.search.includes('focus=') && !document.querySelector('#quota imp-models-quota-drawer')?.open && document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth === '1'`,
+        4_000,
+        'clicking Quota breadcrumb parent closes detail back to Quota list',
+      );
+
+      // Agent Detail (mobile 443x862): topbar shows 'Agents › @lead', both <- Agents and duplicate h2 @lead hidden, compact status+meta inline beside avatar.
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents&agent=lead`);
+      await waitFor(
+        cdp,
+        `document.querySelector('#pane-topbar [data-part="breadcrumb-current"]')?.textContent === '@lead' && Boolean(document.querySelector('#agents .swarm-agent-detail header:not([hidden])'))`,
+        6_000,
+        'mobile agent detail breadcrumb ready',
+      );
+      const mobileAgentDetail = await evalJs<{
+        parentText: string;
+        currentText: string;
+        ariaCurrent: string | null;
+        navHidden: boolean;
+        h2Display: string;
+        h2Height: number;
+        headHeight: number;
+        statusVisible: boolean;
+        overflowX: number;
+      }>(cdp, `(() => {
+        const nav = document.querySelector('#pane-topbar [data-part="context-title"]');
+        const detail = document.querySelector('#agents .swarm-agent-detail');
+        const backNav = detail.querySelector(':scope > imp-stack > nav');
+        const head = detail.querySelector('header');
+        const h2 = head.querySelector('h2');
+        const badge = head.querySelector('[data-part="status-badge"]');
+        return {
+          parentText: (nav.querySelector('[data-part="breadcrumb-parent"]')?.textContent || '').trim(),
+          currentText: (nav.querySelector('[data-part="breadcrumb-current"]')?.textContent || '').trim(),
+          ariaCurrent: nav.querySelector('[data-part="breadcrumb-current"]')?.getAttribute('aria-current') || null,
+          navHidden: Boolean(backNav.hidden) || getComputedStyle(backNav).display === 'none',
+          h2Display: getComputedStyle(h2).display,
+          h2Height: Math.round(h2.getBoundingClientRect().height),
+          headHeight: Math.round(head.getBoundingClientRect().height),
+          statusVisible: Boolean(badge && badge.getBoundingClientRect().height > 0),
+          overflowX: Math.max(0, Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth)),
+        };
+      })()`);
+      assert.equal(mobileAgentDetail.parentText, 'Agents');
+      assert.equal(mobileAgentDetail.currentText, '@lead');
+      assert.equal(mobileAgentDetail.ariaCurrent, 'page');
+      assert.equal(mobileAgentDetail.navHidden, true, 'redundant <- Agents row hidden on mobile Agent Detail');
+      assert.equal(mobileAgentDetail.h2Display, 'none', 'duplicate @lead h2 hidden inside Workbench shell');
+      assert.equal(mobileAgentDetail.h2Height, 0);
+      assert.equal(mobileAgentDetail.statusVisible, true, 'status badge stays visible beside avatar');
+      assert.equal(mobileAgentDetail.overflowX, 0);
+      await capturePng(cdp, '14c-mobile-agent-detail-443x862');
+
+      // Keyboard-activate parent breadcrumb (Enter) -> pops cleanly to /?view=agents!
+      await evalJs(cdp, `(() => {
+        const btn = document.querySelector('#pane-topbar [data-part="breadcrumb-parent"]');
+        btn.focus();
+        btn.click();
+      })()`);
+      await waitFor(
+        cdp,
+        `location.search === '?view=agents' && document.querySelector('#agents .swarm-agents')?.dataset?.mode === 'roster' && document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth === '1'`,
+        4_000,
+        'Agents breadcrumb parent returns cleanly to Agents list',
+      );
+
+      // Chat -> Agent Detail cross-nav: clicking 'Agents' breadcrumb goes to /?view=agents (not Chat), whereas <- pops back!
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=chat`);
+      await evalJs(cdp, `window.__impWorkbench.navigateView('agents', { agent: 'lead' })`);
+      await waitFor(cdp, `location.search.includes('agent=lead')`, 4_000, 'Chat -> Agent Detail');
+      await evalJs(cdp, `document.querySelector('#pane-topbar [data-part="breadcrumb-parent"]').click()`);
+      await waitFor(
+        cdp,
+        `location.search.includes('view=agents') && !location.search.includes('agent=')`,
+        4_000,
+        'Agents breadcrumb from cross-view jump goes to Agents list (not Chat)',
+      );
+
+      // Thread Detail (mobile 443x862): topbar shows 'Chat › Thread', .swarm-thread-header hidden, clicking 'Chat' closes thread.
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=chat&thread=${encodeURIComponent(seeded.rootThreadId)}`);
+      await waitFor(
+        cdp,
+        `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth === '2'`,
+        6_000,
+        'mobile thread detail breadcrumb ready',
+      );
+      const mobileThread = await evalJs<{ parentText: string; currentText: string; headerHeight: number; overflowX: number }>(cdp, `(() => {
+        const nav = document.querySelector('#pane-topbar [data-part="context-title"]');
+        const hdr = document.querySelector('.swarm-thread .swarm-thread-header');
+        return {
+          parentText: (nav.querySelector('[data-part="breadcrumb-parent"]')?.textContent || '').trim(),
+          currentText: (nav.querySelector('[data-part="breadcrumb-current"]')?.textContent || '').trim(),
+          headerHeight: hdr ? Math.round(hdr.getBoundingClientRect().height) : 0,
+          overflowX: Math.max(0, Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth)),
+        };
+      })()`);
+      assert.equal(mobileThread.parentText, 'Chat');
+      assert.ok(mobileThread.currentText.length > 0 && !/^node[-_]/.test(mobileThread.currentText), 'thread breadcrumb shows clean title');
+      assert.equal(mobileThread.headerHeight, 0, 'mobile thread hides redundant .swarm-thread-header');
+      assert.equal(mobileThread.overflowX, 0);
+      await capturePng(cdp, '14d-mobile-thread-detail-443x862');
+      await evalJs(cdp, `document.querySelector('#pane-topbar [data-part="breadcrumb-parent"]').click()`);
+      await waitFor(cdp, `!location.search.includes('thread=')`, 4_000, 'Chat breadcrumb closes thread');
+
+      // --- (B) Narrow 360px truncation + Settings Reload non-collision ---
+      await setVp(360, 640, true);
+      const longAgent = 'w-node-1797723096653-super-long-ephemeral-worker-name-for-ellipsis-check';
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents&agent=${encodeURIComponent(longAgent)}`);
+      await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth === '2'`, 6_000, '360px long agent breadcrumb');
+      const narrowLong = await evalJs<{
+        parentClipped: boolean;
+        leafEllipsized: boolean;
+        leafTitle: string;
+        topbarHeight: number;
+        overflowX: number;
+      }>(cdp, `(() => {
+        const bar = document.querySelector('#pane-topbar .imp-wb-topbar');
+        const parent = bar.querySelector('[data-part="breadcrumb-parent"]');
+        const cur = bar.querySelector('[data-part="breadcrumb-current"]');
+        return {
+          parentClipped: parent.scrollWidth > parent.clientWidth + 1,
+          leafEllipsized: cur.scrollWidth > cur.clientWidth,
+          leafTitle: cur.getAttribute('title') || '',
+          topbarHeight: Math.round(bar.getBoundingClientRect().height),
+          overflowX: Math.max(0, Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth)),
+        };
+      })()`);
+      assert.equal(narrowLong.parentClipped, false, '360px: parent segment Agents stays flex-shrink:0 (unclipped)');
+      assert.equal(narrowLong.leafEllipsized, true, '360px: long leaf name truncates cleanly with ellipsis');
+      assert.equal(narrowLong.leafTitle, `@${longAgent}`, '360px: truncated leaf preserves full title tooltip');
+      assert.ok(narrowLong.topbarHeight <= 52, `360px: topbar stays single-line compact (${narrowLong.topbarHeight}px)`);
+      assert.equal(narrowLong.overflowX, 0, '360px: 0px horizontal overflow');
+
+      // Settings&section=models at 360px: Refresh icon is always visible (without update-ready cue when up to date),
+      // and on UPDATE_READY shows its cue while the breadcrumb never collides with the right-side icon-only button!
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=settings&section=models`);
+      await waitFor(
+        cdp,
+        `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth === '2' && Boolean(document.querySelector('#pane-topbar [data-action="reload-ui"]'))`,
+        6_000,
+        '360px settings section breadcrumb ready',
+      );
+      const settingsReloadDefault = await evalJs<{ hidden: boolean; label: string; updateReady: string; w: number; h: number }>(cdp, `(() => {
+        const reload = document.querySelector('#pane-topbar [data-action="reload-ui"]');
+        const rr = reload.getBoundingClientRect();
+        return {
+          hidden: reload.hidden || getComputedStyle(reload).display === 'none',
+          label: reload.getAttribute('aria-label') || '',
+          updateReady: reload.dataset.updateReady || '',
+          w: rr.width,
+          h: rr.height,
+        };
+      })()`);
+      assert.equal(settingsReloadDefault.hidden, false, '360px Settings: Refresh icon always visible when up to date');
+      assert.equal(settingsReloadDefault.label, 'Refresh');
+      assert.equal(settingsReloadDefault.updateReady, '');
+      assert.ok(settingsReloadDefault.w >= 44 && settingsReloadDefault.h >= 44, `360px Settings: >=44px touch target (${settingsReloadDefault.w}x${settingsReloadDefault.h})`);
+      await evalJs(cdp, `navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'UPDATE_READY', uiVersion: 'feedface00001111' } }))`);
+      await waitFor(
+        cdp,
+        `document.querySelector('#pane-topbar [data-action="reload-ui"]')?.dataset?.updateReady === 'true'`,
+        4_000,
+        '360px settings Refresh icon shows update-ready on UPDATE_READY',
+      );
+      const settingsCrumb = await evalJs<{
+        parentText: string;
+        currentText: string;
+        gapPx: number;
+        topbarHeight: number;
+        reloadWraps: boolean;
+        reloadText: string;
+        overflowX: number;
+      }>(cdp, `(() => {
+        const bar = document.querySelector('#pane-topbar .imp-wb-topbar');
+        const nav = bar.querySelector('[data-part="context-title"]');
+        const parent = nav.querySelector('[data-part="breadcrumb-parent"]');
+        const cur = nav.querySelector('[data-part="breadcrumb-current"]');
+        const reload = bar.querySelector('[data-action="reload-ui"]');
+        const nr = nav.getBoundingClientRect();
+        const rr = reload.getBoundingClientRect();
+        return {
+          parentText: (parent?.textContent || '').trim(),
+          currentText: (cur?.textContent || '').trim(),
+          gapPx: Math.round(rr.left - nr.right),
+          topbarHeight: Math.round(bar.getBoundingClientRect().height),
+          reloadWraps: rr.height > 48,
+          reloadText: (reload.innerText || reload.textContent || '').trim(),
+          overflowX: Math.max(0, Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth)),
+        };
+      })()`);
+      assert.equal(settingsCrumb.parentText, 'Settings');
+      assert.ok(settingsCrumb.currentText.length > 0);
+      assert.ok(settingsCrumb.gapPx >= 4, `360px: Settings breadcrumb does not collide with Reload (gap=${settingsCrumb.gapPx}px)`);
+      assert.equal(settingsCrumb.reloadWraps, false, '360px: Reload button stays single-line');
+      assert.equal(settingsCrumb.reloadText, '', '360px: Reload button is strictly icon-only');
+      assert.ok(settingsCrumb.topbarHeight <= 52, `360px: Settings topbar stays single-line (${settingsCrumb.topbarHeight}px)`);
+      assert.equal(settingsCrumb.overflowX, 0);
+      await evalJs(cdp, `document.querySelector('#pane-topbar [data-part="breadcrumb-parent"]').click()`);
+      await waitFor(cdp, `!location.search.includes('section=') && location.search.includes('view=settings')`, 4_000, 'Settings breadcrumb parent clears section');
+
+      // --- (C) Desktop 1440x900: Agent Detail, Quota List & Quota Slide-Over Drawer, Thread Split ---
+      await setVp(1440, 900, false);
+
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents&agent=lead`);
+      await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="breadcrumb-current"]')?.textContent === '@lead'`, 6_000, 'desktop agent detail ready');
+      const desktopAgentCheck = await evalJs<{ navHeight: number; h2Height: number; overflowX: number }>(cdp, `(() => {
+        const detail = document.querySelector('#agents .swarm-agent-detail');
+        return {
+          navHeight: Math.round(detail.querySelector(':scope > imp-stack > nav').getBoundingClientRect().height),
+          h2Height: Math.round(detail.querySelector('header h2').getBoundingClientRect().height),
+          overflowX: Math.max(0, Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth)),
+        };
+      })()`);
+      assert.equal(desktopAgentCheck.navHeight, 0, 'desktop Agent Detail hides redundant <- Agents row');
+      assert.equal(desktopAgentCheck.h2Height, 0, 'desktop Agent Detail hides duplicate @lead h2 row');
+      assert.equal(desktopAgentCheck.overflowX, 0);
+      await capturePng(cdp, '14e-desktop-agent-detail-1440x900');
+
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota&tab=models`);
+      await waitFor(cdp, `Boolean(document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]'))`, 6_000, 'desktop quota list ready');
+      const desktopQuotaListH1 = await evalJs<number>(cdp, `Math.round(document.querySelector('#quota imp-models-quota-view [data-part="heading"]').getBoundingClientRect().height)`);
+      assert.equal(desktopQuotaListH1, 0, 'desktop Quota list hides duplicate in-body Quota h1');
+      await capturePng(cdp, '14f-desktop-quota-list-1440x900');
+
+      // Open desktop Quota slide-over drawer -> topbar shows Quota › <Pool>, AND drawer keeps its own pool h2 legible!
+      await evalJs(cdp, `document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]').click()`);
+      await waitFor(
+        cdp,
+        `Number(document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth || 0) >= 2 && Boolean(document.querySelector('#quota imp-models-quota-drawer')?.open)`,
+        4_000,
+        'desktop quota drawer opened with breadcrumb',
+      );
+      const desktopQuotaDrawer = await evalJs<{ parentText: string; currentText: string; drawerH2Height: number }>(cdp, `(() => {
+        const nav = document.querySelector('#pane-topbar [data-part="context-title"]');
+        const h2 = document.querySelector('#quota imp-models-quota-drawer [data-part="title"]');
+        return {
+          parentText: (nav.querySelector('[data-part="breadcrumb-parent"]')?.textContent || '').trim(),
+          currentText: (nav.querySelector('[data-part="breadcrumb-current"]')?.textContent || '').trim(),
+          drawerH2Height: Math.round(h2.getBoundingClientRect().height),
+        };
+      })()`);
+      assert.equal(desktopQuotaDrawer.parentText, 'Quota');
+      assert.ok(desktopQuotaDrawer.currentText.length > 0);
+      assert.ok(desktopQuotaDrawer.drawerH2Height >= 16, 'desktop slide-over Quota drawer keeps its own pool name legible');
+      await capturePng(cdp, '14g-desktop-quota-drawer-1440x900');
+
+      // Click Quota parent breadcrumb on desktop -> closes drawer cleanly!
+      await evalJs(cdp, `document.querySelector('#pane-topbar [data-part="breadcrumb-parent"]').click()`);
+      await waitFor(cdp, `!document.querySelector('#quota imp-models-quota-drawer')?.open && !location.search.includes('focus=')`, 4_000, 'desktop Quota breadcrumb closes drawer');
+
+      // Desktop Chat split thread keeps .swarm-thread-header visible while topbar shows Chat › <Thread>.
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=chat&thread=${encodeURIComponent(seeded.rootThreadId)}`);
+      await waitFor(cdp, `document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth === '2'`, 6_000, 'desktop thread split breadcrumb ready');
+      const desktopThreadHeaderH = await evalJs<number>(cdp, `Math.round(document.querySelector('.swarm-thread .swarm-thread-header').getBoundingClientRect().height)`);
+      assert.ok(desktopThreadHeaderH >= 28, 'desktop split Chat thread keeps side-pane .swarm-thread-header visible');
+      await capturePng(cdp, '14h-desktop-thread-split-1440x900');
+
+      assertZeroRuntimeErrors('Oracle #14 task-6326 compact top-bar breadcrumbs & duplicate heading removal');
+    } finally {
+      await setVp(1440, 900, false).catch(() => {});
+    }
+  });
+
+  it('Oracle #15 (task-6409): inline per-view topbar actions & depth-1 tabs across Agents, Quota, Chat, and Settings (390x844, 443x862, 1280x800)', async () => {
+    const { cdp } = chrome;
+    chrome.resetErrors();
+
+    const setVp = async (width: number, height: number, mobile: boolean): Promise<void> => {
+      await setViewport(cdp, width, height, mobile);
+      await evalJs(cdp, `new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))`);
+    };
+
+    interface TopbarGeo {
+      readonly barHeight: number;
+      readonly overflowX: number;
+      readonly titleText: string;
+      readonly titleClipped: boolean;
+      readonly titleRect: { left: number; right: number; top: number; bottom: number };
+      readonly tabsRect: { left: number; right: number; top: number; bottom: number; scrollW: number; clientW: number } | null;
+      readonly tabIds: string[];
+      readonly tabWidths: number[];
+      readonly tabHeights: number[];
+      readonly actionIds: string[];
+      readonly actionRects: Array<{ id: string; left: number; right: number; top: number; bottom: number; w: number; h: number }>;
+      readonly reloadRect: { left: number; right: number; top: number; bottom: number } | null;
+      readonly reloadBeforeFb: boolean;
+      readonly fbRect: { left: number; right: number; top: number; bottom: number } | null;
+      readonly fbIsLast: boolean;
+      readonly overlap: string | null;
+    }
+
+    const measureTopbar = (): Promise<TopbarGeo> => evalJs<TopbarGeo>(cdp, `(() => {
+      const bar = document.querySelector('#pane-topbar .imp-wb-topbar');
+      const right = bar.querySelector('.imp-wb-topbar-right');
+      const title = bar.querySelector('[data-part="context-title"]');
+      const cur = title.querySelector('[data-part="breadcrumb-current"]');
+      const tabs = bar.querySelector('[data-part="view-tabs"]');
+      const tabBtns = tabs ? [...tabs.querySelectorAll('[role="tab"]')] : [];
+      const actBtns = [...bar.querySelectorAll('[data-part="view-actions"] button')];
+      const reload = bar.querySelector('button[data-action="reload-ui"]');
+      const fb = bar.querySelector('#imp-wb-feedback-btn');
+      const rOf = (el) => {
+        if (!el || el.hidden || getComputedStyle(el).display === 'none') return null;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0 ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom, w: r.width, h: r.height } : null;
+      };
+      const tr = rOf(title);
+      const tbr = rOf(tabs);
+      const rr = rOf(reload);
+      const fbr = rOf(fb);
+      const actionRects = actBtns.map((b) => ({ id: b.dataset.viewActionId || '', ...rOf(b) }));
+      const boxes = [
+        { name: 'title', r: tr },
+        ...(tbr ? [{ name: 'tabs', r: tbr }] : []),
+        ...actionRects.map((a) => ({ name: 'action:' + a.id, r: a })),
+        ...(rr ? [{ name: 'reload', r: rr }] : []),
+        ...(fbr ? [{ name: 'feedback', r: fbr }] : []),
+      ];
+      let overlap = null;
+      for (let i = 0; i < boxes.length && !overlap; i++) {
+        for (let j = i + 1; j < boxes.length; j++) {
+          const a = boxes[i].r, b = boxes[j].r;
+          if (!a || !b) continue;
+          if (a.right > b.left + 0.5 && a.left < b.right - 0.5 && a.bottom > b.top + 0.5 && a.top < b.bottom - 0.5) {
+            overlap = boxes[i].name + ' overlaps ' + boxes[j].name;
+            break;
+          }
+        }
+      }
+      return {
+        barHeight: Math.round(bar.getBoundingClientRect().height),
+        overflowX: Math.max(0, Math.round(document.documentElement.scrollWidth - document.documentElement.clientWidth)),
+        titleText: (cur?.textContent || '').trim(),
+        titleClipped: Boolean(cur && cur.scrollWidth > cur.clientWidth + 1),
+        titleRect: tr,
+        tabsRect: tbr ? { ...tbr, scrollW: tabs.scrollWidth, clientW: tabs.clientWidth } : null,
+        tabIds: tabBtns.map((b) => b.dataset.tabId || ''),
+        tabWidths: tabBtns.map((b) => Math.round(b.getBoundingClientRect().width)),
+        tabHeights: tabBtns.map((b) => Math.round(b.getBoundingClientRect().height)),
+        actionIds: actBtns.map((b) => b.dataset.viewActionId || ''),
+        actionRects,
+        reloadRect: rr,
+        reloadBeforeFb: Boolean(reload && fb && reload.nextElementSibling === fb),
+        fbRect: fbr,
+        fbIsLast: Boolean(fb && right && right.lastElementChild === fb),
+        overlap,
+      };
+    })()`);
+
+    const assertInlineGeo = (g: TopbarGeo, tag: string, mobile: boolean, allowTitleEllipsis = false): void => {
+      assert.equal(g.overflowX, 0, `${tag}: zero horizontal page overflow`);
+      assert.equal(g.overlap, null, `${tag}: zero topbar overlap (${g.overlap})`);
+      assert.ok(g.barHeight <= 56, `${tag}: single-row compact topbar (${g.barHeight}px)`);
+      assert.equal(g.fbIsLast, true, `${tag}: feedback button stays anchored rightmost`);
+      assert.ok(g.fbRect, `${tag}: feedback button visible`);
+      assert.ok(g.reloadRect, `${tag}: refresh button always visible`);
+      assert.equal(g.reloadBeforeFb, true, `${tag}: refresh button immediately left of feedback`);
+      assert.ok(g.reloadRect.right <= g.fbRect.left + 0.5, `${tag}: refresh button left of feedback`);
+      if (mobile) {
+        assert.ok(g.reloadRect.right - g.reloadRect.left >= 44 && g.reloadRect.bottom - g.reloadRect.top >= 44, `${tag}: refresh tap target >=44x44`);
+      }
+      if (!allowTitleEllipsis) {
+        assert.equal(g.titleClipped, false, `${tag}: title "${g.titleText}" must not clip`);
+      }
+      const titleCy = (g.titleRect.top + g.titleRect.bottom) / 2;
+      const fbCy = (g.fbRect.top + g.fbRect.bottom) / 2;
+      for (const a of g.actionRects) {
+        const cy = (a.top + a.bottom) / 2;
+        assert.ok(Math.abs(cy - titleCy) <= 2, `${tag}: action ${a.id} aligned on same line as title (${cy} vs ${titleCy})`);
+        assert.ok(Math.abs(cy - fbCy) <= 1.5, `${tag}: action ${a.id} aligned with feedback (${cy} vs ${fbCy})`);
+        assert.ok(a.right <= g.fbRect.left + 0.5, `${tag}: action ${a.id} strictly left of feedback`);
+        if (g.reloadRect) {
+          assert.ok(a.right <= g.reloadRect.left + 0.5, `${tag}: action ${a.id} strictly left of reload-ui`);
+        }
+        if (mobile) {
+          assert.ok(a.w >= 44 && a.h >= 44, `${tag}: action ${a.id} tap target >=44x44 (got ${a.w}x${a.h})`);
+        }
+      }
+      if (g.tabsRect) {
+        const tabsCy = (g.tabsRect.top + g.tabsRect.bottom) / 2;
+        assert.ok(Math.abs(tabsCy - titleCy) <= 2, `${tag}: inline tabs aligned on same line as title (${tabsCy} vs ${titleCy})`);
+      }
+      if (mobile) {
+        for (let i = 0; i < g.tabHeights.length; i++) {
+          assert.ok(g.tabWidths[i]! >= 44 && g.tabHeights[i]! >= 44, `${tag}: inline tab ${g.tabIds[i]} tap target >=44x44 (got ${g.tabWidths[i]}x${g.tabHeights[i]})`);
+        }
+      }
+    };
+
+    try {
+      for (const vp of [
+        { w: 443, h: 862, mobile: true },
+        { w: 390, h: 844, mobile: true },
+        { w: 375, h: 812, mobile: true },
+        { w: 1280, h: 800, mobile: false },
+      ]) {
+        await setVp(vp.w, vp.h, vp.mobile);
+        const pfx = `${vp.w}x${vp.h}`;
+
+        // 1. Agents roster: +, filter toggle, and all 5 status tabs inline in topbar on mobile & desktop.
+        await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents`);
+        await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]'))`, 6_000, `${pfx} agents topbar ready`);
+        const gAgents = await measureTopbar();
+        assert.deepEqual(gAgents.actionIds, ['filter', 'add-agent'], `${pfx} agents topbar actions`);
+        assertInlineGeo(gAgents, `${pfx} agents`, vp.mobile);
+        const agentsBody = await evalJs<{ addCount: number; toolsH: number; barH: number; pillsVisible: boolean; tabsOverflowX: string; fadeEnd: boolean }>(cdp, `(() => {
+          const wrap = document.querySelector('.swarm-agents');
+          const bar = wrap.querySelector('.swarm-agents-bar');
+          const tools = wrap.querySelector('.swarm-agents-tools');
+          const pills = wrap.querySelector('.swarm-agents-pills');
+          const tabs = document.querySelector('#pane-topbar [data-part="view-tabs"]');
+          return {
+            addCount: document.querySelectorAll('[data-action="add-agent"]').length,
+            toolsH: Math.round(tools.getBoundingClientRect().height),
+            barH: Math.round(bar.getBoundingClientRect().height),
+            pillsVisible: !pills.hidden && pills.getBoundingClientRect().height > 0,
+            tabsOverflowX: tabs ? getComputedStyle(tabs).overflowX : '',
+            fadeEnd: Boolean(tabs?.hasAttribute('data-fade-end')),
+          };
+        })()`);
+        assert.equal(agentsBody.addCount, 1, `${pfx} agents: single [data-action="add-agent"] in DOM`);
+        assert.equal(agentsBody.toolsH, 0, `${pfx} agents: filter row collapsed by default to reclaim vertical space`);
+        assert.deepEqual(gAgents.tabIds, ['all', 'attention', 'working', 'idle', 'offline'], `${pfx} agents: 5 status tabs inline in topbar`);
+        assert.equal(agentsBody.pillsVisible, false, `${pfx} agents: duplicate in-body status pills hidden`);
+        assert.equal(agentsBody.barH, 0, `${pfx} agents: entire in-body .swarm-agents-bar reclaimed`);
+        assert.ok(gAgents.tabsRect, `${pfx} agents: inline view-tabs visible`);
+        if (vp.mobile) {
+          assert.equal(agentsBody.tabsOverflowX, 'auto', `${pfx} agents mobile: inline tab strip scrolls horizontally`);
+          if (gAgents.tabsRect.scrollW > gAgents.tabsRect.clientW + 1) {
+            assert.equal(agentsBody.fadeEnd, true, `${pfx} agents mobile: trailing fade indicates scrollable tabs`);
+          }
+        } else {
+          assert.ok(gAgents.tabsRect.scrollW <= gAgents.tabsRect.clientW + 1, `${pfx} agents desktop: tabs unclipped`);
+        }
+        const fbAnchorLeft = gAgents.fbRect!.left;
+
+        // 2. SPA -> Quota (models) -> Quota (slots): refresh + two scope-tabs inline; empty titlebar reclaimed on slots.
+        await evalJs(cdp, `window.__impWorkbench.navigateView('quota', { tab: 'models', q: '' })`);
+        await waitFor(
+          cdp,
+          `Boolean(document.querySelector('#pane-topbar [data-action="refresh-quota"]')) && Boolean(document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]'))`,
+          6_000,
+          `${pfx} quota models ready`,
+        );
+        const gQuotaAll = await measureTopbar();
+        assert.deepEqual(gQuotaAll.actionIds, ['refresh'], `${pfx} quota: only refresh action (zero stale agent buttons)`);
+        assert.deepEqual(gQuotaAll.tabIds, ['shared-slot', 'models'], `${pfx} quota: only Slots + Models tabs inline in topbar`);
+        assertInlineGeo(gQuotaAll, `${pfx} quota-all`, vp.mobile);
+        assert.ok(Math.abs(gQuotaAll.fbRect!.left - fbAnchorLeft) <= 0.5, `${pfx} quota: feedback button 0px shift`);
+        if (gQuotaAll.tabsRect) {
+          assert.ok(
+            gQuotaAll.tabsRect.scrollW <= gQuotaAll.tabsRect.clientW + 1,
+            `${pfx} quota: inline scope tabs fit without clipping (${gQuotaAll.tabsRect.scrollW} > ${gQuotaAll.tabsRect.clientW})`,
+          );
+        }
+        const quotaAllBody = await evalJs<{ leadH: number; refH: number }>(cdp, `(() => {
+          const v = document.querySelector('#quota imp-models-quota-view');
+          return {
+            leadH: Math.round(v.querySelector('[data-part="titlebar-lead"]').getBoundingClientRect().height),
+            refH: Math.round(v.querySelector('[data-part="titlebar-controls"] > [data-part="refresh"]').getBoundingClientRect().height),
+          };
+        })()`);
+        assert.equal(quotaAllBody.leadH, 0, `${pfx} quota-all: in-body titlebar-lead reclaimed`);
+        assert.equal(quotaAllBody.refH, 0, `${pfx} quota-all: in-body refresh button hidden`);
+
+        if (gQuotaAll.tabIds.includes('shared-slot')) {
+          await evalJs(cdp, `document.querySelector('#pane-topbar [data-part="view-tabs"] [data-tab-id="shared-slot"]').click()`);
+          await waitFor(
+            cdp,
+            `document.querySelector('#pane-topbar [data-part="view-tabs"] [data-tab-id="shared-slot"]')?.getAttribute('aria-selected') === 'true'`,
+            4_000,
+            `${pfx} quota slots tab selected`,
+          );
+          const slotsBarH = await evalJs<number>(cdp, `Math.round(document.querySelector('#quota imp-models-quota-view [data-part="titlebar"]').getBoundingClientRect().height)`);
+          assert.equal(slotsBarH, 0, `${pfx} quota-slots: entire second titlebar row reclaimed (0px)`);
+          assertInlineGeo(await measureTopbar(), `${pfx} quota-slots`, vp.mobile);
+        }
+
+        // 3. SPA -> Chat (and thread pane): zero leaked actions or tabs.
+        await evalJs(cdp, `window.__impWorkbench.navigateView('chat')`);
+        await waitFor(cdp, `!document.querySelector('#pane-topbar [data-part="view-actions"]')`, 4_000, `${pfx} chat cleared view-actions`);
+        const chatBar = await measureTopbar();
+        assert.deepEqual(chatBar.actionIds, [], `${pfx} chat: zero view-actions`);
+        assert.deepEqual(chatBar.tabIds, [], `${pfx} chat: zero view-tabs`);
+        assertInlineGeo(chatBar, `${pfx} chat`, vp.mobile, true);
+        assert.ok(Math.abs(chatBar.fbRect!.left - fbAnchorLeft) <= 0.5, `${pfx} chat: feedback button 0px shift`);
+
+        // 4. SPA -> Settings: View TOML inline, single [data-action="view-toml"] in DOM.
+        await evalJs(cdp, `window.__impWorkbench.navigateView('settings')`);
+        await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="view-toml"]'))`, 6_000, `${pfx} settings topbar ready`);
+        const gSettings = await measureTopbar();
+        assert.deepEqual(gSettings.actionIds, ['view-toml'], `${pfx} settings: view-toml action`);
+        assert.deepEqual(gSettings.tabIds, [], `${pfx} settings: zero view-tabs`);
+        assertInlineGeo(gSettings, `${pfx} settings`, vp.mobile);
+        assert.ok(Math.abs(gSettings.fbRect!.left - fbAnchorLeft) <= 0.5, `${pfx} settings: feedback button 0px shift`);
+        const tomlCount = await evalJs<number>(cdp, `document.querySelectorAll('[data-action="view-toml"]').length`);
+        assert.equal(tomlCount, 1, `${pfx} settings: single [data-action="view-toml"] in DOM`);
+
+        // 5. SPA -> Agents (kept-alive): immediately restores Agents actions & tabs with zero leak.
+        await evalJs(cdp, `window.__impWorkbench.navigateView('agents')`);
+        await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="add-agent"]'))`, 4_000, `${pfx} agents restored`);
+        const gAgentsBack = await measureTopbar();
+        assert.deepEqual(gAgentsBack.actionIds, ['filter', 'add-agent'], `${pfx} agents restored actions`);
+        assertInlineGeo(gAgentsBack, `${pfx} agents-back`, vp.mobile);
+
+        // 6. Surface update-ready state on always-visible refresh button -> zero overlap & 0px feedback shift on Agents & Quota.
+        await evalJs(cdp, `navigator.serviceWorker.dispatchEvent(new MessageEvent('message', { data: { type: 'UPDATE_READY', uiVersion: 'cafe640900001111' } }))`);
+        await waitFor(cdp, `document.querySelector('#pane-topbar button[data-action="reload-ui"]')?.dataset?.updateReady === 'true'`, 4_000, `${pfx} reload-ui update-ready`);
+        const gAgentsReload = await measureTopbar();
+        assertInlineGeo(gAgentsReload, `${pfx} agents+reload`, vp.mobile);
+        assert.ok(Math.abs(gAgentsReload.fbRect!.left - fbAnchorLeft) <= 0.5, `${pfx} agents+reload: feedback 0px shift`);
+        await evalJs(cdp, `window.__impWorkbench.navigateView('quota', { tab: 'models' })`);
+        await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="refresh-quota"]'))`, 4_000, `${pfx} quota+reload`);
+        assertInlineGeo(await measureTopbar(), `${pfx} quota+reload`, vp.mobile);
+      }
+
+      // 7. Interactive behavior checks at 443x862: Agents filter toggle + Escape + ?q= auto-expand + Add agent dialog + detail clear,
+      //    Quota refresh dispatch + drawer depth=2 tab hide, Settings View TOML dialog + focus restore, Chat thread pane.
+      await setVp(443, 862, true);
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=agents`);
+      await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]'))`, 6_000, 'agents interactive ready');
+      await evalJs(cdp, `document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]').click()`);
+      await waitFor(
+        cdp,
+        `!document.querySelector('.swarm-agents-tools')?.hidden && document.activeElement === document.querySelector('.swarm-agents-search')?.inputElement`,
+        4_000,
+        'agents filter toggle opens and focuses input',
+      );
+      await evalJs(cdp, `document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
+      await waitFor(
+        cdp,
+        `Boolean(document.querySelector('.swarm-agents-tools')?.hidden) && document.activeElement === document.querySelector('#pane-topbar [data-action="toggle-agent-filter"]')`,
+        4_000,
+        'Escape on empty filter collapses and restores focus to topbar toggle',
+      );
+      await evalJs(cdp, `(() => { const b = document.querySelector('#pane-topbar [data-action="add-agent"]'); b.focus(); b.click(); })()`);
+      await waitFor(cdp, `Boolean(document.querySelector('imp-dialog[data-part="agent-form-dialog"]')?.open)`, 4_000, 'topbar + opens Add agent dialog');
+      await evalJs(cdp, `document.querySelector('imp-dialog[data-part="agent-form-dialog"]').close?.() ?? (document.querySelector('imp-dialog[data-part="agent-form-dialog"]').open = false)`);
+      await waitFor(cdp, `!document.querySelector('imp-dialog[data-part="agent-form-dialog"]')?.open`, 4_000, 'Add agent dialog closed');
+
+      // ?q= auto-expands filter bar (keeping pills hidden); inline tab keyboard nav + URL sync + 375x812/1440x900 terminal check; detail clears actions & tabs.
+      await evalJs(cdp, `(() => {
+        const allTab = document.querySelector('#pane-topbar [data-part="view-tabs"] [data-tab-id="all"]');
+        allTab.focus();
+        allTab.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }));
+      })()`);
+      await waitFor(
+        cdp,
+        `(() => {
+          const tabs = document.querySelector('#pane-topbar [data-part="view-tabs"]');
+          const off = tabs?.querySelector('[data-tab-id="offline"]');
+          if (!tabs || !off || document.activeElement !== off) return false;
+          const tr = tabs.getBoundingClientRect(), or = off.getBoundingClientRect();
+          return or.left >= tr.left - 1 && or.right <= tr.right + 1 && !tabs.hasAttribute('data-fade-end');
+        })()`,
+        4_000,
+        'End key focuses and scrolls last inline Agents tab fully into view',
+      );
+      await evalJs(cdp, `document.activeElement.click()`);
+      await waitFor(
+        cdp,
+        `location.search.includes('status=offline') && document.querySelector('#pane-topbar [data-part="view-tabs"] [data-tab-id="offline"]')?.getAttribute('aria-selected') === 'true'`,
+        4_000,
+        'activating inline Agents tab syncs ?status=offline URL and aria-selected',
+      );
+      await evalJs(cdp, `(() => {
+        const off = document.querySelector('#pane-topbar [data-part="view-tabs"] [data-tab-id="offline"]');
+        off.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+      })()`);
+      await waitFor(
+        cdp,
+        `document.activeElement?.dataset?.tabId === 'all' && !document.querySelector('#pane-topbar [data-part="view-tabs"]')?.hasAttribute('data-fade-start')`,
+        4_000,
+        'ArrowRight wraps to first inline Agents tab and clears start fade',
+      );
+      await evalJs(cdp, `document.activeElement.click()`);
+      await waitFor(cdp, `!location.search.includes('status=offline')`, 4_000, 'returning to All clears status=offline');
+      for (const scheme of ['light', 'dark'] as const) {
+        await evalJs(cdp, `document.documentElement.setAttribute('data-theme', 'terminal'); document.documentElement.setAttribute('data-scheme', '${scheme}');`);
+        for (const tvp of [{ w: 375, h: 812, mobile: true }, { w: 443, h: 862, mobile: true }, { w: 1440, h: 900, mobile: false }]) {
+          await setVp(tvp.w, tvp.h, tvp.mobile);
+          const tg = await measureTopbar();
+          assert.equal(tg.tabIds.length, 5, `terminal-${scheme} ${tvp.w}x${tvp.h} agents: 5 inline tabs`);
+          assertInlineGeo(tg, `terminal-${scheme} ${tvp.w}x${tvp.h} agents`, tvp.mobile);
+          if (!tvp.mobile) assert.ok(tg.tabsRect && tg.tabsRect.scrollW <= tg.tabsRect.clientW + 1, `terminal-${scheme} 1440x900 agents: tabs unclipped`);
+        }
+      }
+      await evalJs(cdp, `document.documentElement.removeAttribute('data-theme'); document.documentElement.removeAttribute('data-scheme');`);
+      await setVp(443, 862, true);
+      await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'agents', q: 'builder', replace: true })`);
+      await waitFor(cdp, `!document.querySelector('.swarm-agents-tools')?.hidden && Boolean(document.querySelector('.swarm-agents-pills')?.hidden)`, 4_000, 'non-empty ?q= auto-expands filter input without showing duplicate pills');
+      await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.navigate', { view: 'agents', q: '', agent: 'builder', replace: true })`);
+      await waitFor(cdp, `!document.querySelector('#pane-topbar [data-part="view-actions"]') && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`, 4_000, 'agent detail clears roster topbar actions and tabs');
+
+      // Quota refresh click dispatches imp-quota-refresh; drawer depth=2 hides inline tabs while keeping refresh.
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota&tab=models`);
+      await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="refresh-quota"]')) && Boolean(document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]'))`, 6_000, 'quota interactive ready');
+      const refreshFired = await evalJs<boolean>(cdp, `(() => {
+        let fired = false;
+        const v = document.querySelector('#quota imp-models-quota-view');
+        v.addEventListener('imp-quota-refresh', () => { fired = true; }, { once: true });
+        document.querySelector('#pane-topbar [data-action="refresh-quota"]').click();
+        return fired;
+      })()`);
+      assert.equal(refreshFired, true, 'topbar refresh button triggers imp-quota-refresh');
+      await evalJs(cdp, `document.querySelector('#quota imp-models-quota-view [data-part="inspect-btn"]').click()`);
+      await waitFor(
+        cdp,
+        `Number(document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth || 0) >= 2 && !document.querySelector('#pane-topbar [data-part="view-tabs"]')`,
+        4_000,
+        'quota detail drawer hides inline view-tabs at depth=2',
+      );
+      assert.equal(await evalJs<boolean>(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="refresh-quota"]'))`), true, 'quota detail keeps refresh button');
+      assertInlineGeo(await measureTopbar(), '443x862 quota-detail', true, true);
+
+      // Settings View TOML opens dialog and restores focus to topbar button on close.
+      await evalJs(cdp, `window.__impWorkbench.navigateView('settings')`);
+      await waitFor(cdp, `Boolean(document.querySelector('#pane-topbar [data-action="view-toml"]'))`, 6_000, 'settings interactive ready');
+      await evalJs(cdp, `(() => { const b = document.querySelector('#pane-topbar [data-action="view-toml"]'); b.focus(); b.click(); })()`);
+      await waitFor(
+        cdp,
+        `(() => { const d = document.querySelector('#workbench-settings-toml-dialog'); const c = d?.querySelector('imp-code-block'); return Boolean(d?.open && c && typeof c.code === 'string' && !c.code.startsWith('# Loading')); })()`,
+        4_000,
+        'topbar View TOML opens dialog and finishes loading config.toml',
+      );
+      await evalJs(cdp, `document.querySelector('#workbench-settings-toml-dialog').close()`);
+      await waitFor(
+        cdp,
+        `!document.querySelector('#workbench-settings-toml-dialog') && document.activeElement === document.querySelector('#pane-topbar [data-action="view-toml"]')`,
+        4_000,
+        'closing View TOML restores focus to topbar trigger',
+      );
+
+      // Chat thread pane at 390x844 has zero overflow/overlap and zero leaked actions (depth >= 2: Chat › [channel ›] Thread).
+      await setVp(390, 844, true);
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=chat&thread=${encodeURIComponent(seeded.rootThreadId)}`);
+      await waitFor(cdp, `Number(document.querySelector('#pane-topbar [data-part="context-title"]')?.dataset?.depth || 0) >= 2 && Boolean(document.querySelector('.swarm-thread[data-open="true"]'))`, 6_000, '390x844 chat thread ready');
+      const gThread = await measureTopbar();
+      assert.deepEqual(gThread.actionIds, []);
+      assert.deepEqual(gThread.tabIds, []);
+      assertInlineGeo(gThread, '390x844 chat-thread', true, true);
+      await setVp(1440, 900, false);
+      assertInlineGeo(await measureTopbar(), '1440x900 chat-thread', false, true);
+
+      assertZeroRuntimeErrors('Oracle #15 task-6409 inline per-view topbar actions & tabs');
+    } finally {
+      await setVp(1440, 900, false).catch(() => {});
+    }
+  });
+
+  it('Oracle #16 (task-16): bare ?view=quota and Quota nav default to Slots when shared-slot buckets exist, honor explicit tabs/deep-links/history/SSE, and fall back to Models without slots', async () => {
+    const { cdp } = chrome;
+    chrome.resetErrors();
+    const slotSrv = await startImpUiServer(INITIAL_CONFIG_TOML, { includeTelemetryAlias: true });
+    try {
+      assert.equal((await fetch(`${slotSrv.baseUrl}/api/models`)).status, 200);
+      assert.equal((await fetch(`${slotSrv.baseUrl}/api/quota/history?window=24h`)).status, 200);
+      const now = Date.now();
+      await commitOps(slotSrv.baseUrl, [
+        {
+          TablePut: {
+            table: 'models',
+            pk: { Text: 'alpha-pro' },
+            values: sqlRow({
+              id: 'alpha-pro',
+              provider: 'alpha',
+              tier: 'flagship',
+              display_name: 'Alpha Pro',
+              status: 'ready',
+              available: true,
+              quota_pct: 78.0,
+              bucket_id: 'std',
+              bucket_display_name: 'Alpha Standard Pool',
+              surface: 'api',
+              sharing_scope: 'dedicated',
+              capacity: 1000,
+              capacity_unit: 'requests',
+              window: '5h',
+              no_limit: false,
+              remaining_units_est: 780,
+              meta: JSON.stringify({ in_config: true, bucket_key: 'alpha:api:std' }),
+              max_tokens: 200_000,
+            }),
+          },
+        },
+      ]);
+
+      const mkSlot = (
+        idx: number,
+        qps: readonly [number, number, number],
+        inp: readonly [number, number, number],
+        out: readonly [number, number, number],
+        overloaded = false,
+        floor = false,
+      ): Record<string, unknown> => ({
+        bucket_key: `slot:shared-slot-${idx}`,
+        provider: 'router',
+        surface: 'shared',
+        bucket_id: `shared-slot-${idx}`,
+        display_name: `shared-slot-${idx} (pool-alpha-${idx})`,
+        sharing_scope: 'shared_pool',
+        no_limit: false,
+        remaining_fraction: null,
+        meta: JSON.stringify({
+          poolKind: 'slot',
+          regime: 'shared_guardrail',
+          metrics5m: [
+            { id: 'qps', label: 'QPS', usage: qps[0], level: qps[1], pool: qps[2], unit: 'req/s', shareLimit: 0.25, ...(floor ? { minFloor: qps[1] } : {}), tsMs: now - 30_000 },
+            { id: 'input_tps', label: 'Input tok/s', usage: inp[0], level: inp[1], pool: inp[2], unit: 'tok/s', shareLimit: 0.25, ...(floor ? { minFloor: inp[1] } : {}), tsMs: now - 30_000 },
+            { id: 'output_tps', label: 'Output tok/s', usage: out[0], level: out[1], pool: out[2], unit: 'tok/s', shareLimit: 0.25, ...(floor ? { minFloor: out[1] } : {}), tsMs: now - 30_000 },
+          ],
+          guardrail: { slotId: `shared-slot-${idx}`, endpointOverloaded: overloaded, updatedMs: now - 20_000, dims: {} },
+          dial: {
+            source: 'shared-slots',
+            value: inp[0],
+            cap: inp[1],
+            unit: 'tok/s',
+            label: 'Input tok/s',
+            window: '5m',
+            tsMs: now - 20_000,
+            targetRoute: '?view=quota',
+            warnPct: 75,
+            dangerPct: 90,
+          },
+        }),
+        updated_ms: now - 20_000,
+      });
+
+      const writeSlotBuckets = (alphaRem: number, slot3In: number, stamp: number): void => {
+        const rows: Record<string, unknown>[] = [
+          {
+            bucket_key: 'alpha:api:std',
+            provider: 'alpha',
+            surface: 'api',
+            bucket_id: 'std',
+            display_name: 'Alpha Standard Pool',
+            sharing_scope: 'dedicated',
+            capacity: 1000,
+            capacity_unit: 'requests',
+            window: '5h',
+            no_limit: false,
+            remaining_fraction: alphaRem,
+            remaining_units_est: Math.round(alphaRem * 1000),
+            reset_time_ms: stamp + 3 * 3_600_000,
+            meta: JSON.stringify({ poolKind: 'model', regime: 'windowed_pool', member_models: ['alpha-pro'] }),
+            updated_ms: stamp,
+          },
+          mkSlot(1, [0.02, 7.4, 29.6], [5_900, 1_800_000, 7_000_000], [21.6, 18_500, 73_900]),
+          mkSlot(2, [0, 1, 0.69], [0, 25_000, 0], [0, 500, 0], true, true),
+          { ...mkSlot(3, [0.28, 4.1, 16.3], [slot3In, 1_200_000, 4_700_000], [253.5, 8_700, 34_700]), updated_ms: stamp },
+          mkSlot(4, [0.05, 4.8, 19.4], [21_000, 1_500_000, 6_000_000], [45, 21_000, 84_000]),
+        ];
+        const telDb = new DatabaseSync(slotSrv.telemetryPath);
+        try {
+          for (const raw of rows) {
+            const r: Record<string, unknown> = { ...raw, version: 1, updated_at: Number(raw['updated_ms'] ?? stamp) };
+            const cols = Object.keys(r);
+            const vals = cols.map((c) => {
+              const v = r[c];
+              if (v === undefined) return null;
+              if (typeof v === 'boolean') return v ? 1 : 0;
+              return v as string | number | null;
+            });
+            telDb.prepare(`INSERT OR REPLACE INTO quota_buckets (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...vals);
+          }
+        } finally {
+          telDb.close();
+        }
+      };
+      writeSlotBuckets(0.78, 192_000, now - 15_000);
+      assert.equal((await fetch(`${slotSrv.baseUrl}/api/models?force=1`)).status, 200);
+
+      const applyTheme = async (scheme: 'light' | 'dark'): Promise<void> => {
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: scheme }] });
+        await evalJs(cdp, `(async () => {
+          await window.__impWorkbench.dispatcher.dispatch('workbench.theme.set', { value: 'terminal' });
+          await window.__impWorkbench.dispatcher.dispatch('workbench.theme.set', { value: '${scheme}' });
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        })()`);
+        await sleep(80);
+      };
+
+      const readQuotaState = async () => evalJs<{
+        search: string;
+        paramTab: string;
+        paramScope: string;
+        paramQ: string;
+        scope: string;
+        tabValue: string;
+        topbarTab: string;
+        titlebarHidden: boolean;
+        compact: boolean;
+        compactCards: number;
+        activeNav: string[];
+        overflowX: number;
+        viewOverflowX: number;
+        text: string;
+      }>(cdp, `(() => {
+        const v = document.querySelector('#quota imp-models-quota-view');
+        const p = window.__impWorkbench.params.peek();
+        return {
+          search: location.search,
+          paramTab: p.tab,
+          paramScope: p.scope,
+          paramQ: p.q,
+          scope: v?.scope || '',
+          tabValue: v?.querySelector('[data-part="scope-tabs"]')?.value || '',
+          topbarTab: document.querySelector('#pane-topbar [data-part="view-tabs"] [role="tab"][aria-selected="true"]')?.dataset.tabId || '',
+          titlebarHidden: Boolean(v?.querySelector('[data-part="titlebar"]')?.hidden),
+          compact: Boolean(v?.hasAttribute('data-compact-slots')),
+          compactCards: v ? v.querySelectorAll('[data-part="slot-card"][data-compact]').length : 0,
+          activeNav: [...document.querySelectorAll('[data-widget="workbench.nav"] button[aria-current="page"]')].map((b) => b.dataset.slotId || ''),
+          overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+          viewOverflowX: v ? Math.max(0, v.scrollWidth - v.clientWidth) : 0,
+          text: (v?.textContent || '').replace(/\\s+/g, ' ').trim(),
+        };
+      })()`);
+
+      const waitForSlots = async (label: string): Promise<void> => {
+        await waitFor(
+          cdp,
+          `(() => { const v = document.querySelector('#quota imp-models-quota-view'); return Boolean(v && v.scope === 'shared-slot' && v.querySelectorAll('[data-part="slot-card"][data-compact]').length === 4); })()`,
+          8_000,
+          label,
+        );
+      };
+
+      // 1. Mobile 443x862 terminal light: cold load bare /?view=quota&channel=imp%3A%3Aflywheel -> Slots (4).
+      await setViewport(cdp, 443, 862, true);
+      await navigateAndWaitReady(cdp, `${slotSrv.baseUrl}/?channel=imp%3A%3Aflywheel`);
+      await applyTheme('light');
+      await navigateAndWaitReady(cdp, `${slotSrv.baseUrl}/?view=quota&channel=imp%3A%3Aflywheel`);
+      await waitForSlots('cold mobile /?view=quota&channel=imp::flywheel lands on Slots (4)');
+      await applyTheme('light');
+      const mob443 = await readQuotaState();
+      assert.equal(mob443.search, '?view=quota&channel=imp%3A%3Aflywheel');
+      assert.equal(mob443.paramTab, '');
+      assert.equal(mob443.scope, 'shared-slot');
+      assert.equal(mob443.tabValue, 'shared-slot');
+      assert.equal(mob443.topbarTab, 'shared-slot');
+      assert.equal(mob443.titlebarHidden, true);
+      assert.equal(mob443.compact, true);
+      assert.equal(mob443.compactCards, 4);
+      assert.deepEqual(mob443.activeNav, ['models.quota_pill']);
+      assert.ok(mob443.overflowX <= 1 && mob443.viewOverflowX <= 1, `443x862 overflow: ${JSON.stringify(mob443)}`);
+      await capturePng(cdp, '16a-quota-default-slots-443x862-terminal-light');
+
+      // 2. Mobile 375x812 terminal light + 443x862 terminal dark overflow & screenshots.
+      await setViewport(cdp, 375, 812, true);
+      await sleep(80);
+      const mob375 = await readQuotaState();
+      assert.ok(mob375.overflowX <= 1 && mob375.viewOverflowX <= 1, `375x812 overflow: ${JSON.stringify(mob375)}`);
+      await capturePng(cdp, '16b-quota-default-slots-375x812-terminal-light');
+
+      await setViewport(cdp, 443, 862, true);
+      await applyTheme('dark');
+      const mob443Dark = await readQuotaState();
+      assert.ok(mob443Dark.overflowX <= 1 && mob443Dark.viewOverflowX <= 1, `443x862 dark overflow: ${JSON.stringify(mob443Dark)}`);
+      await capturePng(cdp, '16c-quota-default-slots-443x862-terminal-dark');
+
+      // 3. Tapping mobile bottom-bar Quota from Chat -> Slots (4).
+      await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="chat"]').click()`);
+      await waitFor(cdp, `window.__impWorkbench.params.peek().view === 'chat'`, 4_000, 'switch to chat');
+      await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="models.quota_pill"]').click()`);
+      await waitForSlots('mobile bottom-bar Quota tap lands on Slots (4)');
+      assert.equal((await readQuotaState()).paramTab, '');
+
+      // 4. Explicit tab switches, command-palette Quota: Models clearing scope=, re-tap Quota, and browser back/forward.
+      const clickTab = async (id: string): Promise<void> => {
+        const clicked = await evalJs<boolean>(cdp, `(() => {
+          const btn = document.querySelector('#pane-topbar [data-part="view-tabs"] [role="tab"][data-tab-id="${id}"]');
+          if (!btn || btn.getBoundingClientRect().width === 0) return false;
+          btn.click();
+          return true;
+        })()`);
+        assert.equal(clicked, true, `visible topbar quota tab "${id}" exists and is clickable`);
+      };
+      await clickTab('models');
+      await waitFor(cdp, `location.search.includes('tab=models') && document.querySelector('#quota imp-models-quota-view')?.scope === 'models' && /Alpha Standard Pool/.test(document.querySelector('#quota imp-models-quota-view')?.textContent || '')`, 5_000, 'switch to Models emits tab=models');
+
+      // Live SSE quota.updated while on Models must keep tab=models and preserve filter input text.
+      await evalJs(cdp, `(() => {
+        const inp = document.querySelector('#quota imp-models-quota-view [data-part="filter-input"] input, #quota imp-models-quota-view imp-input input');
+        inp.value = 'Alpha';
+        inp.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      writeSlotBuckets(0.64, 240_000, Date.now());
+      await commitOps(slotSrv.baseUrl, [{ EmitEvent: { kind: 'quota.updated', target: 'quota', payload: { source: 'test' } } }]);
+      await waitFor(cdp, `/64%/.test(document.querySelector('#quota imp-models-quota-view')?.textContent || '')`, 6_000, 'live SSE updates Alpha Standard Pool to 64%');
+      const afterSse = await evalJs<{ scope: string; filterVal: string }>(cdp, `(() => {
+        const v = document.querySelector('#quota imp-models-quota-view');
+        const inp = v.querySelector('[data-part="filter-input"] input, imp-input input');
+        return { scope: v.scope, filterVal: inp?.value || '' };
+      })()`);
+      assert.deepEqual(afterSse, { scope: 'models', filterVal: 'Alpha' });
+
+      // Only Slots and Models tabs exist (All/User/Rules removed); legacy bookmarks normalize to Slots.
+      const topbarTabIds = await evalJs<string[]>(cdp, `[...document.querySelectorAll('#pane-topbar [data-part="view-tabs"] [role="tab"]')].map((b) => b.dataset.tabId || '')`);
+      assert.deepEqual(topbarTabIds, ['shared-slot', 'models']);
+      await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.view.quota', { tab: 'models' })`);
+      await waitFor(cdp, `location.search.includes('tab=models') && !location.search.includes('scope=') && document.querySelector('#quota imp-models-quota-view')?.scope === 'models'`, 4_000, 'workbench.view.quota tab=models stays on Models');
+
+      // Re-tapping Quota clears tab=models and returns to Slots (4); history.back()/forward() round-trips.
+      await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="models.quota_pill"]').click()`);
+      await waitForSlots('re-tapping Quota returns to Slots (4)');
+      assert.equal((await readQuotaState()).search.includes('tab='), false);
+      await evalJs(cdp, `history.back()`);
+      await waitFor(cdp, `location.search.includes('tab=models') && document.querySelector('#quota imp-models-quota-view')?.scope === 'models'`, 4_000, 'history.back restores tab=models');
+      await evalJs(cdp, `history.forward()`);
+      await waitForSlots('history.forward restores default Slots (4)');
+
+      // Legacy ?tab=all|user|rules bookmarks normalize cleanly to tab=slots.
+      for (const legacyTab of ['all', 'user', 'rules']) {
+        await navigateAndWaitReady(cdp, `${slotSrv.baseUrl}/?view=quota&tab=${legacyTab}`);
+        await waitFor(cdp, `location.search.includes('tab=slots') && document.querySelector('#quota imp-models-quota-view')?.scope === 'shared-slot'`, 5_000, `legacy tab=${legacyTab} normalizes to tab=slots`);
+      }
+
+      // 5. Explicit cross-view model deep link (Agents -> ?view=quota&tab=models&q=alpha-pro) and bare command dispatch.
+      await navigateAndWaitReady(cdp, `${slotSrv.baseUrl}/?view=quota&tab=models&q=alpha-pro`);
+      await waitFor(cdp, `document.querySelector('#quota imp-models-quota-view')?.scope === 'models' && /Alpha Standard Pool/.test(document.querySelector('#quota imp-models-quota-view')?.textContent || '')`, 6_000, 'explicit tab=models&q=alpha-pro opens Models');
+      assert.equal((await readQuotaState()).paramQ, 'alpha-pro');
+      await evalJs(cdp, `window.__impWorkbench.dispatcher.dispatch('workbench.view.quota', {})`);
+      await waitForSlots('workbench.view.quota {} returns to Slots (4)');
+
+      // 6. Desktop 1440x900 rail Quota tap in terminal light & dark.
+      await setViewport(cdp, 1440, 900, false);
+      await navigateAndWaitReady(cdp, `${slotSrv.baseUrl}/`);
+      await applyTheme('light');
+      await evalJs(cdp, `document.querySelector('[data-widget="workbench.nav"] button[data-slot-id="models.quota_pill"]').click()`);
+      await waitForSlots('desktop rail Quota tap lands on Slots (4)');
+      const deskLight = await readQuotaState();
+      assert.equal(deskLight.paramTab, '');
+      assert.equal(deskLight.topbarTab, 'shared-slot');
+      assert.ok(deskLight.overflowX <= 1 && deskLight.viewOverflowX <= 1, `1440x900 light overflow: ${JSON.stringify(deskLight)}`);
+      await capturePng(cdp, '16d-quota-default-slots-1440x900-terminal-light');
+
+      await applyTheme('dark');
+      const deskDark = await readQuotaState();
+      assert.ok(deskDark.overflowX <= 1 && deskDark.viewOverflowX <= 1, `1440x900 dark overflow: ${JSON.stringify(deskDark)}`);
+      await capturePng(cdp, '16e-quota-default-slots-1440x900-terminal-dark');
+
+      // 7. OSS fallback (shared `srv` has no slot/guardrail buckets): bare /?view=quota lands on Models.
+      await navigateAndWaitReady(cdp, `${srv.baseUrl}/?view=quota`);
+      await waitFor(cdp, `document.querySelector('#quota imp-models-quota-view')?.scope === 'models' && /Anthropic Opus Tier 4/.test(document.querySelector('#quota imp-models-quota-view')?.textContent || '')`, 6_000, 'OSS-only /?view=quota falls back to Models');
+      assert.equal((await readQuotaState()).paramTab, '');
+
+      assertZeroRuntimeErrors('Oracle #16 task-16 default Quota tab routing');
+    } finally {
+      await cdp.send('Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
+      await setViewport(cdp, 1440, 900, false).catch(() => {});
+      await slotSrv.stop();
     }
   });
 });

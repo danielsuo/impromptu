@@ -6,6 +6,7 @@
 set -euo pipefail
 
 ROOT=""
+FAST_MODE=0
 SKIP_TESTS=0
 SKIP_CLIPPY=0
 CHECK_ONLY=0
@@ -24,6 +25,9 @@ Options:
                             repeatable; fails closed if missing or empty). In monorepo mode with
                             an internal subdir present, auto-loads `<internal>/verifiers/oss_denylist.txt`
                             when no `--denylist` is given.
+  --fast                    Fast inner-loop audit: run all OSS leak/denylist/secret/invariant
+                            checks while skipping oss_export_check.sh, downstream adapter doctor,
+                            frontend tsc rebuild check, and cargo tests (implies --skip-tests)
   --skip-tests              Skip workspace cargo check/clippy/test step
   --skip-clippy             Skip `cargo clippy --workspace --all-targets -- -D warnings`
   --check-only              Run `cargo check --workspace` instead of `cargo clippy` + `cargo test`
@@ -50,6 +54,11 @@ while [[ $# -gt 0 ]]; do
       fi
       DENYLIST_FILES+=("$2")
       shift 2
+      ;;
+    --fast)
+      FAST_MODE=1
+      SKIP_TESTS=1
+      shift
       ;;
     --skip-tests)
       SKIP_TESTS=1
@@ -79,12 +88,19 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+INTERNAL_DIR="goo""gle"
+INTERNAL_VCS_DIR=".c""itc"
+COPYBARA_CFG="copy"".bara.sky"
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ -z "${ROOT}" ]]; then
-  if command -v git >/dev/null 2>&1 && git rev-parse --show-toplevel >/dev/null 2>&1; then
-    ROOT="$(git rev-parse --show-toplevel)"
+  PARENT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+  if [[ ! -e "${PARENT_DIR}/.git" && -d "${PARENT_DIR}/${INTERNAL_DIR}" && -f "${PARENT_DIR}/BUILD" && -f "${PARENT_DIR}/${INTERNAL_DIR}/BUILD" ]]; then
+    ROOT="${PARENT_DIR}"
+  elif command -v git >/dev/null 2>&1 && git_root="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+    ROOT="${git_root}"
   else
-    ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+    ROOT="${PARENT_DIR}"
   fi
 fi
 
@@ -93,10 +109,6 @@ if [[ ! -d "${ROOT}" ]]; then
   exit 1
 fi
 ROOT="$(cd "${ROOT}" && pwd)"
-
-INTERNAL_DIR="goo""gle"
-INTERNAL_VCS_DIR=".c""itc"
-COPYBARA_CFG="copy"".bara.sky"
 
 IS_GIT_REPO=0
 if [[ -e "${ROOT}/.git" ]] && command -v git >/dev/null 2>&1; then
@@ -162,6 +174,15 @@ fi
 
 if [[ "${IS_GIT_REPO}" == "1" ]]; then
   git -C "${ROOT}" ls-files -z -co --exclude-standard | LC_ALL=C sort -z > "${TMP_LIST}"
+elif [[ "${MONOREPO_MODE}" == "1" ]]; then
+  (
+    cd "${ROOT}"
+    find . \
+      -type d \( -path './.git' -o -path '*/.git' -o -path './target' -o -path '*/target' \
+         -o -path "./${INTERNAL_DIR}" -o -path "*/${INTERNAL_DIR}" \
+         -o -path "./${INTERNAL_VCS_DIR}" -o -path "*/${INTERNAL_VCS_DIR}" \) -prune \
+      -o -type f -print0 | sed -z 's|^\./||' | LC_ALL=C sort -z
+  ) > "${TMP_LIST}"
 else
   (
     cd "${ROOT}"
@@ -193,11 +214,14 @@ fi
 
 while IFS= read -r -d '' rel; do
   [[ -z "${rel}" ]] && continue
-  full="${ROOT}/${rel}"
-  # Skip broken symlinks or deleted-but-cached paths; audit regular files.
-  [[ -f "${full}" && ! -L "${full}" ]] || continue
+  # Skip broken symlinks or deleted-but-cached paths in git mode; non-git `find -type f` already
+  # yields only regular non-symlink files.
+  if [[ "${IS_GIT_REPO}" == "1" ]]; then
+    full="${ROOT}/${rel}"
+    [[ -f "${full}" && ! -L "${full}" ]] || continue
+  fi
 
-  base="$(basename "${rel}")"
+  base="${rel##*/}"
   is_monorepo_artifact=0
 
   if [[ "${rel}" == "${INTERNAL_DIR}/"* || "${rel}" == *"/${INTERNAL_DIR}/"* ]]; then
@@ -249,11 +273,11 @@ run_grep_scan() {
   local out=""
   local rc=0
   out="$(
-    cd "${ROOT}" && xargs -0 sh -c '
+    cd "${ROOT}" && xargs -0 -n 64 -P 16 sh -c '
       pattern="$1"
       shift
       rc=0
-      grep -nEIH -- "$pattern" "$@" || rc=$?
+      LC_ALL=C grep -nEIH -- "$pattern" "$@" || rc=$?
       if [ "$rc" -eq 1 ]; then
         exit 0
       fi
@@ -290,11 +314,11 @@ run_denylist_scan() {
   local rc=0
   local failed=0
   out="$(
-    cd "${ROOT}" && xargs -0 sh -c '
+    cd "${ROOT}" && xargs -0 -n 64 -P 16 sh -c '
       deny_file="$1"
       shift
       rc=0
-      grep -nEiIH -f "$deny_file" -- "$@" || rc=$?
+      LC_ALL=C grep -nEiIH -f "$deny_file" -- "$@" || rc=$?
       if [ "$rc" -eq 1 ]; then
         exit 0
       fi
@@ -314,7 +338,7 @@ run_denylist_scan() {
 
   local path_out=""
   local path_rc=0
-  path_out="$(tr '\0' '\n' < "${list_file}" | sed 's|^\./||' | grep -Ei -f "${TMP_DENY_LIST}" 2>&1)" || path_rc=$?
+  path_out="$(tr '\0' '\n' < "${list_file}" | sed 's|^\./||' | LC_ALL=C grep -Ei -f "${TMP_DENY_LIST}" 2>&1)" || path_rc=$?
   if [[ "${path_rc}" -gt 1 ]]; then
     echo "  ✗ Denylist path scan failed (exit ${path_rc}): ${path_out}" >&2
     FAILURES=$((FAILURES + 1))
@@ -357,26 +381,26 @@ done
 
 # Ratcheted legacy OSS test files that pre-date the cl/<digits> gate (0 new allowed).
 PAT_TEST_CL='(^|[^A-Za-z0-9_./-])[c]l/[0-9]{6,}([^0-9]|$)'
-for top in core host imp plugins ui eval skills; do
-  [[ -d "${ROOT}/${top}" ]] || continue
+TEST_CL_DIRS=()
+for top in core imp plugins ui eval skills; do
+  [[ -d "${ROOT}/${top}" ]] && TEST_CL_DIRS+=("${ROOT}/${top}")
+done
+if [[ "${#TEST_CL_DIRS[@]}" -gt 0 ]]; then
   while IFS= read -r -d '' tf; do
-    rel_tf="${tf#${ROOT}/}"
+    rel_tf="${tf#./}"
+    tf="${ROOT}/${rel_tf}"
     [[ "${rel_tf}" == */dist/* ]] && continue
     case "${rel_tf}" in
       */tests/*|*_test.rs|*_tests.rs) ;;
       *) continue ;;
     esac
-    case "${rel_tf}" in
-      *.rs|*.ts|*.py|*.sh|*.toml|*.md) ;;
-      *) continue ;;
-    esac
-    cl_hits="$(grep -nEi "${PAT_TEST_CL}" "${tf}" || true)"
+    cl_hits="$(LC_ALL=C grep -nEi "${PAT_TEST_CL}" "${tf}" || true)"
     [[ -n "${cl_hits}" ]] || continue
     hit_count="$(printf '%s\n' "${cl_hits}" | wc -l | tr -d ' ')"
     limit=0
     case "${rel_tf}" in
       eval/tests/suite/loader.rs) limit=2 ;;
-      host/tests/plugin_test.rs) limit=1 ;;
+      plugins/turn/tests/plugin_test.rs) limit=1 ;;
       ui/tests/mobile_topbar_forehead_test.rs) limit=17 ;;
     esac
     if [[ "${hit_count}" -gt "${limit}" ]]; then
@@ -384,8 +408,19 @@ for top in core host imp plugins ui eval skills; do
       report_fail "${rel_tf}:${first_hit%%:*}: internal change ref in OSS test (${hit_count} hit(s), limit ${limit})"
       G1_FAIL=1
     fi
-  done < <(find "${ROOT}/${top}" \( -name target -o -name .git -o -name node_modules \) -prune -o -type f -print0 | LC_ALL=C sort -z)
-done
+  done < <(
+    cd "${ROOT}" && cat "${TMP_SCAN_LIST}" "${TMP_SCAN_MD_LIST}" \
+      | LC_ALL=C grep -zE '^\./(core|imp|plugins|ui|eval|skills)/' \
+      | LC_ALL=C grep -zvE '/(dist|node_modules)/' \
+      | LC_ALL=C grep -zE '(/tests/|_(test|tests)\.rs$)' \
+      | LC_ALL=C grep -zE '\.(rs|ts|py|sh|toml|md)$' \
+      | xargs -0 -r -n 128 -P 8 sh -c '
+          pat="$1"; shift
+          LC_ALL=C grep -lEiZ -- "$pat" "$@" || true
+        ' _ "${PAT_TEST_CL}" \
+      | LC_ALL=C sort -z || true
+  )
+fi
 
 # Verify local repo paths and globs referenced in .github/workflows/release.yml exist on disk.
 RELEASE_YML="${ROOT}/.github/workflows/release.yml"
@@ -660,8 +695,8 @@ if [[ "${G1_FAIL}" -eq 0 ]]; then
   echo "  ✓ G1-OSS checks passed (TODO.md/OSS test internal-symbol leaks & release.yml paths)"
 fi
 
-# Architectural invariants for `Agent = core + plugins`, thin `imp` CLI, and `core`/`host` trims.
-if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" || -d "${ROOT}/host/src" ]]; then
+# Architectural invariants for `Agent = core + plugins`, thin `imp` CLI, and `core` trims.
+if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" ]]; then
   ARCH_FAIL=0
   ARCH_AGENT_RE='(^|[^A-Za-z0-9_])impl[^;]*[^A-Za-z0-9_](Model|NativePlugin|Plugin|Func|Source)[[:space:]]+for([^A-Za-z0-9_]|$)|\.(on|observe|source|tool)\('
   ARCH_CORE_RE='NoopModel|has_model|RecordPolicy|#\[serde\(alias|set_tap|clear_tap|as_observer|drain_observers'
@@ -669,7 +704,7 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" || -d "${ROOT}/host/src" ]];
     imp_scan_files=(imp/src/lib.rs imp/src/wiring.rs)
     if [[ -d "${ROOT}/imp/src/wiring" ]]; then
       while IFS= read -r -d '' wfile; do
-        [[ "$(basename "${wfile}")" == "tests.rs" ]] && continue
+        [[ "${wfile##*/}" == "tests.rs" ]] && continue
         imp_scan_files+=("${wfile#${ROOT}/}")
       done < <(find "${ROOT}/imp/src/wiring" -type f -name '*.rs' -print0 | sort -z)
     fi
@@ -709,39 +744,54 @@ if [[ -d "${ROOT}/imp/src" || -d "${ROOT}/core/src" || -d "${ROOT}/host/src" ]];
       fi
     done
   fi
-  for trim_root in core/src host/src; do
+  for trim_root in core/src; do
     [[ -d "${ROOT}/${trim_root}" ]] || continue
-    while IFS= read -r -d '' rs_file; do
-      rel_rs="${rs_file#${ROOT}/}"
-      if [[ "${rel_rs}" == "core/src/lib.rs" ]]; then
-        core_loc="$(wc -l < "${rs_file}" | tr -d ' ')"
-        if [[ "${core_loc}" -gt 650 ]]; then
-          report_fail "Architecture violation: ${rel_rs} has ${core_loc} LOC (cap 650; keep core minimal)"
-          ARCH_FAIL=1
-        fi
+    if [[ -f "${ROOT}/${trim_root}/lib.rs" ]]; then
+      core_loc="$(wc -l < "${ROOT}/${trim_root}/lib.rs" | tr -d ' ')"
+      if [[ "${core_loc}" -gt 650 ]]; then
+        report_fail "Architecture violation: ${trim_root}/lib.rs has ${core_loc} LOC (cap 650; keep core minimal)"
+        ARCH_FAIL=1
       fi
-      if hits="$(grep -nE "${ARCH_CORE_RE}" <(sed 's|//.*||' "${rs_file}") || true)" && [[ -n "${hits}" ]]; then
+    fi
+    while IFS= read -r -d '' rs_rel; do
+      rel_rs="${rs_rel#./}"
+      rs_file="${ROOT}/${rel_rs}"
+      if hits="$(LC_ALL=C grep -nE "${ARCH_CORE_RE}" <(sed 's|//.*||' "${rs_file}") || true)" && [[ -n "${hits}" ]]; then
         echo "  ✗ Architecture violation in ${rel_rs} (${trim_root%/src} trims):" >&2
         echo "${hits}" | sed 's/^/    /' >&2
         FAILURES=$((FAILURES + 1))
         ARCH_FAIL=1
       fi
-    done < <(find "${ROOT}/${trim_root}" -type f -name '*.rs' -print0 | LC_ALL=C sort -z)
+    done < <(
+      cd "${ROOT}" && LC_ALL=C grep -zE "^\./${trim_root}/.*\.rs$" "${TMP_SCAN_LIST}" \
+        | LC_ALL=C xargs -0 -r grep -lEZ -- "${ARCH_CORE_RE}" \
+        | LC_ALL=C sort -z || true
+    )
   done
   NO_NATIVE_PLUGIN_RE='(^|[^A-Za-z0-9_])(trait[[:space:]]+NativePlugin|impl([^;]*[[:space:]]+)?NativePlugin[[:space:]]+for)([^A-Za-z0-9_]|$)'
-  for np_root in core host plugins imp ui eval; do
-    [[ -d "${ROOT}/${np_root}" ]] || continue
+  NP_DIRS=()
+  for np_root in core plugins imp ui eval; do
+    [[ -d "${ROOT}/${np_root}" ]] && NP_DIRS+=("${ROOT}/${np_root}")
+  done
+  if [[ "${#NP_DIRS[@]}" -gt 0 ]]; then
     while IFS= read -r -d '' rs_file; do
-      rel_rs="${rs_file#${ROOT}/}"
+      rel_rs="${rs_file#./}"
+      rs_file="${ROOT}/${rel_rs}"
       [[ "${rel_rs}" == "imp/tests/architecture_test.rs" ]] && continue
-      if hits="$(grep -nE "${NO_NATIVE_PLUGIN_RE}" <(sed 's|//.*||' "${rs_file}") || true)" && [[ -n "${hits}" ]]; then
+      if hits="$(LC_ALL=C grep -nE "${NO_NATIVE_PLUGIN_RE}" <(sed 's|//.*||' "${rs_file}") || true)" && [[ -n "${hits}" ]]; then
         echo "  ✗ Architecture violation in ${rel_rs} (NativePlugin deleted):" >&2
         echo "${hits}" | sed 's/^/    /' >&2
         FAILURES=$((FAILURES + 1))
         ARCH_FAIL=1
       fi
-    done < <(find "${ROOT}/${np_root}" -type f -name '*.rs' -print0 | LC_ALL=C sort -z)
-  done
+    done < <(
+      cd "${ROOT}" && LC_ALL=C grep -zE '^\./(core|plugins|imp|ui|eval)/.*\.rs$' "${TMP_SCAN_LIST}" \
+        | xargs -0 -r -n 128 -P 8 sh -c '
+            LC_ALL=C grep -lFZ -- "NativePlugin" "$@" || true
+          ' _ \
+        | LC_ALL=C sort -z || true
+    )
+  fi
   if [[ "${ARCH_FAIL}" -eq 0 ]]; then
     echo "  ✓ Architectural invariants passed (Agent = core + plugins, thin imp CLI, core trimmed, zero NativePlugin)"
   fi
@@ -750,23 +800,25 @@ fi
 # TypeScript-only frontend invariant for ui/ and plugins/*/ui/.
 if [[ -d "${ROOT}/ui" || -d "${ROOT}/plugins" ]]; then
   FE_FAIL=0
-  for fe_dir in "${ROOT}/ui" "${ROOT}"/plugins/*/ui; do
-    [[ -d "${fe_dir}" ]] || continue
-    while IFS= read -r -d '' js_file; do
-      rel_js="${js_file#${ROOT}/}"
-      if [[ "${rel_js}" == */dist/*.js ]]; then
-        first_line="$(head -n 1 "${js_file}" || true)"
-        if [[ "${first_line}" != "// Code generated by tsc from "* ]]; then
-          report_fail "Frontend TS violation: ${rel_js} in dist/ lacks tsc generated header"
-          FE_FAIL=1
-        fi
-        continue
+  while IFS= read -r -d '' js_rel; do
+    rel_js="${js_rel#./}"
+    js_file="${ROOT}/${rel_js}"
+    if [[ "${rel_js}" == */dist/*.js ]]; then
+      first_line=""
+      IFS= read -r first_line < "${js_file}" || true
+      if [[ "${first_line}" != "// Code generated by tsc from "* ]]; then
+        report_fail "Frontend TS violation: ${rel_js} in dist/ lacks tsc generated header"
+        FE_FAIL=1
       fi
-      report_fail "Frontend TS violation: hand-authored JS ${rel_js} must be TypeScript (.ts)"
-      FE_FAIL=1
-    done < <(find "${fe_dir}" -type f \( -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name '*.jsx' \) -print0 | LC_ALL=C sort -z)
-  done
-  if [[ -x "${ROOT}/ui/scripts/build_frontend.sh" && -f "${ROOT}/tsconfig.json" ]]; then
+      continue
+    fi
+    report_fail "Frontend TS violation: hand-authored JS ${rel_js} must be TypeScript (.ts)"
+    FE_FAIL=1
+  done < <(
+    LC_ALL=C grep -zE '^\./(ui|plugins/[^/]+/ui)/.*\.(js|mjs|cjs|jsx)$' "${TMP_SCAN_LIST}" \
+      | LC_ALL=C sort -z || true
+  )
+  if [[ "${FAST_MODE}" == "0" && -x "${ROOT}/ui/scripts/build_frontend.sh" && -f "${ROOT}/tsconfig.json" ]]; then
     if [[ -n "${TSC_BIN:-}" ]] || command -v tsc >/dev/null 2>&1; then
       if ! "${ROOT}/ui/scripts/build_frontend.sh" --check --root "${ROOT}"; then
         report_fail "Frontend TS check failed (ui/scripts/build_frontend.sh --check)"
@@ -795,14 +847,18 @@ fi
 # Optional downstream adapter doctor in monorepo mode.
 INTERNAL_DOCTOR="${ROOT}/${INTERNAL_DIR}/verifiers/doctor_${INTERNAL_DIR}.sh"
 if [[ "${MONOREPO_MODE}" == "1" && -x "${INTERNAL_DOCTOR}" ]]; then
-  if ! "${INTERNAL_DOCTOR}" --root "${ROOT}"; then
+  if [[ "${FAST_MODE}" == "1" ]]; then
+    echo "  [audit] Skipping downstream adapter doctor (--fast)"
+  elif ! "${INTERNAL_DOCTOR}" --root "${ROOT}"; then
     FAILURES=$((FAILURES + 1))
   fi
 fi
 
 # Optional workstation verifier delegation in monorepo mode.
 OSS_CHECK="${HOME:-}/.config/impromptu/verifiers/oss_export_check.sh"
-if [[ "${MONOREPO_MODE}" == "1" && -n "${HOME:-}" && -x "${OSS_CHECK}" ]]; then
+if [[ "${MONOREPO_MODE}" == "1" && -n "${HOME:-}" && -x "${OSS_CHECK}" && "${FAST_MODE}" == "1" ]]; then
+  echo "  [audit] Skipping ${OSS_CHECK} (--fast)"
+elif [[ "${MONOREPO_MODE}" == "1" && -n "${HOME:-}" && -x "${OSS_CHECK}" ]]; then
   echo "  [audit] Delegating to ${OSS_CHECK}"
   OSS_ARGS=(--imp-dir "${ROOT}")
   OSS_ENV=()

@@ -8,7 +8,7 @@
 
 use crate::router::{ActiveModelMeta, ModelRoute, RouteContext};
 use impromptu_core::{state_get, Event, StateFn, StatePutFn};
-use impromptu_host::Message;
+use impromptu_turn::Message;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

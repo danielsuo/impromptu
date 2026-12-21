@@ -62,7 +62,7 @@ fn wire_tool_access_projects_tools_and_registers_request_tool_access() {
     let mut narrow_ctx =
         Context::default().with_tool_policy(ToolPolicy::default().allow(["read_file"]));
     wire_tool_access(&mut narrow_ctx, &w, &GetInput::reject_headless()).unwrap();
-    let req_tc = impromptu_host::ToolCall {
+    let req_tc = impromptu_turn::ToolCall {
         id: "req1".into(),
         name: "request_tool_access".into(),
         args: json!({"tool": "edit_file", "reason": "need edit"}),
@@ -297,7 +297,7 @@ async fn r1_p2_wire_supervisor_loads_spawn_limits_and_propagates_invalid_toml() 
 #[tokio::test]
 async fn wire_agent_supervisor_enforces_multi_user_control_auth_and_allows_owner_inproc_model_spawn() {
     use impromptu_core::EventQueue;
-    use impromptu_host::{ChunkSink, ContextTurnExt, Message, Model, ModelReply};
+    use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model, ModelReply};
     use impromptu_store::StoreEvent;
     use std::sync::{Arc, Mutex};
 
@@ -736,7 +736,7 @@ async fn wire_agent_supervisor_wires_optional_wait_race_with_16kib_spill_and_reb
     use crate::wiring::store_swarm::wire_agent_supervisor;
     use clap::Parser;
     use impromptu_core::{EventQueue, Func, Output};
-    use impromptu_host::{ContextToolExt, DoorClass, FuncToolExt, ToolCall};
+    use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt, ToolCall};
     use impromptu_services::{ContextPolicyExt, ToolPolicy, WaitRaceOutcome, WaitRaceWinner};
     use impromptu_store::Caller;
 
@@ -1165,17 +1165,17 @@ struct SlowToolModel {
 }
 
 #[async_trait::async_trait]
-impl impromptu_host::Model for SlowToolModel {
+impl impromptu_turn::Model for SlowToolModel {
     async fn complete(
         &self,
-        _messages: &[impromptu_host::Message],
+        _messages: &[impromptu_turn::Message],
         _tools: &[serde_json::Value],
-        _on_chunk: impromptu_host::ChunkSink<'_>,
-    ) -> Result<impromptu_host::ModelReply, String> {
+        _on_chunk: impromptu_turn::ChunkSink<'_>,
+    ) -> Result<impromptu_turn::ModelReply, String> {
         use std::sync::atomic::Ordering;
         if self.step.fetch_add(1, Ordering::SeqCst) == 0 {
-            Ok(impromptu_host::ModelReply {
-                calls: vec![impromptu_host::ToolCall {
+            Ok(impromptu_turn::ModelReply {
+                calls: vec![impromptu_turn::ToolCall {
                     id: "call-slow-1".into(),
                     name: "slow_work".into(),
                     args: json!({}),
@@ -1184,7 +1184,7 @@ impl impromptu_host::Model for SlowToolModel {
                 ..Default::default()
             })
         } else {
-            Ok(impromptu_host::ModelReply { text: "done".into(), ..Default::default() })
+            Ok(impromptu_turn::ModelReply { text: "done".into(), ..Default::default() })
         }
     }
 }
@@ -1464,7 +1464,7 @@ async fn run_heartbeat_refreshes_during_slow_tool_turn_and_stops_cleanly_on_exit
     use crate::wiring::store_swarm::{register_for_run, start_run_heartbeat_with_interval};
     use clap::Parser as _;
     use impromptu_core::{Func, Output};
-    use impromptu_host::ContextToolExt;
+    use impromptu_turn::ContextToolExt;
     use impromptu_services::auto_update::is_agent_actively_working;
     use impromptu_store::{Caller, CommitOp};
     use impromptu_swarm::actor_to_ui_json;
@@ -1498,7 +1498,7 @@ async fn run_heartbeat_refreshes_during_slow_tool_turn_and_stops_cleanly_on_exit
     ]);
     let cmd = cli.command.clone().unwrap();
     let mut ctx = Context::default();
-    impromptu_host::install_host_hooks(&mut ctx);
+    impromptu_turn::install_host_hooks(&mut ctx);
     let sw_opts = store_wiring_opts(&cli, Some(&cfg_path), None, false, false);
     let w = wire_store_agent_context(
         &mut ctx,
@@ -1637,7 +1637,7 @@ async fn run_heartbeat_refreshes_during_slow_tool_turn_and_stops_cleanly_on_exit
 async fn run_heartbeat_fails_open_on_transient_store_error_and_recovers() {
     use crate::wiring::store_swarm::start_run_heartbeat_with_interval;
     use impromptu_core::{Func, Output};
-    use impromptu_host::ContextToolExt;
+    use impromptu_turn::ContextToolExt;
     use impromptu_services::auto_update::is_agent_actively_working;
     use impromptu_store::Store;
     use impromptu_swarm::{
@@ -1665,7 +1665,7 @@ async fn run_heartbeat_fails_open_on_transient_store_error_and_recovers() {
     let tmp = tempfile::tempdir().unwrap();
     let cmd = single_shot_run_cmd("survive flaky store");
     let mut ctx = Context::default();
-    impromptu_host::install_host_hooks(&mut ctx);
+    impromptu_turn::install_host_hooks(&mut ctx);
     impromptu_turn::Turn::default().register(&mut ctx);
 
     let (entered_tx, mut entered_rx) = tokio::sync::watch::channel(false);
@@ -1817,7 +1817,7 @@ async fn run_heartbeat_fast_turn_child_fork_app_start_error_and_drop() {
         start_run_heartbeat, start_run_heartbeat_with_interval, DEFAULT_RUN_HEARTBEAT_INTERVAL,
     };
     use impromptu_core::{Event, EventQueue};
-    use impromptu_host::{ChunkSink, Message, Model, ModelReply};
+    use impromptu_turn::{ChunkSink, Message, Model, ModelReply};
     use impromptu_store::Store;
     use impromptu_swarm::{actor_get, register_agent_spec, StoreAgentSpec};
     use std::sync::atomic::Ordering;
@@ -1850,7 +1850,7 @@ async fn run_heartbeat_fast_turn_child_fork_app_start_error_and_drop() {
     let tmp = tempfile::tempdir().unwrap();
     let cmd = single_shot_run_cmd("hi");
     let mut ctx = Context::default();
-    impromptu_host::install_host_hooks(&mut ctx);
+    impromptu_turn::install_host_hooks(&mut ctx);
     impromptu_turn::Turn::default().register(&mut ctx);
     ctx.set_model(Arc::new(InstantModel));
 
@@ -1896,7 +1896,7 @@ async fn run_heartbeat_fast_turn_child_fork_app_start_error_and_drop() {
 
     // 4. `app.start` failure skips `app.shutdown`; explicit `hb.shutdown().await` still stops cleanly.
     let mut fail_ctx = Context::default();
-    impromptu_host::install_host_hooks(&mut fail_ctx);
+    impromptu_turn::install_host_hooks(&mut fail_ctx);
     impromptu_turn::Turn::default().register(&mut fail_ctx);
     fail_ctx.on("test.fail_start", ["app.start"], |_, _| async { Err("boom".into()) });
     let hb_fail =

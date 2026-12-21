@@ -2,7 +2,7 @@
 
 use crate::{walk_files, ACTIVE_GRACE};
 use chrono::{DateTime, Utc};
-use impromptu_host::config::try_load_config_section;
+use impromptu_core::config::try_load_config_section;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ffi::OsStr;

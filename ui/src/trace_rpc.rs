@@ -1,10 +1,11 @@
 //! Trace DB DTOs and `core::rpc` client wrappers talking to `impromptu-tape` via `PluginHost`.
 
-use impromptu_host::plugin::{
-    PluginHost, PluginRunState, TapeLatestSeqParams, TapeLatestSeqResult, TapeSinceSeqParams,
-    METHOD_TAPE_LATEST_SEQ, METHOD_TAPE_SINCE_SEQ,
+use impromptu_services::plugin_host::{PluginHost, PluginRunState};
+use impromptu_tape::rpc::{
+    TapeLatestSeqParams, TapeLatestSeqResult, TapeSinceSeqParams, METHOD_TAPE_LATEST_SEQ,
+    METHOD_TAPE_SINCE_SEQ,
 };
-use impromptu_host::config::traces_db_path_for_store;
+use impromptu_core::config::traces_db_path_for_store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -198,9 +199,8 @@ mod tests {
 
     #[tokio::test]
     async fn trace_rpc_reconciles_cold_start_and_stays_silent_when_tape_disabled() {
-        use impromptu_host::plugin::{
-            DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginHostConfig, PluginSpec,
-        };
+        use impromptu_core::plugin::PluginSpec;
+        use impromptu_services::plugin_host::{DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginHostConfig};
         use std::sync::atomic::AtomicUsize;
         use std::sync::Arc;
 

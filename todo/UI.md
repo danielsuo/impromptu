@@ -247,4 +247,9 @@ Every wave splits into **up to 4 file-disjoint lanes (`A–D`)** gated by `ui/sc
 - [ ] **`M8` — 52 Lazy Specialist Components (`S` Cohort) & Atomic `ui_version` SW ([`ui/SPEC.md` §4.4, §7.3](../ui/SPEC.md))**
   - [ ] Land `S`-cohort components on demand across disjoint lanes (`combobox, textarea, segmented, editor, diff-view, stream, filter-bar, date-picker, calendar, color-picker, dropzone, graph, treemap, sankey, funnel, gauge, tree, board, timeline, nav-bar, nav-stack, command-deck`, remaining controls/display/AI leaves — each with fixture + Tier A/B gate) and opt-in atomic `ui_version` `ui/core/sw.ts` (`0`-RTT offline navigation, `<= 100 ms` logout/`401` wipe).
 - [ ] **`M9` — Soak, Accessibility, Security & Docs Certification ([`ui/SPEC.md` §8.4](../ui/SPEC.md))**
-  - [ ] Pass 100% of `ui/SPEC.md` §8.4 gates: multi-tab soak/chaos (`<= 5 MiB` post-GC growth across `1,000` view switches + `100k` events + `500` frames), full WCAG 2.2 AA + `data-contrast="more"` AAA + `forced-colors` + `dir="rtl"` + `200%` zoom + mobile/VK matrix, security penetration suite, and sync `ui/README.md`, `docs/VISUAL_STYLE.md`, and `skills/developing-impromptu-ui/`.
+    -   [ ] Pass 100% of `ui/SPEC.md` §8.4 gates: multi-tab soak/chaos
+        (`<= 5 MiB` post-GC growth across `1,000` view switches + `100k`
+        events + `500` frames), full WCAG 2.2 AA + `data-contrast="more"` AAA +
+        `forced-colors` + `dir="rtl"` + `200%` zoom + mobile/VK matrix, security
+        penetration suite, and sync `ui/README.md`, `docs/VISUAL_STYLE.md`, and
+        `plugins/flywheel/skills/flywheel/`.

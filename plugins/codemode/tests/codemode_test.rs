@@ -7,11 +7,16 @@ use impromptu_codemode::{
     TOOL_EXECUTE, TOOL_SEARCH,
 };
 use impromptu_core::{lock_or_recover, Context, Event, EventQueue, Func, Output};
-use impromptu_host::plugin::{
-    parse_plugin_manifest_str, ExecPlugins, PluginPolicyConfig, PluginSpec,
-};
-use impromptu_host::{
-    ContextToolExt, ContextTurnExt, DoorClass, FuncToolExt, OutputTurnExt, StatePatch, ToolCall,
+use impromptu_core::plugin::{parse_plugin_manifest_str, PluginPolicyConfig, PluginSpec};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_turn::{
+    ContextToolExt,
+    ContextTurnExt,
+    DoorClass,
+    FuncToolExt,
+    OutputTurnExt,
+    StatePatch,
+    ToolCall,
 };
 use impromptu_services::{ContextPolicyExt, ToolPolicy};
 use serde_json::{json, Value};

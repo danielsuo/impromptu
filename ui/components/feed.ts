@@ -184,7 +184,7 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
       spTop.setAttribute('aria-hidden', 'true'); spBot.setAttribute('aria-hidden', 'true'); log.append(spTop, spBot);
       const div = makeEl(doc, 'div', 'imp-feed-unread', 'unread-divider'), empty = Object.assign(makeEl(doc, 'div', 'imp-feed-empty', 'empty', 'No messages yet'), { hidden: true });
       div.setAttribute('role', 'separator'); div.setAttribute('aria-label', 'Unread messages'); div.appendChild(makeEl(doc, 'span', 'imp-feed-unread-label', undefined, 'New'));
-      const clip = makeEl(doc, 'div', 'imp-feed-clip', 'bounce-clip'), bounce = makeEl(doc, 'div', 'imp-feed-bounce', 'bounce'); clip.dataset['overscrollClip'] = ''; bounce.dataset['overscrollTarget'] = ''; bounce.append(older, log, empty); clip.appendChild(bounce); sc.appendChild(clip);
+      sc.append(older, log, empty);
       const wrap = makeEl(doc, 'div', 'imp-feed-jump-wrap', 'jump-wrap'), jump = Object.assign(makeEl(doc, 'button', 'imp-feed-jump', 'jump'), { type: 'button' as const, hidden: true });
       const txt = makeEl(doc, 'span', 'imp-feed-jump-label', undefined, 'Latest');
       wrap.dataset['impChrome'] = ''; jump.append(makeIcon(doc, 'arrow-down'), txt); wrap.appendChild(jump);
@@ -209,7 +209,7 @@ export class ImpFeed<T = FeedDefaultItem> extends HTMLElement {
   }
   private _setTop(top: number): void {
     if (!this._scroller) return;
-    this._writingTop = true; try { this._scroller.cancelOverscroll?.(); this._scroller.scrollTop = Math.max(0, top); this._lastTop = this._scroller.scrollTop; } finally { this._writingTop = false; }
+    this._writingTop = true; try { this._scroller.scrollTop = Math.max(0, top); this._lastTop = this._scroller.scrollTop; } finally { this._writingTop = false; }
   }
   private _setPinned(next: boolean): void {
     const ch = next !== this._pinnedSig.peek(), want: ScrollPin = this.pin === 'bottom' && next ? 'bottom' : 'none';

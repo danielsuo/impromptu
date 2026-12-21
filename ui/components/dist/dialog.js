@@ -267,7 +267,7 @@ export class ImpDialog extends HTMLElement {
         }
         this._sig.set(true);
         if (fresh || !dlg.contains(this.ownerDocument.activeElement)) {
-            const tgt = dlg.querySelector('[autofocus]') ?? Array.from(dlg.querySelectorAll(TAB)).find((e) => e !== this._closeBtn && isElementVisible(e)) ?? (this._closeBtn && !this._closeBtn.hidden ? this._closeBtn : dlg);
+            const tgt = dlg.querySelector('[autofocus]') ?? Array.from(dlg.querySelectorAll(TAB)).find((e) => e !== this._closeBtn && e.tabIndex >= 0 && isElementVisible(e)) ?? (this._closeBtn && !this._closeBtn.hidden ? this._closeBtn : dlg);
             tgt.focus({ preventScroll: true });
         }
     }

@@ -27,10 +27,14 @@ path = "tests/remote_backend_test.rs"
 name = "rpc_contract_test"
 path = "tests/rpc_contract_test.rs"
 
+[[test]]
+name = "process_extra_test"
+path = "tests/process_extra_test.rs"
+
 [dependencies]
+impromptu_turn.workspace = true
 async-trait.workspace = true
 impromptu_core.workspace = true
-impromptu_host.workspace = true
 nix.workspace = true
 schemars.workspace = true
 serde.workspace = true

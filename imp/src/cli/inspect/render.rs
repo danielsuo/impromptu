@@ -1,6 +1,6 @@
 //! Text and JSON output formatters for `imp inspect`.
 
-use impromptu_host::plugin::CallbackMode;
+use impromptu_core::plugin::CallbackMode;
 use impromptu_services::{
     door_class_label, match_hooks_for_event, ConfigInspection, ConfigKeyProvenance,
     HookInspectEntry, MethodInspectEntry, PluginInspectEntry, RuntimeInspection, TableInspectEntry,
@@ -81,8 +81,58 @@ pub(super) fn render_overview(insp: &RuntimeInspection, as_json: bool) -> Result
         }
     }
     println!(
-        "  drill down: imp inspect <plugins|hooks|tools|methods|config|tables|trace|rpc|tool|commit> [--json]"
+        "  drill down: imp inspect <plugins|stack|hooks|tools|methods|config|tables|trace|rpc|tool|commit> [--json]"
     );
+    Ok(())
+}
+
+pub(super) fn render_stack(
+    resolved: &impromptu_core::stack::ResolvedStack,
+    as_json: bool,
+) -> Result<(), String> {
+    if as_json {
+        return print_json(resolved);
+    }
+    println!("Stack layers ({}, bottom -> top):", resolved.entries.len());
+    for entry in &resolved.entries {
+        let loc = entry
+            .path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<embedded>".into());
+        let rev = entry
+            .base_rev
+            .as_deref()
+            .map(|r| format!(" (base_rev={r})"))
+            .unwrap_or_default();
+        println!("  - {:<12} {loc}{rev}", entry.label);
+    }
+    println!("Resolved plugins ({}):", resolved.plugins.len());
+    for (name, unit) in &resolved.plugins {
+        let prov = &unit.provenance;
+        let shadowed = if prov.shadowed_labels.is_empty() {
+            String::new()
+        } else {
+            format!(" shadows=[{}]", prov.shadowed_labels.join(","))
+        };
+        let cmd_flag = if prov.cmd_overridden { " cmd_overridden=true" } else { "" };
+        let rev = prov
+            .base_rev
+            .as_deref()
+            .map(|r| format!(" base_rev={r}"))
+            .unwrap_or_default();
+        let state = if unit.enabled { "active" } else { "disabled" };
+        println!("  {name:<16} [{state:<8}] winner={}{shadowed}{cmd_flag}{rev}", prov.winning_label);
+    }
+    if !resolved.pinned_policies.is_empty() {
+        println!("Pinned policy groups ({}):", resolved.pinned_policies.len());
+        for p in &resolved.pinned_policies {
+            println!("  - {} (plugin={}, layer={})", p.group, p.plugin, p.label);
+        }
+    }
+    for d in &resolved.diagnostics {
+        println!("  warning [{}]: {}", d.code, d.message);
+    }
     Ok(())
 }
 

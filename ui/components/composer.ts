@@ -1,7 +1,7 @@
 // <imp-composer> — Multi-line auto-growing reply composer with drafts, @// combobox & attachments (ui/SPEC.md §7.3 #64).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { attachFloating } from '../core/floating';
-import { registerEscapePreemptor } from '../core/focus';
+import { isElementInert, registerEscapePreemptor } from '../core/focus';
 import { formatBytes } from '../core/format';
 import { presence } from '../core/motion';
 import { attachPress } from '../core/press';
@@ -167,7 +167,7 @@ export class ImpComposer extends HTMLElement {
     }
     this._popup!.setAttribute('data-anchor-owner', this.id); this._fileIn!.accept = this.accept;
     presence(this._popup!, this._popOpen, { keepAlive: true, effect, signal: sig, onExited: () => { if (!this._popOpen.peek()) hidePopoverSafe(this._popup); } });
-    registerEscapePreemptor(() => !this._composing && this._popOpen.peek() && (this._dismissPopup(), true), sig);
+    registerEscapePreemptor(() => !this._composing && !isElementInert(this) && this._popOpen.peek() && (this._dismissPopup(), true), sig);
     attachPress(this._pillClr!, { signal: sig, onPress: () => this._clearTarget() });
     attachPress(this._attachBtn!, { signal: sig, onPress: () => { if (!this.disabled && !this.loading) this._fileIn?.click(); } });
     attachPress(this._sendBtn!, { signal: sig, onPress: () => { this.submit(); } });
@@ -190,7 +190,7 @@ export class ImpComposer extends HTMLElement {
     pop.addEventListener('pointerdown', (ev: PointerEvent) => ev.preventDefault(), { signal: sig });
     pop.addEventListener('pointerover', (ev: PointerEvent) => { const i = rowIdx(ev); if (i >= 0 && i < this._matches.length && i !== this._activeIdx) { this._activeIdx = i; this._renderPopup(); } }, { signal: sig });
     pop.addEventListener('click', (ev: MouseEvent) => { const hit = this._matches[rowIdx(ev)]; if (hit) this._pickMention(hit); }, { signal: sig });
-    doc.addEventListener('pointerdown', (ev: PointerEvent) => { if (this._popOpen.peek() && !this.contains(ev.target as Node | null)) this._dismissPopup(); }, { capture: true, signal: sig });
+    doc.addEventListener('pointerdown', (ev: PointerEvent) => { if (this._popOpen.peek() && !this.contains(ev.target as Node | null) && !(ev.target instanceof Element && ev.target.closest('[data-imp-preserve-overlays]'))) this._dismissPopup(); }, { capture: true, signal: sig });
   }
 
   private _syncTarget(): void { syncTargetPill(this._pill, this._pillTxt, this._pillClr, this._target); }

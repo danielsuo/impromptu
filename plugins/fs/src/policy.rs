@@ -17,12 +17,13 @@ use crate::fs::{
 use crate::Fs;
 use grep_regex::RegexMatcherBuilder;
 use impromptu_core::{Context, Func, Output, Plugin, StateFn};
-use impromptu_host::config::fold_lex_path;
-use impromptu_host::config::guard::{
+use impromptu_core::config::fold_lex_path;
+use impromptu_shell::path_guard::{
     check_jailed_credential_path as check_credential_path, check_sensitive_glob_pattern,
     is_sensitive_entry,
 };
-use impromptu_host::{annotate_contract, err_if, JsonSchema, ToolCall};
+use impromptu_core::{annotate_contract, err_if};
+use impromptu_turn::{JsonSchema, ToolCall};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -648,7 +649,7 @@ impl Plugin for SafeFs {
     }
 
     fn register(&self, ctx: &mut Context) -> Result<(), String> {
-        use impromptu_host::ContextTurnExt as _;
+        use impromptu_turn::ContextTurnExt as _;
         ctx.extensions.insert(self.clone());
         if !self.jail_roots.is_empty() {
             let roots: Vec<String> =

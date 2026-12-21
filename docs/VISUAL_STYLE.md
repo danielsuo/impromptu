@@ -8,7 +8,7 @@ against this single reference so aesthetic direction, component usage, and
 defect severity converge to a deterministic fixed point.
 
 For compositional plumbing (`@imp/*` SDK, `.tmux` layouts, `ui/core/`), pair
-with `skills/developing-impromptu-ui/SKILL.md` and
+with `plugins/flywheel/skills/flywheel/references/ui-architecture.md` and
 `ui/skills/web-ui-design/SKILL.md`. For Rust and TypeScript code standards, see
 [`CODE_STYLE.md`](CODE_STYLE.md).
 
@@ -428,6 +428,7 @@ across consecutive runs:
     -   Healthy empty `No errors` / `0 findings` badges.
 
 <!-- enableFinding(SNIPPET_EM_DASH) -->
+
 3.  **Canonical Deduplication & Convergence**:
     -   Group findings by `(category, surface, viewport)` (and canonical
         subtopic slug) rather than rephrasing the same visual issue across

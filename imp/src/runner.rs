@@ -4,9 +4,9 @@ use crate::cli::{EngineCommand, OutputFormat};
 use crate::event_router::{load_net_config, serve_via_net_plugin};
 use crate::{repl, EngineRunOpts};
 use impromptu_core::{lock_or_recover, Context, Event, EventQueue, Func, Output};
-use impromptu_host::plugin::{EmitMsg, METHOD_AGENT_PING, METHOD_EVENT_EMIT};
-use impromptu_host::rpc::{validate_json_schema, RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt};
+use impromptu_core::plugin::{EmitMsg, METHOD_AGENT_PING, METHOD_EVENT_EMIT};
+use impromptu_core::rpc::{validate_json_schema, RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::{
@@ -135,7 +135,7 @@ fn install_keep_alive_sources(ctx: &mut Context, idle_timeout_ms: Option<u64>) {
     ctx.source(|sink, stop| async move {
         tokio::select! {
             _ = stop.cancelled() => {}
-            _ = impromptu_host::process::wait_shutdown_signal() => {
+            _ = impromptu_core::child::wait_shutdown_signal() => {
                 sink.push(Event::new("shutdown", json!({"reason": "signal"})).with_priority(100));
             }
         }

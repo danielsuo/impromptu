@@ -4,7 +4,7 @@
 //! fail-closed config parsing, and OOP `impromptu-swarm` parity with unmodified `plugin.toml`.
 
 use impromptu_core::Event;
-use impromptu_host::plugin::HostContext;
+use impromptu_core::plugin::HostContext;
 use impromptu_store::{
     in_memory_store, watch_since, Caller, Handle, NodePutReq, Store, StoreEvent, StoreWatchFilter,
     EVENT_STORE_COMMIT_AFTER,
@@ -1258,6 +1258,1660 @@ async fn oop_impromptu_swarm_emits_wake_preview_and_routes_human_posts_without_m
     );
     let evs = st.events_since(before, None).unwrap();
     assert_eq!(delivered_targets(&evs), vec!["agent:w1"]);
+
+    assert_no_after_errors(&st);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn human_omnibox_messages_wake_immediately_without_coalescing_and_trace_stays_silent() {
+    use impromptu_store::CommitOp;
+    use impromptu_swarm::attention_cap::{EVENT_TRACE_WAKE_COALESCED, TRACE_TARGET_PREFIX};
+
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&WakeRouter::default()).unwrap();
+    // Default 30s coalescing window, leading-edge enabled (matches live `imp store --listen`).
+    st.install_hook_plugin(&AttentionCap::default()).unwrap();
+
+    register_human(&st, "owner", &["owner"], None);
+    register_agent(&st, "lead", &["lead"], None);
+    register_agent(&st, "worker1", &["worker"], None);
+    register_agent(&st, "reviewer", &["reviewer"], None);
+
+    // 1. Two back-to-back edgeless UI `POST /api/commit` human messages (exact
+    //    `buildSendMessageOps` shape: `tags: ["message"]`, zero edges, `kind: "message"` event)
+    //    must BOTH deliver `wake.deliver` to `agent:lead` immediately with `urgent: false`.
+    for (id, text) in [
+        ("msg-omni-1", "Are you capable of responding?"),
+        ("msg-omni-2", "Test?"),
+    ] {
+        let before = st.head_seq().unwrap();
+        st.commit_as(
+            &human("owner"),
+            &[],
+            &[
+                CommitOp::PutNode {
+                    id: Some(id.into()),
+                    tags: vec!["message".into()],
+                    owner: "human:owner".into(),
+                    body: json!({
+                        "body": text,
+                        "author": "human",
+                        "created_at": now_epoch_ms(),
+                        "client_op_id": id,
+                    }),
+                },
+                CommitOp::EmitEvent {
+                    actor: "human:owner".into(),
+                    kind: "message".into(),
+                    target: id.into(),
+                    payload: json!({"message_id": id, "client_op_id": id}),
+                },
+            ],
+        )
+        .unwrap();
+        let evs = st.events_since(before, None).unwrap();
+        let delivers: Vec<_> = evs.iter().filter(|e| e.kind == EVENT_WAKE_DELIVER).collect();
+        assert_eq!(delivers.len(), 1, "expected immediate wake.deliver for {id}, got {evs:?}");
+        assert_eq!(delivers[0].target, "agent:lead");
+        assert_eq!(delivers[0].payload["reason"], json!("human_post"));
+        assert_eq!(delivers[0].payload["urgent"], json!(false));
+        assert!(
+            !evs.iter().any(|e| e.kind == EVENT_TRACE_WAKE_COALESCED),
+            "human message {id} must not be coalesced: {evs:?}"
+        );
+    }
+
+    // 2. Unmentioned human thread reply carrying only `reply_to` also wakes `agent:lead` immediately.
+    let before = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &human("owner"),
+        "msg-omni-reply",
+        &["message"],
+        json!({"body": "Follow-up question", "author": "human", "reply_to": "msg-omni-1"}),
+    );
+    let evs = st.events_since(before, None).unwrap();
+    assert_eq!(delivered_targets(&evs), vec!["agent:lead"]);
+
+    // 3. Human message with explicit `@worker1` routes immediately to `agent:worker1` only.
+    let before = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &human("owner"),
+        "msg-omni-mention",
+        &["message"],
+        json!({"body": "Hey @worker1 check this", "author": "human", "to": ["worker1"]}),
+    );
+    let evs = st.events_since(before, None).unwrap();
+    assert_eq!(delivered_targets(&evs), vec!["agent:worker1"]);
+
+    // 4. Human `feedback` node (even with `channel:main`) does NOT trigger a `human_post` wake.
+    let before = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &human("owner"),
+        "fb-1",
+        &["feedback", "channel:main", "status:open"],
+        json!({"title": "Reload button", "body": "Please add reload"}),
+    );
+    let evs = st.events_since(before, None).unwrap();
+    assert!(delivered_targets(&evs).is_empty(), "feedback must not wake lead: {evs:?}");
+
+    // 5. Agent-to-agent burst still coalesces, and `trace.wake_coalesced` uses `trace:` prefix so
+    //    `StoreWatcher` for `agent:lead` does NOT spuriously wake on the trace event.
+    let before = st.head_seq().unwrap();
+    put_node(&st, &agent("worker1"), "ag-1", &["message"], json!({"body": "ping 1 @lead"}));
+    put_node(&st, &agent("worker1"), "ag-2", &["message"], json!({"body": "ping 2 @lead"}));
+    let evs = st.events_since(before, None).unwrap();
+    let trace = evs
+        .iter()
+        .find(|e| e.kind == EVENT_TRACE_WAKE_COALESCED)
+        .expect("second agent message in window should emit trace.wake_coalesced");
+    assert_eq!(trace.target, format!("{TRACE_TARGET_PREFIX}agent:lead"));
+    let filter = with_swarm_watch_defaults(StoreWatchFilter {
+        targets: vec!["lead".into(), "agent:lead".into()],
+        exclude_actor: Some("agent:lead".into()),
+        ..Default::default()
+    });
+    let (matched, _) = watch_since(&st, &agent("lead"), &filter, before).unwrap();
+    assert!(
+        !matched.iter().any(|e| e.kind == EVENT_TRACE_WAKE_COALESCED),
+        "StoreWatcher must not wake on trace.wake_coalesced: {matched:?}"
+    );
+    assert_eq!(
+        matched.iter().filter(|e| e.kind == EVENT_WAKE_DELIVER).count(),
+        1,
+        "only leading-edge wake.deliver should match before cron.tick: {matched:?}"
+    );
+
+    assert_no_after_errors(&st);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_lead_worker_reviewer_changes_approve_done_wake_cycle() {
+    use impromptu_swarm::edges::{
+        task_review, task_update, ReviewVerdict, TaskReviewReq, TaskStatus, TaskUpdateReq,
+    };
+    use impromptu_swarm::review_gate::{ReviewGate, ReviewMode};
+    use impromptu_swarm::Swarm;
+
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&Swarm {
+        review_gate: ReviewGate {
+            default_required_approvals: 1,
+            mode: ReviewMode::Pool,
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    register_human(&st, "owner", &["owner"], None);
+    register_agent(&st, "lead", &["lead"], None);
+    register_agent(&st, "worker1", &["worker"], None);
+    register_agent(&st, "reviewer", &["reviewer"], None);
+
+    // 1. Lead creates a `todo` task assigned to `worker1` -> wakes `worker1`.
+    let before = st.head_seq().unwrap();
+    let created = task_create(
+        &st,
+        &agent("lead"),
+        TaskCreateReq {
+            title: "Fix divide by zero".into(),
+            description: Some("Raise ValueError when b == 0".into()),
+            owner: Some("worker1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tid = created.task.id.clone();
+    let evs = st.events_since(before, None).unwrap();
+    assert!(
+        evs.iter().any(|e| e.kind == EVENT_WAKE_DELIVER
+            && e.target == "agent:worker1"
+            && e.payload["reason"] == json!("assigned")),
+        "worker1 must wake on assignment: {evs:?}"
+    );
+
+    // 2. Worker flips `in_progress`, posts report, flips `in_review` -> `review_gate` auto-assigns
+    //    `agent:reviewer` from the pool and wakes `reviewer`.
+    task_update(
+        &st,
+        &agent("worker1"),
+        TaskUpdateReq {
+            task_id: tid.clone(),
+            status: Some(TaskStatus::InProgress),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    reply_in_store(
+        &st,
+        &agent("worker1"),
+        ReplyReq {
+            node_id: Some(tid.clone()),
+            body: "Updated calc.py (round 1)".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = st.head_seq().unwrap();
+    task_update(
+        &st,
+        &agent("worker1"),
+        TaskUpdateReq {
+            task_id: tid.clone(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let evs = st.events_since(before, None).unwrap();
+    assert!(
+        evs.iter().any(|e| e.kind == EVENT_WAKE_DELIVER
+            && e.target == "agent:reviewer"
+            && e.payload["reason"] == json!("review_requested")),
+        "reviewer must be auto-assigned and woken on in_review: {evs:?}"
+    );
+
+    // 3. Self-review by `worker1` is rejected by `review_gate`.
+    let self_rev = task_review(
+        &st,
+        &agent("worker1"),
+        TaskReviewReq {
+            task_id: tid.clone(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("LGTM myself".into()),
+            store: None,
+        },
+    );
+    assert!(self_rev.is_err(), "worker1 self-review must be rejected");
+
+    // 4. Reviewer requests changes -> `in_progress`, wakes `worker1` only (not `lead`).
+    let before = st.head_seq().unwrap();
+    let ch = task_review(
+        &st,
+        &agent("reviewer"),
+        TaskReviewReq {
+            task_id: tid.clone(),
+            verdict: ReviewVerdict::Changes,
+            comment: Some("Missing test for b == 0".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert!(ch.task.has_tag("status:in_progress"));
+    flush_cron(&st).await;
+    let evs = st.events_since(before, None).unwrap();
+    assert_eq!(
+        delivered_targets(&evs),
+        vec!["agent:worker1"],
+        "changes_requested must wake assignee worker1 without waking creator lead: {evs:?}"
+    );
+
+    // 5. Worker fixes and re-submits `in_review` -> wakes `reviewer` again.
+    let before = st.head_seq().unwrap();
+    task_update(
+        &st,
+        &agent("worker1"),
+        TaskUpdateReq {
+            task_id: tid.clone(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    flush_cron(&st).await;
+    let evs = st.events_since(before, None).unwrap();
+    assert!(delivered_targets(&evs).contains(&"agent:reviewer".to_string()), "{evs:?}");
+
+    // 6. Reviewer approves -> `status:approved` -> wakes `lead` (`task_approved`).
+    let before = st.head_seq().unwrap();
+    let app = task_review(
+        &st,
+        &agent("reviewer"),
+        TaskReviewReq {
+            task_id: tid.clone(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("Verified".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    assert!(app.task.has_tag("status:approved"));
+    flush_cron(&st).await;
+    let evs = st.events_since(before, None).unwrap();
+    assert!(
+        evs.iter().any(|e| e.kind == EVENT_WAKE_DELIVER
+            && e.target == "agent:lead"
+            && e.payload["reason"] == json!("task_approved")),
+        "lead must wake on task.approved: {evs:?}"
+    );
+
+    // 7. Lead closes `done`.
+    let done = task_update(
+        &st,
+        &agent("lead"),
+        TaskUpdateReq {
+            task_id: tid,
+            status: Some(TaskStatus::Done),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(done.task.has_tag("status:done"));
+
+    // 8. Human-created task reaching `approved` also wakes primary `agent:lead`.
+    let htask = task_create(
+        &st,
+        &human("owner"),
+        TaskCreateReq {
+            title: "Human-created task".into(),
+            owner: Some("worker1".into()),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = st.head_seq().unwrap();
+    task_review(
+        &st,
+        &agent("reviewer"),
+        TaskReviewReq {
+            task_id: htask.task.id,
+            verdict: ReviewVerdict::Approve,
+            comment: Some("Looks good".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    flush_cron(&st).await;
+    let evs = st.events_since(before, None).unwrap();
+    assert!(
+        evs.iter().any(|e| e.kind == EVENT_WAKE_DELIVER
+            && e.target == "agent:lead"
+            && e.payload["reason"] == json!("task_approved")),
+        "lead must wake when human-created task is approved: {evs:?}"
+    );
+
+    assert_no_after_errors(&st);
+}
+
+/// Simulates the exact two-commit human feedback submission + promotion sequence emitted by
+/// `submit_feedback_with_attachments` + `FeedbackFlywheel` (`feedback` v1 `status:open`, then
+/// atomic `task-fb-<id>` `status:todo` + `promotes` + `addresses` + `feedback` v2 `status:triaged`
+/// + `trace.feedback_promoted`).
+fn commit_promoted_human_feedback(
+    st: &Store,
+    submitter: &Caller,
+    fb_id: &str,
+    title: &str,
+    body: &str,
+    trace_actor: &str,
+) -> String {
+    use impromptu_store::CommitOp;
+
+    let text = if body.is_empty() { title.to_string() } else { format!("{title}\n\n{body}") };
+    st.node_put(
+        submitter,
+        NodePutReq {
+            id: Some(fb_id.into()),
+            tags: vec!["feedback".into(), "status:open".into()],
+            body: json!({
+                "title": title,
+                "body": body,
+                "text": text,
+                "status": "open",
+                "context": { "scope": "viewport" },
+            }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    let source_seq = st.head_seq().unwrap();
+
+    let task_id = format!("task-fb-{fb_id}");
+    let desc = if body.is_empty() { title } else { body };
+    let mut trace_payload = json!({
+        "feedback_id": fb_id,
+        "task_id": task_id,
+        "store_id": "default",
+        "priority": 0,
+        "scopes": [],
+        "source": "human_feedback",
+    });
+    if trace_actor == impromptu_store::STORE_PRINCIPAL {
+        trace_payload["source_seq"] = json!(source_seq);
+    }
+    let commit_caller = if trace_actor == impromptu_store::STORE_PRINCIPAL {
+        Caller::store()
+    } else {
+        Caller::new(trace_actor)
+    };
+    st.commit_as(
+        &commit_caller,
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some(task_id.clone()),
+                tags: vec![
+                    "priority:0".into(),
+                    "source:human_feedback".into(),
+                    "status:todo".into(),
+                    "task".into(),
+                ],
+                owner: submitter.principal.clone(),
+                body: json!({
+                    "kind": "task",
+                    "title": title,
+                    "description": desc,
+                    "status": "todo",
+                    "priority": 0,
+                    "source": "human_feedback",
+                    "feedback_id": fb_id,
+                    "store_id": "default",
+                    "file_scopes": [],
+                    "acceptance": [format!("Address human UI feedback '{title}' ({fb_id})")],
+                }),
+            },
+            CommitOp::PutEdge {
+                src: fb_id.into(),
+                dst: Handle::Node(task_id.clone()),
+                kind: Some("promotes".into()),
+                actor: trace_actor.into(),
+            },
+            CommitOp::PutEdge {
+                src: task_id.clone(),
+                dst: Handle::Node(fb_id.into()),
+                kind: Some("addresses".into()),
+                actor: trace_actor.into(),
+            },
+            CommitOp::PutNode {
+                id: Some(fb_id.into()),
+                tags: vec!["feedback".into(), "status:triaged".into()],
+                owner: submitter.principal.clone(),
+                body: json!({
+                    "title": title,
+                    "body": body,
+                    "text": text,
+                    "status": "triaged",
+                    "promoted_task_id": task_id,
+                    "context": { "scope": "viewport" },
+                }),
+            },
+            CommitOp::EmitEvent {
+                kind: "trace.feedback_promoted".into(),
+                actor: trace_actor.into(),
+                target: task_id.clone(),
+                payload: trace_payload,
+            },
+        ],
+    )
+    .unwrap();
+    task_id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn standing_mode_promoted_human_feedback_wakes_lead_once_and_coalesces_mentions() {
+    use impromptu_store::CommitOp;
+    use impromptu_swarm::edges::{
+        task_review, task_update, ReviewVerdict, TaskReviewReq, TaskStatus, TaskUpdateReq,
+    };
+    use impromptu_swarm::Swarm;
+
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    // Full default Swarm (including WakeRouter + default 30s AttentionCap + GoalSync + ReviewGate)
+    // matching live `--dispatch-mode standing` (`task_dispatch.enabled = false`).
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+
+    register_human(&st, "owner", &["owner"], None);
+    register_agent(&st, "lead", &["lead"], None);
+    register_agent(&st, "worker1", &["worker"], None);
+    register_agent(&st, "reviewer", &["reviewer"], None);
+
+    // 1. Three consecutive human feedback submissions with NO `@lead` mention (exact live
+    //    `post-128032` dead-drop shape: both `store`-actor flywheel and `human:owner` direct
+    //    promotion) MUST each deliver exactly one immediate `wake.deliver` to `agent:lead`
+    //    referencing the promoted `task-fb-*` (no 30s delay, no `cron.tick`, no multi-wake storm).
+    for (fb_id, title, body, trace_actor) in [
+        (
+            "node-fb-1",
+            "Fit table without horizontal scroll",
+            "Mobile viewport clips the rightmost columns",
+            impromptu_store::STORE_PRINCIPAL,
+        ),
+        (
+            "node-fb-2",
+            "Allow zoom and pan on attached screenshot",
+            "Cannot inspect fine details on feedback preview modal",
+            impromptu_store::STORE_PRINCIPAL,
+        ),
+        (
+            "node-fb-3",
+            "Add attachment paperclip left of microphone",
+            "Composer toolbar should expose file picker directly",
+            "human:owner",
+        ),
+    ] {
+        let before = st.head_seq().unwrap();
+        let task_id =
+            commit_promoted_human_feedback(&st, &human("owner"), fb_id, title, body, trace_actor);
+        let evs = st.events_since(before, None).unwrap();
+        let wakes: Vec<&StoreEvent> =
+            evs.iter().filter(|e| e.kind == EVENT_WAKE_DELIVER).collect();
+        assert_eq!(
+            wakes.len(),
+            1,
+            "expected exactly 1 immediate wake.deliver for {fb_id} ({task_id}), got: {wakes:?}"
+        );
+        assert_eq!(wakes[0].target, "agent:lead");
+        assert_eq!(wakes[0].payload["target"], json!("agent:lead"));
+        assert_eq!(wakes[0].payload["node_id"], json!(task_id));
+        assert_eq!(wakes[0].payload["reason"], json!("feedback_promoted"));
+        assert_eq!(wakes[0].payload["urgent"], json!(false));
+        assert_eq!(wakes[0].payload["actor"], json!("human:owner"));
+        assert!(
+            wakes[0].payload["summary"].as_str().is_some_and(|s| s.contains(title)),
+            "summary should carry feedback title: {:?}",
+            wakes[0].payload
+        );
+
+        // Trailing `cron.tick` must not flush any hidden duplicate wake.
+        let before_tick = st.head_seq().unwrap();
+        flush_cron(&st).await;
+        assert!(delivered_targets(&st.events_since(before_tick, None).unwrap()).is_empty());
+    }
+
+    // 2. Duplicate `trace.feedback_promoted` for an already-promoted `task-fb-*` does NOT re-wake.
+    let before = st.head_seq().unwrap();
+    st.commit_as(
+        &Caller::store(),
+        &[],
+        &[CommitOp::EmitEvent {
+            kind: "trace.feedback_promoted".into(),
+            actor: impromptu_store::STORE_PRINCIPAL.into(),
+            target: "task-fb-node-fb-1".into(),
+            payload: json!({
+                "feedback_id": "node-fb-1",
+                "task_id": "task-fb-node-fb-1",
+                "store_id": "default",
+                "priority": 0,
+                "scopes": [],
+                "source": "human_feedback",
+            }),
+        }],
+    )
+    .unwrap();
+    flush_cron(&st).await;
+    assert!(
+        delivered_targets(&st.events_since(before, None).unwrap()).is_empty(),
+        "duplicate trace.feedback_promoted for same task must not re-wake lead"
+    );
+
+    // 3. Feedback text that happens to mention `@lead`, `@role:lead`, and `@worker1` (including
+    //    `GoalSync` auto-goal creation, async v3 hook status update, and `resolved` update) MUST
+    //    deliver exactly ONE wake to `agent:lead` referencing `task-fb-*` (zero multi-wake storm
+    //    and zero premature `@worker1` wake).
+    let before = st.head_seq().unwrap();
+    let mention_task_id = commit_promoted_human_feedback(
+        &st,
+        &human("owner"),
+        "node-fb-mention",
+        "Duplicate header on Agents > @lead detail view",
+        "Navigating from @role:lead to @worker1 repeats the @lead breadcrumb",
+        impromptu_store::STORE_PRINCIPAL,
+    );
+    // Simulate async `[ui.feedback].script` hook v3 node.put on the triaged feedback node.
+    put_node(
+        &st,
+        &human("owner"),
+        "node-fb-mention",
+        &["feedback", "status:triaged"],
+        json!({
+            "title": "Duplicate header on Agents > @lead detail view",
+            "body": "Navigating from @role:lead to @worker1 repeats the @lead breadcrumb",
+            "status": "triaged",
+            "promoted_task_id": mention_task_id,
+            "hook": { "configured": true, "executed": true, "status": "sent" },
+        }),
+    );
+    flush_cron(&st).await;
+    let evs = st.events_since(before, None).unwrap();
+    let wakes: Vec<&StoreEvent> = evs.iter().filter(|e| e.kind == EVENT_WAKE_DELIVER).collect();
+    assert_eq!(
+        wakes.len(),
+        1,
+        "feedback containing @lead/@role:lead/@worker1 must coalesce to 1 lead wake: {wakes:?}"
+    );
+    assert_eq!(wakes[0].target, "agent:lead");
+    assert_eq!(wakes[0].payload["node_id"], json!(mention_task_id));
+    assert_eq!(wakes[0].payload["reason"], json!("feedback_promoted"));
+
+    // Subsequent task lifecycle + feedback `resolved` back-sync keep standard review/approval wakes
+    // without re-firing `@lead` prose mentions on status transitions or resolution.
+    let before = st.head_seq().unwrap();
+    task_update(
+        &st,
+        &agent("lead"),
+        TaskUpdateReq {
+            task_id: mention_task_id.clone(),
+            owner: Some("worker1".into()),
+            reviewers: Some(vec!["reviewer".into()]),
+            status: Some(TaskStatus::InProgress),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    flush_cron(&st).await;
+    assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:worker1"]);
+
+    let before = st.head_seq().unwrap();
+    task_update(
+        &st,
+        &agent("worker1"),
+        TaskUpdateReq {
+            task_id: mention_task_id.clone(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    flush_cron(&st).await;
+    assert_eq!(
+        delivered_targets(&st.events_since(before, None).unwrap()),
+        vec!["agent:reviewer"],
+        "moving @lead-titled task-fb-* to in_review must wake reviewer only, not re-wake lead"
+    );
+
+    task_review(
+        &st,
+        &agent("reviewer"),
+        TaskReviewReq {
+            task_id: mention_task_id.clone(),
+            verdict: ReviewVerdict::Approve,
+            comment: Some("LGTM".into()),
+            store: None,
+        },
+    )
+    .unwrap();
+    let before = st.head_seq().unwrap();
+    task_update(
+        &st,
+        &agent("lead"),
+        TaskUpdateReq {
+            task_id: mention_task_id.clone(),
+            status: Some(TaskStatus::Done),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Simulate `FeedbackFlywheel` resolving the originating feedback node.
+    st.commit_as(
+        &Caller::store(),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("node-fb-mention".into()),
+                tags: vec!["feedback".into(), "status:resolved".into()],
+                owner: "human:owner".into(),
+                body: json!({
+                    "title": "Duplicate header on Agents > @lead detail view",
+                    "body": "Navigating from @role:lead to @worker1 repeats the @lead breadcrumb",
+                    "status": "resolved",
+                    "resolved_by_task": mention_task_id,
+                }),
+            },
+            CommitOp::EmitEvent {
+                kind: "trace.feedback_resolved".into(),
+                actor: impromptu_store::STORE_PRINCIPAL.into(),
+                target: "node-fb-mention".into(),
+                payload: json!({
+                    "feedback_id": "node-fb-mention",
+                    "task_id": mention_task_id,
+                    "status": "resolved",
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    flush_cron(&st).await;
+    assert!(
+        delivered_targets(&st.events_since(before, None).unwrap()).is_empty(),
+        "resolving feedback (even containing @lead) must emit zero wakes"
+    );
+
+    // 4. Automated audit feedback (`auto_audit: true` or `context.check_id`) and non-human agent
+    //    feedback must NOT wake `agent:lead`.
+    let before = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &human("owner"),
+        "node-fb-audit",
+        &["feedback", "source:auto_audit", "status:triaged"],
+        json!({
+            "title": "Audit finding",
+            "status": "triaged",
+            "auto_audit": true,
+            "context": { "check_id": "layout.overflow" },
+        }),
+    );
+    st.commit_as(
+        &Caller::store(),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("task-fb-node-fb-audit".into()),
+                tags: vec![
+                    "priority:0".into(),
+                    "source:human_feedback".into(),
+                    "status:todo".into(),
+                    "task".into(),
+                ],
+                owner: "human:owner".into(),
+                body: json!({
+                    "kind": "task",
+                    "title": "Audit finding",
+                    "status": "todo",
+                    "priority": 0,
+                    "source": "human_feedback",
+                    "feedback_id": "node-fb-audit",
+                }),
+            },
+            CommitOp::EmitEvent {
+                kind: "trace.feedback_promoted".into(),
+                actor: impromptu_store::STORE_PRINCIPAL.into(),
+                target: "task-fb-node-fb-audit".into(),
+                payload: json!({
+                    "feedback_id": "node-fb-audit",
+                    "task_id": "task-fb-node-fb-audit",
+                    "source": "human_feedback",
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    commit_promoted_human_feedback(
+        &st,
+        &agent("worker1"),
+        "node-fb-agent",
+        "Agent-authored synthetic feedback",
+        "Not from a human",
+        "agent:worker1",
+    );
+    flush_cron(&st).await;
+    assert!(
+        delivered_targets(&st.events_since(before, None).unwrap()).is_empty(),
+        "automated audit or non-human feedback must not wake lead"
+    );
+
+    // 5. Already-claimed (`status:in_progress`) or parked task at `trace.feedback_promoted` time
+    //    must NOT wake `agent:lead`.
+    let before = st.head_seq().unwrap();
+    for (tid, tags) in [
+        ("task-fb-claimed", vec!["task", "status:in_progress", "source:human_feedback"]),
+        ("task-fb-parked", vec!["task", "status:todo", "parked", "source:human_feedback"]),
+    ] {
+        put_node(
+            &st,
+            &human("owner"),
+            tid,
+            &tags,
+            json!({ "kind": "task", "title": tid, "source": "human_feedback" }),
+        );
+        st.commit_as(
+            &Caller::store(),
+            &[],
+            &[CommitOp::EmitEvent {
+                kind: "trace.feedback_promoted".into(),
+                actor: impromptu_store::STORE_PRINCIPAL.into(),
+                target: tid.into(),
+                payload: json!({ "task_id": tid, "source": "human_feedback" }),
+            }],
+        )
+        .unwrap();
+    }
+    flush_cron(&st).await;
+    assert!(delivered_targets(&st.events_since(before, None).unwrap()).is_empty());
+
+    assert_no_after_errors(&st);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oop_impromptu_swarm_routes_feedback_in_standing_mode_and_yields_to_task_dispatcher_in_ephemeral_mode(
+) {
+    use impromptu_core::Plugin;
+    use impromptu_swarm::{Spawn, SpawnConfig, TaskDispatchConfig, TaskDispatcher, PROC_SCHEME};
+
+    let bin = swarm_bin();
+    let dir = tempfile::tempdir().unwrap();
+    let plug_dir = dir.path().join("swarm");
+    std::fs::create_dir_all(&plug_dir).unwrap();
+    let rewritten = raw_plugin_toml()
+        .replace("cmd = [\"impromptu-swarm\"]", &format!("cmd = [\"{}\"]", bin.display()));
+    std::fs::write(plug_dir.join("plugin.toml"), rewritten).unwrap();
+
+    let write_cfg = |path: &std::path::Path, td_enabled: bool| {
+        std::fs::write(
+            path,
+            format!(
+                "[plugins]\npaths = [\"{}\"]\n\n[plugins.swarm]\nenabled = true\ngrant_manifest = true\n\n[swarm.task_dispatch]\nenabled = {td_enabled}\n",
+                plug_dir.display()
+            ),
+        )
+        .unwrap();
+    };
+
+    // 1. Standing mode (`[swarm.task_dispatch].enabled = false`): OOP `impromptu-swarm` emits
+    //    exactly one `wake.deliver` to `agent:lead` (and honors bound channel lead on `channel:main`).
+    let cfg_path = dir.path().join("config.toml");
+    write_cfg(&cfg_path, false);
+
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    assert_eq!(
+        st.hooks()
+            .unwrap()
+            .load_oop_store_plugins(Some(&cfg_path), &[], HostContext::default())
+            .await
+            .unwrap(),
+        1
+    );
+    register_human(&st, "owner", &["owner"], None);
+    register_agent(&st, "lead", &["lead"], None);
+    register_agent(&st, "worker1", &["worker"], None);
+
+    let before = st.head_seq().unwrap();
+    let standing_tid = commit_promoted_human_feedback(
+        &st,
+        &human("owner"),
+        "oop-standing-1",
+        "Sidebar collapses unexpectedly",
+        "No mention of any agent handle in this feedback",
+        impromptu_store::STORE_PRINCIPAL,
+    );
+    let evs = st.events_since(before, None).unwrap();
+    let wakes: Vec<&StoreEvent> = evs.iter().filter(|e| e.kind == EVENT_WAKE_DELIVER).collect();
+    assert_eq!(wakes.len(), 1, "OOP standing mode must wake agent:lead once: {evs:?}");
+    assert_eq!(wakes[0].target, "agent:lead");
+    assert_eq!(wakes[0].payload["node_id"], json!(standing_tid));
+    assert_eq!(wakes[0].payload["reason"], json!("feedback_promoted"));
+
+    // Explicit `leads` binding on `channel:main` routes promoted feedback to that channel lead.
+    register_agent(&st, "lead-ui", &["lead"], None);
+    bind_channel_lead(&st, "agent:lead-ui", "main");
+    let before = st.head_seq().unwrap();
+    let ch_tid = commit_promoted_human_feedback(
+        &st,
+        &human("owner"),
+        "oop-standing-2",
+        "Toolbar spacing off by 4px",
+        "Still no agent mention",
+        impromptu_store::STORE_PRINCIPAL,
+    );
+    let evs = st.events_since(before, None).unwrap();
+    assert_eq!(delivered_targets(&evs), vec!["agent:lead-ui"]);
+    let wake = evs.iter().find(|e| e.kind == EVENT_WAKE_DELIVER).unwrap();
+    assert_eq!(wake.payload["node_id"], json!(ch_tid));
+
+    // 2. Live `config/reload` flipping `[swarm.task_dispatch].enabled = true` (ephemeral mode):
+    //    OOP `impromptu-swarm` suppresses the lead wake (both without and with `@lead` in body)
+    //    and `TaskDispatcher` claims both promoted `task-fb-*` tasks cleanly with zero lead fights.
+    write_cfg(&cfg_path, true);
+    st.hooks().unwrap().reload_oop_configs(&cfg_path).await.unwrap();
+
+    let before = st.head_seq().unwrap();
+    let _eph_tid_1 = commit_promoted_human_feedback(
+        &st,
+        &human("owner"),
+        "oop-eph-1",
+        "Quota chart tooltip clipped",
+        "Clips on narrow screens",
+        impromptu_store::STORE_PRINCIPAL,
+    );
+    let _eph_tid_2 = commit_promoted_human_feedback(
+        &st,
+        &human("owner"),
+        "oop-eph-2",
+        "Agents > @lead card padding uneven",
+        "Compare @lead row with other rows",
+        impromptu_store::STORE_PRINCIPAL,
+    );
+    flush_cron(&st).await;
+    let evs = st.events_since(before, None).unwrap();
+    assert!(
+        delivered_targets(&evs).is_empty(),
+        "ephemeral mode (task_dispatch.enabled = true) must not wake lead to fight TaskDispatcher: {evs:?}"
+    );
+
+    // 3. Cold-boot OOP `impromptu-swarm` with `[swarm.task_dispatch].enabled = true` also yields
+    //    (both without and with `@lead` in body), real `TaskDispatcher` claims promoted tasks into
+    //    `status:in_progress` with zero lead wakes, and malformed config fails closed on startup.
+    let eph_st = in_memory_store();
+    configure_swarm_store(&eph_st);
+    eph_st
+        .hooks()
+        .unwrap()
+        .load_oop_store_plugins(Some(&cfg_path), &[], HostContext::default())
+        .await
+        .unwrap();
+    register_human(&eph_st, "owner", &["owner"], None);
+    register_agent(&eph_st, "lead", &["lead"], None);
+    let before = eph_st.head_seq().unwrap();
+    let cold_tid = commit_promoted_human_feedback(
+        &eph_st,
+        &human("owner"),
+        "oop-eph-cold",
+        "Cold ephemeral feedback without mention",
+        "Body",
+        impromptu_store::STORE_PRINCIPAL,
+    );
+    let _cold_mention_tid = commit_promoted_human_feedback(
+        &eph_st,
+        &human("owner"),
+        "oop-eph-cold-mention",
+        "Cold ephemeral feedback on Agents > @lead",
+        "Mentions @lead in body",
+        impromptu_store::STORE_PRINCIPAL,
+    );
+    flush_cron(&eph_st).await;
+    assert!(delivered_targets(&eph_st.events_since(before, None).unwrap()).is_empty());
+
+    let worker_sh = dir.path().join("worker_stub.sh");
+    std::fs::write(&worker_sh, "#!/bin/sh\nsleep 10\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&worker_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut parent_ctx = impromptu_core::Context::new();
+    let spawn = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        persistent: true,
+        cwd: dir.path().to_path_buf(),
+        default_scheme: PROC_SCHEME.into(),
+        imp_binary: worker_sh,
+        ..SpawnConfig::default()
+    });
+    spawn.register(&mut parent_ctx).unwrap();
+    let handle = spawn.handle();
+    handle.sync_context(&parent_ctx);
+    let td = TaskDispatcher::new(
+        eph_st.clone(),
+        handle.clone(),
+        TaskDispatchConfig {
+            enabled: true,
+            max_concurrent_tasks: 2,
+            require_review_approval: false,
+            worker_target_scheme: PROC_SCHEME.into(),
+            dev_workspace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before_td = eph_st.head_seq().unwrap();
+    let rep = td.run_once().await.unwrap();
+    let claimed: Vec<String> = rep.dispatched.iter().map(|d| d.task_id.clone()).collect();
+    assert_eq!(claimed, vec![cold_tid.clone()]);
+    let claimed_node = eph_st.node_get(&cold_tid).unwrap().unwrap();
+    assert!(
+        claimed_node.tags.iter().any(|t| t == "status:in_progress"),
+        "TaskDispatcher must transition {cold_tid} to status:in_progress: {:?}",
+        claimed_node.tags
+    );
+    let lead_wakes_during_td: Vec<StoreEvent> = eph_st
+        .events_since(before_td, None)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == EVENT_WAKE_DELIVER && e.target == "agent:lead")
+        .collect();
+    assert!(
+        lead_wakes_during_td.is_empty(),
+        "TaskDispatcher claim must not wake lead: {lead_wakes_during_td:?}"
+    );
+    handle.shutdown_all().await;
+    assert_no_after_errors(&eph_st);
+
+    let bad_cfg = dir.path().join("bad.toml");
+    std::fs::write(
+        &bad_cfg,
+        format!(
+            "[plugins]\npaths = [\"{}\"]\n\n[plugins.swarm]\nenabled = true\ngrant_manifest = true\n\n[swarm.task_dispatch]\nenabled = \"yes\"\n",
+            plug_dir.display()
+        ),
+    )
+    .unwrap();
+    let bad_st = in_memory_store();
+    let bad_res = bad_st
+        .hooks()
+        .unwrap()
+        .load_oop_store_plugins(Some(&bad_cfg), &[], HostContext::default())
+        .await;
+    assert!(bad_res.is_err(), "malformed task_dispatch.enabled must fail closed");
+
+    assert_no_after_errors(&st);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paged_out_reviewer_is_assigned_and_woken_while_unrespawnable_actors_stay_silent() {
+    use impromptu_store::CommitOp;
+    use impromptu_swarm::actor_bridge::{
+        EVENT_AGENT_PAGED_IN, EVENT_AGENT_PAGED_OUT, EVENT_AGENT_RETIRED,
+    };
+    use impromptu_swarm::edges::{task_update, TaskStatus, TaskUpdateReq, EDGE_KIND_REVIEW_BY};
+    use impromptu_swarm::review_gate::{ReviewGate, ReviewMode};
+    use impromptu_swarm::{
+        actor_patch_meta, delivered_wake_node_id, Swarm, META_MANUALLY_STOPPED, TAG_OFFLINE,
+        TAG_RETIRED, TAG_SWARM_WAKE,
+    };
+
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&Swarm {
+        review_gate: ReviewGate {
+            default_required_approvals: 1,
+            mode: ReviewMode::Pool,
+            ..Default::default()
+        },
+        attention_cap: AttentionCap {
+            enabled: true,
+            window_ms: 0,
+            max_open_ideas_per_scope: 20,
+            deliver_leading_edge: true,
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    let admin = human("admin");
+    register_agent(&st, "lead", &["lead"], None);
+    register_agent(&st, "worker1", &["worker"], None);
+
+    let register_offline_reviewer =
+        |st: &Store, id: &str, extra_tags: &[&str], spec: Option<Value>, meta: Value| {
+            actor_upsert(
+                st,
+                &admin,
+                ActorUpsertReq {
+                    id: Some(id.into()),
+                    handles: vec![format!("agent:{id}"), "role:reviewer".into()],
+                    spec,
+                    meta: Some(meta),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            if !extra_tags.is_empty() {
+                st.commit_as(
+                    &admin,
+                    &[],
+                    &[CommitOp::AddTags {
+                        id: format!("agent:{id}"),
+                        tags: extra_tags.iter().map(|t| (*t).to_string()).collect(),
+                        actor: admin.principal.clone(),
+                    }],
+                )
+                .unwrap();
+            }
+            mark_actor_offline(st, id);
+        };
+
+    // Valid idle-paged-out standing reviewer.
+    let valid_spec = |id: &str| {
+        json!({
+            "role": "reviewer",
+            "model": "test-model-high",
+            "target": format!("proc://{id}"),
+            "keep_alive": false,
+        })
+    };
+    register_offline_reviewer(
+        &st,
+        "reviewer",
+        &[],
+        Some(valid_spec("reviewer")),
+        json!({ "paged_out": true, "paged_out_reason": "idle_page_out", "parent_agent_id": "lead" }),
+    );
+
+    // Non-wakeable offline reviewers (must NEVER be selected by ReviewGate or woken by WakeRouter).
+    register_offline_reviewer(&st, "rev-crashed", &[], Some(valid_spec("rev-crashed")), json!({}));
+    register_offline_reviewer(
+        &st,
+        "rev-stopped",
+        &[],
+        Some(valid_spec("rev-stopped")),
+        json!({ "paged_out": true, META_MANUALLY_STOPPED: true }),
+    );
+    register_offline_reviewer(
+        &st,
+        "rev-retired-tag",
+        &[TAG_RETIRED],
+        Some(valid_spec("rev-retired-tag")),
+        json!({ "paged_out": true }),
+    );
+    register_offline_reviewer(
+        &st,
+        "rev-retired-meta",
+        &[],
+        Some(valid_spec("rev-retired-meta")),
+        json!({ "paged_out": true }),
+    );
+    // `actor_upsert` strips `meta.retired`, so patch it on after upsert to test stale metadata.
+    actor_patch_meta(
+        &st,
+        &agent("rev-retired-meta"),
+        "rev-retired-meta",
+        [("retired".into(), Some(json!(true)))],
+        None,
+    )
+    .unwrap();
+    register_offline_reviewer(&st, "rev-no-spec", &[], Some(json!({})), json!({ "paged_out": true }));
+    register_offline_reviewer(
+        &st,
+        "rev-empty-args",
+        &[],
+        Some(json!({ "args": [] })),
+        json!({ "paged_out": true }),
+    );
+    register_offline_reviewer(
+        &st,
+        "rev-bad-target",
+        &[],
+        Some(json!({ "target": "not-a-uri" })),
+        json!({ "paged_out": true }),
+    );
+    register_offline_reviewer(
+        &st,
+        "rev-ext-target",
+        &[],
+        Some(json!({ "target": "https://hooks.example.com/rev" })),
+        json!({ "paged_out": true }),
+    );
+    register_offline_reviewer(
+        &st,
+        "rev-agent-target",
+        &[],
+        Some(json!({ "target": "agent://rev-agent-target" })),
+        json!({ "paged_out": true }),
+    );
+    // Offline human with stale `paged_out` + `spec` can never be respawned.
+    actor_upsert(
+        &st,
+        &admin,
+        ActorUpsertReq {
+            id: Some("human:bob".into()),
+            handles: vec!["human:bob".into(), "role:reviewer".into()],
+            spec: Some(json!({ "role": "reviewer" })),
+            meta: Some(json!({ "paged_out": true })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    st.commit_as(
+        &admin,
+        &[],
+        &[CommitOp::AddTags {
+            id: "human:bob".into(),
+            tags: vec![TAG_OFFLINE.into()],
+            actor: admin.principal.clone(),
+        }],
+    )
+    .unwrap();
+
+    // 1. Supervisor lifecycle/error events targeting `agent:reviewer` MUST NOT self-wake it.
+    let before = st.head_seq().unwrap();
+    for kind in [EVENT_AGENT_PAGED_OUT, EVENT_AGENT_PAGED_IN, EVENT_AGENT_RETIRED, "agent.error"] {
+        st.emit_event(
+            &agent("lead"),
+            kind,
+            "agent:reviewer",
+            Some(json!({ "principal": "reviewer", "reason": "idle_page_out" })),
+        )
+        .unwrap();
+    }
+    let evs = st.events_since(before, None).unwrap();
+    assert!(
+        delivered_targets(&evs).is_empty(),
+        "lifecycle/error events must never wake a paged-out actor: {evs:?}"
+    );
+
+    // 2. `task_update(status=in_review)` with `reviewers` omitted picks `agent:reviewer` from pool
+    //    and emits `wake.deliver` + `swarm_wake` projection (ignoring all unrespawnable reviewers).
+    let created = task_create(
+        &st,
+        &agent("lead"),
+        TaskCreateReq {
+            title: "Embed channels.js".into(),
+            owner: Some("worker1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tid = created.task.id.clone();
+    let before = st.head_seq().unwrap();
+    task_update(
+        &st,
+        &agent("worker1"),
+        TaskUpdateReq {
+            task_id: tid.clone(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let task_reviewers = |st: &Store, task_id: &str| -> Vec<String> {
+        let mut out: Vec<String> = st
+            .edge_list_by_kind(Some(task_id), None, Some(EDGE_KIND_REVIEW_BY))
+            .unwrap()
+            .into_iter()
+            .map(|e| e.dst)
+            .collect();
+        out.sort();
+        out
+    };
+    let assigned = task_reviewers(&st, &tid);
+    assert_eq!(assigned, vec!["agent:reviewer"], "pool mode must pick paged-out reviewer");
+    let evs = st.events_since(before, None).unwrap();
+    assert_eq!(delivered_targets(&evs), vec!["agent:reviewer"]);
+    let wake_node = st
+        .node_get(&delivered_wake_node_id("agent:reviewer"))
+        .unwrap()
+        .expect("swarm_wake projection must be written for paged-out reviewer");
+    assert!(wake_node.has_tag(TAG_SWARM_WAKE));
+
+    // 3. Explicit `reviewers: ["agent:reviewer"]` (and unrespawnable explicit reviewer stays silent).
+    let created2 = task_create(
+        &st,
+        &agent("lead"),
+        TaskCreateReq {
+            title: "Explicit reviewer".into(),
+            owner: Some("worker1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = st.head_seq().unwrap();
+    task_update(
+        &st,
+        &agent("worker1"),
+        TaskUpdateReq {
+            task_id: created2.task.id.clone(),
+            status: Some(TaskStatus::InReview),
+            reviewers: Some(vec!["agent:reviewer".into(), "agent:rev-crashed".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut targets = delivered_targets(&st.events_since(before, None).unwrap());
+    targets.dedup();
+    assert_eq!(targets, vec!["agent:reviewer"]);
+
+    // 4. `store_reply` with `to=["agent:reviewer"]`, `to=["role:reviewer"]`, and multi-`to`
+    //    all emit `wake.deliver` AND project `swarm_wake` with the referenced thread/message node.
+    put_node(
+        &st,
+        &agent("lead"),
+        "thread-rev",
+        &["message", "channel:main"],
+        json!({ "body": "root" }),
+    );
+    for to in [
+        vec!["agent:reviewer".to_string()],
+        vec!["role:reviewer".to_string()],
+        vec!["agent:worker1".to_string(), "agent:reviewer".to_string()],
+    ] {
+        let before = st.head_seq().unwrap();
+        reply_in_store(
+            &st,
+            &agent("lead"),
+            ReplyReq {
+                body: "Please review when ready".into(),
+                thread_id: Some("thread-rev".into()),
+                to: to.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let evs = st.events_since(before, None).unwrap();
+        let rev_wakes: Vec<&StoreEvent> = evs
+            .iter()
+            .filter(|e| e.kind == EVENT_WAKE_DELIVER && e.target == "agent:reviewer")
+            .collect();
+        assert_eq!(rev_wakes.len(), 1, "to={to:?} must wake paged-out reviewer once: {evs:?}");
+        assert_eq!(rev_wakes[0].payload["node_id"], json!("thread-rev"));
+        let got = delivered_targets(&evs);
+        assert!(
+            got.iter().all(|t| t == "agent:reviewer" || t == "agent:worker1"),
+            "to={to:?} must not wake unrespawnable reviewers: {got:?}"
+        );
+    }
+
+    // 5. `@reviewer` mention, `@role:reviewer` mention, and urgent escalation wake paged-out reviewer.
+    let before = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &agent("worker1"),
+        "m-mention",
+        &["message", "channel:main"],
+        json!({ "body": "ping @reviewer @rev-crashed @rev-retired-tag @rev-retired-meta @rev-no-spec @rev-stopped @bob" }),
+    );
+    assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:reviewer"]);
+
+    let before = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &agent("worker1"),
+        "m-role",
+        &["message", "channel:main"],
+        json!({ "body": "[blocker] need @role:reviewer right now" }),
+    );
+    let evs = st.events_since(before, None).unwrap();
+    assert_eq!(delivered_targets(&evs), vec!["agent:reviewer"]);
+    assert!(evs.iter().any(|e| e.kind == EVENT_WAKE_DELIVER && e.payload["urgent"] == json!(true)));
+
+    let before = st.head_seq().unwrap();
+    st.emit_event(
+        &agent("lead"),
+        "nudge.escalate",
+        "agent:reviewer",
+        Some(json!({ "node_id": tid, "text": "[escalate] stalled review" })),
+    )
+    .unwrap();
+    assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:reviewer"]);
+
+    // 6. `agent.page_in_failed` targeting `role:reviewer` must not self-wake the failed actor,
+    //    while `role:lead` (from another actor) is woken urgently.
+    let before = st.head_seq().unwrap();
+    st.emit_event(
+        &agent("lead"),
+        "agent.page_in_failed",
+        "role:reviewer",
+        Some(json!({
+            "actor_id": "agent:reviewer",
+            "principal": "reviewer",
+            "urgent": true,
+            "text": "[escalation] failed to page in @reviewer",
+        })),
+    )
+    .unwrap();
+    assert!(
+        delivered_targets(&st.events_since(before, None).unwrap()).is_empty(),
+        "agent.page_in_failed must not wake its own failed actor_id"
+    );
+    let before = st.head_seq().unwrap();
+    st.emit_event(
+        &agent("worker1"),
+        "agent.page_in_failed",
+        "role:lead",
+        Some(json!({
+            "actor_id": "agent:reviewer",
+            "principal": "reviewer",
+            "urgent": true,
+            "text": "[escalation] failed to page in @reviewer",
+        })),
+    )
+    .unwrap();
+    assert_eq!(delivered_targets(&st.events_since(before, None).unwrap()), vec!["agent:lead"]);
+
+    // 7. Paged-out worker with `role`/`model` (no `target`) or `command` spec is also wakeable.
+    for (id, spec) in [
+        ("w-role-spec", json!({ "role": "worker", "model": "m1" })),
+        ("w-cmd-spec", json!({ "command": "/usr/bin/env", "args": [] })),
+    ] {
+        actor_upsert(
+            &st,
+            &admin,
+            ActorUpsertReq {
+                id: Some(id.into()),
+                handles: vec![format!("agent:{id}"), "role:worker".into()],
+                spec: Some(spec),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        actor_patch_meta(&st, &agent(id), id, [("paged_out".into(), Some(json!(true)))], None)
+            .unwrap();
+        mark_actor_offline(&st, id);
+    }
+    let before = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &agent("lead"),
+        "m-workers",
+        &["message", "channel:main"],
+        json!({ "body": "hey @w-role-spec and @w-cmd-spec" }),
+    );
+    assert_eq!(
+        delivered_targets(&st.events_since(before, None).unwrap()),
+        vec!["agent:w-cmd-spec", "agent:w-role-spec"]
+    );
+
+    // 8. Explicit configured `ReviewGate` pool also includes paged-out reviewer and skips
+    //    crashed/retired/missing-spec/manually-stopped entries.
+    let st_exp = in_memory_store();
+    configure_swarm_store(&st_exp);
+    st_exp
+        .install_hook_plugin(&ReviewGate {
+            default_required_approvals: 1,
+            mode: ReviewMode::Pool,
+            reviewers: vec![
+                "agent:rev-crashed".into(),
+                "agent:rev-retired-tag".into(),
+                "agent:rev-no-spec".into(),
+                "agent:rev-stopped".into(),
+                "agent:reviewer".into(),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+    register_offline_reviewer(&st_exp, "rev-crashed", &[], Some(valid_spec("rev-crashed")), json!({}));
+    register_offline_reviewer(
+        &st_exp,
+        "rev-retired-tag",
+        &[TAG_RETIRED],
+        Some(valid_spec("rev-retired-tag")),
+        json!({ "paged_out": true }),
+    );
+    register_offline_reviewer(
+        &st_exp,
+        "rev-no-spec",
+        &[],
+        Some(json!({})),
+        json!({ "paged_out": true }),
+    );
+    register_offline_reviewer(
+        &st_exp,
+        "rev-stopped",
+        &[],
+        Some(valid_spec("rev-stopped")),
+        json!({ "paged_out": true, META_MANUALLY_STOPPED: true }),
+    );
+    register_offline_reviewer(
+        &st_exp,
+        "reviewer",
+        &[],
+        Some(valid_spec("reviewer")),
+        json!({ "paged_out": true }),
+    );
+    put_node(&st_exp, &agent("lead"), "t-exp", &["task", "status:in_review"], json!({}));
+    assert_eq!(task_reviewers(&st_exp, "t-exp"), vec!["agent:reviewer"]);
+
+    assert_no_after_errors(&st);
+    assert_no_after_errors(&st_exp);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_posted_human_feedback_wakes_lead_once_in_plugin_channel() {
+    use impromptu_store::{CommitOp, Handle};
+    use impromptu_swarm::{ConversationMessage, Swarm, EVENT_KIND_MESSAGE};
+
+    let st = in_memory_store();
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&Swarm::default()).unwrap();
+
+    register_human(&st, "owner", &["owner"], None);
+    register_agent(&st, "lead", &["lead"], None);
+    register_agent(&st, "worker1", &["worker"], Some(json!({ "wake_mode": "hybrid" })));
+    register_agent(&st, "reviewer", &["reviewer"], None);
+
+    // Subscribe hybrid `worker1` to `channel:main` to verify `channel:imp::flywheel` scope stays
+    // isolated from `channel:main` and never wakes `worker1` on flywheel feedback.
+    st.commit_as(
+        &human("owner"),
+        &[],
+        &[CommitOp::PutNode {
+            id: Some("channel:imp::flywheel".into()),
+            tags: vec![
+                "channel".into(),
+                "plugin_channel".into(),
+                "plugin:flywheel".into(),
+                "channel:imp::flywheel".into(),
+            ],
+            owner: "human:owner".into(),
+            body: json!({
+                "name": "imp::flywheel",
+                "label": "imp::flywheel",
+                "plugin": "flywheel",
+                "kind": "agent",
+                "source": "plugin",
+                "enabled": true,
+                "show_in_chat": true,
+                "visible": true,
+                "route_about_tags": ["task"],
+                "order": 10,
+            }),
+        }],
+    )
+    .unwrap();
+    st.commit_as(
+        &agent("worker1"),
+        &[],
+        &[CommitOp::PutEdge {
+            src: "agent:worker1".into(),
+            dst: Handle::Node("channel:main".into()),
+            kind: Some("subscribes".into()),
+            actor: "agent:worker1".into(),
+        }],
+    )
+    .unwrap();
+
+    // 1. v1 human `feedback` + `message` in `channel:imp::flywheel` (with prose @mentions of
+    //    worker/reviewer/lead and companion `message` event) delivers strictly 1 immediate
+    //    `human_post` wake to `agent:lead` with zero `cron.tick` delay.
+    let before = st.head_seq().unwrap();
+    let fb_tags = vec![
+        "channel:imp::flywheel".to_string(),
+        "feedback".to_string(),
+        "has-attachments".to_string(),
+        "message".to_string(),
+        "status:open".to_string(),
+    ];
+    let fb_text = "**Feedback: Post feedback to flywheel**\n\nCc @worker1 @role:worker @role:reviewer @lead\n\n_Context:_ url=/";
+    st.commit_as(
+        &human("owner"),
+        &[],
+        &[
+            CommitOp::PutNode {
+                id: Some("fb-msg-1".into()),
+                tags: fb_tags.clone(),
+                owner: "human:owner".into(),
+                body: json!({
+                    "title": "Post feedback to flywheel",
+                    "body": "Cc @worker1 @role:worker @role:reviewer @lead",
+                    "text": fb_text,
+                    "status": "open",
+                    "channel": "imp::flywheel",
+                    "author": "human:alice",
+                    "created_at": 1_000,
+                }),
+            },
+            CommitOp::EmitEvent {
+                kind: EVENT_KIND_MESSAGE.into(),
+                actor: "human:owner".into(),
+                target: "fb-msg-1".into(),
+                payload: json!({
+                    "tags": fb_tags,
+                    "message_id": "fb-msg-1",
+                    "author": "human:alice",
+                    "body": fb_text,
+                    "channel": "imp::flywheel",
+                }),
+            },
+        ],
+    )
+    .unwrap();
+    let evs = st.events_since(before, None).unwrap();
+    let wakes: Vec<&StoreEvent> = evs.iter().filter(|e| e.kind == EVENT_WAKE_DELIVER).collect();
+    assert_eq!(wakes.len(), 1, "expected 1 immediate human_post wake: {wakes:?}");
+    assert_eq!(wakes[0].target, "agent:lead");
+    assert_eq!(wakes[0].payload["reason"], json!("human_post"));
+    assert_eq!(wakes[0].payload["node_id"], json!("fb-msg-1"));
+    assert_eq!(wakes[0].payload["urgent"], json!(false));
+
+    // 2. Subsequent v2 (async hook) and v3 (`status:resolved`) writes + explicit
+    //    `trace.feedback_promoted` on the `message`-tagged feedback do NOT re-wake.
+    let before_upd = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &human("owner"),
+        "fb-msg-1",
+        &["channel:imp::flywheel", "feedback", "has-attachments", "message", "status:open"],
+        json!({
+            "title": "Post feedback to flywheel",
+            "body": "",
+            "text": fb_text,
+            "status": "open",
+            "channel": "imp::flywheel",
+            "author": "human:alice",
+            "hook": { "configured": true, "executed": true, "status": "sent" },
+        }),
+    );
+    put_node(
+        &st,
+        &human("owner"),
+        "fb-msg-1",
+        &["channel:imp::flywheel", "feedback", "has-attachments", "message", "status:resolved"],
+        json!({
+            "title": "Post feedback to flywheel",
+            "body": "",
+            "text": fb_text,
+            "status": "resolved",
+            "channel": "imp::flywheel",
+            "author": "human:alice",
+        }),
+    );
+    put_node(
+        &st,
+        &human("owner"),
+        "task-fb-fb-msg-1",
+        &["task", "status:todo", "source:human_feedback", "channel:imp::flywheel"],
+        json!({ "title": "Post feedback to flywheel", "feedback_id": "fb-msg-1" }),
+    );
+    st.commit_as(
+        &Caller::store(),
+        &[],
+        &[CommitOp::EmitEvent {
+            kind: "trace.feedback_promoted".into(),
+            actor: impromptu_store::STORE_PRINCIPAL.into(),
+            target: "task-fb-fb-msg-1".into(),
+            payload: json!({ "feedback_id": "fb-msg-1", "task_id": "task-fb-fb-msg-1" }),
+        }],
+    )
+    .unwrap();
+    flush_cron(&st).await;
+    assert!(
+        delivered_targets(&st.events_since(before_upd, None).unwrap()).is_empty(),
+        "v2/v3 updates and trace.feedback_promoted on channel feedback must not re-wake"
+    );
+
+    // 3. Title-only feedback message projects its formatted `text` via `ConversationMessage`.
+    let fb_node = st.node_get("fb-msg-1").unwrap().unwrap();
+    assert_eq!(ConversationMessage::from_node(&fb_node).unwrap().body, fb_text);
+
+    // 4. Auto-audit feedback messages, standalone feedback (no `message` tag), and `[task]` audit
+    //    posts in `channel:imp::flywheel` (agent or human) do NOT wake `agent:lead`.
+    let before_noise = st.head_seq().unwrap();
+    put_node(
+        &st,
+        &human("owner"),
+        "fb-audit-1",
+        &["channel:imp::flywheel", "feedback", "message", "status:open"],
+        json!({
+            "title": "Auto check failed",
+            "text": "**Feedback: Auto check failed**",
+            "channel": "imp::flywheel",
+            "context": { "source": "auto_audit", "check_id": "c1" },
+        }),
+    );
+    put_node(
+        &st,
+        &human("owner"),
+        "fb-standalone-1",
+        &["feedback", "status:open"],
+        json!({ "title": "Standalone", "text": "**Feedback: Standalone**" }),
+    );
+    put_node(
+        &st,
+        &agent("worker1"),
+        "fw-audit-agent",
+        &["channel:imp::flywheel", "message"],
+        json!({ "body": "[task] task-9 updated by agent:worker1", "channel": "imp::flywheel" }),
+    );
+    put_node(
+        &st,
+        &human("owner"),
+        "fw-audit-human",
+        &["channel:imp::flywheel", "message"],
+        json!({ "body": "[task] task-9 created by human:owner", "channel": "imp::flywheel" }),
+    );
+    flush_cron(&st).await;
+    assert!(
+        delivered_targets(&st.events_since(before_noise, None).unwrap()).is_empty(),
+        "auto-audit, standalone feedback, and [task] audit posts must not wake lead"
+    );
 
     assert_no_after_errors(&st);
 }

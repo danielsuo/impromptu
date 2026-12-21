@@ -1,17 +1,23 @@
 //! Generic dynamic-table schema conversion and `store/table_*` RPC dispatch.
 
+use crate::rpc::{
+    StoreDeletedResult, StoreRowResult, StoreRowsResult, StoreTableDeleteParams, StoreTableFormat,
+    StoreTableGetParams, StoreTablePatchParams, StoreTablePutParams, StoreTableQueryParams,
+    METHOD_STORE_TABLE_DELETE, METHOD_STORE_TABLE_GET, METHOD_STORE_TABLE_PATCH,
+    METHOD_STORE_TABLE_PUT, METHOD_STORE_TABLE_QUERY,
+};
 use crate::{
     validate_sql_ident, Caller, ColSpec, ColType, CommitError, CommitOp, IndexSpec, Precondition,
     RowData, SqlVal, Store, TableQuery, TableSpec,
 };
-use impromptu_host::plugin::{
-    is_reserved_core_table, Capability, PluginSpec, StoreDeletedResult,
-    StoreRowResult, StoreRowsResult, StoreTableDeleteParams, StoreTableFormat,
-    StoreTableGetParams, StoreTablePatchParams, StoreTablePutParams, StoreTableQueryParams,
-    TableAccessDecl, TableDecl, METHOD_STORE_TABLE_DELETE, METHOD_STORE_TABLE_GET,
-    METHOD_STORE_TABLE_PATCH, METHOD_STORE_TABLE_PUT, METHOD_STORE_TABLE_QUERY,
+use impromptu_core::plugin::{
+    is_reserved_core_table,
+    Capability,
+    PluginSpec,
+    TableAccessDecl,
+    TableDecl,
 };
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 

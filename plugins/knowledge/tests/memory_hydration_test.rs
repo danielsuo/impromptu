@@ -4,13 +4,23 @@
 //! post-compaction `compaction.done` K4 KB refresh, and strict `visibility:owner_only` isolation.
 
 use impromptu_core::{CancellationToken, Context, Event, EventQueue};
-use impromptu_host::plugin::{
-    parse_plugin_manifest_str, ConfigReloadParams, EventHandleResult, EventParams, ExecPlugins,
-    GroupConfigEntry, HelloParams, HostContext, PluginPolicyConfig, ShutdownParams,
-    METHOD_CONFIG_RELOAD, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_core::plugin::{
+    parse_plugin_manifest_str,
+    ConfigReloadParams,
+    EventParams,
+    GroupConfigEntry,
+    HelloParams,
+    HostContext,
+    PluginPolicyConfig,
+    ShutdownParams,
+    METHOD_CONFIG_RELOAD,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
-use impromptu_host::{ContextTurnExt, Message, TurnState as State};
+use impromptu_turn::plugin::{EventHandleResult, ExecPlugins};
+use impromptu_core::rpc::{RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
+use impromptu_turn::{ContextTurnExt, Message, TurnState as State};
 use impromptu_knowledge::{
     find_knowledge_bin, CreateKnowledgeReq, DeleteKnowledgeReq, Knowledge, KnowledgeConfig,
     KnowledgeEngine, ProvenanceMode, ReadKnowledgeReq, SearchKnowledgeReq, UpdateKnowledgeReq,
@@ -1182,7 +1192,8 @@ async fn live_oop_subprocess_enforces_kv_safe_turns_tenancy_compaction_and_group
         json!({ "provenance_mode": "single_user", "owners": ["alice", "bob"] }),
         json!({ "owners": ["agent:not-a-human"] }),
         json!({ "role": "" }),
-        json!({ "agent_tags": ["bad::tag"] }),
+        json!({ "agent_tags": ["bad:::tag"] }),
+        json!({ "agent_tags": ["bad://tag"] }),
     ] {
         let mut child = Command::new(&bin)
             .stdin(Stdio::piped())

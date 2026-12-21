@@ -7,20 +7,32 @@ mod report;
 mod report_ops;
 mod toggle;
 
-pub use impromptu_host::plugin::contracts::{
-    default_true, event_pattern_matches, extend_unique, normalize_scheme, push_unique,
-    ContextContractExt, DisabledPluginGroups, EntityScope, FuncContract, FuncContractExt,
-    PluginContractMeta, KERNEL_EVENT_TOPICS, TRACE_CONTRACT_UNDECLARED_EMIT,
+pub use impromptu_core::contracts::{
+    default_true,
+    event_pattern_matches,
+    extend_unique,
+    normalize_scheme,
+    push_unique,
+    ContextContractExt,
+    DisabledPluginGroups,
+    EntityScope,
+    FuncContract,
+    FuncContractExt,
+    PluginContractMeta,
+    KERNEL_EVENT_TOPICS,
+    TRACE_CONTRACT_UNDECLARED_EMIT,
 };
 pub use report::*;
 pub use report_ops::*;
 
-use impromptu_host::config::parse_toml_str;
-use impromptu_host::plugin::discovery::{
-    discover_config_and_root_plugins_tolerant, discover_config_root_and_builtin_plugins_tolerant,
-    PluginDiscoveryIssue, PluginDiscoveryReport,
+use impromptu_core::config::parse_toml_str;
+use impromptu_core::plugin::discovery::{
+    discover_config_and_root_plugins_tolerant,
+    discover_config_root_and_builtin_plugins_tolerant,
+    PluginDiscoveryIssue,
+    PluginDiscoveryReport,
 };
-use impromptu_host::plugin::manifest::{PluginManifest, PluginSpec};
+use impromptu_core::plugin::manifest::{PluginManifest, PluginSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

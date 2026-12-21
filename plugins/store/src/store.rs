@@ -21,7 +21,7 @@ use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
 use crate::tools::{StoreRouter, StoreSlot};
 use crate::watcher::{StoreWatcher, StoreWatcherConfig};
 use impromptu_core::{Context, Event, Func, Output, Plugin, StateFn, StatePutFn};
-use impromptu_host::config::{resolve_path, state_dir};
+use impromptu_core::config::{resolve_path, state_dir};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -281,6 +281,11 @@ impl Store {
     }
     pub fn backend(&self) -> &Arc<dyn StoreBackend> {
         &self.backend
+    }
+    /// Cancels any in-flight or future backend reconnect backoff so graceful shutdown does not
+    /// block when a remote Store daemon is already stopped. Live connections remain usable.
+    pub fn cancel_reconnect(&self) {
+        self.backend.cancel_reconnect();
     }
     pub fn simulate_scratch(
         &self,
@@ -1245,7 +1250,7 @@ impl Plugin for Store {
     }
 
     fn register(&self, ctx: &mut Context) -> Result<(), String> {
-        use impromptu_host::ContextTurnExt;
+        use impromptu_turn::ContextTurnExt;
         let actor_id = self
             .plugin_opts
             .actor_id
@@ -1260,10 +1265,11 @@ impl Plugin for Store {
         ctx.set_state_io(self.scoped_state_fn(&actor_id), self.scoped_state_put_fn(&actor_id));
         ctx.emit_handler("store", store_emit_func(self.clone(), caller.clone()));
         {
-            use impromptu_host::{ContextContractExt, EntityScope, PluginContractMeta};
+            use impromptu_core::{EntityScope, PluginContractMeta};
+            use impromptu_core::contracts::ContextContractExt;
             ctx.declare_plugin_contract(
                 PluginContractMeta::new("store_client", EntityScope::Agent)
-                    .kind(impromptu_host::plugin::PluginGroupKind::Adapter)
+                    .kind(impromptu_core::contracts::PluginGroupKind::Adapter)
                     .pinned(true)
                     .binary("impromptu-store")
                     .description("Agent-side Store client bridge registering the store:// emit router, Store tools, and store.event delivery.")

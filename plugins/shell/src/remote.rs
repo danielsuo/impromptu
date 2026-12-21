@@ -1,5 +1,5 @@
 //! Concrete container (`docker` / `podman` / OCI runtime) and remote SSH [`BashOperations`]
-//! backends built atop `impromptu_host::process::run_command_pgid`.
+//! backends built atop `impromptu_core::child::run_command_pgid`.
 //!
 //! Security invariants:
 //! - Deterministic POSIX single-quote escaping (`posix_shell_quote`) immune to `$()`, backticks,
@@ -12,11 +12,11 @@
 use crate::backend::{BashExecOutput, BashExecRequest, BashOperations};
 use crate::dry_run::DryRunRefusal;
 use async_trait::async_trait;
-use impromptu_host::process::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
-pub use impromptu_host::remote::{
+use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
+pub use crate::remote_spec::{
     posix_shell_quote, validate_posix_root, ContainerBackend, ContainerTarget, RemoteSshSpec,
 };
-use impromptu_host::remote::{has_ctl_bytes, join_remote_subpath};
+use crate::remote_spec::{has_ctl_bytes, join_remote_subpath};
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;

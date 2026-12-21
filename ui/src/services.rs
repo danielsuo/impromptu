@@ -5,12 +5,13 @@ pub use impromptu_services::services::{
     AgentServices, AgentServicesInitOpts, AgentToolsState, DiagnosticSeverity, StartupDiagnostic,
 };
 
-use impromptu_host::plugin::ExecPlugins;
+use impromptu_turn::plugin::ExecPlugins;
 use impromptu_store::Store;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -65,7 +66,7 @@ pub(crate) fn file_len_mtime(path: &Path) -> Option<(u64, u128)> {
 pub(crate) fn resolved_config_stamp(
     cfg_path: Option<&Path>,
 ) -> (Option<PathBuf>, Option<(u64, u128)>) {
-    let resolved = impromptu_host::config::resolve_config_path(cfg_path);
+    let resolved = impromptu_core::config::resolve_config_path(cfg_path);
     let stamp = resolved.as_deref().and_then(file_len_mtime);
     (resolved, stamp)
 }
@@ -113,6 +114,7 @@ pub(crate) struct CatalogSnapshot {
     pub cached_at: Instant,
     pub available_stores: Vec<String>,
     pub ui_version: String,
+    pub ui_build_id: String,
     pub shortcuts: Value,
     pub commands: Value,
     pub feedback: Value,
@@ -557,6 +559,7 @@ pub(crate) struct UiReadCache {
     tags_snapshot: StdRwLock<HashMap<PathBuf, TagsCacheSlot>>,
     construction_mode: StdRwLock<Option<ConstructionModeSlot>>,
     bg_stores: StdMutex<HashMap<PathBuf, (PathBuf, Store)>>,
+    bg_stores_closing: AtomicBool,
     pub ui_version: StdRwLock<Option<(u64, String)>>,
     frontend_gen: StdMutex<Option<watch::Receiver<u64>>>,
     observatory_refreshing: StdMutex<HashSet<PathBuf>>,
@@ -591,6 +594,7 @@ impl UiReadCache {
             tags_snapshot: StdRwLock::new(HashMap::new()),
             construction_mode: StdRwLock::new(None),
             bg_stores: StdMutex::new(HashMap::new()),
+            bg_stores_closing: AtomicBool::new(false),
             ui_version: StdRwLock::new(None),
             frontend_gen: StdMutex::new(None),
             observatory_refreshing: StdMutex::new(HashSet::new()),
@@ -660,7 +664,10 @@ impl UiReadCache {
         fallback: &Store,
         store_path: &Path,
     ) -> Store {
-        if !store_path.is_file() || fallback.path().is_none() {
+        if self.bg_stores_closing.load(Ordering::Acquire)
+            || !store_path.is_file()
+            || fallback.path().is_none()
+        {
             return fallback.clone();
         }
         let cfg_sock = || cfg.store_socket.clone().filter(|p| p.exists());
@@ -677,6 +684,9 @@ impl UiReadCache {
             return fallback.clone();
         };
         let mut g = self.bg_stores.lock().unwrap_or_else(|e| e.into_inner());
+        if self.bg_stores_closing.load(Ordering::Acquire) {
+            return fallback.clone();
+        }
         if let Some((cached_sock, st)) = g.get(store_path) {
             if *cached_sock == sock {
                 return st.clone();
@@ -691,6 +701,10 @@ impl UiReadCache {
             });
         match opened {
             Ok(st) => {
+                if self.bg_stores_closing.load(Ordering::Acquire) {
+                    st.cancel_reconnect();
+                    return fallback.clone();
+                }
                 g.insert(store_path.to_path_buf(), (sock, st.clone()));
                 st
             }
@@ -699,7 +713,21 @@ impl UiReadCache {
     }
 
     pub(crate) fn drop_background_store(&self, store_path: &Path) {
-        self.bg_stores.lock().unwrap_or_else(|e| e.into_inner()).remove(store_path);
+        if let Some((_, st)) =
+            self.bg_stores.lock().unwrap_or_else(|e| e.into_inner()).remove(store_path)
+        {
+            st.cancel_reconnect();
+        }
+    }
+
+    /// Marks background RPC stores as closing and cancels reconnect backoff on every cached
+    /// dedicated connection so shutdown never blocks on a stopped Store daemon.
+    pub(crate) fn cancel_background_store_reconnects(&self) {
+        self.bg_stores_closing.store(true, Ordering::Release);
+        let g = self.bg_stores.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, st) in g.values() {
+            st.cancel_reconnect();
+        }
     }
 
     pub(crate) fn invalidate_observatory(&self, store_path: Option<&Path>) {
@@ -1678,13 +1706,15 @@ fn build_catalog_snapshot(
     )?;
     let feedback = ui_settings.feedback_state(!hidden.contains(impromptu_feedback::PLUGIN_NAME));
     let available_stores = crate::discover_store_paths(store_path);
-    let ui_version = crate::compute_ui_version(cfg.frontend_dir.as_deref());
+    let fp = crate::hot_reload::compute_ui_build_fingerprint(cfg);
+    let ui_version = fp.ui_build_id.clone();
     let snap = Arc::new(CatalogSnapshot {
         config_path: cfg.config_path.clone(),
         frontend_gen,
         cached_at: Instant::now(),
         available_stores,
         ui_version,
+        ui_build_id: fp.ui_build_id,
         shortcuts: serde_json::to_value(&ui_settings.shortcuts).map_err(|e| e.to_string())?,
         commands: serde_json::to_value(&merged_commands).map_err(|e| e.to_string())?,
         feedback: serde_json::to_value(&feedback).map_err(|e| e.to_string())?,

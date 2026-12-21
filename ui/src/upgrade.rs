@@ -8,7 +8,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use impromptu_host::config::{is_loopback_host, resolve_config_path, try_load_config_section};
+use impromptu_core::config::{is_loopback_host, resolve_config_path, try_load_config_section};
 pub use impromptu_services::auto_update::{
     load_upgrade_config as ui_upgrade_config, run_command_streaming_with_stdin, ApplyOutcome,
     UpdateCandidate, UpdateDetector, UpdateFuture as UpgradeFuture, UpdateOutcome, UpdateStatus,

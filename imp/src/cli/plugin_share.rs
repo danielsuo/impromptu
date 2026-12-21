@@ -8,7 +8,7 @@ pub use export::{cmd_share, ShareBundleOpts};
 pub use install::install_verified_bundle;
 
 use super::plugin_archive::validate_bundle_rel_path;
-use impromptu_host::plugin::validate_plugin_name;
+use impromptu_core::plugin::validate_plugin_name;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;

@@ -1,8 +1,7 @@
 @layer widgets {
   /* Dialog shell: structured header / scrollable body / grounded footer, pre-refactor geometry. */
   imp-dialog[data-widget='workbench.feedback'] .imp-dialog-surface {
-    inline-size: min(45rem, calc(100vi - 2 * var(--imp-space-5)));
-    max-block-size: min(
+    --_fb-dlg-max-h: min(
       56rem,
       calc(
         var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) -
@@ -11,6 +10,8 @@
         max(0px, var(--imp-inset-bottom) - var(--_dlg-vv-bottom, var(--imp-inset-kb)))
       )
     );
+    inline-size: min(45rem, calc(100vi - 2 * var(--imp-space-5)));
+    max-block-size: var(--_fb-dlg-max-h);
     padding: var(--imp-space-0);
     gap: var(--imp-space-0);
     border-radius: var(--imp-radius-lg);
@@ -21,6 +22,7 @@
 
   imp-dialog[data-widget='workbench.feedback'][data-shot-expanded='true'] .imp-dialog-surface {
     inline-size: min(60rem, calc(100vi - 2 * var(--imp-space-5)));
+    block-size: var(--_fb-dlg-max-h);
   }
 
   /* Crisp 120 Hz GPU-compositor optimistic Send dismiss (upward lift + subtle settle + fade). */
@@ -91,11 +93,19 @@
     padding-inline: var(--imp-space-4);
     overflow-y: auto;
     overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
     touch-action: pan-y;
   }
 
   .imp-wb-fb-form > * {
     flex: 0 0 auto;
+  }
+
+  .imp-wb-fb-fields {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-3);
+    min-inline-size: var(--imp-space-0);
   }
 
   .imp-wb-fb-field {
@@ -151,7 +161,9 @@
 
   .imp-wb-fb-error[hidden],
   .imp-wb-fb-shot-body[hidden],
+  .imp-wb-fb-toolbar-wrap[hidden],
   .imp-wb-fb-tools[hidden],
+  .imp-wb-fb-zoom[hidden],
   .imp-wb-fb-stage[hidden],
   .imp-wb-fb-empty[hidden],
   .imp-wb-fb-extras[hidden],
@@ -159,7 +171,7 @@
     display: none;
   }
 
-  /* Unified screenshot & annotation card (header -> single-line icon toolbar -> spacious stage). */
+  /* Unified screenshot & annotation card (header -> compact icon/zoom toolbar -> flex-fit stage). */
   .imp-wb-fb-shot {
     display: flex;
     flex-direction: column;
@@ -168,6 +180,10 @@
     border-radius: var(--imp-radius-md);
     background-color: var(--imp-surface-1);
     overflow: hidden;
+  }
+
+  .imp-wb-fb-shot[data-expanded='true'][data-has-shot='true'] {
+    flex: 1 0 auto;
   }
 
   .imp-wb-fb-shot[data-drop-active='true'] {
@@ -255,9 +271,19 @@
   }
 
   .imp-wb-fb-shot-body {
+    flex: 1 0 auto;
     display: flex;
     flex-direction: column;
     min-inline-size: var(--imp-space-0);
+  }
+
+  .imp-wb-fb-toolbar-wrap {
+    flex: 0 0 auto;
+    display: flex;
+    flex-direction: column;
+    min-inline-size: var(--imp-space-0);
+    border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+    background-color: var(--imp-surface-1);
   }
 
   /* Compact single-line icon toolbar with semantic ink swatches & history controls. */
@@ -266,18 +292,80 @@
     align-items: center;
     flex-wrap: nowrap;
     gap: var(--imp-space-1);
+    min-inline-size: var(--imp-space-0);
     min-block-size: 2.5rem;
     padding-block: var(--imp-space-1);
     padding-inline: var(--imp-space-2);
-    border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     background-color: var(--imp-surface-1);
     overflow-x: auto;
+    overscroll-behavior-x: contain;
     touch-action: pan-x pan-y;
     scrollbar-width: none;
   }
 
   .imp-wb-fb-tools::-webkit-scrollbar {
     display: none;
+  }
+
+  .imp-wb-fb-zoom {
+    display: flex;
+    align-items: center;
+    flex-wrap: nowrap;
+    gap: var(--imp-space-1);
+    min-inline-size: var(--imp-space-0);
+    min-block-size: 2.5rem;
+    padding-block: var(--imp-space-1);
+    padding-inline: var(--imp-space-2);
+    border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+    background-color: var(--imp-surface-1);
+  }
+
+  .imp-wb-fb-zoom-spacer {
+    flex: 1 1 auto;
+    min-inline-size: var(--imp-space-1);
+  }
+
+  .imp-wb-fb-zoom-readout {
+    flex: 0 0 auto;
+    min-inline-size: 3.5rem;
+    padding-inline: var(--imp-space-2);
+    background-color: var(--imp-surface-1);
+    border-color: var(--imp-border);
+    color: var(--imp-fg);
+    font-size: var(--imp-fs-xs);
+    font-weight: var(--imp-fw-medium);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .imp-wb-fb-zoom-readout:hover:not([aria-disabled='true']) {
+    border-color: var(--imp-border-strong);
+    background-color: var(--imp-state-hover);
+  }
+
+  .imp-wb-fb-zoom-label {
+    white-space: nowrap;
+    pointer-events: none;
+  }
+
+  @media (min-width: 52rem) {
+    .imp-wb-fb-toolbar-wrap {
+      flex-direction: row;
+      align-items: center;
+    }
+
+    .imp-wb-fb-tools {
+      flex: 1 1 auto;
+    }
+
+    .imp-wb-fb-zoom {
+      flex: 0 0 auto;
+      border-block-start: 0;
+      border-inline-start: var(--imp-border-width) solid var(--imp-border-subtle);
+    }
+
+    .imp-wb-fb-zoom-spacer {
+      display: none;
+    }
   }
 
   .imp-wb-fb-group {
@@ -405,36 +493,57 @@
       0 0 0 3.5px var(--imp-fg);
   }
 
-  /* Spacious frameless studio annotation stage — zero nested double-card border. */
+  /* Spacious frameless studio annotation stage — absolutely positioned annotator prevents canvas
+     inline dimensions from inflating the flex track while keeping a keyboard-safe scroll floor. */
   .imp-wb-fb-stage {
     position: relative;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    flex: 1 1 var(--_fb-stage-min-h, 11rem);
+    min-block-size: var(--_fb-stage-min-h, 11rem);
     inline-size: 100%;
-    padding: var(--imp-space-2);
     box-sizing: border-box;
     background-color: color-mix(in oklab, var(--imp-surface-3) 45%, var(--imp-surface-2));
     overflow: hidden;
-    touch-action: pan-y;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
   }
 
   .imp-wb-fb-stage > imp-canvas-annotator {
-    --_annot-max-h: clamp(11rem, 46svh, 30rem);
-    inline-size: 100%;
+    position: absolute;
+    inset: var(--_fb-stage-pad, var(--imp-space-2));
+    inline-size: auto;
+    block-size: auto;
+    --_annot-max-h: 100%;
   }
 
   .imp-wb-fb-stage > imp-canvas-annotator > [data-part='stage'] {
-    block-size: clamp(11rem, 46svh, 30rem);
-    max-block-size: clamp(11rem, 46svh, 30rem);
-    touch-action: pan-y;
+    flex: 1 1 auto;
+    inline-size: 100%;
+    block-size: 100%;
+    max-block-size: 100%;
+    min-block-size: var(--imp-space-0);
+    touch-action: none;
   }
 
   .imp-wb-fb-stage > imp-canvas-annotator [data-part='canvas'] {
+    flex: 0 0 auto;
+    max-inline-size: 100%;
+    max-block-size: 100%;
+    transform-origin: center center;
     border-radius: var(--imp-radius-xs);
     box-shadow:
       0 0 0 var(--imp-border-width) var(--imp-border-subtle),
       var(--imp-shadow-1);
+  }
+
+  .imp-wb-fb-stage:is([data-pan-mode='true'], [data-space-pan='true']),
+  .imp-wb-fb-stage:is([data-pan-mode='true'], [data-space-pan='true']) > imp-canvas-annotator [data-part='canvas'] {
+    cursor: grab;
+  }
+
+  .imp-wb-fb-stage[data-panning='true'],
+  .imp-wb-fb-stage[data-panning='true'] > imp-canvas-annotator [data-part='canvas'] {
+    cursor: grabbing;
   }
 
   .imp-wb-fb-empty {
@@ -527,8 +636,45 @@
   }
 
   .imp-wb-fb-actions > imp-button {
-    padding-inline: var(--imp-space-3);
+    gap: calc(var(--imp-space-1) + var(--imp-space-0h));
+    padding-inline: calc(var(--imp-space-2) + var(--imp-space-0h));
     font-weight: var(--imp-fw-semibold);
+  }
+
+  .imp-wb-fb-action-icon {
+    flex: 0 0 auto;
+    pointer-events: none;
+  }
+
+  .imp-wb-fb-action-label {
+    display: none;
+  }
+
+  .imp-wb-fb-kbd {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 1.375rem;
+    padding-block: var(--imp-space-0);
+    padding-inline: var(--imp-space-1);
+    border: var(--imp-border-width) solid var(--imp-border);
+    border-radius: var(--imp-radius-xs);
+    background-color: var(--imp-surface-3);
+    color: currentcolor;
+    font-family: var(--imp-font-mono);
+    font-size: var(--imp-fs-2xs);
+    font-weight: var(--imp-fw-medium);
+    line-height: var(--imp-lh-code);
+    font-variant-numeric: tabular-nums lining-nums;
+    direction: ltr;
+    unicode-bidi: isolate;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+
+  .imp-wb-fb-actions > imp-button[variant='primary'] .imp-wb-fb-kbd {
+    border-color: color-mix(in oklab, var(--imp-accent-fg) 38%, transparent);
+    background-color: color-mix(in oklab, var(--imp-accent) 84%, var(--imp-fg));
   }
 
   .imp-wb-fb-actions > imp-button[variant='outline'] {
@@ -542,17 +688,35 @@
     background-color: var(--imp-state-hover);
   }
 
+  /* Compact / coarse-pointer viewports: swap desktop icon+keycap badges for clean touch labels. */
+  @media (max-width: 34rem), (pointer: coarse) {
+    .imp-wb-fb-actions > imp-button {
+      padding-inline: var(--imp-space-3);
+    }
+
+    .imp-wb-fb-action-icon,
+    .imp-wb-fb-kbd {
+      display: none;
+    }
+
+    .imp-wb-fb-action-label {
+      display: inline;
+    }
+  }
+
   /* Compact / mobile breakpoint: single-line touch-friendly toolbar & keyboard-safe dialog frame. */
   @media (max-width: 34rem) {
     imp-dialog[data-widget='workbench.feedback'] .imp-dialog-surface,
     imp-dialog[data-widget='workbench.feedback'][data-shot-expanded='true'] .imp-dialog-surface {
-      inline-size: calc(100vi - 2 * var(--imp-space-3));
-      max-block-size: calc(
+      --_fb-dlg-max-h: calc(
         var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) -
         2 * var(--imp-space-3) -
         max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) -
         max(0px, var(--imp-inset-bottom) - var(--_dlg-vv-bottom, var(--imp-inset-kb)))
       );
+      inline-size: calc(100vi - 2 * var(--imp-space-3));
+      max-inline-size: calc(100vi - 2 * var(--imp-space-3));
+      max-block-size: var(--_fb-dlg-max-h);
     }
 
     imp-dialog[data-widget='workbench.feedback'] .imp-dialog-chrome,
@@ -566,10 +730,13 @@
       gap: var(--imp-space-2);
     }
 
+    .imp-wb-fb-fields {
+      gap: var(--imp-space-2);
+    }
+
     .imp-wb-fb-hint,
     .imp-wb-fb-sep,
-    .imp-wb-fb-swatches,
-    .imp-wb-fb-submit-ext {
+    .imp-wb-fb-swatches {
       display: none;
     }
 
@@ -583,18 +750,27 @@
       min-block-size: 2.375rem;
     }
 
+    .imp-wb-fb-zoom-readout {
+      min-block-size: 2.375rem;
+    }
+
     .imp-wb-fb-icon-btn .imp-wb-fb-icon {
       inline-size: var(--imp-icon-md);
       block-size: var(--imp-icon-md);
     }
+  }
 
-    .imp-wb-fb-stage > imp-canvas-annotator {
-      --_annot-max-h: clamp(11rem, 36svh, 19rem);
+  /* Narrow phones (e.g. 375px): override UA dialog max-width (100% - 6px - 2em) and tighten gutter
+     so 7 x 44px annotation controls fit cleanly on one row with zero horizontal overflow. */
+  @media (max-width: 25rem) {
+    imp-dialog[data-widget='workbench.feedback'] .imp-dialog-surface,
+    imp-dialog[data-widget='workbench.feedback'][data-shot-expanded='true'] .imp-dialog-surface {
+      inline-size: calc(100vi - 2 * var(--imp-space-2));
+      max-inline-size: calc(100vi - 2 * var(--imp-space-2));
     }
 
-    .imp-wb-fb-stage > imp-canvas-annotator > [data-part='stage'] {
-      block-size: clamp(11rem, 36svh, 19rem);
-      max-block-size: clamp(11rem, 36svh, 19rem);
+    .imp-wb-fb-form {
+      padding-inline: var(--imp-space-2);
     }
   }
 
@@ -614,6 +790,11 @@
     .imp-wb-fb-icon-btn {
       inline-size: var(--imp-touch-min);
       min-inline-size: var(--imp-touch-min);
+      min-block-size: var(--imp-touch-min);
+    }
+
+    .imp-wb-fb-zoom-readout {
+      min-inline-size: 3.75rem;
       min-block-size: var(--imp-touch-min);
     }
 
@@ -637,13 +818,60 @@
       gap: var(--imp-space-0h);
     }
 
-    .imp-wb-fb-tools {
+    .imp-wb-fb-tools,
+    .imp-wb-fb-zoom {
       gap: var(--imp-space-0h);
       padding-inline: var(--imp-space-1);
     }
 
     .imp-wb-fb-spacer {
       min-inline-size: var(--imp-space-0h);
+    }
+  }
+
+  /* Short landscape viewports (e.g. 851x488): side-by-side fields keep all 4 screenshot corners in view. */
+  @media (min-width: 40rem) and (max-height: 36rem) {
+    imp-dialog[data-widget='workbench.feedback'] .imp-dialog-surface,
+    imp-dialog[data-widget='workbench.feedback'][data-shot-expanded='true'] .imp-dialog-surface {
+      --_fb-dlg-max-h: calc(
+        var(--_dlg-vv-h, calc(100dvb - var(--imp-inset-kb))) -
+        2 * var(--imp-space-2) -
+        max(0px, var(--imp-inset-top) - var(--_dlg-vv-top, 0px)) -
+        max(0px, var(--imp-inset-bottom) - var(--_dlg-vv-bottom, var(--imp-inset-kb)))
+      );
+    }
+
+    imp-dialog[data-widget='workbench.feedback'] .imp-dialog-chrome,
+    .imp-wb-fb-footer {
+      min-block-size: 2.5rem;
+      padding-block: var(--imp-space-1);
+    }
+
+    .imp-wb-fb-form {
+      padding-block: var(--imp-space-2);
+      gap: var(--imp-space-2);
+    }
+
+    imp-dialog[data-widget='workbench.feedback'][data-shot-expanded='true'] .imp-wb-fb-fields {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+      gap: var(--imp-space-2);
+      align-items: start;
+    }
+
+    imp-dialog[data-widget='workbench.feedback'][data-shot-expanded='true'] .imp-wb-fb-hint {
+      display: none;
+    }
+
+    imp-dialog[data-widget='workbench.feedback'][data-shot-expanded='true'] .imp-wb-fb-field imp-textarea textarea {
+      min-block-size: 2.25rem;
+      block-size: 2.25rem;
+      padding-block: var(--imp-space-1);
+    }
+
+    .imp-wb-fb-stage {
+      --_fb-stage-min-h: 7.5rem;
+      --_fb-stage-pad: var(--imp-space-1);
     }
   }
 
@@ -659,9 +887,115 @@
     }
   }
 
+  /* Stroked multi-part bug icon rendered inside the fixed top-right topbar feedback button. */
+  .imp-wb-fb-bug-svg {
+    display: block;
+    inline-size: var(--imp-icon-lg);
+    block-size: var(--imp-icon-lg);
+    overflow: visible;
+    pointer-events: none;
+  }
+
+  .imp-wb-fb-bug-svg :is(.imp-bug-body, .imp-bug-ant-l, .imp-bug-ant-r, .imp-bug-legs-a, .imp-bug-legs-b) {
+    transform-box: view-box;
+  }
+
+  .imp-bug-body {
+    transform-origin: 12px 14px;
+  }
+
+  .imp-bug-ant-l {
+    transform-origin: 10.2px 6.8px;
+  }
+
+  .imp-bug-ant-r {
+    transform-origin: 13.8px 6.8px;
+  }
+
+  .imp-bug-legs-a,
+  .imp-bug-legs-b {
+    transform-origin: 12px 14.2px;
+  }
+
+  @keyframes imp-bug-body-wiggle {
+    0%, 100% { transform: translate3d(0, 0, 0) rotate(0deg); }
+    25% { transform: translate3d(0, -0.7px, 0) rotate(-6deg); }
+    50% { transform: translate3d(0, -0.2px, 0) rotate(6deg); }
+    75% { transform: translate3d(0, -0.6px, 0) rotate(-3.5deg); }
+  }
+
+  @keyframes imp-bug-ant-l-twitch {
+    0%, 100% { transform: rotate(0deg); }
+    30% { transform: rotate(-16deg); }
+    65% { transform: rotate(10deg); }
+  }
+
+  @keyframes imp-bug-ant-r-twitch {
+    0%, 100% { transform: rotate(0deg); }
+    30% { transform: rotate(16deg); }
+    65% { transform: rotate(-10deg); }
+  }
+
+  @keyframes imp-bug-legs-a-scuttle {
+    0%, 100% { transform: rotate(0deg); }
+    50% { transform: rotate(-9deg); }
+  }
+
+  @keyframes imp-bug-legs-b-scuttle {
+    0%, 100% { transform: rotate(0deg); }
+    50% { transform: rotate(9deg); }
+  }
+
+  @media (hover: hover) {
+    .imp-wb-feedback-btn:where(:hover):where(:not(:disabled)) .imp-bug-body {
+      animation: imp-bug-body-wiggle 0.56s var(--imp-ease-standard) infinite;
+    }
+
+    .imp-wb-feedback-btn:where(:hover):where(:not(:disabled)) .imp-bug-ant-l {
+      animation: imp-bug-ant-l-twitch 0.42s ease-in-out infinite;
+    }
+
+    .imp-wb-feedback-btn:where(:hover):where(:not(:disabled)) .imp-bug-ant-r {
+      animation: imp-bug-ant-r-twitch 0.42s ease-in-out infinite;
+    }
+
+    .imp-wb-feedback-btn:where(:hover):where(:not(:disabled)) .imp-bug-legs-a {
+      animation: imp-bug-legs-a-scuttle 0.34s ease-in-out infinite;
+    }
+
+    .imp-wb-feedback-btn:where(:hover):where(:not(:disabled)) .imp-bug-legs-b {
+      animation: imp-bug-legs-b-scuttle 0.34s ease-in-out infinite;
+    }
+  }
+
+  .imp-wb-feedback-btn:where(:focus-visible):where(:not(:disabled)) .imp-bug-body {
+    animation: imp-bug-body-wiggle 0.56s var(--imp-ease-standard) infinite;
+  }
+
+  .imp-wb-feedback-btn:where(:focus-visible):where(:not(:disabled)) .imp-bug-ant-l {
+    animation: imp-bug-ant-l-twitch 0.42s ease-in-out infinite;
+  }
+
+  .imp-wb-feedback-btn:where(:focus-visible):where(:not(:disabled)) .imp-bug-ant-r {
+    animation: imp-bug-ant-r-twitch 0.42s ease-in-out infinite;
+  }
+
+  .imp-wb-feedback-btn:where(:focus-visible):where(:not(:disabled)) .imp-bug-legs-a {
+    animation: imp-bug-legs-a-scuttle 0.34s ease-in-out infinite;
+  }
+
+  .imp-wb-feedback-btn:where(:focus-visible):where(:not(:disabled)) .imp-bug-legs-b {
+    animation: imp-bug-legs-b-scuttle 0.34s ease-in-out infinite;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     :root:not([data-motion='full']) :is(.imp-wb-fb-shot, .imp-wb-fb-chevron, .imp-wb-fb-swatches, .imp-wb-fb-swatch-dot) {
       transition: none;
+    }
+
+    :root:not([data-motion='full']) .imp-wb-feedback-btn :is(.imp-bug-body, .imp-bug-ant-l, .imp-bug-ant-r, .imp-bug-legs-a, .imp-bug-legs-b) {
+      animation: none;
+      transform: none;
     }
 
     :root:not([data-motion='full']) imp-dialog[data-widget='workbench.feedback'][data-dismiss-kind='send'] .imp-dialog-surface[data-state='exiting'] {
@@ -689,10 +1023,22 @@
       outline: 2px solid Highlight;
       outline-offset: 1px;
     }
+
+    .imp-wb-fb-kbd,
+    .imp-wb-fb-actions > imp-button[variant='primary'] .imp-wb-fb-kbd {
+      border-color: currentcolor;
+      background-color: transparent;
+      color: currentcolor;
+    }
   }
 
   :root:is([data-motion='reduce'], [data-motion='reduced']) :is(.imp-wb-fb-shot, .imp-wb-fb-chevron, .imp-wb-fb-swatches, .imp-wb-fb-swatch-dot) {
     transition: none;
+  }
+
+  :root:is([data-motion='reduce'], [data-motion='reduced']) .imp-wb-feedback-btn :is(.imp-bug-body, .imp-bug-ant-l, .imp-bug-ant-r, .imp-bug-legs-a, .imp-bug-legs-b) {
+    animation: none;
+    transform: none;
   }
 
   :root:is([data-motion='reduce'], [data-motion='reduced']) imp-dialog[data-widget='workbench.feedback'][data-dismiss-kind='send'] .imp-dialog-surface[data-state='exiting'] {

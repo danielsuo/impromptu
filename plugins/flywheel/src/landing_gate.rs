@@ -1,0 +1,505 @@
+//! Fail-closed `store.commit.before` landing gate (`group = "landing_gate"`, `kind = "policy"`).
+//!
+//! Vetoes transitioning a code task to `status:done` (or `status:resolved`) when:
+//! - `require_submitted_on_done` is enabled and `pending_cl` lacks a verified `submitted_cl`, or
+//! - `require_dev_gate && promotion.dev_url.is_some()` and a repo-code task lacks a `dev_verified`
+//!   receipt/tag.
+//!
+//! Cleanly allows explicit `hold_pending`, exempt resolutions (`already_shipped`, `no_code`,
+//! `duplicate`, `wontfix`), and non-code tasks.
+
+use crate::config::{sanitize_slug, FlywheelConfig};
+use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
+use impromptu_core::{Context, Func, Input, Output, Plugin, StateFn};
+use impromptu_store::{CommitOp, Node, EVENT_STORE_COMMIT_BEFORE};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
+
+pub const LANDING_GATE_NAME: &str = "landing_gate";
+pub const EVENT_TRACE_LANDING_BLOCKED: &str = "trace.flywheel_landing_blocked";
+
+const EXEMPT_RESOLUTIONS: &[&str] = &["already_shipped", "no_code", "duplicate", "wontfix"];
+const VERIFY_SUBMITTED_TIMEOUT_SECS: u64 = 30;
+
+/// Store-scoped fail-closed landing gate (`name() == "landing_gate"`).
+#[derive(Clone, Debug, Default)]
+pub struct LandingGate {
+    pub config: FlywheelConfig,
+}
+
+impl LandingGate {
+    pub fn new(config: FlywheelConfig) -> Self {
+        Self { config }
+    }
+
+    pub async fn on_before(&self, payload: &Value, sf: &StateFn) -> Result<Output, String> {
+        if !self.config.enabled {
+            return Ok(Output::default());
+        }
+        let ops = parse_before_ops(payload)?;
+        let projected = project_batch_nodes(&ops, sf).await?;
+
+        for (task_id, proj) in &projected {
+            if proj.deleted || !has_tag(&proj.tags, "task") {
+                continue;
+            }
+            let next_done = is_done_status(&proj.tags, &proj.body);
+            if !next_done {
+                continue;
+            }
+            let prev_done = proj.existed && is_done_status(&proj.prev_tags, &proj.prev_body);
+            let prev_pending = extract_cl_token(&proj.prev_body, "pending_cl");
+            let next_pending = extract_cl_token(&proj.body, "pending_cl");
+            let next_submitted = extract_cl_token(&proj.body, "submitted_cl");
+            let prev_submitted = extract_cl_token(&proj.prev_body, "submitted_cl");
+
+            // Allow benign edits to already-done tasks unless they strip `submitted_cl`,
+            // introduce a new unsubmitted `pending_cl`, or strip `dev_verified` on a code task.
+            let stripped_submitted =
+                prev_done && prev_submitted.is_some() && next_submitted.is_none();
+            let introduced_unsubmitted_pending = prev_done
+                && next_pending.is_some()
+                && next_submitted.is_none()
+                && (prev_pending != next_pending || prev_submitted.is_some());
+            let stripped_dev_verified = prev_done
+                && self.config.should_enforce_dev_gate()
+                && has_valid_dev_verified(
+                    &proj.prev_tags,
+                    &proj.prev_body,
+                    prev_submitted.as_deref(),
+                )
+                && !has_valid_dev_verified(&proj.tags, &proj.body, next_submitted.as_deref());
+            if prev_done
+                && !stripped_submitted
+                && !introduced_unsubmitted_pending
+                && !stripped_dev_verified
+            {
+                continue;
+            }
+
+            if is_exempt_from_landing_gate(&proj.tags, &proj.body) {
+                continue;
+            }
+
+            // 1. Check submitted_cl when pending_cl is present (or was stripped in the same commit
+            //    that closed the task without setting submitted_cl or an exempt resolution).
+            let effective_pending = next_pending.as_deref().or(prev_pending.as_deref());
+            if self.config.require_submitted_on_done && effective_pending.is_some() {
+                let Some(ref sub) = next_submitted else {
+                    let pending_label = effective_pending.unwrap_or("unknown");
+                    return Err(format!(
+                        "cannot close '{task_id}' as status:done: pending_cl '{pending_label}' has no verified submitted_cl (next step: submit -> dev gate -> promote -> done; or tag 'hold_pending' / set resolution='already_shipped'|'no_code'|'duplicate'|'wontfix')"
+                    ));
+                };
+                if let Some(ref verify_cmd) = self.config.landing.verify_submitted_cmd {
+                    verify_submitted_cl(verify_cmd, task_id, sub).await?;
+                }
+            } else if self.config.require_submitted_on_done {
+                if let (Some(sub), Some(verify_cmd)) =
+                    (next_submitted.as_ref(), self.config.landing.verify_submitted_cmd.as_ref())
+                {
+                    verify_submitted_cl(verify_cmd, task_id, sub).await?;
+                }
+            }
+
+            // 2. Check dev_verified when dev_url + require_dev_gate are active and task touches code.
+            if self.config.should_enforce_dev_gate()
+                && task_touches_repo_code(
+                    &proj.tags,
+                    &proj.body,
+                    effective_pending,
+                    next_submitted.as_deref(),
+                )
+            {
+                let dev_url = self.config.promotion.dev_url.as_deref().unwrap_or("");
+                if !has_valid_dev_verified(&proj.tags, &proj.body, next_submitted.as_deref()) {
+                    return Err(format!(
+                        "cannot close '{task_id}' as status:done: missing dev_verified receipt for dev_url '{dev_url}' (next step: submit -> dev gate -> promote -> done; or tag 'hold_pending' / set resolution='already_shipped'|'no_code'|'duplicate'|'wontfix')"
+                    ));
+                }
+            }
+        }
+
+        Ok(Output::default())
+    }
+}
+
+impl Plugin for LandingGate {
+    fn name(&self) -> &str {
+        LANDING_GATE_NAME
+    }
+
+    fn register(&self, ctx: &mut Context) -> Result<(), String> {
+        self.config.validate()?;
+        if !self.config.enabled {
+            return Ok(());
+        }
+        let gate = self.clone();
+        ctx.func(impromptu_core::annotate_contract(
+            Func::on(
+                LANDING_GATE_NAME,
+                [EVENT_STORE_COMMIT_BEFORE],
+                move |inp: Input, state: Option<StateFn>| {
+                    let gate = gate.clone();
+                    async move {
+                        let Some(sf) = state else {
+                            return Ok(Output::default());
+                        };
+                        gate.on_before(&inp.event.payload, &sf).await
+                    }
+                },
+            ),
+            "Fail-closed landing gate blocking status:done on unsubmitted pending_cl or missing dev_verified receipt.",
+            &[EVENT_TRACE_LANDING_BLOCKED],
+            &["node:*"],
+            &[],
+            &["store"],
+        ));
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProjectedTask {
+    existed: bool,
+    deleted: bool,
+    prev_tags: Vec<String>,
+    prev_body: Value,
+    tags: Vec<String>,
+    body: Value,
+}
+
+fn parse_before_ops(payload: &Value) -> Result<Vec<CommitOp>, String> {
+    let ops_val = payload
+        .get("ops")
+        .ok_or_else(|| "store.commit.before payload missing 'ops'".to_string())?;
+    serde_json::from_value::<Vec<CommitOp>>(ops_val.clone())
+        .map_err(|e| format!("invalid store.commit.before ops: {e}"))
+}
+
+async fn read_node(sf: &StateFn, id: &str) -> Result<Option<Node>, String> {
+    let Some(val) = sf(format!("node:{id}")).await? else {
+        return Ok(None);
+    };
+    serde_json::from_value::<Node>(val).map(Some).map_err(|e| format!("decode node '{id}': {e}"))
+}
+
+async fn project_batch_nodes(
+    ops: &[CommitOp],
+    sf: &StateFn,
+) -> Result<BTreeMap<String, ProjectedTask>, String> {
+    let mut map: BTreeMap<String, ProjectedTask> = BTreeMap::new();
+    let mut seq = 0usize;
+
+    for op in ops {
+        match op {
+            CommitOp::PutNode { id, tags, body, .. } => {
+                let nid = match id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(s) => s.to_string(),
+                    None => {
+                        seq += 1;
+                        format!("__new_{seq}")
+                    }
+                };
+                if !map.contains_key(&nid) {
+                    let prev =
+                        if nid.starts_with("__new_") { None } else { read_node(sf, &nid).await? };
+                    let entry = match prev {
+                        Some(n) => ProjectedTask {
+                            existed: !n.deleted,
+                            deleted: n.deleted,
+                            prev_tags: n.tags.clone(),
+                            prev_body: n.body.clone(),
+                            tags: n.tags,
+                            body: n.body,
+                        },
+                        None => ProjectedTask {
+                            prev_body: json!({}),
+                            body: json!({}),
+                            ..ProjectedTask::default()
+                        },
+                    };
+                    map.insert(nid.clone(), entry);
+                }
+                let entry = map.get_mut(&nid).expect("just inserted");
+                entry.deleted = false;
+                merge_tags(&mut entry.tags, tags);
+                entry.body = body.clone();
+            }
+            CommitOp::AddTags { id, tags, .. } => {
+                let nid = id.trim().to_string();
+                if nid.is_empty() {
+                    continue;
+                }
+                ensure_loaded(&mut map, &nid, sf).await?;
+                if let Some(entry) = map.get_mut(&nid) {
+                    merge_tags(&mut entry.tags, tags);
+                }
+            }
+            CommitOp::RemoveTags { id, tags, .. } => {
+                let nid = id.trim().to_string();
+                if nid.is_empty() {
+                    continue;
+                }
+                ensure_loaded(&mut map, &nid, sf).await?;
+                if let Some(entry) = map.get_mut(&nid) {
+                    let drop_set: BTreeSet<&str> =
+                        tags.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+                    entry.tags.retain(|t| !drop_set.contains(t.trim()));
+                }
+            }
+            CommitOp::DeleteNode { id, .. } => {
+                let nid = id.trim().to_string();
+                if nid.is_empty() {
+                    continue;
+                }
+                ensure_loaded(&mut map, &nid, sf).await?;
+                if let Some(entry) = map.get_mut(&nid) {
+                    entry.deleted = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(map)
+}
+
+async fn ensure_loaded(
+    map: &mut BTreeMap<String, ProjectedTask>,
+    nid: &str,
+    sf: &StateFn,
+) -> Result<(), String> {
+    if map.contains_key(nid) {
+        return Ok(());
+    }
+    if let Some(n) = read_node(sf, nid).await? {
+        map.insert(
+            nid.to_string(),
+            ProjectedTask {
+                existed: !n.deleted,
+                deleted: n.deleted,
+                prev_tags: n.tags.clone(),
+                prev_body: n.body.clone(),
+                tags: n.tags,
+                body: n.body,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn merge_tags(dst: &mut Vec<String>, src: &[String]) {
+    for tag in src {
+        let t = tag.trim();
+        if !t.is_empty() && !dst.iter().any(|existing| existing == t) {
+            dst.push(t.to_string());
+        }
+    }
+}
+
+pub(crate) fn has_tag(tags: &[String], want: &str) -> bool {
+    tags.iter().any(|t| t.eq_ignore_ascii_case(want))
+}
+
+pub(crate) fn is_done_status(tags: &[String], body: &Value) -> bool {
+    let mut found_status_tag = false;
+    for t in tags {
+        if let Some(rest) = t.strip_prefix("status:") {
+            let s = rest.trim().to_ascii_lowercase();
+            if !s.is_empty() {
+                found_status_tag = true;
+                if matches!(s.as_str(), "done" | "resolved") {
+                    return true;
+                }
+            }
+        }
+    }
+    if found_status_tag {
+        return false;
+    }
+    body.get("status")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|s| matches!(s.as_str(), "done" | "resolved"))
+}
+
+fn is_exempt_from_landing_gate(tags: &[String], body: &Value) -> bool {
+    if has_tag(tags, "hold_pending")
+        || body.get("hold_pending").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    if let Some(res) = body.get("resolution").and_then(Value::as_str) {
+        let low = res.trim().to_ascii_lowercase();
+        if EXEMPT_RESOLUTIONS.contains(&low.as_str()) {
+            return true;
+        }
+    }
+    tags.iter().any(|t| {
+        t.strip_prefix("resolution:")
+            .map(|r| r.trim().to_ascii_lowercase())
+            .is_some_and(|r| EXEMPT_RESOLUTIONS.contains(&r.as_str()))
+    })
+}
+
+pub(crate) fn extract_cl_token(body: &Value, key: &str) -> Option<String> {
+    match body.get(key)? {
+        Value::Number(n) => n.as_u64().filter(|&v| v > 0).map(|v| v.to_string()),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() || t == "0" {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn task_touches_repo_code(
+    tags: &[String],
+    body: &Value,
+    pending_cl: Option<&str>,
+    submitted_cl: Option<&str>,
+) -> bool {
+    if has_tag(tags, "non_code") || has_tag(tags, "no_code") {
+        return false;
+    }
+    if pending_cl.is_some()
+        || submitted_cl.is_some()
+        || has_tag(tags, "code")
+        || body.get("touches_code").and_then(Value::as_bool) == Some(true)
+    {
+        return true;
+    }
+    if tags.iter().any(|t| t.strip_prefix("scope:").map(str::trim).is_some_and(|s| !s.is_empty())) {
+        return true;
+    }
+    for key in ["scopes", "file_scopes", "paths"] {
+        if let Some(arr) = body.get(key).and_then(Value::as_array) {
+            if arr.iter().filter_map(Value::as_str).any(|s| !s.trim().is_empty()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_cl_number(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if let Some(n) = trimmed.parse::<u64>().ok().filter(|&n| n > 0) {
+        return Some(n);
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    let stripped =
+        lowered.strip_prefix("cl/").or_else(|| lowered.strip_prefix('#')).unwrap_or(&lowered);
+    stripped.trim().parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+fn revision_satisfies_submitted(rev: &str, submitted_num: Option<u64>) -> bool {
+    let trimmed = rev.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    match (submitted_num, parse_cl_number(trimmed)) {
+        (Some(sub_n), Some(ver_n)) => ver_n >= sub_n,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
+fn has_valid_dev_verified(tags: &[String], body: &Value, submitted_cl: Option<&str>) -> bool {
+    let submitted_num = submitted_cl.and_then(parse_cl_number);
+
+    // Inspect explicit `dev_verified:<rev>` tags first so stale tags never bypass a newer CL.
+    let mut saw_stamped_tag = false;
+    let mut any_valid_stamped_tag = false;
+    let mut saw_bare_tag = false;
+    for t in tags {
+        let trimmed = t.trim();
+        if trimmed.eq_ignore_ascii_case("dev_verified") {
+            saw_bare_tag = true;
+        } else if let Some(rest) =
+            trimmed.strip_prefix("dev_verified:").or_else(|| trimmed.strip_prefix("DEV_VERIFIED:"))
+        {
+            let rev = rest.trim();
+            if !rev.is_empty() {
+                saw_stamped_tag = true;
+                if revision_satisfies_submitted(rev, submitted_num) {
+                    any_valid_stamped_tag = true;
+                }
+            }
+        }
+    }
+    if any_valid_stamped_tag {
+        return true;
+    }
+    if saw_bare_tag && !saw_stamped_tag {
+        return true;
+    }
+
+    if let Some(cl) = extract_cl_token(body, "dev_verified_cl") {
+        return revision_satisfies_submitted(&cl, submitted_num);
+    }
+
+    match body.get("dev_verified") {
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(s)) => revision_satisfies_submitted(s, submitted_num),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .is_some_and(|ver_n| ver_n > 0 && submitted_num.is_none_or(|sub_n| ver_n >= sub_n)),
+        Some(v @ Value::Object(obj)) => {
+            if obj.get("gate_passed").and_then(Value::as_bool) == Some(false)
+                || obj.get("ok").and_then(Value::as_bool) == Some(false)
+            {
+                return false;
+            }
+            for key in ["build_cl", "cl", "commit"] {
+                if let Some(tok) = extract_cl_token(v, key) {
+                    return revision_satisfies_submitted(&tok, submitted_num);
+                }
+            }
+            obj.get("gate_passed").and_then(Value::as_bool) == Some(true)
+                || obj.get("ok").and_then(Value::as_bool) == Some(true)
+        }
+        _ => false,
+    }
+}
+
+async fn verify_submitted_cl(
+    argv: &[String],
+    task_id: &str,
+    submitted_cl: &str,
+) -> Result<(), String> {
+    let clean_task = sanitize_slug("task_id", task_id)?;
+    let clean_cl = sanitize_slug("submitted_cl", submitted_cl)?;
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..]);
+    scrub_std_child_env(&mut cmd, &[]);
+    cmd.env("FLYWHEEL_TASK_ID", clean_task).env("FLYWHEEL_SUBMITTED_CL", clean_cl);
+    let outcome = run_command_pgid(
+        cmd,
+        None,
+        std::time::Duration::from_secs(VERIFY_SUBMITTED_TIMEOUT_SECS),
+        None,
+    )
+    .await
+    .map_err(|e| {
+        format!("cannot close '{task_id}' as status:done: failed to run verify_submitted_cmd: {e}")
+    })?;
+    match outcome {
+        CommandRunOutcome::Exited { code: 0, .. } => Ok(()),
+        CommandRunOutcome::Exited { code, stderr, .. } => {
+            let err_text = String::from_utf8_lossy(&stderr).trim().to_string();
+            let detail = if err_text.is_empty() { format!("exit {code}") } else { err_text };
+            Err(format!(
+                "cannot close '{task_id}' as status:done: submitted_cl '{clean_cl}' failed verification ({detail}) (next step: submit -> dev gate -> promote -> done)"
+            ))
+        }
+        CommandRunOutcome::TimedOut | CommandRunOutcome::Cancelled => Err(format!(
+            "cannot close '{task_id}' as status:done: verify_submitted_cmd timed out verifying submitted_cl '{clean_cl}'"
+        )),
+    }
+}

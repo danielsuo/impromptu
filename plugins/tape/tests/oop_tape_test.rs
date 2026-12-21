@@ -1,8 +1,9 @@
 //! Integration tests for non-native `impromptu-tape` (`plugins/tape/plugin.toml`) via `ExecPlugins`.
 
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
 use crate::common::*;
-use impromptu_host::plugin::{plugin_spec_from_manifest_toml, Capability, ExecPlugins};
+use impromptu_core::plugin::{plugin_spec_from_manifest_toml, Capability};
+use impromptu_turn::plugin::ExecPlugins;
 use impromptu_tape::trace_db::{traces_db_path_for_store, TraceDb};
 use impromptu_tape::{read_tape_log, reconstruct_branch_from_path, replay};
 use std::collections::BTreeMap;
@@ -93,13 +94,20 @@ async fn oop_tape_records_jsonl_traces_db_and_restores_branch_on_turn_start() {
 
 #[tokio::test] // allow_core_test
 async fn oop_tape_flushes_turn2_chunks_on_250ms_timer_and_skips_restore_when_messages_non_empty() {
-    use impromptu_host::plugin::{
-        EventHandleResult, EventParams, HelloParams, HelloReply, ShutdownParams,
-        CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_EVENT_OBSERVE, METHOD_PLUGIN_HELLO,
+    use impromptu_core::plugin::{
+        EventParams,
+        HelloParams,
+        HelloReply,
+        ShutdownParams,
+        CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE,
+        METHOD_EVENT_OBSERVE,
+        METHOD_PLUGIN_HELLO,
         METHOD_PLUGIN_SHUTDOWN,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
-    use impromptu_host::{Message, TurnState as State};
+    use impromptu_turn::plugin::EventHandleResult;
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::{Message, TurnState as State};
     use impromptu_tape::stdio_plugin::{run_plugin_io, TapeEnvConfig};
     use impromptu_tape::Tape;
     use tokio::io::BufReader;
@@ -246,10 +254,10 @@ async fn oop_tape_flushes_turn2_chunks_on_250ms_timer_and_skips_restore_when_mes
     assert!(flushed, "Turn 2 short model.chunk failed to flush via 250ms timer after Turn 1 turn.done");
 
     // Verify `tape/latest_seq`, `tape/since_seq`, and `tape/skill_usage` RPC queries over the live peer.
-    let latest: impromptu_host::plugin::TapeLatestSeqResult = peer
+    let latest: impromptu_tape::rpc::TapeLatestSeqResult = peer
         .call_typed(
-            impromptu_host::plugin::METHOD_TAPE_LATEST_SEQ,
-            &impromptu_host::plugin::TapeLatestSeqParams::default(),
+            impromptu_tape::rpc::METHOD_TAPE_LATEST_SEQ,
+            &impromptu_tape::rpc::TapeLatestSeqParams::default(),
             None,
             None,
         )
@@ -258,8 +266,8 @@ async fn oop_tape_flushes_turn2_chunks_on_250ms_timer_and_skips_restore_when_mes
     assert!(latest.seq > 0);
     let since: impromptu_tape::TapeSinceSeqResult = peer
         .call_typed(
-            impromptu_host::plugin::METHOD_TAPE_SINCE_SEQ,
-            &impromptu_host::plugin::TapeSinceSeqParams {
+            impromptu_tape::rpc::METHOD_TAPE_SINCE_SEQ,
+            &impromptu_tape::rpc::TapeSinceSeqParams {
                 agent_id: Some("w-multi".into()),
                 limit: 50,
                 ..Default::default()
@@ -272,8 +280,8 @@ async fn oop_tape_flushes_turn2_chunks_on_250ms_timer_and_skips_restore_when_mes
     assert!(since.entries.iter().any(|e| e.kind == "model.chunk"));
     let usage: impromptu_tape::TapeSkillUsageResult = peer
         .call_typed(
-            impromptu_host::plugin::METHOD_TAPE_SKILL_USAGE,
-            &impromptu_host::plugin::TapeSkillUsageParams::default(),
+            impromptu_tape::rpc::METHOD_TAPE_SKILL_USAGE,
+            &impromptu_tape::rpc::TapeSkillUsageParams::default(),
             None,
             None,
         )
@@ -293,12 +301,19 @@ async fn oop_tape_flushes_turn2_chunks_on_250ms_timer_and_skips_restore_when_mes
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // allow_core_test
 async fn oop_tape_rewind_rpc_branches_next_turn_without_truncation() {
-    use impromptu_host::plugin::{
-        EventHandleResult, EventParams, HelloParams, HelloReply, ShutdownParams,
-        CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    use impromptu_core::plugin::{
+        EventParams,
+        HelloParams,
+        HelloReply,
+        ShutdownParams,
+        CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO,
+        METHOD_PLUGIN_SHUTDOWN,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
-    use impromptu_host::TurnState as State;
+    use impromptu_turn::plugin::EventHandleResult;
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::TurnState as State;
     use impromptu_tape::stdio_plugin::{run_plugin_io, TapeEnvConfig};
     use tokio::io::BufReader;
 
@@ -556,12 +571,19 @@ async fn oop_tape_rewind_rpc_branches_next_turn_without_truncation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)] // allow_core_test
 async fn oop_tape_rewind_twice_past_root_rejects_forward_jump() {
-    use impromptu_host::plugin::{
-        EventHandleResult, EventParams, HelloParams, HelloReply, ShutdownParams,
-        CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    use impromptu_core::plugin::{
+        EventParams,
+        HelloParams,
+        HelloReply,
+        ShutdownParams,
+        CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO,
+        METHOD_PLUGIN_SHUTDOWN,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
-    use impromptu_host::TurnState as State;
+    use impromptu_turn::plugin::EventHandleResult;
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::TurnState as State;
     use impromptu_tape::stdio_plugin::{run_plugin_io, TapeEnvConfig};
     use tokio::io::BufReader;
 
@@ -696,13 +718,20 @@ async fn oop_tape_rewind_twice_past_root_rejects_forward_jump() {
 
 #[tokio::test]
 async fn oop_tape_fork_branch_summary_injection_and_rpc_over_serve_io() {
-    use impromptu_host::plugin::{
-        EventHandleResult, EventParams, HelloParams, HelloReply, ShutdownParams,
-        CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    use impromptu_core::plugin::{
+        EventParams,
+        HelloParams,
+        HelloReply,
+        ShutdownParams,
+        CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO,
+        METHOD_PLUGIN_SHUTDOWN,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::plugin::EventHandleResult;
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
     use impromptu_core::{Event, Func};
-    use impromptu_host::{ModelReply, TurnState as State};
+    use impromptu_turn::{ModelReply, TurnState as State};
     use impromptu_tape::stdio_plugin::{
         run_plugin_io, TapeBranchSummaryParams, TapeBranchSummaryResult, TapeEnvConfig,
         METHOD_TAPE_BRANCH_SUMMARY,
@@ -969,4 +998,252 @@ async fn oop_tape_fork_branch_summary_injection_and_rpc_over_serve_io() {
 
     let child_log = read_tape_log(std::path::Path::new(&child_path)).unwrap();
     assert_eq!(child_log.header.branch_summary.as_ref().unwrap().outcome, "failed");
+}
+
+#[tokio::test] // allow_core_test
+async fn oop_tape_fork_hello_skips_superseded_blobs_and_contended_traces_db() {
+    use impromptu_core::plugin::{
+        EventParams, HelloParams, HelloReply, ShutdownParams, CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    };
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_tape::stdio_plugin::{run_plugin_io, TapeEnvConfig};
+    use impromptu_turn::plugin::EventHandleResult;
+    use serde_json::{json, Map, Value};
+    use std::io::Write as _;
+    use std::time::{Duration, Instant};
+    use tokio::io::BufReader;
+
+    let tmp = td();
+    let traj_dir = tmp.path().join("trajectories/2026-12-20");
+    let blobs_dir = tmp.path().join("blobs");
+    std::fs::create_dir_all(&traj_dir).unwrap();
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+
+    // Realistic structured ~500 KB `skills.role_bindings` blob referenced by the winning delta;
+    // node 1 references a superseded missing blob so eager per-node blob loading fails immediately.
+    let mut bindings = Map::new();
+    for i in 0..2_500 {
+        bindings.insert(
+            format!("skill_{i:04}"),
+            json!({"roles": ["lead", "worker"], "path": format!("/skills/s_{i:04}/SKILL.md"), "desc": "x".repeat(120)}),
+        );
+    }
+    let live_sha = "live_role_bindings_v2";
+    std::fs::write(
+        blobs_dir.join(format!("{live_sha}.json")),
+        serde_json::to_vec(&Value::Object(bindings)).unwrap(),
+    )
+    .unwrap();
+
+    let parent_tape = traj_dir.join("lead-trunk.jsonl");
+    let mut f = std::io::BufWriter::new(std::fs::File::create(&parent_tape).unwrap());
+    writeln!(f, "{}", json!({"header": {"session_id": "lead-trunk", "branch_id": "main"}})).unwrap();
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "id": "lead:r1",
+            "seq": 1,
+            "ts_ms": 1,
+            "kind": "event",
+            "input": {"mid_turn": false},
+            "output": {"kind": "external", "payload": {"source": "cli", "text": "hello trunk"}},
+            "duration_ms": 0,
+            "plugin_state": {
+                "skills.role_bindings": {"$blob": "superseded_missing_blob"},
+                "stale_key": "drop_me",
+                "tape": {"branch_id": "main"}
+            }
+        })
+    )
+    .unwrap();
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "id": "lead:r2",
+            "parent_id": "lead:r1",
+            "seq": 2,
+            "ts_ms": 2,
+            "kind": "config",
+            "input": null,
+            "output": {"prompt": "sys-prompt"},
+            "duration_ms": 0,
+            "plugin_state_delta": {
+                "set": {"skills.role_bindings": {"$blob": live_sha}},
+                "removed": ["stale_key"]
+            }
+        })
+    )
+    .unwrap();
+    let mut prev = "lead:r2".to_string();
+    let mut seq = 2u64;
+    for _ in 0..800 {
+        seq += 1;
+        let id = format!("lead:r{seq}");
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "id": id,
+                "parent_id": prev,
+                "seq": seq,
+                "ts_ms": seq,
+                "kind": "callback",
+                "input": {"kind": "step.start", "name": "noop"},
+                "output": {"Ok": {}},
+                "duration_ms": 0,
+                "plugin_state_delta": {}
+            })
+        )
+        .unwrap();
+        prev = id;
+    }
+    seq += 1;
+    let model_id = format!("lead:r{seq}");
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "id": model_id,
+            "parent_id": prev,
+            "seq": seq,
+            "ts_ms": seq,
+            "kind": "model",
+            "input": {"messages": [{"$blob": "unused_model_input_blob"}], "tools": {"$blob": "unused_tools_blob"}},
+            "output": {"Ok": {"text": "trunk reply"}},
+            "duration_ms": 1,
+            "plugin_state_delta": {}
+        })
+    )
+    .unwrap();
+    seq += 1;
+    let tip_id = format!("lead:r{seq}");
+    writeln!(
+        f,
+        "{}",
+        json!({
+            "id": tip_id,
+            "parent_id": model_id,
+            "seq": seq,
+            "ts_ms": seq,
+            "kind": "turn.done",
+            "input": {"turn": 1, "steps": 1, "status": "completed"},
+            "output": {"reply": "trunk reply"},
+            "duration_ms": 0,
+            "plugin_state_delta": {}
+        })
+    )
+    .unwrap();
+    f.flush().unwrap();
+    drop(f);
+
+    // 1. Direct reconstruction preserves final plugin_state (including blob + removed key) and
+    //    messages without loading superseded plugin_state blobs or unused model input blobs.
+    let br = reconstruct_branch_from_path(&parent_tape, Some(&tip_id)).unwrap();
+    assert_eq!(br.state.turns, 1);
+    assert_eq!(br.state.messages.len(), 3);
+    assert_eq!(br.state.messages[0].role, "system");
+    assert_eq!(br.state.messages[0].content, "sys-prompt");
+    assert_eq!(br.state.messages[1].content, "hello trunk");
+    assert_eq!(br.state.messages[2].content, "trunk reply");
+    assert!(!br.state.plugin_state.contains_key("stale_key"));
+    assert_eq!(
+        br.state.plugin_state["skills.role_bindings"].as_object().map(Map::len),
+        Some(2_500)
+    );
+
+    // 2. Hold an EXCLUSIVE write lock on traces.db during `plugin/hello` to confirm handshake
+    //    neither blocks on SQLite `busy_timeout=5000` nor times out on `--fork`.
+    let store_path = tmp.path().join("store.db");
+    let traces_path = traces_db_path_for_store(&store_path);
+    drop(TraceDb::open(&traces_path).unwrap());
+    let lock_conn = rusqlite::Connection::open(&traces_path).unwrap();
+    lock_conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+    let cfg = TapeEnvConfig {
+        state_dir: Some(tmp.path().to_path_buf()),
+        store_path: Some(store_path.clone()),
+        fork: Some(format!("{}#{tip_id}", parent_tape.display())),
+        session: Some("lead-f-test".into()),
+        ..Default::default()
+    };
+    let (ci, pi) = tokio::io::duplex(64 * 1024);
+    let (po, co) = tokio::io::duplex(64 * 1024);
+    let task = tokio::spawn(async move { run_plugin_io(pi, po, cfg).await });
+    let peer = RpcPeer::spawn(BufReader::new(co), ci, RpcRegistry::new());
+
+    let t0 = Instant::now();
+    let _: HelloReply = tokio::time::timeout(
+        Duration::from_secs(2),
+        peer.call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                agent_id: "lead-f-test".into(),
+                runtime_id: 1,
+                ..Default::default()
+            },
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("plugin/hello must not block on contended traces.db or quadratic fork load")
+    .unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // Release the lock; app.start + turn.start succeed and restore the forked messages.
+    lock_conn.execute_batch("COMMIT;").unwrap();
+    drop(lock_conn);
+
+    let start_res: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "app.start".into(),
+                turn: 0,
+                payload: json!({"runtime_id": 1}),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(start_res.patch.is_some());
+
+    let turn_res: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "turn.start".into(),
+                turn: 1,
+                payload: json!({}),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let restored = turn_res.patch.and_then(|p| p.replace_messages).expect("restored fork msgs");
+    assert_eq!(restored.len(), 3);
+    assert_eq!(restored[0].role, "system");
+    assert_eq!(restored[1].content, "hello trunk");
+    assert_eq!(restored[2].content, "trunk reply");
+
+    peer.notify(
+        METHOD_PLUGIN_SHUTDOWN,
+        serde_json::to_value(ShutdownParams { reason: "test_done".into() }).unwrap(),
+    )
+    .await
+    .unwrap();
+    drop(peer);
+    task.await.unwrap().unwrap();
+
+    // Deferred TraceDb opened after the lock was released and recorded the fork's events.
+    let entries = TraceDb::open(&traces_path).unwrap().tail("lead-f-test", 20).unwrap();
+    assert!(!entries.is_empty(), "expected deferred TraceDb to record lead-f-test events");
 }

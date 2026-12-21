@@ -2,18 +2,18 @@
 
 **Reliable systems from unreliable parts**
 
-`impromptu_core` (under `core/src/`, 4 files and 4 runtime dependencies:
-`serde`, `serde_json`, `tokio`, `tokio-util`) is the minimal, pure non-LLM
-single-lane Tokio event microkernel built around **flat event primitives**
-(`Context`, `Event`, `Func`, `Source`, `EventQueue`, `Plugin`,
-`StateFn`/`StatePutFn`, `Extensions`), C0-atomic single-event dispatch (`ctx.on`
-and `Output.state_patch` write-before-emit), and a pluggable `RunDriver` seam
-(`Context::run(&mut self) -> Result<Output, String>`, running the pure non-turn
-event loop directly when `run_driver` is `None` or delegating turn execution to
-`impromptu_turn::Turn`).
+`impromptu_core` (under `core/src/`, LLM-free microkernel + promoted substrate,
+`<= 16,000` LOC) is the single-lane Tokio event microkernel built around **flat
+event primitives** (`Context`, `Event`, `Func`, `Source`, `EventQueue`,
+`Plugin`, `StateFn`/`StatePutFn`, `Extensions`), C0-atomic single-event dispatch
+(`ctx.on` and `Output.state_patch` write-before-emit), a pluggable `RunDriver`
+seam, and domain-free substrate modules (`child`, `config`, `contracts`,
+`plugin`, `redact`, `rpc`, `stack`, `watch`).
 
-`core/` contains **zero** LLM/model/tool-policy types, domain plugins,
-plugin-host/RPC/config/process/policy machinery, UI, or internal code, and
+`core/` contains **zero** LLM/model/tool-policy types (`Model`, `Message`,
+`Part`, `ToolCall`, `DoorClass`, `DoorVerdict`, `Llm`, `Token`, `Prompt`,
+`Completion`, `StatePatch`, `TurnDriver`, `ToolAuthorizer`), zero
+store/SQL/policy/UI/vendor/Google code, zero sibling crate dependencies, and
 **zero** test doubles in production code. `core::Plugin` (`name` + fallible
 `register(&self, &mut Context) -> Result<(), String>`) and transactional
 `Context::install` (stamping `Func.meta["plugin"]`) provide the minimal plugin
@@ -21,10 +21,10 @@ registration seam, `Context::extensions` (`Extensions` + `ExtMergeFn`) holds
 typed copy-on-write runtime capabilities and extension hooks, `ForkHook`
 customizes `Context::fork`, and `core::emit` hosts pure `Func`-backed outbound
 event routing (`EmitRouter`, `SchemeRouter`, `EmitStatus`, `EmitReceipt`,
-`EmitAttachGuard`). Model/turn/tool/door/session types, out-of-process plugin
-supervision, JSON-RPC transport, configuration watching, PGID subprocess
-management, mid-turn input handling, and `ToolPolicy` gating live in `host/`
-(`impromptu_host`):
+`EmitAttachGuard`). Turn/model/tool types live in `plugins/turn/`
+(`impromptu_turn`), and `PluginHost`/settings/policy services live in
+`plugins/services/` (`impromptu_services`); the former `host/` crate is
+permanently deleted.
 
 -   **Batteries-included open-source plugins (`plugins/`)**: See
     `../plugins/README.md` (`Shell`, `Fs`, `Cron`, `NetEvents`,
@@ -40,9 +40,9 @@ Recursion, symmetry, primitives, and composition are core guiding concepts for
 Impromptu. Keep `Context`'s primitive surface area minimal (`Event`, `Func`,
 `Source`, `EventQueue`, `Plugin`, `StateFn`), avoid unnecessary abstractions,
 indirection, or closures, compose capabilities via `Plugin` (`Context::install`)
-or plain `register(&mut Context)` helpers and `impromptu_host` `plugin.toml`
-plugins, and prefer self-similar, composable primitives rather than
-special-cased hierarchies or asymmetrical ad-hoc protocols.
+or plain `register(&mut Context)` helpers and `impromptu_core::plugin`
+`plugin.toml` plugins, and prefer self-similar, composable primitives rather
+than special-cased hierarchies or asymmetrical ad-hoc protocols.
 
 ## Source Layout
 
@@ -74,6 +74,20 @@ special-cased hierarchies or asymmetrical ad-hoc protocols.
 -   `src/types.rs`: pure non-LLM kernel data types (`Event`, `Input`, and
     `Output` with `value: Value`, `emit: Vec<Event>`, single
     `state_patch: BTreeMap<String, Option<Value>>`, and typed `extensions`).
+-   `src/config.rs`, `src/child.rs`, `src/contracts.rs`, `src/redact.rs`,
+    `src/watch.rs`, `src/rpc/`: LLM-free config loading/path resolution,
+    process-group supervision, contract metadata, secret redaction, file
+    watching, and JSON-RPC 2.0 transport/schema validation.
+-   `src/plugin/`: LLM-free plugin runtime substrate — `protocol.rs` (DTOs,
+    `ToolDecl` with validated `door` slug, `EmitMsg` with raw JSON `parts`),
+    `lifecycle.rs` (`Hello*`, `ConfigReload*`, `ToolsList*`, `ToolCall*`,
+    `Event*`, `StateGet*`, `PingResult`, envelopes), `manifest.rs`
+    (`PluginManifest<T>`, `PluginSpec<T>`, group config resolution, table/group
+    validation), `inproc.rs` (`BuiltinRegistry` duplex factory registry),
+    `peer.rs` (`PluginPeerSlot`, `serve_*`), `builder.rs` (generic
+    `PluginBuilder`), `supervisor.rs` (command resolution, `EmitInbox`,
+    `ActiveStateSlot`, `HostRpcRegistrar`, `PluginChildHandle`), and
+    `validate.rs`.
 -   `tests/emit_test.rs`: integration tests for `core::emit` (`EmitRouter`,
     `Context::{emit, emit_delayed, fork}`) (`emit_test`).
 -   `tests/impromptu_test.rs`: pure microkernel integration test suite covering

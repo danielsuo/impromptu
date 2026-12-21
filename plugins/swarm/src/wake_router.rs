@@ -1,12 +1,17 @@
 //! `WakeRouter` (Store scope): symmetric `Handle::Human` & `Handle::Agent` wake routing across
 //! `@<actor>`, `@role:<r>` (with escalation gating for routine task-thread `@role:lead` replies),
-//! unmentioned `human:*` channel-lead routing (`leads` edges / channel responders), `assigned_to`,
-//! `review_by`, `subscribes`, `task.unblocked`, `task.approved`, and `review.changes_requested`,
-//! honoring self-suppression, [`WakeMode`] (`mentions_only` vs `hybrid`), and sticky opt-outs.
+//! unmentioned `human:*` channel-lead routing (`leads` edges / channel responders), standing-mode
+//! human `trace.feedback_promoted` lead wakes, `assigned_to`, `review_by`, `subscribes`,
+//! `task.unblocked`, `task.approved`, and `review.changes_requested`, honoring self-suppression,
+//! [`WakeMode`] (`mentions_only` vs `hybrid`), and sticky opt-outs.
 
-use crate::actors::{canonical_actor_id, TAG_ACTOR, TAG_AGENT, TAG_HUMAN, TAG_OFFLINE};
-use crate::conversation::BRANCH_TAG;
-use crate::edges::is_non_post_node;
+use crate::actor_bridge::watchdog::{
+    is_actor_node_wakeable, EVENT_AGENT_ERROR, EVENT_AGENT_PAGED_IN, EVENT_AGENT_PAGED_OUT,
+    EVENT_AGENT_PAGE_IN_FAILED, EVENT_AGENT_RETIRED,
+};
+use crate::actors::{canonical_actor_id, TAG_ACTOR, TAG_AGENT, TAG_HUMAN};
+use crate::conversation::{BRANCH_TAG, MESSAGE_TAG};
+use crate::edges::{is_non_post_node, is_valid_plugin_channel_name, EVENT_KIND_MESSAGE};
 use crate::review_gate::{
     EDGE_ASSIGNED_TO, EDGE_REVIEW_BY, EDGE_WORKING_ON, EVENT_REVIEW_CHANGES_REQUESTED,
     EVENT_TASK_APPROVED,
@@ -16,19 +21,23 @@ use crate::store_util::{
     sanitize_state_segment, status_of,
 };
 use crate::task_dag::EVENT_TASK_UNBLOCKED;
+use crate::task_dispatch::{TaskDispatchConfig, TAG_PARKED};
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
 use impromptu_store::{
-    is_human_principal, CommitOp, Handle, Node, StoreAfterCommit, StoreEvent,
+    is_human_principal, is_store_principal, CommitOp, Handle, Node, StoreAfterCommit, StoreEvent,
     DEFAULT_HUMAN_PRINCIPAL, EVENT_STORE_COMMIT_AFTER, STORE_PRINCIPAL,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
 pub const WAKE_ROUTER_NAME: &str = "wake_router";
 pub const EVENT_WAKE_DISPATCH: &str = "wake.dispatch";
 pub const EVENT_WAKE_PREVIEW: &str = "wake.preview";
+pub const EVENT_TRACE_FEEDBACK_PROMOTED: &str = "trace.feedback_promoted";
+pub const WAKE_REASON_FEEDBACK_PROMOTED: &str = "feedback_promoted";
 pub const EDGE_SUBSCRIBES: &str = "subscribes";
 pub const EDGE_LEADS: &str = "leads";
 pub const PREVIEW_TARGET_PREFIX: &str = "preview:";
@@ -36,6 +45,9 @@ pub const PREVIEW_TARGET_PREFIX: &str = "preview:";
 const ROLE_LEAD: &str = "lead";
 const PRIMARY_LEAD_ID: &str = "agent:lead";
 const PRIMARY_CHANNEL_SCOPE: &str = "channel:main";
+const TAG_FEEDBACK: &str = "feedback";
+const TAG_SOURCE_HUMAN_FEEDBACK: &str = "source:human_feedback";
+const SOURCE_AUTO_AUDIT: &str = "auto_audit";
 const NODE_QUERY_MAX_LIMIT: usize = 500;
 const NON_HUMAN_POST_TAGS: &[&str] = &["channel", "task", "goal", "idea", "review", BRANCH_TAG];
 
@@ -251,6 +263,11 @@ pub struct WakeRouter {
     pub default_agent_mentions_only: bool,
     #[serde(default)]
     pub default_human_mentions_only: bool,
+    /// Host `config.toml` path supplied via `plugin/hello` (or [`Self::with_config_path`]) so
+    /// standing-mode `trace.feedback_promoted` wakes yield automatically when
+    /// `[swarm.task_dispatch].enabled = true` (ephemeral mode).
+    #[serde(skip)]
+    config_path: Option<PathBuf>,
 }
 
 impl Default for WakeRouter {
@@ -259,11 +276,20 @@ impl Default for WakeRouter {
             enabled: true,
             default_agent_mentions_only: true,
             default_human_mentions_only: false,
+            config_path: None,
         }
     }
 }
 
 impl WakeRouter {
+    /// Binds and validates the host `config.toml` path used to inspect
+    /// `[swarm.task_dispatch].enabled` when routing `trace.feedback_promoted`.
+    pub fn with_config_path(mut self, config_path: Option<PathBuf>) -> Result<Self, String> {
+        let _ = TaskDispatchConfig::is_enabled_in_config_path(config_path.as_deref())?;
+        self.config_path = config_path;
+        Ok(self)
+    }
+
     pub fn cursor_key(actor_id: &str) -> String {
         format!("swarm.wake.cursor.{}", sanitize_state_segment(actor_id))
     }
@@ -285,7 +311,7 @@ impl Plugin for WakeRouter {
             return Ok(());
         }
         let cfg = self.clone();
-        ctx.func(impromptu_host::annotate_contract(
+        ctx.func(impromptu_core::annotate_contract(
             Func::on(
                 WAKE_ROUTER_NAME,
                 [
@@ -360,6 +386,7 @@ impl WakeRouter {
             "node.put" => self.collect_node_put(&ev, sf).await,
             "node.tags_added" => self.collect_tags_added(&ev, sf).await,
             "edge.put" => self.collect_edge_put(&ev, sf).await,
+            EVENT_TRACE_FEEDBACK_PROMOTED => self.collect_feedback_promoted(&ev, sf).await,
             _ => self.collect_custom_event(&ev, sf).await,
         }
     }
@@ -375,7 +402,7 @@ impl WakeRouter {
         if node.deleted
             || has_tag(&node.tags, TAG_ACTOR)
             || has_tag(&node.tags, "state")
-            || (ev.actor == DEFAULT_HUMAN_PRINCIPAL
+            || ((is_store_principal(&ev.actor) || ev.actor == DEFAULT_HUMAN_PRINCIPAL)
                 && node.version > 1
                 && node.body.get("_consolidated_at_version").and_then(Value::as_u64)
                     == Some(node.version))
@@ -400,19 +427,27 @@ impl WakeRouter {
         let mut has_resolved_target = false;
 
         // 1. Explicit `notify`/`agents_to_notify` + prose `@<actor>` and `@role:<r>` expansions.
+        //    Suppress prose `@mention` fan-out on `feedback` records, promoted
+        //    `source:human_feedback` tasks, and store-mirrored auto-goals so a single promoted
+        //    human feedback item delivers one canonical `feedback_promoted` wake (instead of
+        //    repeating across open/triaged/resolved/hook/auto-goal writes or fighting
+        //    `TaskDispatcher` when feedback text happens to name `@lead` or a worker).
+        let skip_prose_mentions = suppresses_prose_mentions(&node, &ev.actor);
         for raw in &mentions.explicit_direct {
             for target in resolve_actor_ref(raw, sf).await? {
                 has_resolved_target |= !is_same_actor(&target, &ev.actor);
                 out.push(ctx.wake(target, "notify", CandidateOrigin::ExplicitNotify));
             }
         }
-        for raw in &mentions.prose_direct {
-            if mentions.explicit_direct.contains(raw) {
-                continue;
-            }
-            for target in resolve_actor_ref(raw, sf).await? {
-                has_resolved_target |= !is_same_actor(&target, &ev.actor);
-                out.push(ctx.wake(target, "mention", CandidateOrigin::Direct));
+        if !skip_prose_mentions {
+            for raw in &mentions.prose_direct {
+                if mentions.explicit_direct.contains(raw) {
+                    continue;
+                }
+                for target in resolve_actor_ref(raw, sf).await? {
+                    has_resolved_target |= !is_same_actor(&target, &ev.actor);
+                    out.push(ctx.wake(target, "mention", CandidateOrigin::Direct));
+                }
             }
         }
         for role in &mentions.explicit_roles {
@@ -421,33 +456,35 @@ impl WakeRouter {
                 out.push(ctx.wake(target, format!("role:{role}"), CandidateOrigin::ExplicitNotify));
             }
         }
-        for role in &mentions.prose_roles {
-            if mentions.explicit_roles.contains(role) {
-                continue;
-            }
-            let (delivery, escalated) = if role == ROLE_LEAD {
-                let escalated = urgent || has_lead_escalation(&node.body, &mentions.prose);
-                let preview_only = !is_human_author
-                    && !escalated
-                    && is_task_thread_reply(&node, &scopes, sf).await?;
-                let delivery = if preview_only {
-                    WakeDelivery::Preview
+        if !skip_prose_mentions {
+            for role in &mentions.prose_roles {
+                if mentions.explicit_roles.contains(role) {
+                    continue;
+                }
+                let (delivery, escalated) = if role == ROLE_LEAD {
+                    let escalated = urgent || has_lead_escalation(&node.body, &mentions.prose);
+                    let preview_only = !is_human_author
+                        && !escalated
+                        && is_task_thread_reply(&node, &scopes, sf).await?;
+                    let delivery = if preview_only {
+                        WakeDelivery::Preview
+                    } else {
+                        WakeDelivery::Wake
+                    };
+                    (delivery, escalated)
                 } else {
-                    WakeDelivery::Wake
+                    (WakeDelivery::Wake, false)
                 };
-                (delivery, escalated)
-            } else {
-                (WakeDelivery::Wake, false)
-            };
-            for target in expand_role(role, sf).await? {
-                has_resolved_target |= !is_same_actor(&target, &ev.actor);
-                out.push(ctx.build(
-                    target,
-                    format!("role:{role}"),
-                    CandidateOrigin::RoleBroadcast,
-                    delivery,
-                    escalated,
-                ));
+                for target in expand_role(role, sf).await? {
+                    has_resolved_target |= !is_same_actor(&target, &ev.actor);
+                    out.push(ctx.build(
+                        target,
+                        format!("role:{role}"),
+                        CandidateOrigin::RoleBroadcast,
+                        delivery,
+                        escalated,
+                    ));
+                }
             }
         }
 
@@ -491,7 +528,12 @@ impl WakeRouter {
                 }
             }
         }
-        if is_human_author && !has_resolved_target && is_human_post_node(&node, &text) {
+        let event_version =
+            ev.payload.get("version").and_then(Value::as_u64).unwrap_or(node.version);
+        if is_human_author
+            && !has_resolved_target
+            && is_human_post_node(&node, &text, event_version)
+        {
             let mut channel_targets = BTreeSet::new();
             for ch_scope in scopes.iter().filter(|s| s.starts_with("channel:")) {
                 for target in resolve_channel_human_post_targets(ch_scope, sf).await? {
@@ -622,6 +664,133 @@ impl WakeRouter {
         Ok(out)
     }
 
+    async fn collect_feedback_promoted(
+        &self,
+        ev: &StoreEvent,
+        sf: &StateFn,
+    ) -> Result<Vec<WakeCandidate>, String> {
+        // In ephemeral mode (`[swarm.task_dispatch].enabled = true`), `TaskDispatcher` polls and
+        // claims `status:todo` feedback tasks directly; yield so standing lead triage does not race.
+        if TaskDispatchConfig::is_enabled_in_config_path(self.config_path.as_deref())? {
+            return Ok(Vec::new());
+        }
+        let task_id = ev
+            .payload
+            .get("task_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let t = ev.target.trim();
+                (!t.is_empty()).then_some(t)
+            });
+        let Some(task_id) = task_id else {
+            return Ok(Vec::new());
+        };
+        let Some(task) = read_node(sf, task_id).await?.filter(|n| !n.deleted) else {
+            return Ok(Vec::new());
+        };
+        if !has_tag(&task.tags, "task")
+            || !is_human_feedback_task(&task)
+            || has_tag(&task.tags, TAG_PARKED)
+            || status_of(&task.tags, &task.body).as_deref() != Some("todo")
+            || is_auto_audit_feedback(&task)
+        {
+            return Ok(Vec::new());
+        }
+        if !read_edges(sf, &format!("edges?dst=node:{task_id}&kind={EDGE_ASSIGNED_TO}"))
+            .await?
+            .is_empty()
+            || !read_edges(sf, &format!("edges?src={task_id}&kind={EDGE_ASSIGNED_TO}"))
+                .await?
+                .is_empty()
+        {
+            return Ok(Vec::new());
+        }
+
+        let feedback_id = ev
+            .payload
+            .get("feedback_id")
+            .and_then(Value::as_str)
+            .or_else(|| body_str(&task.body, "feedback_id"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let feedback = match feedback_id {
+            Some(fid) => read_node(sf, fid).await?.filter(|n| !n.deleted),
+            None => None,
+        };
+        if feedback
+            .as_ref()
+            .is_some_and(|fb| is_auto_audit_feedback(fb) || has_tag(&fb.tags, MESSAGE_TAG))
+        {
+            return Ok(Vec::new());
+        }
+
+        let submitter = feedback
+            .as_ref()
+            .map(|fb| fb.owner.as_str())
+            .filter(|p| is_human_principal(p))
+            .or_else(|| is_human_principal(&task.owner).then_some(task.owner.as_str()))
+            .or_else(|| is_human_principal(&ev.actor).then_some(ev.actor.as_str()));
+        let Some(submitter) = submitter else {
+            return Ok(Vec::new());
+        };
+
+        let mut scopes = resolve_node_scopes(&task, sf).await?;
+        let mut channel_scopes: Vec<String> =
+            scopes.iter().filter(|s| s.starts_with("channel:")).cloned().collect();
+        if channel_scopes.is_empty() {
+            if let Some(ref fb) = feedback {
+                for s in resolve_node_scopes(fb, sf).await? {
+                    if s.starts_with("channel:") && !channel_scopes.contains(&s) {
+                        scopes.push(s.clone());
+                        channel_scopes.push(s);
+                    }
+                }
+            }
+        }
+        if channel_scopes.is_empty() {
+            channel_scopes.push(PRIMARY_CHANNEL_SCOPE.to_string());
+        }
+
+        let mut lead_targets = BTreeSet::new();
+        for ch_scope in &channel_scopes {
+            for target in resolve_channel_human_post_targets(ch_scope, sf).await? {
+                lead_targets.insert(target);
+            }
+        }
+        if lead_targets.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let detail = body_str(&task.body, "title")
+            .map(str::to_string)
+            .unwrap_or_else(|| extract_text(&task.body));
+        let summary_src = if detail.is_empty() {
+            format!("feedback promoted: {}", task.id)
+        } else {
+            format!("feedback promoted ({}): {detail}", task.id)
+        };
+        let summary = summarize_text(&summary_src, &task.id);
+        let ctx = CandidateCtx {
+            scopes: &scopes,
+            node_id: &task.id,
+            actor: submitter,
+            source_seq: ev.seq,
+            summary: &summary,
+            // Non-preempting: human `actor` delivers immediately through `AttentionCap` (<1s)
+            // without setting `urgent: true` (so active lead turns are never cancelled mid-step).
+            urgent: false,
+        };
+        Ok(lead_targets
+            .into_iter()
+            .filter(|target| !is_same_actor(target, &ev.actor))
+            .map(|target| {
+                ctx.wake(target, WAKE_REASON_FEEDBACK_PROMOTED, CandidateOrigin::ChannelLead)
+            })
+            .collect())
+    }
+
     async fn collect_custom_event(
         &self,
         ev: &StoreEvent,
@@ -638,6 +807,10 @@ impl WakeRouter {
                 EVENT_TASK_UNBLOCKED
                     | EVENT_TASK_APPROVED
                     | EVENT_REVIEW_CHANGES_REQUESTED
+                    | EVENT_AGENT_PAGED_OUT
+                    | EVENT_AGENT_PAGED_IN
+                    | EVENT_AGENT_RETIRED
+                    | EVENT_AGENT_ERROR
                     | "shutdown"
             )
             || ev.target.starts_with("supervisor:")
@@ -648,23 +821,72 @@ impl WakeRouter {
         let prose = strip_markdown_code(&text);
         let urgent = is_urgent_prose(&[], &ev.payload, &prose);
         let summary = summarize_text(&text, &ev.kind);
-        let scopes = vec![ev.target.clone()];
+        let ref_node_id = ["node_id", "thread_id", "message_id"]
+            .into_iter()
+            .find_map(|key| {
+                ev.payload.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+            })
+            .unwrap_or(ev.target.as_str());
+        let mut scopes = vec![ev.target.clone()];
+        if ref_node_id != ev.target {
+            scopes.push(ref_node_id.to_string());
+        }
+        // `agent.page_in_failed` is an automated supervisor escalation emitted under the
+        // supervisor's principal (often `agent:lead` alerting `role:lead`). Attribute
+        // self-suppression to the failed `actor_id` so the failed actor never self-wakes while a
+        // lead hosting its own `ActorBridge` still receives the alert.
+        let suppressed_actor = (k == EVENT_AGENT_PAGE_IN_FAILED)
+            .then(|| {
+                ev.payload
+                    .get("actor_id")
+                    .or_else(|| ev.payload.get("principal"))
+                    .and_then(Value::as_str)
+                    .and_then(|raw| canonical_actor_id(raw).ok())
+            })
+            .flatten();
+        let wake_actor = suppressed_actor.as_deref().unwrap_or(ev.actor.as_str());
         let ctx = CandidateCtx {
             scopes: &scopes,
-            node_id: &ev.target,
-            actor: &ev.actor,
+            node_id: ref_node_id,
+            actor: wake_actor,
             source_seq: ev.seq,
             summary: &summary,
             urgent,
         };
-        let mut out = Vec::new();
-        if let Some(role) = ev.target.strip_prefix("role:") {
-            for target in expand_role(role, sf).await? {
-                out.push(ctx.wake(target, format!("role:{role}"), CandidateOrigin::RoleBroadcast));
+        let mut raw_targets = BTreeSet::new();
+        let primary = ev.target.trim();
+        if !primary.is_empty() {
+            raw_targets.insert(primary.to_string());
+        }
+        if k == EVENT_KIND_MESSAGE {
+            if let Some(arr) = ev.payload.get("to").and_then(Value::as_array) {
+                for raw in arr.iter().filter_map(Value::as_str).map(str::trim) {
+                    if !raw.is_empty() {
+                        raw_targets.insert(raw.to_string());
+                    }
+                }
             }
-        } else if ev.target.starts_with("agent:") || ev.target.starts_with("human:") {
-            for target in resolve_actor_ref(&ev.target, sf).await? {
-                out.push(ctx.wake(target, format!("event:{k}"), CandidateOrigin::Direct));
+        }
+        let mut out = Vec::new();
+        for raw_target in raw_targets {
+            if let Some(role) = raw_target.strip_prefix("role:") {
+                for target in expand_role(role, sf).await? {
+                    if suppressed_actor.as_deref() == Some(target.as_str()) {
+                        continue;
+                    }
+                    out.push(ctx.wake(
+                        target,
+                        format!("role:{role}"),
+                        CandidateOrigin::RoleBroadcast,
+                    ));
+                }
+            } else if raw_target.starts_with("agent:") || raw_target.starts_with("human:") {
+                for target in resolve_actor_ref(&raw_target, sf).await? {
+                    if suppressed_actor.as_deref() == Some(target.as_str()) {
+                        continue;
+                    }
+                    out.push(ctx.wake(target, format!("event:{k}"), CandidateOrigin::Direct));
+                }
             }
         }
         Ok(out)
@@ -694,15 +916,6 @@ impl WakeRouter {
         let urgent = node.as_ref().is_some_and(|n| is_urgent_prose(&n.tags, &n.body, ""));
 
         let mut raw_targets = BTreeSet::new();
-        if let Some(owner) = payload
-            .get("owner")
-            .and_then(Value::as_str)
-            .or_else(|| node.as_ref().map(|n| n.owner.as_str()))
-            .map(str::trim)
-            .filter(|o| !o.is_empty() && *o != STORE_PRINCIPAL)
-        {
-            raw_targets.insert(owner.to_string());
-        }
         for e in read_edges(sf, &format!("edges?dst=node:{task_id}&kind={EDGE_ASSIGNED_TO}")).await? {
             raw_targets.insert(e.src);
         }
@@ -714,6 +927,26 @@ impl WakeRouter {
                 read_edges(sf, &format!("edges?dst=node:{task_id}&kind={EDGE_WORKING_ON}")).await?
             {
                 raw_targets.insert(e.src);
+            }
+        }
+        let creator = payload
+            .get("owner")
+            .and_then(Value::as_str)
+            .or_else(|| node.as_ref().map(|n| n.owner.as_str()))
+            .map(str::trim)
+            .filter(|o| !o.is_empty() && *o != STORE_PRINCIPAL);
+        // On `changes_requested`, route strictly to the active assignee(s) when present so the
+        // task creator (e.g. `agent:lead`) isn't spuriously woken on every review iteration.
+        if reason != "changes_requested" || raw_targets.is_empty() {
+            if let Some(owner) = creator {
+                raw_targets.insert(owner.to_string());
+            }
+        }
+        // When a human-created task reaches `approved`, also wake the primary lead so standing
+        // swarms close it out cleanly.
+        if reason == "task_approved" && creator.is_some_and(is_human_principal) {
+            for lead in resolve_primary_leads(sf).await? {
+                raw_targets.insert(lead);
             }
         }
 
@@ -805,6 +1038,9 @@ impl WakeRouter {
             let ckey = Self::cursor_key(&target);
             let mut cur: WakeCursorState = read_state_typed(sf, &ckey).await?.unwrap_or_default();
             let dedup_id = match cand.delivery {
+                WakeDelivery::Wake if cand.reason == WAKE_REASON_FEEDBACK_PROMOTED => {
+                    format!("{}:{}", cand.reason, cand.node_id)
+                }
                 WakeDelivery::Wake => {
                     format!("{}:{}:{}", cand.source_seq, cand.reason, cand.node_id)
                 }
@@ -873,7 +1109,9 @@ impl WakeRouter {
 }
 
 fn is_actor_wakeable(node: &Node) -> bool {
-    !node.deleted && has_tag(&node.tags, TAG_ACTOR) && !has_tag(&node.tags, TAG_OFFLINE)
+    // Ephemeral prefix-forked actors (`fork_of:*`) handle only their single routed wake and must
+    // never be targeted by `@role:<r>` expansions, channel fallbacks, or subscriptions.
+    !crate::role_fork::is_fork_node(node) && is_actor_node_wakeable(node)
 }
 
 fn is_same_actor(canonical_target: &str, raw_actor: &str) -> bool {
@@ -972,6 +1210,9 @@ fn normalize_channel_scope(raw: &str) -> Option<String> {
     let s = s.strip_prefix("node:").unwrap_or(s).trim();
     let s = strip_prefix_ci(s, "channel:").unwrap_or(s).trim();
     let ch = s.trim_start_matches('#').trim().to_ascii_lowercase();
+    if is_valid_plugin_channel_name(&ch) {
+        return Some(format!("channel:{ch}"));
+    }
     is_valid_tag_segment(&ch).then(|| PRIMARY_CHANNEL_SCOPE.to_string())
 }
 
@@ -1008,7 +1249,7 @@ fn push_unique(out: &mut Vec<String>, item: String) {
 fn node_scopes(node: &Node) -> Vec<String> {
     let mut out = vec![node.id.clone()];
     let mut has_thread_ref = false;
-    for key in ["thread_id", "parent_id"] {
+    for key in ["thread_id", "parent_id", "reply_to"] {
         if let Some(s) = body_str(&node.body, key).and_then(normalize_scope) {
             has_thread_ref = true;
             push_unique(&mut out, s);
@@ -1042,10 +1283,11 @@ async fn resolve_node_scopes(node: &Node, sf: &StateFn) -> Result<Vec<String>, S
     let mut extra_roots = Vec::new();
     let mut visited = BTreeSet::from([node.id.clone()]);
 
-    let has_thread_ref =
-        body_str(&node.body, "thread_id").is_some() || body_str(&node.body, "parent_id").is_some();
+    let has_thread_ref = body_str(&node.body, "thread_id").is_some()
+        || body_str(&node.body, "parent_id").is_some()
+        || body_str(&node.body, "reply_to").is_some();
     let anchor_keys: &[&str] =
-        if has_thread_ref { &["thread_id", "parent_id"] } else { &["node_id"] };
+        if has_thread_ref { &["thread_id", "parent_id", "reply_to"] } else { &["node_id"] };
     for key in anchor_keys {
         let Some(ref_id) = body_str(&node.body, key).and_then(normalize_scope) else {
             continue;
@@ -1109,15 +1351,67 @@ fn is_isolated_branch(node: &Node) -> bool {
     has_tag(&node.tags, BRANCH_TAG) && node.body["isolated"].as_bool().unwrap_or(true)
 }
 
-fn is_human_post_node(node: &Node, text: &str) -> bool {
+fn is_human_post_node(node: &Node, text: &str, event_version: u64) -> bool {
     if is_non_post_node(node)
         || node.id.starts_with("channel:")
         || NON_HUMAN_POST_TAGS.iter().any(|t| has_tag(&node.tags, t))
     {
         return false;
     }
+    // Standalone `feedback` records rely on `trace.feedback_promoted`; channel-posted `feedback`
+    // messages wake the channel lead strictly once on initial creation (`version == 1`) so later
+    // async hook/triage/resolution `node.put` writes never re-wake.
+    if has_tag(&node.tags, TAG_FEEDBACK)
+        && (!has_tag(&node.tags, MESSAGE_TAG) || event_version != 1 || is_auto_audit_feedback(node))
+    {
+        return false;
+    }
     let trimmed = text.trim_start();
     !trimmed.starts_with("[task] ") && !trimmed.starts_with("[goal] ")
+}
+
+fn is_human_feedback_task(node: &Node) -> bool {
+    has_tag(&node.tags, "task") && has_tag(&node.tags, TAG_SOURCE_HUMAN_FEEDBACK)
+}
+
+fn is_automated_feedback_label(raw: &str) -> bool {
+    let low = raw.trim().to_ascii_lowercase();
+    matches!(low.as_str(), "auto_audit" | "auto-audit" | "audit" | "automated" | "cron")
+        || low.starts_with("demo-audit")
+        || low.starts_with("demo_audit")
+        || low.starts_with("impromptu-demo-audit")
+        || low.starts_with("impromptu_demo_audit")
+}
+
+fn is_auto_audit_feedback(node: &Node) -> bool {
+    node.tags.iter().any(|t| {
+        let trimmed = t.trim();
+        is_automated_feedback_label(trimmed.strip_prefix("source:").unwrap_or(trimmed))
+    }) || node.body.get(SOURCE_AUTO_AUDIT).and_then(Value::as_bool) == Some(true)
+        || body_str(&node.body, "source").is_some_and(is_automated_feedback_label)
+        || node
+            .body
+            .pointer("/context/source")
+            .and_then(Value::as_str)
+            .is_some_and(is_automated_feedback_label)
+        || node
+            .body
+            .pointer("/context/reporter")
+            .and_then(Value::as_str)
+            .is_some_and(is_automated_feedback_label)
+        || node
+            .body
+            .pointer("/context/check_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn suppresses_prose_mentions(node: &Node, actor: &str) -> bool {
+    has_tag(&node.tags, TAG_FEEDBACK)
+        || is_human_feedback_task(node)
+        || (actor == STORE_PRINCIPAL
+            && has_tag(&node.tags, "goal")
+            && body_str(&node.body, "origin_task_id").is_some())
 }
 
 fn parse_channel_routing(channel_node: &Node) -> Result<ChannelRoutingConfig, String> {

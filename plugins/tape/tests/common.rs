@@ -1,7 +1,7 @@
-use impromptu_host::FuncToolExt;
+use impromptu_turn::FuncToolExt;
 pub use agent_test_common::{s_ctx as ctx_m, tc, EchoModel, MockModel, MockStep};
 pub use impromptu_core::{Context, Event, Func, Input, Output};
-pub use impromptu_host::{JsonSchema, Message, ModelReply, StreamChunk, ToolCall};
+pub use impromptu_turn::{JsonSchema, Message, ModelReply, StreamChunk, ToolCall};
 pub use impromptu_tape::{
     read_tape_log, reconstruct_branch_from_path, replay, BranchResume, ReplayReport, Tape, TapeNode,
 };

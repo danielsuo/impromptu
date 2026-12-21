@@ -7,7 +7,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
-use impromptu_host::plugin::rpc::{EventParams, METHOD_EVENT_OBSERVE};
+use impromptu_turn::plugin::rpc::{EventParams, METHOD_EVENT_OBSERVE};
 use impromptu_store::{epoch_now_ms, human_caller, store_table, Node, Store, StoreEvent};
 use impromptu_swarm::{ConversationMessage, ReplyReq};
 use serde::{Deserialize, Serialize};

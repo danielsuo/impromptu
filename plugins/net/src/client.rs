@@ -2,12 +2,19 @@
 //! `[net-events]` config, and `unix://` / `http(s)://` `core::rpc` transport.
 
 use crate::contract::NetPluginConfig;
-use impromptu_host::config::config_path;
+use impromptu_core::config::config_path;
 use impromptu_core::emit::{EmitRouter, EmitStatus};
-use impromptu_host::plugin::METHOD_EVENT_EMIT;
-use impromptu_host::rpc::{Request, Response};
+use impromptu_core::plugin::METHOD_EVENT_EMIT;
+use impromptu_core::rpc::{Request, Response};
 use impromptu_core::{Context, Event, Func, Output};
-use impromptu_host::{ContextTurnExt, ContextToolExt, EventPartsExt, FuncToolExt, InputTurnExt, JsonSchema};
+use impromptu_turn::{
+    ContextTurnExt,
+    ContextToolExt,
+    EventPartsExt,
+    FuncToolExt,
+    InputTurnExt,
+    JsonSchema,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -26,7 +33,7 @@ pub fn load_net_config_from_path(path: Option<&Path>) -> NetRes<NetEventsConfig>
         return Ok(Default::default());
     };
     for k in ["net-events", "net_events"] {
-        let c = impromptu_host::config::try_load_config_section::<NetEventsConfig>(p, k)?;
+        let c = impromptu_core::config::try_load_config_section::<NetEventsConfig>(p, k)?;
         if c != Default::default() {
             c.validate()?;
             return Ok(c);

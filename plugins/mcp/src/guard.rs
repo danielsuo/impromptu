@@ -4,7 +4,7 @@ use crate::protocol::{
     McpCallToolResult, McpContentBlock, McpGetPromptResult, McpReadResourceResult,
     McpResourceContents,
 };
-use impromptu_host::config::redact::redact_secrets;
+use impromptu_core::redact::redact_secrets;
 
 pub fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
     let total = input.len();

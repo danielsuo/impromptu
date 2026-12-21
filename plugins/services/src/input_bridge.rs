@@ -5,15 +5,58 @@ use crate::inbox::{
     wait_for_inbox_resolution_until, InboxCreateSpec, InboxWaitOpts, InboxWaitOutcome,
     INBOX_KIND_INPUT_REQUEST,
 };
-use impromptu_host::config::validate_json_schema;
-use impromptu_host::plugin::{UiPromptRequest, UiPromptResponse};
-use impromptu_host::Part;
+use impromptu_core::rpc::validate_json_schema;
+use impromptu_core::rpc::MethodSpec;
+use impromptu_turn::Part;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use crate::input::{err_if, parse_terminal_input_line, GetInput, InputRequest, InputResponse};
 use impromptu_store::{Caller, Node, Store, StoreEvent};
 use serde_json::{json, Value};
 use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+/// JSON-RPC method name for host-bound UI prompts (`ctx.ui.prompt`).
+pub const METHOD_UI_PROMPT: &str = "ui/prompt";
+
+/// Host-bound UI prompt request sent by a plugin (`ctx.ui.prompt`) with an explicit
+/// `blocked_kind` classification (for example `input_request`, `tool_access_request`,
+/// `review_request`, `digest`, `one_way_gate`, or a plugin-defined reason).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiPromptRequest {
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_media: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+/// Host response returned to a plugin for [`METHOD_UI_PROMPT`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct UiPromptResponse {
+    pub value: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Value>")]
+    pub parts: Vec<Part>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_kind: Option<String>,
+}
+
+/// Returns the canonical [`MethodSpec`] for `ui/prompt`.
+pub fn ui_prompt_method_spec() -> MethodSpec {
+    MethodSpec::rpc::<UiPromptRequest, UiPromptResponse>(METHOD_UI_PROMPT)
+}
 
 pub const DEFAULT_INPUT_TIMEOUT_MS: u64 = 300_000;
 pub const INPUT_REQUEST_KIND: &str = INBOX_KIND_INPUT_REQUEST;

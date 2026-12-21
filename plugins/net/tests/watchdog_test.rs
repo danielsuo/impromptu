@@ -293,11 +293,14 @@ async fn net_ndjson_watchdog_heartbeat_and_reconcile_rpcs() {
 
 #[tokio::test]
 async fn net_vs_safe_net_capability_policy_decoupling_in_proc_and_oop() {
-    use impromptu_host::plugin::{
-        ConfigReloadParams, ConfigReloadResult, GroupConfigEntry, METHOD_CONFIG_RELOAD,
+    use impromptu_core::plugin::{
+        ConfigReloadParams,
+        ConfigReloadResult,
+        GroupConfigEntry,
+        METHOD_CONFIG_RELOAD,
         METHOD_EVENT_HANDLE,
     };
-    use impromptu_host::rpc::RpcRegistry;
+    use impromptu_core::rpc::RpcRegistry;
     use net::{Net, SafeNet, EVENT_NET_REQUEST_BEFORE, NET_NAME, SAFE_NET_NAME};
     use std::collections::BTreeMap;
 

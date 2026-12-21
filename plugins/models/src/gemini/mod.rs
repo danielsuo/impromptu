@@ -26,11 +26,10 @@ pub use sanitize::{
 };
 
 use async_trait::async_trait;
-use impromptu_host::config::{
-    is_loopback_host, opt_trimmed, redact_secrets, try_load_config,
-};
-use impromptu_host::plugin::resolve_named_plugin_group;
-use impromptu_host::{ChunkSink, JsonSchema, Message, Model, ModelReply, StreamChunk};
+use impromptu_core::config::{is_loopback_host, opt_trimmed, try_load_config};
+use impromptu_core::redact::redact_secrets;
+use impromptu_core::plugin::resolve_named_plugin_group;
+use impromptu_turn::{ChunkSink, JsonSchema, Message, Model, ModelReply, StreamChunk};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
@@ -984,15 +983,16 @@ impl Gemini {
     }
 
     pub fn register(&self, ctx: &mut impromptu_core::Context) -> Result<(), String> {
-        use impromptu_host::{annotate_contract, ContextToolExt, FuncToolExt};
+        use impromptu_core::annotate_contract;
+        use impromptu_turn::{ContextToolExt, FuncToolExt};
         let model = GeminiModel::new(self.config.clone()).map_err(|e| e.to_string())?;
-        impromptu_host::ContextTurnExt::set_model(ctx, std::sync::Arc::new(model));
+        impromptu_turn::ContextTurnExt::set_model(ctx, std::sync::Arc::new(model));
         if self.discover_tool {
             let cfg = self.config.clone();
             let schema = json!({
                 "name": contract::TOOL_GEMINI_DISCOVER,
                 "description": "List generative models on the Gemini Developer API.",
-                "parameters": impromptu_host::schema_for::<contract::GeminiDiscoverArgs>(),
+                "parameters": impromptu_turn::schema_for::<contract::GeminiDiscoverArgs>(),
             });
             let tool = annotate_contract(
                 impromptu_core::Func::tool(schema, move |_inp| {

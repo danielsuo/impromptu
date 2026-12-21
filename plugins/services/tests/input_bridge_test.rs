@@ -1,5 +1,5 @@
 use impromptu_core::{Context, Input};
-use impromptu_host::{DoorClass, Part, ToolCall};
+use impromptu_turn::{DoorClass, Part, ToolCall};
 use impromptu_services::inbox::{create_inbox_node_and_emit, InboxCreateSpec};
 use impromptu_services::{
     parse_inbox_input_response, store_get_input_handler, INPUT_REQUESTED_EVENT, INPUT_REQUEST_KIND,
@@ -343,7 +343,7 @@ fn parse_inbox_input_response_validates_blob_sha256_and_null_value_precedence() 
 
 #[tokio::test]
 async fn unified_inbox_review_digest_and_ui_prompt_blocked_kind_round_trip() {
-    use impromptu_host::plugin::UiPromptRequest;
+    use impromptu_services::rpc::UiPromptRequest;
     use impromptu_services::inbox::{
         acknowledge_digest_inbox_node, create_digest_inbox_node, create_review_request_inbox_node,
         resolve_review_inbox_node, INBOX_KIND_DIGEST, INBOX_KIND_REVIEW_REQUEST,
@@ -566,5 +566,40 @@ async fn store_get_input_timeout_marks_expired_not_cancelled_under_commit_latenc
         Some("expired"),
         "timed-out inbox node must be marked expired, not cancelled"
     );
+}
+
+#[test]
+fn ui_prompt_method_spec_and_blocked_kind_contract() {
+    use impromptu_core::rpc::MethodSpec;
+    use impromptu_services::rpc::{UiPromptRequest, UiPromptResponse, METHOD_UI_PROMPT};
+
+    let spec = MethodSpec::rpc::<UiPromptRequest, UiPromptResponse>(METHOD_UI_PROMPT);
+    spec.validate().unwrap();
+    assert!(spec.input_schema["properties"]["blocked_kind"].is_object());
+
+    let req: UiPromptRequest = serde_json::from_value(json!({
+        "prompt": "Confirm destructive write",
+        "blocked_kind": "one_way_gate",
+        "title": "Action blocked",
+        "timeout_ms": 5000
+    }))
+    .unwrap();
+    assert_eq!(req.blocked_kind.as_deref(), Some("one_way_gate"));
+    assert_eq!(req.title.as_deref(), Some("Action blocked"));
+
+    // Reject unknown fields fail-closed.
+    assert!(serde_json::from_value::<UiPromptRequest>(json!({
+        "prompt": "ok",
+        "unknown_field": 1
+    }))
+    .is_err());
+
+    let resp: UiPromptResponse = serde_json::from_value(json!({
+        "value": true,
+        "blocked_kind": "one_way_gate"
+    }))
+    .unwrap();
+    assert_eq!(resp.value, json!(true));
+    assert_eq!(resp.blocked_kind.as_deref(), Some("one_way_gate"));
 }
 

@@ -12,9 +12,19 @@ pub mod input;
 pub mod input_bridge;
 pub mod inspect;
 pub mod plugin_bridge;
+pub mod plugin_config;
+pub mod plugin_host;
 pub mod policy;
 pub mod rbac;
+pub mod rpc {
+    //! Canonical `ui/prompt` RPC contract types owned by `plugins/services`.
+    pub use crate::input_bridge::{
+        ui_prompt_method_spec, UiPromptRequest, UiPromptResponse, METHOD_UI_PROMPT,
+    };
+}
 pub mod services;
+pub mod settings;
+pub mod settings_patch;
 pub mod tool_access;
 pub mod wait_race;
 

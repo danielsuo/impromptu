@@ -8,9 +8,9 @@ use crate::watcher::{
     build_watcher_config, effective_targets_for, targets_principal, watcher_enabled_fields,
     NodeTagLookup, StoreWatcher, StoreWatcherConfig, TagPredicate,
 };
-use impromptu_host::config::{config_path, resolve_path, try_load_config_section};
+use impromptu_core::config::{config_path, resolve_path, try_load_config_section};
 use impromptu_core::{Context, Event, Output};
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};

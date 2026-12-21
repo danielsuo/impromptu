@@ -20,7 +20,7 @@
  *    0 visible label text, exact live `aria-label`, `<imp-tooltip>`, `<imp-popover>` over `<imp-list>`/`<imp-row>`,
  *    `>= 1.5 s` hysteresis, `0 ms` static pose under `prefers-reduced-motion: reduce` / `data-motion="reduce"`,
  *    click -> `?view=agents`).
- * 6. Live `swarm.agents` roster (`<imp-kpi>` summary cards, `<imp-input>` filter `status:attention` & `model:...`,
+ * 6. Live `swarm.agents` roster (no duplicate KPI cards, `<imp-input>` filter `status:attention` & `model:...`,
  *    virtualized `<imp-table>` sort & columns, row-click `<imp-drawer placement="end">`, model -> `?view=quota&q=...`,
  *    activity -> `?view=chat&thread=...` with `<-` Back returning to `Agents` with filter intact, honest empty/offline
  *    `<imp-state-card>`, & `attachDrivable` WebMCP actions).
@@ -36,7 +36,7 @@
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { type IncomingMessage, type Server, createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -207,7 +207,7 @@ function buildHostHtml(origin: string): string {
     .sort()
     .map((k) => `  <link rel="stylesheet" href="${uiBase}/${k.slice(3)}">`)
     .join('\n');
-  const swCss = ['feed.css', 'thread.css', 'agents_pet.css', 'agents.css']
+  const swCss = ['feed.css', 'thread.css', 'reactions.css', 'agents_pet.css', 'agents.css']
     .map((c) => `  <link rel="stylesheet" href="${swBase}/${c}">`)
     .join('\n');
   return `<!doctype html>
@@ -291,12 +291,19 @@ ${swCss}
     function createHarness(seed = {}) {
       const nodesSig = reactive.signal(seed.nodes ?? []);
       const edgesSig = reactive.signal(seed.edges ?? []);
+      const tablesSig = reactive.signal(Object.fromEntries(
+        Object.entries(seed.tables ?? {}).map(([k, v]) => [k, Array.isArray(v) ? [...v] : []]),
+      ));
       const outboxSig = reactive.signal(seed.outbox ?? []);
       const connSig = reactive.signal(seed.connection ?? 'online');
       const loadingSig = reactive.signal(Boolean(seed.loading));
+      const storeIdSig = reactive.signal(seed.storeId ?? 'default');
+      const rowOverridesSig = reactive.signal({});
       const selfIdSig = reactive.signal(seed.selfId ?? 'human');
       const transientMap = new Map();
-      const persistedMap = new Map();
+      const persistedMap = new Map(
+        Object.entries(seed.persisted ?? {}).map(([k, v]) => [k, reactive.signal(v)]),
+      );
       const urlMap = new Map();
       const syncUrlFromLocation = () => {
         const sp = new URLSearchParams(window.location.search);
@@ -314,7 +321,7 @@ ${swCss}
         const conn = connSig.value;
         const loading = loadingSig.value;
         return {
-          storeId: 'default',
+          storeId: storeIdSig.value,
           phase: loading ? 'hydrating' : (conn === 'offline' ? 'offline' : 'live'),
           lastSeq: nextServerSeq - 1,
           pendingCount: ob.filter((e) => e.status === 'queued' || e.status === 'inflight').length,
@@ -327,8 +334,12 @@ ${swCss}
       const applyOpsToStore = (ops, clientOpId) => {
         const curNodes = [...nodesSig.peek()];
         const curEdges = [...edgesSig.peek()];
+        let curTables = null;
+        let touchedNodes = false;
+        let touchedEdges = false;
         for (const op of ops) {
           if ('PutNode' in op) {
+            touchedNodes = true;
             const pn = op.PutNode;
             const seq = nextServerSeq++;
             const rec = {
@@ -343,13 +354,34 @@ ${swCss}
             const idx = curNodes.findIndex((n) => n.id === rec.id);
             if (idx >= 0) curNodes[idx] = rec; else curNodes.push(rec);
           } else if ('PutEdge' in op) {
+            touchedEdges = true;
             const pe = op.PutEdge;
             curEdges.push({ src: pe.src, kind: pe.kind ?? 'rel', dst: pe.dst, created_at: Date.now(), created_by: 'human', meta: pe.meta ?? null });
+          } else if ('TablePut' in op) {
+            const tp = op.TablePut;
+            if (!curTables) curTables = { ...tablesSig.peek() };
+            const rows = [...(curTables[tp.table] ?? [])];
+            const pk = String(tp.pk);
+            const idx = rows.findIndex((r) => String(r.pk) === pk);
+            const prev = idx >= 0 ? rows[idx] : null;
+            const fields = { ...(tp.values ?? {}) };
+            if (prev && tp.table === 'message_reactions' && typeof prev.fields?.created_at === 'number') {
+              fields.created_at = prev.fields.created_at;
+            }
+            const rec = { table: tp.table, pk, version: (prev?.version ?? 0) + 1, updated_at: Date.now(), fields };
+            if (idx >= 0) rows[idx] = rec; else rows.push(rec);
+            curTables[tp.table] = rows;
+          } else if ('TableDelete' in op) {
+            const td = op.TableDelete;
+            if (!curTables) curTables = { ...tablesSig.peek() };
+            const pk = String(td.pk);
+            curTables[td.table] = (curTables[td.table] ?? []).filter((r) => String(r.pk) !== pk);
           }
         }
         reactive.batch(() => {
-          nodesSig.value = curNodes;
-          edgesSig.value = curEdges;
+          if (touchedNodes) nodesSig.value = curNodes;
+          if (touchedEdges) edgesSig.value = curEdges;
+          if (curTables) tablesSig.value = curTables;
         });
       };
 
@@ -434,13 +466,23 @@ ${swCss}
         node(id) {
           return reactive.computed(() => nodesSig.value.find((n) => !n.deleted && n.id === id));
         },
+        row(table, pk) {
+          return reactive.computed(() => {
+            const ov = rowOverridesSig.value[table + '::' + String(pk)];
+            if (ov) return ov;
+            const list = tablesSig.value[table] ?? [];
+            return list.find((r) => String(r.pk) === String(pk));
+          });
+        },
         queryTable(spec) {
           if (spec?.table === 'edges' || spec?.table === 'nodes' || spec?.table === 'events') {
             throw new Error('validate_noncore_table rejected reserved core table: ' + spec.table);
           }
-          return reactive.computed(() => (
-            { items: [], completeness: 'complete', totalKnown: 0, totalExact: 0, hasMore: false, asOfSeq: nextServerSeq - 1, nextCursor: null, loadMore: async () => {} }
-          ));
+          const tname = String(spec?.table ?? '');
+          return reactive.computed(() => {
+            const items = tablesSig.value[tname] ?? [];
+            return { items, completeness: 'complete', totalKnown: items.length, totalExact: items.length, hasMore: false, asOfSeq: nextServerSeq - 1, nextCursor: null, loadMore: async () => {} };
+          });
         },
         query(spec) {
           return reactive.computed(() => {
@@ -483,6 +525,13 @@ ${swCss}
         setLoading(flag) { loadingSig.value = Boolean(flag); },
         setNodes(ns) { nodesSig.value = ns; },
         setEdges(es) { edgesSig.value = es; },
+        setTableRows(table, rows) { tablesSig.value = { ...tablesSig.peek(), [table]: [...rows] }; },
+        getTableRows(table) { return [...(tablesSig.peek()[table] ?? [])]; },
+        dumpPersisted() { return Object.fromEntries(Array.from(persistedMap.entries(), ([k, s]) => [k, s.peek()])); },
+        setStoreId(id) { storeIdSig.value = String(id); },
+        patchTableRow(table, row) {
+          rowOverridesSig.value = { ...rowOverridesSig.peek(), [table + '::' + String(row.pk)]: row };
+        },
         appendNode(n) { nodesSig.value = [...nodesSig.peek(), n]; },
         patchNodeBody(id, patch) {
           nodesSig.value = nodesSig.peek().map((n) => n.id === id ? { ...n, version: n.version + 1, updated_at: Date.now(), body: { ...n.body, ...patch } } : n);
@@ -535,9 +584,13 @@ ${swCss}
       swarm.registerSwarmWidgets(registry, {
         getEdges: () => state.edgesSig.value,
         ...(seed.onRestoreDraft ? { onRestoreDraft: seed.onRestoreDraft } : {}),
+        ...(seed.agentsApi ? { agentsApi: seed.agentsApi } : {}),
+        ...(seed.loadCatalog !== undefined ? { loadCatalog: seed.loadCatalog } : {}),
         ...(seed.now ? { now: seed.now } : {}),
         ...(seed.tickMs !== undefined ? { tickMs: seed.tickMs } : {}),
         ...(seed.workingHoldMs !== undefined ? { workingHoldMs: seed.workingHoldMs } : {}),
+        ...(seed.staleAfterMs !== undefined ? { staleAfterMs: seed.staleAfterMs } : {}),
+        ...(seed.pendingWakeTtlMs !== undefined ? { pendingWakeTtlMs: seed.pendingWakeTtlMs } : {}),
       });
 
       const mountWidget = async (kind, el, paramsInit = {}, instanceId = kind) => {
@@ -647,10 +700,22 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
   const caps = new Map<string, PendingCap>();
   const pageExceptions: string[] = [];
   const unexpectedConsoleErrors: string[] = [];
+  let mockCatalog: {
+    models: Array<Record<string, unknown>>;
+    default_model: string | null;
+    source_plugins: string[];
+  } = { models: [], default_model: null, source_plugins: [] };
+  let mockCatalogHits = 0;
+  let mockCatalogDelayMs = 0;
+  const mockAgents = new Map<string, Record<string, unknown>>();
+  const mockAgentCalls: Array<{ method: string; path: string; search: string; body: unknown }> = [];
+  let mockRolePools: Record<string, unknown> | null = null;
+  let mockRolePoolFailNext: string | null = null;
 
   before(async () => {
     assert.ok(CHROME_BIN, 'IMP_REQUIRE_CDP=1 set but Chrome binary not found (set IMP_CHROME_BIN)');
     profileDir = mkdtempSync(join(resolveTmpRoot(), 'imp-w4-swarm-cdp-'));
+    let persistedRxSnapshot = '{}';
 
     server = createServer(async (req, res) => {
       try {
@@ -695,6 +760,183 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
             'content-security-policy': "default-src 'none'; sandbox",
           });
           res.end(readFileSync(file));
+          return;
+        }
+        if (path === '/api/test-rx-store') {
+          if (req.method === 'POST') {
+            persistedRxSnapshot = await readBody(req);
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end('{"ok":true}');
+            return;
+          }
+          res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+          res.end(persistedRxSnapshot);
+          return;
+        }
+        if (path === '/api/models/catalog' && req.method === 'GET') {
+          mockCatalogHits += 1;
+          if (mockCatalogDelayMs > 0) await new Promise((r) => setTimeout(r, mockCatalogDelayMs));
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(JSON.stringify({ store_id: 'default', ...mockCatalog }));
+          return;
+        }
+        if (path === '/api/roles/pools' && req.method === 'GET') {
+          const snap = mockRolePools ?? {
+            enabled: false, disabled_reason: '[swarm.task_dispatch].enabled is false',
+            pools: [], paused: false, paused_by_external_override: false,
+            config_writable: false, config_writable_reason: 'not configured',
+          };
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+          res.end(JSON.stringify({ store_id: 'default', ...snap }));
+          return;
+        }
+        const rolePoolModelMatch = /^\/api\/roles\/pools\/([^/]+)\/model$/.exec(path);
+        if (rolePoolModelMatch && req.method === 'POST') {
+          const role = decodeURIComponent(rolePoolModelMatch[1]!).toLowerCase();
+          const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+          mockAgentCalls.push({ method: 'POST', path, search: url.search, body });
+          if (mockRolePoolFailNext) {
+            const msg = mockRolePoolFailNext;
+            mockRolePoolFailNext = null;
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: msg }));
+            return;
+          }
+          if (!mockRolePools || mockRolePools['enabled'] !== true) {
+            res.writeHead(409, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: 'ephemeral role-pool dispatch is disabled' }));
+            return;
+          }
+          const pools = Array.isArray(mockRolePools['pools'])
+            ? (mockRolePools['pools'] as Array<Record<string, unknown>>)
+            : [];
+          const idx = pools.findIndex((p) => String(p['role']).toLowerCase() === role);
+          if (idx < 0) {
+            res.writeHead(404, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: `unknown ephemeral role pool '${role}'` }));
+            return;
+          }
+          if (pools[idx]!['model_editable'] === false) {
+            res.writeHead(409, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: String(pools[idx]!['model_readonly_reason'] ?? 'read-only') }));
+            return;
+          }
+          const nextModel = String(body['model'] ?? '').trim();
+          const updated = { ...pools[idx]!, effective_model: nextModel };
+          const nextPools = pools.map((p, i) => (i === idx ? updated : p));
+          mockRolePools = { ...mockRolePools, pools: nextPools };
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({
+            ok: true, store_id: 'default', role, model: nextModel,
+            updated_role_model: true, updated_pool_model: true, updated_legacy_default: false,
+            pool: updated, snapshot: { store_id: 'default', ...mockRolePools },
+          }));
+          return;
+        }
+        if (path === '/api/agents' && req.method === 'POST') {
+          const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+          mockAgentCalls.push({ method: 'POST', path, search: url.search, body });
+          const id = String(body['id'] ?? '');
+          if (mockAgents.has(id.toLowerCase())) {
+            res.writeHead(409, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: `agent '${id}' already exists` }));
+            return;
+          }
+          const role = String(body['role'] ?? 'worker');
+          const model = typeof body['model'] === 'string' ? body['model'].trim() : '';
+          if (model && mockCatalog.models.length > 0 && !mockCatalog.models.some((m) => m['id'] === model && m['available'] !== false)) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: `unknown model '${model}'` }));
+            return;
+          }
+          const host = typeof body['host'] === 'string' ? body['host'] : '';
+          const customTags = Array.isArray(body['tags']) ? body['tags'].map(String) : [];
+          const rec: Record<string, unknown> = {
+            id,
+            actor_id: `agent:${id}`,
+            tags: ['actor', 'agent', `role:${role}`, ...(model ? [`model:${model}`] : []), ...(host ? [`host:${host}`] : []), ...(body['keep_alive'] !== false ? ['standing'] : []), ...customTags],
+            spec: {
+              role,
+              ...(model ? { model } : {}),
+              ...(body['display_name'] ? { display_name: body['display_name'] } : {}),
+              ...(body['description'] ? { description: body['description'] } : {}),
+              ...(body['cwd'] ? { cwd: body['cwd'] } : {}),
+              ...(host ? { host } : {}),
+              keep_alive: body['keep_alive'] !== false,
+            },
+            meta: { status: 'offline' },
+            version: 1,
+            updated_at: Date.now(),
+            offline: true,
+          };
+          mockAgents.set(id.toLowerCase(), rec);
+          res.writeHead(201, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, principal: id, agent: rec, spawned: false }));
+          return;
+        }
+        const modelMatch = /^\/api\/agents\/([^/]+)\/model$/.exec(path);
+        if (modelMatch && req.method === 'POST') {
+          const id = decodeURIComponent(modelMatch[1]!);
+          const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+          mockAgentCalls.push({ method: 'POST', path, search: url.search, body });
+          const cur = mockAgents.get(id.toLowerCase());
+          const nextModel = String(body['model'] ?? '').trim();
+          if (!cur) { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'not found' })); return; }
+          if (!nextModel || (mockCatalog.models.length > 0 && !mockCatalog.models.some((m) => m['id'] === nextModel && m['available'] !== false))) {
+            res.writeHead(400, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: `unknown model '${nextModel}'` }));
+            return;
+          }
+          const spec = { ...(cur['spec'] as Record<string, unknown>), model: nextModel };
+          const tags = [...((cur['tags'] as string[]) ?? []).filter((t) => !t.startsWith('model:')), `model:${nextModel}`];
+          const updated = { ...cur, spec, tags, version: Number(cur['version'] ?? 1) + 1, updated_at: Date.now() };
+          mockAgents.set(id.toLowerCase(), updated);
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, principal: id, action: 'model', model: nextModel, agent: updated }));
+          return;
+        }
+        const agentMatch = /^\/api\/agents\/([^/]+)$/.exec(path);
+        if (agentMatch && (req.method === 'PATCH' || req.method === 'DELETE')) {
+          const id = decodeURIComponent(agentMatch[1]!);
+          const cur = mockAgents.get(id.toLowerCase());
+          if (req.method === 'PATCH') {
+            const body = JSON.parse(await readBody(req)) as Record<string, unknown>;
+            mockAgentCalls.push({ method: 'PATCH', path, search: url.search, body });
+            if (!cur) { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'not found' })); return; }
+            const prevSpec = (cur['spec'] as Record<string, unknown>) ?? {};
+            const role = typeof body['role'] === 'string' ? body['role'] : String(prevSpec['role'] ?? 'worker');
+            const model = typeof body['model'] === 'string' ? body['model'] : String(prevSpec['model'] ?? '');
+            const host = typeof body['host'] === 'string' ? body['host'] : String(prevSpec['host'] ?? '');
+            const customTags = Array.isArray(body['tags']) ? body['tags'].map(String) : [];
+            const spec = {
+              ...prevSpec,
+              role,
+              ...(model ? { model } : {}),
+              display_name: body['display_name'] ?? prevSpec['display_name'] ?? '',
+              description: body['description'] ?? prevSpec['description'] ?? '',
+              cwd: body['cwd'] ?? prevSpec['cwd'] ?? '',
+              host,
+              keep_alive: typeof body['keep_alive'] === 'boolean' ? body['keep_alive'] : prevSpec['keep_alive'] !== false,
+            };
+            const tags = ['actor', 'agent', `role:${role}`, ...(model ? [`model:${model}`] : []), ...(host ? [`host:${host}`] : []), ...(spec.keep_alive ? ['standing'] : []), ...customTags];
+            const updated = { ...cur, spec, tags, version: Number(cur['version'] ?? 1) + 1, updated_at: Date.now() };
+            mockAgents.set(id.toLowerCase(), updated);
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, principal: id, agent: updated }));
+            return;
+          }
+          mockAgentCalls.push({ method: 'DELETE', path, search: url.search, body: null });
+          if (!cur) { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'not found' })); return; }
+          const meta = (cur['meta'] as Record<string, unknown>) ?? {};
+          const active = !cur['offline'] && (meta['active_turn'] === true || meta['status'] === 'working');
+          if (active && url.searchParams.get('force') !== 'true') {
+            res.writeHead(409, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ error: `agent '${id}' is currently active; pass force=true` }));
+            return;
+          }
+          mockAgents.delete(id.toLowerCase());
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, deleted: true, was_active: active, cleaned_edges: active ? 2 : 0 }));
           return;
         }
         if (path === '/api/frame' && req.method === 'POST') {
@@ -1536,6 +1778,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       backRestoredAgentsWithFilter: boolean;
       offlineStateCard: boolean;
       drivableRegistered: boolean;
+      capSnap: { mood: string; aria: string; text: string; badgeText: string; badgeHidden: boolean; tone: string; glyph: string };
     }>(`(async () => {
       const { createHarness } = window.__w4;
       const petSlot = document.getElementById('pet-slot');
@@ -1555,10 +1798,15 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       const snapPet = () => {
         const root = petSlot.querySelector('.swarm-pet') || petBtn();
         const b = petBtn();
+        const clone = b.cloneNode(true);
+        for (const el of clone.querySelectorAll('[data-part="count"]')) el.remove();
+        const badge = b.querySelector('[data-part="count"]');
         return {
           mood: root.dataset.mood || b.dataset.mood || '',
           aria: b.getAttribute('aria-label') || '',
-          text: (b.textContent || '').trim(),
+          text: (clone.textContent || '').trim(),
+          badgeText: badge ? (badge.textContent || '').trim() : '',
+          badgeHidden: badge ? badge.hidden : true,
           tone: root.dataset.tone || b.dataset.tone || '',
           glyph: root.dataset.glyph || b.dataset.glyph || '',
         };
@@ -1677,17 +1925,20 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       await wait(80);
       const attentionRows = countAgentRows();
 
-      // Open worker2 detail <imp-drawer side="end"> and close cleanly
-      h.state.setRoute({ view: 'agents', q: 'status:attention', focus: 'worker2' }, false);
-      agentsM.paramsSig.set({ focus: 'worker2' });
+      // Open worker2 full-page Agent Detail view and close cleanly
+      h.state.setRoute({ view: 'agents', q: 'status:attention', agent: 'worker2' }, false);
+      agentsM.paramsSig.set({ agent: 'worker2' });
       await wait(80);
-      const drawer = Array.from(document.querySelectorAll('imp-drawer[side="end"]')).find((d) => d.open);
-      const drawerOpened = Boolean(drawer && /worker2/.test(drawer.textContent || ''));
+      const detailEl = agentsHost.querySelector('.swarm-agent-detail');
+      const drawerOpened = Boolean(
+        detailEl && !detailEl.hidden
+        && agentsHost.querySelector('.swarm-agents')?.dataset.mode === 'detail'
+        && /@worker2/.test(detailEl.textContent || ''),
+      );
       agentsM.paramsSig.set({});
-      h.state.setRoute({ view: 'agents', q: 'status:attention', focus: '' }, false);
-      if (drawer) drawer.open = false;
+      h.state.setRoute({ view: 'agents', q: 'status:attention', agent: '' }, false);
       await wait(60);
-      const drawerClosed = !drawer || !drawer.open;
+      const drawerClosed = Boolean(detailEl && detailEl.hidden && agentsHost.querySelector('.swarm-agents')?.dataset.mode === 'roster');
 
       // Click model link -> ?view=quota&q=model-alpha; then history.back() returns to Agents with filter intact!
       const modelLink = agentsHost.querySelector('[data-action="open-model-quota"], .swarm-agent-model-link');
@@ -1714,11 +1965,22 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       await frames();
       const offlineStateCard = Boolean(agentsHost.querySelector('imp-state-card'));
 
+      // 99+ cap check when >99 agents are online
+      h.state.setOffline(false);
+      const manyAgents = Array.from({ length: 105 }, (_, i) => ({
+        id: 'agent:many-' + i,
+        tags: ['actor', 'agent'],
+        body: { name: 'many-' + i, role: 'worker', status: 'idle', updated_at: fakeNow - 1000 },
+      }));
+      h.state.setNodes(manyAgents);
+      await frames();
+      const capSnap = snapPet();
+
       agentsM.unmount();
       petM.unmount();
       h.destroy();
       return {
-        moods, svgSize, hysteresisHeld, hysteresisSettled, tooltipShown, popoverRows, reducedMotionStatic,
+        moods, capSnap, svgSize, hysteresisHeld, hysteresisSettled, tooltipShown, popoverRows, reducedMotionStatic,
         clickNavigatedToAgents, kpiCount, totalRows, attentionRows, reasonText, drawerOpened, drawerClosed,
         quotaLinkUrl, chatCrossLinkUrl, backRestoredAgentsWithFilter, offlineStateCard, drivableRegistered,
       };
@@ -1726,12 +1988,22 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
 
     assert.deepEqual(r.moods.map((m) => m.mood), ['sleeping', 'idle', 'working', 'attention', 'attention']);
     assert.ok(r.moods.every((m) => m.text === ''), `cat pet must render 0 visible label text, got ${JSON.stringify(r.moods.map((m) => m.text))}`);
-    assert.equal(r.moods[2]!.aria, 'Agents: 3 working, 1 idle');
+    assert.equal(r.moods[0]!.badgeHidden, true, 'pet count badge must hide when 0 agents are online');
+    assert.equal(r.moods[0]!.badgeText, '');
+    assert.equal(r.moods[1]!.badgeHidden, false);
+    assert.equal(r.moods[1]!.badgeText, '1');
+    assert.equal(r.moods[2]!.badgeHidden, false);
+    assert.equal(r.moods[2]!.badgeText, '4');
+    assert.equal(r.moods[2]!.aria, 'Agents: 3 working, 1 idle (4 online)');
+    assert.equal(r.capSnap.badgeHidden, false);
+    assert.equal(r.capSnap.badgeText, '99+');
+    assert.match(r.capSnap.aria, /\(105 online\)/);
     assert.equal(r.moods[3]!.tone, 'warn');
     assert.equal(r.moods[3]!.glyph, 'triangle');
     assert.equal(r.moods[4]!.tone, 'danger');
     assert.equal(r.moods[4]!.glyph, 'dot');
-    assert.match(r.moods[4]!.aria, /worker2: 429 cooldown · 1m 4\ds/);
+    assert.equal(r.moods[4]!.badgeText, '4');
+    assert.match(r.moods[4]!.aria, /worker2: 429 cooldown · 1m 4\ds.*\(4 online\)/);
     assert.equal(r.svgSize.w, 20);
     assert.equal(r.svgSize.h, 20);
     assert.equal(r.hysteresisHeld, true, 'sub-second working->idle blip must hold working without flicker');
@@ -1740,7 +2012,7 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
     assert.ok(r.popoverRows >= 3, `expected >= 3 <imp-row> rows in pet popover, got ${r.popoverRows}`);
     assert.equal(r.reducedMotionStatic, true, 'cat pet must freeze to 0 ms static pose under data-motion="reduce"');
     assert.equal(r.clickNavigatedToAgents, true);
-    assert.ok(r.kpiCount >= 3, `expected >= 3 <imp-kpi> summary cards, got ${r.kpiCount}`);
+    assert.equal(r.kpiCount, 0, `expected 0 duplicate <imp-kpi> summary cards on Agents view, got ${r.kpiCount}`);
     assert.equal(r.totalRows, 4);
     assert.equal(r.attentionRows, 2, 'status:attention must filter to worker2 (429) + worker3 (stale)');
     assert.match(r.reasonText, /429 cooldown · 1m 4\ds/);
@@ -2231,5 +2503,3568 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
     assert.equal(res.unreadAfterSelfSendAndSeq4, 1, 'new server seq=3 after epoch-ms self send must render unread divider');
     assert.equal(res.singlePushDelta, 1, 'pet click with host workbench.navigate must push exactly 1 history entry');
     assert.deepEqual(res.pageErrors, []);
+  });
+
+  it('7. Agent Detail page (/?view=agents&agent=<name>): tap/Enter/Space, tasks, pending reviews, live SSE w/ 0 scroll jump, Back, cold load & 0 overflow (task-6315)', async () => {
+    await setViewport(cdp!, 443, 862);
+    const mobileRes = await cdp!.eval<{
+      tapUrl: string;
+      modeAfterTap: string;
+      rosterHidden: boolean;
+      heading: string;
+      statusBadge: string;
+      metaText: string;
+      cwdText: string;
+      cwdTitle: string;
+      workingIds: string[];
+      workingFirstSub: string;
+      activityKinds: string[];
+      liveTitle: string;
+      mentionInserted: string;
+      sameRowIdentityAfterSse: boolean;
+      updatedTaskSub: string;
+      newMsgVisible: boolean;
+      scrollBefore: number;
+      scrollAfter: number;
+      taskTapUrl: string;
+      backToDetailUrl: string;
+      backBtnUrl: string;
+      modeAfterBackBtn: string;
+      enterUrl: string;
+      browserBackUrl: string;
+      spaceUrl: string;
+      reviewerPending: string[];
+      reviewerActivityKinds: string[];
+      idleBadge: string;
+      idleEmptyText: string;
+      idleToWorkingBadge: string;
+      attentionBadge: string;
+      attentionBanner: string;
+      historicalBadge: string;
+      historicalActivityCount: number;
+      unknownTitle: string;
+      unknownBackMode: string;
+      coldLoadModeWhileLoading: boolean;
+      coldLoadNoNotFoundFlash: boolean;
+      coldLoadReadyHeading: string;
+      pageErrors: string[];
+    }>(`(async () => {
+      window.__w4Errors.length = 0;
+      const { createHarness } = window.__w4;
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      window.history.replaceState({}, '', '/?view=agents&status=working');
+
+      const now = Date.now();
+      const mk = (id, tags, owner, body, updated_at = now - 5000) => ({
+        id, version: 1, updated_at, owner, deleted: false, tags, body,
+      });
+      const extraMsgs = Array.from({ length: 14 }, (_, i) => mk(
+        'msg-pad-' + i,
+        ['message'],
+        'agent:worker1',
+        { seq: 10 + i, author: i % 2 === 0 ? 'agent:worker1' : 'worker1', body: 'Progress checkpoint #' + (i + 1) + ' on workspace verification', created_at: now - (60 + i * 30) * 1000 },
+        now - (60 + i * 30) * 1000,
+      ));
+      const nodes = [
+        mk('agent:worker1', ['actor', 'agent', 'role:worker'], 'system', {
+          name: 'worker1', role: 'worker', model: 'model-pro', host: 'devbox-1',
+          status: 'working', online: true, heartbeat_ms: now - 4000,
+          active_turn: true, active_tool: 'run_shell_command', active_form: 'Running unit tests',
+          workspace_id: 'ws-main', cwd: '/srv/dev/workspaces/ws-main/packages/impromptu',
+          last_turn_ms: now - 2000,
+        }, now - 4000),
+        mk('agent:reviewer', ['actor', 'agent', 'role:reviewer'], 'system', {
+          name: 'reviewer', role: 'reviewer', model: 'model-fast',
+          status: 'idle', online: true, heartbeat_ms: now - 15000,
+        }, now - 15000),
+        mk('agent:chat', ['actor', 'agent', 'role:assistant'], 'system', {
+          name: 'chat', role: 'assistant', model: 'model-fast',
+          status: 'idle', online: true, heartbeat_ms: now - 20000,
+        }, now - 20000),
+        mk('agent:worker2', ['actor', 'agent', 'role:worker'], 'system', {
+          name: 'worker2', role: 'worker', model: 'model-pro',
+          status: 'throttled', online: true, heartbeat_ms: now - 8000,
+          cooldown_until_ms: now + 95000, last_error: '429 rate limited',
+        }, now - 8000),
+        mk('task-1', ['task'], 'agent:lead', {
+          title: 'Build deep-linkable agent detail page',
+          status: 'in_progress', owner: 'worker1', thread_id: 'msg-t1',
+          active_form: 'Implementing renderer',
+          steps: ['[x] Research', '[~] Implement', '[ ] Verify'],
+          updated_at_ms: now - 3000,
+        }, now - 3000),
+        mk('task-2', ['task'], 'agent:lead', {
+          title: 'Wire workbench route param',
+          status: 'in_review', owner: 'agent:worker1', thread_id: 'msg-t2',
+          reviewers: ['agent:reviewer', 'reviewer'],
+          updated_at_ms: now - 12000,
+        }, now - 12000),
+        mk('task-3', ['task'], 'agent:lead', {
+          title: 'Clean up mobile row spacing',
+          status: 'done', owner: 'agent:worker1', thread_id: 'msg-t3',
+          summary: 'Verified on 390px and 443px',
+          updated_at_ms: now - 45000,
+        }, now - 45000),
+        mk('rev-1', ['review'], 'agent:reviewer', {
+          task_id: 'task-3', reviewer: 'agent:reviewer', verdict: 'approve',
+          comment: 'Clean diff, all checks green', created_ms: now - 40000,
+        }, now - 40000),
+        mk('msg-rev-dup', ['message', 'audit'], 'agent:reviewer', {
+          seq: 5, author: 'agent:reviewer',
+          body: '[task] task-3 review: approve by reviewer (1/1 approvals)',
+          created_at: now - 39500,
+        }, now - 39500),
+        mk('msg-old', ['message'], 'agent:worker-old', {
+          seq: 6, author: 'agent:worker-old', body: 'Completed initial bootstrap', created_at: now - 300000,
+        }, now - 300000),
+        ...extraMsgs,
+      ];
+
+      const h = createHarness({ nodes, edges: [], now: () => now, tickMs: 0 });
+      const mentions = [];
+      const mAc = new AbortController();
+      h.dispatcher.registerCommand(document.documentElement, {
+        id: 'workbench.omnibox.insert',
+        title: 'Insert mention',
+        description: 'Insert mention',
+        category: 'Workbench',
+        door: 'two-way',
+        capabilities: [],
+        expose: { omnibox: false, webmcp: 'none' },
+        run: (args) => { mentions.push(String(args.mention || '')); return { ok: true }; },
+      }, mAc.signal);
+
+      const host = document.createElement('div');
+      host.style.cssText = 'flex:1;min-inline-size:0;block-size:100%;display:flex;';
+      stage.append(host);
+      const agentsM = await h.mountWidget('swarm.agents', host, {});
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await frames();
+
+      // 1. Single-tap @worker1 row on mobile -> /?view=agents&status=working&agent=worker1
+      const w1Row = host.querySelector('.swarm-agents-mobile-row[data-agent-id="worker1"]');
+      w1Row.click();
+      await wait(60);
+      await frames();
+      const wrap = host.querySelector('.swarm-agents');
+      const detail = host.querySelector('.swarm-agent-detail');
+      const tapUrl = window.location.search;
+      const modeAfterTap = wrap.dataset.mode || '';
+      const rosterHidden = getComputedStyle(host.querySelector('.swarm-agents-bar')).display === 'none'
+        && getComputedStyle(host.querySelector('.swarm-agents-list')).display === 'none';
+      const heading = detail.querySelector('h2')?.textContent || '';
+      const statusBadge = detail.querySelector('[data-part="status-badge"]')?.textContent?.trim() || '';
+      const metaText = detail.querySelector('[data-part="meta"]')?.textContent?.trim() || '';
+      const cwdEl = detail.querySelector('[data-part="cwd"]');
+      const cwdText = cwdEl?.textContent?.trim() || '';
+      const cwdTitle = cwdEl?.title || '';
+      const workingRows = Array.from(detail.querySelectorAll('[data-part="working-list"] > imp-row'));
+      const workingIds = workingRows.map((r) => r.dataset.taskId || '');
+      const workingFirstSub = workingRows[0]?.subtitle || '';
+      const activityRows = Array.from(detail.querySelectorAll('[data-part="activity-list"] > imp-row'));
+      const activityKinds = activityRows.map((r) => r.dataset.kind || '');
+      const liveTitle = activityRows[0]?.title || '';
+
+      // 2. Message @worker1 action
+      detail.querySelector('[data-action="message-agent"]').click();
+      await wait(40);
+      const mentionInserted = mentions[0] || '';
+
+      // 3. Live SSE/Store update while scrolled down -> in-place DOM reuse & 0 scroll jump
+      const firstTaskEl = workingRows[0];
+      detail.scrollTop = 180;
+      await frames();
+      const scrollBefore = detail.scrollTop;
+      h.state.patchNodeBody('task-1', {
+        active_form: 'Running CDP checks',
+        steps: ['[x] Research', '[x] Implement', '[~] Verify'],
+      });
+      h.state.appendNode(mk('msg-live-new', ['message'], 'agent:worker1', {
+        seq: 99, author: 'agent:worker1', body: 'Fresh SSE progress update', created_at: now - 1000,
+      }, now - 1000));
+      await frames();
+      const scrollAfter = detail.scrollTop;
+      const sameRowIdentityAfterSse = detail.querySelector('[data-part="working-list"] > imp-row[data-task-id="task-1"]') === firstTaskEl;
+      const updatedTaskSub = firstTaskEl.subtitle || '';
+      const newMsgVisible = (detail.querySelector('[data-part="activity-list"]')?.textContent || '').includes('Fresh SSE progress update');
+
+      // 4. Tap active task -> opens thread in Chat; browser Back returns to @worker1 detail
+      firstTaskEl.click();
+      await wait(60);
+      const taskTapUrl = window.location.search;
+      window.history.back();
+      await wait(80);
+      const backToDetailUrl = window.location.search;
+
+      // 5. Tap <- Agents -> returns to roster preserving status=working filter
+      detail.querySelector('nav [data-action="back-to-agents"]').click();
+      await wait(60);
+      await frames();
+      const backBtnUrl = window.location.search;
+      const modeAfterBackBtn = wrap.dataset.mode || '';
+
+      // 6. Keyboard Enter & Space on mobile list row + browser Back
+      const list = host.querySelector('.swarm-agents-list');
+      const row2 = host.querySelector('.swarm-agents-mobile-row[data-agent-id="worker1"]');
+      row2.focus();
+      list.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await wait(60);
+      const enterUrl = window.location.search;
+      window.history.back();
+      await wait(80);
+      await frames();
+      const browserBackUrl = window.location.search;
+
+      const row3 = host.querySelector('.swarm-agents-mobile-row[data-agent-id="worker1"]');
+      row3.focus();
+      list.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+      await wait(60);
+      const spaceUrl = window.location.search;
+
+      // 7. Reviewer pending review + deduplicated review verdict
+      const goAgent = async (name) => {
+        window.history.pushState({}, '', '/?view=agents&agent=' + encodeURIComponent(name));
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        await wait(50);
+        await frames();
+      };
+      await goAgent('reviewer');
+      const reviewerPending = Array.from(detail.querySelectorAll('[data-part="working-list"] > imp-row'))
+        .map((r) => (r.dataset.kind || '') + ':' + (r.dataset.taskId || ''));
+      const reviewerActivityKinds = Array.from(detail.querySelectorAll('[data-part="activity-list"] > imp-row'))
+        .map((r) => r.dataset.kind || '');
+
+      // 8. Idle -> working live transition on @chat
+      await goAgent('chat');
+      const idleBadge = detail.querySelector('[data-part="status-badge"]')?.textContent?.trim() || '';
+      const idleEmptyText = detail.querySelector('[data-part="working-empty"]')?.textContent?.trim() || '';
+      h.state.patchNodeBody('agent:chat', { status: 'working', active_turn: true, active_form: 'Drafting reply' });
+      await frames();
+      const idleToWorkingBadge = detail.querySelector('[data-part="status-badge"]')?.textContent?.trim() || '';
+      h.state.patchNodeBody('agent:chat', { status: 'idle', active_turn: false, active_form: '' });
+
+      // 9. Attention, historical-only, and unknown agent states
+      await goAgent('worker2');
+      const attentionBadge = detail.querySelector('[data-part="status-badge"]')?.textContent?.trim() || '';
+      const attentionBanner = detail.querySelector('[data-part="attention-banner"]')?.textContent?.trim() || '';
+
+      await goAgent('worker-old');
+      const historicalBadge = detail.querySelector('[data-part="retired-badge"]')?.textContent?.trim() || '';
+      const historicalActivityCount = detail.querySelectorAll('[data-part="activity-list"] > imp-row').length;
+
+      await goAgent('ghost');
+      const unknownTitle = detail.querySelector('imp-state-card [data-part="title"]')?.textContent?.trim() || '';
+      detail.querySelector('imp-state-card [data-action="back-to-agents"]').click();
+      await wait(60);
+      const unknownBackMode = wrap.dataset.mode || '';
+
+      // 10. Direct cold load of /?view=agents&agent=worker1 (loading -> hydrated, 0 FOUC)
+      agentsM.unmount();
+      host.replaceChildren();
+      window.history.replaceState({}, '', '/?view=agents&agent=worker1');
+      const savedNodes = h.state.nodesSig.peek();
+      h.state.setNodes([]);
+      h.state.setLoading(true);
+      const coldM = await h.mountWidget('swarm.agents', host, {});
+      const coldWrap = host.querySelector('.swarm-agents');
+      const coldDetail = host.querySelector('.swarm-agent-detail');
+      const coldLoadModeWhileLoading = coldWrap.dataset.mode === 'detail'
+        && getComputedStyle(host.querySelector('.swarm-agents-bar')).display === 'none';
+      const coldLoadNoNotFoundFlash = coldDetail.querySelector('imp-state-card').hidden === true;
+      h.state.setNodes(savedNodes);
+      h.state.setLoading(false);
+      await frames();
+      const coldLoadReadyHeading = coldDetail.querySelector('h2')?.textContent || '';
+
+      // Keep mounted for the multi-viewport overflow sweep below.
+      window.__ad6315 = { h, coldM, mAc, host, goAgent };
+      return {
+        tapUrl, modeAfterTap, rosterHidden, heading, statusBadge, metaText, cwdText, cwdTitle,
+        workingIds, workingFirstSub, activityKinds, liveTitle, mentionInserted,
+        sameRowIdentityAfterSse, updatedTaskSub, newMsgVisible, scrollBefore, scrollAfter,
+        taskTapUrl, backToDetailUrl, backBtnUrl, modeAfterBackBtn, enterUrl, browserBackUrl, spaceUrl,
+        reviewerPending, reviewerActivityKinds, idleBadge, idleEmptyText, idleToWorkingBadge,
+        attentionBadge, attentionBanner, historicalBadge, historicalActivityCount,
+        unknownTitle, unknownBackMode, coldLoadModeWhileLoading, coldLoadNoNotFoundFlash,
+        coldLoadReadyHeading, pageErrors: [...window.__w4Errors],
+      };
+    })()`);
+
+    assert.match(mobileRes.tapUrl, /view=agents/);
+    assert.match(mobileRes.tapUrl, /agent=worker1/);
+    assert.match(mobileRes.tapUrl, /status=working/);
+    assert.equal(mobileRes.modeAfterTap, 'detail');
+    assert.equal(mobileRes.rosterHidden, true);
+    assert.equal(mobileRes.heading, '@worker1');
+    assert.equal(mobileRes.statusBadge, 'Working');
+    assert.match(mobileRes.metaText, /worker/);
+    assert.match(mobileRes.metaText, /model-pro/);
+    assert.match(mobileRes.cwdText, /ws-main/);
+    assert.match(mobileRes.cwdTitle, /\/srv\/dev\/workspaces\/ws-main\/packages\/impromptu/);
+    assert.deepEqual(mobileRes.workingIds, ['task-1', 'task-2']);
+    assert.equal(mobileRes.workingFirstSub, 'Implementing renderer · 1/3 steps');
+    assert.equal(mobileRes.activityKinds[0], 'live');
+    assert.equal(mobileRes.liveTitle, 'Running run_shell_command');
+    assert.ok(mobileRes.activityKinds.includes('completed-task'));
+    assert.ok(mobileRes.activityKinds.includes('message'));
+    assert.equal(mobileRes.mentionInserted, 'worker1');
+    assert.equal(mobileRes.sameRowIdentityAfterSse, true, 'SSE update must reuse keyed <imp-row> in place');
+    assert.equal(mobileRes.updatedTaskSub, 'Running CDP checks · 2/3 steps');
+    assert.equal(mobileRes.newMsgVisible, true);
+    assert.ok(mobileRes.scrollBefore > 0, `expected scrollable detail view, got scrollBefore=${mobileRes.scrollBefore}`);
+    assert.equal(mobileRes.scrollAfter, mobileRes.scrollBefore, 'live SSE update must not jump scrollTop');
+    assert.match(mobileRes.taskTapUrl, /view=chat/);
+    assert.match(mobileRes.taskTapUrl, /thread=msg-t1/);
+    assert.doesNotMatch(mobileRes.taskTapUrl, /agent=/);
+    assert.match(mobileRes.backToDetailUrl, /agent=worker1/);
+    assert.match(mobileRes.backBtnUrl, /view=agents/);
+    assert.match(mobileRes.backBtnUrl, /status=working/);
+    assert.doesNotMatch(mobileRes.backBtnUrl, /agent=/);
+    assert.equal(mobileRes.modeAfterBackBtn, 'roster');
+    assert.match(mobileRes.enterUrl, /agent=worker1/);
+    assert.match(mobileRes.browserBackUrl, /status=working/);
+    assert.doesNotMatch(mobileRes.browserBackUrl, /agent=/);
+    assert.match(mobileRes.spaceUrl, /agent=worker1/);
+    assert.deepEqual(mobileRes.reviewerPending, ['pending-review:task-2']);
+    assert.deepEqual(mobileRes.reviewerActivityKinds, ['review']);
+    assert.equal(mobileRes.idleBadge, 'Idle');
+    assert.match(mobileRes.idleEmptyText, /Idle/);
+    assert.equal(mobileRes.idleToWorkingBadge, 'Working');
+    assert.equal(mobileRes.attentionBadge, 'Needs attention');
+    assert.ok(mobileRes.attentionBanner.length > 0);
+    assert.equal(mobileRes.historicalBadge, 'Historical');
+    assert.equal(mobileRes.historicalActivityCount, 1);
+    assert.equal(mobileRes.unknownTitle, 'Agent not found');
+    assert.equal(mobileRes.unknownBackMode, 'roster');
+    assert.equal(mobileRes.coldLoadModeWhileLoading, true, 'cold load must enter detail mode immediately with 0 roster flash');
+    assert.equal(mobileRes.coldLoadNoNotFoundFlash, true, 'cold load must not flash Agent not found while hydrating');
+    assert.equal(mobileRes.coldLoadReadyHeading, '@worker1');
+    assert.deepEqual(mobileRes.pageErrors, []);
+
+    // Multi-viewport 0-overflow + 0 empty-panel sweep across Working, Idle, Attention, Unknown.
+    for (const [w, h] of [[390, 844], [443, 862], [851, 488], [1440, 900]] as const) {
+      await setViewport(cdp!, w, h);
+      const check = await cdp!.eval<{ overflows: string[]; emptyPanels: string[] }>(`(async () => {
+        const { host, goAgent } = window.__ad6315;
+        const overflows = [];
+        const emptyPanels = [];
+        for (const name of ['worker1', 'chat', 'worker2', 'ghost']) {
+          await goAgent(name);
+          const wrap = host.querySelector('.swarm-agents');
+          const detail = host.querySelector('.swarm-agent-detail');
+          const inner = detail.querySelector('.swarm-agent-detail-inner');
+          for (const [lbl, el] of [['doc', document.documentElement], ['wrap', wrap], ['detail', detail], ['inner', inner]]) {
+            if (el && el.scrollWidth > el.clientWidth + 1) {
+              overflows.push(name + ':' + lbl + ':' + el.scrollWidth + '>' + el.clientWidth);
+            }
+          }
+          for (const panel of detail.querySelectorAll('.swarm-agent-panel')) {
+            if (!panel.hidden && getComputedStyle(panel).display !== 'none' && panel.children.length === 0) {
+              emptyPanels.push(name + ':' + (panel.dataset.part || 'panel'));
+            }
+          }
+        }
+        return { overflows, emptyPanels };
+      })()`);
+      assert.deepEqual(check.overflows, [], `horizontal overflow at ${w}x${h}`);
+      assert.deepEqual(check.emptyPanels, [], `visible empty panel box at ${w}x${h}`);
+    }
+
+    // Desktop 1440x900 table row click + roving ArrowDown + Enter/Space check & cleanup.
+    const desktopRes = await cdp!.eval<{ clickUrl: string; backMode: string; enterUrl: string; spaceUrl: string }>(`(async () => {
+      const { h, coldM, mAc, host } = window.__ad6315;
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      window.history.pushState({}, '', '/?view=agents');
+      window.dispatchEvent(new PopStateEvent('popstate'));
+      await wait(60);
+      await frames();
+      const tbl = host.querySelector('imp-table');
+      const cell = Array.from(tbl.querySelectorAll('[role="gridcell"]')).find((c) => (c.textContent || '').includes('@worker1'));
+      cell.click();
+      await wait(60);
+      const clickUrl = window.location.search;
+      host.querySelector('.swarm-agent-detail nav [data-action="back-to-agents"]').click();
+      await wait(60);
+      await frames();
+      const backMode = host.querySelector('.swarm-agents').dataset.mode || '';
+      // Roving focus in <imp-table>: move from @worker1 (row 1) down twice to @reviewer (row 3) and press Enter.
+      const activeCell = tbl.querySelector('[role="gridcell"][tabindex="0"]') || cell;
+      activeCell.focus();
+      activeCell.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      await frames();
+      const midCell = tbl.querySelector('[role="gridcell"][tabindex="0"]') || activeCell;
+      midCell.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      await frames();
+      const revCell = tbl.querySelector('[role="gridcell"][tabindex="0"]') || midCell;
+      revCell.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await wait(60);
+      const enterUrl = window.location.search;
+      window.history.back();
+      await wait(80);
+      await frames();
+      const spaceCell = tbl.querySelector('[role="gridcell"][tabindex="0"]') || revCell;
+      spaceCell.focus();
+      spaceCell.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+      await wait(60);
+      const spaceUrl = window.location.search;
+      coldM.unmount();
+      mAc.abort();
+      h.destroy();
+      delete window.__ad6315;
+      document.getElementById('stage').replaceChildren();
+      return { clickUrl, backMode, enterUrl, spaceUrl };
+    })()`);
+    assert.match(desktopRes.clickUrl, /agent=worker1/);
+    assert.equal(desktopRes.backMode, 'roster');
+    assert.match(desktopRes.enterUrl, /agent=(?:reviewer|chat)/);
+    assert.match(desktopRes.spaceUrl, /agent=(?:reviewer|chat)/);
+  });
+
+  it('7. task-6320: renders viewer username (jdoe / JD) on legacy & new human messages, preserves multi-user alice / AL, zero human/HU labels at 443x862', async () => {
+    assert.ok(cdp && server);
+    await setViewport(cdp, 443, 862);
+    const res = await cdp.eval<{
+      feedAuthors: Array<{ id: string; author: string; initials: string; self: string }>;
+      threadAuthors: Array<{ id: string; author: string; initials: string; self: string }>;
+      committedAuthor: string;
+    }>(`(async () => {
+      window.__w4Errors.length = 0;
+      const { createHarness } = window.__w4;
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      window.history.replaceState({}, '', '/?view=chat');
+      const busMod = await import('/plugin-assets/swarm/${SWARM_HASH}/bus.js');
+      const graphMod = await import('/plugin-assets/swarm/${SWARM_HASH}/graph.js');
+
+      const now = Date.now();
+      const nodes = [
+        {
+          id: 'msg-legacy-bare',
+          tags: ['message'],
+          owner: 'human:owner',
+          body: { body: 'Can we have users username instead of human?', author: 'human', created_at: now - 900_000 },
+          version: 1, created_at: now - 900_000, updated_at: now - 900_000, deleted: false,
+        },
+        {
+          id: 'msg-lead-reply',
+          tags: ['message'],
+          owner: 'agent:lead',
+          body: { body: 'On it — showing @jdoe and JD initials now.', author: 'agent:lead', created_at: now - 840_000, thread_id: 'msg-legacy-bare', reply_to: 'msg-legacy-bare' },
+          version: 1, created_at: now - 840_000, updated_at: now - 840_000, deleted: false,
+        },
+        {
+          id: 'msg-legacy-owner',
+          tags: ['message'],
+          owner: 'human:owner',
+          body: { body: 'Legacy owner-only message', created_at: now - 480_000 },
+          version: 1, created_at: now - 480_000, updated_at: now - 480_000, deleted: false,
+        },
+        {
+          id: 'msg-multi-alice',
+          tags: ['message'],
+          owner: 'human:alice',
+          body: { body: 'Hello from a second user', author: 'human:alice', created_at: now - 60_000 },
+          version: 1, created_at: now - 60_000, updated_at: now - 60_000, deleted: false,
+        },
+      ];
+      const edges = [
+        { src: 'msg-lead-reply', dst: 'node:msg-legacy-bare', kind: 'reply_to', created_at: now - 840_000 },
+      ];
+      const h = createHarness({ nodes, edges, now: () => now, tickMs: 0 });
+      const feedHost = document.createElement('div');
+      feedHost.style.cssText = 'block-size:780px;inline-size:420px;display:grid;background:var(--imp-surface-1);';
+      stage.append(feedHost);
+
+      const mAc = new AbortController();
+      const feedM = await h.mountWidget('swarm.feed', feedHost, { view: 'chat', selfId: 'jdoe' });
+      const bus = busMod.acquireSwarmBus(document, mAc.signal);
+
+      // Send a brand-new message via enqueueSwarmMessage (same path as omnibox swarm.message.send).
+      await busMod.enqueueSwarmMessage(h.state, bus, {
+        id: 'msg-new-jdoe',
+        text: 'Fresh message sent as jdoe',
+        author: graphMod.formatHumanPrincipal(undefined, 'jdoe'),
+        createdAt: now - 5_000,
+        clientOpId: 'op-cdp-6320-1',
+      });
+
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      await wait(120);
+      await frames();
+
+      const extractAuthors = (root) => Array.from(root.querySelectorAll('article[data-message-id]')).map((art) => {
+        const im = art.querySelector('imp-message');
+        const author = (im?.querySelector('.imp-message-author')?.textContent || '').trim();
+        const initials = (im?.querySelector('.imp-avatar-initials')?.textContent || '').trim();
+        return {
+          id: art.dataset.messageId || '',
+          author,
+          initials,
+          self: im?.hasAttribute('self') ? 'true' : 'false',
+        };
+      });
+      const feedAuthors = extractAuthors(feedHost);
+
+      // Also mount the thread drawer on msg-legacy-bare and verify author + initials inside thread view.
+      const threadHost = document.createElement('div');
+      threadHost.style.cssText = 'block-size:420px;inline-size:420px;display:grid;background:var(--imp-surface-1);';
+      stage.append(threadHost);
+      const threadM = await h.mountWidget('swarm.thread', threadHost, { view: 'chat', thread: 'msg-legacy-bare', selfId: 'jdoe' });
+      await wait(100);
+      await frames();
+      const threadAuthors = extractAuthors(threadHost);
+
+      const committedNode = h.state.nodesSig.peek().find((n) => n.id === 'msg-new-jdoe');
+      const committedAuthor = String(committedNode?.body?.author || '');
+
+      window.__cleanup6320 = () => {
+        threadM.unmount();
+        feedM.unmount();
+        mAc.abort();
+        h.destroy();
+        stage.replaceChildren();
+        delete window.__cleanup6320;
+      };
+      return { feedAuthors, threadAuthors, committedAuthor };
+    })()`);
+
+    const shotPath = process.env['IMP_SCREENSHOT_6320'];
+    if (shotPath) {
+      await cdp.eval(`(() => { const th = document.querySelectorAll('#stage > div')[1]; if (th) th.remove(); })()`);
+      const png = await cdp.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+      const { writeFileSync } = await import('node:fs');
+      writeFileSync(shotPath, Buffer.from(png.data, 'base64'));
+    }
+    await cdp.eval(`window.__cleanup6320?.()`);
+
+    assert.equal(res.committedAuthor, 'human:jdoe');
+    const feedMap = new Map(res.feedAuthors.map((r) => [r.id, r]));
+    assert.equal(feedMap.get('msg-legacy-bare')?.author, 'jdoe');
+    assert.equal(feedMap.get('msg-legacy-bare')?.initials, 'JD');
+    assert.equal(feedMap.get('msg-legacy-owner')?.author, 'jdoe');
+    assert.equal(feedMap.get('msg-legacy-owner')?.initials, 'JD');
+    assert.equal(feedMap.get('msg-multi-alice')?.author, 'alice');
+    assert.equal(feedMap.get('msg-multi-alice')?.initials, 'AL');
+    assert.equal(feedMap.get('msg-new-jdoe')?.author, 'jdoe');
+    assert.equal(feedMap.get('msg-new-jdoe')?.initials, 'JD');
+    for (const r of [...res.feedAuthors, ...res.threadAuthors]) {
+      assert.notEqual(r.author.toLowerCase(), 'human', `unexpected literal human author on ${r.id}`);
+      assert.notEqual(r.initials.toUpperCase(), 'HU', `unexpected HU initials on ${r.id}`);
+    }
+    const threadMap = new Map(res.threadAuthors.map((r) => [r.id, r]));
+    assert.equal(threadMap.get('msg-legacy-bare')?.author, 'jdoe');
+    assert.equal(threadMap.get('msg-legacy-bare')?.initials, 'JD');
+    assert.equal(threadMap.get('msg-lead-reply')?.author, 'lead');
+    assert.equal(threadMap.get('msg-lead-reply')?.initials, 'LE');
+  });
+
+  it('8. task-6324: hides redundant in-page <- Agents nav row on mobile (443x511 & 443x862), reclaims >=44px top space, preserves desktop (1440x900) <- Agents', async () => {
+    assert.ok(cdp && server);
+    const measureAt = async (w: number, h: number) => {
+      await setViewport(cdp!, w, h);
+      return await cdp!.eval<{
+        navDisplay: string;
+        navHeight: number;
+        headOffsetFromAgentsTop: number;
+        agentsPadTop: number;
+        overflowX: number;
+        backClickedUrl: string;
+      }>(`(async () => {
+        window.__w4Errors.length = 0;
+        const { createHarness } = window.__w4;
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        window.history.replaceState({}, '', '/?view=agents&agent=lead');
+        const now = Date.now();
+        const nodes = [
+          {
+            id: 'agent:lead', tags: ['actor', 'agent'], owner: 'agent:lead',
+            body: { id: 'lead', name: 'lead', role: 'lead', status: 'working', online: true, heartbeat_ms: now - 5_000, model: 'gemini-pro', cwd: '/repo/impromptu' },
+            version: 1, created_at: now - 10_000, updated_at: now - 5_000, deleted: false,
+          },
+          {
+            id: 'task-999', tags: ['task'], owner: 'agent:lead',
+            body: { title: 'Ship mobile detail density polish', status: 'in_progress', owner: 'lead', active_form: 'Verifying 443x511 layout', updated_at_ms: now - 3_000 },
+            version: 1, created_at: now - 8_000, updated_at: now - 3_000, deleted: false,
+          },
+        ];
+        const h = createHarness({ nodes, edges: [], now: () => now, tickMs: 0 });
+        const host = document.createElement('div');
+        host.style.cssText = 'block-size:${h}px;inline-size:${w}px;display:grid;background:var(--imp-surface-2);';
+        stage.append(host);
+        const m = await h.mountWidget('swarm.agents', host, { view: 'agents', agent: 'lead' });
+        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+        const agents = host.querySelector('.swarm-agents');
+        const detail = host.querySelector('.swarm-agent-detail');
+        const nav = detail.querySelector(':scope > imp-stack > nav');
+        const head = detail.querySelector('header');
+        const navDisplay = getComputedStyle(nav).display;
+        const navHeight = Math.round(nav.getBoundingClientRect().height);
+        const agentsRect = agents.getBoundingClientRect();
+        const headRect = head.getBoundingClientRect();
+        const headOffsetFromAgentsTop = Math.round(headRect.top - agentsRect.top);
+        const agentsPadTop = Math.round(parseFloat(getComputedStyle(agents).paddingTop) || 0);
+        const overflowX = Math.max(0, Math.round(detail.scrollWidth - detail.clientWidth));
+
+        let backClickedUrl = '';
+        if (navDisplay !== 'none') {
+          nav.querySelector('[data-action="back-to-agents"]').click();
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          backClickedUrl = window.location.search;
+        }
+        m.unmount();
+        h.destroy();
+        stage.replaceChildren();
+        return { navDisplay, navHeight, headOffsetFromAgentsTop, agentsPadTop, overflowX, backClickedUrl };
+      })()`);
+    };
+
+    const m511 = await measureAt(443, 511);
+    const m862 = await measureAt(443, 862);
+    const desktop = await measureAt(1440, 900);
+
+    for (const [label, m] of [['443x511', m511], ['443x862', m862]] as const) {
+      assert.equal(m.navDisplay, 'none', `${label}: in-page <- Agents nav must be display:none`);
+      assert.equal(m.navHeight, 0, `${label}: in-page <- Agents nav height must be 0`);
+      assert.ok(m.agentsPadTop <= 10, `${label}: tightened mobile detail top padding (${m.agentsPadTop}px <= 10px)`);
+      assert.ok(m.headOffsetFromAgentsTop <= 12, `${label}: @lead header must sit crisply near top (${m.headOffsetFromAgentsTop}px <= 12px)`);
+      assert.equal(m.overflowX, 0, `${label}: zero horizontal overflow`);
+      assert.ok(
+        desktop.headOffsetFromAgentsTop - m.headOffsetFromAgentsTop >= 44,
+        `${label}: must reclaim >=44px vertical space vs desktop (desktop=${desktop.headOffsetFromAgentsTop}px, mobile=${m.headOffsetFromAgentsTop}px)`,
+      );
+    }
+
+    assert.notEqual(desktop.navDisplay, 'none', 'desktop 1440x900 keeps <- Agents nav visible');
+    assert.ok(desktop.navHeight >= 28, `desktop <- Agents nav height >= 28px (got ${desktop.navHeight})`);
+    assert.equal(desktop.backClickedUrl, '?view=agents', 'desktop <- Agents click navigates cleanly to ?view=agents');
+  });
+  it('task-6344: renders live pre-LLM agent activity inline left of thread icon with handoff, +N shrink, TTL clear & 0px CLS/overflow across 4 viewports', async () => {
+    assert.ok(cdp && server);
+    const session = cdp;
+    await setViewport(session, 851, 785, false);
+
+    // 1. Full lifecycle + DOM-identity (zero flicker) + TTL auto-expiry + stale heartbeat + offline suppression.
+    const lifecycle = await session.eval<{
+      noAgentsVisible: boolean;
+      offlineVisible: boolean;
+      preLlm: {
+        text: string;
+        title: string;
+        ariaLabel: string;
+        role: string;
+        ariaLive: string;
+        phase: string;
+        opacity: string;
+        fontVariantNumeric: string;
+        hidden: boolean;
+        display: string;
+        sameArticle: boolean;
+      };
+      dedupedTurnStart: string;
+      overlap: { text: string; title: string; ariaLabel: string; sameArticle: boolean };
+      handoff: string;
+      fourAgents: { text: string; title: string; ariaLabel: string };
+      shrink3: string;
+      shrink2: string;
+      shrink1: string;
+      reviewing: string;
+      cleared: { hidden: boolean; display: string; text: string; hasActivity: boolean; sameArticle: boolean };
+      staleCleared: boolean;
+      ttlBefore: string;
+      ttlAfterHidden: boolean;
+      ttlAfterDisplay: string;
+    }>(`(async () => {
+      window.__w4Errors.length = 0;
+      const { createHarness } = window.__w4;
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      window.history.replaceState({}, '', '/?view=chat');
+      const base = Date.now();
+      let clock = base;
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const settle = async () => { await wait(30); await frames(); };
+
+      const msg1 = {
+        id: 'msg-live-1',
+        tags: ['message'],
+        owner: 'human:jdoe',
+        body: { body: 'Please investigate the feed status indicator @lead', author: 'human:jdoe', created_at: base - 5_000, seq: 1 },
+        version: 1, created_at: base - 5_000, updated_at: base - 5_000, deleted: false,
+      };
+      const task1 = {
+        id: 'task-live-1',
+        tags: ['task'],
+        owner: 'agent:lead',
+        body: { title: 'Investigate feed status', thread_id: 'msg-live-1', status: 'in_progress' },
+        version: 1, created_at: base - 4_000, updated_at: base - 4_000, deleted: false,
+      };
+      const mkAgent = (id, role, extra = {}) => ({
+        id: 'agent:' + id,
+        tags: ['actor', 'agent', 'role:' + role],
+        owner: 'agent:' + id,
+        body: { id, name: id, role, heartbeat_ms: clock - 500, meta: {}, ...extra },
+        version: 1, created_at: base - 10_000, updated_at: clock - 500, deleted: false,
+      });
+      const mkWake = (target, wakes) => ({
+        id: 'state:store:swarm.attention.wake.' + target.replace(/[^a-zA-Z0-9_]/g, '_'),
+        tags: ['state', 'swarm_wake'],
+        owner: 'system',
+        body: { target, wakes },
+        version: 1, created_at: clock, updated_at: clock, deleted: false,
+      });
+
+      const h = createHarness({
+        nodes: [msg1],
+        edges: [],
+        now: () => clock,
+        staleAfterMs: 120_000,
+        pendingWakeTtlMs: 30_000,
+        tickMs: 0,
+      });
+      const host = document.createElement('div');
+      host.style.cssText = 'block-size:785px;inline-size:851px;display:grid;background:var(--imp-surface-2);';
+      stage.append(host);
+      const m = await h.mountWidget('swarm.feed', host, { view: 'chat', selfId: 'jdoe' });
+      await settle();
+
+      const art0 = host.querySelector('article[data-message-id="msg-live-1"]');
+      const readSlot = () => {
+        const art = host.querySelector('article[data-message-id="msg-live-1"]');
+        const actions = art?.querySelector('.swarm-entry-actions');
+        const slot = art?.querySelector('.swarm-entry-status');
+        return {
+          art,
+          actions,
+          slot,
+          text: slot?.textContent ?? '',
+          hidden: slot ? slot.hidden : true,
+          display: slot ? getComputedStyle(slot).display : 'none',
+          opacity: actions ? getComputedStyle(actions).opacity : '0',
+        };
+      };
+
+      // 0 agents online + wake node -> no bogus status.
+      const leadWake = mkWake('agent:lead', [{ node_id: 'msg-live-1', source_seq: 10, at_ms: clock - 50 }]);
+      h.state.setNodes([msg1, leadWake]);
+      await settle();
+      const noAgentsVisible = !readSlot().hidden;
+
+      // Offline lead + wake node -> no bogus status.
+      h.state.setNodes([msg1, mkAgent('lead', 'lead', { offline: true }), leadWake]);
+      await settle();
+      const offlineVisible = !readSlot().hidden;
+
+      // Online lead + pre-LLM wake (no turn.start, no hover!) -> @lead looking… immediately visible.
+      h.state.setNodes([msg1, mkAgent('lead', 'lead'), leadWake]);
+      await wait(220); // allow opacity transition to settle
+      await frames();
+      const sPre = readSlot();
+      const preLlm = {
+        text: sPre.text,
+        title: sPre.slot?.getAttribute('title') ?? '',
+        ariaLabel: sPre.slot?.getAttribute('aria-label') ?? '',
+        role: sPre.slot?.getAttribute('role') ?? '',
+        ariaLive: sPre.slot?.getAttribute('aria-live') ?? '',
+        phase: sPre.slot?.dataset.phase ?? '',
+        opacity: sPre.opacity,
+        fontVariantNumeric: sPre.slot ? getComputedStyle(sPre.slot).fontVariantNumeric : '',
+        hidden: sPre.hidden,
+        display: sPre.display,
+        sameArticle: sPre.art === art0,
+      };
+
+      // turn.start on lead deduplicates with pending wake.
+      const leadLooking = mkAgent('lead', 'lead', {
+        meta: { active_turn: true, active_phase: 'looking', active_thread: 'msg-live-1', active_wake_seq: 10, active_turn_started_ms: clock },
+      });
+      h.state.setNodes([msg1, leadLooking, leadWake]);
+      await settle();
+      const dedupedTurnStart = readSlot().text;
+
+      // worker1 starts working on linked task-live-1 while lead briefly overlaps.
+      clock += 200;
+      const leadWorking = mkAgent('lead', 'lead', {
+        meta: { active_turn: true, active_phase: 'working', active_thread: 'msg-live-1', active_wake_seq: 10, active_turn_started_ms: clock - 200 },
+      });
+      const w1 = mkAgent('worker1', 'worker', {
+        meta: { active_turn: true, active_phase: 'working', active_node: 'task-live-1', active_turn_started_ms: clock },
+      });
+      h.state.setNodes([msg1, task1, leadWorking, w1, leadWake]);
+      await settle();
+      const sOv = readSlot();
+      const overlap = {
+        text: sOv.text,
+        title: sOv.slot?.getAttribute('title') ?? '',
+        ariaLabel: sOv.slot?.getAttribute('aria-label') ?? '',
+        sameArticle: sOv.art === art0,
+      };
+
+      // Lead ends turn silently -> replaced by @worker1 working…
+      const leadDone = mkAgent('lead', 'lead', {
+        meta: { active_turn: false, consumed_wake_seq: 10, last_turn_done_ms: clock },
+      });
+      h.state.setNodes([msg1, task1, leadDone, w1, leadWake]);
+      await settle();
+      const handoff = readSlot().text;
+
+      // 4 concurrent agents joining after worker1 -> sticky first-in keeps @worker1 +3 working… with all 4 in title & aria-label.
+      clock += 150;
+      const w2 = mkAgent('worker2', 'worker', {
+        meta: { active_turn: true, active_phase: 'working', active_thread: 'msg-live-1', active_turn_started_ms: clock - 100 },
+      });
+      const w3 = mkAgent('worker3', 'worker', {
+        meta: { active_turn: true, active_phase: 'working', active_thread: 'msg-live-1', active_turn_started_ms: clock - 50 },
+      });
+      const rev = mkAgent('reviewer', 'reviewer', {
+        meta: { active_turn: true, active_phase: 'reviewing', active_thread: 'msg-live-1', active_turn_started_ms: clock },
+      });
+      h.state.setNodes([msg1, task1, leadDone, w1, w2, w3, rev, leadWake]);
+      await settle();
+      const s4 = readSlot();
+      const fourAgents = {
+        text: s4.text,
+        title: s4.slot?.getAttribute('title') ?? '',
+        ariaLabel: s4.slot?.getAttribute('aria-label') ?? '',
+      };
+
+      // Shrink +3 -> +2 -> +1 -> @worker2 working… -> @reviewer reviewing… -> cleared.
+      h.state.setNodes([msg1, task1, leadDone, w1, w2, w3, leadWake]);
+      await settle();
+      const shrink3 = readSlot().text;
+
+      h.state.setNodes([msg1, task1, leadDone, w1, w2, leadWake]);
+      await settle();
+      const shrink2 = readSlot().text;
+
+      h.state.setNodes([msg1, task1, leadDone, w2, leadWake]);
+      await settle();
+      const shrink1 = readSlot().text;
+
+      h.state.setNodes([msg1, task1, leadDone, rev, leadWake]);
+      await settle();
+      const reviewing = readSlot().text;
+
+      const revDone = mkAgent('reviewer', 'reviewer', { meta: { active_turn: false, last_turn_done_ms: clock } });
+      h.state.setNodes([msg1, task1, leadDone, revDone, leadWake]);
+      await settle();
+      const sClr = readSlot();
+      const cleared = {
+        hidden: sClr.hidden,
+        display: sClr.display,
+        text: sClr.text,
+        hasActivity: sClr.art?.dataset.hasActivity === 'true',
+        sameArticle: sClr.art === art0,
+      };
+
+      // Stale heartbeat (> 120s) clears active turn.
+      const staleW = mkAgent('worker1', 'worker', {
+        heartbeat_ms: clock - 125_000,
+        meta: { active_turn: true, active_phase: 'working', active_thread: 'msg-live-1', active_turn_started_ms: clock - 125_000 },
+      });
+      h.state.setNodes([msg1, leadDone, staleW]);
+      await settle();
+      const staleCleared = readSlot().hidden;
+
+      m.unmount();
+      h.destroy();
+
+      // Bounded pending-wake TTL auto-expiry with real Date.now() and ZERO new Store events.
+      const tNow = Date.now();
+      const hTtl = createHarness({
+        nodes: [
+          msg1,
+          { ...mkAgent('lead', 'lead'), body: { id: 'lead', name: 'lead', role: 'lead', heartbeat_ms: tNow, meta: {} } },
+          mkWake('agent:lead', [{ node_id: 'msg-live-1', source_seq: 99, at_ms: tNow }]),
+        ],
+        edges: [],
+        pendingWakeTtlMs: 140,
+        tickMs: 0,
+      });
+      const mTtl = await hTtl.mountWidget('swarm.feed', host, { view: 'chat', selfId: 'jdoe' });
+      await settle();
+      const ttlBefore = readSlot().text;
+      await wait(240);
+      await frames();
+      const sTtlAfter = readSlot();
+      mTtl.unmount();
+      hTtl.destroy();
+      stage.replaceChildren();
+
+      return {
+        noAgentsVisible,
+        offlineVisible,
+        preLlm,
+        dedupedTurnStart,
+        overlap,
+        handoff,
+        fourAgents,
+        shrink3,
+        shrink2,
+        shrink1,
+        reviewing,
+        cleared,
+        staleCleared,
+        ttlBefore,
+        ttlAfterHidden: sTtlAfter.hidden,
+        ttlAfterDisplay: sTtlAfter.display,
+      };
+    })()`);
+
+    assert.equal(lifecycle.noAgentsVisible, false, '0 online agents must not show status');
+    assert.equal(lifecycle.offlineVisible, false, 'offline agent must not show status');
+    assert.equal(lifecycle.preLlm.hidden, false);
+    assert.notEqual(lifecycle.preLlm.display, 'none');
+    assert.equal(lifecycle.preLlm.text, '@lead looking\u2026');
+    assert.equal(lifecycle.preLlm.phase, 'looking');
+    assert.equal(lifecycle.preLlm.role, 'status');
+    assert.equal(lifecycle.preLlm.ariaLive, 'polite');
+    assert.equal(lifecycle.preLlm.opacity, '1', 'active status must be visible without hover');
+    assert.match(lifecycle.preLlm.fontVariantNumeric, /tabular-nums/);
+    assert.doesNotMatch(lifecycle.preLlm.text, /agent:|seq=|node-/);
+    assert.equal(lifecycle.preLlm.sameArticle, true, 'pre-LLM status must update in place without replacing article');
+    assert.equal(lifecycle.dedupedTurnStart, '@lead looking\u2026');
+    assert.equal(lifecycle.overlap.text, '@lead +1 working\u2026');
+    assert.equal(lifecycle.overlap.title, '@lead, @worker1 working\u2026');
+    assert.equal(lifecycle.overlap.ariaLabel, '@lead, @worker1 working\u2026');
+    assert.equal(lifecycle.overlap.sameArticle, true, 'handoff overlap must not recreate article');
+    assert.equal(lifecycle.handoff, '@worker1 working\u2026');
+    assert.equal(lifecycle.fourAgents.text, '@worker1 +3 working\u2026');
+    assert.equal(lifecycle.fourAgents.title, '@worker1, @worker2, @worker3, @reviewer working\u2026');
+    assert.equal(lifecycle.fourAgents.ariaLabel, '@worker1, @worker2, @worker3, @reviewer working\u2026');
+    assert.equal(lifecycle.shrink3, '@worker1 +2 working\u2026');
+    assert.equal(lifecycle.shrink2, '@worker1 +1 working\u2026');
+    assert.equal(lifecycle.shrink1, '@worker2 working\u2026');
+    assert.equal(lifecycle.reviewing, '@reviewer reviewing\u2026');
+    assert.equal(lifecycle.cleared.hidden, true);
+    assert.equal(lifecycle.cleared.display, 'none', 'hidden status slot must collapse to display:none');
+    assert.equal(lifecycle.cleared.text, '');
+    assert.equal(lifecycle.cleared.hasActivity, false);
+    assert.equal(lifecycle.cleared.sameArticle, true);
+    assert.equal(lifecycle.staleCleared, true, 'stale heartbeat must clear active turn');
+    assert.equal(lifecycle.ttlBefore, '@lead looking\u2026');
+    assert.equal(lifecycle.ttlAfterHidden, true, 'pending wake must auto-expire without new Store events');
+    assert.equal(lifecycle.ttlAfterDisplay, 'none');
+
+    // 2. Geometry, 0px vertical CLS, single-line ellipsis truncation, and 0px horizontal overflow on 4 viewports.
+    const viewports = [
+      [375, 812, true],
+      [851, 488, false],
+      [851, 785, false],
+      [1440, 900, false],
+    ] as const;
+    const shotDir = process.env['IMP_SCREENSHOT_6344_DIR'];
+    for (const [w, h, mobile] of viewports) {
+      await setViewport(session, w, h, mobile);
+      const geom = await session.eval<{
+        docOverflow: number;
+        feedOverflow: number;
+        rows: Array<{
+          id: string;
+          text: string;
+          idleH: number;
+          activeH: number;
+          clearedH: number;
+          statusLeft: number;
+          statusRight: number;
+          statusTop: number;
+          statusBottom: number;
+          statusHeight: number;
+          statusMidY: number;
+          timeRight: number;
+          btnLeft: number;
+          btnTop: number;
+          btnBottom: number;
+          btnMidY: number;
+          entryLeft: number;
+          entryOverflow: number;
+          whiteSpace: string;
+          textOverflow: string;
+          truncated: boolean;
+          hasReplyAction: boolean;
+          hasReplyBar: boolean;
+        }>;
+      }>(`(async () => {
+        const { createHarness } = window.__w4;
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        const now = Date.now();
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const settle = async () => { await wait(30); await frames(); };
+        const longHandle = 'worker-extra-long-ephemeral-subsystem-verifier-0123456789';
+        const baseMsgs = [
+          {
+            id: 'm-look', tags: ['message'], owner: 'human:jdoe',
+            body: { body: 'Can you check why the build slowed down?', author: 'human:jdoe', created_at: now - 600_000, seq: 1 },
+            version: 1, created_at: now - 600_000, updated_at: now - 600_000, deleted: false,
+          },
+          {
+            id: 'm-multi', tags: ['message'], owner: 'human:alice',
+            body: { body: 'Refactor feed row status across desktop and mobile viewports.', author: 'human:alice', created_at: now - 300_000, seq: 2 },
+            version: 1, created_at: now - 300_000, updated_at: now - 300_000, deleted: false,
+          },
+          {
+            id: 'm-rev', tags: ['message'], owner: 'human:jdoe',
+            body: { body: 'Ready for review on the activity aggregation change.', author: 'human:jdoe', created_at: now - 120_000, seq: 3 },
+            version: 1, created_at: now - 120_000, updated_at: now - 120_000, deleted: false,
+          },
+          {
+            id: 'm-long', tags: ['message'], owner: 'human:alice',
+            body: { body: 'Verify ellipsis truncation on an unusually long worker handle.', author: 'human:alice', created_at: now - 30_000, seq: 4 },
+            version: 1, created_at: now - 30_000, updated_at: now - 30_000, deleted: false,
+          },
+        ];
+        const mkA = (id, role, meta) => ({
+          id: 'agent:' + id, tags: ['actor', 'agent', 'role:' + role], owner: 'agent:' + id,
+          body: { id, name: id, role, heartbeat_ms: now - 500, meta },
+          version: 1, created_at: now - 10_000, updated_at: now - 500, deleted: false,
+        });
+        const replyNodes = [
+          {
+            id: 'm-rev-r1', tags: ['message'], owner: 'agent:worker1',
+            body: { body: 'Uploaded draft CL for review.', author: 'agent:worker1', parent_id: 'm-rev', created_at: now - 90_000, seq: 5 },
+            version: 1, created_at: now - 90_000, updated_at: now - 90_000, deleted: false,
+          },
+        ];
+        const idleNodes = [...baseMsgs, ...replyNodes];
+        const activeNodes = [
+          ...idleNodes,
+          mkA('lead', 'lead', { active_turn: true, active_phase: 'looking', active_thread: 'm-look', active_turn_started_ms: now - 100 }),
+          mkA('worker1', 'worker', { active_turn: true, active_phase: 'working', active_thread: 'm-multi', active_turn_started_ms: now - 150 }),
+          mkA('worker2', 'worker', { active_turn: true, active_phase: 'working', active_thread: 'm-multi', active_turn_started_ms: now - 100 }),
+          mkA('worker3', 'worker', { active_turn: true, active_phase: 'working', active_thread: 'm-multi', active_turn_started_ms: now - 50 }),
+          mkA('reviewer', 'reviewer', { active_turn: true, active_phase: 'reviewing', active_thread: 'm-rev', active_turn_started_ms: now - 80 }),
+          mkA(longHandle, 'worker', { active_turn: true, active_phase: 'working', active_thread: 'm-long', active_turn_started_ms: now - 40 }),
+        ];
+
+        const harness = createHarness({ nodes: idleNodes, edges: [], now: () => now, tickMs: 0 });
+        const host = document.createElement('div');
+        host.style.cssText = 'block-size:${h}px;inline-size:${w}px;display:grid;background:var(--imp-surface-2);';
+        stage.append(host);
+        const mounted = await harness.mountWidget('swarm.feed', host, { view: 'chat', selfId: 'jdoe' });
+        await settle();
+
+        const idleHeights = new Map();
+        for (const msg of baseMsgs) {
+          const art = host.querySelector('article[data-message-id="' + msg.id + '"]');
+          idleHeights.set(msg.id, art.getBoundingClientRect().height);
+        }
+
+        harness.state.setNodes(activeNodes);
+        await wait(220);
+        await frames();
+
+        const feed = host.querySelector('.swarm-feed');
+        const docOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        const feedOverflow = feed.scrollWidth - feed.clientWidth;
+        const activeSnap = baseMsgs.map((msg) => {
+          const art = host.querySelector('article[data-message-id="' + msg.id + '"]');
+          const slot = art.querySelector('.swarm-entry-status');
+          const replyAction = art.querySelector('.swarm-reply-action');
+          const replyBar = art.querySelector('.swarm-reply-bar');
+          const btn = replyAction || replyBar;
+          const timeEl = art.querySelector('.imp-message-time');
+          const ar = art.getBoundingClientRect();
+          const sr = slot.getBoundingClientRect();
+          const br = btn.getBoundingClientRect();
+          const tr = timeEl ? timeEl.getBoundingClientRect() : null;
+          const cs = getComputedStyle(slot);
+          return {
+            id: msg.id,
+            text: slot.textContent ?? '',
+            idleH: idleHeights.get(msg.id),
+            activeH: ar.height,
+            clearedH: 0,
+            statusLeft: sr.left,
+            statusRight: sr.right,
+            statusTop: sr.top,
+            statusBottom: sr.bottom,
+            statusHeight: sr.height,
+            statusMidY: sr.top + sr.height / 2,
+            timeRight: tr ? tr.right : ar.left,
+            btnLeft: br.left,
+            btnTop: br.top,
+            btnBottom: br.bottom,
+            btnMidY: br.top + br.height / 2,
+            entryLeft: ar.left,
+            entryOverflow: art.scrollWidth - art.clientWidth,
+            whiteSpace: cs.whiteSpace,
+            textOverflow: cs.textOverflow,
+            truncated: slot.scrollWidth > slot.clientWidth,
+            hasReplyAction: Boolean(replyAction),
+            hasReplyBar: Boolean(replyBar),
+          };
+        });
+
+        // Clear to verify 0px height jump back, then re-apply active briefly if screenshot requested.
+        harness.state.setNodes(idleNodes);
+        await settle();
+        for (const r of activeSnap) {
+          const art = host.querySelector('article[data-message-id="' + r.id + '"]');
+          r.clearedH = art.getBoundingClientRect().height;
+        }
+        harness.state.setNodes(activeNodes);
+        await wait(220);
+        await frames();
+
+        window.__cleanup6344 = () => {
+          mounted.unmount();
+          harness.destroy();
+          stage.replaceChildren();
+          delete window.__cleanup6344;
+        };
+        return { docOverflow, feedOverflow, rows: activeSnap };
+      })()`);
+
+      if (shotDir) {
+        const { mkdirSync, writeFileSync } = await import('node:fs');
+        mkdirSync(shotDir, { recursive: true });
+        const png = await session.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(`${shotDir}/feed_status_${w}x${h}.png`, Buffer.from(png.data, 'base64'));
+      }
+      await session.eval('window.__cleanup6344?.()');
+
+      const label = `${w}x${h}`;
+      assert.ok(geom.docOverflow <= 0, `${label}: doc horizontal overflow ${geom.docOverflow}px`);
+      assert.ok(geom.feedOverflow <= 0, `${label}: feed horizontal overflow ${geom.feedOverflow}px`);
+      for (const r of geom.rows) {
+        assert.ok(r.statusRight <= r.btnLeft + 0.5, `${label} ${r.id}: status.right (${r.statusRight}) > btn.left (${r.btnLeft})`);
+        assert.ok(r.statusLeft >= r.entryLeft - 0.5, `${label} ${r.id}: status.left (${r.statusLeft}) < entry.left (${r.entryLeft})`);
+        assert.ok(r.statusLeft >= r.timeRight - 0.5, `${label} ${r.id}: status overlaps timestamp (status.left=${r.statusLeft} < time.right=${r.timeRight})`);
+        assert.ok(
+          r.statusTop >= r.btnTop - 1 && r.statusBottom <= r.btnBottom + 1 && Math.abs(r.statusMidY - r.btnMidY) <= 6,
+          `${label} ${r.id}: not same row (status=[${r.statusTop},${r.statusBottom}], btn=[${r.btnTop},${r.btnBottom}])`,
+        );
+        assert.ok(r.statusHeight > 0 && r.statusHeight <= 28, `${label} ${r.id}: expected single-line height <= 28px, got ${r.statusHeight}`);
+        assert.equal(r.whiteSpace, 'nowrap', `${label} ${r.id}: white-space nowrap`);
+        assert.equal(r.textOverflow, 'ellipsis', `${label} ${r.id}: text-overflow ellipsis`);
+        assert.ok(Math.abs(r.activeH - r.idleH) < 0.5, `${label} ${r.id}: CLS on show (${r.idleH} -> ${r.activeH})`);
+        assert.ok(Math.abs(r.clearedH - r.idleH) < 0.5, `${label} ${r.id}: CLS on clear (${r.idleH} -> ${r.clearedH})`);
+        assert.ok(r.entryOverflow <= 0, `${label} ${r.id}: entry horizontal overflow ${r.entryOverflow}px`);
+        if (r.id === 'm-rev') {
+          assert.equal(r.hasReplyAction, false, `${label} m-rev: replied row omits standalone chat-bubble button`);
+          assert.equal(r.hasReplyBar, true, `${label} m-rev: replied row keeps reply-count button`);
+        } else {
+          assert.equal(r.hasReplyAction, true, `${label} ${r.id}: 0-reply row keeps chat-bubble button`);
+          assert.equal(r.hasReplyBar, false, `${label} ${r.id}: 0-reply row omits reply-count button`);
+        }
+        if (r.id === 'm-long') {
+          assert.equal(r.truncated, true, `${label}: 55-char handle must truncate with ellipsis`);
+        }
+      }
+    }
+  });
+
+  it('task-3: renders per-message live activity in swarm.thread with sticky first-in feed slot, scroll/focus preservation & 0 overflow at 1440x900 and 375x812', async () => {
+    assert.ok(cdp && server);
+    const session = cdp;
+    const shotDir = process.env['IMP_SCREENSHOT_TASK3_DIR']?.trim() || '';
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      mkdirSync(shotDir, { recursive: true });
+      const png = await session.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(shotDir, `${name}.png`), Buffer.from(png.data, 'base64'));
+    };
+
+    await setViewport(session, 1440, 900, false);
+    const res = await session.eval<{
+      rootWake: { feed: string; threadRoot: string };
+      rootWorking: { feed: string; threadRoot: string };
+      rootCleared: { feed: string; threadRoot: string };
+      replyWake: { feed: string; threadRoot: string; old: string; rA: string };
+      contention: { feed: string; feedTitle: string; rA: string; rC: string; threadRoot: string };
+      followUp: {
+        feed: string;
+        feedTitle: string;
+        rA: string;
+        rB: string;
+        rBCompact: boolean;
+        rC: string;
+        old: string;
+        threadRoot: string;
+        sameReplyAEl: boolean;
+        sameFeedRootEl: boolean;
+        scrollDelta: number;
+        keptFocus: boolean;
+        keptDraft: string;
+      };
+      handoff: { feed: string; rA: string; rB: string; rC: string };
+      allCleared: { feed: string; rC: string };
+      coalesced: { feed: string; rA: string; rB: string; old: string };
+      coalescedCleared: { feed: string; rA: string; rB: string };
+      ttlBefore: string;
+      ttlAfter: string;
+      errors: string[];
+    }>(`(async () => {
+      window.__w4Errors.length = 0;
+      const { createHarness, swarm } = window.__w4;
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      window.history.replaceState({}, '', '/?view=chat&thread=t3-root');
+      const base = Date.now();
+      let clock = base;
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const settle = async () => { await wait(35); await frames(); };
+
+      const mkMsg = (id, author, body, createdAt, seq, parentId = null) => ({
+        id,
+        tags: ['message'],
+        owner: author,
+        body: {
+          body,
+          author,
+          created_at: createdAt,
+          seq,
+          ...(parentId ? { thread_id: 't3-root', reply_to: parentId } : {}),
+        },
+        version: 1, created_at: createdAt, updated_at: createdAt, deleted: false,
+      });
+      const mkAgent = (id, role, meta = {}) => ({
+        id: 'agent:' + id,
+        tags: ['actor', 'agent', 'role:' + role],
+        owner: 'agent:' + id,
+        body: { id, name: id, role, heartbeat_ms: clock - 200, meta },
+        version: 1, created_at: base - 60_000, updated_at: clock - 200, deleted: false,
+      });
+      const mkWake = (target, wakes) => ({
+        id: 'state:store:swarm.attention.wake.' + target.replace(/[^a-zA-Z0-9_]/g, '_'),
+        tags: ['state', 'swarm_wake'],
+        owner: 'system',
+        body: { target, wakes },
+        version: 1, created_at: clock, updated_at: clock, deleted: false,
+      });
+
+      const rootMsg = mkMsg('t3-root', 'human:jdoe', 'Show live activity in thread view too @lead', base - 900_000, 1);
+      const filler = [];
+      for (let i = 0; i < 14; i++) {
+        filler.push(mkMsg(
+          't3-fill-' + i,
+          i % 2 === 0 ? 'agent:lead' : 'human:alice',
+          'Earlier thread context line ' + i + ' to make the thread stream scrollable.',
+          base - 800_000 + i * 20_000,
+          2 + i,
+          't3-root',
+        ));
+      }
+      const rOld = mkMsg('t3-old', 'agent:lead', 'Earlier unrelated reply.', base - 400_000, 20, 't3-root');
+      const rA = mkMsg('t3-ra', 'human:jdoe', 'Check reply A @lead', base - 60_000, 21, 't3-root');
+      // Same author within 5 min -> compact consecutive thread row.
+      const rB = mkMsg('t3-rb', 'human:jdoe', 'Quick follow-up B @lead', base - 30_000, 22, 't3-root');
+      const rC = mkMsg('t3-rc', 'human:alice', 'Also inspect reply C @worker1', base - 10_000, 23, 't3-root');
+      const allMsgs = [rootMsg, ...filler, rOld, rA, rB, rC];
+
+      const h = createHarness({
+        nodes: [rootMsg, mkAgent('lead', 'lead'), mkAgent('worker1', 'worker')],
+        edges: [],
+        now: () => clock,
+        staleAfterMs: 120_000,
+        pendingWakeTtlMs: 30_000,
+        tickMs: 0,
+      });
+
+      const shell = document.createElement('div');
+      shell.style.cssText = 'display:flex;flex-direction:column;inline-size:1440px;block-size:900px;background:var(--imp-surface-2);';
+      const chatBox = document.createElement('div');
+      chatBox.style.cssText = 'flex:1 1 auto;min-block-size:0;inline-size:100%;';
+      const feedSlot = document.createElement('div');
+      const threadSlot = document.createElement('div');
+      const composer = document.createElement('textarea');
+      composer.setAttribute('aria-label', 'Composer');
+      composer.style.cssText = 'flex:0 0 40px;';
+      shell.append(chatBox, composer);
+      stage.append(shell);
+
+      const ac = new AbortController();
+      const resp = swarm.attachResponsiveChatStage({
+        container: chatBox,
+        feedSlot,
+        threadSlot,
+        signal: ac.signal,
+        onRequestCloseThread: () => {},
+      });
+      resp.sync('t3-root', 1440);
+
+      const fm = await h.mountWidget('swarm.feed', feedSlot, { view: 'chat', thread: 't3-root', selfId: 'jdoe' });
+      const tm = await h.mountWidget('swarm.thread', threadSlot, { view: 'chat', thread: 't3-root', selfId: 'jdoe' });
+      await settle();
+
+      const readText = (scope, id) => {
+        const slot = scope.querySelector('article[data-message-id="' + id + '"] .swarm-entry-status');
+        if (!slot || slot.hidden || getComputedStyle(slot).display === 'none') return '';
+        return slot.textContent ?? '';
+      };
+      const readTitle = (scope, id) =>
+        scope.querySelector('article[data-message-id="' + id + '"] .swarm-entry-status')?.getAttribute('title') ?? '';
+
+      // 1. Root-post wake -> looking -> working -> clear on both feed and thread root.
+      const wRoot = mkWake('agent:lead', [{ node_id: 't3-root', source_seq: 1, at_ms: clock - 20 }]);
+      h.state.setNodes([rootMsg, mkAgent('lead', 'lead'), mkAgent('worker1', 'worker'), wRoot]);
+      await settle();
+      const rootWake = { feed: readText(feedSlot, 't3-root'), threadRoot: readText(threadSlot, 't3-root') };
+
+      h.state.setNodes([
+        rootMsg,
+        mkAgent('lead', 'lead', { active_turn: true, active_phase: 'working', active_thread: 't3-root', active_node: 't3-root', active_turn_started_ms: clock, active_since_ms: clock - 20, active_wake_seq: 1 }),
+        mkAgent('worker1', 'worker'),
+        wRoot,
+      ]);
+      await settle();
+      const rootWorking = { feed: readText(feedSlot, 't3-root'), threadRoot: readText(threadSlot, 't3-root') };
+
+      const leadIdle1 = mkAgent('lead', 'lead', { active_turn: false, consumed_wake_seq: 1, last_turn_done_ms: clock });
+      h.state.setNodes([rootMsg, leadIdle1, mkAgent('worker1', 'worker'), wRoot]);
+      await settle();
+      const rootCleared = { feed: readText(feedSlot, 't3-root'), threadRoot: readText(threadSlot, 't3-root') };
+
+      // 2. Thread replies mounted; reply-a wakes lead at t1.
+      clock += 500;
+      const t1 = clock;
+      const wA = mkWake('agent:lead', [{ node_id: 't3-ra', thread_id: 't3-root', source_seq: 21, at_ms: t1 }]);
+      h.state.setNodes([...allMsgs, leadIdle1, mkAgent('worker1', 'worker'), wA]);
+      await settle();
+      const replyWake = {
+        feed: readText(feedSlot, 't3-root'),
+        threadRoot: readText(threadSlot, 't3-root'),
+        old: readText(threadSlot, 't3-old'),
+        rA: readText(threadSlot, 't3-ra'),
+      };
+
+      // 3. worker1 starts working on reply-c at t2 > t1 -> feed stays pinned to lead!
+      clock += 300;
+      const t2 = clock;
+      const w1Working = mkAgent('worker1', 'worker', {
+        active_turn: true, active_phase: 'working', active_thread: 't3-root', active_node: 't3-rc', active_turn_started_ms: t2, active_since_ms: t2, active_wake_seq: 23,
+      });
+      h.state.setNodes([...allMsgs, leadIdle1, w1Working, wA]);
+      await settle();
+      const contention = {
+        feed: readText(feedSlot, 't3-root'),
+        feedTitle: readTitle(feedSlot, 't3-root'),
+        rA: readText(threadSlot, 't3-ra'),
+        rC: readText(threadSlot, 't3-rc'),
+        threadRoot: readText(threadSlot, 't3-root'),
+      };
+
+      // 4. Scroll slightly off bottom, focus composer with draft, then advance lead to working on rA
+      //    and add pending wake on compact follow-up rB.
+      const threadFeedEl = threadSlot.querySelector('imp-feed');
+      const scroller = threadFeedEl?.scrollerElement;
+      if (scroller && scroller.scrollHeight > scroller.clientHeight + 40) {
+        scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight - 30);
+      }
+      await frames();
+      const preScroll = scroller ? scroller.scrollTop : 0;
+      const preReplyA = threadSlot.querySelector('article[data-message-id="t3-ra"]');
+      const preFeedRoot = feedSlot.querySelector('article[data-message-id="t3-root"]');
+      composer.value = 'draft reply in progress';
+      composer.focus();
+
+      clock += 300;
+      const leadWorkingA = mkAgent('lead', 'lead', {
+        active_turn: true, active_phase: 'working', active_thread: 't3-root', active_node: 't3-ra',
+        active_turn_started_ms: clock, active_since_ms: t1, active_wake_seq: 21, consumed_wake_seq: 1,
+      });
+      const wAB = mkWake('agent:lead', [
+        { node_id: 't3-ra', thread_id: 't3-root', source_seq: 21, at_ms: t1 },
+        { node_id: 't3-rb', thread_id: 't3-root', source_seq: 22, at_ms: clock },
+      ]);
+      h.state.setNodes([...allMsgs, leadWorkingA, w1Working, wAB]);
+      await settle();
+      const postScroll = scroller ? scroller.scrollTop : 0;
+      const followUp = {
+        feed: readText(feedSlot, 't3-root'),
+        feedTitle: readTitle(feedSlot, 't3-root'),
+        rA: readText(threadSlot, 't3-ra'),
+        rB: readText(threadSlot, 't3-rb'),
+        rBCompact: threadSlot.querySelector('article[data-message-id="t3-rb"]')?.dataset.compact === 'true',
+        rC: readText(threadSlot, 't3-rc'),
+        old: readText(threadSlot, 't3-old'),
+        threadRoot: readText(threadSlot, 't3-root'),
+        sameReplyAEl: threadSlot.querySelector('article[data-message-id="t3-ra"]') === preReplyA,
+        sameFeedRootEl: feedSlot.querySelector('article[data-message-id="t3-root"]') === preFeedRoot,
+        scrollDelta: Math.abs(postScroll - preScroll),
+        keptFocus: document.activeElement === composer,
+        keptDraft: composer.value,
+      };
+
+      // 5. Lead finishes rA + rB -> worker1 advances into primary channel slot.
+      clock += 200;
+      const leadDone = mkAgent('lead', 'lead', { active_turn: false, consumed_wake_seq: 22, last_turn_done_ms: clock });
+      h.state.setNodes([...allMsgs, leadDone, w1Working, wAB]);
+      await settle();
+      const handoff = {
+        feed: readText(feedSlot, 't3-root'),
+        rA: readText(threadSlot, 't3-ra'),
+        rB: readText(threadSlot, 't3-rb'),
+        rC: readText(threadSlot, 't3-rc'),
+      };
+
+      // 6. worker1 finishes -> all clear.
+      const w1Done = mkAgent('worker1', 'worker', { active_turn: false, consumed_wake_seq: 23, last_turn_done_ms: clock });
+      h.state.setNodes([...allMsgs, leadDone, w1Done, wAB]);
+      await settle();
+      const allCleared = {
+        feed: readText(feedSlot, 't3-root'),
+        rC: readText(threadSlot, 't3-rc'),
+      };
+
+      // 7. Coalesced active_nodes batch shows on both rA and rB, then clears on end.
+      clock += 200;
+      const leadBatch = mkAgent('lead', 'lead', {
+        active_turn: true, active_phase: 'working', active_thread: 't3-root',
+        active_node: 't3-ra', active_nodes: ['t3-ra', 't3-rb'],
+        active_turn_started_ms: clock, active_since_ms: clock, active_wake_seq: 30, consumed_wake_seq: 22,
+      });
+      h.state.setNodes([...allMsgs, leadBatch, w1Done]);
+      await settle();
+      const coalesced = {
+        feed: readText(feedSlot, 't3-root'),
+        rA: readText(threadSlot, 't3-ra'),
+        rB: readText(threadSlot, 't3-rb'),
+        old: readText(threadSlot, 't3-old'),
+      };
+      h.state.setNodes([...allMsgs, mkAgent('lead', 'lead', { active_turn: false, consumed_wake_seq: 30, last_turn_done_ms: clock }), w1Done]);
+      await settle();
+      const coalescedCleared = {
+        feed: readText(feedSlot, 't3-root'),
+        rA: readText(threadSlot, 't3-ra'),
+        rB: readText(threadSlot, 't3-rb'),
+      };
+
+      fm.unmount();
+      tm.unmount();
+      ac.abort();
+      h.destroy();
+
+      // 8. Pending-wake TTL auto-expiry in swarm.thread with zero new Store events.
+      const tNow = Date.now();
+      const ttlHost = document.createElement('div');
+      ttlHost.style.cssText = 'inline-size:360px;block-size:600px;';
+      stage.replaceChildren(ttlHost);
+      const hTtl = createHarness({
+        nodes: [
+          rootMsg,
+          rA,
+          { ...mkAgent('lead', 'lead'), body: { id: 'lead', name: 'lead', role: 'lead', heartbeat_ms: tNow, meta: {} } },
+          mkWake('agent:lead', [{ node_id: 't3-ra', thread_id: 't3-root', source_seq: 99, at_ms: tNow }]),
+        ],
+        edges: [],
+        pendingWakeTtlMs: 140,
+        tickMs: 0,
+      });
+      const tmTtl = await hTtl.mountWidget('swarm.thread', ttlHost, { view: 'chat', thread: 't3-root', selfId: 'jdoe' });
+      await settle();
+      const ttlBefore = readText(ttlHost, 't3-ra');
+      await wait(240);
+      await frames();
+      const ttlAfter = readText(ttlHost, 't3-ra');
+      tmTtl.unmount();
+      hTtl.destroy();
+      stage.replaceChildren();
+
+      return {
+        rootWake, rootWorking, rootCleared, replyWake, contention, followUp,
+        handoff, allCleared, coalesced, coalescedCleared, ttlBefore, ttlAfter,
+        errors: [...window.__w4Errors],
+      };
+    })()`);
+
+    assert.deepEqual(res.errors, []);
+    assert.deepEqual(res.rootWake, { feed: '@lead looking\u2026', threadRoot: '@lead looking\u2026' });
+    assert.deepEqual(res.rootWorking, { feed: '@lead working\u2026', threadRoot: '@lead working\u2026' });
+    assert.deepEqual(res.rootCleared, { feed: '', threadRoot: '' });
+    assert.deepEqual(res.replyWake, { feed: '@lead looking\u2026', threadRoot: '', old: '', rA: '@lead looking\u2026' });
+    assert.deepEqual(res.contention, {
+      feed: '@lead +1 looking\u2026',
+      feedTitle: '@lead, @worker1 looking\u2026',
+      rA: '@lead looking\u2026',
+      rC: '@worker1 working\u2026',
+      threadRoot: '',
+    });
+    assert.equal(res.followUp.feed, '@lead +1 working\u2026');
+    assert.equal(res.followUp.feedTitle, '@lead, @worker1 working\u2026');
+    assert.equal(res.followUp.rA, '@lead working\u2026');
+    assert.equal(res.followUp.rB, '@lead looking\u2026');
+    assert.equal(res.followUp.rBCompact, true, 'follow-up reply must exercise compact thread row');
+    assert.equal(res.followUp.rC, '@worker1 working\u2026');
+    assert.equal(res.followUp.old, '');
+    assert.equal(res.followUp.threadRoot, '');
+    assert.equal(res.followUp.sameReplyAEl, true, 'thread row DOM must be preserved on SSE activity update');
+    assert.equal(res.followUp.sameFeedRootEl, true, 'feed row DOM must be preserved on SSE activity update');
+    assert.ok(res.followUp.scrollDelta <= 1, `thread scroll shifted by ${res.followUp.scrollDelta}px`);
+    assert.equal(res.followUp.keptFocus, true, 'composer focus must be preserved');
+    assert.equal(res.followUp.keptDraft, 'draft reply in progress');
+    assert.deepEqual(res.handoff, { feed: '@worker1 working\u2026', rA: '', rB: '', rC: '@worker1 working\u2026' });
+    assert.deepEqual(res.allCleared, { feed: '', rC: '' });
+    assert.deepEqual(res.coalesced, { feed: '@lead working\u2026', rA: '@lead working\u2026', rB: '@lead working\u2026', old: '' });
+    assert.deepEqual(res.coalescedCleared, { feed: '', rA: '', rB: '' });
+    assert.equal(res.ttlBefore, '@lead looking\u2026');
+    assert.equal(res.ttlAfter, '');
+
+    // Geometry & overflow check at desktop split (1440x900) and mobile stack (375x812).
+    for (const [w, h, mobile] of [[1440, 900, false], [375, 812, true]] as const) {
+      await setViewport(session, w, h, mobile);
+      const geom = await session.eval<{
+        docOverflow: number;
+        threadOverflow: number;
+        feedOverflow: number;
+        rows: Array<{
+          id: string;
+          compact: boolean;
+          text: string;
+          width: number;
+          height: number;
+          left: number;
+          right: number;
+          entryLeft: number;
+          entryRight: number;
+          entryOverflow: number;
+          timeRight: number | null;
+          bodyRight: number | null;
+          truncated: boolean;
+        }>;
+      }>(`(async () => {
+        const { createHarness, swarm } = window.__w4;
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        window.history.replaceState({}, '', '/?view=chat&thread=g-root');
+        const now = Date.now();
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const longHandle = 'worker-extra-long-ephemeral-subsystem-verifier-0123456789';
+        const mkMsg = (id, author, body, ts, seq, parent = null) => ({
+          id, tags: ['message'], owner: author,
+          body: { body, author, created_at: ts, seq, ...(parent ? { thread_id: 'g-root', reply_to: parent } : {}) },
+          version: 1, created_at: ts, updated_at: ts, deleted: false,
+        });
+        const mkA = (id, role, meta) => ({
+          id: 'agent:' + id, tags: ['actor', 'agent', 'role:' + role], owner: 'agent:' + id,
+          body: { id, name: id, role, heartbeat_ms: now - 200, meta },
+          version: 1, created_at: now - 60_000, updated_at: now - 200, deleted: false,
+        });
+        const nodes = [
+          mkMsg('g-root', 'human:jdoe', 'Thread activity and sticky first-in channel slot.', now - 600_000, 1),
+          mkMsg('g-old', 'agent:lead', 'On it — checking the projection now.', now - 500_000, 2, 'g-root'),
+          mkMsg('g-ra', 'human:jdoe', 'Please also verify full reply rows @lead', now - 120_000, 3, 'g-root'),
+          mkMsg('g-rb', 'human:jdoe', 'And compact follow-up replies with longer prose so wrapping stays tidy @lead', now - 60_000, 4, 'g-root'),
+          mkMsg('g-rc', 'human:alice', 'Long worker handle truncation check.', now - 30_000, 5, 'g-root'),
+          mkA('lead', 'lead', { active_turn: true, active_phase: 'working', active_thread: 'g-root', active_node: 'g-ra', active_turn_started_ms: now - 1_000, active_since_ms: now - 1_000 }),
+          mkA(longHandle, 'worker', { active_turn: true, active_phase: 'working', active_thread: 'g-root', active_node: 'g-rc', active_turn_started_ms: now - 500, active_since_ms: now - 500 }),
+          {
+            id: 'state:store:swarm.attention.wake.agent_lead',
+            tags: ['state', 'swarm_wake'],
+            owner: 'system',
+            body: { target: 'agent:lead', wakes: [{ node_id: 'g-rb', thread_id: 'g-root', source_seq: 4, at_ms: now - 200 }] },
+            version: 1, created_at: now - 200, updated_at: now - 200, deleted: false,
+          },
+        ];
+        const harness = createHarness({ nodes, edges: [], now: () => now, tickMs: 0 });
+        const box = document.createElement('div');
+        box.style.cssText = 'inline-size:${w}px;block-size:${h}px;background:var(--imp-surface-2);';
+        const feedSlot = document.createElement('div');
+        const threadSlot = document.createElement('div');
+        stage.append(box);
+        const ac = new AbortController();
+        const resp = swarm.attachResponsiveChatStage({
+          container: box, feedSlot, threadSlot, signal: ac.signal, onRequestCloseThread: () => {},
+        });
+        resp.sync('g-root', ${w});
+        const fm = await harness.mountWidget('swarm.feed', feedSlot, { view: 'chat', thread: 'g-root', selfId: 'jdoe' });
+        const tm = await harness.mountWidget('swarm.thread', threadSlot, { view: 'chat', thread: 'g-root', selfId: 'jdoe' });
+        await wait(220);
+        await frames();
+
+        const threadEl = threadSlot.querySelector('.swarm-thread');
+        const feedEl = feedSlot.querySelector('.swarm-feed');
+        const rows = ['g-ra', 'g-rb', 'g-rc'].map((id) => {
+          const art = threadSlot.querySelector('article[data-message-id="' + id + '"]');
+          const slot = art.querySelector('.swarm-entry-status');
+          const compact = art.dataset.compact === 'true';
+          const timeEl = compact ? null : art.querySelector('.imp-message-time');
+          const bodyEl = compact ? art.querySelector(':scope > .swarm-msg-body') : null;
+          const ar = art.getBoundingClientRect();
+          const sr = slot.getBoundingClientRect();
+          return {
+            id, compact, text: slot.textContent ?? '',
+            width: sr.width, height: sr.height, left: sr.left, right: sr.right,
+            entryLeft: ar.left, entryRight: ar.right,
+            entryOverflow: art.scrollWidth - art.clientWidth,
+            timeRight: timeEl ? timeEl.getBoundingClientRect().right : null,
+            bodyRight: bodyEl ? bodyEl.getBoundingClientRect().right : null,
+            truncated: slot.scrollWidth > slot.clientWidth,
+          };
+        });
+        window.__cleanupTask3 = () => {
+          fm.unmount(); tm.unmount(); ac.abort(); harness.destroy(); stage.replaceChildren();
+          delete window.__cleanupTask3;
+        };
+        return {
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          threadOverflow: threadEl.scrollWidth - threadEl.clientWidth,
+          feedOverflow: feedEl ? feedEl.scrollWidth - feedEl.clientWidth : 0,
+          rows,
+        };
+      })()`);
+
+      await saveShot(`thread_activity_${w}x${h}`);
+      await session.eval('window.__cleanupTask3?.()');
+
+      const label = `${w}x${h}`;
+      assert.ok(geom.docOverflow <= 0, `${label}: doc overflow ${geom.docOverflow}px`);
+      assert.ok(geom.threadOverflow <= 0, `${label}: thread overflow ${geom.threadOverflow}px`);
+      assert.ok(geom.feedOverflow <= 0, `${label}: feed overflow ${geom.feedOverflow}px`);
+      for (const r of geom.rows) {
+        assert.ok(r.width > 0 && r.height > 0 && r.height <= 28, `${label} ${r.id}: bad box ${r.width}x${r.height}`);
+        assert.ok(r.left >= r.entryLeft - 0.5 && r.right <= r.entryRight + 0.5, `${label} ${r.id}: clipped outside entry [${r.left},${r.right}] vs [${r.entryLeft},${r.entryRight}]`);
+        assert.ok(r.entryOverflow <= 0, `${label} ${r.id}: entry overflow ${r.entryOverflow}px`);
+        if (r.timeRight !== null) {
+          assert.ok(r.left >= r.timeRight - 0.5, `${label} ${r.id}: overlaps timestamp (${r.left} < ${r.timeRight})`);
+        }
+        if (r.bodyRight !== null) {
+          assert.ok(r.left >= r.bodyRight - 0.5, `${label} ${r.id}: overlaps compact body (${r.left} < ${r.bodyRight})`);
+        }
+        if (r.id === 'g-rc') {
+          assert.equal(r.truncated, true, `${label}: long handle must truncate with ellipsis`);
+        }
+      }
+    }
+  });
+
+  it('9. task-6343: message reactions (touch tap-and-hold vs scroll-cancel, quick bar + picker, inline timestamp chips, toggle/idempotency, live feed+thread sync, custom emoji, reload & 0 overflow)', async () => {
+    const shotDir = process.env['RX_SHOT_DIR']?.trim() || '';
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      mkdirSync(shotDir, { recursive: true });
+      const r = await cdp!.send('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(shotDir, `${name}.png`), Buffer.from(String(r['data'] ?? ''), 'base64'));
+    };
+    let touchPid = 400;
+    const touch = async (type: 'touchStart' | 'touchMove' | 'touchEnd', x: number, y: number): Promise<void> => {
+      if (type === 'touchStart') touchPid += 1;
+      const pType = type === 'touchStart' ? 'pointerdown' : type === 'touchMove' ? 'pointermove' : 'pointerup';
+      const pid = touchPid;
+      await cdp!.eval(`(() => {
+        const el = document.elementFromPoint(${Math.round(x)}, ${Math.round(y)}) || document.body;
+        el.dispatchEvent(new PointerEvent(${JSON.stringify(pType)}, {
+          bubbles: true, cancelable: true, isPrimary: true,
+          button: 0, buttons: ${type === 'touchEnd' ? 0 : 1},
+          pointerId: ${pid}, pointerType: 'touch',
+          clientX: ${Math.round(x)}, clientY: ${Math.round(y)},
+        }));
+      })()`);
+    };
+    const wait = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+    const assertInViewport = (rect: { left: number; top: number; right: number; bottom: number; width: number; height: number }, vw: number, vh: number, label: string): void => {
+      assert.ok(rect.width > 0 && rect.height > 0, `${label}: non-empty rect ${JSON.stringify(rect)}`);
+      assert.ok(rect.left >= -1 && rect.top >= -1 && rect.right <= vw + 1 && rect.bottom <= vh + 1,
+        `${label}: clipped outside ${vw}x${vh}: ${JSON.stringify(rect)}`);
+    };
+
+    // Mount feed + thread at mobile 375x812 with touch emulation.
+    await setViewport(cdp!, 375, 812, true);
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+
+    const setup = await cdp!.eval<{
+      m1Pt: { x: number; y: number };
+      m1EdgePt: { x: number; y: number };
+      linkPt: { x: number; y: number } | null;
+      m2Pt: { x: number; y: number };
+    }>(`(async () => {
+      const { createHarness } = window.__w4;
+      window.history.replaceState({}, '', '/');
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      stage.style.cssText = 'display:flex;block-size:calc(100dvh - 36px);inline-size:100%;overflow:hidden;background:var(--imp-surface-2);';
+      const now = Date.now();
+      const png1x1 = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+      const nodes = [
+        { id: 'rx-m1', version: 1, updated_at: now - 60_000, owner: 'agent:lead', deleted: false, tags: ['message'], body: { seq: 1, author: 'agent:lead', body: 'Ready to ship the new message reactions flow today! See [docs](https://example.com/docs) for notes.', created_at: now - 60_000 } },
+        { id: 'rx-m2', version: 1, updated_at: now - 25_000, owner: 'human:alice', deleted: false, tags: ['message'], body: { seq: 2, author: 'human:alice', body: 'Second message for multi-reaction wrapping and viewport edge checks.', created_at: now - 25_000 } },
+        { id: 'rx-m1c', version: 1, updated_at: now - 15_000, owner: 'human:alice', deleted: false, tags: ['message'], body: { seq: 3, author: 'human:alice', body: 'Follow-up compact message in the same author window.', created_at: now - 15_000 } },
+        { id: 'rx-r1', version: 1, updated_at: now - 10_000, owner: 'agent:worker1', deleted: false, tags: ['message'], body: { seq: 4, author: 'agent:worker1', body: 'Thread reply verifying live sync.', created_at: now - 10_000 } },
+      ];
+      const edges = [
+        { src: 'rx-r1', kind: 'reply_to', dst: 'rx-m1', created_at: now - 10_000, created_by: 'agent:worker1', meta: null },
+      ];
+      const tables = {
+        message_reactions: [],
+        reaction_catalog: [
+          { table: 'reaction_catalog', pk: 'rc:acme:1', version: 1, updated_at: 10, fields: { provider: 'acme', reaction_key: 'custom:acme:shipit', shortcode: ':shipit:', label: 'Ship it', category: 'custom', keywords: 'deploy ship', image_url: png1x1, quick_rank: -1, sort_order: 0, updated_at: 10 } },
+          { table: 'reaction_catalog', pk: 'rc:acme:2', version: 1, updated_at: 10, fields: { provider: 'acme', reaction_key: 'custom:acme:unsafe', shortcode: ':unsafe:', label: 'Unsafe', category: 'custom', keywords: 'unsafe', image_url: 'javascript:alert(1)', quick_rank: -1, sort_order: 1, updated_at: 10 } },
+        ],
+      };
+      const h = createHarness({ nodes, edges, tables, selfId: 'jdoe' });
+      const fBox = document.createElement('div');
+      fBox.id = 'rx-feed-box';
+      fBox.style.cssText = 'flex:1 1 auto;min-inline-size:0;display:flex;block-size:100%;';
+      const tBox = document.createElement('div');
+      tBox.id = 'rx-thread-box';
+      tBox.style.cssText = 'flex:0 0 360px;min-inline-size:0;display:none;block-size:100%;';
+      stage.append(fBox, tBox);
+      const fm = await h.mountWidget('swarm.feed', fBox, { view: 'chat', selfId: 'jdoe' });
+      const tm = await h.mountWidget('swarm.thread', tBox, { view: 'chat', selfId: 'jdoe' });
+      window.__rxCtx = { h, fm, tm, fBox, tBox, nodes, edges, tables, png1x1, ctxMenuPrevented: 0 };
+      fBox.addEventListener('contextmenu', (e) => { if (e.defaultPrevented) window.__rxCtx.ctxMenuPrevented++; }, { capture: false });
+      await new Promise((r) => setTimeout(r, 60));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const m1 = fBox.querySelector('article.swarm-entry[data-message-id="rx-m1"]');
+      const m2 = fBox.querySelector('article.swarm-entry[data-message-id="rx-m2"]');
+      const r1 = m1.getBoundingClientRect();
+      const r2 = m2.getBoundingClientRect();
+      const link = m1.querySelector('a[href]');
+      const lr = link ? link.getBoundingClientRect() : null;
+      return {
+        m1Pt: { x: r1.left + 80, y: r1.top + 38 },
+        m1EdgePt: { x: r1.right - 6, y: r1.top + 10 },
+        linkPt: lr ? { x: lr.left + lr.width / 2, y: lr.top + lr.height / 2 } : null,
+        m2Pt: { x: r2.left + 80, y: r2.top + 36 },
+      };
+    })()`);
+
+    // 1. Scroll-cancel: moving > 9px before 450ms cancels long-press cleanly.
+    await touch('touchStart', setup.m1Pt.x, setup.m1Pt.y);
+    await wait(100);
+    await touch('touchMove', setup.m1Pt.x, setup.m1Pt.y + 20);
+    await wait(440);
+    await touch('touchEnd', setup.m1Pt.x, setup.m1Pt.y + 20);
+    assert.equal(await cdp!.eval<boolean>('Boolean(document.querySelector(".swarm-rx-bar"))'), false, 'drag/scroll must cancel long-press');
+
+    // 2. Interactive link target never misfires long-press.
+    if (setup.linkPt) {
+      await touch('touchStart', setup.linkPt.x, setup.linkPt.y);
+      await wait(520);
+      await touch('touchEnd', setup.linkPt.x, setup.linkPt.y);
+      assert.equal(await cdp!.eval<boolean>('Boolean(document.querySelector(".swarm-rx-bar"))'), false, 'link hold must not open quick bar');
+    }
+
+    // 3. Touch tap-and-hold near right edge opens quick bar (6 quick + `+`) clamped inside 375x812 and suppresses contextmenu.
+    await touch('touchStart', setup.m1EdgePt.x, setup.m1EdgePt.y);
+    await wait(540);
+    const barInfo = await cdp!.eval<{
+      open: boolean;
+      quickCount: number;
+      hasMore: boolean;
+      rect: { left: number; top: number; right: number; bottom: number; width: number; height: number } | null;
+      ctxPrevented: boolean;
+    }>(`(() => {
+      const bar = document.querySelector('.swarm-rx-bar');
+      const m1 = document.querySelector('#rx-feed-box article[data-message-id="rx-m1"]');
+      const ev = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      m1.dispatchEvent(ev);
+      if (!bar) return { open: false, quickCount: 0, hasMore: false, rect: null, ctxPrevented: ev.defaultPrevented };
+      const r = bar.getBoundingClientRect();
+      return {
+        open: true,
+        quickCount: bar.querySelectorAll('.swarm-rx-quick[data-reaction-key]').length,
+        hasMore: Boolean(bar.querySelector('[data-action="open-emoji-picker"]')),
+        rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
+        ctxPrevented: ev.defaultPrevented,
+      };
+    })()`);
+    await touch('touchEnd', setup.m1EdgePt.x, setup.m1EdgePt.y);
+    assert.equal(barInfo.open, true, 'tap-and-hold must open floating quick-reaction bar');
+    assert.equal(barInfo.quickCount, 6, 'quick bar must show 6 quick emojis');
+    assert.equal(barInfo.hasMore, true, 'quick bar must include + picker button');
+    assert.equal(barInfo.ctxPrevented, true, 'contextmenu must be suppressed during long-press');
+    assertInViewport(barInfo.rect!, 375, 812, 'quick bar 375x812 edge');
+    // Still open after lifting finger.
+    assert.equal(await cdp!.eval<boolean>('Boolean(document.querySelector(".swarm-rx-bar"))'), true, 'quick bar stays open after finger lift');
+    await saveShot('rx_mobile_375_quickbar');
+
+    // 4. Tap 👍 in quick bar -> inline next to timestamp, NO `1` count, active highlight; test count invariants & rapid double-tap.
+    const counts = await cdp!.eval<{
+      after1: { count: number; hasCountEl: boolean; pressed: string | null; inHeaderAfterTime: boolean; label: string | null; fontSizePx: number };
+      after2: { countText: string | null; pressed: string | null; fvn: string; label: string | null };
+      afterUserRemove: { hasCountEl: boolean; pressed: string | null };
+      afterUserReadd: { countText: string | null; pressed: string | null };
+      afterQuickBarToggleOff: { hasCountEl: boolean; pressed: string | null };
+      afterAgentRemove: { chipCount: number };
+      afterDoubleTap: { rowCount: number; chipCount: number };
+      afterFailRollback: { chipCount: number };
+    }>(`(async () => {
+      const { h, fBox } = window.__rxCtx;
+      const tick = async () => { await new Promise((r) => setTimeout(r, 25)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); };
+      const m1 = () => fBox.querySelector('article[data-message-id="rx-m1"]');
+      const chip = (k) => m1().querySelector('.swarm-rx-chip[data-reaction-key="' + k + '"]');
+
+      document.querySelector('.swarm-rx-bar [data-reaction-key="👍"]').click();
+      await tick();
+      const c1 = chip('👍');
+      const header = m1().querySelector('imp-message > .imp-message-header');
+      const timeEl = header.querySelector('.imp-message-time');
+      const strip = header.querySelector('.swarm-reactions');
+      const kids = Array.from(header.children);
+      const after1 = {
+        count: Number(c1.dataset.count),
+        hasCountEl: Boolean(c1.querySelector('.swarm-rx-count')),
+        pressed: c1.getAttribute('aria-pressed'),
+        inHeaderAfterTime: kids.indexOf(strip) > kids.indexOf(timeEl),
+        label: c1.getAttribute('aria-label'),
+        fontSizePx: parseFloat(getComputedStyle(c1).fontSize),
+      };
+
+      // 2nd distinct actor (agent:worker1) reacts 👍 (live table update).
+      const agentRow = {
+        table: 'message_reactions',
+        pk: 'rx:5:rx-m1:13:agent:worker1:f09f918d',
+        version: 1,
+        updated_at: Date.now(),
+        fields: { message_id: 'rx-m1', actor: 'agent:worker1', reaction_key: '👍', label: '', image_url: '', source: 'local', external_id: '', created_at: Date.now() },
+      };
+      h.state.setTableRows('message_reactions', [...h.state.getTableRows('message_reactions'), agentRow]);
+      await tick();
+      const c2 = chip('👍');
+      const cnt2 = c2.querySelector('.swarm-rx-count');
+      const after2 = {
+        countText: cnt2 ? cnt2.textContent : null,
+        pressed: c2.getAttribute('aria-pressed'),
+        fvn: cnt2 ? getComputedStyle(cnt2).fontVariantNumeric : '',
+        label: c2.getAttribute('aria-label'),
+      };
+
+      // User taps 👍 2 -> removes own, reverts to 👍 (no 1).
+      c2.click();
+      await tick();
+      const c3 = chip('👍');
+      const afterUserRemove = { hasCountEl: Boolean(c3.querySelector('.swarm-rx-count')), pressed: c3.getAttribute('aria-pressed') };
+
+      // User taps 👍 again -> 👍 2.
+      c3.click();
+      await tick();
+      const c4 = chip('👍');
+      const afterUserReadd = { countText: c4.querySelector('.swarm-rx-count')?.textContent ?? null, pressed: c4.getAttribute('aria-pressed') };
+
+      // Open quick bar via trigger and tap already-applied 👍 -> toggles off.
+      m1().querySelector('.swarm-rx-trigger').click();
+      await tick();
+      document.querySelector('.swarm-rx-bar [data-reaction-key="👍"]').click();
+      await tick();
+      const c5 = chip('👍');
+      const afterQuickBarToggleOff = { hasCountEl: Boolean(c5.querySelector('.swarm-rx-count')), pressed: c5.getAttribute('aria-pressed') };
+
+      // Remaining reactor removes -> chip disappears.
+      h.state.setTableRows('message_reactions', []);
+      await tick();
+      const afterAgentRemove = { chipCount: m1().querySelectorAll('.swarm-rx-chip').length };
+
+      // Rapid double-tap on an existing chip -> no duplicates, returns cleanly to 1 row (agent only).
+      h.state.setTableRows('message_reactions', [agentRow]);
+      await tick();
+      const cd = chip('👍');
+      cd.click();
+      chip('👍').click();
+      await new Promise((r) => setTimeout(r, 80));
+      await tick();
+      const afterDoubleTap = {
+        rowCount: h.state.getTableRows('message_reactions').length,
+        chipCount: m1().querySelectorAll('.swarm-rx-chip').length,
+      };
+
+      // Failed mutation rolls back optimistic chip cleanly.
+      h.state.setTableRows('message_reactions', []);
+      await tick();
+      h.state.failNext('network error');
+      m1().querySelector('.swarm-rx-trigger').click();
+      await tick();
+      document.querySelector('.swarm-rx-bar [data-reaction-key="❤️"]').click();
+      await new Promise((r) => setTimeout(r, 60));
+      await tick();
+      const afterFailRollback = { chipCount: m1().querySelectorAll('.swarm-rx-chip').length };
+
+      return { after1, after2, afterUserRemove, afterUserReadd, afterQuickBarToggleOff, afterAgentRemove, afterDoubleTap, afterFailRollback };
+    })()`);
+    assert.equal(counts.after1.count, 1);
+    assert.equal(counts.after1.hasCountEl, false, 'count == 1 must omit number');
+    assert.equal(counts.after1.pressed, 'true');
+    assert.equal(counts.after1.inHeaderAfterTime, true, 'reactions must sit inline inside .imp-message-header after timestamp');
+    assert.ok(counts.after1.fontSizePx <= 13, `reaction chip font must be small (got ${counts.after1.fontSizePx}px)`);
+    assert.match(counts.after1.label ?? '', /You/);
+    assert.equal(counts.after2.countText, '2');
+    assert.equal(counts.after2.pressed, 'true');
+    assert.match(counts.after2.fvn, /tabular-nums/);
+    assert.match(counts.after2.label ?? '', /You and worker1 \(2\)/);
+    assert.equal(counts.afterUserRemove.hasCountEl, false, 'reverting 2 -> 1 must drop number');
+    assert.equal(counts.afterUserRemove.pressed, 'false');
+    assert.equal(counts.afterUserReadd.countText, '2');
+    assert.equal(counts.afterUserReadd.pressed, 'true');
+    assert.equal(counts.afterQuickBarToggleOff.hasCountEl, false);
+    assert.equal(counts.afterQuickBarToggleOff.pressed, 'false');
+    assert.equal(counts.afterAgentRemove.chipCount, 0, 'chip disappears at count 0');
+    assert.equal(counts.afterDoubleTap.rowCount, 1, 'rapid double-tap must not duplicate rows');
+    assert.equal(counts.afterFailRollback.chipCount, 0, 'failed mutation must roll back optimistic chip');
+
+    // 5. Mobile `+` opens bottom-sheet picker (375x812), skin-tone, search, custom emoji, and recents.
+    await cdp!.eval(`(async () => {
+      document.querySelectorAll('.imp-toast-close').forEach((b) => b.click());
+      await new Promise((r) => setTimeout(r, 220));
+      const m1 = document.querySelector('#rx-feed-box article[data-message-id="rx-m1"]');
+      m1.querySelector('.swarm-rx-trigger').click();
+      await new Promise((r) => requestAnimationFrame(r));
+      document.querySelector('.swarm-rx-bar [data-action="open-emoji-picker"]').click();
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    })()`);
+    const sheetInfo = await cdp!.eval<{
+      mode: string | null;
+      hasScrim: boolean;
+      hasCustomTab: boolean;
+      rect: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+      unsafeHasImg: boolean;
+      shipitHasImg: boolean;
+    }>(`(() => {
+      const p = document.querySelector('.swarm-rx-picker');
+      const r = p.getBoundingClientRect();
+      return {
+        mode: p.dataset.mode,
+        hasScrim: Boolean(document.querySelector('.swarm-rx-scrim')),
+        hasCustomTab: Boolean(p.querySelector('.swarm-rx-tab[data-category="custom"]')),
+        rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height },
+        unsafeHasImg: Boolean(p.querySelector('[data-reaction-key="custom:acme:unsafe"] img')),
+        shipitHasImg: Boolean(p.querySelector('[data-reaction-key="custom:acme:shipit"] img')),
+      };
+    })()`);
+    assert.equal(sheetInfo.mode, 'sheet');
+    assert.equal(sheetInfo.hasScrim, true);
+    assert.equal(sheetInfo.hasCustomTab, true);
+    assert.equal(sheetInfo.unsafeHasImg, false, 'javascript: custom emoji must fall back to text, never <img>');
+    assert.equal(sheetInfo.shipitHasImg, true, 'safe custom emoji renders <img>');
+    assertInViewport(sheetInfo.rect, 375, 812, 'mobile picker sheet 375x812');
+    await saveShot('rx_mobile_375_picker_sheet');
+
+    // Skin tone + search + keyboard ArrowDown/Enter + no-match + recents + custom emoji chip.
+    const pickerFlow = await cdp!.eval<{
+      tonedThumb: boolean;
+      emptyShown: boolean;
+      rocketAdded: boolean;
+      hasRecentsRocket: boolean;
+      shipitChipAlt: string | null;
+      compactHasTime: boolean;
+    }>(`(async () => {
+      const tick = async () => { await new Promise((r) => setTimeout(r, 25)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); };
+      const p = document.querySelector('.swarm-rx-picker');
+      p.querySelector('[data-action="toggle-skin-tones"]').click();
+      p.querySelector('.swarm-rx-tone-opt[data-tone="medium"]').click();
+      await tick();
+      const tonedThumb = Boolean(p.querySelector('.swarm-rx-item[data-reaction-key="👍🏽"]'));
+
+      const input = p.querySelector('.swarm-rx-search');
+      input.value = 'zzzznotanemoji';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await tick();
+      const emptyShown = Boolean(p.querySelector('.swarm-rx-empty'));
+
+      input.value = 'rocket';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await tick();
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+      document.activeElement.click();
+      await tick();
+      const m1 = document.querySelector('#rx-feed-box article[data-message-id="rx-m1"]');
+      const rocketAdded = Boolean(m1.querySelector('.swarm-rx-chip[data-reaction-key="🚀"]'));
+
+      // Reopen picker -> recents contains 🚀; pick custom :shipit:.
+      m1.querySelector('.swarm-rx-trigger').click();
+      await tick();
+      document.querySelector('.swarm-rx-bar [data-action="open-emoji-picker"]').click();
+      await tick();
+      const p2 = document.querySelector('.swarm-rx-picker');
+      const hasRecentsRocket = Boolean(p2.querySelector('.swarm-rx-section[data-category="recents"] [data-reaction-key="🚀"]'));
+      p2.querySelector('.swarm-rx-item[data-reaction-key="custom:acme:shipit"]').click();
+      await tick();
+      const shipitChipAlt = m1.querySelector('.swarm-rx-chip[data-reaction-key="custom:acme:shipit"] img')?.getAttribute('alt') ?? null;
+
+      // Also react on compact consecutive-author message -> shows inline compact timestamp beside chip.
+      const mc = document.querySelector('#rx-feed-box article[data-message-id="rx-m1c"]');
+      mc.querySelector('.swarm-rx-trigger').click();
+      await tick();
+      document.querySelector('.swarm-rx-bar [data-reaction-key="😂"]').click();
+      await tick();
+      const ct = mc.querySelector('.swarm-rx-compact-time');
+      const compactHasTime = Boolean(ct && !ct.hidden && ct.textContent.trim().length > 0);
+
+      return { tonedThumb, emptyShown, rocketAdded, hasRecentsRocket, shipitChipAlt, compactHasTime };
+    })()`);
+    assert.equal(pickerFlow.tonedThumb, true, 'skin-tone selector must update toneable emojis');
+    assert.equal(pickerFlow.emptyShown, true, 'unmatched search must display empty state');
+    assert.equal(pickerFlow.rocketAdded, true, 'search + ArrowDown selection adds 🚀');
+    assert.equal(pickerFlow.hasRecentsRocket, true, 'recents section must include recently picked 🚀');
+    assert.equal(pickerFlow.shipitChipAlt, ':shipit:', 'custom emoji chip renders crisp img with :shortcode: alt');
+    assert.equal(pickerFlow.compactHasTime, true, 'compact message shows timestamp next to reaction chip');
+
+    // 6. Seed 8 distinct reactions on rx-m2 (with deterministic firstCreatedAt order) + multi-actor count on rx-m1,
+    // and check zero horizontal overflow + readable author/time + popover clamping across all 4 required viewports!
+    await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await cdp!.eval(`(async () => {
+      const { h } = window.__rxCtx;
+      const base = 1_700_000_000_000;
+      const emojis = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🔥', '🎉'];
+      const extra = emojis.map((e, i) => ({
+        table: 'message_reactions',
+        pk: 'rx:seed:' + i,
+        version: 1,
+        updated_at: base + i * 10,
+        fields: { message_id: 'rx-m2', actor: i % 2 === 0 ? 'human:jdoe' : 'agent:worker1', reaction_key: e, label: '', image_url: '', source: 'local', external_id: '', created_at: base + i * 10 },
+      }));
+      extra.push({
+        table: 'message_reactions',
+        pk: 'rx:seed:dup',
+        version: 1,
+        updated_at: base + 99,
+        fields: { message_id: 'rx-m2', actor: 'agent:worker2', reaction_key: '👍', label: '', image_url: '', source: 'local', external_id: '', created_at: base + 99 },
+      });
+      extra.push({
+        table: 'message_reactions',
+        pk: 'rx:seed:m1w',
+        version: 1,
+        updated_at: base + 120,
+        fields: { message_id: 'rx-m1', actor: 'agent:worker1', reaction_key: '🚀', label: '', image_url: '', source: 'local', external_id: '', created_at: base + 120 },
+      });
+      h.state.setTableRows('message_reactions', [...h.state.getTableRows('message_reactions'), ...extra]);
+      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    })()`);
+
+    for (const [vw, vh, mobile] of [[375, 812, true], [851, 488, false], [851, 785, false], [1440, 900, false]] as const) {
+      await setViewport(cdp!, vw, vh, mobile);
+      const vp = await cdp!.eval<{
+        docOverflow: number;
+        feedOverflow: number;
+        authorW: number;
+        timeW: number;
+        order: string[];
+        barRect: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+        pickerMode: string | null;
+        pickerRect: { left: number; top: number; right: number; bottom: number; width: number; height: number };
+      }>(`(async () => {
+        const tick = async () => { await new Promise((r) => setTimeout(r, 20)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); };
+        await tick();
+        const fBox = document.getElementById('rx-feed-box');
+        const m2 = fBox.querySelector('article[data-message-id="rx-m2"]');
+        const authorW = m2.querySelector('.imp-message-author').getBoundingClientRect().width;
+        const timeW = m2.querySelector('.imp-message-time').getBoundingClientRect().width;
+        const order = Array.from(m2.querySelectorAll('.swarm-rx-chip'), (el) => el.dataset.reactionKey);
+        const docOverflow = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+        const feedOverflow = Math.max(0, m2.scrollWidth - m2.clientWidth);
+
+        m2.querySelector('.swarm-rx-trigger').click();
+        await tick();
+        const br = document.querySelector('.swarm-rx-bar').getBoundingClientRect();
+        document.querySelector('.swarm-rx-bar [data-action="open-emoji-picker"]').click();
+        await tick();
+        const pk = document.querySelector('.swarm-rx-picker');
+        const pr = pk.getBoundingClientRect();
+        const pickerMode = pk.dataset.mode;
+        return {
+          docOverflow, feedOverflow, authorW, timeW, order,
+          barRect: { left: br.left, top: br.top, right: br.right, bottom: br.bottom, width: br.width, height: br.height },
+          pickerMode,
+          pickerRect: { left: pr.left, top: pr.top, right: pr.right, bottom: pr.bottom, width: pr.width, height: pr.height },
+        };
+      })()`);
+      assert.ok(vp.docOverflow <= 1, `${vw}x${vh}: doc horizontal overflow ${vp.docOverflow}px`);
+      assert.ok(vp.feedOverflow <= 1, `${vw}x${vh}: entry horizontal overflow ${vp.feedOverflow}px`);
+      assert.ok(vp.authorW >= 24 && vp.timeW >= 20, `${vw}x${vh}: author/time crushed (${vp.authorW}, ${vp.timeW})`);
+      assert.deepEqual(vp.order, ['👍', '❤️', '😂', '😮', '😢', '🙏', '🔥', '🎉'], `${vw}x${vh}: deterministic firstCreatedAt order`);
+      assertInViewport(vp.barRect, vw, vh, `quick bar ${vw}x${vh}`);
+      assertInViewport(vp.pickerRect, vw, vh, `picker ${vw}x${vh}`);
+      assert.equal(vp.pickerMode, vw <= 600 ? 'sheet' : 'popover');
+      if (vw === 851 && vh === 785) await saveShot('rx_desktop_851x785_picker');
+      await sendKey(cdp!, 'Escape', 'Escape', 27);
+      await wait(30);
+      assert.equal(await cdp!.eval<boolean>('Boolean(document.querySelector(".swarm-rx-picker"))'), false, `${vw}x${vh}: Escape closes picker`);
+      if (vw === 375 && vh === 812) await saveShot('rx_mobile_375_chips');
+      if (vw === 851 && vh === 785) await saveShot('rx_desktop_851x785_chips');
+    }
+
+    // 7. Live sync between swarm.feed and swarm.thread + Escape inside picker keeps thread open + Shift+F10 keyboard trigger.
+    await setViewport(cdp!, 1280, 800, false);
+    const syncRes = await cdp!.eval<{
+      threadShowsRocket2: boolean;
+      feedGotHeartFromThread: boolean;
+      replyGotCheck: boolean;
+      threadStillOpenAfterEsc: boolean;
+      pickerClosedAfterEsc: boolean;
+      shiftF10Opened: boolean;
+      outsideDismissed: boolean;
+    }>(`(async () => {
+      const { h, fm, tm, fBox, tBox } = window.__rxCtx;
+      const tick = async () => { await new Promise((r) => setTimeout(r, 30)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); };
+      tBox.style.display = 'flex';
+      h.state.setRoute({ thread: 'rx-m1' }, false);
+      tm.paramsSig.set({ thread: 'rx-m1' });
+      fm.paramsSig.set({ view: 'chat', selfId: 'jdoe', thread: 'rx-m1' });
+      await tick();
+      await tick();
+      const tRoot = tBox.querySelector('article[data-message-id="rx-m1"]');
+      const threadShowsRocket2 = tRoot?.querySelector('.swarm-rx-chip[data-reaction-key="🚀"] .swarm-rx-count')?.textContent === '2';
+
+      // React ❤️ on root inside thread -> appears immediately in feed.
+      tRoot.querySelector('.swarm-rx-trigger').click();
+      await tick();
+      document.querySelector('.swarm-rx-bar [data-reaction-key="❤️"]').click();
+      await tick();
+      const feedGotHeartFromThread = Boolean(fBox.querySelector('article[data-message-id="rx-m1"] .swarm-rx-chip[data-reaction-key="❤️"]'));
+
+      // React on thread reply via Shift+F10 keyboard trigger.
+      const tReply = tBox.querySelector('article[data-message-id="rx-r1"]');
+      tReply.tabIndex = -1;
+      tReply.focus();
+      tReply.dispatchEvent(new KeyboardEvent('keydown', { key: 'F10', shiftKey: true, bubbles: true, cancelable: true }));
+      await tick();
+      const shiftF10Opened = Boolean(document.querySelector('.swarm-rx-bar'));
+      document.querySelector('.swarm-rx-bar [data-reaction-key="😮"]').click();
+      await tick();
+      const replyGotCheck = Boolean(tReply.querySelector('.swarm-rx-chip[data-reaction-key="😮"]'));
+
+      // Open picker in thread -> Escape closes picker ONLY, not thread.
+      tRoot.querySelector('.swarm-rx-trigger').click();
+      await tick();
+      document.querySelector('.swarm-rx-bar [data-action="open-emoji-picker"]').click();
+      await tick();
+      document.querySelector('.swarm-rx-search').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await tick();
+      const pickerClosedAfterEsc = !document.querySelector('.swarm-rx-picker');
+      const threadStillOpenAfterEsc = new URLSearchParams(window.location.search).get('thread') === 'rx-m1';
+
+      // Outside pointerdown dismisses quick bar.
+      tRoot.querySelector('.swarm-rx-trigger').click();
+      await tick();
+      document.getElementById('topbar').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true }));
+      await tick();
+      const outsideDismissed = !document.querySelector('.swarm-rx-bar');
+
+      // Persist snapshot to test HTTP server for real Page.reload check.
+      await fetch('/api/test-rx-store', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          nodes: window.__rxCtx.nodes,
+          edges: window.__rxCtx.edges,
+          tables: {
+            message_reactions: h.state.getTableRows('message_reactions'),
+            reaction_catalog: h.state.getTableRows('reaction_catalog'),
+          },
+          persisted: h.state.dumpPersisted(),
+        }),
+      });
+
+      return { threadShowsRocket2, feedGotHeartFromThread, replyGotCheck, threadStillOpenAfterEsc, pickerClosedAfterEsc, shiftF10Opened, outsideDismissed };
+    })()`);
+    assert.equal(syncRes.threadShowsRocket2, true, 'thread root shares live 🚀 2 reaction');
+    assert.equal(syncRes.feedGotHeartFromThread, true, 'reacting in thread syncs live to feed');
+    assert.equal(syncRes.shiftF10Opened, true, 'Shift+F10 opens quick-reaction bar');
+    assert.equal(syncRes.replyGotCheck, true, 'thread reply accepts reactions');
+    assert.equal(syncRes.pickerClosedAfterEsc, true);
+    assert.equal(syncRes.threadStillOpenAfterEsc, true, 'Escape in picker must not close thread pane');
+    assert.equal(syncRes.outsideDismissed, true, 'outside pointerdown dismisses quick bar');
+
+    // 8. Real browser reload persistence (reactions + persisted recents & skin tone).
+    await cdp!.send('Page.navigate', { url: `${origin}/` });
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const ok = await cdp!.eval<boolean>('Boolean(window.__w4Ready && !window.__rxCtx)').catch(() => false);
+      if (ok) break;
+      await wait(40);
+    }
+    const reloaded = await cdp!.eval<{
+      m1Keys: string[];
+      m2Count: number;
+      rocketCount: string | null;
+      tonePreserved: string | null;
+      recentsPreserved: boolean;
+      listenerDelta: number;
+    }>(`(async () => {
+      const before = window.__w4Stats().globalListeners;
+      const snap = await (await fetch('/api/test-rx-store')).json();
+      const { createHarness } = window.__w4;
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const h = createHarness({ nodes: snap.nodes, edges: snap.edges, tables: snap.tables, persisted: snap.persisted, selfId: 'jdoe' });
+      const fBox = document.createElement('div');
+      fBox.style.cssText = 'block-size:700px;inline-size:100%;display:flex;';
+      stage.append(fBox);
+      const fm = await h.mountWidget('swarm.feed', fBox, { view: 'chat', selfId: 'jdoe' });
+      await new Promise((r) => setTimeout(r, 60));
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const m1 = fBox.querySelector('article[data-message-id="rx-m1"]');
+      const m2 = fBox.querySelector('article[data-message-id="rx-m2"]');
+      const m1Keys = Array.from(m1.querySelectorAll('.swarm-rx-chip'), (e) => e.dataset.reactionKey).sort();
+      const rocketCount = m1.querySelector('.swarm-rx-chip[data-reaction-key="🚀"] .swarm-rx-count')?.textContent ?? null;
+      const m2Count = m2.querySelectorAll('.swarm-rx-chip').length;
+      m1.querySelector('.swarm-rx-trigger').click();
+      await new Promise((r) => requestAnimationFrame(r));
+      document.querySelector('.swarm-rx-bar [data-action="open-emoji-picker"]').click();
+      await new Promise((r) => requestAnimationFrame(r));
+      const p = document.querySelector('.swarm-rx-picker');
+      const tonePreserved = p.querySelector('.swarm-rx-tone-btn')?.textContent ?? null;
+      const recentsPreserved = Boolean(p.querySelector('.swarm-rx-section[data-category="recents"] [data-reaction-key="🚀"]'));
+      fm.unmount();
+      h.destroy();
+      stage.replaceChildren();
+      await new Promise((r) => setTimeout(r, 30));
+      const after = window.__w4Stats().globalListeners;
+      return { m1Keys, m2Count, rocketCount, tonePreserved, recentsPreserved, listenerDelta: after - before };
+    })()`);
+    assert.deepEqual(reloaded.m1Keys, ['custom:acme:shipit', '❤️', '🚀'].sort());
+    assert.equal(reloaded.rocketCount, '2');
+    assert.equal(reloaded.m2Count, 8);
+    assert.equal(reloaded.tonePreserved, '✋🏽', 'skin tone persisted across reload');
+    assert.equal(reloaded.recentsPreserved, true, 'recents persisted across reload');
+    assert.equal(reloaded.listenerDelta, 0, 'zero leaked global listeners after unmount');
+    assert.equal(await cdp!.eval<boolean>('Boolean(document.querySelector(".swarm-rx-picker"))'), false, 'unmount closes open picker');
+  });
+
+  it('10. task-6338: zero horizontal scroll & unclipped right column at 851x785 (dpr=2.44, fine+coarse, w/ #pane-rail), 768/1280/1440, and 375x812 mobile >=44px targets', async () => {
+    assert.ok(cdp && server);
+    const shotDir = process.env['IMP_SHOT_DIR']?.trim() ?? '';
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      const { mkdirSync, writeFileSync } = await import('node:fs');
+      mkdirSync(shotDir, { recursive: true });
+      const { data } = await cdp!.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(shotDir, `${name}.png`), Buffer.from(data, 'base64'));
+    };
+
+    mockCatalog = {
+      models: [
+        { id: 'alpha-ultra-long-reasoning-model-v4-preview', label: 'Alpha Ultra Long v4', source_plugin: 'models', provider: 'local' },
+        { id: 'beta-fast-v2', label: 'Beta Fast v2', source_plugin: 'models', provider: 'local' },
+        { id: 'gamma-coder-v1', label: 'Gamma Coder', source_plugin: 'ext_coder', provider: 'remote' },
+      ],
+      default_model: 'beta-fast-v2',
+      source_plugins: ['ext_coder', 'models'],
+    };
+
+    const cases: Array<{ name: string; w: number; h: number; dpr: number; coarse: boolean; rail: number; mobile: boolean; shot?: boolean }> = [
+      { name: '851x785-fine-rail56', w: 851, h: 785, dpr: 2.44, coarse: false, rail: 56, mobile: false, shot: true },
+      { name: '851x785-coarse-rail56', w: 851, h: 785, dpr: 2.44, coarse: true, rail: 56, mobile: true, shot: true },
+      { name: '851x785-coarse-rail220', w: 851, h: 785, dpr: 2.44, coarse: true, rail: 220, mobile: true, shot: true },
+      { name: '851x785-fine-rail0', w: 851, h: 785, dpr: 2.44, coarse: false, rail: 0, mobile: false },
+      { name: '768x1024-coarse-rail56', w: 768, h: 1024, dpr: 2, coarse: true, rail: 56, mobile: true },
+      { name: '1280x800-fine-rail56', w: 1280, h: 800, dpr: 1, coarse: false, rail: 56, mobile: false, shot: true },
+      { name: '1440x900-fine-rail220', w: 1440, h: 900, dpr: 1, coarse: false, rail: 220, mobile: false },
+      { name: '375x812-coarse-mobile', w: 375, h: 812, dpr: 2, coarse: true, rail: 0, mobile: true, shot: true },
+    ];
+
+    try {
+      for (const tc of cases) {
+        await cdp!.send('Emulation.setDeviceMetricsOverride', {
+          width: tc.w, height: tc.h, deviceScaleFactor: tc.dpr, mobile: tc.mobile,
+        });
+        await cdp!.send(
+          'Emulation.setTouchEmulationEnabled',
+          tc.coarse ? { enabled: true, maxTouchPoints: 5 } : { enabled: false },
+        );
+        await cdp!.send('Emulation.setEmulatedMedia', {
+          features: tc.coarse
+            ? [{ name: 'pointer', value: 'coarse' }, { name: 'any-pointer', value: 'coarse' }]
+            : [{ name: 'pointer', value: 'fine' }, { name: 'any-pointer', value: 'fine' }],
+        });
+
+        const res = await cdp!.eval<{
+          isCoarseMatch: boolean;
+          docOverflow: number;
+          wrapOverflow: number;
+          tableHidden: boolean;
+          listHidden: boolean;
+          tableOverflow: number;
+          vpOverflow: number;
+          vpClientW: number;
+          vpScrollW: number;
+          rowCount: number;
+          clipped: string[];
+          overlaps: string[];
+          minBtnW: number;
+          minBtnH: number;
+          addBtnW: number;
+          addBtnH: number;
+          addBtnText: string;
+          addBtnLabel: string;
+          addBtnTitle: string;
+          addBtnIconOnly: boolean;
+          minMobileRowH: number;
+          tabularNums: boolean;
+          errors: string[];
+        }>(`(async () => {
+          if (!window.__w4Errors) {
+            window.__w4Errors = [];
+            window.addEventListener('error', (e) => window.__w4Errors.push('error:' + e.message));
+            window.addEventListener('unhandledrejection', (e) => window.__w4Errors.push('rejection:' + String(e.reason)));
+          }
+          window.__w4Errors.length = 0;
+          const { createHarness } = window.__w4;
+          const stage = document.getElementById('stage');
+          stage.replaceChildren();
+          window.history.replaceState({}, '', '/?view=agents');
+          const now = Date.now();
+          const nodes = [
+            {
+              id: 'agent:lead', tags: ['actor', 'agent', 'role:lead'], owner: 'human:owner',
+              body: { spec: { role: 'lead', model: 'alpha-ultra-long-reasoning-model-v4-preview' }, meta: { status: 'working', active_turn: true, active_form: 'Coordinating multi-plugin verification across all viewports' }, heartbeat_ms: now - 3_000 },
+              version: 2, created_at: now - 60_000, updated_at: now - 3_000, deleted: false,
+            },
+            {
+              id: 'agent:worker-very-long-identifier-for-truncation-check', tags: ['actor', 'agent', 'role:worker'], owner: 'human:owner',
+              body: { spec: { role: 'worker', model: 'beta-fast-v2' }, meta: { status: 'blocked', error: 'Waiting on extremely long upstream dependency approval message' }, heartbeat_ms: now - 45_000 },
+              version: 2, created_at: now - 90_000, updated_at: now - 45_000, deleted: false,
+            },
+            {
+              id: 'agent:reviewer', tags: ['actor', 'agent', 'role:reviewer'], owner: 'human:owner',
+              body: { spec: { role: 'reviewer', model: 'gamma-coder-v1' }, meta: { status: 'idle' }, heartbeat_ms: now - 12_000 },
+              version: 1, created_at: now - 120_000, updated_at: now - 12_000, deleted: false,
+            },
+            {
+              id: 'agent:worker-old', tags: ['actor', 'agent', 'role:worker', 'offline'], owner: 'human:owner',
+              body: { spec: { role: 'worker', model: 'retired-model-slug-v0' }, meta: { status: 'offline' }, heartbeat_ms: now - 3_600_000 },
+              version: 1, created_at: now - 7_200_000, updated_at: now - 3_600_000, deleted: false,
+            },
+          ];
+          if (${tc.rail} > 0) {
+            const rail = document.createElement('aside');
+            rail.id = 'pane-rail';
+            rail.style.cssText = 'flex:0 0 ${tc.rail}px;inline-size:${tc.rail}px;block-size:100%;border-inline-end:1px solid var(--imp-border-subtle);background:var(--imp-surface-1);';
+            stage.append(rail);
+          }
+          const host = document.createElement('div');
+          host.style.cssText = 'flex:1 1 auto;min-inline-size:0;block-size:100%;display:flex;';
+          stage.append(host);
+          const h = createHarness({ nodes, edges: [], now: () => now, tickMs: 0 });
+          const m = await h.mountWidget('swarm.agents', host, { view: 'agents' });
+          window.__t6338Cleanup = () => { m.unmount(); h.destroy(); stage.replaceChildren(); };
+          await new Promise((r) => setTimeout(r, 120));
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+
+          const wrap = host.querySelector('.swarm-agents');
+          const table = host.querySelector('imp-table.swarm-agents-table');
+          const list = host.querySelector('imp-list.swarm-agents-list');
+          const vp = table.querySelector('[data-part="viewport"]');
+          const clipped = [];
+          const overlaps = [];
+          let minBtnW = Infinity;
+          let minBtnH = Infinity;
+          let minMobileRowH = Infinity;
+          let rowCount = 0;
+          let tabularNums = false;
+          const addBtn = host.querySelector('[data-action="add-agent"]');
+          let addBtnW = 0;
+          let addBtnH = 0;
+          if (addBtn) {
+            const ar = addBtn.getBoundingClientRect();
+            addBtnW = ar.width;
+            addBtnH = ar.height;
+            minBtnW = Math.min(minBtnW, ar.width);
+            minBtnH = Math.min(minBtnH, ar.height);
+            if (ar.right > window.innerWidth + 0.5) clipped.push('add-agent right=' + ar.right);
+            const search = host.querySelector('.swarm-agents-search');
+            if (search) {
+              const sr = search.getBoundingClientRect();
+              if (Math.abs((sr.top + sr.height / 2) - (ar.top + ar.height / 2)) > 2) {
+                clipped.push('add-agent-misaligned:' + ar.top.toFixed(1) + ' vs ' + sr.top.toFixed(1));
+              }
+            }
+          }
+          if (!table.hidden && vp) {
+            const vpR = vp.getBoundingClientRect();
+            const laHdr = table.querySelector('[role="columnheader"][data-col-id="lastActive"] [data-part="header-label"]');
+            if (laHdr && vp.clientWidth >= 560 && laHdr.scrollWidth > laHdr.clientWidth + 1) {
+              clipped.push('lastActive-header-truncated:' + laHdr.scrollWidth + '>' + laHdr.clientWidth);
+            }
+            const rows = Array.from(table.querySelectorAll('[data-part="body"] [role="row"], [role="row"]')).filter((r) => r.querySelector('[role="gridcell"]'));
+            rowCount = rows.length;
+            for (const row of rows) {
+              const la = row.querySelector('[data-col-id="lastActive"]');
+              const ac = row.querySelector('[data-col-id="actions"]');
+              if (la) {
+                const lr = la.getBoundingClientRect();
+                if (lr.right > vpR.right + 0.5) clipped.push('lastActive>vp');
+                const num = la.querySelector('.swarm-agent-num');
+                if (num) {
+                  tabularNums = getComputedStyle(num).fontVariantNumeric.includes('tabular-nums');
+                  const nr = num.getBoundingClientRect();
+                  if (nr.left < lr.left - 0.5 || nr.right > lr.right + 0.5) clipped.push('lastActive-num');
+                }
+              }
+              if (ac) {
+                const acr = ac.getBoundingClientRect();
+                if (acr.right > vpR.right + 0.5 || acr.right > window.innerWidth + 0.5) {
+                  clipped.push('actions-cell>vp:' + acr.right.toFixed(1) + '>' + vpR.right.toFixed(1));
+                }
+                if (la && la.getBoundingClientRect().right > acr.left + 0.5) {
+                  overlaps.push('lastActive-overlaps-actions');
+                }
+                for (const b of ac.querySelectorAll('imp-button')) {
+                  const br = b.getBoundingClientRect();
+                  minBtnW = Math.min(minBtnW, br.width);
+                  minBtnH = Math.min(minBtnH, br.height);
+                  if (br.left < acr.left - 0.5 || br.right > acr.right + 0.5 || br.right > vpR.right + 0.5) {
+                    clipped.push(b.dataset.action + ':' + br.left.toFixed(1) + '..' + br.right.toFixed(1) + ' vs cell ' + acr.left.toFixed(1) + '..' + acr.right.toFixed(1));
+                  }
+                }
+              }
+            }
+          } else if (!list.hidden) {
+            const mrows = Array.from(list.querySelectorAll('.swarm-agents-mobile-row'));
+            rowCount = mrows.length;
+            for (const mr of mrows) {
+              const r = mr.getBoundingClientRect();
+              minMobileRowH = Math.min(minMobileRowH, r.height);
+              if (r.right > window.innerWidth + 0.5) clipped.push('mobile-row>vw');
+              for (const b of mr.querySelectorAll('imp-button')) {
+                const br = b.getBoundingClientRect();
+                minBtnW = Math.min(minBtnW, br.width);
+                minBtnH = Math.min(minBtnH, br.height);
+                if (br.right > r.right + 0.5) clipped.push('mobile-btn>row');
+              }
+            }
+          }
+          return {
+            isCoarseMatch: window.matchMedia('(any-pointer: coarse), (pointer: coarse)').matches,
+            docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            wrapOverflow: wrap.scrollWidth - wrap.clientWidth,
+            tableHidden: table.hidden,
+            listHidden: list.hidden,
+            tableOverflow: table.hidden ? 0 : table.scrollWidth - table.clientWidth,
+            vpOverflow: (!table.hidden && vp) ? vp.scrollWidth - vp.clientWidth : 0,
+            vpClientW: vp ? vp.clientWidth : 0,
+            vpScrollW: vp ? vp.scrollWidth : 0,
+            rowCount,
+            clipped,
+            overlaps,
+            minBtnW: Number.isFinite(minBtnW) ? minBtnW : 0,
+            minBtnH: Number.isFinite(minBtnH) ? minBtnH : 0,
+            addBtnW,
+            addBtnH,
+            addBtnText: (addBtn?.textContent || '').trim(),
+            addBtnLabel: addBtn?.getAttribute('aria-label') || '',
+            addBtnTitle: addBtn?.getAttribute('title') || '',
+            addBtnIconOnly: Boolean(addBtn?.hasAttribute('icon-only')),
+            minMobileRowH: Number.isFinite(minMobileRowH) ? minMobileRowH : 0,
+            tabularNums,
+            errors: [...window.__w4Errors],
+          };
+        })()`);
+
+        if (tc.shot) await saveShot(tc.name);
+        await cdp!.eval('window.__t6338Cleanup?.(); delete window.__t6338Cleanup;');
+
+        assert.deepEqual(res.errors, [], `${tc.name}: unexpected errors`);
+        assert.equal(res.isCoarseMatch, tc.coarse, `${tc.name}: coarse media query match`);
+        assert.ok(res.docOverflow <= 0, `${tc.name}: docOverflow=${res.docOverflow}`);
+        assert.ok(res.wrapOverflow <= 0, `${tc.name}: wrapOverflow=${res.wrapOverflow}`);
+        assert.equal(res.rowCount, 4, `${tc.name}: expected 4 rows`);
+        assert.deepEqual(res.clipped, [], `${tc.name}: clipped elements`);
+        assert.deepEqual(res.overlaps, [], `${tc.name}: overlapping elements`);
+        if (tc.w < 768) {
+          assert.equal(res.tableHidden, true, `${tc.name}: table hidden on mobile`);
+          assert.equal(res.listHidden, false, `${tc.name}: stacked list visible on mobile`);
+          assert.ok(res.minMobileRowH >= 44, `${tc.name}: mobile row height ${res.minMobileRowH} < 44`);
+        } else {
+          assert.equal(res.tableHidden, false, `${tc.name}: table visible at >=768px`);
+          assert.ok(res.tableOverflow <= 0, `${tc.name}: tableOverflow=${res.tableOverflow}`);
+          assert.ok(res.vpOverflow <= 0, `${tc.name}: vpOverflow=${res.vpOverflow} (scrollW=${res.vpScrollW}, clientW=${res.vpClientW})`);
+          assert.equal(res.tabularNums, true, `${tc.name}: Last active must use tabular-nums`);
+        }
+        assert.equal(res.addBtnIconOnly, true, `${tc.name}: add-agent must be icon-only`);
+        assert.equal(res.addBtnText, '', `${tc.name}: add-agent must have zero visible text`);
+        assert.equal(res.addBtnLabel, 'Add agent', `${tc.name}: add-agent aria-label`);
+        assert.equal(res.addBtnTitle, 'Add agent', `${tc.name}: add-agent title`);
+        assert.ok(res.addBtnW > 0 && Math.abs(res.addBtnW - res.addBtnH) <= 1, `${tc.name}: add-agent must be square (${res.addBtnW}x${res.addBtnH})`);
+        if (tc.coarse) {
+          assert.ok(res.minBtnW >= 43.5 && res.minBtnH >= 43.5, `${tc.name}: coarse touch target ${res.minBtnW}x${res.minBtnH} < 44x44`);
+          assert.ok(res.addBtnW >= 43.5 && res.addBtnH >= 43.5, `${tc.name}: add-agent coarse touch target ${res.addBtnW}x${res.addBtnH} < 44x44`);
+        }
+      }
+    } finally {
+      await cdp!.send('Emulation.setEmulatedMedia', { features: [] });
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await setViewport(cdp!, 1280, 800, false);
+      mockCatalog = { models: [], default_model: null, source_plugins: [] };
+    }
+  });
+
+  it('11. task-6338: Agents CRUD round-trip, inline model switcher, plugin-catalog dedupe/disable/empty state, detail Edit & active Delete', async () => {
+    assert.ok(cdp && server);
+    const shotDir = process.env['IMP_SHOT_DIR']?.trim() ?? '';
+    await setViewport(cdp!, 1280, 800, false);
+    const now = Date.now();
+    mockAgentCalls.length = 0;
+    mockAgents.clear();
+    mockAgents.set('worker1', {
+      id: 'worker1',
+      actor_id: 'agent:worker1',
+      tags: ['actor', 'agent', 'role:worker', 'model:m-shared', 'standing'],
+      spec: { role: 'worker', model: 'm-shared', keep_alive: true },
+      meta: { status: 'working', active_turn: true, active_form: 'Running tests' },
+      heartbeat_ms: now - 2_000,
+      version: 1,
+      updated_at: now - 2_000,
+      offline: false,
+    });
+    mockCatalog = {
+      models: [
+        { id: 'm-shared', label: 'Shared Model', source_plugin: 'models', provider: 'local', sources: ['ext_alpha', 'models'] },
+        { id: 'm-shared', label: 'm-shared', source_plugin: 'ext_alpha', provider: 'local' },
+        { id: 'm-ext', label: 'Ext Model', source_plugin: 'ext_alpha', provider: 'alpha' },
+      ],
+      default_model: 'm-shared',
+      source_plugins: ['ext_alpha', 'models'],
+    };
+
+    const seedNodes = () => [...mockAgents.values()].map((a) => ({
+      id: String(a['actor_id']),
+      tags: a['tags'],
+      owner: 'human:owner',
+      body: { spec: a['spec'], meta: a['meta'], ...(a['heartbeat_ms'] ? { heartbeat_ms: a['heartbeat_ms'] } : {}) },
+      version: a['version'],
+      created_at: now - 10_000,
+      updated_at: a['updated_at'],
+      deleted: false,
+    }));
+
+    try {
+      const part1 = await cdp!.eval<{
+        optionValues: string[];
+        invalidErrors: boolean[];
+        createdVisible: boolean;
+        switchedValue: string;
+        errors: string[];
+      }>(`(async () => {
+        if (!window.__w4Errors) {
+          window.__w4Errors = [];
+          window.addEventListener('error', (e) => window.__w4Errors.push('error:' + e.message));
+          window.addEventListener('unhandledrejection', (e) => window.__w4Errors.push('rejection:' + String(e.reason)));
+        }
+        window.__w4Errors.length = 0;
+        const { createHarness } = window.__w4;
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        window.history.replaceState({}, '', '/?view=agents');
+        const host = document.createElement('div');
+        host.style.cssText = 'flex:1 1 auto;min-inline-size:0;block-size:100%;display:flex;';
+        stage.append(host);
+        const h = createHarness({
+          nodes: ${JSON.stringify(seedNodes())},
+          edges: [
+            { src: 'task-1', kind: 'assigned_to', dst: 'agent:worker1' },
+            { src: 'task-2', kind: 'review_by', dst: 'agent:worker1' },
+          ],
+          now: () => ${now},
+          tickMs: 0,
+        });
+        const m = await h.mountWidget('swarm.agents', host, { view: 'agents' });
+        window.__t6338 = { h, m, host };
+        await wait(120);
+
+        // Inline model picker has deduped options from both plugins.
+        const sel = host.querySelector('imp-select[data-action="change-agent-model"][data-agent-id="worker1"]');
+        const optionValues = Array.from(sel.querySelectorAll('[role="option"]')).map((o) => o.dataset.value);
+
+        // Inline switch worker1 -> m-ext.
+        sel.selectValue('m-ext');
+        await wait(120);
+        const selAfter = host.querySelector('imp-select[data-action="change-agent-model"][data-agent-id="worker1"]');
+        const switchedValue = selAfter.value;
+
+        // Open Create dialog & verify fail-closed inline validation on invalid/duplicate IDs.
+        host.querySelector('[data-action="add-agent"]').click();
+        await wait(80);
+        const dlg = host.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+        const idInp = dlg.querySelector('[data-field="id"]');
+        const submitBtn = dlg.querySelector('[data-action="submit-agent-form"]');
+        const errBox = dlg.querySelector('[data-part="form-error"]');
+        const invalidErrors = [];
+        for (const bad of ['bad id', '@w2', 'agent:w2', 'system', 'worker1']) {
+          idInp.value = bad;
+          submitBtn.click();
+          await wait(30);
+          invalidErrors.push(dlg.open && !errBox.hidden && (errBox.textContent || '').trim().length > 0);
+        }
+
+        // Valid create.
+        idInp.value = 'worker-new';
+        dlg.querySelector('[data-field="role"]').value = 'reviewer';
+        dlg.querySelector('[data-field="model"]').value = 'm-ext';
+        dlg.querySelector('[data-field="display_name"]').value = 'New Reviewer';
+        dlg.querySelector('[data-field="tags"]').value = 'rust, ui';
+        submitBtn.click();
+        await wait(120);
+        const createdVisible = !dlg.open && Boolean(host.querySelector('imp-select[data-agent-id="worker-new"]'));
+        return { optionValues, invalidErrors, createdVisible, switchedValue, errors: [...window.__w4Errors] };
+      })()`);
+
+      assert.deepEqual(part1.errors, []);
+      assert.deepEqual(part1.optionValues.sort(), ['m-ext', 'm-shared'], 'overlapping plugin models deduped');
+      assert.equal(part1.switchedValue, 'm-ext', 'inline model switch updates immediately');
+      assert.deepEqual(part1.invalidErrors, [true, true, true, true, true], 'all invalid/duplicate IDs rejected inline');
+      assert.equal(part1.createdVisible, true, 'created agent appears immediately without reload');
+      assert.equal((mockAgents.get('worker1')!['meta'] as Record<string, unknown>)['active_turn'], true, 'live active_turn preserved');
+      assert.equal(mockAgents.get('worker1')!['heartbeat_ms'], now - 2_000, 'live heartbeat preserved');
+
+      // Simulated reload (fresh unmount + remount from persisted backend records) keeps switched model & created agent.
+      const reloaded = await cdp!.eval<{ w1Model: string; wNewModel: string }>(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const { createHarness } = window.__w4;
+        window.__t6338.m.unmount();
+        window.__t6338.h.destroy();
+        const host = window.__t6338.host;
+        const h = createHarness({
+          nodes: ${JSON.stringify(seedNodes())},
+          edges: [
+            { src: 'task-1', kind: 'assigned_to', dst: 'agent:worker1' },
+            { src: 'task-2', kind: 'review_by', dst: 'agent:worker1' },
+          ],
+          now: () => ${now},
+          tickMs: 0,
+        });
+        const m = await h.mountWidget('swarm.agents', host, { view: 'agents' });
+        window.__t6338 = { h, m, host };
+        await wait(120);
+        return {
+          w1Model: host.querySelector('imp-select[data-agent-id="worker1"]')?.value ?? '',
+          wNewModel: host.querySelector('imp-select[data-agent-id="worker-new"]')?.value ?? '',
+        };
+      })()`);
+      assert.equal(reloaded.w1Model, 'm-ext', 'switched model survives reload');
+      assert.equal(reloaded.wNewModel, 'm-ext', 'created agent survives reload');
+
+      // Disable ext_alpha -> m-ext disappears for new picks, stays visible as (unregistered) on worker1 & worker-new!
+      mockCatalog = {
+        models: [{ id: 'm-shared', label: 'Shared Model', source_plugin: 'models', provider: 'local' }],
+        default_model: 'm-shared',
+        source_plugins: ['models'],
+      };
+      const part2 = await cdp!.eval<{
+        w1Label: string;
+        detailEditVisible: boolean;
+        reservedTagRejected: boolean;
+        editSaved: boolean;
+      }>(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const { h, host, m } = window.__t6338;
+        // Real ctx.state plugins table update (no synthetic DOM event).
+        h.state.setTableRows('plugins', [{ table: 'plugins', pk: 'ext_alpha', version: 2, fields: { enabled: 0 } }]);
+        await wait(120);
+        const w1Sel = host.querySelector('imp-select[data-agent-id="worker1"]');
+        const w1Label = (w1Sel.querySelector('.imp-select-value')?.textContent || '').trim();
+
+        // Open Agent Detail for worker-new and click Edit -> dialog must remain visible in data-mode="detail"!
+        m.paramsSig.set({ view: 'agents', agent: 'worker-new' });
+        await wait(100);
+        host.querySelector('.swarm-agent-detail [data-action="edit-agent"]').click();
+        await wait(100);
+        const dlg = host.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+        const detailEditVisible = dlg.open && getComputedStyle(dlg).display !== 'none';
+        const tagsInp = dlg.querySelector('[data-field="tags"]');
+        const errBox = dlg.querySelector('[data-part="form-error"]');
+        tagsInp.value = 'role:lead';
+        dlg.querySelector('[data-action="submit-agent-form"]').click();
+        await wait(40);
+        const reservedTagRejected = dlg.open && !errBox.hidden;
+
+        tagsInp.value = 'docs';
+        dlg.querySelector('[data-field="display_name"]').value = 'Updated Reviewer';
+        dlg.querySelector('[data-action="submit-agent-form"]').click();
+        await wait(120);
+        const editSaved = !dlg.open;
+        m.paramsSig.set({ view: 'agents', agent: '' });
+        await wait(100);
+        return { w1Label, detailEditVisible, reservedTagRejected, editSaved };
+      })()`);
+
+      assert.match(part2.w1Label, /m-ext \(unregistered\)/, 'unregistered current model stays visible');
+      assert.equal(part2.detailEditVisible, true, 'Edit dialog must be visible from Agent Detail');
+      assert.equal(part2.reservedTagRejected, true, 'reserved tag rejected inline');
+      assert.equal(part2.editSaved, true, 'Edit saves cleanly while keeping unregistered model');
+      assert.equal((mockAgents.get('worker-new')!['spec'] as Record<string, unknown>)['model'], 'm-ext');
+      assert.equal((mockAgents.get('worker-new')!['spec'] as Record<string, unknown>)['display_name'], 'Updated Reviewer');
+
+      // Disable ALL model plugins -> inline dropdown disabled with empty hint, keeps existing model visible.
+      mockCatalog = { models: [], default_model: null, source_plugins: [] };
+      const part3 = await cdp!.eval<{
+        selDisabled: boolean;
+        selEmptyAttr: string;
+        selLabel: string;
+        createPlaceholder: string;
+        createDisabled: boolean;
+        activeWarnShown: boolean;
+        confirmInitiallyDisabled: boolean;
+        w1Removed: boolean;
+        wNewRemoved: boolean;
+        errors: string[];
+      }>(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const { h, host } = window.__t6338;
+        // Real ctx.state models table update (no synthetic DOM event).
+        h.state.setTableRows('models', [{ table: 'models', pk: 'm-shared', version: 2, fields: { status: 'excluded' } }]);
+        await wait(120);
+        const w1Sel = host.querySelector('imp-select[data-agent-id="worker1"]');
+        const selDisabled = w1Sel.disabled;
+        const selEmptyAttr = w1Sel.dataset.emptyCatalog;
+        const selLabel = (w1Sel.querySelector('.imp-select-value')?.textContent || '').trim();
+
+        host.querySelector('[data-action="add-agent"]').click();
+        await wait(80);
+        const formDlg = host.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+        const cSel = formDlg.querySelector('[data-field="model"]');
+        const createPlaceholder = cSel.placeholder;
+        const createDisabled = cSel.disabled;
+        formDlg.querySelector('[data-action="cancel-agent-form"]').click();
+        await wait(60);
+
+        // Delete active worker1 via row overflow menu -> requires explicit active-agent checkbox!
+        host.querySelector('[data-action="agent-menu"][data-agent-id="worker1"]').click();
+        await wait(80);
+        const menu = host.querySelector('imp-menu[data-part="agent-row-menu"]');
+        menu.invokeItem('delete');
+        await wait(80);
+        const delDlg = host.querySelector('imp-dialog[data-part="agent-delete-dialog"]');
+        const warn = delDlg.querySelector('[data-part="active-warning"]');
+        const chk = delDlg.querySelector('[data-part="confirm-active"]');
+        const confirmBtn = delDlg.querySelector('[data-action="confirm-delete-agent"]');
+        const activeWarnShown = delDlg.open && !warn.hidden && !chk.hidden;
+        const confirmInitiallyDisabled = confirmBtn.disabled;
+        chk.checked = true;
+        chk.dispatchEvent(new CustomEvent('imp-change', { bubbles: true, detail: { checked: true } }));
+        await wait(40);
+        confirmBtn.click();
+        await wait(120);
+        const w1Removed = !delDlg.open && !host.querySelector('[data-action="agent-menu"][data-agent-id="worker1"]');
+
+        // Delete offline worker-new via row menu -> no active checkbox needed.
+        host.querySelector('[data-action="agent-menu"][data-agent-id="worker-new"]').click();
+        await wait(80);
+        menu.invokeItem('delete');
+        await wait(80);
+        confirmBtn.click();
+        await wait(120);
+        const wNewRemoved = !delDlg.open
+          && !host.querySelector('[data-action="agent-menu"][data-agent-id="worker-new"]')
+          && host.querySelector('imp-table.swarm-agents-table').hidden
+          && !host.querySelector('imp-state-card.swarm-agents-state').hidden;
+        return {
+          selDisabled, selEmptyAttr, selLabel, createPlaceholder, createDisabled,
+          activeWarnShown, confirmInitiallyDisabled, w1Removed, wNewRemoved,
+          errors: [...window.__w4Errors],
+        };
+      })()`);
+
+      if (shotDir) {
+        // Also capture the Create dialog with populated catalog for visual inspection.
+        mockCatalog = {
+          models: [
+            { id: 'alpha-v4', label: 'Alpha v4', source_plugin: 'models', provider: 'local' },
+            { id: 'gamma-coder', label: 'Gamma Coder', source_plugin: 'ext_coder', provider: 'remote' },
+          ],
+          default_model: 'alpha-v4',
+          source_plugins: ['ext_coder', 'models'],
+        };
+        await cdp!.eval(`(async () => {
+          window.__t6338.host.querySelector('[data-action="add-agent"]').click();
+          await new Promise((r) => setTimeout(r, 120));
+        })()`);
+        const { mkdirSync, writeFileSync } = await import('node:fs');
+        mkdirSync(shotDir, { recursive: true });
+        const { data } = await cdp!.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+        writeFileSync(join(shotDir, 'create-dialog.png'), Buffer.from(data, 'base64'));
+      }
+
+      assert.deepEqual(part3.errors, []);
+      assert.equal(part3.selDisabled, true, 'inline select disabled when 0 plugins register models');
+      assert.equal(part3.selEmptyAttr, 'true');
+      assert.match(part3.selLabel, /m-ext/, 'existing model preserved visually when catalog empty');
+      assert.equal(part3.createDisabled, true);
+      assert.equal(part3.createPlaceholder, 'No models registered');
+      assert.equal(part3.activeWarnShown, true, 'active agent delete shows warning + checkbox');
+      assert.equal(part3.confirmInitiallyDisabled, true, 'active delete confirm disabled until checked');
+      assert.equal(part3.w1Removed, true, 'active agent removed immediately without reload');
+      assert.equal(part3.wNewRemoved, true, 'offline agent removed immediately without reload');
+      const w1DelCall = mockAgentCalls.find((c) => c.method === 'DELETE' && c.path === '/api/agents/worker1');
+      assert.equal(w1DelCall?.search, '?force=true', 'active delete passes force=true');
+      // Verify invalid creates never hit the server.
+      assert.equal(mockAgentCalls.filter((c) => c.method === 'POST' && c.path === '/api/agents').length, 1);
+
+      // P1 regressions: in-place row update, sync reconnect, pane hidden->visible,
+      // stale-default clamping across async refreshCatalog(), external-delete zombie eviction,
+      // recreated-agent edge preservation, and Store-switch overlay reset.
+      mockCatalog = {
+        models: [
+          { id: 'alpha-v4', label: 'Alpha v4', source_plugin: 'models', provider: 'local' },
+          { id: 'gamma-coder', label: 'Gamma Coder', source_plugin: 'ext_coder', provider: 'remote' },
+        ],
+        default_model: 'alpha-v4',
+        source_plugins: ['ext_coder', 'models'],
+      };
+      const hitsBeforeRowPatch = mockCatalogHits;
+      await cdp!.eval(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const { h } = window.__t6338;
+        // In-place row patch (does NOT republish queryTable, mirroring ui/core/state.ts liveQuery).
+        h.state.patchTableRow('plugins', { table: 'plugins', pk: 'ext_alpha', version: 3, fields: { enabled: 1 } });
+        await wait(120);
+      })()`);
+      assert.ok(mockCatalogHits > hitsBeforeRowPatch, 'in-place plugins row update must refresh catalog');
+
+      const hitsBeforeReconnect = mockCatalogHits;
+      await cdp!.eval(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const { h } = window.__t6338;
+        h.state.setOffline(true);
+        await wait(40);
+        h.state.setOffline(false);
+        await wait(120);
+      })()`);
+      assert.ok(mockCatalogHits > hitsBeforeReconnect, 'sync reconnect must refresh catalog');
+
+      const hitsBeforeVis = mockCatalogHits;
+      await cdp!.eval(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const { host } = window.__t6338;
+        host.style.display = 'none';
+        await wait(80);
+        host.style.display = '';
+        await wait(120);
+      })()`);
+      assert.ok(mockCatalogHits > hitsBeforeVis, 'pane hidden->visible transition must refresh catalog');
+
+      // Remove alpha-v4 on server WITHOUT firing a table event; opening the Add agent dialog starts from stale
+      // alpha-v4 default, then async refreshCatalog() must clamp to gamma-coder so submit gets 201!
+      mockCatalog = {
+        models: [{ id: 'gamma-coder', label: 'Gamma Coder', source_plugin: 'ext_coder', provider: 'remote' }],
+        default_model: 'gamma-coder',
+        source_plugins: ['ext_coder'],
+      };
+      mockCatalogDelayMs = 60;
+      const part4 = await cdp!.eval<{
+        initialStaleVal: string;
+        clampedVal: string;
+        createdOk: boolean;
+        zombieGone: boolean;
+        recreatedVisible: boolean;
+        recreatedHasTask: boolean;
+        storeSwitchCleared: boolean;
+        errors: string[];
+      }>(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const { h, host, m } = window.__t6338;
+        host.querySelector('[data-action="add-agent"]').click();
+        const formDlg = host.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+        const cSel = formDlg.querySelector('[data-field="model"]');
+        const initialStaleVal = cSel.value;
+        await wait(160);
+        const clampedVal = cSel.value;
+        formDlg.querySelector('[data-field="id"]').value = 'w-zomb';
+        formDlg.querySelector('[data-action="submit-agent-form"]').click();
+        await wait(120);
+        const createdOk = !formDlg.open && !!host.querySelector('[data-action="agent-menu"][data-agent-id="w-zomb"]');
+
+        // SSE catches up with w-zomb (v=1), then another tab deletes w-zomb -> must NOT remain a zombie.
+        const zNode = {
+          id: 'agent:w-zomb', owner: 'agent:w-zomb', version: 1, updated_at: ${now},
+          tags: ['actor', 'agent', 'role:worker', 'model:gamma-coder', 'offline'],
+          body: { spec: { role: 'worker', model: 'gamma-coder' }, meta: { status: 'offline' } },
+        };
+        const taskNode = {
+          id: 'task-1', owner: 'human', version: 1, updated_at: ${now},
+          tags: ['task', 'status:in_progress'],
+          body: { title: 'Reborn task', status: 'in_progress' },
+        };
+        // Also recreate previously-deleted worker1 (was v=2) at v=3 with its assigned_to edge intact!
+        const w1Reborn = {
+          id: 'agent:worker1', owner: 'agent:worker1', version: 3, updated_at: ${now},
+          tags: ['actor', 'agent', 'role:worker', 'model:gamma-coder'],
+          body: { spec: { role: 'worker', model: 'gamma-coder' }, meta: { status: 'idle', heartbeat_ms: ${now} } },
+        };
+        h.state.setNodes([zNode, w1Reborn, taskNode]);
+        await wait(80);
+        h.state.setNodes([w1Reborn, taskNode]);
+        await wait(80);
+        const zombieGone = !host.querySelector('[data-action="agent-menu"][data-agent-id="w-zomb"]');
+        const recreatedVisible = !!host.querySelector('[data-action="agent-menu"][data-agent-id="worker1"]');
+
+        m.paramsSig.set({ view: 'agents', agent: 'worker1' });
+        await wait(80);
+        const recreatedHasTask = (host.querySelector('.swarm-agent-detail')?.textContent || '').includes('Reborn task');
+        m.paramsSig.set({ view: 'agents', agent: '' });
+        await wait(60);
+
+        // Unconfirmed local upsert is cleared on Store switch.
+        host.querySelector('[data-action="add-agent"]').click();
+        await wait(140);
+        formDlg.querySelector('[data-field="id"]').value = 'w-ephem';
+        formDlg.querySelector('[data-action="submit-agent-form"]').click();
+        await wait(100);
+        const hadEphem = !!host.querySelector('[data-action="agent-menu"][data-agent-id="w-ephem"]');
+        h.state.setStoreId('other-store');
+        await wait(120);
+        const storeSwitchCleared = hadEphem && !host.querySelector('[data-action="agent-menu"][data-agent-id="w-ephem"]');
+        return {
+          initialStaleVal, clampedVal, createdOk, zombieGone, recreatedVisible, recreatedHasTask, storeSwitchCleared,
+          errors: [...window.__w4Errors],
+        };
+      })()`);
+      assert.deepEqual(part4.errors, []);
+      assert.equal(part4.initialStaleVal, 'alpha-v4', 'dialog initially seeded from stale cached default');
+      assert.equal(part4.clampedVal, 'gamma-coder', 'async refreshCatalog clamps removed default to valid model');
+      assert.equal(part4.createdOk, true, 'submitting untouched Create dialog succeeds with clamped model');
+      assert.equal((mockAgents.get('w-zomb')!['spec'] as Record<string, unknown>)['model'], 'gamma-coder');
+      assert.equal(part4.zombieGone, true, 'externally deleted agent must not linger as overlay zombie');
+      assert.equal(part4.recreatedVisible, true, 'recreated agent at higher version must reappear');
+      assert.equal(part4.recreatedHasTask, true, 'recreated agent assigned_to edge must not be stripped');
+      assert.equal(part4.storeSwitchCleared, true, 'Store switch clears optimistic actor overlay');
+    } finally {
+      await cdp!.eval('if (window.__t6338) { window.__t6338.m.unmount(); window.__t6338.h.destroy(); document.getElementById("stage").replaceChildren(); delete window.__t6338; }');
+      mockAgents.clear();
+      mockAgentCalls.length = 0;
+      mockCatalogHits = 0;
+      mockCatalogDelayMs = 0;
+      mockCatalog = { models: [], default_model: null, source_plugins: [] };
+    }
+  });
+
+  it('task-6370: renders generic role-pool rows, inline/mobile model switching, forks, active->retired, paused & 0px overflow', async () => {
+    assert.ok(cdp && server);
+    const now = Date.now();
+    mockAgentCalls.length = 0;
+    mockCatalog = {
+      models: [
+        { id: 'm-alpha', label: 'Model Alpha', source_plugin: 'models', provider: 'local' },
+        { id: 'm-beta', label: 'Model Beta', source_plugin: 'models', provider: 'local' },
+      ],
+      default_model: 'm-alpha',
+      source_plugins: ['models'],
+    };
+    const mkNode = (id: string, role: string, tags: string[], status = 'idle') => ({
+      id: `agent:${id}`,
+      owner: `agent:${id}`,
+      tags: ['actor', 'agent', `role:${role}`, ...tags],
+      body: {
+        spec: { role, model: 'm-alpha' },
+        meta: { status, active_turn: status === 'working', ...(status === 'working' ? { active_form: `Working ${id}` } : {}) },
+        heartbeat_ms: now - 1_500,
+      },
+      version: 1,
+      created_at: now - 60_000,
+      updated_at: now - 1_500,
+      deleted: false,
+    });
+    const standingNodes = [mkNode('lead', 'lead', ['standing'], 'idle')];
+    const mkThreePools = (paused = false, pauseReason = '', workerModel = 'm-alpha', reviewerModel = 'm-alpha') => ([
+      {
+        role: 'prover', lifecycle: 'oneshot', scope: 'thread', binding: 'role',
+        active_count: 0, max_concurrent: 2, active_principals: [],
+        command: '/usr/bin/env lean-check',
+        paused, pause_reason: pauseReason || undefined,
+        config_writable: true, model_editable: false,
+        model_readonly_reason: "role pool 'prover' runs an external command without a configured model",
+      },
+      {
+        role: 'reviewer', lifecycle: 'scoped', scope: 'task', binding: 'task_review',
+        active_count: 0, max_concurrent: 3, active_principals: [],
+        effective_model: reviewerModel, skills: ['review'], stack: ['base'],
+        paused, pause_reason: pauseReason || undefined,
+        config_writable: true, model_editable: true,
+      },
+      {
+        role: 'worker', lifecycle: 'scoped', scope: 'task', binding: 'task_claim',
+        active_count: 0, max_concurrent: 4, active_principals: [],
+        effective_model: workerModel, tools: ['read_file'],
+        paused, pause_reason: pauseReason || undefined,
+        config_writable: true, model_editable: true,
+        trace_id: 'tr-w-task-42-r1-9999',
+        latest_run: {
+          role: 'worker', scope_kind: 'task', scope_id: 'task-42', scope_title: 'Tighten layout',
+          thread_id: 'msg-42', seat: 1, principal: 'w-task-42-a1', round: 1, attempt: 1,
+          trace_id: 'tr-w-task-42-r1-9999', started_at_ms: now - 30_000, outcome: 'completed',
+        },
+      },
+    ]);
+
+    try {
+      await setViewport(cdp!, 1440, 900, false);
+
+      // 1. Standing mode (enabled = false) -> zero synthetic pool rows.
+      mockRolePools = {
+        enabled: false, disabled_reason: '[swarm.task_dispatch].enabled is false',
+        pools: [], paused: false, paused_by_external_override: false, config_writable: true,
+      };
+      const disabledCount = await cdp!.eval<number>(`(async () => {
+        const { createHarness } = window.__w4;
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        window.history.replaceState({}, '', '/?view=agents');
+        const host = document.createElement('div');
+        host.style.cssText = 'flex:1 1 auto;min-inline-size:0;block-size:100%;display:flex;';
+        stage.append(host);
+        const h = createHarness({ nodes: ${JSON.stringify(standingNodes)}, edges: [], now: () => ${now}, tickMs: 0 });
+        const m = await h.mountWidget('swarm.agents', host, { view: 'agents' });
+        await wait(120);
+        const n = host.querySelectorAll('[data-pool="true"]').length;
+        m.unmount(); h.destroy(); stage.replaceChildren();
+        return n;
+      })()`);
+      assert.equal(disabledCount, 0, 'standing mode must omit all pool rows');
+
+      // 2. Enabled with @lead + prover (oneshot cmd, no model) + reviewer + worker at 1440x900.
+      mockRolePools = {
+        enabled: true, pools: mkThreePools(), paused: false,
+        paused_by_external_override: false, config_writable: true,
+      };
+      const desktop = await cdp!.eval<{
+        rowOrder: string[];
+        workerText: string;
+        proverText: string;
+        traceAttr: string;
+        allPill: string;
+        attnPill: string;
+        hasMentionBtn: boolean;
+        workerMenuIds: string[];
+        proverMenuIds: string[];
+        proverDisabled: boolean;
+        proverPlaceholder: string;
+        proverTitle: string;
+        workerSwitched: string;
+        reviewerSwitched: string;
+        overflowPx: number;
+      }>(`(async () => {
+        const { createHarness } = window.__w4;
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        window.history.replaceState({}, '', '/?view=agents');
+        const host = document.createElement('div');
+        host.style.cssText = 'flex:1 1 auto;min-inline-size:0;block-size:100%;display:flex;';
+        stage.append(host);
+        const h = createHarness({ nodes: ${JSON.stringify(standingNodes)}, edges: [], now: () => ${now}, tickMs: 0 });
+        const m = await h.mountWidget('swarm.agents', host, { view: 'agents' });
+        window.__t6370 = { h, m, host };
+        await wait(140);
+        const rowOrder = [...host.querySelectorAll('.swarm-agents-table .swarm-agent-id')].map((el) => (el.textContent || '').trim());
+        const rowText = (role) => (host.querySelector('.swarm-agent-cell[data-pool-role="' + role + '"]')?.closest('[role="row"], tr')?.textContent || '').replace(/\\s+/g, ' ').trim();
+        const traceAttr = host.querySelector('[data-trace-id]')?.getAttribute('data-trace-id') || '';
+        const allPill = (host.querySelector('[data-status-filter="all"] .swarm-agents-pill-count')?.textContent || '').trim();
+        const attnPill = (host.querySelector('[data-status-filter="attention"] .swarm-agents-pill-count')?.textContent || '').trim();
+        const hasMentionBtn = !!host.querySelector('[data-action="mention-agent"][data-agent-id="worker"]');
+        const menu = host.querySelector('imp-menu[data-part="agent-row-menu"]');
+        host.querySelector('[data-action="agent-menu"][data-pool-role="worker"]').click();
+        await wait(50);
+        const workerMenuIds = (menu.items || []).map((i) => i.id);
+        menu.hide();
+        host.querySelector('[data-action="agent-menu"][data-pool-role="prover"]').click();
+        await wait(50);
+        const proverMenuIds = (menu.items || []).map((i) => i.id);
+        menu.hide();
+        const pSel = host.querySelector('imp-select[data-pool-role="prover"]');
+        const wSel = host.querySelector('imp-select[data-pool-role="worker"]');
+        wSel.selectValue('m-beta');
+        await wait(120);
+        const rSel = host.querySelector('imp-select[data-pool-role="reviewer"]');
+        rSel.selectValue('m-beta');
+        await wait(120);
+        const wrap = host.querySelector('.swarm-agents');
+        const overflowPx = Math.max(0, (wrap?.scrollWidth || 0) - (wrap?.clientWidth || 0));
+        return {
+          rowOrder,
+          workerText: rowText('worker'),
+          proverText: rowText('prover'),
+          traceAttr,
+          allPill, attnPill, hasMentionBtn,
+          workerMenuIds, proverMenuIds,
+          proverDisabled: !!pSel.disabled,
+          proverPlaceholder: pSel.placeholder,
+          proverTitle: pSel.title,
+          workerSwitched: host.querySelector('imp-select[data-pool-role="worker"]').value,
+          reviewerSwitched: host.querySelector('imp-select[data-pool-role="reviewer"]').value,
+          overflowPx,
+        };
+      })()`);
+      assert.deepEqual(desktop.rowOrder, ['@lead', '@prover', '@reviewer', '@worker']);
+      assert.match(desktop.workerText, /Idle · 0\/4/);
+      assert.match(desktop.workerText, /Last: Tighten layout/);
+      assert.match(desktop.proverText, /oneshot · cmd/);
+      assert.match(desktop.proverText, /Idle · 0\/2/);
+      assert.equal(desktop.traceAttr, 'tr-w-task-42-r1-9999');
+      assert.match(desktop.allPill, /\b1\b/, `All pill must not count synthetic pool rows: ${desktop.allPill}`);
+      assert.match(desktop.attnPill, /\b0\b/, `Attention pill must stay 0: ${desktop.attnPill}`);
+      assert.equal(desktop.hasMentionBtn, false);
+      assert.deepEqual(desktop.workerMenuIds, ['inspect', 'model', 'quota']);
+      assert.deepEqual(desktop.proverMenuIds, ['inspect']);
+      assert.equal(desktop.proverDisabled, true);
+      assert.equal(desktop.proverPlaceholder, 'External command');
+      assert.match(desktop.proverTitle, /external command/i);
+      assert.equal(desktop.workerSwitched, 'm-beta');
+      assert.equal(desktop.reviewerSwitched, 'm-beta');
+      assert.equal(desktop.overflowPx, 0);
+      assert.deepEqual(mockAgentCalls.map((c) => c.path), [
+        '/api/roles/pools/worker/model',
+        '/api/roles/pools/reviewer/model',
+      ]);
+
+      // Failed model switch reverts inline select back to m-beta.
+      mockRolePoolFailNext = 'model rejected';
+      const reverted = await cdp!.eval<string>(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const { host } = window.__t6370;
+        host.querySelector('imp-select[data-pool-role="worker"]').selectValue('m-alpha');
+        await wait(120);
+        return host.querySelector('imp-select[data-pool-role="worker"]').value;
+      })()`);
+      assert.equal(reverted, 'm-beta');
+
+      // 3. 2 active workers + 1 active reviewer + 1 active lead-f-a1b2 fork -> live rows & counts;
+      //    retire all -> all vanish immediately and pools return to Idle · 0/N.
+      const withLive = [
+        ...standingNodes,
+        mkNode('w-t1-a1', 'worker', ['ephemeral', 'pool:worker'], 'working'),
+        mkNode('w-t2-a1', 'worker', ['ephemeral', 'pool:worker'], 'working'),
+        mkNode('reviewer-t1', 'reviewer', ['ephemeral', 'pool:reviewer'], 'working'),
+        mkNode('lead-f-a1b2', 'lead', ['ephemeral', 'fork_of:lead'], 'working'),
+      ];
+      const retiredAll = [
+        ...standingNodes,
+        mkNode('w-t1-a1', 'worker', ['ephemeral', 'pool:worker', 'retired', 'offline'], 'offline'),
+        mkNode('w-t2-a1', 'worker', ['ephemeral', 'pool:worker', 'offline'], 'offline'),
+        mkNode('reviewer-t1', 'reviewer', ['ephemeral', 'pool:reviewer', 'retired', 'offline'], 'offline'),
+        mkNode('lead-f-a1b2', 'lead', ['ephemeral', 'fork_of:lead', 'retired', 'offline'], 'offline'),
+      ];
+      const lifecycle = await cdp!.eval<{
+        order: string[];
+        workerActive: string;
+        reviewerActive: string;
+        forkText: string;
+        workerAfter: string;
+        reviewerAfter: string;
+        remainingIds: string[];
+      }>(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const { h, host } = window.__t6370;
+        const rowText = (role) => (host.querySelector('.swarm-agent-cell[data-pool-role="' + role + '"]')?.closest('[role="row"], tr')?.textContent || '').replace(/\\s+/g, ' ');
+        h.state.setNodes(${JSON.stringify(withLive)});
+        await wait(120);
+        const order = [...host.querySelectorAll('.swarm-agents-table .swarm-agent-id')].map((el) => (el.textContent || '').trim());
+        const workerActive = rowText('worker');
+        const reviewerActive = rowText('reviewer');
+        const forkText = (host.querySelector('.swarm-agent-cell[data-fork-of="lead"]')?.textContent || '').replace(/\\s+/g, ' ');
+        h.state.setNodes(${JSON.stringify(retiredAll)});
+        await wait(120);
+        const remainingIds = [...host.querySelectorAll('.swarm-agents-table .swarm-agent-id')].map((el) => (el.textContent || '').trim());
+        return {
+          order, workerActive, reviewerActive, forkText,
+          workerAfter: rowText('worker'),
+          reviewerAfter: rowText('reviewer'),
+          remainingIds,
+        };
+      })()`);
+      assert.deepEqual(lifecycle.order.slice(0, 4), ['@lead', '@reviewer', '@worker', '@prover']);
+      assert.match(lifecycle.workerActive, /Working · 2\/4/);
+      assert.match(lifecycle.reviewerActive, /Working · 1\/3/);
+      assert.match(lifecycle.forkText, /fork · @lead/);
+      assert.match(lifecycle.workerAfter, /Idle · 0\/4/);
+      assert.match(lifecycle.reviewerAfter, /Idle · 0\/3/);
+      assert.deepEqual(lifecycle.remainingIds, ['@lead', '@prover', '@reviewer', '@worker']);
+
+      // 4. Paused + remount (persisted m-beta survives reload) + pool:worker & pool:prover detail views.
+      mockRolePools = {
+        enabled: true,
+        pools: mkThreePools(true, '2 consecutive spawn failures', 'm-beta', 'm-beta'),
+        paused: true,
+        pause_reason: '2 consecutive spawn failures',
+        paused_at_ms: now - 5_000,
+        paused_by_external_override: false,
+        config_writable: true,
+      };
+      const paused = await cdp!.eval<{
+        rowText: string;
+        persistedWorker: string;
+        persistedReviewer: string;
+        detailText: string;
+        changeBtnVisible: boolean;
+        proverChangeHidden: boolean;
+        proverDetailText: string;
+        editHidden: boolean;
+        delHidden: boolean;
+        msgHidden: boolean;
+      }>(`(async () => {
+        const { createHarness } = window.__w4;
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        window.__t6370.m.unmount(); window.__t6370.h.destroy();
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        const host = document.createElement('div');
+        host.style.cssText = 'flex:1 1 auto;min-inline-size:0;block-size:100%;display:flex;';
+        stage.append(host);
+        const h = createHarness({ nodes: ${JSON.stringify(standingNodes)}, edges: [], now: () => ${now}, tickMs: 0 });
+        const m = await h.mountWidget('swarm.agents', host, { view: 'agents' });
+        window.__t6370 = { h, m, host };
+        await wait(140);
+        const rowText = (host.querySelector('.swarm-agent-cell[data-pool-role="worker"]')?.closest('[role="row"], tr')?.textContent || '').replace(/\\s+/g, ' ');
+        const persistedWorker = host.querySelector('imp-select[data-pool-role="worker"]').value;
+        const persistedReviewer = host.querySelector('imp-select[data-pool-role="reviewer"]').value;
+        m.paramsSig.set({ view: 'agents', agent: 'pool:worker' });
+        await wait(100);
+        const det = host.querySelector('.swarm-agent-detail');
+        const detailText = (det?.textContent || '').replace(/\\s+/g, ' ');
+        const changeBtnVisible = !!det.querySelector('[data-action="detail-change-model"]') && !det.querySelector('[data-action="detail-change-model"]').hidden;
+        const editHidden = det.querySelector('[data-action="edit-agent"]')?.hidden !== false;
+        const delHidden = det.querySelector('[data-action="delete-agent"]')?.hidden !== false;
+        const msgHidden = det.querySelector('[data-action="message-agent"]')?.hidden !== false;
+        m.paramsSig.set({ view: 'agents', agent: 'pool:prover' });
+        await wait(100);
+        const proverChangeHidden = det.querySelector('[data-action="detail-change-model"]')?.hidden !== false;
+        const proverDetailText = (det?.textContent || '').replace(/\\s+/g, ' ');
+        return {
+          rowText, persistedWorker, persistedReviewer, detailText, changeBtnVisible,
+          proverChangeHidden, proverDetailText, editHidden, delHidden, msgHidden,
+        };
+      })()`);
+      assert.match(paused.rowText, /Paused · 0\/4/);
+      assert.match(paused.rowText, /2 consecutive spawn failures/);
+      assert.equal(paused.persistedWorker, 'm-beta');
+      assert.equal(paused.persistedReviewer, 'm-beta');
+      assert.match(paused.detailText, /Ephemeral pool/);
+      assert.match(paused.detailText, /Paused · 0\/4/);
+      assert.match(paused.detailText, /tr-w-task-42-r1-9999/);
+      assert.equal(paused.changeBtnVisible, true);
+      assert.equal(paused.proverChangeHidden, true);
+      assert.match(paused.proverDetailText, /Oneshot command pool/);
+      assert.equal(paused.editHidden && paused.delHidden && paused.msgHidden, true);
+
+      // 5. Mobile 443x862 and 375x812 (light & dark): 0px overflow + Change model… dialog flow.
+      for (const [w, ht] of [[443, 862], [375, 812]] as const) {
+        await setViewport(cdp!, w, ht, true);
+        for (const scheme of ['light', 'dark'] as const) {
+          const mob = await cdp!.eval<{
+            poolRoles: string[];
+            listOverflow: number;
+            detailOverflow: number;
+          }>(`(async () => {
+            const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+            document.documentElement.dataset.scheme = '${scheme}';
+            const { m, host } = window.__t6370;
+            m.paramsSig.set({ view: 'agents', agent: '' });
+            await wait(120);
+            const poolRoles = [...host.querySelectorAll('.swarm-agents-mobile-row[data-pool="true"]')].map((r) => r.dataset.poolRole || '');
+            const wrap = host.querySelector('.swarm-agents');
+            const listOverflow = Math.max(0, (wrap?.scrollWidth || 0) - (wrap?.clientWidth || 0), document.documentElement.scrollWidth - window.innerWidth);
+            m.paramsSig.set({ view: 'agents', agent: 'pool:worker' });
+            await wait(100);
+            const detailOverflow = Math.max(0, (wrap?.scrollWidth || 0) - (wrap?.clientWidth || 0), document.documentElement.scrollWidth - window.innerWidth);
+            return { poolRoles, listOverflow, detailOverflow };
+          })()`);
+          assert.deepEqual(mob.poolRoles, ['prover', 'reviewer', 'worker'], `mobile pool rows at ${w}x${ht} ${scheme}`);
+          assert.equal(mob.listOverflow, 0, `list overflow at ${w}x${ht} ${scheme}`);
+          assert.equal(mob.detailOverflow, 0, `detail overflow at ${w}x${ht} ${scheme}`);
+        }
+      }
+
+      // Switch model from mobile detail "Change model" button -> POST /api/roles/pools/worker/model.
+      const mobSwitch = await cdp!.eval<{ dlgPool: string; dlgRole: string; closed: boolean }>(`(async () => {
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const { host } = window.__t6370;
+        host.querySelector('[data-action="detail-change-model"]').click();
+        await wait(100);
+        const dlg = host.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+        const dlgPool = dlg.dataset.pool || '';
+        const dlgRole = dlg.dataset.poolRole || '';
+        dlg.querySelector('[data-field="model"]').value = 'm-alpha';
+        dlg.querySelector('[data-action="submit-agent-form"]').click();
+        await wait(120);
+        return { dlgPool, dlgRole, closed: !dlg.open };
+      })()`);
+      assert.equal(mobSwitch.dlgPool, 'true');
+      assert.equal(mobSwitch.dlgRole, 'worker');
+      assert.equal(mobSwitch.closed, true);
+      const updatedPools = mockRolePools['pools'] as Array<Record<string, unknown>>;
+      assert.equal(updatedPools.find((p) => p['role'] === 'worker')?.['effective_model'], 'm-alpha');
+
+      // 6. Removing `prover` from config -> only remaining 2 pools render on reload.
+      mockRolePools = { ...mockRolePools, pools: updatedPools.filter((p) => p['role'] !== 'prover') };
+      const afterRemove = await cdp!.eval<string[]>(`(async () => {
+        const { createHarness } = window.__w4;
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        window.__t6370.m.unmount(); window.__t6370.h.destroy();
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        const host = document.createElement('div');
+        host.style.cssText = 'flex:1 1 auto;min-inline-size:0;block-size:100%;display:flex;';
+        stage.append(host);
+        const h = createHarness({ nodes: ${JSON.stringify(standingNodes)}, edges: [], now: () => ${now}, tickMs: 0 });
+        const m = await h.mountWidget('swarm.agents', host, { view: 'agents' });
+        window.__t6370 = { h, m, host };
+        await wait(120);
+        return [...host.querySelectorAll('.swarm-agents-mobile-row[data-pool="true"]')].map((r) => r.dataset.poolRole || '');
+      })()`);
+      assert.deepEqual(afterRemove, ['reviewer', 'worker']);
+    } finally {
+      await cdp!.eval('document.documentElement.dataset.scheme = "light"; if (window.__t6370) { window.__t6370.m.unmount(); window.__t6370.h.destroy(); document.getElementById("stage").replaceChildren(); delete window.__t6370; }');
+      await setViewport(cdp!, 1280, 800, false);
+      mockRolePools = null;
+      mockRolePoolFailNext = null;
+      mockAgentCalls.length = 0;
+      mockCatalog = { models: [], default_model: null, source_plugins: [] };
+    }
+  });
+
+  it('task-12: renders Add agent as an accessible icon-only plus button (light/dark, focus-visible, Enter/Space/click, disabled/loading, focus restore)', async () => {
+    assert.ok(cdp && server);
+    mockCatalog = {
+      models: [{ id: 'm-alpha', label: 'Alpha', source_plugin: 'models', provider: 'local' }],
+      default_model: 'm-alpha',
+      source_plugins: ['models'],
+    };
+    const waitFor = async (expr: string, label: string): Promise<void> => {
+      const ok = await cdp!.eval<boolean>(`(async () => {
+        const dl = Date.now() + 2000;
+        while (Date.now() < dl) {
+          if (${expr}) return true;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        return Boolean(${expr});
+      })()`);
+      assert.equal(ok, true, label);
+    };
+
+    try {
+      await setViewport(cdp!, 1440, 900, false);
+      const attrs = await cdp!.eval<{
+        tag: string;
+        role: string | null;
+        type: string | null;
+        iconOnly: boolean;
+        ariaLabel: string | null;
+        title: string | null;
+        text: string;
+        innerText: string;
+        iconName: string | null;
+        iconHidden: string | null;
+        svgHidden: string | null;
+        svgPathCount: number;
+        triggerCount: number;
+        visibleAddAgentTextCount: number;
+        errors: string[];
+      }>(`(async () => {
+        window.__w4Errors = window.__w4Errors || [];
+        window.__w4Errors.length = 0;
+        const { createHarness } = window.__w4;
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        // Remove lingering top-right toasts from prior tests so pointer hit-testing reaches the toolbar.
+        for (const t of document.querySelectorAll('imp-toast')) t.remove();
+        window.history.replaceState({}, '', '/?view=agents');
+        const host = document.createElement('div');
+        host.style.cssText = 'flex:1 1 auto;min-inline-size:0;block-size:100%;display:flex;';
+        stage.append(host);
+        // Mount empty roster first to confirm no secondary empty-state "Add agent" text trigger exists.
+        const h = createHarness({ nodes: [], edges: [], now: () => Date.now(), tickMs: 0 });
+        const m = await h.mountWidget('swarm.agents', host, { view: 'agents' });
+        window.__t12 = { h, m, host };
+        await new Promise((r) => setTimeout(r, 100));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const triggers = [...host.querySelectorAll('[data-action="add-agent"]')];
+        const btn = triggers[0];
+        const icon = btn.querySelector('imp-icon');
+        const svg = icon?.querySelector('svg');
+        const visibleAddAgentTextCount = [...host.querySelectorAll('button, imp-button, [role="button"]')]
+          .filter((el) => /add\\s+agent/i.test((el.textContent || '').trim())).length;
+        return {
+          tag: btn.tagName,
+          role: btn.getAttribute('role'),
+          type: btn.getAttribute('type'),
+          iconOnly: btn.hasAttribute('icon-only') && btn.iconOnly === true,
+          ariaLabel: btn.getAttribute('aria-label'),
+          title: btn.getAttribute('title'),
+          text: (btn.textContent || '').trim(),
+          innerText: (btn.innerText || '').trim(),
+          iconName: icon?.getAttribute('name') ?? null,
+          iconHidden: icon?.getAttribute('aria-hidden') ?? null,
+          svgHidden: svg?.getAttribute('aria-hidden') ?? null,
+          svgPathCount: svg ? svg.querySelectorAll('path').length : 0,
+          triggerCount: triggers.length,
+          visibleAddAgentTextCount,
+          errors: [...window.__w4Errors],
+        };
+      })()`);
+
+      assert.deepEqual(attrs.errors, []);
+      assert.equal(attrs.triggerCount, 1);
+      assert.equal(attrs.visibleAddAgentTextCount, 0, 'no button should display visible "Add agent" text');
+      assert.equal(attrs.tag, 'IMP-BUTTON');
+      assert.equal(attrs.role, 'button');
+      assert.equal(attrs.type, 'button');
+      assert.equal(attrs.iconOnly, true);
+      assert.equal(attrs.ariaLabel, 'Add agent');
+      assert.equal(attrs.title, 'Add agent');
+      assert.equal(attrs.text, '');
+      assert.equal(attrs.innerText, '');
+      assert.equal(attrs.iconName, 'plus');
+      assert.equal(attrs.iconHidden, 'true');
+      assert.equal(attrs.svgHidden, 'true');
+      assert.equal(attrs.svgPathCount, 2);
+
+      // Light & dark themes at 1440x900 (fine) and 375x812 (coarse mobile): square, aligned, >=44px coarse, 0 overflow.
+      for (const vp of [
+        { w: 1440, h: 900, coarse: false, mobile: false },
+        { w: 375, h: 812, coarse: true, mobile: true },
+      ]) {
+        await setViewport(cdp!, vp.w, vp.h, vp.mobile);
+        await cdp!.send('Emulation.setTouchEmulationEnabled', vp.coarse ? { enabled: true, maxTouchPoints: 5 } : { enabled: false });
+        await cdp!.send('Emulation.setEmulatedMedia', {
+          features: vp.coarse
+            ? [{ name: 'pointer', value: 'coarse' }, { name: 'any-pointer', value: 'coarse' }]
+            : [{ name: 'pointer', value: 'fine' }, { name: 'any-pointer', value: 'fine' }],
+        });
+        for (const scheme of ['light', 'dark'] as const) {
+          const geom = await cdp!.eval<{
+            w: number; h: number; searchH: number; centerDelta: number;
+            right: number; vw: number; docOverflow: number; wrapOverflow: number;
+            bg: string; fg: string;
+          }>(`(async () => {
+            document.documentElement.dataset.scheme = ${JSON.stringify(scheme)};
+            await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+            const host = window.__t12.host;
+            const wrap = host.querySelector('.swarm-agents');
+            const btn = host.querySelector('[data-action="add-agent"]');
+            const search = host.querySelector('.swarm-agents-search');
+            const br = btn.getBoundingClientRect();
+            const sr = search.getBoundingClientRect();
+            const cs = getComputedStyle(btn);
+            return {
+              w: br.width,
+              h: br.height,
+              searchH: sr.height,
+              centerDelta: Math.abs((br.top + br.height / 2) - (sr.top + sr.height / 2)),
+              right: br.right,
+              vw: window.innerWidth,
+              docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+              wrapOverflow: wrap.scrollWidth - wrap.clientWidth,
+              bg: cs.backgroundColor,
+              fg: cs.color,
+            };
+          })()`);
+          const tag = `${vp.w}x${vp.h}/${scheme}`;
+          assert.ok(Math.abs(geom.w - geom.h) <= 1, `${tag}: square (${geom.w}x${geom.h})`);
+          assert.ok(Math.abs(geom.h - geom.searchH) <= 2, `${tag}: matches sibling search height (${geom.h} vs ${geom.searchH})`);
+          assert.ok(geom.centerDelta <= 2, `${tag}: vertically aligned with search (delta=${geom.centerDelta})`);
+          assert.ok(geom.right <= geom.vw + 0.5, `${tag}: unclipped right=${geom.right} vw=${geom.vw}`);
+          assert.ok(geom.docOverflow <= 0 && geom.wrapOverflow <= 0, `${tag}: overflow doc=${geom.docOverflow} wrap=${geom.wrapOverflow}`);
+          assert.notEqual(geom.bg, geom.fg, `${tag}: distinct fg/bg`);
+          if (vp.coarse) {
+            assert.ok(geom.w >= 43.5 && geom.h >= 43.5, `${tag}: >=44px touch target (${geom.w}x${geom.h})`);
+          }
+          const shotDir = process.env['IMP_SHOT_DIR']?.trim() ?? '';
+          if (shotDir) {
+            mkdirSync(shotDir, { recursive: true });
+            const { data } = await cdp!.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+            writeFileSync(join(shotDir, `task12-${vp.w}x${vp.h}-${scheme}.png`), Buffer.from(data, 'base64'));
+          }
+        }
+      }
+
+      // Restore desktop fine pointer for keyboard/focus/disabled/loading checks.
+      await cdp!.send('Emulation.setEmulatedMedia', { features: [] });
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await setViewport(cdp!, 1440, 900, false);
+
+      // Tab from the search input onto Add agent -> visible :focus-visible outline.
+      await cdp!.eval(`(() => {
+        document.documentElement.dataset.scheme = 'light';
+        const inp = window.__t12.host.querySelector('.swarm-agents-search [data-part="control"]');
+        inp.focus();
+      })()`);
+      await sendKey(cdp!, 'Tab', 'Tab', 9);
+      const focusRing = await cdp!.eval<{ focused: boolean; focusVisible: boolean; outlineStyle: string; outlineWidth: number }>(`(() => {
+        const btn = window.__t12.host.querySelector('[data-action="add-agent"]');
+        const cs = getComputedStyle(btn);
+        return {
+          focused: document.activeElement === btn,
+          focusVisible: btn.matches(':focus-visible'),
+          outlineStyle: cs.outlineStyle,
+          outlineWidth: Number.parseFloat(cs.outlineWidth) || 0,
+        };
+      })()`);
+      assert.equal(focusRing.focused, true, 'Tab moves focus from search input to Add agent');
+      assert.equal(focusRing.focusVisible, true, 'Add agent matches :focus-visible on keyboard focus');
+      assert.notEqual(focusRing.outlineStyle, 'none', 'Add agent has visible focus outline style');
+      assert.ok(focusRing.outlineWidth >= 2, `Add agent focus outline width >= 2px (got ${focusRing.outlineWidth})`);
+
+      // Enter opens modal (preserving modal title & submit label); Escape closes and restores focus.
+      await sendKey(cdp!, 'Enter', 'Enter', 13);
+      await waitFor(`window.__t12.host.querySelector('imp-dialog[data-part="agent-form-dialog"]')?.open === true`, 'Enter opens Add agent dialog');
+      const dlgCopy = await cdp!.eval<{ title: string; submit: string }>(`(() => {
+        const dlg = window.__t12.host.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+        return {
+          title: dlg.title,
+          submit: (dlg.querySelector('[data-action="submit-agent-form"]')?.textContent || '').trim(),
+        };
+      })()`);
+      assert.equal(dlgCopy.title, 'Add agent', 'modal title stays unambiguous');
+      assert.equal(dlgCopy.submit, 'Create agent', 'modal submit label stays intact');
+
+      await sendKey(cdp!, 'Escape', 'Escape', 27);
+      await waitFor(
+        `!window.__t12.host.querySelector('imp-dialog[data-part="agent-form-dialog"]')?.open && document.activeElement === window.__t12.host.querySelector('[data-action="add-agent"]')`,
+        'Escape closes dialog and restores focus to Add agent button',
+      );
+
+      // Space opens modal; Cancel closes and restores focus.
+      await sendKey(cdp!, ' ', 'Space', 32);
+      await waitFor(`window.__t12.host.querySelector('imp-dialog[data-part="agent-form-dialog"]')?.open === true`, 'Space opens Add agent dialog');
+      await cdp!.eval(`window.__t12.host.querySelector('imp-dialog[data-part="agent-form-dialog"] [data-action="cancel-agent-form"]').click()`);
+      await waitFor(
+        `!window.__t12.host.querySelector('imp-dialog[data-part="agent-form-dialog"]')?.open && document.activeElement === window.__t12.host.querySelector('[data-action="add-agent"]')`,
+        'Cancel closes dialog and restores focus to Add agent button',
+      );
+
+      // Disabled and loading states suppress click and keyboard activation.
+      const gated = await cdp!.eval<{ disabledOpen: boolean; loadingOpen: boolean; loadingBusy: string | null }>(`(async () => {
+        const btn = window.__t12.host.querySelector('[data-action="add-agent"]');
+        const dlg = window.__t12.host.querySelector('imp-dialog[data-part="agent-form-dialog"]');
+        btn.disabled = true;
+        btn.click();
+        btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        const disabledOpen = dlg.open;
+        btn.disabled = false;
+        btn.loading = true;
+        btn.click();
+        btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        const loadingOpen = dlg.open;
+        const loadingBusy = btn.getAttribute('aria-busy');
+        btn.loading = false;
+        return { disabledOpen, loadingOpen, loadingBusy };
+      })()`);
+      assert.equal(gated.disabledOpen, false, 'disabled Add agent button does not open dialog');
+      assert.equal(gated.loadingOpen, false, 'loading Add agent button does not open dialog');
+      assert.equal(gated.loadingBusy, 'true', 'loading sets aria-busy="true"');
+
+      // Real pointer click opens modal and close button restores focus.
+      const pt = await cdp!.eval<{ x: number; y: number }>(`(() => {
+        const r = window.__t12.host.querySelector('[data-action="add-agent"]').getBoundingClientRect();
+        return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+      })()`);
+      await cdp!.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pt.x, y: pt.y });
+      await cdp!.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pt.x, y: pt.y, button: 'left', buttons: 1, clickCount: 1 });
+      await cdp!.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pt.x, y: pt.y, button: 'left', buttons: 0, clickCount: 1 });
+      await waitFor(`window.__t12.host.querySelector('imp-dialog[data-part="agent-form-dialog"]')?.open === true`, 'pointer click opens Add agent dialog');
+      await cdp!.eval(`window.__t12.host.querySelector('imp-dialog[data-part="agent-form-dialog"] .imp-dialog-close').click()`);
+      await waitFor(
+        `!window.__t12.host.querySelector('imp-dialog[data-part="agent-form-dialog"]')?.open && document.activeElement === window.__t12.host.querySelector('[data-action="add-agent"]')`,
+        'dialog close button restores focus to Add agent button',
+      );
+    } finally {
+      await cdp!.send('Emulation.setEmulatedMedia', { features: [] });
+      await cdp!.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+      await cdp!.eval('document.documentElement.dataset.scheme = "light"; if (window.__t12) { window.__t12.m.unmount(); window.__t12.h.destroy(); document.getElementById("stage").replaceChildren(); delete window.__t12; }');
+      await setViewport(cdp!, 1280, 800, false);
+      mockCatalog = { models: [], default_model: null, source_plugins: [] };
+    }
   });
 });

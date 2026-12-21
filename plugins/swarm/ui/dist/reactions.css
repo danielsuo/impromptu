@@ -1,0 +1,555 @@
+/* swarm reactions — Inline timestamp-adjacent chips, floating quick bar & emoji picker. */
+@layer widgets {
+  @scope (.swarm-entry) to (imp-frame, imp-markdown) {
+    .imp-message-header {
+      position: relative;
+    }
+
+    .imp-message-header:has(> .swarm-reactions[data-empty='false']) {
+      row-gap: var(--imp-space-1);
+    }
+
+    .imp-message-author {
+      flex: 0 1 auto;
+      min-inline-size: 0;
+    }
+
+    .imp-message-time {
+      flex: 0 0 auto;
+    }
+
+    .swarm-reactions {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: var(--imp-space-1);
+      min-inline-size: 0;
+      max-inline-size: 100%;
+      vertical-align: middle;
+    }
+
+    .swarm-reactions-compact {
+      grid-column: 2;
+      margin-block-start: var(--imp-space-0h);
+    }
+
+    .swarm-reactions-compact[data-empty='true'] {
+      position: absolute;
+      inset-block-start: var(--imp-space-0h);
+      inset-inline-end: var(--imp-space-12);
+      margin-block-start: 0;
+    }
+
+    .swarm-rx-compact-time {
+      font-size: var(--imp-fs-2xs);
+      color: var(--imp-fg-subtle);
+      font-variant-numeric: tabular-nums lining-nums;
+      white-space: nowrap;
+      flex: 0 0 auto;
+    }
+
+    .swarm-rx-compact-time[hidden] {
+      display: none;
+    }
+
+    .swarm-rx-chips {
+      display: contents;
+    }
+
+    .swarm-rx-chip {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: var(--imp-space-0h);
+      min-block-size: 1.25rem;
+      max-inline-size: 100%;
+      padding-block: 0;
+      padding-inline: var(--imp-space-1);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-full);
+      background: var(--imp-surface-3);
+      color: var(--imp-fg-muted);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: 1.2;
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+      transition: transform var(--imp-duration-fast) var(--imp-ease-standard),
+        opacity var(--imp-duration-fast) var(--imp-ease-standard);
+    }
+
+    .swarm-rx-chip:hover {
+      border-color: var(--imp-border-strong);
+      background: var(--imp-surface-4);
+    }
+
+    .swarm-rx-chip:active,
+    .swarm-rx-trigger:active {
+      transform: scale(var(--imp-scale-press));
+    }
+
+    .swarm-rx-chip[aria-pressed='true'] {
+      background: var(--imp-accent-soft);
+      border-color: var(--imp-accent);
+      color: var(--imp-on-accent-soft);
+    }
+
+    .swarm-rx-glyph {
+      font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", var(--imp-font-sans);
+      font-size: 0.8125rem;
+      line-height: 1;
+    }
+
+    .swarm-rx-img {
+      display: block;
+      inline-size: 0.875rem;
+      block-size: 0.875rem;
+      object-fit: contain;
+    }
+
+    .swarm-rx-fallback {
+      max-inline-size: 14ch;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-size: var(--imp-fs-2xs);
+    }
+
+    .swarm-rx-count {
+      font-size: var(--imp-fs-2xs);
+      font-variant-numeric: tabular-nums lining-nums;
+      line-height: 1;
+    }
+
+    .swarm-rx-trigger {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      inline-size: 1.25rem;
+      block-size: 1.25rem;
+      min-inline-size: 0;
+      min-block-size: 0;
+      margin-block: -0.25rem;
+      padding: 0;
+      border: var(--imp-border-width) solid transparent;
+      border-radius: var(--imp-radius-full);
+      background: transparent;
+      color: var(--imp-fg-subtle);
+      cursor: pointer;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity var(--imp-duration-fast) var(--imp-ease-standard),
+        transform var(--imp-duration-fast) var(--imp-ease-standard);
+    }
+
+    /* Mobile (< 768px): keep empty hover-trigger strip out of flow so it never wraps or inflates unreacted headers. */
+    @media (max-width: 47.99rem) {
+      .swarm-reactions[data-empty='true']:not(.swarm-reactions-compact) {
+        position: absolute;
+        inset-block-start: 50%;
+        inset-inline-end: 0;
+        transform: translateY(-50%);
+      }
+
+      :where(.swarm-reactions[data-empty='true']:not(.swarm-reactions-compact)) > .swarm-rx-trigger {
+        background: var(--imp-surface-2);
+      }
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      :scope:hover .swarm-rx-trigger,
+      :scope:focus-within .swarm-rx-trigger,
+      :scope[data-rx-open='true'] .swarm-rx-trigger {
+        opacity: 1;
+        pointer-events: auto;
+      }
+
+      .swarm-rx-trigger:hover {
+        background: var(--imp-surface-3);
+        border-color: var(--imp-border-subtle);
+        color: var(--imp-fg);
+      }
+    }
+
+    @media (pointer: coarse), (hover: none) and (pointer: fine) {
+      .swarm-rx-trigger,
+      .swarm-reactions[data-empty='true'] {
+        display: none;
+      }
+    }
+
+    .swarm-rx-trigger:focus-visible {
+      opacity: 1;
+      pointer-events: auto;
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 1px;
+    }
+
+    .swarm-rx-chip:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 1px;
+    }
+  }
+
+  @scope (.swarm-rx-scrim) {
+    :scope {
+      position: fixed;
+      inset: 0;
+      background: var(--imp-scrim);
+      z-index: var(--imp-z-sheet);
+    }
+  }
+
+  @scope (.swarm-rx-bar) {
+    :scope {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-0h);
+      padding: var(--imp-space-1);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-full);
+      background: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      box-shadow: var(--imp-shadow-2);
+      z-index: var(--imp-z-float);
+      max-inline-size: calc(100dvw - var(--imp-space-4));
+      box-sizing: border-box;
+      overflow: hidden;
+    }
+
+    .swarm-rx-quick {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      inline-size: 2.25rem;
+      block-size: 2.25rem;
+      flex: 0 0 auto;
+      padding: 0;
+      border: var(--imp-border-width) solid transparent;
+      border-radius: var(--imp-radius-full);
+      background: transparent;
+      color: var(--imp-fg);
+      font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", var(--imp-font-sans);
+      font-size: 1.25rem;
+      line-height: 1;
+      cursor: pointer;
+      transition: transform var(--imp-duration-fast) var(--imp-ease-spring);
+    }
+
+    .swarm-rx-quick:hover {
+      background: var(--imp-state-hover);
+      transform: scale(1.12);
+    }
+
+    .swarm-rx-quick:active {
+      transform: scale(var(--imp-scale-press));
+    }
+
+    .swarm-rx-quick[aria-pressed='true'] {
+      background: var(--imp-accent-soft);
+      border-color: var(--imp-accent);
+      color: var(--imp-on-accent-soft);
+    }
+
+    .swarm-rx-more {
+      background: var(--imp-surface-3);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-sm);
+    }
+
+    .swarm-rx-quick:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: -2px;
+    }
+
+    .swarm-rx-img {
+      inline-size: 1.25rem;
+      block-size: 1.25rem;
+      object-fit: contain;
+    }
+
+    .swarm-rx-fallback {
+      font-size: var(--imp-fs-2xs);
+      max-inline-size: 2rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+
+  @scope (.swarm-rx-picker) {
+    :scope {
+      display: flex;
+      flex-direction: column;
+      inline-size: min(20.5rem, calc(100dvw - var(--imp-space-4)));
+      block-size: min(22.5rem, calc(100dvh - var(--imp-space-4)));
+      padding: 0;
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-lg);
+      background: var(--imp-surface-overlay);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      box-shadow: var(--imp-shadow-3);
+      z-index: var(--imp-z-sheet);
+      box-sizing: border-box;
+      overflow: hidden;
+    }
+
+    :scope[data-mode='sheet'] {
+      position: fixed;
+      inset-block: auto 0;
+      inset-inline: 0;
+      margin: 0;
+      inline-size: 100%;
+      max-inline-size: 100%;
+      block-size: min(62dvh, 25rem);
+      border-inline: 0;
+      border-block-end: 0;
+      border-end-start-radius: 0;
+      border-end-end-radius: 0;
+      padding-block-end: calc(var(--imp-inset-bottom, 0px) + var(--imp-inset-kb, 0px));
+    }
+
+    .swarm-rx-handle {
+      flex: 0 0 auto;
+      inline-size: 2.25rem;
+      block-size: 0.25rem;
+      margin-block: var(--imp-space-2) 0;
+      margin-inline: auto;
+      border-radius: var(--imp-radius-full);
+      background: var(--imp-border-strong);
+      opacity: 0.45;
+    }
+
+    .swarm-rx-picker-head {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      padding: var(--imp-space-2) var(--imp-space-3);
+    }
+
+    .swarm-rx-search-wrap {
+      flex: 1 1 auto;
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      min-block-size: 2.25rem;
+      padding-block: 0;
+      padding-inline: var(--imp-space-3);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-full);
+      background: var(--imp-surface-3);
+      color: var(--imp-fg-muted);
+    }
+
+    .swarm-rx-search-wrap:focus-within {
+      border-color: var(--imp-accent);
+      background: var(--imp-surface-2);
+      color: var(--imp-fg);
+    }
+
+    .swarm-rx-search {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      min-block-size: 0;
+      block-size: 2.25rem;
+      padding: 0;
+      border: 0;
+      outline: 0;
+      background: transparent;
+      color: var(--imp-fg);
+      font-family: inherit;
+      font-size: var(--imp-fs-sm);
+    }
+
+    .swarm-rx-tone-btn,
+    .swarm-rx-tone-opt,
+    .swarm-rx-tab {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex: 0 0 auto;
+      inline-size: 1.875rem;
+      block-size: 1.875rem;
+      min-inline-size: 0;
+      min-block-size: 0;
+      padding: 0;
+      border: var(--imp-border-width) solid transparent;
+      border-radius: var(--imp-radius-full);
+      background: transparent;
+      color: var(--imp-fg-muted);
+      font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", var(--imp-font-sans);
+      font-size: 1rem;
+      cursor: pointer;
+    }
+
+    .swarm-rx-tone-btn:hover,
+    .swarm-rx-tone-opt:hover,
+    .swarm-rx-tab:hover,
+    .swarm-rx-item:hover {
+      background: var(--imp-state-hover);
+    }
+
+    .swarm-rx-tones {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: var(--imp-space-1);
+      padding-block: 0 var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+    }
+
+    .swarm-rx-tones[hidden],
+    .swarm-rx-tabs[hidden] {
+      display: none;
+    }
+
+    .swarm-rx-tone-opt[aria-checked='true'],
+    .swarm-rx-item[aria-pressed='true'] {
+      background: var(--imp-accent-soft);
+      border-color: var(--imp-accent);
+      color: var(--imp-on-accent-soft);
+    }
+
+    .swarm-rx-tabs {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-0h);
+      padding-inline: var(--imp-space-2);
+      padding-block-end: var(--imp-space-1);
+      border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+      overflow-x: auto;
+      overscroll-behavior-x: contain;
+      scrollbar-width: none;
+    }
+
+    .swarm-rx-tab {
+      inline-size: 1.75rem;
+      block-size: 1.75rem;
+      font-size: 0.9375rem;
+      border-radius: var(--imp-radius-sm);
+    }
+
+    .swarm-rx-tab[aria-selected='true'] {
+      background: var(--imp-state-selected);
+      color: var(--imp-accent-text);
+    }
+
+    .swarm-rx-scroll {
+      position: relative;
+      flex: 1 1 auto;
+      min-block-size: 0;
+      overflow-y: auto;
+      overflow-x: hidden;
+      overscroll-behavior-y: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
+      padding-inline: var(--imp-space-2);
+      padding-block-end: var(--imp-space-2);
+    }
+
+    .swarm-rx-cat-title {
+      position: sticky;
+      inset-block-start: 0;
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-1);
+      background: var(--imp-surface-overlay);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-semibold);
+      z-index: var(--imp-z-sticky);
+    }
+
+    .swarm-rx-grid {
+      display: grid;
+      grid-template-columns: repeat(8, minmax(0, 1fr));
+      gap: var(--imp-space-0h);
+    }
+
+    .swarm-rx-item {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      aspect-ratio: 1;
+      min-inline-size: 0;
+      min-block-size: 0;
+      padding: 0;
+      border: var(--imp-border-width) solid transparent;
+      border-radius: var(--imp-radius-sm);
+      background: transparent;
+      color: var(--imp-fg);
+      font-family: "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla", var(--imp-font-sans);
+      font-size: 1.25rem;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .swarm-rx-item:active {
+      transform: scale(var(--imp-scale-press));
+    }
+
+    .swarm-rx-item:focus-visible,
+    .swarm-rx-tab:focus-visible,
+    .swarm-rx-tone-btn:focus-visible,
+    .swarm-rx-tone-opt:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: -2px;
+    }
+
+    .swarm-rx-img {
+      inline-size: 1.25rem;
+      block-size: 1.25rem;
+      object-fit: contain;
+    }
+
+    .swarm-rx-fallback {
+      max-inline-size: 100%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: var(--imp-fs-2xs);
+    }
+
+    .swarm-rx-empty {
+      margin: var(--imp-space-6) 0;
+      text-align: center;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-sm);
+    }
+
+    .swarm-rx-preview {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-block-size: 2rem;
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      overflow: hidden;
+      white-space: nowrap;
+    }
+
+    .swarm-rx-preview-name {
+      color: var(--imp-fg);
+      font-weight: var(--imp-fw-medium);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .swarm-rx-preview-code {
+      color: var(--imp-fg-subtle);
+      font-family: var(--imp-font-mono);
+      font-size: var(--imp-fs-2xs);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+}

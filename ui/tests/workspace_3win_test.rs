@@ -1,4 +1,4 @@
-use impromptu_host::{ContextTurnExt, InputTurnExt};
+use impromptu_turn::{ContextTurnExt, InputTurnExt};
 use crate::common::*;
 use agent_test_common::{reply_text, MockModel};
 use impromptu_core::{Context, Event, Output};

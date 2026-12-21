@@ -1,7 +1,7 @@
 //! Atomic sidecar JSON registry storing [`WorkspaceInfo`] in `<root_dir>/registry/<id>.json`.
 
 use crate::backend::{validate_workspace_id, WorkspaceError, WorkspaceInfo};
-use impromptu_host::config::write_file_atomic;
+use impromptu_core::config::write_file_atomic;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};

@@ -1,4 +1,4 @@
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 use super::common::{
     agent_cmd, attach_skills_oop_for_test, ext_ev, oss_plugins_toml, send_spawn,
     write_exec_model_config, write_file, write_skill, MockModel,
@@ -335,7 +335,7 @@ async fn zero_setup_ephemeral_store_and_warm_inproc_fork_edits_without_rereading
         SpawnConfig, StoreWiringOpts, Turn,
     };
     use impromptu_core::{Context, Func, Output};
-    use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, ModelReply, ToolCall};
+    use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, ModelReply, ToolCall};
     use impromptu_swarm::AgentSpawnArgs;
     use serde_json::json;
     use std::sync::{Arc, Mutex};

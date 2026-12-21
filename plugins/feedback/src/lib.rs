@@ -33,18 +33,49 @@ pub use flywheel::{
 };
 
 use impromptu_core::{lock_or_recover, BoxFut, Context, Func, Input, Output, Plugin, StateFn};
-use impromptu_host::plugin::{
-    contract_method_spec, find_builtin_plugin_bin, parse_agent_state, tool_decl_from_func,
-    CallbackDecl, CallbackMode, ConfigReloadParams, ConfigReloadResult, EmitMsg, EventHandleResult,
-    EventParams, HelloParams, OnTimeout, PluginBuilder, PluginPeerSlot, StateView, ToolDecl,
-    CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO,
-    METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    find_builtin_plugin_bin,
+    CallbackDecl,
+    CallbackMode,
+    ConfigReloadParams,
+    ConfigReloadResult,
+    EmitMsg,
+    EventParams,
+    HelloParams,
+    OnTimeout,
+    PluginPeerSlot,
+    StateView,
+    ToolDecl,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_CONFIG_RELOAD,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{
-    MethodSpec, RpcError, RpcErrorCode, RPC_CANCEL_METHOD, RPC_METHODS_METHOD,
+use impromptu_turn::plugin::{
+    contract_method_spec,
+    parse_agent_state,
+    tool_decl_from_func,
+    EventHandleResult,
+    PluginBuilder,
 };
-use impromptu_host::{
-    ContextToolExt, DoorClass, FuncToolExt, InputTurnExt, JsonSchema, OutputTurnExt, StatePatch,
+use impromptu_core::rpc::{
+    MethodSpec,
+    RpcError,
+    RpcErrorCode,
+    RPC_CANCEL_METHOD,
+    RPC_METHODS_METHOD,
+};
+use impromptu_turn::{
+    ContextToolExt,
+    DoorClass,
+    FuncToolExt,
+    InputTurnExt,
+    JsonSchema,
+    OutputTurnExt,
+    StatePatch,
 };
 use impromptu_store::{
     Caller, RpcStoreOpener, Store, StoreOpener, StoreTarget, EVENT_STORE_COMMIT_AFTER,
@@ -400,7 +431,7 @@ impl Plugin for Feedback {
     }
 
     fn register(&self, ctx: &mut Context) -> Result<(), String> {
-        impromptu_host::install_host_hooks(ctx);
+        impromptu_turn::install_host_hooks(ctx);
         let slot = EngineSlot::with_engine(
             Arc::clone(&self.engine),
             self.config.clone(),
@@ -638,7 +669,7 @@ impl Default for GroupFlags {
 }
 
 fn resolve_group_flags(
-    group_configs: &BTreeMap<String, impromptu_host::plugin::GroupConfigEntry>,
+    group_configs: &BTreeMap<String, impromptu_core::plugin::GroupConfigEntry>,
 ) -> GroupFlags {
     if group_configs.is_empty() {
         return GroupFlags::default();

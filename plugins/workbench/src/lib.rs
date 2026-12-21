@@ -3,12 +3,17 @@
 //! secret-masked Feedback, and rolled-up sparse Settings over `core::rpc`.
 
 use impromptu_core::{lock_or_recover, Context, Plugin};
-use impromptu_host::config::{load_config_json, resolve_config_path};
-use impromptu_host::plugin::{
-    resolve_named_plugin_group, ConfigReloadParams, ConfigReloadResult, GroupConfigEntry,
-    HelloParams, LayoutDecl, PluginBuilder,
+use impromptu_core::config::{load_config_json, resolve_config_path};
+use impromptu_core::plugin::{
+    resolve_named_plugin_group,
+    ConfigReloadParams,
+    ConfigReloadResult,
+    GroupConfigEntry,
+    HelloParams,
+    LayoutDecl,
 };
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
+use impromptu_turn::plugin::PluginBuilder;
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -51,13 +51,25 @@ discovery, turn-matched instruction injector, and Store ORM helpers.
     locked at turn 1: tools declared only by skills enabled or matched on
     turns 2..N stay filtered/blocked until a new session starts (surfaced in
     `<skills_delta>` / `<skill_hint>`).
--   `Skill` / `parse_skill_markdown` / `src/markdown.rs` / `src/watch.rs`:
+-   `Skill` / `SkillOverlayMode` / `parse_skill_markdown` /
+    `read_composed_skill_body` / `src/markdown.rs` / `src/watch.rs`:
     Parses and strictly validates `SKILL.md` YAML frontmatter (`<= 256 KiB`,
-    valid skill names, no traversal), caches stat keys via
-    `impromptu_core::config::watch` (`SkillCatalogWatch`), hot-reloads valid
-    mid-lifetime updates via `<skills_delta>`, and atomically rolls back to
-    `last_good_catalog` with `<skills_reload_error>` on invalid edits without
-    restarting actors.
+    valid skill names, no traversal, strict `mode: replace | append` enum),
+    composes higher-precedence `mode: append` delta overlays additively onto
+    base skills bottom-to-top (preserving base frontmatter/body, appending
+    overlay bodies, unioning additive lists, optional `description_append`,
+    recording `overlay_paths` in `<available_skills>` / `<skill_hint>` /
+    `<skills_delta>` / pinned skill blocks, and rejecting orphan `mode: append`
+    overlays cleanly), caches stat keys via `impromptu_core::config::watch`
+    (`SkillCatalogWatch`), hot-reloads valid mid-lifetime updates via
+    `<skills_delta reloaded="...">` (with path, overlay paths, changed
+    description, and a concise re-read cue, keeping turn-1 prefix + tool
+    schemas frozen by default), supports explicit opt-in cache-busting refresh
+    via `skills/reload` RPC (`bust_cache: true`), `turn.start` `bust_cache:
+    true`, or `/skills reload --bust-cache` to unfreeze/refresh the pinned
+    catalog, `pinned_skills`, and `allowed_patterns` without process restart,
+    and atomically rolls back to `last_good_catalog` with
+    `<skills_reload_error>` on invalid edits without restarting actors.
 -   `load_skills` / `load_skills_with_roots` / `src/discovery.rs`: Discovers
     `SKILL.md` files and JSON/JSON5/TOML manifests (`skills`, `entries`,
     `inherits`, `include_only`, `exclude`, custom prefix roots) via

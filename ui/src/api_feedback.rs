@@ -11,7 +11,7 @@ use crate::settings::load_ui_feedback_config;
 use crate::upgrade::run_command_with_stdin;
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use impromptu_feedback::{
     decode_image_data_url, feedback_node_to_item, is_human_feedback, load_all_feedback_nodes,
@@ -23,12 +23,15 @@ use impromptu_feedback::{
     MAX_FEEDBACK_IMAGES, MAX_FEEDBACK_LIST_LIMIT, MAX_TITLE_CHARS,
     PLUGIN_NAME as FEEDBACK_PLUGIN_NAME,
 };
-use impromptu_host::config::{opt_trimmed, resolve_path};
+use impromptu_core::config::{opt_trimmed, resolve_path};
 use impromptu_store::{
     epoch_now_ms, human_caller, CommitOp, Node, Precondition, Store, StoreEventKind,
     EVENT_TAGS_APPLIED,
 };
-use impromptu_swarm::{EVENT_NODES_MERGED, EVENT_TAGS_MERGED};
+use impromptu_swarm::{
+    canonical_channel_for_store, is_valid_plugin_channel_name, EVENT_NODES_MERGED,
+    EVENT_TAGS_MERGED,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::cmp::Reverse;
@@ -191,6 +194,7 @@ pub(crate) struct FeedbackStatusHttpReq {
 
 pub(crate) async fn handle_post_feedback(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<Response, ApiErr> {
@@ -219,6 +223,7 @@ pub(crate) async fn handle_post_feedback(
     }
 
     let target = resolve_target_store(&state, sid.as_deref())?;
+    let srv_cfg = state.cfg.clone();
     let cfg_path = state.cfg.config_path.clone();
     let active_store_path = state.active.borrow().store_path.clone();
     let cfg_store_path = state.cfg.store_path.clone();
@@ -251,20 +256,27 @@ pub(crate) async fn handle_post_feedback(
         hook_status,
         hook_dispatch,
     ) = blocking(move || {
-        let (script_opt, fb_args, fb_timeout, config_err) =
+        let (channel_opt, script_opt, fb_args, fb_timeout, config_err) =
             match load_ui_feedback_config(cfg_path.as_deref()) {
                 Ok((_, fb_cfg)) => {
                     let timeout = Duration::from_secs(
                         fb_cfg.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).clamp(1, 300),
                     );
                     (
+                        fb_cfg.channel,
                         opt_trimmed(fb_cfg.script.as_deref()),
                         fb_cfg.args,
                         timeout,
                         None,
                     )
                 }
-                Err(e) => (None, Vec::new(), Duration::from_secs(DEFAULT_TIMEOUT_SECS), Some(e)),
+                Err(e) => (
+                    None,
+                    None,
+                    Vec::new(),
+                    Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+                    Some(e),
+                ),
             };
 
         let mut att_inputs: Vec<FeedbackAttachmentInput> = Vec::with_capacity(decoded_images.len());
@@ -330,6 +342,38 @@ pub(crate) async fn handle_post_feedback(
             };
 
         let caller = human_caller();
+        let eff_channel = match channel_opt.as_deref() {
+            Some(raw_ch) => {
+                if is_valid_plugin_channel_name(raw_ch)
+                    && target
+                        .store
+                        .node_get(&format!("channel:{raw_ch}"))
+                        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
+                        .is_none()
+                {
+                    if let Err(err) = crate::plugins::sync_plugin_channels_to_store(
+                        &target.store,
+                        cfg_path.as_deref(),
+                        &srv_cfg.plugin_roots,
+                        &srv_cfg.builtin_plugin_roots,
+                    ) {
+                        eprintln!("[ui/feedback] sync_plugin_channels_to_store: {err}");
+                    }
+                }
+                let resolved = canonical_channel_for_store(&target.store, Some(raw_ch))
+                    .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                Some(resolved)
+            }
+            None => None,
+        };
+        let author = eff_channel.as_ref().map(|_| {
+            crate::api_reactions::primary_reaction_actor(
+                &srv_cfg,
+                &headers,
+                &caller,
+                &caller.principal,
+            )
+        });
         let attachments =
             sanitize_attachment_inputs(&target.store_id, &att_inputs).map_err(ApiErr::bad)?;
         let submitted = submit_feedback_with_attachments(
@@ -343,6 +387,8 @@ pub(crate) async fn handle_post_feedback(
                 attachments,
                 scopes: &scopes,
                 hook: Some(initial_hook_json),
+                channel: eff_channel.as_deref(),
+                author: author.as_deref(),
             },
         )
         .map_err(ApiErr::bad)?;
@@ -362,10 +408,12 @@ pub(crate) async fn handle_post_feedback(
             cfg_path.as_deref(),
         )
         .contains(FEEDBACK_PLUGIN_NAME);
+        // Channel-posted feedback stays `status:open` for lead triage via its `human_post` wake
+        // unless the caller explicitly requests `promote = true`.
         let should_promote = !feedback_plugin_disabled
             && match req.promote {
                 Some(explicit) => explicit,
-                None => is_human_feedback(&submitted_node),
+                None => eff_channel.is_none() && is_human_feedback(&submitted_node),
             };
         let (item, node, promoted_task_id, task_created) = if should_promote {
             let promoted = promote_feedback_in_store(

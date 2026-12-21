@@ -1,13 +1,13 @@
 // Opt-in atomic `ui_version` Service Worker, 0-RTT offline shell, zero split-brain ESM, and <=100ms PURGE_AUTH (ui/SPEC.md §4.4).
 
-export type SwClientMsg = { readonly type: 'PRECACHE_VERSION'; readonly uiVersion: string; readonly assets: readonly string[]; readonly shellUrl?: string } | { readonly type: 'ACTIVATE_VERSION'; readonly uiVersion?: string } | { readonly type: 'RELEASE_CLIENT'; readonly clientId?: string } | { readonly type: 'PURGE_AUTH' };
-export type SwAckMsg = { readonly type: 'PRECACHE_ACK'; readonly ok: boolean; readonly uiVersion: string; readonly active: boolean; readonly error?: string } | { readonly type: 'ACTIVATE_ACK'; readonly ok: boolean; readonly activeVersion: string | null } | { readonly type: 'PURGE_AUTH_ACK'; readonly ok: boolean; readonly deleted: number } | { readonly type: 'UPDATE_READY'; readonly uiVersion: string } | { readonly type: 'AUTH_PURGED' };
+export type SwClientMsg = { readonly type: 'PRECACHE_VERSION'; readonly uiVersion: string; readonly assets: readonly string[]; readonly shellUrl?: string } | { readonly type: 'ACTIVATE_VERSION'; readonly uiVersion?: string } | { readonly type: 'RELEASE_CLIENT'; readonly clientId?: string } | { readonly type: 'PURGE_AUTH' } | { readonly type: 'CLEAR_CACHES' };
+export type SwAckMsg = { readonly type: 'PRECACHE_ACK'; readonly ok: boolean; readonly uiVersion: string; readonly active: boolean; readonly error?: string } | { readonly type: 'ACTIVATE_ACK'; readonly ok: boolean; readonly activeVersion: string | null } | { readonly type: 'PURGE_AUTH_ACK'; readonly ok: boolean; readonly deleted: number } | { readonly type: 'CLEAR_CACHES_ACK'; readonly ok: boolean; readonly deleted: number } | { readonly type: 'UPDATE_READY'; readonly uiVersion: string } | { readonly type: 'AUTH_PURGED' };
 export interface SwControllerOptions { readonly origin: string; readonly caches: CacheStorage; readonly fetch?: typeof fetch; readonly listClientIds?: () => Promise<readonly string[]>; readonly broadcast?: (msg: SwAckMsg) => void; }
 export interface SwController {
   readonly activeVersion: string | null; readonly stagedVersion: string | null;
   precache(uiVersion: string, assets: readonly string[], shellUrl?: string): Promise<SwAckMsg>; activate(uiVersion?: string): Promise<SwAckMsg>;
   releaseClient(clientId: string): void; handleFetch(req: Request, clientId?: string, resultingClientId?: string): Promise<Response> | null;
-  purgeAuth(): Promise<{ readonly ok: true; readonly deleted: number }>; sweep(): Promise<number>;
+  purgeAuth(): Promise<{ readonly ok: true; readonly deleted: number }>; clearCaches(): Promise<{ readonly ok: true; readonly deleted: number }>; sweep(): Promise<number>;
 }
 export interface RegisterSwOptions { readonly scriptUrl?: string; readonly scope?: string; readonly uiVersion?: string; readonly assets?: readonly string[]; readonly shellUrl?: string; readonly serviceWorker?: ServiceWorkerContainer | null; readonly caches?: CacheStorage | null; readonly signal?: AbortSignal; readonly onUpdateReady?: (uiVersion: string) => void; readonly onAuthPurged?: () => void; }
 export interface SwHandle { readonly supported: boolean; precache(uiVersion: string, assets: readonly string[], shellUrl?: string): Promise<boolean>; activate(uiVersion?: string): Promise<boolean>; purgeAuth(): Promise<void>; dispose(): void; }
@@ -114,6 +114,7 @@ export function createSwController(o: SwControllerOptions): SwController {
           if (staged && ready.has(staged)) { active = staged; staged = null; void sweep(); }
           const v = active && ready.has(active) ? active : null;
           if (v && resultingClientId) pins.set(resultingClientId, v);
+          try { const r = await fx(req); if (r.ok && (r.headers.get('content-type') ?? '').includes('text/html')) return r; } catch { /* offline */ }
           if (v) { const c = await cs.open(versionCacheName(v)), sh = shells.get(v), hit = (await c.match(u.href)) ?? (sh ? await c.match(sh) : undefined); if (hit) return hit.clone(); }
           return fx(req);
         }
@@ -130,6 +131,11 @@ export function createSwController(o: SwControllerOptions): SwController {
     async purgeAuth() {
       ep++; active = staged = null; pins.clear(); shells.clear(); ready.clear(); boot = Promise.resolve();
       const deleted = await wipeAll(cs); o.broadcast?.({ type: 'AUTH_PURGED' });
+      return { ok: true as const, deleted };
+    },
+    async clearCaches() {
+      ep++; active = staged = null; pins.clear(); shells.clear(); ready.clear(); boot = Promise.resolve();
+      const deleted = await wipeAll(cs);
       return { ok: true as const, deleted };
     },
   };
@@ -200,6 +206,7 @@ if (!g.window && !g.document && typeof g.skipWaiting === 'function' && g.clients
     const d = e['data']; if (!isO(d) || !isS(d['type'])) return;
     const reply = (m: SwAckMsg): void => { const p = Array.isArray(e['ports']) ? e['ports'][0] as MessagePort | undefined : undefined; p ? p.postMessage(m) : (e['source'] as { postMessage?(x: unknown): void } | null)?.postMessage?.(m); };
     const t = d['type'] === 'PURGE_AUTH' ? ctrl.purgeAuth().then((r) => reply({ type: 'PURGE_AUTH_ACK', ...r }))
+      : d['type'] === 'CLEAR_CACHES' ? ctrl.clearCaches().then((r) => reply({ type: 'CLEAR_CACHES_ACK', ...r }))
       : d['type'] === 'PRECACHE_VERSION' && isS(d['uiVersion']) && Array.isArray(d['assets']) ? ctrl.precache(d['uiVersion'], d['assets'].filter(isS), isS(d['shellUrl']) ? d['shellUrl'] : undefined).then(reply)
       : d['type'] === 'ACTIVATE_VERSION' ? (() => { const cid = isO(e['source']) && isS(e['source']['id']) ? e['source']['id'] : ''; if (cid) ctrl.releaseClient(cid); return ctrl.activate(isS(d['uiVersion']) ? d['uiVersion'] : undefined).then(reply); })()
       : d['type'] === 'RELEASE_CLIENT' ? Promise.resolve(ctrl.releaseClient(isS(d['clientId']) ? d['clientId'] : (isO(e['source']) && isS(e['source']['id']) ? e['source']['id'] : ''))) : null;

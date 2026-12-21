@@ -3,7 +3,7 @@
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
-    if impromptu_host::plugin::maybe_handle_build_info_flag(
+    if impromptu_core::plugin::maybe_handle_build_info_flag(
         env!("CARGO_PKG_NAME"),
         env!("CARGO_PKG_VERSION"),
     ) {

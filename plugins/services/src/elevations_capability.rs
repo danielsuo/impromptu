@@ -10,11 +10,10 @@ use super::{
 };
 use crate::rbac::TrustedContext;
 use impromptu_core::{Context, Func, Input, Output, Plugin};
-use impromptu_host::plugin::PluginGroupKind;
-use impromptu_host::{
-    annotate_contract, ContextContractExt, ContextTurnExt, DoorClass, EntityScope, FuncToolExt,
-    PluginContractMeta,
-};
+use impromptu_core::contracts::PluginGroupKind;
+use impromptu_core::{annotate_contract, EntityScope, PluginContractMeta};
+use impromptu_core::contracts::ContextContractExt;
+use impromptu_turn::{ContextTurnExt, DoorClass, FuncToolExt};
 use impromptu_store::Store;
 use serde::Deserialize;
 use serde_json::{json, Value};

@@ -8,7 +8,7 @@ use crate::backend::{
 };
 use crate::registry::WorkspaceRegistry;
 use async_trait::async_trait;
-use impromptu_host::config::write_file_atomic;
+use impromptu_core::config::write_file_atomic;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};

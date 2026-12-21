@@ -1,8 +1,8 @@
 //! Live NDJSON binary & `MethodSpec` contract parity tests for `plugins/net/`.
 
-use impromptu_host::plugin::{parse_plugin_manifest_str, PluginManifest, ShutdownParams};
-use impromptu_host::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry};
-use impromptu_host::schema_for;
+use impromptu_core::plugin::{parse_plugin_manifest_str, PluginManifest, ShutdownParams};
+use impromptu_core::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry};
+use impromptu_turn::schema_for;
 use impromptu_net::contract::{
     methods, net_host_methods, net_plugin_methods, net_rpc_methods, parse_null_default,
     HelloParams, HelloReply, NetEmitParams, NetHeartbeatParams, NetPluginConfig, NetProbeParams,

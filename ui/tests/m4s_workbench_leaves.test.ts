@@ -26,7 +26,7 @@ const [
   { IMP_KPI_TAG, ImpKpi, defineKpi, describeKpiCompleteness, formatKpiValue, resolveKpiDelta },
   { IMP_ROW_TAG, ImpRow, defineRow },
   { IMP_LIST_TAG, ImpList, defineList },
-  { IMP_NAV_STACK_TAG, ImpNavStack, defineNavStack },
+  { IMP_NAV_STACK_TAG, ImpNavStack, defineNavStack, isInHorizontalScroller },
 ] = await Promise.all([
   import('../core/format.ts'),
   import('../core/gesture.ts'),
@@ -241,5 +241,61 @@ describe('M4-S <imp-kpi> pure formatting, polarity & completeness helpers', () =
     assert.deepEqual(describeKpiCompleteness('partial'), { label: 'Partial', glyph: '◐', tone: 'warn' });
     assert.deepEqual(describeKpiCompleteness('stale'), { label: 'Stale', glyph: '◷', tone: 'warn' });
     assert.deepEqual(describeKpiCompleteness('unknown'), { label: 'Unknown', glyph: '?', tone: 'neutral' });
+  });
+});
+
+describe('M4-S <imp-nav-stack> horizontal scroll guard', () => {
+  it('isInHorizontalScroller detects nested horizontal scrollers & embedded frames without false positives', () => {
+    const oxMap = new WeakMap<object, string>();
+    const makeEl = (
+      opts: { parent?: object | null; sw?: number; cw?: number; ox?: string; tag?: string } = {},
+    ): Record<string, unknown> => {
+      const node: Record<string, unknown> = {
+        nodeType: 1,
+        parentElement: opts.parent ?? null,
+        scrollWidth: opts.sw ?? 100,
+        clientWidth: opts.cw ?? 100,
+        __tag: opts.tag ?? 'div',
+        contains(other: unknown): boolean {
+          for (let c = other as Record<string, unknown> | null; c; c = c['parentElement'] as Record<string, unknown> | null) {
+            if (c === node) return true;
+          }
+          return false;
+        },
+        closest(sel: string): unknown {
+          const parts = sel.split(',').map((s) => s.trim());
+          for (let c: Record<string, unknown> | null = node; c; c = c['parentElement'] as Record<string, unknown> | null) {
+            if (parts.includes(String(c['__tag']))) return c;
+          }
+          return null;
+        },
+      };
+      if (opts.ox) oxMap.set(node, opts.ox);
+      return node;
+    };
+    const outerFrame = makeEl({ tag: 'imp-frame' });
+    const host = makeEl({ parent: outerFrame, sw: 800, cw: 300, ox: 'auto' });
+    host['ownerDocument'] = {
+      defaultView: { getComputedStyle: (el: object) => ({ overflowX: oxMap.get(el) ?? 'visible' }) },
+    };
+    const h = host as unknown as HTMLElement;
+    const wideAuto = makeEl({ parent: host, sw: 600, cw: 300, ox: 'auto' });
+    const cell = makeEl({ parent: wideAuto, tag: 'td' });
+    const wideScroll = makeEl({ parent: host, sw: 400, cw: 300, ox: 'scroll' });
+    const wideHidden = makeEl({ parent: host, sw: 600, cw: 300, ox: 'hidden' });
+    const narrowAuto = makeEl({ parent: host, sw: 300, cw: 300, ox: 'auto' });
+    const iframe = makeEl({ parent: host, tag: 'iframe' });
+    const impFrame = makeEl({ parent: host, tag: 'imp-frame' });
+    const plain = makeEl({ parent: host });
+
+    assert.equal(isInHorizontalScroller(h, null), false);
+    assert.equal(isInHorizontalScroller(h, h), false);
+    assert.equal(isInHorizontalScroller(h, plain as unknown as EventTarget), false);
+    assert.equal(isInHorizontalScroller(h, cell as unknown as EventTarget), true);
+    assert.equal(isInHorizontalScroller(h, wideScroll as unknown as EventTarget), true);
+    assert.equal(isInHorizontalScroller(h, wideHidden as unknown as EventTarget), false);
+    assert.equal(isInHorizontalScroller(h, narrowAuto as unknown as EventTarget), false);
+    assert.equal(isInHorizontalScroller(h, iframe as unknown as EventTarget), true);
+    assert.equal(isInHorizontalScroller(h, impFrame as unknown as EventTarget), true);
   });
 });

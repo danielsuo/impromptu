@@ -6,7 +6,7 @@ pub use crate::orm::{
     TableQuery, TableRowResult, TableSchema, TableSpec,
 };
 pub use crate::pubsub::{StoreNotification, StoreSubscription};
-pub use impromptu_host::config::opt_trimmed;
+pub use impromptu_core::config::opt_trimmed;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use schemars::JsonSchema;
@@ -78,7 +78,8 @@ pub fn validate_id<'a>(lbl: &str, id: &'a str) -> Result<&'a str, String> {
 }
 
 /// Normalizes a single tag into canonical lowercase form (`1..=128` bytes, `[a-z0-9:._/-]`,
-/// no leading/trailing `:`, no `::` or `://`).
+/// no leading/trailing `:`, no `:::` or `://`; `::` is permitted for namespaced values such as
+/// `channel:imp::name`).
 pub fn normalize_tag(raw: &str) -> Result<String, String> {
     let trimmed = validate_non_empty("tag", raw)?;
     let mut out = String::with_capacity(trimmed.len());
@@ -102,8 +103,8 @@ pub fn normalize_tag(raw: &str) -> Result<String, String> {
     if clean.is_empty() || clean.len() > MAX_TAG_LEN {
         return Err(format!("tag '{trimmed}' must be 1..={MAX_TAG_LEN} bytes"));
     }
-    if clean.contains("::") || clean.contains("://") {
-        return Err(format!("tag '{clean}' cannot contain '::' or '://'"));
+    if clean.contains(":::") || clean.contains("://") {
+        return Err(format!("tag '{clean}' cannot contain ':::' or '://'"));
     }
     if clean.starts_with(':') || clean.ends_with(':') {
         return Err(format!("tag '{clean}' cannot start or end with ':'"));
@@ -1883,6 +1884,9 @@ pub trait StoreBackend: Send + Sync {
         let _ = validate_droppable_table(table)?;
         Ok(false)
     }
+    /// Cancels any in-flight or future automatic reconnect backoff so shutdown paths fail fast
+    /// when a remote Store daemon is already unreachable, while leaving an open peer usable.
+    fn cancel_reconnect(&self) {}
 }
 
 /// Validates that `table` is a legal SQL identifier and not a built-in core store table.

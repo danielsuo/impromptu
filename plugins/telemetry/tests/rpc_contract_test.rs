@@ -1,8 +1,8 @@
 //! Live NDJSON binary & `MethodSpec` contract parity tests for `plugins/telemetry/`.
 
-use impromptu_host::plugin::{CmdField, EmitMsg, HostContext, PluginManifest, ShutdownParams};
-use impromptu_host::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry};
-use impromptu_host::schema_for;
+use impromptu_core::plugin::{CmdField, EmitMsg, HostContext, PluginManifest, ShutdownParams};
+use impromptu_core::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry};
+use impromptu_turn::schema_for;
 use impromptu_telemetry::contract::{
     declared_callbacks, methods, parse_null_default, telemetry_host_methods,
     telemetry_plugin_methods, usage_table_decl, EventHandleResult, EventParams, HelloParams,

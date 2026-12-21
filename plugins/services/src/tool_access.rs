@@ -2,7 +2,8 @@
 //! `human` override preservation, immutable `DoorClass` / Tier 3 baselines, and [`ToolGrant`]
 //! persistence outside `plugins/store/src/`.
 
-use impromptu_host::FuncToolExt;
+use impromptu_turn::ToolDeclTurnExt;
+use impromptu_turn::FuncToolExt;
 use crate::elevations::{
     eval_rbac_runtime_allow_at, Elevation, PowerGroup, RuntimeAllowDenialKind, RuntimeAllowEval,
 };
@@ -12,10 +13,10 @@ use crate::tool_access::tool_access_aod::{
 };
 use impromptu_core::lock_or_recover;
 use crate::inspect::door_class_label;
-use impromptu_host::plugin::tool_decl_from_func;
+use impromptu_turn::plugin::tool_decl_from_func;
 use crate::policy::{allows_tool_patterns, extract_tool_resource_access, RuntimeAllowFn, RuntimeGrantQuery, ToolPolicy};
 use impromptu_core::Func;
-use impromptu_host::{DoorClass, ToolCall, TurnState as State};
+use impromptu_turn::{DoorClass, ToolCall, TurnState as State};
 use impromptu_store::{
     is_human_principal, is_store_principal, next_numbered_id, store_table, validate_id,
     validate_non_empty, Caller, CommitOp, Filter, Node, NodeQuery, NodeTagEntry, OrderBy,
@@ -906,7 +907,7 @@ impl ToolAccessRuntime {
     }
 }
 
-/// Composable tool policy combining `impromptu_host::ToolPolicy` with [`ToolAccessRuntime`]
+/// Composable tool policy combining `impromptu_turn::ToolPolicy` with [`ToolAccessRuntime`]
 /// (Store catalog tags, `ToolGrant`s, `TrustedContext`, and `Elevation`s) so live enforcement and
 /// dry-run preflight share a single evaluation path.
 #[derive(Clone, Default)]
@@ -1356,7 +1357,7 @@ impl ToolAccessPolicy {
     }
 }
 
-impl impromptu_host::ToolAuthorizer for ToolAccessPolicy {
+impl impromptu_turn::ToolAuthorizer for ToolAccessPolicy {
     fn filter_tool_names(
         &self,
         state: &State,

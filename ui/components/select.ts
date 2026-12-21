@@ -216,7 +216,7 @@ export class ImpSelect extends HTMLElement {
     pushFocusScope(pop, { layer: 'popover', trap: false, modal: false, restoreFocus: true, initialFocus: () => pop.querySelector<HTMLElement>('[role="option"][tabindex="0"]') ?? pop, onDismiss: () => this.hide(), signal: sc.signal });
     const g = globalThis as Record<symbol, number | undefined>; pop.dataset['impEsc'] = String((g[ESEQ] = (g[ESEQ] ?? 0) + 1));
     this.ownerDocument.addEventListener('keydown', (e) => { if (isEsc(e) && this.open && isTopEsc(pop)) { e.preventDefault(); e.stopImmediatePropagation(); this.hide(); } }, { signal: sc.signal });
-    this.ownerDocument.addEventListener('pointerdown', (e) => { const t = e.target instanceof Element ? e.target : null; if (t && !this.contains(t) && !getResponderChain(t).includes(pop)) this.hide(); }, { capture: true, signal: sc.signal });
+    this.ownerDocument.addEventListener('pointerdown', (e) => { const t = e.target instanceof Element ? e.target : null; if (t && !t.closest('[data-imp-preserve-overlays]') && !this.contains(t) && !getResponderChain(t).includes(pop)) this.hide(); }, { capture: true, signal: sc.signal });
   }
   private _deactivate(): void { delete this._pop?.dataset['impEsc']; this._btn?.removeAttribute('aria-activedescendant'); this._syncBtn(); this._scopeAc?.abort(); this._scopeAc = null; this._sig.set(false); }
 }

@@ -1,6 +1,6 @@
 //! Git CLI helpers, source classification, and symlink management for `imp plugin`.
 
-use impromptu_host::config::resolve_path;
+use impromptu_core::config::resolve_path;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};

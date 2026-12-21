@@ -65,7 +65,7 @@ impl Plugin for TaskDag {
             return Ok(());
         }
         let cfg = self.clone();
-        ctx.func(impromptu_host::annotate_contract(
+        ctx.func(impromptu_core::annotate_contract(
             Func::on(
                 TASK_DAG_NAME,
                 [EVENT_STORE_COMMIT_BEFORE, EVENT_STORE_COMMIT_AFTER],
@@ -412,7 +412,7 @@ async fn collect_dependents_via_state(
 
 // --- Relocated standalone client-side `NodeWatch` (for `turn: false` store.event reconciliation) ---
 
-use impromptu_host::config::{match_role_entry, try_load_config_section};
+use impromptu_core::config::{match_role_entry, try_load_config_section};
 use impromptu_store::{
     validate_id, Caller, StoreEventKind, StoreWatchFilter, StoreWatcher, StoreWatcherConfig,
     DEFAULT_STORE_ALIAS,

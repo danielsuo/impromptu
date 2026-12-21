@@ -2,7 +2,7 @@
 
 use super::check::{check_regular_file_under_limit, check_widget_asset_file, CheckReport};
 use super::drive::{has_proto_key, is_proto_key as is_proto};
-use impromptu_host::config::canonical_root_check;
+use impromptu_core::stack::canonical_root_check;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Component, Path};

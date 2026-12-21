@@ -4,11 +4,21 @@ pub use crate::branch_ops::{extract_branch, reconstruct_branch_from_path};
 pub(crate) use crate::branch_ops::inject_branch_summary_message;
 use crate::{read_tape_log, str_err, subscriptions, Subscription, TapeHeader, TapeRecord};
 use impromptu_core::{lock_or_recover, Context, Event, EventQueue, Func, Output};
-use impromptu_host::config::{trace_id, TRUSTED_TRACE_ID};
-use impromptu_host::{
-    turn_input_from_json, turn_input_to_json, turn_output_result_from_json,
-    turn_output_result_to_json, ChunkSink, ContextToolExt, ContextTurnExt, FuncToolExt, Message,
-    Model, ModelReply, OutputTurnExt, ToolResult,
+use impromptu_core::config::{trace_id, TRUSTED_TRACE_ID};
+use impromptu_turn::{
+    turn_input_from_json,
+    turn_input_to_json,
+    turn_output_result_from_json,
+    turn_output_result_to_json,
+    ChunkSink,
+    ContextToolExt,
+    ContextTurnExt,
+    FuncToolExt,
+    Message,
+    Model,
+    ModelReply,
+    OutputTurnExt,
+    ToolResult,
 };
 use serde_json::{json, Value};
 use std::{
@@ -409,7 +419,7 @@ async fn replay_records(
         Arc::new(Mutex::new(ReplayHub { records, notify: notify.clone(), ..Default::default() }));
 
     let mut rctx = Context::with_model(Arc::new(ReplayModel(hub.clone())));
-    impromptu_host::install_host_hooks(&mut rctx);
+    impromptu_turn::install_host_hooks(&mut rctx);
     rctx.set_run_driver(driver);
     rctx.set_turn_state(ctx.turn_state());
     rctx.set_system_prompt(base_prompt);
@@ -449,10 +459,7 @@ async fn replay_records(
     });
     let td_hub = hub.clone();
     let td_fn = Func::on("replay.turn_done", ["turn.done"], move |inp, _| {
-        let st = inp.event.payload["status"].as_str();
-        let keep = matches!(st, Some("completed" | "error"))
-            || (st == Some("denied") && inp.event.payload["event"].is_object());
-        if keep {
+        if crate::should_record_turn_done(&inp.event.payload) {
             let td = json!({"turn": inp.event.payload["turn"], "steps": inp.event.payload["steps"], "status": inp.event.payload["status"]});
             lock_or_recover(&td_hub).expect("turn.done", &td);
         }

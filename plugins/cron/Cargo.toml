@@ -24,8 +24,8 @@ name = "rpc_contract_test"
 path = "tests/rpc_contract_test.rs"
 
 [dependencies]
+impromptu_turn.workspace = true
 impromptu_core.workspace = true
-impromptu_host.workspace = true
 impromptu_store.workspace = true
 schemars.workspace = true
 serde.workspace = true

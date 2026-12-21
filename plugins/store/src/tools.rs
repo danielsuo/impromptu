@@ -7,7 +7,7 @@ use crate::backend::{
 };
 use crate::store::{validate_identifier, Store};
 use impromptu_core::{Context, Func, Output};
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, JsonSchema};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -354,7 +354,7 @@ impl StoreRouter {
             ));
         }
         let mut sys = ctx.system_prompt();
-        impromptu_host::config::append_system_prompt(&mut sys, hint);
+        impromptu_core::config::append_system_prompt(&mut sys, hint);
         ctx.set_system_prompt(sys);
         store_tool_routed(
             ctx,
@@ -547,21 +547,21 @@ impl StoreRouter {
     }
 
     /// Returns the [`DoorClass`] for a [`StoreRouter`] function by name, or `None` if unknown.
-    pub fn tool_door(name: &str) -> Option<impromptu_host::DoorClass> {
+    pub fn tool_door(name: &str) -> Option<impromptu_turn::DoorClass> {
         match name {
             "events_since" | "node_get" | "node_query" | "tags_list" | "tags_query"
-            | "edge_list" => Some(impromptu_host::DoorClass::Read),
-            "node_delete" | "edge_delete" => Some(impromptu_host::DoorClass::OneWay),
+            | "edge_list" => Some(impromptu_turn::DoorClass::Read),
+            "node_delete" | "edge_delete" => Some(impromptu_turn::DoorClass::OneWay),
             "event_emit" | "node_put" | "node_tag" | "node_untag" | "tags_apply" | "edge_put"
-            | "commit" => Some(impromptu_host::DoorClass::TwoWay),
+            | "commit" => Some(impromptu_turn::DoorClass::TwoWay),
             _ => None,
         }
     }
 
     /// Returns cached [`ToolDecl`] descriptors for all [`StoreRouter`] functions
     /// (`tools/list` / `HelloReply`).
-    pub fn tool_decls() -> Vec<impromptu_host::plugin::ToolDecl> {
-        static DECLS: std::sync::OnceLock<Vec<impromptu_host::plugin::ToolDecl>> =
+    pub fn tool_decls() -> Vec<impromptu_core::plugin::ToolDecl> {
+        static DECLS: std::sync::OnceLock<Vec<impromptu_core::plugin::ToolDecl>> =
             std::sync::OnceLock::new();
         DECLS
             .get_or_init(|| {
@@ -571,7 +571,7 @@ impl StoreRouter {
                 ctx.funcs
                     .iter()
                     .filter(|f| f.is_tool())
-                    .map(|f| impromptu_host::plugin::tool_decl_from_func(f, None))
+                    .map(|f| impromptu_turn::plugin::tool_decl_from_func(f, None))
                     .collect()
             })
             .clone()

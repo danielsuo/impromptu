@@ -1,17 +1,25 @@
 //! Behavioral tests for `Skills`, `SkillsState`, `SkillSelection`, and loaders.
 
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, InputTurnExt, OutputTurnExt};
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, InputTurnExt, OutputTurnExt};
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 mod common;
 
 use common::MockModel;
-use impromptu_host::plugin::{
-    EventHandleResult, EventParams, HelloParams, HelloReply, HostContext, ShutdownParams,
-    CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_core::plugin::{
+    EventParams,
+    HelloParams,
+    HelloReply,
+    HostContext,
+    ShutdownParams,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+use impromptu_turn::plugin::EventHandleResult;
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use impromptu_core::{Context, Event, Func, Output};
-use impromptu_host::{JsonSchema, ModelReply, TurnState as State};
+use impromptu_turn::{JsonSchema, ModelReply, TurnState as State};
 use impromptu_skills::plugin::run_plugin_io;
 use impromptu_skills::{
     attach_skills, load_skills_with_roots, match_turn_skills, parse_skill_markdown,
@@ -44,11 +52,11 @@ async fn attach_skills_oop(ctx: &mut Context, skills: Skills, cfg: Option<&Path>
     if let Some(p) = cfg {
         env.insert("IMP_CONFIG_PATH".into(), p.to_string_lossy().into_owned());
     }
-    let (spec, _) = impromptu_host::plugin::parse_plugin_manifest_str(
+    let (spec, _) = impromptu_core::plugin::parse_plugin_manifest_str(
         "skills",
         &cwd,
         SKILLS_PLUGIN_TOML,
-        Some(&impromptu_host::plugin::PluginPolicyConfig {
+        Some(&impromptu_core::plugin::PluginPolicyConfig {
             enabled: Some(true),
             allow: Some(vec!["events.blocking".into()]),
             allow_in_subagent: Some(true),
@@ -57,7 +65,7 @@ async fn attach_skills_oop(ctx: &mut Context, skills: Skills, cfg: Option<&Path>
         }),
     )
     .unwrap();
-    let mut oop = impromptu_host::plugin::ExecPlugins::from_specs(vec![spec]);
+    let mut oop = impromptu_turn::plugin::ExecPlugins::from_specs(vec![spec]);
     oop.prepare().await.unwrap();
     oop.register(ctx);
 }
@@ -161,7 +169,7 @@ async fn skills_config_manifest_tools_reload_and_selection() {
                     return Ok(Output::default());
                 };
                 let mut next = cur;
-                next.apply_patch(impromptu_host::StatePatch {
+                next.apply_patch(impromptu_turn::StatePatch {
                     allow_tools: Some(allow),
                     ..Default::default()
                 });
@@ -174,7 +182,7 @@ async fn skills_config_manifest_tools_reload_and_selection() {
         impromptu_core::Func::on("tool_policy", ["tool.call"], move |inp, _app| {
             let p = policy.clone();
             async move {
-                let tc = inp.parse::<impromptu_host::ToolCall>()?;
+                let tc = inp.parse::<impromptu_turn::ToolCall>()?;
                 p.check_call(&inp.turn_state(), &tc)?;
                 Ok(Output::default())
             }
@@ -232,7 +240,7 @@ async fn skills_config_manifest_tools_reload_and_selection() {
                     return Ok(Output::default());
                 };
                 let mut next = cur;
-                next.apply_patch(impromptu_host::StatePatch {
+                next.apply_patch(impromptu_turn::StatePatch {
                     allow_tools: Some(allow),
                     ..Default::default()
                 });
@@ -244,7 +252,7 @@ async fn skills_config_manifest_tools_reload_and_selection() {
     sctx.on("tool_policy", ["tool.call"], move |inp, _app| {
         let p = policy.clone();
         async move {
-            let tc = inp.parse::<impromptu_host::ToolCall>()?;
+            let tc = inp.parse::<impromptu_turn::ToolCall>()?;
             p.check_call(&inp.turn_state(), &tc)?;
             Ok(Output::default())
         }
@@ -1105,11 +1113,11 @@ done
         std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let (mut spec, _) = impromptu_host::plugin::parse_plugin_manifest_str(
+    let (mut spec, _) = impromptu_core::plugin::parse_plugin_manifest_str(
         "skills",
         &pdir,
         SKILLS_PLUGIN_TOML,
-        Some(&impromptu_host::plugin::PluginPolicyConfig {
+        Some(&impromptu_core::plugin::PluginPolicyConfig {
             enabled: Some(true),
             allow: Some(vec!["events.blocking".into()]),
             ..Default::default()
@@ -1127,7 +1135,7 @@ done
     app_cb.timeout_ms = Some(100);
     spec.cmd = vec!["/bin/sh".into(), sh.to_string_lossy().into_owned()];
 
-    let mut oop = impromptu_host::plugin::ExecPlugins::from_specs(vec![spec]);
+    let mut oop = impromptu_turn::plugin::ExecPlugins::from_specs(vec![spec]);
     oop.prepare().await.unwrap();
 
     let mut ctx = mctx(vec![ok_t("ok")], &[]);
@@ -1166,7 +1174,7 @@ done
     );
     assert_eq!(
         orig_on_timeout,
-        impromptu_host::plugin::OnTimeout::FailOpen,
+        impromptu_core::plugin::OnTimeout::FailOpen,
         "skills app.start callback must fail_open on timeout"
     );
 }
@@ -1174,11 +1182,11 @@ done
 #[test]
 fn skills_plugin_toml_declares_core_store_tables_access() {
     let dir = tempfile::tempdir().unwrap();
-    let (spec, _) = impromptu_host::plugin::parse_plugin_manifest_str(
+    let (spec, _) = impromptu_core::plugin::parse_plugin_manifest_str(
         "skills",
         dir.path(),
         SKILLS_PLUGIN_TOML,
-        Some(&impromptu_host::plugin::PluginPolicyConfig {
+        Some(&impromptu_core::plugin::PluginPolicyConfig {
             grant_manifest: true,
             ..Default::default()
         }),
@@ -1186,7 +1194,7 @@ fn skills_plugin_toml_declares_core_store_tables_access() {
     .expect("skills plugin.toml must parse cleanly");
     assert!(
         spec.allowed
-            .allows(impromptu_host::plugin::Capability::Tables),
+            .allows(impromptu_core::plugin::Capability::Tables),
         "skills plugin.toml must allow 'tables' capability"
     );
     for table in ["skills", "role_skills", "agent_skills", "skill_paths"] {
@@ -1216,7 +1224,7 @@ fn skills_plugin_toml_declares_core_store_tables_access() {
         .expect("tool.call callback declared");
     assert_eq!(
         tool_call_cb.on_timeout,
-        impromptu_host::plugin::OnTimeout::FailClosed
+        impromptu_core::plugin::OnTimeout::FailClosed
     );
 }
 
@@ -1302,7 +1310,7 @@ fn skills_keep_alive_turn_start_hot_reloads_and_rolls_back_atomically() {
     )
     .unwrap();
 
-    let mut state = impromptu_host::TurnState::default();
+    let mut state = impromptu_turn::TurnState::default();
     state.plugin_state.insert(
         impromptu_skills::SkillsConfigState::KEY.into(),
         serde_json::to_value(impromptu_skills::SkillsConfigState {
@@ -1427,7 +1435,7 @@ fn skills_empty_turn1_rolls_back_and_upgraded_sync_seeds_last_good() {
     )
     .unwrap();
 
-    let mut state = impromptu_host::TurnState::default();
+    let mut state = impromptu_turn::TurnState::default();
     state.plugin_state.insert(
         impromptu_skills::SkillsConfigState::KEY.into(),
         serde_json::to_value(impromptu_skills::SkillsConfigState {
@@ -1463,7 +1471,7 @@ fn skills_empty_turn1_rolls_back_and_upgraded_sync_seeds_last_good() {
         "---\nname: good\ndescription: Seeded\n---\nBody\n",
     )
     .unwrap();
-    let mut upgraded_state = impromptu_host::TurnState::default();
+    let mut upgraded_state = impromptu_turn::TurnState::default();
     upgraded_state.plugin_state.insert(
         impromptu_skills::SkillsConfigState::KEY.into(),
         serde_json::to_value(impromptu_skills::SkillsConfigState {
@@ -1511,11 +1519,18 @@ fn skills_empty_turn1_rolls_back_and_upgraded_sync_seeds_last_good() {
 
 #[tokio::test]
 async fn skills_ndjson_keep_alive_hot_reload_and_rollback() {
-    use impromptu_host::plugin::{
-        EventHandleResult, EventParams, HelloParams, HelloReply, ShutdownParams,
-        CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+    use impromptu_core::plugin::{
+        EventParams,
+        HelloParams,
+        HelloReply,
+        ShutdownParams,
+        CORE_PLUGIN_RPC_VERSION,
+        METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO,
+        METHOD_PLUGIN_SHUTDOWN,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::plugin::EventHandleResult;
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
     use tokio::io::BufReader;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -2272,5 +2287,1279 @@ async fn skills_glob_matches_zero_segment_globstar_and_brace_alternation() {
     .unwrap();
     drop(peer);
     srv.await.unwrap().unwrap();
+}
+
+#[test]
+fn skills_hot_reload_enriches_delta_preserves_prefix_and_emits_zero_delta_when_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let sk_root = ws.join("skills");
+    let alpha_dir = sk_root.join("alpha");
+    let pin_dir = sk_root.join("pin");
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&pin_dir).unwrap();
+    let alpha_md = alpha_dir.join("SKILL.md");
+    let pin_md = pin_dir.join("SKILL.md");
+    std::fs::write(
+        &alpha_md,
+        "---\nname: alpha\ndescription: Initial v1\nallowed-tools: [read_file]\n---\nBody v1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &pin_md,
+        "---\nname: pin\ndescription: Pinned rule\n---\nPIN_V1_BODY\n",
+    )
+    .unwrap();
+    let cfg = tmp.path().join("impromptu.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[skills]\nworkspace = {:?}\npaths = [{:?}]\nenforce_allowed_tools = true\nno_global_skills = true\npinned_skills = [{{ path = \"skills/pin/SKILL.md\" }}]\n",
+            ws.to_string_lossy(),
+            sk_root.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    let mut state = impromptu_turn::TurnState::default();
+    state.plugin_state.insert(
+        impromptu_skills::SkillsConfigState::KEY.into(),
+        serde_json::to_value(impromptu_skills::SkillsConfigState {
+            config_path: Some(cfg),
+            cwd: Some(ws),
+            no_global_skills: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+
+    // Turn 1: freezes turn-1 <available_skills> prefix, pinned block, and allowed_patterns.
+    let p1 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "hello"})).unwrap();
+    let prefix_1 = p1.append_system.clone().expect("turn 1 system prefix");
+    assert!(prefix_1.contains("- alpha: Initial v1"));
+    assert!(prefix_1.contains("PIN_V1_BODY"));
+    assert!(p1.append_messages.is_empty());
+    state.apply_patch(p1);
+    let st1: SkillsState =
+        serde_json::from_value(state.plugin_state[SkillsState::KEY].clone()).unwrap();
+    assert_eq!(st1.reload_generation, 1);
+    assert_eq!(st1.allowed_patterns, vec!["read_file"]);
+
+    // Turn 2 (unchanged): byte-identical prefix and zero <skills_delta>.
+    let p2 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "hello"})).unwrap();
+    assert_eq!(p2.append_system.as_deref(), Some(prefix_1.as_str()));
+    assert!(
+        !p2.append_messages
+            .iter()
+            .any(|m| m.content.contains("<skills_delta")),
+        "unchanged turn must emit zero <skills_delta>: {:?}",
+        p2.append_messages
+    );
+    state.apply_patch(p2);
+
+    // Turn 3: edit alpha description + body + allowed-tools AND edit pinned body on disk.
+    // Default hot-reload preserves turn-1 prefix & allowed_patterns byte-for-byte, and appends
+    // enriched <skills_delta reloaded="alpha (path: ...; description: Reloaded v2)"> + re-read cue.
+    std::fs::write(
+        &alpha_md,
+        "---\nname: alpha\ndescription: Reloaded v2\nallowed-tools: [read_file, edit_file]\n---\nBody v2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &pin_md,
+        "---\nname: pin\ndescription: Pinned rule\n---\nPIN_V2_BODY\n",
+    )
+    .unwrap();
+    let p3 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "hello"})).unwrap();
+    assert_eq!(
+        p3.append_system.as_deref(),
+        Some(prefix_1.as_str()),
+        "default hot-reload must keep turn-1 pinned prefix byte-for-byte intact"
+    );
+    let delta3 = p3
+        .append_messages
+        .iter()
+        .find(|m| m.content.contains("<skills_delta "))
+        .map(|m| m.content.as_str())
+        .expect("expected enriched <skills_delta> on turn 3");
+    let expected_alpha_entry = format!(
+        "alpha (path: {}; description: Reloaded v2)",
+        alpha_md.display()
+    );
+    assert!(
+        delta3.contains(&expected_alpha_entry),
+        "expected path + updated description in reloaded attr, got: {delta3}"
+    );
+    assert!(
+        delta3.contains(impromptu_skills::RELOADED_SKILLS_REREAD_CUE),
+        "expected re-read cue in <skills_delta>, got: {delta3}"
+    );
+    assert!(
+        delta3.contains("locked_tools=\"edit_file\""),
+        "expected locked_tools notice for new allowed-tools under frozen prefix, got: {delta3}"
+    );
+    state.apply_patch(p3);
+    let st3: SkillsState =
+        serde_json::from_value(state.plugin_state[SkillsState::KEY].clone()).unwrap();
+    assert_eq!(st3.reload_generation, 2);
+    assert_eq!(st3.allowed_patterns, vec!["read_file"]);
+
+    // Turn 4: body-only edit (description unchanged) -> includes path + re-read cue, omits `; description:`.
+    std::fs::write(
+        &alpha_md,
+        "---\nname: alpha\ndescription: Reloaded v2\nallowed-tools: [read_file, edit_file]\n---\nBody v3 body-only\n",
+    )
+    .unwrap();
+    let p4 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "hello"})).unwrap();
+    assert_eq!(p4.append_system.as_deref(), Some(prefix_1.as_str()));
+    let delta4 = p4
+        .append_messages
+        .iter()
+        .find(|m| m.content.contains("<skills_delta "))
+        .map(|m| m.content.as_str())
+        .expect("expected body-only <skills_delta> on turn 4");
+    let expected_body_only = format!("reloaded=\"alpha (path: {})\"", alpha_md.display());
+    assert!(
+        delta4.contains(&expected_body_only),
+        "expected path without redundant description on body-only edit, got: {delta4}"
+    );
+    assert!(
+        !delta4.contains("; description:"),
+        "body-only edit must not repeat unchanged description: {delta4}"
+    );
+    assert!(delta4.contains(impromptu_skills::RELOADED_SKILLS_REREAD_CUE));
+    state.apply_patch(p4);
+
+    // Turn 5 (unchanged): emits zero <skills_delta>.
+    let p5 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "hello"})).unwrap();
+    assert_eq!(p5.append_system.as_deref(), Some(prefix_1.as_str()));
+    assert!(
+        !p5.append_messages
+            .iter()
+            .any(|m| m.content.contains("<skills_delta")),
+        "unchanged turn 5 must emit zero <skills_delta>: {:?}",
+        p5.append_messages
+    );
+}
+
+#[test]
+fn skills_bust_cache_refreshes_pinned_catalog_allowed_patterns_and_handles_rollback() {
+    assert!(impromptu_skills::parse_skills_reload_bust_cache(
+        "/skills reload --bust-cache"
+    ));
+    assert!(impromptu_skills::parse_skills_reload_bust_cache(
+        "  /SKILLS   RELOAD   --bust-cache  now apply"
+    ));
+    assert!(!impromptu_skills::parse_skills_reload_bust_cache(
+        "/skills reload"
+    ));
+    assert!(!impromptu_skills::parse_skills_reload_bust_cache(
+        "please do not run /skills reload --bust-cache"
+    ));
+    assert!(!impromptu_skills::parse_skills_reload_bust_cache(
+        "/skills reload explain --bust-cache"
+    ));
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let sk_root = ws.join("skills");
+    let alpha_dir = sk_root.join("alpha");
+    let pin_dir = sk_root.join("pin");
+    std::fs::create_dir_all(&alpha_dir).unwrap();
+    std::fs::create_dir_all(&pin_dir).unwrap();
+    let alpha_md = alpha_dir.join("SKILL.md");
+    let pin_md = pin_dir.join("SKILL.md");
+    std::fs::write(
+        &alpha_md,
+        "---\nname: alpha\ndescription: Initial v1\nallowed-tools: [read_file]\n---\nBody v1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &pin_md,
+        "---\nname: pin\ndescription: Pinned rule\n---\nPIN_V1_BODY\n",
+    )
+    .unwrap();
+    let cfg = tmp.path().join("impromptu.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[skills]\nworkspace = {:?}\npaths = [{:?}]\nenforce_allowed_tools = true\nno_global_skills = true\npinned_skills = [{{ path = \"skills/pin/SKILL.md\" }}]\n",
+            ws.to_string_lossy(),
+            sk_root.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    let mut state = impromptu_turn::TurnState::default();
+    state.plugin_state.insert(
+        impromptu_skills::SkillsConfigState::KEY.into(),
+        serde_json::to_value(impromptu_skills::SkillsConfigState {
+            config_path: Some(cfg),
+            cwd: Some(ws),
+            no_global_skills: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+
+    // Turn 1: freeze Initial v1 + PIN_V1_BODY + [read_file].
+    let p1 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "t1"})).unwrap();
+    let prefix_1 = p1.append_system.clone().unwrap();
+    state.apply_patch(p1);
+
+    // handle_skills_reload(false) is a no-op; handle_skills_reload(true) arms pending_bust_cache.
+    assert!(impromptu_skills::handle_skills_reload(&state, false)
+        .unwrap()
+        .plugin_state_patch
+        .is_empty());
+    let arm_patch = impromptu_skills::handle_skills_reload(&state, true).unwrap();
+    state.apply_patch(arm_patch);
+
+    // Corrupt SKILL.md while bust_cache is armed -> rolls back cleanly to last-known-good without
+    // corrupting frozen prefix or allowed_patterns, and preserves pending_bust_cache for recovery.
+    std::fs::write(&alpha_md, "invalid frontmatter\n").unwrap();
+    let p2 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "t2"})).unwrap();
+    assert_eq!(p2.append_system.as_deref(), Some(prefix_1.as_str()));
+    assert!(p2
+        .append_messages
+        .iter()
+        .any(|m| m.content.contains("<skills_reload_error rolled_back=\"true\"")));
+    state.apply_patch(p2);
+    let st2: SkillsState =
+        serde_json::from_value(state.plugin_state[SkillsState::KEY].clone()).unwrap();
+    assert!(st2.rolled_back);
+    assert_eq!(st2.allowed_patterns, vec!["read_file"]);
+    let sync2: impromptu_skills::SkillsSyncState =
+        serde_json::from_value(state.plugin_state[impromptu_skills::SkillsSyncState::KEY].clone())
+            .unwrap();
+    assert!(sync2.pending_bust_cache);
+
+    // Fix alpha + add beta + update pin -> next turn consumes pending_bust_cache and refreshes
+    // frozen <available_skills>, frozen_pinned, and allowed_patterns in place.
+    std::fs::write(
+        &alpha_md,
+        "---\nname: alpha\ndescription: Busted v2\nallowed-tools: [read_file, edit_file]\n---\nBody v2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &pin_md,
+        "---\nname: pin\ndescription: Pinned rule\n---\nPIN_V2_BODY\n",
+    )
+    .unwrap();
+    let beta_dir = sk_root.join("beta");
+    std::fs::create_dir_all(&beta_dir).unwrap();
+    std::fs::write(
+        beta_dir.join("SKILL.md"),
+        "---\nname: beta\ndescription: Beta v1\nallowed-tools: [shell]\n---\nBeta body\n",
+    )
+    .unwrap();
+
+    let p3 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "t3"})).unwrap();
+    let prefix_3 = p3.append_system.clone().expect("refreshed system prefix");
+    assert!(prefix_3.contains("- alpha: Busted v2"), "prefix_3={prefix_3}");
+    assert!(prefix_3.contains("- beta: Beta v1"), "prefix_3={prefix_3}");
+    assert!(prefix_3.contains("PIN_V2_BODY"), "prefix_3={prefix_3}");
+    assert!(!prefix_3.contains("Initial v1"), "stale v1 must be replaced");
+    assert!(!prefix_3.contains("PIN_V1_BODY"), "stale pin must be replaced");
+    state.apply_patch(p3);
+    let st3: SkillsState =
+        serde_json::from_value(state.plugin_state[SkillsState::KEY].clone()).unwrap();
+    assert!(!st3.rolled_back);
+    assert!(st3.reload_error.is_none());
+    assert_eq!(st3.reload_generation, 2);
+    assert!(st3.allowed_patterns.contains(&"read_file".to_string()));
+    assert!(st3.allowed_patterns.contains(&"edit_file".to_string()));
+    assert!(st3.allowed_patterns.contains(&"shell".to_string()));
+    let sync3: impromptu_skills::SkillsSyncState =
+        serde_json::from_value(state.plugin_state[impromptu_skills::SkillsSyncState::KEY].clone())
+            .unwrap();
+    assert!(!sync3.pending_bust_cache);
+    assert_eq!(sync3.pinned_refresh_generation, 2);
+
+    // Edit alpha again: prose mentioning `/skills reload --bust-cache` does NOT bust cache.
+    std::fs::write(
+        &alpha_md,
+        "---\nname: alpha\ndescription: Slash v3\nallowed-tools: [read_file, grep]\n---\nBody v3\n",
+    )
+    .unwrap();
+    let p4 = impromptu_skills::handle_turn_start(
+        &state,
+        &json!({"user_input": "explain /skills reload --bust-cache"}),
+    )
+    .unwrap();
+    assert_eq!(p4.append_system.as_deref(), Some(prefix_3.as_str()));
+    state.apply_patch(p4);
+    let st4: SkillsState =
+        serde_json::from_value(state.plugin_state[SkillsState::KEY].clone()).unwrap();
+    assert_eq!(st4.reload_generation, 3);
+    assert!(!st4.allowed_patterns.contains(&"grep".to_string()));
+
+    // Leading `/skills reload --bust-cache` slash command refreshes prefix + allowed_patterns!
+    let p5 = impromptu_skills::handle_turn_start(
+        &state,
+        &json!({"user_input": "/skills reload --bust-cache"}),
+    )
+    .unwrap();
+    let prefix_5 = p5.append_system.clone().expect("slash refreshed prefix");
+    assert!(prefix_5.contains("- alpha: Slash v3"), "prefix_5={prefix_5}");
+    assert!(!prefix_5.contains("Busted v2"));
+    state.apply_patch(p5);
+    let st5: SkillsState =
+        serde_json::from_value(state.plugin_state[SkillsState::KEY].clone()).unwrap();
+    assert_eq!(st5.reload_generation, 4);
+    assert!(st5.allowed_patterns.contains(&"grep".to_string()));
+    assert!(!st5.allowed_patterns.contains(&"edit_file".to_string()));
+
+    // Subsequent unchanged turn emits zero <skills_delta> and keeps prefix_5 byte-for-byte.
+    let p6 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "t6"})).unwrap();
+    assert_eq!(p6.append_system.as_deref(), Some(prefix_5.as_str()));
+    assert!(!p6
+        .append_messages
+        .iter()
+        .any(|m| m.content.contains("<skills_delta")));
+}
+
+#[tokio::test]
+async fn skills_reload_rpc_bust_cache_refreshes_live_oop_session_and_respects_disabled_group() {
+    use impromptu_core::plugin::{
+        ConfigReloadParams, ConfigReloadResult, GroupConfigEntry, METHOD_CONFIG_RELOAD,
+    };
+    use impromptu_skills::{SkillsReloadParams, SkillsReloadResult, METHOD_SKILLS_RELOAD};
+
+    let dir = TempDir::new().unwrap();
+    let sk_dir = dir.path().join("skills/ops");
+    std::fs::create_dir_all(&sk_dir).unwrap();
+    let sk_md = sk_dir.join("SKILL.md");
+    std::fs::write(
+        &sk_md,
+        "---\nname: ops\ndescription: Ops v1\nallowed-tools: [read_file]\n---\nUse ops v1\n",
+    )
+    .unwrap();
+
+    let cfg = dir.path().join("impromptu.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[skills]\npaths = [\"{}\"]\nenforce_allowed_tools = true\nno_global_skills = true\n",
+            dir.path().join("skills").display()
+        ),
+    )
+    .unwrap();
+
+    let (client_read, plugin_write) = tokio::io::duplex(64 * 1024);
+    let (plugin_read, client_write) = tokio::io::duplex(64 * 1024);
+    let srv = tokio::spawn(async move {
+        impromptu_skills::plugin::run_plugin_io_with_env(plugin_read, plugin_write, BTreeMap::new())
+            .await
+    });
+
+    let peer = RpcPeer::spawn(BufReader::new(client_read), client_write, RpcRegistry::new());
+    let _: HelloReply = peer
+        .call_typed(
+            METHOD_PLUGIN_HELLO,
+            &HelloParams {
+                rpc_version: CORE_PLUGIN_RPC_VERSION,
+                agent_id: "skills-reload-rpc-test".into(),
+                runtime_id: 1,
+                host: HostContext {
+                    config_path: Some(cfg),
+                    cwd: Some(dir.path().to_path_buf()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let mut plugin_state = serde_json::Map::new();
+    let r1: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "turn.start".into(),
+                turn: 1,
+                payload: json!({"user_input": "hi"}),
+                state: Some(json!({ "plugin_state": plugin_state })),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let p1 = r1.patch.unwrap();
+    let prefix_1 = p1.append_system.clone().expect("turn 1 prefix");
+    assert!(prefix_1.contains("- ops: Ops v1"));
+    for (k, v) in p1.plugin_state_patch {
+        plugin_state.insert(k, v);
+    }
+
+    // Default skills/reload (bust_cache: false) does NOT arm a cache bust.
+    let res_no_bust: SkillsReloadResult = peer
+        .call_typed(
+            METHOD_SKILLS_RELOAD,
+            &SkillsReloadParams { bust_cache: false },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(res_no_bust.ok);
+    assert!(!res_no_bust.bust_cache);
+    assert!(!res_no_bust.pending_bust_cache);
+
+    // Edit SKILL.md on disk -> Turn 2 keeps prefix_1 byte-for-byte and appends enriched delta.
+    std::fs::write(
+        &sk_md,
+        "---\nname: ops\ndescription: Ops v2\nallowed-tools: [read_file, bash]\n---\nUse ops v2\n",
+    )
+    .unwrap();
+    let r2: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "turn.start".into(),
+                turn: 2,
+                payload: json!({"user_input": "hi"}),
+                state: Some(json!({ "plugin_state": plugin_state })),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let p2 = r2.patch.unwrap();
+    assert_eq!(p2.append_system.as_deref(), Some(prefix_1.as_str()));
+    assert!(p2.append_messages.iter().any(|m| {
+        m.content.contains(&format!("ops (path: {}; description: Ops v2)", sk_md.display()))
+            && m.content.contains(impromptu_skills::RELOADED_SKILLS_REREAD_CUE)
+            && m.content.contains("locked_tools=\"bash\"")
+    }));
+    for (k, v) in p2.plugin_state_patch {
+        plugin_state.insert(k, v);
+    }
+    let st2: SkillsState = serde_json::from_value(plugin_state[SkillsState::KEY].clone()).unwrap();
+    assert_eq!(st2.reload_generation, 2);
+    assert_eq!(st2.allowed_patterns, vec!["read_file"]);
+
+    // Explicit skills/reload with bust_cache: true arms force-refresh for next turn.
+    let res_bust: SkillsReloadResult = peer
+        .call_typed(
+            METHOD_SKILLS_RELOAD,
+            &SkillsReloadParams { bust_cache: true },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(res_bust.ok);
+    assert!(res_bust.bust_cache);
+    assert!(res_bust.pending_bust_cache);
+
+    let r3: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "turn.start".into(),
+                turn: 3,
+                payload: json!({"user_input": "hi"}),
+                state: Some(json!({ "plugin_state": plugin_state })),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let p3 = r3.patch.unwrap();
+    let prefix_3 = p3.append_system.clone().expect("turn 3 refreshed prefix");
+    assert!(prefix_3.contains("- ops: Ops v2"), "prefix_3={prefix_3}");
+    assert!(!prefix_3.contains("Ops v1"));
+    for (k, v) in p3.plugin_state_patch {
+        plugin_state.insert(k, v);
+    }
+    let st3: SkillsState = serde_json::from_value(plugin_state[SkillsState::KEY].clone()).unwrap();
+    assert_eq!(st3.reload_generation, 3);
+    assert_eq!(st3.allowed_patterns, vec!["read_file", "bash"]);
+
+    // Turn 4 (unchanged): emits zero <skills_delta> and keeps prefix_3 byte-for-byte.
+    let r4: EventHandleResult = peer
+        .call_typed(
+            METHOD_EVENT_HANDLE,
+            &EventParams {
+                kind: "turn.start".into(),
+                turn: 4,
+                payload: json!({"user_input": "hi"}),
+                state: Some(json!({ "plugin_state": plugin_state })),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let p4 = r4.patch.unwrap();
+    assert_eq!(p4.append_system.as_deref(), Some(prefix_3.as_str()));
+    assert!(!p4
+        .append_messages
+        .iter()
+        .any(|m| m.content.contains("<skills_delta")));
+
+    // Disabled `skills` group: skills/reload returns ok=false without arming bust_cache.
+    let rr: ConfigReloadResult = peer
+        .call_typed(
+            METHOD_CONFIG_RELOAD,
+            &ConfigReloadParams {
+                config: Value::Null,
+                group_configs: BTreeMap::from([(
+                    impromptu_skills::PLUGIN_NAME.into(),
+                    GroupConfigEntry {
+                        enabled: false,
+                        config: json!({}),
+                    },
+                )]),
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(rr.ok);
+    let res_disabled: SkillsReloadResult = peer
+        .call_typed(
+            METHOD_SKILLS_RELOAD,
+            &SkillsReloadParams { bust_cache: true },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!res_disabled.ok);
+    assert!(!res_disabled.pending_bust_cache);
+
+    peer.notify(
+        METHOD_PLUGIN_SHUTDOWN,
+        serde_json::to_value(ShutdownParams {
+            reason: "done".into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    drop(peer);
+    srv.await.unwrap().unwrap();
+}
+
+#[test]
+fn skill_overlay_append_single_layer_composes_metadata_body_and_index_paths() {
+    use impromptu_skills::{read_composed_skill_body, SkillOverlayMode};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base_dir = tmp.path().join("base");
+    let ov_dir = tmp.path().join("org");
+    let base_md = wsk(
+        &base_dir,
+        "flywheel",
+        "---\nname: flywheel\ndescription: Generic autonomous loop\nversion: 1.0.0\nauthor: oss\nallowed-tools: [read_file]\ntags: [flywheel, dev]\nverifiers: [verify.sh]\n---\nBASE_BODY_LINE\n",
+    );
+    let ov_md = wsk(
+        &ov_dir,
+        "flywheel",
+        "---\nname: flywheel\nmode: append\nallowed-tools: [read_file, edit_file]\ntags: [dev, org_delta]\nverifiers: [org_doctor.sh]\ndeny-arg-patterns: [FORBIDDEN_FLAG]\n---\nORG_DELTA_BODY\n",
+    );
+
+    // 1. Direct parse verifies strict typed enum.
+    let parsed_base =
+        parse_skill_markdown(&base_md, &std::fs::read_to_string(&base_md).unwrap()).unwrap();
+    assert_eq!(parsed_base.mode, SkillOverlayMode::Replace);
+    let parsed_ov =
+        parse_skill_markdown(&ov_md, &std::fs::read_to_string(&ov_md).unwrap()).unwrap();
+    assert_eq!(parsed_ov.mode, SkillOverlayMode::Append);
+
+    // 2. Compose across `[base_dir, ov_dir]` via Skills::discover & handle_turn_start.
+    let cfg = tmp.path().join("impromptu.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[skills]\npaths = [{:?}, {:?}]\nno_global_skills = true\n",
+            base_dir.to_string_lossy(),
+            ov_dir.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let mut ctx = Context::default();
+    ctx.set_trusted("config_path", cfg.to_string_lossy().into_owned());
+    let sk = Skills {
+        no_global_skills: true,
+        ..Default::default()
+    };
+    let discovered = sk.discover(&ctx).unwrap();
+    assert_eq!(discovered.len(), 1);
+    let fw = &discovered[0];
+    assert_eq!(fw.name, "flywheel");
+    assert_eq!(fw.path, base_md);
+    assert_eq!(fw.description, "Generic autonomous loop");
+    assert_eq!(fw.version.as_deref(), Some("1.0.0"));
+    assert_eq!(fw.author.as_deref(), Some("oss"));
+    assert_eq!(fw.mode, SkillOverlayMode::Replace);
+    assert_eq!(fw.allowed_tools, vec!["read_file", "edit_file"]);
+    assert_eq!(fw.tags, vec!["flywheel", "dev", "org_delta"]);
+    assert_eq!(fw.verifiers, vec!["verify.sh", "org_doctor.sh"]);
+    assert_eq!(fw.deny_arg_patterns, vec!["FORBIDDEN_FLAG"]);
+    assert_eq!(fw.overlay_paths, vec![ov_md.clone()]);
+
+    let body = read_composed_skill_body(fw).unwrap();
+    assert_eq!(body, "BASE_BODY_LINE\n\nORG_DELTA_BODY");
+
+    let index = render_skills_prompt(&discovered);
+    let expected_line = format!(
+        "- flywheel: Generic autonomous loop (path: {}; overlays: [{}])",
+        base_md.display(),
+        ov_md.display()
+    );
+    assert!(index.contains(&expected_line), "index={index}");
+
+    // 3. Turn matching surfaces both base path and overlays attribute in `<skill_hint>`,
+    //    and canonical-path dedup prevents double-appending when workspace overlaps `ov_dir`.
+    let ws = tmp.path().join("ws_overlap");
+    let ws_ov_md = wsk(
+        &ws.join("skills"),
+        "flywheel",
+        "---\nname: flywheel\nmode: append\ntags: [org_delta]\n---\nWS_OVERLAP_DELTA\n",
+    );
+    let cfg_overlap = tmp.path().join("overlap.toml");
+    std::fs::write(
+        &cfg_overlap,
+        format!(
+            "[skills]\nworkspace = {:?}\npaths = [{:?}, {:?}]\nno_global_skills = true\n",
+            ws.to_string_lossy(),
+            base_dir.to_string_lossy(),
+            ws.join("skills").to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let mut state = impromptu_turn::TurnState::default();
+    state.plugin_state.insert(
+        impromptu_skills::SkillsConfigState::KEY.into(),
+        serde_json::to_value(impromptu_skills::SkillsConfigState {
+            config_path: Some(cfg_overlap),
+            cwd: Some(ws),
+            no_global_skills: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let patch = impromptu_skills::handle_turn_start(
+        &state,
+        &json!({"user_input": "please apply org_delta rules"}),
+    )
+    .unwrap();
+    let st: SkillsState =
+        serde_json::from_value(patch.plugin_state_patch[SkillsState::KEY].clone()).unwrap();
+    assert_eq!(
+        st.overlay_paths.get("flywheel"),
+        Some(&vec![ws_ov_md.display().to_string()]),
+        "duplicate canonical root must not attach overlay twice"
+    );
+    assert!(
+        patch.append_messages.iter().any(|m| {
+            m.content.contains("<skill_hint name=\"flywheel\"")
+                && m.content.contains(&format!("path=\"{}\"", base_md.display()))
+                && m.content.contains(&format!("overlays=\"{}\"", ws_ov_md.display()))
+        }),
+        "expected overlay path in <skill_hint>, got {:?}",
+        patch.append_messages
+    );
+}
+
+#[test]
+fn skill_overlay_three_layer_base_middle_top_deterministic_ordering() {
+    use impromptu_skills::{
+        read_composed_skill_body, render_pinned_skills_block, PinnedSkillConfig,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base_root = tmp.path().join("layer_base");
+    let mid_root = tmp.path().join("layer_mid");
+    let top_root = tmp.path().join("layer_top");
+
+    let base_md = wsk(
+        &base_root.join("skills"),
+        "workflow",
+        "---\nname: workflow\ndescription: Base workflow\nallowed-tools: [read_file]\ntags: [base_tag]\n---\nLAYER_1_BASE\n",
+    );
+    let mid_md = wsk(
+        &mid_root.join("skills"),
+        "workflow",
+        "---\nname: workflow\nmode: append\ndescription_append: with org policy\nallowed-tools: [grep]\ntags: [mid_tag]\n---\nLAYER_2_MIDDLE\n",
+    );
+    let top_md = wsk(
+        &top_root.join("skills"),
+        "workflow",
+        "---\nname: workflow\nmode: append\ndescription-append: and user prefs\nallowed-tools: [edit_file, read_file]\ntags: [top_tag, base_tag]\n---\nLAYER_3_TOP\n",
+    );
+
+    // Test via manifest (`inherits` + `skills`) AND via `BundledSkills` paths!
+    let manifest = tmp.path().join("stack.jsonc");
+    std::fs::write(
+        &manifest,
+        json!({
+            "skills": [
+                base_root.join("skills").display().to_string(),
+                mid_root.join("skills").display().to_string(),
+                top_root.join("skills").display().to_string(),
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let from_manifest = impromptu_skills::load_skills(&manifest);
+    assert_eq!(from_manifest.len(), 1);
+    let wf = &from_manifest[0];
+    assert_eq!(wf.path, base_md);
+    assert_eq!(wf.overlay_paths, vec![mid_md.clone(), top_md.clone()]);
+    assert_eq!(wf.description, "Base workflow with org policy and user prefs");
+    assert_eq!(wf.allowed_tools, vec!["read_file", "grep", "edit_file"]);
+    assert_eq!(wf.tags, vec!["base_tag", "mid_tag", "top_tag"]);
+    assert_eq!(
+        read_composed_skill_body(wf).unwrap(),
+        "LAYER_1_BASE\n\nLAYER_2_MIDDLE\n\nLAYER_3_TOP"
+    );
+
+    // Also verify plugin-bundled 3-layer composition (`BundledSkills.paths`).
+    let mut ctx = Context::default();
+    ctx.plugin_state_insert(
+        BundledSkills::KEY,
+        json!({
+            "paths": [
+                base_root.join("skills"),
+                mid_root.join("skills"),
+                top_root.join("skills"),
+            ]
+        }),
+    );
+    let bundled = Skills {
+        no_global_skills: true,
+        ..Default::default()
+    }
+    .discover(&ctx)
+    .unwrap();
+    assert_eq!(bundled.len(), 1);
+    assert_eq!(bundled[0].overlay_paths, vec![mid_md.clone(), top_md.clone()]);
+    assert_eq!(
+        read_composed_skill_body(&bundled[0]).unwrap(),
+        "LAYER_1_BASE\n\nLAYER_2_MIDDLE\n\nLAYER_3_TOP"
+    );
+
+    // Multi-root `render_pinned_skills_block` renders base + middle + top seamlessly in order.
+    let pinned = render_pinned_skills_block(
+        &[PinnedSkillConfig {
+            path: "skills/workflow/SKILL.md".into(),
+            roles: vec![],
+        }],
+        Some("worker"),
+        &[base_root, mid_root, top_root],
+    )
+    .unwrap()
+    .expect("rendered pinned block");
+    assert_eq!(pinned.names, vec!["workflow"]);
+    let pos_base = pinned.block.find("LAYER_1_BASE").expect("base body");
+    let pos_mid = pinned.block.find("LAYER_2_MIDDLE").expect("middle body");
+    let pos_top = pinned.block.find("LAYER_3_TOP").expect("top body");
+    assert!(pos_base < pos_mid && pos_mid < pos_top, "block={}", pinned.block);
+    assert!(
+        pinned.block.contains("overlays=\""),
+        "expected overlays attr on <pinned_skill>: {}",
+        pinned.block
+    );
+}
+
+#[test]
+fn skill_overlay_replace_default_and_explicit_still_shadows_base_cleanly() {
+    use impromptu_skills::read_composed_skill_body;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base_dir = tmp.path().join("base");
+    let append_dir = tmp.path().join("append");
+    let replace_default_dir = tmp.path().join("replace_default");
+    let replace_explicit_dir = tmp.path().join("replace_explicit");
+
+    wsk(
+        &base_dir,
+        "alpha",
+        "---\nname: alpha\ndescription: Base desc\nallowed-tools: [read_file]\n---\nBASE_ONLY\n",
+    );
+    wsk(
+        &append_dir,
+        "alpha",
+        "---\nname: alpha\nmode: append\nallowed-tools: [grep]\n---\nAPPEND_ONLY\n",
+    );
+    let rep_default_md = wsk(
+        &replace_default_dir,
+        "alpha",
+        "---\nname: alpha\ndescription: Default replace desc\nallowed-tools: [edit_file]\n---\nDEFAULT_REPLACE_BODY\n",
+    );
+    let rep_explicit_md = wsk(
+        &replace_explicit_dir,
+        "alpha",
+        "---\nname: alpha\nmode: replace\ndescription: Explicit replace desc\nallowed-tools: [shell]\n---\nEXPLICIT_REPLACE_BODY\n",
+    );
+
+    // Omitted `mode:` shadows base + prior append cleanly.
+    let cfg_def = tmp.path().join("def.toml");
+    std::fs::write(
+        &cfg_def,
+        format!(
+            "[skills]\npaths = [{:?}, {:?}, {:?}]\nno_global_skills = true\n",
+            base_dir.to_string_lossy(),
+            append_dir.to_string_lossy(),
+            replace_default_dir.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let mut ctx_def = Context::default();
+    ctx_def.set_trusted("config_path", cfg_def.to_string_lossy().into_owned());
+    let sk = Skills {
+        no_global_skills: true,
+        ..Default::default()
+    };
+    let got_def = sk.discover(&ctx_def).unwrap();
+    assert_eq!(got_def.len(), 1);
+    assert_eq!(got_def[0].path, rep_default_md);
+    assert_eq!(got_def[0].description, "Default replace desc");
+    assert_eq!(got_def[0].allowed_tools, vec!["edit_file"]);
+    assert!(got_def[0].overlay_paths.is_empty());
+    assert_eq!(read_composed_skill_body(&got_def[0]).unwrap(), "DEFAULT_REPLACE_BODY");
+
+    // Explicit `mode: replace` shadows default replace cleanly.
+    let cfg_exp = tmp.path().join("exp.toml");
+    std::fs::write(
+        &cfg_exp,
+        format!(
+            "[skills]\npaths = [{:?}, {:?}, {:?}, {:?}]\nno_global_skills = true\n",
+            base_dir.to_string_lossy(),
+            append_dir.to_string_lossy(),
+            replace_default_dir.to_string_lossy(),
+            replace_explicit_dir.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let mut ctx_exp = Context::default();
+    ctx_exp.set_trusted("config_path", cfg_exp.to_string_lossy().into_owned());
+    let got_exp = sk.discover(&ctx_exp).unwrap();
+    assert_eq!(got_exp.len(), 1);
+    assert_eq!(got_exp[0].path, rep_explicit_md);
+    assert_eq!(got_exp[0].description, "Explicit replace desc");
+    assert_eq!(got_exp[0].allowed_tools, vec!["shell"]);
+    assert!(got_exp[0].overlay_paths.is_empty());
+    assert_eq!(read_composed_skill_body(&got_exp[0]).unwrap(), "EXPLICIT_REPLACE_BODY");
+}
+
+#[test]
+fn skill_overlay_rejects_orphan_append_and_unknown_mode_cleanly() {
+    use impromptu_skills::watch::{load_skills_checked, validate_skill_markdown, SkillCatalogWatch};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("skills");
+    let bad_md = wsk(
+        &root,
+        "bad-mode",
+        "---\nname: bad-mode\nmode: foo\ndescription: Invalid mode\n---\nBad\n",
+    );
+    let orphan_md = wsk(
+        &root,
+        "orphan",
+        "---\nname: orphan\nmode: append\n---\nOrphan delta\n",
+    );
+    let valid_md = wsk(
+        &root,
+        "good",
+        "---\nname: good\ndescription: Healthy skill\n---\nGood body\n",
+    );
+
+    // 1. Strict parser/validator rejects unknown string mode, empty mode, and non-string YAML mode.
+    let err_foo =
+        validate_skill_markdown(&bad_md, &std::fs::read_to_string(&bad_md).unwrap()).unwrap_err();
+    assert!(
+        err_foo.contains("invalid skill mode 'foo'"),
+        "unexpected err: {err_foo}"
+    );
+    assert!(
+        validate_skill_markdown(&bad_md, "---\nname: x\nmode: \"\"\n---\n")
+            .unwrap_err()
+            .contains("invalid skill mode")
+    );
+    assert!(
+        validate_skill_markdown(&bad_md, "---\nname: x\nmode: [append]\n---\n")
+            .unwrap_err()
+            .contains("invalid skill mode")
+    );
+
+    // 2. Non-strict discovery skips both unknown mode and orphan append without crashing and keeps valid siblings.
+    let discovered = impromptu_skills::load_skills(&root);
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].name, "good");
+    assert_eq!(discovered[0].path, valid_md);
+
+    // 3. Strict checked loader rejects unknown mode and orphan append cleanly.
+    let checked_errs = load_skills_checked(&root, &[], "test").unwrap_err();
+    assert!(
+        checked_errs.iter().any(|e| e.contains("invalid skill mode 'foo'")),
+        "errs={checked_errs:?}"
+    );
+    std::fs::remove_file(&bad_md).unwrap();
+    let orphan_errs = load_skills_checked(&root, &[], "test").unwrap_err();
+    assert!(
+        orphan_errs
+            .iter()
+            .any(|e| e.contains("mode: append") && e.contains("no base skill 'orphan'")),
+        "errs={orphan_errs:?}"
+    );
+
+    // 4. SkillCatalogWatch rolls back cleanly when an overlay becomes orphaned or invalid.
+    std::fs::remove_file(&orphan_md).unwrap();
+    let ov_root = tmp.path().join("overlays");
+    let ov_good = wsk(
+        &ov_root,
+        "good",
+        "---\nname: good\nmode: append\n---\nOVERLAY_V1\n",
+    );
+    let watch = SkillCatalogWatch::new(
+        vec![root.clone(), ov_root.clone()],
+        None,
+        std::time::Duration::ZERO,
+    );
+    let snap1 = watch.poll();
+    assert_eq!(snap1.generation, 1);
+    assert_eq!(snap1.skills.len(), 1);
+    assert_eq!(snap1.skills[0].skill.overlay_paths, vec![ov_good.clone()]);
+
+    // Introduce invalid `mode: nope` in overlay -> rolls back to last-known-good snap1.
+    std::fs::write(&ov_good, "---\nname: good\nmode: nope\n---\nBROKEN\n").unwrap();
+    let snap_bad = watch.refresh_now();
+    assert!(watch.rolled_back());
+    assert!(watch
+        .last_error()
+        .as_deref()
+        .is_some_and(|e| e.contains("invalid skill mode 'nope'")));
+    assert_eq!(snap_bad.generation, 1);
+    assert_eq!(snap_bad.skills[0].skill.overlay_paths, vec![ov_good.clone()]);
+
+    // Target nonexistent base skill from overlay -> rolls back cleanly to snap1.
+    std::fs::write(
+        &ov_good,
+        "---\nname: nonexistent-base\nmode: append\n---\nORPHAN\n",
+    )
+    .unwrap();
+    let snap_orphan = watch.refresh_now();
+    assert!(watch.rolled_back());
+    assert!(watch
+        .last_error()
+        .as_deref()
+        .is_some_and(|e| e.contains("no base skill 'nonexistent-base'")));
+    assert_eq!(snap_orphan.generation, 1);
+}
+
+#[test]
+fn skill_overlay_hot_reload_delta_rollback_and_bust_cache_pinned_refresh() {
+    use impromptu_skills::watch::SkillCatalogWatch;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let base_dir = ws.join("skills");
+    let ov_dir = tmp.path().join("org_overlay");
+
+    let base_md = wsk(
+        &base_dir,
+        "flywheel",
+        "---\nname: flywheel\ndescription: Base flywheel\nallowed-tools: [read_file]\ntags: [flywheel]\n---\nBASE_PIN_BODY\n",
+    );
+    let ov_md = wsk(
+        &ov_dir,
+        "flywheel",
+        "---\nname: flywheel\nmode: append\ndescription_append: with org v1\nallowed-tools: [grep]\n---\nORG_OVERLAY_V1\n",
+    );
+
+    let cfg = tmp.path().join("impromptu.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[skills]\nworkspace = {:?}\npaths = [{:?}, {:?}]\nenforce_allowed_tools = true\nno_global_skills = true\npinned_skills = [{{ path = \"skills/flywheel/SKILL.md\" }}]\n",
+            ws.to_string_lossy(),
+            base_dir.to_string_lossy(),
+            ov_dir.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    // SkillCatalogWatch tracks overlay root edits and bumps generation live.
+    let watch = SkillCatalogWatch::new(
+        vec![base_dir.clone(), ov_dir.clone()],
+        Some(cfg.clone()),
+        std::time::Duration::ZERO,
+    );
+    let w1 = watch.poll();
+    assert_eq!(w1.generation, 1);
+    assert_eq!(w1.skills[0].skill.overlay_paths, vec![ov_md.clone()]);
+
+    let mut state = impromptu_turn::TurnState::default();
+    state.plugin_state.insert(
+        impromptu_skills::SkillsConfigState::KEY.into(),
+        serde_json::to_value(impromptu_skills::SkillsConfigState {
+            config_path: Some(cfg),
+            cwd: Some(ws),
+            no_global_skills: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+
+    // Turn 1: freezes index (with base + overlay path), pinned block (base + overlay v1), and unioned allowed_patterns.
+    let p1 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "t1"})).unwrap();
+    let prefix_1 = p1.append_system.clone().expect("turn 1 prefix");
+    assert!(
+        prefix_1.contains(&format!(
+            "- flywheel: Base flywheel with org v1 (path: {}; overlays: [{}])",
+            base_md.display(),
+            ov_md.display()
+        )),
+        "prefix_1={prefix_1}"
+    );
+    assert!(prefix_1.contains("BASE_PIN_BODY"), "prefix_1={prefix_1}");
+    assert!(prefix_1.contains("ORG_OVERLAY_V1"), "prefix_1={prefix_1}");
+    state.apply_patch(p1);
+    let st1: SkillsState =
+        serde_json::from_value(state.plugin_state[SkillsState::KEY].clone()).unwrap();
+    assert_eq!(st1.allowed_patterns, vec!["read_file", "grep"]);
+    assert_eq!(st1.reload_generation, 1);
+
+    // Turn 2: edit ONLY the overlay file (body + description_append + new allowed-tool `edit_file`).
+    // Default hot-reload keeps turn-1 prefix byte-identical and emits `<skills_delta reloaded=...>`
+    // naming BOTH base path and overlay path + re-read cue + locked_tools="edit_file".
+    std::fs::write(
+        &ov_md,
+        "---\nname: flywheel\nmode: append\ndescription_append: with org v2\nallowed-tools: [grep, edit_file]\n---\nORG_OVERLAY_V2\n",
+    )
+    .unwrap();
+    let w2 = watch.refresh_now();
+    assert_eq!(w2.generation, 2);
+
+    let p2 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "t2"})).unwrap();
+    assert_eq!(
+        p2.append_system.as_deref(),
+        Some(prefix_1.as_str()),
+        "overlay hot-reload must preserve turn-1 prefix byte-for-byte"
+    );
+    let delta2 = p2
+        .append_messages
+        .iter()
+        .find(|m| m.content.contains("<skills_delta "))
+        .map(|m| m.content.as_str())
+        .expect("expected <skills_delta> after overlay edit");
+    let expected_reloaded = format!(
+        "flywheel (path: {}; overlays: [{}]; description: Base flywheel with org v2)",
+        base_md.display(),
+        ov_md.display()
+    );
+    assert!(
+        delta2.contains(&expected_reloaded),
+        "expected overlay path + updated description in reloaded attr, got: {delta2}"
+    );
+    assert!(delta2.contains(impromptu_skills::RELOADED_SKILLS_REREAD_CUE));
+    assert!(delta2.contains("locked_tools=\"edit_file\""));
+    state.apply_patch(p2);
+    let st2: SkillsState =
+        serde_json::from_value(state.plugin_state[SkillsState::KEY].clone()).unwrap();
+    assert_eq!(st2.reload_generation, 2);
+    assert_eq!(st2.allowed_patterns, vec!["read_file", "grep"]);
+
+    // Turn 3: corrupt overlay with unknown mode -> atomic rollback to last-known-good without corrupting prefix.
+    std::fs::write(&ov_md, "---\nname: flywheel\nmode: bogus\n---\nBROKEN\n").unwrap();
+    let p3 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "t3"})).unwrap();
+    assert_eq!(p3.append_system.as_deref(), Some(prefix_1.as_str()));
+    assert!(p3
+        .append_messages
+        .iter()
+        .any(|m| m.content.contains("<skills_reload_error rolled_back=\"true\"")));
+    state.apply_patch(p3);
+    let st3: SkillsState =
+        serde_json::from_value(state.plugin_state[SkillsState::KEY].clone()).unwrap();
+    assert!(st3.rolled_back);
+
+    // Turn 4: restore valid overlay v2 and run `/skills reload --bust-cache` -> refreshes
+    // frozen index, pinned block (BASE_PIN_BODY + ORG_OVERLAY_V2), and unioned allowed-tools!
+    std::fs::write(
+        &ov_md,
+        "---\nname: flywheel\nmode: append\ndescription_append: with org v2\nallowed-tools: [grep, edit_file]\n---\nORG_OVERLAY_V2\n",
+    )
+    .unwrap();
+    let p4 = impromptu_skills::handle_turn_start(
+        &state,
+        &json!({"user_input": "/skills reload --bust-cache"}),
+    )
+    .unwrap();
+    let prefix_4 = p4.append_system.clone().expect("busted prefix");
+    assert!(
+        prefix_4.contains("Base flywheel with org v2"),
+        "prefix_4={prefix_4}"
+    );
+    assert!(prefix_4.contains("BASE_PIN_BODY"), "prefix_4={prefix_4}");
+    assert!(prefix_4.contains("ORG_OVERLAY_V2"), "prefix_4={prefix_4}");
+    assert!(!prefix_4.contains("ORG_OVERLAY_V1"), "stale overlay v1 must be replaced");
+    state.apply_patch(p4);
+    let st4: SkillsState =
+        serde_json::from_value(state.plugin_state[SkillsState::KEY].clone()).unwrap();
+    assert!(!st4.rolled_back);
+    assert_eq!(st4.allowed_patterns, vec!["read_file", "grep", "edit_file"]);
+
+    // Turn 5: remove overlay file -> emits `<skills_delta reloaded>` on base path, and subsequent
+    // `handle_skills_reload(..., true)` + turn refreshes pinned block and index back to base-only.
+    std::fs::remove_file(&ov_md).unwrap();
+    let p5 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "t5"})).unwrap();
+    assert_eq!(p5.append_system.as_deref(), Some(prefix_4.as_str()));
+    assert!(
+        p5.append_messages.iter().any(|m| {
+            m.content.contains("<skills_delta ")
+                && m.content.contains(&format!(
+                    "reloaded=\"flywheel (path: {}; description: Base flywheel)\"",
+                    base_md.display()
+                ))
+                && !m.content.contains("overlays: [")
+                && m.content.contains(impromptu_skills::RELOADED_SKILLS_REREAD_CUE)
+        }),
+        "expected reload delta after overlay removal, got {:?}",
+        p5.append_messages
+    );
+    state.apply_patch(p5);
+
+    let arm = impromptu_skills::handle_skills_reload(&state, true).unwrap();
+    state.apply_patch(arm);
+    let p6 = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "t6"})).unwrap();
+    let prefix_6 = p6.append_system.clone().expect("post-removal prefix");
+    assert!(prefix_6.contains("BASE_PIN_BODY"));
+    assert!(!prefix_6.contains("ORG_OVERLAY_V2"));
+    assert!(!prefix_6.contains("overlays: ["));
+    state.apply_patch(p6);
+    let st6: SkillsState =
+        serde_json::from_value(state.plugin_state[SkillsState::KEY].clone()).unwrap();
+    assert_eq!(st6.allowed_patterns, vec!["read_file"]);
+    assert!(st6.overlay_paths.is_empty());
+}
+
+#[test]
+fn pinned_skill_with_workspace_append_overlay_resolves_base_and_preserves_three_layer_order() {
+    use impromptu_skills::{render_pinned_skills_block, PinnedSkillConfig};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base_root = tmp.path().join("base_root");
+    let org_dir = tmp.path().join("org_skills");
+    let ws_root = tmp.path().join("ws_root");
+
+    let base_md = wsk(
+        &base_root.join("skills"),
+        "flywheel",
+        "---\nname: flywheel\ndescription: Base flywheel\n---\nPIN_LAYER_1_BASE\n",
+    );
+    let org_md = wsk(
+        &org_dir,
+        "flywheel",
+        "---\nname: flywheel\nmode: append\n---\nPIN_LAYER_2_ORG\n",
+    );
+    let ws_md = wsk(
+        &ws_root.join("skills"),
+        "flywheel",
+        "---\nname: flywheel\nmode: append\n---\nPIN_LAYER_3_WORKSPACE\n",
+    );
+
+    // 1. Direct `render_pinned_skills_block` with `roots = [ws_root, base_root]` (matching
+    //    `confined_roots` order where workspace precedes base): picks `base_root` as base
+    //    instead of erroring on `ws_root`'s `mode: append`, and appends `ws_root` overlay.
+    let direct = render_pinned_skills_block(
+        &[PinnedSkillConfig {
+            path: "skills/flywheel/SKILL.md".into(),
+            roles: vec![],
+        }],
+        Some("worker"),
+        &[ws_root.clone(), base_root.clone()],
+    )
+    .unwrap()
+    .expect("rendered pinned block");
+    let d_base = direct.block.find("PIN_LAYER_1_BASE").expect("base body");
+    let d_ws = direct
+        .block
+        .find("PIN_LAYER_3_WORKSPACE")
+        .expect("workspace overlay body");
+    assert!(d_base < d_ws, "block={}", direct.block);
+
+    // 2. Orphan `mode: append` with ZERO `Replace` matches across all roots still errors cleanly.
+    let orphan_err = render_pinned_skills_block(
+        &[PinnedSkillConfig {
+            path: "skills/flywheel/SKILL.md".into(),
+            roles: vec![],
+        }],
+        Some("worker"),
+        std::slice::from_ref(&ws_root),
+    )
+    .unwrap_err();
+    assert!(
+        orphan_err.contains("uses mode: append without a base skill"),
+        "unexpected err: {orphan_err}"
+    );
+
+    // 3. End-to-end `handle_turn_start` where `confined_roots` orders `[ws_root, base_root]`
+    //    (cfg lives in `base_root`) and `paths = [base_root/skills, org_dir]`:
+    //    catalog composes `base -> org -> workspace` and pinned block MUST render in exact
+    //    `base -> org -> workspace` order (not `base -> workspace -> org`).
+    let cfg = base_root.join("impromptu.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[skills]\nworkspace = {:?}\npaths = [{:?}, {:?}]\nno_global_skills = true\npinned_skills = [{{ path = \"skills/flywheel/SKILL.md\" }}]\n",
+            ws_root.to_string_lossy(),
+            base_root.join("skills").to_string_lossy(),
+            org_dir.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+    let mut state = impromptu_turn::TurnState::default();
+    state.plugin_state.insert(
+        impromptu_skills::SkillsConfigState::KEY.into(),
+        serde_json::to_value(impromptu_skills::SkillsConfigState {
+            config_path: Some(cfg),
+            cwd: Some(ws_root),
+            no_global_skills: true,
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let patch = impromptu_skills::handle_turn_start(&state, &json!({"user_input": "go"})).unwrap();
+    let prefix = patch.append_system.expect("pinned + index prefix");
+    let pos_base = prefix.find("PIN_LAYER_1_BASE").expect("base in pinned");
+    let pos_org = prefix.find("PIN_LAYER_2_ORG").expect("org in pinned");
+    let pos_ws = prefix
+        .find("PIN_LAYER_3_WORKSPACE")
+        .expect("workspace in pinned");
+    assert!(
+        pos_base < pos_org && pos_org < pos_ws,
+        "expected base -> org -> workspace order, got:\n{prefix}"
+    );
+    let expected_overlays_attr = format!("overlays=\"{}, {}\"", org_md.display(), ws_md.display());
+    assert!(
+        prefix.contains(&expected_overlays_attr),
+        "expected {expected_overlays_attr} in:\n{prefix}"
+    );
+    assert!(
+        prefix.contains(&format!(
+            "(path: {}; overlays: [{}, {}])",
+            base_md.display(),
+            org_md.display(),
+            ws_md.display()
+        )),
+        "expected index overlays in order:\n{prefix}"
+    );
 }
 

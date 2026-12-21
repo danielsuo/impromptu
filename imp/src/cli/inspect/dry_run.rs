@@ -6,11 +6,9 @@ use super::collect::{
     open_existing_store,
 };
 use super::render::{compact_val, parse_json_arg, print_json, render_scratch};
-use impromptu_host::plugin::{
-    load_plugins_from_config, load_plugins_from_roots, resolve_bare_plugin_exe, ExecPlugins,
-    PluginSpec, TapeLatestSeqParams, TapeLatestSeqResult, TapeSinceSeqParams, METHOD_STORE_READ,
-    METHOD_TAPE_LATEST_SEQ, METHOD_TAPE_SINCE_SEQ,
-};
+use impromptu_core::plugin::{load_plugins_from_config, load_plugins_from_roots, resolve_bare_plugin_exe, PluginSpec};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_store::rpc::METHOD_STORE_READ;
 use impromptu_services::services::AgentServices;
 use impromptu_services::{
     check_tool_policy, door_class_label, dry_run_rpc, dry_run_tool, event_matches_pattern,
@@ -271,7 +269,7 @@ async fn query_traces_via_tape_rpc(
         })
         .unwrap_or_else(|| PluginSpec {
             name: "tape".into(),
-            cmd: vec![if impromptu_host::plugin::has_builtin_plugin("tape") {
+            cmd: vec![if impromptu_core::plugin::has_builtin_plugin("tape") {
                 "impromptu-tape".to_string()
             } else {
                 resolve_bare_plugin_exe("impromptu-tape")
@@ -295,29 +293,31 @@ async fn query_traces_via_tape_rpc(
         let store_str = Some(store_path.display().to_string());
         let head_val = proxy
             .call_rpc(
-                METHOD_TAPE_LATEST_SEQ,
-                json!(TapeLatestSeqParams { store_path: store_str.clone() }),
+                "tape/latest_seq",
+                json!({ "store_path": store_str }),
                 Some(to),
             )
             .await?;
-        let head: TapeLatestSeqResult = serde_json::from_value(head_val)
-            .map_err(|e| format!("invalid tape/latest_seq reply: {e}"))?;
+        let head_seq = head_val
+            .get("seq")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "invalid tape/latest_seq reply: missing integer seq".to_string())?;
         let rows_val = proxy
             .call_rpc(
-                METHOD_TAPE_SINCE_SEQ,
-                json!(TapeSinceSeqParams {
-                    store_path: store_str,
-                    since_seq: i64::try_from(since_seq).unwrap_or(i64::MAX),
-                    agent_id: None,
-                    limit: cap,
-                    tail: false,
+                "tape/since_seq",
+                json!({
+                    "store_path": store_str,
+                    "since_seq": i64::try_from(since_seq).unwrap_or(i64::MAX),
+                    "agent_id": null,
+                    "limit": cap,
+                    "tail": false,
                 }),
                 Some(to),
             )
             .await?;
         let rows: Vec<TraceEntryView> = serde_json::from_value(rows_val["entries"].clone())
             .map_err(|e| format!("invalid tape/since_seq entries: {e}"))?;
-        Ok((head.seq, rows))
+        Ok((head_seq, rows))
     }
     .await;
     exec.shutdown().await;
@@ -340,7 +340,7 @@ pub(super) async fn run_trace(
             if let Some(pat) = kind {
                 events.retain(|ev| event_matches_pattern(pat, &ev.kind));
             }
-            let tdb_path = impromptu_host::config::traces_db_path_for_store(&path);
+            let tdb_path = impromptu_core::config::traces_db_path_for_store(&path);
             let (traces_db_path, trace_head_seq, traces) = if tdb_path.is_file() {
                 let (t_head, mut rows) =
                     query_traces_via_tape_rpc(&path, cfg, builtin_plugin_roots, since_seq, cap)

@@ -10,7 +10,7 @@ export const GALLERY_STATES = [
   'rest', 'hover', 'active', 'focus', 'selected', 'disabled', 'loading', 'empty', 'invalid',
 ] as const;
 export type GalleryState = (typeof GALLERY_STATES)[number];
-export type GalleryTheme = 'default' | 'warm-paper' | 'terminal';
+export type GalleryTheme = 'default' | 'warm-paper' | 'terminal' | 'terminal-one-dark';
 export type GalleryMode = 'light' | 'dark' | 'system';
 export type GalleryContrast = 'normal' | 'more';
 export type GalleryMotion = 'full' | 'reduce' | 'slow';
@@ -213,6 +213,7 @@ const THEME_CHOICES: readonly Choice<GalleryTheme>[] = [
   { value: 'default', label: 'Default' },
   { value: 'warm-paper', label: 'Warm paper' },
   { value: 'terminal', label: 'Terminal' },
+  { value: 'terminal-one-dark', label: 'Terminal One Dark' },
 ];
 const MODE_CHOICES: readonly Choice<GalleryMode>[] = [
   { value: 'light', label: 'Light' },

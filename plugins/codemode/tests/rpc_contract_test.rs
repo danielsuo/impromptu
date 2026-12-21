@@ -6,15 +6,29 @@ use impromptu_codemode::{
     resolve_codemode_config, CodeModeConfig, ToolExecuteResult, CODEMODE_PLUGIN_TOML,
     CODEMODE_TOOL_NAMES, PLUGIN_NAME, RPC_VERSION, TOOL_EXECUTE, TOOL_SEARCH,
 };
-use impromptu_host::plugin::{
-    parse_plugin_manifest_str, validate_hello_methods, validate_hello_surface_methods, Capability,
-    ConfigReloadParams, ConfigReloadResult, GroupConfigEntry, HelloParams, HelloReply,
-    PluginPolicyConfig, ShutdownParams, ToolCallParams, ToolCallResult, ToolsListParams,
-    ToolsListResult, METHOD_CONFIG_RELOAD, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
-    METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    parse_plugin_manifest_str,
+    validate_hello_surface_methods,
+    Capability,
+    ConfigReloadParams,
+    ConfigReloadResult,
+    GroupConfigEntry,
+    HelloParams,
+    HelloReply,
+    PluginPolicyConfig,
+    ShutdownParams,
+    ToolCallParams,
+    ToolsListParams,
+    ToolsListResult,
+    METHOD_CONFIG_RELOAD,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-use impromptu_host::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
-use impromptu_host::DoorClass;
+use impromptu_turn::plugin::{validate_hello_methods, ToolCallResult};
+use impromptu_core::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
+use impromptu_turn::DoorClass;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -146,7 +160,7 @@ fn codemode_method_specs_constants_and_plugin_toml_parity() {
     let doors: BTreeMap<&str, Option<DoorClass>> = spec
         .tools
         .iter()
-        .map(|t| (t.name.as_str(), t.door))
+        .map(|t| (t.name.as_str(), t.door.as_deref().map(|s| DoorClass::from_slug(s).unwrap())))
         .collect();
     assert_eq!(doors.get(TOOL_SEARCH), Some(&Some(DoorClass::Read)));
     assert_eq!(doors.get(TOOL_EXECUTE), Some(&Some(DoorClass::TwoWay)));

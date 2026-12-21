@@ -6,7 +6,7 @@ use super::common::{
 };
 use impromptu::{execute_engine_command, EngineCommand, EngineRunOpts, OutputFormat};
 use impromptu_core::Context;
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -178,7 +178,7 @@ async fn serve_with_net_events_http_listen_in_config_does_not_double_bind() {
     let saw_ping = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sp2 = saw_ping.clone();
     let mut ctx =
-        Context::with_model(Arc::new(MockModel::scripted(vec![Ok(impromptu_host::ModelReply {
+        Context::with_model(Arc::new(MockModel::scripted(vec![Ok(impromptu_turn::ModelReply {
             text: "pong".into(),
             ..Default::default()
         })])));

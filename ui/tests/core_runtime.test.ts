@@ -852,8 +852,8 @@ describe('ui/core/state.ts', () => {
       if (i > 0) assert.ok(ids[i]! > ids[i - 1]!);
     }
     assert.deepEqual(
-      normalizeTags(['  Foo Bar ', '_internal', '.meta', 'scope:agent-1', 'a::b', 'x:', ':y', 'http://bad', '', 'x'.repeat(129), 'foo-bar']),
-      ['.meta', '_internal', 'foo-bar', 'scope:agent-1'],
+      normalizeTags(['  Foo Bar ', '_internal', '.meta', 'scope:agent-1', 'channel:imp::demo', 'a:::b', 'x:', ':y', 'http://bad', '', 'x'.repeat(129), 'foo-bar']),
+      ['.meta', '_internal', 'channel:imp::demo', 'foo-bar', 'scope:agent-1'],
     );
     const t0 = performance.now();
     assert.equal(sqlLike('a'.repeat(80), `${'%a'.repeat(30)}%b`), false);
@@ -1950,5 +1950,146 @@ try {
     }
 
     ac.abort();
+  });
+
+  it('propagates cross-session same-ms edits, table_put, handle edges, int-PK deletes, uncached set_tags, seq=0 replay, resync buffering & pageshow (task-8)', async () => {
+    const ac = new AbortController();
+    const winTarget = new EventTarget();
+    const g = globalThis as unknown as Record<string, unknown>;
+    const prevAdd = Object.getOwnPropertyDescriptor(g, 'addEventListener');
+    const prevRem = Object.getOwnPropertyDescriptor(g, 'removeEventListener');
+    Object.defineProperty(g, 'addEventListener', { value: winTarget.addEventListener.bind(winTarget), configurable: true });
+    Object.defineProperty(g, 'removeEventListener', { value: winTarget.removeEventListener.bind(winTarget), configurable: true });
+
+    try {
+      // 1. Empty-store boot (seq=0) -> disconnect -> remote write -> reconnect replays seq 1 without dropping.
+      const srv = makeServer();
+      const origRead = srv.read.bind(srv);
+      srv.read = async (sid, q, sig) => {
+        if (q.kind === 'edges' && q.dir === 'in' && /^(?:human|agent|role|node):/.test(q.nodeId)) {
+          return { kind: 'edges', asOfSeq: srv.seq, edges: structuredClone([...srv.edges.values()].filter((e) => e.dst === q.nodeId)) };
+        }
+        return origRead(sid, q, sig);
+      };
+      const st = createState({ transport: srv, storage: makeStorage(), channelFactory: null, url: null });
+      await st.ready;
+      const tasks = st.query({ kind: 'nodes', tags: ['task'] }, { signal: ac.signal });
+      const rx = st.queryTable({ kind: 'table', table: 'reactions', orderBy: [{ col: 'created_at', dir: 'asc' }] }, { signal: ac.signal });
+      const agentIn: number[] = [];
+      const humanIn: number[] = [];
+      effect(() => { agentIn.push(st.edges('agent:w1', 'in').value.length); }, { signal: ac.signal });
+      effect(() => { humanIn.push(st.edges('human:alice', 'in', 'mentions').value.length); }, { signal: ac.signal });
+      await flushAsync();
+      assert.equal(tasks.value.completeness, 'complete');
+      assert.equal(st.sync.value.lastSeq, 0);
+
+      // Go offline, emit seq=1 on server, resume via `pageshow`, then replay seq=1 after hello(headSeq=1, lastTxSeq=1).
+      srv.emit({ kind: 'status', state: 'offline' });
+      const missed = srv.serverCommit([{ PutNode: { id: 't1', tags: ['task'], body: { title: 'from-mobile' } } }], { suppressSse: true });
+      srv.txSeq = missed.delta.txSeq;
+      const connectsBefore = srv.cursors.length;
+      winTarget.dispatchEvent(new Event('pageshow'));
+      await flushAsync();
+      assert.equal(srv.cursors.length, connectsBefore + 1, 'pageshow must reconnect non-live state');
+      srv.emit(missed.delta);
+      await flushAsync();
+      assert.equal(tasks.value.items.length, 1, 'seq=0 reconnect must not drop replayed delta 1');
+      assert.equal(tasks.value.items[0]!.body['title'], 'from-mobile');
+
+      // 2. Same-ms node.put body edit & stale-version protection.
+      const ts = tasks.value.items[0]!.updated_at;
+      const titles: unknown[] = [];
+      effect(() => { titles.push(tasks.value.items.find((n) => n.id === 't1')?.body['title']); }, { signal: ac.signal });
+      let tx = ++srv.txSeq; srv.seq++;
+      srv.emit({ kind: 'delta', txSeq: tx, lastSeq: srv.seq, ops: [{ kind: 'put_node', node: { id: 't1', tags: ['task'], owner: 'human:a', body: { title: 'same-ms-v2' }, version: 2, updated_at: ts } }] });
+      assert.deepEqual(titles, ['from-mobile', 'same-ms-v2']);
+      tx = ++srv.txSeq; srv.seq++;
+      srv.emit({ kind: 'delta', txSeq: tx, lastSeq: srv.seq, ops: [{ kind: 'put_node', node: { id: 't1', tags: ['task'], owner: 'human:a', body: { title: 'stale-v1' }, version: 1, updated_at: ts } }] });
+      assert.equal(tasks.value.items[0]!.body['title'], 'same-ms-v2', 'stale version must not overwrite newer node');
+
+      // 3. table_put preserving orderBy col & unfiltered table_patch publish; stringified int-PK table_delete removes numeric-PK row.
+      const rxLabels: unknown[] = [];
+      effect(() => { rxLabels.push(rx.value.items.map((r) => r.fields['label']).join(',')); }, { signal: ac.signal });
+      tx = ++srv.txSeq; srv.seq++;
+      srv.emit({ kind: 'delta', txSeq: tx, lastSeq: srv.seq, ops: [{ kind: 'table_put', row: { table: 'reactions', pk: 42, fields: { label: 'up', created_at: 100 }, version: 1 } }] });
+      tx = ++srv.txSeq; srv.seq++;
+      srv.emit({ kind: 'delta', txSeq: tx, lastSeq: srv.seq, ops: [{ kind: 'table_put', row: { table: 'reactions', pk: 42, fields: { label: 'heart', created_at: 100 }, version: 2 } }] });
+      tx = ++srv.txSeq; srv.seq++;
+      srv.emit({ kind: 'delta', txSeq: tx, lastSeq: srv.seq, ops: [{ kind: 'table_patch', table: 'reactions', pk: '42', fields: { label: 'fire' }, version: 3 }] });
+      tx = ++srv.txSeq; srv.seq++;
+      srv.emit({ kind: 'delta', txSeq: tx, lastSeq: srv.seq, ops: [{ kind: 'table_delete', table: 'reactions', pk: '42' }] });
+      assert.deepEqual(rxLabels, ['', 'up', 'heart', 'fire', '']);
+
+      // 4. Incoming edges for agent:* and human:* handles, plus untyped edgeKind:'' delete preserves typed edge.
+      tx = ++srv.txSeq; srv.seq++;
+      srv.emit({ kind: 'delta', txSeq: tx, lastSeq: srv.seq, ops: [
+        { kind: 'put_edge', edge: { src: 't1', dst: 'agent:w1', kind: 'assigned_to', created_at: 1 } },
+        { kind: 'put_edge', edge: { src: 't1', dst: 'agent:w1', kind: '', created_at: 2 } },
+        { kind: 'put_edge', edge: { src: 't1', dst: 'human:alice', kind: 'mentions', created_at: 3 } },
+      ] });
+      assert.equal(agentIn.at(-1), 2);
+      assert.equal(humanIn.at(-1), 1);
+      tx = ++srv.txSeq; srv.seq++;
+      srv.emit({ kind: 'delta', txSeq: tx, lastSeq: srv.seq, ops: [{ kind: 'delete_edge', src: 't1', dst: 'agent:w1', edgeKind: '' }] });
+      assert.equal(agentIn.at(-1), 1, 'untyped edge delete must keep typed assigned_to edge');
+      assert.equal(st.edges('agent:w1', 'in').value[0]?.kind, 'assigned_to');
+
+      // 5. Uncached set_tags matching an active query hydrates the node via transport.read; stale read after delete does not resurrect.
+      srv.nodes.set('t-uncached', { id: 't-uncached', tags: ['task'], owner: 'human:a', body: { title: 'hydrated' }, version: 3, updated_at: 500 });
+      tx = ++srv.txSeq; srv.seq++;
+      srv.emit({ kind: 'delta', txSeq: tx, lastSeq: srv.seq, ops: [{ kind: 'set_tags', id: 't-uncached', tags: ['task'], version: 3, updated_at: 500 }] });
+      await flushAsync();
+      assert.equal(tasks.value.items.some((n) => n.id === 't-uncached' && n.body['title'] === 'hydrated'), true);
+
+      let releaseStale!: () => void;
+      const staleGate = new Promise<void>((r) => { releaseStale = r; });
+      const prevRead = srv.read;
+      const staleSeq = srv.seq + 1;
+      srv.read = async (sid, q, sig) => {
+        if (q.kind === 'node' && q.id === 't-ghost') {
+          await staleGate;
+          return { kind: 'node', asOfSeq: staleSeq, node: { id: 't-ghost', tags: ['task'], owner: 'human:a', body: { title: 'ghost' }, version: 1, updated_at: 1 } };
+        }
+        return prevRead(sid, q, sig);
+      };
+      tx = ++srv.txSeq; srv.seq++;
+      srv.emit({ kind: 'delta', txSeq: tx, lastSeq: srv.seq, ops: [{ kind: 'set_tags', id: 't-ghost', tags: ['task'], version: 1, updated_at: 1 }] });
+      tx = ++srv.txSeq; srv.seq++;
+      srv.emit({ kind: 'delta', txSeq: tx, lastSeq: srv.seq, ops: [{ kind: 'delete_node', id: 't-ghost', version: 1 }] });
+      releaseStale();
+      await flushAsync();
+      assert.equal(st.node('t-ghost').peek(), undefined, 'stale hydrate read must not resurrect deleted node');
+      srv.read = prevRead;
+
+      // 6. Deltas arriving while resync reads are in flight are buffered and replayed above min(asOfSeq).
+      let releaseResync!: () => void;
+      const resyncGate = new Promise<void>((r) => { releaseResync = r; });
+      const baseSeq = 100;
+      srv.read = async (sid, q, sig) => {
+        if (q.kind === 'nodes') {
+          await resyncGate;
+          return { kind: 'nodes', asOfSeq: baseSeq, items: [{ id: 't-base', tags: ['task'], owner: 'human:a', body: { title: 'base' }, version: 1, updated_at: 1 }], totalExact: 1, hasMore: false, nextCursor: null };
+        }
+        if (q.kind === 'table') {
+          return { kind: 'table', asOfSeq: baseSeq + 2, items: [], totalExact: 0, hasMore: false, nextCursor: null };
+        }
+        const r = await prevRead(sid, q, sig);
+        return { ...r, asOfSeq: baseSeq + 2 };
+      };
+      srv.emit({ kind: 'resync', reason: 'gap_exceeded', headSeq: baseSeq, lastTxSeq: baseSeq });
+      await flushAsync();
+      srv.emit({ kind: 'delta', txSeq: baseSeq + 1, lastSeq: baseSeq + 1, ops: [{ kind: 'put_node', node: { id: 't-during', tags: ['task'], owner: 'human:a', body: { title: 'during-resync' }, version: 1, updated_at: 2 } }] });
+      releaseResync();
+      await flushAsync();
+      assert.equal(tasks.value.items.some((n) => n.id === 't-base'), true);
+      assert.equal(tasks.value.items.some((n) => n.id === 't-during'), true, 'delta during resync must be buffered and replayed');
+      assert.equal(st.sync.value.lastSeq, baseSeq + 1);
+
+      st.dispose();
+    } finally {
+      ac.abort();
+      if (prevAdd) Object.defineProperty(g, 'addEventListener', prevAdd); else delete g['addEventListener'];
+      if (prevRem) Object.defineProperty(g, 'removeEventListener', prevRem); else delete g['removeEventListener'];
+    }
   });
 });

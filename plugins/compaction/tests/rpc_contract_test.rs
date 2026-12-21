@@ -4,10 +4,16 @@ use impromptu_compaction::{
     contract, plugin_builder, CompactionRuntime, ContextBreakdown, ContextParams,
     COMPACTION_STATE_KEY,
 };
-use impromptu_host::plugin::{
-    EventHandleResult, EventParams, HelloParams, HelloReply, HostContext, ShutdownParams, StateMeta,
+use impromptu_core::plugin::{
+    EventParams,
+    HelloParams,
+    HelloReply,
+    HostContext,
+    ShutdownParams,
+    StateMeta,
 };
-use impromptu_host::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry};
+use impromptu_turn::plugin::EventHandleResult;
+use impromptu_core::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Stdio;

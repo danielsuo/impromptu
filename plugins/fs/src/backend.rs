@@ -4,7 +4,7 @@ use crate::dry_run::FsDryRunRefusal;
 use crate::fs::{edit_file_sync, read_file_sync, walk_sync, EditArgs, EditMode, GlobArgs, GrepArgs, ReadArgs, SearchScopePolicy};
 use async_trait::async_trait;
 use impromptu_core::Output;
-use impromptu_host::ToolCall;
+use impromptu_turn::ToolCall;
 use std::path::PathBuf;
 
 /// Normalized `read_file` request passed to [`ReadOperations`] after boundary validation.

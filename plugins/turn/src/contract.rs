@@ -2,17 +2,17 @@
 //! for `impromptu-turn` (`plugins/turn/`).
 //!
 //! `impromptu-turn` serves NDJSON `core::rpc` exclusively through
-//! [`impromptu_host::plugin::PluginBuilder`]; this module provides the single source of truth
+//! [`crate::plugin::PluginBuilder`]; this module provides the single source of truth
 //! shared by [`crate::plugin_builder`], `plugin.toml`, and live NDJSON parity tests.
 
-pub use impromptu_host::plugin::{
+pub use crate::plugin::{
     CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
     METHOD_TOOLS_LIST,
 };
-pub use impromptu_host::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
+pub use impromptu_core::rpc::{MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
 
 use crate::{TurnConfig, TURN_DONE_EVENT, TURN_ERROR_EVENT, TURN_START_EVENT};
-use impromptu_host::plugin::{
+use crate::plugin::{
     EventHandleResult, EventParams, HelloParams, HelloReply, ShutdownParams, ToolsListParams,
     ToolsListResult,
 };
@@ -123,19 +123,19 @@ pub struct TurnErrorPayload {
 
 /// Returns the JSON Schema for [`TurnConfig`] advertised via `plugin/hello` (`config_schema`).
 pub fn config_schema() -> Value {
-    impromptu_host::schema_for::<TurnConfig>()
+    crate::schema_for::<TurnConfig>()
 }
 
 /// Returns the canonical typed [`MethodSpec`] catalog exposed by `impromptu-turn` via
-/// [`impromptu_host::plugin::PluginBuilder`].
+/// [`crate::plugin::PluginBuilder`].
 ///
 /// The returned list matches `plugin_builder(TurnRuntime::default()).method_specs()` and the
 /// live `impromptu-turn` NDJSON `rpc/methods` response (excluding the transport-level
 /// `rpc/methods` and `rpc/cancel` introspection methods auto-registered by `RpcPeer`).
 pub fn methods() -> Vec<MethodSpec> {
     let mut specs = vec![
-        MethodSpec::rpc::<impromptu_host::plugin::ConfigReloadParams, impromptu_host::plugin::ConfigReloadResult>(
-            impromptu_host::plugin::METHOD_CONFIG_RELOAD,
+        MethodSpec::rpc::<crate::plugin::ConfigReloadParams, crate::plugin::ConfigReloadResult>(
+            crate::plugin::METHOD_CONFIG_RELOAD,
         ),
         MethodSpec::rpc::<HelloParams, HelloReply>(METHOD_PLUGIN_HELLO),
         MethodSpec::notify::<ShutdownParams>(METHOD_PLUGIN_SHUTDOWN),

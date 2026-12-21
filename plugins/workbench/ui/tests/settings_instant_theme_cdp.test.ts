@@ -7,7 +7,7 @@
 
 import assert from 'node:assert/strict';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { dirname, join, resolve } from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -292,7 +292,7 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
       staleFrames: number;
     }>>(`(async () => {
       const out = [];
-      for (const preset of ['terminal', 'warm-paper', 'default']) {
+      for (const preset of ['terminal', 'warm-paper', 'terminal-one-dark', 'default']) {
         const sel = document.querySelector('[data-setting-input="ui.theme"]');
         sel.querySelector('button').click();
         await new Promise((r) => requestAnimationFrame(r));
@@ -503,15 +503,17 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
       assert.ok(lastTerminalIdx >= 0 && lastTerminalIdx === rapid.seen.length - 1, `no revert after terminal: ${JSON.stringify(rapid.seen)}`);
 
       // Wait for all queued throttled PATCHes to settle onto config.toml (bounded 4s poll).
+      // Because `dark` is the schema default for `ui.color_scheme`, sparse PATCH prunes the
+      // prior `color_scheme = "system"` override rather than writing `color_scheme = "dark"`.
       let toml = '';
       const deadline = Date.now() + 4_000;
       while (Date.now() < deadline) {
         toml = readFileSync(h.configPath, 'utf8');
-        if (/theme\s*=\s*"terminal"/.test(toml) && /color_scheme\s*=\s*"dark"/.test(toml)) break;
+        if (/theme\s*=\s*"terminal"/.test(toml) && !/color_scheme\s*=/.test(toml)) break;
         await new Promise<void>((r) => setTimeout(r, 80));
       }
       assert.match(toml, /theme\s*=\s*"terminal"/, `config.toml must persist terminal: ${toml}`);
-      assert.match(toml, /color_scheme\s*=\s*"dark"/, `config.toml must persist dark: ${toml}`);
+      assert.doesNotMatch(toml, /color_scheme\s*=/, `config.toml must sparsely prune default dark color_scheme: ${toml}`);
     } finally {
       await h.cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
       await h.cdp.send('Network.emulateNetworkConditions', {
@@ -729,6 +731,242 @@ describe('Instant Theme & Color-Scheme Switching (CDP, task-6242)', () => {
       assert.equal(res.staleFrames, 0, `${vp.width}x${vp.height} must have 0 stale frames`);
       assert.ok(res.clickMs < 16, `${vp.width}x${vp.height} click-to-DOM apply must be <16ms, got ${res.clickMs.toFixed(2)}ms`);
     }
+    assert.deepEqual(h.pageErrors, []);
+  });
+
+  it('updates monospace i logo colors live, persists across reload, resets, handles low-contrast/invalid/read-only, and keeps 0 PWA installability errors (task-6391)', async () => {
+    await h.cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    await h.cdp.send('Page.navigate', { url: `${h.baseUrl}/?view=settings` });
+    await h.waitSettingsReady();
+
+    // 1. Default paired row + SSR favicon links + WCAG AAA contrast + 0 PWA installability errors.
+    const initial = await h.evalJs<{
+      groupCount: number;
+      fg: string | null;
+      bg: string | null;
+      ringStroke: string | null;
+      contrastText: string;
+      lowContrast: string | null;
+      hasReset: boolean;
+      iconHref: string | null;
+      iconSizes: string | null;
+      png192Href: string | null;
+      png512Href: string | null;
+      appleHref: string | null;
+      appleSizes: string | null;
+      dotX: string | null;
+      dotY: string | null;
+    }>(`(() => {
+      const groups = document.querySelectorAll('[data-setting-group="ui.logo"]');
+      const svg = document.querySelector('[data-part="logo-preview"] svg');
+      const ring = svg?.querySelector('[data-logo-part="ring"]');
+      const dot = svg?.querySelector('rect[data-logo-part="fg"]');
+      const contrast = document.querySelector('[data-part="logo-contrast"]');
+      const svgIcon = document.querySelector('link[rel="icon"][type="image/svg+xml"]');
+      const appleIcon = document.querySelector('link[rel="apple-touch-icon"]');
+      return {
+        groupCount: groups.length,
+        fg: svg?.getAttribute('data-logo-fg') ?? null,
+        bg: svg?.getAttribute('data-logo-bg') ?? null,
+        ringStroke: ring?.getAttribute('stroke') ?? null,
+        contrastText: contrast?.textContent?.trim() ?? '',
+        lowContrast: contrast?.getAttribute('data-low-contrast') ?? null,
+        hasReset: !!document.querySelector('[data-setting-reset="ui.logo"]'),
+        iconHref: svgIcon?.getAttribute('href') ?? null,
+        iconSizes: svgIcon?.getAttribute('sizes') ?? null,
+        png192Href: document.querySelector('link[rel="icon"][sizes="192x192"]')?.getAttribute('href') ?? null,
+        png512Href: document.querySelector('link[rel="icon"][sizes="512x512"]')?.getAttribute('href') ?? null,
+        appleHref: appleIcon?.getAttribute('href') ?? null,
+        appleSizes: appleIcon?.getAttribute('sizes') ?? null,
+        dotX: dot?.getAttribute('x') ?? null,
+        dotY: dot?.getAttribute('y') ?? null,
+      };
+    })()`);
+    assert.equal(initial.groupCount, 1, 'ui.logo_fg and ui.logo_bg should render as one paired row');
+    assert.equal(initial.fg, '#fafaf9');
+    assert.equal(initial.bg, '#18181b');
+    assert.equal(initial.ringStroke, 'white');
+    assert.equal(initial.contrastText, 'Contrast 17.0:1');
+    assert.equal(initial.lowContrast, 'false');
+    assert.equal(initial.hasReset, false);
+    assert.equal(initial.iconHref, '/favicon.svg?v=fafaf9-18181b-r2');
+    assert.equal(initial.iconSizes, 'any');
+    assert.equal(initial.png192Href, '/icon-192.png?v=fafaf9-18181b-r2');
+    assert.equal(initial.png512Href, '/icon-512.png?v=fafaf9-18181b-r2');
+    assert.equal(initial.appleHref, '/apple-touch-icon.png?v=fafaf9-18181b-r2');
+    assert.equal(initial.appleSizes, '180x180');
+    assert.equal(initial.dotX, '29');
+    assert.equal(initial.dotY, '11');
+
+    const pwaDefault = await h.cdp.send('Page.getInstallabilityErrors');
+    assert.deepEqual(pwaDefault['installabilityErrors'] ?? [], [], 'default logo must have 0 PWA installability errors');
+
+    // 2. Color picker `input` previews synchronously without committing; `change` commits & updates favicon.
+    const previewOnly = await h.evalJs<{ previewBg: string | null; iconHref: string | null }>(`(() => {
+      const picker = document.querySelector('[data-setting-color="ui.logo_bg"]');
+      picker.value = '#1e3a5f';
+      picker.dispatchEvent(new Event('input', { bubbles: true }));
+      return {
+        previewBg: document.querySelector('[data-part="logo-preview"] svg')?.getAttribute('data-logo-bg') ?? null,
+        iconHref: document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.getAttribute('href') ?? null,
+      };
+    })()`);
+    assert.equal(previewOnly.previewBg, '#1e3a5f');
+    assert.equal(previewOnly.iconHref, '/favicon.svg?v=fafaf9-18181b-r2', 'input event must not race favicon before PATCH');
+
+    await h.evalJs(`(async () => {
+      const picker = document.querySelector('[data-setting-color="ui.logo_bg"]');
+      picker.dispatchEvent(new Event('change', { bubbles: true }));
+      for (let i = 0; i < 80; i++) {
+        if (document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.getAttribute('href') === '/favicon.svg?v=fafaf9-1e3a5f-r2') return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error('Timed out waiting for live favicon update after logo_bg change');
+    })()`);
+
+    // 3. Shorthand #RGB in hex input normalizes to #rrggbb and updates live favicon + SVG + manifest.
+    await h.evalJs(`(async () => {
+      const host = document.querySelector('[data-setting-input="ui.logo_fg"]');
+      const inp = host.querySelector('input');
+      inp.focus();
+      inp.value = ' #FeD ';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+      for (let i = 0; i < 80; i++) {
+        if (document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.getAttribute('href') === '/favicon.svg?v=ffeedd-1e3a5f-r2') return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error('Timed out waiting for live favicon update after logo_fg shorthand change');
+    })()`);
+
+    const svgBody = await (await fetch(`${h.baseUrl}/favicon.svg?v=ffeedd-1e3a5f-r2`)).text();
+    assert.ok(svgBody.includes('#ffeedd') && svgBody.includes('#1e3a5f'), 'served /favicon.svg must carry new colors');
+    const manifest = (await (await fetch(`${h.baseUrl}/manifest.webmanifest`)).json()) as {
+      icons: Array<{ src: string }>;
+    };
+    assert.ok(manifest.icons.length >= 4);
+    for (const ic of manifest.icons) {
+      assert.ok(ic.src.endsWith('?v=ffeedd-1e3a5f-r2'), `manifest icon ${ic.src} must carry ?v=ffeedd-1e3a5f-r2`);
+    }
+    const tomlAfterSet = readFileSync(h.configPath, 'utf8');
+    assert.match(tomlAfterSet, /logo_fg\s*=\s*"#ffeedd"/);
+    assert.match(tomlAfterSet, /logo_bg\s*=\s*"#1e3a5f"/);
+
+    // 4. Invalid/XSS hex shows inline alert and does not alter favicon or config.toml.
+    const invalidRes = await h.evalJs<{ alertText: string; iconHref: string | null }>(`(async () => {
+      const host = document.querySelector('[data-setting-input="ui.logo_fg"]');
+      const inp = host.querySelector('input');
+      inp.value = '"><script>alert(1)</script>';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+      await new Promise((r) => setTimeout(r, 40));
+      return {
+        alertText: document.querySelector('[data-setting-error="ui.logo_fg"]')?.textContent ?? '',
+        iconHref: document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.getAttribute('href') ?? null,
+      };
+    })()`);
+    assert.match(invalidRes.alertText, /hex color/i);
+    assert.equal(invalidRes.iconHref, '/favicon.svg?v=ffeedd-1e3a5f-r2');
+
+    // 5. Low-contrast (< 3:1) warns without blocking intentional save.
+    const lowRes = await h.evalJs<{ lowContrast: string | null; text: string }>(`(async () => {
+      const host = document.querySelector('[data-setting-input="ui.logo_fg"]');
+      const inp = host.querySelector('input');
+      inp.value = '#264060';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+      for (let i = 0; i < 80; i++) {
+        if (document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.getAttribute('href') === '/favicon.svg?v=264060-1e3a5f-r2') break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const c = document.querySelector('[data-part="logo-contrast"]');
+      return {
+        lowContrast: c?.getAttribute('data-low-contrast') ?? null,
+        text: c?.textContent?.trim() ?? '',
+      };
+    })()`);
+    assert.equal(lowRes.lowContrast, 'true');
+    assert.match(lowRes.text, /Low contrast/);
+
+    const reloadAndWait = async (): Promise<void> => {
+      const loaded = new Promise<void>((res) => {
+        const off = h.cdp.on('Page.loadEventFired', () => { off(); res(); });
+      });
+      await h.cdp.send('Page.reload', { ignoreCache: true });
+      await loaded;
+      await h.waitSettingsReady();
+    };
+
+    // 6. Reload preserves customized colors in SSR <link rel="icon"> and Settings UI + 0 PWA errors.
+    await reloadAndWait();
+    const afterReload = await h.evalJs<{ iconHref: string | null; png192Href: string | null; png512Href: string | null; appleHref: string | null; fg: string | null; bg: string | null }>(`(() => ({
+      iconHref: document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.getAttribute('href') ?? null,
+      png192Href: document.querySelector('link[rel="icon"][sizes="192x192"]')?.getAttribute('href') ?? null,
+      png512Href: document.querySelector('link[rel="icon"][sizes="512x512"]')?.getAttribute('href') ?? null,
+      appleHref: document.querySelector('link[rel="apple-touch-icon"]')?.getAttribute('href') ?? null,
+      fg: document.querySelector('[data-part="logo-preview"] svg')?.getAttribute('data-logo-fg') ?? null,
+      bg: document.querySelector('[data-part="logo-preview"] svg')?.getAttribute('data-logo-bg') ?? null,
+    }))()`);
+    assert.equal(afterReload.iconHref, '/favicon.svg?v=264060-1e3a5f-r2');
+    assert.equal(afterReload.png192Href, '/icon-192.png?v=264060-1e3a5f-r2');
+    assert.equal(afterReload.png512Href, '/icon-512.png?v=264060-1e3a5f-r2');
+    assert.equal(afterReload.appleHref, '/apple-touch-icon.png?v=264060-1e3a5f-r2');
+    assert.equal(afterReload.fg, '#264060');
+    assert.equal(afterReload.bg, '#1e3a5f');
+
+    const pwaCustom = await h.cdp.send('Page.getInstallabilityErrors');
+    assert.deepEqual(pwaCustom['installabilityErrors'] ?? [], [], 'custom logo must have 0 PWA installability errors');
+
+    // 7. 1-click Reset clears both overrides and persists across reload.
+    await h.evalJs(`(async () => {
+      const btn = document.querySelector('[data-setting-reset="ui.logo"]');
+      (btn.querySelector('button') ?? btn).click();
+      for (let i = 0; i < 80; i++) {
+        if (document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.getAttribute('href') === '/favicon.svg?v=fafaf9-18181b-r2') return;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error('Timed out waiting for logo Reset to default');
+    })()`);
+    const tomlAfterReset = readFileSync(h.configPath, 'utf8');
+    assert.equal(/logo_fg|logo_bg/.test(tomlAfterReset), false, 'Reset must unset both logo_fg and logo_bg');
+
+    // 8. Read-only config.toml disables both pickers & hex inputs with tooltip (and hides Reset).
+    chmodSync(h.configPath, 0o400);
+    try {
+      await reloadAndWait();
+      const ro = await h.evalJs<{
+        fgPickerDisabled: boolean;
+        bgPickerDisabled: boolean;
+        fgHexDisabled: boolean;
+        bgHexDisabled: boolean;
+        fgTitle: string;
+        bgTitle: string;
+        iconHref: string | null;
+      }>(`(() => ({
+        fgPickerDisabled: !!document.querySelector('[data-setting-color="ui.logo_fg"]')?.disabled,
+        bgPickerDisabled: !!document.querySelector('[data-setting-color="ui.logo_bg"]')?.disabled,
+        fgHexDisabled: !!document.querySelector('[data-setting-input="ui.logo_fg"] input')?.disabled,
+        bgHexDisabled: !!document.querySelector('[data-setting-input="ui.logo_bg"] input')?.disabled,
+        fgTitle: document.querySelector('[data-setting-path="ui.logo_fg"]')?.getAttribute('title') ?? '',
+        bgTitle: document.querySelector('[data-setting-path="ui.logo_bg"]')?.getAttribute('title') ?? '',
+        iconHref: document.querySelector('link[rel="icon"][type="image/svg+xml"]')?.getAttribute('href') ?? null,
+      }))()`);
+      assert.equal(ro.iconHref, '/favicon.svg?v=fafaf9-18181b-r2', 'Reset must persist across reload');
+      assert.equal(ro.fgPickerDisabled, true);
+      assert.equal(ro.bgPickerDisabled, true);
+      assert.equal(ro.fgHexDisabled, true);
+      assert.equal(ro.bgHexDisabled, true);
+      assert.match(ro.fgTitle, /read-only/i);
+      assert.match(ro.bgTitle, /read-only/i);
+    } finally {
+      chmodSync(h.configPath, 0o600);
+    }
+
     assert.deepEqual(h.pageErrors, []);
   });
 });

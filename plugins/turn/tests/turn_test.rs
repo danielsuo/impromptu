@@ -1,10 +1,10 @@
-use impromptu_host::{ContextToolExt, ContextTurnExt, EventPartsExt, FuncToolExt, InputTurnExt, OutputTurnExt};
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::{ContextToolExt, ContextTurnExt, EventPartsExt, FuncToolExt, InputTurnExt, OutputTurnExt};
+#[path = "common/mod.rs"]
 mod common;
 
 use common::{reply_calls, reply_text, AsyncModel, MockModel};
 use impromptu_core::{Context, Event, EventQueue, Func, Input, Output, PreemptReason};
-use impromptu_host::{DoorClass, Message, ModelReply, Part, StatePatch, ToolCall};
+use impromptu_turn::{DoorClass, Message, ModelReply, Part, StatePatch, ToolCall};
 use impromptu_services::{ContextPolicyExt, ToolPolicy};
 use impromptu_turn::{
     run_single_turn_prompt, run_turn_loop, run_turn_loop_with, TurnConfig, Turn,
@@ -788,7 +788,7 @@ async fn turn_loop_preempts_mid_model_on_interrupt_without_losing_turn_done() {
 
 #[test]
 fn repair_unmatched_tool_calls_handles_partial_results_and_idempotency() {
-    use impromptu_host::{Message, ToolCall, ToolResult};
+    use impromptu_turn::{Message, ToolCall, ToolResult};
     use impromptu_turn::repair_unmatched_tool_calls;
 
     let mut msgs = vec![
@@ -1158,12 +1158,12 @@ async fn r1_p1_turn_without_turn_retry_makes_single_attempt_and_populates_model_
     );
 }
 
-fn named_model<F>(id: Option<&'static str>, f: F) -> Arc<dyn impromptu_host::Model>
+fn named_model<F>(id: Option<&'static str>, f: F) -> Arc<dyn impromptu_turn::Model>
 where
     F: Fn(&[Message]) -> Result<ModelReply, String> + Send + Sync + 'static,
 {
     struct NamedModel<F>(Option<&'static str>, F);
-    impl<F> impromptu_host::Model for NamedModel<F>
+    impl<F> impromptu_turn::Model for NamedModel<F>
     where
         F: Fn(&[Message]) -> Result<ModelReply, String> + Send + Sync + 'static,
     {
@@ -1174,7 +1174,7 @@ where
             &'a self,
             msgs: &'b [Message],
             _: &'c [Value],
-            _: impromptu_host::ChunkSink<'d>,
+            _: impromptu_turn::ChunkSink<'d>,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<ModelReply, String>> + Send + 'fut>,
         >
@@ -1194,7 +1194,7 @@ where
 
 #[tokio::test]
 async fn step_decision_pipeline_across_model_tool_and_turn_hooks_with_precedence() {
-    use impromptu_host::{StepDecision, TurnPark};
+    use impromptu_turn::{StepDecision, TurnPark};
     use impromptu_turn::TurnRetry;
 
     // 1. Precedence `Fail > Park > Retry`: `Park` overrides `TurnRetry`'s `Retry` on `model.error`
@@ -1391,7 +1391,7 @@ async fn step_decision_pipeline_across_model_tool_and_turn_hooks_with_precedence
 #[tokio::test]
 async fn parked_turn_wakes_on_event_store_relay_live_model_slot_swap_ignores_bad_swap_and_cancels()
 {
-    use impromptu_host::{StepDecision, TurnPark};
+    use impromptu_turn::{StepDecision, TurnPark};
     use std::time::Instant;
     use tokio::sync::Notify;
 
@@ -1420,7 +1420,7 @@ async fn parked_turn_wakes_on_event_store_relay_live_model_slot_swap_ignores_bad
 
     let mut ctx = Context::new();
     // Seed a prior turn stamped with `bare/throttled` to verify history + model-stamp continuity.
-    ctx.set_turn_state(impromptu_host::TurnState {
+    ctx.set_turn_state(impromptu_turn::TurnState {
         messages: vec![
             Message::user("earlier"),
             Message {
@@ -1753,7 +1753,7 @@ async fn r1_unbounded_park_drains_on_eof_shutdown_and_finite_source_without_dead
 
 #[tokio::test]
 async fn r1_host_syncs_active_model_slot_on_model_hint_state_patch() {
-    let slot = impromptu_host::plugin::ActiveModelSlot::default();
+    let slot = impromptu_turn::plugin::ActiveModelSlot::default();
     let mut ctx = Context::new();
     ctx.extensions.insert(slot.clone());
     ctx.on("set_hint", ["test.swap"], |ev, _| async move {
@@ -2133,5 +2133,84 @@ async fn turn_tool_spin_guard_allows_non_error_wait_loops_and_trips_on_erroring_
             "tool spin guard tripped: repeated identical tool batch [wait] 4 consecutive error times (limit 4)"
         ),
         "got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn turn_compaction_thrash_guard_emits_wire_only_warning_and_clears_on_write_progress() {
+    let seen_last_user: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen_last_user);
+    let call_idx = Arc::new(AtomicUsize::new(0));
+    let call_idx_c = Arc::clone(&call_idx);
+    let model = Arc::new(MockModel::dynamic(move |msgs| {
+        let last = msgs
+            .iter()
+            .rfind(|m| m.role == "user")
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+        seen_c.lock().unwrap().push(last);
+        match call_idx_c.fetch_add(1, Ordering::SeqCst) {
+            0 => reply_calls(vec![tc("c1", "noop", json!({}))]),
+            1 => reply_calls(vec![tc("c2", "noop", json!({}))]),
+            2 => reply_calls(vec![tc("c3", "edit_file", json!({"file_path": "a.rs"}))]),
+            _ => reply_text("done"),
+        }
+    }));
+    let step_idx = Arc::new(AtomicUsize::new(0));
+    let step_idx_c = Arc::clone(&step_idx);
+    let cfg = TurnConfig { max_compactions_per_turn: 3, ..Default::default() };
+    let mut ctx = Context::with_model(model).with(|c| {
+        Turn::new(cfg.clone()).register(c);
+        c.tool(Func::tool(spec_t("noop"), |_| async { Ok(Output::text("ok")) }));
+        c.tool(Func::tool(spec_t("edit_file"), |_| async { Ok(Output::text("edited")) }));
+        c.on("bump_compaction_twice", ["step.start"], move |_, state| {
+            let s = step_idx_c.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let mut out = Output::default();
+                if s == 1 || s == 2 {
+                    let cur = impromptu_core::state_get(&state, "compaction")
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|v| v.get("compaction_count").and_then(Value::as_u64))
+                        .unwrap_or(0);
+                    out.state_patch
+                        .insert("compaction".into(), Some(json!({"compaction_count": cur + 1})));
+                }
+                Ok(out)
+            }
+        });
+    });
+    let q = EventQueue::default();
+    q.push(ext("inspect then edit"));
+    q.push(Event::new("shutdown", json!(null)));
+    ctx.event_queue = Some(q);
+
+    let out = run_turn_loop_with(&mut ctx, cfg).await.unwrap();
+    assert_eq!(out.as_text(), Some("done"));
+
+    let seen = seen_last_user.lock().unwrap();
+    assert_eq!(seen.len(), 4, "expected 4 model calls, got {seen:?}");
+    assert!(!seen[0].contains("[context compacted:"), "step 1 should have no warning: {}", seen[0]);
+    assert!(
+        seen[1].contains("[context compacted: 1/3 without write progress")
+            && seen[1].contains("2 remaining before abort"),
+        "step 2 missing 1/3 warning: {}",
+        seen[1]
+    );
+    assert!(
+        seen[2].contains("[context compacted: 2/3 without write progress")
+            && seen[2].contains("1 remaining before abort"),
+        "step 3 missing 2/3 warning: {}",
+        seen[2]
+    );
+    assert!(
+        !seen[3].contains("[context compacted:"),
+        "step 4 should clear warning after edit_file: {}",
+        seen[3]
+    );
+    assert!(
+        ctx.turn_state().messages.iter().all(|m| !m.content.contains("[context compacted:")),
+        "warning must stay wire-only and never mutate persisted TurnState.messages"
     );
 }

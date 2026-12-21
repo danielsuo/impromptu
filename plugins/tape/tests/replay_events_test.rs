@@ -1,4 +1,4 @@
-use impromptu_host::{ContextToolExt, ContextTurnExt, InputTurnExt, OutputTurnExt};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, InputTurnExt, OutputTurnExt};
 use crate::common::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -324,7 +324,7 @@ async fn replay_preserves_mixed_directive_and_state_patch_handler_order() {
     let (mut ctx, _) = ctx_m(vec![ok_text("done")]);
     let add_mixed_hooks = |c: &mut Context| {
         c.on("first_directive", ["turn.start"], |_, _| async {
-            Ok(Output::default().with_patch(impromptu_host::StatePatch {
+            Ok(Output::default().with_patch(impromptu_turn::StatePatch {
                 plugin_state_patch: std::collections::BTreeMap::from([
                     ("mix.key".into(), json!("from_directive")),
                     ("mix.deleted".into(), json!("transient")),

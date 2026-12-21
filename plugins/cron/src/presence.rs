@@ -2,8 +2,8 @@
 
 use crate::CronJobConfig;
 use crate::trigger::DEFAULT_TENANT_ID;
-use impromptu_host::config::opt_trimmed;
-use impromptu_host::{Message, Model, StreamChunk};
+use impromptu_core::config::opt_trimmed;
+use impromptu_turn::{Message, Model, StreamChunk};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;

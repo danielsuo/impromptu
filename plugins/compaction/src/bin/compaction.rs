@@ -1,7 +1,7 @@
 //! Standalone `impromptu-compaction` NDJSON plugin entrypoint.
 
 use impromptu_compaction::run_stdio_plugin;
-use impromptu_host::plugin::{maybe_handle_build_info_flag, parse_config_cli_arg};
+use impromptu_core::plugin::{maybe_handle_build_info_flag, parse_config_cli_arg};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {

@@ -1,4 +1,4 @@
-//! Additive [`ModelRouter`] (`impl impromptu_host::Model`) combinator owning lock-free active
+//! Additive [`ModelRouter`] (`impl impromptu_turn::Model`) combinator owning lock-free active
 //! route selection & hot-swap ([`ArcSwap`]), extensible quota/cost/task routing
 //! ([`RouteSelector`], [`RouteStrategy`]), in-call pre-first-chunk `429`/overload failover with
 //! shared `quota.mark.*` writes, active model metadata persistence/reload ([`ActiveModelMeta`]),
@@ -18,7 +18,7 @@ use crate::virtual_model::{
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use impromptu_core::{state_get, StateFn, StatePutFn};
-use impromptu_host::{ChunkSink, Message, Model, ModelReply, StreamChunk};
+use impromptu_turn::{ChunkSink, Message, Model, ModelReply, StreamChunk};
 
 /// Returns the index in `messages` of the last assistant/model [`Message`] produced by a model
 /// different from `target_model`.

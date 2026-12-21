@@ -18,7 +18,7 @@ mod vi;
 
 use editor::{classify_repl_line, Keymap, ReplLineAction};
 use impromptu_core::{Context, Event, EventQueue};
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 use serde_json::json;
 use std::future::Future;
 use std::io::IsTerminal;

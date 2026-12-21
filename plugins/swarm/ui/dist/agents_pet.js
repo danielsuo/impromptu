@@ -9,7 +9,7 @@ import { defineIcon } from '@imp/components/icon.js';
 import { defineList } from '@imp/components/list.js';
 import '@imp/components/popover.js';
 import { defineRow } from '@imp/components/row.js';
-import { DEFAULT_WORKING_HOLD_MS, createMoodTracker, projectAgents, projectStoreGraph, } from './graph.js';
+import { DEFAULT_WORKING_HOLD_MS, createMoodTracker, projectAgents, projectStoreGraph, resolveViewerHandle, } from './graph.js';
 import { acquireSwarmBus, attachControlTooltip, collectGraphEdges, makeIconEl, navigateSwarm, observeParams, queryNodes, } from './message_body.js';
 export const SWARM_AGENTS_PET_KIND = 'swarm.agents_pet';
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -187,7 +187,19 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
         btn.setAttribute('aria-label', 'Agents: none active');
         btn.setAttribute('aria-haspopup', 'dialog');
         btn.setAttribute('aria-expanded', 'false');
-        btn.appendChild(buildCatPetStage(doc, 20));
+        const stageWrap = doc.createElement('span');
+        stageWrap.className = 'swarm-agents-pet-wrap';
+        stageWrap.appendChild(buildCatPetStage(doc, 20));
+        const countBadge = doc.createElement('imp-badge');
+        countBadge.className = 'swarm-agents-pet-badge';
+        countBadge.variant = 'solid';
+        countBadge.tone = 'accent';
+        countBadge.size = 'sm';
+        countBadge.dataset['part'] = 'count';
+        countBadge.setAttribute('aria-hidden', 'true');
+        countBadge.hidden = true;
+        stageWrap.appendChild(countBadge);
+        btn.appendChild(stageWrap);
         host.appendChild(btn);
         const tip = attachControlTooltip(doc, host, btn, 'Agents: none active');
         // Hover-intent / ArrowDown compact breakdown <imp-popover> (<= 300px) over <imp-list>/<imp-row> (WORKBENCH.md §5.5).
@@ -323,6 +335,8 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
             setPopoverOpen(false);
             navigateSwarm(doc, bus, ctx, {
                 view: 'agents',
+                agent: '',
+                focus: '',
                 ...(attentionOnly ? { status: 'attention' } : {}),
             });
         };
@@ -388,8 +402,11 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
             const holdMs = typeof params['workingHoldMs'] === 'number'
                 ? params['workingHoldMs']
                 : (mountOpts.workingHoldMs ?? DEFAULT_WORKING_HOLD_MS);
+            const selfId = typeof params['selfId'] === 'string' && params['selfId'].trim()
+                ? resolveViewerHandle(params['selfId'])
+                : resolveViewerHandle(mountOpts.getViewerUserName?.());
             const edges = collectGraphEdges(ctx.state, mq.items, aq.items, undefined, mountOpts.getEdges);
-            const graph = mq.items.length > 0 ? projectStoreGraph(mq.items, edges) : null;
+            const graph = mq.items.length > 0 ? projectStoreGraph(mq.items, edges, { selfId }) : null;
             const agents = projectAgents(aq.items, edges, nowMs, {
                 ...(staleAfterMs !== undefined ? { staleAfterMs } : {}),
                 ...(offlineTtlMs !== undefined ? { offlineTtlMs } : {}),
@@ -433,7 +450,11 @@ export function createSwarmAgentsPetFactory(mountOpts = {}) {
                 btn.dataset['glyph'] = r.glyph;
             else
                 delete btn.dataset['glyph'];
-            btn.setAttribute('aria-label', r.ariaLabel);
+            const online = r.counts.online;
+            const aria = online > 0 ? `${r.ariaLabel} (${online} online)` : r.ariaLabel;
+            countBadge.hidden = online <= 0;
+            countBadge.textContent = online > 99 ? '99+' : online > 0 ? String(online) : '';
+            btn.setAttribute('aria-label', aria);
             tip.text = r.tooltip;
             spriteBtn.dataset['mood'] = r.mood;
             spriteBtn.dataset['tone'] = r.tone;

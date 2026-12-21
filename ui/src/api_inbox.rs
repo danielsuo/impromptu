@@ -11,8 +11,8 @@ use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use impromptu_host::config::validate_json_schema;
-use impromptu_host::Part;
+use impromptu_core::rpc::validate_json_schema;
+use impromptu_turn::Part;
 use impromptu_services::parse_terminal_input_line;
 use impromptu_services::blobs::lookup_blob_mime_in_store;
 use impromptu_services::inbox::{

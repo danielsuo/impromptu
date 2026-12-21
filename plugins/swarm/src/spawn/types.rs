@@ -14,6 +14,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Parent response when a child emits `loop_breaker.escalate` or `turn.error`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -135,6 +139,11 @@ pub struct ChildSpec {
     pub meta: Value,
     #[serde(default)]
     pub reset_circuit: bool,
+    /// When `true` for a `proc://` child, omits `PR_SET_PDEATHSIG` / `kill_on_drop` and leaves the
+    /// child running (and online in Store) across graceful supervisor restarts (`app.shutdown` /
+    /// `SpawnHandle::shutdown_for_restart`). Explicit `agent_stop` and `shutdown_all` still reap it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub detach_on_shutdown: bool,
 }
 
 impl ChildSpec {

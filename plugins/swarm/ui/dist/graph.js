@@ -2,7 +2,7 @@
 // @generated
 // Pure Store graph projection, single Omni-Chat / Thread row builder & idempotent send ops (WORKBENCH.md §§2.3, 5.2, 5.4).
 // Zero channels in MVP, zero DOM dependencies, zero I/O, zero cross-plugin imports.
-import { extractAuxRefs, extractMentions, humanizeAuxFallback, normalizePrincipal, shortMessageId, } from './tokens.js';
+import { extractAuxRefs, extractMentions, formatHumanPrincipal, humanizeAuxFallback, isGenericHumanHandle, normalizePrincipal, normalizeUserHandle, resolveViewerHandle, shortMessageId, } from './tokens.js';
 export * from './tokens.js';
 export * from './mood.js';
 export const EDGE_REPLY_TO = 'reply_to';
@@ -40,9 +40,9 @@ function parseAttachments(raw) {
         const blobId = asStr(item['blobId'] ?? item['blob_id'] ?? item['sha256']);
         if (!blobId || !/^[a-z0-9][a-z0-9_-]{0,127}$/i.test(blobId))
             continue;
-        const name = cleanLine(asStr(item['name'] ?? item['title']) || blobId.slice(0, 12), 120);
-        const mime = asStr(item['mime'] ?? item['content_type']) || 'application/octet-stream';
-        const size = asNum(item['size'] ?? item['bytes']);
+        const name = cleanLine(asStr(item['name'] ?? item['filename'] ?? item['title']) || blobId.slice(0, 12), 120);
+        const mime = asStr(item['mime'] ?? item['mime_type'] ?? item['content_type']) || 'application/octet-stream';
+        const size = asNum(item['size'] ?? item['size_bytes'] ?? item['bytes']);
         const width = asNum(item['width']);
         const height = asNum(item['height']);
         out.push({
@@ -57,7 +57,22 @@ function parseAttachments(raw) {
     }
     return out;
 }
-function parseKnowledgeNode(node) {
+/** Selects the most specific author principal between `body.author` and `node.owner`. */
+function pickRawAuthor(bodyAuthor, nodeOwner, fallback) {
+    const ba = typeof bodyAuthor === 'string' ? bodyAuthor.trim() : '';
+    const no = typeof nodeOwner === 'string' ? nodeOwner.trim() : '';
+    if (!ba)
+        return no || fallback;
+    const baHuman = /^human:/i.test(ba) || isGenericHumanHandle(ba);
+    if (baHuman && isGenericHumanHandle(normalizeUserHandle(ba)) && /^human:/i.test(no)) {
+        const noHandle = normalizeUserHandle(no);
+        if (noHandle && !isGenericHumanHandle(noHandle))
+            return no;
+    }
+    return ba;
+}
+/** Projects a Store knowledge/artifact node into a `KnowledgeDoc`, resolving generic human authors to `viewerName`. */
+function parseKnowledgeNode(node, viewerName) {
     if (node.deleted)
         return null;
     const b = node.body;
@@ -85,7 +100,7 @@ function parseKnowledgeNode(node) {
                                         : 'doc');
     const title = cleanLine(asStr(b['title'] ?? b['name']) || humanizeAuxFallback('aux', node.id), 160);
     const summary = cleanLine(asStr(b['summary'] ?? b['description']), 280);
-    const author = normalizePrincipal(asStr(b['author']) || node.owner || 'unknown').id;
+    const author = normalizePrincipal(pickRawAuthor(asStr(b['author']), node.owner, 'unknown'), viewerName).id;
     const rawFmt = asStr(b['format']).toLowerCase();
     const mime = asStr(b['mime'] ?? b['content_type']).toLowerCase();
     const format = rawFmt === 'plot-json' ? 'plot-json'
@@ -180,14 +195,15 @@ function normalizeMonotonicSeqs(list) {
 export function projectStoreGraph(nodes, edges, opts = {}) {
     const knowledgeById = new Map();
     const drafts = new Map();
+    const deletedVersions = new Map();
     const confirmedOpIds = new Set();
     const outboxByNodeId = new Map();
-    const selfId = (opts.selfId ?? 'human').trim();
+    const selfId = resolveViewerHandle(opts.selfId);
     // Index active outbox message sends for optimistic delivery state + zero-duplicate reconciliation.
     const outbox = opts.outbox ?? [];
     for (const entry of outbox) {
         for (const op of entry.ops) {
-            if ('PutNode' in op && op.PutNode.id && op.PutNode.tags?.includes('message')) {
+            if ('PutNode' in op && op.PutNode.id && (op.PutNode.tags?.includes('message') || op.PutNode.tags?.includes('post'))) {
                 outboxByNodeId.set(op.PutNode.id, entry);
             }
         }
@@ -196,11 +212,31 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
     let hasMonotonicSeq = false;
     let hasMissingSeq = false;
     for (const node of nodes) {
-        if (node.deleted)
+        if (node.deleted) {
+            const prevDel = deletedVersions.get(node.id);
+            if (prevDel === undefined || node.version > prevDel)
+                deletedVersions.set(node.id, node.version);
+            const existing = drafts.get(node.id);
+            if (existing && existing.version <= node.version)
+                drafts.delete(node.id);
+            const existingDoc = knowledgeById.get(node.id);
+            if (existingDoc && existingDoc.version <= node.version) {
+                knowledgeById.delete(node.id);
+                if (existingDoc.blobId && knowledgeById.get(`blob:${existingDoc.blobId}`) === existingDoc) {
+                    knowledgeById.delete(`blob:${existingDoc.blobId}`);
+                }
+            }
+            continue;
+        }
+        const delVer = deletedVersions.get(node.id);
+        if (delVer !== undefined && node.version <= delVer)
             continue;
         if (!isMessageNode(node)) {
-            const doc = parseKnowledgeNode(node);
+            const doc = parseKnowledgeNode(node, selfId);
             if (doc) {
+                const prevDoc = knowledgeById.get(doc.id);
+                if (prevDoc && prevDoc.version > doc.version)
+                    continue;
                 knowledgeById.set(doc.id, doc);
                 if (doc.blobId && SHA256_RE.test(doc.blobId) && !knowledgeById.has(`blob:${doc.blobId}`)) {
                     knowledgeById.set(`blob:${doc.blobId}`, doc);
@@ -208,19 +244,31 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
             }
             continue;
         }
-        const b = node.body;
-        const rawBody = typeof b['body'] === 'string' ? b['body'] : typeof b['text'] === 'string' ? b['text'] : '';
-        const attachments = parseAttachments(b['attachments']);
-        if (!rawBody.trim() && attachments.length === 0)
+        const prevDraft = drafts.get(node.id);
+        if (prevDraft && prevDraft.version > node.version)
             continue;
-        const rawAuthor = asStr(b['author']) || node.owner || 'human';
-        const norm = normalizePrincipal(rawAuthor);
+        const b = node.body;
+        // Channel-posted `feedback` messages keep optional raw details in `body` and full formatted markdown in `text`.
+        const rawBody = node.tags.includes('feedback') && typeof b['text'] === 'string' && b['text'].trim()
+            ? b['text']
+            : typeof b['body'] === 'string' && b['body'].trim()
+                ? b['body']
+                : typeof b['text'] === 'string' ? b['text'] : '';
+        const attachments = parseAttachments(b['attachments']);
+        if (!rawBody.trim() && attachments.length === 0) {
+            if (prevDraft)
+                drafts.delete(node.id);
+            continue;
+        }
+        const rawAuthor = pickRawAuthor(asStr(b['author']), node.owner, 'human');
+        const norm = normalizePrincipal(rawAuthor, selfId);
         const createdAt = asNum(b['created_at'] ?? b['createdAt'] ?? b['created_ms'] ?? b['createdMs']) ?? node.updated_at;
         const explicitSeq = asNum(b['seq']);
         const seq = explicitSeq ?? createdAt;
         const opId = asStr(b['client_op_id'] ?? b['clientOpId']);
         const ob = outboxByNodeId.get(node.id);
-        const isOptimisticOnly = ob !== undefined && ob.status !== 'acked' && explicitSeq === null;
+        const baseVer = ob?.preconditions?.find((p) => 'NodeVersion' in p && p.NodeVersion.id === node.id)?.NodeVersion.expected ?? 0;
+        const isOptimisticOnly = ob !== undefined && ob.status !== 'acked' && explicitSeq === null && node.version <= baseVer;
         if (!isOptimisticOnly && opId)
             confirmedOpIds.add(opId);
         if (!isOptimisticOnly && explicitSeq !== null && explicitSeq < MONOTONIC_SEQ_MAX) {
@@ -243,6 +291,9 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
         const nodeRef = asStr(b['node_id'] ?? b['nodeId'] ?? b['about']);
         if (nodeRef)
             addUniq(about, nodeRef.replace(/^node:/, ''));
+        const taskRef = asStr(b['task_id'] ?? b['taskId']);
+        if (taskRef)
+            addUniq(about, taskRef.replace(/^node:/, ''));
         if (Array.isArray(b['about'])) {
             for (const x of b['about']) {
                 const xs = asStr(x).replace(/^node:/, '');
@@ -298,6 +349,7 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
             updatedAt: node.updated_at,
             version: node.version,
             tags: mergedTags,
+            channel: asStr(b['channel']),
             replyTo: explicitReply && explicitReply !== node.id ? explicitReply : null,
             mentions,
             about,
@@ -305,9 +357,9 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
             attachments,
             status,
             pending: isPending,
-            pendingStatus: ob?.status,
+            pendingStatus: isOptimisticOnly ? ob?.status : undefined,
             clientOpId: ob?.clientOpId ?? opId,
-            errorMessage: ob?.error?.message ?? ob?.conflict?.reason ?? '',
+            errorMessage: isOptimisticOnly ? (ob?.error?.message ?? ob?.conflict?.reason ?? '') : '',
             tainted: asBool(b['tainted']) || node.tags.includes('tainted'),
             isAudit,
         });
@@ -320,7 +372,7 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
             if (!('PutNode' in op))
                 continue;
             const pn = op.PutNode;
-            if (!pn.tags?.includes('message'))
+            if (!pn.tags?.includes('message') && !pn.tags?.includes('post'))
                 continue;
             const id = pn.id ?? `pending-${entry.clientOpId}`;
             const opId = asStr(pn.body['client_op_id'] ?? pn.body['clientOpId']) || entry.clientOpId;
@@ -331,13 +383,13 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
                     drafts.delete(id);
                 continue;
             }
-            if (drafts.has(id))
+            if (drafts.has(id) || deletedVersions.has(id))
                 continue;
             const rawBody = typeof pn.body['body'] === 'string' ? pn.body['body'] : typeof pn.body['text'] === 'string' ? pn.body['text'] : '';
             const attachments = parseAttachments(pn.body['attachments']);
             if (!rawBody.trim() && attachments.length === 0)
                 continue;
-            const norm = normalizePrincipal(asStr(pn.body['author']) || selfId);
+            const norm = normalizePrincipal(asStr(pn.body['author']) || selfId, selfId);
             const createdAt = asNum(pn.body['created_at'] ?? pn.body['createdAt']) ?? entry.createdAt;
             const replyRef = asStr(pn.body['reply_to'] ?? pn.body['replyTo'] ?? pn.body['thread_id'] ?? pn.body['threadId']).replace(/^node:/, '');
             const isFailed = entry.status === 'failed' || entry.status === 'conflict';
@@ -380,6 +432,7 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
                 updatedAt: createdAt,
                 version: 0,
                 tags: pendingTags,
+                channel: asStr(pn.body['channel']),
                 replyTo: replyRef && replyRef !== id ? replyRef : null,
                 mentions,
                 about,
@@ -509,6 +562,7 @@ export function projectStoreGraph(nodes, edges, opts = {}) {
             updatedAt: d.updatedAt,
             version: d.version,
             tags: d.tags,
+            ...(d.channel ? { channel: d.channel } : {}),
             replyTo: d.replyTo,
             rootId,
             mentions: d.mentions,
@@ -657,7 +711,7 @@ export function buildOmniRows(messages, opts = {}) {
     const watermark = typeof opts.unreadWatermarkSeq === 'number' && Number.isFinite(opts.unreadWatermarkSeq)
         ? opts.unreadWatermarkSeq
         : null;
-    const selfLower = (opts.selfId ?? 'human').trim().toLowerCase();
+    const selfLower = normalizeUserHandle(opts.selfId ?? '') || 'user';
     const winMs = opts.groupWindowMs ?? AUTHOR_GROUP_WINDOW_MS;
     const expanded = opts.expandedAuditKeys;
     const tzOffMs = new Date().getTimezoneOffset() * 60_000;
@@ -761,7 +815,7 @@ export function buildSendMessageOps(input) {
     const mentions = extractMentions(input.text);
     const auxRefs = extractAuxRefs(input.text);
     const replyTo = input.replyTo?.trim() || null;
-    const author = (input.author ?? 'human').trim() || 'human';
+    const author = formatHumanPrincipal(input.author);
     // Keep `PutNode.tags` strictly `['message']` so capability-scoped `opScopes` never rejects topic tags;
     // persist extra user topic tags in `body.tags` (merged back on projection for `#tag` / `tag:` filtering).
     const extraTags = [];
@@ -784,11 +838,14 @@ export function buildSendMessageOps(input) {
         ...(typeof a.width === 'number' ? { width: a.width } : {}),
         ...(typeof a.height === 'number' ? { height: a.height } : {}),
     }));
+    const rawChannel = input.channel?.trim().toLowerCase() ?? '';
+    const channel = rawChannel.startsWith('channel:') ? rawChannel.slice(8).trim() : rawChannel.replace(/^#/, '').trim();
     const body = {
         body: input.text,
         author,
         created_at: input.createdAt,
         client_op_id: input.clientOpId,
+        ...(channel && channel !== 'main' ? { channel } : {}),
         ...(mentions.length > 0 ? { to: [...mentions] } : {}),
         ...(replyTo ? { thread_id: replyTo, reply_to: replyTo } : {}),
         ...(cleanAbout.length > 0 ? { about: [...cleanAbout] } : {}),
@@ -796,8 +853,9 @@ export function buildSendMessageOps(input) {
         ...(extraTags.length > 0 ? { tags: [...extraTags] } : {}),
         ...(attJson.length > 0 ? { attachments: attJson } : {}),
     };
+    const nodeTags = channel && channel !== 'main' ? ['message', `channel:${channel}`] : ['message'];
     const ops = [
-        { PutNode: { id: input.id, tags: ['message'], body } },
+        { PutNode: { id: input.id, tags: nodeTags, body } },
     ];
     if (replyTo) {
         ops.push({ PutEdge: { src: input.id, dst: `node:${replyTo}`, kind: EDGE_REPLY_TO } });

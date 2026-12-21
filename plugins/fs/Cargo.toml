@@ -27,7 +27,12 @@ path = "tests/remote_backend_test.rs"
 name = "rpc_contract_test"
 path = "tests/rpc_contract_test.rs"
 
+[[test]]
+name = "attachments_test"
+path = "tests/attachments_test.rs"
+
 [dependencies]
+impromptu_turn.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 globset.workspace = true
@@ -36,7 +41,8 @@ grep-regex.workspace = true
 grep-searcher.workspace = true
 ignore.workspace = true
 impromptu_core.workspace = true
-impromptu_host.workspace = true
+impromptu_shell.workspace = true
+impromptu_store.workspace = true
 infer.workspace = true
 notify.workspace = true
 schemars.workspace = true

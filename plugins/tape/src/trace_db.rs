@@ -1,10 +1,16 @@
 //! Bounded SQLite WAL `agent_traces` store (`traces.db`) and [`TapeTrajectory`] observer.
 
 use crate::non_empty;
-use impromptu_host::config::{redact_json, redact_secrets};
+use impromptu_core::redact::{redact_json, redact_secrets};
 use impromptu_core::{lock_or_recover, Context, Func, Output};
-use impromptu_host::{overlay_state_keys, ContextTurnExt, InputTurnExt, TurnState as State, ToolResult};
-pub use impromptu_host::config::traces_db_path_for_store;
+use impromptu_turn::{
+    overlay_state_keys,
+    ContextTurnExt,
+    InputTurnExt,
+    TurnState as State,
+    ToolResult,
+};
+pub use impromptu_core::config::traces_db_path_for_store;
 use impromptu_store::{ensure_sqlite_parent_dir, retry_sqlite_busy, sq, sqlite_wal_init_sql};
 use rusqlite::{params, types::Value as Sv, Connection, TransactionBehavior::Immediate};
 use schemars::JsonSchema;

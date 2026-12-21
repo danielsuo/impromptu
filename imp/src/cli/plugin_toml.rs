@@ -1,7 +1,7 @@
 //! Comment-preserving `config.toml` updates for `[plugins]` and `[plugins.<name>]`.
 
-use impromptu_host::config::write_file_atomic;
-use impromptu_host::plugin::RESERVED_PLUGINS_TABLE_KEYS;
+use impromptu_core::config::write_file_atomic;
+use impromptu_core::plugin::RESERVED_PLUGINS_TABLE_KEYS;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use toml_edit::{Array, DocumentMut, Item, Table, Value as TomlValue};

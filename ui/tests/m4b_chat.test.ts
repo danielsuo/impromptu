@@ -363,4 +363,12 @@ describe('Phase 2 M4-B — pure ranking, trigger, frecency, draft, IME & timesta
     const palBlocks = parseMarkdownBlocks('>theme');
     assert.deepEqual(palBlocks, [{ kind: 'p', inlines: [{ kind: 'text', text: '>theme' }] }]);
   });
+
+  it('task-6336: <imp-feed> has zero synthetic JS overscroll wrappers, cancelOverscroll, or non-passive touch listeners', () => {
+    const feedTs = readFileSync(join(UI_DIR, 'components', 'feed.ts'), 'utf8');
+    const feedCss = readFileSync(join(UI_DIR, 'components', 'feed.css'), 'utf8');
+    assert.equal(/imp-feed-clip|imp-feed-bounce|overscrollClip|overscrollTarget|cancelOverscroll/.test(feedTs), false);
+    assert.equal(/imp-feed-clip|imp-feed-bounce/.test(feedCss), false);
+    assert.equal(/passive\s*:\s*false/.test(feedTs), false);
+  });
 });

@@ -57,6 +57,7 @@ pub fn with_builtin_tape_plugin(mut cfg: ServerConfig) -> ServerConfig {
 }
 
 pub fn open_store(db: &str) -> (TempDir, PathBuf, Store) {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     let t = tempfile::tempdir().unwrap();
     let p = t.path().join(db);
     (t, p.clone(), impromptu_store::open_store_path(&p).unwrap())

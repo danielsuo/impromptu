@@ -2,15 +2,31 @@
 //! [`MethodSpec`] catalog for `plugins/telemetry/` (honoring `verifiers/doctor.sh:1205`).
 
 use crate::usage_store::UsageRecord;
-pub use impromptu_host::plugin::{
-    contract_method_spec, CallbackDecl, CallbackDelivery, CallbackMode, EventHandleResult,
-    EventParams, HelloParams, HelloReply, ShutdownParams, StateView, TableColDecl, TableDecl,
-    TableIndexDecl, ToolsListResult, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_EMIT,
-    METHOD_EVENT_HANDLE, METHOD_EVENT_OBSERVE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
-    METHOD_STORE_TABLE_GET, METHOD_STORE_TABLE_PUT, METHOD_TOOLS_LIST,
+pub use impromptu_core::plugin::{
+    CallbackDecl,
+    CallbackDelivery,
+    CallbackMode,
+    EventParams,
+    HelloParams,
+    HelloReply,
+    ShutdownParams,
+    StateView,
+    TableColDecl,
+    TableDecl,
+    TableIndexDecl,
+    ToolsListResult,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_EMIT,
+    METHOD_EVENT_HANDLE,
+    METHOD_EVENT_OBSERVE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_LIST,
 };
-pub use impromptu_host::rpc::{CancelParams, MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
-use impromptu_host::JsonSchema;
+pub use impromptu_turn::plugin::{contract_method_spec, EventHandleResult};
+pub use impromptu_store::rpc::{METHOD_STORE_TABLE_GET, METHOD_STORE_TABLE_PUT};
+pub use impromptu_core::rpc::{CancelParams, MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
+use impromptu_turn::JsonSchema;
 use impromptu_store::{ColType, StoreRecord};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -210,13 +226,19 @@ pub fn telemetry_plugin_methods() -> Vec<MethodSpec> {
 /// Host-side `core::rpc` methods invoked by `telemetry` (`event/emit`, `store/table_get`,
 /// `store/table_put`).
 pub fn telemetry_host_methods() -> Vec<MethodSpec> {
+    let store_host = impromptu_store::rpc::store_host_methods();
+    let find_store = |m: &str| {
+        store_host
+            .iter()
+            .find(|s| s.method == m)
+            .cloned()
+            .unwrap_or_else(|| panic!("impromptu_store contract missing {m}"))
+    };
     vec![
         contract_method_spec(METHOD_EVENT_EMIT)
             .expect("core plugin contract missing METHOD_EVENT_EMIT"),
-        contract_method_spec(METHOD_STORE_TABLE_GET)
-            .expect("core plugin contract missing METHOD_STORE_TABLE_GET"),
-        contract_method_spec(METHOD_STORE_TABLE_PUT)
-            .expect("core plugin contract missing METHOD_STORE_TABLE_PUT"),
+        find_store(METHOD_STORE_TABLE_GET),
+        find_store(METHOD_STORE_TABLE_PUT),
     ]
 }
 

@@ -7440,6 +7440,14 @@
           }
         },
         {
+          "kind": "js",
+          "name": "isInHorizontalScroller",
+          "declaration": {
+            "name": "isInHorizontalScroller",
+            "module": "ui/components/nav_stack.js"
+          }
+        },
+        {
           "kind": "custom-element-definition",
           "name": "imp-nav-stack",
           "declaration": {
@@ -9355,7 +9363,7 @@
       "declarations": [
         {
           "kind": "class",
-          "description": "<imp-scroll> — native 60fps scroll container, sticky pin=\"bottom\", rubber-band & root PTR.",
+          "description": "<imp-scroll> — native 60fps scroll container, sticky pin=\"bottom\", native OS overscroll & opt-in root PTR.",
           "name": "ImpScroll",
           "superclass": {
             "name": "HTMLElement"
@@ -9462,16 +9470,6 @@
               "readonly": true,
               "type": {
                 "text": "ReadonlySignal<number>"
-              }
-            },
-            {
-              "kind": "method",
-              "name": "cancelOverscroll",
-              "privacy": "public",
-              "return": {
-                "type": {
-                  "text": "void"
-                }
               }
             },
             {

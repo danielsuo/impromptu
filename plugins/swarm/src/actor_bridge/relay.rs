@@ -1,6 +1,9 @@
 //! Symmetric wake/human relay, child HMAC token minting, in-proc RPC store opening, and control-event dispatch.
 
 use super::spawn_ext::InprocSharedStoreOpener;
+use super::watchdog::{
+    clear_paged_out_meta, clear_paged_out_meta_map, PageInOutcome, EVENT_AGENT_ERROR, TAG_PAGED_OUT,
+};
 use super::{ActorBridge, HUMAN_SCHEME, TAG_STATUS_STARTING};
 use crate::actors::{
     actor_delete, actor_get, actor_handles_for, actor_patch_meta, agent_list, canonical_actor_id,
@@ -18,10 +21,10 @@ use crate::spawn::{
     InprocOptions, SpawnWorkspace, AGENT_SCHEME, INPROC_SCHEME, PROC_SCHEME, STDIO_SCHEME,
 };
 use impromptu_core::{Context, Event};
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 use impromptu_store::{
-    build_store_registry_with_auth, generate_store_secret, mint_principal_token_for_socket,
-    mint_store_auth_token,
+    build_store_registry_with_auth, epoch_now_ms, generate_store_secret,
+    mint_principal_token_for_socket, mint_store_auth_token,
     watcher::{build_mid_turn_preview_event, has_matching_event_between},
     AttachedStore, Caller, RpcStoreBackend, Store, StoreEvent, StoreOpenParams,
     StoreServerAuth, StoreServerOpener, StoreWatchFilter, DEFAULT_AUTH_SCOPE,
@@ -141,6 +144,16 @@ impl ActorBridge {
     /// or any zero-supervision external endpoint URI (`unix:///...`, `http(s)://...`, `ui://...`)
     /// registered on the target Actor node.
     pub async fn relay_wake_deliver(&self, ev: &StoreEvent) -> Result<bool, String> {
+        self.relay_wake_deliver_at(ev, epoch_now_ms(), false, None).await
+    }
+
+    pub(super) async fn relay_wake_deliver_at(
+        &self,
+        ev: &StoreEvent,
+        now_ms: i64,
+        is_retry: bool,
+        escalation_override: Option<&str>,
+    ) -> Result<bool, String> {
         let target = ev
             .payload
             .get("target")
@@ -157,10 +170,71 @@ impl ActorBridge {
                 let Some(prev_seq) = self.claim_relay_seq(&canonical, ev.seq) else {
                     return Ok(false);
                 };
-                let was_running = self.cfg.spawn.is_running(agent_id);
-                let paged_in = if !was_running {
-                    match self.maybe_page_in_actor_locked(agent_id, &canonical).await {
-                        Ok(v) => v,
+                let self_bare =
+                    strip_agent_prefix(&self.cfg.spawn.config().self_principal).to_string();
+                let is_self = strip_agent_prefix(agent_id) == self_bare;
+                if is_self && self.role_fork.config().any_enabled() {
+                    if ev
+                        .payload
+                        .get(crate::role_fork::PAYLOAD_FORK_DISPATCH_ID)
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| self.role_fork.was_dispatch_pushed(id))
+                    {
+                        return Ok(false);
+                    }
+                    let mid_turn_hint = self.local_turn_active(&canonical);
+                    match self
+                        .role_fork
+                        .route_wake(
+                            &self.cfg.store,
+                            &self.cfg.spawn,
+                            &canonical,
+                            ev,
+                            mid_turn_hint,
+                            now_ms,
+                        )
+                        .await
+                    {
+                        Ok(decision) if decision.suppresses_trunk_delivery() => {
+                            self.advance_relayed_seq(&canonical, ev.seq);
+                            self.record_relayed_wake(&canonical, ev.seq);
+                            return Ok(true);
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            self.release_relay_seq(&canonical, ev.seq, prev_seq);
+                            return Err(err);
+                        }
+                    }
+                }
+                let mut is_running = self.cfg.spawn.is_running(agent_id);
+                let paged_in = if !is_running {
+                    match self
+                        .maybe_page_in_actor_locked(
+                            agent_id,
+                            &canonical,
+                            ev,
+                            now_ms,
+                            is_retry,
+                            escalation_override,
+                        )
+                        .await
+                    {
+                        Ok(PageInOutcome::Started) => {
+                            is_running = true;
+                            true
+                        }
+                        Ok(PageInOutcome::NotApplicable) => {
+                            is_running = self.cfg.spawn.is_running(agent_id);
+                            if !is_running {
+                                self.cancel_page_in_retry(&canonical);
+                            }
+                            false
+                        }
+                        Ok(PageInOutcome::Deferred) => {
+                            self.release_relay_seq(&canonical, ev.seq, prev_seq);
+                            return Ok(false);
+                        }
                         Err(err) => {
                             self.release_relay_seq(&canonical, ev.seq, prev_seq);
                             return Err(err);
@@ -169,46 +243,122 @@ impl ActorBridge {
                 } else {
                     false
                 };
+                let queued_wakes = if is_running {
+                    self.take_page_in_pending_wakes(&canonical)
+                } else {
+                    Vec::new()
+                };
                 // Forward directly only to supervised runtimes with an out-of-Store push channel
                 // (`inproc://`, `stdio://`, or registered remote transports). `proc://` children
                 // consume `wake.deliver` directly from their own `StoreWatcher`; pushing through
                 // `deliver_agent_event` would fall back to `send_fallback` and re-emit a duplicate
                 // `StoreEvent` at `seq' > ev.seq` with parent-attributed metadata.
                 if let Some(endpoint) = self.direct_push_endpoint(agent_id) {
+                    let mut to_deliver: Vec<&StoreEvent> = queued_wakes
+                        .iter()
+                        .filter(|q| {
+                            if ev.seq > 0 {
+                                q.seq != ev.seq
+                            } else {
+                                q.payload != ev.payload || q.created_at != ev.created_at
+                            }
+                        })
+                        .collect();
+                    to_deliver.push(ev);
+                    to_deliver.sort_by_key(|w| w.seq);
                     let mid_turn = match self.local_turn_active(&canonical) {
                         Some(active) => active,
                         None => self.is_store_turn_active(&canonical).await.unwrap_or(false),
                     };
-                    let urgent = is_urgent_event(ev);
-                    let outbound = if mid_turn && urgent {
-                        build_urgent_interrupt_event(ev, &canonical)
-                    } else if mid_turn {
-                        build_mid_turn_preview_event(ev, None)
-                    } else if urgent {
-                        Event::new(crate::attention_cap::EVENT_WAKE_DELIVER, ev.payload.clone())
+                    let mut last_ok_seq = prev_seq;
+                    for wake_ev in to_deliver {
+                        if wake_ev
+                            .payload
+                            .get(crate::role_fork::PAYLOAD_FORK_DISPATCH_ID)
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| self.role_fork.was_dispatch_pushed(id))
+                        {
+                            last_ok_seq = last_ok_seq.max(wake_ev.seq);
+                            self.advance_relayed_seq(&canonical, wake_ev.seq);
+                            continue;
+                        }
+                        if self.role_fork.config().any_enabled() {
+                            match self
+                                .role_fork
+                                .route_wake(
+                                    &self.cfg.store,
+                                    &self.cfg.spawn,
+                                    &canonical,
+                                    wake_ev,
+                                    Some(mid_turn),
+                                    now_ms,
+                                )
+                                .await
+                            {
+                                Ok(decision) if decision.suppresses_trunk_delivery() => {
+                                    last_ok_seq = last_ok_seq.max(wake_ev.seq);
+                                    self.advance_relayed_seq(&canonical, wake_ev.seq);
+                                    self.record_relayed_wake(&canonical, wake_ev.seq);
+                                    if wake_ev.seq > 0 {
+                                        self.advance_watcher_cursor_monotonic(
+                                            &canonical,
+                                            wake_ev.seq,
+                                        )
+                                        .await;
+                                    }
+                                    continue;
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    self.release_relay_seq(&canonical, ev.seq, last_ok_seq);
+                                    return Err(err);
+                                }
+                            }
+                        }
+                        let urgent = is_urgent_event(wake_ev);
+                        let outbound = if mid_turn && urgent {
+                            build_urgent_interrupt_event(wake_ev, &canonical)
+                        } else if mid_turn {
+                            build_mid_turn_preview_event(wake_ev, None)
+                        } else if urgent {
+                            Event::new(
+                                crate::attention_cap::EVENT_WAKE_DELIVER,
+                                wake_ev.payload.clone(),
+                            )
                             .with_priority(1)
-                    } else {
-                        Event::new(crate::attention_cap::EVENT_WAKE_DELIVER, ev.payload.clone())
-                    };
-                    if let Err(err) = self.cfg.spawn.deliver_uri_event(&endpoint, outbound).await {
-                        self.release_relay_seq(&canonical, ev.seq, prev_seq);
-                        return Err(err);
-                    }
-                    self.record_relayed_wake(&canonical, ev.seq);
-                    if mid_turn && ev.seq > 0 {
-                        self.advance_watcher_cursor_monotonic(&canonical, ev.seq).await;
+                        } else {
+                            Event::new(
+                                crate::attention_cap::EVENT_WAKE_DELIVER,
+                                wake_ev.payload.clone(),
+                            )
+                        };
+                        if let Err(err) = self.cfg.spawn.deliver_uri_event(&endpoint, outbound).await
+                        {
+                            self.release_relay_seq(&canonical, ev.seq, last_ok_seq);
+                            return Err(err);
+                        }
+                        last_ok_seq = last_ok_seq.max(wake_ev.seq);
+                        self.advance_relayed_seq(&canonical, wake_ev.seq);
+                        self.record_relayed_wake(&canonical, wake_ev.seq);
+                        if mid_turn && wake_ev.seq > 0 {
+                            self.advance_watcher_cursor_monotonic(&canonical, wake_ev.seq).await;
+                        }
                     }
                     return Ok(true);
                 }
-                if paged_in {
-                    // Re-paged-in `proc://` agents consume `wake.deliver` directly from Store.
+                if is_running {
+                    // `proc://` children consume `wake.deliver` directly from Store; record every
+                    // relayed/queued wake so a racing `page_out_worker` skips stopping it early.
+                    for q in &queued_wakes {
+                        if q.seq > 0 && q.seq != ev.seq {
+                            self.advance_relayed_seq(&canonical, q.seq);
+                            self.record_relayed_wake(&canonical, q.seq);
+                        }
+                    }
                     self.record_relayed_wake(&canonical, ev.seq);
-                    return Ok(true);
-                }
-                if was_running {
-                    // Running `proc://` child consumes `wake.deliver` from Store directly; mark the
-                    // wake so a racing `page_out_worker` skips stopping it before it wakes.
-                    self.record_relayed_wake(&canonical, ev.seq);
+                    if paged_in {
+                        return Ok(true);
+                    }
                 }
                 prev_seq
             };
@@ -256,6 +406,77 @@ impl ActorBridge {
         })
         .await
         .map_err(|e| e.to_string())?
+    }
+
+    pub(super) async fn deliver_fork_exit_plan(&self, plan: crate::role_fork::ForkExitPlan) {
+        if let (Some(orig), Some(receipt)) = (plan.recovery_wake.as_ref(), plan.receipt.as_ref()) {
+            let (dispatch_id, payload, local_ev) =
+                crate::role_fork::build_recovery_wake(&plan.trunk_canonical, orig, receipt);
+            self.dispatch_trunk_fork_wake(
+                &plan.trunk_canonical,
+                &plan.trunk_bare,
+                &plan.fork_principal,
+                dispatch_id,
+                payload,
+                local_ev,
+            )
+            .await;
+        }
+        let prior_id = plan.receipt.as_ref().map(|r| r.id.as_str());
+        for (idx, fu) in plan.queued_followups.iter().enumerate() {
+            let (dispatch_id, payload, local_ev) =
+                crate::role_fork::build_followup_wake(&plan.trunk_canonical, fu, prior_id, idx);
+            self.dispatch_trunk_fork_wake(
+                &plan.trunk_canonical,
+                &plan.trunk_bare,
+                &plan.fork_principal,
+                dispatch_id,
+                payload,
+                local_ev,
+            )
+            .await;
+        }
+    }
+
+    async fn dispatch_trunk_fork_wake(
+        &self,
+        trunk_canonical: &str,
+        trunk_bare: &str,
+        fork_principal: &str,
+        dispatch_id: String,
+        payload: Value,
+        local_ev: Event,
+    ) {
+        let cfg = self.cfg.spawn.config();
+        let self_bare = strip_agent_prefix(&cfg.self_principal).to_string();
+        // Record `dispatch_id` before emitting the durable Store mirror so the trunk's
+        // `StoreWatcher` wrapper / control loop never delivers a duplicate copy.
+        if trunk_bare == self_bare {
+            if let Some(ref sink) = cfg.parent_sink {
+                self.role_fork.mark_dispatch_pushed(dispatch_id);
+                sink.push(local_ev);
+            }
+        } else if let Some(endpoint) = self.direct_push_endpoint(trunk_bare) {
+            let ev = Event::new(crate::attention_cap::EVENT_WAKE_DELIVER, payload.clone());
+            if self.cfg.spawn.deliver_uri_event(&endpoint, ev).await.is_ok() {
+                self.role_fork.mark_dispatch_pushed(dispatch_id);
+            }
+        }
+        let st = self.cfg.store.clone();
+        let tc = trunk_canonical.to_string();
+        let fp = fork_principal.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(err) = crate::role_fork::emit_durable_trunk_wake(
+                &st,
+                Some(fp.as_str()),
+                &self_bare,
+                &tc,
+                payload,
+            ) {
+                eprintln!("[role_fork] failed to emit durable wake for '{tc}': {err}");
+            }
+        })
+        .await;
     }
 
     fn direct_push_endpoint(&self, agent_id: &str) -> Option<String> {
@@ -550,6 +771,9 @@ impl ActorBridge {
                     return Err("agent.stop missing 'principal'".into());
                 };
                 let delete = p.get("delete").and_then(Value::as_bool).unwrap_or(false);
+                if let Ok(cid) = canonical_actor_id(strip_agent_prefix(principal)) {
+                    self.cancel_page_in_retry(&cid);
+                }
                 self.cfg
                     .spawn
                     .tool_stop(AgentStopArgs {
@@ -575,6 +799,9 @@ impl ActorBridge {
                                 "[swarm] failed marking manually_stopped on '{bare}': {err}"
                             );
                         }
+                        if let Err(err) = clear_paged_out_meta(&st, &bare) {
+                            eprintln!("[swarm] failed clearing paged_out on '{bare}': {err}");
+                        }
                         for ex in &extras {
                             let _ = actor_patch_meta(
                                 ex,
@@ -583,6 +810,7 @@ impl ActorBridge {
                                 [(META_MANUALLY_STOPPED.into(), Some(json!(true)))],
                                 None,
                             );
+                            let _ = clear_paged_out_meta(ex, &bare);
                         }
                     })
                     .await;
@@ -593,6 +821,9 @@ impl ActorBridge {
                 let Some(principal) = p.get("principal").and_then(Value::as_str) else {
                     return Err("agent.delete missing 'principal'".into());
                 };
+                if let Ok(cid) = canonical_actor_id(strip_agent_prefix(principal)) {
+                    self.cancel_page_in_retry(&cid);
+                }
                 self.cfg
                     .spawn
                     .tool_stop(AgentStopArgs {
@@ -637,21 +868,23 @@ impl ActorBridge {
                 })
             })
             .or_else(|| self.cfg.default_model.clone());
-        let old_handles = existing.map(Actor::handles_list).unwrap_or_default();
+        let mut old_handles = existing.map(Actor::handles_list).unwrap_or_default();
+        if !starting {
+            old_handles.retain(|h| !h.trim().eq_ignore_ascii_case(TAG_PAGED_OUT));
+        }
         let handles = actor_handles_for(Some(&spec.principal), spec.role.as_deref(), &old_handles);
 
         let mut tags = Vec::new();
         for t in &spec.tags {
             let clean = t.trim().to_ascii_lowercase();
-            if !clean.is_empty() && !tags.contains(&clean) {
+            if !clean.is_empty() && (starting || clean != TAG_PAGED_OUT) && !tags.contains(&clean) {
                 tags.push(clean);
             }
         }
         if let Some(ref m) = model {
-            let mtag = format!("model:{}", m.trim().to_ascii_lowercase());
-            if !tags.contains(&mtag) {
-                tags.push(mtag);
-            }
+            let mtag = format!("{}{}", crate::actors::TAG_PREFIX_MODEL, m.trim().to_ascii_lowercase());
+            tags.retain(|t| !t.starts_with(crate::actors::TAG_PREFIX_MODEL));
+            tags.push(mtag);
         }
         if let Some(ref ch) = spec.channel {
             let ctag = format!("channel:{}", ch.trim().trim_start_matches('#').to_ascii_lowercase());
@@ -669,8 +902,15 @@ impl ActorBridge {
             .unwrap_or_else(|| json!({}));
         meta["parent_agent_id"] = json!(parent);
         meta["depth"] = json!(child_depth);
+        let was_starting =
+            existing.is_some_and(|a| a.tags.iter().any(|t| t == TAG_STATUS_STARTING));
         if let Some(obj) = meta.as_object_mut() {
-            obj.remove("active_turn");
+            // Clear stale active-turn markers on pre-commit (`starting = true`) or external
+            // re-registration, never during `after_started` for an already-launched child that
+            // may have already persisted `active_turn = true` on its first `turn.start`.
+            if starting || !was_starting {
+                crate::activity::clear_active_turn_meta(obj);
+            }
             obj.remove(META_MANUALLY_STOPPED);
         }
         if let Some(ref m) = model {
@@ -692,6 +932,13 @@ impl ActorBridge {
                 for (k, v) in extra {
                     dst.insert(k.clone(), v.clone());
                 }
+            }
+        }
+        // Preserve `paged_out` during `before_spawn` (`starting == true`) so a failed spawn
+        // rollback keeps the actor eligible for retry; clear it once `after_started` commits.
+        if !starting {
+            if let Some(obj) = meta.as_object_mut() {
+                clear_paged_out_meta_map(obj);
             }
         }
 
@@ -768,10 +1015,11 @@ impl ActorBridge {
             {
                 continue;
             }
-            if self.cfg.spawn.is_running(&bare) {
+            if self.cfg.spawn.is_running(&bare) || self.role_fork.is_tracked_fork(&bare) {
                 continue;
             }
-            let is_ephemeral = super::watchdog::is_ephemeral_agent(&actor);
+            let is_fork = crate::role_fork::is_fork_actor(&actor);
+            let is_ephemeral = is_fork || super::watchdog::is_ephemeral_agent(&actor);
             let is_paged_out = super::watchdog::is_paged_out_actor(&actor);
             let manually_stopped =
                 actor.meta.get(META_MANUALLY_STOPPED).and_then(Value::as_bool) == Some(true);
@@ -780,6 +1028,22 @@ impl ActorBridge {
                 && (actor.spec.get("keep_alive").and_then(Value::as_bool) == Some(true)
                     || has_tag(TAG_USER_CREATED)
                     || has_tag(TAG_STANDING));
+
+            // Preserve surviving detached `proc://` pool children so `TaskDispatcher` can re-adopt
+            // their live PIDs instead of treating them as offline/retired and double-spawning.
+            if !is_persisted_standing && !is_fork {
+                let actor_pid = actor
+                    .meta
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|p| u32::try_from(p).ok());
+                let actor_trace_id = actor.meta.get("trace_id").and_then(Value::as_str);
+                if actor_pid.is_some_and(|pid| {
+                    crate::role_pool::is_live_detached_pool_child_pid(pid, actor_trace_id)
+                }) {
+                    continue;
+                }
+            }
 
             if is_persisted_standing && !is_paged_out && !manually_stopped {
                 match self
@@ -814,14 +1078,19 @@ impl ActorBridge {
                         eprintln!(
                             "[swarm] boot reconcile failed to restart persisted worker '{bare}': {err}"
                         );
-                        if !actor.offline {
+                        if !actor.offline && !self.cfg.spawn.is_running(&bare) {
                             mark_actor_offline_clean(&self.cfg.store, &self.cfg.extra_stores, &bare)
                                 .await;
                         }
                     }
                 }
             } else if is_ephemeral && !is_paged_out {
-                if !actor.offline || !is_retired_actor(&actor) {
+                let already_retired = if is_fork {
+                    crate::role_fork::is_fork_actor_retired(&actor)
+                } else {
+                    is_retired_actor(&actor)
+                };
+                if !actor.offline || !already_retired {
                     mark_actor_retired_clean(
                         &self.cfg.store,
                         &self.cfg.extra_stores,
@@ -866,13 +1135,14 @@ impl ActorBridge {
                         let caller = Caller::new(&this.cfg.spawn.config().self_principal);
                         let _ = this.cfg.store.emit_event(
                             &caller,
-                            "agent.error",
+                            EVENT_AGENT_ERROR,
                             &ev.target,
                             Some(json!({"kind": ev.kind, "error": err})),
                         );
                         eprintln!("[swarm] control event '{}' failed: {err}", ev.kind);
                     }
                 }
+                let _ = this.retry_pending_page_ins(epoch_now_ms()).await;
                 tokio::select! {
                     _ = shutdown.cancelled() => return,
                     _ = tokio::time::sleep(Duration::from_millis(50)) => {}
@@ -921,10 +1191,10 @@ async fn mark_actor_offline_clean(store: &Store, extra_stores: &[Store], bare: &
     let bare_c = bare.to_string();
     let _ = tokio::task::spawn_blocking(move || {
         let caller = Caller::new(&bare_c);
-        let _ = actor_patch_meta(&st, &caller, &bare_c, [("active_turn".into(), None)], None);
+        let _ = actor_patch_meta(&st, &caller, &bare_c, crate::activity::clear_active_turn_patch(), None);
         mark_actor_offline(&st, &bare_c);
         for ex in &extras {
-            let _ = actor_patch_meta(ex, &caller, &bare_c, [("active_turn".into(), None)], None);
+            let _ = actor_patch_meta(ex, &caller, &bare_c, crate::activity::clear_active_turn_patch(), None);
             mark_actor_offline(ex, &bare_c);
         }
     })
@@ -943,9 +1213,20 @@ async fn mark_actor_retired_clean(
     let reason_c = reason.to_string();
     let _ = tokio::task::spawn_blocking(move || {
         let caller = Caller::new(&bare_c);
-        let _ = mark_actor_retired_as(&st, Some(&caller), &bare_c, Some(&reason_c));
+        let retire_one = |s: &Store| {
+            let is_fork = actor_get(s, &bare_c)
+                .ok()
+                .flatten()
+                .is_some_and(|a| crate::role_fork::is_fork_actor(&a));
+            if is_fork {
+                let _ = crate::role_fork::retire_fork_actor(s, Some(&caller), &bare_c, Some(&reason_c));
+            } else {
+                let _ = mark_actor_retired_as(s, Some(&caller), &bare_c, Some(&reason_c));
+            }
+        };
+        retire_one(&st);
         for ex in &extras {
-            let _ = mark_actor_retired_as(ex, Some(&caller), &bare_c, Some(&reason_c));
+            retire_one(ex);
         }
     })
     .await;

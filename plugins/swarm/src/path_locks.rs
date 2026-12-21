@@ -84,7 +84,7 @@ impl Plugin for PathLocks {
             return Ok(());
         }
         let cfg = self.clone();
-        ctx.func(impromptu_host::annotate_contract(
+        ctx.func(impromptu_core::annotate_contract(
             Func::on(
                 PATH_LOCKS_NAME,
                 [EVENT_STORE_COMMIT_BEFORE, EVENT_STORE_COMMIT_AFTER, EVENT_CRON_TICK],

@@ -1,5 +1,10 @@
 //! Multi-group out-of-process `impromptu-fs` NDJSON runtime (`fs` + `safe_fs`) and `PluginSpec` builder.
 
+use crate::attachments::{
+    list_attachments, read_attachment, upload_attachment, AttachmentListParams,
+    AttachmentReadParams, AttachmentUploadParams, FsAttachmentScope, METHOD_ATTACHMENTS_LIST,
+    METHOD_ATTACHMENTS_READ, METHOD_ATTACHMENTS_UPLOAD,
+};
 use crate::contract::{
     PLUGIN_NAME, PLUGIN_VERSION, TOOL_EDIT_FILE, TOOL_FS_LIST_WATCHES, TOOL_FS_UNWATCH,
     TOOL_FS_WATCH, TOOL_GLOB, TOOL_GREP, TOOL_READ_FILE,
@@ -10,19 +15,42 @@ use crate::policy::{
 use crate::watcher::{watcher_tool_decls, watcher_tools, FsWatchConfig, FsWatcherManager};
 use crate::Fs;
 use impromptu_core::{Func, Input, StateFn};
-use impromptu_host::{FuncToolExt, ToolCall};
-use impromptu_host::config::parse_toml_str;
-use impromptu_host::plugin::{
-    apply_host_config_and_groups, find_builtin_plugin_bin, find_builtin_plugin_dir,
-    plugin_spec_from_manifest, policy_for_plugin, tool_decl_from_func, CallbackDecl, CallbackMode,
-    ConfigReloadResult, EventHandleResult, GroupConfigEntry, PluginBuilder, PluginManifest, PluginPeerSlot, PluginSpec,
+use impromptu_turn::{FuncToolExt, ToolCall};
+use impromptu_core::config::parse_toml_str;
+use impromptu_core::plugin::{
+    apply_host_config_and_groups,
+    find_builtin_plugin_bin,
+    find_builtin_plugin_dir,
+    plugin_spec_from_manifest,
+    policy_for_plugin,
+    CallbackDecl,
+    CallbackMode,
+    ConfigReloadResult,
+    GroupConfigEntry,
+    PluginManifest,
+    PluginPeerSlot,
+    PluginSpec,
 };
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
+use impromptu_turn::plugin::{
+    run_bounded_blocking, tool_decl_from_func, EventHandleResult, PluginBuilder,
+};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
+
+/// Budget for blocking `SafeFs` filesystem checks, kept strictly inside the default 5,000ms
+/// `event/handle` RPC timeout so a stalled mount cannot wedge Tokio workers or hit `-32003`.
+const FS_POLICY_CHECK_TIMEOUT: Duration = Duration::from_millis(4_000);
+const MAX_INFLIGHT_FS_POLICY_CHECKS: usize = 16;
+
+fn fs_policy_permits() -> &'static Arc<tokio::sync::Semaphore> {
+    static PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    PERMITS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_FS_POLICY_CHECKS)))
+}
 
 const PLUGIN_TOML_STR: &str = include_str!("../plugin.toml");
 
@@ -32,6 +60,7 @@ struct FsRuntime {
     watcher: FsWatcherManager,
     fs_enabled: bool,
     safe_fs: Option<SafeFs>,
+    host_cwd: Option<PathBuf>,
     tools: BTreeMap<String, Func>,
 }
 
@@ -155,8 +184,18 @@ impl FsRuntime {
             watcher,
             fs_enabled,
             safe_fs,
+            host_cwd: None,
             tools,
         })
+    }
+
+    fn attachment_scope(&self) -> FsAttachmentScope {
+        FsAttachmentScope::from_runtime(
+            self.fs_enabled,
+            &self.fs_base,
+            self.safe_fs.as_ref(),
+            self.host_cwd.as_deref(),
+        )
     }
 
     fn apply_reload(
@@ -183,6 +222,18 @@ impl FsRuntime {
     }
 }
 
+fn snapshot_attachment_scope(
+    rt_slot: &Arc<Mutex<Option<FsRuntime>>>,
+    env: &BTreeMap<String, String>,
+) -> FsAttachmentScope {
+    if let Some(rt) = impromptu_core::lock_or_recover(rt_slot).as_ref() {
+        return rt.attachment_scope();
+    }
+    // Fail closed until `plugin/hello` supplies `group_configs`, `safe_fs`, and `host.cwd`.
+    let fs_base = Fs::from_env_map(env);
+    FsAttachmentScope::from_runtime(false, &fs_base, None, None)
+}
+
 pub fn find_fs_bin() -> Option<PathBuf> {
     find_builtin_plugin_bin("IMP_FS_BIN", Some("CARGO_BIN_EXE_impromptu-fs"), "impromptu-fs")
 }
@@ -199,7 +250,7 @@ pub fn builtin_plugin_spec(fs_tools: &Fs, cfg_path: Option<&Path>) -> Option<Plu
     let has_env_bin = std::env::var_os("IMP_FS_BIN").is_some_and(|v| !v.is_empty());
     let use_inproc = plugin_policy.cmd.is_none()
         && !has_env_bin
-        && impromptu_host::plugin::has_builtin_plugin("fs");
+        && impromptu_core::plugin::has_builtin_plugin("fs");
     let bin = if plugin_policy.cmd.is_some() || use_inproc {
         None
     } else {
@@ -252,11 +303,12 @@ fn plugin_builder_with_opts(
     allow_chdir: bool,
 ) -> PluginBuilder {
     let env = Arc::new(env);
-    let (env_h, env_rel, env_fb) = (env.clone(), env.clone(), env);
+    let (env_h, env_rel, env_fb, env_att) = (env.clone(), env.clone(), env.clone(), env);
     let cfg_owned = cfg_path.map(Path::to_path_buf);
     let cfg_fb = cfg_owned.clone();
     let rt_slot: Arc<Mutex<Option<FsRuntime>>> = Arc::default();
-    let (rt_h, rt_ev, rt_obs, rt_rel) = (
+    let (rt_h, rt_ev, rt_obs, rt_rel, rt_att) = (
+        rt_slot.clone(),
         rt_slot.clone(),
         rt_slot.clone(),
         rt_slot.clone(),
@@ -300,7 +352,33 @@ fn plugin_builder_with_opts(
         builder = builder.tool_decl(decl);
     }
     let reload_decls = all_tool_decls.clone();
+    let (rt_list, rt_read, rt_up) = (rt_att.clone(), rt_att.clone(), rt_att);
+    let (env_list, env_read, env_up) = (env_att.clone(), env_att.clone(), env_att);
     builder
+        .rpc_method(METHOD_ATTACHMENTS_LIST, move |params: AttachmentListParams| {
+            let scope = snapshot_attachment_scope(&rt_list, &env_list);
+            async move {
+                tokio::task::spawn_blocking(move || list_attachments(&scope, &params))
+                    .await
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))
+            }
+        })
+        .rpc_method(METHOD_ATTACHMENTS_READ, move |params: AttachmentReadParams| {
+            let scope = snapshot_attachment_scope(&rt_read, &env_read);
+            async move {
+                tokio::task::spawn_blocking(move || read_attachment(&scope, &params))
+                    .await
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))
+            }
+        })
+        .rpc_method(METHOD_ATTACHMENTS_UPLOAD, move |params: AttachmentUploadParams| {
+            let scope = snapshot_attachment_scope(&rt_up, &env_up);
+            async move {
+                tokio::task::spawn_blocking(move || upload_attachment(&scope, &params))
+                    .await
+                    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))
+            }
+        })
         .on_hello(move |hello, reply, slot_h| {
             if allow_chdir {
                 if let Some(cwd) = hello.host.cwd.as_deref() {
@@ -308,9 +386,10 @@ fn plugin_builder_with_opts(
                 }
             }
             let eff_cfg = cfg_owned.as_deref().or(hello.host.config_path.as_deref());
-            let initialized =
+            let mut initialized =
                 FsRuntime::from_env_and_config(eff_cfg, &hello.group_configs, slot_h, &env_h)
                     .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+            initialized.host_cwd = hello.host.cwd.clone();
             if !initialized.fs_enabled {
                 reply.tools.clear();
             }
@@ -358,9 +437,15 @@ fn plugin_builder_with_opts(
                         } else {
                             None
                         };
-                        policy
-                            .check_call(&call, reads.as_ref())
-                            .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?;
+                        run_bounded_blocking(
+                            "safe-fs",
+                            fs_policy_permits(),
+                            FS_POLICY_CHECK_TIMEOUT,
+                            move || policy.check_call(&call, reads.as_ref()),
+                        )
+                        .await
+                        .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?
+                        .map_err(|e| RpcError::new(RpcErrorCode::Forbidden, e))?;
                         Ok(EventHandleResult::default())
                     }
                     "tool.done" => {
@@ -387,10 +472,26 @@ fn plugin_builder_with_opts(
                         }
                         let prev: Option<Value> =
                             slot_obs.state_get(STATE_FS_READ_SET).await.ok().flatten();
+                        let payload = params.payload;
                         let mut res = EventHandleResult::default();
-                        if let Some(next) = policy.record_read_done(&params.payload, prev) {
-                            res.state_patch
-                                .insert(STATE_FS_READ_SET.to_string(), Some(next));
+                        match run_bounded_blocking(
+                            "safe-fs",
+                            fs_policy_permits(),
+                            FS_POLICY_CHECK_TIMEOUT,
+                            move || policy.record_read_done(&payload, prev),
+                        )
+                        .await
+                        {
+                            Ok(Some(next)) => {
+                                res.state_patch
+                                    .insert(STATE_FS_READ_SET.to_string(), Some(next));
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                // Leaving `STATE_FS_READ_SET` unchanged stays fail-closed for
+                                // `require_read_before_edit` without aborting later `tool.done` hooks.
+                                eprintln!("[fs] skipping read-set update: {e}");
+                            }
                         }
                         Ok(res)
                     }

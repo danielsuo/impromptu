@@ -80,6 +80,7 @@ import {
   sanitizeSourceLinks,
   strOf,
 } from './quota_schema';
+import { parseModelEndpointMeta } from './quota_endpoints';
 import {
   collectModelSlotsAndSynthesizeBuckets,
   isSlotUserTelemetryKnown,
@@ -88,6 +89,7 @@ import {
 
 export * from './quota_schema';
 export * from './quota_slots';
+export * from './quota_endpoints';
 
 function healthToSeverity(h: QuotaHealth): QuotaSeverity {
   if (h === 'blocked' || h === 'exhausted' || h === 'danger') return 'danger';
@@ -884,6 +886,7 @@ export function evaluateQuotaRisk(
       requestsWindow: mu?.reqWin ?? 0,
       tokensWindow: mu?.tokWin ?? 0,
       cacheHitPct: mu && mu.inWin > 0 ? round2((mu.cachedWin / mu.inWin) * 100) : null,
+      endpoint: parseModelEndpointMeta(r, meta),
     };
     models.push(projected);
     if (explicitBucketKey) {
@@ -1502,8 +1505,7 @@ export function evaluateQuotaRisk(
       b.slotDetail != null ||
       b.scopeCategory === 'shared-slot',
   ).length;
-  const availableFilters: QuotaScopeFilter[] =
-    perUser > 0 && sharedSlot > 0 ? ['all', 'per-user', 'shared-slot'] : [];
+  const availableFilters: QuotaScopeFilter[] = ['shared-slot', 'models'];
 
   return {
     nowMs,
@@ -1531,3 +1533,17 @@ export function evaluateQuotaRisk(
   };
 }
 
+/**
+ * Returns true when at least one visible bucket represents a real shared slot or guardrail pool
+ * (not merely a `poolKind: 'model'` bucket tagged `shared_pool`), so bare `?view=quota` lands on
+ * the compact `Slots` tab only when slot/guardrail telemetry is actually present.
+ */
+export function hasSharedSlotDefault(snap: QuotaSnapshot): boolean {
+  return snap.visibleBuckets.some(
+    (b) =>
+      b.poolKind === 'slot' ||
+      b.regime === 'shared_guardrail' ||
+      b.guardrail !== null ||
+      b.slotDetail != null,
+  );
+}

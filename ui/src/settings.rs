@@ -7,8 +7,8 @@ use crate::shortcuts::{
 };
 use crate::surface_verify::verify_view_spec_json;
 use crate::ServerConfig;
-use impromptu_host::config::{opt_trimmed, resolve_config_path, try_load_config_section};
-use impromptu_host::plugin::is_valid_plugin_ident;
+use impromptu_core::config::{opt_trimmed, resolve_config_path, try_load_config_section};
+use impromptu_core::plugin::is_valid_plugin_ident;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -35,9 +35,17 @@ pub struct UiConfig {
     pub color_scheme: Option<String>,
     pub density: Option<String>,
     pub contrast: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_fg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_bg: Option<String>,
+    pub user_name: Option<String>,
 }
 
-pub const BUILTIN_UI_THEME_IDS: &[&str] = &["default", "warm-paper", "terminal"];
+pub const BUILTIN_UI_THEME_IDS: &[&str] =
+    &["default", "warm-paper", "terminal", "terminal-one-dark"];
+pub const DEFAULT_UI_THEME_ID: &str = "terminal-one-dark";
+pub const DEFAULT_UI_COLOR_SCHEME: &str = "dark";
 pub const UI_COLOR_SCHEME_VALUES: &[&str] = &["system", "light", "dark"];
 pub const UI_DENSITY_VALUES: &[&str] = &["compact", "default", "comfortable"];
 pub const UI_CONTRAST_VALUES: &[&str] = &["system", "normal", "more"];
@@ -50,7 +58,19 @@ impl UiConfig {
         if !p.exists() {
             return Ok(Self::default());
         }
-        try_load_config_section(&p, "ui")
+        let mut loaded: Self = try_load_config_section(&p, "ui")?;
+        loaded.normalize_logo_colors()?;
+        Ok(loaded)
+    }
+
+    pub(crate) fn normalize_logo_colors(&mut self) -> Result<(), String> {
+        if let Some(ref raw) = self.logo_fg {
+            self.logo_fg = Some(crate::logo::validate_logo_color(raw, "ui.logo_fg")?);
+        }
+        if let Some(ref raw) = self.logo_bg {
+            self.logo_bg = Some(crate::logo::validate_logo_color(raw, "ui.logo_bg")?);
+        }
+        Ok(())
     }
 }
 
@@ -77,9 +97,29 @@ pub(crate) const UI_RESTART_REQUIRED_KEYS: &[&str] = &[
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct UiFeedbackTomlConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
     pub script: Option<String>,
     pub args: Vec<String>,
     pub timeout_secs: Option<u64>,
+}
+
+/// Validates and trims an optional `[ui.feedback].channel` name using the canonical swarm channel
+/// grammar (`[a-z0-9_-]+` or `imp::<plugin>`, `1..=64` bytes), rejecting empty/control chars.
+pub(crate) fn validate_feedback_channel(raw: &str) -> Result<String, String> {
+    if raw.chars().any(char::is_control) {
+        return Err("ui.feedback.channel must not contain control characters".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("ui.feedback.channel must not be empty".into());
+    }
+    if !impromptu_swarm::is_valid_channel_name(trimmed) {
+        return Err(format!(
+            "ui.feedback.channel '{trimmed}' must be 1..=64 chars of lowercase letters, digits, '-', '_', or 'imp::<plugin>'"
+        ));
+    }
+    Ok(trimmed.to_string())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,19 +235,24 @@ pub(crate) fn load_ui_settings(cfg_p: Option<&Path>) -> Result<UiTomlConfig, Str
         return Ok(UiTomlConfig::default());
     };
     let mut cfg: UiTomlConfig = try_load_config_section(&p, "ui")?;
+    cfg.core.normalize_logo_colors()?;
     cfg.shortcuts = validate_shortcuts(&cfg.shortcuts)?;
     let cmd_shortcuts = validate_and_normalize_ui_commands_map(&mut cfg.commands)?;
     validate_shortcut_collisions(&cfg.shortcuts, &cmd_shortcuts)?;
     validate_ui_views_map(&cfg.views)?;
+    if let Some(ref raw_ch) = cfg.feedback.channel {
+        cfg.feedback.channel = Some(validate_feedback_channel(raw_ch)?);
+    }
     Ok(cfg)
 }
 
 impl UiTomlConfig {
     pub(crate) fn feedback_state(&self, feedback_plugin_enabled: bool) -> UiFeedbackState {
         let hook_configured = opt_trimmed(self.feedback.script.as_deref()).is_some();
+        let channel_configured = opt_trimmed(self.feedback.channel.as_deref()).is_some();
         UiFeedbackState {
             developer_mode: self.core.developer_mode.unwrap_or(false),
-            feedback_configured: hook_configured || feedback_plugin_enabled,
+            feedback_configured: hook_configured || channel_configured || feedback_plugin_enabled,
             hook_configured,
         }
     }
@@ -275,6 +320,7 @@ pub(crate) fn apply_ui_runtime_defaults(cfg: &ServerConfig, disk: &mut Map<Strin
     // still exposes `ui.auth_token` in the Settings view.
     merge_shortcut_defaults(ui_obj);
     let fb_obj = ensure_obj(ui_obj, "feedback");
+    set_if_missing(fb_obj, "channel", Value::Null);
     set_if_missing(fb_obj, "script", Value::Null);
     set_if_missing(fb_obj, "timeout_secs", json!(30));
 }
@@ -345,6 +391,9 @@ pub(crate) fn validate_ui_settings_value(ui: &Value) -> Result<(), String> {
     if let Some(theme) = ui_obj.get("theme") {
         validate_non_empty_opt_string(theme, "ui.theme")?;
     }
+    if let Some(un) = ui_obj.get("user_name") {
+        validate_non_empty_opt_string(un, "ui.user_name")?;
+    }
     for (k, allowed) in [
         ("color_scheme", UI_COLOR_SCHEME_VALUES),
         ("density", UI_DENSITY_VALUES),
@@ -355,6 +404,14 @@ pub(crate) fn validate_ui_settings_value(ui: &Value) -> Result<(), String> {
             if !ok {
                 return Err(format!("ui.{k} must be one of {}", allowed.join(", ")));
             }
+        }
+    }
+    for key in ["logo_fg", "logo_bg"] {
+        if let Some(v) = ui_obj.get(key).filter(|v| !v.is_null()) {
+            let raw = v
+                .as_str()
+                .ok_or_else(|| format!("ui.{key} must be a hex color (#RGB or #RRGGBB)"))?;
+            crate::logo::validate_logo_color(raw, &format!("ui.{key}"))?;
         }
     }
     if ui_obj.get("allow_unauthenticated").and_then(Value::as_bool) == Some(true)
@@ -387,6 +444,14 @@ pub(crate) fn validate_ui_settings_value(ui: &Value) -> Result<(), String> {
             let fb_obj = fb_val
                 .as_object()
                 .ok_or_else(|| "[ui.feedback] must be an object/table".to_string())?;
+            if let Some(ch) = fb_obj.get("channel") {
+                if !ch.is_null() {
+                    let raw = ch
+                        .as_str()
+                        .ok_or_else(|| "ui.feedback.channel must be a string".to_string())?;
+                    validate_feedback_channel(raw)?;
+                }
+            }
             if let Some(script) = fb_obj.get("script") {
                 validate_non_empty_opt_string(script, "ui.feedback.script")?;
             }
@@ -439,6 +504,9 @@ pub(crate) fn ui_schema_sections() -> Vec<Value> {
                 { "key": "poll_ms", "type": "number", "default": 250, "description": "Store poll interval in milliseconds" },
                 { "key": "developer_mode", "type": "boolean", "default": false, "description": "Enable developer-mode feedback tools" },
                 { "key": "theme", "type": "string", "nullable": true, "default": Value::Null, "description": "Active plugin theme ID (e.g. plugin:theme_id or default)" },
+                { "key": "logo_fg", "type": "string", "nullable": true, "default": crate::logo::DEFAULT_LOGO_FG, "description": "Logo glyph hex color (#RGB or #RRGGBB)" },
+                { "key": "logo_bg", "type": "string", "nullable": true, "default": crate::logo::DEFAULT_LOGO_BG, "description": "Logo background hex color (#RGB or #RRGGBB)" },
+                { "key": "user_name", "type": "string", "nullable": true, "default": Value::Null, "description": "Display handle for human-authored messages (defaults to OS username)" },
             ],
         }),
         json!({
@@ -460,6 +528,7 @@ pub(crate) fn ui_schema_sections() -> Vec<Value> {
             "section": "ui.feedback",
             "title": "[ui.feedback]",
             "fields": [
+                { "key": "channel", "type": "string", "nullable": true, "default": Value::Null, "description": "Optional chat channel where submitted feedback is posted as a root message" },
                 { "key": "script", "type": "string", "nullable": true, "default": Value::Null, "description": "External script invoked by feedback sender" },
                 { "key": "timeout_secs", "type": "number", "nullable": true, "default": 30, "description": "Feedback script timeout in seconds (1-300)" },
                 { "key": "args", "type": "array", "nullable": true, "default": [], "description": "Extra CLI arguments passed to feedback script" },
@@ -599,11 +668,42 @@ mod tests {
         assert!(validate_ui_settings_value(&json!({"construction_mode": "yes"})).is_err());
         assert!(validate_ui_settings_value(&json!({"developer_mode": "yes"})).is_err());
         assert!(validate_ui_settings_value(&json!({"feedback": {"timeout_secs": 999}})).is_err());
+        assert!(validate_ui_settings_value(&json!({"feedback": {"channel": Value::Null}})).is_ok());
+        assert!(validate_ui_settings_value(&json!({"feedback": {"channel": "main"}})).is_ok());
+        assert!(
+            validate_ui_settings_value(&json!({"feedback": {"channel": "imp::flywheel"}})).is_ok()
+        );
+        for bad in ["", "   ", "imp::flywheel\n", "a\0b", "bad channel", "../x", "IMP::Flywheel", "#main"] {
+            assert!(
+                validate_ui_settings_value(&json!({"feedback": {"channel": bad}})).is_err(),
+                "expected invalid ui.feedback.channel {bad:?} to be rejected"
+            );
+        }
+        assert!(validate_ui_settings_value(&json!({"feedback": {"channel": 42}})).is_err());
+        let serialized = serde_json::to_value(UiFeedbackTomlConfig::default()).unwrap();
+        assert!(
+            serialized.get("channel").is_none(),
+            "None channel must be omitted when serialized: {serialized}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let bad_cfg = dir.path().join("bad_fb_ch.toml");
+        std::fs::write(&bad_cfg, "[ui.feedback]\nchannel = \"bad\\nchan\"\n").unwrap();
+        assert!(load_ui_settings(Some(&bad_cfg)).is_err());
+        let ok_cfg = dir.path().join("ok_fb_ch.toml");
+        std::fs::write(&ok_cfg, "[ui.feedback]\nchannel = \" imp::flywheel \"\n").unwrap();
+        assert_eq!(
+            load_ui_settings(Some(&ok_cfg)).unwrap().feedback.channel.as_deref(),
+            Some("imp::flywheel")
+        );
         let mut default_ui = load_ui_settings(None).unwrap();
         let fb_off = default_ui.feedback_state(false);
         assert!(!fb_off.developer_mode && !fb_off.feedback_configured && !fb_off.hook_configured);
         let fb_plugin = default_ui.feedback_state(true);
         assert!(fb_plugin.feedback_configured && !fb_plugin.hook_configured);
+        default_ui.feedback.channel = Some("imp::flywheel".into());
+        let fb_chan = default_ui.feedback_state(false);
+        assert!(fb_chan.feedback_configured && !fb_chan.hook_configured);
+        default_ui.feedback.channel = None;
         default_ui.feedback.script = Some("/bin/true".into());
         let fb_hook = default_ui.feedback_state(false);
         assert!(fb_hook.feedback_configured && fb_hook.hook_configured);
@@ -674,5 +774,54 @@ mod tests {
         let bad = tmp.path().join("bad.toml");
         std::fs::write(&bad, "[ui]\nenabled = \"yes\"\n").unwrap();
         assert!(is_ui_enabled(Some(&bad)).is_err());
+    }
+
+    #[test]
+    fn logo_color_config_normalizes_rejects_invalid_and_is_rollback_safe() {
+        let default_json = serde_json::to_value(UiConfig::default()).unwrap();
+        assert!(default_json.get("logo_fg").is_none(), "unset logo_fg must be omitted");
+        assert!(default_json.get("logo_bg").is_none(), "unset logo_bg must be omitted");
+
+        // .prev rollback compatibility: an older `[ui]` struct without logo_fg/logo_bg
+        // deserializes cleanly from a config that sets both keys.
+        #[derive(Debug, Default, Deserialize, PartialEq, Eq)]
+        #[serde(default)]
+        struct PrevUiConfig {
+            enabled: bool,
+            theme: Option<String>,
+        }
+        let with_logo = UiConfig {
+            enabled: true,
+            theme: Some("warm-paper".into()),
+            logo_fg: Some("#fff0d4".into()),
+            logo_bg: Some("#1f2937".into()),
+            ..UiConfig::default()
+        };
+        let prev: PrevUiConfig =
+            serde_json::from_value(serde_json::to_value(&with_logo).unwrap()).unwrap();
+        assert_eq!(prev.theme.as_deref(), Some("warm-paper"));
+        assert!(prev.enabled);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ok_cfg = tmp.path().join("logo_ok.toml");
+        std::fs::write(&ok_cfg, "[ui]\nlogo_fg = \"#F0A\"\nlogo_bg = \" #1234AB \"\n").unwrap();
+        let loaded = load_ui_config(Some(&ok_cfg)).unwrap();
+        assert_eq!(loaded.logo_fg.as_deref(), Some("#ff00aa"));
+        assert_eq!(loaded.logo_bg.as_deref(), Some("#1234ab"));
+        let loaded_full = load_ui_settings(Some(&ok_cfg)).unwrap();
+        assert_eq!(loaded_full.core.logo_fg.as_deref(), Some("#ff00aa"));
+        assert_eq!(loaded_full.core.logo_bg.as_deref(), Some("#1234ab"));
+
+        let bad_cfg = tmp.path().join("logo_bad.toml");
+        std::fs::write(&bad_cfg, "[ui]\nlogo_fg = '\"><script>'\n").unwrap();
+        assert!(load_ui_config(Some(&bad_cfg)).is_err());
+        assert!(load_ui_settings(Some(&bad_cfg)).is_err());
+
+        for bad in ["", "#12", "#1234", "#12345678", "url(#x)", "\"><script>", "red", "18181b"] {
+            assert!(validate_ui_settings_value(&json!({"logo_fg": bad})).is_err(), "{bad}");
+            assert!(validate_ui_settings_value(&json!({"logo_bg": bad})).is_err(), "{bad}");
+        }
+        assert!(validate_ui_settings_value(&json!({"logo_fg": 123})).is_err());
+        assert!(validate_ui_settings_value(&json!({"logo_fg": Value::Null, "logo_bg": "#abc"})).is_ok());
     }
 }

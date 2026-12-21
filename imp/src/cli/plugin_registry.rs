@@ -4,10 +4,8 @@ use super::plugin::target_config_path;
 use super::plugin_git::{classify_plugin_source, PluginSourceKind};
 use super::plugin_toml::str_array;
 use super::{OutputFormat, RegistryCommand};
-use impromptu_host::config::{parse_toml_str, resolve_path, write_file_atomic};
-use impromptu_host::plugin::{
-    validate_plugin_name, validate_rpc_version, CORE_PLUGIN_RPC_VERSION,
-};
+use impromptu_core::config::{parse_toml_str, resolve_path, write_file_atomic};
+use impromptu_core::plugin::{validate_plugin_name, validate_rpc_version, CORE_PLUGIN_RPC_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};

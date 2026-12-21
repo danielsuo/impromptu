@@ -1,12 +1,19 @@
 //! Contract tests for `plugins/tape/` (`MethodSpec` catalog, `plugin.toml` parity,
 //! `TapeHelloConfig` fail-closed validation, schema bounds, and live `impromptu-tape` NDJSON checks).
 
-use impromptu_host::plugin::{
-    parse_plugin_manifest_str, validate_hello_methods, validate_hello_surface_methods,
-    HelloParams, HelloReply, HostContext, PluginPolicyConfig, ShutdownParams, METHOD_PLUGIN_HELLO,
+use impromptu_core::plugin::{
+    parse_plugin_manifest_str,
+    validate_hello_surface_methods,
+    HelloParams,
+    HelloReply,
+    HostContext,
+    PluginPolicyConfig,
+    ShutdownParams,
+    METHOD_PLUGIN_HELLO,
     METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
+use impromptu_turn::plugin::validate_hello_methods;
+use impromptu_core::rpc::{MethodSpec, RpcErrorCode, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
 use impromptu_tape::{
     build_tape_plugin, methods, tape_host_methods, tape_plugin_methods, FrictionDiagnosisInput,
     TapeEnvConfig, TapeHelloConfig, TapeRewindParams, METHOD_TAPE_DIAGNOSE_FRICTION,
@@ -200,8 +207,8 @@ fn tape_method_specs_constants_and_plugin_toml_parity() {
     assert_eq!(env_cfg.state_dir, None);
     assert_eq!(env_cfg.principal, None);
     let _ = (
-        impromptu_host::schema_for::<TapeRewindParams>(),
-        impromptu_host::schema_for::<FrictionDiagnosisInput>(),
+        impromptu_turn::schema_for::<TapeRewindParams>(),
+        impromptu_turn::schema_for::<FrictionDiagnosisInput>(),
     );
 }
 
@@ -362,10 +369,15 @@ async fn tape_live_binary_ndjson_hello_rpc_methods_and_fail_closed_config() {
 #[tokio::test]
 async fn lightbulb_silent_idea_proposal_and_oop_group_disable_matrix() {
     use impromptu_core::{Context, Event, Input, Plugin, StateFn};
-    use impromptu_host::plugin::{
-        ConfigReloadParams, ConfigReloadResult, EventHandleResult, EventParams, GroupConfigEntry,
-        METHOD_CONFIG_RELOAD, METHOD_EVENT_HANDLE,
+    use impromptu_core::plugin::{
+        ConfigReloadParams,
+        ConfigReloadResult,
+        EventParams,
+        GroupConfigEntry,
+        METHOD_CONFIG_RELOAD,
+        METHOD_EVENT_HANDLE,
     };
+    use impromptu_turn::plugin::EventHandleResult;
     use impromptu_store::{NodeQuery, RpcStoreOpener, StoreOpener, StoreTarget};
     use impromptu_tape::{
         Lightbulb, EVENT_TRACE_IDEA_PROPOSED, IDEA_STATUS_OPEN, KIND_IDEA, LIGHTBULB_NAME,

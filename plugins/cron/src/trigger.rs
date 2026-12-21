@@ -14,11 +14,12 @@ pub use crate::contract::{
 };
 use crate::schedule::CronExpr;
 use crate::{epoch_now_ms, CronRuntime};
-use impromptu_host::config::opt_trimmed;
-use impromptu_host::plugin::{HostContext, PluginBuilder};
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
+use impromptu_core::config::opt_trimmed;
+use impromptu_core::plugin::HostContext;
+use impromptu_turn::plugin::PluginBuilder;
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_core::{Func, Output};
-use impromptu_host::{DoorClass, FuncToolExt};
+use impromptu_turn::{DoorClass, FuncToolExt};
 use impromptu_store::{
     Caller, Node, NodePutReq, NodeQuery, RpcStoreOpener, Store, StoreEvent, StoreEventKind,
     StoreOpener, StoreTarget,

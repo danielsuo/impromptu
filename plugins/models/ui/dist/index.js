@@ -2,10 +2,10 @@
 // @generated
 // Models & Quota UI entrypoint: registers `models.quota_pill`, `models.quota`, and `models.omnibox.models`
 // over `ui/core/widgets` + `ui/core/mount` with zero direct fetch/storage/globals (todo/WORKBENCH.md §§1.2, 2.2, 4).
-import { effect, signal } from '@imp/core/reactive.js';
+import { batch, computed, effect, signal } from '@imp/core/reactive.js';
 import { toast } from '@imp/components/toast.js';
 import { IMP_MODELS_QUOTA_DRAWER_TAG, ImpModelsQuotaDrawer, defineModelsQuotaDrawer, } from './quota_drawer.js';
-import { evaluateQuotaRisk, isRecord, isSafeRecordKey, normalizeScopeFilter, normalizeWindowId, } from './quota_model.js';
+import { evaluateQuotaRisk, hasSharedSlotDefault, isLegacyQuotaTab, isRecord, isSafeRecordKey, normalizeScopeFilter, normalizeWindowId, } from './quota_model.js';
 import { createModelsOmniboxProvider } from './quota_query.js';
 import { IMP_MODELS_QUOTA_PILL_TAG, ImpModelsQuotaPill, buildQuotaViewUrl, defineModelsQuotaPill, } from './quota_pill.js';
 import { IMP_MODELS_QUOTA_VIEW_TAG, ImpModelsQuotaView, defineModelsQuotaView, formatQuotaRoute, parseQuotaParams, parseQuotaRoute, } from './quota.js';
@@ -213,6 +213,9 @@ function createStateFeed(state, lifeSignal, opts) {
         }, opts.tickMs);
         lifeSignal.addEventListener('abort', () => clearInterval(timer), { once: true });
     }
+    // Track only `sync.phase` (not `lastSeq` or outbox counts) so unrelated Store events such as
+    // `models.refresh` and `quota.refresh.started` do not recompute snapshots or churn Quota DOM.
+    const syncPhaseSig = computed(() => state.sync?.value?.phase);
     const compute = () => {
         void tickSig.value;
         void opts.routingVersion?.value;
@@ -224,24 +227,24 @@ function createStateFeed(state, lifeSignal, opts) {
         const aRes = qAgents();
         const anRes = qAgentNodes();
         const cfg = readConfig() ?? opts.getRouting?.();
-        const sync = state.sync?.value;
         const buckets = bRes?.items ?? [];
         const models = mRes?.items ?? [];
         const hasRows = buckets.length > 0 || models.length > 0;
-        const isLoading = !hasRows &&
+        const syncPhase = hasRows ? undefined : syncPhaseSig.value;
+        const isLoading = (!hasRows &&
             (bRes?.completeness === 'loading' ||
                 mRes?.completeness === 'loading' ||
-                sync?.phase === 'hydrating' ||
-                sync?.phase === 'connecting');
-        loadingSig.value = isLoading;
+                syncPhase === 'hydrating' ||
+                syncPhase === 'connecting')) ||
+            (buckets.length === 0 && bRes?.completeness === 'loading');
         let syncErr = '';
         if (!hasRows &&
             !isLoading &&
-            (sync?.phase === 'offline' || sync?.phase === 'error' || sync?.phase === 'paused_auth')) {
+            (syncPhase === 'offline' || syncPhase === 'error' || syncPhase === 'paused_auth')) {
             syncErr =
-                sync.phase === 'offline'
+                syncPhase === 'offline'
                     ? 'Store connection is offline. Reconnect or retry to load quota telemetry.'
-                    : sync.phase === 'paused_auth'
+                    : syncPhase === 'paused_auth'
                         ? 'Authentication required to load quota telemetry.'
                         : 'Unable to sync quota telemetry from Store.';
         }
@@ -281,8 +284,11 @@ function createStateFeed(state, lifeSignal, opts) {
             refreshErrSampleMs = null;
         }
         lastSyncErr = syncErr;
-        errorSig.value = syncErr || refreshErr;
-        snapSig.value = next;
+        batch(() => {
+            loadingSig.value = isLoading;
+            errorSig.value = syncErr || refreshErr;
+            snapSig.value = next;
+        });
         return next;
     };
     const setRefreshError = (message) => {
@@ -318,6 +324,35 @@ const QUOTA_OWNED_URL_KEYS = Object.freeze([
     'q',
     'section',
 ]);
+function buildQuotaNavDetail(opts) {
+    const params = { view: 'quota' };
+    if (opts.scope === 'models')
+        params['tab'] = 'models';
+    else if (opts.scope === 'shared-slot')
+        params['tab'] = 'slots';
+    if (opts.window && opts.window !== '24h')
+        params['window'] = opts.window;
+    if (opts.q)
+        params['q'] = opts.q;
+    if (opts.focus)
+        params['focus'] = opts.focus;
+    if (opts.model)
+        params['model'] = opts.model;
+    return {
+        url: formatQuotaRoute({
+            ...(opts.scope ? { scope: opts.scope } : {}),
+            ...(opts.window ? { window: opts.window } : {}),
+            ...(opts.q ? { query: opts.q } : {}),
+            ...(opts.focus ? { pool: opts.focus } : {}),
+            ...(opts.model ? { model: opts.model } : {}),
+        }),
+        view: 'quota',
+        params: Object.freeze(params),
+        ...(opts.focus ? { pool: opts.focus } : {}),
+        ...(opts.model ? { model: opts.model } : {}),
+        ...(opts.replace ? { replace: true } : {}),
+    };
+}
 // Syncs navigation params cleanly, clearing omitted quota-owned keys so filters/tabs/window never
 // stick or snap back. Note guardState.local scopes widget keys under `widget:<kind>:url`; multi-view
 // shells (e.g. workbench) pass `opts.onNavigate` to bind directly to the top-level URL router.
@@ -609,23 +644,10 @@ export function registerModelsWidgets(registry, opts) {
                     }
                 },
                 onOpenQuota: (scope, focus) => {
-                    const params = { view: 'quota' };
-                    if (scope === 'guardrails')
-                        params['tab'] = 'guardrails';
-                    else if (scope === 'shared-slot')
-                        params['tab'] = 'slots';
-                    else if (scope === 'per-user')
-                        params['scope'] = 'per-user';
-                    if (focus)
-                        params['focus'] = focus;
-                    applyNavigationToState(ctx.state, {
-                        url: formatQuotaRoute({
-                            ...(scope && scope !== 'all' ? { scope } : {}),
-                            ...(focus ? { pool: focus } : {}),
-                        }),
-                        view: 'quota',
-                        params: Object.freeze(params),
-                    }, opts?.onNavigate);
+                    applyNavigationToState(ctx.state, buildQuotaNavDetail({
+                        ...(scope ? { scope } : {}),
+                        ...(focus ? { focus } : {}),
+                    }), opts?.onNavigate);
                 },
                 onRefresh: () => {
                     void runDispatchRefresh(ctx, refreshing, feed, opts);
@@ -665,66 +687,123 @@ export function registerModelsWidgets(registry, opts) {
                 view.readOnly = ro;
             });
             root.replaceChildren(view);
+            let explicitRouteScope = initRoute.scope;
+            let routeHasFilterOrFocus = Boolean(initRoute.query || initRoute.pool || initRoute.model);
+            let appliedSlotDefault = false;
+            let appliedModelsDefault = false;
+            let userSelectedScope = false;
+            const defaultScopeFor = (snap, route, isLoading) => {
+                if (route.model)
+                    return 'models';
+                if (route.pool) {
+                    const hit = snap.buckets.find((b) => b.bucketKey === route.pool || b.bucketId === route.pool);
+                    if (hit)
+                        return hit.scopeCategory === 'shared-slot' ? 'shared-slot' : 'models';
+                }
+                if (route.query)
+                    return 'models';
+                if (hasSharedSlotDefault(snap))
+                    return 'shared-slot';
+                if (!isLoading && snap.models.length > 0)
+                    return 'models';
+                return 'shared-slot';
+            };
             const stopSync = effect(() => {
-                view.loading = feed.loading.value;
+                const snap = feed.snapshot.value;
+                const isLoading = feed.loading.value;
                 view.refreshing = refreshing.value;
                 view.error = feed.error.value;
                 view.window = feed.window.value;
-                view.snapshot = feed.snapshot.value;
+                if (explicitRouteScope === undefined && !routeHasFilterOrFocus && !userSelectedScope) {
+                    if (!appliedSlotDefault && hasSharedSlotDefault(snap)) {
+                        appliedSlotDefault = true;
+                        view.scope = 'shared-slot';
+                    }
+                    else if (!appliedSlotDefault && !appliedModelsDefault && !isLoading && snap.models.length > 0) {
+                        appliedModelsDefault = true;
+                        view.scope = 'models';
+                    }
+                }
+                // Populate snapshot before clearing `loading` so initial hydration never flashes `empty`.
+                if (isLoading) {
+                    view.loading = true;
+                    view.snapshot = snap;
+                }
+                else {
+                    view.snapshot = snap;
+                    view.loading = false;
+                }
             });
             const applyParams = (params) => {
                 const route = parseQuotaParams(params);
+                explicitRouteScope = route.scope;
+                routeHasFilterOrFocus = Boolean(route.query || route.pool || route.model);
+                const snap = feed.snapshot.value;
+                const isLoading = feed.loading.value;
+                const nextScope = route.scope ?? defaultScopeFor(snap, route, isLoading);
+                userSelectedScope = route.scope !== undefined;
+                appliedSlotDefault = route.scope === undefined && !routeHasFilterOrFocus && hasSharedSlotDefault(snap);
+                appliedModelsDefault = route.scope === undefined && !routeHasFilterOrFocus && nextScope === 'models';
                 if (route.window && route.window !== feed.window.value)
                     feed.window.value = route.window;
                 view.applyRoute({
-                    scope: route.scope ?? 'all',
+                    scope: nextScope,
                     window: route.window ?? feed.window.value,
                     query: route.query ?? '',
                     ...(route.pool ? { pool: route.pool } : {}),
                     ...(route.model ? { model: route.model } : {}),
                 });
+                if (isLegacyQuotaTab(params['tab']) || isLegacyQuotaTab(params['scope']) || params['view'] === 'guardrails') {
+                    const normalized = buildQuotaNavDetail({
+                        scope: nextScope,
+                        ...(route.window ? { window: route.window } : {}),
+                        ...(route.query ? { q: route.query } : {}),
+                        ...(route.pool ? { focus: route.pool } : {}),
+                        ...(route.model ? { model: route.model } : {}),
+                        replace: true,
+                    });
+                    queueMicrotask(() => {
+                        if (ctx.signal.aborted || ctx.params.value !== params)
+                            return;
+                        applyNavigationToState(ctx.state, normalized, opts?.onNavigate);
+                    });
+                }
             };
             applyParams(ctx.params.value);
             const unsubParams = ctx.params.subscribe(applyParams);
+            view.addEventListener('imp-quota-navigate', (ev) => {
+                const detail = ev.detail;
+                if (detail.view === 'quota') {
+                    const parsed = parseQuotaParams(detail.params);
+                    if (parsed.scope !== undefined) {
+                        explicitRouteScope = parsed.scope;
+                        userSelectedScope = true;
+                    }
+                }
+            }, { signal: ctx.signal });
             try {
                 ctx.registerCommand({
                     id: 'models.quota.open',
                     title: 'Open Quota',
-                    description: 'Open the Models & Quota view',
+                    description: 'Open the Quota view (Slots & Models)',
                     door: 'read',
                     capabilities: ['ui.navigate'],
                     argsSchema: {
                         type: 'object',
                         additionalProperties: false,
                         properties: {
-                            scope: { type: 'string', enum: ['all', 'per-user', 'shared-slot', 'guardrails'] },
+                            scope: { type: 'string', enum: ['shared-slot', 'models'] },
                             q: { type: 'string' },
                             focus: { type: 'string' },
                         },
                     },
                     run: (args) => {
                         const scope = args.scope ? normalizeScopeFilter(args.scope) : undefined;
-                        const params = { view: 'quota' };
-                        if (scope === 'guardrails')
-                            params['tab'] = 'guardrails';
-                        else if (scope === 'shared-slot')
-                            params['tab'] = 'slots';
-                        else if (scope === 'per-user')
-                            params['scope'] = 'per-user';
-                        if (args.q)
-                            params['q'] = args.q;
-                        if (args.focus)
-                            params['focus'] = args.focus;
-                        applyNavigationToState(ctx.state, {
-                            url: formatQuotaRoute({
-                                ...(scope ? { scope } : {}),
-                                ...(args.q ? { query: args.q } : {}),
-                                ...(args.focus ? { pool: args.focus } : {}),
-                            }),
-                            view: 'quota',
-                            params: Object.freeze(params),
-                            ...(args.focus ? { pool: args.focus } : {}),
-                        }, opts?.onNavigate);
+                        applyNavigationToState(ctx.state, buildQuotaNavDetail({
+                            ...(scope ? { scope } : {}),
+                            ...(args.q ? { q: args.q } : {}),
+                            ...(args.focus ? { focus: args.focus } : {}),
+                        }), opts?.onNavigate);
                     },
                 });
             }
@@ -734,8 +813,8 @@ export function registerModelsWidgets(registry, opts) {
             try {
                 ctx.registerCommand({
                     id: 'models.guardrails.open',
-                    title: 'Open Guardrails',
-                    description: 'Open shared-slot guardrails, policy bounds, and telemetry',
+                    title: 'Open Slots',
+                    description: 'Open shared-slot pools, guardrails, and telemetry',
                     door: 'read',
                     capabilities: ['ui.navigate'],
                     argsSchema: {
@@ -744,15 +823,10 @@ export function registerModelsWidgets(registry, opts) {
                         properties: { focus: { type: 'string' } },
                     },
                     run: (args) => {
-                        const params = { view: 'quota', tab: 'guardrails' };
-                        if (args.focus)
-                            params['focus'] = args.focus;
-                        applyNavigationToState(ctx.state, {
-                            url: formatQuotaRoute({ scope: 'guardrails', ...(args.focus ? { pool: args.focus } : {}) }),
-                            view: 'quota',
-                            params: Object.freeze(params),
-                            ...(args.focus ? { pool: args.focus } : {}),
-                        }, opts?.onNavigate);
+                        applyNavigationToState(ctx.state, buildQuotaNavDetail({
+                            scope: 'shared-slot',
+                            ...(args.focus ? { focus: args.focus } : {}),
+                        }), opts?.onNavigate);
                     },
                 });
             }
@@ -810,23 +884,10 @@ export function registerModelsWidgets(registry, opts) {
                     }
                 },
                 onOpenQuota: (scope, focus) => {
-                    const params = { view: 'quota' };
-                    if (scope === 'guardrails')
-                        params['tab'] = 'guardrails';
-                    else if (scope === 'shared-slot')
-                        params['tab'] = 'slots';
-                    else if (scope === 'per-user')
-                        params['scope'] = 'per-user';
-                    if (focus)
-                        params['focus'] = focus;
-                    applyNavigationToState(ctx.state, {
-                        url: formatQuotaRoute({
-                            ...(scope && scope !== 'all' ? { scope } : {}),
-                            ...(focus ? { pool: focus } : {}),
-                        }),
-                        view: 'quota',
-                        params: Object.freeze(params),
-                    }, opts?.onNavigate);
+                    applyNavigationToState(ctx.state, buildQuotaNavDetail({
+                        ...(scope ? { scope } : {}),
+                        ...(focus ? { focus } : {}),
+                    }), opts?.onNavigate);
                 },
                 onRefresh: () => {
                     void runDispatchRefresh(ctx, refreshing, feed, opts);
@@ -989,20 +1050,10 @@ export function createModelsQuotaController(opts) {
             triggerSetDefault(id);
         },
         onOpenQuota: (scope, focus) => {
-            const params = { view: 'quota' };
-            if (scope === 'guardrails')
-                params['tab'] = 'guardrails';
-            else if (scope === 'shared-slot')
-                params['tab'] = 'slots';
-            else if (scope === 'per-user')
-                params['scope'] = 'per-user';
-            if (focus)
-                params['focus'] = focus;
-            navigate({
-                url: formatQuotaRoute({ ...(scope && scope !== 'all' ? { scope } : {}), ...(focus ? { pool: focus } : {}) }),
-                view: 'quota',
-                params: Object.freeze(params),
-            });
+            navigate(buildQuotaNavDetail({
+                ...(scope ? { scope } : {}),
+                ...(focus ? { focus } : {}),
+            }));
         },
         onRefresh: () => {
             void refresh();
@@ -1165,20 +1216,10 @@ export function createModelsQuotaContribution(opts) {
                     });
                 },
                 onOpenQuota: (scope, focus) => {
-                    const params = { view: 'quota' };
-                    if (scope === 'guardrails')
-                        params['tab'] = 'guardrails';
-                    else if (scope === 'shared-slot')
-                        params['tab'] = 'slots';
-                    else if (scope === 'per-user')
-                        params['scope'] = 'per-user';
-                    if (focus)
-                        params['focus'] = focus;
-                    applyNavigationToState(state, {
-                        url: formatQuotaRoute({ ...(scope && scope !== 'all' ? { scope } : {}), ...(focus ? { pool: focus } : {}) }),
-                        view: 'quota',
-                        params: Object.freeze(params),
-                    }, opts?.onNavigate);
+                    applyNavigationToState(state, buildQuotaNavDetail({
+                        ...(scope ? { scope } : {}),
+                        ...(focus ? { focus } : {}),
+                    }), opts?.onNavigate);
                 },
                 onRefresh: () => {
                     void runDispatchRefresh(bridge, refreshing, feed, opts);

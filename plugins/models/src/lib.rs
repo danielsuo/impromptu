@@ -5,13 +5,22 @@
 
 pub mod advisor;
 pub mod catalog;
+pub mod catalog_rpc;
 pub mod gemini;
 pub mod models;
 pub mod oop_bin;
+pub mod plugin_model;
 pub mod policy;
 pub mod quota;
 pub mod router;
 pub mod virtual_model;
+
+pub use catalog_rpc::{
+    CatalogBucketEntry, CatalogDelta, CatalogModelEntry, CatalogSampleEntry, CatalogUsageEvent,
+};
+pub use plugin_model::{
+    exec_model_for, exec_models, reload_model_for, OopModelRouter, PluginModel,
+};
 
 pub use gemini::{
     discover_gemini_models, gemini_config_schema, gemini_discover_tool_decl, gemini_model_decl,
@@ -67,9 +76,11 @@ pub use catalog::{
 };
 pub use models::{
     active_models_snapshot, effective_model_health, ensure_model_tables,
-    has_active_models_for_provider, list_active_models, model_from_json, model_row_matches_target,
-    model_to_ui_json, pick_default_model, record_model_status, status_means_unavailable,
-    upsert_models_for_provider, EffectiveModelHealth, Model,
+    has_active_models_for_provider, list_active_models, list_registered_model_options,
+    model_from_json, model_option_from_json, model_row_matches_target,
+    model_row_to_registered_option, model_to_ui_json, pick_default_model, record_model_status,
+    status_means_unavailable, upsert_models_for_provider, validate_model_id_syntax,
+    EffectiveModelHealth, Model, RegisteredModelOption, MODEL_OBJECT_KIND,
 };
 pub use oop_bin::{
     build_models_plugin, build_models_plugin_with_gemini, run_models_plugin_io,
@@ -104,6 +115,7 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
     ("ui/dist/quota.js", include_bytes!("../ui/dist/quota.js")),
     ("ui/dist/quota_drawer.js", include_bytes!("../ui/dist/quota_drawer.js")),
+    ("ui/dist/quota_endpoints.js", include_bytes!("../ui/dist/quota_endpoints.js")),
     ("ui/dist/quota_guardrails.js", include_bytes!("../ui/dist/quota_guardrails.js")),
     ("ui/dist/quota_model.js", include_bytes!("../ui/dist/quota_model.js")),
     ("ui/dist/quota_pill.js", include_bytes!("../ui/dist/quota_pill.js")),

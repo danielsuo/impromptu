@@ -4,11 +4,11 @@ use crate::client::{parse_priority, trimmed, NetEventsConfig, NetRes};
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
 use axum::http::{header, HeaderMap, StatusCode as SC};
 use axum::{body::Bytes, routing::post, Json, Router};
-use impromptu_host::config::is_loopback_addr;
-use impromptu_host::plugin::{EmitMsg, METHOD_AGENT_PING, METHOD_EVENT_EMIT};
-use impromptu_host::rpc::{Request, Response, RpcError, RpcErrorCode, RpcId};
+use impromptu_core::config::is_loopback_addr;
+use impromptu_core::plugin::{EmitMsg, METHOD_AGENT_PING, METHOD_EVENT_EMIT};
+use impromptu_core::rpc::{Request, Response, RpcError, RpcErrorCode, RpcId};
 use impromptu_core::Event;
-use impromptu_host::Part;
+use impromptu_turn::Part;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -61,6 +61,11 @@ fn parse_emit_msg_from_value(mut v: Value) -> Result<EmitMsg, String> {
         .as_object_mut()
         .and_then(|o| o.remove("payload"))
         .unwrap_or(v);
+    let parts = parts
+        .into_iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<Value>, _>>()
+        .map_err(|e| format!("invalid 'parts': {e}"))?;
     Ok(EmitMsg { kind, payload, parts, priority, targets })
 }
 
@@ -250,7 +255,7 @@ pub async fn start_listeners(
         });
     }
     if let Some(raw) = unix_raw {
-        let p = impromptu_host::config::resolve_path(raw).ok_or_else(|| format!("bad unix '{raw}'"))?;
+        let p = impromptu_core::config::resolve_path(raw).ok_or_else(|| format!("bad unix '{raw}'"))?;
         let _ = (p.parent().map(std::fs::create_dir_all), tokio::fs::remove_file(&p).await);
         let l = UnixListener::bind(&p).map_err(|e| format!("bind '{}': {e}", p.display()))?;
         bound_unix = Some(p.clone());

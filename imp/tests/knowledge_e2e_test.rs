@@ -7,7 +7,7 @@ use clap::Parser;
 use common::{count_script, find_runfile, parse_jsonl, write_executable, write_file};
 use impromptu::default_config::{default_oss_plugin_roots, resolve_default_oss_config};
 use impromptu::{Agent, AgentCli};
-use impromptu_host::{ContextTurnExt, FuncToolExt};
+use impromptu_turn::{ContextTurnExt, FuncToolExt};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -27,7 +27,7 @@ fn default_oss_plugin_roots_and_config_include_knowledge() {
     assert!(manifest.is_file(), "missing manifest at {}", manifest.display());
 
     let root = manifest.parent().unwrap().to_path_buf();
-    let specs = impromptu_host::plugin::load_plugins_from_roots(&[root]).unwrap();
+    let specs = impromptu_core::plugin::load_plugins_from_roots(&[root]).unwrap();
     assert_eq!(specs.len(), 1);
     let spec = &specs[0];
     assert_eq!(spec.name, "knowledge");

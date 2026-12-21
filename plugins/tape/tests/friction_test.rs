@@ -1,10 +1,16 @@
-use impromptu_host::ContextToolExt;
+use impromptu_turn::ContextToolExt;
 use crate::common::*;
-use impromptu_host::plugin::{
-    find_builtin_plugin_bin, HelloParams, HelloReply, ShutdownParams, CORE_PLUGIN_RPC_VERSION,
-    METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_core::plugin::{
+    find_builtin_plugin_bin,
+    HelloParams,
+    HelloReply,
+    ShutdownParams,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_HANDLE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{MethodSpec, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
+use impromptu_core::rpc::{MethodSpec, RpcPeer, RpcRegistry, RPC_METHODS_METHOD};
 use impromptu_tape::stdio_plugin::{run_plugin_io, TapeEnvConfig};
 use impromptu_tape::trace_db::{traces_db_path_for_store, SkillUsageItem, TraceDb};
 use impromptu_tape::{
@@ -243,7 +249,7 @@ async fn oop_rpc_tape_diagnose_friction_and_cli_subcommand() {
         let _: serde_json::Value = peer
             .call_typed(
                 METHOD_EVENT_HANDLE,
-                &impromptu_host::plugin::EventParams {
+                &impromptu_core::plugin::EventParams {
                     kind: "turn.start".into(),
                     turn,
                     payload: json!({"user_input": "No, do it differently"}),
@@ -258,7 +264,7 @@ async fn oop_rpc_tape_diagnose_friction_and_cli_subcommand() {
         let _: serde_json::Value = peer
             .call_typed(
                 METHOD_EVENT_HANDLE,
-                &impromptu_host::plugin::EventParams {
+                &impromptu_core::plugin::EventParams {
                     kind: "tool.done".into(),
                     turn,
                     payload: json!({"ok": false, "ms": 15, "result": {"id": "1", "name": "shell", "output": {"Err": "exit 1"}}}),
@@ -273,7 +279,7 @@ async fn oop_rpc_tape_diagnose_friction_and_cli_subcommand() {
         let _: serde_json::Value = peer
             .call_typed(
                 METHOD_EVENT_HANDLE,
-                &impromptu_host::plugin::EventParams {
+                &impromptu_core::plugin::EventParams {
                     kind: "turn.done".into(),
                     turn,
                     payload: json!({"status": "preempted", "steps": 2}),

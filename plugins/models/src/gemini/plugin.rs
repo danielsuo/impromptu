@@ -19,14 +19,21 @@ use crate::quota::{
     QuotaBucketMeta, QuotaPoolKind, QuotaRegime, DEFAULT_QUOTA_STALE_AFTER_MS,
 };
 use impromptu_core::lock_or_recover;
-use impromptu_host::config::{opt_trimmed, redact_secrets, resolve_config_path};
-use impromptu_host::plugin::{
-    CatalogBucketEntry, CatalogDelta, CatalogModelEntry, CatalogUsageEvent, ModelCompleteParams,
-    ModelCompleteResult, ModelDecl, ModelErrorKind, ModelRpcError, PluginPeerSlot, ToolCallResult,
-    ToolDecl,
+use impromptu_core::config::{opt_trimmed, resolve_config_path};
+use impromptu_core::redact::redact_secrets;
+use crate::catalog_rpc::{
+    CatalogBucketEntry, CatalogDelta, CatalogModelEntry, CatalogUsageEvent,
 };
-use impromptu_host::rpc::{RpcChunkSink, RpcError, RpcErrorCode};
-use impromptu_host::{ModelReply, StreamChunk};
+use impromptu_core::plugin::{ModelDecl, PluginPeerSlot, ToolDecl};
+use impromptu_turn::plugin::{
+    ModelCompleteParams,
+    ModelCompleteResult,
+    ModelErrorKind,
+    ModelRpcError,
+    ToolCallResult,
+};
+use impromptu_core::rpc::{RpcChunkSink, RpcError, RpcErrorCode};
+use impromptu_turn::{ModelReply, StreamChunk};
 use impromptu_store::{Caller, Store};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -137,9 +144,9 @@ pub fn gemini_discover_tool_decl() -> ToolDecl {
     ToolDecl {
         name: TOOL_GEMINI_DISCOVER.into(),
         description: TOOL_GEMINI_DISCOVER_DESC.into(),
-        parameters: impromptu_host::schema_for::<GeminiDiscoverArgs>(),
+        parameters: impromptu_turn::schema_for::<GeminiDiscoverArgs>(),
         timeout_ms: None,
-        door: Some(impromptu_host::DoorClass::Read),
+        door: Some(impromptu_turn::DoorClass::Read.as_str().to_string()),
         ..Default::default()
     }
 }

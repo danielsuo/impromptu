@@ -4,15 +4,22 @@ use super::{
     PluginGroupContract, HOST_BRIDGE_EVENT_TOPICS,
 };
 use impromptu_core::Context;
-use impromptu_host::config::{load_config_json, resolve_config_path};
-use impromptu_host::plugin::contracts::{
-    ContextContractExt, DisabledPluginGroups, EntityScope, FuncContractExt,
+use impromptu_core::config::{load_config_json, resolve_config_path};
+use impromptu_core::contracts::{
+    ContextContractExt,
+    DisabledPluginGroups,
+    EntityScope,
+    FuncContractExt,
 };
-use impromptu_host::plugin::discovery::{
-    discover_config_and_root_plugins_tolerant, load_store_plugins_with_disabled,
+use impromptu_core::plugin::discovery::{
+    discover_config_and_root_plugins_tolerant,
+    load_store_plugins_with_disabled,
 };
-use impromptu_host::plugin::manifest::{
-    resolve_named_plugin_group, resolve_spec_group_configs, PluginGroupKind, PluginSpec,
+use impromptu_core::contracts::PluginGroupKind;
+use impromptu_core::plugin::manifest::{
+    resolve_named_plugin_group,
+    resolve_spec_group_configs,
+    PluginSpec,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};

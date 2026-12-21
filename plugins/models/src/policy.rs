@@ -1,5 +1,5 @@
 //! Pure [`Models`] (`"models"`) capability plugin (catalog persistence, live `model.swap` &
-//! `/model` hot-swap via `Output.extensions` [`impromptu_host::ModelSlot`] or [`ModelRouter`]) and
+//! `/model` hot-swap via `Output.extensions` [`impromptu_turn::ModelSlot`] or [`ModelRouter`]) and
 //! decoupled [`QuotaGuard`] (`"quota_guard"`) agent-scope policy `core::Plugin` (shared
 //! `StateFn`/`Store` `quota.mark.*` marks, proactive pre-call parking, 429 cooldown failover/park,
 //! jittered `quota.cleared` recovery, and token-budget enforcement).
@@ -15,12 +15,10 @@ use crate::virtual_model::{
     STATE_MODELS_VIRTUAL_GLOB, STATE_TAPE_META,
 };
 use impromptu_core::{state_get, Context, Event, Func, Output, Plugin, StateFn, StatePutFn};
-use impromptu_host::config::try_load_config;
-use impromptu_host::plugin::resolve_named_plugin_group;
-use impromptu_host::{
-    annotate_contract, annotate_contract_with_lifecycle, ContextTurnExt, Model, OutputTurnExt,
-    StepDecision, TurnPark,
-};
+use impromptu_core::config::try_load_config;
+use impromptu_core::plugin::resolve_named_plugin_group;
+use impromptu_core::{annotate_contract, annotate_contract_with_lifecycle};
+use impromptu_turn::{ContextTurnExt, Model, OutputTurnExt, StepDecision, TurnPark};
 use impromptu_store::{Node, NodeQuery, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -856,9 +854,9 @@ impl Models {
                         if !trusted_swap {
                             if let Some(c) = inp.ctx() {
                                 if let Some(auth) =
-                                    c.extensions.get::<Arc<dyn impromptu_host::ToolAuthorizer>>()
+                                    c.extensions.get::<Arc<dyn impromptu_turn::ToolAuthorizer>>()
                                 {
-                                    let swap_call = impromptu_host::ToolCall {
+                                    let swap_call = impromptu_turn::ToolCall {
                                         id: String::new(),
                                         name: "model_swap".into(),
                                         args: inp.payload().clone(),
@@ -867,7 +865,7 @@ impl Models {
                                     auth.check_call(
                                         &c.turn_state(),
                                         &swap_call,
-                                        impromptu_host::DoorClass::OneWay,
+                                        impromptu_turn::DoorClass::OneWay,
                                     )
                                     .await?;
                                 }
@@ -936,7 +934,7 @@ impl Models {
                                     ..Default::default()
                                 }
                             } else if let Some(slot) = inp.ctx().and_then(|c| {
-                                c.extensions.get::<impromptu_host::plugin::ActiveModelSlot>()
+                                c.extensions.get::<impromptu_turn::plugin::ActiveModelSlot>()
                             }) {
                                 let mut ctx_tokens = inp.payload()["context_tokens"].as_u64();
                                 if let Some((ref st, _)) = ctx_store_target {
@@ -1011,7 +1009,7 @@ impl Models {
                         }
 
                         if let Some(slot) = inp.ctx().and_then(|c| {
-                            c.extensions.get::<impromptu_host::plugin::ActiveModelSlot>()
+                            c.extensions.get::<impromptu_turn::plugin::ActiveModelSlot>()
                         }) {
                             slot.set(Some(meta.model.clone()));
                         }
@@ -1992,7 +1990,7 @@ impl QuotaGuard {
                                 }
                                 if let Some(slot) = ctx_ref
                                     .extensions
-                                    .get::<impromptu_host::plugin::ActiveModelSlot>()
+                                    .get::<impromptu_turn::plugin::ActiveModelSlot>()
                                 {
                                     slot.set(Some(next_id.clone()));
                                 }
@@ -2174,9 +2172,15 @@ fn extract_token_usage(payload: &Value) -> (u64, u64, u64) {
 mod tests {
     use super::*;
     use impromptu_core::{Event, Input, StateFn};
-    use impromptu_host::plugin::{
-        ConfigReloadParams, ConfigReloadResult, EventParams, GroupConfigEntry, HelloParams,
-        METHOD_CONFIG_RELOAD, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO,
+    use impromptu_core::plugin::{
+        ConfigReloadParams,
+        ConfigReloadResult,
+        EventParams,
+        GroupConfigEntry,
+        HelloParams,
+        METHOD_CONFIG_RELOAD,
+        METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO,
     };
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};
@@ -2312,16 +2316,16 @@ mod tests {
             let _ = crate::oop_bin::build_models_plugin().serve_io(pr, pw).await;
         });
         let (hr, hw) = tokio::io::split(host_io);
-        let peer = impromptu_host::rpc::RpcPeer::spawn(
+        let peer = impromptu_core::rpc::RpcPeer::spawn(
             tokio::io::BufReader::new(hr),
             hw,
-            impromptu_host::rpc::RpcRegistry::new(),
+            impromptu_core::rpc::RpcRegistry::new(),
         );
         let to = Some(std::time::Duration::from_secs(5));
         peer.call(
             METHOD_PLUGIN_HELLO,
             serde_json::to_value(HelloParams {
-                rpc_version: impromptu_host::plugin::CORE_PLUGIN_RPC_VERSION,
+                rpc_version: impromptu_core::plugin::CORE_PLUGIN_RPC_VERSION,
                 granted: vec![
                     "models".into(),
                     "events.blocking".into(),
@@ -2338,7 +2342,7 @@ mod tests {
         .expect("hello default-on");
 
         // Trigger 429 on `model.error` -> returns `trace.quota_cooldown` + `quota.mark.*` patch.
-        let oop_err: impromptu_host::plugin::EventHandleResult = serde_json::from_value(
+        let oop_err: impromptu_turn::plugin::EventHandleResult = serde_json::from_value(
             peer.call(
                 METHOD_EVENT_HANDLE,
                 serde_json::to_value(EventParams {
@@ -2379,7 +2383,7 @@ mod tests {
         assert!(reloaded.ok);
         assert_eq!(reloaded.active_groups, vec!["models".to_string(), "gemini".to_string()]);
 
-        let oop_off: impromptu_host::plugin::EventHandleResult = serde_json::from_value(
+        let oop_off: impromptu_turn::plugin::EventHandleResult = serde_json::from_value(
             peer.call(
                 METHOD_EVENT_HANDLE,
                 serde_json::to_value(EventParams {

@@ -13,7 +13,7 @@ use axum::body::Bytes;
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use impromptu_host::config::traces_db_path_for_store;
+use impromptu_core::config::traces_db_path_for_store;
 use impromptu_store::{
     epoch_now_ms, normalize_fingerprint, CommitOp, Handle, Node, NodeQuery, Store,
 };

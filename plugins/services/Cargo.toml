@@ -51,11 +51,20 @@ path = "tests/inspect_test.rs"
 name = "input_policy_test"
 path = "tests/input_policy_test.rs"
 
+[[test]]
+name = "settings_patch_test"
+path = "tests/settings_patch_test.rs"
+
+[[test]]
+name = "config_test"
+path = "tests/config_test.rs"
+
 [dependencies]
+impromptu_turn.workspace = true
 base64.workspace = true
 hex.workspace = true
 impromptu_core.workspace = true
-impromptu_host.workspace = true
+impromptu_shell.workspace = true
 impromptu_store.workspace = true
 nix.workspace = true
 notify.workspace = true
@@ -67,6 +76,7 @@ sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 toml.workspace = true
+toml_edit.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

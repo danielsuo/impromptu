@@ -2,7 +2,7 @@
 //! bounded jitter calculation, and `InvalidFunctionCall` corrective prompt generation.
 
 use super::duration::{parse_go_duration, parse_quota_reset_delay};
-use impromptu_host::{JsonSchema, Message};
+use impromptu_turn::{JsonSchema, Message};
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

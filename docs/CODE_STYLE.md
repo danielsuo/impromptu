@@ -2,15 +2,16 @@
 
 Authoritative engineering philosophy, Rust and TypeScript coding standards,
 architectural boundary invariants, and evaluation rubric for Impromptu (`core/`,
-`host/`, `imp/`, `plugins/*`, `ui/`, `eval/`, `verifiers/`, and
+`imp/`, `plugins/*`, `ui/`, `eval/`, `verifiers/`, and
 downstream adapter crates). Both human/agent reviewers and automated Code
 Health watchers must evaluate against this single specification so architectural
 reviews and structural health checks remain consistent and converge to a fixed
 point.
 
-Pair with `ARCHITECTURE.md`, [`CONCENTRIC_TRUST_RINGS.md`](CONCENTRIC_TRUST_RINGS.md),
-[`VISUAL_STYLE.md`](VISUAL_STYLE.md), `skills/developing-impromptu/SKILL.md`,
-and `skills/review/SKILL.md`.
+Pair with `ARCHITECTURE.md`,
+[`CONCENTRIC_TRUST_RINGS.md`](CONCENTRIC_TRUST_RINGS.md),
+[`VISUAL_STYLE.md`](VISUAL_STYLE.md),
+`plugins/flywheel/skills/flywheel/SKILL.md`, and `skills/review/SKILL.md`.
 
 --------------------------------------------------------------------------------
 
@@ -63,30 +64,30 @@ axioms:
 
 | Layer | Canonical Primitives | Hard Invariants |
 |---|---|---|
-| **Ring 0: `core/` (`impromptu_core`)** | `Context` (+ CoW `Extensions`, `StateFn`/`StatePutFn`, `RunDriver`, `ForkHook`), `Event` (`EventQueue`, C0 write-before-emit), `Func` (`on: Vec<String>` OR + `Option<StateFn>` joins), `Source`, `emit` (`EmitRouter`/`SchemeRouter`, `DEFAULT_MAX_EVENT_DEPTH = 16`), `Plugin` (atomic `Context::install` group) | Strictly `<= 4` `.rs` files, `<= 1,050` LOC (`core/src/lib.rs <= 650`), 4 deps (`serde`, `serde_json`, `tokio`, `tokio-util`). **Zero** LLM, `Model`, `DoorClass`, RPC, config, UI, or `Store` types. |
-| **Ring 0: `host/` (`impromptu_host`)** | Turn/model/tool contracts (`Model`, `ModelSlot`, `DoorClass`, `TurnDirective`, `ToolAuthorizer`), `annotate_contract`, OOP `CORE_PLUGIN_RPC_VERSION = 1` + `[[groups]]`, `ConfigWatch<T>`, `validate_json_schema` | `impromptu_core` is the sole workspace dependency; zero `impromptu_store`, plugin, or UI imports; NDJSON strictly on `stdout` (`fd 1`), diagnostics on `stderr`. |
-| **Ring 0: `ui/tmux/` (`impromptu_tmux`)** | `Session -> Window -> SplitNode -> Pane`, priority `EventQueue`, verb-only `TmuxEngine` | `<= 1,500` Rust src LOC; `ui/tmux/assets/index.html <= 450` lines; private `TmuxEngine.state`; zero workspace, SQLite, domain, or PTY deps. |
-| **Ring 0 Assembly: `imp/`** | Thin `core + host + plugins/*` wiring + CLI | `imp/src/bin/imp.rs <= 30` LOC; `imp/src/lib.rs <= 465` LOC; zero `impl Model\|Plugin\|Func\|Source` or inline `.on`/`.observe`/`.source`/`.tool` in `imp/src/{lib,wiring,bin/imp}.rs`; zero `nix`, supervisor, or SQLite/OOP plugin crate deps. |
+| **Ring 0: `core/` (`impromptu_core`)** | Six flat primitives (`Context` + CoW `Extensions`, `Event` + `EventQueue`, `Func`, `Source`, `emit`, `Plugin`) + domain-free substrate (`child`, `config`, `contracts`, `plugin` + `RuntimeBridge`, `redact`, `rpc`, `stack`, `watch`) | `<= 32` `.rs` files, `<= 16,000` LOC (`core/src/lib.rs <= 650`), 0 workspace deps, allowlisted `core/Cargo.toml` deps. **Zero** LLM, `Model`, `Token`, `Prompt`, `Completion`, `DoorClass`, `DoorVerdict`, UI, or `Store` types. |
+| **Ring 1 Leaf: `plugins/turn/` (`impromptu_turn`)** | Turn/model/tool contracts (`Model`, `ModelSlot`, `DoorClass`, `TurnDirective`, `ToolAuthorizer`), `Turn` `RunDriver`, `TurnRuntimeBridge`, `ExecPlugins`, `model/complete` RPC | `impromptu_core` is the sole workspace dependency; zero `impromptu_store`, sibling plugin, or UI imports; NDJSON strictly on `stdout` (`fd 1`), diagnostics on `stderr`. |
+| **Ring 0 Assembly: `imp/`** | Thin `core + plugins/*` wiring + CLI (`base` plugins + `[[stack]]` layers) | `imp/src/bin/imp.rs <= 30` LOC; `imp/src/lib.rs <= 465` LOC; zero `impl Model\|Plugin\|Func\|Source` or inline `.on`/`.observe`/`.source`/`.tool` in `imp/src/{lib,wiring,bin/imp}.rs`; zero supervisor, process-signal `nix`, or direct `rusqlite`. |
 | **Ring 1 Leaf: `plugins/store/` (`impromptu_store`)** | Tag-native `Node` (zero `Node.kind`), typed `Edge` (`Handle::{Human, Agent, Role, Node}`), append-only `StoreEvent`, CAS `Precondition`/`CommitOp`, `state:<actor>:<key>` `StateFn` adapter, `store_table!` ORM | `default = []` (zero `rusqlite`/`clap`); `features = ["sqlite"]` opt-in; strictly domain-free (`FROZEN_STORE_SRC_FILES`); **never** add UI, telemetry, blob, or product schemas/helpers to `plugins/store/src/` — owning plugins own their schemas/files and use Store only for generic graph/table/event ops. |
 
 <!-- mdformat on -->
 
 <!-- enableFinding(LINE_OVER_80) -->
 
-### 2.2 Concentric Trust Rings & Zero Sibling Coupling
+### 2.2 Concentric Trust Rings & Acyclic Crate DAG
 
 -   **Strict inward dependency arrow**: `Ring 3b (Repo/Workspace)` ->
     `Ring 3a (User/Operator)` -> `Ring 2 (3P Plugins/MCP, default-deny)` ->
-    `Ring 1 (1P Plugins)` -> `Ring 0 (core/, host/, ui/tmux/)`.
--   **Zero non-`store` sibling plugin imports**: `plugins/<a/>` may depend
-    inward on `impromptu_core`, `impromptu_host`, and zero-SQLite
-    `impromptu_store` (`default = []`), never on sibling `plugins/<b/>`.
--   **Zero `ui -> imp` coupling**: `ui/` composes `impromptu_store`, `host`,
-    and injected services cleanly; never pull `imp/` binary/supervisor logic
-    into `ui/`.
--   **Protected roots**: Never edit `core/`, `host/`, `ui/tmux/`, or `imp/`
-    without explicit owner approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`).
--   **Generalize in OSS first**: Keep `core/`, `host/`, `imp/`, `plugins/`,
+    `Ring 1 (1P Plugins)` -> `Ring 0 (core/)`.
+-   **Acyclic crate DAG**: All workspace crates form a Kahn-verified 0-cycle
+    DAG (`impromptu_core` has 0 workspace deps; `impromptu_turn` depends only
+    on `impromptu_core`; `impromptu_store` stays `default = []` zero-SQLite).
+    The former `host/` crate is permanently deleted.
+-   **Zero `ui -> imp` coupling**: `ui/` composes `impromptu_core`,
+    `impromptu_store`, `impromptu_services`, and `impromptu_turn` cleanly;
+    never pull `imp/` binary/supervisor logic into `ui/`.
+-   **Protected roots**: Never edit `core/` or `imp/` without explicit owner
+    approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`).
+-   **Generalize in OSS first**: Keep `core/`, `imp/`, `plugins/`,
     `ui/`, `eval/`, `skills/`, `docs/`, and `verifiers/` 100% free
     of internal hostnames, proprietary service names, monorepo/workstation
     paths, personal handles, and secrets (`verifiers/pre_push_audit.sh`).
@@ -129,10 +130,10 @@ axioms:
         per-step/chunk callbacks (use `ConfigWatch<T>`).
 4.  **Subtraction, Prior-Art Reuse & Budget Caps**:
     -   Search the workspace and `Cargo.toml` dependencies before authoring new
-        codecs, process/timeout runners (`host::process` / `plugins/swarm`),
+        codecs, process/timeout runners (`core::child` / `plugins/swarm`),
         redactors, or path helpers (`laziness-protocol`). Reject hand-rolled
         `> 100`-LOC HTTP/1.1 or `TcpStream` transport stacks when `reqwest`,
-        `axum`, or `host::rpc` already exists.
+        `axum`, or `core::rpc` already exists.
     -   **Production `src/` hygiene bans**:
         -   Zero `Mock*` / `MOCK_` doubles or fabricated data outside
             `#[cfg(test)]` / `tests/`.
@@ -183,8 +184,8 @@ axioms:
     -   Classify every mutating user action via `@imp/doors` (`TwoWay` undoable
         vs. `OneWay` gated by `<imp-confirm-gate>`).
     -   Keep `ui/skills/` and
-        `skills/developing-impromptu-ui/references/feature-map.md` synced with
-        disk (`verifiers/doctor.sh --strict` `#10f`, `#11i`).
+        `plugins/flywheel/skills/flywheel/references/ui-feature-map.md` synced
+        with disk (`verifiers/doctor.sh --strict` `#10f`, `#11i`).
 
 --------------------------------------------------------------------------------
 
@@ -228,7 +229,7 @@ axioms:
 ## 6. Holistic Code & Architecture Evaluation Rubric (Reviewers & Watchers)
 
 Code reviewers (`skills/review/SKILL.md`) and automated two-tier Code Health
-watchers (frequent **per-component** sweeps over `core`, `host`, `imp`,
+watchers (frequent **per-component** sweeps over `core`, `imp`,
 individual `plugins/*`, `ui`, and downstream adapters; periodic **whole-system**
 cross-crate sweeps) must evaluate against the same severity bars and fixed-point
 discipline below.
@@ -253,7 +254,7 @@ discipline below.
 ### 6.2 Two-Tier Watcher & Review Fixed-Point Rules
 
 1.  **Per-Component Cadence (High Frequency)**:
-    -   Audit individual component boundaries (`core/`, `host/`, `imp/`, each
+    -   Audit individual component boundaries (`core/`, `imp/`, each
         `plugins/<name>/`, `ui/`, and downstream packages) for protected root
         cap drift, tangled responsibilities impeding parallel work, new lint
         suppressions, intra-crate helper duplication, silent config fallbacks,

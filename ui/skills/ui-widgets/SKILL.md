@@ -115,7 +115,7 @@ Widget Archetype             | Reference Guide                                  
     -   **Layout & workspace shell**: `<imp-shell>` (`shell.ts`),
         `<imp-split>` (`split.ts`), `<imp-pane>` (`pane.ts`),
         `<imp-stack>` (`stack.ts`), `<imp-grid>` (`grid.ts`),
-        `<imp-scroll>` (`scroll.ts`, `scroll_bounce.ts`), `<imp-toolbar>` (`toolbar.ts`),
+        `<imp-scroll>` (`scroll.ts`), `<imp-toolbar>` (`toolbar.ts`),
         `<imp-statusbar>` (`statusbar.ts`), `<imp-section>` (`section.ts`),
         `<imp-nav-stack>` (`nav_stack.ts`).
     -   **Tables & charts**: `<imp-table>` (`table.ts`),

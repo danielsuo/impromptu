@@ -6,14 +6,27 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::routing::post;
 use axum::{Json, Router};
-use impromptu_host::plugin::{
-    parse_plugin_manifest_str, Capability, DoorClass, EmitMsg, HelloParams, HelloReply,
-    PluginPolicyConfig, ShutdownParams, ToolCallParams, ToolCallResult, ToolsListParams,
-    ToolsListResult, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_EMIT, METHOD_PLUGIN_HELLO,
-    METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    parse_plugin_manifest_str,
+    Capability,
+    EmitMsg,
+    HelloParams,
+    HelloReply,
+    PluginPolicyConfig,
+    ShutdownParams,
+    ToolCallParams,
+    ToolsListParams,
+    ToolsListResult,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_EMIT,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
+use impromptu_turn::plugin::{DoorClass, ToolCallResult};
 use impromptu_services::check_plugin_contracts_with_producers;
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use impromptu_mcp::config::{
     compute_backoff_delay_ms, validate_http_url, validate_resource_uri, McpConfig,
     McpReconnectConfig, McpServerConfig,
@@ -314,8 +327,8 @@ done
         .find(|t| t.name == "mcp.local.echo")
         .expect("expected dynamic mcp.local.echo tool in HelloReply.tools");
     assert_eq!(
-        echo_decl.door,
-        Some(impromptu_host::plugin::DoorClass::Read)
+        echo_decl.door.as_deref(),
+        Some(impromptu_turn::plugin::DoorClass::Read.as_str())
     );
 
     let listed: ToolsListResult = peer

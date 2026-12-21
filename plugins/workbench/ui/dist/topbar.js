@@ -4,6 +4,7 @@ import { effect, untrack } from '@imp/core/reactive.js';
 import { defineIcon } from '@imp/components/icon.js';
 import '@imp/components/popover.js';
 import '@imp/components/tooltip.js';
+import { FEEDBACK_BUTTON_ID, FEEDBACK_DIALOG_ID, makeFeedbackBugIcon } from './feedback.js';
 export const MAX_TOP_STATUS_SLOTS = 2;
 const VIEW_TITLES = Object.freeze({
     chat: 'Chat',
@@ -11,6 +12,7 @@ const VIEW_TITLES = Object.freeze({
     agents: 'Agents',
     settings: 'Settings',
 });
+let topbarActionSeq = 0;
 export function selectTopStatusSlots(all) {
     return [...all]
         .filter((s) => s.region === 'top-status')
@@ -75,15 +77,122 @@ export function mountWorkbenchTopbar(root, opts) {
     const bar = doc.createElement('div');
     bar.className = 'imp-wb-topbar';
     bar.dataset['widget'] = 'workbench.topbar';
-    const titleEl = doc.createElement('span');
+    const titleEl = doc.createElement('nav');
     titleEl.className = 'imp-wb-topbar-title';
     titleEl.dataset['part'] = 'context-title';
+    titleEl.setAttribute('aria-label', 'Breadcrumb');
+    const crumbListEl = doc.createElement('ol');
+    crumbListEl.className = 'imp-wb-breadcrumb-list';
+    titleEl.appendChild(crumbListEl);
+    const rightEl = doc.createElement('div');
+    rightEl.className = 'imp-wb-topbar-right';
+    const reloadBtn = doc.createElement('button');
+    reloadBtn.type = 'button';
+    reloadBtn.className = 'imp-wb-icon-btn imp-wb-reload-btn';
+    reloadBtn.dataset['action'] = 'reload-ui';
+    reloadBtn.setAttribute('aria-label', 'Refresh');
+    reloadBtn.title = 'Refresh';
+    const reloadIcon = doc.createElement('imp-icon');
+    reloadIcon.name = 'refresh-cw';
+    reloadIcon.size = 'md';
+    reloadIcon.setAttribute('aria-hidden', 'true');
+    const reloadPip = doc.createElement('span');
+    reloadPip.className = 'imp-wb-slot-pip';
+    reloadPip.dataset['part'] = 'update-indicator';
+    reloadPip.setAttribute('aria-hidden', 'true');
+    reloadPip.hidden = true;
+    reloadBtn.append(reloadIcon, reloadPip);
+    reloadBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        if (reloadBtn.disabled || reloadBtn.hidden)
+            return;
+        reloadBtn.disabled = true;
+        reloadBtn.setAttribute('aria-busy', 'true');
+        reloadBtn.dataset['loading'] = 'true';
+        if (opts.onReload) {
+            opts.onReload();
+        }
+        else {
+            const source = ev.detail === 0 ? 'keyboard' : 'pointer';
+            void opts.dispatcher.dispatch('workbench.reload', undefined, { source, target: reloadBtn });
+        }
+    }, { signal: opts.signal });
+    const actionsEl = doc.createElement('div');
+    actionsEl.className = 'imp-wb-topbar-actions';
+    actionsEl.dataset['part'] = 'view-actions';
+    actionsEl.setAttribute('role', 'toolbar');
+    actionsEl.setAttribute('aria-label', 'Page actions');
+    const tabsEl = doc.createElement('div');
+    tabsEl.className = 'imp-wb-topbar-tabs';
+    tabsEl.dataset['part'] = 'view-tabs';
+    tabsEl.setAttribute('role', 'tablist');
     const statusEl = doc.createElement('div');
     statusEl.className = 'imp-wb-topbar-status';
     statusEl.dataset['part'] = 'top-status';
     statusEl.setAttribute('role', 'toolbar');
     statusEl.setAttribute('aria-label', 'Status');
-    bar.append(titleEl, statusEl);
+    let feedbackBtn = null;
+    let feedbackPip = null;
+    let feedbackMounted = false;
+    let feedbackPending = false;
+    const fbOpts = opts.feedback;
+    const syncFeedbackBusy = () => {
+        if (!feedbackBtn || !fbOpts)
+            return;
+        const busy = feedbackPending || Boolean(fbOpts.opening?.peek());
+        if (busy)
+            feedbackBtn.setAttribute('aria-busy', 'true');
+        else
+            feedbackBtn.removeAttribute('aria-busy');
+    };
+    const ensureFeedbackButton = () => {
+        if (feedbackBtn)
+            return feedbackBtn;
+        const btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.id = FEEDBACK_BUTTON_ID;
+        btn.className = 'imp-wb-icon-btn imp-wb-feedback-btn';
+        btn.dataset['action'] = 'open-feedback';
+        btn.dataset['part'] = 'feedback-trigger';
+        btn.setAttribute('data-imp-preserve-overlays', '');
+        btn.setAttribute('aria-haspopup', 'dialog');
+        btn.setAttribute('aria-expanded', 'false');
+        btn.setAttribute('aria-label', 'Send feedback');
+        btn.title = 'Send feedback';
+        const icon = makeFeedbackBugIcon(doc);
+        icon.setAttribute('aria-hidden', 'true');
+        const pip = doc.createElement('span');
+        pip.className = 'imp-wb-slot-pip';
+        pip.dataset['part'] = 'indicator';
+        pip.setAttribute('aria-hidden', 'true');
+        pip.hidden = true;
+        btn.append(icon, pip);
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            if (!fbOpts || !feedbackMounted || btn.disabled || btn.hidden)
+                return;
+            if (!fbOpts.enabled.peek() || fbOpts.open.peek() || fbOpts.opening?.peek() || feedbackPending)
+                return;
+            const source = ev.detail === 0 ? 'keyboard' : 'pointer';
+            const pending = fbOpts.onOpen
+                ? fbOpts.onOpen(btn, source)
+                : opts.dispatcher.dispatch('workbench.feedback.open', undefined, { source, target: btn });
+            if (pending && typeof pending.then === 'function') {
+                feedbackPending = true;
+                syncFeedbackBusy();
+                const clearPending = () => {
+                    feedbackPending = false;
+                    syncFeedbackBusy();
+                };
+                void Promise.resolve(pending).then(clearPending, clearPending);
+            }
+        }, { signal: opts.signal });
+        feedbackBtn = btn;
+        feedbackPip = pip;
+        return btn;
+    };
+    rightEl.append(statusEl, reloadBtn);
+    bar.append(titleEl, rightEl);
     root.replaceChildren(bar);
     let mounted = [];
     const syncRoving = attachBarRoving(statusEl, () => mounted.map((m) => m.getButton()).filter((b) => b !== null), opts.signal);
@@ -266,10 +375,591 @@ export function mountWorkbenchTopbar(root, opts) {
             },
         };
     };
+    let lastCrumbSig = '';
+    let crumbActions = [];
+    const rootActionBtnId = `imp-wb-view-action-${++topbarActionSeq}`;
+    let rootActionLi = null;
+    let rootActionBtn = null;
+    let rootActionLabel = null;
+    let rootActionDot = null;
+    let rootActionSep = null;
+    let currentRootAction = null;
+    let lastTriggerCb;
+    let lastTriggerEl = null;
+    const syncAttr = (el, name, value) => {
+        if (value !== undefined && value !== '') {
+            if (el.getAttribute(name) !== value)
+                el.setAttribute(name, value);
+        }
+        else if (el.hasAttribute(name)) {
+            el.removeAttribute(name);
+        }
+    };
+    const notifyRootTrigger = (cb, el) => {
+        const prevCb = lastTriggerCb;
+        const prevEl = lastTriggerEl;
+        if (prevCb === cb && prevEl === el)
+            return;
+        lastTriggerCb = cb;
+        lastTriggerEl = el;
+        untrack(() => {
+            if (prevCb && prevCb !== cb && prevEl !== null)
+                prevCb(null);
+            if (cb && (cb !== prevCb || el !== prevEl))
+                cb(el);
+        });
+    };
+    const ensureRootActionNodes = () => {
+        if (rootActionLi && rootActionBtn && rootActionLabel && rootActionDot && rootActionSep)
+            return;
+        const li = doc.createElement('li');
+        const btn = doc.createElement('button');
+        btn.type = 'button';
+        btn.id = rootActionBtnId;
+        btn.className = 'imp-wb-breadcrumb-link imp-wb-breadcrumb-trigger';
+        btn.dataset['crumbIndex'] = '0';
+        btn.dataset['viewAction'] = 'true';
+        const lbl = doc.createElement('span');
+        lbl.className = 'imp-wb-breadcrumb-label';
+        const dot = doc.createElement('span');
+        dot.className = 'imp-wb-breadcrumb-dot';
+        dot.dataset['part'] = 'breadcrumb-indicator';
+        dot.setAttribute('aria-hidden', 'true');
+        dot.hidden = true;
+        btn.append(lbl, dot);
+        btn.addEventListener('click', (ev) => {
+            ev.preventDefault();
+            currentRootAction?.onActivate(btn);
+        }, { signal: opts.signal });
+        const sep = doc.createElement('span');
+        sep.className = 'imp-wb-breadcrumb-sep';
+        sep.setAttribute('aria-hidden', 'true');
+        sep.textContent = '›';
+        li.appendChild(btn);
+        rootActionLi = li;
+        rootActionBtn = btn;
+        rootActionLabel = lbl;
+        rootActionDot = dot;
+        rootActionSep = sep;
+    };
+    const buildCrumbNodes = (list, startIdx) => {
+        const nodes = [];
+        for (let i = startIdx; i < list.length; i++) {
+            const seg = list[i];
+            const isLast = i === list.length - 1;
+            const li = doc.createElement('li');
+            li.className = isLast
+                ? 'imp-wb-breadcrumb-item imp-wb-breadcrumb-leaf'
+                : i === 0
+                    ? 'imp-wb-breadcrumb-item imp-wb-breadcrumb-root'
+                    : 'imp-wb-breadcrumb-item imp-wb-breadcrumb-mid';
+            const tooltip = (seg.title || seg.label).trim();
+            if (!isLast && seg.onActivate) {
+                const btn = doc.createElement('button');
+                btn.type = 'button';
+                btn.className = 'imp-wb-breadcrumb-link';
+                btn.dataset['part'] = i === 0 ? 'breadcrumb-parent' : 'breadcrumb-ancestor';
+                btn.dataset['crumbIndex'] = String(i);
+                btn.textContent = seg.label;
+                btn.title = `Back to ${tooltip}`;
+                const idx = i;
+                btn.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    crumbActions[idx]?.();
+                }, { signal: opts.signal });
+                li.appendChild(btn);
+            }
+            else if (isLast) {
+                const cur = doc.createElement('span');
+                cur.className = 'imp-wb-breadcrumb-current';
+                cur.dataset['part'] = 'breadcrumb-current';
+                cur.setAttribute('aria-current', 'page');
+                cur.textContent = seg.label;
+                if (list.length > 1)
+                    cur.title = tooltip;
+                li.appendChild(cur);
+                if (seg.meta) {
+                    const metaEl = doc.createElement('span');
+                    metaEl.className = 'imp-wb-breadcrumb-meta';
+                    metaEl.dataset['part'] = 'breadcrumb-meta';
+                    metaEl.textContent = seg.meta;
+                    li.appendChild(metaEl);
+                }
+            }
+            else {
+                const span = doc.createElement('span');
+                span.className = 'imp-wb-breadcrumb-text';
+                span.textContent = seg.label;
+                span.title = tooltip;
+                li.appendChild(span);
+            }
+            if (!isLast) {
+                const sep = doc.createElement('span');
+                sep.className = 'imp-wb-breadcrumb-sep';
+                sep.setAttribute('aria-hidden', 'true');
+                sep.textContent = '›';
+                li.appendChild(sep);
+            }
+            nodes.push(li);
+        }
+        return nodes;
+    };
+    const renderBreadcrumbs = (rawSegments, fallbackTitle) => {
+        const list = rawSegments.length > 0 ? rawSegments : [{ label: fallbackTitle }];
+        crumbActions = list.map((s) => s.onActivate);
+        const rootSeg = list[0];
+        const rootAction = rootSeg.action ?? null;
+        if (rootAction) {
+            ensureRootActionNodes();
+            const li = rootActionLi;
+            const btn = rootActionBtn;
+            const lbl = rootActionLabel;
+            const dot = rootActionDot;
+            const sep = rootActionSep;
+            currentRootAction = rootAction;
+            // Update the root action button in place so live state/tail updates preserve DOM identity & focus.
+            const isOnly = list.length === 1;
+            const wantLiClass = isOnly
+                ? 'imp-wb-breadcrumb-item imp-wb-breadcrumb-leaf'
+                : 'imp-wb-breadcrumb-item imp-wb-breadcrumb-root';
+            if (li.className !== wantLiClass)
+                li.className = wantLiClass;
+            const wantPart = isOnly ? 'breadcrumb-current' : 'breadcrumb-parent';
+            if (btn.dataset['part'] !== wantPart)
+                btn.dataset['part'] = wantPart;
+            syncAttr(btn, 'aria-current', isOnly ? 'page' : undefined);
+            if (lbl.textContent !== rootSeg.label)
+                lbl.textContent = rootSeg.label;
+            syncAttr(btn, 'aria-haspopup', rootAction.hasPopup);
+            syncAttr(btn, 'aria-expanded', typeof rootAction.expanded === 'boolean' ? (rootAction.expanded ? 'true' : 'false') : undefined);
+            syncAttr(btn, 'aria-controls', rootAction.controls);
+            syncAttr(btn, 'aria-label', rootAction.ariaLabel);
+            syncAttr(btn, 'data-focus-key', rootAction.focusKey);
+            const wantTitle = (rootAction.title || rootSeg.title || rootSeg.label).trim();
+            if (btn.title !== wantTitle)
+                btn.title = wantTitle;
+            const showInd = rootAction.indicator === true;
+            if (dot.hidden !== !showInd)
+                dot.hidden = !showInd;
+            btn.toggleAttribute('data-has-indicator', showInd);
+            const countStr = typeof rootAction.indicatorCount === 'number' && Number.isFinite(rootAction.indicatorCount)
+                ? String(Math.max(0, Math.floor(rootAction.indicatorCount)))
+                : undefined;
+            syncAttr(btn, 'data-indicator-count', countStr);
+            if (!isOnly && sep.parentNode !== li)
+                li.appendChild(sep);
+            else if (isOnly && sep.parentNode === li)
+                sep.remove();
+            const tailSig = `A\x01${list
+                .slice(1)
+                .map((s, j) => `${s.label}\0${s.title ?? ''}\0${s.meta ?? ''}\0${j + 1 < list.length - 1 && s.onActivate ? 1 : 0}`)
+                .join('\x01')}`;
+            if (tailSig !== lastCrumbSig || crumbListEl.firstElementChild !== li) {
+                lastCrumbSig = tailSig;
+                titleEl.dataset['depth'] = String(list.length);
+                const tail = buildCrumbNodes(list, 1);
+                if (crumbListEl.firstElementChild !== li) {
+                    crumbListEl.replaceChildren(li, ...tail);
+                }
+                else {
+                    while (li.nextSibling)
+                        li.nextSibling.remove();
+                    if (tail.length > 0)
+                        crumbListEl.append(...tail);
+                }
+            }
+            if (titleEl.dataset['rootAction'] !== 'true')
+                titleEl.dataset['rootAction'] = 'true';
+            notifyRootTrigger(rootAction.onTriggerChange, btn);
+            return;
+        }
+        currentRootAction = null;
+        if (titleEl.dataset['rootAction'] !== undefined)
+            delete titleEl.dataset['rootAction'];
+        const sig = `P\x01${list
+            .map((s, idx) => `${s.label}\0${s.title ?? ''}\0${s.meta ?? ''}\0${idx < list.length - 1 && s.onActivate ? 1 : 0}`)
+            .join('\x01')}`;
+        if (sig !== lastCrumbSig) {
+            lastCrumbSig = sig;
+            titleEl.dataset['depth'] = String(list.length);
+            crumbListEl.replaceChildren(...buildCrumbNodes(list, 0));
+        }
+        notifyRootTrigger(undefined, null);
+    };
+    let mountedActions = [];
+    const syncActionsRoving = attachBarRoving(actionsEl, () => mountedActions.map((m) => m.btn), opts.signal);
+    const notifyActionTrigger = (entry, cb, el) => {
+        const prevCb = entry.lastCb;
+        const prevEl = entry.lastEl;
+        if (prevCb === cb && prevEl === el)
+            return;
+        entry.lastCb = cb;
+        entry.lastEl = el;
+        untrack(() => {
+            if (prevCb && prevCb !== cb && prevEl !== null)
+                prevCb(null);
+            if (cb && (cb !== prevCb || el !== prevEl))
+                cb(el);
+        });
+    };
+    const clearMountedActions = () => {
+        for (const entry of mountedActions) {
+            notifyActionTrigger(entry, undefined, null);
+            entry.btn.remove();
+        }
+        mountedActions = [];
+        if (actionsEl.parentNode === rightEl)
+            actionsEl.remove();
+    };
+    const renderViewActions = (viewId, list) => {
+        if (list.length === 0) {
+            if (mountedActions.length > 0 || actionsEl.parentNode === rightEl)
+                clearMountedActions();
+            return;
+        }
+        const prevByKey = new Map();
+        for (const entry of mountedActions)
+            prevByKey.set(entry.key, entry);
+        const nextEntries = [];
+        const seenKeys = new Set();
+        for (const spec of list) {
+            const key = `${viewId}\0${spec.id}`;
+            if (seenKeys.has(key))
+                continue;
+            seenKeys.add(key);
+            let entry = prevByKey.get(key);
+            if (!entry) {
+                const btn = doc.createElement('button');
+                btn.type = 'button';
+                btn.className = 'imp-wb-icon-btn imp-wb-view-action-btn';
+                const icon = doc.createElement('imp-icon');
+                icon.size = 'md';
+                icon.setAttribute('aria-hidden', 'true');
+                const pip = doc.createElement('span');
+                pip.className = 'imp-wb-slot-pip';
+                pip.dataset['part'] = 'action-indicator';
+                pip.setAttribute('aria-hidden', 'true');
+                pip.hidden = true;
+                btn.append(icon, pip);
+                const created = {
+                    key,
+                    btn,
+                    icon,
+                    pip,
+                    spec,
+                    lastCb: undefined,
+                    lastEl: null,
+                };
+                btn.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    if (btn.disabled || btn.hidden || created.spec.disabled || created.spec.loading)
+                        return;
+                    created.spec.onActivate(btn);
+                }, { signal: opts.signal });
+                entry = created;
+            }
+            else {
+                prevByKey.delete(key);
+                entry.spec = spec;
+            }
+            const { btn, icon, pip } = entry;
+            if (icon.name !== spec.icon)
+                icon.name = spec.icon;
+            btn.dataset['viewActionId'] = spec.id;
+            syncAttr(btn, 'data-action', spec.action);
+            syncAttr(btn, 'data-part', spec.part);
+            const label = spec.ariaLabel.trim() || spec.id;
+            syncAttr(btn, 'aria-label', label);
+            const wantTitle = (spec.title || label).trim();
+            if (btn.title !== wantTitle)
+                btn.title = wantTitle;
+            const isLoading = spec.loading === true;
+            const isDisabled = spec.disabled === true;
+            // Keep loading-only actions focusable (aria-disabled + click guard) so keyboard/pointer
+            // activation does not drop focus to <body> while an action is in flight.
+            btn.disabled = isDisabled;
+            syncAttr(btn, 'aria-busy', isLoading ? 'true' : undefined);
+            syncAttr(btn, 'aria-disabled', isLoading && !isDisabled ? 'true' : undefined);
+            if (isLoading)
+                btn.dataset['loading'] = 'true';
+            else
+                delete btn.dataset['loading'];
+            const isActive = spec.active === true || spec.pressed === true;
+            btn.dataset['active'] = isActive ? 'true' : 'false';
+            syncAttr(btn, 'aria-pressed', typeof spec.pressed === 'boolean' ? (spec.pressed ? 'true' : 'false') : undefined);
+            syncAttr(btn, 'aria-haspopup', spec.hasPopup);
+            syncAttr(btn, 'aria-expanded', typeof spec.expanded === 'boolean' ? (spec.expanded ? 'true' : 'false') : undefined);
+            syncAttr(btn, 'aria-controls', spec.controls);
+            pip.hidden = spec.indicator !== true;
+            nextEntries.push(entry);
+        }
+        for (const stale of prevByKey.values()) {
+            notifyActionTrigger(stale, undefined, null);
+            stale.btn.remove();
+        }
+        const orderChanged = nextEntries.length !== mountedActions.length
+            || nextEntries.some((e, i) => mountedActions[i] !== e);
+        mountedActions = nextEntries;
+        if (orderChanged) {
+            actionsEl.replaceChildren(...nextEntries.map((e) => e.btn));
+        }
+        if (actionsEl.parentNode !== rightEl) {
+            rightEl.insertBefore(actionsEl, statusEl);
+        }
+        syncActionsRoving();
+        for (const entry of nextEntries) {
+            notifyActionTrigger(entry, entry.spec.onTriggerChange, entry.btn);
+        }
+    };
+    let mountedTabs = [];
+    let currentViewTabs = null;
+    let lastTabsViewId = '';
+    let lastSelectedTabKey = '';
+    let pendingTabReveal = false;
+    const syncTabsRoving = attachBarRoving(tabsEl, () => mountedTabs.map((t) => t.btn), opts.signal);
+    const syncTabsFade = () => {
+        if (tabsEl.parentNode !== bar)
+            return;
+        const clientW = tabsEl.clientWidth ?? 0;
+        const scrollW = tabsEl.scrollWidth ?? 0;
+        if (clientW <= 0 || scrollW <= clientW + 1) {
+            tabsEl.removeAttribute('data-fade-start');
+            tabsEl.removeAttribute('data-fade-end');
+            return;
+        }
+        const start = Math.abs(tabsEl.scrollLeft ?? 0);
+        const end = scrollW - clientW - start;
+        tabsEl.toggleAttribute('data-fade-start', start > 1);
+        tabsEl.toggleAttribute('data-fade-end', end > 1);
+    };
+    const revealTab = (btn) => {
+        if (!btn || tabsEl.parentNode !== bar)
+            return;
+        const clientW = tabsEl.clientWidth ?? 0;
+        if (clientW <= 0) {
+            pendingTabReveal = true;
+            return;
+        }
+        pendingTabReveal = false;
+        if ((tabsEl.scrollWidth ?? 0) > clientW + 1) {
+            btn.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+        }
+        syncTabsFade();
+    };
+    let tabsPointerActive = false;
+    tabsEl.addEventListener('scroll', syncTabsFade, { passive: true, signal: opts.signal });
+    tabsEl.addEventListener('pointerdown', () => { tabsPointerActive = true; }, { passive: true, signal: opts.signal });
+    tabsEl.addEventListener('pointerup', () => { tabsPointerActive = false; }, { passive: true, signal: opts.signal });
+    tabsEl.addEventListener('pointercancel', () => { tabsPointerActive = false; }, { passive: true, signal: opts.signal });
+    tabsEl.addEventListener('keydown', () => { tabsPointerActive = false; }, { signal: opts.signal });
+    tabsEl.addEventListener('focusin', (ev) => {
+        const fromPointer = tabsPointerActive;
+        tabsPointerActive = false;
+        const entry = mountedTabs.find((t) => t.btn === ev.target);
+        // Avoid scrolling a partially visible tab out from under the pointer between pointerdown and click;
+        // selection change reveals it after click, while keyboard focus reveals immediately.
+        if (!entry || (fromPointer && !entry.btn.matches?.(':focus-visible')))
+            return;
+        revealTab(entry.btn);
+    }, { signal: opts.signal });
+    const tabsRo = typeof ResizeObserver === 'function'
+        ? new ResizeObserver(() => {
+            if (pendingTabReveal && currentViewTabs) {
+                const sel = mountedTabs.find((t) => t.id === currentViewTabs?.value)?.btn ?? null;
+                revealTab(sel);
+            }
+            else {
+                syncTabsFade();
+            }
+        })
+        : null;
+    tabsRo?.observe(tabsEl);
+    const clearMountedTabs = () => {
+        currentViewTabs = null;
+        lastTabsViewId = '';
+        lastSelectedTabKey = '';
+        pendingTabReveal = false;
+        if (mountedTabs.length > 0) {
+            mountedTabs = [];
+            tabsEl.replaceChildren();
+        }
+        tabsEl.removeAttribute('data-fade-start');
+        tabsEl.removeAttribute('data-fade-end');
+        if (tabsEl.parentNode === bar)
+            tabsEl.remove();
+        if (bar.dataset['hasTabs'] !== undefined)
+            delete bar.dataset['hasTabs'];
+    };
+    const renderViewTabs = (viewId, tabs, depth) => {
+        if (!tabs || tabs.items.length === 0 || depth > 1) {
+            clearMountedTabs();
+            return;
+        }
+        currentViewTabs = tabs;
+        syncAttr(tabsEl, 'aria-label', tabs.ariaLabel.trim() || 'View sections');
+        const prevByKey = new Map();
+        for (const entry of mountedTabs)
+            prevByKey.set(entry.key, entry);
+        const nextEntries = [];
+        const seenKeys = new Set();
+        let selectedBtn = null;
+        for (const item of tabs.items) {
+            const key = `${viewId}\0${item.id}`;
+            if (seenKeys.has(key))
+                continue;
+            seenKeys.add(key);
+            let entry = prevByKey.get(key);
+            if (!entry) {
+                const btn = doc.createElement('button');
+                btn.type = 'button';
+                btn.className = 'imp-wb-topbar-tab';
+                btn.setAttribute('role', 'tab');
+                btn.dataset['tabId'] = item.id;
+                const labelEl = doc.createElement('span');
+                labelEl.className = 'imp-wb-topbar-tab-label';
+                const countEl = doc.createElement('span');
+                countEl.className = 'imp-wb-topbar-tab-count';
+                countEl.hidden = true;
+                btn.append(labelEl, countEl);
+                const itemId = item.id;
+                btn.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    currentViewTabs?.onChange(itemId);
+                }, { signal: opts.signal });
+                entry = { key, id: itemId, btn, labelEl, countEl };
+            }
+            else {
+                prevByKey.delete(key);
+            }
+            if (entry.labelEl.textContent !== item.label)
+                entry.labelEl.textContent = item.label;
+            if (item.count !== undefined && item.count !== '') {
+                if (entry.countEl.textContent !== item.count)
+                    entry.countEl.textContent = item.count;
+                entry.countEl.hidden = false;
+            }
+            else {
+                entry.countEl.hidden = true;
+            }
+            const selected = item.id === tabs.value;
+            syncAttr(entry.btn, 'aria-selected', selected ? 'true' : 'false');
+            entry.btn.dataset['active'] = selected ? 'true' : 'false';
+            if (selected)
+                selectedBtn = entry.btn;
+            nextEntries.push(entry);
+        }
+        for (const stale of prevByKey.values())
+            stale.btn.remove();
+        const orderChanged = nextEntries.length !== mountedTabs.length
+            || nextEntries.some((e, i) => mountedTabs[i] !== e);
+        mountedTabs = nextEntries;
+        if (orderChanged) {
+            tabsEl.replaceChildren(...nextEntries.map((e) => e.btn));
+        }
+        if (tabsEl.parentNode !== bar) {
+            bar.insertBefore(tabsEl, rightEl);
+        }
+        if (bar.dataset['hasTabs'] !== 'true')
+            bar.dataset['hasTabs'] = 'true';
+        const focusInside = nextEntries.some((e) => e.btn === doc.activeElement);
+        if (!focusInside && selectedBtn) {
+            for (const e of nextEntries)
+                e.btn.tabIndex = e.btn === selectedBtn ? 0 : -1;
+        }
+        else {
+            syncTabsRoving();
+        }
+        const viewChanged = viewId !== lastTabsViewId;
+        const selectedKey = selectedBtn ? `${viewId}\0${tabs.value}` : '';
+        const selectionChanged = selectedKey !== lastSelectedTabKey;
+        lastTabsViewId = viewId;
+        lastSelectedTabKey = selectedKey;
+        if (viewChanged && tabsEl.scrollLeft)
+            tabsEl.scrollLeft = 0;
+        if ((viewChanged || selectionChanged) && selectedBtn) {
+            revealTab(selectedBtn);
+        }
+        else {
+            syncTabsFade();
+        }
+    };
     const stopTitle = effect(() => {
         const v = opts.view.value;
-        titleEl.textContent = VIEW_TITLES[v] ?? 'Impromptu';
+        const fallback = VIEW_TITLES[v] ?? 'Impromptu';
+        const rawSegments = opts.breadcrumbs?.value ?? [];
+        renderBreadcrumbs(rawSegments, fallback);
     });
+    const stopViewActions = opts.viewActions
+        ? effect(() => {
+            const v = opts.view.value;
+            const list = opts.viewActions.value;
+            untrack(() => renderViewActions(v, list));
+        })
+        : null;
+    const stopViewTabs = opts.viewTabs
+        ? effect(() => {
+            const v = opts.view.value;
+            const tabs = opts.viewTabs.value;
+            const depth = Math.max(1, opts.breadcrumbs?.value.length ?? 1);
+            untrack(() => renderViewTabs(v, tabs, depth));
+        })
+        : null;
+    // Isolated from stopTitle so reactive update-ready state changes never rebuild breadcrumbs or disturb focus.
+    const stopUpdate = effect(() => {
+        const hasUpdate = Boolean(opts.updateAvailable?.value?.trim());
+        const label = hasUpdate ? 'Reload to update' : 'Refresh';
+        syncAttr(reloadBtn, 'aria-label', label);
+        if (reloadBtn.title !== label)
+            reloadBtn.title = label;
+        reloadPip.hidden = !hasUpdate;
+        if (hasUpdate) {
+            reloadBtn.dataset['updateReady'] = 'true';
+        }
+        else {
+            delete reloadBtn.dataset['updateReady'];
+        }
+    });
+    // Fixed trailing feedback trigger: stays anchored rightmost immediately after reloadBtn,
+    // and detaches cleanly when feedback is disabled or unconfigured.
+    const stopFeedback = fbOpts
+        ? effect(() => {
+            const enabled = fbOpts.enabled.value;
+            const isOpen = fbOpts.open.value;
+            const isOpening = Boolean(fbOpts.opening?.value);
+            const queued = fbOpts.queuedCount?.value ?? 0;
+            const chord = fbOpts.chord?.value.trim() ?? '';
+            if (!enabled) {
+                if (feedbackMounted && feedbackBtn) {
+                    feedbackBtn.remove();
+                    feedbackMounted = false;
+                }
+                return;
+            }
+            const btn = ensureFeedbackButton();
+            const ariaLabel = queued > 0 ? `Send feedback (${queued} queued)` : 'Send feedback';
+            btn.setAttribute('aria-label', ariaLabel);
+            btn.title = chord ? `${ariaLabel} (${chord})` : ariaLabel;
+            btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+            if (isOpen) {
+                btn.setAttribute('aria-controls', FEEDBACK_DIALOG_ID);
+                btn.dataset['active'] = 'true';
+            }
+            else {
+                btn.removeAttribute('aria-controls');
+                btn.dataset['active'] = 'false';
+            }
+            if (isOpening || feedbackPending)
+                btn.setAttribute('aria-busy', 'true');
+            else
+                btn.removeAttribute('aria-busy');
+            if (feedbackPip)
+                feedbackPip.hidden = queued <= 0;
+            if (!feedbackMounted || btn.parentNode !== rightEl) {
+                rightEl.append(btn);
+                feedbackMounted = true;
+            }
+        })
+        : null;
     const stopSlots = effect(() => {
         const next = selectTopStatusSlots(opts.slots.value);
         untrack(() => {
@@ -280,7 +970,16 @@ export function mountWorkbenchTopbar(root, opts) {
     });
     opts.signal.addEventListener('abort', () => {
         stopTitle();
+        stopViewActions?.();
+        stopViewTabs?.();
+        stopUpdate();
+        stopFeedback?.();
         stopSlots();
+        tabsRo?.disconnect();
+        currentRootAction = null;
+        notifyRootTrigger(undefined, null);
+        clearMountedActions();
+        clearMountedTabs();
         clearMounted();
     }, { once: true });
 }

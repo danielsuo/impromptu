@@ -276,3 +276,299 @@ async fn sse_resync_frames_send_dedupe_and_presence_cron_interop() {
     u.end().await;
 }
 
+fn parse_sse_store_events(buf: &str) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut cur_event = "";
+    for raw in buf.lines() {
+        let line = raw.trim_end_matches('\r');
+        if let Some(ev) = line.strip_prefix("event:") {
+            cur_event = ev.trim();
+        } else if let Some(data) = line.strip_prefix("data:") {
+            if cur_event == "store_event" {
+                if let Ok(v) = serde_json::from_str::<Value>(data.trim()) {
+                    out.push(v);
+                }
+            }
+        } else if line.is_empty() {
+            cur_event = "";
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn sse_multi_client_live_fanout_and_last_event_id_catchup() {
+    // Use a very long fallback poll interval so assertions prove immediate push fan-out,
+    // not periodic polling.
+    let u = Ui::start_seeded("sse_multi_client_fanout.db", |_, _| {}, |mut c| {
+        c.poll_ms = 60_000;
+        c
+    })
+    .await;
+    let init_meta = u.store.sync_meta().unwrap();
+
+    // Two independent SSE sessions (e.g. mobile A and desktop B; no SharedWorker).
+    let mut mobile = SseConn::connect(u.addr, "/api/events?stores=default").await.unwrap();
+    let mut desktop = SseConn::connect(u.addr, "/api/events?stores=default").await.unwrap();
+    for (name, conn) in [("mobile", &mut mobile), ("desktop", &mut desktop)] {
+        let hdrs = conn.headers.to_ascii_lowercase();
+        assert!(
+            hdrs.contains("cache-control: no-cache, no-transform"),
+            "{name} SSE missing no-cache, no-transform header:\n{}",
+            conn.headers
+        );
+        assert!(
+            hdrs.contains("x-accel-buffering: no"),
+            "{name} SSE missing x-accel-buffering: no header:\n{}",
+            conn.headers
+        );
+        conn.until(3, |b| b.contains("event: ready"), "expected ready frame").await;
+    }
+
+    let addr = u.addr;
+    let post_json = |method: &'static str, path: String, body: Option<Value>| async move {
+        let encoded = body.map(|v| v.to_string());
+        raw_http(
+            addr,
+            method,
+            &path,
+            &[("content-type", "application/json")],
+            encoded.as_deref(),
+        )
+        .await
+    };
+
+    // 1. POST /api/node (create + update).
+    let r_create = post_json(
+        "POST",
+        "/api/node".into(),
+        Some(json!({"id": "cross-task-1", "tags": ["task"], "body": {"title": "v1"}})),
+    )
+    .await;
+    assert_eq!(r_create.status, 201, "create node: {}", r_create.body());
+    let r_upd = post_json(
+        "POST",
+        "/api/node".into(),
+        Some(json!({"id": "cross-task-1", "tags": ["task"], "body": {"title": "v2"}, "expected_version": 1})),
+    )
+    .await;
+    assert_eq!(r_upd.status, 200, "update node: {}", r_upd.body());
+
+    // 2. POST /api/tags/apply (add + remove).
+    let r_tag_add = post_json(
+        "POST",
+        "/api/tags/apply".into(),
+        Some(json!({"node_id": "cross-task-1", "add": ["urgent"]})),
+    )
+    .await;
+    assert_eq!(r_tag_add.status, 200, "tag add: {}", r_tag_add.body());
+    let r_tag_rm = post_json(
+        "POST",
+        "/api/tags/apply".into(),
+        Some(json!({"node_id": "cross-task-1", "remove": ["urgent"]})),
+    )
+    .await;
+    assert_eq!(r_tag_rm.status, 200, "tag remove: {}", r_tag_rm.body());
+
+    // 3. POST & DELETE /api/edge (including untyped edge).
+    let r_edge_put = post_json(
+        "POST",
+        "/api/edge".into(),
+        Some(json!({"src": "cross-task-1", "dst": "agent:worker1", "kind": "assigned_to"})),
+    )
+    .await;
+    assert_eq!(r_edge_put.status, 201, "edge put: {}", r_edge_put.body());
+    let r_edge_del = post_json(
+        "DELETE",
+        "/api/edge".into(),
+        Some(json!({"src": "cross-task-1", "dst": "agent:worker1", "kind": "assigned_to"})),
+    )
+    .await;
+    assert_eq!(r_edge_del.status, 200, "edge del: {}", r_edge_del.body());
+
+    // 4. POST /api/commit (goal node) + POST /api/reply (message) + POST /api/nodes/{id}/reactions.
+    let r_commit = post_json(
+        "POST",
+        "/api/commit".into(),
+        Some(json!({
+            "client_op_id": "cross-op-1",
+            "preconditions": [],
+            "ops": [{
+                "PutNode": {
+                    "id": "cross-goal-1",
+                    "tags": ["goal"],
+                    "body": {"title": "Live sync"}
+                }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(r_commit.status, 200, "commit: {}", r_commit.body());
+    let r_reply = post_json(
+        "POST",
+        "/api/reply".into(),
+        Some(json!({"thread_id": "cross-goal-1", "body": "hello from mobile"})),
+    )
+    .await;
+    assert_eq!(r_reply.status, 201, "reply: {}", r_reply.body());
+    let reply_id = serde_json::from_str::<Value>(r_reply.body()).unwrap()["message"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let r_rx = post_json(
+        "POST",
+        format!("/api/nodes/{reply_id}/reactions"),
+        Some(json!({"reaction": "👍"})),
+    )
+    .await;
+    assert_eq!(r_rx.status, 200, "reaction: {}", r_rx.body());
+
+    // 5. DELETE /api/nodes/{id}.
+    let r_del = post_json("DELETE", "/api/nodes/cross-task-1".into(), None).await;
+    assert_eq!(r_del.status, 200, "delete node: {}", r_del.body());
+
+    let head_after_live = u.store.sync_meta().unwrap().head_seq;
+    assert!(head_after_live > init_meta.head_seq);
+
+    // Both independent sessions must receive every single event immediately (well below 60s poll).
+    let expected_kinds = [
+        "node.put",
+        "node.tags_added",
+        "node.tags_removed",
+        "edge.put",
+        "edge.deleted",
+        "table.put",
+        "node.deleted",
+    ];
+    for (name, conn) in [("mobile", &mut mobile), ("desktop", &mut desktop)] {
+        conn.until(
+            3,
+            |b| {
+                parse_sse_store_events(b)
+                    .last()
+                    .and_then(|v| v["seq"].as_u64())
+                    .is_some_and(|s| s >= head_after_live)
+            },
+            &format!("{name} did not receive live fan-out up to seq {head_after_live}"),
+        )
+        .await;
+        let evs = parse_sse_store_events(&conn.buf);
+        let seqs: Vec<u64> = evs.iter().filter_map(|v| v["seq"].as_u64()).collect();
+        let expected_seqs: Vec<u64> = ((init_meta.head_seq + 1)..=head_after_live).collect();
+        assert_eq!(seqs, expected_seqs, "{name} missed or duplicated seqs");
+        for kind in expected_kinds {
+            assert!(
+                evs.iter().any(|v| v["kind"].as_str() == Some(kind)),
+                "{name} missing event kind {kind} in {evs:?}"
+            );
+        }
+        assert!(
+            evs.iter().any(|v| v["payload"]["id"].as_str() == Some(reply_id.as_str())),
+            "{name} missing reply message event"
+        );
+    }
+
+    // 6. Disconnect mobile, write two more mutations from desktop, then verify:
+    //    (a) `since_seq` query replays strictly missed events in order,
+    //    (b) `Last-Event-ID` advances a stale `cursors=` single-store query (no duplicates),
+    //    (c) `Last-Event-ID` advances a stale `since=` query (no duplicates),
+    //    (d) conflicting `since` and `since_seq` returns 400.
+    let live_meta = u.store.sync_meta().unwrap();
+    drop(mobile);
+    let r_m1 = post_json(
+        "POST",
+        "/api/node".into(),
+        Some(json!({"id": "missed-1", "tags": ["note"], "body": {"n": 1}})),
+    )
+    .await;
+    assert_eq!(r_m1.status, 201, "missed-1: {}", r_m1.body());
+    let r_m2 = post_json(
+        "POST",
+        "/api/node".into(),
+        Some(json!({"id": "missed-2", "tags": ["note"], "body": {"n": 2}})),
+    )
+    .await;
+    assert_eq!(r_m2.status, 201, "missed-2: {}", r_m2.body());
+    let head_final = u.store.sync_meta().unwrap().head_seq;
+    let expected_missed: Vec<u64> = ((head_after_live + 1)..=head_final).collect();
+    assert!(expected_missed.len() >= 2, "expected >= 2 missed events, got {expected_missed:?}");
+
+    let last_id_str = head_after_live.to_string();
+    let stale_cursor_url = format!(
+        "/api/events?stores=default&cursors=default.{}.{}@{}",
+        live_meta.store_uid, init_meta.head_seq, live_meta.schema_version
+    );
+    let since_seq_url = format!("/api/events?stores=default&since_seq={head_after_live}");
+    let stale_since_url = format!("/api/events?stores=default&since={}", init_meta.head_seq);
+    for (label, path, hdrs) in [
+        ("since_seq", since_seq_url.as_str(), &[][..]),
+        ("cursors+Last-Event-ID", stale_cursor_url.as_str(), &[("Last-Event-ID", last_id_str.as_str())][..]),
+        ("since+Last-Event-ID", stale_since_url.as_str(), &[("Last-Event-ID", last_id_str.as_str())][..]),
+    ] {
+        let mut rec = SseConn::connect_with_headers(u.addr, path, hdrs).await.unwrap();
+        rec.until(
+            3,
+            |b| {
+                parse_sse_store_events(b)
+                    .last()
+                    .and_then(|v| v["seq"].as_u64())
+                    .is_some_and(|s| s >= head_final)
+            },
+            &format!("{label} did not replay up to {head_final}"),
+        )
+        .await;
+        let rec_evs = parse_sse_store_events(&rec.buf);
+        let seqs: Vec<u64> = rec_evs
+            .iter()
+            .filter_map(|v| v["seq"].as_u64())
+            .collect();
+        assert_eq!(seqs, expected_missed, "{label} replayed unexpected seqs");
+        for id in ["missed-1", "missed-2"] {
+            assert!(
+                rec_evs.iter().any(|v| v["payload"]["id"].as_str() == Some(id)),
+                "{label} missing replayed node {id} in {rec_evs:?}"
+            );
+        }
+    }
+
+    let conflict = raw_http(u.addr, "GET", "/api/events?since=1&since_seq=2", &[], None).await;
+    assert_eq!(conflict.status, 400, "conflicting since/since_seq: {}", conflict.body());
+
+    // 7. Burst > 128 writes (exceeding old bounded wake_tx capacity) still drains completely on desktop.
+    for i in 0..160 {
+        u.store
+            .commit(
+                &[],
+                &[CommitOp::EmitEvent {
+                    kind: "burst.tick".into(),
+                    actor: "human:owner".into(),
+                    target: format!("node:b_{i}"),
+                    payload: json!({"i": i}),
+                }],
+            )
+            .unwrap();
+    }
+    let head_burst = u.store.sync_meta().unwrap().head_seq;
+    desktop
+        .until(
+            3,
+            |b| {
+                parse_sse_store_events(b)
+                    .last()
+                    .and_then(|v| v["seq"].as_u64())
+                    .is_some_and(|s| s >= head_burst)
+            },
+            "desktop missed burst events",
+        )
+        .await;
+    let desktop_seqs: Vec<u64> = parse_sse_store_events(&desktop.buf)
+        .iter()
+        .filter_map(|v| v["seq"].as_u64())
+        .collect();
+    let expected_all: Vec<u64> = ((init_meta.head_seq + 1)..=head_burst).collect();
+    assert_eq!(desktop_seqs, expected_all, "desktop burst replay must be gap-free");
+
+    drop(desktop);
+    u.end().await;
+}
+

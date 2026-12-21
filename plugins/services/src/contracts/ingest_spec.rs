@@ -2,10 +2,9 @@ use super::{
     ContractSource, EntityScope, FuncContract, PluginGroupContract, WidgetContract,
     normalize_scheme, push_unique,
 };
-use impromptu_host::plugin::manifest::{
-    resolve_named_plugin_group, PluginGroupDecl, PluginGroupKind,
-};
-use impromptu_host::plugin::{Capability, PluginSpec, TableAccess};
+use impromptu_core::contracts::PluginGroupKind;
+use impromptu_core::plugin::manifest::{resolve_named_plugin_group, PluginGroupDecl};
+use impromptu_core::plugin::{Capability, PluginSpec, TableAccess};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;

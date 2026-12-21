@@ -1,5 +1,5 @@
 use impromptu_core::{Context, Event, Input, Plugin};
-use impromptu_host::TurnState as State;
+use impromptu_turn::TurnState as State;
 use impromptu_knowledge::{
     CreateKnowledgeReq, DeleteKnowledgeReq, Knowledge, KnowledgeConfig, KnowledgeEngine,
     KnowledgeLinks, KnowledgeRecord, ReadKnowledgeReq, SearchKnowledgeReq, UpdateKnowledgeReq,

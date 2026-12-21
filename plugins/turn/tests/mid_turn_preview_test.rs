@@ -1,12 +1,12 @@
 //! Store-free behavioral tests for `impromptu_turn` mid-turn `<system-reminder>` steer delivery,
 //! urgent `interrupt` preemption, and `now: <UTC> (<tz>)` turn/tool envelope stamping.
 
-#[path = "../../../host/tests/common/mod.rs"]
+#[path = "common/mod.rs"]
 mod common;
 
 use common::{reply_calls, reply_text, AsyncModel, MockModel};
 use impromptu_core::{Context, Event, Func, Output};
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, Message, ModelReply, ToolCall};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, Message, ModelReply, ToolCall};
 use impromptu_turn::{Turn, TurnConfig, TURN_CONFIG_KEY, TURN_STEER_EVENT};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicUsize, Ordering};

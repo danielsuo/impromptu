@@ -1,7 +1,7 @@
 //! Shift-left regression guard: every embedded `ui/**/*.js` module's relative (`./`, `../`)
 //! and importmap (`@imp/*`) static & dynamic ES module imports must resolve to HTTP 200 with a
 //! JavaScript MIME type from the real `impromptu_ui` HTTP router, and `--hot-reload` disk mode
-//! must serve `ui/components/dist/scroll_bounce.js` directly from disk.
+//! must serve relative component helpers (`ui/components/dist/omnibox_helpers.js`) directly from disk.
 
 use agent_test_common::http::raw_http;
 use impromptu_ui::asset_pack::{
@@ -258,7 +258,7 @@ fn esm_scanner_handles_static_multiline_side_effect_export_and_dynamic() {
 import {
   A,
   B,
-} from './scroll_bounce.js';
+} from './omnibox_helpers.js';
 import './side_effect.js';
 export { C } from '../core/util.js';
 export * from '@imp/components/icon.js';
@@ -269,7 +269,7 @@ obj.import('./not_dynamic.js');
     assert_eq!(
         extract_all_esm_specifiers(src),
         vec![
-            "./scroll_bounce.js",
+            "./omnibox_helpers.js",
             "./side_effect.js",
             "../core/util.js",
             "@imp/components/icon.js",
@@ -280,10 +280,15 @@ obj.import('./not_dynamic.js');
 
 #[tokio::test]
 async fn all_embedded_ui_js_imports_resolve_http_200_with_js_mime() {
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     let manifest = embedded_asset_manifest();
     assert!(
-        manifest.assets.contains_key("ui/components/scroll_bounce.js"),
-        "ui/components/scroll_bounce.js must be packed in asset_manifest.json"
+        !manifest.assets.contains_key("ui/components/scroll_bounce.js"),
+        "ui/components/scroll_bounce.js must be deleted from asset_manifest.json"
+    );
+    assert!(
+        manifest.assets.contains_key("ui/components/omnibox_helpers.js"),
+        "ui/components/omnibox_helpers.js must be packed in asset_manifest.json"
     );
 
     let tmp = tempdir().unwrap();
@@ -350,16 +355,21 @@ async fn all_embedded_ui_js_imports_resolve_http_200_with_js_mime() {
 
     let scroll_js = &bodies["ui/components/scroll.js"];
     assert!(
-        scroll_js.contains("./scroll_bounce.js"),
-        "ui/components/scroll.js expected to import ./scroll_bounce.js"
+        !scroll_js.contains("scroll_bounce"),
+        "ui/components/scroll.js must not import deleted scroll_bounce.js"
     );
-    assert!(ok_set.contains("ui/components/scroll_bounce.js"));
+    let omnibox_js = &bodies["ui/components/omnibox.js"];
+    assert!(
+        omnibox_js.contains("./omnibox_helpers.js"),
+        "ui/components/omnibox.js expected to import ./omnibox_helpers.js"
+    );
+    assert!(ok_set.contains("ui/components/omnibox_helpers.js"));
 
     srv.shutdown().await;
 }
 
 #[tokio::test]
-async fn hot_reload_disk_mode_serves_scroll_bounce_js_200_with_js_mime() {
+async fn hot_reload_disk_mode_serves_component_helper_js_200_with_js_mime() {
     let tmp = tempdir().unwrap();
     let fe_dir = tmp.path().join("ui");
     let comp_dist = fe_dir.join("components/dist");
@@ -367,13 +377,13 @@ async fn hot_reload_disk_mode_serves_scroll_bounce_js_200_with_js_mime() {
     fs::create_dir_all(&comp_dist).unwrap();
     fs::create_dir_all(&dist_dir).unwrap();
 
-    let sentinel = b"// hot-reload sentinel\nexport const BOUNDARY_EPS_PX = 1;\n";
-    fs::write(comp_dist.join("scroll_bounce.js"), sentinel).unwrap();
+    let sentinel = b"// hot-reload sentinel\nexport const OMNIBOX_HELPER_SENTINEL = 1;\n";
+    fs::write(comp_dist.join("omnibox_helpers.js"), sentinel).unwrap();
 
     let digest = hex::encode(Sha256::digest(sentinel));
     let mut assets = BTreeMap::new();
     assets.insert(
-        "ui/components/scroll_bounce.js".to_string(),
+        "ui/components/omnibox_helpers.js".to_string(),
         AssetManifestEntry {
             sha256: digest.clone(),
             sha16: digest[..16].to_string(),
@@ -401,9 +411,10 @@ async fn hot_reload_disk_mode_serves_scroll_bounce_js_200_with_js_mime() {
     let mut cfg = ServerConfig::new(&db);
     cfg.port = 0;
     cfg.frontend_dir = Some(fe_dir);
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     let srv = start_server(cfg).await.unwrap();
 
-    let url = format!("/assets/{manifest_hash}/ui/components/scroll_bounce.js");
+    let url = format!("/assets/{manifest_hash}/ui/components/omnibox_helpers.js");
     let reply = raw_http(srv.addr(), "GET", &url, &[], None).await;
     assert_eq!(reply.status, 200, "GET {url} returned {}", reply.status);
     assert!(

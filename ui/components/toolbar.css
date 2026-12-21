@@ -80,6 +80,8 @@
       box-shadow: var(--imp-shadow-2);
       overflow-y: auto;
       overscroll-behavior: contain;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
       transform-origin: var(--imp-transform-origin, center);
       opacity: 1;
       transform: scale(1);

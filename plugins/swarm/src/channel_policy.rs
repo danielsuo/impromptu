@@ -393,7 +393,7 @@ impl Plugin for ChannelPolicy {
             return Ok(());
         }
         let cfg = self.clone();
-        ctx.func(impromptu_host::annotate_contract(
+        ctx.func(impromptu_core::annotate_contract(
             Func::on(
                 CHANNEL_POLICY_NAME,
                 [EVENT_STORE_COMMIT_BEFORE],
@@ -1014,9 +1014,11 @@ fn parse_channel_scope(raw: &str) -> Option<String> {
     if name.is_empty() || name.len() > MAX_CHANNEL_NAME_LEN {
         return None;
     }
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+    let ident = name.strip_prefix("imp::").unwrap_or(&name);
+    if ident.is_empty()
+        || !ident
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
     {
         return None;
     }

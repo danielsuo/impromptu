@@ -4,7 +4,7 @@ use crate::domain::{
     feedback_node_to_item, load_all_feedback_nodes, parse_node_attachments,
     update_feedback_status_body, validate_scope_tokens, FeedbackPromoteReq, FeedbackPromoteResp,
     FeedbackResolveReq, FeedbackResolveResp, FeedbackStatus, FeedbackSyncReq, FeedbackSyncResp,
-    FEEDBACK_NODE_KIND,
+    FEEDBACK_MESSAGE_TAG, FEEDBACK_NODE_KIND,
 };
 use impromptu_core::{Context, Event, Func, Input, Output, Plugin, StateFn};
 use impromptu_store::backend::epoch_now_ms;
@@ -871,6 +871,7 @@ pub fn sync_feedback_flywheel_in_store(
 
         if auto_promote
             && status == FeedbackStatus::Open
+            && !has_tag(&fb_node.tags, FEEDBACK_MESSAGE_TAG)
             && is_human_feedback(&fb_node)
             && feedback_has_actionable_content(&fb_node)
         {
@@ -950,6 +951,7 @@ impl FeedbackFlywheel {
         }
         if fb_node.deleted
             || !has_tag(&fb_node.tags, FEEDBACK_NODE_KIND)
+            || has_tag(&fb_node.tags, FEEDBACK_MESSAGE_TAG)
             || !is_human_feedback(fb_node)
             || FeedbackStatus::from_node(fb_node) != FeedbackStatus::Open
             || !feedback_has_actionable_content(fb_node)
@@ -1124,7 +1126,7 @@ impl Plugin for FeedbackFlywheel {
             return Ok(());
         }
         let cfg = self.clone();
-        ctx.func(impromptu_host::annotate_contract(
+        ctx.func(impromptu_core::annotate_contract(
             Func::on(
                 FEEDBACK_FLYWHEEL_NAME,
                 [EVENT_STORE_COMMIT_AFTER],

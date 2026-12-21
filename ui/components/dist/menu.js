@@ -467,7 +467,7 @@ export class ImpMenu extends HTMLElement {
             shut();
         } }, { signal: sc.signal });
         if (!this._parent)
-            this.ownerDocument.addEventListener('pointerdown', (e) => { const t = e.target instanceof Element ? e.target : null; if (t && !this.contains(t) && !this._resolveAnchor()?.contains(t) && !getResponderChain(t).includes(this))
+            this.ownerDocument.addEventListener('pointerdown', (e) => { const t = e.target instanceof Element ? e.target : null; if (t && !t.closest('[data-imp-preserve-overlays]') && !this.contains(t) && !this._resolveAnchor()?.contains(t) && !getResponderChain(t).includes(this))
                 this.hide(); }, { capture: true, signal: sc.signal });
     }
     _deactivate() { delete this.dataset['impEsc']; this._closeSub(); const a = this._resolveAnchor(); if (a && !this._parent)

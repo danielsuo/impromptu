@@ -23,9 +23,33 @@ path = "tests/turn_plugin_test.rs"
 name = "mid_turn_preview_test"
 path = "tests/mid_turn_preview_test.rs"
 
+[[test]]
+name = "exec_plugins_test"
+path = "tests/exec_plugins_test.rs"
+
+[[test]]
+name = "plugin_test"
+path = "tests/plugin_test.rs"
+
+[[test]]
+name = "process_test"
+path = "tests/process_test.rs"
+
+[[test]]
+name = "rpc_protocol_test"
+path = "tests/rpc_protocol_test.rs"
+
+[[test]]
+name = "turn_and_tools_test"
+path = "tests/turn_and_tools_test.rs"
+
+[[test]]
+name = "emit_turn_test"
+path = "tests/emit_turn_test.rs"
+
 [dependencies]
+async-trait.workspace = true
 impromptu_core.workspace = true
-impromptu_host.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -34,5 +58,6 @@ tokio-util.workspace = true
 
 [dev-dependencies]
 impromptu_services.workspace = true
+nix.workspace = true
 tempfile.workspace = true
 toml.workspace = true

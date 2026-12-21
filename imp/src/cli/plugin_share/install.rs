@@ -9,8 +9,8 @@ use super::super::plugin_archive::{
 use super::super::plugin_git::TempStageGuard;
 use super::super::plugin_toml::{upsert_plugin_in_config, PluginConfigUpsert};
 use super::{verify_staged_bundle, BundleManifest};
-use impromptu_host::config::try_load_config;
-use impromptu_host::plugin::{validate_and_load_plugin_path, validate_plugin_name, PluginManifest};
+use impromptu_core::config::try_load_config;
+use impromptu_core::plugin::{validate_and_load_plugin_path, validate_plugin_name, PluginManifest};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 

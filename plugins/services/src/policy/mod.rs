@@ -21,9 +21,14 @@ pub use config::{
 };
 
 use config::CheckFn;
-use impromptu_host::config::{match_role_iter, opt_trimmed, resolve_config_path, try_load_config};
-use impromptu_host::{
-    DoorClass, RolePolicyHook, RoleToolFilter, ToolAuthorizer, ToolCall, TurnState as State,
+use impromptu_core::config::{match_role_iter, opt_trimmed, resolve_config_path, try_load_config};
+use impromptu_turn::{
+    DoorClass,
+    RolePolicyHook,
+    RoleToolFilter,
+    ToolAuthorizer,
+    ToolCall,
+    TurnState as State,
 };
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -100,7 +105,7 @@ impl ToolPolicy {
         let Some(p) = config_path else {
             return Ok(self);
         };
-        let cfg = impromptu_host::config::try_load_config_section::<ToolPolicyConfig>(
+        let cfg = impromptu_core::config::try_load_config_section::<ToolPolicyConfig>(
             p,
             "plugins.tool_policy",
         )?;
@@ -630,7 +635,7 @@ impl ContextPolicyExt for impromptu_core::Context {
     }
 
     fn set_tool_policy(&mut self, policy: ToolPolicy) -> &mut Self {
-        impromptu_host::install_host_hooks(self);
+        impromptu_turn::install_host_hooks(self);
         let role_hook: Arc<dyn RolePolicyHook> = Arc::new(ServicesRolePolicyHook);
         self.extensions.insert(role_hook);
         self.extensions.insert(policy);

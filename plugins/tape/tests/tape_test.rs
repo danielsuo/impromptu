@@ -1,7 +1,7 @@
 //! Behavioral and integration tests for tree-structured `Tape`, branch reconstruction, replay,
 //! retention, and callback gates.
 
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, InputTurnExt, OutputTurnExt};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, InputTurnExt, OutputTurnExt};
 mod common;
 mod friction_test;
 mod oop_tape_test;
@@ -905,3 +905,380 @@ async fn tape_fork_and_rewind_capture_in_session_overlay_branch_state_model_agno
     assert_eq!(meta.fork_state["models.branch"]["scope"]["branch_id"], json!("exp"));
 }
 
+fn dir_file_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()))
+        .sum()
+}
+
+fn referenced_blob_ids(raw_jsonl: &str) -> std::collections::BTreeSet<String> {
+    raw_jsonl
+        .split("\"$blob\"")
+        .skip(1)
+        .filter_map(|part| {
+            part.split('"')
+                .nth(1)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains(['/', '\\', '.']))
+                .map(String::from)
+        })
+        .collect()
+}
+
+#[tokio::test] // allow_core_test
+async fn tape_deduplicates_large_system_prompt_and_messages_across_25_steps() {
+    let sys = "You are a concise, thorough assistant.\n".repeat(13_500);
+    assert!(sys.len() > 500 * 1024, "expected >500 KiB prompt, got {}", sys.len());
+    let mut replies = Vec::with_capacity(25);
+    for i in 0..24 {
+        replies.push(tok_r(
+            &format!("calling {i}"),
+            vec![tc(&format!("c{i}"), "ping", json!({"msg": format!("step-{i}")}))],
+            100,
+            10,
+        ));
+    }
+    replies.push(tok_r("all-25-done", vec![], 100, 10));
+
+    let mut ctx = ctx_m(replies).0;
+    ctx.set_system_prompt(&sys);
+    ctx.tool(echo_tool());
+    let (tmp, tape, live_ctx) = rec_texts(ctx, "sess-25-prompt", &["go"]).await;
+
+    let jsonl_bytes = std::fs::metadata(&tape).unwrap().len();
+    let blobs_dir = tmp.path().join("blobs");
+    let blobs_bytes = dir_file_bytes(&blobs_dir);
+    let total_bytes = jsonl_bytes + blobs_bytes;
+    assert!(
+        total_bytes < 2_000_000,
+        "25-step turn with {} B system prompt wrote {total_bytes} B (jsonl={jsonl_bytes}, blobs={blobs_bytes}); expected < 2 MB",
+        sys.len()
+    );
+    assert!(
+        jsonl_bytes < 700_000,
+        "expected jsonl to contain only header + compact deltas, got {jsonl_bytes} B"
+    );
+
+    let log = read_tape_log(&tape).unwrap();
+    let model_nodes: Vec<_> = log.nodes.iter().filter(|n| n.record.kind == "model").collect();
+    assert_eq!(model_nodes.len(), 25);
+    let trimmed_sys = sys.trim();
+    for (i, mn) in model_nodes.iter().enumerate() {
+        let msgs = mn.record.input["messages"].as_array().expect("messages array");
+        assert_eq!(msgs.len(), 2 + 2 * i, "step {i} message count");
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"].as_str(), Some(trimmed_sys));
+    }
+
+    let replayed = replay_ok(&tape).await;
+    assert_eq!(replayed.turn_state().messages, live_ctx.turn_state().messages);
+
+    // Flat `$blob` portability: copying only the `.jsonl` and `$blob` IDs appearing directly
+    // inside it (without scanning blobs recursively) must preserve lossless read and replay.
+    let raw_jsonl = std::fs::read_to_string(&tape).unwrap();
+    let export_tmp = td();
+    let export_tape = export_tmp.path().join("trajectory.jsonl");
+    let export_blobs = export_tmp.path().join("blobs");
+    std::fs::create_dir_all(&export_blobs).unwrap();
+    std::fs::copy(&tape, &export_tape).unwrap();
+    let refs = referenced_blob_ids(&raw_jsonl);
+    assert!(!refs.is_empty(), "expected spilled blobs for 500 KiB prompt");
+    for sha in &refs {
+        let name = format!("{sha}.json");
+        let src = blobs_dir.join(&name);
+        let blob_raw = std::fs::read_to_string(&src).unwrap();
+        assert!(!blob_raw.contains("\"$blob\""), "blob {name} must not contain nested $blob refs");
+        std::fs::copy(&src, export_blobs.join(&name)).unwrap();
+    }
+    drop(tmp);
+
+    let exported_log = read_tape_log(&export_tape).unwrap();
+    assert_eq!(exported_log.nodes, log.nodes);
+    let exported_replay = replay_ok(&export_tape).await;
+    assert_eq!(exported_replay.turn_state().messages, live_ctx.turn_state().messages);
+}
+
+#[tokio::test] // allow_core_test
+async fn tape_deduplicates_large_plugin_state_across_records_and_redacts_spills() {
+    let secret = ["sk", "-proj-", "PluginStateSecret1234567890"].join("");
+    let big_catalog = json!({
+        "entries": (0..100)
+            .map(|i| json!({"name": format!("entry-{i}"), "body": "x".repeat(5_000)}))
+            .collect::<Vec<_>>(),
+        "note": format!("api_key={secret}"),
+    });
+    let mut replies = Vec::with_capacity(25);
+    for i in 0..24 {
+        replies.push(tok_r(
+            "",
+            vec![tc(&format!("c{i}"), "ping", json!({"msg": format!("item-{i}")}))],
+            50,
+            5,
+        ));
+    }
+    replies.push(ok_text("done"));
+
+    let mut ctx = ctx_m(replies).0;
+    ctx.plugin_state_insert("catalog.big", big_catalog);
+    ctx.tool(echo_tool());
+    ctx.on("shell_tracker", ["step.start", "tool.done", "step.done"], |inp, _| async move {
+        if inp.event.kind == "tool.done" {
+            let prev = inp
+                .turn_state()
+                .plugin_state
+                .get("shell")
+                .and_then(|v| v["count"].as_u64())
+                .unwrap_or(0);
+            return Ok(Output::default().with_plugin_state("shell", &json!({"count": prev + 1})));
+        }
+        Ok(Output::default())
+    });
+    let (tmp, tape, _live_ctx) = rec_texts(ctx, "sess-25-pstate", &["run"]).await;
+
+    let raw_jsonl = std::fs::read_to_string(&tape).unwrap();
+    let jsonl_bytes = raw_jsonl.len() as u64;
+    let header_bytes = raw_jsonl.lines().next().map_or(0, str::len) as u64;
+    let record_bytes = jsonl_bytes.saturating_sub(header_bytes);
+    let blobs_dir = tmp.path().join("blobs");
+    let blobs_bytes = dir_file_bytes(&blobs_dir);
+    let total_bytes = jsonl_bytes + blobs_bytes;
+
+    let log = read_tape_log(&tape).unwrap();
+    assert!(log.nodes.len() >= 100, "expected >= 100 records, got {}", log.nodes.len());
+    assert!(
+        record_bytes < 200_000,
+        "{} records wrote {record_bytes} B of non-header jsonl; expected < 200 KB",
+        log.nodes.len()
+    );
+    assert!(
+        total_bytes < 2_000_000,
+        "{} records wrote {total_bytes} B total (jsonl={jsonl_bytes}, blobs={blobs_bytes}); expected < 2 MB",
+        log.nodes.len()
+    );
+
+    assert!(!raw_jsonl.contains(&secret), "jsonl leaked plugin_state secret");
+    for entry in std::fs::read_dir(&blobs_dir).unwrap().flatten() {
+        let blob_raw = std::fs::read_to_string(entry.path()).unwrap();
+        assert!(!blob_raw.contains(&secret), "blob leaked plugin_state secret");
+    }
+
+    for node in &log.nodes {
+        let cat = &node.record.plugin_state["catalog.big"];
+        assert_eq!(cat["entries"].as_array().map(Vec::len), Some(100));
+        assert!(cat["note"].as_str().is_some_and(|s| s.contains("[REDACTED]")));
+    }
+
+    let resumed = recon(&tape, None);
+    assert_eq!(resumed.state.plugin_state["shell"], json!({"count": 24}));
+    assert_eq!(resumed.state.plugin_state["catalog.big"]["entries"].as_array().unwrap().len(), 100);
+
+    let rendered = trace(&tape).unwrap();
+    assert!(rendered.contains("catalog.big") && rendered.contains("shell"));
+    replay_ok(&tape).await;
+}
+
+#[test] // allow_core_test
+fn tape_delta_edge_cases_null_delete_literal_blob_compaction_rewind_legacy_and_corrupt() {
+    use impromptu_tape::{TapeRecorder, TapeTargetSpec};
+    use impromptu_turn::TurnState;
+    use std::collections::BTreeMap;
+
+    let tmp = td();
+    let tape = tmp.path().join("trajectories/2026-12-20/edge.jsonl");
+    let spec = TapeTargetSpec {
+        path: tape.clone(),
+        is_append: false,
+        parent_tape: None,
+        parent_node_id: None,
+        restore_on_turn_start: false,
+        branch_summary: None,
+    };
+    let mut rec = TapeRecorder::new(spec, Vec::new(), None, Some("m1".into()));
+    let mut st = TurnState::default();
+    rec.on_app_start(1, &st, Vec::new(), Vec::new(), None, None);
+
+    let big = json!("B".repeat(4096));
+    let lit_blob = json!({"$blob": "not-a-real-sha"});
+    let lit_msg = json!({"$blob": "literal-msg"});
+    let sys1 = json!({"role": "system", "content": "S".repeat(4096)});
+    let sys2 = json!({"role": "system", "content": "T".repeat(4096)});
+    let u1 = json!({"role": "user", "content": "u1"});
+    let m1 = json!({"role": "model", "content": "m1"});
+    let u2 = json!({"role": "user", "content": "u2"});
+    let summary = json!({"role": "user", "content": "summary"});
+    let fresh = json!({"role": "user", "content": "fresh"});
+    let alt_u = json!({"role": "user", "content": "alt-branch"});
+    let alt_m = json!({"role": "model", "content": "alt-ok"});
+    let big_tools: Vec<Value> = (0..200).map(|i| json!(format!("tool_name_{i:04}"))).collect();
+
+    let mut expected_ps: Vec<BTreeMap<String, Value>> = Vec::new();
+    let mut expected_msgs: Vec<(usize, Vec<Value>)> = Vec::new();
+    let record_model = |rec: &mut TapeRecorder,
+                        st: &TurnState,
+                        step: u64,
+                        msgs: &[Value],
+                        tools: &[Value],
+                        expected_ps: &mut Vec<BTreeMap<String, Value>>,
+                        expected_msgs: &mut Vec<(usize, Vec<Value>)>| {
+        let idx = expected_ps.len();
+        rec.on_event(
+            "trace.model",
+            json!({
+                "input": {"turn": 1, "step": step, "messages": msgs, "tools": tools},
+                "output": {"Ok": {"text": format!("ok-{step}")}},
+                "ms": 1,
+            }),
+            st,
+        );
+        expected_ps.push(st.plugin_state.clone());
+        expected_msgs.push((idx, msgs.to_vec()));
+    };
+
+    // r1: post-header large plugin_state + null + deletable + literal $blob.
+    st.plugin_state.insert("big".into(), big.clone());
+    st.plugin_state.insert("keep_null".into(), Value::Null);
+    st.plugin_state.insert("drop_me".into(), json!("bye"));
+    st.plugin_state.insert("lit_blob".into(), lit_blob.clone());
+    st.plugin_state.insert("small".into(), json!(1));
+    rec.on_event("trace.event", json!({"input": null, "output": {"kind": "tick"}}), &st);
+    expected_ps.push(st.plugin_state.clone());
+
+    // r2: unchanged plugin_state -> empty delta.
+    rec.on_event("trace.callback", json!({"input": {"name": "cb"}, "output": {"Ok": {}}}), &st);
+    expected_ps.push(st.plugin_state.clone());
+
+    // r3: delete key, update small, insert new null.
+    st.plugin_state.remove("drop_me");
+    st.plugin_state.insert("small".into(), json!(2));
+    st.plugin_state.insert("new_null".into(), Value::Null);
+    rec.on_event("trace.callback", json!({"input": {"name": "cb"}, "output": {"Ok": {}}}), &st);
+    expected_ps.push(st.plugin_state.clone());
+    let r3_id = rec.active_head_id().unwrap().to_string();
+
+    // r4..r9: initial, append, exact retry, compaction, truncation, system-prompt rewrite.
+    let msgs_r4 = vec![sys1.clone(), u1.clone(), lit_msg.clone()];
+    let msgs_r5 = vec![sys1.clone(), u1, lit_msg, m1, u2];
+    let msgs_r7 = vec![sys1.clone(), summary];
+    let msgs_r8 = vec![sys1.clone()];
+    let msgs_r9 = vec![sys2, fresh];
+    record_model(&mut rec, &st, 1, &msgs_r4, &big_tools, &mut expected_ps, &mut expected_msgs);
+    record_model(&mut rec, &st, 2, &msgs_r5, &big_tools, &mut expected_ps, &mut expected_msgs);
+    record_model(&mut rec, &st, 3, &msgs_r5, &big_tools, &mut expected_ps, &mut expected_msgs);
+    record_model(&mut rec, &st, 4, &msgs_r7, &big_tools, &mut expected_ps, &mut expected_msgs);
+    record_model(&mut rec, &st, 5, &msgs_r8, &big_tools, &mut expected_ps, &mut expected_msgs);
+    record_model(&mut rec, &st, 6, &msgs_r9, &big_tools, &mut expected_ps, &mut expected_msgs);
+
+    // r10: clear plugin_state to empty; r11: repopulate.
+    st.plugin_state.clear();
+    rec.on_event("trace.callback", json!({"input": {"name": "cb"}, "output": {"Ok": {}}}), &st);
+    expected_ps.push(st.plugin_state.clone());
+    st.plugin_state.insert("after_clear".into(), json!(true));
+    rec.on_event("trace.callback", json!({"input": {"name": "cb"}, "output": {"Ok": {}}}), &st);
+    expected_ps.push(st.plugin_state.clone());
+
+    // Rewind to r3 and diverge: r12 must be a self-contained keyframe, r13 deltas from r12.
+    rec.set_branch_head(Some(r3_id.clone())).unwrap();
+    st.plugin_state = BTreeMap::from([("big".into(), big.clone()), ("branch".into(), json!("alt"))]);
+    let msgs_r12 = vec![sys1.clone(), alt_u.clone()];
+    let msgs_r13 = vec![sys1, alt_u, alt_m];
+    record_model(&mut rec, &st, 10, &msgs_r12, &big_tools, &mut expected_ps, &mut expected_msgs);
+    record_model(&mut rec, &st, 11, &msgs_r13, &big_tools, &mut expected_ps, &mut expected_msgs);
+    let r13_id = rec.active_head_id().unwrap().to_string();
+    rec.on_app_shutdown(1);
+    assert_eq!(rec.error(), None);
+
+    // Append/resume on r13: r14 must also be a self-contained keyframe.
+    let append_spec = TapeTargetSpec {
+        path: tape.clone(),
+        is_append: true,
+        parent_tape: None,
+        parent_node_id: Some(r13_id),
+        restore_on_turn_start: false,
+        branch_summary: None,
+    };
+    let mut rec2 = TapeRecorder::new(append_spec, Vec::new(), None, None);
+    st.plugin_state = BTreeMap::from([("big".into(), big), ("resumed".into(), json!(true))]);
+    rec2.on_app_start(2, &st, Vec::new(), Vec::new(), None, None);
+    rec2.on_event("trace.callback", json!({"input": {"name": "cb"}, "output": {"Ok": {}}}), &st);
+    expected_ps.push(st.plugin_state.clone());
+    rec2.on_app_shutdown(2);
+    assert_eq!(rec2.error(), None);
+
+    // Check raw wire invariants (delta lines vs rewind/append keyframes).
+    let raw = std::fs::read_to_string(&tape).unwrap();
+    let raw_lines: Vec<Value> =
+        raw.lines().skip(1).map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(raw_lines.len(), 14);
+    assert_eq!(raw_lines[1].get("plugin_state_delta"), Some(&json!({})));
+    assert!(raw_lines[1].get("plugin_state").is_none());
+    assert_eq!(raw_lines[4]["input_messages_prefix"]["len"], 3);
+    assert_eq!(raw_lines[5]["input_messages_prefix"]["len"], 5);
+    assert_eq!(raw_lines[5]["input"]["messages"], json!([]));
+    assert_eq!(raw_lines[6]["input_messages_prefix"]["len"], 1);
+    assert_eq!(raw_lines[7]["input_messages_prefix"]["len"], 1);
+    assert!(raw_lines[8].get("input_messages_prefix").is_none());
+    assert!(raw_lines[11].get("plugin_state_delta").is_none(), "rewind must emit keyframe");
+    assert!(raw_lines[11].get("input_messages_prefix").is_none(), "rewind must reset msg base");
+    assert!(raw_lines[11]["plugin_state"]["big"].get("$blob").is_some());
+    assert_eq!(raw_lines[12]["input_messages_prefix"]["len"], 2);
+    assert!(raw_lines[13].get("plugin_state_delta").is_none(), "append must emit keyframe");
+    assert!(raw_lines[13]["plugin_state"]["big"].get("$blob").is_some());
+
+    // Verify lossless round-trip for every record.
+    let log = read_tape_log(&tape).unwrap();
+    assert_eq!(log.nodes.len(), expected_ps.len());
+    for (i, want_ps) in expected_ps.iter().enumerate() {
+        assert_eq!(&log.nodes[i].record.plugin_state, want_ps, "plugin_state mismatch at r{}", i + 1);
+    }
+    for (idx, want_msgs) in expected_msgs {
+        assert_eq!(
+            log.nodes[idx].record.input["messages"],
+            Value::Array(want_msgs),
+            "messages mismatch at r{}",
+            idx + 1
+        );
+        assert_eq!(log.nodes[idx].record.input["tools"], Value::Array(big_tools.clone()));
+    }
+
+    // Legacy `.jsonl` compatibility: omitted plugin_state, inline plugin_state, whole-input $blob.
+    let leg_dir = td();
+    let leg_blobs = leg_dir.path().join("blobs");
+    std::fs::create_dir_all(&leg_blobs).unwrap();
+    let legacy_input = json!({"turn": 1, "step": 1, "messages": [{"role": "user", "content": "hi"}], "tools": []});
+    std::fs::write(leg_blobs.join("legacy_in.json"), legacy_input.to_string()).unwrap();
+    let leg_tape = leg_dir.path().join("legacy.jsonl");
+    let leg_lines = [
+        json!({"header": {"session_id": "legacy"}}),
+        json!({"id": "legacy:r1", "seq": 1, "ts_ms": 1, "kind": "event", "input": null, "output": {"kind": "x"}, "duration_ms": 0, "plugin_state": {"a": 1}}),
+        json!({"id": "legacy:r2", "parent_id": "legacy:r1", "seq": 2, "ts_ms": 2, "kind": "model", "input": {"$blob": "legacy_in"}, "output": {"Ok": {"text": "yo"}}, "duration_ms": 5}),
+    ];
+    std::fs::write(
+        &leg_tape,
+        leg_lines.iter().map(Value::to_string).collect::<Vec<_>>().join("\n") + "\n",
+    )
+    .unwrap();
+    let leg_log = read_tape_log(&leg_tape).unwrap();
+    assert_eq!(leg_log.nodes[0].record.plugin_state, BTreeMap::from([("a".into(), json!(1))]));
+    assert!(leg_log.nodes[1].record.plugin_state.is_empty());
+    assert_eq!(leg_log.nodes[1].record.input, legacy_input);
+
+    // Corrupt delta/prefix references must fail closed.
+    let base_line = json!({"id": "c:r1", "seq": 1, "ts_ms": 0, "kind": "model", "input": {"messages": [{"role": "user", "content": "a"}]}, "output": null, "duration_ms": 0, "plugin_state": {"k": 1}});
+    let bad_cases = [
+        json!({"id": "c:r2", "seq": 2, "ts_ms": 0, "kind": "event", "input": null, "output": null, "duration_ms": 0, "plugin_state_delta": {}}),
+        json!({"id": "c:r2", "parent_id": "c:missing", "seq": 2, "ts_ms": 0, "kind": "event", "input": null, "output": null, "duration_ms": 0, "plugin_state_delta": {}}),
+        json!({"id": "c:r2", "parent_id": "c:r1", "seq": 2, "ts_ms": 0, "kind": "event", "input": null, "output": null, "duration_ms": 0, "plugin_state": {"k": 2}, "plugin_state_delta": {}}),
+        json!({"id": "c:r2", "parent_id": "c:r1", "seq": 2, "ts_ms": 0, "kind": "model", "input": {"messages": []}, "output": null, "duration_ms": 0, "input_messages_prefix": {"base": "c:missing", "len": 1}}),
+        json!({"id": "c:r2", "parent_id": "c:r1", "seq": 2, "ts_ms": 0, "kind": "model", "input": {"messages": []}, "output": null, "duration_ms": 0, "input_messages_prefix": {"base": "c:r1", "len": 2}}),
+        json!({"id": "c:r2", "parent_id": "c:r1", "seq": 2, "ts_ms": 0, "kind": "model", "input": {"messages": "nope"}, "output": null, "duration_ms": 0, "input_messages_prefix": {"base": "c:r1", "len": 1}}),
+    ];
+    for (i, bad) in bad_cases.iter().enumerate() {
+        let bp = leg_dir.path().join(format!("bad-{i}.jsonl"));
+        std::fs::write(&bp, format!("{base_line}\n{bad}\n")).unwrap();
+        assert!(read_tape_log(&bp).is_err(), "corrupt case {i} must fail closed: {bad}");
+    }
+}

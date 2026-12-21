@@ -28,8 +28,8 @@ name = "compaction_parity_test"
 path = "tests/compaction_parity_test.rs"
 
 [dependencies]
+impromptu_turn.workspace = true
 impromptu_core.workspace = true
-impromptu_host.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

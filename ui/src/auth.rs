@@ -7,21 +7,26 @@ use axum::http::header::{self, HeaderValue};
 use axum::http::{uri::Authority, HeaderMap, Method, StatusCode, Uri};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use impromptu_host::config::{is_loopback_host, strip_brackets};
+use impromptu_core::config::{is_loopback_host, strip_brackets};
 use serde::Deserialize;
 use serde_json::json;
 
 const AUTH_COOKIE_NAME: &str = "imp_ui_auth";
 
-const LOGIN_HTML: &str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+const LOGIN_HTML: &str = r##"<!doctype html>
+<html lang="en" data-theme="terminal-one-dark" data-scheme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark"><meta name="theme-color" content="#282c34">
 <title>Impromptu Sign In</title>
-<script>(function(){try{var s=localStorage.getItem('imp:theme')||'',d=s==='light'||s==='dark'?{scheme:s}:(s?JSON.parse(s):{}),r=document.documentElement;if(d&&typeof d==='object'){var id=typeof d.theme==='string'?d.theme:d.id;if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);var sc=d.scheme||d.colorScheme;if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);r.style.colorScheme=sc;}}}catch(e){}})();</script>
+<link rel="icon" href="/favicon.svg?v=__IMP_LOGO_V__" type="image/svg+xml" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png?v=__IMP_LOGO_V__" sizes="180x180">
+<script>(function(){try{var r=document.documentElement,s='';try{s=localStorage.getItem('imp:theme')||'';}catch(e){}var t=s.trim(),d=t==='light'||t==='dark'?{theme:'default',scheme:t}:(t?JSON.parse(t):{});if(d&&typeof d==='object'){var id=typeof d.theme==='string'?d.theme:d.id;if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);var sc=d.scheme||d.colorScheme;if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);r.style.colorScheme=sc;}else if(t){r.removeAttribute('data-scheme');r.style.colorScheme='light dark';}else{r.style.colorScheme='dark';}}}catch(e){}})();</script>
 <style id="imp-tokens-css">/*__IMP_THEME_CSS__*/</style>
 <style>
   :root { color-scheme: light dark; }
-  body { margin: 0; min-height: 100vh; display: grid; place-items: center; font: 14px/1.45 var(--imp-font-sans, ui-sans-serif, system-ui, sans-serif); background: var(--imp-bg, #fbfbfa); color: var(--imp-fg, #141416); padding: 16px; box-sizing: border-box; }
-  .card { width: min(380px, 100%); padding: 20px; border-radius: var(--imp-radius-lg, 10px); background: var(--imp-surface-1, #ffffff); border: 1px solid var(--imp-border, rgba(0,0,0,0.12)); box-sizing: border-box; }
+  html[data-scheme="dark"] { color-scheme: dark; }
+  html[data-scheme="light"] { color-scheme: light; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; font: 14px/1.45 var(--imp-font-sans, ui-monospace, monospace); background: var(--imp-bg, #21252b); color: var(--imp-fg, #f1f3f8); padding: 16px; box-sizing: border-box; }
+  .card { width: min(380px, 100%); padding: 20px; border-radius: var(--imp-radius-lg, 4px); background: var(--imp-surface-1, #282c34); border: 1px solid var(--imp-border, #424854); box-sizing: border-box; }
   h1 { margin: 0 0 8px; font-size: 16px; }
   p { margin: 0 0 12px; font-size: 13px; color: var(--imp-fg-muted, #5c5c66); line-height: 1.45; }
   .hint { margin: 0 0 14px; padding: 8px 10px; border-radius: var(--imp-radius-sm, 6px); background: var(--imp-surface-2, rgba(0,0,0,0.04)); font-size: 12px; color: var(--imp-fg-muted, #5c5c66); line-height: 1.45; }
@@ -48,7 +53,7 @@ document.getElementById('f').onsubmit = async (e) => {
   if (r.ok) { location.replace('/'); return; }
   err.textContent = 'Invalid access token. Verify [ui].auth_token in config.toml or IMP_UI_TOKEN.';
 };
-</script></body></html>"#;
+</script></body></html>"##;
 
 pub(crate) fn authority_host(s: &str) -> Option<String> {
     let auth = s.trim().parse::<Authority>().ok()?;
@@ -127,6 +132,35 @@ pub(crate) fn is_http_untrusted(headers: &HeaderMap) -> bool {
     untrusted_prov || tainted
 }
 
+/// Standard vendor-neutral headers that reverse proxies or authenticated callers may use to pass
+/// the human user's handle or email address.
+const REQUEST_USER_HEADERS: &[&str] = &[
+    "x-impromptu-principal",
+    "x-forwarded-user",
+    "x-remote-user",
+    "remote-user",
+    "x-auth-request-user",
+    "x-auth-request-email",
+    "x-forwarded-email",
+];
+
+/// Extract a sanitized, non-generic human display handle from authenticated/proxy request headers,
+/// if present. Strips `human:` prefixes and `@domain` email suffixes and ignores non-human
+/// principals (`agent:*`, `role:*`, `system:*`, `store:*`) as well as generic placeholders
+/// (`human`, `owner`, `local`, `user`, `you`).
+pub(crate) fn extract_request_human_user(headers: &HeaderMap) -> Option<String> {
+    for &name in REQUEST_USER_HEADERS {
+        let Some(raw) = hdr(headers, name) else { continue };
+        let first = raw.split(',').next().map(str::trim).unwrap_or("");
+        if let Some(clean) = crate::sanitize_human_user(first) {
+            if !crate::is_generic_human_handle(&clean) {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
 /// Resolve the caller identity for an HTTP API request.
 ///
 /// Authenticated UI sessions without `x-impromptu-principal` default to [`impromptu_store::human_caller()`].
@@ -155,12 +189,13 @@ pub(crate) fn resolve_http_caller(headers: &HeaderMap) -> Result<impromptu_store
     })
 }
 
-fn login_html() -> String {
-    LOGIN_HTML.replacen(
-        "/*__IMP_THEME_CSS__*/",
-        &include_str!("../dist/theme.css").replace("</", "<\\/"),
-        1,
-    )
+fn login_html(cfg: &crate::ServerConfig) -> String {
+    let logo_v = crate::logo::resolve_server_logo_colors(cfg).cache_key();
+    let overlay = crate::asset_pack::UiAssetOverlay::from_config(cfg);
+    let theme_css = crate::asset_pack::read_theme_css(&overlay);
+    LOGIN_HTML
+        .replace("__IMP_LOGO_V__", &logo_v)
+        .replacen("/*__IMP_THEME_CSS__*/", &theme_css.replace("</", "<\\/"), 1)
 }
 
 fn is_public_auth_exempt_path(path: &str) -> bool {
@@ -173,6 +208,7 @@ fn is_public_auth_exempt_path(path: &str) -> bool {
             | "/api/auth/status"
             | "/widget_frame"
             | "/manifest.webmanifest"
+            | "/favicon.svg"
             | "/icon.svg"
             | "/icon-192.png"
             | "/icon-512.png"
@@ -208,7 +244,7 @@ pub(crate) async fn auth_middleware(State(s): State<AppState>, req: Request, nex
                 return (
                     StatusCode::UNAUTHORIZED,
                     [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                    login_html(),
+                    login_html(&s.cfg),
                 )
                     .into_response();
             }
@@ -219,7 +255,7 @@ pub(crate) async fn auth_middleware(State(s): State<AppState>, req: Request, nex
         return (
             StatusCode::UNAUTHORIZED,
             [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-            login_html(),
+            login_html(&s.cfg),
         )
             .into_response();
     }

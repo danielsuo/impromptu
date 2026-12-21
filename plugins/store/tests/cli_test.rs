@@ -144,7 +144,7 @@ fn store_cli_drives_durable_store_end_to_end() {
 
 #[test] // allow_core_test
 fn store_tail_follow_drains_full_batch_backlog_without_stalling() {
-    use impromptu_host::process::ChildProcessGroup;
+    use impromptu_core::child::ChildProcessGroup;
     use impromptu_store::Caller;
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;

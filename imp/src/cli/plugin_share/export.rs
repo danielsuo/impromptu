@@ -12,11 +12,10 @@ use super::{
     sha256_hex, BundleFileEntry, BundleKind, BundleManifest, BundlePluginMeta, BundleSessionMeta,
     BUNDLE_MANIFEST_FILE, BUNDLE_SCHEMA_VERSION,
 };
-use impromptu_host::config::{
-    canonical_root_check, redact_json, redact_secrets, resolve_path, try_load_config,
-    write_file_atomic,
-};
-use impromptu_host::plugin::{validate_plugin_name, PluginManifest};
+use impromptu_core::config::{resolve_path, try_load_config, write_file_atomic};
+use impromptu_core::redact::{redact_json, redact_secrets};
+use impromptu_core::stack::canonical_root_check;
+use impromptu_core::plugin::{validate_plugin_name, PluginManifest};
 use impromptu_store::{epoch_now_ms, open_store_path, NodeQuery, Store, StoreConfig};
 use impromptu_swarm::{
     dependency_edges_for, dependent_edges_for, query_conversation, ConversationQuery,

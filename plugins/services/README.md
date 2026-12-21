@@ -58,5 +58,5 @@ Shared Layer-3 runtime services crate used by both `imp` and `ui`, keeping
 
 ## Boundaries
 
-- Depends only on `impromptu_core`, `impromptu_host`, and `impromptu_store`.
+- Depends only on `impromptu_core`, `impromptu_turn`, `impromptu_shell`, and `impromptu_store`.
 - Must never depend on `rusqlite`, `impromptu_models`, `impromptu_ui`, or `impromptu`.

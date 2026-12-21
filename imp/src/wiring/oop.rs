@@ -3,13 +3,11 @@
 use super::store_swarm::OopWireState;
 use crate::{AgentCli, EngineCommand, OutputFormat};
 use impromptu_core::{Context, Input};
-use impromptu_host::config::opt_trimmed;
-use impromptu_host::plugin::{
-    apply_host_and_config, is_store_backend_plugin, plugin_spec_from_manifest_toml,
-    resolve_bare_plugin_exe, Capability, EventParams, ExecPlugins, HostContext, ModelDecl,
-    OopModelRouter, PluginModel, PluginPolicyConfig, PluginSpec, METHOD_EVENT_HANDLE,
-};
-use impromptu_host::{ContextTurnExt, FuncToolExt};
+use impromptu_core::config::opt_trimmed;
+use impromptu_core::plugin::{apply_host_and_config, is_store_backend_plugin, plugin_spec_from_manifest_toml, resolve_bare_plugin_exe, Capability, EventParams, HostContext, ModelDecl, PluginPolicyConfig, PluginSpec, METHOD_EVENT_HANDLE};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_models::{exec_models, OopModelRouter, PluginModel};
+use impromptu_turn::{ContextTurnExt, FuncToolExt};
 use impromptu_services::plugin_bridge::StorePluginBridge;
 use impromptu_services::services::AgentServices;
 use impromptu_swarm::{depth_from_env, StoreWireResult};
@@ -83,8 +81,8 @@ pub(crate) fn build_plugin_bootstrap_and_hello(
         .get("model")
         .and_then(Value::as_str)
         .and_then(|s| opt_trimmed(Some(s)));
-    let trace_id = impromptu_host::config::trace_id(&ctx.trusted()).map(str::to_string);
-    let is_subagent = impromptu_host::config::is_child_agent_process(&ctx.trusted());
+    let trace_id = impromptu_core::config::trace_id(&ctx.trusted()).map(str::to_string);
+    let is_subagent = impromptu_core::config::is_child_agent_process(&ctx.trusted());
 
     let host = HostContext {
         cwd: std::env::current_dir().ok(),
@@ -171,7 +169,7 @@ pub(crate) struct OopPluginWireOpts<'a> {
 }
 
 fn disabled_oop_plugin_names(services: &AgentServices) -> BTreeSet<String> {
-    let mut disabled = impromptu_host::plugin::collect_disabled_group_names(
+    let mut disabled = impromptu_core::plugin::collect_disabled_group_names(
         services.config.root.as_object(),
         "agent",
     );
@@ -197,7 +195,7 @@ fn is_effective_spec_disabled(
             .iter()
             .any(|(s, en, _)| s.name == spec.name && !*en);
         return discovered_disabled
-            || !impromptu_host::plugin::is_spec_enabled_in_config(
+            || !impromptu_core::plugin::is_spec_enabled_in_config(
                 spec,
                 services.config.root.as_object(),
                 None,
@@ -243,7 +241,7 @@ pub fn resolve_effective_oop_specs(
         if let Some(mspec) = resolve_models_plugin_spec() {
             let sibling_explicitly_enabled = mspec.groups.iter().any(|g| {
                 g.name != mspec.name
-                    && impromptu_host::plugin::has_explicit_group_enable(
+                    && impromptu_core::plugin::has_explicit_group_enable(
                         services.config.root.as_object(),
                         mspec.effective_scope(),
                         &g.name,
@@ -341,7 +339,7 @@ pub(crate) async fn prepare_oop_plugins(
     apply_per_plugin_env(&mut specs, plugin_env);
     let shared_reload = ctx
         .extensions
-        .get::<impromptu_host::plugin::PluginReloadHandle>()
+        .get::<impromptu_core::plugin::PluginReloadHandle>()
         .map(|h| (*h).clone())
         .unwrap_or_default();
     shared_reload.set_bootstrap_configs(bootstrap.plugin_configs.clone());
@@ -350,14 +348,14 @@ pub(crate) async fn prepare_oop_plugins(
         .with_ambient_specs(ambient_specs)
         .with_agent_id(bin)
         .with_extra_env(bootstrap.env)
-        .with_subagent(impromptu_host::config::is_child_agent_process(&ctx.trusted()))
+        .with_subagent(impromptu_core::config::is_child_agent_process(&ctx.trusted()))
         .with_store_bridge(slot.clone())
         .with_reload_handle(shared_reload);
     oop.prepare().await?;
     let tables = oop.declared_tables_by_plugin();
     let widgets = oop.widget_descriptors();
     let layouts = oop.layout_descriptors();
-    let models = oop.models();
+    let models = exec_models(&oop);
     let has_bg = oop.has_background_sources();
     let reload = oop.reload_handle();
     oop.register(ctx);
@@ -367,7 +365,7 @@ pub(crate) async fn prepare_oop_plugins(
 
 fn resolve_models_plugin_spec() -> Option<PluginSpec> {
     let policy = PluginPolicyConfig { grant_manifest: true, ..Default::default() };
-    if impromptu_host::plugin::has_builtin_plugin("models") {
+    if impromptu_core::plugin::has_builtin_plugin("models") {
         return plugin_spec_from_manifest_toml(
             "models",
             include_str!("../../../plugins/models/plugin.toml"),
@@ -392,7 +390,7 @@ fn resolve_models_plugin_spec() -> Option<PluginSpec> {
 fn spawn_model_catalog_discovery(
     ctx: &Context,
     oop_state: &OopWireState,
-    peer: &impromptu_host::rpc::RpcPeer,
+    peer: &impromptu_core::rpc::RpcPeer,
 ) {
     let mut disc_provs = BTreeSet::new();
     for (prov, decl, _) in &oop_state.models {
@@ -510,7 +508,7 @@ pub(crate) async fn register_oop_models(
             || models_peer.is_some())
     {
         let fallback_plugin = models_peer.as_ref().map(|_| "models".into());
-        let active_slot = impromptu_host::plugin::ActiveModelSlot::new(default_model.clone());
+        let active_slot = impromptu_turn::plugin::ActiveModelSlot::new(default_model.clone());
         ctx.extensions.insert(active_slot.clone());
         ctx.set_model(Arc::new(OopModelRouter {
             default_model,

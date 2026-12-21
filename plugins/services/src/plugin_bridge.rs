@@ -1,5 +1,5 @@
 //! Host plugin registry ([`PluginRecord`]), OOP descriptor publishing, and [`StorePluginBridge`]
-//! backed by `impromptu_host::plugin` descriptors and `impromptu_store`'s generic table RPC.
+//! backed by `impromptu_turn::plugin` descriptors and `impromptu_store`'s generic table RPC.
 
 pub use impromptu_store::plugin_bridge::{
     ensure_plugin_tables, exec_store_table_rpc, extract_store_table_and_write, row_to_json,
@@ -7,10 +7,20 @@ pub use impromptu_store::plugin_bridge::{
 };
 
 use impromptu_core::lock_or_recover;
-use impromptu_host::plugin::{
-    has_builtin_plugin, is_reserved_core_table, LayoutDescriptor, PluginSpec, PluginStoreBridge,
-    StoreEnsureTablesParams, StoreOkResult, TableAccessDecl, TableColDecl, TableDecl,
-    TableIndexDecl, WidgetDescriptor, METHOD_STORE_ENSURE_TABLES,
+use impromptu_core::plugin::{
+    has_builtin_plugin,
+    is_reserved_core_table,
+    LayoutDescriptor,
+    PluginSpec,
+    PluginStoreBridge,
+    TableAccessDecl,
+    TableColDecl,
+    TableDecl,
+    TableIndexDecl,
+    WidgetDescriptor,
+};
+use impromptu_store::rpc::{
+    StoreEnsureTablesParams, StoreOkResult, METHOD_STORE_ENSURE_TABLES,
 };
 
 fn oop_col_decl(name: &str, ty: &str, nullable: bool) -> TableColDecl {
@@ -64,7 +74,7 @@ pub fn oop_layouts_table_decl() -> TableDecl {
         file: None,
     }
 }
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
 use impromptu_store::{
     is_human_principal, is_store_principal, store_table, Caller, CommitOp, Handle, OrderBy, SqlVal,
     Store, StoreEvent, StoreNotification, StoreRecord, TableQuery, TableSchema, VersionedRow,
@@ -304,7 +314,7 @@ pub fn plugin_host_lock_path(store: &Store) -> Option<PathBuf> {
         let raw = p.to_string_lossy();
         if impromptu_store::is_remote_store_target(&raw) {
             let tag = raw.replace(['/', ':'], "_");
-            impromptu_host::config::state_dir().join(format!("remote_{tag}.plugin-host.lock"))
+            impromptu_core::config::state_dir().join(format!("remote_{tag}.plugin-host.lock"))
         } else {
             PathBuf::from(format!("{}.plugin-host.lock", p.display()))
         }
@@ -542,7 +552,7 @@ impl PluginStoreBridge for StorePluginBridge {
         let Some((store, actor)) = self.target.get() else {
             return Err(RpcError::new(RpcErrorCode::InternalError, "Store is not configured"));
         };
-        if method == impromptu_host::plugin::METHOD_STATE_GET {
+        if method == impromptu_core::plugin::METHOD_STATE_GET {
             let id = params
                 .get("key")
                 .and_then(Value::as_str)
@@ -649,12 +659,21 @@ pub type RpcPluginStoreBridge = StorePluginBridge;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use impromptu_host::plugin::{
-        LayoutDescriptor, PluginSpec, PluginStoreBridge, TableColDecl, TableDecl, TableIndexDecl,
-        WidgetDescriptor, WidgetMode, METHOD_STORE_TABLE_DELETE, METHOD_STORE_TABLE_GET,
-        METHOD_STORE_TABLE_PATCH, METHOD_STORE_TABLE_PUT, METHOD_STORE_TABLE_QUERY,
+    use impromptu_core::plugin::{
+        LayoutDescriptor,
+        PluginSpec,
+        PluginStoreBridge,
+        TableColDecl,
+        TableDecl,
+        TableIndexDecl,
+        WidgetDescriptor,
+        WidgetMode,
     };
-    use impromptu_host::rpc::RpcErrorCode;
+    use impromptu_store::rpc::{
+        METHOD_STORE_TABLE_DELETE, METHOD_STORE_TABLE_GET, METHOD_STORE_TABLE_PATCH,
+        METHOD_STORE_TABLE_PUT, METHOD_STORE_TABLE_QUERY,
+    };
+    use impromptu_core::rpc::RpcErrorCode;
     use impromptu_store::{Caller, TableQuery};
     use serde_json::json;
     use std::collections::BTreeMap;
@@ -731,7 +750,7 @@ mod tests {
         PluginSpec {
             name: name.into(),
             version: version.map(str::to_string),
-            rpc_version: impromptu_host::plugin::CORE_PLUGIN_RPC_VERSION,
+            rpc_version: impromptu_core::plugin::CORE_PLUGIN_RPC_VERSION,
             contracts: BTreeMap::new(),
             root_dir: std::path::PathBuf::from(path),
             cmd: Vec::new(),
@@ -739,7 +758,7 @@ mod tests {
             env: BTreeMap::new(),
             handshake: None,
             handshake_timeout_ms: None,
-            allowed: impromptu_host::plugin::CapabilitySet::default(),
+            allowed: impromptu_core::plugin::CapabilitySet::default(),
             allow_in_subagent: false,
             emit_allow: Vec::new(),
             tables_allow: Vec::new(),
@@ -828,8 +847,8 @@ mod tests {
     #[test]
     fn prune_retired_builtin_plugins_removes_only_unshipped_builtins_without_tombstone() {
         const INPROC_NAME: &str = "inproc_prune_keep_test";
-        impromptu_host::plugin::register_builtin_plugin(
-            impromptu_host::plugin::BuiltinEntry::new(
+        impromptu_core::plugin::register_builtin_plugin(
+            impromptu_core::plugin::BuiltinEntry::new(
                 INPROC_NAME,
                 "impromptu-inproc-prune-keep-test",
                 Some("name = \"inproc_prune_keep_test\"\nversion = \"0.1.0\"\nrpc_version = 1\n"),
@@ -1079,7 +1098,7 @@ mod tests {
 
     #[test]
     fn strict_manifest_file_binding_rejects_arbitrary_params_file() {
-        use impromptu_host::plugin::{TableAccess, TableAccessDecl};
+        use impromptu_core::plugin::{TableAccess, TableAccessDecl};
 
         let store = impromptu_store::in_memory_store();
         let primary_decl = sample_decl("primary_items");

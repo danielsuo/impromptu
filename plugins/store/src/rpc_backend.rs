@@ -40,14 +40,25 @@ use crate::store::{Store, StoreOpener, StoreTarget};
 use crate::adapter::{
     parse_store_uri_scheme, CoreStoreSection, StoreBackendKind, STORE_BACKEND_ENV_SCOPE,
 };
-use impromptu_host::config::{opt_trimmed, resolve_path};
-use impromptu_host::plugin::{
-    load_plugins_from_config, lookup_builtin_for_spec, lookup_builtin_plugin, policy_for_plugin,
-    resolve_bare_plugin_exe, BuiltinEntry, HelloParams, HelloReply, InprocLaunch, PluginSpec,
-    StoreOkResult, INPROC_DUPLEX_BUFFER_BYTES, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_core::config::{opt_trimmed, resolve_path};
+use crate::rpc::StoreOkResult;
+use impromptu_core::plugin::{
+    load_plugins_from_config,
+    lookup_builtin_for_spec,
+    lookup_builtin_plugin,
+    policy_for_plugin,
+    resolve_bare_plugin_exe,
+    BuiltinEntry,
+    HelloParams,
+    HelloReply,
+    InprocLaunch,
+    PluginSpec,
+    INPROC_DUPLEX_BUFFER_BYTES,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::process::ChildProcessGroup;
-use impromptu_host::rpc::{RpcError, RpcPeer, RpcRegistry};
+use impromptu_core::child::ChildProcessGroup;
+use impromptu_core::rpc::{RpcError, RpcErrorCode, RpcPeer, RpcRegistry};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -69,11 +80,70 @@ const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Alias for [`RpcStoreBackend`] emphasizing its role as the zero-backend wire client.
 pub type RpcStoreClient = RpcStoreBackend;
 
+/// Error from connecting, handshaking, or opening a store on an [`RpcPeer`], tagged with whether
+/// the failure was a transport disconnect (eligible for retry/local fallback on auto-discovered
+/// shared sockets) rather than an auth, permission, protocol, or server-side rejection.
+#[derive(Debug)]
+struct ConnectError {
+    message: String,
+    disconnected: bool,
+}
+
+impl ConnectError {
+    fn disconnected(message: impl Into<String>) -> Self {
+        Self { message: message.into(), disconnected: true }
+    }
+
+    fn other(message: impl Into<String>) -> Self {
+        Self { message: message.into(), disconnected: false }
+    }
+
+    fn from_rpc(err: &RpcError, message: impl Into<String>) -> Self {
+        // `core::rpc` emits `Upstream` exclusively for closed writer/reader transports (and
+        // `reader_loop` can drop pending calls before `writer_loop` flips `peer.is_closed()`).
+        // Auth/protocol/server rejections carry distinct codes (`Forbidden`, `Invalid*`, etc.)
+        // and must stay fail-closed even if the peer closes right after replying.
+        Self { message: message.into(), disconnected: err.code == RpcErrorCode::Upstream.code() }
+    }
+}
+
+impl From<ConnectError> for String {
+    fn from(err: ConnectError) -> Self {
+        err.message
+    }
+}
+
+#[cfg(unix)]
+fn is_transient_socket_error(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        err.kind(),
+        ErrorKind::NotFound
+            | ErrorKind::ConnectionRefused
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::UnexpectedEof
+    )
+}
+
+fn is_socket_connectable(sock: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        sock.exists() && std::os::unix::net::UnixStream::connect(sock).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sock;
+        false
+    }
+}
+
 enum DriverCmd {
     Open {
         params: StoreOpenParams,
         hub: Arc<PublishHub>,
-        reply: std_mpsc::SyncSender<Result<(StoreOpenResult, CancellationToken), String>>,
+        reply: std_mpsc::SyncSender<Result<(StoreOpenResult, CancellationToken), ConnectError>>,
     },
     OpenSibling {
         store_id: String,
@@ -140,12 +210,20 @@ enum DriverCmd {
 
 struct DriverHandle {
     tx: mpsc::UnboundedSender<DriverCmd>,
+    stop: CancellationToken,
+    reconnect_stop: CancellationToken,
     shutting_down: AtomicBool,
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl DriverHandle {
+    fn cancel_reconnect(&self) {
+        self.reconnect_stop.cancel();
+    }
+
     fn shutdown(&self) {
+        self.reconnect_stop.cancel();
+        self.stop.cancel();
         if !self.shutting_down.swap(true, Ordering::AcqRel) {
             let _ = self.tx.send(DriverCmd::Shutdown);
         }
@@ -285,7 +363,7 @@ impl RpcStoreBackend {
             },
             auth_fn,
         )?;
-        Self::open_on_driver(driver, open)
+        Self::open_on_driver(driver, open).map_err(String::from)
     }
 
     /// Connects to a running `impromptu-store --listen <socket_path>` server over a Unix domain
@@ -294,6 +372,14 @@ impl RpcStoreBackend {
     /// auto-reconnects if the peer daemon restarts.
     #[cfg(unix)]
     pub fn connect_unix(socket_path: &Path, open: StoreOpenParams) -> Result<Self, String> {
+        Self::connect_unix_checked(socket_path, open).map_err(String::from)
+    }
+
+    #[cfg(unix)]
+    fn connect_unix_checked(
+        socket_path: &Path,
+        open: StoreOpenParams,
+    ) -> Result<Self, ConnectError> {
         let tok_sock = socket_path.to_path_buf();
         let auth_fn: AuthTokenFn = Arc::new(move || resolve_unix_client_auth_token(&tok_sock));
         Self::connect_unix_with_resolver(socket_path, auth_fn, open)
@@ -308,7 +394,7 @@ impl RpcStoreBackend {
         open: StoreOpenParams,
     ) -> Result<Self, String> {
         let auth_fn: AuthTokenFn = Arc::new(move || auth_token.clone());
-        Self::connect_unix_with_resolver(socket_path, auth_fn, open)
+        Self::connect_unix_with_resolver(socket_path, auth_fn, open).map_err(String::from)
     }
 
     #[cfg(unix)]
@@ -316,14 +402,19 @@ impl RpcStoreBackend {
         socket_path: &Path,
         auth_fn: AuthTokenFn,
         open: StoreOpenParams,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, ConnectError> {
         let sock = socket_path.to_path_buf();
         let make_peer: ReconnectFn = Arc::new(move || {
             let s = sock.clone();
             Box::pin(async move {
-                let stream = tokio::net::UnixStream::connect(&s)
-                    .await
-                    .map_err(|e| format!("connect store socket '{}': {e}", s.display()))?;
+                let stream = tokio::net::UnixStream::connect(&s).await.map_err(|e| {
+                    let msg = format!("connect store socket '{}': {e}", s.display());
+                    if is_transient_socket_error(&e) {
+                        ConnectError::disconnected(msg)
+                    } else {
+                        ConnectError::other(msg)
+                    }
+                })?;
                 let (r, w) = tokio::io::split(stream);
                 Ok((
                     RpcPeer::spawn(BufReader::new(r), w, RpcRegistry::new()),
@@ -339,6 +430,14 @@ impl RpcStoreBackend {
     #[cfg(not(unix))]
     pub fn connect_unix(_socket_path: &Path, _open: StoreOpenParams) -> Result<Self, String> {
         Err("unix socket store client is only supported on unix platforms".into())
+    }
+
+    #[cfg(not(unix))]
+    fn connect_unix_checked(
+        _socket_path: &Path,
+        _open: StoreOpenParams,
+    ) -> Result<Self, ConnectError> {
+        Err(ConnectError::other("unix socket store client is only supported on unix platforms"))
     }
 
     #[cfg(not(unix))]
@@ -389,7 +488,7 @@ impl RpcStoreBackend {
             },
             auth_fn,
         )?;
-        Self::open_on_driver(driver, open)
+        Self::open_on_driver(driver, open).map_err(String::from)
     }
 
     /// Connects in-process over a `tokio::io::duplex` pair to a registered [`BuiltinEntry`]
@@ -439,13 +538,13 @@ impl RpcStoreBackend {
             },
             auth_fn,
         )?;
-        Self::open_on_driver(driver, open)
+        Self::open_on_driver(driver, open).map_err(String::from)
     }
 
     /// Opens an additional `store_id` on the same underlying store plugin process (e.g. for
     /// multi-store UI mounts).
     pub fn open_another(&self, open: StoreOpenParams) -> Result<Self, String> {
-        Self::open_on_driver(self.driver.clone(), open)
+        Self::open_on_driver(self.driver.clone(), open).map_err(String::from)
     }
 
     pub fn store_id(&self) -> &str {
@@ -456,7 +555,10 @@ impl RpcStoreBackend {
         &self.backend_name
     }
 
-    fn open_on_driver(driver: Arc<DriverHandle>, params: StoreOpenParams) -> Result<Self, String> {
+    fn open_on_driver(
+        driver: Arc<DriverHandle>,
+        params: StoreOpenParams,
+    ) -> Result<Self, ConnectError> {
         let hub = Arc::new(PublishHub::default());
         let (reply, rx) = std_mpsc::sync_channel(1);
         driver
@@ -466,10 +568,10 @@ impl RpcStoreBackend {
                 hub: hub.clone(),
                 reply,
             })
-            .map_err(|_| "store rpc driver closed".to_string())?;
+            .map_err(|_| ConnectError::disconnected("store rpc driver closed"))?;
         let (opened, watch_cancel) = rx
             .recv()
-            .map_err(|_| "store rpc driver dropped open reply".to_string())??;
+            .map_err(|_| ConnectError::disconnected("store rpc driver dropped open reply"))??;
         Ok(Self {
             driver,
             store_id: opened.store_id,
@@ -839,61 +941,103 @@ impl RpcStoreOpener {
                 }
             }
         };
-        let shared_sock = matches!(kind, StoreBackendKind::Sqlite)
-            .then(|| {
-                self.effective_store_socket().or_else(|| match target {
-                    StoreTarget::Sqlite(p) => active_shared_socket_for_db(p),
-                    _ => None,
-                })
-            })
-            .flatten();
-        let key = match &shared_sock {
-            Some(sock) => format!("unix:{}", sock.display()),
-            None => kind.plugin_name().unwrap_or("store").to_string(),
+        let is_sqlite = matches!(kind, StoreBackendKind::Sqlite);
+        let explicit_sock = is_sqlite.then(|| self.effective_store_socket()).flatten();
+        let discovered_sock = if is_sqlite && explicit_sock.is_none() {
+            match target {
+                StoreTarget::Sqlite(p) => active_shared_socket_for_db(p),
+                _ => None,
+            }
+        } else {
+            None
         };
         let mut guard = self
             .drivers
             .lock()
             .map_err(|_| "store opener mutex poisoned".to_string())?;
-        if let Some(driver) = guard.get(&key).and_then(Weak::upgrade) {
+        if let Some(sock) = explicit_sock {
+            // Explicitly configured `IMP_STORE_SOCKET` / `with_store_socket` is always strict.
+            let unix_key = format!("unix:{}", sock.display());
+            if let Some(driver) = guard.get(&unix_key).and_then(Weak::upgrade) {
+                let be = RpcStoreBackend::open_on_driver(driver, open_params)?;
+                return Ok(Store::from_backend(Arc::new(be)));
+            }
+            let be = RpcStoreBackend::connect_unix(&sock, open_params)?;
+            guard.insert(unix_key, Arc::downgrade(&be.driver));
+            return Ok(Store::from_backend(Arc::new(be)));
+        }
+        if let Some(sock) = discovered_sock {
+            // Auto-discovered shared sockets can vanish between the `active_shared_socket_for_db`
+            // probe and `rpc/methods`/`plugin/hello`/`store/open` (e.g. when a peer UI/daemon is
+            // killed). Retry once if a replacement listener is accepting; fall back to a local
+            // backend only on transport disconnect, keeping auth/protocol errors fail-closed.
+            let unix_key = format!("unix:{}", sock.display());
+            if let Some(driver) = guard.get(&unix_key).and_then(Weak::upgrade) {
+                match RpcStoreBackend::open_on_driver(driver, open_params.clone()) {
+                    Ok(be) => return Ok(Store::from_backend(Arc::new(be))),
+                    Err(e) if !e.disconnected => return Err(e.message),
+                    Err(_) => {
+                        guard.remove(&unix_key);
+                    }
+                }
+            }
+            match RpcStoreBackend::connect_unix_checked(&sock, open_params.clone()) {
+                Ok(be) => {
+                    guard.insert(unix_key, Arc::downgrade(&be.driver));
+                    return Ok(Store::from_backend(Arc::new(be)));
+                }
+                Err(e) if !e.disconnected => return Err(e.message),
+                Err(_) if is_socket_connectable(&sock) => {
+                    match RpcStoreBackend::connect_unix_checked(&sock, open_params.clone()) {
+                        Ok(be) => {
+                            guard.insert(unix_key, Arc::downgrade(&be.driver));
+                            return Ok(Store::from_backend(Arc::new(be)));
+                        }
+                        Err(e2) if !e2.disconnected => return Err(e2.message),
+                        Err(_) => {}
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        let local_key = kind.plugin_name().unwrap_or("store").to_string();
+        if let Some(driver) = guard.get(&local_key).and_then(Weak::upgrade) {
             let be = RpcStoreBackend::open_on_driver(driver, open_params)?;
             return Ok(Store::from_backend(Arc::new(be)));
         }
-        let be = match shared_sock {
-            Some(sock) => RpcStoreBackend::connect_unix(&sock, open_params)?,
-            None => {
-                let mut child_env: Vec<(String, String)> = Vec::new();
-                if let Some(cp) = self.cfg_path.as_deref().filter(|p| p.is_file()) {
-                    child_env.push((
-                        "IMP_CONFIG_PATH".to_string(),
-                        cp.to_string_lossy().into_owned(),
-                    ));
-                }
-                if !self.store_plugin_roots.is_empty() {
-                    if let Ok(joined) = std::env::join_paths(&self.store_plugin_roots) {
-                        child_env.push((
-                            "IMP_STORE_PLUGIN_ROOTS".to_string(),
-                            joined.to_string_lossy().into_owned(),
-                        ));
-                    }
-                }
-                let env_refs: Vec<(&str, &str)> = child_env
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect();
-                if let Some((entry, spec)) = self.resolve_inproc_builtin(&kind) {
-                    RpcStoreBackend::connect_in_process_factory(entry, spec, &env_refs, open_params)?
-                } else {
-                    let (program, args) = self.resolve_plugin_cmd(&kind).ok_or_else(|| {
-                        format!("no binary configured for store backend '{}'", kind.as_str())
-                    })?;
-                    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                    RpcStoreBackend::connect_stdio(&program, &arg_refs, &env_refs, open_params)?
-                }
-            }
-        };
-        guard.insert(key, Arc::downgrade(&be.driver));
+        let be = self.open_local_backend(&kind, open_params)?;
+        guard.insert(local_key, Arc::downgrade(&be.driver));
         Ok(Store::from_backend(Arc::new(be)))
+    }
+
+    fn open_local_backend(
+        &self,
+        kind: &StoreBackendKind,
+        open_params: StoreOpenParams,
+    ) -> Result<RpcStoreBackend, String> {
+        let mut child_env: Vec<(String, String)> = Vec::new();
+        if let Some(cp) = self.cfg_path.as_deref().filter(|p| p.is_file()) {
+            child_env.push(("IMP_CONFIG_PATH".to_string(), cp.to_string_lossy().into_owned()));
+        }
+        if !self.store_plugin_roots.is_empty() {
+            if let Ok(joined) = std::env::join_paths(&self.store_plugin_roots) {
+                child_env.push((
+                    "IMP_STORE_PLUGIN_ROOTS".to_string(),
+                    joined.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        let env_refs: Vec<(&str, &str)> =
+            child_env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        if let Some((entry, spec)) = self.resolve_inproc_builtin(kind) {
+            RpcStoreBackend::connect_in_process_factory(entry, spec, &env_refs, open_params)
+        } else {
+            let (program, args) = self.resolve_plugin_cmd(kind).ok_or_else(|| {
+                format!("no binary configured for store backend '{}'", kind.as_str())
+            })?;
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            RpcStoreBackend::connect_stdio(&program, &arg_refs, &env_refs, open_params)
+        }
     }
 
     /// Executes an empty `*scratch*` simulation over `store/simulate_scratch` (`store_id: None`).
@@ -935,6 +1079,10 @@ impl Drop for RpcStoreBackend {
 }
 
 impl StoreBackend for RpcStoreBackend {
+    fn cancel_reconnect(&self) {
+        self.driver.cancel_reconnect();
+    }
+
     fn ensure_table(&self, schema: &TableSchema) -> Result<(), String> {
         self.ensure_table_spec(&TableSpec::from(schema))
     }
@@ -1289,8 +1437,9 @@ impl StoreBackend for RpcStoreBackend {
     }
 }
 
-type DriverInitFuture =
-    Pin<Box<dyn Future<Output = Result<(RpcPeer, Option<ChildProcessGroup>), String>> + Send>>;
+type DriverInitFuture = Pin<
+    Box<dyn Future<Output = Result<(RpcPeer, Option<ChildProcessGroup>), ConnectError>> + Send>,
+>;
 
 type ReconnectFn = Arc<dyn Fn() -> DriverInitFuture + Send + Sync>;
 type AuthTokenFn = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -1339,24 +1488,28 @@ where
 {
     spawn_driver_async(
         move || {
-            let res = init(&tokio::runtime::Handle::current());
+            let res = init(&tokio::runtime::Handle::current()).map_err(ConnectError::other);
             Box::pin(async move { res })
         },
         None,
         auth_fn,
     )
+    .map_err(String::from)
 }
 
 fn spawn_driver_async<F>(
     init: F,
     reconnect: Option<ReconnectFn>,
     auth_fn: AuthTokenFn,
-) -> Result<Arc<DriverHandle>, String>
+) -> Result<Arc<DriverHandle>, ConnectError>
 where
     F: FnOnce() -> DriverInitFuture + Send + 'static,
 {
     let (tx, rx) = mpsc::unbounded_channel();
-    let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), String>>(1);
+    let stop = CancellationToken::new();
+    let reconnect_stop = CancellationToken::new();
+    let (driver_stop, driver_reconnect_stop) = (stop.clone(), reconnect_stop.clone());
+    let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), ConnectError>>(1);
     let join = std::thread::Builder::new()
         .name("store-rpc-driver".into())
         .spawn(move || {
@@ -1366,7 +1519,8 @@ where
             {
                 Ok(rt) => rt,
                 Err(e) => {
-                    let _ = ready_tx.send(Err(format!("build store rpc runtime: {e}")));
+                    let _ = ready_tx
+                        .send(Err(ConnectError::other(format!("build store rpc runtime: {e}"))));
                     return;
                 }
             };
@@ -1385,14 +1539,25 @@ where
                     return;
                 }
                 let _ = ready_tx.send(Ok(()));
-                driver_loop(peer, group, reconnect, auth_fn, rx).await;
+                driver_loop(
+                    peer,
+                    group,
+                    reconnect,
+                    auth_fn,
+                    rx,
+                    driver_stop,
+                    driver_reconnect_stop,
+                )
+                .await;
             });
         })
-        .map_err(|e| format!("spawn store rpc driver thread: {e}"))?;
+        .map_err(|e| ConnectError::other(format!("spawn store rpc driver thread: {e}")))?;
 
     match ready_rx.recv() {
         Ok(Ok(())) => Ok(Arc::new(DriverHandle {
             tx,
+            stop,
+            reconnect_stop,
             shutting_down: AtomicBool::new(false),
             join: Mutex::new(Some(join)),
         })),
@@ -1402,15 +1567,15 @@ where
         }
         Err(_) => {
             let _ = join.join();
-            Err("store rpc driver exited before handshake".into())
+            Err(ConnectError::disconnected("store rpc driver exited before handshake"))
         }
     }
 }
 
-async fn handshake_peer(peer: &RpcPeer, auth_token: Option<String>) -> Result<(), String> {
+async fn handshake_peer(peer: &RpcPeer, auth_token: Option<String>) -> Result<(), ConnectError> {
     peer.discover_remote(DEFAULT_HANDSHAKE_TIMEOUT)
         .await
-        .map_err(|e| format!("store plugin rpc/methods failed: {e}"))?;
+        .map_err(|e| ConnectError::from_rpc(&e, format!("store plugin rpc/methods failed: {e}")))?;
     let hello: HelloReply = peer
         .call_typed(
             METHOD_PLUGIN_HELLO,
@@ -1424,12 +1589,12 @@ async fn handshake_peer(peer: &RpcPeer, auth_token: Option<String>) -> Result<()
             None,
         )
         .await
-        .map_err(|e| format!("store plugin hello failed: {e}"))?;
+        .map_err(|e| ConnectError::from_rpc(&e, format!("store plugin hello failed: {e}")))?;
     if hello.rpc_version != RPC_VERSION {
-        return Err(format!(
+        return Err(ConnectError::other(format!(
             "store plugin rpc_version mismatch: got {}, expected {RPC_VERSION}",
             hello.rpc_version
-        ));
+        )));
     }
     if !hello.methods.is_empty() {
         let advertised: HashSet<&str> = hello.methods.iter().map(|m| m.method.as_str()).collect();
@@ -1440,10 +1605,10 @@ async fn handshake_peer(peer: &RpcPeer, auth_token: Option<String>) -> Result<()
             METHOD_STORE_WATCH,
         ] {
             if !advertised.contains(req) {
-                return Err(format!(
+                return Err(ConnectError::other(format!(
                     "store plugin '{}' missing required method '{req}' in HelloReply.methods",
                     hello.name.as_deref().unwrap_or("unknown")
-                ));
+                )));
             }
         }
     }
@@ -1476,6 +1641,7 @@ struct DriverConn {
     reconnect: Option<ReconnectFn>,
     auth_fn: AuthTokenFn,
     stop: CancellationToken,
+    reconnect_stop: CancellationToken,
 }
 
 struct WatchTaskArgs {
@@ -1534,11 +1700,11 @@ async fn open_with_watch(
     hub: Arc<PublishHub>,
     last_seq: Arc<AtomicU64>,
     reconnectable: bool,
-) -> Result<(StoreOpenResult, CancellationToken), String> {
+) -> Result<(StoreOpenResult, CancellationToken), ConnectError> {
     let poll_ms = params.poll_ms;
     let opened: StoreOpenResult = call_store(peer, METHOD_STORE_OPEN, &params)
         .await
-        .map_err(|e| e.message)?;
+        .map_err(|e| ConnectError::from_rpc(&e, e.message.clone()))?;
     for k in &opened.isolated_edge_kinds {
         hub.isolate_edge_kind(k);
     }
@@ -1558,7 +1724,7 @@ async fn open_with_watch(
     // before the `HeadSeq` barrier.
     tokio::task::yield_now().await;
     // Ensure the server-side stream registration runs before open returns.
-    let _: StoreReadResult = call_store(
+    if let Err(e) = call_store::<_, StoreReadResult>(
         peer,
         METHOD_STORE_READ,
         &StoreReadParams {
@@ -1567,7 +1733,10 @@ async fn open_with_watch(
         },
     )
     .await
-    .map_err(|e| e.message)?;
+    {
+        cancel.cancel();
+        return Err(ConnectError::from_rpc(&e, e.message.clone()));
+    }
     Ok((opened, cancel))
 }
 
@@ -1588,8 +1757,15 @@ impl DriverConn {
         let Some(ref reconnect_fn) = self.reconnect else {
             return Err("store peer disconnected".into());
         };
-        let _guard = self.reconnect_lock.lock().await;
-        if self.stop.is_cancelled() {
+        if self.stop.is_cancelled() || self.reconnect_stop.is_cancelled() {
+            return Err("store driver shutting down".into());
+        }
+        let _guard = tokio::select! {
+            _ = self.stop.cancelled() => return Err("store driver shutting down".into()),
+            _ = self.reconnect_stop.cancelled() => return Err("store driver shutting down".into()),
+            g = self.reconnect_lock.lock() => g,
+        };
+        if self.stop.is_cancelled() || self.reconnect_stop.is_cancelled() {
             return Err("store driver shutting down".into());
         }
         {
@@ -1599,11 +1775,22 @@ impl DriverConn {
             }
         }
         let mut last_err = String::from("store reconnect failed");
-        for attempt in 0..10u32 {
-            if self.stop.is_cancelled() {
+        // Keep early retries snappy while spanning a ~20.2s shared store-daemon restart gap
+        // (e.g. an in-flight detached pool worker riding out a ~5-15s supervisor/UI restart,
+        // `reap-cgroup` grace, or `RestartSec=3` recovery without permanently closing
+        // `driver_loop`). `Store::cancel_reconnect` aborts this loop immediately on shutdown.
+        for attempt in 0..86u32 {
+            if self.stop.is_cancelled() || self.reconnect_stop.is_cancelled() {
                 return Err("store driver shutting down".into());
             }
-            match reconnect_fn().await {
+            let dial_res = tokio::select! {
+                _ = self.stop.cancelled() => return Err("store driver shutting down".into()),
+                _ = self.reconnect_stop.cancelled() => {
+                    return Err("store driver shutting down".into());
+                }
+                r = reconnect_fn() => r,
+            };
+            match dial_res {
                 Ok((new_peer, _)) => match handshake_peer(&new_peer, (self.auth_fn)()).await {
                     Ok(()) => {
                         let mut stores = self.stores.lock().await;
@@ -1691,12 +1878,18 @@ impl DriverConn {
                             return Ok(());
                         }
                     }
-                    Err(e) => last_err = e,
+                    Err(e) => last_err = e.message,
                 },
-                Err(e) => last_err = e,
+                Err(e) => last_err = e.message,
             }
-            let delay_ms = 30 + u64::from(attempt) * 10;
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let delay_ms = (30 + u64::from(attempt) * 20).min(250);
+            tokio::select! {
+                _ = self.stop.cancelled() => return Err("store driver shutting down".into()),
+                _ = self.reconnect_stop.cancelled() => {
+                    return Err("store driver shutting down".into());
+                }
+                _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+            }
         }
         Err(last_err)
     }
@@ -1763,9 +1956,10 @@ async fn driver_loop(
     reconnect: Option<ReconnectFn>,
     auth_fn: AuthTokenFn,
     mut rx: mpsc::UnboundedReceiver<DriverCmd>,
+    stop: CancellationToken,
+    reconnect_stop: CancellationToken,
 ) {
     let reconnectable = reconnect.is_some();
-    let stop = CancellationToken::new();
     let conn = Arc::new(DriverConn {
         peer: RwLock::new((0, peer)),
         stores: tokio::sync::Mutex::new(HashMap::new()),
@@ -1773,10 +1967,16 @@ async fn driver_loop(
         reconnect,
         auth_fn,
         stop: stop.clone(),
+        reconnect_stop,
     });
     loop {
         let (cur_epoch, cur_peer) = conn.snapshot_peer().await;
+        // Only arm the ~20.2s background reconnect loop once at least one store is open; if a
+        // dying peer closes between `handshake_peer` and the initial `DriverCmd::Open`, let that
+        // `Open` fail fast with a disconnect error instead of stalling behind `reconnect_from`.
+        let has_stores = !conn.stores.lock().await.is_empty();
         tokio::select! {
+            _ = stop.cancelled() => break,
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break; };
                 match cmd {
@@ -2149,7 +2349,7 @@ async fn driver_loop(
                     DriverCmd::Shutdown => break,
                 }
             }
-            _ = cur_peer.wait_closed(), if reconnectable => {
+            _ = cur_peer.wait_closed(), if reconnectable && has_stores => {
                 if conn.reconnect_from(cur_epoch).await.is_err() {
                     break;
                 }

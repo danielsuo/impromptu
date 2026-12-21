@@ -1,6 +1,7 @@
 //! Typed Store ORM tables (`skills`, `role_skills`, `agent_skills`, `skill_paths`) and queries.
 
 use crate::contract::{normalize_channel_key, role_id_eq, validate_channel_prompt_files};
+use crate::markdown::{append_body_segment, parse_skill_markdown_with_body};
 use crate::store_migration::migrate_legacy_skills_state;
 use crate::{ChannelPromptFiles, RoleSkillBindings, SkillEntry, SkillSelection, SkillsState};
 use impromptu_store::{
@@ -402,12 +403,22 @@ pub(crate) fn sync_skills_state_to_store_inner(
         if !is_file_skill_source(path) {
             continue;
         }
+        let overlays = state.overlay_paths.get(&entry.name);
+        let has_overlays = overlays.is_some_and(|v| !v.is_empty());
         let cached_ok = !force_reread
+            && !has_overlays
             && existing_skills
                 .get(&entry.name)
                 .is_some_and(|prev| prev.content.is_some() && skill_metadata_matches(prev, entry, path));
         if !cached_ok {
             to_read_set.insert(path.clone());
+            if let Some(ovs) = overlays {
+                for ov in ovs {
+                    if is_file_skill_source(ov) {
+                        to_read_set.insert(ov.clone());
+                    }
+                }
+            }
         }
     }
     let to_read: Vec<String> = to_read_set.into_iter().collect();
@@ -417,7 +428,7 @@ pub(crate) fn sync_skills_state_to_store_inner(
     let mut seen_names = BTreeSet::new();
     for (entry, path) in state.available.iter().zip(resolved_paths) {
         seen_names.insert(entry.name.clone());
-        let content = fresh_contents
+        let mut content = fresh_contents
             .get(&path)
             .and_then(Clone::clone)
             .or_else(|| {
@@ -425,6 +436,25 @@ pub(crate) fn sync_skills_state_to_store_inner(
                     .get(&entry.name)
                     .and_then(|s| (s.path == path).then(|| s.content.clone()).flatten())
             });
+        if let (Some(base_raw), Some(ovs)) =
+            (content.as_mut(), state.overlay_paths.get(&entry.name))
+        {
+            for ov_path in ovs {
+                if let Some(ov_raw) = fresh_contents.get(ov_path).and_then(Clone::clone) {
+                    let ov_body = parse_skill_markdown_with_body(ov_path, &ov_raw)
+                        .map(|(_, body)| body)
+                        .unwrap_or(ov_raw);
+                    append_body_segment(base_raw, &ov_body);
+                }
+            }
+            if base_raw.len() > MAX_STORED_SKILL_CONTENT_BYTES {
+                let mut end = MAX_STORED_SKILL_CONTENT_BYTES;
+                while end > 0 && !base_raw.is_char_boundary(end) {
+                    end -= 1;
+                }
+                base_raw.truncate(end);
+            }
+        }
         let sk_rec = Skill {
             name: entry.name.clone(),
             description: entry.description.clone(),

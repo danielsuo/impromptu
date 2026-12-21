@@ -217,7 +217,7 @@ impl Plugin for SpareQuota {
             return Ok(());
         }
         let cfg = self.clone();
-        ctx.func(impromptu_host::annotate_contract(
+        ctx.func(impromptu_core::annotate_contract(
             Func::on(
                 SPARE_QUOTA_NAME,
                 [EVENT_CRON_TICK],

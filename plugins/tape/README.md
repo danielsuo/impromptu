@@ -15,8 +15,12 @@ reconstruction, deterministic zero-I/O [`replay`], and retention pruning for
 -   **`Tape` & `TapeRecorder` Helpers**: Shared recording state machine
     (`attach` for direct `Context` tests, `Tape::session`, `Tape::new`,
     `Tape::append` with `.parent(...)`, `.parent_node(...)`, `.run(...)`,
-    `.prompt(...)`), secret-redacted append-only JSONL (`id`/`parent_id`), and
-    content-addressed `blobs/` spills for payloads > 2 KiB.
+    `.prompt(...)`), secret-redacted append-only JSONL (`id`/`parent_id`),
+    parent-relative `plugin_state_delta` (`set`/`removed`) and branch-local
+    `input_messages_prefix` (`base`/`len`) deduplication (with self-contained
+    keyframes on open/append/rewind and full backwards compatibility with legacy
+    inline JSONL tapes), and flat content-addressed `blobs/` spills for
+    payloads, `plugin_state` values, and `model` input messages/tools > 2 KiB.
 -   **Branching & Inspection**: `read_tape_log`, `reconstruct_branch_from_path`,
     `resume_branch` (`BranchResume`), and `trace()`.
 -   **Deterministic Replay & Script Export**: Zero-I/O `replay` and

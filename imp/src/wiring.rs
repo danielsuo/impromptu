@@ -23,8 +23,8 @@ use crate::widgets::is_ui_enabled;
 use crate::AgentCli;
 use impromptu_core::Context;
 #[cfg(test)]
-use impromptu_host::plugin::PluginSpec;
-use impromptu_host::{ContextTurnExt, FuncToolExt};
+use impromptu_core::plugin::PluginSpec;
+use impromptu_turn::{ContextTurnExt, FuncToolExt};
 use impromptu_services::GetInput;
 use impromptu_services::services::{AgentServices, AgentServicesInitOpts};
 use impromptu_services::tool_access::{
@@ -126,10 +126,10 @@ fn is_store_plugin_enabled_in_config(cfg_path: Option<&Path>, role: Option<&str>
     let Some(path) = cfg_path.filter(|p| p.is_file()) else {
         return true;
     };
-    let Ok(root) = impromptu_host::config::load_config_json(path) else {
+    let Ok(root) = impromptu_core::config::load_config_json(path) else {
         return true;
     };
-    impromptu_host::plugin::resolve_named_plugin_group(
+    impromptu_core::plugin::resolve_named_plugin_group(
         root.as_object(),
         "store",
         "store",
@@ -168,7 +168,7 @@ pub(crate) fn resolve_get_input_with_tty(
         return GetInput::reject_headless();
     }
     let non_interactive =
-        !stdin_is_tty || headless || impromptu_host::config::is_child_agent_process(&ctx.trusted());
+        !stdin_is_tty || headless || impromptu_core::config::is_child_agent_process(&ctx.trusted());
     if non_interactive {
         let externally_reachable =
             !(w.ephemeral && w.resolved_store_path.is_none() && w.store_socket.is_none());
@@ -255,9 +255,9 @@ fn install_model_swap_guard(ctx: &mut Context) {
             if !trusted_swap {
                 if let Some(c) = inp.ctx() {
                     if let Some(auth) =
-                        c.extensions.get::<std::sync::Arc<dyn impromptu_host::ToolAuthorizer>>()
+                        c.extensions.get::<std::sync::Arc<dyn impromptu_turn::ToolAuthorizer>>()
                     {
-                        let call = impromptu_host::ToolCall {
+                        let call = impromptu_turn::ToolCall {
                             id: String::new(),
                             name: "model_swap".into(),
                             args: inp.payload().clone(),
@@ -266,7 +266,7 @@ fn install_model_swap_guard(ctx: &mut Context) {
                         auth.check_call(
                             &c.turn_state(),
                             &call,
-                            impromptu_host::DoorClass::OneWay,
+                            impromptu_turn::DoorClass::OneWay,
                         )
                         .await?;
                     }
@@ -314,7 +314,7 @@ pub(crate) fn wire_tool_access_with_cfg(
         .unwrap_or_else(|| "agent".to_string());
     let cfg_p = cfg_override
         .map(Path::to_path_buf)
-        .or_else(|| impromptu_host::config::config_path(&ctx.trusted()));
+        .or_else(|| impromptu_core::config::config_path(&ctx.trusted()));
     let rbac_enabled = impromptu_services::Rbac::from_config_path(cfg_p.as_deref())
         .map(|r| r.config.enabled)
         .unwrap_or(true);
@@ -355,7 +355,7 @@ pub(crate) fn wire_tool_access_with_cfg(
             runtime = runtime.with_role(role);
         }
         let access_policy = ToolAccessPolicy::new(policy, runtime);
-        let auth: std::sync::Arc<dyn impromptu_host::ToolAuthorizer> =
+        let auth: std::sync::Arc<dyn impromptu_turn::ToolAuthorizer> =
             std::sync::Arc::new(access_policy.clone());
         ctx.extensions.insert(auth);
         ctx.extensions.insert(access_policy);
@@ -417,7 +417,7 @@ pub(crate) fn wire_tool_access_with_cfg(
         runtime = runtime.with_role(role);
     }
     let access_policy = ToolAccessPolicy::new(policy, runtime);
-    let auth: std::sync::Arc<dyn impromptu_host::ToolAuthorizer> =
+    let auth: std::sync::Arc<dyn impromptu_turn::ToolAuthorizer> =
         std::sync::Arc::new(access_policy.clone());
     ctx.extensions.insert(auth);
     ctx.extensions.insert(access_policy);

@@ -87,7 +87,7 @@ impl Plugin for PoolCaps {
             return Ok(());
         }
         let cfg = self.clone();
-        ctx.func(impromptu_host::annotate_contract(
+        ctx.func(impromptu_core::annotate_contract(
             Func::on(
                 POOL_CAPS_NAME,
                 [EVENT_STORE_COMMIT_BEFORE],

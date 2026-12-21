@@ -4,13 +4,11 @@
 
 use impromptu_core::emit::{EmitRouter, EmitStatus};
 use impromptu_core::{lock_or_recover, Context, Event, Func, Output};
-use impromptu_host::config::{config_path, try_load_config_section};
-use impromptu_host::plugin::{
-    load_plugins_from_config, load_plugins_from_roots, resolve_bare_plugin_exe, Capability,
-    CapabilitySet, ExecPlugins, PluginSpec,
-};
-use impromptu_host::JsonSchema;
-use impromptu_host::{ContextToolExt, ContextTurnExt, EventPartsExt, FuncToolExt, InputTurnExt};
+use impromptu_core::config::{config_path, try_load_config_section};
+use impromptu_core::plugin::{load_plugins_from_config, load_plugins_from_roots, resolve_bare_plugin_exe, Capability, CapabilitySet, PluginSpec};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_turn::JsonSchema;
+use impromptu_turn::{ContextToolExt, ContextTurnExt, EventPartsExt, FuncToolExt, InputTurnExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::future::Future;
@@ -284,7 +282,7 @@ fn resolve_net_plugin_spec_with_loopback(
         .or_else(cached_builtin_net_spec)
         .unwrap_or_else(|| PluginSpec {
             name: "net".into(),
-            cmd: vec![if impromptu_host::plugin::has_builtin_plugin("net") {
+            cmd: vec![if impromptu_core::plugin::has_builtin_plugin("net") {
                 "impromptu-net".to_string()
             } else {
                 resolve_bare_plugin_exe("impromptu-net")
@@ -298,11 +296,11 @@ fn resolve_net_plugin_spec_with_loopback(
     spec.allowed = CapabilitySet([Capability::EventsEmit].into_iter().collect());
     spec.emit_allow = vec!["*".into()];
     if let Some(cp) = cfg_p.filter(|p| p.is_file()) {
-        let host = impromptu_host::plugin::HostContext {
+        let host = impromptu_core::plugin::HostContext {
             config_path: Some(cp.to_path_buf()),
             ..spec.host.clone()
         };
-        impromptu_host::plugin::apply_host_and_config(
+        impromptu_core::plugin::apply_host_and_config(
             std::slice::from_mut(&mut spec),
             &host,
             &std::collections::BTreeMap::new(),
@@ -316,7 +314,7 @@ fn resolve_net_plugin_spec_with_loopback(
         // private-CIDR, and any explicit `[plugins.safe_net]` rules.
         spec.group_configs.insert(
             "safe_net".into(),
-            impromptu_host::plugin::GroupConfigEntry {
+            impromptu_core::plugin::GroupConfigEntry {
                 enabled: true,
                 config: json!({ "allow_hosts": ["127.0.0.1", "localhost", "::1"] }),
             },
@@ -490,7 +488,7 @@ pub async fn serve_via_net_plugin(
     ctx.source(|sink, stop| async move {
         tokio::select! {
             _ = stop.cancelled() => {}
-            _ = impromptu_host::process::wait_shutdown_signal() => {
+            _ = impromptu_core::child::wait_shutdown_signal() => {
                 sink.push(Event::new("shutdown", json!({"reason": "signal"})).with_priority(100));
             }
         }

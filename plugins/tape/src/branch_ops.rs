@@ -2,14 +2,22 @@
 //! and script-replay JSON export for `impromptu_tape`.
 
 use crate::{
-    non_empty, read_tape_log, resolve_tape_target, truncate_utf8_bytes, TapeBranchSummary,
-    TapeLog, TapeNode, TapeRecord, FORK_SUMMARY_PREFIX,
+    non_empty, read_compact_tape_log, read_tape_log, resolve_tape_target, truncate_utf8_bytes,
+    CompactTapeLog, TapeBranchSummary, TapeLog, TapeNode, TapeRecord, FORK_SUMMARY_PREFIX,
 };
 use impromptu_core::{Context, Event};
-use impromptu_host::config::{redact_secrets, trace_id, TRUSTED_TRACE_ID};
-use impromptu_host::{
-    turn_output_result_from_json, ContextTurnExt, EventPartsExt, Message, ModelReply,
-    OutputTurnExt, ToolCall, ToolResult, TurnState as State,
+use impromptu_core::config::{trace_id, TRUSTED_TRACE_ID};
+use impromptu_core::redact::redact_secrets;
+use impromptu_turn::{
+    turn_output_result_from_json,
+    ContextTurnExt,
+    EventPartsExt,
+    Message,
+    ModelReply,
+    OutputTurnExt,
+    ToolCall,
+    ToolResult,
+    TurnState as State,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -66,7 +74,10 @@ impl BranchResume {
     }
 }
 
-pub fn extract_branch(log: &TapeLog, tid: Option<&str>) -> Result<Vec<TapeNode>, String> {
+pub(crate) fn extract_branch_indices(
+    log: &TapeLog,
+    tid: Option<&str>,
+) -> Result<Vec<usize>, String> {
     let nodes = &log.nodes;
     let ids: HashMap<&str, usize> = nodes
         .iter()
@@ -75,7 +86,7 @@ pub fn extract_branch(log: &TapeLog, tid: Option<&str>) -> Result<Vec<TapeNode>,
         .collect();
     let mut idx = match tid {
         Some(t) => *ids.get(t).ok_or_else(|| format!("tape node id '{t}' not found"))?,
-        None if ids.is_empty() => return Ok(nodes.to_vec()),
+        None if ids.is_empty() => return Ok((0..nodes.len()).collect()),
         None => {
             let (mut seen, mut roots) = (HashSet::new(), 0usize);
             let br = nodes.iter().any(|n| match n.parent_id.as_deref().and_then(non_empty) {
@@ -86,7 +97,7 @@ pub fn extract_branch(log: &TapeLog, tid: Option<&str>) -> Result<Vec<TapeNode>,
                 }
             });
             if !br {
-                return Ok(nodes.to_vec());
+                return Ok((0..nodes.len()).collect());
             }
             nodes
                 .iter()
@@ -96,13 +107,16 @@ pub fn extract_branch(log: &TapeLog, tid: Option<&str>) -> Result<Vec<TapeNode>,
     };
     let (mut rev, mut vis) = (Vec::new(), HashSet::new());
     while vis.insert(idx) {
-        rev.push(nodes[idx].clone());
+        rev.push(idx);
         match nodes[idx].parent_id.as_deref().and_then(non_empty) {
             Some(p) if ids.contains_key(p) => idx = ids[p],
             Some(p) if log.header.parent_node_id.as_deref() != Some(p) && idx != 0 => {
                 return Err(format!("missing parent_id '{p}'"));
             }
-            _ => return Ok(rev.into_iter().rev().collect()),
+            _ => {
+                rev.reverse();
+                return Ok(rev);
+            }
         }
     }
     Err(format!(
@@ -111,12 +125,16 @@ pub fn extract_branch(log: &TapeLog, tid: Option<&str>) -> Result<Vec<TapeNode>,
     ))
 }
 
+pub fn extract_branch(log: &TapeLog, tid: Option<&str>) -> Result<Vec<TapeNode>, String> {
+    Ok(extract_branch_indices(log, tid)?.into_iter().map(|i| log.nodes[i].clone()).collect())
+}
+
 fn parse_tape_event(val: Value) -> Result<Event, serde_json::Error> {
     let legacy_parts = val.get("parts").cloned();
     let mut ev: Event = serde_json::from_value(val)?;
     if !ev.has_parts() {
         if let Some(pv) = legacy_parts {
-            if let Ok(parts) = serde_json::from_value::<Vec<impromptu_host::Part>>(pv) {
+            if let Ok(parts) = serde_json::from_value::<Vec<impromptu_turn::Part>>(pv) {
                 ev.set_parts(parts);
             }
         }
@@ -231,7 +249,7 @@ fn apply_branch_callback_record(
                     }
                 }
             }
-            let eff = impromptu_host::effective_turn_directive(&out);
+            let eff = impromptu_turn::effective_turn_directive(&out);
             if !eff.is_noop() {
                 let _ = eff.apply_to(state);
             }
@@ -277,6 +295,19 @@ fn fold_branch_records(state: &mut State, recs: Vec<TapeRecord>) {
                 if let Ok(ev) = parse_tape_event(r.output) {
                     let txt = ev.payload["text"].as_str().unwrap_or("").trim().to_string();
                     if event_triggers_turn(&ev) && !txt.is_empty() {
+                        if seen_turn_config || !pending_tools.is_empty() || !pending_calls.is_empty()
+                        {
+                            flush_turn_msg(state, &mut pending_turn_msg, seen_turn_config);
+                            flush_tools(state, &mut pending_tools);
+                            if !pending_calls.is_empty() {
+                                let _ = impromptu_turn::repair_unmatched_tool_calls(
+                                    Arc::make_mut(&mut state.messages),
+                                    "interrupted",
+                                );
+                                pending_calls.clear();
+                            }
+                            seen_turn_config = false;
+                        }
                         pending_turn_msg =
                             Some(Message { parts: ev.parts(), ..Message::user(txt) });
                     }
@@ -310,16 +341,24 @@ fn fold_branch_records(state: &mut State, recs: Vec<TapeRecord>) {
             "turn.done" => {
                 flush_turn_msg(state, &mut pending_turn_msg, seen_turn_config);
                 flush_tools(state, &mut pending_tools);
-                pending_calls.clear();
                 let st = r.input["status"].as_str();
-                if st != Some("denied") || seen_turn_config {
+                if !pending_calls.is_empty() {
+                    let _ = impromptu_turn::repair_unmatched_tool_calls(
+                        Arc::make_mut(&mut state.messages),
+                        st.unwrap_or("interrupted"),
+                    );
+                    pending_calls.clear();
+                }
+                if st != Some("preempted") && (st != Some("denied") || seen_turn_config) {
                     state.turns += 1;
-                    if matches!(st, Some("error" | "denied" | "preempted")) {
-                        if let Some(reply) = r.output["reply"].as_str().filter(|s| !s.is_empty()) {
-                            let mut m = Message::user(reply);
-                            m.role = "model".into();
-                            Arc::make_mut(&mut state.messages).push(m);
-                        }
+                }
+                if matches!(st, Some("error" | "denied" | "preempted"))
+                    && (st != Some("denied") || seen_turn_config)
+                {
+                    if let Some(reply) = r.output["reply"].as_str().filter(|s| !s.is_empty()) {
+                        let mut m = Message::user(reply);
+                        m.role = "model".into();
+                        Arc::make_mut(&mut state.messages).push(m);
                     }
                 }
                 pending_turn_msg = None;
@@ -328,18 +367,26 @@ fn fold_branch_records(state: &mut State, recs: Vec<TapeRecord>) {
             _ => {}
         }
     }
+    // Close any trailing turn interrupted without a `turn.done` record (e.g. abrupt signal) so
+    // resumed branches never expose an orphaned `ToolCall` or drop already-recorded tool results.
+    flush_turn_msg(state, &mut pending_turn_msg, seen_turn_config);
+    flush_tools(state, &mut pending_tools);
+    let _ = impromptu_turn::repair_unmatched_tool_calls(
+        Arc::make_mut(&mut state.messages),
+        "interrupted",
+    );
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, impromptu_host::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, impromptu_turn::JsonSchema)]
 pub struct TapeRewindResult {
     pub tape_path: String,
     pub target_node_id: Option<String>,
     pub rewound_turns: usize,
     pub turns: u64,
     #[schemars(with = "Vec<serde_json::Value>")]
-    pub messages: Vec<impromptu_host::Message>,
+    pub messages: Vec<impromptu_turn::Message>,
     #[schemars(with = "serde_json::Value")]
-    pub state: impromptu_host::TurnState,
+    pub state: impromptu_turn::TurnState,
 }
 
 /// Rewinds an append-only tape branch by `steps` completed turns (default `1`) or to an explicit
@@ -358,21 +405,30 @@ pub fn rewind_tape_turns(
         return Err("undo steps must be >= 1".into());
     }
 
-    let log = read_tape_log(path)?;
-    let branch = extract_branch(&log, current_head)?;
-    let turn_nodes: Vec<&TapeNode> =
-        branch.iter().filter(|n| n.record.kind == "turn.done" && n.id.is_some()).collect();
+    let compact = read_compact_tape_log(path)?;
+    let branch_idx = extract_branch_indices(&compact.log, current_head)?;
+    let turn_ids: Vec<Option<String>> = branch_idx
+        .iter()
+        .filter_map(|&i| {
+            let n = &compact.log.nodes[i];
+            (n.record.kind == "turn.done" && n.id.is_some()).then(|| n.id.clone())
+        })
+        .collect();
 
     if let Some(nid) = target_node_id.and_then(non_empty) {
-        if !log.nodes.iter().any(|n| n.id.as_deref() == Some(nid)) {
+        if !compact.log.nodes.iter().any(|n| n.id.as_deref() == Some(nid)) {
             return Err(format!("tape node '{nid}' not found in {}", path.display()));
         }
-        let target_idx = branch.iter().position(|n| n.id.as_deref() == Some(nid));
-        let rewound_turns = match target_idx {
-            Some(idx) => branch[idx + 1..].iter().filter(|n| n.record.kind == "turn.done").count(),
+        let target_pos =
+            branch_idx.iter().position(|&i| compact.log.nodes[i].id.as_deref() == Some(nid));
+        let rewound_turns = match target_pos {
+            Some(pos) => branch_idx[pos + 1..]
+                .iter()
+                .filter(|&&i| compact.log.nodes[i].record.kind == "turn.done")
+                .count(),
             None => 0,
         };
-        let resumed = reconstruct_branch_from_path(path, Some(nid))?;
+        let resumed = reconstruct_branch_from_compact(path, compact, Some(nid))?;
         return Ok(TapeRewindResult {
             tape_path: path.display().to_string(),
             target_node_id: Some(nid.to_string()),
@@ -384,21 +440,21 @@ pub fn rewind_tape_turns(
     }
 
     let n_steps = steps.unwrap_or(1);
-    if turn_nodes.is_empty() {
+    if turn_ids.is_empty() {
         return Err("nothing to undo on current tape branch".into());
     }
-    if n_steps > turn_nodes.len() {
+    if n_steps > turn_ids.len() {
         return Err(format!(
             "cannot undo {n_steps} turn(s): only {} turn(s) recorded on current branch",
-            turn_nodes.len()
+            turn_ids.len()
         ));
     }
 
-    if n_steps == turn_nodes.len() {
-        let state = if let Some(pt) = log.header.parent_tape.as_deref() {
-            reconstruct_branch_from_path(pt, log.header.parent_node_id.as_deref())?.state
+    if n_steps == turn_ids.len() {
+        let state = if let Some(pt) = compact.log.header.parent_tape.as_deref() {
+            reconstruct_branch_from_path(pt, compact.log.header.parent_node_id.as_deref())?.state
         } else {
-            log.header.init_state.clone().unwrap_or_default()
+            compact.log.header.init_state.clone().unwrap_or_default()
         };
         return Ok(TapeRewindResult {
             tape_path: path.display().to_string(),
@@ -410,8 +466,8 @@ pub fn rewind_tape_turns(
         });
     }
 
-    let target = turn_nodes[turn_nodes.len() - 1 - n_steps].id.clone();
-    let resumed = reconstruct_branch_from_path(path, target.as_deref())?;
+    let target = turn_ids[turn_ids.len() - 1 - n_steps].clone();
+    let resumed = reconstruct_branch_from_compact(path, compact, target.as_deref())?;
     Ok(TapeRewindResult {
         tape_path: path.display().to_string(),
         target_node_id: target,
@@ -423,17 +479,22 @@ pub fn rewind_tape_turns(
 }
 
 pub fn reconstruct_branch_from_path(pt: &Path, tid: Option<&str>) -> Result<BranchResume, String> {
-    let log = read_tape_log(pt)?;
-    let branch = extract_branch(&log, tid)?;
-    let scope = crate::branch_state::branch_scope_from_log(&log, pt, &branch);
-    let node_id =
-        tid.map(str::to_string).or_else(|| branch.iter().rev().find_map(|n| n.id.clone()));
-    let last_ps = branch
-        .iter()
-        .rev()
-        .find_map(|n| (!n.record.plugin_state.is_empty()).then(|| n.record.plugin_state.clone()))
-        .unwrap_or_default();
-    let mut hdr = log.header;
+    let compact = read_compact_tape_log(pt)?;
+    reconstruct_branch_from_compact(pt, compact, tid)
+}
+
+pub(crate) fn reconstruct_branch_from_compact(
+    pt: &Path,
+    mut compact: CompactTapeLog,
+    tid: Option<&str>,
+) -> Result<BranchResume, String> {
+    let branch_idx = extract_branch_indices(&compact.log, tid)?;
+    let scope = crate::branch_state::branch_scope_from_compact(&compact, pt, &branch_idx);
+    let node_id = tid
+        .map(str::to_string)
+        .or_else(|| branch_idx.iter().rev().find_map(|&i| compact.log.nodes[i].id.clone()));
+    let last_ps = compact.last_non_empty_plugin_state(pt, &branch_idx)?;
+    let mut hdr = compact.log.header;
     let mut state = hdr.init_state.take().unwrap_or_default();
     if let Some(parent_tape) = hdr.parent_tape.as_deref() {
         let need_msgs = state.messages.is_empty();
@@ -457,12 +518,13 @@ pub fn reconstruct_branch_from_path(pt: &Path, tid: Option<&str>) -> Result<Bran
         }
     }
     let is_top = |r: &TapeRecord| r.kind == "event" && r.input["mid_turn"] != true;
-    let recs: Vec<_> = branch
+    let recs: Vec<_> = branch_idx
         .into_iter()
-        .filter_map(|n| {
-            let skip = (is_top(&n.record) && n.record.output["kind"] == "shutdown")
-                || (n.record.kind == "callback" && n.record.input["kind"] == "app.start");
-            (!skip).then_some(n.record)
+        .filter_map(|i| {
+            let rec = std::mem::take(&mut compact.log.nodes[i].record);
+            let skip = (is_top(&rec) && rec.output["kind"] == "shutdown")
+                || (rec.kind == "callback" && rec.input["kind"] == "app.start");
+            (!skip).then_some(rec)
         })
         .collect();
     fold_branch_records(&mut state, recs);
@@ -644,10 +706,13 @@ pub fn summarize_abandoned_branch(
     log: &TapeLog,
     fork_node_id: Option<&str>,
 ) -> Result<TapeBranchSummary, String> {
-    let kept = extract_branch(log, fork_node_id)?;
-    let turns_before_fork = kept
+    let kept_idx = extract_branch_indices(log, fork_node_id)?;
+    let turns_before_fork = kept_idx
         .iter()
-        .filter(|n| n.record.kind == "turn.done" && n.record.input["status"] != "denied")
+        .filter(|&&i| {
+            let r = &log.nodes[i].record;
+            r.kind == "turn.done" && r.input["status"] != "denied"
+        })
         .count() as u64;
     let Some(fid) = fork_node_id.and_then(non_empty) else {
         return Ok(TapeBranchSummary {
@@ -656,7 +721,7 @@ pub fn summarize_abandoned_branch(
             ..Default::default()
         });
     };
-    let kept_seqs: HashSet<u64> = kept.iter().map(|n| n.record.seq).collect();
+    let kept_seqs: HashSet<u64> = kept_idx.iter().map(|&i| log.nodes[i].record.seq).collect();
     let ids: HashMap<&str, usize> = log
         .nodes
         .iter()
@@ -675,10 +740,10 @@ pub fn summarize_abandoned_branch(
             })
             .and_then(|(_, n)| n.id.clone())
     }).flatten();
-    let abandoned: Vec<TapeNode> = if let Some(tip) = tail_tip.as_deref() {
-        extract_branch(log, Some(tip))?
+    let abandoned_idx: Vec<usize> = if let Some(tip) = tail_tip.as_deref() {
+        extract_branch_indices(log, Some(tip))?
             .into_iter()
-            .filter(|n| !kept_seqs.contains(&n.record.seq))
+            .filter(|&i| !kept_seqs.contains(&log.nodes[i].record.seq))
             .collect()
     } else if ids.is_empty() {
         let fork_idx = log
@@ -686,12 +751,12 @@ pub fn summarize_abandoned_branch(
             .iter()
             .position(|n| n.id.as_deref() == Some(fid))
             .unwrap_or(log.nodes.len());
-        log.nodes.iter().skip(fork_idx + 1).cloned().collect()
+        (fork_idx.saturating_add(1)..log.nodes.len()).collect()
     } else {
         Vec::new()
     };
 
-    if abandoned.is_empty() {
+    if abandoned_idx.is_empty() {
         return Ok(TapeBranchSummary {
             outcome: "clean_fork".into(),
             fork_node_id: Some(fid.to_owned()),
@@ -701,10 +766,10 @@ pub fn summarize_abandoned_branch(
     }
 
     let abandoned_branch_id =
-        tail_tip.or_else(|| abandoned.iter().rev().find_map(|n| n.id.clone()));
+        tail_tip.or_else(|| abandoned_idx.iter().rev().find_map(|&i| log.nodes[i].id.clone()));
     let mut acc = AbandonedSummaryAcc::default();
-    for node in &abandoned {
-        acc.fold_node(&node.record);
+    for i in abandoned_idx {
+        acc.fold_node(&log.nodes[i].record);
     }
 
     let outcome = if (acc.saw_error && !acc.last_completed) || !acc.failed_tools.is_empty() {
@@ -754,14 +819,17 @@ pub fn resume_branch_with_summary(
     include_summary: bool,
 ) -> Result<BranchResume, String> {
     let (path, node_id) = resolve_tape_target(root, spec)?;
-    let mut br = reconstruct_branch_from_path(&path, node_id.as_deref())?;
-    if include_summary {
-        let log = read_tape_log(&path)?;
-        let summary = summarize_abandoned_branch(&log, node_id.as_deref())?;
-        if summary.has_content() {
-            inject_branch_summary_message(Arc::make_mut(&mut br.state.messages), &summary);
-            br.branch_summary = Some(summary);
-        }
+    let compact = read_compact_tape_log(&path)?;
+    let summary = if include_summary {
+        Some(summarize_abandoned_branch(&compact.log, node_id.as_deref())?)
+            .filter(TapeBranchSummary::has_content)
+    } else {
+        None
+    };
+    let mut br = reconstruct_branch_from_compact(&path, compact, node_id.as_deref())?;
+    if let Some(summary) = summary {
+        inject_branch_summary_message(Arc::make_mut(&mut br.state.messages), &summary);
+        br.branch_summary = Some(summary);
     }
     Ok(br)
 }

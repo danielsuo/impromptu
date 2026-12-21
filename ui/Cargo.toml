@@ -10,6 +10,11 @@ autotests = false
 [[bin]]
 name = "impromptu-ui"
 path = "src/bin/impromptu_ui.rs"
+required-features = ["bin-assets"]
+
+[features]
+default = []
+bin-assets = ["dep:impromptu_ui_assets"]
 
 [[test]]
 name = "ui_test"
@@ -30,6 +35,7 @@ path = "tests/ui_cdp_layout_test.rs"
 [[test]]
 name = "health_probes_test"
 path = "tests/health_probes_test.rs"
+required-features = ["bin-assets"]
 
 [[test]]
 name = "impromptu_ui_test"
@@ -62,6 +68,10 @@ path = "tests/inbox_input_test.rs"
 [[test]]
 name = "thread_forking_test"
 path = "tests/thread_forking_test.rs"
+
+[[test]]
+name = "reactions_api_test"
+path = "tests/reactions_api_test.rs"
 
 [[test]]
 name = "api_latency_cache_test"
@@ -99,6 +109,10 @@ path = "tests/inspector_test.rs"
 name = "plugin_disable_modularity_test"
 path = "tests/plugin_disable_modularity_test.rs"
 
+[[test]]
+name = "attachments_api_test"
+path = "tests/attachments_api_test.rs"
+
 [dependencies]
 axum.workspace = true
 base64.workspace = true
@@ -107,14 +121,17 @@ flate2.workspace = true
 hex.workspace = true
 impromptu_core.workspace = true
 impromptu_feedback.workspace = true
-impromptu_host.workspace = true
 impromptu_models.workspace = true
 impromptu_services.workspace = true
 impromptu_skills.workspace = true
 impromptu_speech2text.workspace = true
 impromptu_store.workspace = true
 impromptu_swarm = { workspace = true, features = ["store"] }
+impromptu_tape.workspace = true
 impromptu_telemetry.workspace = true
+impromptu_turn.workspace = true
+impromptu_ui_assets = { workspace = true, optional = true }
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -126,8 +143,10 @@ tokio-util.workspace = true
 [dev-dependencies]
 agent_test_common.workspace = true
 impromptu_cron.workspace = true
+impromptu_fs.workspace = true
 impromptu_tape.workspace = true
 impromptu_turn.workspace = true
+impromptu_ui_assets.workspace = true
 impromptu_workbench.workspace = true
 
 [lints.rust]

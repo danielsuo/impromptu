@@ -3,13 +3,16 @@
 //! adapters surviving in-tape branching, cross-tape `--fork` / `/fork`, `Context::fork`, and
 //! `--resume` over both in-memory state and shared durable `Store` backends.
 
-use crate::replay::{extract_branch, reconstruct_branch_from_path};
-use crate::{non_empty, read_tape_log, sess_id, TapeBranchSummary, TapeLog, TapeTargetSpec};
+use crate::branch_ops::extract_branch_indices;
+use crate::replay::reconstruct_branch_from_path;
+use crate::{
+    non_empty, read_compact_tape_log, sess_id, CompactTapeLog, TapeBranchSummary, TapeTargetSpec,
+};
 use impromptu_core::{state_get, StateFn, StatePutFn};
-use impromptu_host::JsonSchema;
+use impromptu_turn::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 pub use impromptu_store::{
@@ -277,18 +280,23 @@ fn recorded_branch_id(ps: &BTreeMap<String, Value>) -> Option<String> {
         .map(String::from)
 }
 
-fn known_branch_ids(log: &TapeLog) -> HashSet<String> {
+fn known_branch_ids_compact(compact: &CompactTapeLog, path: &std::path::Path) -> HashSet<String> {
     let mut out = HashSet::new();
-    if let Some(b) = log.header.branch_id.as_deref().and_then(non_empty) {
+    if let Some(b) = compact.log.header.branch_id.as_deref().and_then(non_empty) {
         out.insert(b.to_string());
     }
-    if let Some(init) = log.header.init_state.as_ref() {
+    if let Some(init) = compact.log.header.init_state.as_ref() {
         if let Some(b) = recorded_branch_id(&init.plugin_state) {
             out.insert(b);
         }
     }
-    for n in &log.nodes {
-        if let Some(b) = recorded_branch_id(&n.record.plugin_state) {
+    let mut seen_ptrs = HashSet::new();
+    let mut blob_cache = HashMap::new();
+    for (idx, ps) in compact.plugin_states.iter().enumerate() {
+        if !seen_ptrs.insert(Arc::as_ptr(ps)) {
+            continue;
+        }
+        if let Some(b) = compact.branch_id_at(path, idx, &mut blob_cache) {
             out.insert(b);
         }
     }
@@ -310,20 +318,35 @@ fn alloc_unique_branch_id(known: &HashSet<String>, base: &str) -> String {
 }
 
 /// Resolves the `(session_id, branch_id)` along `branch` (ending at `target_node_id`, or tail).
-pub(crate) fn branch_scope_from_log(
-    log: &TapeLog,
+pub(crate) fn branch_scope_from_compact(
+    compact: &CompactTapeLog,
     path: &std::path::Path,
-    branch: &[crate::TapeNode],
+    branch: &[usize],
 ) -> TapeBranchScope {
-    let session_id = sess_id(log.header.session_id.as_deref(), path);
-    let from_nodes = branch.iter().rev().find_map(|n| recorded_branch_id(&n.record.plugin_state));
-    let from_hdr = log
+    let session_id = sess_id(compact.log.header.session_id.as_deref(), path);
+    let mut seen_ptrs = HashSet::new();
+    let mut blob_cache = HashMap::new();
+    let from_nodes = branch.iter().rev().find_map(|&idx| {
+        if !seen_ptrs.insert(Arc::as_ptr(&compact.plugin_states[idx])) {
+            return None;
+        }
+        compact.branch_id_at(path, idx, &mut blob_cache)
+    });
+    let from_hdr = compact
+        .log
         .header
         .branch_id
         .as_deref()
         .and_then(non_empty)
         .map(String::from)
-        .or_else(|| log.header.init_state.as_ref().and_then(|s| recorded_branch_id(&s.plugin_state)));
+        .or_else(|| {
+            compact
+                .log
+                .header
+                .init_state
+                .as_ref()
+                .and_then(|s| recorded_branch_id(&s.plugin_state))
+        });
     let branch_id = from_nodes
         .or(from_hdr)
         .unwrap_or_else(|| DEFAULT_TAPE_BRANCH_ID.to_string());
@@ -338,37 +361,39 @@ pub fn resolve_tape_branch_meta(
 ) -> TapeBranchMeta {
     let path_str = spec.path.display().to_string();
     if spec.is_append {
-        if let Ok(log) = read_tape_log(&spec.path) {
-            let session_id = sess_id(log.header.session_id.as_deref(), &spec.path);
+        if let Ok(compact) = read_compact_tape_log(&spec.path) {
+            let session_id = sess_id(compact.log.header.session_id.as_deref(), &spec.path);
             let target_id = spec
                 .parent_node_id
                 .as_deref()
                 .and_then(non_empty)
                 .map(String::from)
                 .or_else(|| {
-                    log.nodes
+                    compact
+                        .log
+                        .nodes
                         .iter()
                         .rev()
                         .find_map(|n| n.id.as_deref().and_then(non_empty).map(String::from))
                 });
             let branch =
-                extract_branch(&log, target_id.as_deref()).unwrap_or_default();
-            let base_scope = branch_scope_from_log(&log, &spec.path, &branch);
+                extract_branch_indices(&compact.log, target_id.as_deref()).unwrap_or_default();
+            let base_scope = branch_scope_from_compact(&compact, &spec.path, &branch);
             let is_non_tip_fork = match target_id.as_deref() {
-                Some(tid) => log.nodes.iter().any(|n| n.parent_id.as_deref() == Some(tid)),
+                Some(tid) => compact.log.nodes.iter().any(|n| n.parent_id.as_deref() == Some(tid)),
                 None => false,
             };
             if is_non_tip_fork {
                 let tid = target_id.as_deref().unwrap_or("root");
-                let known = known_branch_ids(&log);
+                let known = known_branch_ids_compact(&compact, &spec.path);
                 let branch_id = alloc_unique_branch_id(&known, &format!("branch@{tid}"));
-                let fork_ps = branch
-                    .iter()
-                    .rev()
-                    .find_map(|n| {
-                        (!n.record.plugin_state.is_empty()).then(|| n.record.plugin_state.clone())
+                let fork_ps = compact
+                    .last_non_empty_plugin_state(&spec.path, &branch)
+                    .ok()
+                    .filter(|ps| !ps.is_empty())
+                    .or_else(|| {
+                        compact.log.header.init_state.as_ref().map(|s| s.plugin_state.clone())
                     })
-                    .or_else(|| log.header.init_state.as_ref().map(|s| s.plugin_state.clone()))
                     .unwrap_or_default();
                 let fork_state = extract_branch_scoped_entries(&fork_ps, &base_scope);
                 return TapeBranchMeta {
@@ -444,37 +469,41 @@ pub(crate) fn rewound_tape_branch_meta(
     path: &std::path::Path,
     new_head: Option<&str>,
 ) -> Option<TapeBranchMeta> {
-    let log = read_tape_log(path).ok()?;
-    let session_id = sess_id(log.header.session_id.as_deref(), path);
+    let compact = read_compact_tape_log(path).ok()?;
+    let session_id = sess_id(compact.log.header.session_id.as_deref(), path);
     let (base_scope, fork_ps) = match new_head.and_then(non_empty) {
         Some(tid) => {
-            let branch = extract_branch(&log, Some(tid)).ok()?;
-            let scope = branch_scope_from_log(&log, path, &branch);
-            let ps = branch
-                .iter()
-                .rev()
-                .find_map(|n| {
-                    (!n.record.plugin_state.is_empty()).then(|| n.record.plugin_state.clone())
-                })
-                .or_else(|| log.header.init_state.as_ref().map(|s| s.plugin_state.clone()))
+            let branch = extract_branch_indices(&compact.log, Some(tid)).ok()?;
+            let scope = branch_scope_from_compact(&compact, path, &branch);
+            let ps = compact
+                .last_non_empty_plugin_state(path, &branch)
+                .ok()
+                .filter(|ps| !ps.is_empty())
+                .or_else(|| compact.log.header.init_state.as_ref().map(|s| s.plugin_state.clone()))
                 .unwrap_or_default();
             (scope, ps)
         }
         None => {
-            let hdr_bid = log
+            let hdr_bid = compact
+                .log
                 .header
                 .branch_id
                 .as_deref()
                 .and_then(non_empty)
                 .unwrap_or(DEFAULT_TAPE_BRANCH_ID);
             let scope = TapeBranchScope::new(&session_id, hdr_bid);
-            let ps =
-                log.header.init_state.as_ref().map(|s| s.plugin_state.clone()).unwrap_or_default();
+            let ps = compact
+                .log
+                .header
+                .init_state
+                .as_ref()
+                .map(|s| s.plugin_state.clone())
+                .unwrap_or_default();
             (scope, ps)
         }
     };
     let anchor = new_head.and_then(non_empty).unwrap_or("root");
-    let known = known_branch_ids(&log);
+    let known = known_branch_ids_compact(&compact, path);
     let branch_id = alloc_unique_branch_id(&known, &format!("branch@{anchor}"));
     let fork_state = extract_branch_scoped_entries(&fork_ps, &base_scope);
     Some(TapeBranchMeta {

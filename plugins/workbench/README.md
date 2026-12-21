@@ -2,7 +2,7 @@
 
 Minimal daily-driver Workbench plugin mounted as the canonical UI shell at `/`
 (stripping any stale `?layout=mvp` bookmark query parameter on load). Depends
-strictly on `impromptu_core` and `impromptu_host` with zero sibling plugin
+strictly on `impromptu_core` and `impromptu_turn` with zero sibling plugin
 imports.
 
 ## Surfaces (`plugins/workbench/ui/`)

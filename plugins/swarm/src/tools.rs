@@ -15,8 +15,9 @@ use crate::edges::{
     workflow_caller, ChannelSubReq, TaskCreateReq, TaskReviewReq, TaskUpdateReq,
 };
 use crate::goal_sync::{goal_upsert, map_goal_sync_commit_error, GoalUpsertReq};
+use crate::reactions::{apply_reaction, ReactReq};
 use impromptu_core::Context;
-use impromptu_host::{DoorClass, FuncToolExt, JsonSchema};
+use impromptu_turn::{DoorClass, FuncToolExt, JsonSchema};
 use impromptu_store::{store_tool_routed_meta, Caller, CommitError, Store, StoreRouter};
 use serde::Deserialize;
 
@@ -91,6 +92,7 @@ pub const SWARM_DOMAIN_TOOL_NAMES: &[&str] = &[
     "goal_upsert",
     "channel_subscribe",
     "channel_unsubscribe",
+    "store_react",
 ];
 
 pub fn swarm_domain_tool_door(name: &str) -> Option<DoorClass> {
@@ -107,7 +109,8 @@ pub fn swarm_domain_tool_door(name: &str) -> Option<DoorClass> {
         | "task_review"
         | "goal_upsert"
         | "channel_subscribe"
-        | "channel_unsubscribe" => Some(DoorClass::TwoWay),
+        | "channel_unsubscribe"
+        | "store_react" => Some(DoorClass::TwoWay),
         _ => None,
     }
 }
@@ -147,6 +150,9 @@ fn swarm_domain_tool_description(name: &'static str) -> &'static str {
         }
         "channel_unsubscribe" => {
             "Unsubscribe the caller from the main channel or a thread by retracting subscribes and recording a sticky opt-out"
+        }
+        "store_react" => {
+            "Add, remove, or toggle an emoji or custom reaction on a Store message idempotently"
         }
         _ => name,
     }
@@ -310,6 +316,13 @@ pub fn register_swarm_domain_tools(ctx: &mut Context, tools: &StoreRouter) {
         |a: &ChannelSubReq| a.store.as_deref(),
         |s, c, a| channel_unsubscribe(&s, &c, a).map_err(format_workflow_error),
     );
+    add_swarm_tool(
+        ctx,
+        tools,
+        "store_react",
+        |a: &ReactReq| a.store.as_deref(),
+        |s, c, a| apply_reaction(&s, &c, a).map_err(format_workflow_error),
+    );
     for f in &mut ctx.funcs {
         if f.is_tool() {
             if let Some(door) = swarm_domain_tool_door(&f.name) {
@@ -362,7 +375,7 @@ fn resolve_oop_swarm_caller(
 }
 
 fn open_oop_swarm_store_tools(hello_ctx: &OopSwarmToolCtx) -> Result<StoreRouter, String> {
-    use impromptu_host::config::resolve_config_path;
+    use impromptu_core::config::resolve_config_path;
     use impromptu_store::{StoreOpener, StoreTarget, STORE_BACKEND_ENV_TARGET};
     let auth_caller = auth_token_bound_caller()?;
     let cfg_path = resolve_config_path(hello_ctx.config_path.as_deref());
@@ -450,14 +463,14 @@ fn open_oop_swarm_store_tools(hello_ctx: &OopSwarmToolCtx) -> Result<StoreRouter
 }
 
 /// Attaches Swarm's 14 domain tools (`tools/list` + lazy `tools/call` over `store/*` RPC) to an
-/// OOP [`impromptu_host::plugin::PluginBuilder`] with zero database access during handshake or
+/// OOP [`impromptu_turn::plugin::PluginBuilder`] with zero database access during handshake or
 /// `store.commit.*` callbacks, honoring `HelloParams.host.{config_path, store_target, principal}`,
 /// `IMP_STORE_TARGET`, and `IMP_STORE_AUTH_TOKEN`'s bound principal.
 pub fn attach_oop_swarm_domain_tools(
-    mut builder: impromptu_host::plugin::PluginBuilder,
-) -> impromptu_host::plugin::PluginBuilder {
+    mut builder: impromptu_turn::plugin::PluginBuilder,
+) -> impromptu_turn::plugin::PluginBuilder {
     use impromptu_core::lock_or_recover;
-    use impromptu_host::plugin::tool_decl_from_func;
+    use impromptu_turn::plugin::tool_decl_from_func;
     use std::sync::{Arc, Mutex};
 
     let mut probe = Context::new();
@@ -521,7 +534,7 @@ pub fn attach_oop_swarm_domain_tools(
                         built
                     }
                     Err(err) => {
-                        use impromptu_host::FuncToolExt;
+                        use impromptu_turn::FuncToolExt;
                         let tool_name = name.to_string();
                         return Some(impromptu_core::Func::tool(
                             serde_json::json!({ "name": tool_name }),

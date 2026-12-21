@@ -2,7 +2,7 @@
 // @generated
 // <imp-tooltip> — WCAG 1.4.13 Top-Layer hint: 400ms cold, 0ms warm handoff & single-level Esc (ui/SPEC.md §7.3 #93).
 import { attachFloating } from '../core/floating.js';
-import { registerEscapePreemptor } from '../core/focus.js';
+import { isElementInert, registerEscapePreemptor } from '../core/focus.js';
 import { formatChord } from '../core/key.js';
 import { WARM_HANDOFF_MS, presence } from '../core/motion.js';
 export const TOOLTIP_COLD_DELAY_MS = 400;
@@ -286,8 +286,8 @@ export class ImpTooltip extends HTMLElement {
         topOn(this);
         this._place();
         this._sig.set(true);
-        registerEscapePreemptor(() => (this.open ? (this.hide(), true) : false), sc.signal);
-        this.ownerDocument.addEventListener('keydown', (e) => { if (this.open && isEsc(e)) {
+        registerEscapePreemptor(() => (this.open && !isElementInert(this) ? (this.hide(), true) : false), sc.signal);
+        this.ownerDocument.addEventListener('keydown', (e) => { if (this.open && !isElementInert(this) && isEsc(e)) {
             e.preventDefault();
             e.stopImmediatePropagation();
             this.hide();

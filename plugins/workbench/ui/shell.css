@@ -87,6 +87,8 @@
     flex: 1 1 auto;
     grid-column: 1 / -1;
     inline-size: 100%;
+    min-inline-size: 0;
+    max-inline-size: 100%;
     block-size: 100%;
     visibility: visible;
     pointer-events: auto;
@@ -222,6 +224,7 @@
   #agents .imp-wb-slot > * {
     flex: 1 1 auto;
     inline-size: 100%;
+    max-inline-size: 100%;
     block-size: 100%;
     min-inline-size: 0;
     min-block-size: 0;
@@ -230,10 +233,15 @@
   .imp-wb-solo-scroll {
     flex: 1 1 auto;
     inline-size: 100%;
+    max-inline-size: 100%;
     block-size: 100%;
+    min-inline-size: 0;
     min-block-size: 0;
     overflow-y: auto;
     overflow-x: clip;
+    overscroll-behavior-y: contain;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-y;
   }
 
   .imp-wb-solo-stream {

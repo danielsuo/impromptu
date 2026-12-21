@@ -1,8 +1,8 @@
 use agent_test_common as common;
 use common::{reply_calls, reply_text, run_turn, tc, MockModel};
 use impromptu_core::{Context, Output, Plugin};
-use impromptu_host::process::is_pid_alive;
-use impromptu_host::ContextTurnExt;
+use impromptu_core::child::is_pid_alive;
+use impromptu_turn::ContextTurnExt;
 use impromptu_store::{Caller, Store};
 use impromptu_swarm::{actor_get, actor_upsert, mark_actor_offline, touch_actor_heartbeat, ActorUpsertReq};
 use impromptu_swarm::{
@@ -1543,7 +1543,7 @@ async fn agent_reload_tool_invocation_and_shutdown_cancellation() {
 async fn inproc_child_isolates_parent_sources_and_lifecycle_hooks_and_routes_self_emit() {
     use agent_test_common::MockModel;
     use impromptu_core::Output;
-    use impromptu_host::{ContextToolExt, FuncToolExt};
+    use impromptu_turn::{ContextToolExt, FuncToolExt};
     use impromptu_store::NodePutReq;
     use impromptu_swarm::{
         actor_get, attach_error_escalation, set_working_on, wire_store_agent_lifecycle,
@@ -1615,7 +1615,7 @@ async fn inproc_child_isolates_parent_sources_and_lifecycle_hooks_and_routes_sel
         if let Some(id) = inp
             .ctx
             .as_ref()
-            .and_then(|c| impromptu_host::ContextTurnExt::trusted(c.as_ref()).get("spawn_id").cloned())
+            .and_then(|c| impromptu_turn::ContextTurnExt::trusted(c.as_ref()).get("spawn_id").cloned())
             .and_then(|v| v.as_str().map(str::to_string))
         {
             *csd.lock().unwrap().entry(id).or_insert(0) += 1;
@@ -1645,7 +1645,7 @@ async fn inproc_child_isolates_parent_sources_and_lifecycle_hooks_and_routes_sel
         reply_text("ka-turn-1"),
         reply_text("ka-turn-2"),
     ]);
-    impromptu_host::ContextTurnExt::set_model(&mut parent, Arc::new(model));
+    impromptu_turn::ContextTurnExt::set_model(&mut parent, Arc::new(model));
     parent.install(&Turn::default()).unwrap();
 
     let parent_inbox = impromptu_core::EventQueue::default();
@@ -1770,7 +1770,7 @@ async fn inproc_child_isolates_parent_sources_and_lifecycle_hooks_and_routes_sel
 #[tokio::test]
 async fn inproc_child_agent_send_and_human_emit_use_child_principal_in_shared_and_rpc_modes() {
     use impromptu_core::Output;
-    use impromptu_host::{ContextToolExt, ContextTurnExt, ToolCall};
+    use impromptu_turn::{ContextToolExt, ContextTurnExt, ToolCall};
     use impromptu_swarm::{actor_upsert, ActorUpsertReq, AgentSpawnArgs};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1931,11 +1931,11 @@ async fn inproc_spawn_applies_spec_model_without_mutating_parent_model_or_store_
             &Models::new()
                 .with_candidate(
                     "a-parent-model",
-                    m_parent.clone() as Arc<dyn impromptu_host::Model>,
+                    m_parent.clone() as Arc<dyn impromptu_turn::Model>,
                 )
                 .with_candidate(
                     "z-child-model",
-                    m_child.clone() as Arc<dyn impromptu_host::Model>,
+                    m_child.clone() as Arc<dyn impromptu_turn::Model>,
                 )
                 .with_store(store.clone())
                 .with_actor("agent:lead"),
@@ -2027,8 +2027,8 @@ async fn inproc_spawn_applies_spec_model_without_mutating_parent_model_or_store_
     let mr_parent = Arc::new(MockModel::scripted(vec![reply_text("router-parent-ok")]));
     let mr_child = Arc::new(MockModel::scripted(vec![reply_text("router-child-ok")]));
     let router = ModelRouter::new(vec![
-        ModelRoute::new("r-parent", mr_parent.clone() as Arc<dyn impromptu_host::Model>),
-        ModelRoute::new("r-child", mr_child.clone() as Arc<dyn impromptu_host::Model>),
+        ModelRoute::new("r-parent", mr_parent.clone() as Arc<dyn impromptu_turn::Model>),
+        ModelRoute::new("r-child", mr_child.clone() as Arc<dyn impromptu_turn::Model>),
     ]);
     let mut rctx = Context::default();
     rctx.set_state_io(
@@ -2496,7 +2496,7 @@ impl impromptu_swarm::RemoteTransport for WatchdogTestRemote {
 #[tokio::test]
 async fn watchdog_closed_card_retires_only_on_done_prunes_state_and_gcs_clean_dev_workspace() {
     use impromptu_core::Func;
-    use impromptu_host::{ContextToolExt, DoorClass, FuncToolExt};
+    use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt};
     use impromptu_store::{format_state_node_id, CommitOp, NodePutReq, STORE_PRINCIPAL};
     use impromptu_swarm::actor_bridge::{
         WatchdogActionKind, WatchdogSkipReason, EVENT_AGENT_RETIRED,
@@ -3062,7 +3062,7 @@ done
 #[tokio::test]
 async fn watchdog_page_out_serializes_with_wake_and_rechecks_stale_sweep_guards() {
     use impromptu_core::Func;
-    use impromptu_host::{ContextToolExt, DoorClass, FuncToolExt};
+    use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt};
     use impromptu_store::{epoch_now_ms, NodePutReq};
     use impromptu_swarm::actor_bridge::{
         is_paged_out_actor, WatchdogActionKind, WatchdogSkipReason, META_LAST_TURN_MS,
@@ -3589,7 +3589,7 @@ async fn failed_ephemeral_inproc_spawn_rollback_deletes_actor() {
     parent
         .install(
             &Models::new()
-                .with_candidate("a-parent-model", m_parent as Arc<dyn impromptu_host::Model>)
+                .with_candidate("a-parent-model", m_parent as Arc<dyn impromptu_turn::Model>)
                 .with_store(st.clone())
                 .with_actor("agent:lead"),
         )
@@ -3806,7 +3806,7 @@ async fn rollback_preserves_paged_out_and_provisioned_workspace_ephemeral_actors
     parent
         .install(
             &Models::new()
-                .with_candidate("a-parent-model", m_parent as Arc<dyn impromptu_host::Model>)
+                .with_candidate("a-parent-model", m_parent as Arc<dyn impromptu_turn::Model>)
                 .with_store(st.clone())
                 .with_actor("agent:lead"),
         )
@@ -3983,7 +3983,7 @@ async fn touch_actor_heartbeat_online_if_guards_stopped_and_paged_out_actors() {
 #[tokio::test]
 async fn watchdog_retires_offline_ephemeral_workers_on_dirty_done_and_parked_blocked_without_deleting_dirty_workspace() {
     use impromptu_core::Func;
-    use impromptu_host::{ContextToolExt, DoorClass, FuncToolExt};
+    use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt};
     use impromptu_store::{format_state_node_id, CommitOp, NodePutReq};
     use impromptu_swarm::actor_bridge::EVENT_AGENT_RETIRED;
     use impromptu_swarm::{
@@ -4246,6 +4246,217 @@ async fn watchdog_retires_offline_ephemeral_workers_on_dirty_done_and_parked_blo
         let a = actor_get(&st, kept).unwrap().unwrap_or_else(|| panic!("{kept} must remain"));
         assert!(a.offline, "{kept} must stay visibly offline");
     }
+}
+
+#[tokio::test]
+async fn watchdog_does_not_gc_workspace_reused_by_live_retry_worker() {
+    use impromptu_core::Func;
+    use impromptu_store::NodePutReq;
+    use impromptu_swarm::{
+        actor_get, actor_upsert, configure_swarm_store, mark_actor_offline,
+    };
+    use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt};
+
+    let st = Store::from_backend(Arc::new(impromptu_store::MemoryBackend::new()));
+    configure_swarm_store(&st);
+
+    let gc_calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let mut ctx = Context::default();
+    let gc_rec = Arc::clone(&gc_calls);
+    ctx.tool(
+        Func::tool(
+            json!({"name": "workspace_gc", "description": "gc", "parameters": {"type": "object"}}),
+            move |inp| {
+                let gc_rec = Arc::clone(&gc_rec);
+                async move {
+                    let id = inp.event.payload["id"].as_str().unwrap_or("").to_string();
+                    let force = inp.event.payload["force"].as_bool().unwrap_or(false);
+                    gc_rec.lock().unwrap().push((id.clone(), force));
+                    Ok(Output::text(json!({"removed": [id], "skipped_dirty": []}).to_string()))
+                }
+            },
+        )
+        .with_door(DoorClass::OneWay),
+    );
+
+    let spawn = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        ..SpawnConfig::default()
+    });
+    let sh = spawn.handle();
+    ctx.install(&spawn).unwrap();
+    let bridge = ActorBridge::new(ActorBridgeConfig::new(st.clone(), sh));
+    ctx.install(&bridge).unwrap();
+
+    let lead = Caller::new("lead");
+    // Case 1: Active retry worker `worker-task-21-a2` reuses clean `dev-task-21-a1` from offline
+    // attempt 1 `worker-task-21`.
+    st.node_put(
+        &lead,
+        NodePutReq {
+            id: Some("task-21".into()),
+            tags: vec!["task".into(), "status:in_progress".into()],
+            body: json!({
+                "title": "Theme task",
+                "status": "in_progress",
+                "dispatched_worker": "worker-task-21-a2",
+                "workspace_id": "dev-task-21-a1",
+            }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    for (id, offline) in [("worker-task-21", true), ("worker-task-21-a2", false)] {
+        actor_upsert(
+            &st,
+            &Caller::new(id),
+            ActorUpsertReq {
+                id: Some(id.into()),
+                handles: vec![
+                    "ephemeral".into(),
+                    "ephemeral_for:task-21".into(),
+                    "sandbox:dev".into(),
+                ],
+                meta: Some(json!({
+                    "parent_agent_id": "lead",
+                    "workspace_id": "dev-task-21-a1",
+                    "sandbox_tier": "dev",
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if offline {
+            mark_actor_offline(&st, id);
+        }
+    }
+
+    // Case 2: Non-terminal task without `workspace_id` on the task body, where a paged-out retry
+    // worker still holds `dev-task-22-a1`.
+    st.node_put(
+        &lead,
+        NodePutReq {
+            id: Some("task-22".into()),
+            tags: vec!["task".into(), "status:in_progress".into()],
+            body: json!({
+                "title": "Paged retry",
+                "status": "in_progress",
+                "dispatched_worker": "worker-task-22-a2",
+            }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    for (id, paged_out) in [("worker-task-22", false), ("worker-task-22-a2", true)] {
+        actor_upsert(
+            &st,
+            &Caller::new(id),
+            ActorUpsertReq {
+                id: Some(id.into()),
+                handles: vec![
+                    "ephemeral".into(),
+                    "ephemeral_for:task-22".into(),
+                    "sandbox:dev".into(),
+                ],
+                meta: Some(json!({
+                    "parent_agent_id": "lead",
+                    "workspace_id": "dev-task-22-a1",
+                    "sandbox_tier": "dev",
+                    "paged_out": paged_out,
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        mark_actor_offline(&st, id);
+    }
+
+    // Case 3: Non-terminal `todo` task awaiting retry still records `workspace_id: dev-task-23-a1`
+    // after attempt 1 exited offline (no live `a2` actor yet).
+    st.node_put(
+        &lead,
+        NodePutReq {
+            id: Some("task-23".into()),
+            tags: vec!["task".into(), "status:todo".into()],
+            body: json!({
+                "title": "Queued retry",
+                "status": "todo",
+                "workspace_id": "dev-task-23-a1",
+            }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    actor_upsert(
+        &st,
+        &Caller::new("worker-task-23"),
+        ActorUpsertReq {
+            id: Some("worker-task-23".into()),
+            handles: vec![
+                "ephemeral".into(),
+                "ephemeral_for:task-23".into(),
+                "sandbox:dev".into(),
+            ],
+            meta: Some(json!({
+                "parent_agent_id": "lead",
+                "workspace_id": "dev-task-23-a1",
+                "sandbox_tier": "dev",
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    mark_actor_offline(&st, "worker-task-23");
+
+    let mut wd = SwarmCapacityWatchdog::new(CapacityWatchdogConfig {
+        enabled: true,
+        ephemeral_idle_grace_secs: 0,
+        page_out_idle_mins: 0,
+        delete_retired_ephemeral: true,
+        ..Default::default()
+    });
+    let rep = bridge.run_watchdog_sweep_once(&mut wd, st.now_ms() + 10_000).await.unwrap();
+    let mut retired = rep.retired.clone();
+    retired.sort();
+    assert_eq!(
+        retired,
+        vec!["worker-task-21", "worker-task-22", "worker-task-23"],
+        "superseded offline workers should still retire: {rep:?}"
+    );
+    assert!(
+        rep.cleaned_workspaces.is_empty(),
+        "must not GC workspaces reused by live/paged-out workers or active tasks: {rep:?}"
+    );
+    assert!(
+        gc_calls.lock().unwrap().is_empty(),
+        "workspace_gc must not be called for in-use workspaces: {:?}",
+        *gc_calls.lock().unwrap()
+    );
+    assert!(actor_get(&st, "worker-task-21-a2").unwrap().is_some());
+    assert!(actor_get(&st, "worker-task-22-a2").unwrap().is_some());
+
+    // Once `task-21` reaches `done` and `worker-task-21-a2` exits offline, `dev-task-21-a1` IS GC'd.
+    st.node_put(
+        &lead,
+        NodePutReq {
+            id: Some("task-21".into()),
+            tags: vec!["task".into(), "status:done".into()],
+            body: json!({
+                "title": "Theme task",
+                "status": "done",
+                "dispatched_worker": "worker-task-21-a2",
+                "workspace_id": "dev-task-21-a1",
+            }),
+            expected_version: None,
+        },
+    )
+    .unwrap();
+    mark_actor_offline(&st, "worker-task-21-a2");
+    let rep2 = bridge.run_watchdog_sweep_once(&mut wd, st.now_ms() + 20_000).await.unwrap();
+    assert_eq!(rep2.retired, vec!["worker-task-21-a2"], "rep2={rep2:?}");
+    assert_eq!(rep2.cleaned_workspaces, vec!["dev-task-21-a1"], "rep2={rep2:?}");
+    assert_eq!(*gc_calls.lock().unwrap(), vec![("dev-task-21-a1".to_string(), false)]);
 }
 
 #[tokio::test]
@@ -4600,6 +4811,951 @@ async fn ephemeral_lifecycle_marks_exited_and_boot_reconciled_retired_and_hides_
     assert!(actor_get(&st, "worker6244").unwrap().is_none());
     assert!(!st.node_get("task-rev-1").unwrap().unwrap().deleted);
     assert!(!st.node_get("post-ephemeral").unwrap().unwrap().deleted);
+
+    sh.shutdown_all().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_paged_out_reviewer_auto_pages_in_on_in_review_reply_and_multi_cycle() {
+    use impromptu_store::{epoch_now_ms, CommitOp, NodePutReq};
+    use impromptu_swarm::actor_bridge::{
+        is_paged_out_actor, EVENT_AGENT_PAGED_IN, EVENT_AGENT_PAGED_OUT,
+    };
+    use impromptu_swarm::attention_cap::{AttentionCap, EVENT_WAKE_DELIVER};
+    use impromptu_swarm::edges::{
+        task_create, task_update, watcher_cursor_get, TaskCreateReq, TaskStatus, TaskUpdateReq,
+        EDGE_KIND_REVIEW_BY,
+    };
+    use impromptu_swarm::review_gate::{ReviewGate, ReviewMode};
+    use impromptu_swarm::{
+        collect_thread_activity, configure_swarm_store, delivered_wake_node_id, mark_actor_offline,
+        reply_in_store, ActivityPhase, AgentSpawnArgs, ReplyReq, Swarm, META_MANUALLY_STOPPED,
+        TAG_RETIRED, TAG_SWARM_WAKE,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let log_dir = dir.path().join("logs");
+    fs::create_dir_all(&log_dir).unwrap();
+
+    // Real childless `proc://` reviewer process recording every START and clean SIGTERM.
+    let script = dir.path().join("reviewer_proc.sh");
+    write_exec_script(
+        &script,
+        &format!(
+            r#"#!/bin/bash
+set -u
+principal=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--principal" ]; then principal="$a"; fi
+  prev="$a"
+done
+ld="{ld}"
+fifo="$ld/$principal.fifo"
+[ -p "$fifo" ] || mkfifo "$fifo"
+exec 3<>"$fifo"
+trap 'echo "TERM_CLEAN $$" >> "$ld/$principal.log"; exit 0' TERM
+echo "START $$" >> "$ld/$principal.log"
+while true; do
+  read -r -t 0.05 _ <&3 || true
+done
+"#,
+            ld = log_dir.display()
+        ),
+    );
+    let start_count = |name: &str| -> usize {
+        fs::read_to_string(log_dir.join(format!("{name}.log")))
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.starts_with("START "))
+            .count()
+    };
+
+    let st = Store::from_backend(Arc::new(impromptu_store::MemoryBackend::new()));
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&Swarm {
+        review_gate: ReviewGate {
+            default_required_approvals: 1,
+            mode: ReviewMode::Pool,
+            ..Default::default()
+        },
+        attention_cap: AttentionCap {
+            enabled: true,
+            window_ms: 0,
+            max_open_ideas_per_scope: 20,
+            deliver_leading_edge: true,
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    let admin = Caller::human("admin").unwrap();
+    let lead = Caller::new("agent:lead");
+    let worker = Caller::new("agent:worker1");
+    for (id, role) in [("lead", "lead"), ("worker1", "worker")] {
+        actor_upsert(
+            &st,
+            &admin,
+            ActorUpsertReq {
+                id: Some(id.into()),
+                handles: vec![format!("agent:{id}"), format!("role:{role}")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    // Non-paged-out crashed reviewer and retired reviewer (with stale `paged_out: true`).
+    for (id, retired, meta) in [
+        ("rev-crashed", false, json!({ "parent_agent_id": "lead" })),
+        ("rev-retired", true, json!({ "parent_agent_id": "lead", "paged_out": true })),
+    ] {
+        actor_upsert(
+            &st,
+            &admin,
+            ActorUpsertReq {
+                id: Some(id.into()),
+                handles: vec![format!("agent:{id}"), "role:reviewer".into()],
+                spec: Some(json!({
+                    "role": "reviewer",
+                    "model": "test-model-high",
+                    "target": format!("proc://{id}"),
+                })),
+                meta: Some(meta),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if retired {
+            st.commit_as(
+                &admin,
+                &[],
+                &[CommitOp::AddTags {
+                    id: format!("agent:{id}"),
+                    tags: vec![TAG_RETIRED.into()],
+                    actor: admin.principal.clone(),
+                }],
+            )
+            .unwrap();
+        }
+        mark_actor_offline(&st, id);
+    }
+
+    let spawn = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        default_scheme: PROC_SCHEME.into(),
+        imp_binary: script,
+        state_dir: Some(dir.path().join("state")),
+        stop_grace: Duration::from_millis(600),
+        ..SpawnConfig::default()
+    });
+    let sh = spawn.handle();
+    let mut ctx = Context::default();
+    ctx.install(&spawn).unwrap();
+    let mut ab_cfg = ActorBridgeConfig::new(st.clone(), sh.clone());
+    ab_cfg.poll_control_events = true;
+    let wd_cfg = CapacityWatchdogConfig {
+        enabled: false, // driven deterministically via `run_watchdog_sweep_once`
+        page_out_idle_mins: 30,
+        ..Default::default()
+    };
+    let bridge = ActorBridge::new(ab_cfg).with_watchdog(wd_cfg.clone());
+    ctx.install(&bridge).unwrap();
+    let stop_bg = ctx.cancel.child_token();
+    let inbox = impromptu_core::EventQueue::default();
+    let mut bg = tokio::task::JoinSet::new();
+    ctx.spawn_sources(&inbox, &stop_bg, &mut bg);
+    sh.sync_context(&ctx);
+
+    // Spawn standing `proc://reviewer` (`role:reviewer`, `keep_alive: false`).
+    sh.tool_spawn(AgentSpawnArgs {
+        principal: Some("reviewer".into()),
+        target: Some("proc://reviewer".into()),
+        role: Some("reviewer".into()),
+        model: Some("test-model-high".into()),
+        keep_alive: Some(false),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    assert!(wait_for(Duration::from_secs(5), || start_count("reviewer") == 1).await);
+    let rev0 = actor_get(&st, "reviewer").unwrap().unwrap();
+    assert!(
+        !rev0.tags.iter().any(|t| t == "status:starting"),
+        "after_started must clear status:starting under ProtectedWrites: {rev0:?}"
+    );
+
+    let mut wd = SwarmCapacityWatchdog::new(wd_cfg);
+    let t0 = epoch_now_ms();
+    let reviewers_of = |tid: &str| -> Vec<String> {
+        let mut v: Vec<String> = st
+            .edge_list_by_kind(Some(tid), None, Some(EDGE_KIND_REVIEW_BY))
+            .unwrap()
+            .into_iter()
+            .map(|e| e.dst)
+            .collect();
+        v.sort();
+        v
+    };
+    let paged_in_count = || {
+        st.events_since(0, None)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind == EVENT_AGENT_PAGED_IN && e.target == "agent:reviewer")
+            .count()
+    };
+
+    // --- Cycle 1: idle page-out -> `task_update(in_review)` with `reviewers` omitted ---
+    assert!(bridge.run_watchdog_sweep_once(&mut wd, t0).await.unwrap().paged_out.is_empty());
+    let before_po1 = st.head_seq().unwrap();
+    let rep1 = bridge.run_watchdog_sweep_once(&mut wd, t0 + 30 * 60_000).await.unwrap();
+    assert_eq!(rep1.paged_out, vec!["reviewer"]);
+    assert!(!sh.is_running("reviewer"));
+    let rev_po1 = actor_get(&st, "reviewer").unwrap().unwrap();
+    assert!(rev_po1.offline && is_paged_out_actor(&rev_po1));
+
+    // Verify `meta.paged_out` was committed BEFORE `TAG_OFFLINE` (no race window) and
+    // `agent.paged_out` did NOT self-wake `agent:reviewer`.
+    let po1_events = st.events_since(before_po1, None).unwrap();
+    assert!(po1_events.iter().any(|e| e.kind == EVENT_AGENT_PAGED_OUT && e.target == "agent:reviewer"));
+    let paged_out_meta_seq = po1_events
+        .iter()
+        .find(|e| {
+            e.target == "agent:reviewer"
+                && e.kind == "node.put"
+                && !e.payload["tags"]
+                    .as_array()
+                    .is_some_and(|ts| ts.iter().any(|t| t.as_str() == Some("offline")))
+        })
+        .map(|e| e.seq)
+        .expect("expected pre-stop node.put stamping meta.paged_out before offline tag");
+    let offline_tag_seq = po1_events
+        .iter()
+        .find(|e| {
+            e.target == "agent:reviewer"
+                && e.kind == "node.tags_added"
+                && e.payload.to_string().contains("offline")
+        })
+        .map(|e| e.seq)
+        .expect("expected node.tags_added for offline tag");
+    assert!(
+        paged_out_meta_seq < offline_tag_seq,
+        "meta.paged_out (seq {paged_out_meta_seq}) must precede offline tag (seq {offline_tag_seq})"
+    );
+    assert!(
+        !po1_events.iter().any(|e| e.kind == EVENT_WAKE_DELIVER && e.target == "agent:reviewer"),
+        "agent.paged_out must not emit wake.deliver: {po1_events:?}"
+    );
+    // Give the 50ms control loop a couple ticks to confirm it stays paged out.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!sh.is_running("reviewer"));
+    // Also attach an agent-sourced `paged_out` tag (tag representation) to verify auto-page-in
+    // clears it under default `ProtectedWrites` without blocking Cycle 2's idle page-out.
+    st.node_add_tags(&Caller::new("reviewer"), "agent:reviewer", vec!["paged_out".into()], None)
+        .unwrap();
+    assert!(actor_get(&st, "reviewer").unwrap().unwrap().tags.iter().any(|t| t == "paged_out"));
+
+    st.node_put(
+        &lead,
+        NodePutReq {
+            id: Some("thread-1".into()),
+            tags: vec!["message".into(), "channel:main".into()],
+            body: json!({ "body": "Embed channels" }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let task1 = task_create(
+        &st,
+        &lead,
+        TaskCreateReq {
+            title: "Embed channels.js".into(),
+            owner: Some("worker1".into()),
+            thread_id: Some("thread-1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .task;
+    let before_rev1 = st.head_seq().unwrap();
+    task_update(
+        &st,
+        &worker,
+        TaskUpdateReq {
+            task_id: task1.id.clone(),
+            status: Some(TaskStatus::InReview),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(reviewers_of(&task1.id), vec!["agent:reviewer"]);
+    let rev1_events = st.events_since(before_rev1, None).unwrap();
+    let wake1 = rev1_events
+        .iter()
+        .find(|e| e.kind == EVENT_WAKE_DELIVER && e.target == "agent:reviewer")
+        .expect("WakeRouter must emit wake.deliver for paged-out reviewer");
+    assert!(
+        !rev1_events.iter().any(|e| e.kind == EVENT_WAKE_DELIVER
+            && matches!(e.target.as_str(), "agent:rev-crashed" | "agent:rev-retired")),
+        "crashed/retired reviewers must never be woken: {rev1_events:?}"
+    );
+    let wake_proj = st.node_get(&delivered_wake_node_id("agent:reviewer")).unwrap().unwrap();
+    assert!(wake_proj.has_tag(TAG_SWARM_WAKE));
+
+    // Activity shows `@reviewer looking…` immediately on the task's thread.
+    let act1 = collect_thread_activity(&st, st.now_ms(), Default::default()).unwrap();
+    assert_eq!(act1.get("thread-1").map(|a| a.phase), Some(ActivityPhase::Looking));
+    assert!(act1["thread-1"].agents.iter().any(|a| a == "reviewer"));
+
+    // Live `spawn_control_loop` auto-pages `reviewer` back in, clearing `offline` + `paged_out`.
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            sh.is_running("reviewer") && start_count("reviewer") == 2 && paged_in_count() == 1
+        })
+        .await,
+        "ActorBridge did not auto-page in reviewer on in_review"
+    );
+    let rev_up1 = actor_get(&st, "reviewer").unwrap().unwrap();
+    assert!(
+        !rev_up1.offline
+            && !is_paged_out_actor(&rev_up1)
+            && !rev_up1.tags.iter().any(|t| t == "paged_out" || t == "status:starting"),
+        "rev_up1={rev_up1:?}"
+    );
+    let cur1 = watcher_cursor_get(&st, "agent:reviewer").unwrap().unwrap();
+    assert!(cur1 < wake1.seq, "cursor {cur1} must stay before wake1.seq {}", wake1.seq);
+    assert!(!sh.is_running("rev-crashed") && !sh.is_running("rev-retired"));
+
+    // --- Cycle 2: fresh idle timer + explicit `reviewers` + rapid `store_reply` ---
+    // Must NOT immediately re-page-out at `t0 + 31m` or `t0 + 60m` (`page_idle_since` reset).
+    assert!(
+        bridge.run_watchdog_sweep_once(&mut wd, t0 + 31 * 60_000).await.unwrap().paged_out.is_empty()
+    );
+    assert!(
+        bridge.run_watchdog_sweep_once(&mut wd, t0 + 60 * 60_000).await.unwrap().paged_out.is_empty()
+    );
+    let rep2 = bridge.run_watchdog_sweep_once(&mut wd, t0 + 61 * 60_000).await.unwrap();
+    assert_eq!(rep2.paged_out, vec!["reviewer"]);
+    assert!(!sh.is_running("reviewer"));
+    // Attach a `store`-sourced `paged_out` tag to verify the trusted host fallback clears it too
+    // under default `ProtectedWrites` without blocking Cycle 3's idle page-out.
+    st.node_add_tags(&Caller::store(), "agent:reviewer", vec!["paged_out".into()], None).unwrap();
+    assert!(actor_get(&st, "reviewer").unwrap().unwrap().tags.iter().any(|t| t == "paged_out"));
+
+    let task2 = task_create(
+        &st,
+        &lead,
+        TaskCreateReq {
+            title: "Second review".into(),
+            owner: Some("worker1".into()),
+            thread_id: Some("thread-1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap()
+    .task;
+    let before_rev2 = st.head_seq().unwrap();
+    task_update(
+        &st,
+        &worker,
+        TaskUpdateReq {
+            task_id: task2.id.clone(),
+            status: Some(TaskStatus::InReview),
+            reviewers: Some(vec!["agent:reviewer".into()]),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    reply_in_store(
+        &st,
+        &lead,
+        ReplyReq {
+            body: "PTAL task2".into(),
+            thread_id: Some("thread-1".into()),
+            to: vec!["role:reviewer".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            sh.is_running("reviewer") && start_count("reviewer") == 3 && paged_in_count() == 2
+        })
+        .await,
+        "ActorBridge did not auto-page in reviewer on cycle 2"
+    );
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(start_count("reviewer"), 3, "rapid wakes must spawn exactly one reviewer");
+    assert_eq!(paged_in_count(), 2);
+    let rev_up2 = actor_get(&st, "reviewer").unwrap().unwrap();
+    assert!(
+        !rev_up2.offline
+            && !is_paged_out_actor(&rev_up2)
+            && !rev_up2.tags.iter().any(|t| t == "paged_out" || t == "status:starting"),
+        "rev_up2={rev_up2:?}"
+    );
+    let first_wake2 = st
+        .events_since(before_rev2, None)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == EVENT_WAKE_DELIVER && e.target == "agent:reviewer")
+        .unwrap();
+    assert!(watcher_cursor_get(&st, "agent:reviewer").unwrap().unwrap() < first_wake2.seq);
+
+    // --- Cycle 3: `store_reply(to=["role:reviewer"])` alone ---
+    assert!(
+        bridge.run_watchdog_sweep_once(&mut wd, t0 + 62 * 60_000).await.unwrap().paged_out.is_empty()
+    );
+    let rep3 = bridge.run_watchdog_sweep_once(&mut wd, t0 + 92 * 60_000).await.unwrap();
+    assert_eq!(rep3.paged_out, vec!["reviewer"]);
+    reply_in_store(
+        &st,
+        &lead,
+        ReplyReq {
+            body: "Quick follow-up question".into(),
+            thread_id: Some("thread-1".into()),
+            to: vec!["role:reviewer".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            sh.is_running("reviewer") && start_count("reviewer") == 4 && paged_in_count() == 3
+        })
+        .await,
+        "ActorBridge did not auto-page in reviewer on store_reply(to=[role:reviewer])"
+    );
+    let rev_up3 = actor_get(&st, "reviewer").unwrap().unwrap();
+    assert!(!rev_up3.offline && !is_paged_out_actor(&rev_up3));
+
+    // --- Cursor-less paged-out actor seeds `watcher_cursor` to `wake_seq - 1` ---
+    actor_upsert(
+        &st,
+        &admin,
+        ActorUpsertReq {
+            id: Some("rev-nocursor".into()),
+            handles: vec!["agent:rev-nocursor".into(), "role:reviewer".into()],
+            spec: Some(json!({
+                "role": "reviewer",
+                "model": "test-model-high",
+                "target": "proc://rev-nocursor",
+            })),
+            meta: Some(json!({
+                "paged_out": true,
+                "status": "paged_out",
+                "parent_agent_id": "lead",
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    mark_actor_offline(&st, "rev-nocursor");
+    assert_eq!(watcher_cursor_get(&st, "agent:rev-nocursor").unwrap(), None);
+    let before_nc = st.head_seq().unwrap();
+    reply_in_store(
+        &st,
+        &lead,
+        ReplyReq {
+            body: "wake without prior cursor".into(),
+            thread_id: Some("thread-1".into()),
+            to: vec!["agent:rev-nocursor".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let nc_wake = st
+        .events_since(before_nc, None)
+        .unwrap()
+        .into_iter()
+        .find(|e| e.kind == EVENT_WAKE_DELIVER && e.target == "agent:rev-nocursor")
+        .expect("wake.deliver for rev-nocursor");
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            sh.is_running("rev-nocursor") && start_count("rev-nocursor") == 1
+        })
+        .await,
+        "rev-nocursor did not auto-page in"
+    );
+    let expected_nc_cursor = nc_wake.payload["source_seq"]
+        .as_u64()
+        .filter(|&s| s > 0 && s < nc_wake.seq)
+        .unwrap_or(nc_wake.seq)
+        - 1;
+    assert_eq!(
+        watcher_cursor_get(&st, "agent:rev-nocursor").unwrap(),
+        Some(expected_nc_cursor),
+        "missing cursor must be seeded before the triggering wake/source_seq, not head_seq()"
+    );
+    let nc_up = actor_get(&st, "rev-nocursor").unwrap().unwrap();
+    assert!(!nc_up.offline && !is_paged_out_actor(&nc_up));
+    // Child self-registration on boot must preserve `looking…` for the unconsumed wake.
+    impromptu_swarm::register_agent_spec(
+        &st,
+        "rev-nocursor",
+        Some("reviewer"),
+        &impromptu_swarm::StoreAgentSpec::default(),
+        Some("test-model-high"),
+    )
+    .unwrap();
+    let act_nc = collect_thread_activity(&st, st.now_ms(), Default::default()).unwrap();
+    assert!(
+        act_nc.get("thread-1").is_some_and(|a| a.agents.iter().any(|h| h == "rev-nocursor")),
+        "rev-nocursor must still show looking after register_agent_spec: {act_nc:?}"
+    );
+
+    // --- Manual stop clears `paged_out` (meta + status + tag) and prevents auto-page-in ---
+    impromptu_swarm::actor_patch_meta(
+        &st,
+        &Caller::new("rev-nocursor"),
+        "rev-nocursor",
+        [("paged_out".into(), Some(json!(true))), ("status".into(), Some(json!("paged_out")))],
+        None,
+    )
+    .unwrap();
+    st.node_add_tags(
+        &Caller::new("rev-nocursor"),
+        "agent:rev-nocursor",
+        vec!["paged_out".into()],
+        None,
+    )
+    .unwrap();
+    st.emit_event(
+        &admin,
+        "agent.stop",
+        "supervisor:lead",
+        Some(json!({ "principal": "rev-nocursor", "delete": false })),
+    )
+    .unwrap();
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            !sh.is_running("rev-nocursor")
+                && actor_get(&st, "rev-nocursor").ok().flatten().is_some_and(|a| {
+                    a.meta.get(META_MANUALLY_STOPPED) == Some(&json!(true))
+                        && !is_paged_out_actor(&a)
+                        && !a.tags.iter().any(|t| t == "paged_out" || t == "status:starting")
+                })
+        })
+        .await,
+        "manual agent.stop must stop rev-nocursor, mark manually_stopped, and clear paged_out tag/meta"
+    );
+    let before_silent = st.head_seq().unwrap();
+    reply_in_store(
+        &st,
+        &lead,
+        ReplyReq {
+            body: "should stay stopped".into(),
+            thread_id: Some("thread-1".into()),
+            to: vec!["agent:rev-nocursor".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !st.events_since(before_silent, None)
+            .unwrap()
+            .iter()
+            .any(|e| e.kind == EVENT_WAKE_DELIVER && e.target == "agent:rev-nocursor")
+    );
+    // Manual `agent.stop(delete: false)` also clears a `store`-sourced `paged_out` tag, and a
+    // direct `tool_start` (`after_started` alone, without `clear_paged_out_meta`) clears an
+    // agent-sourced `paged_out` tag under default `ProtectedWrites`.
+    st.node_add_tags(&Caller::store(), "agent:reviewer", vec!["paged_out".into()], None).unwrap();
+    st.emit_event(
+        &admin,
+        "agent.stop",
+        "supervisor:lead",
+        Some(json!({ "principal": "reviewer", "delete": false })),
+    )
+    .unwrap();
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            !sh.is_running("reviewer")
+                && actor_get(&st, "reviewer").ok().flatten().is_some_and(|a| {
+                    a.meta.get(META_MANUALLY_STOPPED) == Some(&json!(true))
+                        && !is_paged_out_actor(&a)
+                        && !a.tags.iter().any(|t| t == "paged_out" || t == "status:starting")
+                })
+        })
+        .await,
+        "manual agent.stop must clear store-sourced paged_out tag under ProtectedWrites"
+    );
+    st.node_add_tags(&Caller::new("reviewer"), "agent:reviewer", vec!["paged_out".into()], None)
+        .unwrap();
+    sh.tool_start(impromptu_swarm::AgentStartArgs {
+        principal: "reviewer".into(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let rev_restarted = actor_get(&st, "reviewer").unwrap().unwrap();
+    assert!(
+        !rev_restarted.offline
+            && !is_paged_out_actor(&rev_restarted)
+            && !rev_restarted.tags.iter().any(|t| t == "paged_out" || t == "status:starting"),
+        "after_started must clear paged_out + status:starting tags: {rev_restarted:?}"
+    );
+
+    assert_eq!(start_count("rev-crashed"), 0);
+    assert_eq!(start_count("rev-retired"), 0);
+
+    stop_bg.cancel();
+    while bg.join_next().await.is_some() {}
+    sh.shutdown_all().await;
+}
+
+struct FlakyRemoteTransport {
+    fail_remaining: Mutex<u32>,
+    spawn_delay_ms: std::sync::atomic::AtomicU64,
+    fail_stop: std::sync::atomic::AtomicBool,
+    attempts: Mutex<Vec<String>>,
+    sent: Mutex<Vec<(String, impromptu_core::Event)>>,
+}
+
+impl FlakyRemoteTransport {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            fail_remaining: Mutex::new(0),
+            spawn_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            fail_stop: std::sync::atomic::AtomicBool::new(false),
+            attempts: Mutex::new(Vec::new()),
+            sent: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn set_fail_remaining(&self, n: u32) {
+        *self.fail_remaining.lock().unwrap() = n;
+    }
+
+    fn attempts_for(&self, principal: &str) -> usize {
+        self.attempts.lock().unwrap().iter().filter(|p| p.as_str() == principal).count()
+    }
+}
+
+#[async_trait::async_trait]
+impl impromptu_swarm::RemoteTransport for FlakyRemoteTransport {
+    fn schemes(&self) -> &[&str] {
+        &["flaky"]
+    }
+
+    async fn spawn(
+        &self,
+        _parent: &str,
+        spec: &impromptu_swarm::ChildSpec,
+    ) -> Result<impromptu_swarm::RemoteHandle, String> {
+        use std::sync::atomic::Ordering;
+        self.attempts.lock().unwrap().push(spec.principal.clone());
+        let delay = self.spawn_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        let should_fail = {
+            let mut rem = self.fail_remaining.lock().unwrap();
+            if *rem > 0 {
+                *rem -= 1;
+                true
+            } else {
+                false
+            }
+        };
+        if should_fail {
+            return Err(format!("transient spawn failure for {}", spec.principal));
+        }
+        Ok(impromptu_swarm::RemoteHandle {
+            endpoint: format!("flaky://{}", spec.principal),
+            metadata: json!({}),
+        })
+    }
+
+    async fn send(
+        &self,
+        principal: &str,
+        _handle: &impromptu_swarm::RemoteHandle,
+        event: impromptu_core::Event,
+    ) -> Result<(), String> {
+        self.sent.lock().unwrap().push((principal.to_string(), event));
+        Ok(())
+    }
+
+    async fn stop(
+        &self,
+        principal: &str,
+        _handle: &impromptu_swarm::RemoteHandle,
+        _grace: Duration,
+    ) -> Result<(), String> {
+        if self.fail_stop.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(format!("stop refused for {principal}"));
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn paged_out_single_flight_stop_revert_and_failed_page_in_retry_backoff_escalation() {
+    use std::sync::atomic::Ordering;
+    use impromptu_store::{epoch_now_ms, NodePutReq};
+    use impromptu_swarm::actor_bridge::{
+        is_paged_out_actor, WatchdogActionKind, WatchdogSkipReason, EVENT_AGENT_PAGE_IN_FAILED,
+    };
+    use impromptu_swarm::attention_cap::{AttentionCap, EVENT_WAKE_DELIVER};
+    use impromptu_swarm::{
+        collect_thread_activity, configure_swarm_store, reply_in_store, AgentSpawnArgs, ReplyReq,
+        Swarm,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let st = Store::from_backend(Arc::new(impromptu_store::MemoryBackend::new()));
+    configure_swarm_store(&st);
+    st.install_hook_plugin(&Swarm {
+        attention_cap: AttentionCap {
+            enabled: true,
+            window_ms: 0,
+            max_open_ideas_per_scope: 20,
+            deliver_leading_edge: true,
+        },
+        ..Default::default()
+    })
+    .unwrap();
+
+    let admin = Caller::human("admin").unwrap();
+    let lead = Caller::new("agent:lead");
+    actor_upsert(
+        &st,
+        &admin,
+        ActorUpsertReq {
+            id: Some("lead".into()),
+            handles: vec!["agent:lead".into(), "role:lead".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    st.node_put(
+        &lead,
+        NodePutReq {
+            id: Some("thread-retry".into()),
+            tags: vec!["message".into(), "channel:main".into()],
+            body: json!({ "body": "root" }),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let remote = FlakyRemoteTransport::new();
+    let spawn = Spawn::new(SpawnConfig {
+        self_principal: "lead".into(),
+        is_lead: true,
+        default_scheme: PROC_SCHEME.into(),
+        state_dir: Some(dir.path().join("state")),
+        remotes: vec![remote.clone()],
+        ..SpawnConfig::default()
+    });
+    let sh = spawn.handle();
+    let mut ctx = Context::default();
+    ctx.install(&spawn).unwrap();
+    let wd_cfg = CapacityWatchdogConfig {
+        enabled: false,
+        page_out_idle_mins: 30,
+        escalation_target: "role:lead".into(),
+        ..Default::default()
+    };
+    let mut ab_cfg = ActorBridgeConfig::new(st.clone(), sh.clone());
+    ab_cfg.poll_control_events = false;
+    let bridge = ActorBridge::new(ab_cfg)
+        .with_watchdog(wd_cfg.clone())
+        .with_page_in_retry(3, Duration::from_millis(1_000));
+    ctx.install(&bridge).unwrap();
+
+    for p in ["r-slow", "r-flaky", "r-dead"] {
+        sh.tool_spawn(AgentSpawnArgs {
+            principal: Some(p.into()),
+            target: Some(format!("flaky://{p}")),
+            role: Some("reviewer".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+
+    // 1. Page out `r-slow`, `r-flaky`, `r-dead` cleanly.
+    let mut wd = SwarmCapacityWatchdog::new(wd_cfg);
+    let t0 = epoch_now_ms();
+    assert!(bridge.run_watchdog_sweep_once(&mut wd, t0).await.unwrap().paged_out.is_empty());
+    let rep = bridge.run_watchdog_sweep_once(&mut wd, t0 + 30 * 60_000).await.unwrap();
+    assert_eq!(rep.paged_out.len(), 3, "rep={rep:?}");
+
+    let emit_reply_wake = |target: &str, body: &str| {
+        let before = st.head_seq().unwrap();
+        reply_in_store(
+            &st,
+            &lead,
+            ReplyReq {
+                body: body.into(),
+                thread_id: Some("thread-retry".into()),
+                to: vec![format!("agent:{target}")],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        st.events_since(before, None)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.kind == EVENT_WAKE_DELIVER && e.target == format!("agent:{target}"))
+            .expect("wake.deliver")
+    };
+
+    // 2. Concurrent rapid wakes while `r-slow` is mid-page-in -> single-flight (1 spawn, both sent).
+    let slow_before = remote.attempts_for("r-slow");
+    remote.spawn_delay_ms.store(120, Ordering::SeqCst);
+    let sw1 = emit_reply_wake("r-slow", "first");
+    let sw2 = emit_reply_wake("r-slow", "second");
+    let b1 = bridge.clone();
+    let b2 = bridge.clone();
+    let (res1, res2) = tokio::join!(
+        async move { b1.relay_wake_deliver(&sw1).await },
+        async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            b2.relay_wake_deliver(&sw2).await
+        }
+    );
+    assert!(res1.unwrap() && res2.unwrap());
+    remote.spawn_delay_ms.store(0, Ordering::SeqCst);
+    assert_eq!(remote.attempts_for("r-slow"), slow_before + 1, "must spawn strictly once");
+    let slow_sent: Vec<String> = remote
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == "r-slow")
+        .map(|(_, e)| e.payload["summary"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(slow_sent.len(), 2, "both concurrent wakes must be delivered: {slow_sent:?}");
+
+    // 3. Transient failure -> exponential backoff (1s, 2s) -> queued wakes preserved & delivered.
+    let flaky_before = remote.attempts_for("r-flaky");
+    remote.set_fail_remaining(2);
+    let fw1 = emit_reply_wake("r-flaky", "flaky-one");
+    let fw2 = emit_reply_wake("r-flaky", "flaky-two");
+    let t_fail = epoch_now_ms();
+    assert!(bridge.relay_wake_deliver(&fw1).await.is_err());
+    assert_eq!(remote.attempts_for("r-flaky"), flaky_before + 1);
+    let flaky_actor = actor_get(&st, "r-flaky").unwrap().unwrap();
+    assert!(
+        flaky_actor.offline
+            && is_paged_out_actor(&flaky_actor)
+            && !flaky_actor.tags.iter().any(|t| t == "status:starting"),
+        "failed-spawn rollback must preserve meta.paged_out + offline and clear status:starting: {flaky_actor:?}"
+    );
+    // Second wake arriving during backoff is deferred (queued, no extra spawn, no error).
+    assert!(!bridge.relay_wake_deliver(&fw2).await.unwrap());
+    assert_eq!(remote.attempts_for("r-flaky"), flaky_before + 1);
+    // Still inside 1s backoff.
+    assert_eq!(bridge.retry_pending_page_ins(t_fail + 500).await, 0);
+    assert_eq!(remote.attempts_for("r-flaky"), flaky_before + 1);
+    // Attempt 2 at +1.2s fails (next backoff = 2s -> due at t_fail + 3.2s).
+    assert_eq!(bridge.retry_pending_page_ins(t_fail + 1_200).await, 0);
+    assert_eq!(remote.attempts_for("r-flaky"), flaky_before + 2);
+    // Still inside 2s backoff.
+    assert_eq!(bridge.retry_pending_page_ins(t_fail + 2_800).await, 0);
+    assert_eq!(remote.attempts_for("r-flaky"), flaky_before + 2);
+    // Attempt 3 at +3.3s succeeds and drains BOTH `fw1` and `fw2` in `seq` order!
+    assert_eq!(bridge.retry_pending_page_ins(t_fail + 3_300).await, 1);
+    assert_eq!(remote.attempts_for("r-flaky"), flaky_before + 3);
+    assert!(sh.is_running("r-flaky"));
+    let flaky_up = actor_get(&st, "r-flaky").unwrap().unwrap();
+    assert!(!flaky_up.offline && !is_paged_out_actor(&flaky_up));
+    let flaky_sent: Vec<String> = remote
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(p, _)| p == "r-flaky")
+        .map(|(_, e)| e.payload["summary"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(flaky_sent.len(), 2, "both queued wakes must be delivered: {flaky_sent:?}");
+    assert!(flaky_sent[0].contains("flaky-one") && flaky_sent[1].contains("flaky-two"));
+    assert!(
+        !st.events_since(0, None).unwrap().iter().any(|e| e.kind == EVENT_AGENT_PAGE_IN_FAILED),
+        "recovered transient failure must not escalate"
+    );
+
+    // 4. Exhausted retries -> emits urgent `agent.page_in_failed` to `role:lead` (waking `lead`
+    //    even though `self_principal == "lead"`), clears `looking…`, and stops retrying.
+    let dead_before = remote.attempts_for("r-dead");
+    remote.set_fail_remaining(10);
+    let dw = emit_reply_wake("r-dead", "dead-wake");
+    let before_esc = st.head_seq().unwrap();
+    let t_dead = epoch_now_ms();
+    assert!(bridge.relay_wake_deliver(&dw).await.is_err()); // attempt 1
+    assert_eq!(bridge.retry_pending_page_ins(t_dead + 1_200).await, 0); // attempt 2
+    assert_eq!(bridge.retry_pending_page_ins(t_dead + 3_300).await, 0); // attempt 3 -> escalate
+    assert_eq!(remote.attempts_for("r-dead"), dead_before + 3);
+    let esc_events = st.events_since(before_esc, None).unwrap();
+    let failed_evs: Vec<_> =
+        esc_events.iter().filter(|e| e.kind == EVENT_AGENT_PAGE_IN_FAILED).collect();
+    assert_eq!(failed_evs.len(), 1, "must emit exactly one escalation: {esc_events:?}");
+    assert_eq!(failed_evs[0].target, "role:lead");
+    assert_eq!(failed_evs[0].payload["actor_id"], json!("agent:r-dead"));
+    assert_eq!(failed_evs[0].payload["attempts"], json!(3));
+    assert_eq!(failed_evs[0].payload["urgent"], json!(true));
+    assert_eq!(failed_evs[0].payload["pending_wake_seqs"], json!([dw.seq]));
+    assert_eq!(failed_evs[0].payload["node_id"], json!("thread-retry"));
+    assert!(
+        esc_events.iter().any(|e| e.kind == EVENT_WAKE_DELIVER
+            && e.target == "agent:lead"
+            && e.payload["urgent"] == json!(true)),
+        "lead hosting ActorBridge must receive urgent wake.deliver on page_in_failed: {esc_events:?}"
+    );
+    assert!(
+        !esc_events.iter().any(|e| e.kind == EVENT_WAKE_DELIVER && e.target == "agent:r-dead"),
+        "failed actor must never self-wake from agent.page_in_failed"
+    );
+    let act_dead = collect_thread_activity(&st, st.now_ms(), Default::default()).unwrap();
+    assert!(
+        !act_dead.get("thread-retry").is_some_and(|a| a.agents.iter().any(|h| h == "r-dead")),
+        "r-dead looking status must clear after escalation: {act_dead:?}"
+    );
+    // No further retries or duplicate escalations on later ticks or duplicate delivery of `dw`.
+    assert_eq!(bridge.retry_pending_page_ins(t_dead + 120_000).await, 0);
+    assert!(!bridge.relay_wake_deliver(&dw).await.unwrap());
+    assert_eq!(remote.attempts_for("r-dead"), dead_before + 3);
+    // Once recovered, a strictly newer wake starts a fresh budget after cooldown.
+    remote.set_fail_remaining(0);
+    let dw_new = emit_reply_wake("r-dead", "dead-recover");
+    assert!(!bridge.relay_wake_deliver(&dw_new).await.unwrap()); // within post-exhaustion cooldown
+    assert_eq!(bridge.retry_pending_page_ins(t_dead + 10_000).await, 1);
+    assert!(sh.is_running("r-dead"));
+
+    // 5. `page_out_worker` reverts `meta.paged_out` when `tool_stop` fails.
+    sh.tool_spawn(AgentSpawnArgs {
+        principal: Some("r-nostop".into()),
+        target: Some("flaky://r-nostop".into()),
+        role: Some("worker".into()),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    remote.fail_stop.store(true, Ordering::SeqCst);
+    let stop_rep = bridge
+        .apply_watchdog_report(
+            impromptu_swarm::actor_bridge::CapacitySweepReport {
+                paged_out_workers: vec!["r-nostop".into()],
+                ..Default::default()
+            },
+            false,
+            t0 + 120 * 60_000,
+        )
+        .await;
+    remote.fail_stop.store(false, Ordering::SeqCst);
+    assert!(stop_rep.paged_out.is_empty());
+    assert!(stop_rep.skipped.iter().any(|s| s.principal == "r-nostop"
+        && s.action == WatchdogActionKind::PageOut
+        && s.reason == WatchdogSkipReason::StopFailed));
+    let nostop_actor = actor_get(&st, "r-nostop").unwrap().unwrap();
+    assert!(
+        !is_paged_out_actor(&nostop_actor),
+        "failed tool_stop must revert meta.paged_out: {nostop_actor:?}"
+    );
 
     sh.shutdown_all().await;
 }

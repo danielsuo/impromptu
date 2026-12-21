@@ -4,19 +4,28 @@ use crate::commands::{self, ContextBreakdown, ContextParams};
 use crate::contract;
 use crate::{
     bump, clamp_threshold_for_model, handle_model_error_for_role, handle_step_done,
-    handle_step_start_for_role, is_context_overflow_error, resolve_compaction_config_path,
-    resolve_model_key, state_patch_out, CompactionConfig, HookState, COMPACTION_DONE_EVENT,
-    COMPACTION_LAST_KEY, COMPACTION_LIMIT_REACHED_EVENT, COMPACTION_ROTATION_KEY,
-    COMPACTION_STATE_KEY, DEFAULT_COMPACT_TOKENS, DEFAULT_MODEL_KEY,
+    handle_step_start_for_role, handle_step_start_with_meta_anchor, is_context_overflow_error,
+    resolve_compaction_config_path, resolve_model_key, state_patch_out, CompactionConfig,
+    HookState, MetaAnchor, COMPACTION_DONE_EVENT, COMPACTION_LAST_KEY,
+    COMPACTION_LIMIT_REACHED_EVENT, COMPACTION_ROTATION_KEY, COMPACTION_STATE_KEY,
+    DEFAULT_COMPACT_TOKENS, DEFAULT_MODEL_KEY,
 };
-use impromptu_host::config::opt_trimmed;
-use impromptu_host::plugin::{
-    parse_agent_state, CallbackDecl, CallbackMode, CompactParams, CompactResult,
-    ConfigReloadParams, ConfigReloadResult, EmitMsg, EventHandleResult, EventParams, HelloParams,
-    PluginBuilder, StateMeta, StateView,
+use impromptu_core::config::opt_trimmed;
+use crate::contract::{CompactParams, CompactResult};
+use impromptu_core::plugin::{
+    CallbackDecl,
+    CallbackMode,
+    ConfigReloadParams,
+    ConfigReloadResult,
+    EmitMsg,
+    EventParams,
+    HelloParams,
+    StateMeta,
+    StateView,
 };
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
-use impromptu_host::{StatePatch, TurnState as State};
+use impromptu_turn::plugin::{parse_agent_state, EventHandleResult, PluginBuilder};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use impromptu_turn::{StatePatch, TurnState as State};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,6 +40,7 @@ pub struct CompactionRuntime {
     host_role: Arc<Mutex<Option<String>>>,
     host_model: Arc<Mutex<Option<String>>>,
     flushed_before_compact: Arc<Mutex<Option<(usize, usize)>>>,
+    meta_anchor: Arc<Mutex<Option<MetaAnchor>>>,
     allow_events_emit: Arc<AtomicBool>,
 }
 
@@ -43,6 +53,7 @@ impl Default for CompactionRuntime {
             host_role: Arc::new(Mutex::new(None)),
             host_model: Arc::new(Mutex::new(None)),
             flushed_before_compact: Arc::new(Mutex::new(None)),
+            meta_anchor: Arc::new(Mutex::new(None)),
             allow_events_emit: Arc::new(AtomicBool::new(true)),
         }
     }
@@ -300,6 +311,7 @@ impl CompactionRuntime {
                     let base_t = clamp_threshold_for_model(raw_t, 0, &hook, &model_key);
                     hook.last_thresh = base_t;
                     if meta.message_count == 0 {
+                        self.clear_meta_anchor();
                         (hook.cooldown, hook.anchor, hook.prefix_anchor, hook.awaiting_reply) =
                             (0, None, None, false);
                         let mut res = ok_result(
@@ -309,7 +321,7 @@ impl CompactionRuntime {
                         self.maybe_attach_emits(&st, &mut res);
                         return Ok(res);
                     }
-                    let eff_tok = meta.est_tokens.min(u32::MAX as usize) as u32;
+                    let eff_tok = self.estimate_meta_tokens(meta, hook.compaction_count, &model_key);
                     if base_t == 0 || eff_tok <= base_t.max(hook.cooldown) {
                         if base_t == 0 || eff_tok <= base_t {
                             hook.cooldown = 0;
@@ -336,10 +348,42 @@ impl CompactionRuntime {
                         .or_else(|| payload.pointer("/reply/tokens_in"))
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
+                    let tokens_out = payload
+                        .get("tokens_out")
+                        .or_else(|| payload.pointer("/reply/tokens_out"))
+                        .and_then(Value::as_u64)
+                        .filter(|&n| n > 0)
+                        .unwrap_or_else(|| {
+                            payload
+                                .get("text")
+                                .or_else(|| payload.pointer("/reply/text"))
+                                .and_then(Value::as_str)
+                                .map_or(0, |t| t.len().div_ceil(4) as u64)
+                        });
                     let ti = tokens_in.min(u32::MAX as u64) as u32;
                     let t = hook.last_thresh;
                     if std::mem::take(&mut hook.awaiting_reply) && t > 0 && ti > t {
                         bump(&mut hook.cooldown, ti, t);
+                    }
+                    if tokens_in > 0 && meta.message_count > 0 && meta.approx_bytes > 0 {
+                        let eff_cfg = active_cfg
+                            .effective_for_state_with_role(&st, trusted_role.as_deref())
+                            .map_err(bad)?;
+                        let model = resolve_model_key(
+                            &eff_cfg,
+                            &Value::Null,
+                            meta.model.as_deref(),
+                            &hook,
+                        );
+                        *self.meta_anchor.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(MetaAnchor {
+                                tokens: tokens_in.saturating_add(tokens_out),
+                                message_count: meta.message_count,
+                                approx_bytes: meta.approx_bytes,
+                                compaction_count: hook.compaction_count,
+                                turns: meta.turns,
+                                model,
+                            });
                     }
                     let mut res =
                         ok_result(state_patch_out(&st, &prev, &hook, None, None, None), false);
@@ -385,8 +429,33 @@ impl CompactionRuntime {
             }
             _ => ok_result(None, false),
         };
+        if res.patch.as_ref().is_some_and(|p| p.replace_messages.is_some()) {
+            self.clear_meta_anchor();
+        }
         self.maybe_attach_emits(&st, &mut res);
         Ok(res)
+    }
+
+    fn clear_meta_anchor(&self) {
+        *self.meta_anchor.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    fn estimate_meta_tokens(&self, meta: &StateMeta, compaction_count: usize, model: &str) -> u32 {
+        let mut guard = self.meta_anchor.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref a) = *guard {
+            if a.compaction_count == compaction_count
+                && a.model == model
+                && meta.turns >= a.turns
+                && meta.message_count >= a.message_count
+                && meta.approx_bytes >= a.approx_bytes
+            {
+                let delta = (meta.approx_bytes - a.approx_bytes).div_ceil(4);
+                return (a.tokens.min(u32::MAX as u64) as u32)
+                    .saturating_add(delta.min(u32::MAX as usize) as u32);
+            }
+            *guard = None;
+        }
+        meta.est_tokens.min(u32::MAX as usize) as u32
     }
 
     pub fn handle_compact(&self, params: CompactParams) -> Result<CompactResult, RpcError> {
@@ -419,25 +488,39 @@ impl CompactionRuntime {
             .filter(|s| !s.is_empty());
         let bad = |e: String| RpcError::new(RpcErrorCode::InvalidParams, e);
         if kind == "manual" || focus.is_some() || params.budget.is_some() {
-            return commands::compact_with_focus_for_role(
+            let out = commands::compact_with_focus_for_role(
                 &active_cfg,
                 &st,
                 focus,
                 params.budget,
                 trusted_role.as_deref(),
             )
-            .map_err(bad);
+            .map_err(bad)?;
+            if out.patch.as_ref().is_some_and(|p| p.replace_messages.is_some()) {
+                self.clear_meta_anchor();
+            }
+            return Ok(out);
         }
+        let meta_anchor = self.meta_anchor.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let (mut patch, retry) = if kind == contract::EVENT_MODEL_ERROR {
             handle_model_error_for_role(&active_cfg, &payload, &st, trusted_role.as_deref())
                 .map_err(bad)?
         } else {
             (
-                handle_step_start_for_role(&active_cfg, &payload, &st, trusted_role.as_deref())
-                    .map_err(bad)?,
+                handle_step_start_with_meta_anchor(
+                    &active_cfg,
+                    &payload,
+                    &st,
+                    trusted_role.as_deref(),
+                    meta_anchor.as_ref(),
+                )
+                .map_err(bad)?,
                 false,
             )
         };
+        if patch.as_ref().is_some_and(|p| p.replace_messages.is_some()) {
+            self.clear_meta_anchor();
+        }
         self.apply_flushed_watermarks(&st, &mut patch);
         let messages = patch
             .as_ref()
@@ -519,7 +602,7 @@ pub fn plugin_builder(runtime: CompactionRuntime) -> PluginBuilder {
                 rt.handle_event_with_meta(&ev.kind, ev.payload, ev.state, ev.state_meta.as_ref())
             }
         })
-        .on_compact(move |req: CompactParams| {
+        .rpc_method(contract::METHOD_CONTEXT_COMPACT, move |req: CompactParams| {
             let rt = rt_cp.clone();
             async move { rt.handle_compact(req) }
         })
@@ -556,9 +639,9 @@ impl impromptu_core::Plugin for CompactionRuntime {
     }
 
     fn register(&self, ctx: &mut impromptu_core::Context) -> Result<(), String> {
-        impromptu_host::install_host_hooks(ctx);
+        impromptu_turn::install_host_hooks(ctx);
         if self.active_role().is_none() {
-            if let Some(role) = impromptu_host::ContextTurnExt::trusted(ctx)
+            if let Some(role) = impromptu_turn::ContextTurnExt::trusted(ctx)
                 .get("role")
                 .and_then(Value::as_str)
                 .and_then(|s| opt_trimmed(Some(s)))
@@ -573,18 +656,18 @@ impl impromptu_core::Plugin for CompactionRuntime {
             move |inp: impromptu_core::Input, _state| {
                 let rt = rt.clone();
                 async move {
-                    let st_val = serde_json::to_value(impromptu_host::InputTurnExt::turn_state(&inp))
+                    let st_val = serde_json::to_value(impromptu_turn::InputTurnExt::turn_state(&inp))
                         .map_err(|e| format!("encode turn state: {e}"))?;
                     let res = rt
                         .handle_event(&inp.event.kind, inp.event.payload, Some(st_val))
                         .map_err(|e| e.message)?;
-                    let mut out = impromptu_host::OutputTurnExt::with_retry(
+                    let mut out = impromptu_turn::OutputTurnExt::with_retry(
                         impromptu_core::Output::default(),
                         res.retry,
                     );
-                    out = impromptu_host::OutputTurnExt::with_compact(out, res.compact);
+                    out = impromptu_turn::OutputTurnExt::with_compact(out, res.compact);
                     if let Some(patch) = res.patch {
-                        out = impromptu_host::OutputTurnExt::with_patch(out, patch);
+                        out = impromptu_turn::OutputTurnExt::with_patch(out, patch);
                     }
                     out.emit = res
                         .emit

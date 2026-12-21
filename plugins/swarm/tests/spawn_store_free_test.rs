@@ -4,7 +4,7 @@
 use agent_test_common::{reply_calls, reply_text, run_turn, tc, MockModel};
 use async_trait::async_trait;
 use impromptu_core::{Context, Event, Input, Output, Plugin};
-use impromptu_host::{ContextTurnExt, FuncToolExt, ToolCall};
+use impromptu_turn::{ContextTurnExt, FuncToolExt, ToolCall};
 use impromptu_swarm::{
     parse_agent_uri, AgentListArgs, AgentReloadArgs, AgentSendArgs, AgentSpawnArgs, AgentStartArgs,
     AgentStopArgs, ChildSpec, EscalationAction, RemoteHandle, RemoteTransport, Spawn, SpawnConfig,
@@ -831,19 +831,19 @@ async fn t28_spawn_workspace_decoupled_default_explicit_cwd_git_worktree_reload_
 
     // 2e. Parent `ToolAuthorizer` denying `workspace_create` blocks `agent_spawn(workspace=...)`.
     struct DenyWorkspaceCreate;
-    impl impromptu_host::ToolAuthorizer for DenyWorkspaceCreate {
+    impl impromptu_turn::ToolAuthorizer for DenyWorkspaceCreate {
         fn filter_tool_names(
             &self,
-            _: &impromptu_host::TurnState,
-            _: &std::collections::BTreeMap<String, impromptu_host::DoorClass>,
+            _: &impromptu_turn::TurnState,
+            _: &std::collections::BTreeMap<String, impromptu_turn::DoorClass>,
         ) -> Option<Vec<String>> {
             None
         }
         fn check_call<'a>(
             &'a self,
-            _: &'a impromptu_host::TurnState,
+            _: &'a impromptu_turn::TurnState,
             call: &'a ToolCall,
-            _: impromptu_host::DoorClass,
+            _: impromptu_turn::DoorClass,
         ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
             let denied = call.name == "workspace_create";
             Box::pin(async move {
@@ -856,7 +856,7 @@ async fn t28_spawn_workspace_decoupled_default_explicit_cwd_git_worktree_reload_
         }
     }
     let mut denied_ctx = ctx.clone();
-    let deny_auth: Arc<dyn impromptu_host::ToolAuthorizer> = Arc::new(DenyWorkspaceCreate);
+    let deny_auth: Arc<dyn impromptu_turn::ToolAuthorizer> = Arc::new(DenyWorkspaceCreate);
     denied_ctx.extensions.insert(deny_auth);
     h.sync_context(&denied_ctx);
     let denied = h
@@ -880,8 +880,9 @@ async fn t28_spawn_workspace_decoupled_default_explicit_cwd_git_worktree_reload_
 #[tokio::test]
 async fn t28_subagents_and_oop_impromptu_workspace_isolate_cwd_without_global_race() {
     use impromptu_core::Func;
-    use impromptu_host::plugin::{plugin_spec_from_manifest_toml, ExecPlugins, PluginPolicyConfig};
-    use impromptu_host::ContextToolExt;
+    use impromptu_core::plugin::{plugin_spec_from_manifest_toml, PluginPolicyConfig};
+    use impromptu_turn::plugin::ExecPlugins;
+    use impromptu_turn::ContextToolExt;
 
     let use_git = has_git_binary();
     let ws_backend = if use_git { "git_worktree" } else { "tempdir" };
@@ -1325,8 +1326,14 @@ async fn uri_inferred_topology_boundary_validation_and_multi_scheme_routing() {
 #[tokio::test]
 async fn inproc_lifetimes_warm_vs_cold_fork_mid_turn_trim_workspace_and_role_stripping() {
     use impromptu_core::{state_get, CancellationToken, EventQueue, Func};
-    use impromptu_host::{
-        ContextToolExt, Message, Model, ModelReply, StatePatch, StreamChunk, ToolCall,
+    use impromptu_turn::{
+        ContextToolExt,
+        Message,
+        Model,
+        ModelReply,
+        StatePatch,
+        StreamChunk,
+        ToolCall,
     };
     use impromptu_swarm::{
         InprocForkMode, InprocLifetime, InprocOptions, InprocStateMode, InprocWorkspaceMode,
@@ -1446,7 +1453,7 @@ deny = ["edit_file", "run_shell_command"]
                 json!({"name": tname, "description": tname, "parameters": {"type": "object"}}),
                 |_| async { Ok(Output::text("ok")) },
             )
-            .with_door(impromptu_host::DoorClass::Read),
+            .with_door(impromptu_turn::DoorClass::Read),
         );
     }
 
@@ -1705,7 +1712,7 @@ deny = ["edit_file", "run_shell_command"]
 async fn jailed_inproc_spawn_blocks_cwd_and_source_cwd_escape_and_rebinds_worktree_strictly() {
     use impromptu_core::{EventQueue, Func};
     use impromptu_fs::{Fs, SafeFs};
-    use impromptu_host::{ContextToolExt, ContextTurnExt, ToolCall};
+    use impromptu_turn::{ContextToolExt, ContextTurnExt, ToolCall};
     use impromptu_shell::{SafeShell, Shell};
     use impromptu_workspace::RuntimeCwd;
 
@@ -2091,7 +2098,7 @@ async fn jailed_inproc_spawn_blocks_cwd_and_source_cwd_escape_and_rebinds_worktr
 #[tokio::test]
 async fn inproc_wildcard_role_policy_strips_supervisor_installs_policy_and_enforces_nested_depth() {
     use impromptu_core::{EventQueue, Func};
-    use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, ToolCall};
+    use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, ToolCall};
 
     let tmp = tempfile::tempdir().unwrap();
     let cfg_path = tmp.path().join("config.toml");
@@ -2117,21 +2124,21 @@ deny = ["agent_stop"]
     // Note: parent intentionally has NO `tool_policy` `Func` installed — `RolePolicyHook` in
     // `extensions` must still install the child role authorizer & `tool_policy` func on fork.
     struct TestRolePolicyHook;
-    impl impromptu_host::RolePolicyHook for TestRolePolicyHook {
+    impl impromptu_turn::RolePolicyHook for TestRolePolicyHook {
         fn load_and_install_role_policy(
             &self,
             child_ctx: &mut Context,
             config_path: Option<&std::path::Path>,
             role: Option<&str>,
-        ) -> Result<Option<impromptu_host::RoleToolFilter>, String> {
+        ) -> Result<Option<impromptu_turn::RoleToolFilter>, String> {
             let Some(cp) = config_path else {
                 return Ok(None);
             };
-            let root = impromptu_host::config::load_config_json(cp)?;
+            let root = impromptu_core::config::load_config_json(cp)?;
             let Some(roles) = root.get("roles").and_then(Value::as_object) else {
                 return Ok(None);
             };
-            let Some(entry) = impromptu_host::config::match_role_iter(roles.iter(), role) else {
+            let Some(entry) = impromptu_core::config::match_role_iter(roles.iter(), role) else {
                 return Ok(None);
             };
             let Some(tp) = entry.get("tool_policy").and_then(Value::as_object) else {
@@ -2147,24 +2154,24 @@ deny = ["agent_stop"]
                 .get("max_door")
                 .and_then(Value::as_str)
                 .map(|s| match s {
-                    "read" => impromptu_host::DoorClass::Read,
-                    "two_way" => impromptu_host::DoorClass::TwoWay,
-                    _ => impromptu_host::DoorClass::OneWay,
+                    "read" => impromptu_turn::DoorClass::Read,
+                    "two_way" => impromptu_turn::DoorClass::TwoWay,
+                    _ => impromptu_turn::DoorClass::OneWay,
                 });
-            struct MockDoorAuth(Option<impromptu_host::DoorClass>);
-            impl impromptu_host::ToolAuthorizer for MockDoorAuth {
+            struct MockDoorAuth(Option<impromptu_turn::DoorClass>);
+            impl impromptu_turn::ToolAuthorizer for MockDoorAuth {
                 fn filter_tool_names(
                     &self,
-                    _: &impromptu_host::TurnState,
-                    _: &std::collections::BTreeMap<String, impromptu_host::DoorClass>,
+                    _: &impromptu_turn::TurnState,
+                    _: &std::collections::BTreeMap<String, impromptu_turn::DoorClass>,
                 ) -> Option<Vec<String>> {
                     None
                 }
                 fn check_call<'a>(
                     &'a self,
-                    _: &'a impromptu_host::TurnState,
+                    _: &'a impromptu_turn::TurnState,
                     call: &'a ToolCall,
-                    door: impromptu_host::DoorClass,
+                    door: impromptu_turn::DoorClass,
                 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
                     let max = self.0;
                     let name = call.name.clone();
@@ -2183,16 +2190,16 @@ deny = ["agent_stop"]
                 json!({ "name": "tool_policy", "description": "policy", "parameters": { "type": "object" } }),
                 |_| async { Ok(Output::text("ok")) },
             ));
-            let auth: Arc<dyn impromptu_host::ToolAuthorizer> = Arc::new(MockDoorAuth(max_door));
+            let auth: Arc<dyn impromptu_turn::ToolAuthorizer> = Arc::new(MockDoorAuth(max_door));
             child_ctx.extensions.insert(auth);
-            Ok(Some(impromptu_host::RoleToolFilter {
+            Ok(Some(impromptu_turn::RoleToolFilter {
                 allow: str_list("allow"),
                 deny: str_list("deny"),
             }))
         }
     }
     let mut parent = Context::default();
-    let role_hook: Arc<dyn impromptu_host::RolePolicyHook> = Arc::new(TestRolePolicyHook);
+    let role_hook: Arc<dyn impromptu_turn::RolePolicyHook> = Arc::new(TestRolePolicyHook);
     parent.extensions.insert(role_hook);
     for tname in ["safe_op", "danger_op"] {
         parent.tool(Func::tool(
@@ -2209,7 +2216,7 @@ deny = ["agent_stop"]
             }),
             |_| async { Ok(Output::text("ok")) },
         )
-        .with_door(impromptu_host::DoorClass::OneWay),
+        .with_door(impromptu_turn::DoorClass::OneWay),
     );
     parent.install(&SpawnLimits { max_depth: 3, ..SpawnLimits::default() }).unwrap();
     let spawn = Spawn::new(SpawnConfig {
@@ -2475,10 +2482,13 @@ fn recorded_tape_log() -> &'static Mutex<Vec<RecordedTapeInstance>> {
 }
 
 fn ensure_test_rpc_builtins_registered() {
-    use impromptu_host::plugin::{
-        register_builtin_plugins, BuiltinEntry, CallbackDecl, CallbackMode, EventHandleResult,
-        PluginBuilder,
+    use impromptu_core::plugin::{
+        register_builtin_plugins,
+        BuiltinEntry,
+        CallbackDecl,
+        CallbackMode,
     };
+    use impromptu_turn::plugin::{EventHandleResult, PluginBuilder};
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
         register_builtin_plugins(vec![
@@ -2538,10 +2548,9 @@ fn ensure_test_rpc_builtins_registered() {
 #[tokio::test]
 async fn inproc_concurrent_workers_isolate_rpc_shell_fs_cwd_role_prompt_env_and_tape() {
     use impromptu_core::EventQueue;
-    use impromptu_host::plugin::{
-        plugin_spec_from_manifest_toml, ExecPlugins, PluginPolicyConfig,
-    };
-    use impromptu_host::{Message, Model, ModelReply, StreamChunk};
+    use impromptu_core::plugin::{plugin_spec_from_manifest_toml, PluginPolicyConfig};
+    use impromptu_turn::plugin::ExecPlugins;
+    use impromptu_turn::{Message, Model, ModelReply, StreamChunk};
 
     ensure_test_rpc_builtins_registered();
     let host_cwd_before = std::env::current_dir().unwrap();
@@ -2882,8 +2891,8 @@ priority = 2147483646
 #[tokio::test]
 async fn rpc_fs_plugin_rebinds_safe_fs_jail_for_provisioned_workspace_cwd() {
     use impromptu_core::EventQueue;
-    use impromptu_host::plugin::ExecPlugins;
-    use impromptu_host::ContextToolExt;
+    use impromptu_turn::plugin::ExecPlugins;
+    use impromptu_turn::ContextToolExt;
     use tokio_util::sync::CancellationToken;
 
     ensure_test_rpc_builtins_registered();
@@ -2966,7 +2975,7 @@ fn swarm_embedded_ui_assets_include_plugin_toml_omnibox_manifest() {
         .expect("plugins/swarm must embed plugin.toml for standalone imp binaries");
     let text = std::str::from_utf8(raw).expect("plugin.toml utf8");
     let parsed: Value =
-        impromptu_host::config::parse_toml_str(text).expect("parse embedded swarm plugin.toml");
+        impromptu_core::config::parse_toml_str(text).expect("parse embedded swarm plugin.toml");
     assert_eq!(parsed["ui"]["omnibox"]["enabled"], json!(true));
     assert!(
         parsed["ui"]["omnibox"]["node_tags"]

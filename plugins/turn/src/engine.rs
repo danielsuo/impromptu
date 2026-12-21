@@ -8,15 +8,15 @@ use crate::config::{
 use crate::contract;
 use crate::policy::{self, TurnErrorGuardState, TurnRetry, TURN_ERROR_GUARD_KEY};
 use crate::step::{
-    emit_tr, enter_park, match_wake_event, read_compaction_count, repair_unmatched_tool_calls,
-    reset_step_queue, resume_park, sleep_preemptible, step_model, step_tools, ParkedResume,
-    TurnCursor, TurnOutcome,
+    emit_repaired_tool_traces, emit_tr, emit_tr_uncancelled, enter_park, match_wake_event,
+    read_compaction_count, repair_unmatched_tool_calls_collect, reset_step_queue, resume_park,
+    sleep_preemptible, step_model, step_tools, ParkedResume, TurnCursor, TurnOutcome,
 };
 use impromptu_core::{
     has_pending_event, matches_event_pattern, shutdown_sources, state_get, Context, Event,
     EventQueue, Output, PreemptReason, Preempted, RefFut, RunDriver,
 };
-use impromptu_host::{
+use crate::{
     install_host_hooks, output_to_tool_text, ContextToolExt, ContextTurnExt, EventPartsExt,
     FuncToolExt, Message, StepDecision,
 };
@@ -154,10 +154,15 @@ async fn finish_turn(
     if let Some((plugin, reason, payload)) = denied {
         (td["plugin"], td["reason"], td["event"]) = (json!(plugin), json!(reason), payload);
     }
+    let mut repaired = Vec::new();
     ctx.update_turn_state(|s| {
-        let _ = repair_unmatched_tool_calls(Arc::make_mut(&mut s.messages), &repair_reason);
+        repaired =
+            repair_unmatched_tool_calls_collect(Arc::make_mut(&mut s.messages), &repair_reason);
         s.turns += 1;
     });
+    if !repaired.is_empty() {
+        emit_repaired_tool_traces(ctx, &t.q, num, &repaired).await;
+    }
     let _ = ctx.dispatch_turn_event(Event::new(TURN_DONE_EVENT, td), num, &t.q, &t.stop).await;
     reset_step_queue(&t.q, false);
     t.step = 0;
@@ -311,7 +316,10 @@ async fn step_ev(
         ("shutdown", _) => {
             ctx.update_turn_state(|s| s.shutting_down = true);
             if ev.payload["force"] == true {
-                return Some(Preempted::from_reason(PreemptReason::ForceShutdown));
+                return Some(Preempted {
+                    reason: PreemptReason::ForceShutdown,
+                    mid_turn_event: t.num.is_some().then(|| Box::new(ev)),
+                });
             }
             if t.num.is_some() {
                 emit_tr(ctx, t, "event", json!({"mid_turn": true}), json!(&ev), 0).await;
@@ -353,11 +361,11 @@ async fn step_ev(
 }
 
 fn is_non_turn(ev: &Event) -> bool {
-    impromptu_host::event_is_non_turn(ev)
+    crate::event_is_non_turn(ev)
 }
 
 fn triggers_turn(ev: &Event) -> bool {
-    impromptu_host::event_triggers_turn(ev)
+    crate::event_triggers_turn(ev)
 }
 
 /// Drive the turn loop on `ctx`: bare `Turn` makes a single attempt per step unless a
@@ -501,15 +509,25 @@ async fn handle_preemption(
     pre: Preempted,
     outcome: &mut Result<Output, String>,
 ) -> bool {
+    let trace_seq = t.num.unwrap_or_else(|| ctx.turn_state().turns);
     if let Some(ev) = pre.mid_turn_event {
-        emit_tr(ctx, t, "event", json!({"mid_turn": true}), json!(&ev), 0).await;
+        emit_tr_uncancelled(ctx, &t.q, trace_seq, "event", json!({"mid_turn": true}), json!(&ev))
+            .await;
     }
     reset_step_queue(&t.q, false);
     t.flush_partial_tool_results(ctx);
     let status_reason = pre.reason.status_reason().to_string();
+    let mut repaired = Vec::new();
     ctx.update_turn_state(|s| {
-        let _ = repair_unmatched_tool_calls(Arc::make_mut(&mut s.messages), &status_reason);
+        repaired =
+            repair_unmatched_tool_calls_collect(Arc::make_mut(&mut s.messages), &status_reason);
+        if pre.reason == PreemptReason::ForceShutdown {
+            s.shutting_down = true;
+        }
     });
+    if !repaired.is_empty() {
+        emit_repaired_tool_traces(ctx, &t.q, trace_seq, &repaired).await;
+    }
     if let Some(num) = t.num.take() {
         let mut td = json!({
             "turn": num,
@@ -522,7 +540,14 @@ async fn handle_preemption(
         if let Some(p) = pre.reason.interrupt_payload() {
             td["interrupt"] = p.clone();
         }
-        let _ = ctx.dispatch_turn_event(Event::new(TURN_DONE_EVENT, td), num, &t.q, &t.stop).await;
+        let uncancelled;
+        let td_stop = if pre.reason.is_force_stop() {
+            uncancelled = CancellationToken::new();
+            &uncancelled
+        } else {
+            &t.stop
+        };
+        let _ = ctx.dispatch_turn_event(Event::new(TURN_DONE_EVENT, td), num, &t.q, td_stop).await;
         t.step = 0;
         t.turn_error_retries = 0;
         t.reset_turn_guards(None);

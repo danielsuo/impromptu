@@ -7,18 +7,144 @@ use crate::backend::{
 };
 use crate::orm::TableSpec;
 use crate::scratch::{ScratchCommitRequest, ScratchCommitResponse};
-use impromptu_host::plugin::{
-    contract_method_spec, StoreOkResult, CORE_PLUGIN_RPC_VERSION, METHOD_PLUGIN_HELLO,
-    METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_core::plugin::{
+    TableDecl,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
 };
-pub use impromptu_host::plugin::{
-    METHOD_STORE_CLOSE, METHOD_STORE_COMMIT, METHOD_STORE_ENSURE_TABLE, METHOD_STORE_OPEN,
-    METHOD_STORE_READ, METHOD_STORE_TRY_READ_TABLE, METHOD_STORE_WATCH,
-};
-use impromptu_host::rpc::{MethodSpec, RpcError, RpcErrorCode};
+use impromptu_turn::plugin::contract_method_spec;
+use impromptu_core::rpc::{MethodSpec, RpcError, RpcErrorCode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+pub const METHOD_STORE_OPEN: &str = "store/open";
+pub const METHOD_STORE_CLOSE: &str = "store/close";
+pub const METHOD_STORE_ENSURE_TABLE: &str = "store/ensure_table";
+pub const METHOD_STORE_READ: &str = "store/read";
+pub const METHOD_STORE_TRY_READ_TABLE: &str = "store/try_read_table";
+pub const METHOD_STORE_COMMIT: &str = "store/commit";
+pub const METHOD_STORE_WATCH: &str = "store/watch";
+pub const METHOD_STORE_ENSURE_TABLES: &str = "store/ensure_tables";
+pub const METHOD_STORE_TABLE_QUERY: &str = "store/table_query";
+pub const METHOD_STORE_TABLE_GET: &str = "store/table_get";
+pub const METHOD_STORE_TABLE_PUT: &str = "store/table_put";
+pub const METHOD_STORE_TABLE_PATCH: &str = "store/table_patch";
+pub const METHOD_STORE_TABLE_DELETE: &str = "store/table_delete";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StoreTableFormat {
+    #[default]
+    Nested,
+    Flat,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct StoreEnsureTablesParams {
+    pub tables: Vec<TableDecl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct StoreOkResult {
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct StoreTableQueryParams {
+    pub table: String,
+    pub limit: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<StoreTableFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct StoreTableGetParams {
+    pub table: String,
+    pub pk: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<StoreTableFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct StoreTablePutParams {
+    pub table: String,
+    pub pk: Option<Value>,
+    pub row: Value,
+    pub expected_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<StoreTableFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct StoreTablePatchParams {
+    pub table: String,
+    pub pk: Value,
+    pub fields: BTreeMap<String, Value>,
+    pub expected_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<StoreTableFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct StoreTableDeleteParams {
+    pub table: String,
+    pub pk: Value,
+    pub expected_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<StoreTableFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct StoreRowsResult {
+    pub rows: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct StoreRowResult {
+    pub row: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct StoreDeletedResult {
+    pub deleted: bool,
+}
 
 pub const RPC_VERSION: u32 = CORE_PLUGIN_RPC_VERSION;
 pub const METHOD_STORE_OPEN_SIBLING: &str = "store/open_sibling";
@@ -342,6 +468,31 @@ pub fn store_methods() -> Vec<MethodSpec> {
             METHOD_STORE_PRUNE_EVENTS,
         ),
         MethodSpec::stream::<StoreWatchParams, StoreEvent, StoreWatchEnded>(METHOD_STORE_WATCH),
+    ]
+}
+
+/// Returns the host-side `store/*` table-bridge [`MethodSpec`] entries.
+pub fn store_host_methods() -> Vec<MethodSpec> {
+    vec![
+        MethodSpec::rpc::<StoreEnsureTablesParams, StoreOkResult>(METHOD_STORE_ENSURE_TABLES),
+        MethodSpec::rpc::<StoreTableQueryParams, StoreRowsResult>(METHOD_STORE_TABLE_QUERY),
+        MethodSpec::rpc::<StoreTableGetParams, StoreRowResult>(METHOD_STORE_TABLE_GET),
+        MethodSpec::rpc::<StoreTablePutParams, StoreRowResult>(METHOD_STORE_TABLE_PUT),
+        MethodSpec::rpc::<StoreTablePatchParams, StoreRowResult>(METHOD_STORE_TABLE_PATCH),
+        MethodSpec::rpc::<StoreTableDeleteParams, StoreDeletedResult>(METHOD_STORE_TABLE_DELETE),
+    ]
+}
+
+/// Returns the untyped `StoreBackend` contract [`MethodSpec`] entries.
+pub fn store_backend_methods() -> Vec<MethodSpec> {
+    vec![
+        MethodSpec::rpc::<Value, Value>(METHOD_STORE_OPEN),
+        MethodSpec::rpc::<Value, Value>(METHOD_STORE_CLOSE),
+        MethodSpec::rpc::<Value, Value>(METHOD_STORE_ENSURE_TABLE),
+        MethodSpec::rpc::<Value, Value>(METHOD_STORE_READ),
+        MethodSpec::rpc::<Value, Value>(METHOD_STORE_TRY_READ_TABLE),
+        MethodSpec::rpc::<Value, Value>(METHOD_STORE_COMMIT),
+        MethodSpec::stream::<Value, Value, Value>(METHOD_STORE_WATCH),
     ]
 }
 

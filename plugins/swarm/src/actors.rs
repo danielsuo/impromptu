@@ -2,7 +2,10 @@
 //! `tags = ["actor", "human"|"agent", "role:<r>", ...]`), `working_on` edges, liveness evaluation,
 //! and UI projections. Replaces the former `agents` ORM table completely.
 
-use crate::edges::EDGE_KIND_WORKING_ON;
+use crate::edges::{
+    is_actor_subject_edge_kind, EDGE_KIND_ASSIGNED_TO, EDGE_KIND_CLAIMS, EDGE_KIND_REVIEW_BY,
+    EDGE_KIND_WORKING_ON,
+};
 use crate::spawn::validate_endpoint_uri;
 use impromptu_store::backend::{
     canonical_agent_principal, canonical_caller_principal, canonical_human_principal, cas_conflict,
@@ -25,11 +28,227 @@ pub const TAG_USER_CREATED: &str = "user_created";
 pub const TAG_EPHEMERAL: &str = "ephemeral";
 pub const TAG_RETIRED: &str = "retired";
 pub const TAG_PREFIX_EPHEMERAL_FOR: &str = "ephemeral_for:";
+pub const TAG_PREFIX_MODEL: &str = "model:";
+pub const TAG_PREFIX_ROLE: &str = "role:";
+pub const TAG_PREFIX_HOST: &str = "host:";
+pub const TAG_PREFIX_SPAWNED_BY: &str = "spawned_by:";
 pub const META_MANUALLY_STOPPED: &str = "manually_stopped";
 pub const META_LIFECYCLE: &str = "lifecycle";
 pub const META_RETIRED: &str = "retired";
 pub const META_RETIRED_AT_MS: &str = "retired_at_ms";
 pub const META_RETIRED_REASON: &str = "retired_reason";
+
+/// Canonical agent roles supported by typed agent CRUD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    Worker,
+    Lead,
+    Reviewer,
+    Chat,
+    Service,
+}
+
+impl AgentRole {
+    pub const ALL: &'static [Self] =
+        &[Self::Worker, Self::Lead, Self::Reviewer, Self::Chat, Self::Service];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Worker => "worker",
+            Self::Lead => "lead",
+            Self::Reviewer => "reviewer",
+            Self::Chat => "chat",
+            Self::Service => "service",
+        }
+    }
+
+    pub fn tag(self) -> String {
+        format!("{TAG_PREFIX_ROLE}{}", self.as_str())
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "worker" => Ok(Self::Worker),
+            "lead" => Ok(Self::Lead),
+            "reviewer" => Ok(Self::Reviewer),
+            "chat" => Ok(Self::Chat),
+            "service" => Ok(Self::Service),
+            other => Err(format!(
+                "unknown agent role '{other}'; expected one of: worker, lead, reviewer, chat, service"
+            )),
+        }
+    }
+}
+
+/// Identifiers reserved by Store principals, routing, or HTTP endpoints (`/api/agents/bulk`).
+pub const RESERVED_AGENT_IDS: &[&str] = &[
+    "admin",
+    "agent",
+    "all",
+    "any",
+    "auto",
+    "bulk",
+    "default",
+    "editor",
+    "human",
+    "me",
+    "new",
+    "none",
+    "null",
+    "owner",
+    "role",
+    "root",
+    "self",
+    "store",
+    "supervisor",
+    "system",
+    "unknown",
+    "user",
+];
+
+const MAX_AGENT_ID_LEN: usize = 64;
+const MAX_CUSTOM_AGENT_TAGS: usize = 32;
+
+/// Typed error returned by [`actor_create_agent`] and [`actor_update_config`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentCrudError {
+    Invalid(String),
+    Conflict(String),
+    NotFound(String),
+    Store(String),
+}
+
+impl std::fmt::Display for AgentCrudError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(m) | Self::Conflict(m) | Self::NotFound(m) | Self::Store(m) => {
+                f.write_str(m)
+            }
+        }
+    }
+}
+
+/// Validated input for creating a new persisted agent actor node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCreateSpec {
+    pub id: String,
+    pub role: AgentRole,
+    pub model: Option<String>,
+    pub display_name: Option<String>,
+    pub description: Option<String>,
+    pub cwd: Option<String>,
+    pub host: Option<String>,
+    pub tags: Vec<String>,
+    pub keep_alive: bool,
+}
+
+/// Partial update applied atomically via CAS to an existing agent actor node without clobbering
+/// live `heartbeat_ms`, `endpoints`, `meta` (`active_turn`, `active_form`, etc.), or unrelated
+/// `spec` fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentUpdatePatch {
+    pub role: Option<AgentRole>,
+    pub model: Option<String>,
+    pub display_name: Option<String>,
+    pub description: Option<String>,
+    pub cwd: Option<String>,
+    pub host: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub keep_alive: Option<bool>,
+    pub expected_version: Option<u64>,
+}
+
+/// Result of deleting an actor node and removing dangling assignment/review/work edges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActorDeleteReport {
+    pub deleted: bool,
+    pub cleaned_edges: usize,
+}
+
+/// Strictly validates a bare agent ID for creation. Fails closed on empty values, any whitespace,
+/// `@` or `agent:` / `:` prefixes, invalid characters, leading `-`/`_`, and reserved names.
+pub fn validate_new_agent_id(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("agent id must not be empty".into());
+    }
+    if raw.chars().any(char::is_whitespace) {
+        return Err(format!("invalid agent id '{raw}': whitespace is not allowed"));
+    }
+    if raw.starts_with('@') {
+        return Err(format!("invalid agent id '{raw}': omit the leading '@' prefix"));
+    }
+    if raw.contains(':') {
+        return Err(format!(
+            "invalid agent id '{raw}': omit namespace prefixes such as 'agent:' and ':' characters"
+        ));
+    }
+    if raw.len() > MAX_AGENT_ID_LEN {
+        return Err(format!("invalid agent id: exceeds {MAX_AGENT_ID_LEN} characters"));
+    }
+    let bytes = raw.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err(format!(
+            "invalid agent id '{raw}': must start with an ASCII letter or digit"
+        ));
+    }
+    if !bytes.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+        return Err(format!(
+            "invalid agent id '{raw}': only ASCII letters, digits, '-' and '_' are allowed"
+        ));
+    }
+    let low = raw.to_ascii_lowercase();
+    if RESERVED_AGENT_IDS.contains(&low.as_str()) {
+        return Err(format!("agent id '{raw}' is reserved"));
+    }
+    let _ = canonical_agent_principal(raw)?;
+    Ok(raw.to_string())
+}
+
+fn is_managed_actor_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        TAG_ACTOR
+            | TAG_AGENT
+            | TAG_HUMAN
+            | TAG_OFFLINE
+            | TAG_RETIRED
+            | TAG_STANDING
+            | TAG_USER_CREATED
+            | TAG_EPHEMERAL
+            | "tool"
+            | "disabled"
+            | "pinned"
+    ) || tag.starts_with(TAG_PREFIX_ROLE)
+        || tag.starts_with(TAG_PREFIX_MODEL)
+        || tag.starts_with(TAG_PREFIX_HOST)
+        || tag.starts_with(TAG_PREFIX_EPHEMERAL_FOR)
+        || tag.starts_with(TAG_PREFIX_SPAWNED_BY)
+        || tag.starts_with("status:")
+}
+
+/// Validates and normalizes user-supplied custom tags on an agent, rejecting managed/system tags.
+pub fn validate_custom_agent_tags(raw_tags: &[String]) -> Result<Vec<String>, String> {
+    if raw_tags.len() > MAX_CUSTOM_AGENT_TAGS {
+        return Err(format!("too many tags: maximum is {MAX_CUSTOM_AGENT_TAGS}"));
+    }
+    let mut out = BTreeSet::new();
+    for raw in raw_tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 64 {
+            return Err(format!("tag '{trimmed}' exceeds 64 characters"));
+        }
+        let norm = normalize_tag(trimmed)?;
+        if is_managed_actor_tag(&norm) {
+            return Err(format!("tag '{trimmed}' is reserved and managed by the system"));
+        }
+        out.insert(norm);
+    }
+    Ok(out.into_iter().collect())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -180,7 +399,7 @@ impl Actor {
     }
 
     pub fn is_turn_active(&self) -> bool {
-        !self.offline && self.meta["active_turn"].as_bool() == Some(true)
+        !self.offline && self.meta[crate::activity::META_ACTIVE_TURN].as_bool() == Some(true)
     }
 
     pub fn parent_actor_id(&self) -> Option<String> {
@@ -289,23 +508,27 @@ pub fn is_protected_standing_actor(actor: &Actor) -> bool {
     if actor.is_human() && !actor.tags.iter().any(|t| t == TAG_AGENT) {
         return true;
     }
-    if collect_actor_marker_tags(actor).iter().any(|t| {
+    let markers = collect_actor_marker_tags(actor);
+    if markers.iter().any(|t| {
         matches!(
             t.trim().to_ascii_lowercase().as_str(),
-            TAG_STANDING
-                | TAG_USER_CREATED
-                | "service"
-                | "role:standing"
-                | "role:service"
-                | "role:lead"
-                | "role:reviewer"
-                | "role:chat"
+            TAG_STANDING | TAG_USER_CREATED | "service" | "role:standing" | "role:service"
+        )
+    }) {
+        return true;
+    }
+    if has_explicit_ephemeral_marker(actor) {
+        return false;
+    }
+    if markers.iter().any(|t| {
+        matches!(
+            t.trim().to_ascii_lowercase().as_str(),
+            "role:lead" | "role:reviewer" | "role:chat"
         )
     }) {
         return true;
     }
     actor.spec.get("keep_alive").and_then(Value::as_bool) == Some(true)
-        && !has_explicit_ephemeral_marker(actor)
 }
 
 /// Returns `true` when `actor` is an ephemeral worker (by structured tags/meta or legacy
@@ -556,23 +779,71 @@ pub fn human_list(store: &Store, handle: Option<&str>) -> Result<Vec<Actor>, Str
 }
 
 pub fn actor_delete(store: &Store, caller: &Caller, id: &str) -> Result<bool, String> {
+    Ok(actor_delete_with_report(store, caller, id)?.deleted)
+}
+
+/// Deletes an actor node and removes dangling `working_on`, `assigned_to`, `review_by`, and
+/// `claims` edges referencing it. Non-actor-subject edges are removed atomically in the caller's
+/// commit; actor-subject edges owned by the deleted agent (or another agent referencing it) are
+/// removed under that edge's `src` principal immediately after a `human:*` caller's `DeleteNode`
+/// commit succeeds (matching `mark_actor_offline` / `Store::delete_legacy_nodes`, because Store
+/// RPC rejects external `store` principals while `ProtectedWrites` gates `DeleteNode` first).
+pub fn actor_delete_with_report(
+    store: &Store,
+    caller: &Caller,
+    id: &str,
+) -> Result<ActorDeleteReport, String> {
     let actor_id = canonical_actor_id(id)?;
     let Some(cur) = store.node_get(&actor_id)? else {
-        return Ok(false);
+        return Ok(ActorDeleteReport::default());
     };
     if cur.deleted || !cur.has_tag(TAG_ACTOR) {
-        return Ok(false);
+        return Ok(ActorDeleteReport::default());
     }
     let actor_str = canonical_caller_principal(&caller.principal)?;
+    let is_store = is_store_principal(&actor_str);
+    let is_human = is_human_principal(&actor_str);
     let mut ops = Vec::new();
-    for e in store.edge_list_by_kind(Some(&actor_id), None, Some(EDGE_KIND_WORKING_ON))? {
-        if let Ok(dst) = Handle::parse(&e.dst) {
-            if is_store_principal(&actor_str) || actor_str == actor_id {
+    let mut deferred_by_src: BTreeMap<String, Vec<CommitOp>> = BTreeMap::new();
+    let mut seen_edges = BTreeSet::new();
+    let mut cleaned_edges = 0usize;
+    for kind in [
+        EDGE_KIND_WORKING_ON,
+        EDGE_KIND_ASSIGNED_TO,
+        EDGE_KIND_REVIEW_BY,
+        EDGE_KIND_CLAIMS,
+    ] {
+        let mut edges = store.edge_list_by_kind(Some(&actor_id), None, Some(kind))?;
+        edges.extend(store.edge_list_by_kind(None, Some(&actor_id), Some(kind))?);
+        for e in edges {
+            if !seen_edges.insert((e.src.clone(), e.dst.clone(), kind)) {
+                continue;
+            }
+            let Ok(dst) = Handle::parse(&e.dst) else {
+                continue;
+            };
+            let src_is_actor = is_agent_principal(&e.src)
+                || is_human_principal(&e.src)
+                || is_store_principal(&e.src);
+            let needs_subject = src_is_actor || is_actor_subject_edge_kind(kind);
+            if !needs_subject || is_store || actor_str == e.src {
                 ops.push(CommitOp::DeleteEdge {
                     actor: actor_str.clone(),
-                    src: actor_id.clone(),
+                    src: e.src,
                     dst,
-                    kind: Some(EDGE_KIND_WORKING_ON.into()),
+                    kind: Some(kind.into()),
+                });
+                cleaned_edges += 1;
+            } else if is_human
+                && !is_store_principal(&e.src)
+                && (e.src == actor_id || (e.dst == actor_id && is_agent_principal(&e.src)))
+            {
+                let src = e.src;
+                deferred_by_src.entry(src.clone()).or_default().push(CommitOp::DeleteEdge {
+                    actor: src.clone(),
+                    src,
+                    dst,
+                    kind: Some(kind.into()),
                 });
             }
         }
@@ -593,7 +864,17 @@ pub fn actor_delete(store: &Store, caller: &Caller, id: &str) -> Result<bool, St
             &ops,
         )
         .map_err(String::from)?;
-    Ok(true)
+    for (src, src_ops) in deferred_by_src {
+        let count = src_ops.len();
+        match store.commit_as(&Caller::raw(src), &[], &src_ops) {
+            Ok(_) => cleaned_edges += count,
+            // Scoped single-principal RPC sessions cannot act as the deleted agent principal;
+            // the actor node and non-actor-subject edges are already deleted above.
+            Err(CommitError::PermissionDenied(_)) => {}
+            Err(e) => return Err(String::from(e)),
+        }
+    }
+    Ok(ActorDeleteReport { deleted: true, cleaned_edges })
 }
 
 pub fn actor_handles_for(
@@ -668,8 +949,23 @@ fn actor_upsert_inner(
                 return Err(cas_conflict("actor", &actor_id, exp, cur_v));
             }
         }
-        let (tags, extra_handles) =
+        let (mut tags, extra_handles) =
             build_actor_tags_and_handles(&actor_id, is_human, existing.as_ref(), &req)?;
+        if !privileged_caller {
+            if let Some(ref cur) = existing {
+                let dropped_model = cur
+                    .tags
+                    .iter()
+                    .any(|t| t.starts_with(TAG_PREFIX_MODEL) && !tags.contains(t));
+                if dropped_model {
+                    let pinned = privileged_model_tags(store, &actor_id)?;
+                    if !pinned.is_empty() {
+                        tags.extend(pinned);
+                        tags = normalize_tags(tags)?;
+                    }
+                }
+            }
+        }
         let body = build_actor_body(is_human, now, existing.as_ref(), &req, extra_handles)?;
         let owner = existing.as_ref().map(|n| n.owner.clone()).unwrap_or_else(|| {
             if privileged_caller {
@@ -713,6 +1009,25 @@ fn actor_upsert_inner(
     Err(format!("actor_upsert CAS contention exceeded for '{actor_id}'"))
 }
 
+fn active_model_tag_from_parts(spec: Option<&Value>, meta: Option<&Value>) -> Option<String> {
+    let raw = spec
+        .and_then(|v| opt_trimmed(v.get("model").and_then(Value::as_str)))
+        .or_else(|| meta.and_then(|v| opt_trimmed(v.get("model").and_then(Value::as_str))))?;
+    normalize_tag(&format!("{TAG_PREFIX_MODEL}{raw}")).ok()
+}
+
+fn privileged_model_tags(store: &Store, actor_id: &str) -> Result<BTreeSet<String>, String> {
+    Ok(store
+        .tag_entries(Some(actor_id), None, None)?
+        .into_iter()
+        .filter(|e| {
+            e.tag.starts_with(TAG_PREFIX_MODEL)
+                && (is_human_principal(&e.source) || is_store_principal(&e.source))
+        })
+        .map(|e| e.tag)
+        .collect())
+}
+
 fn build_actor_tags_and_handles(
     actor_id: &str,
     is_human: bool,
@@ -726,9 +1041,13 @@ fn build_actor_tags_and_handles(
     tag_set.insert(if is_human { TAG_HUMAN } else { TAG_AGENT }.into());
     tag_set.remove(TAG_OFFLINE);
     tag_set.remove(TAG_RETIRED);
+    let mut req_model_tags: BTreeSet<String> = BTreeSet::new();
     for t in &req.tags {
         let nt = normalize_tag(t)?;
         if nt != TAG_OFFLINE && nt != TAG_RETIRED {
+            if nt.starts_with(TAG_PREFIX_MODEL) {
+                req_model_tags.insert(nt.clone());
+            }
             tag_set.insert(nt);
         }
     }
@@ -747,7 +1066,20 @@ fn build_actor_tags_and_handles(
                 extra_handles.push(clean);
             }
         } else {
-            tag_set.insert(normalize_tag(&clean)?);
+            let nt = normalize_tag(&clean)?;
+            if nt != TAG_OFFLINE && nt != TAG_RETIRED {
+                tag_set.insert(nt);
+            }
+        }
+    }
+    // Prune stale `model:*` tags AFTER merging `req.handles`, because callers pass
+    // `Actor::handles_list()` which echoes prior `model:*` tags back into `req.handles`.
+    if !req_model_tags.is_empty() {
+        tag_set.retain(|t| !t.starts_with(TAG_PREFIX_MODEL) || req_model_tags.contains(t));
+    } else if let Some(active) = active_model_tag_from_parts(req.spec.as_ref(), req.meta.as_ref()) {
+        if tag_set.iter().any(|t| t.starts_with(TAG_PREFIX_MODEL)) {
+            tag_set.retain(|t| !t.starts_with(TAG_PREFIX_MODEL) || t == &active);
+            tag_set.insert(active);
         }
     }
     Ok((normalize_tags(tag_set)?, extra_handles))
@@ -955,9 +1287,18 @@ fn actor_patch_field(
             owner: cur.owner.clone(),
             body: serde_json::to_value(&body).map_err(|e| e.to_string())?,
         }];
+        if is_spec
+            && (is_human_principal(&caller_principal) || is_store_principal(&caller_principal))
+            && patch_vec.iter().any(|(k, _)| k == "model")
+        {
+            append_model_tag_sync_ops(&cur, &body.spec, &caller_principal, &mut ops);
+        }
         if !is_spec
             && cur.has_tag(TAG_OFFLINE)
-            && patch_vec.iter().any(|(k, v)| k == "active_turn" && v.as_ref().and_then(Value::as_bool) == Some(true))
+            && patch_vec.iter().any(|(k, v)| {
+                k == crate::activity::META_ACTIVE_TURN
+                    && v.as_ref().and_then(Value::as_bool) == Some(true)
+            })
         {
             ops.push(CommitOp::RemoveTags {
                 id: aid.clone(),
@@ -966,11 +1307,9 @@ fn actor_patch_field(
             });
         }
         match store.commit_as(&Caller::raw(caller_principal.clone()), &pre, &ops) {
-            Ok(res) => {
-                let node = res
-                    .nodes
-                    .into_iter()
-                    .find(|n| n.id == aid)
+            Ok(_) => {
+                let node = store
+                    .node_get(&aid)?
                     .ok_or_else(|| format!("actor '{aid}' missing after patch"))?;
                 let wo = working_on_for_actor(store, &aid)?;
                 return Ok(Some(Actor::from_node(&node, wo)));
@@ -984,6 +1323,363 @@ fn actor_patch_field(
         }
     }
     Err(format!("actor_patch_meta CAS contention exceeded for '{aid}'"))
+}
+
+fn append_model_tag_sync_ops(
+    cur: &Node,
+    spec: &Value,
+    caller_principal: &str,
+    ops: &mut Vec<CommitOp>,
+) {
+    let existing: Vec<String> =
+        cur.tags.iter().filter(|t| t.starts_with(TAG_PREFIX_MODEL)).cloned().collect();
+    if existing.is_empty() {
+        return;
+    }
+    let next = active_model_tag_from_parts(Some(spec), None);
+    let stale: Vec<String> =
+        existing.iter().filter(|t| next.as_ref() != Some(*t)).cloned().collect();
+    if !stale.is_empty() {
+        ops.push(CommitOp::RemoveTags {
+            id: cur.id.clone(),
+            tags: stale,
+            actor: caller_principal.to_string(),
+        });
+    }
+    if let Some(tag) = next {
+        if !existing.iter().any(|t| t == &tag) {
+            ops.push(CommitOp::AddTags {
+                id: cur.id.clone(),
+                tags: vec![tag],
+                actor: caller_principal.to_string(),
+            });
+        }
+    }
+}
+
+fn validate_optional_host(raw: Option<&str>) -> Result<Option<String>, AgentCrudError> {
+    let Some(h) = opt_trimmed(raw) else {
+        return Ok(None);
+    };
+    if h.len() > 64
+        || h.starts_with('-')
+        || !h.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(AgentCrudError::Invalid(format!(
+            "invalid host '{h}': use 1..=64 ASCII letters, digits, '.', '-', or '_'"
+        )));
+    }
+    let _ = normalize_tag(&format!("{TAG_PREFIX_HOST}{h}")).map_err(AgentCrudError::Invalid)?;
+    Ok(Some(h))
+}
+
+fn validate_optional_text(
+    field: &str,
+    raw: Option<&str>,
+    max_len: usize,
+) -> Result<Option<String>, AgentCrudError> {
+    let Some(s) = opt_trimmed(raw) else {
+        return Ok(None);
+    };
+    if s.contains('\0') {
+        return Err(AgentCrudError::Invalid(format!("{field} must not contain NUL bytes")));
+    }
+    if s.chars().count() > max_len {
+        return Err(AgentCrudError::Invalid(format!(
+            "{field} exceeds {max_len} characters"
+        )));
+    }
+    Ok(Some(s))
+}
+
+fn validate_optional_cwd(raw: Option<&str>) -> Result<Option<String>, AgentCrudError> {
+    let Some(c) = opt_trimmed(raw) else {
+        return Ok(None);
+    };
+    if c.starts_with('-') || c.contains('\0') || c.chars().any(char::is_control) || c.len() > 1024 {
+        return Err(AgentCrudError::Invalid(format!("invalid cwd '{c}'")));
+    }
+    Ok(Some(c))
+}
+
+fn set_opt_spec_str(obj: &mut serde_json::Map<String, Value>, key: &str, val: Option<String>) {
+    match val {
+        Some(v) => {
+            obj.insert(key.to_string(), Value::String(v));
+        }
+        None => {
+            obj.remove(key);
+        }
+    }
+}
+
+/// Atomically creates a new `agent:<id>` actor node (`expected: 0`), failing closed on invalid,
+/// reserved, or duplicate (case-insensitive) IDs. Newly created agents start marked `offline` with
+/// `heartbeat_ms: None` until a live runtime registers/heartbeats.
+pub fn actor_create_agent(
+    store: &Store,
+    caller: &Caller,
+    input: AgentCreateSpec,
+) -> Result<Actor, AgentCrudError> {
+    let caller_principal =
+        canonical_caller_principal(&caller.principal).map_err(AgentCrudError::Invalid)?;
+    let id = validate_new_agent_id(&input.id).map_err(AgentCrudError::Invalid)?;
+    let actor_id = canonical_agent_principal(&id).map_err(AgentCrudError::Invalid)?;
+    let display_name = validate_optional_text("display_name", input.display_name.as_deref(), 120)?;
+    let description = validate_optional_text("description", input.description.as_deref(), 500)?;
+    let cwd = validate_optional_cwd(input.cwd.as_deref())?;
+    let host = validate_optional_host(input.host.as_deref())?;
+    let custom_tags =
+        validate_custom_agent_tags(&input.tags).map_err(AgentCrudError::Invalid)?;
+
+    let low = id.to_ascii_lowercase();
+    for existing in actor_list(store, None, None, None).map_err(AgentCrudError::Store)? {
+        if existing.short_id().eq_ignore_ascii_case(&low) {
+            return Err(AgentCrudError::Conflict(format!("agent '{id}' already exists")));
+        }
+    }
+
+    // Omit `TAG_OFFLINE` from the `human:*`-sourced `PutNode` so `ProtectedWrites` does not pin it
+    // as a privileged tag that blocks `agent:<id>` from clearing `offline` on startup/heartbeat;
+    // stamp it via `mark_actor_offline` (sourced to `agent:<id>`) immediately after creation.
+    let mut tag_set = BTreeSet::from([
+        TAG_ACTOR.to_string(),
+        TAG_AGENT.to_string(),
+        TAG_USER_CREATED.to_string(),
+        input.role.tag(),
+    ]);
+    if input.keep_alive {
+        tag_set.insert(TAG_STANDING.to_string());
+    }
+    if let Some(ref h) = host {
+        tag_set.insert(
+            normalize_tag(&format!("{TAG_PREFIX_HOST}{h}")).map_err(AgentCrudError::Invalid)?,
+        );
+    }
+    for t in custom_tags {
+        tag_set.insert(t);
+    }
+    let tags = normalize_tags(tag_set).map_err(AgentCrudError::Invalid)?;
+
+    let mut spec = serde_json::Map::new();
+    spec.insert("role".into(), json!(input.role.as_str()));
+    spec.insert("keep_alive".into(), json!(input.keep_alive));
+    set_opt_spec_str(&mut spec, "model", input.model);
+    set_opt_spec_str(&mut spec, "display_name", display_name);
+    set_opt_spec_str(&mut spec, "description", description);
+    set_opt_spec_str(&mut spec, "cwd", cwd);
+    set_opt_spec_str(&mut spec, "host", host);
+
+    let body = ActorBody {
+        endpoints: Vec::new(),
+        spec: Value::Object(spec),
+        meta: json!({ "status": TAG_OFFLINE }),
+        heartbeat_ms: None,
+    };
+    let ops = vec![CommitOp::PutNode {
+        id: Some(actor_id.clone()),
+        tags,
+        owner: caller_principal.clone(),
+        body: serde_json::to_value(&body).map_err(|e| AgentCrudError::Store(e.to_string()))?,
+    }];
+    let pre = vec![Precondition::NodeVersion { id: actor_id.clone(), expected: 0 }];
+    match store.commit_as(&Caller::raw(caller_principal), &pre, &ops) {
+        Ok(res) => {
+            let node = res
+                .nodes
+                .into_iter()
+                .find(|n| n.id == actor_id)
+                .ok_or_else(|| AgentCrudError::Store(format!("actor '{actor_id}' missing")))?;
+            mark_actor_offline(store, &actor_id);
+            let final_node = store
+                .node_get(&actor_id)
+                .map_err(AgentCrudError::Store)?
+                .filter(|n| !n.deleted)
+                .unwrap_or(node);
+            Ok(Actor::from_node(&final_node, None))
+        }
+        Err(CommitError::PreconditionFailed(_)) => {
+            Err(AgentCrudError::Conflict(format!("agent '{id}' already exists")))
+        }
+        Err(CommitError::Validation(m)) => Err(AgentCrudError::Invalid(m)),
+        Err(e) => Err(AgentCrudError::Store(e.to_string())),
+    }
+}
+
+/// Atomically updates an existing agent's configured `role`, `model`, metadata (`display_name`,
+/// `description`, `cwd`, `host`), custom `tags`, and `keep_alive` flag via CAS without modifying
+/// `heartbeat_ms`, `endpoints`, live `meta` (`active_turn`, `active_form`, etc.), or unrelated
+/// `spec` entries.
+pub fn actor_update_config(
+    store: &Store,
+    caller: &Caller,
+    actor_id: &str,
+    patch: AgentUpdatePatch,
+) -> Result<Actor, AgentCrudError> {
+    let caller_principal =
+        canonical_caller_principal(&caller.principal).map_err(AgentCrudError::Invalid)?;
+    let aid = canonical_agent_principal(actor_id).map_err(AgentCrudError::Invalid)?;
+    let display_name = match patch.display_name.as_deref() {
+        Some(v) => Some(validate_optional_text("display_name", Some(v), 120)?),
+        None => None,
+    };
+    let description = match patch.description.as_deref() {
+        Some(v) => Some(validate_optional_text("description", Some(v), 500)?),
+        None => None,
+    };
+    let cwd = match patch.cwd.as_deref() {
+        Some(v) => Some(validate_optional_cwd(Some(v))?),
+        None => None,
+    };
+    let host = match patch.host.as_deref() {
+        Some(v) => Some(validate_optional_host(Some(v))?),
+        None => None,
+    };
+    let custom_tags = match patch.tags.as_deref() {
+        Some(ts) => Some(validate_custom_agent_tags(ts).map_err(AgentCrudError::Invalid)?),
+        None => None,
+    };
+
+    for _ in 0..8 {
+        let Some(cur) = store
+            .node_get(&aid)
+            .map_err(AgentCrudError::Store)?
+            .filter(|n| !n.deleted && n.has_tag(TAG_ACTOR) && !n.has_tag(TAG_HUMAN))
+        else {
+            return Err(AgentCrudError::NotFound(format!(
+                "agent '{}' not found",
+                strip_agent_prefix(&aid)
+            )));
+        };
+        if let Some(exp) = patch.expected_version {
+            if cur.version != exp {
+                return Err(AgentCrudError::Conflict(cas_conflict(
+                    "actor",
+                    &aid,
+                    exp,
+                    cur.version,
+                )));
+            }
+        }
+        let mut body: ActorBody = serde_json::from_value(cur.body.clone()).unwrap_or_default();
+        let mut spec = match std::mem::take(&mut body.spec) {
+            Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        let mut add_tags = BTreeSet::new();
+        let mut remove_tags = BTreeSet::new();
+
+        if let Some(role) = patch.role {
+            let new_tag = role.tag();
+            spec.insert("role".into(), json!(role.as_str()));
+            for t in &cur.tags {
+                if t.starts_with(TAG_PREFIX_ROLE) && *t != new_tag {
+                    remove_tags.insert(t.clone());
+                }
+            }
+            if !cur.tags.iter().any(|t| t == &new_tag) {
+                add_tags.insert(new_tag);
+            }
+        }
+        if let Some(ref model) = patch.model {
+            spec.insert("model".into(), json!(model));
+        }
+        if let Some(ref v) = display_name {
+            set_opt_spec_str(&mut spec, "display_name", v.clone());
+        }
+        if let Some(ref v) = description {
+            set_opt_spec_str(&mut spec, "description", v.clone());
+        }
+        if let Some(ref v) = cwd {
+            set_opt_spec_str(&mut spec, "cwd", v.clone());
+        }
+        if let Some(ref v) = host {
+            set_opt_spec_str(&mut spec, "host", v.clone());
+            let next_tag = v
+                .as_deref()
+                .map(|h| normalize_tag(&format!("{TAG_PREFIX_HOST}{h}")))
+                .transpose()
+                .map_err(AgentCrudError::Invalid)?;
+            for t in &cur.tags {
+                if t.starts_with(TAG_PREFIX_HOST) && next_tag.as_ref() != Some(t) {
+                    remove_tags.insert(t.clone());
+                }
+            }
+            if let Some(nt) = next_tag {
+                if !cur.tags.iter().any(|t| t == &nt) {
+                    add_tags.insert(nt);
+                }
+            }
+        }
+        if let Some(ka) = patch.keep_alive {
+            spec.insert("keep_alive".into(), json!(ka));
+            if ka {
+                if !cur.tags.iter().any(|t| t == TAG_STANDING) {
+                    add_tags.insert(TAG_STANDING.to_string());
+                }
+            } else if cur.tags.iter().any(|t| t == TAG_STANDING) {
+                remove_tags.insert(TAG_STANDING.to_string());
+            }
+        }
+        if let Some(ref wanted) = custom_tags {
+            let wanted_set: BTreeSet<&str> = wanted.iter().map(String::as_str).collect();
+            for t in &cur.tags {
+                if !is_managed_actor_tag(t) && !wanted_set.contains(t.as_str()) {
+                    remove_tags.insert(t.clone());
+                }
+            }
+            for t in wanted {
+                if !cur.tags.iter().any(|c| c == t) {
+                    add_tags.insert(t.clone());
+                }
+            }
+        }
+
+        body.spec = Value::Object(spec);
+        let mut ops = vec![CommitOp::PutNode {
+            id: Some(aid.clone()),
+            tags: Vec::new(),
+            owner: cur.owner.clone(),
+            body: serde_json::to_value(&body).map_err(|e| AgentCrudError::Store(e.to_string()))?,
+        }];
+        if patch.model.is_some() {
+            append_model_tag_sync_ops(&cur, &body.spec, &caller_principal, &mut ops);
+        }
+        if !remove_tags.is_empty() {
+            ops.push(CommitOp::RemoveTags {
+                id: aid.clone(),
+                tags: remove_tags.into_iter().collect(),
+                actor: caller_principal.clone(),
+            });
+        }
+        if !add_tags.is_empty() {
+            ops.push(CommitOp::AddTags {
+                id: aid.clone(),
+                tags: add_tags.into_iter().collect(),
+                actor: caller_principal.clone(),
+            });
+        }
+        let pre = vec![Precondition::NodeVersion { id: aid.clone(), expected: cur.version }];
+        match store.commit_as(&Caller::raw(caller_principal.clone()), &pre, &ops) {
+            Ok(_) => {
+                let node = store
+                    .node_get(&aid)
+                    .map_err(AgentCrudError::Store)?
+                    .ok_or_else(|| AgentCrudError::Store(format!("actor '{aid}' missing")))?;
+                let wo = working_on_for_actor(store, &aid).map_err(AgentCrudError::Store)?;
+                return Ok(Actor::from_node(&node, wo));
+            }
+            Err(CommitError::PreconditionFailed(_)) if patch.expected_version.is_none() => {
+                continue;
+            }
+            Err(CommitError::PreconditionFailed(m)) => return Err(AgentCrudError::Conflict(m)),
+            Err(CommitError::Validation(m)) => return Err(AgentCrudError::Invalid(m)),
+            Err(e) => return Err(AgentCrudError::Store(e.to_string())),
+        }
+    }
+    Err(AgentCrudError::Conflict(format!(
+        "actor_update_config CAS contention exceeded for '{aid}'"
+    )))
 }
 
 pub fn actor_merge_meta(
@@ -1045,6 +1741,7 @@ fn touch_actor_heartbeat_inner(
         }
         let mut body: ActorBody = serde_json::from_value(cur.body).unwrap_or_default();
         body.heartbeat_ms = Some(now);
+        let active_model_tag = active_model_tag_from_parts(Some(&body.spec), Some(&body.meta));
         let Ok(val) = serde_json::to_value(&body) else { return };
         let mut ops = vec![CommitOp::PutNode {
             id: Some(aid.clone()),
@@ -1052,10 +1749,38 @@ fn touch_actor_heartbeat_inner(
             owner: cur.owner.clone(),
             body: val,
         }];
+        let mut remove_tags = Vec::new();
         if clear_offline && had_offline {
+            remove_tags.push(TAG_OFFLINE.to_string());
+        }
+        if let Some(ref active) = active_model_tag {
+            let stale: Vec<String> = cur
+                .tags
+                .iter()
+                .filter(|t| t.starts_with(TAG_PREFIX_MODEL) && *t != active)
+                .cloned()
+                .collect();
+            if !stale.is_empty() {
+                if let Ok(pinned) = privileged_model_tags(store, &aid) {
+                    let removable: Vec<String> =
+                        stale.into_iter().filter(|t| !pinned.contains(t)).collect();
+                    if !removable.is_empty() {
+                        remove_tags.extend(removable);
+                        if !cur.tags.iter().any(|t| t == active) {
+                            ops.push(CommitOp::AddTags {
+                                id: aid.clone(),
+                                tags: vec![active.clone()],
+                                actor: aid.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !remove_tags.is_empty() {
             ops.push(CommitOp::RemoveTags {
                 id: aid.clone(),
-                tags: vec![TAG_OFFLINE.into()],
+                tags: remove_tags,
                 actor: aid.clone(),
             });
         }
@@ -1088,7 +1813,7 @@ pub fn mark_actor_offline_as(store: &Store, caller: Option<&Caller>, id: &str) {
     let mut body: ActorBody = serde_json::from_value(cur.body).unwrap_or_default();
     let mut meta_changed = false;
     if let Some(obj) = body.meta.as_object_mut() {
-        meta_changed = obj.remove("active_turn").is_some();
+        meta_changed = crate::activity::clear_active_turn_meta(obj);
     }
     let mut ops = Vec::new();
     if caller_principal == aid || is_store_principal(&caller_principal) {
@@ -1149,7 +1874,7 @@ pub fn mark_actor_retired_as(
         }
         let mut meta_changed = false;
         if let Some(obj) = body.meta.as_object_mut() {
-            meta_changed |= obj.remove("active_turn").is_some();
+            meta_changed |= crate::activity::clear_active_turn_meta(obj);
             if obj.get(TAG_EPHEMERAL).and_then(Value::as_bool) != Some(true) {
                 obj.insert(TAG_EPHEMERAL.into(), json!(true));
                 meta_changed = true;

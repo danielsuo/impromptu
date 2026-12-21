@@ -1,6 +1,6 @@
 //! Typed Store ORM table (`models`) for model catalog, quota, and cooldown state.
 
-use impromptu_host::config::{redact_json, redact_secrets};
+use impromptu_core::redact::{redact_json, redact_secrets};
 use impromptu_store::{store_table, Caller, CommitOp, Filter, Store, TableQuery, VersionedRow};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -611,4 +611,171 @@ pub fn record_model_status(
         Ok(rec)
     })?;
     Ok(())
+}
+
+/// Canonical `[[objects]]` `kind` value used by any plugin that registers selectable models.
+pub const MODEL_OBJECT_KIND: &str = "model";
+
+fn default_option_available() -> bool {
+    true
+}
+
+/// Vendor-neutral model option contributed by any enabled plugin (e.g. `plugins/models` via the
+/// `models` Store table, or any plugin declaring `[[objects]] kind = "model"` or `[[models]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredModelOption {
+    pub id: String,
+    pub label: String,
+    pub source_plugin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default = "default_option_available")]
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+}
+
+fn non_empty_trimmed(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// Validates a model identifier's lexical shape (non-empty, `<= 128` ASCII bytes, no whitespace,
+/// control chars, or leading `-` CLI flag ambiguity).
+pub fn validate_model_id_syntax(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("model must not be empty".into());
+    }
+    if trimmed != raw || trimmed.chars().any(char::is_whitespace) {
+        return Err(format!("invalid model id '{raw}': whitespace is not allowed"));
+    }
+    if trimmed.len() > 128 {
+        return Err("invalid model id: exceeds 128 characters".into());
+    }
+    if trimmed.starts_with('-') || trimmed.contains("..") {
+        return Err(format!("invalid model id '{trimmed}'"));
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'+' | b'-'))
+    {
+        return Err(format!("invalid model id '{trimmed}': contains disallowed characters"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Projects a single active `models` table row into a [`RegisteredModelOption`].
+pub fn model_row_to_registered_option(
+    row: &VersionedRow<Model>,
+    now_ms: i64,
+) -> Option<RegisteredModelOption> {
+    let r = &row.record;
+    let id = r.id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let health = effective_model_health(&r.status, r.available, r.cooldown_until, now_ms);
+    let source_plugin = non_empty_trimmed(r.meta.get("source_plugin"))
+        .unwrap_or_else(|| crate::PLUGIN_NAME.to_string());
+    let label = {
+        let d = r.display_name.trim();
+        if d.is_empty() { id.to_string() } else { d.to_string() }
+    };
+    let provider = (!r.provider.trim().is_empty()).then(|| r.provider.trim().to_string());
+    let tier = (!r.tier.trim().is_empty()).then(|| r.tier.trim().to_string());
+    let status = (!health.status.trim().is_empty()).then(|| health.status.trim().to_string());
+    let mut aliases: Vec<String> = r
+        .meta
+        .get("aliases")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| non_empty_trimmed(Some(v)))
+        .filter(|a| a != id)
+        .collect();
+    aliases.sort();
+    aliases.dedup();
+    let available = health.available && !status_means_unavailable(&health.status);
+    Some(RegisteredModelOption {
+        id: id.to_string(),
+        label,
+        sources: vec![source_plugin.clone()],
+        source_plugin,
+        provider,
+        tier,
+        status,
+        available,
+        aliases,
+    })
+}
+
+/// Lists all non-expired models registered by `plugins/models` as [`RegisteredModelOption`]s.
+pub fn list_registered_model_options(
+    store: &Store,
+    now_ms: i64,
+) -> Result<Vec<RegisteredModelOption>, String> {
+    let rows = list_active_models(store, now_ms)?;
+    Ok(rows.iter().filter_map(|r| model_row_to_registered_option(r, now_ms)).collect())
+}
+
+/// Projects a generic JSON model object (from a plugin table row, node body, static object payload,
+/// or `UiModelCatalog` hook) into a [`RegisteredModelOption`].
+pub fn model_option_from_json(
+    val: &Value,
+    default_source_plugin: &str,
+) -> Option<RegisteredModelOption> {
+    let obj = val.as_object()?;
+    let raw_id = non_empty_trimmed(obj.get("slug"))
+        .or_else(|| non_empty_trimmed(obj.get("id")))
+        .or_else(|| non_empty_trimmed(obj.get("name")))?;
+    let id = strip_model_prefix(&raw_id).trim().to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let label = non_empty_trimmed(obj.get("display_name"))
+        .or_else(|| non_empty_trimmed(obj.get("label")))
+        .or_else(|| non_empty_trimmed(obj.get("title")))
+        .or_else(|| non_empty_trimmed(obj.get("name")))
+        .unwrap_or_else(|| id.clone());
+    let source_plugin = non_empty_trimmed(obj.get("source_plugin"))
+        .unwrap_or_else(|| default_source_plugin.to_string());
+    let provider =
+        non_empty_trimmed(obj.get("provider")).or_else(|| non_empty_trimmed(obj.get("backend")));
+    let tier = non_empty_trimmed(obj.get("tier"));
+    let status = non_empty_trimmed(obj.get("status"));
+    let explicit_avail = obj.get("available").and_then(Value::as_bool).unwrap_or(true);
+    let available =
+        explicit_avail && !status.as_deref().is_some_and(status_means_unavailable);
+    let mut aliases: Vec<String> = obj
+        .get("aliases")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| non_empty_trimmed(Some(v)))
+        .filter(|a| a != &id)
+        .collect();
+    if let Some(orig_id) = non_empty_trimmed(obj.get("id")) {
+        if orig_id != id && !aliases.contains(&orig_id) {
+            aliases.push(orig_id);
+        }
+    }
+    aliases.sort();
+    aliases.dedup();
+    Some(RegisteredModelOption {
+        id,
+        label,
+        sources: vec![source_plugin.clone()],
+        source_plugin,
+        provider,
+        tier,
+        status,
+        available,
+        aliases,
+    })
 }

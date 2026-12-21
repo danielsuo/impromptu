@@ -1,7 +1,7 @@
 //! Feature-toggle & plugin-disable modularity regression tests (`post-090805`).
 
 use impromptu::{resolve_effective_oop_specs, AgentServices, AgentServicesInitOpts};
-use impromptu_host::plugin::{CapabilitySet, PluginSpec};
+use impromptu_core::plugin::{CapabilitySet, PluginSpec};
 use impromptu_services::check_plugin_contracts_with_producers;
 use std::collections::BTreeSet;
 use std::path::PathBuf;

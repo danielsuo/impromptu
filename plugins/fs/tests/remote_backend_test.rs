@@ -1,7 +1,7 @@
 //! Hermetic behavioral tests for `ContainerBackend` and `RemoteSshBackend` (`ReadOperations`).
 
 use impromptu_core::{Func, Input, Output};
-use impromptu_host::ToolCall;
+use impromptu_turn::ToolCall;
 use impromptu_fs::{
     resolve_remote_rel_path, ContainerBackend, Fs, ReadOperations, RemoteSshBackend,
 };

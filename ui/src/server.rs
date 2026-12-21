@@ -1,7 +1,9 @@
 //! Loopback-first async HTTP + SSE server over [`impromptu_store::Store`] built on `axum`.
 
 use crate::auth::{auth_middleware, authority_host, csrf_origin_middleware};
-use crate::hot_reload::{read_binary_stamp, spawn_frontend_watcher, wait_for_binary_update};
+use crate::hot_reload::{
+    read_binary_stamp, spawn_ui_watcher, wait_for_binary_update, UiWatchScope,
+};
 use crate::multistore::{mount_configured_stores, MountedStore};
 use crate::services::{UiCachesHook, UiReadCache};
 use crate::sse::{
@@ -19,7 +21,7 @@ use axum::http::{uri::Authority, HeaderMap, Method, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::{body::Body, routing::get, Json};
-use impromptu_host::config::{is_loopback_host, opt_trimmed, strip_brackets};
+use impromptu_core::config::{is_loopback_host, opt_trimmed, strip_brackets};
 use impromptu_store::{
     epoch_now_ms as now_epoch_ms, validate_non_empty, CommitError, Store, StoreError,
 };
@@ -62,7 +64,7 @@ pub(crate) struct AppState {
     pub(crate) models_refresh_lock: Arc<Mutex<()>>,
     pub(crate) effective_checker: Option<Arc<dyn UpstreamUpdateChecker>>,
     pub(crate) restart_target: Arc<StdMutex<Option<PathBuf>>>,
-    pub(crate) plugin_host: Arc<impromptu_host::plugin::PluginHost>,
+    pub(crate) plugin_host: Arc<impromptu_services::plugin_host::PluginHost>,
     pub(crate) plugin_bridge: Arc<crate::plugins::UiPluginBridge>,
     pub(crate) presence: Arc<crate::api_presence::PresenceRegistry>,
     pub(crate) frames: Arc<crate::frame::FrameRegistry>,
@@ -151,10 +153,30 @@ pub(crate) fn hdr<'a>(hdrs: &'a HeaderMap, name: &str) -> Option<&'a str> {
     hdrs.get(name).and_then(|v| v.to_str().ok())
 }
 
+#[derive(Clone)]
+struct ServerStores {
+    active: watch::Receiver<ActiveStore>,
+    mounted: watch::Receiver<Vec<MountedStore>>,
+    read_cache: Arc<UiReadCache>,
+}
+
+impl ServerStores {
+    /// Cancels reconnect backoff on every UI-held store so shutdown fails fast when a shared Store
+    /// daemon exits concurrently, while leaving live connections usable.
+    fn cancel_reconnects(&self) {
+        self.active.borrow().store.cancel_reconnect();
+        for m in self.mounted.borrow().iter() {
+            m.store.cancel_reconnect();
+        }
+        self.read_cache.cancel_background_store_reconnects();
+    }
+}
+
 pub struct ServerHandle {
     addr: SocketAddr,
     ui_drive: Arc<crate::api_ui_drive::UiDriveHub>,
     stop: CancellationToken,
+    stores: ServerStores,
     restart_target: Arc<StdMutex<Option<PathBuf>>>,
     task: Option<JoinHandle<()>>,
 }
@@ -202,6 +224,7 @@ impl ServerHandle {
         }
     }
     pub async fn shutdown(mut self) {
+        self.stores.cancel_reconnects();
         self.stop.cancel();
         if let Some(t) = self.task.take() {
             let _ = t.await;
@@ -210,6 +233,7 @@ impl ServerHandle {
 }
 impl Drop for ServerHandle {
     fn drop(&mut self) {
+        self.stores.cancel_reconnects();
         self.stop.cancel();
         if let Some(t) = &self.task {
             t.abort();
@@ -383,7 +407,7 @@ fn spawn_update_poller(ctx: UpdatePollerCtx) {
 }
 
 struct UiPluginHostHandle {
-    host: Arc<impromptu_host::plugin::PluginHost>,
+    host: Arc<impromptu_services::plugin_host::PluginHost>,
     bridge: Arc<crate::plugins::UiPluginBridge>,
     task: JoinHandle<()>,
 }
@@ -418,7 +442,11 @@ fn spawn_ui_plugin_host(
     if cfg.hot_reload {
         extra_env.insert("IMP_FS_HOT_RELOAD".into(), "1".into());
         let mut watch_paths = Vec::new();
-        if let Some(ref fe) = cfg.frontend_dir {
+        if let Some(ref root) = cfg.ui_assets_root {
+            if root.exists() {
+                watch_paths.push(root.to_string_lossy().into_owned());
+            }
+        } else if let Some(ref fe) = cfg.frontend_dir {
             watch_paths.push(fe.to_string_lossy().into_owned());
         }
         if let Some(ref cp) = cfg.config_path {
@@ -436,7 +464,7 @@ fn spawn_ui_plugin_host(
             extra_env.insert("IMP_FS_WATCH_PATHS".into(), watch_paths.join(","));
         }
     }
-    let host_cfg = impromptu_host::plugin::PluginHostConfig {
+    let host_cfg = impromptu_services::plugin_host::PluginHostConfig {
         agent_id: "ui-plugin-host".into(),
         cfg_path: cfg.config_path.clone(),
         user_cfg_path: user_overlay_path,
@@ -467,7 +495,7 @@ fn spawn_ui_plugin_host(
         active.clone(),
         cfg.config_path.clone(),
     ));
-    let host = Arc::new(impromptu_host::plugin::PluginHost::new(
+    let host = Arc::new(impromptu_services::plugin_host::PluginHost::new(
         host_cfg,
         desired,
         emit_sink,
@@ -519,7 +547,7 @@ fn spawn_ui_plugin_host(
 
 fn spawn_trace_and_usage_workers(
     active: &watch::Sender<ActiveStore>,
-    plugin_host: &Arc<impromptu_host::plugin::PluginHost>,
+    plugin_host: &Arc<impromptu_services::plugin_host::PluginHost>,
     trace_events: &broadcast::Sender<crate::trace_rpc::TraceEntry>,
     trace_wake: &Arc<Notify>,
     poll_ms: u64,
@@ -591,6 +619,14 @@ fn init_store_and_skills(
     let store = services
         .store
         .ok_or_else(|| "AgentServices::init returned no store".to_string())?;
+    if let Err(e) = crate::plugins::sync_plugin_channels_to_store(
+        &store,
+        cfg.config_path.as_deref(),
+        &cfg.plugin_roots,
+        &cfg.builtin_plugin_roots,
+    ) {
+        eprintln!("warning: plugin channel sync skipped: {e}");
+    }
     seed_store_skills_and_blobs(&store, cfg.config_path.as_deref())?;
     cfg.diagnostics = AgentServices::merge_diagnostics(&cfg.diagnostics, services.diagnostics);
     let primary_path = services
@@ -621,8 +657,20 @@ pub async fn start_server_with(
     let (frontend_gen, _) = watch::channel(0u64);
     let read_cache = Arc::new(UiReadCache::new());
     read_cache.set_frontend_gen(frontend_gen.subscribe());
+    if cfg.ui_assets_root.is_some() {
+        let init_ver = crate::hot_reload::compute_ui_build_fingerprint(&cfg).ui_build_id;
+        *crate::services::rw_write(&read_cache.ui_version) = Some((0, init_ver));
+    }
     cfg.caches = Some(UiCachesHook(Arc::clone(&read_cache)));
     let (store, primary_path, store_opener) = init_store_and_skills(&mut cfg)?;
+    if let Err(e) = crate::plugins::sync_plugin_channels_to_store(
+        &store,
+        cfg.config_path.as_deref(),
+        &cfg.plugin_roots,
+        &cfg.builtin_plugin_roots,
+    ) {
+        eprintln!("warning: startup plugin channel sync skipped: {e}");
+    }
     let (primary_id, mounted_vec) = mount_configured_stores(&cfg, &store, &store_opener)?;
     let (mounted, _) = watch::channel(mounted_vec);
     let (active, _) = watch::channel(ActiveStore {
@@ -632,10 +680,17 @@ pub async fn start_server_with(
         generation: 1,
     });
     let fs_wake = Arc::new(Notify::new());
-    if let Some(ref dir) = cfg.frontend_dir {
-        let iv = Duration::from_millis(cfg.poll_ms.min(75));
-        spawn_frontend_watcher(
-            dir.clone(),
+    let watch_scope = UiWatchScope::from_server_config(&cfg);
+    if (cfg.hot_reload || cfg.ui_assets_root.is_some()) && watch_scope.has_watch_targets() {
+        let iv = if cfg.ui_assets_root.is_some() && !cfg.hot_reload {
+            Duration::from_millis(cfg.poll_ms.clamp(25, 250))
+        } else if cfg.ui_assets_root.is_some() {
+            Duration::from_millis(cfg.poll_ms.min(250))
+        } else {
+            Duration::from_millis(cfg.poll_ms.min(75))
+        };
+        spawn_ui_watcher(
+            watch_scope,
             iv,
             frontend_gen.clone(),
             Arc::clone(&fs_wake),
@@ -736,6 +791,11 @@ pub async fn start_server_with(
         read_cache,
         settings_state,
         transcribe,
+    };
+    let stores = ServerStores {
+        active: state.active.subscribe(),
+        mounted: state.mounted.subscribe(),
+        read_cache: Arc::clone(&state.read_cache),
     };
     let warm_state = state.clone();
     let warm_stop = stop.clone();
@@ -846,13 +906,19 @@ pub async fn start_server_with(
             crate::asset_pack::security_headers_middleware,
         ));
     let sc = stop.clone();
+    let task_stores = stores.clone();
     let task = tokio::spawn(async move {
         let _keep_upd_rx = update_status_rx;
+        let shutdown_stores = task_stores.clone();
         drop(
             axum::serve(ln, app)
-                .with_graceful_shutdown(sc.cancelled_owned())
+                .with_graceful_shutdown(async move {
+                    sc.cancelled().await;
+                    shutdown_stores.cancel_reconnects();
+                })
                 .await,
         );
+        task_stores.cancel_reconnects();
         let _ = host_loop_task.await;
         plugin_host.shutdown().await;
     });
@@ -860,6 +926,7 @@ pub async fn start_server_with(
         addr,
         ui_drive,
         stop,
+        stores,
         restart_target,
         task: Some(task),
     })
@@ -956,7 +1023,7 @@ pub async fn serve_with_hot_reload(
     };
     println!("store-ui listening on http://{addr}");
     let stop = handle.stop.clone();
-    impromptu_host::process::arm_parent_death_signal(&stop);
+    impromptu_core::child::arm_parent_death_signal(&stop);
     let stop_wait = handle.stop.clone();
     let wb = async {
         match watch_bin.as_deref() {
@@ -1086,8 +1153,6 @@ pub(crate) fn if_none_match_hit(headers: &HeaderMap, etag: &str) -> bool {
     })
 }
 
-const EMBEDDED_LLMS_TXT: &str = include_str!("../dist/llms.txt");
-const EMBEDDED_CUSTOM_ELEMENTS_JSON: &str = include_str!("../dist/custom-elements.json");
 const MAX_UI_DOC_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Loads a generated `ui/dist/<file_name>` doc from `frontend_dir` using `asset_pack`'s confined
@@ -1182,15 +1247,23 @@ fn ui_dist_doc_response(
 }
 
 async fn handle_llms_txt(State(s): State<AppState>, headers: HeaderMap) -> Response {
-    let body = load_ui_dist_doc(s.cfg.frontend_dir.as_deref(), "llms.txt", EMBEDDED_LLMS_TXT);
+    let overlay = crate::asset_pack::UiAssetOverlay::from_config(&s.cfg);
+    let effective_ui = overlay.effective_ui_dir();
+    let body = load_ui_dist_doc(
+        effective_ui.as_deref(),
+        "llms.txt",
+        crate::asset_pack::embedded_llms_txt(),
+    );
     ui_dist_doc_response(&headers, "text/plain; charset=utf-8", body)
 }
 
 async fn handle_custom_elements_json(State(s): State<AppState>, headers: HeaderMap) -> Response {
+    let overlay = crate::asset_pack::UiAssetOverlay::from_config(&s.cfg);
+    let effective_ui = overlay.effective_ui_dir();
     let body = load_ui_dist_doc(
-        s.cfg.frontend_dir.as_deref(),
+        effective_ui.as_deref(),
         "custom-elements.json",
-        EMBEDDED_CUSTOM_ELEMENTS_JSON,
+        crate::asset_pack::embedded_custom_elements_json(),
     );
     ui_dist_doc_response(&headers, "application/json", body)
 }
@@ -1198,15 +1271,45 @@ async fn handle_custom_elements_json(State(s): State<AppState>, headers: HeaderM
 pub(crate) const SW_VERSION_PLACEHOLDER: &str = "__IMP_UI_VERSION__";
 const READYZ_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 
-fn cached_ui_version(s: &AppState) -> String {
-    let gen = *s.frontend_gen.borrow();
-    if let Some((cached_gen, ver)) = crate::services::rw_read(&s.read_cache.ui_version).as_ref() {
-        if *cached_gen == gen {
-            return ver.clone();
+/// Returns the current `ui_version`. When `IMP_UI_ASSETS_ROOT` is configured, recomputes the
+/// stat-cached fingerprint on demand and bumps `frontend_gen` immediately if it changed so
+/// `/readyz`, `/healthz`, `/api/state`, and SSE `frontend_reload` never lag behind an atomic swap.
+pub(crate) async fn refresh_ui_version(s: &AppState) -> String {
+    if s.cfg.ui_assets_root.is_none() {
+        let gen = *s.frontend_gen.borrow();
+        if let Some((cached_gen, ver)) =
+            crate::services::rw_read(&s.read_cache.ui_version).as_ref()
+        {
+            if *cached_gen == gen {
+                return ver.clone();
+            }
         }
+        let ver = crate::hot_reload::compute_ui_build_fingerprint(&s.cfg).ui_build_id;
+        *crate::services::rw_write(&s.read_cache.ui_version) = Some((gen, ver.clone()));
+        return ver;
     }
-    let ver = crate::hot_reload::compute_ui_version(s.cfg.frontend_dir.as_deref());
-    *crate::services::rw_write(&s.read_cache.ui_version) = Some((gen, ver.clone()));
+    let scope = UiWatchScope::from_server_config(&s.cfg);
+    let ver = match tokio::task::spawn_blocking(move || {
+        crate::hot_reload::compute_ui_build_fingerprint_scope(&scope).ui_build_id
+    })
+    .await
+    {
+        Ok(v) => v,
+        Err(_) => crate::hot_reload::compute_ui_build_fingerprint(&s.cfg).ui_build_id,
+    };
+    let mut slot = crate::services::rw_write(&s.read_cache.ui_version);
+    let changed = slot.as_ref().is_some_and(|(_, prev)| prev != &ver);
+    let gen = if changed {
+        let mut next_gen = 0;
+        s.frontend_gen.send_modify(|g| {
+            *g = g.saturating_add(1);
+            next_gen = *g;
+        });
+        next_gen
+    } else {
+        *s.frontend_gen.borrow()
+    };
+    *slot = Some((gen, ver.clone()));
     ver
 }
 
@@ -1242,7 +1345,7 @@ async fn handle_healthz(State(s): State<AppState>) -> Response {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    let ui_version = cached_ui_version(&s);
+    let ui_version = refresh_ui_version(&s).await;
     probe_json_response(status, ok, ok, &s.boot_id, &ui_version)
 }
 
@@ -1273,7 +1376,7 @@ async fn handle_readyz(State(s): State<AppState>) -> Response {
     } else {
         StatusCode::SERVICE_UNAVAILABLE
     };
-    let ui_version = cached_ui_version(&s);
+    let ui_version = refresh_ui_version(&s).await;
     probe_json_response(status, ok, store_ok, &s.boot_id, &ui_version)
 }
 
@@ -1351,6 +1454,8 @@ pub(crate) fn surface1_hex(theme: &str, dark: bool, more_contrast: bool) -> &'st
         ("warm-paper", false) => "#f7f3ed",
         ("terminal", true) => "#0c1110",
         ("terminal", false) => "#f2f5f4",
+        ("terminal-one-dark", true) => "#282c34",
+        ("terminal-one-dark", false) => "#f3f4f6",
         (_, true) => "#101012",
         (_, false) => "#fbfbfa",
     }
@@ -1360,19 +1465,20 @@ pub(crate) fn surface1_hex(theme: &str, dark: bool, more_contrast: bool) -> &'st
 pub(crate) struct ResolvedServerUiTheme {
     pub theme: &'static str,
     pub scheme_pref: &'static str,
-    pub effective_scheme: &'static str,
     pub contrast_pref: &'static str,
-    pub effective_contrast: &'static str,
     pub color_scheme_meta: &'static str,
     pub surface1_hex: &'static str,
     pub manifest_href: String,
+    pub logo: crate::logo::LogoColors,
 }
 
 fn normalize_builtin_theme(raw: &str) -> &'static str {
     match raw.trim() {
+        "default" => "default",
         "warm-paper" => "warm-paper",
         "terminal" => "terminal",
-        _ => "default",
+        "terminal-one-dark" => "terminal-one-dark",
+        _ => crate::settings::DEFAULT_UI_THEME_ID,
     }
 }
 
@@ -1413,6 +1519,7 @@ fn parse_imp_theme_cookie(
                 "default" => "default",
                 "warm-paper" => "warm-paper",
                 "terminal" => "terminal",
+                "terminal-one-dark" => "terminal-one-dark",
                 _ => continue,
             };
             let scheme = match parts[1] {
@@ -1452,12 +1559,12 @@ pub(crate) fn resolve_server_ui_theme(
         .as_ref()
         .and_then(|c| c.theme.as_deref())
         .map(normalize_builtin_theme)
-        .unwrap_or("default");
+        .unwrap_or(crate::settings::DEFAULT_UI_THEME_ID);
     let mut scheme_pref = ui
         .as_ref()
         .and_then(|c| c.color_scheme.as_deref())
         .map(normalize_scheme_pref)
-        .unwrap_or("system");
+        .unwrap_or(crate::settings::DEFAULT_UI_COLOR_SCHEME);
     let mut contrast_pref = ui
         .as_ref()
         .and_then(|c| c.contrast.as_deref())
@@ -1514,9 +1621,9 @@ pub(crate) fn resolve_server_ui_theme(
         _ => "light dark",
     };
     let hex = surface1_hex(theme, effective_dark, more_contrast);
-    let manifest_href = if theme == "default"
-        && scheme_pref == "system"
-        && !effective_dark
+    let manifest_href = if theme == crate::settings::DEFAULT_UI_THEME_ID
+        && scheme_pref == crate::settings::DEFAULT_UI_COLOR_SCHEME
+        && effective_dark
         && !more_contrast
     {
         "/manifest.webmanifest".to_string()
@@ -1526,41 +1633,50 @@ pub(crate) fn resolve_server_ui_theme(
             )
     };
 
+    let logo = crate::logo::resolve_logo_colors_from_path(cfg_path);
+
     ResolvedServerUiTheme {
         theme,
         scheme_pref,
-        effective_scheme,
         contrast_pref,
-        effective_contrast,
         color_scheme_meta,
         surface1_hex: hex,
         manifest_href,
+        logo,
     }
 }
 
 fn render_themed_manifest(
     raw: &[u8],
     cfg_path: Option<&std::path::Path>,
+    logo: crate::logo::LogoColors,
     headers: Option<&HeaderMap>,
     query: Option<&str>,
 ) -> Vec<u8> {
     let resolved = resolve_server_ui_theme(cfg_path, headers, query);
-    if resolved.theme == "default"
-        && resolved.effective_scheme == "light"
-        && resolved.effective_contrast == "normal"
-    {
-        return raw.to_vec();
-    }
-    let hex = resolved.surface1_hex;
     let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(raw) else {
         return raw.to_vec();
     };
     if let Some(obj) = val.as_object_mut() {
+        let hex = resolved.surface1_hex;
         obj.insert(
             "background_color".into(),
             serde_json::Value::String(hex.into()),
         );
         obj.insert("theme_color".into(), serde_json::Value::String(hex.into()));
+        let logo_v = logo.cache_key();
+        if let Some(icons) = obj.get_mut("icons").and_then(serde_json::Value::as_array_mut) {
+            for icon in icons {
+                if let Some(src_val) = icon.get_mut("src") {
+                    if let Some(src) = src_val.as_str() {
+                        let base = src.split('?').next().unwrap_or(src);
+                        if crate::logo::LogoAsset::from_path(base).is_some() {
+                            *src_val = serde_json::Value::String(format!("{base}?v={logo_v}"));
+                        }
+                    }
+                }
+            }
+        }
         if let Ok(out) = serde_json::to_vec_pretty(&val) {
             return out;
         }
@@ -1577,8 +1693,24 @@ async fn handle_static_asset(
     if matches!(uri.path(), "/" | "/index.html") {
         return crate::asset_pack::handle_shell(State(s), m, headers).await;
     }
-    let (ct, cc, body) = if uri.path() == "/sw.js" {
-        let sw = crate::asset_pack::read_service_worker(s.cfg.frontend_dir.as_deref())
+    let logo_asset = crate::logo::LogoAsset::from_path(uri.path());
+    if logo_asset.is_some() && !matches!(m, Method::GET | Method::HEAD) {
+        return Err(ApiErr(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method not allowed".into(),
+        ));
+    }
+    let (ct, cc, body) = if let Some(asset) = logo_asset {
+        let colors = crate::logo::resolve_server_logo_colors(&s.cfg);
+        let rendered = crate::logo::render_logo_asset(asset, colors);
+        (
+            asset.content_type(),
+            "no-cache",
+            std::borrow::Cow::Owned(rendered.to_vec()),
+        )
+    } else if uri.path() == "/sw.js" {
+        let overlay = crate::asset_pack::UiAssetOverlay::from_config(&s.cfg);
+        let sw = crate::asset_pack::read_service_worker(&overlay)
             .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
         (
             sw.content_type,
@@ -1586,7 +1718,14 @@ async fn handle_static_asset(
             std::borrow::Cow::Owned(sw.body),
         )
     } else {
-        read_asset(s.cfg.frontend_dir.as_deref(), uri.path())
+        let overlay = crate::asset_pack::UiAssetOverlay::from_config(&s.cfg);
+        if overlay.root.is_some()
+            && overlay.overlay_ui_dir_checked() == crate::asset_pack::OverlayDir::Rejected
+        {
+            return Err(ApiErr::not_found("not found"));
+        }
+        let effective_ui = overlay.effective_ui_dir();
+        read_asset(effective_ui.as_deref(), uri.path())
             .ok_or_else(|| ApiErr::not_found("not found"))?
     };
     if !matches!(m, Method::GET | Method::HEAD) {
@@ -1597,9 +1736,11 @@ async fn handle_static_asset(
     }
     let is_manifest = matches!(uri.path(), "/manifest.webmanifest" | "/manifest.json");
     let payload = if is_manifest {
+        let logo = crate::logo::resolve_server_logo_colors(&s.cfg);
         render_themed_manifest(
             body.as_ref(),
             s.cfg.config_path.as_deref(),
+            logo,
             Some(&headers),
             uri.query(),
         )
@@ -1636,6 +1777,12 @@ async fn handle_static_asset(
         if let Ok(v) = HeaderValue::from_str(&tag) {
             resp.headers_mut().insert(header::ETAG, v);
         }
+    }
+    if logo_asset.is_some_and(crate::logo::LogoAsset::is_svg) {
+        resp.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(crate::asset_pack::SANDBOX_ASSET_CSP),
+        );
     }
     if is_manifest {
         resp.headers_mut().insert(
@@ -1736,11 +1883,13 @@ mod probe_tests {
                        h: &HeaderMap| {
             ui_dist_doc_response(h, ct, load_ui_dist_doc(dir, rel, fb))
         };
+        let embedded_llms = crate::asset_pack::embedded_llms_txt();
+        let embedded_cem = crate::asset_pack::embedded_custom_elements_json();
         let embedded = respond(
             None,
             "llms.txt",
             "text/plain; charset=utf-8",
-            EMBEDDED_LLMS_TXT,
+            embedded_llms,
             &HeaderMap::new(),
         );
         assert_eq!(embedded.status(), StatusCode::OK);
@@ -1773,7 +1922,7 @@ mod probe_tests {
         let bytes = axum::body::to_bytes(embedded.into_body(), 64 * 1024)
             .await
             .unwrap();
-        assert_eq!(bytes.as_ref(), EMBEDDED_LLMS_TXT.as_bytes());
+        assert_eq!(bytes.as_ref(), embedded_llms.as_bytes());
 
         // Conditional If-None-Match short-circuits to 304 Not Modified with zero body bytes.
         let mut cond = HeaderMap::new();
@@ -1782,7 +1931,7 @@ mod probe_tests {
             None,
             "llms.txt",
             "text/plain; charset=utf-8",
-            EMBEDDED_LLMS_TXT,
+            embedded_llms,
             &cond,
         );
         assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
@@ -1797,7 +1946,7 @@ mod probe_tests {
             None,
             "custom-elements.json",
             "application/json",
-            EMBEDDED_CUSTOM_ELEMENTS_JSON,
+            embedded_cem,
             &HeaderMap::new(),
         );
         assert_eq!(cem_resp.status(), StatusCode::OK);
@@ -1824,7 +1973,7 @@ mod probe_tests {
             Some(dir.path()),
             "llms.txt",
             "text/plain; charset=utf-8",
-            EMBEDDED_LLMS_TXT,
+            embedded_llms,
             &cond,
         );
         assert_eq!(over.status(), StatusCode::OK);
@@ -1838,7 +1987,7 @@ mod probe_tests {
             Some(dir.path()),
             "llms.txt",
             "text/plain; charset=utf-8",
-            EMBEDDED_LLMS_TXT,
+            embedded_llms,
             &HeaderMap::new(),
         );
         assert_eq!(bad_utf8.status(), StatusCode::FORBIDDEN);
@@ -1861,7 +2010,7 @@ mod probe_tests {
                 Some(dir.path()),
                 "llms.txt",
                 "text/plain; charset=utf-8",
-                EMBEDDED_LLMS_TXT,
+                embedded_llms,
                 &HeaderMap::new(),
             );
             assert_eq!(sym_leaf.status(), StatusCode::FORBIDDEN);
@@ -1877,7 +2026,7 @@ mod probe_tests {
                 Some(sym_root.path()),
                 "llms.txt",
                 "text/plain; charset=utf-8",
-                EMBEDDED_LLMS_TXT,
+                embedded_llms,
                 &HeaderMap::new(),
             );
             assert_eq!(sym_dir.status(), StatusCode::FORBIDDEN);
@@ -1911,6 +2060,153 @@ mod probe_tests {
         assert_eq!(
             build_guardrails_redirect_location(Some("bad\r\nhdr=1&window=5m")),
             "/?view=guardrails&window=5m"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_cancels_store_reconnects_without_breaking_live_peer() {
+        use impromptu_store::{RpcStoreOpener, SharedStoreServer, StoreOpener as _, StoreTarget};
+
+        let dir = tempfile::Builder::new()
+            .prefix("ui-rc-")
+            .tempdir_in("/tmp")
+            .expect("short tempdir for unix socket");
+        let sock_path = dir.path().join("s.sock");
+        let primary_db = dir.path().join("p.db");
+        let secondary_db = dir.path().join("m.db");
+        let cfg_path = dir.path().join("cfg.toml");
+        std::fs::write(&cfg_path, "[plugins]\npaths = []\n").expect("write cfg");
+
+        let store_srv = {
+            let cp = cfg_path.clone();
+            let sp = sock_path.clone();
+            tokio::task::spawn_blocking(move || {
+                SharedStoreServer::spawn(None, Some(&cp), &sp).expect("spawn shared store server")
+            })
+            .await
+            .expect("join spawn shared store server")
+        };
+
+        let mut cfg = ServerConfig::new(primary_db.clone());
+        cfg.port = 0;
+        cfg.hot_reload = false;
+        cfg.config_path = Some(cfg_path);
+        cfg.store_socket = Some(sock_path.clone());
+        cfg.stores = vec![("sec".into(), secondary_db.clone())];
+
+        let handle = start_server(cfg.clone()).await.expect("start ui server");
+        let active_store = handle.stores.active.borrow().store.clone();
+        let mounted_store = handle
+            .stores
+            .mounted
+            .borrow()
+            .iter()
+            .find(|m| m.store_id == "sec")
+            .expect("secondary mounted store")
+            .store
+            .clone();
+        let bg_store = {
+            let cache = Arc::clone(&handle.stores.read_cache);
+            let c = cfg.clone();
+            let fb = active_store.clone();
+            let p = primary_db.clone();
+            tokio::task::spawn_blocking(move || cache.background_store(&c, &fb, &p))
+                .await
+                .expect("join bg_store")
+        };
+        assert!(
+            !Arc::ptr_eq(bg_store.backend(), active_store.backend()),
+            "expected dedicated background RPC store connection"
+        );
+
+        // Separate driver handles confirm: (a) live peers stay usable after cancel_reconnects(),
+        // (b) background_store stops opening new RPC connections once closing, and
+        // (c) drop_background_store cancels reconnect on evicted dedicated connections.
+        let open_rpc = |path: PathBuf| {
+            let sock = sock_path.clone();
+            tokio::task::spawn_blocking(move || {
+                RpcStoreOpener::default()
+                    .with_store_socket(&sock)
+                    .open(&StoreTarget::Sqlite(path))
+                    .expect("open rpc store")
+            })
+        };
+        let live_active = open_rpc(primary_db.clone()).await.expect("join live_active");
+        let live_mounted = open_rpc(secondary_db.clone()).await.expect("join live_mounted");
+        let live_cache = Arc::new(UiReadCache::new());
+        let (live_act_tx, live_act_rx) = watch::channel(ActiveStore {
+            store: live_active.clone(),
+            store_path: primary_db.clone(),
+            store_id: "default".into(),
+            generation: 1,
+        });
+        let (live_mnt_tx, live_mnt_rx) = watch::channel(vec![MountedStore {
+            store_id: "sec".into(),
+            store: live_mounted.clone(),
+            store_path: secondary_db.clone(),
+            is_primary: false,
+        }]);
+        let live_stores = ServerStores {
+            active: live_act_rx,
+            mounted: live_mnt_rx,
+            read_cache: Arc::clone(&live_cache),
+        };
+        live_stores.cancel_reconnects();
+        let (la, lm) = (live_active.clone(), live_mounted.clone());
+        tokio::task::spawn_blocking(move || {
+            assert!(la.sync_meta().is_ok(), "live active peer must stay usable");
+            assert!(lm.sync_meta().is_ok(), "live mounted peer must stay usable");
+        })
+        .await
+        .expect("join live check");
+        let after_close = live_cache.background_store(&cfg, &live_active, &secondary_db);
+        assert!(
+            Arc::ptr_eq(after_close.backend(), live_active.backend()),
+            "closing UiReadCache must return fallback instead of opening a new RPC store"
+        );
+        drop((live_act_tx, live_mnt_tx, live_stores));
+
+        let evict_cache = Arc::new(UiReadCache::new());
+        let evicted_bg = {
+            let cache = Arc::clone(&evict_cache);
+            let c = cfg.clone();
+            let fb = active_store.clone();
+            let p = primary_db.clone();
+            tokio::task::spawn_blocking(move || cache.background_store(&c, &fb, &p))
+                .await
+                .expect("join evicted_bg")
+        };
+        assert!(!Arc::ptr_eq(evicted_bg.backend(), active_store.backend()));
+
+        // Stop and unlink the shared Unix-socket store server to mirror concurrent
+        // PR_SET_PDEATHSIG(SIGTERM) exit, then start reads so drivers enter reconnect backoff.
+        tokio::task::spawn_blocking(move || drop(store_srv))
+            .await
+            .expect("join drop shared store server");
+
+        let probes: Vec<_> = [active_store, mounted_store, bg_store, evicted_bg, live_mounted]
+            .into_iter()
+            .map(|st| tokio::task::spawn_blocking(move || st.sync_meta()))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let started = std::time::Instant::now();
+        evict_cache.drop_background_store(&primary_db);
+        tokio::time::timeout(Duration::from_secs(3), handle.shutdown())
+            .await
+            .expect("ServerHandle::shutdown stalled on dead store reconnect backoff");
+        for (idx, probe) in probes.into_iter().enumerate() {
+            let res = tokio::time::timeout(Duration::from_secs(3), probe)
+                .await
+                .unwrap_or_else(|_| panic!("store probe {idx} stalled on reconnect backoff"))
+                .expect("join probe");
+            assert!(res.is_err(), "store probe {idx} should fail once server stops");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "shutdown + reconnect cancellation took {:?}",
+            started.elapsed()
         );
     }
 }

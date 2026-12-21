@@ -17,7 +17,7 @@ const BaseEl = (typeof HTMLElement !== 'undefined' ? HTMLElement : class {}) as 
 const DEF_EDGE = 24, COMMIT_RATIO = 0.3, MIN_COMMIT = 56, COMMIT_VEL = 0.55;
 const UPGRADE = ['stack', 'onPop', 'edgeWidth', 'keepAlive', 'history'] as const;
 const FOCUSABLE = 'a[href],button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])';
-const NO_SWIPE = 'input[type="range"],[role="slider"],imp-slider,imp-canvas-annotator,[data-no-edge-swipe]';
+const NO_SWIPE = 'input[type="range"],[role="slider"],imp-slider,imp-canvas-annotator,iframe,imp-frame,[data-no-edge-swipe]';
 const SHEETS = 'imp-drawer[open]:not([pin="docked"]),imp-sheet[open]';
 const inertMap = new WeakMap<HTMLElement, { n: number; wasInert: boolean; wasAria: string | null }>();
 const clampEdge = (n: number): number => (Number.isFinite(n) ? Math.min(APP_EDGE_BACK_MAX_PX, Math.max(OS_EDGE_GUARD_PX, Math.round(n))) : DEF_EDGE);
@@ -35,12 +35,15 @@ function setRefInert(el: HTMLElement, on: boolean, owned: Set<HTMLElement>): voi
   if (!c.wasInert) { el.inert = false; el.removeAttribute('inert'); }
   if (c.wasAria !== null) el.setAttribute('aria-hidden', c.wasAria); else el.removeAttribute('aria-hidden');
 }
-function inHScroll(host: HTMLElement, t: EventTarget | null): boolean {
-  if (!(t instanceof Element)) return false;
-  if (t.closest(NO_SWIPE)) return true;
-  const win = host.ownerDocument.defaultView;
-  for (let el: Element | null = t; el && el !== host; el = el.parentElement) {
-    const ox = el instanceof HTMLElement && el.scrollWidth > el.clientWidth + 1 ? (win?.getComputedStyle(el).overflowX ?? '') : '';
+/** Returns `true` when `target` lies inside a horizontally scrollable descendant, frame, or drag control of `host`. */
+export function isInHorizontalScroller(host: HTMLElement, target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object' || (target as Partial<Element>).nodeType !== 1) return false;
+  const el0 = target as Element;
+  const hit = typeof el0.closest === 'function' ? el0.closest(NO_SWIPE) : null;
+  if (hit && hit !== host && (typeof host.contains !== 'function' || host.contains(hit))) return true;
+  const win = host.ownerDocument?.defaultView;
+  for (let el: Element | null = el0; el && el !== host; el = el.parentElement) {
+    const ox = el.scrollWidth > el.clientWidth + 1 && win ? win.getComputedStyle(el).overflowX : '';
     if (ox === 'auto' || ox === 'scroll') return true;
   }
   return false;
@@ -100,7 +103,7 @@ export class ImpNavStack extends BaseEl {
     attachDrag(this, {
       signal: ac.signal, role: 'swipe-row', axis: 'x',
       canStart: (ev) => {
-        if (!this.canPop || isElementInert(this) || isBlocked(this) || inHScroll(this, ev.target)) return false;
+        if (!this.canPop || isElementInert(this) || isBlocked(this) || isInHorizontalScroller(this, ev.target)) return false;
         const r = this.getBoundingClientRect(), d = isRtl(this) ? r.right - ev.clientX : ev.clientX - r.left;
         return r.width > 0 && d >= 0 && d <= this.edgeWidth;
       },

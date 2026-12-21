@@ -1,6 +1,6 @@
 //! Store-free child OS process-group lifecycle, lineage env, and log-tail helpers.
 
-use impromptu_host::process::ChildProcessGroup;
+use impromptu_core::child::ChildProcessGroup;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
@@ -103,6 +103,10 @@ pub struct ProcessSpec {
     pub child_depth: u32,
     pub log_path: Option<PathBuf>,
     pub pipe_stdin: bool,
+    /// When `true` (and `pipe_stdin` is `false`), spawns without `PR_SET_PDEATHSIG` /
+    /// `kill_on_drop` and sets `IMP_DIE_WITH_PARENT=0` so the child survives a graceful
+    /// supervisor restart and can be re-adopted by its persisted PID.
+    pub survive_parent_shutdown: bool,
 }
 
 /// Live OS child process wrapped in its own process group.
@@ -145,11 +149,11 @@ pub fn spawn_process_group(spec: &ProcessSpec) -> Result<ProcessChild, String> {
     if spec.program.as_os_str().is_empty() {
         return Err("child program path must not be empty".into());
     }
+    let survive = spec.survive_parent_shutdown && !spec.pipe_stdin;
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .current_dir(&spec.cwd)
-        .stdin(if spec.pipe_stdin { Stdio::piped() } else { Stdio::null() })
-        .env("IMP_DIE_WITH_PARENT", "1");
+        .stdin(if spec.pipe_stdin { Stdio::piped() } else { Stdio::null() });
     for key in SCRUBBED_PARENT_ENV {
         cmd.env_remove(key);
     }
@@ -159,7 +163,8 @@ pub fn spawn_process_group(spec: &ProcessSpec) -> Result<ProcessChild, String> {
         }
         cmd.env(k, v);
     }
-    cmd.env(ENV_PARENT_AGENT_ID, &spec.parent_id)
+    cmd.env("IMP_DIE_WITH_PARENT", if survive { "0" } else { "1" })
+        .env(ENV_PARENT_AGENT_ID, &spec.parent_id)
         .env(ENV_SPAWN_DEPTH, spec.child_depth.to_string());
 
     if let Some(ref lp) = spec.log_path {
@@ -175,7 +180,7 @@ pub fn spawn_process_group(spec: &ProcessSpec) -> Result<ProcessChild, String> {
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
 
-    let mut group = ChildProcessGroup::spawn(cmd, true)
+    let mut group = ChildProcessGroup::spawn(cmd, !survive)
         .map_err(|e| format!("spawn '{}': {e}", spec.program.display()))?;
     let (stdin, _, _) = group.take_std_pipes();
     let pid = group.id();
@@ -266,4 +271,28 @@ pub fn read_log_tail(path: &Path, max_bytes: usize, max_lines: usize) -> Option<
     }
     let start = lines.len().saturating_sub(max_lines);
     Some(lines[start..].join("\n"))
+}
+
+/// Looks up `key` in a NUL-delimited `/proc/<pid>/environ` buffer.
+pub fn environ_value<'a>(raw: &'a [u8], key: &str) -> Option<&'a str> {
+    let key_bytes = key.as_bytes();
+    for entry in raw.split(|&b| b == 0) {
+        if entry.len() > key_bytes.len()
+            && entry.starts_with(key_bytes)
+            && entry[key_bytes.len()] == b'='
+        {
+            return std::str::from_utf8(&entry[key_bytes.len() + 1..]).ok();
+        }
+    }
+    None
+}
+
+/// Returns `true` when a NUL-delimited `/proc/<pid>/environ` buffer marks an ephemeral pool child
+/// spawned with `survive_parent_shutdown` (`IMP_DIE_WITH_PARENT=0` plus non-empty `IMP_POOL_ROLE`
+/// and `IMP_SCOPE_ID`).
+pub fn environ_is_detached_pool_child(raw: &[u8]) -> bool {
+    let non_empty = |k: &str| environ_value(raw, k).is_some_and(|v| !v.trim().is_empty());
+    environ_value(raw, "IMP_DIE_WITH_PARENT") == Some("0")
+        && non_empty("IMP_POOL_ROLE")
+        && non_empty("IMP_SCOPE_ID")
 }

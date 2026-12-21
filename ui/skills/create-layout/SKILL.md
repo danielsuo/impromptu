@@ -146,9 +146,10 @@ tables = ["agents", "board_items"] # Allowlist; fail-closed 403 otherwise
 -   **Workbench layout (`plugins/workbench/ui/layouts/default.layout.json`)**:
     Standard `ui/core/mount.ts` JSON tree (`imp-shell`, `topbar`, 4-view `views`
     deck, collapsible `thread`, `bottombar`).
--   **Component & layout inventory (`verifiers/doctor.sh --strict`)**:
-    Keep `skills/developing-impromptu-ui/references/feature-map.md`, `ui/dist/llms.txt`,
-    and `ui/dist/custom-elements.json` synced via `./ui/scripts/build_frontend.sh`.
+-   **Component & layout inventory (`verifiers/doctor.sh --strict`)**: Keep
+    `plugins/flywheel/skills/flywheel/references/ui-feature-map.md`,
+    `ui/dist/llms.txt`, and `ui/dist/custom-elements.json` synced via
+    `./ui/scripts/build_frontend.sh`.
 
 ```bash
 ./ui/scripts/build_frontend.sh

@@ -1,13 +1,13 @@
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt, OutputTurnExt};
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt, OutputTurnExt};
+#[path = "common/mod.rs"]
 mod common;
 
 use common::{reply_text, EchoModel, MockModel};
-use impromptu_host::plugin::{
+use impromptu_turn::plugin::{
     ExecPlugins, HelloParams, HelloReply, PluginManifest, ShutdownParams, CORE_PLUGIN_RPC_VERSION,
     METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use impromptu_core::{Context, Event, EventQueue, Output};
 use impromptu_turn::{
     run_plugin_io, summarize_turn_error, TurnConfig, Turn, TurnRuntime,
@@ -147,7 +147,7 @@ async fn exec_plugins_loads_manifest_and_drives_turn_callbacks() {
 async fn turn_plugin_in_turn_background_spawn_does_not_block_turn_and_emits_completion_event() {
     use common::AsyncModel;
     use impromptu_core::{Func, Output};
-    use impromptu_host::{Message, ModelReply};
+    use impromptu_turn::{Message, ModelReply};
     use std::sync::{atomic::{AtomicUsize, Ordering}, Mutex};
     use tokio::sync::Notify;
 
@@ -609,10 +609,10 @@ fn manifest_matches_contract_constants() {
 
 #[tokio::test]
 async fn live_ndjson_rpc_methods_and_hello_match_contract_and_builder() {
-    use impromptu_host::plugin::{
+    use impromptu_turn::plugin::{
         EventHandleResult, EventParams, HelloReply, HostContext, ShutdownParams,
     };
-    use impromptu_host::rpc::{MethodSpec, RpcPeer, RpcRegistry};
+    use impromptu_core::rpc::{MethodSpec, RpcPeer, RpcRegistry};
     use impromptu_turn::{contract, plugin_builder, TurnRuntime, TURN_DONE_EVENT, TURN_START_EVENT};
     use std::process::Stdio;
 
@@ -737,7 +737,7 @@ async fn live_ndjson_rpc_methods_and_hello_match_contract_and_builder() {
         .expect_err("malformed plugin/hello config must fail closed");
     assert_eq!(
         bad_err.code,
-        impromptu_host::rpc::RpcErrorCode::InvalidParams.code(),
+        impromptu_core::rpc::RpcErrorCode::InvalidParams.code(),
         "expected -32602 InvalidParams for malformed TurnConfig, got: {bad_err:?}"
     );
 
@@ -904,7 +904,7 @@ async fn live_ndjson_rpc_methods_and_hello_match_contract_and_builder() {
 #[tokio::test]
 async fn turn_plugin_reads_turn_config_from_external_state_io() {
     use impromptu_core::{StateFn, StatePutFn};
-    use impromptu_host::{ChunkSink, ContextTurnExt, Message, Model, ModelReply};
+    use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model, ModelReply};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let backing = Arc::new(Mutex::new(std::collections::BTreeMap::from([(
@@ -970,7 +970,7 @@ async fn turn_plugin_reads_turn_config_from_external_state_io() {
     let mut ctx = Context::with_model(Arc::new(RetryModel(Arc::clone(&attempts))));
     ctx.set_state_io(get.clone(), put.clone());
     ctx.on("always_retry", ["model.error"], |_, _| async {
-        Ok(impromptu_host::OutputTurnExt::with_retry(
+        Ok(impromptu_turn::OutputTurnExt::with_retry(
             Output::default(),
             true,
         ))
@@ -1003,7 +1003,7 @@ async fn turn_plugin_reads_turn_config_from_external_state_io() {
     let mut ctx2 = Context::with_model(Arc::new(RetryModel(Arc::clone(&attempts2))));
     ctx2.set_state_io(get, put);
     ctx2.on("always_retry", ["model.error"], |_, _| async {
-        Ok(impromptu_host::OutputTurnExt::with_retry(
+        Ok(impromptu_turn::OutputTurnExt::with_retry(
             Output::default(),
             true,
         ))
@@ -1021,8 +1021,8 @@ async fn turn_plugin_reads_turn_config_from_external_state_io() {
 
 #[tokio::test]
 async fn turn_vs_turn_retry_capability_policy_decoupling_in_proc_and_oop() {
-    use impromptu_host::plugin::GroupConfigEntry;
-    use impromptu_host::ModelReply;
+    use impromptu_turn::plugin::GroupConfigEntry;
+    use impromptu_turn::ModelReply;
     use impromptu_turn::{
         StructuredModelError, TurnRetry, TURN_ERROR_GUARD_KEY, TURN_RETRY_NAME,
     };

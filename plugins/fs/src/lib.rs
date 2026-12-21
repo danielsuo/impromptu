@@ -1,6 +1,7 @@
 //! Path-jailed filesystem tools (`read_file`, `edit_file`, `glob`, `grep`) and general
 //! `notify`-backed file watching & hot-reload (`fs_watch`, `fs_unwatch`, `fs_list_watches`).
 
+pub mod attachments;
 pub mod backend;
 pub mod contract;
 pub mod dry_run;
@@ -10,10 +11,10 @@ pub mod remote;
 mod runtime;
 pub mod watcher;
 
-use impromptu_host::config::timeout_secs;
+use impromptu_core::config::timeout_secs;
 pub(crate) use impromptu_core::lock_or_recover;
 use impromptu_core::{Func, Input};
-use impromptu_host::{ContextToolExt, ContextTurnExt, ToolCall};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, ToolCall};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -151,7 +152,7 @@ impl Fs {
     }
 
     pub fn from_env_map(env: &std::collections::BTreeMap<String, String>) -> Self {
-        use impromptu_host::plugin::env_or_process;
+        use impromptu_core::plugin::env_or_process;
         let mut cfg = Self::default();
         if let Some(r) = env_or_process(env, "IMP_FS_ROOT") {
             let t = r.trim();
@@ -227,10 +228,11 @@ impl impromptu_core::Plugin for Fs {
     }
 
     fn register(&self, ctx: &mut impromptu_core::Context) -> Result<(), String> {
-        use impromptu_host::{ContextContractExt, EntityScope, PluginContractMeta};
+        use impromptu_core::{EntityScope, PluginContractMeta};
+        use impromptu_core::contracts::ContextContractExt;
         ctx.declare_plugin_contract(
             PluginContractMeta::new(contract::PLUGIN_NAME, EntityScope::Agent)
-                .kind(impromptu_host::plugin::PluginGroupKind::Capability)
+                .kind(impromptu_core::contracts::PluginGroupKind::Capability)
                 .binary("impromptu-fs")
                 .lifecycle_emits(&["fs.changed"]),
         );

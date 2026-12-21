@@ -1,6 +1,6 @@
 //! HTTP, widget bundle, overlay command, PWA, bind/auth, and live-status tests for `impromptu_ui`.
 
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 use crate::impromptu_ui_common::http_send;
 use impromptu_store::{Caller, Handle, NodePutReq};
 use impromptu_swarm::{ActorBody};
@@ -84,6 +84,7 @@ async fn active_turn_agent_reports_working_live_status_and_respects_offline_stal
     let mut cfg = ServerConfig::new(&db);
     cfg.port = 0;
     cfg.stale_after_secs = 60;
+    impromptu_ui::register_ui_assets!(impromptu_ui_assets);
     let srv = start_server(cfg).await.unwrap();
     let addr = srv.addr();
 
@@ -104,7 +105,7 @@ async fn active_turn_agent_reports_working_live_status_and_respects_offline_stal
 
 #[tokio::test]
 async fn ui_wire_respects_toml_enabled_and_allow_unauthenticated() {
-    use impromptu_host::config::TRUSTED_CONFIG_PATH;
+    use impromptu_core::config::TRUSTED_CONFIG_PATH;
     use impromptu_core::Context;
     use impromptu_ui::Ui;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};

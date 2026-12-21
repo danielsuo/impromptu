@@ -5,24 +5,25 @@
 //! first-party OSS plugins without spawning standalone child binaries, while keeping the
 //! `core::rpc` contract and external third-party OOP spawning intact.
 
-use impromptu_host::config::resolve_config_path;
-use impromptu_host::plugin::{register_builtin_plugins, BuiltinEntry, InprocLaunch};
+use impromptu_core::config::resolve_config_path;
+use impromptu_core::plugin::{register_builtin_plugins, BuiltinEntry, InprocLaunch};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Once};
 
 // Non-unifying build graphs compile the SQLite-enabled store as a separate
 // `impromptu_store_sqlite` target (`--cfg=split_store_sqlite`), whereas Cargo
 // unifies the `sqlite` feature onto `impromptu_store` directly.
-#[cfg(split_store_sqlite)]
-use impromptu_store_sqlite::rpc_server as store_sqlite_rpc;
 #[cfg(not(split_store_sqlite))]
 use impromptu_store::rpc_server as store_sqlite_rpc;
+#[cfg(split_store_sqlite)]
+use impromptu_store_sqlite::rpc_server as store_sqlite_rpc;
 
-/// Canonical names of all 17 first-party OSS plugins linked in-process into `impromptu`.
+/// Canonical names of all 20 first-party OSS plugins linked in-process into `impromptu`.
 pub const OSS_BUILTIN_PLUGIN_NAMES: &[&str] = &[
     "compaction",
     "cron",
     "feedback",
+    "flywheel",
     "fs",
     "knowledge",
     "mcp",
@@ -84,6 +85,14 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             Some(include_str!("../../plugins/feedback/plugin.toml")),
             |launch, r, w| async move {
                 impromptu_feedback::run_plugin_io_with_env(r, w, &launch.spec.env).await
+            },
+        ),
+        BuiltinEntry::new(
+            "flywheel",
+            "impromptu-flywheel",
+            Some(include_str!("../../plugins/flywheel/plugin.toml")),
+            |launch, r, w| async move {
+                impromptu_flywheel::run_plugin_io_with_env(r, w, &launch.spec.env).await
             },
         ),
         BuiltinEntry::new(
@@ -176,15 +185,13 @@ pub fn oss_builtin_entries() -> Vec<BuiltinEntry> {
             "impromptu-swarm",
             Some(include_str!("../../plugins/swarm/plugin.toml")),
             |_launch, r, w| async move {
-                let builder = impromptu_swarm::store_util::build_oop_store_plugin(
+                let builder = impromptu_swarm::store_util::build_oop_store_plugin_with_host(
                     impromptu_swarm::SWARM_NAME,
                     env!("CARGO_PKG_VERSION"),
                     SWARM_CONSUMED,
-                    impromptu_swarm::Swarm::from_config_value,
+                    impromptu_swarm::Swarm::from_config_and_host,
                 );
-                impromptu_swarm::attach_oop_swarm_domain_tools(builder)
-                    .serve_io(r, w)
-                    .await
+                impromptu_swarm::attach_oop_swarm_domain_tools(builder).serve_io(r, w).await
             },
         ),
         BuiltinEntry::new(
@@ -264,7 +271,19 @@ pub const fn oss_embedded_plugin_ui_assets() -> EmbeddedPluginUiAssetTable {
     ASSETS
 }
 
-/// Idempotently registers all 19 first-party OSS plugins in `impromptu_host`'s process-wide
+/// Returns domain `core::rpc` [`impromptu_core::rpc::MethodSpec`] contracts owned by the linked
+/// first-party OSS plugin crates (outside the core/turn protocol schema).
+pub fn oss_builtin_contract_methods() -> Vec<impromptu_core::rpc::MethodSpec> {
+    let mut out = Vec::new();
+    out.extend(impromptu_compaction::rpc::compaction_plugin_methods());
+    out.extend(impromptu_tape::rpc::tape_contract_methods());
+    out.push(impromptu_skills::rpc::skill_read_method_spec());
+    out.extend(impromptu_store::rpc::store_host_methods());
+    out.extend(impromptu_store::rpc::store_backend_methods());
+    out
+}
+
+/// Idempotently registers all 19 first-party OSS plugins in `impromptu_core`'s process-wide
 /// in-process built-in registry.
 pub fn register_oss_builtins() {
     static INIT: Once = Once::new();
@@ -287,9 +306,8 @@ pub fn register_self_store_daemon() {
 /// `rbac`, `swarm`, and `feedback`) registered in-process.
 pub async fn run_store_server(listen: Option<&Path>) -> Result<(), String> {
     register_oss_builtins();
-    let opener = Arc::new(store_sqlite_rpc::SharedStoreOpener::new(
-        store_sqlite_rpc::SqliteStoreOpener,
-    ));
+    let opener =
+        Arc::new(store_sqlite_rpc::SharedStoreOpener::new(store_sqlite_rpc::SqliteStoreOpener));
     match listen {
         Some(sock) => {
             store_sqlite_rpc::run_unix_store_server(

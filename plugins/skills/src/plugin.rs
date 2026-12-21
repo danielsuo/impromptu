@@ -1,19 +1,18 @@
 //! Non-native `impromptu-skills` `core::rpc` protocol runtime.
 
 use crate::contract::{
-    SkillsAppStartPayload, SkillsCompactionDonePayload, SkillsPluginConfig, SkillsToolCallPayload,
-    SkillsToolDonePayload, SkillsTurnDonePayload, SkillsTurnStartPayload, EVENT_APP_START,
-    EVENT_COMPACTION_DONE, EVENT_TOOL_CALL, EVENT_TOOL_DONE, EVENT_TURN_DONE, EVENT_TURN_START,
-    PLUGIN_NAME, PLUGIN_VERSION, SKILLS_CALLBACK_SPECS,
+    SkillsAppStartPayload, SkillsCompactionDonePayload, SkillsPluginConfig, SkillsReloadParams,
+    SkillsReloadResult, SkillsToolCallPayload, SkillsToolDonePayload, SkillsTurnDonePayload,
+    SkillsTurnStartPayload, EVENT_APP_START, EVENT_COMPACTION_DONE, EVENT_TOOL_CALL,
+    EVENT_TOOL_DONE, EVENT_TURN_DONE, EVENT_TURN_START, METHOD_SKILLS_RELOAD, PLUGIN_NAME,
+    PLUGIN_VERSION, SKILLS_CALLBACK_SPECS,
 };
 use crate::{handle_app_start, handle_compaction_done, handle_turn_start};
-use impromptu_host::plugin::{
-    parse_agent_state, CallbackDecl, CallbackMode, EventHandleResult, EventParams, HelloParams,
-    PluginBuilder, StateView,
-};
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
-use impromptu_host::StatePatch;
-use impromptu_host::TurnState as State;
+use impromptu_core::plugin::{CallbackDecl, CallbackMode, EventParams, HelloParams, StateView};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use impromptu_turn::plugin::{parse_agent_state, EventHandleResult, PluginBuilder};
+use impromptu_turn::{StatePatch, TurnState as State};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -670,7 +669,7 @@ fn merge_patch(dst: &mut StatePatch, src: StatePatch) {
 }
 
 fn retain_enabled_group_callbacks(
-    reply: &mut impromptu_host::plugin::HelloReply,
+    reply: &mut impromptu_core::plugin::HelloReply,
     skills_enabled: bool,
     guards_enabled: bool,
 ) {
@@ -850,6 +849,7 @@ async fn dispatch_plugin_event(
     s: &mut State,
     skills_enabled: bool,
     guards_policy: &crate::SkillGuards,
+    bust_cache_slot: &AtomicBool,
     #[cfg(feature = "store")] store_slot: &StoreBridgeSlot,
 ) -> Result<StatePatch, RpcError> {
     let bad = |e: String| RpcError::new(RpcErrorCode::InvalidParams, e);
@@ -910,10 +910,22 @@ async fn dispatch_plugin_event(
                     }
                     (br, healthy)
                 };
-                let sub = if guards_policy.enabled {
-                    handle_turn_start(s, payload).map_err(bad)?
+                let rpc_bust = bust_cache_slot.swap(false, Ordering::AcqRel);
+                let turn_payload = if rpc_bust {
+                    let mut obj = match payload {
+                        serde_json::Value::Object(map) => map.clone(),
+                        _ => serde_json::Map::new(),
+                    };
+                    obj.insert("bust_cache".into(), serde_json::Value::Bool(true));
+                    std::borrow::Cow::Owned(serde_json::Value::Object(obj))
                 } else {
-                    crate::handle_turn_start_capability_only(s, payload).map_err(bad)?
+                    std::borrow::Cow::Borrowed(payload)
+                };
+                let sub = if guards_policy.enabled {
+                    handle_turn_start(s, turn_payload.as_ref()).map_err(bad)?
+                } else {
+                    crate::handle_turn_start_capability_only(s, turn_payload.as_ref())
+                        .map_err(bad)?
                 };
                 merge_patch(&mut out, sub);
                 #[cfg(feature = "store")]
@@ -982,8 +994,11 @@ fn plugin_builder_with_opts(
     let hello_slot: Arc<Mutex<Option<HelloConfigSlot>>> = Arc::default();
     let groups_slot: Arc<Mutex<(bool, crate::SkillGuards)>> =
         Arc::new(Mutex::new((true, crate::SkillGuards::default())));
+    let bust_cache_slot = Arc::new(AtomicBool::new(false));
     let (hello_set, hello_reload) = (hello_slot.clone(), hello_slot.clone());
-    let (groups_hello, groups_reload) = (groups_slot.clone(), groups_slot.clone());
+    let (groups_hello, groups_reload, groups_reload_rpc) =
+        (groups_slot.clone(), groups_slot.clone(), groups_slot.clone());
+    let bust_rpc = bust_cache_slot.clone();
     #[cfg(feature = "store")]
     let store_socket = env
         .get(impromptu_store::STORE_SOCKET_ENV)
@@ -1046,7 +1061,7 @@ fn plugin_builder_with_opts(
             }
             Ok(())
         })
-        .on_config_reload(move |params: impromptu_host::plugin::ConfigReloadParams| {
+        .on_config_reload(move |params: impromptu_core::plugin::ConfigReloadParams| {
             let groups_reload = groups_reload.clone();
             let hello_reload = hello_reload.clone();
             async move {
@@ -1074,10 +1089,32 @@ fn plugin_builder_with_opts(
                         active_groups.push(crate::SKILL_GUARDS_NAME.to_string());
                     }
                 }
-                Ok(impromptu_host::plugin::ConfigReloadResult {
+                Ok(impromptu_core::plugin::ConfigReloadResult {
                     ok: true,
                     active_groups,
                     ..Default::default()
+                })
+            }
+        })
+        .rpc_method(METHOD_SKILLS_RELOAD, move |params: SkillsReloadParams| {
+            let groups_reload_rpc = groups_reload_rpc.clone();
+            let bust_rpc = bust_rpc.clone();
+            async move {
+                let skills_enabled = impromptu_core::lock_or_recover(&groups_reload_rpc).0;
+                if !skills_enabled {
+                    return Ok(SkillsReloadResult {
+                        ok: false,
+                        bust_cache: params.bust_cache,
+                        pending_bust_cache: false,
+                    });
+                }
+                if params.bust_cache {
+                    bust_rpc.store(true, Ordering::Release);
+                }
+                Ok(SkillsReloadResult {
+                    ok: true,
+                    bust_cache: params.bust_cache,
+                    pending_bust_cache: bust_rpc.load(Ordering::Acquire),
                 })
             }
         })
@@ -1086,6 +1123,7 @@ fn plugin_builder_with_opts(
             let store_ev = store_slot.clone();
             let hello_ev = hello_slot.clone();
             let groups_ev = groups_slot.clone();
+            let bust_ev = bust_cache_slot.clone();
             async move {
                 let mut s = parse_agent_state(PLUGIN_NAME, &ev.kind, ev.state)?;
                 hydrate_skills_config_state(&mut s, &hello_ev);
@@ -1097,6 +1135,7 @@ fn plugin_builder_with_opts(
                     &mut s,
                     skills_enabled,
                     &guards_policy,
+                    &bust_ev,
                     #[cfg(feature = "store")]
                     &store_ev,
                 )
@@ -1107,7 +1146,7 @@ fn plugin_builder_with_opts(
 }
 
 fn parse_skill_guards_group(
-    groups: &std::collections::BTreeMap<String, impromptu_host::plugin::GroupConfigEntry>,
+    groups: &std::collections::BTreeMap<String, impromptu_core::plugin::GroupConfigEntry>,
 ) -> Result<crate::SkillGuards, String> {
     match groups.get(crate::SKILL_GUARDS_NAME) {
         Some(g) => {

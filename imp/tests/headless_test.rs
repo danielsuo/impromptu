@@ -3,7 +3,7 @@
 
 use agent_test_common as common;
 use clap::Parser;
-use impromptu_host::ContextTurnExt;
+use impromptu_turn::ContextTurnExt;
 mod headless_replay_test;
 mod role_inheritance_test;
 
@@ -12,11 +12,9 @@ use common::{
     run_agent_ok, run_cfg_ok, write_exec_model_config, write_file, MockModel,
 };
 use impromptu_core::Context;
-use impromptu_host::plugin::{
-    load_plugins_from_roots, Capability, CapabilitySet, EmitMsg, ExecPlugins, METHOD_AGENT_PING,
-    METHOD_EVENT_EMIT,
-};
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+use impromptu_core::plugin::{load_plugins_from_roots, Capability, CapabilitySet, EmitMsg, METHOD_AGENT_PING, METHOD_EVENT_EMIT};
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use serde_json::json;
 use std::path::Path;
 use std::process::Stdio;
@@ -117,7 +115,7 @@ async fn imp_output_schema_inline_and_file_enforces_structured_return_output() {
 async fn imp_emit_target_http_delivers_event_and_emits_json() {
     let saw_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sd2 = saw_done.clone();
-    let mock = Arc::new(MockModel::scripted(vec![Ok(impromptu_host::ModelReply {
+    let mock = Arc::new(MockModel::scripted(vec![Ok(impromptu_turn::ModelReply {
         text: "sum=9".into(),
         ..Default::default()
     })]));
@@ -227,7 +225,7 @@ async fn imp_emit_target_self_and_delay_ms_work_on_local_and_http_targets() {
     // Remote HTTP target with --delay-ms must sleep and deliver before exiting.
     let saw_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sd2 = saw_done.clone();
-    let mock = Arc::new(MockModel::scripted(vec![Ok(impromptu_host::ModelReply {
+    let mock = Arc::new(MockModel::scripted(vec![Ok(impromptu_turn::ModelReply {
         text: "delayed-ok".into(),
         ..Default::default()
     })]));
@@ -1426,7 +1424,7 @@ async fn in_process_multistore_store_tools_not_clobbered_by_store_plugin_hello()
     )
     .unwrap();
 
-    let calls = Arc::new(std::sync::Mutex::new(Vec::<Vec<impromptu_host::Message>>::new()));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::<Vec<impromptu_turn::Message>>::new()));
     let calls_cb = calls.clone();
     let model = Arc::new(common::MockModel::dynamic(move |msgs| {
         let mut g = calls_cb.lock().unwrap();

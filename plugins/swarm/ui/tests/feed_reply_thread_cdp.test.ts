@@ -1,0 +1,1688 @@
+/**
+ * Live headless Chrome CDP regression suite for task-6342 (inline feed reply count &
+ * reply-to-thread omnibox focus with zero modal/popup).
+ *
+ * Mounts the real compiled `workbench.shell` (+ `workbench.omnibox`, `topbar`, `bottombar`)
+ * together with the real compiled `swarm.feed` and `swarm.thread` directly from workspace `dist/`
+ * backed by `@imp/core/transports/memory.js` + `@imp/core/state.js` (zero stale-binary dependency).
+ *
+ * Honors `IMP_REQUIRE_CDP=1`, `IMP_CHROME_BIN`, `SWARM_TMP_ROOT`, and optional `IMP_SAVE_SHOTS_DIR`.
+ */
+
+import assert from 'node:assert/strict';
+import {type ChildProcess, spawn} from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import {createServer, type Server} from 'node:http';
+import type {AddressInfo} from 'node:net';
+import {tmpdir} from 'node:os';
+import {dirname, extname, join, resolve} from 'node:path';
+import {after, before, describe, it} from 'node:test';
+import {fileURLToPath} from 'node:url';
+
+const TEST_DIR = dirname(fileURLToPath(import.meta.url));
+const SWARM_UI_DIR = resolve(TEST_DIR, '..');
+const SWARM_DIST_DIR = join(SWARM_UI_DIR, 'dist');
+const REPO_DIR = resolve(SWARM_UI_DIR, '../../..');
+const UI_DIR = join(REPO_DIR, 'ui');
+const WB_UI_DIR = join(REPO_DIR, 'plugins', 'workbench', 'ui');
+const WB_DIST_DIR = join(WB_UI_DIR, 'dist');
+const REQUIRE_CDP = process.env['IMP_REQUIRE_CDP'] === '1';
+const SHOTS_DIR = process.env['IMP_SAVE_SHOTS_DIR']?.trim() || '';
+
+function findChrome(): string | null {
+  for (const p of [
+    process.env['IMP_CHROME_BIN'],
+    process.env['CHROME_BIN'],
+    '/usr/bin/google-chrome',
+    '/usr/bin/google-chrome-stable',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ]) {
+    if (p && existsSync(p)) return p;
+  }
+  return null;
+}
+
+const CHROME_BIN = findChrome();
+const SKIP_CDP =
+  !CHROME_BIN && !REQUIRE_CDP
+    ? 'Chrome unavailable (set IMP_REQUIRE_CDP=1 to fail closed)'
+    : false;
+
+const MANIFEST = JSON.parse(
+  readFileSync(join(UI_DIR, 'dist', 'asset_manifest.json'), 'utf8'),
+) as {
+  asset_manifest_hash: string;
+  assets: Record<string, {mime: string}>;
+};
+const MANIFEST_HASH = MANIFEST.asset_manifest_hash;
+
+const MIME: Record<string, string> = {
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.json': 'application/json; charset=utf-8',
+};
+
+function resolveUiAsset(logical: string): string | null {
+  if (logical === 'ui/theme.css') return join(UI_DIR, 'dist', 'theme.css');
+  if (logical === 'ui/boot.css') return join(UI_DIR, 'dist', 'boot.css');
+  if (logical === 'ui/boot.js') return join(UI_DIR, 'dist', 'boot.js');
+  if (!logical.startsWith('ui/')) return null;
+  const rel = logical.slice(3);
+  if (rel.endsWith('.css')) {
+    const p = resolve(UI_DIR, rel);
+    return p.startsWith(`${UI_DIR}/`) && existsSync(p) ? p : null;
+  }
+  if (rel.endsWith('.js')) {
+    const parts = rel.split('/');
+    if (parts.length < 2) return null;
+    const p = resolve(UI_DIR, [parts[0]!, 'dist', ...parts.slice(1)].join('/'));
+    if (p.startsWith(`${UI_DIR}/`) && existsSync(p)) return p;
+    const slash = rel.lastIndexOf('/');
+    const alt = resolve(
+      UI_DIR,
+      `${rel.slice(0, slash)}/dist/${rel.slice(slash + 1)}`,
+    );
+    return alt.startsWith(`${UI_DIR}/`) && existsSync(alt) ? alt : null;
+  }
+  return null;
+}
+
+function buildImportMap(origin: string): string {
+  const base = `${origin}/assets/${MANIFEST_HASH}/ui`;
+  const imports: Record<string, string> = {
+    '@imp/theme': `${base}/theme/index.js`,
+    '@imp/theme/': `${base}/theme/`,
+    '@imp/core/': `${base}/core/`,
+    '@imp/components/': `${base}/components/`,
+    '@plugin/swarm/': `${origin}/plugin-assets/swarm/`,
+    '@plugin/workbench/': `${origin}/plugin-assets/workbench/`,
+  };
+  for (const key of Object.keys(MANIFEST.assets)) {
+    if (key.startsWith('ui/core/') && key.endsWith('.js')) {
+      const rel = key.slice('ui/core/'.length);
+      const url = `${base}/core/${rel}`;
+      imports[`@imp/core/${rel}`] = url;
+      imports[`@imp/core/${rel.slice(0, -3)}`] = url;
+    } else if (key.startsWith('ui/components/') && key.endsWith('.js')) {
+      const rel = key.slice('ui/components/'.length);
+      const url = `${base}/components/${rel}`;
+      imports[`@imp/components/${rel}`] = url;
+      imports[`@imp/components/${rel.slice(0, -3)}`] = url;
+    }
+  }
+  // Test-only in-memory transport is excluded from asset_manifest.json when packed; map directly.
+  imports['@imp/core/transports/memory.js'] =
+    `${base}/core/transports/memory.js`;
+  return JSON.stringify({imports}).replace(/</g, '\\u003c');
+}
+
+function buildHtml(origin: string): string {
+  const uiBase = `${origin}/assets/${MANIFEST_HASH}/ui`;
+  const compCss = Object.keys(MANIFEST.assets)
+    .filter((k) => k.startsWith('ui/components/') && k.endsWith('.css'))
+    .sort()
+    .map((k) => `  <link rel="stylesheet" href="${uiBase}/${k.slice(3)}">`)
+    .join('\n');
+  const wbCss = [
+    'shell.css',
+    'topbar.css',
+    'bottombar.css',
+    'omnibox.css',
+    'feedback.css',
+    'settings.css',
+  ]
+    .map(
+      (c) =>
+        `  <link rel="stylesheet" href="${origin}/plugin-assets/workbench/${c}">`,
+    )
+    .join('\n');
+  // Match ui/src/asset_pack.rs canonical_plugin_style_keys (sorted ui/dist/*.css).
+  const swCss = readdirSync(SWARM_DIST_DIR)
+    .filter((f) => f.endsWith('.css'))
+    .sort()
+    .map(
+      (c) =>
+        `  <link rel="stylesheet" href="${origin}/plugin-assets/swarm/${c}">`,
+    )
+    .join('\n');
+  return `<!doctype html>
+<html lang="en" data-theme="warm-paper" data-scheme="light" data-contrast="normal" data-motion="reduce" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>task-6342 feed reply &amp; thread CDP</title>
+  <link rel="stylesheet" href="${uiBase}/theme.css">
+  <link rel="stylesheet" href="${uiBase}/theme/themes/warm-paper.css">
+  <link rel="stylesheet" href="${uiBase}/boot.css">
+${compCss}
+${wbCss}
+${swCss}
+  <style>
+    html, body, #imp-root { margin: 0; padding: 0; inline-size: 100%; block-size: 100%; overflow: hidden; }
+  </style>
+  <script type="importmap">${buildImportMap(origin)}</script>
+</head>
+<body>
+  <div id="imp-root"></div>
+  <script type="module">
+    import { signal, effect } from '@imp/core/reactive.js';
+    import { createState } from '@imp/core/state.js';
+    import { createMemoryTransport } from '@imp/core/transports/memory.js';
+    import { createWidgetRegistry } from '@imp/core/widgets.js';
+    import { getResolvedTheme } from '@imp/theme';
+    import { mountWorkbench, createMemoryUrlDriver } from '@plugin/workbench/index.js';
+    import * as swarm from '@plugin/swarm/index.js';
+
+    const transport = createMemoryTransport({ storeId: 'default', storeUid: 'uid-6342' });
+    const memState = createState({ storeId: 'default', transport, storage: null, channelFactory: null, url: null });
+    await memState.ready;
+
+    const baseTs = Date.UTC(2026, 11, 20, 4, 30, 0);
+    let seq = 0;
+    const ops = [];
+    const addMsg = (id, author, text, offsetMs, replyTo = null) => {
+      seq += 1;
+      const ts = baseTs + offsetMs;
+      ops.push({
+        PutNode: {
+          id,
+          tags: ['message'],
+          body: {
+            author,
+            text,
+            seq,
+            created_at: ts,
+            ...(replyTo ? { reply_to: replyTo } : {}),
+          },
+        },
+      });
+      if (replyTo) {
+        ops.push({ PutEdge: { src: id, kind: 'reply_to', dst: replyTo } });
+      }
+    };
+
+    // Seed: 0 replies (long), 0 replies (short 'Testing?'), 1 reply (short 'Testing?'),
+    // compact consecutive-author 1 reply, and 128 replies (plural + tabular-nums).
+    addMsg('msg-long-zero', 'worker1', '[task] task-fb-node-1797740357549-1 updated (todo -> in_progress) by agent:worker1 with a detailed status update.', 0);
+    addMsg('msg-zero', 'alex', 'Testing?', 10 * 60_000);
+    addMsg('msg-compact-one', 'alex', 'Follow-up note in the same 5-minute window.', 11 * 60_000);
+    addMsg('msg-one', 'jdoe', 'Testing?', 20 * 60_000);
+    addMsg('msg-many', 'lead', 'High-traffic architecture thread checking inline plural count alignment and overflow.', 30 * 60_000);
+
+    addMsg('reply-1-of-one', 'lead', 'First reply on msg-one', 22 * 60_000, 'msg-one');
+    addMsg('reply-1-of-compact', 'worker1', 'Ack on compact follow-up', 22 * 60_000 + 5_000, 'msg-compact-one');
+    for (let i = 1; i <= 128; i++) {
+      addMsg('reply-many-' + i, i % 2 === 0 ? 'worker1' : 'reviewer', 'Reply #' + i, 30 * 60_000 + i * 1_000, 'msg-many');
+    }
+
+    const pageAc = new AbortController();
+    const seedRes = await transport.commit({ storeId: 'default', clientOpId: 'seed-6342', preconditions: [], ops }, pageAc.signal);
+    if (!seedRes.ok) throw new Error('seed failed: ' + JSON.stringify(seedRes));
+
+    const commits = [];
+    const widgetErrors = [];
+    const root = document.getElementById('imp-root');
+    const wb = mountWorkbench(root, {
+      connectEvents: false,
+      loadPlugins: false,
+      url: createMemoryUrlDriver('/'),
+      draftPersistence: { loadSync: () => ({}), save: () => {} },
+      outboxPersistence: { loadSync: () => [], save: () => {} },
+      backend: {
+        async commitReply(input) {
+          commits.push({ target: input.target, body: input.body, clientOpId: input.clientOpId });
+          seq += 1;
+          const id = 'msg-sent-' + seq;
+          const replyTo = input.target.kind === 'thread' ? input.target.threadId : null;
+          const sendOps = [{
+            PutNode: {
+              id,
+              tags: ['message'],
+              body: {
+                author: 'jdoe',
+                text: input.body,
+                seq,
+                created_at: baseTs + 40 * 60_000 + seq * 1_000,
+                ...(replyTo ? { reply_to: replyTo } : {}),
+              },
+            },
+          }];
+          if (replyTo) sendOps.push({ PutEdge: { src: id, kind: 'reply_to', dst: replyTo } });
+          const r = await transport.commit({ storeId: 'default', clientOpId: input.clientOpId, preconditions: [], ops: sendOps }, pageAc.signal);
+          if (!r.ok) throw new Error('commit failed: ' + JSON.stringify(r));
+          return { ok: true, messageId: id };
+        },
+        async fetchBootstrap() { return { mentions: [], messages: [] }; },
+        async fetchPluginManifest() { return { plugins: [] }; },
+      },
+    });
+
+    const themeSig = signal(getResolvedTheme());
+    const reg = createWidgetRegistry({
+      state: memState,
+      theme: themeSig,
+      dispatcher: wb.dispatcher,
+      allowFirstParty: true,
+      onError: (err, paneId, kind) => widgetErrors.push(kind + ':' + paneId + ':' + String(err)),
+    });
+    swarm.registerWidgets(reg, {
+      getViewerUserName: () => 'jdoe',
+      registerChromeWidget: () => () => {},
+      registerCommand: (spec, sig) => wb.dispatcher.registerCommand(null, spec, sig ?? new AbortController().signal),
+      registerOmniboxProvider: () => () => {},
+      omniboxConfig: { enabled: false },
+    });
+
+    const paramsObj = () => ({ ...wb.params.peek() });
+    const handles = new Map();
+    for (const kind of ['swarm.feed', 'swarm.thread']) {
+      wb.registerWidget(kind, (slotHost, ctx) => {
+        let mounted = null;
+        const paneId = 'slot:' + kind;
+        void reg.mount({
+          kind,
+          paneId,
+          root: slotHost,
+          signal: ctx.signal,
+          params: paramsObj(),
+        }).then((mw) => {
+          if (ctx.signal.aborted) { mw.unmount(); return; }
+          mounted = mw;
+          handles.set(paneId, mw);
+          mw.setParams(paramsObj());
+        }).catch((err) => widgetErrors.push(kind + ':' + String(err)));
+        return () => {
+          handles.delete(paneId);
+          mounted?.unmount();
+          mounted = null;
+        };
+      });
+    }
+    effect(() => {
+      const p = { ...wb.params.value };
+      for (const mw of handles.values()) mw.setParams(p);
+    });
+
+    window.__t6342 = { wb, memState, transport, pageAc, swarm, commits, widgetErrors };
+  </script>
+</body>
+</html>`;
+}
+
+class CdpSession {
+  private ws: WebSocket;
+  private nextId = 1;
+  private pending = new Map<
+    number,
+    {res: (v: unknown) => void; rej: (e: Error) => void}
+  >();
+  private listeners = new Map<
+    string,
+    Array<(p: Record<string, unknown>) => void>
+  >();
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(String(ev.data)) as {
+        id?: number;
+        method?: string;
+        params?: Record<string, unknown>;
+        result?: unknown;
+        error?: {message?: string};
+      };
+      if (msg.id !== undefined) {
+        const p = this.pending.get(msg.id);
+        if (!p) return;
+        this.pending.delete(msg.id);
+        if (msg.error) p.rej(new Error(msg.error.message ?? 'CDP error'));
+        else p.res(msg.result);
+      } else if (msg.method) {
+        for (const fn of this.listeners.get(msg.method) ?? []) {
+          fn(msg.params ?? {});
+        }
+      }
+    });
+  }
+
+  static async connect(url: string): Promise<CdpSession> {
+    const ws = new WebSocket(url);
+    await new Promise<void>((res, rej) => {
+      ws.addEventListener('open', () => res(), {once: true});
+      ws.addEventListener(
+        'error',
+        () => rej(new Error(`WebSocket error: ${url}`)),
+        {once: true},
+      );
+    });
+    return new CdpSession(ws);
+  }
+
+  on(method: string, fn: (p: Record<string, unknown>) => void): void {
+    const arr = this.listeners.get(method) ?? [];
+    arr.push(fn);
+    this.listeners.set(method, arr);
+  }
+
+  send<T = unknown>(
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<T> {
+    const id = this.nextId++;
+    return new Promise<T>((res, rej) => {
+      this.pending.set(id, {res: res as (v: unknown) => void, rej});
+      this.ws.send(JSON.stringify({id, method, params}));
+    });
+  }
+
+  async eval<T = unknown>(expression: string): Promise<T> {
+    const out = await this.send<{
+      result?: {value?: T};
+      exceptionDetails?: {text?: string; exception?: {description?: string}};
+    }>('Runtime.evaluate', {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+    if (out.exceptionDetails) {
+      throw new Error(
+        out.exceptionDetails.exception?.description ??
+          out.exceptionDetails.text ??
+          'eval failed',
+      );
+    }
+    return out.result?.value as T;
+  }
+
+  close(): void {
+    try {
+      this.ws.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function waitFrames(cdp: CdpSession, count = 4): Promise<void> {
+  await cdp.eval(
+    `new Promise((r) => { let k = ${count}; const s = () => (--k <= 0 ? r() : requestAnimationFrame(s)); requestAnimationFrame(s); })`,
+  );
+}
+
+async function setViewport(
+  cdp: CdpSession,
+  width: number,
+  height: number,
+  coarse: boolean,
+): Promise<void> {
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width,
+    height,
+    deviceScaleFactor: 1,
+    mobile: coarse,
+  });
+  await cdp.send(
+    'Emulation.setTouchEmulationEnabled',
+    coarse ? {enabled: true, maxTouchPoints: 5} : {enabled: false},
+  );
+  await cdp.send('Emulation.setEmulatedMedia', {
+    features: [
+      {name: 'pointer', value: coarse ? 'coarse' : 'fine'},
+      {name: 'any-pointer', value: coarse ? 'coarse' : 'fine'},
+      {name: 'hover', value: coarse ? 'none' : 'hover'},
+    ],
+  });
+  await cdp.eval('window.dispatchEvent(new Event("resize"))');
+  await waitFrames(cdp, 5);
+}
+
+async function maybeShot(cdp: CdpSession, name: string): Promise<void> {
+  if (!SHOTS_DIR) return;
+  mkdirSync(SHOTS_DIR, {recursive: true});
+  const {data} = await cdp.send<{data: string}>('Page.captureScreenshot', {
+    format: 'png',
+  });
+  writeFileSync(join(SHOTS_DIR, `${name}.png`), Buffer.from(data, 'base64'));
+}
+
+async function sendKey(
+  cdp: CdpSession,
+  key: string,
+  code: string,
+  vk: number,
+): Promise<void> {
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'rawKeyDown',
+    key,
+    code,
+    windowsVirtualKeyCode: vk,
+    nativeVirtualKeyCode: vk,
+  });
+  await cdp.send('Input.dispatchKeyEvent', {
+    type: 'keyUp',
+    key,
+    code,
+    windowsVirtualKeyCode: vk,
+    nativeVirtualKeyCode: vk,
+  });
+}
+
+interface OverlayCheck {
+  readonly threadParam: string;
+  readonly target: {readonly kind: string; readonly threadId?: string};
+  readonly paneVisible: boolean;
+  readonly paneWidth: number;
+  readonly threadOpenAttr: string | null;
+  readonly activeIsOmniboxInput: boolean;
+  readonly activeTag: string;
+  readonly popupOpen: boolean;
+  readonly openPopovers: number;
+  readonly openDialogs: number;
+  readonly ariaModals: readonly string[];
+  readonly windowScrollY: number;
+}
+
+async function inspectFocusAndOverlays(cdp: CdpSession): Promise<OverlayCheck> {
+  return cdp.eval<OverlayCheck>(`(() => {
+    const { wb } = window.__t6342;
+    const pane = document.getElementById('pane-thread');
+    const paneRect = pane ? pane.getBoundingClientRect() : { width: 0, height: 0 };
+    const threadEl = pane?.querySelector('.swarm-thread') ?? null;
+    const input = wb.omnibox.element.inputElement;
+    const ae = document.activeElement;
+    return {
+      threadParam: wb.params.peek().thread,
+      target: wb.omnibox.target.peek(),
+      paneVisible: Boolean(pane && !pane.hidden && !pane.inert && paneRect.width > 0 && paneRect.height > 0),
+      paneWidth: Math.round(paneRect.width),
+      threadOpenAttr: threadEl?.getAttribute('data-open') ?? null,
+      activeIsOmniboxInput: Boolean(input && ae === input),
+      activeTag: ae ? ae.tagName + (ae.className ? '.' + String(ae.className).split(' ')[0] : '') : 'null',
+      popupOpen: wb.omnibox.element.popupOpen,
+      openPopovers: document.querySelectorAll('.imp-omnibox-popup:popover-open').length,
+      openDialogs: document.querySelectorAll('dialog[open], imp-dialog[open]').length,
+      ariaModals: [...document.querySelectorAll('[aria-modal="true"]')]
+        .filter((el) => {
+          const r = el.getBoundingClientRect();
+          const cs = getComputedStyle(el);
+          return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+        })
+        .map((el) => el.tagName + (el.className ? '.' + String(el.className).split(' ')[0] : '')),
+      windowScrollY: window.scrollY,
+    };
+  })()`);
+}
+
+function assertThreadFocusedNoModal(
+  st: OverlayCheck,
+  expectedThread: string,
+  label: string,
+): void {
+  assert.equal(st.threadParam, expectedThread, `${label}: thread param`);
+  assert.equal(st.target.kind, 'thread', `${label}: omnibox target kind`);
+  assert.equal(
+    st.target.threadId,
+    expectedThread,
+    `${label}: omnibox target threadId`,
+  );
+  assert.equal(
+    st.paneVisible,
+    true,
+    `${label}: #pane-thread must be visible (width=${st.paneWidth})`,
+  );
+  assert.equal(st.threadOpenAttr, 'true', `${label}: swarm.thread data-open`);
+  assert.equal(
+    st.activeIsOmniboxInput,
+    true,
+    `${label}: expected omnibox input focused, got ${st.activeTag}`,
+  );
+  assert.equal(st.popupOpen, false, `${label}: omnibox popup must stay closed`);
+  assert.equal(st.openPopovers, 0, `${label}: zero open .imp-omnibox-popup`);
+  assert.equal(st.openDialogs, 0, `${label}: zero open dialogs`);
+  assert.deepEqual(
+    st.ariaModals,
+    [],
+    `${label}: zero visible aria-modal="true" elements`,
+  );
+  assert.equal(st.windowScrollY, 0, `${label}: zero window scroll jump`);
+}
+
+describe(
+  'task-6342 inline reply count & reply-to-thread omnibox focus (CDP)',
+  {skip: SKIP_CDP},
+  () => {
+    let server: Server | null = null;
+    let chrome: ChildProcess | null = null;
+    let cdp: CdpSession | null = null;
+    let profileDir = '';
+    let origin = '';
+    const errors: string[] = [];
+
+    before(async () => {
+      if (!CHROME_BIN) {
+        throw new Error('IMP_REQUIRE_CDP=1 but no Chrome binary found');
+      }
+      server = createServer((req, res) => {
+        const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+        if (url.pathname === '/') {
+          res.writeHead(200, {'content-type': 'text/html; charset=utf-8'});
+          res.end(buildHtml(origin));
+          return;
+        }
+        const assetPrefix = `/assets/${MANIFEST_HASH}/`;
+        if (url.pathname.startsWith(assetPrefix)) {
+          const fp = resolveUiAsset(url.pathname.slice(assetPrefix.length));
+          if (fp) {
+            res.writeHead(200, {
+              'content-type': MIME[extname(fp)] ?? 'application/octet-stream',
+            });
+            res.end(readFileSync(fp));
+            return;
+          }
+        }
+        if (url.pathname.startsWith('/plugin-assets/swarm/')) {
+          const fp = resolve(
+            SWARM_DIST_DIR,
+            url.pathname.slice('/plugin-assets/swarm/'.length),
+          );
+          if (fp.startsWith(`${SWARM_DIST_DIR}/`) && existsSync(fp)) {
+            res.writeHead(200, {
+              'content-type': MIME[extname(fp)] ?? 'application/octet-stream',
+            });
+            res.end(readFileSync(fp));
+            return;
+          }
+        }
+        if (url.pathname.startsWith('/plugin-assets/workbench/')) {
+          const rel = url.pathname.slice('/plugin-assets/workbench/'.length);
+          const base = rel.endsWith('.css') ? WB_UI_DIR : WB_DIST_DIR;
+          const fp = resolve(base, rel);
+          if (fp.startsWith(`${base}/`) && existsSync(fp)) {
+            res.writeHead(200, {
+              'content-type': MIME[extname(fp)] ?? 'application/octet-stream',
+            });
+            res.end(readFileSync(fp));
+            return;
+          }
+        }
+        res.writeHead(404);
+        res.end('not found');
+      });
+      await new Promise<void>((r) => server!.listen(0, '127.0.0.1', r));
+      origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+      const tmpRoot =
+        process.env['SWARM_TMP_ROOT'] || process.env['TEST_TMPDIR'] || tmpdir();
+      profileDir = mkdtempSync(
+        join(existsSync(tmpRoot) ? tmpRoot : tmpdir(), 'imp-6342-cdp-'),
+      );
+      chrome = spawn(
+        CHROME_BIN,
+        [
+          '--headless=new',
+          '--no-sandbox',
+          '--disable-gpu',
+          '--disable-dev-shm-usage',
+          '--no-first-run',
+          '--no-default-browser-check',
+          '--disable-background-networking',
+          '--remote-debugging-port=0',
+          `--user-data-dir=${profileDir}`,
+          'about:blank',
+        ],
+        {stdio: ['ignore', 'ignore', 'pipe']},
+      );
+      const browserWs = await new Promise<string>((res, rej) => {
+        let buf = '';
+        const timer = setTimeout(
+          () => rej(new Error(`Chrome startup timeout: ${buf}`)),
+          20_000,
+        );
+        chrome!.stderr!.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(buf);
+          if (m?.[1]) {
+            clearTimeout(timer);
+            res(m[1]);
+          }
+        });
+        chrome!.once('exit', (code) => {
+          clearTimeout(timer);
+          rej(new Error(`Chrome exited (${code}): ${buf}`));
+        });
+      });
+      const httpBase = browserWs
+        .replace(/^ws:/, 'http:')
+        .replace(/\/devtools\/browser\/.*$/, '');
+      const targets = (await (
+        await fetch(`${httpBase}/json/list`)
+      ).json()) as Array<{type: string; webSocketDebuggerUrl?: string}>;
+      const pageWs = targets.find(
+        (t) => t.type === 'page' && t.webSocketDebuggerUrl,
+      )?.webSocketDebuggerUrl;
+      assert.ok(pageWs, 'missing Chrome page target');
+      cdp = await CdpSession.connect(pageWs);
+      await cdp.send('Runtime.enable');
+      await cdp.send('Page.enable');
+      cdp.on('Runtime.exceptionThrown', (p) => {
+        const d = p['exceptionDetails'] as
+          | {text?: string; exception?: {description?: string}}
+          | undefined;
+        errors.push(
+          `exception: ${d?.exception?.description ?? d?.text ?? 'unknown'}`,
+        );
+      });
+      cdp.on('Runtime.consoleAPICalled', (p) => {
+        if (p['type'] === 'error') {
+          const args =
+            (p['args'] as
+              | Array<{value?: unknown; description?: string}>
+              | undefined) ?? [];
+          errors.push(
+            `console.error: ${args.map((a) => a.description ?? String(a.value)).join(' ')}`,
+          );
+        }
+      });
+
+      await setViewport(cdp, 851, 785, true);
+      await cdp.send('Page.navigate', {url: `${origin}/`});
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        if (errors.length > 0) break;
+        const ready = await cdp
+          .eval<boolean>(
+            'Boolean(window.__t6342 && document.querySelector(\'[data-message-id="msg-many"] .swarm-reply-bar\'))',
+          )
+          .catch(() => false);
+        if (ready) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      const mounted = await cdp.eval<boolean>(
+        'Boolean(window.__t6342 && document.querySelector(\'[data-message-id="msg-many"] .swarm-reply-bar\'))',
+      );
+      assert.equal(
+        mounted,
+        true,
+        `workbench + swarm.feed failed to mount; errors=${JSON.stringify(errors)}`,
+      );
+      await waitFrames(cdp, 4);
+    });
+
+    after(async () => {
+      cdp?.close();
+      if (chrome && chrome.exitCode === null) {
+        chrome.kill('SIGKILL');
+        await new Promise<void>((r) => chrome!.once('exit', () => r()));
+      }
+      if (server) await new Promise<void>((r) => server!.close(() => r()));
+      if (profileDir) rmSync(profileDir, {recursive: true, force: true});
+    });
+
+    it('renders chat-bubble button at 0 replies and single inline reply-count button at 1/128 replies with zero overflow & reduced height across all 4 viewports', async (t) => {
+      const viewports = [
+        {width: 375, height: 812, coarse: true, name: '375x812'},
+        {width: 375, height: 812, coarse: false, name: '375x812-fine'},
+        {width: 851, height: 488, coarse: true, name: '851x488'},
+        {width: 851, height: 785, coarse: true, name: '851x785'},
+        {width: 1440, height: 900, coarse: false, name: '1440x900'},
+      ] as const;
+
+      for (const vp of viewports) {
+        await setViewport(cdp!, vp.width, vp.height, vp.coarse);
+        const report = await cdp!.eval<{
+          docOverflow: number;
+          feedOverflow: number;
+          rows: Record<
+            string,
+            {
+              hasRepliesAttr: string | null;
+              isCompact: boolean;
+              hasBtn: boolean;
+              hasBar: boolean;
+              actionButtonCount: number;
+              btnAriaLabel: string;
+              barBorderStartWidth: string | null;
+              barBorderStartColor: string | null;
+              hasStackedChild: boolean;
+              hasDeadChrome: boolean;
+              barText: string;
+              ariaLabel: string;
+              title: string;
+              tabularNums: boolean;
+              actionsOpacity: string;
+              actionsPointerEvents: string;
+              articleHeight: number;
+              articleOverflow: number;
+              actionsClipRight: number;
+              btnRect: {
+                left: number;
+                right: number;
+                top: number;
+                bottom: number;
+                width: number;
+                height: number;
+              } | null;
+              barRect: {
+                left: number;
+                right: number;
+                top: number;
+                bottom: number;
+                width: number;
+                height: number;
+              } | null;
+              overlapsHeader: boolean;
+              overlapsBody: boolean;
+              headerRowGap: string | null;
+              headerSingleLine: boolean;
+              emptyRxDisplay: string | null;
+              emptyRxArticleDelta: number;
+              emptyRxHeaderDelta: number;
+              rxTriggerOverlapsTime: boolean;
+              rxTriggerOverlapsActions: boolean;
+            }
+          >;
+          legacyStackedOneHeight: number;
+        }>(`(() => {
+        const rect = (el) => {
+          const r = el.getBoundingClientRect();
+          return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height };
+        };
+        const overlaps = (a, b) =>
+          a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0
+          && a.left < b.right - 0.5 && a.right > b.left + 0.5
+          && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+        const feedEl = document.querySelector('.swarm-feed');
+        const rows = {};
+        for (const id of ['msg-long-zero', 'msg-zero', 'msg-one', 'msg-compact-one', 'msg-many']) {
+          const art = document.querySelector('#pane-feed [data-message-id="' + id + '"]');
+          if (!art) throw new Error('missing row ' + id);
+          const actions = art.querySelector('.swarm-entry-actions');
+          const btn = actions.querySelector('.swarm-reply-action');
+          const bar = actions.querySelector('.swarm-reply-bar');
+          const acs = getComputedStyle(actions);
+          const ar = rect(art);
+          const actR = rect(actions);
+          const head = art.querySelector('.imp-message-header');
+          const body = art.querySelector('.swarm-msg-body') || art.querySelector('.imp-message-body:not([hidden])');
+          const authorEl = head ? head.querySelector('.imp-message-author') : null;
+          const timeEl = head ? head.querySelector('.imp-message-time') : null;
+          const headR = head ? rect(head) : null;
+          const headerSingleLine = !authorEl || !timeEl
+            ? true
+            : Math.abs((rect(authorEl).top + rect(authorEl).bottom) / 2 - (rect(timeEl).top + rect(timeEl).bottom) / 2) <= 1.5;
+          const emptyRx = art.querySelector('.swarm-reactions[data-empty="true"]');
+          const rxTrig = head && emptyRx ? head.querySelector('.swarm-rx-trigger') : null;
+          const rxTrigRendered = Boolean(
+            emptyRx && rxTrig
+            && getComputedStyle(emptyRx).display !== 'none'
+            && getComputedStyle(rxTrig).display !== 'none'
+          );
+          const rxTriggerOverlapsTime = rxTrigRendered && timeEl ? overlaps(rect(rxTrig), rect(timeEl)) : false;
+          const rxTriggerOverlapsActions = rxTrigRendered ? overlaps(rect(rxTrig), actR) : false;
+          let emptyRxArticleDelta = 0;
+          let emptyRxHeaderDelta = 0;
+          if (emptyRx) {
+            const prevDisplay = emptyRx.style.display;
+            emptyRx.style.display = 'none';
+            emptyRxArticleDelta = ar.height - art.getBoundingClientRect().height;
+            emptyRxHeaderDelta = head && headR ? headR.height - head.getBoundingClientRect().height : 0;
+            emptyRx.style.display = prevDisplay;
+          }
+          rows[id] = {
+            hasRepliesAttr: art.getAttribute('data-has-replies'),
+            isCompact: art.getAttribute('data-compact') === 'true',
+            hasBtn: Boolean(btn),
+            hasBar: Boolean(bar),
+            actionButtonCount: actions.querySelectorAll(':scope > imp-button').length,
+            btnAriaLabel: btn ? (btn.getAttribute('aria-label') || '') : '',
+            barBorderStartWidth: bar ? getComputedStyle(bar).borderInlineStartWidth : null,
+            barBorderStartColor: bar ? getComputedStyle(bar).borderInlineStartColor : null,
+            hasStackedChild: Boolean(art.querySelector(':scope > .swarm-reply-bar')),
+            hasDeadChrome: Boolean(art.querySelector('.swarm-reply-avatars, .swarm-reply-last')),
+            barText: bar ? bar.textContent.trim() : '',
+            ariaLabel: bar ? (bar.getAttribute('aria-label') || '') : '',
+            title: bar ? (bar.getAttribute('title') || '') : '',
+            tabularNums: bar ? getComputedStyle(bar).fontVariantNumeric.includes('tabular-nums') : false,
+            actionsOpacity: acs.opacity,
+            actionsPointerEvents: acs.pointerEvents,
+            articleHeight: ar.height,
+            articleOverflow: art.scrollWidth - art.clientWidth,
+            actionsClipRight: actR.right - ar.right,
+            btnRect: btn ? rect(btn) : null,
+            barRect: bar ? rect(bar) : null,
+            overlapsHeader: headR ? overlaps(actR, headR) : false,
+            overlapsBody: body ? overlaps(actR, rect(body)) : false,
+            headerRowGap: head ? getComputedStyle(head).rowGap : null,
+            headerSingleLine,
+            emptyRxDisplay: emptyRx ? getComputedStyle(emptyRx).display : null,
+            emptyRxArticleDelta,
+            emptyRxHeaderDelta,
+            rxTriggerOverlapsTime,
+            rxTriggerOverlapsActions,
+          };
+        }
+        // Measure the exact height of the legacy stacked reply row (margin-block-start: 4px + reply bar).
+        const oneArt = document.querySelector('#pane-feed [data-message-id="msg-one"]');
+        const probe = document.createElement('div');
+        probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;inline-size:' + oneArt.getBoundingClientRect().width + 'px;inset-block-start:0;inset-inline-start:0;';
+        const legacyRow = document.createElement('article');
+        legacyRow.className = 'swarm-entry';
+        const imClone = document.createElement('imp-message');
+        imClone.author = 'jdoe';
+        imClone.timestamp = Date.UTC(2026, 11, 20, 4, 50, 0);
+        imClone.body = 'Testing?';
+        const legacyBar = document.createElement('button');
+        legacyBar.type = 'button';
+        legacyBar.textContent = '1 reply now';
+        legacyBar.style.cssText = 'display:inline-flex;align-items:center;margin-block-start:4px;margin-inline-start:40px;padding:2px 8px;min-block-size:' + (${vp.coarse} ? '44px' : '24px') + ';';
+        legacyRow.append(imClone, legacyBar);
+        probe.appendChild(legacyRow);
+        document.body.appendChild(probe);
+        const legacyStackedOneHeight = legacyRow.getBoundingClientRect().height;
+        probe.remove();
+        return {
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          feedOverflow: feedEl ? feedEl.scrollWidth - feedEl.clientWidth : 0,
+          rows,
+          legacyStackedOneHeight,
+        };
+      })()`);
+
+        assert.ok(
+          report.docOverflow <= 0,
+          `${vp.name}: document horizontal overflow ${report.docOverflow}px`,
+        );
+        assert.ok(
+          report.feedOverflow <= 0,
+          `${vp.name}: feed horizontal overflow ${report.feedOverflow}px`,
+        );
+
+        for (const zeroId of ['msg-long-zero', 'msg-zero']) {
+          const r = report.rows[zeroId]!;
+          assert.equal(
+            r.hasRepliesAttr,
+            null,
+            `${vp.name} ${zeroId}: no data-has-replies`,
+          );
+          assert.equal(
+            r.hasBtn,
+            true,
+            `${vp.name} ${zeroId}: 0 replies must keep chat-bubble button`,
+          );
+          assert.equal(
+            r.btnAriaLabel,
+            'Reply in thread',
+            `${vp.name} ${zeroId}: chat-bubble aria-label`,
+          );
+          assert.equal(
+            r.hasBar,
+            false,
+            `${vp.name} ${zeroId}: 0 replies must render no count`,
+          );
+          assert.equal(
+            r.actionButtonCount,
+            1,
+            `${vp.name} ${zeroId}: exactly 1 reply control`,
+          );
+          assert.ok(
+            r.articleOverflow <= 0,
+            `${vp.name} ${zeroId}: overflow ${r.articleOverflow}px`,
+          );
+          assert.equal(
+            r.overlapsHeader,
+            false,
+            `${vp.name} ${zeroId}: actions must not overlap header`,
+          );
+          assert.equal(
+            r.overlapsBody,
+            false,
+            `${vp.name} ${zeroId}: actions must not overlap body`,
+          );
+          if (vp.coarse) {
+            assert.equal(
+              r.actionsOpacity,
+              '1',
+              `${vp.name} ${zeroId}: visible on coarse pointer`,
+            );
+            assert.ok(
+              r.btnRect!.width >= 44 && r.btnRect!.height >= 44,
+              `${vp.name} ${zeroId}: 44px touch target`,
+            );
+          }
+        }
+
+        const expected: ReadonlyArray<readonly [string, string]> = [
+          ['msg-one', '1 reply'],
+          ['msg-compact-one', '1 reply'],
+          ['msg-many', '128 replies'],
+        ];
+        for (const [id, label] of expected) {
+          const r = report.rows[id]!;
+          assert.equal(
+            r.hasRepliesAttr,
+            'true',
+            `${vp.name} ${id}: data-has-replies`,
+          );
+          assert.equal(
+            r.hasBtn,
+            false,
+            `${vp.name} ${id}: replied post must omit standalone chat-bubble button`,
+          );
+          assert.equal(
+            r.hasBar,
+            true,
+            `${vp.name} ${id}: has inline reply bar`,
+          );
+          assert.equal(
+            r.actionButtonCount,
+            1,
+            `${vp.name} ${id}: replies bar must be the single thread opener`,
+          );
+          assert.ok(
+            r.barBorderStartWidth === '0px' || r.barBorderStartColor === 'rgba(0, 0, 0, 0)',
+            `${vp.name} ${id}: standalone reply bar must not draw a double inline-start border (${r.barBorderStartWidth} ${r.barBorderStartColor})`,
+          );
+          assert.equal(
+            r.hasStackedChild,
+            false,
+            `${vp.name} ${id}: no stacked reply row`,
+          );
+          assert.equal(
+            r.hasDeadChrome,
+            false,
+            `${vp.name} ${id}: no dead avatar/last-reply row chrome`,
+          );
+          assert.equal(r.barText, label, `${vp.name} ${id}: exact count text`);
+          assert.match(
+            r.ariaLabel,
+            new RegExp(`^Open thread, ${label}, from .+, last reply .+`),
+            `${vp.name} ${id}: aria-label metadata`,
+          );
+          assert.match(
+            r.title,
+            new RegExp(`^${label} · from .+ · last reply .+`),
+            `${vp.name} ${id}: title metadata`,
+          );
+          assert.equal(r.tabularNums, true, `${vp.name} ${id}: tabular-nums`);
+          assert.equal(
+            r.actionsOpacity,
+            '1',
+            `${vp.name} ${id}: always visible without hover`,
+          );
+          assert.equal(
+            r.actionsPointerEvents,
+            'auto',
+            `${vp.name} ${id}: pointer-events auto`,
+          );
+          assert.ok(
+            r.articleOverflow <= 0,
+            `${vp.name} ${id}: article overflow ${r.articleOverflow}px`,
+          );
+          assert.ok(
+            r.actionsClipRight <= 1,
+            `${vp.name} ${id}: actions clipped right by ${r.actionsClipRight}px`,
+          );
+          assert.equal(
+            r.overlapsHeader,
+            false,
+            `${vp.name} ${id}: actions must not overlap header`,
+          );
+          assert.equal(
+            r.overlapsBody,
+            false,
+            `${vp.name} ${id}: actions must not overlap body`,
+          );
+
+          const br = r.barRect!;
+          assert.equal(r.btnRect, null, `${vp.name} ${id}: no standalone chat-bubble rect`);
+          if (vp.coarse) {
+            assert.ok(
+              br.width >= 44 && br.height >= 44,
+              `${vp.name} ${id}: reply count >= 44x44 (got ${br.width}x${br.height})`,
+            );
+          }
+        }
+
+        assert.equal(
+          report.rows['msg-compact-one']!.isCompact,
+          true,
+          `${vp.name}: msg-compact-one must render as compact row`,
+        );
+        assert.ok(
+          Math.abs(
+            report.rows['msg-compact-one']!.barRect!.right -
+              report.rows['msg-one']!.barRect!.right,
+          ) <= 1,
+          `${vp.name}: compact and full row reply pills must share the same trailing edge`,
+        );
+        assert.ok(
+          Math.abs(
+            report.rows['msg-zero']!.btnRect!.right -
+              report.rows['msg-one']!.barRect!.right,
+          ) <= 1,
+          `${vp.name}: 0-reply and replied row pills must share the same trailing edge`,
+        );
+        const oneH = report.rows['msg-one']!.articleHeight;
+        const zeroH = report.rows['msg-zero']!.articleHeight;
+        t.diagnostic(
+          `${vp.name} (${vp.coarse ? 'coarse' : 'fine'}): 0-reply=${Math.round(zeroH)}px, inline 1-reply=${Math.round(oneH)}px, legacy stacked 1-reply=${Math.round(report.legacyStackedOneHeight)}px (saved ${Math.round(report.legacyStackedOneHeight - oneH)}px)`,
+        );
+        assert.ok(
+          oneH < report.legacyStackedOneHeight - 10,
+          `${vp.name}: expected inline 1-reply card (${oneH}px) to be measurably shorter than legacy stacked (${report.legacyStackedOneHeight}px)`,
+        );
+        if (vp.width >= 768) {
+          assert.ok(
+            Math.abs(oneH - zeroH) <= 2,
+            `${vp.name}: 1-reply card (${oneH}px) should match 0-reply card (${zeroH}px) height`,
+          );
+        }
+
+        for (const [id, r] of Object.entries(report.rows)) {
+          assert.equal(
+            r.headerSingleLine,
+            true,
+            `${vp.name} ${id}: unreacted header author & timestamp must stay single-line`,
+          );
+          assert.equal(
+            r.emptyRxArticleDelta,
+            0,
+            `${vp.name} ${id}: unreacted reaction strip added ${r.emptyRxArticleDelta}px row height`,
+          );
+          assert.equal(
+            r.emptyRxHeaderDelta,
+            0,
+            `${vp.name} ${id}: unreacted reaction strip added ${r.emptyRxHeaderDelta}px header height`,
+          );
+          assert.equal(
+            r.rxTriggerOverlapsTime,
+            false,
+            `${vp.name} ${id}: reaction trigger must not overlap timestamp`,
+          );
+          assert.equal(
+            r.rxTriggerOverlapsActions,
+            false,
+            `${vp.name} ${id}: reaction trigger must not overlap reply actions`,
+          );
+          assert.equal(
+            r.emptyRxDisplay,
+            vp.coarse ? 'none' : 'flex',
+            `${vp.name} ${id}: empty reaction strip display`,
+          );
+          if (vp.width < 768 && r.headerRowGap !== null) {
+            assert.equal(
+              r.headerRowGap,
+              '0px',
+              `${vp.name} ${id}: unreacted mobile header must keep row-gap 0px`,
+            );
+          }
+        }
+
+        await maybeShot(cdp!, `feed-${vp.name}`);
+      }
+
+      // Confirm reactions.css loaded in the document and non-mobile coarse-pointer touch
+      // emulation also hides unreacted reaction strips (0px footprint).
+      await cdp!.send('Emulation.setTouchEmulationEnabled', {
+        enabled: true,
+        maxTouchPoints: 5,
+      });
+      await waitFrames(cdp!, 2);
+      const sheetAndTouch = await cdp!.eval<{
+        hasReactionsCss: boolean;
+        rxDisplay: string;
+      }>(`(() => ({
+        hasReactionsCss: Array.from(document.styleSheets).some(
+          (s) => s.href && s.href.endsWith('/plugin-assets/swarm/reactions.css'),
+        ),
+        rxDisplay: getComputedStyle(
+          document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reactions[data-empty="true"]'),
+        ).display,
+      }))()`);
+      assert.equal(sheetAndTouch.hasReactionsCss, true, 'reactions.css must be loaded');
+      assert.equal(
+        sheetAndTouch.rxDisplay,
+        'none',
+        'coarse-pointer touch on desktop-sized viewport must hide empty reaction strip',
+      );
+      await cdp!.send('Emulation.setTouchEmulationEnabled', {enabled: false});
+    });
+
+    it('opens thread & focuses omnibox with zero modal/popup on click, reply-count click, switch, re-click, Enter & Space, and submits/resets cleanly', async () => {
+      // 1. At 851x785 (owner feedback viewport, coarse touch): clicking Reply on 0-reply msg opens thread + focuses omnibox, 0 popup/modal.
+      await setViewport(cdp!, 851, 785, true);
+      await cdp!.eval(
+        `document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-action').click()`,
+      );
+      await waitFrames(cdp!, 6);
+      assertThreadFocusedNoModal(
+        await inspectFocusAndOverlays(cdp!),
+        'msg-zero',
+        '851x785 reply click (0 replies)',
+      );
+      await maybeShot(cdp!, 'thread-open-851x785');
+
+      // 2. Verify Mod+Shift+P command (workbench.omnibox.focus) still opens browse popup, then switching threads via Reply closes it.
+      await setViewport(cdp!, 1440, 900, false);
+      await cdp!.eval(
+        `window.__t6342.wb.dispatcher.dispatch('workbench.omnibox.focus')`,
+      );
+      await waitFrames(cdp!, 4);
+      const browseOpened = await cdp!.eval<boolean>(
+        'window.__t6342.wb.omnibox.element.popupOpen',
+      );
+      assert.equal(
+        browseOpened,
+        true,
+        'workbench.omnibox.focus (Mod+Shift+P) must still open browse popup on empty draft',
+      );
+
+      const scrollBefore = await cdp!.eval<number>(
+        `(document.querySelector('#pane-feed .imp-scroll-viewport') || document.querySelector('#pane-feed imp-scroll'))?.scrollTop ?? 0`,
+      );
+      await cdp!.eval(
+        `document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar').click()`,
+      );
+      await waitFrames(cdp!, 6);
+      assertThreadFocusedNoModal(
+        await inspectFocusAndOverlays(cdp!),
+        'msg-one',
+        '1440x900 switch thread with popup open',
+      );
+      const threadPaneActionCount = await cdp!.eval<number>(
+        `document.querySelectorAll('#pane-thread :is(.swarm-entry-actions, .swarm-reply-action, .swarm-reply-bar)').length`,
+      );
+      assert.equal(
+        threadPaneActionCount,
+        0,
+        'thread-pane root and reply items must render zero stray reply/bubble buttons',
+      );
+      const scrollAfter = await cdp!.eval<number>(
+        `(document.querySelector('#pane-feed .imp-scroll-viewport') || document.querySelector('#pane-feed imp-scroll'))?.scrollTop ?? 0`,
+      );
+      assert.ok(
+        Math.abs(scrollAfter - scrollBefore) <= 1,
+        `feed scrollTop drifted by ${Math.abs(scrollAfter - scrollBefore)}px`,
+      );
+
+      // 3. Re-clicking the replies pill on the ALREADY-open thread (after blur + collapsing the desktop thread pane) restores pane & refocuses omnibox.
+      await cdp!.eval(`(() => {
+      document.activeElement?.blur?.();
+      const split = document.getElementById('chat');
+      split.dispatchEvent(new CustomEvent('imp-change', { bubbles: true, detail: { sizes: [1, 0], collapsed: [1] } }));
+    })()`);
+      await waitFrames(cdp!, 3);
+      assert.equal(
+        await cdp!.eval<boolean>(
+          'document.getElementById("pane-thread").hidden',
+        ),
+        true,
+        'thread pane collapsed',
+      );
+      await cdp!.eval(
+        `document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar').click()`,
+      );
+      await waitFrames(cdp!, 6);
+      assertThreadFocusedNoModal(
+        await inspectFocusAndOverlays(cdp!),
+        'msg-one',
+        '1440x900 re-click same thread',
+      );
+
+      // 4. Close thread via swarm.thread close button -> omnibox target resets to omni; clicking inline reply count opens + focuses omnibox.
+      await cdp!.eval(
+        `document.querySelector('#pane-thread .swarm-thread-close, #pane-thread [aria-label="Close thread"]').click()`,
+      );
+      await waitFrames(cdp!, 5);
+      const afterClose = await inspectFocusAndOverlays(cdp!);
+      assert.equal(afterClose.threadParam, '', 'thread param cleared on close');
+      assert.deepEqual(
+        afterClose.target,
+        {kind: 'omni'},
+        'omnibox target reset to omni on close',
+      );
+      assert.equal(
+        afterClose.paneVisible,
+        false,
+        'thread pane hidden on close',
+      );
+
+      await cdp!.eval(
+        `document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar').click()`,
+      );
+      await waitFrames(cdp!, 6);
+      assertThreadFocusedNoModal(
+        await inspectFocusAndOverlays(cdp!),
+        'msg-one',
+        '1440x900 inline reply-count click',
+      );
+
+      // 5. Submit a reply from the focused omnibox via real text + Enter -> posts to msg-one & updates thread + feed count (1 -> 2).
+      await cdp!.send('Input.insertText', {text: 'Reply from omnibox!'});
+      await waitFrames(cdp!, 2);
+      await sendKey(cdp!, 'Enter', 'Enter', 13);
+      await waitFrames(cdp!, 8);
+      const afterSend = await cdp!.eval<{
+        commits: Array<{
+          target: {kind: string; threadId?: string};
+          body: string;
+        }>;
+        feedCountText: string;
+        feedHasBubble: boolean;
+        threadCountText: string;
+        threadHasReplyText: boolean;
+        inputValue: string;
+      }>(`(() => {
+      const { wb, commits } = window.__t6342;
+      return {
+        commits,
+        feedCountText: document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar')?.textContent?.trim() ?? '',
+        feedHasBubble: Boolean(document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-action')),
+        threadCountText: document.querySelector('#pane-thread .swarm-thread-count')?.textContent?.trim() ?? '',
+        threadHasReplyText: (document.getElementById('pane-thread')?.textContent ?? '').includes('Reply from omnibox!'),
+        inputValue: wb.omnibox.element.value,
+      };
+    })()`);
+      assert.equal(afterSend.commits.length, 1, 'exactly 1 reply committed');
+      assert.equal(afterSend.commits[0]!.target.kind, 'thread');
+      assert.equal(afterSend.commits[0]!.target.threadId, 'msg-one');
+      assert.equal(afterSend.commits[0]!.body, 'Reply from omnibox!');
+      assert.equal(
+        afterSend.feedCountText,
+        '2 replies',
+        'feed inline reply count updated 1 -> 2',
+      );
+      assert.equal(
+        afterSend.feedHasBubble,
+        false,
+        'replied post still omits standalone chat-bubble after 1 -> 2 update',
+      );
+      assert.equal(
+        afterSend.threadCountText,
+        '2 replies',
+        'thread header reply count updated 1 -> 2',
+      );
+      assert.equal(
+        afterSend.threadHasReplyText,
+        true,
+        'thread renders newly submitted reply',
+      );
+      assert.equal(afterSend.inputValue, '', 'omnibox cleared after submit');
+
+      // 6. Close thread and submit a top-level message -> target is strictly omni (no stale thread binding).
+      await cdp!.eval(`window.__t6342.wb.closeThread()`);
+      await waitFrames(cdp!, 5);
+      await cdp!.eval(`window.__t6342.wb.omnibox.focus(false)`);
+      await cdp!.send('Input.insertText', {text: 'Top-level follow-up'});
+      await sendKey(cdp!, 'Enter', 'Enter', 13);
+      await waitFrames(cdp!, 6);
+      const secondCommit = await cdp!.eval<{
+        target: {kind: string; threadId?: string};
+        body: string;
+      }>('window.__t6342.commits[1]');
+      assert.deepEqual(secondCommit.target, {kind: 'omni'});
+      assert.equal(secondCommit.body, 'Top-level follow-up');
+
+      // 7. Keyboard activation: Enter on 0-reply .swarm-reply-action and Space/Enter on replied .swarm-reply-bar open thread & focus omnibox with zero modal.
+      await cdp!.eval(
+        `document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-action').focus()`,
+      );
+      await waitFrames(cdp!, 2);
+      await sendKey(cdp!, 'Enter', 'Enter', 13);
+      await waitFrames(cdp!, 6);
+      assertThreadFocusedNoModal(
+        await inspectFocusAndOverlays(cdp!),
+        'msg-zero',
+        'keyboard Enter on Reply',
+      );
+
+      await cdp!.eval(`window.__t6342.wb.closeThread()`);
+      await waitFrames(cdp!, 4);
+      await cdp!.eval(
+        `document.querySelector('#pane-feed [data-message-id="msg-compact-one"] .swarm-reply-bar').focus()`,
+      );
+      await waitFrames(cdp!, 2);
+      await sendKey(cdp!, ' ', 'Space', 32);
+      await waitFrames(cdp!, 6);
+      assertThreadFocusedNoModal(
+        await inspectFocusAndOverlays(cdp!),
+        'msg-compact-one',
+        'keyboard Space on replies bar',
+      );
+
+      await cdp!.eval(`window.__t6342.wb.closeThread()`);
+      await waitFrames(cdp!, 4);
+      await cdp!.eval(
+        `document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar').focus()`,
+      );
+      await waitFrames(cdp!, 2);
+      await sendKey(cdp!, 'Enter', 'Enter', 13);
+      await waitFrames(cdp!, 6);
+      assertThreadFocusedNoModal(
+        await inspectFocusAndOverlays(cdp!),
+        'msg-one',
+        'keyboard Enter on replies bar',
+      );
+
+      // 8. Opening via a child reply ID through swarm.feed's swarm.thread.open resolves strictly to root ID msg-one.
+      await cdp!.eval(
+        `window.__t6342.wb.dispatcher.dispatch('swarm.thread.open', { threadId: 'reply-1-of-one', intent: 'reply' }, { target: document.querySelector('#pane-feed .swarm-feed') })`,
+      );
+      await waitFrames(cdp!, 6);
+      assertThreadFocusedNoModal(
+        await inspectFocusAndOverlays(cdp!),
+        'msg-one',
+        'reply ID resolves to root ID',
+      );
+
+      // 9. Mobile 375x812: clicking replies bar on replied post opens mobile thread view & focuses omnibox with zero modal/popup.
+      await cdp!.eval(`window.__t6342.wb.closeThread()`);
+      await setViewport(cdp!, 375, 812, true);
+      await cdp!.eval(
+        `document.querySelector('#pane-feed [data-message-id="msg-one"] .swarm-reply-bar').click()`,
+      );
+      await waitFrames(cdp!, 6);
+      assertThreadFocusedNoModal(
+        await inspectFocusAndOverlays(cdp!),
+        'msg-one',
+        '375x812 mobile reply click',
+      );
+      await maybeShot(cdp!, 'thread-open-375x812');
+
+      // 10. Standalone attachResponsiveChatStage drawer at 851px is non-modal (no aria-modal="true").
+      const drawerState = await cdp!.eval<{
+        layout: string;
+        modal: boolean;
+        ariaModal: string | null;
+      }>(`(() => {
+      const { swarm } = window.__t6342;
+      const ac = new AbortController();
+      const host = document.createElement('div');
+      const f = document.createElement('div');
+      const t = document.createElement('div');
+      document.body.appendChild(host);
+      const stage = swarm.attachResponsiveChatStage({ container: host, feedSlot: f, threadSlot: t, signal: ac.signal, onRequestCloseThread: () => {} });
+      stage.sync('msg-one', 851);
+      const d = host.querySelector('imp-drawer');
+      const out = { layout: stage.layout(), modal: Boolean(d?.modal), ariaModal: d?.getAttribute('aria-modal') ?? null };
+      ac.abort();
+      host.remove();
+      return out;
+    })()`);
+      assert.deepEqual(drawerState, {
+        layout: 'drawer',
+        modal: false,
+        ariaModal: null,
+      });
+
+      // 11. Live 0 -> 1 -> 0 reply transitions (SSE commit + omnibox send): single opener toggles cleanly,
+      //     sibling DOM stays preserved, focus moves cleanly with no focus trap and never steals omnibox focus,
+      //     and compact replied rows keep inline agent activity directly left of `.swarm-reply-bar`.
+      await cdp!.eval(`window.__t6342.wb.closeThread()`);
+      await setViewport(cdp!, 1440, 900, false);
+      const compactActivity = await cdp!.eval<{
+        desktop: {
+          hasBtn: boolean;
+          statusText: string;
+          statusBeforeBar: boolean;
+          statusRight: number;
+          barLeft: number;
+          dividerVisible: boolean;
+          overflow: number;
+        };
+      }>(`(async () => {
+        const { transport, pageAc } = window.__t6342;
+        const now = Date.now();
+        await transport.commit({
+          storeId: 'default',
+          clientOpId: 'act-compact-1',
+          preconditions: [],
+          ops: [{
+            PutNode: {
+              id: 'agent:lead',
+              tags: ['actor', 'agent', 'role:lead'],
+              body: {
+                id: 'lead', name: 'lead', role: 'lead', heartbeat_ms: now,
+                meta: { active_turn: true, active_phase: 'working', active_thread: 'msg-compact-one', active_turn_started_ms: now },
+              },
+            },
+          }],
+        }, pageAc.signal);
+        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const art = document.querySelector('#pane-feed [data-message-id="msg-compact-one"]');
+        const status = art.querySelector('.swarm-entry-status');
+        const bar = art.querySelector('.swarm-reply-bar');
+        const bcs = getComputedStyle(bar);
+        const sr = status.getBoundingClientRect();
+        const br = bar.getBoundingClientRect();
+        return {
+          desktop: {
+            hasBtn: Boolean(art.querySelector('.swarm-reply-action')),
+            statusText: status.textContent || '',
+            statusBeforeBar: status.nextElementSibling === bar,
+            statusRight: sr.right,
+            barLeft: br.left,
+            dividerVisible: bcs.borderInlineStartWidth !== '0px' && bcs.borderInlineStartColor !== 'rgba(0, 0, 0, 0)',
+            overflow: art.scrollWidth - art.clientWidth,
+          },
+        };
+      })()`);
+      assert.equal(compactActivity.desktop.hasBtn, false);
+      assert.equal(compactActivity.desktop.statusText, '@lead working\u2026');
+      assert.equal(compactActivity.desktop.statusBeforeBar, true, 'compact status must sit immediately before .swarm-reply-bar');
+      assert.ok(compactActivity.desktop.statusRight <= compactActivity.desktop.barLeft + 0.5);
+      assert.equal(compactActivity.desktop.dividerVisible, true, 'compact status + reply bar should show subtle divider');
+      assert.ok(compactActivity.desktop.overflow <= 0);
+
+      await setViewport(cdp!, 375, 812, true);
+      const compactMobileOverflow = await cdp!.eval<{artOverflow: number; docOverflow: number; statusRight: number; barLeft: number}>(`(() => {
+        const art = document.querySelector('#pane-feed [data-message-id="msg-compact-one"]');
+        const sr = art.querySelector('.swarm-entry-status').getBoundingClientRect();
+        const br = art.querySelector('.swarm-reply-bar').getBoundingClientRect();
+        return {
+          artOverflow: art.scrollWidth - art.clientWidth,
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          statusRight: sr.right,
+          barLeft: br.left,
+        };
+      })()`);
+      assert.ok(compactMobileOverflow.artOverflow <= 0, `375x812 compact active overflow ${compactMobileOverflow.artOverflow}px`);
+      assert.ok(compactMobileOverflow.docOverflow <= 0, `375x812 doc overflow ${compactMobileOverflow.docOverflow}px`);
+      assert.ok(compactMobileOverflow.statusRight <= compactMobileOverflow.barLeft + 0.5);
+
+      await setViewport(cdp!, 1440, 900, false);
+      const clearedDivider = await cdp!.eval<boolean>(`(async () => {
+        const { transport, pageAc } = window.__t6342;
+        await transport.commit({
+          storeId: 'default',
+          clientOpId: 'act-compact-clear',
+          preconditions: [],
+          ops: [{ DeleteNode: { id: 'agent:lead' } }],
+        }, pageAc.signal);
+        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const bcs = getComputedStyle(document.querySelector('#pane-feed [data-message-id="msg-compact-one"] .swarm-reply-bar'));
+        window.__manyRef = document.querySelector('#pane-feed [data-message-id="msg-many"]');
+        document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-action').focus();
+        return bcs.borderInlineStartWidth === '0px' || bcs.borderInlineStartColor === 'rgba(0, 0, 0, 0)';
+      })()`);
+      assert.equal(clearedDivider, true, 'clearing compact status must drop the inline-start divider on .swarm-reply-bar');
+      await waitFrames(cdp!, 2);
+
+      // 0 -> 1 via live store commit while .swarm-reply-action is focused.
+      const toOne = await cdp!.eval<{
+        hasReplies: string | null;
+        btnCount: number;
+        barCount: number;
+        barText: string;
+        focusedOnBar: boolean;
+        sameSibling: boolean;
+      }>(`(async () => {
+        const { transport, pageAc } = window.__t6342;
+        await transport.commit({
+          storeId: 'default',
+          clientOpId: 'live-0-to-1',
+          preconditions: [],
+          ops: [
+            { PutNode: { id: 'reply-live-zero', tags: ['message'], body: { author: 'lead', text: 'Live first reply', seq: 900, created_at: Date.now(), reply_to: 'msg-zero' } } },
+            { PutEdge: { src: 'reply-live-zero', kind: 'reply_to', dst: 'msg-zero' } },
+          ],
+        }, pageAc.signal);
+        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const art = document.querySelector('#pane-feed [data-message-id="msg-zero"]');
+        const bar = art.querySelector('.swarm-reply-bar');
+        return {
+          hasReplies: art.getAttribute('data-has-replies'),
+          btnCount: art.querySelectorAll('.swarm-reply-action').length,
+          barCount: art.querySelectorAll('.swarm-reply-bar').length,
+          barText: bar?.textContent?.trim() ?? '',
+          focusedOnBar: document.activeElement === bar,
+          sameSibling: document.querySelector('#pane-feed [data-message-id="msg-many"]') === window.__manyRef,
+        };
+      })()`);
+      assert.deepEqual(toOne, {
+        hasReplies: 'true',
+        btnCount: 0,
+        barCount: 1,
+        barText: '1 reply',
+        focusedOnBar: true,
+        sameSibling: true,
+      });
+
+      // Tab escapes .swarm-reply-bar cleanly (no focus trap), then refocus bar and transition 1 -> 0.
+      await sendKey(cdp!, 'Tab', 'Tab', 9);
+      await waitFrames(cdp!, 2);
+      const escapedBar = await cdp!.eval<boolean>(
+        `document.activeElement !== document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-bar')`,
+      );
+      assert.equal(escapedBar, true, 'Tab must move focus off .swarm-reply-bar without trapping');
+
+      await cdp!.eval(`document.querySelector('#pane-feed [data-message-id="msg-zero"] .swarm-reply-bar').focus()`);
+      const toZero = await cdp!.eval<{
+        hasReplies: string | null;
+        btnCount: number;
+        barCount: number;
+        focusedOnBtn: boolean;
+        sameSibling: boolean;
+      }>(`(async () => {
+        const { transport, pageAc } = window.__t6342;
+        await transport.commit({
+          storeId: 'default',
+          clientOpId: 'live-1-to-0',
+          preconditions: [],
+          ops: [
+            { DeleteEdge: { src: 'reply-live-zero', kind: 'reply_to', dst: 'msg-zero' } },
+            { DeleteNode: { id: 'reply-live-zero' } },
+          ],
+        }, pageAc.signal);
+        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const art = document.querySelector('#pane-feed [data-message-id="msg-zero"]');
+        const btn = art.querySelector('.swarm-reply-action');
+        return {
+          hasReplies: art.getAttribute('data-has-replies'),
+          btnCount: art.querySelectorAll('.swarm-reply-action').length,
+          barCount: art.querySelectorAll('.swarm-reply-bar').length,
+          focusedOnBtn: document.activeElement === btn,
+          sameSibling: document.querySelector('#pane-feed [data-message-id="msg-many"]') === window.__manyRef,
+        };
+      })()`);
+      assert.deepEqual(toZero, {
+        hasReplies: null,
+        btnCount: 1,
+        barCount: 0,
+        focusedOnBtn: true,
+        sameSibling: true,
+      });
+
+      // Live SSE 0 -> 1 while composing in the omnibox does not steal focus from the omnibox.
+      await cdp!.eval(`window.__t6342.wb.omnibox.focus(false)`);
+      await waitFrames(cdp!, 2);
+      const sseWhileComposing = await cdp!.eval<{
+        btnCount: number;
+        barCount: number;
+        omniboxFocused: boolean;
+      }>(`(async () => {
+        const { transport, pageAc, wb } = window.__t6342;
+        await transport.commit({
+          storeId: 'default',
+          clientOpId: 'live-0-to-1-composing',
+          preconditions: [],
+          ops: [
+            { PutNode: { id: 'reply-live-zero-2', tags: ['message'], body: { author: 'lead', text: 'Incoming while typing', seq: 901, created_at: Date.now(), reply_to: 'msg-zero' } } },
+            { PutEdge: { src: 'reply-live-zero-2', kind: 'reply_to', dst: 'msg-zero' } },
+          ],
+        }, pageAc.signal);
+        await new Promise((r) => setTimeout(r, 30));
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const art = document.querySelector('#pane-feed [data-message-id="msg-zero"]');
+        return {
+          btnCount: art.querySelectorAll('.swarm-reply-action').length,
+          barCount: art.querySelectorAll('.swarm-reply-bar').length,
+          omniboxFocused: document.activeElement === wb.omnibox.element.inputElement,
+        };
+      })()`);
+      assert.deepEqual(sseWhileComposing, {
+        btnCount: 0,
+        barCount: 1,
+        omniboxFocused: true,
+      });
+
+      // 0 -> 1 via omnibox send on msg-long-zero replaces the bubble with '1 reply' without focusing the feed bar
+      // (omnibox intentionally blurs its input on submit).
+      await cdp!.eval(`document.querySelector('#pane-feed [data-message-id="msg-long-zero"] .swarm-reply-action').click()`);
+      await waitFrames(cdp!, 5);
+      await cdp!.send('Input.insertText', {text: 'First reply via omnibox'});
+      await sendKey(cdp!, 'Enter', 'Enter', 13);
+      await waitFrames(cdp!, 8);
+      const afterFirstOmnibox = await cdp!.eval<{
+        btnCount: number;
+        barCount: number;
+        barText: string;
+        focusedOnBar: boolean;
+      }>(`(() => {
+        const art = document.querySelector('#pane-feed [data-message-id="msg-long-zero"]');
+        const bar = art.querySelector('.swarm-reply-bar');
+        return {
+          btnCount: art.querySelectorAll('.swarm-reply-action').length,
+          barCount: art.querySelectorAll('.swarm-reply-bar').length,
+          barText: bar?.textContent?.trim() ?? '',
+          focusedOnBar: document.activeElement === bar,
+        };
+      })()`);
+      assert.deepEqual(afterFirstOmnibox, {
+        btnCount: 0,
+        barCount: 1,
+        barText: '1 reply',
+        focusedOnBar: false,
+      });
+
+      // 12. Zero widget errors, console errors, or uncaught page exceptions.
+      const widgetErrors = await cdp!.eval<string[]>(
+        'window.__t6342.widgetErrors',
+      );
+      assert.deepEqual(
+        widgetErrors,
+        [],
+        `widget errors: ${JSON.stringify(widgetErrors)}`,
+      );
+      assert.deepEqual(
+        errors,
+        [],
+        `page/console errors: ${JSON.stringify(errors)}`,
+      );
+    });
+  },
+);

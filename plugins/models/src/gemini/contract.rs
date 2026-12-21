@@ -5,17 +5,39 @@ use super::{
     validate_gemini_config, DiscoveredGeminiModel, GeminiConfig, GeminiModelPricing,
     GeminiRetryConfig, GeminiUsageEvent,
 };
-use impromptu_host::config::redact_secrets;
-pub use impromptu_host::plugin::{
-    contract_method_spec, CatalogBucketEntry, CatalogDelta, CatalogModelEntry, CatalogUsageEvent,
-    EmitMsg, EventHandleResult, EventParams, HelloParams, HelloReply, ModelCompleteParams,
-    ModelCompleteResult, ShutdownParams, ToolCallParams, ToolCallResult, ToolsListParams,
-    ToolsListResult, CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD, METHOD_EVENT_EMIT,
-    METHOD_EVENT_HANDLE, METHOD_EVENT_OBSERVE, METHOD_MODEL_COMPLETE, METHOD_PLUGIN_HELLO,
-    METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+use impromptu_core::redact::redact_secrets;
+pub use crate::catalog_rpc::{
+    CatalogBucketEntry, CatalogDelta, CatalogModelEntry, CatalogUsageEvent,
 };
-pub use impromptu_host::rpc::{CancelParams, MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
-use impromptu_host::{schema_for, JsonSchema};
+pub use impromptu_core::plugin::{
+    EmitMsg,
+    EventParams,
+    HelloParams,
+    HelloReply,
+    ShutdownParams,
+    ToolCallParams,
+    ToolsListParams,
+    ToolsListResult,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_CONFIG_RELOAD,
+    METHOD_EVENT_EMIT,
+    METHOD_EVENT_HANDLE,
+    METHOD_EVENT_OBSERVE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
+    METHOD_TOOLS_CALL,
+    METHOD_TOOLS_LIST,
+};
+pub use impromptu_turn::plugin::{
+    contract_method_spec,
+    EventHandleResult,
+    ModelCompleteParams,
+    ModelCompleteResult,
+    ToolCallResult,
+    METHOD_MODEL_COMPLETE,
+};
+pub use impromptu_core::rpc::{CancelParams, MethodSpec, RPC_CANCEL_METHOD, RPC_METHODS_METHOD};
+use impromptu_turn::{schema_for, JsonSchema};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;

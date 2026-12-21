@@ -65,7 +65,7 @@ export class ImpToolbar extends HTMLElement {
         }
         this.ownerDocument.addEventListener('pointerdown', (ev) => {
             const t = ev.target instanceof Node ? ev.target : null;
-            if (t && !this._popover?.contains(t) && !this._trigger?.contains(t))
+            if (t && !(t instanceof Element && t.closest('[data-imp-preserve-overlays]')) && !this._popover?.contains(t) && !this._trigger?.contains(t))
                 this.closeOverflow(false);
         }, { capture: true, passive: true, signal: pac.signal });
         this._drivable?.bumpEpoch();

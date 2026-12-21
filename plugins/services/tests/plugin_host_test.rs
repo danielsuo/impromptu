@@ -1,8 +1,13 @@
-use impromptu_host::plugin::PluginSpec;
+use impromptu_core::plugin::PluginSpec;
 use impromptu_core::Event;
-use impromptu_host::plugin::{
-    DesiredPluginEntry, DesiredPluginSource, EmitSink, PluginHost, PluginHostConfig,
-    PluginRunState, PluginRuntimeStatus,
+use impromptu_services::plugin_host::{
+    DesiredPluginEntry,
+    DesiredPluginSource,
+    EmitSink,
+    PluginHost,
+    PluginHostConfig,
+    PluginRunState,
+    PluginRuntimeStatus,
 };
 use impromptu_services::plugin_bridge::{
     emit_plugin_event, emit_plugin_status_event, ensure_plugin_tables, list_plugins,
@@ -161,7 +166,7 @@ done
     );
 
     // Seed plugin disabled first.
-    let spec = impromptu_host::plugin::load_spec_from_path(&pdir, Some(&cfg)).unwrap();
+    let spec = impromptu_core::plugin::load_spec_from_path(&pdir, Some(&cfg)).unwrap();
     let caller = Caller::new("human:owner");
     upsert_plugin_spec(&store, &caller, &spec, "ui").unwrap();
     set_plugin_enabled(&store, &caller, "demo", Some(false)).unwrap();
@@ -282,7 +287,7 @@ done
         "name = \"stubborn\"\ncmd = [\"/bin/sh\", \"stubborn.sh\"]\nhandshake = true\n",
     );
 
-    let spec = impromptu_host::plugin::load_spec_from_path(&pdir, None).unwrap();
+    let spec = impromptu_core::plugin::load_spec_from_path(&pdir, None).unwrap();
     let caller = Caller::new("human:owner");
     upsert_plugin_spec(&store, &caller, &spec, "ui").unwrap();
 
@@ -337,7 +342,7 @@ exit 42
         "name = \"crasher\"\ncmd = [\"/bin/sh\", \"crash.sh\"]\nhandshake = true\n",
     );
 
-    let spec = impromptu_host::plugin::load_spec_from_path(&pdir, None).unwrap();
+    let spec = impromptu_core::plugin::load_spec_from_path(&pdir, None).unwrap();
     upsert_plugin_spec(&store, &Caller::new("human:owner"), &spec, "ui").unwrap();
 
     let host_cfg = PluginHostConfig {
@@ -415,7 +420,7 @@ done
         "name = \"reconf\"\ncmd = [\"/bin/sh\", \"run.sh\"]\nhandshake = true\n[env]\nMY_VAL = \"v1\"\n",
     );
 
-    let spec = impromptu_host::plugin::load_spec_from_path(&pdir, None).unwrap();
+    let spec = impromptu_core::plugin::load_spec_from_path(&pdir, None).unwrap();
     upsert_plugin_spec(&store, &Caller::new("human:owner"), &spec, "ui").unwrap();
 
     let host_cfg =
@@ -480,7 +485,7 @@ done
         &pdir.join("plugin.toml"),
         "name = \"singleton\"\ncmd = [\"/bin/sh\", \"run.sh\"]\nhandshake = true\n",
     );
-    let spec = impromptu_host::plugin::load_spec_from_path(&pdir, None).unwrap();
+    let spec = impromptu_core::plugin::load_spec_from_path(&pdir, None).unwrap();
     upsert_plugin_spec(&store, &Caller::new("human:owner"), &spec, "ui").unwrap();
 
     let lock_path = plugin_host_lock_path(&store).unwrap();
@@ -525,7 +530,7 @@ async fn static_only_plugin_without_cmd_marks_running_and_stopped() {
         "name = \"static_ui\"\n[[widgets]]\nkind = \"panel\"\ntitle = \"Panel\"\nentry = \"widget.js\"\n",
     );
 
-    let spec = impromptu_host::plugin::load_spec_from_path(&pdir, None).unwrap();
+    let spec = impromptu_core::plugin::load_spec_from_path(&pdir, None).unwrap();
     let caller = Caller::new("human:owner");
     upsert_plugin_spec(&store, &caller, &spec, "ui").unwrap();
 
@@ -566,7 +571,7 @@ done
         "name = \"midcrash\"\ncmd = [\"/bin/sh\", \"run.sh\"]\nhandshake = true\n",
     );
 
-    let spec = impromptu_host::plugin::load_spec_from_path(&pdir, None).unwrap();
+    let spec = impromptu_core::plugin::load_spec_from_path(&pdir, None).unwrap();
     upsert_plugin_spec(&store, &Caller::new("human:owner"), &spec, "ui").unwrap();
 
     let host_cfg = PluginHostConfig {
@@ -619,7 +624,7 @@ done
         "name = \"restarter\"\ncmd = [\"/bin/sh\", \"run.sh\"]\nhandshake = true\n",
     );
 
-    let spec = impromptu_host::plugin::load_spec_from_path(&pdir, None).unwrap();
+    let spec = impromptu_core::plugin::load_spec_from_path(&pdir, None).unwrap();
     upsert_plugin_spec(&store, &Caller::new("human:owner"), &spec, "ui").unwrap();
 
     let host_cfg =
@@ -683,7 +688,7 @@ done
         "name = \"graceful_bg\"\ncmd = [\"/bin/sh\", \"run.sh\"]\nhandshake = true\n",
     );
 
-    let spec = impromptu_host::plugin::load_spec_from_path(&pdir, None).unwrap();
+    let spec = impromptu_core::plugin::load_spec_from_path(&pdir, None).unwrap();
     let caller = Caller::new("human:owner");
     upsert_plugin_spec(&store, &caller, &spec, "ui").unwrap();
 
@@ -731,7 +736,7 @@ done
         &pdir.join("plugin.toml"),
         "name = \"relcwd\"\ncwd = \"sub\"\ncmd = [\"./bin/run.sh\"]\nhandshake = true\n",
     );
-    let spec = impromptu_host::plugin::load_spec_from_path(&pdir, None).unwrap();
+    let spec = impromptu_core::plugin::load_spec_from_path(&pdir, None).unwrap();
     upsert_plugin_spec(&store, &caller, &spec, "ui").unwrap();
 
     let (host, _) = build_store_host(&store, PluginHostConfig::default());
@@ -808,7 +813,7 @@ async fn default_enabled_false_seeds_disabled_and_dispatch_widget_action_reuses_
         "name = \"opt_off\"\ndefault_enabled = false\n",
     );
     let discovered =
-        impromptu_host::plugin::discover_config_and_root_plugins(None, std::slice::from_ref(&p_off))
+        impromptu_core::plugin::discover_config_and_root_plugins(None, std::slice::from_ref(&p_off))
             .unwrap();
     assert_eq!(discovered.len(), 1);
     assert!(!discovered[0].1);
@@ -844,7 +849,7 @@ done
         &p_act.join("plugin.toml"),
         "name = \"wact\"\ncmd = [\"/bin/sh\", \"run.sh\"]\nhandshake = true\n[[widgets]]\nkind = \"panel\"\ntitle = \"Panel\"\n",
     );
-    let spec = impromptu_host::plugin::load_spec_from_path(&p_act, None).unwrap();
+    let spec = impromptu_core::plugin::load_spec_from_path(&p_act, None).unwrap();
     upsert_plugin_spec(&store, &caller, &spec, "ui").unwrap();
 
     let (host, _) = build_store_host(&store, PluginHostConfig::default());
@@ -889,13 +894,13 @@ name = "idx_usage_ts"
 columns = ["ts_ms", "id"]
 "#,
     );
-    let spec = impromptu_host::plugin::load_spec_from_path(&p_tel, None).unwrap();
+    let spec = impromptu_core::plugin::load_spec_from_path(&p_tel, None).unwrap();
     upsert_plugin_spec(&store, &caller, &spec, "ui").unwrap();
 
     let (host, bridge) = build_store_host(&store, PluginHostConfig::default());
     host.attach_store(bridge.as_ref()).unwrap();
 
-    use impromptu_host::plugin::PluginStoreBridge as _;
+    use impromptu_core::plugin::PluginStoreBridge as _;
     let put = bridge
         .call_rpc(
             "telemetry",
@@ -915,17 +920,15 @@ columns = ["ts_ms", "id"]
         &p_dup.join("plugin.toml"),
         "name = \"dup\"\ncmd = [\"/bin/true\"]\n[capabilities]\nallow = [\"tables\"]\n[[tables]]\nname = \"usage\"\nprimary_key = \"id\"\n[[tables.columns]]\nname = \"id\"\ntype = \"text\"\n",
     );
-    let dup_spec = impromptu_host::plugin::load_spec_from_path(&p_dup, None).unwrap();
+    let dup_spec = impromptu_core::plugin::load_spec_from_path(&p_dup, None).unwrap();
     upsert_plugin_spec(&store, &caller, &dup_spec, "ui").unwrap();
     assert!(host.attach_store(bridge.as_ref()).is_err());
 }
 
 #[test]
 fn rpc_plugin_store_bridge_enforces_reserved_tables_and_routes_rpc() {
-    use impromptu_host::plugin::{
-        PluginStoreBridge, TableColDecl, TableDecl, METHOD_STORE_ENSURE_TABLES,
-        METHOD_STORE_TABLE_GET,
-    };
+    use impromptu_core::plugin::{PluginStoreBridge, TableColDecl, TableDecl};
+    use impromptu_store::rpc::{METHOD_STORE_ENSURE_TABLES, METHOD_STORE_TABLE_GET};
     use impromptu_services::plugin_bridge::RpcPluginStoreBridge;
     use impromptu_store::Store;
     use serde_json::json;
@@ -1001,9 +1004,12 @@ fn plugin_status_event_does_not_wildcard_wake_handle_subscribers() {
 
 #[tokio::test]
 async fn agent_services_and_plugin_host_never_spawn_store_only_plugins_while_dual_scope_runs_in_both() {
-    use impromptu_host::plugin::{
-        DesiredPluginEntry, DesiredPluginSource, ExecPlugins, PluginHostConfig,
+    use impromptu_services::plugin_host::{
+        DesiredPluginEntry,
+        DesiredPluginSource,
+        PluginHostConfig,
     };
+    use impromptu_turn::plugin::ExecPlugins;
     use impromptu_services::services::{AgentServices, AgentServicesInitOpts};
     use std::sync::Arc;
 

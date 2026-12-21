@@ -65,6 +65,7 @@ skills = { type = "array", items = { type = "string", minLength = 1 }, title = "
 pattern = "store.commit.before"
 mode = "blocking"
 state = "full"
+timeout_ms = 20000
 
 [[callbacks]]
 pattern = "store.commit.after"
@@ -427,6 +428,7 @@ tools = [
     "goal_upsert",
     "channel_subscribe",
     "channel_unsubscribe",
+    "store_react",
 ]
 
 [groups.config_schema]
@@ -1036,6 +1038,40 @@ type = ["string", "null"]
 [tools.parameters.properties.thread_id]
 type = ["string", "null"]
 
+[[tools]]
+name = "store_react"
+description = "Add, remove, or toggle an emoji or custom reaction on a Store message idempotently"
+door = "two_way"
+
+[tools.parameters]
+type = "object"
+additionalProperties = false
+required = ["message_id", "reaction"]
+title = "ReactReq"
+
+[tools.parameters.properties]
+
+[tools.parameters.properties.store]
+type = ["string", "null"]
+
+[tools.parameters.properties.message_id]
+type = "string"
+
+[tools.parameters.properties.reaction]
+type = "string"
+
+[tools.parameters.properties.action]
+anyOf = [
+    { type = "string", enum = ["add", "remove", "toggle"] },
+    { type = "null" },
+]
+
+[tools.parameters.properties.label]
+type = ["string", "null"]
+
+[tools.parameters.properties.image_url]
+type = ["string", "null"]
+
 [ui]
 entry = "ui/dist/index.js"
 register = "registerSwarmWidgets"
@@ -1043,6 +1079,7 @@ dist_dir = "ui/dist"
 stylesheets = [
     "ui/dist/feed.css",
     "ui/dist/thread.css",
+    "ui/dist/reactions.css",
     "ui/dist/agents_pet.css",
     "ui/dist/agents.css",
 ]
@@ -1051,21 +1088,30 @@ assets = [
     "ui/dist/tokens.js",
     "ui/dist/mood.js",
     "ui/dist/graph.js",
+    "ui/dist/channels.js",
     "ui/dist/bus.js",
+    "ui/dist/emoji_catalog.js",
+    "ui/dist/reactions.js",
+    "ui/dist/reactions.css",
     "ui/dist/message_body.js",
+    "ui/dist/message_status.js",
     "ui/dist/feed.js",
     "ui/dist/feed.css",
     "ui/dist/thread.js",
     "ui/dist/thread.css",
     "ui/dist/agents_pet.js",
     "ui/dist/agents_pet.css",
+    "ui/dist/role_pool.js",
+    "ui/dist/agent_crud.js",
+    "ui/dist/agent_sync.js",
+    "ui/dist/agent_detail.js",
     "ui/dist/agents.js",
     "ui/dist/agents.css",
 ]
 
 [ui.omnibox]
 enabled = true
-node_tags = ["channel", "message", "task", "agent"]
+node_tags = ["channel", "message", "task", "goal", "agent"]
 exclude_tags = [
     "feedback",
     "blob",
@@ -1100,7 +1146,7 @@ export = "createSwarmFeedFactory"
 view = "chat"
 surface = 2
 chrome = "quiet"
-params = ["q", "focus", "thread"]
+params = ["channel", "q", "focus", "thread"]
 subscribes = ["store.commit.after"]
 
 [[ui.widgets]]
@@ -1143,7 +1189,7 @@ export = "createSwarmAgentsFactory"
 view = "agents"
 surface = 2
 chrome = "quiet"
-params = ["q", "status", "focus"]
+params = ["q", "status", "focus", "agent"]
 subscribes = ["store.commit.after", "trace.actor_offline", "trace.pool_cap_reached"]
 
 [[ui.chrome]]

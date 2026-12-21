@@ -6,7 +6,7 @@
 - Cascade: `@layer reset, tokens, base, components, widgets;` using CSS logical properties (`dir="rtl"` ready) and 0-reparent `data-slot="<name>"` direct children.
 - State & Doors: reflect scalar/boolean attrs; pass objects/arrays via JS props; emit typed `imp-*` `CustomEvent`s (`bubbles: true, composed: true`); classify actions as `read | two-way | one-way` and expose WebMCP commands via `attachDrivable` (`expectEpoch` TOCTOU guard; `one-way` requires human `<imp-confirm-gate>`).
 
-## Theme Tokens (44 public semantic tokens; themes: default, terminal, warm-paper)
+## Theme Tokens (44 public semantic tokens; themes: default, terminal, terminal-one-dark, warm-paper)
 - User-owned axes (`ui/theme/theme.ts`): `colorScheme` (`light|dark|system`), `data-contrast` (`normal|more`), `--imp-density` (`compact|default|comfortable`), `--imp-text-scale` (`0.85..2`), `data-motion` (`full|reduce`), `dir` (`ltr|rtl`), `forced-colors: active`.
 - Surfaces (7): --imp-bg, --imp-surface-1, --imp-surface-2, --imp-surface-3, --imp-surface-4, --imp-surface-overlay, --imp-scrim
 - Ink & Borders (5): --imp-fg, --imp-fg-muted, --imp-fg-subtle, --imp-border, --imp-border-strong

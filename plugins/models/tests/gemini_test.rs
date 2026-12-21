@@ -2,16 +2,31 @@
 
 use agent_test_common::http::{LoopbackServer, Resp};
 use agent_test_common::{env_lock, find_runfile, EnvRestore};
-use impromptu_host::plugin::{load_plugins_from_config, ExecPlugins};
-use impromptu_host::plugin::{
-    EmitMsg, EventParams, HelloParams, HelloReply, ModelCompleteParams, ModelCompleteResult,
-    ShutdownParams, ToolCallParams, ToolCallResult, CORE_PLUGIN_RPC_VERSION, METHOD_EVENT_EMIT,
-    METHOD_EVENT_OBSERVE, METHOD_MODEL_COMPLETE, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_core::plugin::load_plugins_from_config;
+use impromptu_turn::plugin::ExecPlugins;
+use impromptu_core::plugin::{
+    EmitMsg,
+    EventParams,
+    HelloParams,
+    HelloReply,
+    ShutdownParams,
+    ToolCallParams,
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_EVENT_EMIT,
+    METHOD_EVENT_OBSERVE,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
     METHOD_TOOLS_CALL,
 };
-use impromptu_host::rpc::{RpcErrorCode, RpcPeer, RpcRegistry};
+use impromptu_turn::plugin::{
+    ModelCompleteParams,
+    ModelCompleteResult,
+    ToolCallResult,
+    METHOD_MODEL_COMPLETE,
+};
+use impromptu_core::rpc::{RpcErrorCode, RpcPeer, RpcRegistry};
 use impromptu_core::Context;
-use impromptu_host::{Message, Model, Part, StreamChunk, ToolCall, ToolResult};
+use impromptu_turn::{Message, Model, Part, StreamChunk, ToolCall, ToolResult};
 use impromptu_models::gemini::{
     discover_gemini_models, load_gemini_config_from_path, GeminiConfig, GeminiError, GeminiModel,
     GeminiRuntime,
@@ -872,8 +887,7 @@ async fn gemini_plugin_toml_exec_plugins_e2e_and_cancel() {
             .collect(),
     );
     oop.prepare().await.unwrap();
-    let pm = oop
-        .model_for("gemini/gemini-2.5-flash")
+    let pm = impromptu_models::exec_model_for(&oop, "gemini/gemini-2.5-flash")
         .expect("PluginModel for gemini");
     let mut ctx = Context::default();
     oop.register(&mut ctx);
@@ -1029,7 +1043,7 @@ fn gemini_retry_after_parsing_and_bounded_jitter() {
 
 #[tokio::test]
 async fn gemini_retries_429_and_503_with_retry_after_and_propagates_rpc_retry_after_ms() {
-    use impromptu_host::plugin::ModelRpcError;
+    use impromptu_turn::plugin::ModelRpcError;
 
     let r_429 = Resp::raw(
         429,
@@ -1320,7 +1334,7 @@ async fn gemini_retries_invalid_function_call_with_corrective_prompt_and_guards_
 
 #[test]
 fn gemini_request_body_sanitizes_system_to_model_function_call_and_poison_errors() {
-    use impromptu_host::ToolResult;
+    use impromptu_turn::ToolResult;
     use impromptu_models::gemini::wire::{build_gemini_request_body, GeminiRequestOpts};
 
     let mut poison = Message::user("[model error: cloud_a/model-alpha-high HTTP 400: INVALID_ARGUMENT]");
@@ -1410,7 +1424,7 @@ fn gemini_sanitize_repairs_mid_stream_model_to_model_function_call() {
 #[test]
 fn cross_model_thought_signature_sanitization_domain_normalization_and_legacy_none_compat() {
     use impromptu_models::gemini::wire::{build_gemini_request_body, GeminiRequestOpts};
-    use impromptu_host::{ToolCall, ToolResult};
+    use impromptu_turn::{ToolCall, ToolResult};
 
     let msgs = vec![
         Message::user("inspect repo"),
@@ -1547,7 +1561,7 @@ fn cross_model_thought_signature_sanitization_domain_normalization_and_legacy_no
     // 3. Canonical provider model ID & `GeminiModel::model_id()` strip duplicate provider and
     //    REST resource prefixes without introducing `gemini/gemini/...`.
     use impromptu_models::gemini::{canonical_provider_model_id, models_share_signature_domain};
-    use impromptu_host::Model;
+    use impromptu_turn::Model;
     for raw in [
         "gemini-2.5-pro",
         "models/gemini-2.5-pro",
@@ -1630,7 +1644,7 @@ async fn gemini_models_refresh_emits_store_quota_lifecycle_and_preserves_models_
                 agent_id: "test".into(),
                 runtime_id: 1,
                 granted: vec!["models".into(), "tools".into(), "events.emit".into()],
-                host: impromptu_host::plugin::HostContext {
+                host: impromptu_core::plugin::HostContext {
                     store_target: Some(store_path.display().to_string()),
                     ..Default::default()
                 },
@@ -1744,7 +1758,7 @@ async fn gemini_models_refresh_emits_store_quota_lifecycle_and_preserves_models_
                 agent_id: "test-uncfg".into(),
                 runtime_id: 2,
                 granted: vec!["models".into(), "tools".into(), "events.emit".into()],
-                host: impromptu_host::plugin::HostContext {
+                host: impromptu_core::plugin::HostContext {
                     store_target: Some(uncfg_store_path.display().to_string()),
                     ..Default::default()
                 },

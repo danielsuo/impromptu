@@ -4,6 +4,13 @@
 pub mod btw;
 pub mod commands;
 pub mod contract;
+pub mod rpc {
+    //! Canonical `context/compact` RPC contract types and `MethodSpec` helpers.
+    pub use crate::contract::{
+        compaction_host_methods, compaction_plugin_methods, methods, CompactParams, CompactResult,
+        METHOD_CONTEXT_COMPACT,
+    };
+}
 pub mod runtime;
 pub mod strategies;
 
@@ -22,9 +29,10 @@ pub use strategies::{
     StrategyBenchmarkMetrics,
 };
 
-pub(crate) use impromptu_host::config::redact_secrets;
-use impromptu_host::config::{match_role_entry, opt_trimmed, redact_json};
-use impromptu_host::{Message, StatePatch, TurnState as State};
+pub(crate) use impromptu_core::redact::redact_secrets;
+use impromptu_core::config::{match_role_entry, opt_trimmed};
+use impromptu_core::redact::redact_json;
+use impromptu_turn::{Message, StatePatch, TurnState as State};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -155,7 +163,7 @@ impl CompactionConfig {
     /// Loads `[compaction]` overlaid with `[plugins.compaction]` (including
     /// `[plugins.compaction.role_thresholds]`) from `cfg_path`, failing closed on malformed fields.
     pub fn load_from_config_path(cfg_path: &Path) -> Result<Self, String> {
-        let root_val = impromptu_host::config::load_config_json(cfg_path)?;
+        let root_val = impromptu_core::config::load_config_json(cfg_path)?;
         let root = root_val.as_object();
         for (label, section) in [
             ("[compaction]", root.and_then(|r| r.get(contract::PLUGIN_NAME))),
@@ -179,7 +187,7 @@ impl CompactionConfig {
             .and_then(|r| r.get(contract::PLUGIN_NAME))
             .cloned()
             .unwrap_or(Value::Null);
-        impromptu_host::plugin::merge_scoped_plugin_config_stripping_enabled(
+        impromptu_core::plugin::merge_scoped_plugin_config_stripping_enabled(
             &mut merged,
             root,
             "agent",
@@ -280,8 +288,51 @@ impl CompactionConfig {
     }
 }
 
+fn json_string_field_len(key_len: usize, val: &str) -> usize {
+    // `,` + `"<key>":` + JSON-encoded string value (including quotes).
+    let encoded = serde_json::to_vec(val).map_or(val.len() + 2, |v| v.len());
+    key_len + 4 + encoded
+}
+
+/// Estimates prompt-contributing serialized bytes for `msgs`.
+///
+/// Excludes opaque `signature` blobs (never tokenized as prompt text) and unsigned `thought`
+/// traces (local reasoning only; providers that replay thinking blocks attach a message-level
+/// `signature`). For messages without `signature` or `thought`, this equals `serde_json::to_vec`.
 pub(crate) fn msgs_bytes(msgs: &[Message]) -> usize {
-    msgs.iter().filter_map(|m| serde_json::to_vec(m).ok()).map(|v| v.len()).sum()
+    msgs.iter()
+        .filter_map(|m| {
+            let raw = serde_json::to_vec(m).ok()?.len();
+            let sig_bytes = m
+                .signature
+                .as_deref()
+                .map_or(0, |s| json_string_field_len("signature".len(), s))
+                + m.calls
+                    .iter()
+                    .filter_map(|c| c.signature.as_deref())
+                    .map(|s| json_string_field_len("signature".len(), s))
+                    .sum::<usize>();
+            let thought_bytes = if m.signature.is_none() && !m.thought.is_empty() {
+                json_string_field_len("thought".len(), &m.thought)
+            } else {
+                0
+            };
+            Some(raw.saturating_sub(sig_bytes.saturating_add(thought_bytes)))
+        })
+        .sum()
+}
+
+/// In-memory provider `tokens_in` anchor captured during `state = "meta"` `step.done` callbacks
+/// (kept out of [`contract::CompactionPluginState`] to preserve its `deny_unknown_fields` wire
+/// schema across rollbacks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MetaAnchor {
+    pub tokens: u64,
+    pub message_count: usize,
+    pub approx_bytes: usize,
+    pub compaction_count: usize,
+    pub turns: u64,
+    pub model: String,
 }
 fn msgs_hash(sys: &str, msgs: &[Message]) -> u64 {
     let mut h = DefaultHasher::new();
@@ -685,6 +736,16 @@ pub fn handle_step_start_for_role(
     st: &State,
     trusted_role: Option<&str>,
 ) -> Result<Option<StatePatch>, String> {
+    handle_step_start_with_meta_anchor(base_cfg, payload, st, trusted_role, None)
+}
+
+pub(crate) fn handle_step_start_with_meta_anchor(
+    base_cfg: &CompactionConfig,
+    payload: &Value,
+    st: &State,
+    trusted_role: Option<&str>,
+    meta_anchor: Option<&MetaAnchor>,
+) -> Result<Option<StatePatch>, String> {
     let cfg = base_cfg.effective_for_state_with_role(st, trusted_role)?;
     let prev = HookState::from_state(st);
     let mut hook = prev.clone();
@@ -709,14 +770,23 @@ pub fn handle_step_start_for_role(
         return Ok(state_patch_out(st, &prev, &hook, None, None, None));
     }
     let anc = hook.anchor.filter(|&(_, l, d)| l <= ns.len() && msgs_hash(&sys, &ns[..l]) == d);
-    let eff_tok = anc.map_or_else(
-        || {
-            hook.anchor = None;
-            let b = sys.len() + msgs_bytes(ns);
-            tok(b).max(u32::from(b > 0))
-        },
-        |(ti, l, _)| (ti.min(u32::MAX as u64) as u32).saturating_add(tok(msgs_bytes(&ns[l..]))),
-    );
+    let eff_tok = if let Some((ti, l, _)) = anc {
+        (ti.min(u32::MAX as u64) as u32).saturating_add(tok(msgs_bytes(&ns[l..])))
+    } else if let Some(ma) = meta_anchor.filter(|a| {
+        a.compaction_count == hook.compaction_count
+            && a.model == model_key
+            && a.message_count > 0
+            && a.message_count <= st.messages.len()
+            && st.turns >= a.turns
+    }) {
+        hook.anchor = None;
+        (ma.tokens.min(u32::MAX as u64) as u32)
+            .saturating_add(tok(msgs_bytes(&st.messages[ma.message_count..])))
+    } else {
+        hook.anchor = None;
+        let b = sys.len() + msgs_bytes(ns);
+        tok(b).max(u32::from(b > 0))
+    };
     if base_t == 0 || eff_tok <= base_t.max(hook.cooldown) {
         if base_t == 0 || eff_tok <= base_t {
             hook.cooldown = 0;

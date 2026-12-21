@@ -327,7 +327,7 @@ fn imp_inspect_introspects_plugins_hooks_tools_methods_tables_config_and_trace()
     );
 
     // 8. Non-mutating Store event trace + live turn traces from traces.db (read-only)
-    let tdb_path = impromptu_host::config::traces_db_path_for_store(&env.store_path);
+    let tdb_path = impromptu_core::config::traces_db_path_for_store(&env.store_path);
     assert!(!tdb_path.exists());
     let pre_trace = env.run_json(&["inspect", "trace", "--limit", "10", "--json"], &[]);
     assert_eq!(pre_trace["trace_head_seq"], json!(0));
@@ -337,7 +337,7 @@ fn imp_inspect_introspects_plugins_hooks_tools_methods_tables_config_and_trace()
     {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let mut spec = impromptu_host::plugin::load_plugins_from_roots(&[
+            let mut spec = impromptu_core::plugin::load_plugins_from_roots(&[
                 common::find_plugin_manifest("tape").parent().unwrap().to_path_buf(),
             ])
             .unwrap()
@@ -345,7 +345,7 @@ fn imp_inspect_introspects_plugins_hooks_tools_methods_tables_config_and_trace()
             .find(|s| s.name == "tape")
             .unwrap();
             spec.env.insert("IMP_STORE_PATH".into(), env.store_path.display().to_string());
-            let mut exec = impromptu_host::plugin::ExecPlugins::from_specs(vec![spec]);
+            let mut exec = impromptu_turn::plugin::ExecPlugins::from_specs(vec![spec]);
             exec.prepare().await.unwrap();
             let proxy = exec.plugin_proxy("tape").unwrap();
             for (kind, payload) in [
@@ -359,7 +359,7 @@ fn imp_inspect_introspects_plugins_hooks_tools_methods_tables_config_and_trace()
             for _ in 0..50 {
                 let v = proxy
                     .call_rpc(
-                        impromptu_host::plugin::METHOD_TAPE_LATEST_SEQ,
+                        impromptu_tape::rpc::METHOD_TAPE_LATEST_SEQ,
                         json!({"store_path": env.store_path.display().to_string()}),
                         Some(std::time::Duration::from_secs(2)),
                     )

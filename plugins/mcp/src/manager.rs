@@ -15,8 +15,9 @@ use crate::reconnect::{best_effort_unsubscribe, resubscribe_uris, ReconnectTask}
 use crate::transport::{
     HttpTransport, McpNotification, McpTransport, McpTransportDrop, StdioTransport,
 };
-use impromptu_host::config::redact::redact_secrets;
-use impromptu_host::plugin::{DoorClass, ToolDecl};
+use impromptu_core::redact::redact_secrets;
+use impromptu_core::plugin::ToolDecl;
+use impromptu_turn::plugin::DoorClass;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -211,7 +212,7 @@ impl McpManager {
         *self.tool_doors.write().unwrap_or_else(|e| e.into_inner()) = guard
             .tools_by_full_name
             .iter()
-            .map(|(k, v)| (k.clone(), v.decl.door.unwrap_or(DoorClass::TwoWay)))
+            .map(|(k, v)| (k.clone(), v.decl.door.as_deref().and_then(|s| DoorClass::from_slug(s).ok()).unwrap_or(DoorClass::TwoWay)))
             .collect();
     }
 
@@ -775,9 +776,9 @@ fn rebuild_tool_index(
                     .unwrap_or_else(|| format!("[mcp:{srv_name}] {}", tool.name)),
                 parameters,
                 command: None,
-                door: Some(door_for_tool(&conn.config, tool)),
+                door: Some(door_for_tool(&conn.config, tool).as_str().to_string()),
                 timeout_ms: None,
-                ui_renderer: impromptu_host::plugin::canonical_tool_ui_family(&tool.name)
+                ui_renderer: impromptu_core::plugin::canonical_tool_ui_family(&tool.name)
                     .map(str::to_string),
             };
             out.insert(

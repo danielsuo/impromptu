@@ -9,7 +9,7 @@ autotests = false
 
 [features]
 default = []
-store = ["dep:impromptu_store", "dep:pulldown-cmark"]
+store = ["dep:impromptu_store", "dep:nix", "dep:pulldown-cmark", "dep:toml_edit"]
 
 [[bin]]
 name = "impromptu-swarm"
@@ -45,6 +45,11 @@ path = "tests/wake_router_test.rs"
 required-features = ["store"]
 
 [[test]]
+name = "reactions_test"
+path = "tests/reactions_test.rs"
+required-features = ["store"]
+
+[[test]]
 name = "oop_parity_test"
 path = "tests/oop_parity_test.rs"
 required-features = ["store"]
@@ -65,6 +70,16 @@ path = "tests/node_watch_test.rs"
 required-features = ["store"]
 
 [[test]]
+name = "role_pool_test"
+path = "tests/role_pool_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "fast_track_test"
+path = "tests/fast_track_test.rs"
+required-features = ["store"]
+
+[[test]]
 name = "task_dispatch_test"
 path = "tests/task_dispatch_test.rs"
 required-features = ["store"]
@@ -74,18 +89,30 @@ name = "workflow_tools_test"
 path = "tests/workflow_tools_test.rs"
 required-features = ["store"]
 
+[[test]]
+name = "role_fork_test"
+path = "tests/role_fork_test.rs"
+required-features = ["store"]
+
+[[test]]
+name = "pause_checkpoint_test"
+path = "tests/pause_checkpoint_test.rs"
+required-features = ["store"]
+
 [dependencies]
+impromptu_turn.workspace = true
 async-trait.workspace = true
 globset.workspace = true
 impromptu_core.workspace = true
-impromptu_host.workspace = true
 impromptu_store = { workspace = true, optional = true }
+nix = { workspace = true, optional = true }
 pulldown-cmark = { workspace = true, optional = true }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml_edit = { workspace = true, optional = true }
 
 [dev-dependencies]
 agent_test_common.workspace = true
@@ -95,6 +122,7 @@ impromptu_services.workspace = true
 impromptu_shell.workspace = true
 impromptu_skills.workspace = true
 impromptu_store.workspace = true
+impromptu_tape.workspace = true
 impromptu_turn.workspace = true
 impromptu_workspace.workspace = true
 tempfile.workspace = true

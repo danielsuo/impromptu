@@ -2,7 +2,7 @@
 //! (`channel-kind:human` vs `channel-kind:agent` task veto and channel-scoped `leads` ownership).
 
 use impromptu_core::{BoxFut, Context, Event, Input, Plugin, StateFn};
-use impromptu_host::plugin::{HostContext, PluginManifest};
+use impromptu_core::plugin::{HostContext, PluginManifest};
 use impromptu_store::{
     in_memory_store, Caller, CommitError, CommitOp, Handle, NodePutReq, Store, StoreRouter,
     EVENT_STORE_COMMIT_BEFORE,
@@ -1219,10 +1219,34 @@ async fn typed_errors_fail_closed_config_custom_primary_and_manifest_contract() 
             .is_err());
     }
 
-    // `plugin.toml` declares `channel_policy` cleanly and preserves all 14 tools + `review_gate`.
+    // `plugin.toml` declares `channel_policy` cleanly and preserves all 15 tools + `review_gate`.
     let manifest: PluginManifest = toml::from_str(&raw_plugin_toml()).unwrap();
-    assert_eq!(manifest.tools.len(), SWARM_DOMAIN_TOOL_NAMES.len());
-    assert_eq!(manifest.tools.len(), 14);
+    let mut got_tools: Vec<&str> = manifest.tools.iter().map(|t| t.name.as_str()).collect();
+    let mut want_tools: Vec<&str> = SWARM_DOMAIN_TOOL_NAMES.to_vec();
+    got_tools.sort_unstable();
+    want_tools.sort_unstable();
+    assert_eq!(got_tools.len(), 15);
+    assert_eq!(got_tools, want_tools);
+    assert_eq!(
+        got_tools,
+        vec![
+            "channel_subscribe",
+            "channel_unsubscribe",
+            "goal_upsert",
+            "node_merge",
+            "node_readiness",
+            "store_branch_lineage",
+            "store_conversation",
+            "store_fork",
+            "store_react",
+            "store_reply",
+            "tags_merge",
+            "tags_similar",
+            "task_create",
+            "task_review",
+            "task_update",
+        ]
+    );
     let cp = manifest.groups.iter().find(|g| g.name == CHANNEL_POLICY_NAME).expect("channel_policy");
     assert_eq!(cp.scope.as_deref(), Some("store"));
     let schema = cp.config_schema.as_ref().expect("channel_policy config_schema");

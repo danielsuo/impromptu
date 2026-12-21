@@ -6,7 +6,7 @@ use crate::contract::{
     WATCHDOG_EVENT_RECOVERED, WATCHDOG_EVENT_STALLED,
 };
 use impromptu_core::Event;
-use impromptu_host::JsonSchema;
+use impromptu_turn::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet, VecDeque};

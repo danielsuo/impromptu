@@ -7,14 +7,14 @@ use crate::contract::{
 };
 use crate::fs::resolve_unjailed_path;
 use crate::policy::SafeFs;
-use impromptu_host::config::{resolve_path, try_load_config_section};
-use impromptu_host::err_if;
-use impromptu_host::plugin::{
-    EmitMsg, PluginPeerSlot, StoreTableDeleteParams, StoreTablePutParams, METHOD_STORE_TABLE_DELETE,
-    METHOD_STORE_TABLE_PUT,
+use impromptu_core::config::{resolve_path, try_load_config_section};
+use impromptu_core::err_if;
+use impromptu_core::plugin::{EmitMsg, PluginPeerSlot};
+use impromptu_store::rpc::{
+    StoreTableDeleteParams, StoreTablePutParams, METHOD_STORE_TABLE_DELETE, METHOD_STORE_TABLE_PUT,
 };
 use impromptu_core::{Func, Output};
-use impromptu_host::{schema_for, FuncToolExt};
+use impromptu_turn::{schema_for, FuncToolExt};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -31,7 +31,7 @@ fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, impromptu_host::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, impromptu_turn::JsonSchema)]
 pub struct WatchEntry {
     pub id: String,
     pub path: String,
@@ -41,7 +41,7 @@ pub struct WatchEntry {
     pub updated_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, impromptu_host::JsonSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, impromptu_turn::JsonSchema)]
 pub struct FsChangeBatch {
     pub path: String,
     pub paths: Vec<String>,
@@ -80,7 +80,7 @@ impl FsWatchConfig {
         cfg_path: Option<&Path>,
         env: &std::collections::BTreeMap<String, String>,
     ) -> (Self, Vec<String>) {
-        use impromptu_host::plugin::env_or_process;
+        use impromptu_core::plugin::env_or_process;
         let mut warnings = Vec::new();
         let mut cfg = match cfg_path {
             Some(p) => match try_load_config_section::<Self>(p, "fs") {
@@ -497,7 +497,7 @@ pub(crate) fn watcher_tools(mgr: FsWatcherManager) -> [Func; 3] {
             }
         },
     )
-    .with_door(impromptu_host::DoorClass::TwoWay);
+    .with_door(impromptu_turn::DoorClass::TwoWay);
 
     let m2 = mgr.clone();
     let unwatch = Func::tool(
@@ -523,7 +523,7 @@ pub(crate) fn watcher_tools(mgr: FsWatcherManager) -> [Func; 3] {
             }
         },
     )
-    .with_door(impromptu_host::DoorClass::TwoWay);
+    .with_door(impromptu_turn::DoorClass::TwoWay);
 
     let list = Func::tool(
         json!({
@@ -548,14 +548,14 @@ pub(crate) fn watcher_tools(mgr: FsWatcherManager) -> [Func; 3] {
             }
         },
     )
-    .with_door(impromptu_host::DoorClass::Read);
+    .with_door(impromptu_turn::DoorClass::Read);
 
     [watch, unwatch, list]
 }
 
-pub(crate) fn watcher_tool_decls() -> Vec<impromptu_host::plugin::ToolDecl> {
-    use impromptu_host::plugin::ToolDecl;
-    use impromptu_host::DoorClass;
+pub(crate) fn watcher_tool_decls() -> Vec<impromptu_core::plugin::ToolDecl> {
+    use impromptu_core::plugin::ToolDecl;
+    use impromptu_turn::DoorClass;
     vec![
         ToolDecl {
             name: TOOL_FS_WATCH.into(),
@@ -563,7 +563,7 @@ pub(crate) fn watcher_tool_decls() -> Vec<impromptu_host::plugin::ToolDecl> {
                 .into(),
             parameters: schema_for::<WatchArgs>(),
             timeout_ms: None,
-            door: Some(DoorClass::TwoWay),
+            door: Some(DoorClass::TwoWay.as_str().to_string()),
             ..Default::default()
         },
         ToolDecl {
@@ -571,7 +571,7 @@ pub(crate) fn watcher_tool_decls() -> Vec<impromptu_host::plugin::ToolDecl> {
             description: "Stop watching a previously watched path or watch_id.".into(),
             parameters: schema_for::<UnwatchArgs>(),
             timeout_ms: None,
-            door: Some(DoorClass::TwoWay),
+            door: Some(DoorClass::TwoWay.as_str().to_string()),
             ..Default::default()
         },
         ToolDecl {
@@ -579,7 +579,7 @@ pub(crate) fn watcher_tool_decls() -> Vec<impromptu_host::plugin::ToolDecl> {
             description: "List active filesystem watches registered with the fs plugin.".into(),
             parameters: schema_for::<ListWatchesArgs>(),
             timeout_ms: None,
-            door: Some(DoorClass::Read),
+            door: Some(DoorClass::Read.as_str().to_string()),
             ..Default::default()
         },
     ]

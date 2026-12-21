@@ -9,7 +9,7 @@ autotests = false
 
 [features]
 default = ["ui"]
-ui = ["dep:impromptu_ui"]
+ui = ["dep:impromptu_ui", "dep:impromptu_ui_assets"]
 
 [[bin]]
 name = "imp"
@@ -82,8 +82,8 @@ impromptu_compaction.workspace = true
 impromptu_core.workspace = true
 impromptu_cron.workspace = true
 impromptu_feedback.workspace = true
+impromptu_flywheel.workspace = true
 impromptu_fs.workspace = true
-impromptu_host.workspace = true
 impromptu_knowledge.workspace = true
 impromptu_mcp.workspace = true
 impromptu_models.workspace = true
@@ -98,8 +98,10 @@ impromptu_tape.workspace = true
 impromptu_telemetry.workspace = true
 impromptu_turn.workspace = true
 impromptu_ui = { workspace = true, optional = true }
+impromptu_ui_assets = { workspace = true, optional = true }
 impromptu_workbench.workspace = true
 impromptu_workspace.workspace = true
+nix.workspace = true
 reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true
@@ -114,9 +116,11 @@ toml_edit.workspace = true
 agent_test_common.workspace = true
 impromptu_codemode.workspace = true
 impromptu_feedback.workspace = true
+impromptu_flywheel.workspace = true
 impromptu_knowledge.workspace = true
 impromptu_skills.workspace = true
 impromptu_ui.workspace = true
+impromptu_ui_assets.workspace = true
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(split_store_sqlite)'] }

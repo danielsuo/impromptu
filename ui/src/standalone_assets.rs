@@ -2,19 +2,11 @@
 //! Note: candidate discovery currently walks configured roots on demand; cache per snapshot if
 //! directory sizes ever warrant it.
 
-use impromptu_host::config::assets::{
-    dedup_pane_decls, is_pane_asset_file, is_pane_decl_file, is_pane_iframe_file,
-    is_theme_asset_file, is_window_asset_file, parse_pane_decl_file, str_list,
-};
-use impromptu_host::config::{
-    asset_allowed, canonical_root_check, discover_assets_from_paths, try_load_config,
-    DiscoveredAsset,
-};
-use impromptu_host::plugin::{
-    is_valid_plugin_ident, LayoutDescriptor, ThemeDescriptor, ThemeMode, WidgetDecl,
-    WidgetDescriptor, WidgetMode,
-};
-use impromptu_host::config::fold_lex_path;
+use impromptu_core::stack::{dedup_pane_decls, is_pane_asset_file, is_pane_decl_file, is_pane_iframe_file, is_theme_asset_file, is_window_asset_file, parse_pane_decl_file, str_list};
+use impromptu_core::config::try_load_config;
+use impromptu_core::stack::{asset_allowed, canonical_root_check, discover_assets_from_paths, DiscoveredAsset};
+use impromptu_core::plugin::{is_valid_plugin_ident, LayoutDescriptor, ThemeDescriptor, ThemeMode, WidgetDecl, WidgetDescriptor, WidgetMode};
+use impromptu_core::config::fold_lex_path;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -323,7 +315,7 @@ mod tests {
     #[test]
     fn default_ui_dirs_auto_discover_widgets_components_and_layouts_with_config_precedence() {
         use super::standalone_window_candidates;
-        use impromptu_host::plugin::WidgetMode;
+        use impromptu_core::plugin::WidgetMode;
 
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();

@@ -7,7 +7,7 @@ use crate::{
     TaskQuery, TelemetrySummary, DEFAULT_TIMEOUT_SECS,
 };
 use chrono::Utc;
-use impromptu_host::process::ChildProcessGroup;
+use impromptu_core::child::ChildProcessGroup;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};

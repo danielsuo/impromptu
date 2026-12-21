@@ -28,10 +28,21 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 pub const TAG_TASK: &str = "task";
 pub const TAG_REVIEW: &str = "review";
+const TAG_STATE: &str = "state";
+/// Durable, CAS-guarded high-water mark node (`{"max_seq": <u64>}`) keeping auto-allocated
+/// `task-<N>` IDs strictly monotonic across soft-deletes, store compaction, and worker reaping.
+/// Uses the `swarm:` prefix (not `state:store:` or `state:agent:*`) with `tags: ["state"]` so any
+/// authenticated caller (including over `RpcStoreBackend` with `ProtectedWrites`) can advance it
+/// atomically inside `task_create` while preserving its existing owner.
+pub const TASK_SEQ_NODE_ID: &str = "swarm:task_seq";
+const TASK_SEQ_BOOTSTRAP_EVENT_PAGE: usize = 5_000;
+const TASK_SEQ_BOOTSTRAP_MAX_PAGES: usize = 100;
 pub const TAG_PREFIX_WL: &str = "wl:";
 pub const TAG_PREFIX_WL_MODEL: &str = "wl:model:";
 pub const MAIN_CHANNEL: &str = "main";
 pub const MAIN_CHANNEL_TAG: &str = "channel:main";
+pub const TAG_PLUGIN_CHANNEL: &str = "plugin_channel";
+pub const PLUGIN_CHANNEL_PREFIX: &str = "imp::";
 pub const SELF_CLAIM_GRACE_MS: i64 = 60_000;
 pub const STALLED_OWNER_STEAL_MS: i64 = 600_000;
 const MAX_ACTIVE_FORM_CHARS: usize = 160;
@@ -389,6 +400,175 @@ fn validate_priority(p: u8) -> Result<u8, CommitError> {
     }
 }
 
+/// Returns `true` when `name` is a single lowercase `[a-z0-9_-]+` channel identifier segment.
+pub fn is_valid_channel_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+/// Returns `true` when `name` uses the reserved plugin-contributed `imp::<plugin>` namespace.
+pub fn is_valid_plugin_channel_name(name: &str) -> bool {
+    name.len() <= MAX_CHANNEL_LEN
+        && name.strip_prefix(PLUGIN_CHANNEL_PREFIX).is_some_and(is_valid_channel_ident)
+}
+
+/// Returns `true` for either a plain channel name (`[a-z0-9_-]+`) or a plugin-namespaced
+/// `imp::<plugin>` channel name within `1..=64` bytes.
+pub fn is_valid_channel_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_CHANNEL_LEN
+        && (is_valid_channel_ident(name) || is_valid_plugin_channel_name(name))
+}
+
+/// Validated Store projection of a plugin-contributed `imp::<plugin>` channel node.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredPluginChannel {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+    pub plugin: String,
+    pub enabled: bool,
+    pub show_in_chat: bool,
+    pub visible: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_about_tags: Vec<String>,
+    pub order: i64,
+}
+
+/// Parses and validates a Store `channel:imp::<plugin>` node tagged `channel` + `plugin_channel`.
+/// Rejects spoofed or mismatched plugin namespaces and fails closed on non-boolean visibility flags.
+pub fn parse_plugin_channel_node(node: &Node) -> Option<RegisteredPluginChannel> {
+    if node.deleted || !node.has_tag(TAG_CHANNEL) || !node.has_tag(TAG_PLUGIN_CHANNEL) {
+        return None;
+    }
+    let id = node.id.strip_prefix("channel:")?;
+    if !is_valid_plugin_channel_name(id) {
+        return None;
+    }
+    let plugin_slug = id.strip_prefix(PLUGIN_CHANNEL_PREFIX)?;
+    if node.body.get("source").and_then(Value::as_str) != Some("plugin") {
+        return None;
+    }
+    let plugin = node.body.get("plugin").and_then(Value::as_str)?.trim().to_ascii_lowercase();
+    if plugin != plugin_slug {
+        return None;
+    }
+    let enabled = node.body.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+    let show_in_chat = node.body.get("show_in_chat").and_then(Value::as_bool).unwrap_or(false);
+    let visible = enabled
+        && show_in_chat
+        && node.body.get("visible").and_then(Value::as_bool).unwrap_or(true);
+    let label = node
+        .body
+        .get("label")
+        .or_else(|| node.body.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_string();
+    let description = node
+        .body
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let mut route_about_tags = Vec::new();
+    if let Some(arr) = node.body.get("route_about_tags").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(raw) = item.as_str() {
+                if let Ok(tag) = normalize_tag(raw) {
+                    if !route_about_tags.contains(&tag) {
+                        route_about_tags.push(tag);
+                    }
+                }
+            }
+        }
+    }
+    let order = node.body.get("order").and_then(Value::as_i64).unwrap_or(100);
+    Some(RegisteredPluginChannel {
+        id: id.to_string(),
+        label,
+        description,
+        plugin,
+        enabled,
+        show_in_chat,
+        visible,
+        route_about_tags,
+        order,
+    })
+}
+
+/// Lists all valid plugin-contributed channels currently projected into `store`, ordered by
+/// `(order, id)`.
+pub fn list_registered_plugin_channels(
+    store: &Store,
+) -> Result<Vec<RegisteredPluginChannel>, String> {
+    let entries = store.tag_entries_page(TAG_PLUGIN_CHANNEL, None, None, Some(64))?;
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for entry in entries {
+        if !seen.insert(entry.node_id.clone()) {
+            continue;
+        }
+        if let Some(node) = store.node_get(&entry.node_id)? {
+            if let Some(ch) = parse_plugin_channel_node(&node) {
+                out.push(ch);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.order.cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+    Ok(out)
+}
+
+/// Returns the matching registered plugin channel ID on `node` (checking `channel:*` tags and
+/// `body.channel`), even when that channel is currently hidden, so hidden plugin-channel traffic
+/// never leaks into `main`.
+pub fn resolve_node_plugin_channel(
+    node: &Node,
+    registered: &[RegisteredPluginChannel],
+) -> Option<String> {
+    if registered.is_empty() {
+        return None;
+    }
+    for raw in node.tag_values("channel:") {
+        if let Ok(name) = parse_channel_name(raw) {
+            if registered.iter().any(|rc| rc.id == name) {
+                return Some(name);
+            }
+        }
+    }
+    if let Some(raw) = node.body.get("channel").and_then(Value::as_str) {
+        if let Ok(name) = parse_channel_name(raw) {
+            if registered.iter().any(|rc| rc.id == name) {
+                return Some(name);
+            }
+        }
+    }
+    None
+}
+
+/// Returns the first registered plugin channel whose `route_about_tags` matches `target`.
+pub fn resolve_about_tag_plugin_channel(
+    target: &Node,
+    registered: &[RegisteredPluginChannel],
+    require_enabled: bool,
+) -> Option<String> {
+    if target.deleted {
+        return None;
+    }
+    registered
+        .iter()
+        .find(|rc| {
+            (!require_enabled || rc.enabled)
+                && rc.route_about_tags.iter().any(|tag| target.has_tag(tag))
+        })
+        .map(|rc| rc.id.clone())
+}
+
 pub(crate) fn parse_channel_name(raw: &str) -> Result<String, CommitError> {
     let t = raw.trim();
     let stripped = t
@@ -402,15 +582,33 @@ pub(crate) fn parse_channel_name(raw: &str) -> Result<String, CommitError> {
             "channel name '{raw}' must be 1..={MAX_CHANNEL_LEN} characters"
         )));
     }
-    if !stripped
-        .bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
-    {
+    if !is_valid_channel_name(&stripped) {
         return Err(CommitError::Validation(format!(
-            "channel name '{raw}' may contain only lowercase letters, digits, '-', or '_'"
+            "channel name '{raw}' may contain only lowercase letters, digits, '-', '_', or 'imp::<plugin>'"
         )));
     }
     Ok(stripped)
+}
+
+/// Resolves `raw` to an enabled registered `imp::<plugin>` channel in `store`, folding `main`,
+/// disabled plugin channels, and every other legacy/unregistered channel name (including
+/// `imp::unknown`) to `main` so new writes never disappear into a disabled channel.
+pub fn canonical_channel_for_store(
+    store: &Store,
+    raw: Option<&str>,
+) -> Result<String, CommitError> {
+    if let Some(ch) = opt_trimmed(raw) {
+        let parsed = parse_channel_name(&ch)?;
+        if is_valid_plugin_channel_name(&parsed) {
+            let node_id = format!("channel:{parsed}");
+            if let Some(node) = store.node_get(&node_id).map_err(CommitError::Backend)? {
+                if parse_plugin_channel_node(&node).is_some_and(|rc| rc.enabled) {
+                    return Ok(parsed);
+                }
+            }
+        }
+    }
+    Ok(MAIN_CHANNEL.to_string())
 }
 
 pub(crate) fn canonical_main_channel(raw: Option<&str>) -> Result<String, CommitError> {
@@ -553,7 +751,7 @@ fn require_existing_task(store: &Store, raw: &str) -> Result<Node, CommitError> 
     Ok(node)
 }
 
-fn append_audit_post_ops(
+pub(crate) fn append_audit_post_ops(
     ops: &mut Vec<CommitOp>,
     actor: &str,
     audit_id: &str,
@@ -637,7 +835,7 @@ fn current_task_status(node: &Node) -> String {
     crate::store_util::status_of(&node.tags, &node.body).unwrap_or_else(|| "todo".into())
 }
 
-fn current_task_channel(node: &Node) -> Option<String> {
+pub(crate) fn current_task_channel(node: &Node) -> Option<String> {
     node.tag_value("channel:").filter(|s| !s.is_empty()).map(str::to_string).or_else(|| {
         node.body.get("channel").and_then(Value::as_str).and_then(|s| parse_channel_name(s).ok())
     })
@@ -803,12 +1001,19 @@ pub(crate) fn next_free_numbered_seq(
     prefix: &str,
     floor: usize,
 ) -> Result<usize, CommitError> {
-    let occupied = |n: usize| -> Result<bool, CommitError> {
+    next_free_seq_with(prefix, floor, |n| {
         store
             .node_get(&format!("{prefix}{n}"))
             .map(|opt| opt.is_some())
             .map_err(CommitError::Backend)
-    };
+    })
+}
+
+fn next_free_seq_with(
+    prefix: &str,
+    floor: usize,
+    occupied: impl Fn(usize) -> Result<bool, CommitError>,
+) -> Result<usize, CommitError> {
     let start = floor.max(1);
     if !occupied(start)? {
         return Ok(start);
@@ -834,6 +1039,93 @@ pub(crate) fn next_free_numbered_seq(
         }
     }
     Ok(hi)
+}
+
+fn parse_task_seq(raw: &str) -> Option<usize> {
+    let rest = raw.trim().strip_prefix("task-")?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse::<usize>().ok().filter(|&n| n > 0)
+}
+
+struct TaskSeqHwm {
+    max_seq: usize,
+    version: u64,
+    owner: Option<String>,
+}
+
+fn read_task_seq_hwm(store: &Store) -> Result<TaskSeqHwm, CommitError> {
+    let Some(node) = store.node_get(TASK_SEQ_NODE_ID).map_err(CommitError::Backend)? else {
+        return Ok(TaskSeqHwm { max_seq: 0, version: 0, owner: None });
+    };
+    let raw = node.body.get("max_seq").and_then(Value::as_u64).ok_or_else(|| {
+        CommitError::Backend(format!("corrupt {TASK_SEQ_NODE_ID}: missing unsigned integer max_seq"))
+    })?;
+    let max_seq = usize::try_from(raw).map_err(|_| {
+        CommitError::Backend(format!("corrupt {TASK_SEQ_NODE_ID}: max_seq {raw} overflows usize"))
+    })?;
+    let owner = opt_trimmed(Some(node.owner.as_str()));
+    Ok(TaskSeqHwm { max_seq, version: node.version, owner })
+}
+
+/// One-time read-only scan used only when [`TASK_SEQ_NODE_ID`] does not exist yet (e.g. upgrading a
+/// store with previously soft-deleted `task-<N>` rows, since `StoreRead::Node`/`Nodes` exclude
+/// `deleted = 1`). Recovers the highest numeric `task-<N>` referenced by retained edges or events.
+fn bootstrap_legacy_task_seq_max(store: &Store) -> Result<usize, CommitError> {
+    let mut max_seq = 0usize;
+    for edge in store.edge_list(None, None).map_err(CommitError::Backend)? {
+        if let Some(n) = parse_task_seq(&edge.src) {
+            max_seq = max_seq.max(n);
+        }
+        if let Some(n) = edge.dst.strip_prefix("node:").and_then(parse_task_seq) {
+            max_seq = max_seq.max(n);
+        }
+    }
+    let mut cursor = 0u64;
+    for _ in 0..TASK_SEQ_BOOTSTRAP_MAX_PAGES {
+        let batch = store
+            .events_since(cursor, Some(TASK_SEQ_BOOTSTRAP_EVENT_PAGE))
+            .map_err(CommitError::Backend)?;
+        let Some(last_seq) = batch.last().map(|ev| ev.seq) else {
+            break;
+        };
+        let count = batch.len();
+        for ev in batch {
+            let target = ev.target.strip_prefix("node:").unwrap_or(&ev.target);
+            if let Some(n) = parse_task_seq(target) {
+                max_seq = max_seq.max(n);
+            }
+        }
+        if count < TASK_SEQ_BOOTSTRAP_EVENT_PAGE || last_seq <= cursor {
+            break;
+        }
+        cursor = last_seq;
+    }
+    Ok(max_seq)
+}
+
+fn task_seq_occupied(store: &Store, seq: usize) -> Result<bool, CommitError> {
+    let id = format!("task-{seq}");
+    if store.node_get(&id).map_err(CommitError::Backend)?.is_some() {
+        return Ok(true);
+    }
+    // Treat dangling edges (e.g. prior audit posts or goal/assignment links left by a soft-deleted
+    // task) as occupied so auto-allocation never cross-attaches stale history onto a new task.
+    let dst = format!("node:{id}");
+    if !store.edge_list(None, Some(&dst)).map_err(CommitError::Backend)?.is_empty() {
+        return Ok(true);
+    }
+    Ok(!store.edge_list(Some(&id), None).map_err(CommitError::Backend)?.is_empty())
+}
+
+fn task_seq_put_op(hwm: &TaskSeqHwm, actor: &str, max_seq: usize, now_ms: i64) -> CommitOp {
+    CommitOp::PutNode {
+        id: Some(TASK_SEQ_NODE_ID.to_string()),
+        tags: vec![TAG_STATE.to_string()],
+        owner: hwm.owner.clone().unwrap_or_else(|| actor.to_string()),
+        body: json!({ "max_seq": max_seq as u64, "updated_at_ms": now_ms }),
+    }
 }
 
 fn task_is_parked(node: &Node) -> bool {
@@ -1080,7 +1372,24 @@ pub fn task_create(
     let parent_thread = opt_trimmed(req.thread_id.as_deref())
         .map(|t| require_existing_thread(store, &t))
         .transpose()?;
-    let channel = Some(canonical_main_channel(req.channel.as_deref())?);
+    let mut resolved_channel = canonical_channel_for_store(store, req.channel.as_deref())?;
+    if resolved_channel == MAIN_CHANNEL {
+        let registered = list_registered_plugin_channels(store).map_err(CommitError::Backend)?;
+        if let Some(ref pt) = parent_thread {
+            if let Some(pc) = resolve_node_plugin_channel(pt, &registered) {
+                resolved_channel = pc;
+            }
+        }
+        if resolved_channel == MAIN_CHANNEL && parent_thread.is_none() {
+            if let Some(rc) = registered
+                .iter()
+                .find(|rc| rc.enabled && rc.route_about_tags.iter().any(|t| t == TAG_TASK))
+            {
+                resolved_channel = rc.id.clone();
+            }
+        }
+    }
+    let channel = Some(resolved_channel);
     let acceptance = validate_acceptance(&req.acceptance)?;
     let topic_tags = sanitize_caller_task_tags(&req.tags)?;
     let reviewers = parse_actor_list("reviewers", &req.reviewers)?;
@@ -1228,8 +1537,8 @@ pub fn task_create(
     };
 
     let commit_caller = Caller::new(&actor);
-    let make_pre = |id: &str, aid: &str| {
-        [
+    let make_pre = |id: &str, aid: &str, seq_ver: Option<u64>| {
+        let mut pre = vec![
             Precondition::NodeVersion {
                 id: id.to_string(),
                 expected: 0,
@@ -1238,15 +1547,55 @@ pub fn task_create(
                 id: aid.to_string(),
                 expected: 0,
             },
-        ]
+        ];
+        if let Some(expected) = seq_ver {
+            pre.push(Precondition::NodeVersion {
+                id: TASK_SEQ_NODE_ID.to_string(),
+                expected,
+            });
+        }
+        pre
     };
     let (task_id, audit_id, res) = if let Some(id) = explicit_id {
-        let aid = next_node_id(now_ms);
-        let ops = build_ops(&id, &aid)?;
-        let res = store
-            .commit_as(&commit_caller, &make_pre(&id, &aid), &ops)
-            .map_err(crate::goal_sync::map_goal_sync_commit_error)?;
-        (id, aid, res)
+        let explicit_seq = parse_task_seq(&id);
+        let mut legacy_max: Option<usize> = None;
+        let mut attempts = 0usize;
+        loop {
+            let aid = next_node_id(now_ms);
+            let mut ops = build_ops(&id, &aid)?;
+            let seq_ver = if let Some(n) = explicit_seq {
+                let hwm = read_task_seq_hwm(store)?;
+                let boot = if hwm.version == 0 {
+                    match legacy_max {
+                        Some(v) => v,
+                        None => *legacy_max.insert(bootstrap_legacy_task_seq_max(store)?),
+                    }
+                } else {
+                    0
+                };
+                let next_max = n.max(boot);
+                if next_max > hwm.max_seq {
+                    ops.push(task_seq_put_op(&hwm, &actor, next_max, now_ms));
+                    Some(hwm.version)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match store.commit_as(&commit_caller, &make_pre(&id, &aid, seq_ver), &ops) {
+                Ok(res) => break (id, aid, res),
+                Err(CommitError::PreconditionFailed(msg)) if seq_ver.is_some() && attempts < 64 => {
+                    if store.node_get(&id).map_err(CommitError::Backend)?.is_some() {
+                        return Err(crate::goal_sync::map_goal_sync_commit_error(
+                            CommitError::PreconditionFailed(msg),
+                        ));
+                    }
+                    attempts += 1;
+                }
+                Err(err) => return Err(crate::goal_sync::map_goal_sync_commit_error(err)),
+            }
+        }
     } else {
         let existing = store
             .node_query(NodeQuery {
@@ -1256,15 +1605,26 @@ pub fn task_create(
             })
             .map_err(CommitError::Backend)?;
         let first = next_numbered_id("task-", existing.iter().map(|n| n.id.as_str()));
-        let mut floor =
-            first.strip_prefix("task-").and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
+        let mut floor = parse_task_seq(&first).unwrap_or(1);
+        let mut legacy_max: Option<usize> = None;
         let mut attempts = 0usize;
         loop {
-            let seq = next_free_numbered_seq(store, "task-", floor)?;
+            let hwm = read_task_seq_hwm(store)?;
+            let boot = if hwm.version == 0 {
+                match legacy_max {
+                    Some(v) => v,
+                    None => *legacy_max.insert(bootstrap_legacy_task_seq_max(store)?),
+                }
+            } else {
+                0
+            };
+            floor = floor.max(hwm.max_seq.max(boot).saturating_add(1));
+            let seq = next_free_seq_with("task-", floor, |n| task_seq_occupied(store, n))?;
             let id = format!("task-{seq}");
             let aid = next_node_id(now_ms);
-            let ops = build_ops(&id, &aid)?;
-            match store.commit_as(&commit_caller, &make_pre(&id, &aid), &ops) {
+            let mut ops = build_ops(&id, &aid)?;
+            ops.push(task_seq_put_op(&hwm, &actor, seq.max(hwm.max_seq), now_ms));
+            match store.commit_as(&commit_caller, &make_pre(&id, &aid, Some(hwm.version)), &ops) {
                 Ok(res) => break (id, aid, res),
                 Err(CommitError::PreconditionFailed(_)) if attempts < 64 => {
                     attempts += 1;
@@ -1353,7 +1713,7 @@ fn apply_task_field_patch(
         None => task.tags.iter().find(|t| t.starts_with("priority:")).cloned(),
     };
     let channel = if let Some(ref raw) = req.channel {
-        let next = canonical_main_channel(Some(raw))?;
+        let next = canonical_channel_for_store(store, Some(raw))?;
         obj.insert("channel".into(), json!(next));
         changes.push(format!("channel: {next}"));
         Some(next)
@@ -1619,7 +1979,7 @@ pub fn task_update(
     let owner_changed = next_owner != cur_owner;
 
     let TaskFieldPatch {
-        obj,
+        mut obj,
         tags: next_tags,
         channel: next_channel,
         reviewers: next_reviewers,
@@ -1638,6 +1998,9 @@ pub fn task_update(
             now_ms,
         },
     )?;
+    if status_changed && matches!(next_status.as_str(), "todo" | "in_progress" | "in_review") {
+        obj.remove(crate::fast_track::BODY_FAST_TRACK_APPROVAL);
+    }
     let comment = req
         .comment
         .as_deref()
@@ -1823,7 +2186,11 @@ pub fn task_review(
 
     let now_ms = store.now_ms();
     let review_id = format!("review-{}", next_node_id(now_ms));
-    let channel = Some(MAIN_CHANNEL.to_string());
+    let registered = list_registered_plugin_channels(store).map_err(CommitError::Backend)?;
+    let channel = Some(match resolve_node_plugin_channel(&task, &registered) {
+        Some(pc) => pc,
+        None => canonical_channel_for_store(store, current_task_channel(&task).as_deref())?,
+    });
     let mut review_tags = vec![TAG_REVIEW.to_string(), format!("verdict:{}", verdict.as_str())];
     if let Some(ref ch) = channel {
         review_tags.push(format!("channel:{ch}"));
@@ -2365,26 +2732,42 @@ fn consolidate_main_channel_pass(
 
     let human = human_caller();
 
-    // Phase 1: Soft-delete all explicit `channel` directory nodes (`channel:main` is a tag/scope
-    // rather than a `TAG_CHANNEL` node, so deleting any legacy `channel:main` directory node too is
-    // intentional and leaves 0 channel nodes).
+    // Phase 1: Preserve valid plugin-contributed `channel:imp::<plugin>` directory nodes and
+    // soft-delete all legacy `channel` directory nodes (`channel:main` is a tag/scope rather than
+    // a `TAG_CHANNEL` node).
+    let mut registered_plugin_channels: BTreeSet<String> = BTreeSet::new();
     let mut channel_deletes: Vec<(Precondition, CommitOp)> = Vec::new();
     for node in nodes.values() {
         if node.has_tag(TAG_CHANNEL) {
+            if let Some(pc) = parse_plugin_channel_node(node) {
+                registered_plugin_channels.insert(pc.id);
+                continue;
+            }
             channel_deletes.push((
                 Precondition::NodeVersion { id: node.id.clone(), expected: node.version },
                 CommitOp::DeleteNode { id: node.id.clone(), actor: DEFAULT_HUMAN_PRINCIPAL.into() },
             ));
         }
     }
+    let is_preserved_channel = |ch: &str| registered_plugin_channels.contains(ch);
+    let pick_preserved_channel = |node: &Node, body_ch: Option<&str>| -> Option<String> {
+        for raw in node.tag_values("channel:") {
+            if is_preserved_channel(raw) {
+                return Some(raw.to_string());
+            }
+        }
+        body_ch.filter(|ch| is_preserved_channel(ch)).map(str::to_string)
+    };
     if !channel_deletes.is_empty() {
         let deleted_count = channel_deletes.len();
         commit_chunked_node_ops(store, &human, channel_deletes)?;
         report.deleted_channel_nodes += deleted_count;
     }
 
-    // Phase 2: Normalize chat messages, tasks/goals/reviews, and actor opt-outs.
+    // Phase 2: Normalize chat messages, tasks/goals/reviews, and actor opt-outs while preserving
+    // registered plugin-contributed `imp::<plugin>` channels.
     let mut node_updates: Vec<(String, Precondition, CommitOp)> = Vec::new();
+    let mut deferred_actor_updates: Vec<(Precondition, CommitOp, String, String)> = Vec::new();
     let mut pending_messages = 0usize;
     let mut pending_tasks_goals = 0usize;
     let mut pending_actors = 0usize;
@@ -2399,21 +2782,24 @@ fn consolidate_main_channel_pass(
                 .and_then(Value::as_str)
                 .map(|s| s.trim().trim_start_matches('#').to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
-            let has_non_main_tag =
-                node.tags.iter().any(|t| t.starts_with("channel:") && t != MAIN_CHANNEL_TAG);
+            let target_ch = pick_preserved_channel(node, body_channel.as_deref())
+                .unwrap_or_else(|| MAIN_CHANNEL.to_string());
+            let target_tag = format!("channel:{target_ch}");
+            let has_other_ch_tag =
+                node.tags.iter().any(|t| t.starts_with("channel:") && t != &target_tag);
             let has_legacy_post_channel = node.has_tag("post")
                 && body_channel
                     .as_deref()
                     .is_some_and(|ch| ch != "post" && ch != MESSAGE_TAG && node.has_tag(ch));
-            let has_non_main_body = body_channel.as_deref().is_some_and(|ch| ch != MAIN_CHANNEL);
-            let needs_main_channel_tag =
-                (has_non_main_tag || body_channel.is_some() || node.has_tag("post"))
-                    && !node.has_tag(MAIN_CHANNEL_TAG);
+            let has_other_body = body_channel.as_deref().is_some_and(|ch| ch != target_ch);
+            let needs_target_channel_tag =
+                (has_other_ch_tag || body_channel.is_some() || node.has_tag("post"))
+                    && !node.has_tag(&target_tag);
 
-            if has_non_main_tag
+            if has_other_ch_tag
                 || has_legacy_post_channel
-                || has_non_main_body
-                || needs_main_channel_tag
+                || has_other_body
+                || needs_target_channel_tag
             {
                 // Preserve `"post"` as-is (do NOT synthesize `"message"`) so `node_tag_index`
                 // keeps the legacy `"post"` row's original `created_at` and avoids jumping to `now`
@@ -2422,8 +2808,7 @@ fn consolidate_main_channel_pass(
                     .tags
                     .iter()
                     .filter(|t| {
-                        let is_other_ch =
-                            t.starts_with("channel:") && t.as_str() != MAIN_CHANNEL_TAG;
+                        let is_other_ch = t.starts_with("channel:") && t.as_str() != target_tag;
                         let is_bare_ch = node.has_tag("post")
                             && body_channel.as_deref().is_some_and(|ch| {
                                 ch != "post" && ch != MESSAGE_TAG && t.as_str() == ch
@@ -2432,17 +2817,17 @@ fn consolidate_main_channel_pass(
                     })
                     .cloned()
                     .collect();
-                if (has_non_main_tag || body_channel.is_some() || node.has_tag("post"))
-                    && !next_tags.iter().any(|t| t == MAIN_CHANNEL_TAG)
+                if (has_other_ch_tag || body_channel.is_some() || node.has_tag("post"))
+                    && !next_tags.iter().any(|t| t == &target_tag)
                 {
-                    next_tags.push(MAIN_CHANNEL_TAG.to_string());
+                    next_tags.push(target_tag);
                 }
                 let next_tags = normalize_tags(&next_tags).map_err(CommitError::Validation)?;
                 let mut next_body = node.body.clone();
                 if let Some(obj) = next_body.as_object_mut() {
                     preserve_created_at(node, obj);
-                    if obj.contains_key("channel") || has_non_main_tag || node.has_tag("post") {
-                        obj.insert("channel".into(), json!(MAIN_CHANNEL));
+                    if obj.contains_key("channel") || has_other_ch_tag || node.has_tag("post") {
+                        obj.insert("channel".into(), json!(target_ch));
                     }
                     obj.insert("_consolidated_at_version".into(), json!(node.version + 1));
                 }
@@ -2468,24 +2853,27 @@ fn consolidate_main_channel_pass(
                 .and_then(Value::as_str)
                 .map(|s| s.trim().trim_start_matches('#').to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
-            let has_non_main_tag =
-                node.tags.iter().any(|t| t.starts_with("channel:") && t != MAIN_CHANNEL_TAG);
-            let has_non_main_body = body_channel.as_deref().is_some_and(|ch| ch != MAIN_CHANNEL);
-            if has_non_main_tag || has_non_main_body {
+            let target_ch = pick_preserved_channel(node, body_channel.as_deref())
+                .unwrap_or_else(|| MAIN_CHANNEL.to_string());
+            let target_tag = format!("channel:{target_ch}");
+            let has_other_ch_tag =
+                node.tags.iter().any(|t| t.starts_with("channel:") && t != &target_tag);
+            let has_other_body = body_channel.as_deref().is_some_and(|ch| ch != target_ch);
+            if has_other_ch_tag || has_other_body {
                 let mut next_tags: Vec<String> = node
                     .tags
                     .iter()
-                    .filter(|t| !(t.starts_with("channel:") && t.as_str() != MAIN_CHANNEL_TAG))
+                    .filter(|t| !(t.starts_with("channel:") && t.as_str() != target_tag))
                     .cloned()
                     .collect();
-                if !next_tags.iter().any(|t| t == MAIN_CHANNEL_TAG) {
-                    next_tags.push(MAIN_CHANNEL_TAG.to_string());
+                if !next_tags.iter().any(|t| t == &target_tag) {
+                    next_tags.push(target_tag);
                 }
                 let next_tags = normalize_tags(&next_tags).map_err(CommitError::Validation)?;
                 let mut next_body = node.body.clone();
                 if let Some(obj) = next_body.as_object_mut() {
                     preserve_created_at(node, obj);
-                    obj.insert("channel".into(), json!(MAIN_CHANNEL));
+                    obj.insert("channel".into(), json!(target_ch));
                     obj.insert("_consolidated_at_version".into(), json!(node.version + 1));
                 }
                 node_updates.push((
@@ -2504,15 +2892,25 @@ fn consolidate_main_channel_pass(
         }
 
         if node.has_tag(TAG_ACTOR) {
-            let has_non_main_tag =
-                node.tags.iter().any(|t| t.starts_with("channel:") && t != MAIN_CHANNEL_TAG);
-            let body_channel = node
-                .body
-                .get("channel")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().trim_start_matches('#').to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
-            let has_non_main_body = body_channel.as_deref().is_some_and(|ch| ch != MAIN_CHANNEL);
+            let norm_ch = |v: Option<&Value>| {
+                v.and_then(Value::as_str)
+                    .map(|s| s.trim().trim_start_matches('#').to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+            };
+            let body_channel = norm_ch(node.body.get("channel"));
+            let meta_channel = norm_ch(node.body.get("meta").and_then(|m| m.get("channel")));
+            let target_ch = pick_preserved_channel(node, body_channel.as_deref())
+                .or_else(|| {
+                    meta_channel
+                        .as_deref()
+                        .filter(|ch| is_preserved_channel(ch))
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| MAIN_CHANNEL.to_string());
+            let target_tag = format!("channel:{target_ch}");
+            let has_other_ch_tag =
+                node.tags.iter().any(|t| t.starts_with("channel:") && t != &target_tag);
+            let has_other_body = body_channel.as_deref().is_some_and(|ch| ch != target_ch);
             let has_legacy_opt_out = ["opt_out", "unsubscribed"].iter().any(|key| {
                 node.body
                     .get("meta")
@@ -2524,21 +2922,32 @@ fn consolidate_main_channel_pass(
                             .any(is_legacy_non_main_channel_opt_out)
                     })
             });
-            if has_non_main_tag || has_non_main_body || has_legacy_opt_out {
+            if has_other_ch_tag || has_other_body || has_legacy_opt_out {
                 let mut next_tags: Vec<String> = node
                     .tags
                     .iter()
-                    .filter(|t| !(t.starts_with("channel:") && t.as_str() != MAIN_CHANNEL_TAG))
+                    .filter(|t| !(t.starts_with("channel:") && *t != &target_tag))
                     .cloned()
                     .collect();
-                if has_non_main_tag && !next_tags.iter().any(|t| t == MAIN_CHANNEL_TAG) {
-                    next_tags.push(MAIN_CHANNEL_TAG.to_string());
+                let needs_target_tag =
+                    has_other_ch_tag && !next_tags.iter().any(|t| t == &target_tag);
+                let is_self_owned_agent = node.id.starts_with("agent:") && node.owner == node.id;
+                let mut deferred_tag = None;
+                if needs_target_tag {
+                    if is_self_owned_agent {
+                        // Omit `target_tag` from the `human:owner` `PutNode` so `ProtectedWrites`
+                        // does not pin it as a privileged tag blocking ephemeral self-reap; stamp
+                        // it under `agent:<id>` immediately after `PutNode` (matching `TAG_OFFLINE`).
+                        deferred_tag = Some(target_tag);
+                    } else {
+                        next_tags.push(target_tag);
+                    }
                 }
                 let next_tags = normalize_tags(&next_tags).map_err(CommitError::Validation)?;
                 let mut next_body = node.body.clone();
                 if let Some(obj) = next_body.as_object_mut() {
-                    if has_non_main_body {
-                        obj.insert("channel".into(), json!(MAIN_CHANNEL));
+                    if has_other_body {
+                        obj.insert("channel".into(), json!(target_ch));
                     }
                     if has_legacy_opt_out {
                         if let Some(meta) = obj.get_mut("meta").and_then(Value::as_object_mut) {
@@ -2553,16 +2962,18 @@ fn consolidate_main_channel_pass(
                         }
                     }
                 }
-                node_updates.push((
-                    DEFAULT_HUMAN_PRINCIPAL.to_string(),
-                    Precondition::NodeVersion { id: node.id.clone(), expected: node.version },
-                    CommitOp::PutNode {
-                        id: Some(node.id.clone()),
-                        tags: next_tags,
-                        owner: node.owner.clone(),
-                        body: next_body,
-                    },
-                ));
+                let pre = Precondition::NodeVersion { id: node.id.clone(), expected: node.version };
+                let put_op = CommitOp::PutNode {
+                    id: Some(node.id.clone()),
+                    tags: next_tags,
+                    owner: node.owner.clone(),
+                    body: next_body,
+                };
+                if let Some(tag) = deferred_tag {
+                    deferred_actor_updates.push((pre, put_op, node.id.clone(), tag));
+                } else {
+                    node_updates.push((DEFAULT_HUMAN_PRINCIPAL.to_string(), pre, put_op));
+                }
                 pending_actors += 1;
             }
         }
@@ -2574,6 +2985,28 @@ fn consolidate_main_channel_pass(
     }
     for (actor, batch) in by_actor {
         commit_chunked_node_ops(store, &Caller::new(&actor), batch)?;
+    }
+    for (pre, put_op, actor_id, tag) in deferred_actor_updates {
+        store.commit_as(&human, &[pre], &[put_op])?;
+        let self_op = CommitOp::AddTags {
+            id: actor_id.clone(),
+            tags: vec![tag.clone()],
+            actor: actor_id.clone(),
+        };
+        match store.commit_as(&Caller::new(&actor_id), &[], &[self_op]) {
+            Ok(_) => {}
+            Err(CommitError::PermissionDenied(_)) => {
+                // Protected actors (e.g. `disabled`/`pinned`/`status:suspended`) reject agent
+                // writes; fall back to `human:owner` so the migration stays complete.
+                let human_op = CommitOp::AddTags {
+                    id: actor_id,
+                    tags: vec![tag],
+                    actor: DEFAULT_HUMAN_PRINCIPAL.into(),
+                };
+                store.commit_as(&human, &[], &[human_op])?;
+            }
+            Err(err) => return Err(err),
+        }
     }
     report.migrated_messages += pending_messages;
     report.migrated_tasks_goals += pending_tasks_goals;
@@ -2589,7 +3022,10 @@ fn consolidate_main_channel_pass(
         let mut ops_by_src: BTreeMap<String, Vec<CommitOp>> = BTreeMap::new();
         let mut newly_added: HashSet<String> = HashSet::new();
         for e in edges {
-            if e.dst.starts_with("node:channel:") && e.dst != main_dst_str {
+            if let Some(dst_ch) = e.dst.strip_prefix("node:channel:") {
+                if e.dst == main_dst_str || is_preserved_channel(dst_ch) {
+                    continue;
+                }
                 let entry = ops_by_src.entry(e.src.clone()).or_default();
                 if !existing_main.contains(&e.src) && newly_added.insert(e.src.clone()) {
                     entry.push(CommitOp::PutEdge {

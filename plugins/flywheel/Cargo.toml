@@ -1,0 +1,30 @@
+[package]
+name = "impromptu_flywheel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+autobins = false
+autotests = false
+
+[[bin]]
+name = "impromptu-flywheel"
+path = "src/bin/impromptu_flywheel.rs"
+
+[[test]]
+name = "flywheel_test"
+path = "tests/flywheel_test.rs"
+
+[dependencies]
+impromptu_core.workspace = true
+impromptu_store.workspace = true
+impromptu_turn.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+impromptu_swarm = { workspace = true, features = ["store"] }
+tempfile.workspace = true

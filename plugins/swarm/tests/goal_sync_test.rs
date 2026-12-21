@@ -2,8 +2,8 @@
 //! `GoalSync` Store-scope policy group and `goal_upsert` capability tool.
 
 use impromptu_core::{Context, Event, Input, Plugin};
-use impromptu_host::plugin::{HostContext, PluginManifest};
-use impromptu_host::{DoorClass, FuncToolExt};
+use impromptu_core::plugin::{HostContext, PluginManifest};
+use impromptu_turn::{DoorClass, FuncToolExt};
 use impromptu_store::backend::{StoreBackend, StoreRead};
 use impromptu_store::{
     in_memory_store, Caller, ClockFn, CommitError, CommitOp, Handle, MemoryBackend, NodeQuery,
@@ -1436,10 +1436,35 @@ async fn config_validation_manifest_contract_and_inproc_disable() {
         assert!(Swarm::from_config_value(&bad).is_err(), "expected config rejection for {bad}");
     }
 
-    // Manifest preserves S0.1/S0.2/S1.1 and declares `goal_sync` + `goal_upsert` cleanly.
+    // Manifest preserves all 15 swarm domain tools (incl. `store_react`) and declares `goal_sync`
+    // + `goal_upsert` cleanly.
     let manifest: PluginManifest = toml::from_str(&raw_plugin_toml()).unwrap();
-    assert_eq!(manifest.tools.len(), SWARM_DOMAIN_TOOL_NAMES.len());
-    assert_eq!(manifest.tools.len(), 14);
+    let mut got_tools: Vec<&str> = manifest.tools.iter().map(|t| t.name.as_str()).collect();
+    let mut want_tools: Vec<&str> = SWARM_DOMAIN_TOOL_NAMES.to_vec();
+    got_tools.sort_unstable();
+    want_tools.sort_unstable();
+    assert_eq!(got_tools.len(), 15);
+    assert_eq!(got_tools, want_tools);
+    assert_eq!(
+        got_tools,
+        vec![
+            "channel_subscribe",
+            "channel_unsubscribe",
+            "goal_upsert",
+            "node_merge",
+            "node_readiness",
+            "store_branch_lineage",
+            "store_conversation",
+            "store_fork",
+            "store_react",
+            "store_reply",
+            "tags_merge",
+            "tags_similar",
+            "task_create",
+            "task_review",
+            "task_update",
+        ]
+    );
     assert!(manifest.groups.iter().any(|g| g.name == CHANNEL_POLICY_NAME));
     assert!(manifest.groups.iter().any(|g| g.name == "review_gate"));
     let gs = manifest.groups.iter().find(|g| g.name == GOAL_SYNC_NAME).expect("goal_sync group");
@@ -1451,7 +1476,7 @@ async fn config_validation_manifest_contract_and_inproc_disable() {
         assert!(schema["properties"].get(key).is_some(), "missing goal_sync.{key}");
     }
     let tool = manifest.tools.iter().find(|t| t.name == "goal_upsert").expect("goal_upsert tool");
-    assert_eq!(tool.door, Some(DoorClass::TwoWay));
+    assert_eq!(tool.door.as_deref(), Some(DoorClass::TwoWay.as_str()));
     assert_eq!(tool.parameters["additionalProperties"], json!(false));
 
     // ContractGraph is strict-clean and `goal_sync` disables as a standalone leaf policy.

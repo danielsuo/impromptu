@@ -1018,13 +1018,92 @@ const BUILTIN_MAP = new Map<string, BuiltinThemeDef>([
       fontMono: DEFAULT_FONT_MONO,
     },
   ],
+  [
+    'terminal-one-dark',
+    {
+      summary: Object.freeze({
+        id: 'terminal-one-dark',
+        title: 'Terminal One Dark',
+        description:
+          'Crisp 2px/4px mono-forward Atom One Dark palette (default dark, with One Light companion).',
+        mode: 'both',
+      }),
+      light: {
+        ...DEFAULT_LIGHT,
+        '--imp-bg': 'oklch(0.938 0.004 264)',
+        '--imp-surface-1': 'oklch(0.968 0.003 264)',
+        '--imp-surface-2': 'oklch(0.998 0.000 0)',
+        '--imp-surface-3': 'oklch(0.908 0.006 264)',
+        '--imp-surface-4': 'oklch(0.878 0.008 264)',
+        '--imp-surface-overlay': 'oklch(1.000 0.000 0)',
+        '--imp-scrim': 'oklch(0.180 0.014 264 / 0.46)',
+        '--imp-fg': 'oklch(0.205 0.014 268)',
+        '--imp-fg-muted': 'oklch(0.410 0.014 266)',
+        '--imp-fg-subtle': 'oklch(0.470 0.012 265)',
+        '--imp-border': 'oklch(0.810 0.010 264)',
+        '--imp-border-strong': 'oklch(0.540 0.014 264)',
+        '--imp-accent': 'oklch(0.465 0.150 260)',
+        '--imp-accent-fg': 'oklch(0.995 0.002 264)',
+        '--imp-accent-text': 'oklch(0.440 0.145 260)',
+        '--imp-ok': 'oklch(0.470 0.122 145)',
+        '--imp-warn': 'oklch(0.490 0.104 70)',
+        '--imp-danger': 'oklch(0.480 0.168 26)',
+        '--imp-info': 'oklch(0.470 0.098 236)',
+      },
+      dark: {
+        ...DEFAULT_DARK,
+        '--imp-bg': 'oklch(0.263 0.013 258)',
+        '--imp-surface-1': 'oklch(0.293 0.016 264)',
+        '--imp-surface-2': 'oklch(0.313 0.020 266)',
+        '--imp-surface-3': 'oklch(0.345 0.020 262)',
+        '--imp-surface-4': 'oklch(0.376 0.022 265)',
+        '--imp-surface-overlay': 'oklch(0.364 0.021 264)',
+        '--imp-scrim': 'oklch(0.060 0.008 264 / 0.70)',
+        '--imp-fg': 'oklch(0.964 0.007 263)',
+        '--imp-fg-muted': 'oklch(0.873 0.014 263)',
+        '--imp-fg-subtle': 'oklch(0.814 0.018 263)',
+        '--imp-border': 'oklch(0.400 0.022 265)',
+        '--imp-border-strong': 'oklch(0.755 0.018 263)',
+        '--imp-accent': 'oklch(0.748 0.120 245)',
+        '--imp-accent-fg': 'oklch(0.155 0.012 264)',
+        '--imp-accent-text': 'oklch(0.812 0.100 245)',
+        '--imp-ok': 'oklch(0.768 0.110 133)',
+        '--imp-warn': 'oklch(0.818 0.097 80)',
+        '--imp-danger': 'oklch(0.770 0.120 22)',
+        '--imp-info': 'oklch(0.750 0.092 206)',
+        '--imp-chart-1': 'oklch(0.723 0.157 240)',
+        '--imp-chart-2': 'oklch(0.910 0.176 102)',
+        '--imp-chart-3': 'oklch(0.847 0.106 186)',
+        '--imp-chart-4': 'oklch(0.724 0.171 338)',
+        '--imp-chart-5': 'oklch(0.721 0.190 50)',
+        '--imp-chart-6': 'oklch(0.821 0.087 276)',
+        '--imp-chart-7': 'oklch(0.914 0.156 145)',
+        '--imp-chart-8': 'oklch(0.955 0.019 267)',
+      },
+      hcLightAccent: {
+        '--imp-accent': 'oklch(0.355 0.125 260)',
+        '--imp-accent-text': 'oklch(0.335 0.120 260)',
+      },
+      hcDarkAccent: {
+        '--imp-accent': 'oklch(0.855 0.068 245)',
+        '--imp-accent-text': 'oklch(0.865 0.062 245)',
+      },
+      fontSans: DEFAULT_FONT_MONO,
+      fontMono: DEFAULT_FONT_MONO,
+    },
+  ],
 ]);
 
-/** Ordered IDs of the 3 verified built-in themes shipped in `ui/theme/themes/`. */
+/** Default built-in theme and color scheme applied when no explicit preference is stored. */
+const DEFAULT_THEME_ID = 'terminal-one-dark';
+const DEFAULT_COLOR_SCHEME: ColorSchemePref = 'dark';
+
+/** Ordered IDs of the 4 verified built-in themes shipped in `ui/theme/themes/`. */
 export const BUILTIN_THEME_IDS: readonly string[] = Object.freeze([
   'default',
   'warm-paper',
   'terminal',
+  'terminal-one-dark',
 ]);
 
 // ── Boundary validation: validateThemeManifest ──
@@ -1707,13 +1786,13 @@ interface CustomThemeEntry {
 const customThemes = new Map<string, CustomThemeEntry>();
 const listeners = new Set<(theme: ResolvedTheme) => void>();
 
-let currentThemeId = 'default';
+let currentThemeId = DEFAULT_THEME_ID;
 let currentUserPrefs: UserPrefs = Object.freeze({
   density: 1,
   textScale: 1,
   motionScale: 'system',
   contrast: 'system',
-  colorScheme: 'system',
+  colorScheme: DEFAULT_COLOR_SCHEME,
 });
 let revision = 0;
 let cachedResolved: ResolvedTheme | null = null;
@@ -2452,21 +2531,27 @@ function ensureHydrated(): void {
       const domContrast =
         document.documentElement.getAttribute('data-contrast');
       const domScheme = document.documentElement.getAttribute('data-scheme');
+      const nextScheme: ColorSchemePref | undefined =
+        domScheme === 'light' || domScheme === 'dark'
+          ? domScheme
+          : domTheme
+            ? 'system'
+            : undefined;
       if (
         domContrast === 'normal' ||
         domContrast === 'more' ||
-        domScheme === 'light' ||
-        domScheme === 'dark'
+        nextScheme !== undefined
       ) {
         currentUserPrefs = Object.freeze({
           ...currentUserPrefs,
           ...(domContrast === 'normal' || domContrast === 'more'
             ? {contrast: domContrast}
             : {}),
-          ...(domScheme === 'light' || domScheme === 'dark'
-            ? {colorScheme: domScheme}
-            : {}),
+          ...(nextScheme !== undefined ? {colorScheme: nextScheme} : {}),
         });
+      }
+      if (!domTheme) {
+        applyToRoot(false);
       }
     }
   } catch {
@@ -2866,8 +2951,14 @@ export function bootstrapTheme(
   const el = root ?? (hasDom() ? document.documentElement : null);
   if (!el) return;
   try {
-    const store = storage === undefined ? globalThis.localStorage : storage;
-    const parsed = parseStoredPrefs(store?.getItem(THEME_STORAGE_KEY) ?? null);
+    let raw: string | null = null;
+    try {
+      const store = storage === undefined ? globalThis.localStorage : storage;
+      raw = store?.getItem(THEME_STORAGE_KEY) ?? null;
+    } catch {
+      // Blocked storage falls through to the default theme below.
+    }
+    const parsed = parseStoredPrefs(raw);
     if (parsed) {
       const effScheme = getEffectiveScheme(parsed.theme, parsed.prefs.colorScheme);
       stampRoot(el, parsed.theme, parsed.prefs);
@@ -2882,6 +2973,33 @@ export function bootstrapTheme(
         parsed.theme,
         parsed.prefs,
         effScheme,
+        el.ownerDocument ?? null,
+      );
+    } else if (
+      typeof el.getAttribute === 'function' &&
+      !el.getAttribute('data-theme')
+    ) {
+      const domScheme = el.getAttribute('data-scheme');
+      const schemePref: ColorSchemePref =
+        domScheme === 'light' || domScheme === 'dark'
+          ? domScheme
+          : DEFAULT_COLOR_SCHEME;
+      const domContrast = el.getAttribute('data-contrast');
+      const contrastPref: ContrastPref =
+        domContrast === 'normal' || domContrast === 'more'
+          ? domContrast
+          : 'system';
+      const effScheme = getEffectiveScheme(DEFAULT_THEME_ID, schemePref);
+      setAttrIfChanged(el, 'data-theme', DEFAULT_THEME_ID);
+      if (schemePref === 'light' || schemePref === 'dark') {
+        setAttrIfChanged(el, 'data-scheme', schemePref);
+        if (el.style.colorScheme !== schemePref) el.style.colorScheme = schemePref;
+      }
+      syncThemeColorMeta(
+        DEFAULT_THEME_ID,
+        schemePref,
+        effScheme,
+        getEffectiveContrast(contrastPref),
         el.ownerDocument ?? null,
       );
     }
@@ -2903,19 +3021,19 @@ export function getThemeBootstrapScript(
     throw new Error(`Invalid storage key "${storageKey}"`);
   }
   return [
-    '(()=>{try{const r=document.documentElement,s=localStorage.getItem(' +
+    '(()=>{try{const r=document.documentElement;let s=null;try{s=localStorage.getItem(' +
       JSON.stringify(storageKey) +
-      ');',
+      ');}catch{}',
     "const t=s?s.trim():'',d=!t?{}:t==='light'||t==='dark'?{theme:'default',scheme:t}:JSON.parse(t);if(!d||typeof d!=='object')return;",
-    "const id=typeof d.theme==='string'?d.theme:d.id;if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);",
-    "const sc=d.scheme??d.colorScheme,domSc=r.getAttribute('data-scheme');if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);r.style.colorScheme=sc;}else if(t){r.removeAttribute('data-scheme');r.style.colorScheme='light dark';}else if(domSc==='light'||domSc==='dark'){r.style.colorScheme=domSc;}",
+    "const id=typeof d.theme==='string'?d.theme:d.id,domTh=r.getAttribute('data-theme');if(typeof id==='string'&&/^[a-z][a-z0-9-]{1,31}$/.test(id))r.setAttribute('data-theme',id);else if(!t&&!domTh)r.setAttribute('data-theme','terminal-one-dark');",
+    "const sc=d.scheme??d.colorScheme,domSc=r.getAttribute('data-scheme');if(sc==='light'||sc==='dark'){r.setAttribute('data-scheme',sc);r.style.colorScheme=sc;}else if(t){r.removeAttribute('data-scheme');r.style.colorScheme='light dark';}else if(domSc==='light'||domSc==='dark'){r.style.colorScheme=domSc;}else if(!domTh){r.setAttribute('data-scheme','dark');r.style.colorScheme='dark';}",
     "if(d.contrast==='more'||d.contrast==='normal')r.setAttribute('data-contrast',d.contrast);",
     'const cl=(v,a,b)=>Math.round(Math.min(b,Math.max(a,v))*1e3)/1e3;',
     "if(typeof d.density==='number'&&Number.isFinite(d.density))r.style.setProperty('--imp-density',String(cl(d.density,0.8,1.25)));",
     "if(typeof d.textScale==='number'&&Number.isFinite(d.textScale))r.style.setProperty('--imp-text-scale',String(cl(d.textScale,0.85,2)));",
     "const m=typeof d.motionScale==='number'&&Number.isFinite(d.motionScale)?cl(d.motionScale,0,10):d.reducedMotion===true?0:d.reducedMotion===false?1:null;",
     "if(m!==null){r.setAttribute('data-motion',m===0?'reduce':'full');r.style.setProperty('--imp-motion-scale',String(m));}",
-    "const b={more:['#ffffff','#050607'],default:['#fbfbfa','#101012'],'warm-paper':['#f7f3ed','#17130f'],terminal:['#f2f5f4','#0c1110']},k=r.getAttribute('data-theme')||'default',th=Object.hasOwn(b,k)?k:'default',rs=r.getAttribute('data-scheme'),dk=sc==='dark'||(sc!=='light'&&rs==='dark')||(sc!=='light'&&rs!=='light'&&typeof matchMedia==='function'&&matchMedia('(prefers-color-scheme:dark)').matches),hc=d.contrast==='more'||(d.contrast!=='normal'&&typeof matchMedia==='function'&&matchMedia('(prefers-contrast:more)').matches),hex=(hc?b.more:b[th])[dk?1:0],cs=sc==='light'||sc==='dark'?sc:rs==='light'||rs==='dark'?rs:'light dark';if(typeof document.querySelectorAll==='function'){const ms=document.querySelectorAll('meta[name=\"theme-color\"]');if(ms.length){ms[0].removeAttribute?.('media');ms[0].setAttribute('content',hex);for(let i=1;i<ms.length;i++)ms[i].remove?.();}}if(typeof document.querySelector==='function'){const cm=document.querySelector('meta[name=\"color-scheme\"]'),ml=document.querySelector('link[rel=\"manifest\"]');if(cm)cm.setAttribute('content',cs);if(ml)ml.setAttribute('href','/manifest.webmanifest?theme='+th+'&scheme='+(dk?'dark':'light')+'&contrast='+(hc?'more':'normal'));}if(t&&typeof document.cookie==='string')document.cookie='imp_theme='+th+'.'+(sc==='light'||sc==='dark'?sc:'system')+'.'+(d.contrast==='normal'||d.contrast==='more'?d.contrast:'system')+'.'+(dk?'d':'l')+';path=/;max-age=31536000;SameSite=Lax';",
+    "const b={more:['#ffffff','#050607'],default:['#fbfbfa','#101012'],'warm-paper':['#f7f3ed','#17130f'],terminal:['#f2f5f4','#0c1110'],'terminal-one-dark':['#f3f4f6','#282c34']},k=r.getAttribute('data-theme')||'terminal-one-dark',th=Object.hasOwn(b,k)?k:'default',rs=r.getAttribute('data-scheme'),dk=sc==='dark'||(sc!=='light'&&rs==='dark')||(sc!=='light'&&rs!=='light'&&typeof matchMedia==='function'&&matchMedia('(prefers-color-scheme:dark)').matches),hc=d.contrast==='more'||(d.contrast!=='normal'&&typeof matchMedia==='function'&&matchMedia('(prefers-contrast:more)').matches),hex=(hc?b.more:b[th])[dk?1:0],cs=sc==='light'||sc==='dark'?sc:rs==='light'||rs==='dark'?rs:'light dark';if(typeof document.querySelectorAll==='function'){const ms=document.querySelectorAll('meta[name=\"theme-color\"]');if(ms.length){ms[0].removeAttribute?.('media');ms[0].setAttribute('content',hex);for(let i=1;i<ms.length;i++)ms[i].remove?.();}}if(typeof document.querySelector==='function'){const cm=document.querySelector('meta[name=\"color-scheme\"]'),ml=document.querySelector('link[rel=\"manifest\"]');if(cm)cm.setAttribute('content',cs);if(ml)ml.setAttribute('href','/manifest.webmanifest?theme='+th+'&scheme='+(dk?'dark':'light')+'&contrast='+(hc?'more':'normal'));}if(t&&typeof document.cookie==='string')document.cookie='imp_theme='+th+'.'+(sc==='light'||sc==='dark'?sc:'system')+'.'+(d.contrast==='normal'||d.contrast==='more'?d.contrast:'system')+'.'+(dk?'d':'l')+';path=/;max-age=31536000;SameSite=Lax';",
     '}catch{}})();',
   ].join('\n');
 }

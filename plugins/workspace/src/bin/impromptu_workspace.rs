@@ -1,6 +1,6 @@
 //! Standalone `impromptu-workspace` NDJSON plugin entrypoint.
 
-use impromptu_host::plugin::{maybe_handle_build_info_flag, parse_config_cli_arg};
+use impromptu_core::plugin::{maybe_handle_build_info_flag, parse_config_cli_arg};
 use impromptu_workspace::run_stdio_plugin;
 
 #[tokio::main(flavor = "current_thread")]

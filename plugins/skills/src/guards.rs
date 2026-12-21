@@ -3,8 +3,8 @@
 
 use crate::{LoadedSkill, Skill, SkillsState};
 use impromptu_core::{Context, Func, Output};
-use impromptu_host::{ContextTurnExt, InputTurnExt, OutputTurnExt};
-use impromptu_host::{TurnState as State, StatePatch};
+use impromptu_turn::{ContextTurnExt, InputTurnExt, OutputTurnExt};
+use impromptu_turn::{TurnState as State, StatePatch};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -214,7 +214,7 @@ pub fn decision_to_loaded_skill(d: &SharedDecision) -> LoadedSkill {
 
 pub(crate) fn glob_matches(pattern: &str, candidate: &str) -> bool {
     let pat = pattern.trim().trim_matches(['"', '\'']);
-    !pat.is_empty() && impromptu_host::glob_match(pat, candidate)
+    !pat.is_empty() && impromptu_turn::glob_match(pat, candidate)
 }
 
 fn word_token_matches(haystack_lower: &str, needle: &str) -> bool {
@@ -376,7 +376,7 @@ pub const SKILL_GUARDS_EVENTS: &[&str] = &["turn.start", "tool.call", "tool.done
 /// per-skill `allowed_tools`, `deny_tools`, `deny_arg_patterns`, and `require_verifiers_for`
 /// rules derived from `skills.loaded`, cleanly decoupled from the `Skills` discovery/load
 /// capability.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, impromptu_host::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, impromptu_turn::JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct SkillGuards {
     #[serde(default = "default_true")]
@@ -420,9 +420,9 @@ impl SkillGuards {
     pub fn from_config_path(config_path: Option<&std::path::Path>) -> Result<Option<Self>, String> {
         let cfg = match config_path
             .map(PathBuf::from)
-            .or_else(|| impromptu_host::config::config_path(&std::collections::BTreeMap::new()))
+            .or_else(|| impromptu_core::config::config_path(&std::collections::BTreeMap::new()))
         {
-            Some(p) => impromptu_host::config::try_load_config_section::<Self>(
+            Some(p) => impromptu_core::config::try_load_config_section::<Self>(
                 &p,
                 "plugins.skill_guards",
             )?,
@@ -757,7 +757,7 @@ impl impromptu_core::Plugin for SkillGuards {
             return Ok(());
         }
         let policy = self.clone();
-        let func = impromptu_host::annotate_contract(
+        let func = impromptu_core::annotate_contract(
             Func::on(
                 "skill_guards.policy",
                 SKILL_GUARDS_EVENTS.iter().copied(),
@@ -765,7 +765,7 @@ impl impromptu_core::Plugin for SkillGuards {
                     let policy = policy.clone();
                     async move {
                         let base = inp.turn_state();
-                        let app = impromptu_host::overlay_state_keys(
+                        let app = impromptu_turn::overlay_state_keys(
                             &base,
                             &state,
                             [

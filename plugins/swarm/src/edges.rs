@@ -161,9 +161,11 @@ pub fn with_swarm_watcher_defaults(mut cfg: StoreWatcherConfig) -> StoreWatcherC
     cfg
 }
 
-/// Registers Swarm's pub/sub-isolated provenance edge kinds (`forked_from`) on `store`.
+/// Registers Swarm's pub/sub-isolated provenance edge kinds (`forked_from`) and ensures Swarm's
+/// typed reaction tables exist on writable stores.
 pub fn configure_swarm_store(store: &Store) {
     store.isolate_edge_kind(EDGE_KIND_FORKED_FROM);
+    let _ = crate::reactions::ensure_reaction_tables(store);
 }
 
 // --- Domain edge ontology ---
@@ -204,14 +206,25 @@ pub fn is_actor_subject_edge_kind(kind: &str) -> bool {
 
 /// Swarm-domain [`ProtectedWritesRules`] extension (actor-subject edge kinds + `supervisor:` target).
 pub fn swarm_protected_writes_rules() -> ProtectedWritesRules {
+    let host = host_protected_writes_rules();
     ProtectedWritesRules {
-        protected_node_tags: ["status:suspended".to_string()].into_iter().collect(),
+        protected_node_tags: [
+            "status:suspended".to_string(),
+            workflow::TAG_PLUGIN_CHANNEL.to_string(),
+        ]
+        .into_iter()
+        .collect(),
+        protected_node_id_prefixes: vec![format!("channel:{}", workflow::PLUGIN_CHANNEL_PREFIX)],
+        human_only_tables: [crate::reactions::TABLE_REACTION_CATALOG.to_string()]
+            .into_iter()
+            .collect(),
         self_pk_tables: ["watcher_cursors".to_string()].into_iter().collect(),
         caller_subject_edge_kinds: ACTOR_SUBJECT_EDGE_KINDS
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
-        mutable_tag_prefixes: host_protected_writes_rules().mutable_tag_prefixes,
+        mutable_tag_prefixes: host.mutable_tag_prefixes,
+        store_mutable_tag_prefixes: host.store_mutable_tag_prefixes,
         self_target_event_prefixes: vec!["supervisor:".to_string()],
         ..Default::default()
     }
@@ -231,8 +244,19 @@ pub fn is_authorized_supervisor_caller(caller: &str, target: &str) -> bool {
 pub const DEFAULT_STALE_AFTER_SECS: u64 = 120;
 
 pub const NON_POST_NODE_TAGS: &[&str] = &[
-    "actor", "agent", "blob_ref", "human", "model", "window", "health", "roadmap", "project",
-    "tool", "state", "lock",
+    "actor",
+    "agent",
+    "blob_ref",
+    "human",
+    "model",
+    "window",
+    "health",
+    "roadmap",
+    "project",
+    "tool",
+    "state",
+    "lock",
+    crate::activity::TAG_SWARM_WAKE,
 ];
 
 pub fn is_non_post_node(node: &Node) -> bool {
@@ -503,5 +527,5 @@ pub fn steer_in_store(s: &Store, c: &Caller, req: SteerReq) -> Result<SteerOutco
 }
 
 #[path = "workflow.rs"]
-mod workflow;
+pub(crate) mod workflow;
 pub use self::workflow::*;

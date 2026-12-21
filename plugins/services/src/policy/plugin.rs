@@ -3,7 +3,7 @@ use super::{
     extract_tool_resource_access, glob_match, ToolPolicy, STATE_ELEV_NODES_GLOB,
     STATE_POLICY_TAINT, TOOL_POLICY_EVENTS, TOOL_POLICY_NAME,
 };
-use impromptu_host::{DoorClass, InputTurnExt, OutputTurnExt, StatePatch, ToolCall};
+use impromptu_turn::{DoorClass, InputTurnExt, OutputTurnExt, StatePatch, ToolCall};
 use impromptu_core::{Input, Output, StateFn};
 use serde_json::{json, Value};
 
@@ -228,7 +228,7 @@ impl impromptu_core::Plugin for ToolPolicy {
             return Ok(());
         }
         let policy = self.clone();
-        let func = impromptu_host::annotate_contract(
+        let func = impromptu_core::annotate_contract(
             impromptu_core::Func::on(
                 TOOL_POLICY_NAME,
                 TOOL_POLICY_EVENTS.iter().copied(),

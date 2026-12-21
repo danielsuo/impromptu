@@ -6,27 +6,32 @@ pub mod contract;
 pub mod dry_run;
 mod guard;
 pub mod loop_breaker;
+pub mod path_guard;
 pub mod policy;
+pub mod process_env;
+pub mod process_extra;
 pub mod remote;
+pub mod remote_spec;
 pub mod runtime;
 pub mod sandbox;
 pub mod shell_guard;
 mod shell_output;
+pub mod spill;
 
 pub use {
     backend::*, contract::*, dry_run::*, loop_breaker::*, policy::*, remote::*, runtime::*,
     sandbox::*, shell_guard::*, shell_output::*,
 };
 
-use impromptu_host::config::{
-    asset_allowed, canonical_root_check, discover_assets_from_paths, has_ext_ci, try_load_config,
-    TRUSTED_TIMEOUT_SECS,
+use impromptu_core::stack::{
+    asset_allowed, canonical_root_check, discover_assets_from_paths, has_ext_ci,
 };
-use impromptu_host::process::{
+use impromptu_core::config::{try_load_config, TRUSTED_TIMEOUT_SECS};
+use impromptu_core::child::{
     is_sensitive_env_var, run_command_pgid, scrub_std_child_env, CommandRunOutcome,
 };
 use impromptu_core::{Context, Func, Input, Output};
-use impromptu_host::{ContextToolExt, ContextTurnExt, FuncToolExt};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, FuncToolExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -46,6 +51,29 @@ use tokio_util::sync::CancellationToken;
 static BASH_ENV: OnceLock<PathBuf> = OnceLock::new();
 pub fn init_bash_env(path: PathBuf) {
     let _ = BASH_ENV.set(path);
+}
+
+/// Budget for blocking `SafeShell` filesystem checks, kept strictly inside the default 5,000ms
+/// `event/handle` RPC timeout so a stalled mount returns a fail-closed `Forbidden` error instead
+/// of `-32003` (`rpc call timed out`).
+pub(crate) const POLICY_CHECK_TIMEOUT: Duration = Duration::from_millis(4_000);
+const MAX_INFLIGHT_POLICY_CHECKS: usize = 16;
+/// Headroom reserved inside [`SHELL_TOOL_TIMEOUT_MS`] for pre-exec policy checks, PGID kill/reap,
+/// and RPC serialization so OOP `run_shell_command` returns a recoverable timeout result.
+const SHELL_RPC_TIMEOUT_HEADROOM_SECS: u64 = 15;
+pub(crate) const MAX_OOP_COMMAND_TIMEOUT_SECS: u64 =
+    (SHELL_TOOL_TIMEOUT_MS / 1_000).saturating_sub(SHELL_RPC_TIMEOUT_HEADROOM_SECS);
+
+static SHELL_POLICY_PERMITS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+pub(crate) async fn run_shell_policy_check<T, F>(timeout: Duration, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let permits = SHELL_POLICY_PERMITS
+        .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_POLICY_CHECKS)));
+    impromptu_turn::plugin::run_bounded_blocking("safe-shell", permits, timeout, f).await
 }
 
 #[derive(Clone, Default)]
@@ -173,7 +201,7 @@ impl Shell {
     }
 
     pub fn from_env_map(env: &std::collections::BTreeMap<String, String>) -> Self {
-        use impromptu_host::plugin::env_or_process;
+        use impromptu_core::plugin::env_or_process;
         let mut cfg = Self::default();
         if let Some(r) = env_or_process(env, "IMP_SHELL_ROOT") {
             let t = r.trim();
@@ -182,7 +210,7 @@ impl Shell {
             }
         }
         if let Some(raw) = env_or_process(env, "IMP_SHELL_ENV_PASSTHROUGH") {
-            cfg.env_passthrough = impromptu_host::parse_env_string_list(&raw);
+            cfg.env_passthrough = impromptu_core::parse_env_string_list(&raw);
         }
         if let Some(raw) = env_or_process(env, "IMP_SHELL_PROTECTED_PIDS") {
             if let Ok(pids) = serde_json::from_str::<Vec<u32>>(raw.trim()) {
@@ -207,10 +235,14 @@ impl Shell {
     }
 
     pub fn tools(&self) -> Vec<Func> {
-        self.tools_with_policy(None)
+        self.tools_with_policy(None, None)
     }
 
-    pub(crate) fn tools_with_policy(&self, policy: Option<SafeShell>) -> Vec<Func> {
+    pub(crate) fn tools_with_policy(
+        &self,
+        policy: Option<SafeShell>,
+        max_timeout_secs: Option<u64>,
+    ) -> Vec<Func> {
         let sandbox_hook = self
             .shell_sandbox
             .clone()
@@ -222,6 +254,7 @@ impl Shell {
             sandbox_hook,
             attached_policy: policy,
             backend: self.backend.clone(),
+            max_timeout_secs,
         };
         let sh = bash_tool_in(cfg.clone());
         let dry = dry_run_tool_in(cfg);
@@ -229,10 +262,11 @@ impl Shell {
     }
 
     pub fn register(&self, ctx: &mut Context) {
-        use impromptu_host::{ContextContractExt, EntityScope, PluginContractMeta};
+        use impromptu_core::{EntityScope, PluginContractMeta};
+        use impromptu_core::contracts::ContextContractExt;
         ctx.declare_plugin_contract(
             PluginContractMeta::new(contract::PLUGIN_NAME, EntityScope::Agent)
-                .kind(impromptu_host::plugin::PluginGroupKind::Capability)
+                .kind(impromptu_core::contracts::PluginGroupKind::Capability)
                 .binary("impromptu-shell"),
         );
         for f in self.tools() {
@@ -415,6 +449,7 @@ struct ShellExecCfg {
     sandbox_hook: Option<Arc<dyn ShellSandbox>>,
     attached_policy: Option<SafeShell>,
     backend: Option<Arc<dyn BashOperations>>,
+    max_timeout_secs: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -638,7 +673,10 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
     // In OOP mode, `attached_policy` is `Some` iff `safe_shell.enabled == true`.
     // In in-proc mode, `SafeShell` runs on `tool.call` and supplies `ShellSandbox` via `ctx.extensions`.
     if let Some(ref pol) = attached_policy {
-        pol.check_command(&a.command)?;
+        let pol_chk = pol.clone();
+        let cmd_chk = a.command.clone();
+        run_shell_policy_check(POLICY_CHECK_TIMEOUT, move || pol_chk.check_command(&cmd_chk))
+            .await??;
     }
     if let Some(backend) = &exec_cfg.backend {
         backend.would_refuse(&a.command).await.into_result()?;
@@ -657,7 +695,10 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
         .as_deref()
         .and_then(ShellSandbox::sandbox_config)
         .unwrap_or_default();
-    let secs = a.timeout_seconds.unwrap_or_else(|| ctx_timeout(&inp));
+    let requested_secs = a.timeout_seconds.unwrap_or_else(|| ctx_timeout(&inp));
+    let secs = exec_cfg
+        .max_timeout_secs
+        .map_or(requested_secs, |cap| requested_secs.min(cap.max(1)));
     let cancel = inp.ctx().map(|c| c.cancel.clone());
     let effective_jail_root = ws_cwd
         .clone()
@@ -672,16 +713,22 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
         });
     let spawn_cwd = ctx_trusted_path(&inp, "spawn_cwd");
     if let (Some(ref sc), Some(ref jr)) = (&spawn_cwd, &effective_jail_root) {
-        let sc_c = std::fs::canonicalize(sc)
-            .map_err(|e| format!("safe_shell: invalid spawn_cwd '{}': {e}", sc.display()))?;
-        let jr_c = std::fs::canonicalize(jr).unwrap_or_else(|_| jr.clone());
-        if !sc_c.starts_with(&jr_c) {
-            return Err(format!(
-                "safe_shell: spawn_cwd '{}' escapes workspace jail '{}'",
-                sc.display(),
-                jr_c.display()
-            ));
-        }
+        let (sc_chk, jr_chk) = (sc.clone(), jr.clone());
+        run_shell_policy_check(POLICY_CHECK_TIMEOUT, move || {
+            let sc_c = std::fs::canonicalize(&sc_chk).map_err(|e| {
+                format!("safe_shell: invalid spawn_cwd '{}': {e}", sc_chk.display())
+            })?;
+            let jr_c = std::fs::canonicalize(&jr_chk).unwrap_or_else(|_| jr_chk.clone());
+            if !sc_c.starts_with(&jr_c) {
+                return Err(format!(
+                    "safe_shell: spawn_cwd '{}' escapes workspace jail '{}'",
+                    sc_chk.display(),
+                    jr_c.display()
+                ));
+            }
+            Ok::<(), String>(())
+        })
+        .await??;
     }
     let cwd = spawn_cwd.or(ws_cwd).or(effective_jail_root);
     let spawn_env = ctx_spawn_env(&inp);
@@ -693,7 +740,7 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
         sandbox,
         cancel,
     };
-    let out = match &exec_cfg.backend {
+    let mut out = match &exec_cfg.backend {
         Some(backend) => backend.exec(req).await?,
         None => {
             let (exit_code, stdout, stderr) =
@@ -705,6 +752,15 @@ async fn run_bash(a: BashArgs, inp: Input, exec_cfg: ShellExecCfg) -> Result<Out
             }
         }
     };
+    if requested_secs > secs
+        && out.exit_code == 124
+        && out.stderr.starts_with("Command timed out after ")
+    {
+        out.stderr.push_str(&format!(
+            " (capped from requested {requested_secs}s to fit the {}s shell RPC envelope)",
+            SHELL_TOOL_TIMEOUT_MS / 1_000
+        ));
+    }
     Ok(Output::text(format_shell_output(
         out.exit_code,
         &out.stdout,
@@ -717,7 +773,7 @@ fn bash_tool_in(exec_cfg: ShellExecCfg) -> Func {
     Func::tool_typed_with_door(
         TOOL_RUN_SHELL_COMMAND,
         d,
-        impromptu_host::DoorClass::OneWay,
+        impromptu_turn::DoorClass::OneWay,
         move |a, inp| run_bash(a, inp, exec_cfg.clone()),
     )
 }
@@ -727,7 +783,7 @@ fn dry_run_tool_in(exec_cfg: ShellExecCfg) -> Func {
     Func::tool_typed_with_door(
         TOOL_SHELL_DRY_RUN,
         d,
-        impromptu_host::DoorClass::Read,
+        impromptu_turn::DoorClass::Read,
         move |a: DryRunArgs, inp| {
             let exec_cfg = exec_cfg.clone();
             async move {
@@ -740,13 +796,18 @@ fn dry_run_tool_in(exec_cfg: ShellExecCfg) -> Func {
                     .and_then(|c| c.extensions.get::<SafeShell>().map(|p| (*p).clone()));
                 let mut refusal = match exec_cfg.attached_policy.as_ref().or(ctx_policy.as_ref()) {
                     Some(pol) => {
-                        safe_shell_for_workspace(pol, ws_cwd.as_deref()).would_refuse(&a.command)
+                        let eff = safe_shell_for_workspace(pol, ws_cwd.as_deref());
+                        let cmd_chk = a.command.clone();
+                        run_shell_policy_check(POLICY_CHECK_TIMEOUT, move || {
+                            eff.would_refuse(&cmd_chk)
+                        })
+                        .await?
                     }
                     None => DryRunRefusal {
                         refused: false,
                         checks: Vec::new(),
                         reasons: Vec::new(),
-                        door: Some(impromptu_host::DoorClass::OneWay),
+                        door: Some(impromptu_turn::DoorClass::OneWay),
                     },
                 };
                 if let Some(backend) = &exec_cfg.backend {
@@ -790,5 +851,5 @@ pub(crate) fn exec_tool_in(
             .map(Output::text)
         }
     })
-    .with_door(impromptu_host::DoorClass::OneWay)
+    .with_door(impromptu_turn::DoorClass::OneWay)
 }

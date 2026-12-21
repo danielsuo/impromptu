@@ -79,30 +79,35 @@ pattern = "turn.start"
 mode = "blocking"
 priority = 20
 state = "none"
+on_timeout = "fail_open"
 
 [[callbacks]]
 pattern = "turn.done"
 mode = "blocking"
 priority = 20
 state = "none"
+on_timeout = "fail_open"
 
 [[callbacks]]
 pattern = "step.start"
 mode = "blocking"
 priority = 20
 state = "none"
+on_timeout = "fail_open"
 
 [[callbacks]]
 pattern = "tool.call"
 mode = "blocking"
 priority = 20
 state = "none"
+on_timeout = "fail_closed"
 
 [[callbacks]]
 pattern = "tool.done"
 mode = "blocking"
 priority = 20
 state = "none"
+on_timeout = "fail_open"
 
 
 [capabilities]

@@ -59,9 +59,57 @@ fn schedule_respawn(h: SpawnHandle, p: String, delay_ms: u64, stop: Cancellation
 }
 
 impl SpawnHandle {
+    #[cfg(feature = "store")]
+    pub(crate) fn last_exit(&self, principal: &str) -> Option<super::RecordedExit> {
+        self.shared
+            .last_exits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(principal)
+            .cloned()
+    }
+
+    #[cfg(feature = "store")]
+    pub(super) fn clear_last_exit(&self, principal: &str) {
+        self.shared.last_exits.lock().unwrap_or_else(|e| e.into_inner()).remove(principal);
+    }
+
     pub(super) async fn finalize_exit(&self, info: ChildExitInfo) {
         self.shared.in_flight_exits.fetch_add(1, Ordering::AcqRel);
+        #[cfg(feature = "store")]
+        {
+            const MAX_RECORDED_EXITS: usize = 256;
+            let mut exits = self.shared.last_exits.lock().unwrap_or_else(|e| e.into_inner());
+            if exits.len() >= MAX_RECORDED_EXITS && !exits.contains_key(&info.principal) {
+                if let Some(oldest_key) = exits.keys().next().cloned() {
+                    exits.remove(&oldest_key);
+                }
+            }
+            exits.insert(
+                info.principal.clone(),
+                super::RecordedExit {
+                    clean: info.clean,
+                    exit_code: info.exit_code,
+                    summary: info.summary.clone(),
+                    stopped_by_parent: info.stopped_by_parent,
+                },
+            );
+        }
         let cfg = self.config();
+        // Explicit parent/operator stops (`agent_stop`, cancellation, etc.) must never leave a
+        // resumable pause checkpoint behind, even if the child wrote one while handling SIGTERM.
+        if info.stopped_by_parent
+            && (info.delete_actor
+                || !matches!(
+                    info.stop_reason.as_deref(),
+                    Some("parent_shutdown" | "idle_page_out")
+                ))
+        {
+            crate::checkpoint::remove_checkpoint_for_principal(
+                cfg.state_dir.as_deref(),
+                &info.principal,
+            );
+        }
         let ext_rep = match &cfg.extension {
             Some(ext) => ext.after_exit(&cfg.self_principal, &info).await,
             None => AfterExitReport::default(),
@@ -741,9 +789,23 @@ impl SpawnHandle {
     }
 
     /// Terminates and reaps all parent-scoped `inproc://` actors, supervised local process groups
-    /// (`proc://`, `stdio://`), and remote children. `Detached` `inproc://` actors and
-    /// zero-supervision external actors intentionally outlive parent shutdown.
+    /// (`proc://`, `stdio://`, including `detach_on_shutdown` pool children), and remote children.
+    /// `Detached` `inproc://` actors and zero-supervision external actors intentionally outlive
+    /// parent shutdown.
     pub async fn shutdown_all(&self) {
+        self.shutdown_inner(false).await;
+    }
+
+    /// Graceful supervisor shutdown used on `app.shutdown` (e.g. rolling restart / promote):
+    /// preserves `proc://` children spawned with [`ChildSpec::detach_on_shutdown`] without killing
+    /// them or marking their Store actors offline so the next supervisor can re-adopt their live
+    /// PIDs. All other supervised children are terminated and reaped identically to
+    /// [`Self::shutdown_all`].
+    pub async fn shutdown_for_restart(&self) {
+        self.shutdown_inner(true).await;
+    }
+
+    async fn shutdown_inner(&self, preserve_detached_procs: bool) {
         let cfg = self.config();
         let entries: Vec<(String, ManagedEntry)> = {
             let mut g = lock_or_recover(&self.shared.active);
@@ -752,6 +814,20 @@ impl SpawnHandle {
             for (id, entry) in all {
                 if entry.runtime.is_detached_inproc() {
                     g.insert(id, entry);
+                } else if preserve_detached_procs && entry.spec.detach_on_shutdown {
+                    if let ActiveRuntime::Process { ref scheme, ref suppress_exit_hook, .. } =
+                        entry.runtime
+                    {
+                        if scheme.eq_ignore_ascii_case(PROC_SCHEME) {
+                            // Keep the entry registered so an explicit subsequent `shutdown_all()`
+                            // still reaps it, while preventing a dying supervisor from racing the
+                            // replacement supervisor's exit reconciliation.
+                            suppress_exit_hook.store(true, Ordering::Release);
+                            g.insert(id, entry);
+                            continue;
+                        }
+                    }
+                    to_stop.push((id, entry));
                 } else {
                     to_stop.push((id, entry));
                 }

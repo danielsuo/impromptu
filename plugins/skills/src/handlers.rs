@@ -14,13 +14,13 @@ use crate::guards::{
 use crate::isolation;
 use crate::markdown::{compact, is_false, is_zero_u64, src_str, LoadedSkill, Skill};
 use crate::sync::{
-    build_skill_hints, build_skills_delta_note, build_state_sync, path_opt,
-    render_pinned_skills_block, selection_digest, BuildStateOut, RenderedPinnedSkills,
-    SkillsSyncState,
+    build_skill_hints, build_skills_delta_note, build_state_sync, parse_skills_reload_bust_cache,
+    path_opt, render_pinned_skills_block_with_overlays, selection_digest, BuildStateOut,
+    RenderedPinnedSkills, SkillsSyncState, StateSyncInput,
 };
 use impromptu_core::{lock_or_recover, state_get, Context, Func, Output};
-use impromptu_host::config::{config_path, try_load_config_section};
-use impromptu_host::{ContextTurnExt, Message, OutputTurnExt, StatePatch, TurnState as State};
+use impromptu_core::config::{config_path, try_load_config_section};
+use impromptu_turn::{ContextTurnExt, Message, OutputTurnExt, StatePatch, TurnState as State};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -123,6 +123,12 @@ enum CatalogResolution {
     Empty,
 }
 
+#[derive(Clone, Copy)]
+struct TurnBuildOpts {
+    lock_session: bool,
+    bust_cache: bool,
+}
+
 struct CatalogInputs<'a> {
     cfg: Option<&'a Path>,
     role: Option<&'a str>,
@@ -131,6 +137,7 @@ struct CatalogInputs<'a> {
     role_bindings: &'a RoleSkillBindings,
     has_decisions: bool,
     has_pinned: bool,
+    bust_cache: bool,
 }
 
 impl Skills {
@@ -192,10 +199,29 @@ impl Skills {
         }
     }
 
+    fn has_matching_pinned(&self, cfg: Option<&Path>, role: Option<&str>) -> Result<bool, String> {
+        let c: SkillsConfig = cfg
+            .filter(|p| p.exists())
+            .map(|p| try_load_config_section(p, "skills"))
+            .transpose()?
+            .unwrap_or_default();
+        let entries = if self.pinned_skills_override || !self.pinned_skills.is_empty() {
+            &self.pinned_skills
+        } else {
+            &c.pinned_skills
+        };
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        contract::validate_pinned_skills(entries)?;
+        Ok(entries.iter().any(|e| e.matches_role(role)))
+    }
+
     fn resolve_pinned(
         &self,
         cfg: Option<&Path>,
         role: Option<&str>,
+        catalog: &[LoadedSkill],
     ) -> Result<Option<RenderedPinnedSkills>, String> {
         let c: SkillsConfig = cfg
             .filter(|p| p.exists())
@@ -212,7 +238,19 @@ impl Skills {
         }
         let isolated = isolation::is_skills_isolated(self.no_global_skills || c.no_global_skills);
         let roots = self.confined_roots(cfg, &c, self.cwd.as_deref(), isolated);
-        render_pinned_skills_block(entries, role, &roots)
+        let catalog_sources: BTreeMap<String, crate::sync::CatalogPinnedSource> = catalog
+            .iter()
+            .map(|ls| {
+                (
+                    ls.skill.name.clone(),
+                    crate::sync::CatalogPinnedSource {
+                        base_path: ls.skill.path.clone(),
+                        overlay_paths: ls.skill.overlay_paths.clone(),
+                    },
+                )
+            })
+            .collect();
+        render_pinned_skills_block_with_overlays(entries, role, &roots, &catalog_sources)
     }
 
     pub fn populate_state_in(&self, ctx: &mut Context) -> Result<(), String> {
@@ -224,7 +262,16 @@ impl Skills {
             ..Default::default()
         };
         let cur = ctx.turn_state();
-        if let Some(out) = self.build_state(cfg.as_deref(), role, &cur, &match_ctx, false)? {
+        if let Some(out) = self.build_state(
+            cfg.as_deref(),
+            role,
+            &cur,
+            &match_ctx,
+            TurnBuildOpts {
+                lock_session: false,
+                bust_cache: false,
+            },
+        )? {
             if let Ok(v) = serde_json::to_value(&out.st) {
                 ctx.plugin_state_insert(SkillsState::KEY, v);
             }
@@ -253,6 +300,37 @@ impl Skills {
             Ok(None) => {
                 if !inp.has_decisions && !inp.has_pinned {
                     if let Some(mut sync) = existing_sync.clone() {
+                        if inp.bust_cache {
+                            let had_pinned = !sync.frozen_pinned.is_empty();
+                            sync.frozen_index.clear();
+                            sync.clear_pinned();
+                            if had_pinned {
+                                sync.pinned_refresh_generation =
+                                    sync.pinned_refresh_generation.saturating_add(1);
+                            }
+                            sync.frozen_allowed_patterns.clear();
+                            sync.last_sent_skills.clear();
+                            sync.last_sent_selection_digest =
+                                selection_digest(&sync.last_sent_skills);
+                            sync.catalog_digest.clear();
+                            sync.last_good_catalog.clear();
+                            sync.reload_generation =
+                                sync.reload_generation.max(1).saturating_add(1);
+                            sync.pending_bust_cache = false;
+                            sync.rolled_back = false;
+                            sync.last_reload_error = None;
+                            let st = SkillsState {
+                                reload_generation: sync.reload_generation,
+                                ..Default::default()
+                            };
+                            return Ok(CatalogResolution::Early(Box::new(BuildStateOut {
+                                st,
+                                sync: Some(sync),
+                                sync_dirty: true,
+                                tail_note: None,
+                                guards: SkillGuardState::default(),
+                            })));
+                        }
                         let delta = (!sync.last_sent_skills.is_empty())
                             .then(|| {
                                 build_skills_delta_note(
@@ -334,21 +412,24 @@ impl Skills {
         role: Option<&str>,
         app: &State,
         match_ctx: &TurnMatchContext,
-        lock_session: bool,
+        opts: TurnBuildOpts,
     ) -> Result<Option<BuildStateOut>, String> {
         let existing_sync: Option<SkillsSyncState> = app
             .plugin_state
             .get(SkillsSyncState::KEY)
             .and_then(|v| serde_json::from_value(v.clone()).ok());
-        let initial_pinned = if existing_sync.is_none() {
-            self.resolve_pinned(cfg, role)?
-        } else {
-            None
-        };
-        let has_pinned = initial_pinned.is_some()
+        let effective_bust_cache = opts.bust_cache
             || existing_sync
                 .as_ref()
-                .is_some_and(|s| !s.frozen_pinned.is_empty());
+                .is_some_and(|s| s.pending_bust_cache);
+        let needs_pinned_refresh = existing_sync.is_none() || effective_bust_cache;
+        let has_pinned = if needs_pinned_refresh {
+            self.has_matching_pinned(cfg, role)?
+        } else {
+            existing_sync
+                .as_ref()
+                .is_some_and(|s| !s.frozen_pinned.is_empty())
+        };
         let bundled = read_plugin_state(app, BundledSkills::KEY)?;
         let dyn_paths = read_plugin_state(app, DynamicSkillPaths::KEY)?;
         let role_bindings: RoleSkillBindings = read_plugin_state(app, RoleSkillBindings::KEY)?;
@@ -370,6 +451,7 @@ impl Skills {
                     role_bindings: &role_bindings,
                     has_decisions: !decision_skills.is_empty(),
                     has_pinned,
+                    bust_cache: effective_bust_cache,
                 },
                 &existing_sync,
             )? {
@@ -381,6 +463,11 @@ impl Skills {
             } => (catalog, enforce_allowed, shell_access, rollback_err),
             CatalogResolution::Early(early) => return Ok(Some(*early)),
             CatalogResolution::Empty => return Ok(None),
+        };
+        let refresh_pinned = if needs_pinned_refresh && rollback_err.is_none() {
+            Some(self.resolve_pinned(cfg, role, &cat)?)
+        } else {
+            None
         };
 
         let selection = read_plugin_state(app, SkillSelection::KEY).unwrap_or_default();
@@ -408,6 +495,15 @@ impl Skills {
                 model_invocable: s.is_model_invocable(),
                 user_invocable: s.is_user_invocable(),
             });
+            if !s.overlay_paths.is_empty() {
+                st.overlay_paths.insert(
+                    s.name.clone(),
+                    s.overlay_paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect(),
+                );
+            }
             if enabled {
                 if !ls.origin.is_empty() {
                     *st.origin_counts.entry(ls.origin.clone()).or_default() += 1;
@@ -428,29 +524,60 @@ impl Skills {
             .map(|(ls, _, _)| ls.skill.name.clone())
             .collect();
         let guards = guards::build_guard_state_for_matched(&matched);
-        let frozen_tools = existing_sync
-            .as_ref()
-            .filter(|s| s.frozen_enforce_allowed)
-            .map(|s| s.frozen_allowed_patterns.clone());
+        let frozen_tools = if effective_bust_cache && rollback_err.is_none() {
+            None
+        } else {
+            existing_sync
+                .as_ref()
+                .filter(|s| s.frozen_enforce_allowed)
+                .map(|s| s.frozen_allowed_patterns.clone())
+        };
         let (hints, usage) = build_skill_hints(&matched, frozen_tools.as_deref());
         st.turn_usage = usage;
-        let mut out = build_state_sync(
+        let mut out = build_state_sync(StateSyncInput {
             existing_sync,
             st,
-            &cat,
-            &active_static,
+            full_catalog: &cat,
+            active: &active_static,
             hints,
-            lock_session,
-            rollback_err,
-        );
-        if let Some(ref pinned) = initial_pinned {
-            out.st.pinned_skills = pinned.names.clone();
-            out.st.pinned_bytes = pinned.block.len();
-            out.st.pinned_truncated = pinned.truncated;
-            if let Some(ref mut sync) = out.sync {
-                sync.apply_pinned(pinned);
-                sync.pinned_refresh_generation = 1;
-                out.sync_dirty = true;
+            lock_session: opts.lock_session,
+            bust_cache: effective_bust_cache,
+            rollback_error: rollback_err,
+        });
+        if out.st.rolled_back {
+            if let Some(ref sync) = out.sync {
+                if !sync.frozen_pinned.is_empty() {
+                    out.st.pinned_skills = sync.frozen_pinned_names.clone();
+                    out.st.pinned_bytes = sync.frozen_pinned.len();
+                    out.st.pinned_truncated = sync.frozen_pinned_truncated;
+                }
+            }
+        } else if let Some(pinned_opt) = refresh_pinned {
+            match pinned_opt {
+                Some(ref pinned) => {
+                    out.st.pinned_skills = pinned.names.clone();
+                    out.st.pinned_bytes = pinned.block.len();
+                    out.st.pinned_truncated = pinned.truncated;
+                    if let Some(ref mut sync) = out.sync {
+                        sync.apply_pinned(pinned);
+                        sync.pinned_refresh_generation =
+                            sync.pinned_refresh_generation.saturating_add(1).max(1);
+                        out.sync_dirty = true;
+                    }
+                }
+                None => {
+                    out.st.pinned_skills.clear();
+                    out.st.pinned_bytes = 0;
+                    out.st.pinned_truncated = false;
+                    if let Some(ref mut sync) = out.sync {
+                        if !sync.frozen_pinned.is_empty() {
+                            sync.clear_pinned();
+                            sync.pinned_refresh_generation =
+                                sync.pinned_refresh_generation.saturating_add(1);
+                            out.sync_dirty = true;
+                        }
+                    }
+                }
             }
         } else if let Some(ref sync) = out.sync {
             if !sync.frozen_pinned.is_empty() {
@@ -548,6 +675,8 @@ pub struct SkillsState {
     pub pinned_bytes: usize,
     #[serde(default, skip_serializing_if = "is_false")]
     pub pinned_truncated: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overlay_paths: BTreeMap<String, Vec<String>>,
 }
 
 impl SkillsState {
@@ -863,7 +992,10 @@ pub fn handle_app_start(app: &State, payload: &Value) -> Result<StatePatch, Stri
         env.role.as_deref(),
         app,
         &empty_ctx,
-        false,
+        TurnBuildOpts {
+            lock_session: false,
+            bust_cache: false,
+        },
     ) {
         let st_val = serde_json::to_value(&out.st).map_err(|e| format!("encode skills: {e}"))?;
         patch
@@ -873,9 +1005,41 @@ pub fn handle_app_start(app: &State, payload: &Value) -> Result<StatePatch, Stri
     Ok(patch)
 }
 
+/// Schedules an explicit skills reload on `app`.
+///
+/// When `bust_cache` is `false`, returns an empty patch (default prefix-cache-preserving
+/// `<skills_delta>` hot-reload already runs automatically on the next `turn.start`). When
+/// `bust_cache` is `true` and a session `SkillsSyncState` exists, marks `pending_bust_cache = true`
+/// so the next `turn.start` refreshes the frozen `<available_skills>` index, `pinned_skills`
+/// block, and `allowed_patterns` snapshot without requiring a process restart.
+pub fn handle_skills_reload(app: &State, bust_cache: bool) -> Result<StatePatch, String> {
+    if !bust_cache {
+        return Ok(StatePatch::default());
+    }
+    let Some(mut sync) = app
+        .plugin_state
+        .get(SkillsSyncState::KEY)
+        .and_then(|v| serde_json::from_value::<SkillsSyncState>(v.clone()).ok())
+    else {
+        return Ok(StatePatch::default());
+    };
+    sync.pending_bust_cache = true;
+    let mut patch = StatePatch::default();
+    let v = serde_json::to_value(&sync).map_err(|e| format!("encode skills.sync: {e}"))?;
+    patch
+        .plugin_state_patch
+        .insert(SkillsSyncState::KEY.into(), v);
+    Ok(patch)
+}
+
 pub fn handle_turn_start(app: &State, payload: &Value) -> Result<StatePatch, String> {
     let env = resolve_skill_env(app, payload)?;
     let user_input = payload["user_input"].as_str().unwrap_or("");
+    let payload_bust = payload
+        .get("bust_cache")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let bust_cache = payload_bust || parse_skills_reload_bust_cache(user_input);
     let match_ctx = TurnMatchContext::from_payload(user_input, env.role.as_deref(), payload);
     let mut patch = StatePatch::default();
     let Some(BuildStateOut {
@@ -889,7 +1053,10 @@ pub fn handle_turn_start(app: &State, payload: &Value) -> Result<StatePatch, Str
         env.role.as_deref(),
         app,
         &match_ctx,
-        true,
+        TurnBuildOpts {
+            lock_session: true,
+            bust_cache,
+        },
     )?
     else {
         if app.plugin_state.contains_key(SkillsState::KEY) {
@@ -976,11 +1143,29 @@ pub fn handle_compaction_done(app: &State, payload: &Value) -> Result<StatePatch
     };
     let generation = parsed.compaction_count.filter(|&g| g > 0).map(|g| g as u64);
 
-    let mut patch = StatePatch::default();
-    match env
+    let bundled = read_plugin_state(app, BundledSkills::KEY).unwrap_or_default();
+    let dyn_paths = read_plugin_state(app, DynamicSkillPaths::KEY).unwrap_or_default();
+    let role_bindings: RoleSkillBindings =
+        read_plugin_state(app, RoleSkillBindings::KEY).unwrap_or_default();
+    let catalog_for_overlays = env
         .skills
-        .resolve_pinned(env.cfg.as_deref(), env.role.as_deref())?
-    {
+        .load_catalog_checked(
+            env.cfg.as_deref(),
+            env.role.as_deref(),
+            bundled,
+            dyn_paths,
+            &role_bindings,
+        )
+        .ok()
+        .flatten()
+        .map_or_else(|| sync.last_good_catalog.clone(), |(cat, _, _)| cat);
+
+    let mut patch = StatePatch::default();
+    match env.skills.resolve_pinned(
+        env.cfg.as_deref(),
+        env.role.as_deref(),
+        &catalog_for_overlays,
+    )? {
         Some(fresh) => {
             if sync.frozen_pinned_digest == fresh.digest {
                 if generation.is_some() && sync.last_compaction_generation != generation {
@@ -1061,7 +1246,7 @@ impl impromptu_core::Plugin for Skills {
         if let Ok(v) = serde_json::to_value(&initial_cfg) {
             ctx.plugin_state_insert(SkillsConfigState::KEY, v);
         }
-        let func = impromptu_host::annotate_contract(
+        let func = impromptu_core::annotate_contract(
             Func::on(
                 "skills.capability",
                 [
@@ -1070,8 +1255,8 @@ impl impromptu_core::Plugin for Skills {
                     contract::EVENT_COMPACTION_DONE,
                 ],
                 |inp, state| async move {
-                    let base = impromptu_host::InputTurnExt::turn_state(&inp);
-                    let app = impromptu_host::overlay_state_keys(
+                    let base = impromptu_turn::InputTurnExt::turn_state(&inp);
+                    let app = impromptu_turn::overlay_state_keys(
                         &base,
                         &state,
                         [

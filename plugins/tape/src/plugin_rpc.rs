@@ -14,21 +14,97 @@ use crate::trace_db::{
     traces_db_path_for_store, SkillUsageRecord, SkillUsageSummary, TraceDb, TraceEntry,
 };
 use crate::{
-    non_empty, read_tape_log, resolve_tape_target, rewind_tape_turns, split_tape_ref,
-    summarize_abandoned_branch, TapeBranchSummary, TapeRewindResult,
+    non_empty, read_compact_tape_log, read_tape_log, resolve_tape_target, rewind_tape_turns,
+    split_tape_ref, summarize_abandoned_branch, TapeBranchSummary, TapeRewindResult,
 };
-use impromptu_host::plugin::{
-    ConfigReloadParams, ConfigReloadResult, EventParams, PluginBuilder, TapeLatestSeqParams,
-    TapeLatestSeqResult, TapeSinceSeqParams, TapeSkillUsageParams, METHOD_TAPE_LATEST_SEQ,
-    METHOD_TAPE_SINCE_SEQ, METHOD_TAPE_SKILL_USAGE,
-};
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
-use impromptu_host::JsonSchema;
+use serde_json::Value;
+use impromptu_core::plugin::{ConfigReloadParams, ConfigReloadResult, EventParams};
+use impromptu_turn::plugin::PluginBuilder;
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use impromptu_turn::{JsonSchema, Message};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex as AsyncMutex;
+
+pub const METHOD_TAPE_LOAD: &str = "tape/load";
+pub const METHOD_TAPE_LATEST_SEQ: &str = "tape/latest_seq";
+pub const METHOD_TAPE_SINCE_SEQ: &str = "tape/since_seq";
+pub const METHOD_TAPE_SKILL_USAGE: &str = "tape/skill_usage";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TapeLoadParams {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TapeLoadResult {
+    #[schemars(with = "Vec<Value>")]
+    pub messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TapeLatestSeqParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TapeLatestSeqResult {
+    pub seq: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TapeSinceSeqParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_path: Option<String>,
+    pub since_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub limit: usize,
+    #[serde(default)]
+    pub tail: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct TapeSkillUsageParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<u64>,
+    pub limit: usize,
+}
+
+/// Returns the core `tape/*` contract [`impromptu_core::rpc::MethodSpec`] entries.
+pub fn tape_contract_methods() -> Vec<impromptu_core::rpc::MethodSpec> {
+    vec![
+        impromptu_core::rpc::MethodSpec::rpc::<TapeLoadParams, TapeLoadResult>(METHOD_TAPE_LOAD),
+        impromptu_core::rpc::MethodSpec::rpc::<TapeLatestSeqParams, TapeLatestSeqResult>(
+            METHOD_TAPE_LATEST_SEQ,
+        ),
+        impromptu_core::rpc::MethodSpec::rpc::<TapeSinceSeqParams, serde_json::Value>(
+            METHOD_TAPE_SINCE_SEQ,
+        ),
+        impromptu_core::rpc::MethodSpec::rpc::<TapeSkillUsageParams, serde_json::Value>(
+            METHOD_TAPE_SKILL_USAGE,
+        ),
+    ]
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -231,9 +307,13 @@ async fn handle_branch_summary_rpc(
         }
     };
     let fork_node_id = p.fork_node_id.or(fork_id);
-    let log = read_tape_log(&path).map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
-    let summary = summarize_abandoned_branch(&log, fork_node_id.as_deref())
-        .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
+    let summary = tokio::task::spawn_blocking(move || {
+        let compact = read_compact_tape_log(&path)?;
+        summarize_abandoned_branch(&compact.log, fork_node_id.as_deref())
+    })
+    .await
+    .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+    .map_err(|e| RpcError::new(RpcErrorCode::InvalidParams, e))?;
     let has_abandoned_branch = summary.abandoned_branch_id.is_some();
     Ok(TapeBranchSummaryResult { branch_summary: summary, has_abandoned_branch })
 }
@@ -404,10 +484,14 @@ async fn resolve_query_db(
     if let Some(traj) = g.as_ref().and_then(|r| r.trajectory.as_ref()) {
         return Ok(Some(traj.db().clone()));
     }
-    if let Some(sp) = cfg.store_path.as_deref() {
+    let sp = g.as_ref().and_then(|r| r.store_path.clone()).or_else(|| cfg.store_path.clone());
+    drop(g);
+    if let Some(sp) = sp.as_deref() {
         let p = traces_db_path_for_store(sp);
         if p.exists() {
-            return TraceDb::open(p)
+            return tokio::task::spawn_blocking(move || TraceDb::open(p))
+                .await
+                .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
                 .map(Some)
                 .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e));
         }
@@ -433,9 +517,14 @@ async fn resolve_readonly_db(
     if let Some(traj) = g.as_ref().and_then(|r| r.trajectory.as_ref()) {
         return Ok(Some(traj.db().clone()));
     }
-    if let Some(sp) = cfg.store_path.as_deref() {
+    let sp = g.as_ref().and_then(|r| r.store_path.clone()).or_else(|| cfg.store_path.clone());
+    drop(g);
+    if let Some(sp) = sp.as_deref() {
         let p = traces_db_path_for_store(sp);
-        return TraceDb::open_readonly(p).map_err(|e| RpcError::new(RpcErrorCode::InternalError, e));
+        return tokio::task::spawn_blocking(move || TraceDb::open_readonly(p))
+            .await
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e.to_string()))?
+            .map_err(|e| RpcError::new(RpcErrorCode::InternalError, e));
     }
     Ok(None)
 }

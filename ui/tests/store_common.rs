@@ -138,6 +138,7 @@ pub(crate) mod common {
 
     pub struct SseConn {
         r: BufReader<TcpStream>,
+        pub headers: String,
         pub buf: String,
     }
 
@@ -163,14 +164,16 @@ pub(crate) mod common {
             s.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
             let mut r = BufReader::new(s);
             let mut line = String::new();
+            let mut headers = String::new();
             loop {
                 line.clear();
                 let n = r.read_line(&mut line).await.map_err(|e| e.to_string())?;
                 if n == 0 || line == "\r\n" || line == "\n" {
                     break;
                 }
+                headers.push_str(&line);
             }
-            Ok(Self { r, buf: String::new() })
+            Ok(Self { r, headers, buf: String::new() })
         }
 
         async fn read_until(&mut self, secs: u64, pred: impl Fn(&str) -> bool) -> bool {

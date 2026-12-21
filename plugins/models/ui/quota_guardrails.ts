@@ -1,10 +1,8 @@
-// Capability-driven Shared slots & Guardrails view panel: 5-metric multi-window slot cards,
-// policy bounds/floors/ceilings table, enforcement badges, active blocks/cooldowns, transitions & telemetry health.
+// Capability-driven Shared slots panel: compact 5-metric slot cards, window switcher,
+// active blocks/cooldowns/transitions & slot-scope KPI helpers.
 
 import { MISSING_VALUE, formatNumber, formatPercent, formatRelativeTime, formatSI } from '@imp/core/format';
 import type { ImpBadge } from '@imp/components/badge';
-import type { ImpButton } from '@imp/components/button';
-import type { ImpMeter } from '@imp/components/meter';
 import type { ImpTabs, TabsChangeDetail } from '@imp/components/tabs';
 import {
   USAGE_5M_DANGER_PCT,
@@ -12,8 +10,6 @@ import {
   type GuardrailEnforcementSummary,
   type GuardrailTransitionEvent,
   type ProjectedBucket,
-  type ProjectedModel,
-  type QuotaScopeFilter,
   type QuotaSnapshot,
   type QuotaTone,
   type QuotaWindowId,
@@ -223,14 +219,9 @@ export interface SlotScopeKpis {
 export interface RenderSlotGuardrailsOptions {
   readonly snapshot: QuotaSnapshot;
   readonly buckets: readonly ProjectedBucket[];
-  readonly scope: QuotaScopeFilter;
   readonly window: QuotaWindowId;
-  readonly readOnly: boolean;
   readonly onChangeWindow: (window: QuotaWindowId) => void;
-  readonly onChangeScope: (scope: QuotaScopeFilter) => void;
   readonly onInspectPool: (bucketKey: string, focusModelId?: string | null, opener?: HTMLElement | null) => void;
-  readonly onSetDefaultModel: (modelId: string) => void;
-  readonly onViewAgents: (modelId: string) => void;
 }
 
 const SLOT_WIN_TABS = Object.freeze([
@@ -464,515 +455,158 @@ export function computeSlotScopeKpis(
   };
 }
 
-function renderSlotCard(
+function formatCompactRate(v: number | null): string {
+  if (v === null) return MISSING_VALUE;
+  if (v === 0) return '0';
+  if (v < 1) return formatNumber(v, { maxDecimals: 2 });
+  if (v < 100) return formatNumber(v, { maxDecimals: 1 });
+  return formatSI(v);
+}
+
+function renderCompactSlotCard(
   doc: Document,
   bucket: ProjectedBucket,
   evals: readonly SlotMetricEval[],
   enf: GuardrailEnforcementSummary,
   opts: RenderSlotGuardrailsOptions,
+  limitingMetricKey: string | null,
 ): HTMLElement {
   const card = el(doc, 'article', 'slot-card');
+  card.dataset['compact'] = '';
   card.dataset['bucketKey'] = bucket.bucketKey;
   card.dataset['enforcement'] = enf.state;
   if (enf.state === 'blocked' || enf.state === 'throttled') card.dataset['alert'] = 'danger';
   else if (enf.state === 'warn') card.dataset['alert'] = 'warn';
+  if (limitingMetricKey !== null) card.dataset['limiting'] = '';
 
   const detail = bucket.slotDetail;
   const gr = bucket.guardrail;
+  const peak = pickPeakEval(evals);
 
-  // Card header: title + enforcement/overload/freshness/source badges + Inspect button.
-  const head = el(doc, 'div', 'slot-card-head');
-  const titleWrap = el(doc, 'div', 'slot-card-title-wrap');
-  const titleRow = el(doc, 'div', 'slot-card-title-row');
+  // Single-line compact header: Slot title (click -> drawer) + peak % badge + overload/stale + age.
+  const head = el(doc, 'div', 'slot-compact-head');
   const titleBtn = el(doc, 'button', 'slot-title-btn', bucket.displayName);
   titleBtn.type = 'button';
+  const ep = detail?.endpointDisplay || detail?.endpoint;
+  const headTipParts = [bucket.displayName];
+  if (ep && !bucket.displayName.includes(ep)) headTipParts.push(ep);
+  if (enf.allowedLevelText !== MISSING_VALUE) headTipParts.push(`${enf.allowedLevelText} share threshold`);
+  if (enf.detail) headTipParts.push(enf.detail);
+  titleBtn.title = headTipParts.join(' · ');
   titleBtn.addEventListener('click', () => opts.onInspectPool(bucket.bucketKey, null, titleBtn));
-  titleRow.append(titleBtn, makeBadge(doc, enf.label, enf.tone, { dot: enf.tone !== 'neutral', title: enf.detail }));
+  head.append(titleBtn);
 
-  if (gr?.endpointOverloaded) {
-    titleRow.append(
-      makeBadge(
-        doc,
-        bucket.poolOverloadIdle ? 'Pool overloaded · 0% yours' : 'Pool overloaded',
-        bucket.poolOverloadIdle ? 'neutral' : 'warn',
-        { outline: bucket.poolOverloadIdle },
-      ),
+  const headBadges = el(doc, 'div', 'slot-compact-badges');
+  if (enf.state === 'blocked' || enf.state === 'throttled') {
+    headBadges.append(makeBadge(doc, enf.label, 'danger', { dot: true, title: enf.detail }));
+  } else if (peak && peak.pctOfLevel !== null) {
+    const label =
+      limitingMetricKey !== null ? `${peak.pctOfLevelText} · ${peak.shortLabel}` : peak.pctOfLevelText;
+    headBadges.append(
+      makeBadge(doc, label, peak.tone, {
+        dot: peak.tone === 'warn' || peak.tone === 'danger',
+        title: `Tightest: ${peak.label} (${peak.shareText} / ${peak.levelText})`,
+      }),
     );
+  } else if (bucket.isStale) {
+    headBadges.append(makeBadge(doc, 'Stale', 'warn', { dot: true, title: bucket.freshnessText }));
+  } else {
+    headBadges.append(makeBadge(doc, MISSING_VALUE, 'neutral', { title: enf.sourceLabel }));
   }
-  if (bucket.isStale) {
-    titleRow.append(makeBadge(doc, 'Stale', 'warn', { dot: true, title: bucket.freshnessText }));
-  }
-  if (enf.sourceStatus !== 'available') {
-    titleRow.append(
-      makeBadge(doc, enf.sourceLabel, enf.sourceTone, {
-        outline: true,
-        ...(detail?.statusDetail ? { title: detail.statusDetail } : {}),
+  if (gr?.endpointOverloaded) {
+    headBadges.append(
+      makeBadge(doc, 'Ovl', bucket.poolOverloadIdle ? 'neutral' : 'warn', {
+        outline: bucket.poolOverloadIdle,
+        title: bucket.poolOverloadIdle ? 'Pool overloaded · 0% yours' : 'Pool overloaded',
       }),
     );
   }
-  titleWrap.append(titleRow);
-
-  const subParts: string[] = [];
-  const ep = detail?.endpointDisplay || detail?.endpoint;
-  if (ep && !bucket.displayName.includes(ep)) subParts.push(ep);
-  if (enf.allowedLevelText !== MISSING_VALUE) subParts.push(`${enf.allowedLevelText} ceiling`);
-  if (bucket.window) subParts.push(`${bucket.window} window`);
-  if (gr?.clampHours != null && gr.clampHours > 0) {
-    subParts.push(`${formatNumber(gr.clampHours, { maxDecimals: 1 })}h clamp`);
+  const ageText = bucket.freshnessText && bucket.freshnessText !== MISSING_VALUE ? bucket.freshnessText : '';
+  if (ageText) {
+    const age = el(doc, 'span', 'slot-compact-age', ageText);
+    age.title = `Updated ${ageText}`;
+    headBadges.append(age);
   }
-  if (bucket.freshnessText && bucket.freshnessText !== MISSING_VALUE) subParts.push(bucket.freshnessText);
-  if (subParts.length > 0) {
-    titleWrap.append(el(doc, 'p', 'slot-card-sub', subParts.join(' · ')));
-  }
-
-  const inspectBtn = doc.createElement('imp-button') as ImpButton;
-  inspectBtn.variant = 'outline';
-  inspectBtn.size = 'sm';
-  inspectBtn.setAttribute('data-part', 'inspect-btn');
-  inspectBtn.dataset['bucketKey'] = bucket.bucketKey;
-  inspectBtn.setAttribute('aria-label', `Inspect ${bucket.displayName}`);
-  inspectBtn.textContent = 'Details';
-  inspectBtn.addEventListener('click', () => opts.onInspectPool(bucket.bucketKey, null, inspectBtn));
-  head.append(titleWrap, inspectBtn);
+  head.append(headBadges);
   card.append(head);
 
-  // 5-metric utilization vs dynamic guardrail level rows.
-  const metricsGrid = el(doc, 'div', 'slot-metrics');
-  metricsGrid.setAttribute('role', 'list');
-  metricsGrid.setAttribute('aria-label', `${bucket.displayName} metrics (${opts.window})`);
+  // Ultra-dense 5-column metric table: Metric | Total | Thr | Mine | My %
+  const table = el(doc, 'div', 'slot-compact-table');
+  table.setAttribute('role', 'table');
+  table.setAttribute('aria-label', `${bucket.displayName} metrics (${opts.window})`);
+
+  const colHead = el(doc, 'div', 'slot-compact-cols');
+  colHead.setAttribute('role', 'row');
+  for (const [lbl, tip] of [
+    ['Metric', 'Monitored throughput or rate metric'],
+    ['Total', 'Total pool rate (req/s or tok/s)'],
+    ['Thr', 'Per-user threshold: max(min floor, share × total)'],
+    ['Mine', 'Your usage rate (req/s or tok/s)'],
+    ['My %', 'Your usage as % of threshold'],
+  ] as const) {
+    const th = el(doc, 'span', 'slot-compact-th', lbl);
+    th.setAttribute('role', 'columnheader');
+    th.title = tip;
+    colHead.append(th);
+  }
+  table.append(colHead);
+
   for (const ev of evals) {
     const row = el(doc, 'div', 'slot-metric-row');
-    row.setAttribute('role', 'listitem');
+    row.setAttribute('role', 'row');
+    row.dataset['compact'] = '';
     row.dataset['metricKey'] = ev.key;
     row.dataset['metricState'] = ev.state;
-    const tipParts = [ev.label];
-    if (ev.rateText !== MISSING_VALUE) tipParts.push(`You / Pool: ${ev.rateText}`);
-    if (ev.ceilingText !== MISSING_VALUE) {
-      tipParts.push(`Allowed ceiling: ${ev.ceilingText}${ev.floorDominates ? ' (min floor active)' : ''}`);
+    if (limitingMetricKey === ev.key) row.dataset['limiting'] = '';
+    if (ev.tone === 'warn' || ev.tone === 'danger') row.dataset['tone'] = ev.tone;
+
+    const tipParts = [`${ev.label} (${ev.unit})`];
+    if (ev.poolRate !== null) tipParts.push(`Total: ${formatCompactRate(ev.poolRate)} ${ev.unit}`);
+    if (ev.effectiveCeiling !== null) {
+      tipParts.push(
+        `Threshold: ${formatCompactRate(ev.effectiveCeiling)} ${ev.unit}${ev.floorDominates ? ' (min floor active)' : ''}${ev.levelText !== MISSING_VALUE ? ` [${ev.levelText} share]` : ''}`,
+      );
     }
+    if (ev.mineRate !== null) tipParts.push(`Mine: ${formatCompactRate(ev.mineRate)} ${ev.unit}`);
+    if (ev.pctOfLevel !== null) tipParts.push(`My % of thr: ${ev.pctOfLevelText}`);
     row.title = tipParts.join(' · ');
 
-    const lbl = el(doc, 'span', 'slot-metric-label', ev.shortLabel);
-    const barCell = el(doc, 'div', 'slot-metric-bar');
-    if (ev.pctOfLevel !== null) {
-      const meter = doc.createElement('imp-meter') as ImpMeter;
-      meter.min = 0;
-      meter.max = 100;
-      meter.value = Math.min(100, Math.max(0, ev.pctOfLevel));
-      meter.warnAt = USAGE_5M_WARN_PCT;
-      meter.dangerAt = USAGE_5M_DANGER_PCT;
-      meter.label = `${bucket.displayName} ${ev.label}`;
-      barCell.append(meter);
-    } else {
-      barCell.append(el(doc, 'span', 'slot-metric-empty'));
+    const lblCell = el(doc, 'span', 'slot-compact-lbl', ev.shortLabel);
+    lblCell.setAttribute('role', 'cell');
+
+    const totCell = el(doc, 'span', 'slot-compact-num', formatCompactRate(ev.poolRate));
+    totCell.setAttribute('role', 'cell');
+    if (ev.poolRate === null) totCell.setAttribute('data-muted', '');
+
+    const thrText =
+      ev.effectiveCeiling !== null
+        ? `${formatCompactRate(ev.effectiveCeiling)}${ev.floorDominates ? '*' : ''}`
+        : MISSING_VALUE;
+    const thrCell = el(doc, 'span', 'slot-compact-num', thrText);
+    thrCell.setAttribute('role', 'cell');
+    if (ev.effectiveCeiling === null) thrCell.setAttribute('data-muted', '');
+
+    const mineCell = el(doc, 'span', 'slot-compact-num', formatCompactRate(ev.mineRate));
+    mineCell.setAttribute('role', 'cell');
+    if (ev.mineRate === null) mineCell.setAttribute('data-muted', '');
+
+    const pctCell = el(doc, 'span', 'slot-compact-pct', ev.pctOfLevel !== null ? ev.pctOfLevelText : MISSING_VALUE);
+    pctCell.setAttribute('role', 'cell');
+    if (ev.pctOfLevel === null) pctCell.setAttribute('data-muted', '');
+    else if (ev.tone === 'warn' || ev.tone === 'danger') pctCell.dataset['tone'] = ev.tone;
+
+    const bar = el(doc, 'span', 'slot-compact-bar');
+    bar.setAttribute('aria-hidden', 'true');
+    if (ev.pctOfLevel !== null && ev.pctOfLevel > 0) {
+      bar.style.inlineSize = `${Math.min(100, Math.max(0, ev.pctOfLevel))}%`;
+      bar.dataset['tone'] = ev.tone;
     }
 
-    const shareVal = el(doc, 'span', 'slot-metric-share');
-    if (ev.state === 'unavailable') {
-      shareVal.textContent = MISSING_VALUE;
-      shareVal.setAttribute('data-muted', '');
-    } else if (ev.shareText !== MISSING_VALUE && ev.levelText !== MISSING_VALUE) {
-      shareVal.textContent = `${ev.shareText} / ${ev.levelText}`;
-    } else if (ev.shareText !== MISSING_VALUE) {
-      shareVal.textContent = ev.shareText;
-    } else if (ev.poolRate === null) {
-      shareVal.textContent = MISSING_VALUE;
-      shareVal.setAttribute('data-muted', '');
-    } else {
-      shareVal.textContent = ev.pctOfLevelText;
-    }
-    if (ev.tone === 'warn' || ev.tone === 'danger') shareVal.dataset['tone'] = ev.tone;
-
-    const pctVal = el(doc, 'span', 'slot-metric-pct');
-    if (ev.pctOfLevel !== null) {
-      pctVal.textContent = ev.floorDominates ? `${ev.pctOfLevelText} · floor` : ev.pctOfLevelText;
-      if (ev.tone === 'warn' || ev.tone === 'danger') pctVal.dataset['tone'] = ev.tone;
-    } else {
-      pctVal.textContent = MISSING_VALUE;
-      pctVal.setAttribute('data-muted', '');
-    }
-
-    const rateVal = el(doc, 'span', 'slot-metric-rate', ev.rateText);
-    if (ev.rateText === MISSING_VALUE) rateVal.setAttribute('data-muted', '');
-
-    row.append(lbl, barCell, shareVal, pctVal, rateVal);
-    metricsGrid.append(row);
+    row.append(lblCell, totCell, thrCell, mineCell, pctCell, bar);
+    table.append(row);
   }
-  card.append(metricsGrid);
-
-  // Global slot utilization, headroom, reset/cooldown & source health strip.
-  const winStats =
-    detail?.windowsRich[
-      opts.window === '5m' ? 'w5m' : opts.window === '1h' ? 'w1h' : opts.window === '6h' ? 'w6h' : opts.window === '7d' ? 'w7d' : 'w24h'
-    ] ?? detail?.windowsRich.w1h;
-  const cachePct = winStats?.poolCacheHitPct ?? gr?.health?.cacheHitPct ?? null;
-  const ttftMs = winStats?.ttftP50Ms ?? detail?.windowsRich.w1h?.ttftP50Ms ?? gr?.health?.ttftP50Ms ?? null;
-  const decodePct = winStats?.decodeUtilPct ?? detail?.windowsRich.w1h?.decodeUtilPct ?? gr?.health?.decodeUtilPct ?? null;
-  const ovlPct =
-    detail?.overloadErrorRate != null
-      ? detail.overloadErrorRate * 100
-      : bucket.capacity429Pct1h;
-
-  const statsStrip = el(doc, 'div', 'slot-stats');
-  const addStat = (k: string, v: string, tone?: QuotaTone): void => {
-    const item = el(doc, 'span', 'slot-stat');
-    item.append(el(doc, 'span', 'slot-stat-k', k));
-    const val = el(doc, 'span', 'slot-stat-v', v);
-    if (tone && tone !== 'neutral' && tone !== 'ok') val.dataset['tone'] = tone;
-    item.append(val);
-    statsStrip.append(item);
-  };
-  if (cachePct !== null) addStat('Cache', formatPercent(cachePct / 100, { maxDecimals: 1 }));
-  if (ttftMs !== null) addStat('TTFT', `${formatNumber(Math.round(ttftMs))}ms`);
-  if (decodePct !== null) {
-    addStat('Decode', formatPercent(decodePct / 100, { maxDecimals: 1 }), decodePct >= 85 ? 'warn' : undefined);
-  }
-  if (ovlPct !== null) {
-    addStat('Pool err', formatPercent(ovlPct / 100, { maxDecimals: 1 }), ovlPct >= 5 && !bucket.poolOverloadIdle ? 'warn' : undefined);
-  }
-  if (bucket.circuitRemainingMs !== null) {
-    addStat('Block', formatShortDuration(bucket.circuitRemainingMs), 'danger');
-  } else if (enf.maxCooldownRemainingMs !== null) {
-    addStat('Cooldown', formatShortDuration(enf.maxCooldownRemainingMs), 'warn');
-  } else if (bucket.resetInMs !== null) {
-    addStat('Reset', formatShortDuration(bucket.resetInMs));
-  }
-  if (bucket.errors429Tracked && bucket.userQuota429Count1h !== null) {
-    addStat('429 (1h)', formatNumber(bucket.userQuota429Count1h), bucket.userQuota429Count1h > 0 ? 'warn' : undefined);
-  }
-  if (statsStrip.childElementCount > 0) card.append(statsStrip);
-
-  // Footer: member models (clickable + Set as Default) & active agent cross-link.
-  if (bucket.models.length > 0 || bucket.activeAgentsCount > 0) {
-    const foot = el(doc, 'div', 'slot-card-foot');
-    const chips = el(doc, 'div', 'slot-model-chips');
-    const sortedModels = rankSlotModels(bucket.models);
-    const shown = sortedModels.slice(0, 3);
-    for (const m of shown) {
-      const chip = el(doc, 'button', 'slot-model-chip');
-      chip.type = 'button';
-      chip.dataset['modelId'] = m.id;
-      if (m.isDefault) chip.dataset['default'] = '';
-      if (m.inCooldown) chip.dataset['cooldown'] = '';
-      const suffix = m.isDefault ? ' · default' : m.inCooldown ? ' · cooldown' : '';
-      chip.textContent = `${m.displayName}${suffix}`;
-      chip.title = `${m.id} — inspect or set default`;
-      chip.addEventListener('click', () => opts.onInspectPool(bucket.bucketKey, m.id, chip));
-      chips.append(chip);
-    }
-    if (sortedModels.length > shown.length) {
-      const more = el(doc, 'button', 'slot-model-more', `+${formatNumber(sortedModels.length - shown.length)} more`);
-      more.type = 'button';
-      more.addEventListener('click', () => opts.onInspectPool(bucket.bucketKey, null, more));
-      chips.append(more);
-    }
-    foot.append(chips);
-
-    const actions = el(doc, 'div', 'slot-foot-actions');
-    if (bucket.activeAgentsCount > 0) {
-      const activeModel = sortedModels.find((m) => m.activeAgents > 0) ?? sortedModels[0];
-      const agBtn = el(
-        doc,
-        'button',
-        'slot-agents-link',
-        `${formatNumber(bucket.activeAgentsCount)} active ${bucket.activeAgentsCount === 1 ? 'agent' : 'agents'}`,
-      );
-      agBtn.type = 'button';
-      if (activeModel) {
-        agBtn.dataset['modelId'] = activeModel.id;
-        agBtn.addEventListener('click', () => opts.onViewAgents(activeModel.id));
-      }
-      actions.append(agBtn);
-    }
-    const candidate = !opts.readOnly ? sortedModels.find((m) => m.healthy && m.available && !m.isDefault) : undefined;
-    const hasDefault = sortedModels.some((m) => m.isDefault);
-    if (candidate && !hasDefault) {
-      const setBtn = doc.createElement('imp-button') as ImpButton;
-      setBtn.variant = 'ghost';
-      setBtn.size = 'sm';
-      setBtn.setAttribute('data-part', 'slot-set-default');
-      setBtn.dataset['modelId'] = candidate.id;
-      setBtn.textContent = 'Set as Default';
-      setBtn.setAttribute('aria-label', `Set ${candidate.displayName} as default model`);
-      setBtn.addEventListener('click', () => opts.onSetDefaultModel(candidate.id));
-      actions.append(setBtn);
-    }
-    if (actions.childElementCount > 0) foot.append(actions);
-    card.append(foot);
-  }
-
+  card.append(table);
   return card;
-}
-
-function rankSlotModels(models: readonly ProjectedModel[]): readonly ProjectedModel[] {
-  return [...models].sort((a, b) => {
-    if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
-    if (a.activeAgents !== b.activeAgents) return b.activeAgents - a.activeAgents;
-    if (a.inConfig !== b.inConfig) return a.inConfig ? -1 : 1;
-    if (a.inCooldown !== b.inCooldown) return a.inCooldown ? -1 : 1;
-    return a.id.localeCompare(b.id);
-  });
-}
-
-function formatFloorsSummary(bucket: ProjectedBucket): string {
-  const pm = bucket.slotDetail?.bounds?.perMetric;
-  const gr = bucket.guardrail;
-  const q = pm?.qps?.minFloor ?? gr?.dims.qps.minFloor ?? 0;
-  const i = pm?.input_tps?.minFloor ?? gr?.dims.input_tps.minFloor ?? 0;
-  const o = pm?.output_tps?.minFloor ?? gr?.dims.output_tps.minFloor ?? 0;
-  const parts: string[] = [];
-  if (q > 0) parts.push(`QPS ≥ ${formatSI(q)}/s`);
-  if (i > 0) parts.push(`In ≥ ${formatSI(i)}/s`);
-  if (o > 0) parts.push(`Out ≥ ${formatSI(o)}/s`);
-  return parts.join(' · ') || 'No min floor';
-}
-
-function formatGatesSummary(bucket: ProjectedBucket): string {
-  const b = bucket.slotDetail?.bounds;
-  const gr = bucket.guardrail;
-  const parts: string[] = [];
-  if (b?.windowSeconds) {
-    parts.push(b.windowSeconds % 60 === 0 ? `${b.windowSeconds / 60}m` : `${b.windowSeconds}s`);
-  } else if (bucket.window) {
-    parts.push(bucket.window);
-  }
-  if (b?.minUserRequestsInWindow != null && b.minUserRequestsInWindow > 0) {
-    const met = gr?.volumeFloorMet ? 'met' : 'below';
-    parts.push(`≥${formatNumber(b.minUserRequestsInWindow)} req (${met})`);
-  } else if (gr) {
-    parts.push(gr.volumeFloorMet ? 'Vol floor met' : 'Below vol floor');
-  }
-  const reqOvl = b?.requireEndpointOverload ?? gr?.requireOverload ?? false;
-  if (reqOvl) {
-    const thr =
-      b?.overloadErrorRateThreshold != null
-        ? ` ≥${formatPercent(b.overloadErrorRateThreshold, { maxDecimals: 0 })}`
-        : '';
-    parts.push(`Overload${thr}`);
-  } else if (gr) {
-    parts.push('Always enforced');
-  }
-  const clamp = b?.clampHours ?? gr?.clampHours ?? null;
-  if (clamp !== null && clamp > 0) {
-    parts.push(`${formatNumber(clamp, { maxDecimals: 1 })}h clamp`);
-  }
-  return parts.join(' · ') || MISSING_VALUE;
-}
-
-function renderPolicySection(
-  doc: Document,
-  entries: ReadonlyArray<{
-    readonly bucket: ProjectedBucket;
-    readonly evals: readonly SlotMetricEval[];
-    readonly enf: GuardrailEnforcementSummary;
-  }>,
-  opts: RenderSlotGuardrailsOptions,
-): HTMLElement {
-  const sec = el(doc, 'section', 'guardrail-policy');
-  const head = el(doc, 'div', 'subsec-head');
-  head.append(el(doc, 'h2', 'section-title', 'Guardrail policy & enforcement'));
-  sec.append(head);
-
-  const scroller = el(doc, 'div', 'policy-scroll');
-  const table = el(doc, 'table', 'policy-table');
-  table.setAttribute('aria-label', 'Shared-slot guardrail rules and enforcement status');
-  const thead = doc.createElement('thead');
-  const hr = doc.createElement('tr');
-  for (const col of [
-    'Slot',
-    'Enforcement',
-    'Level & floors',
-    'Gates & clamp',
-    opts.window === '5m' ? 'Peak (5m)' : `Top (${opts.window} avg)`,
-    '24h windows',
-    'Telemetry health',
-    'Models & agents',
-  ]) {
-    const th = doc.createElement('th');
-    th.scope = 'col';
-    th.textContent = col;
-    hr.append(th);
-  }
-  thead.append(hr);
-
-  const tbody = doc.createElement('tbody');
-  for (const { bucket, evals, enf } of entries) {
-    const tr = doc.createElement('tr');
-    tr.dataset['bucketKey'] = bucket.bucketKey;
-    tr.dataset['enforcement'] = enf.state;
-    const detail = bucket.slotDetail;
-
-    // 1. Slot
-    const tdSlot = doc.createElement('td');
-    const sBtn = el(doc, 'button', 'slot-title-btn', bucket.displayName);
-    sBtn.type = 'button';
-    sBtn.addEventListener('click', () => opts.onInspectPool(bucket.bucketKey, null, sBtn));
-    tdSlot.append(sBtn);
-    const ep = detail?.endpointDisplay || detail?.endpoint;
-    if (ep && !bucket.displayName.includes(ep)) {
-      tdSlot.append(el(doc, 'div', 'policy-sub', ep));
-    }
-
-    // 2. Enforcement
-    const tdEnf = doc.createElement('td');
-    const enfRow = el(doc, 'div', 'policy-badges');
-    enfRow.append(makeBadge(doc, enf.label, enf.tone, { dot: enf.tone !== 'neutral' }));
-    if (bucket.guardrail?.endpointOverloaded) {
-      enfRow.append(
-        makeBadge(doc, 'Overloaded', bucket.poolOverloadIdle ? 'neutral' : 'warn', { outline: true }),
-      );
-    }
-    tdEnf.append(enfRow);
-    if (bucket.circuitRemainingMs !== null) {
-      tdEnf.append(el(doc, 'div', 'policy-sub', `Block ${formatShortDuration(bucket.circuitRemainingMs)}`));
-    } else if (enf.cooldownModelsCount > 0) {
-      const cd = enf.maxCooldownRemainingMs !== null ? ` · ${formatShortDuration(enf.maxCooldownRemainingMs)}` : '';
-      tdEnf.append(el(doc, 'div', 'policy-sub', `${formatNumber(enf.cooldownModelsCount)} cooldown${cd}`));
-    }
-
-    // 3. Level & floors
-    const tdBounds = doc.createElement('td');
-    const floorActive = evals.some((e) => e.floorDominates && (e.mineRate ?? 0) > 0);
-    tdBounds.append(
-      el(
-        doc,
-        'div',
-        'policy-main',
-        enf.allowedLevelText !== MISSING_VALUE
-          ? `${enf.allowedLevelText} ceiling${floorActive ? ' · floor active' : ''}`
-          : MISSING_VALUE,
-      ),
-      el(doc, 'div', 'policy-sub', formatFloorsSummary(bucket)),
-    );
-
-    // 4. Gates & clamp
-    const tdGates = doc.createElement('td');
-    tdGates.append(el(doc, 'div', 'policy-main', formatGatesSummary(bucket)));
-    if (detail?.denyReasons && detail.denyReasons.length > 0) {
-      tdGates.append(el(doc, 'div', 'policy-sub', detail.denyReasons.join(', ')));
-    }
-
-    // 5. Peak vs ceiling in active window
-    const tdPeak = doc.createElement('td');
-    const peak = pickPeakEval(evals);
-    if (peak) {
-      const pm = el(
-        doc,
-        'div',
-        'policy-main',
-        `${peak.shareText} / ${peak.levelText} (${peak.pctOfLevelText} of ceiling)`,
-      );
-      if (peak.tone === 'warn' || peak.tone === 'danger') pm.dataset['tone'] = peak.tone;
-      tdPeak.append(pm, el(doc, 'div', 'policy-sub', `${peak.shortLabel} · ${peak.rateText}`));
-    } else {
-      const pm = el(doc, 'div', 'policy-main', MISSING_VALUE);
-      pm.setAttribute('data-muted', '');
-      tdPeak.append(pm);
-    }
-
-    // 6. 24h evaluation window counts & peak
-    const td24 = doc.createElement('td');
-    const fq = detail?.frequency24h;
-    const pk = detail?.peak24h;
-    if (fq) {
-      td24.append(
-        el(doc, 'div', 'policy-main', `${formatNumber(fq.trippedWindows)}/${formatNumber(fq.windowCount)} tripped`),
-      );
-      const sub24: string[] = [];
-      if (fq.overloadedWindows > 0) sub24.push(`${formatNumber(fq.overloadedWindows)} overloaded`);
-      if (fq.aboveFloorWindows > 0) sub24.push(`${formatNumber(fq.aboveFloorWindows)} above floor`);
-      if (pk) {
-        const maxSh = Math.max(pk.maxQpsShare ?? 0, pk.maxInputTpsShare ?? 0, pk.maxOutputTpsShare ?? 0);
-        if (maxSh > 0) sub24.push(`peak ${formatPercent(maxSh, { maxDecimals: 1 })} share`);
-      }
-      td24.append(el(doc, 'div', 'policy-sub', sub24.join(' · ') || '0 overloaded'));
-    } else {
-      const m = el(doc, 'div', 'policy-main', MISSING_VALUE);
-      m.setAttribute('data-muted', '');
-      td24.append(m);
-    }
-
-    // 7. Telemetry & source health
-    const tdHealth = doc.createElement('td');
-    const hBadges = el(doc, 'div', 'policy-badges');
-    hBadges.append(
-      makeBadge(doc, enf.sourceLabel, enf.sourceTone, {
-        dot: enf.sourceTone !== 'neutral',
-        ...(detail?.statusDetail ? { title: detail.statusDetail } : {}),
-      }),
-    );
-    if (bucket.isStale) {
-      hBadges.append(makeBadge(doc, 'Stale', 'warn', { outline: true }));
-    }
-    tdHealth.append(hBadges);
-    const hSub = [enf.sourceProvenance, bucket.freshnessText].filter((s) => s && s !== MISSING_VALUE).join(' · ');
-    if (hSub) tdHealth.append(el(doc, 'div', 'policy-sub', hSub));
-    if (detail?.statusDetail && enf.sourceStatus !== 'available') {
-      tdHealth.title = detail.statusDetail;
-    }
-
-    // 8. Member models & active agents
-    const tdModels = doc.createElement('td');
-    const ranked = rankSlotModels(bucket.models);
-    if (ranked.length > 0) {
-      const mRow = el(doc, 'div', 'policy-models');
-      const primary = ranked[0]!;
-      const mBtn = el(
-        doc,
-        'button',
-        'slot-model-chip',
-        `${primary.displayName}${primary.isDefault ? ' · default' : ''}`,
-      );
-      mBtn.type = 'button';
-      mBtn.dataset['modelId'] = primary.id;
-      mBtn.addEventListener('click', () => opts.onInspectPool(bucket.bucketKey, primary.id, mBtn));
-      mRow.append(mBtn);
-      if (ranked.length > 1) {
-        const cntBtn = el(doc, 'button', 'slot-model-more', `+${formatNumber(ranked.length - 1)}`);
-        cntBtn.type = 'button';
-        cntBtn.setAttribute('aria-label', `View all ${formatNumber(ranked.length)} models in ${bucket.displayName}`);
-        cntBtn.addEventListener('click', () => opts.onInspectPool(bucket.bucketKey, null, cntBtn));
-        mRow.append(cntBtn);
-      }
-      const hasDefault = ranked.some((m) => m.isDefault);
-      const setTarget =
-        !opts.readOnly && !hasDefault ? ranked.find((m) => m.healthy && m.available && !m.isDefault) : undefined;
-      if (setTarget) {
-        const defBtn = el(doc, 'button', 'policy-default-btn', 'Set as Default');
-        defBtn.type = 'button';
-        defBtn.dataset['modelId'] = setTarget.id;
-        defBtn.setAttribute('aria-label', `Set ${setTarget.displayName} as default model`);
-        defBtn.addEventListener('click', () => opts.onSetDefaultModel(setTarget.id));
-        mRow.append(defBtn);
-      }
-      if (bucket.activeAgentsCount > 0) {
-        const activeM = ranked.find((m) => m.activeAgents > 0) ?? primary;
-        const agLink = el(
-          doc,
-          'button',
-          'slot-agents-link',
-          `${formatNumber(bucket.activeAgentsCount)} active`,
-        );
-        agLink.type = 'button';
-        agLink.dataset['modelId'] = activeM.id;
-        agLink.addEventListener('click', () => opts.onViewAgents(activeM.id));
-        mRow.append(agLink);
-      }
-      tdModels.append(mRow);
-    } else {
-      const m = el(doc, 'span', 'policy-main', MISSING_VALUE);
-      m.setAttribute('data-muted', '');
-      tdModels.append(m);
-    }
-
-    tr.append(tdSlot, tdEnf, tdBounds, tdGates, tdPeak, td24, tdHealth, tdModels);
-    tbody.append(tr);
-  }
-
-  table.append(thead, tbody);
-  scroller.append(table);
-  sec.append(scroller);
-  return sec;
 }
 
 function renderTransitionsSection(
@@ -1019,10 +653,11 @@ function renderTransitionsSection(
   return sec;
 }
 
-/** Renders the complete Shared slots & Guardrails workspace panel for `scope === 'shared-slot' | 'guardrails'`. */
+/** Renders the compact Shared slots panel for the Quota `Slots` tab. */
 export function renderSlotGuardrailsPanel(doc: Document, opts: RenderSlotGuardrailsOptions): HTMLElement {
   const wrap = el(doc, 'div', 'slot-guardrails-panel');
-  wrap.dataset['mode'] = opts.scope;
+  wrap.dataset['mode'] = 'shared-slot';
+  wrap.dataset['compact'] = '';
   const slots = sortSharedSlotBuckets(opts.buckets);
   if (slots.length === 0) return wrap;
 
@@ -1033,22 +668,19 @@ export function renderSlotGuardrailsPanel(doc: Document, opts: RenderSlotGuardra
     return { bucket, evals, enf };
   });
 
-  // Compact header bar: policy summary + instant 5m/1h/6h/24h/7d window tabs + quick Guardrails <-> Shared slots switch.
-  const bar = el(doc, 'div', 'slot-panel-bar');
-  const noteParts: string[] = [];
-  const shares = [...new Set(entries.map((e) => e.enf.allowedLevelText).filter((s) => s !== MISSING_VALUE))];
-  if (shares.length === 1) noteParts.push(`Dynamic ceiling: ${shares[0]} pool share`);
-  else if (shares.length > 1) noteParts.push(`Dynamic ceilings: ${shares.join(' / ')}`);
-  const allOverloadOnly = entries.every((e) => e.bucket.guardrail?.requireOverload !== false);
-  if (allOverloadOnly && entries.some((e) => e.bucket.guardrail !== null)) {
-    noteParts.push('enforced on pool overload');
+  // Highlight the single tightest fresh (slot, metric) across all slots.
+  let limiting: { readonly bucketKey: string; readonly metricKey: string; readonly pct: number } | null = null;
+  for (const { bucket, evals } of entries) {
+    if (bucket.isStale) continue;
+    for (const ev of evals) {
+      if (ev.pctOfLevel === null || ev.state === 'unavailable' || ev.state === 'stale') continue;
+      if (!limiting || ev.pctOfLevel > limiting.pct) {
+        limiting = { bucketKey: bucket.bucketKey, metricKey: ev.key, pct: ev.pctOfLevel };
+      }
+    }
   }
-  const degraded = entries.find((e) => e.bucket.slotDetail?.statusDetail && e.enf.sourceStatus !== 'available');
-  if (degraded?.bucket.slotDetail?.statusDetail) {
-    noteParts.push(degraded.bucket.slotDetail.statusDetail);
-  }
-  bar.append(el(doc, 'p', 'slot-panel-note', noteParts.join(' · ') || 'Shared-slot utilization & guardrails'));
 
+  // Compact header bar above the slot cards: window switcher + optional floor footnote.
   const winTabs = doc.createElement('imp-tabs') as ImpTabs;
   winTabs.variant = 'pill';
   winTabs.tabs = SLOT_WIN_TABS;
@@ -1059,49 +691,25 @@ export function renderSlotGuardrailsPanel(doc: Document, opts: RenderSlotGuardra
     const next = (ev as CustomEvent<TabsChangeDetail>).detail.value as QuotaWindowId;
     if (next !== opts.window) opts.onChangeWindow(next);
   });
-  bar.append(winTabs);
-  wrap.append(bar);
 
-  const transitions = collectGuardrailTransitions(slots, opts.snapshot.usage, opts.snapshot.nowMs, 8);
-  if (opts.scope === 'guardrails') {
-    wrap.append(
-      renderPolicySection(doc, entries, opts),
-      renderTransitionsSection(doc, transitions, opts),
-    );
+  const topBar = el(doc, 'div', 'slot-panel-bar');
+  topBar.append(winTabs);
+  if (entries.some((e) => e.evals.some((ev) => ev.floorDominates))) {
+    topBar.append(el(doc, 'span', 'slot-compact-note', '*min floor'));
   }
-
-  // 5-metric per-slot cards grid (shown on both Shared slots and Guardrails for full parity).
-  const cardsSec = el(doc, 'section', 'slot-cards-section');
-  const cardsHead = el(doc, 'div', 'subsec-head');
-  cardsHead.append(
-    el(
-      doc,
-      'h2',
-      'section-title',
-      `Shared slot pools · 5-metric utilization (${opts.window === '5m' ? '5m' : `${opts.window} avg`})`,
-    ),
-  );
-  if (opts.scope === 'shared-slot') {
-    const policyBtn = doc.createElement('imp-button') as ImpButton;
-    policyBtn.variant = 'ghost';
-    policyBtn.size = 'sm';
-    policyBtn.setAttribute('data-part', 'open-guardrails-btn');
-    policyBtn.textContent = 'Guardrail rules & blocks';
-    policyBtn.addEventListener('click', () => opts.onChangeScope('guardrails'));
-    cardsHead.append(policyBtn);
-  }
-  cardsSec.append(cardsHead);
+  wrap.append(topBar);
 
   const grid = el(doc, 'div', 'slot-grid');
+  grid.dataset['compact'] = '';
   for (const { bucket, evals, enf } of entries) {
-    grid.append(renderSlotCard(doc, bucket, evals, enf, opts));
+    const limKey = limiting && limiting.bucketKey === bucket.bucketKey ? limiting.metricKey : null;
+    grid.append(renderCompactSlotCard(doc, bucket, evals, enf, opts, limKey));
   }
-  cardsSec.append(grid);
-  wrap.append(cardsSec);
+  wrap.append(grid);
 
-  if (opts.scope === 'shared-slot' && transitions.length > 0) {
+  const transitions = collectGuardrailTransitions(slots, opts.snapshot.usage, opts.snapshot.nowMs, 4);
+  if (transitions.some((t) => t.kind === 'blocked' || t.kind === 'throttled' || t.kind === 'cooldown')) {
     wrap.append(renderTransitionsSection(doc, transitions, opts));
   }
-
   return wrap;
 }

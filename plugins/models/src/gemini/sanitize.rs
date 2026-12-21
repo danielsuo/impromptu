@@ -1,6 +1,6 @@
 //! Cross-model thought-signature sanitization and canonical provider model ID helpers.
 
-use impromptu_host::Message;
+use impromptu_turn::Message;
 
 /// Standard base64 encoding of the Gemini `skip_thought_signature_validator` `bytes` sentinel
 /// used on cross-model `functionCall` parts whose original producer signature cannot be verified

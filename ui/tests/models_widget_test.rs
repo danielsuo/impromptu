@@ -15,10 +15,10 @@ async fn standalone_ui_models_refresh_wakes_builtin_models_plugin_with_store_tar
         QUOTA_UPDATED_EVENT,
     };
 
-    let models_dir = impromptu_host::plugin::find_builtin_plugin_dir("models")
+    let models_dir = impromptu_core::plugin::find_builtin_plugin_dir("models")
         .expect("locate builtin plugins/models manifest");
     assert!(
-        impromptu_host::plugin::resolve_bare_plugin_exe("impromptu-models").is_some(),
+        impromptu_core::plugin::resolve_bare_plugin_exe("impromptu-models").is_some(),
         "impromptu-models binary must be resolvable for standalone UI OOP dispatch"
     );
 

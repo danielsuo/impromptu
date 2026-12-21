@@ -4,9 +4,10 @@
 
 use agent_test_common::find_runfile;
 use impromptu::{register_oss_builtins, OSS_BUILTIN_PLUGIN_NAMES};
+use impromptu_core::plugin::lookup_builtin_plugin;
 use impromptu_feedback::{promoted_task_id_for_feedback, FEEDBACK_NODE_KIND};
-use impromptu_host::plugin::{lookup_builtin_plugin, ExecPlugins};
 use impromptu_store::{Caller, Handle, NodePutReq, RpcStoreOpener, StoreOpener, StoreTarget};
+use impromptu_turn::plugin::ExecPlugins;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -83,9 +84,9 @@ done
 }
 
 #[tokio::test] // allow_core_test
-async fn all_19_oss_builtins_registered_and_spawn_in_process_without_child_pids() {
+async fn all_20_oss_builtins_registered_and_spawn_in_process_without_child_pids() {
     register_oss_builtins();
-    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 19);
+    assert_eq!(OSS_BUILTIN_PLUGIN_NAMES.len(), 20);
     for &name in OSS_BUILTIN_PLUGIN_NAMES {
         let entry = lookup_builtin_plugin(name)
             .unwrap_or_else(|| panic!("missing registered OSS built-in plugin `{name}`"));
@@ -148,13 +149,12 @@ async fn all_19_oss_builtins_registered_and_spawn_in_process_without_child_pids(
     );
     agent_exec.shutdown().await;
 
-    // 2. Store-scoped built-ins (`rbac`, `swarm`, `feedback`) also resolve & prepare in-process.
+    // 2. Store-scoped built-ins (`rbac`, `swarm`, `feedback`, `flywheel`) also resolve & prepare in-process.
     let mut store_exec = ExecPlugins::from_store_config_with_roots(Some(&cfg_path), &[])
         .expect("load store-scoped built-ins")
         .with_extra_env(extra_env);
-    let store_names: BTreeSet<String> =
-        store_exec.specs().iter().map(|s| s.name.clone()).collect();
-    for expected in ["rbac", "swarm", "feedback"] {
+    let store_names: BTreeSet<String> = store_exec.specs().iter().map(|s| s.name.clone()).collect();
+    for expected in ["rbac", "swarm", "feedback", "flywheel"] {
         assert!(
             store_names.contains(expected),
             "missing store-scoped built-in `{expected}` in {store_names:?}"
@@ -465,7 +465,8 @@ async fn third_party_external_oop_plugin_and_explicit_cmd_override_spawn_child_p
         "[plugins]\npaths = []\n\n[plugins.fs]\nenabled = true\ngrant_manifest = true\n",
     )
     .unwrap();
-    let mut root_exec = ExecPlugins::load_with_roots(Some(&root_cfg), std::slice::from_ref(&root_fs_dir)).unwrap();
+    let mut root_exec =
+        ExecPlugins::load_with_roots(Some(&root_cfg), std::slice::from_ref(&root_fs_dir)).unwrap();
     let fs_spec = root_exec.specs().iter().find(|s| s.name == "fs").expect("fs spec");
     assert_eq!(
         fs::canonicalize(&fs_spec.root_dir).unwrap(),

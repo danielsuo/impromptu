@@ -286,7 +286,7 @@ fn pick_default_model_honors_healthy_preferred_even_when_metered() {
 
 #[tokio::test]
 async fn model_router_strategies_pre_chunk_failover_hedged_stream_cancellation_and_live_swap() {
-    use impromptu_host::{ChunkSink, Message, Model as HostModel, ModelReply, StreamChunk};
+    use impromptu_turn::{ChunkSink, Message, Model as HostModel, ModelReply, StreamChunk};
     use impromptu_models::{
         deterministic_quota_jitter_ms, parse_model_slash_command, quota_mark_key, HedgeConfig,
         ModelRoute, ModelRouter, RouteStrategy, EVENT_MODEL_SWAP,
@@ -585,7 +585,7 @@ async fn model_router_strategies_pre_chunk_failover_hedged_stream_cancellation_a
 #[tokio::test]
 async fn quota_guard_and_models_park_share_store_marks_across_siblings_and_hot_swap_mid_turn() {
     use impromptu_core::{Context, Event, EventQueue, Output};
-    use impromptu_host::{ChunkSink, ContextTurnExt, Message, Model as HostModel, ModelReply};
+    use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model as HostModel, ModelReply};
     use impromptu_models::{
         parse_model_slash_command, quota_mark_key, ModelRoute, ModelRouter, Models, QuotaGuard,
         EVENT_QUOTA_CLEARED, STATE_MODELS_ACTIVE,
@@ -943,7 +943,7 @@ async fn quota_guard_and_models_park_share_store_marks_across_siblings_and_hot_s
 #[tokio::test]
 async fn model_router_context_fork_isolates_child_model_swap_and_preserves_message_models() {
     use impromptu_core::{Context, Event, EventQueue};
-    use impromptu_host::{ChunkSink, ContextTurnExt, Message, Model as HostModel, ModelReply};
+    use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model as HostModel, ModelReply};
     use impromptu_models::{parse_model_slash_command, ModelRoute, ModelRouter, Models};
     use impromptu_turn::{run_turn_loop, Turn};
     use serde_json::{json, Value};
@@ -1028,7 +1028,7 @@ async fn model_router_context_fork_isolates_child_model_swap_and_preserves_messa
 async fn r1_router_selector_bounds_dedup_hedged_non_throttle_zero_cooldown_and_non_turn() {
     use async_trait::async_trait;
     use impromptu_core::{CancellationToken, Context, Event, EventQueue};
-    use impromptu_host::{ChunkSink, ContextTurnExt, Message, Model as RuntimeModel, ModelReply};
+    use impromptu_turn::{ChunkSink, ContextTurnExt, Message, Model as RuntimeModel, ModelReply};
     use impromptu_models::{
         model_swap_event, quota_cleared_event, quota_mark_key, HedgeConfig, ModelRoute,
         ModelRouter, Models, QuotaGuard, RouteContext, RouteSelector,
@@ -1040,14 +1040,14 @@ async fn r1_router_selector_bounds_dedup_hedged_non_throttle_zero_cooldown_and_n
     use std::time::Duration;
 
     // 1. `model_swap_event` and `quota_cleared_event` carry `payload["turn"] == false`
-    //    (matching `impromptu_host::event_is_non_turn`) and no dead `"non_turn"` key.
+    //    (matching `impromptu_turn::event_is_non_turn`) and no dead `"non_turn"` key.
     let swap_ev = model_swap_event("gemini/m2", "test");
-    assert!(impromptu_host::event_is_non_turn(&swap_ev));
+    assert!(impromptu_turn::event_is_non_turn(&swap_ev));
     assert_eq!(swap_ev.payload["turn"], json!(false));
     assert!(swap_ev.payload.get("non_turn").is_none());
 
     let clear_ev = quota_cleared_event("gemini/m1", 12_345);
-    assert!(impromptu_host::event_is_non_turn(&clear_ev));
+    assert!(impromptu_turn::event_is_non_turn(&clear_ev));
     assert_eq!(clear_ev.payload["turn"], json!(false));
     assert!(clear_ev.payload.get("non_turn").is_none());
 
@@ -1189,15 +1189,28 @@ async fn r1_router_selector_bounds_dedup_hedged_non_throttle_zero_cooldown_and_n
 mod virtual_and_advisor_tests {
     use async_trait::async_trait;
     use impromptu_core::{Context, Event, EventQueue, Func, Output};
-    use impromptu_host::plugin::{
-        EventHandleResult, EventParams, HelloParams, HelloReply, HostContext, ToolCallParams,
-        ToolCallResult, METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO, METHOD_STATE_GET,
+    use impromptu_core::plugin::{
+        EventParams,
+        HelloParams,
+        HelloReply,
+        HostContext,
+        ToolCallParams,
+        METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO,
+        METHOD_STATE_GET,
         METHOD_TOOLS_CALL,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
-    use impromptu_host::{
-        ChunkSink, ContextToolExt, ContextTurnExt, FuncToolExt, Message, Model as HostModel,
-        ModelReply, ToolCall,
+    use impromptu_turn::plugin::{EventHandleResult, ToolCallResult};
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::{
+        ChunkSink,
+        ContextToolExt,
+        ContextTurnExt,
+        FuncToolExt,
+        Message,
+        Model as HostModel,
+        ModelReply,
+        ToolCall,
     };
     use impromptu_models::{
         build_models_plugin, last_cross_model_boundary_index, model_fork_event, model_swap_event,
@@ -2487,12 +2500,12 @@ mod virtual_and_advisor_tests {
         //    staying strictly tool-less), and dropping an in-flight consultation mid-await
         //    releases its in-flight token reservation via RAII without stranding branch budget.
         assert_eq!(
-            impromptu_models::advisor_tool_decl().door,
-            Some(impromptu_host::DoorClass::Read)
+            impromptu_models::advisor_tool_decl().door.as_deref(),
+            Some(impromptu_turn::DoorClass::Read.as_str())
         );
         let adv_fn =
             ctx3.funcs.iter().find(|f| f.name == ADVISOR_TOOL_NAME).expect("advisor registered");
-        assert_eq!(impromptu_host::FuncToolExt::door(adv_fn), impromptu_host::DoorClass::Read);
+        assert_eq!(impromptu_turn::FuncToolExt::door(adv_fn), impromptu_turn::DoorClass::Read);
         let cancel_cfg = AdvisorConfig {
             model: "adv".into(),
             system_prompt: Some("brief".into()),
@@ -2607,7 +2620,7 @@ mod virtual_and_advisor_tests {
                 async move {
                     let key = params["key"].as_str().unwrap_or("");
                     let value = state.lock().unwrap().get(key).cloned();
-                    Ok(impromptu_host::plugin::StateGetResult { value })
+                    Ok(impromptu_core::plugin::StateGetResult { value })
                 }
             })
             .unwrap();
@@ -2911,7 +2924,7 @@ max_calls_per_turn = 4
         let _srv = tokio::spawn(async move { build_models_plugin().serve_io(pr, pw).await });
         let mut reg = RpcRegistry::new();
         reg.register_rpc(METHOD_STATE_GET, move |_: Value| async move {
-            Ok(impromptu_host::plugin::StateGetResult { value: None })
+            Ok(impromptu_core::plugin::StateGetResult { value: None })
         })
         .unwrap();
         let peer = RpcPeer::spawn(BufReader::new(ar), aw, reg);
@@ -2921,7 +2934,7 @@ max_calls_per_turn = 4
                 &HelloParams {
                     rpc_version: 1,
                     agent_id: "delta-a".into(),
-                    host: impromptu_host::plugin::HostContext {
+                    host: impromptu_core::plugin::HostContext {
                         config_path: Some(cfg_path),
                         ..Default::default()
                     },
@@ -2956,8 +2969,8 @@ max_calls_per_turn = 4
         // Live `model/complete` delivers the executor's registered `tool_specs` (including `advisor`).
         let _: Value = peer
             .stream(
-                impromptu_host::plugin::METHOD_MODEL_COMPLETE,
-                serde_json::to_value(impromptu_host::plugin::ModelCompleteParams {
+                impromptu_turn::plugin::METHOD_MODEL_COMPLETE,
+                serde_json::to_value(impromptu_turn::plugin::ModelCompleteParams {
                     model: "echo".into(),
                     messages: vec![Message::user("hi")],
                     tool_specs: vec![
@@ -3007,7 +3020,7 @@ max_calls_per_turn = 4
         assistant1.calls = vec![call1];
         let mut tool1 = Message::user("");
         tool1.role = "tool".into();
-        tool1.results = vec![impromptu_host::ToolResult {
+        tool1.results = vec![impromptu_turn::ToolResult {
             id: "c1".into(),
             name: "read_file".into(),
             output: Ok("STEP2_TOOL_FINDING: pub mod branch_state;".into()),
@@ -3148,7 +3161,7 @@ context_tokens = 131072
             let st_rpc = st_rpc.clone();
             async move {
                 let k = params["key"].as_str().unwrap_or("");
-                Ok(impromptu_host::plugin::StateGetResult {
+                Ok(impromptu_core::plugin::StateGetResult {
                     value: st_rpc.lock().unwrap().get(k).cloned(),
                 })
             }
@@ -3161,13 +3174,13 @@ context_tokens = 131072
                 &HelloParams {
                     rpc_version: 1,
                     agent_id: "park-a".into(),
-                    host: impromptu_host::plugin::HostContext {
+                    host: impromptu_core::plugin::HostContext {
                         config_path: Some(cfg_path),
                         ..Default::default()
                     },
                     group_configs: BTreeMap::from([(
                         "quota_guard".into(),
-                        impromptu_host::plugin::GroupConfigEntry {
+                        impromptu_core::plugin::GroupConfigEntry {
                             enabled: true,
                             config: json!({ "park_on_exhausted": true }),
                         },
@@ -3211,7 +3224,7 @@ context_tokens = 131072
             .await
             .unwrap();
         assert!(
-            matches!(parked.decision, Some(impromptu_host::StepDecision::Park(_))),
+            matches!(parked.decision, Some(impromptu_turn::StepDecision::Park(_))),
             "expected Park decision, got: {:?}",
             parked.decision
         );
@@ -3334,7 +3347,7 @@ context_tokens = 131072
 
     #[tokio::test]
     async fn advisor_inherits_executor_cancellation_and_forwards_tool_names_and_token_cap() {
-        use impromptu_host::{Model, StreamChunk};
+        use impromptu_turn::{Model, StreamChunk};
         use std::sync::atomic::AtomicBool;
 
         struct CancelAwareAdvisor {
@@ -3526,23 +3539,23 @@ done
         perms.set_mode(0o755);
         std::fs::set_permissions(&prov_script, perms).unwrap();
 
-        let spec = impromptu_host::plugin::PluginSpec {
+        let spec = impromptu_core::plugin::PluginSpec {
             name: "duo".into(),
             cmd: vec!["/bin/sh".into(), prov_script.display().to_string()],
             cwd: dir.path().to_path_buf(),
             root_dir: dir.path().to_path_buf(),
-            allowed: impromptu_host::plugin::CapabilitySet(std::collections::BTreeSet::from([
-                impromptu_host::plugin::Capability::Models,
+            allowed: impromptu_core::plugin::CapabilitySet(std::collections::BTreeSet::from([
+                impromptu_core::plugin::Capability::Models,
             ])),
             ..Default::default()
         };
-        let mut exec_plugins = impromptu_host::plugin::ExecPlugins::from_specs(vec![spec]);
+        let mut exec_plugins = impromptu_turn::plugin::ExecPlugins::from_specs(vec![spec]);
         exec_plugins.prepare().await.unwrap();
-        let active_slot = impromptu_host::plugin::ActiveModelSlot::new(Some("exec:fast".into()));
-        let oop_router = Arc::new(impromptu_host::plugin::OopModelRouter {
+        let active_slot = impromptu_turn::plugin::ActiveModelSlot::new(Some("exec:fast".into()));
+        let oop_router = Arc::new(impromptu_models::OopModelRouter {
             default_model: Some("exec:fast".into()),
             active_model: Some(active_slot.clone()),
-            entries: exec_plugins.models(),
+            entries: impromptu_models::exec_models(&exec_plugins),
             fallback_plugin: None,
             delta_peer: None,
             delta_event: None,
@@ -3606,7 +3619,7 @@ done
 
     #[tokio::test]
     async fn branch_model_swap_isolated_from_parent_and_physical_fork_inherits() {
-        use impromptu_host::{Model, StreamChunk};
+        use impromptu_turn::{Model, StreamChunk};
         use impromptu_models::EVENT_MODEL_FORK;
 
         let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -3804,7 +3817,7 @@ done
     #[tokio::test]
     async fn r2_tape_fork_after_in_session_model_fork_and_key_parity_and_override_and_shared_store()
     {
-        use impromptu_host::{Model, StreamChunk};
+        use impromptu_turn::{Model, StreamChunk};
         use impromptu_models::EVENT_MODEL_FORK;
         use impromptu_tape::{
             read_tape_log, reconstruct_branch_from_path, Tape, TapeBranchScope, TAPE_STATE_KEY,
@@ -4141,7 +4154,7 @@ done
             .map(std::path::PathBuf::from)
             .filter(|p| p.is_file())
             .or_else(|| {
-                impromptu_host::plugin::find_builtin_plugin_bin(
+                impromptu_core::plugin::find_builtin_plugin_bin(
                     "IMP_MODELS_BIN",
                     None,
                     "impromptu-models",
@@ -4181,11 +4194,11 @@ max_calls_per_turn = 4
         )
         .unwrap();
 
-        let policy = impromptu_host::plugin::PluginPolicyConfig {
+        let policy = impromptu_core::plugin::PluginPolicyConfig {
             grant_manifest: true,
             ..Default::default()
         };
-        let mut spec = impromptu_host::plugin::plugin_spec_from_manifest_toml(
+        let mut spec = impromptu_core::plugin::plugin_spec_from_manifest_toml(
             "models",
             include_str!("../plugin.toml"),
             dir.path().to_path_buf(),
@@ -4196,8 +4209,8 @@ max_calls_per_turn = 4
         spec.cmd = vec![bin.display().to_string()];
         spec.cwd = dir.path().to_path_buf();
 
-        let mut oop = impromptu_host::plugin::ExecPlugins::from_specs(vec![spec]);
-        oop.apply_host_context(&impromptu_host::plugin::HostContext {
+        let mut oop = impromptu_turn::plugin::ExecPlugins::from_specs(vec![spec]);
+        oop.apply_host_context(&impromptu_core::plugin::HostContext {
             config_path: Some(cfg_path),
             ..Default::default()
         });
@@ -4205,12 +4218,12 @@ max_calls_per_turn = 4
 
         struct ThreeStepExec(AtomicUsize);
         #[async_trait]
-        impl impromptu_host::Model for ThreeStepExec {
+        impl impromptu_turn::Model for ThreeStepExec {
             async fn complete(
                 &self,
                 _m: &[Message],
                 _t: &[Value],
-                _c: &mut (dyn FnMut(impromptu_host::StreamChunk) + Send),
+                _c: &mut (dyn FnMut(impromptu_turn::StreamChunk) + Send),
             ) -> Result<ModelReply, String> {
                 match self.0.fetch_add(1, Ordering::SeqCst) {
                     // Step 1: immediately invoke `advisor` (triggers empty-slice `model.done` first!).
@@ -4297,14 +4310,14 @@ max_calls_per_turn = 4
     #[test]
     fn w3_plugin_toml_declares_ui_quota_widgets_command_and_config_schemas() {
         let raw = include_str!("../plugin.toml");
-        let (spec, _) = impromptu_host::plugin::parse_plugin_manifest_str(
+        let (spec, _) = impromptu_core::plugin::parse_plugin_manifest_str(
             "models",
             std::path::Path::new("."),
             raw,
             None,
         )
         .unwrap();
-        let val = impromptu_host::config::parse_config_str(Some("toml"), raw).unwrap();
+        let val = impromptu_core::config::parse_config_str(Some("toml"), raw).unwrap();
         assert_eq!(spec.name, "models");
 
         let ui = &val["ui"];
@@ -4377,6 +4390,7 @@ max_calls_per_turn = 4
         for (rel, js) in [
             ("plugins/models/ui/index.ts", include_str!("../ui/dist/index.js")),
             ("plugins/models/ui/quota_drawer.ts", include_str!("../ui/dist/quota_drawer.js")),
+            ("plugins/models/ui/quota_endpoints.ts", include_str!("../ui/dist/quota_endpoints.js")),
             ("plugins/models/ui/quota_model.ts", include_str!("../ui/dist/quota_model.js")),
             ("plugins/models/ui/quota_pill.ts", include_str!("../ui/dist/quota_pill.js")),
             ("plugins/models/ui/quota_query.ts", include_str!("../ui/dist/quota_query.js")),
@@ -4551,7 +4565,7 @@ max_calls_per_turn = 4
             .expect("plugins/models must embed plugin.toml for standalone imp binaries");
         let text = std::str::from_utf8(raw).expect("plugin.toml utf8");
         let parsed: serde_json::Value =
-            impromptu_host::config::parse_toml_str(text).expect("parse embedded models plugin.toml");
+            impromptu_core::config::parse_toml_str(text).expect("parse embedded models plugin.toml");
         assert_eq!(parsed["ui"]["omnibox"]["enabled"], serde_json::json!(true));
     }
 }

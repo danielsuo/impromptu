@@ -16,7 +16,7 @@ pub use crate::memory::{
 };
 use crate::memory::{build_compaction_done_patch, build_turn_start_patch, MemoryContext};
 use impromptu_core::{lock_or_recover, Func, Input, Output};
-use impromptu_host::{DoorClass, FuncToolExt, JsonSchema, StatePatch, TurnState as State};
+use impromptu_turn::{DoorClass, FuncToolExt, JsonSchema, StatePatch, TurnState as State};
 use impromptu_store::{
     canonical_human_principal, is_human_principal, is_store_principal, normalize_tags,
     validate_store_relative_path, Caller, CommitError, CommitOp, Node, NodeQuery, Precondition,
@@ -388,8 +388,8 @@ pub(crate) fn load_trusted_tenancy(
     if !config_path.exists() {
         return Ok(None);
     }
-    let root = impromptu_host::config::load_config_json(config_path)?;
-    let entry = impromptu_host::plugin::resolve_named_plugin_group(
+    let root = impromptu_core::config::load_config_json(config_path)?;
+    let entry = impromptu_core::plugin::resolve_named_plugin_group(
         root.as_object(),
         "store",
         "rbac",

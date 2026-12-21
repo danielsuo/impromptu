@@ -4,10 +4,13 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
 use impromptu_core::{Context, Plugin};
-use impromptu_host::plugin::{
-    CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD, METHOD_PLUGIN_HELLO, METHOD_PLUGIN_SHUTDOWN,
+use impromptu_core::plugin::{
+    CORE_PLUGIN_RPC_VERSION,
+    METHOD_CONFIG_RELOAD,
+    METHOD_PLUGIN_HELLO,
+    METHOD_PLUGIN_SHUTDOWN,
 };
-use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+use impromptu_core::rpc::{RpcPeer, RpcRegistry};
 use impromptu_speech2text::{
     extract_gemini_transcript, normalize_transcript, run_plugin_io, validate_model_segment,
     AudioPayload, OssTranscribeBackend, Speech2Text, Speech2TextConfig, Speech2TextRuntime,

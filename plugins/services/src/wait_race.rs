@@ -1,19 +1,19 @@
 //! Zero-token [`wait_race`] racing shell commands (`core::process::run_command_pgid`) against
 //! `Store` event streams (`Store::subscribe` + `watch_since`), cleanly reaping losing child PGIDs.
 
-use impromptu_host::FuncToolExt;
-use impromptu_host::config::guard::{
+use impromptu_turn::FuncToolExt;
+use impromptu_shell::path_guard::{
     check_credential_path, extract_shell_clauses, strip_home_prefix, tokenize_clause,
     unquote_word,
 };
-use impromptu_host::process::{run_command_pgid, CommandRunOutcome};
-use impromptu_host::spill::{
+use impromptu_core::child::{run_command_pgid, CommandRunOutcome};
+use impromptu_shell::spill::{
     ceil_char_boundary, default_tool_output_spill_dir, ensure_private_spill_dir,
     floor_char_boundary, line_spans, prune_spill_dir_matching, write_private_spill_file,
 };
 use impromptu_core::{Context, Func, Output};
 use crate::policy::ContextPolicyExt;
-use impromptu_host::{ContextToolExt, ContextTurnExt, DoorClass, TurnState};
+use impromptu_turn::{ContextToolExt, ContextTurnExt, DoorClass, TurnState};
 use impromptu_store::{
     watch_since, Caller, Handle, Store, StoreEvent, StoreSubscription, StoreWatchFilter,
 };
@@ -742,7 +742,7 @@ fn is_wait_tool_enabled(cfg: Option<&Path>) -> Result<bool, String> {
     let Some(cp) = cfg.filter(|p| p.exists()) else {
         return Ok(true);
     };
-    let root: serde_json::Value = impromptu_host::config::try_load_config(cp)?;
+    let root: serde_json::Value = impromptu_core::config::try_load_config(cp)?;
     let Some(wt) = root.get("swarm").and_then(|s| s.get("wait")) else {
         return Ok(true);
     };

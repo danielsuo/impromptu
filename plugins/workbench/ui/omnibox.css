@@ -22,14 +22,6 @@
     border-color: var(--imp-accent);
   }
 
-  .imp-wb-omnibox [data-part='target-label'][data-jumpable='true'] {
-    cursor: pointer;
-  }
-
-  .imp-wb-omnibox [data-part='target-label'][data-jumpable='true']:hover {
-    text-decoration: underline;
-  }
-
   .imp-wb-omnibox-meta {
     display: flex;
     align-items: center;
@@ -67,22 +59,436 @@
     flex-wrap: wrap;
     gap: var(--imp-space-1);
     min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
+  .imp-wb-attach-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--imp-space-0h);
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+
+  .imp-wb-attach-chip-label {
+    min-inline-size: 0;
+    max-inline-size: min(14rem, 60vi);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .imp-wb-chip-remove {
+    position: relative;
     display: inline-flex;
     align-items: center;
     justify-content: center;
+    flex: none;
+    inline-size: 1.125rem;
+    block-size: 1.125rem;
     padding: 0;
     margin-inline-start: var(--imp-space-0h);
     border: none;
     background: transparent;
     color: inherit;
     cursor: pointer;
+    touch-action: manipulation;
     border-radius: var(--imp-radius-xs);
   }
 
   .imp-wb-chip-remove:focus-visible {
     outline: 2px solid var(--imp-focus-ring);
+  }
+
+  /* Attachment paperclip action button — mirrors sibling omnibox action buttons, placed left of mic/send. */
+  .imp-wb-attach-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    inline-size: var(--imp-control-sm);
+    block-size: var(--imp-control-sm);
+    padding: 0;
+    border: 0;
+    border-radius: var(--imp-radius-concentric);
+    background-color: transparent;
+    color: var(--imp-fg-muted);
+    cursor: pointer;
+    touch-action: manipulation;
+    transition-property: transform, opacity;
+    transition-duration: var(--imp-duration-fast);
+    transition-timing-function: var(--imp-ease-standard);
+  }
+
+  .imp-wb-attach-btn[hidden] {
+    display: none;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-attach-btn:not(:disabled):hover {
+      background-color: var(--imp-state-hover);
+      color: var(--imp-fg);
+    }
+
+    .imp-wb-chip-remove:hover {
+      background-color: var(--imp-state-hover);
+    }
+  }
+
+  .imp-wb-attach-btn[aria-expanded='true'] {
+    background-color: var(--imp-surface-3);
+    color: var(--imp-fg);
+  }
+
+  .imp-wb-attach-btn[data-pressed]:not(:disabled) {
+    transform: scale(var(--imp-scale-press));
+    transition-duration: var(--imp-duration-instant);
+  }
+
+  .imp-wb-attach-btn:focus-visible {
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: 2px;
+  }
+
+  .imp-wb-attach-btn:disabled {
+    opacity: 0.46;
+    cursor: not-allowed;
+  }
+
+  /* Top-Layer anchored attachment source menu & browser popover. */
+  .imp-wb-attach-picker {
+    --imp-radius-outer: var(--imp-radius-lg);
+    --imp-radius-pad: var(--imp-space-1);
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-1);
+    inline-size: min(22rem, calc(100vi - 2 * var(--imp-space-3)));
+    /* Let attachFloating own max-inline-size / max-block-size so pre/post-clamp height matches;
+       .imp-wb-attach-list caps scrollable row height. */
+    min-inline-size: 0;
+    padding: var(--imp-space-2);
+    border: var(--imp-border-width) solid var(--imp-border-strong);
+    border-radius: var(--imp-radius-lg);
+    background-color: var(--imp-surface-overlay);
+    color: var(--imp-fg);
+    font-family: var(--imp-font-sans);
+    font-size: var(--imp-fs-sm);
+    box-shadow: var(--imp-shadow-2);
+    overflow: hidden;
+    box-sizing: border-box;
+  }
+
+  .imp-wb-attach-picker[hidden] {
+    display: none;
+  }
+
+  .imp-wb-attach-header {
+    display: flex;
+    align-items: center;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+  }
+
+  .imp-wb-attach-title {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--imp-space-1);
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    font-size: var(--imp-fs-sm);
+    font-weight: var(--imp-fw-semibold);
+    color: var(--imp-fg);
+  }
+
+  .imp-wb-attach-title-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-inline-size: 0;
+  }
+
+  .imp-wb-attach-icon-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    inline-size: var(--imp-control-sm);
+    block-size: var(--imp-control-sm);
+    padding: 0;
+    border: 0;
+    border-radius: var(--imp-radius-sm);
+    background: transparent;
+    color: var(--imp-fg-muted);
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .imp-wb-attach-icon-btn[hidden] {
+    display: none;
+  }
+
+  .imp-wb-attach-icon-btn:focus-visible {
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: 1px;
+  }
+
+  .imp-wb-attach-search-wrap {
+    display: flex;
+    align-items: center;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+    padding-block: var(--imp-space-1);
+    padding-inline: var(--imp-space-2);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    border-radius: var(--imp-radius-sm);
+    background-color: var(--imp-surface-2);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-wb-attach-search-wrap[hidden] {
+    display: none;
+  }
+
+  .imp-wb-attach-search-wrap:focus-within {
+    border-color: var(--imp-accent);
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: 1px;
+  }
+
+  .imp-wb-attach-search {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    inline-size: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--imp-fg);
+    font: inherit;
+    outline: none;
+  }
+
+  .imp-wb-attach-path {
+    display: flex;
+    align-items: center;
+    gap: var(--imp-space-1);
+    min-inline-size: 0;
+    font-size: var(--imp-fs-xs);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-wb-attach-path[hidden] {
+    display: none;
+  }
+
+  .imp-wb-attach-path-label {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--imp-font-mono);
+  }
+
+  .imp-wb-attach-up {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--imp-space-0h);
+    flex: none;
+    padding-block: var(--imp-space-0h);
+    padding-inline: var(--imp-space-1);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    border-radius: var(--imp-radius-sm);
+    background: transparent;
+    color: var(--imp-fg);
+    font-size: var(--imp-fs-xs);
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .imp-wb-attach-up:focus-visible {
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: 1px;
+  }
+
+  .imp-wb-attach-error {
+    padding-block: var(--imp-space-1);
+    padding-inline: var(--imp-space-2);
+    border: var(--imp-border-width) solid var(--imp-danger);
+    border-radius: var(--imp-radius-sm);
+    background-color: var(--imp-surface-2);
+    color: var(--imp-danger);
+    font-size: var(--imp-fs-xs);
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+
+  .imp-wb-attach-error[hidden] {
+    display: none;
+  }
+
+  .imp-wb-attach-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--imp-space-0h);
+    flex: 1 1 auto;
+    min-block-size: 0;
+    min-inline-size: 0;
+    max-block-size: 13rem;
+    overflow-y: auto;
+    overflow-x: hidden;
+    overscroll-behavior-y: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .imp-wb-attach-list[hidden] {
+    display: none;
+  }
+
+  .imp-wb-attach-row {
+    display: flex;
+    align-items: center;
+    gap: var(--imp-space-2);
+    inline-size: 100%;
+    min-inline-size: 0;
+    padding-block: var(--imp-space-1);
+    padding-inline: var(--imp-space-2);
+    border: 0;
+    border-radius: var(--imp-radius-sm);
+    background: transparent;
+    color: var(--imp-fg);
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .imp-wb-attach-row:disabled {
+    opacity: 0.55;
+    cursor: wait;
+  }
+
+  .imp-wb-attach-row > imp-icon {
+    flex: none;
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-wb-attach-row-body {
+    display: flex;
+    flex-direction: column;
+    flex: 1 1 auto;
+    min-inline-size: 0;
+  }
+
+  .imp-wb-attach-row-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-inline-size: 0;
+  }
+
+  .imp-wb-attach-row-sub {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-inline-size: 0;
+    font-size: var(--imp-fs-xs);
+    color: var(--imp-fg-muted);
+  }
+
+  .imp-wb-attach-row-meta {
+    flex: none;
+    font-size: var(--imp-fs-xs);
+    color: var(--imp-fg-muted);
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+
+  .imp-wb-attach-row[data-active='true'],
+  .imp-wb-attach-row:focus-visible {
+    background-color: var(--imp-state-hover);
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: -2px;
+  }
+
+  .imp-wb-attach-empty {
+    padding-block: var(--imp-space-3);
+    padding-inline: var(--imp-space-2);
+    color: var(--imp-fg-muted);
+    font-size: var(--imp-fs-xs);
+    text-align: center;
+  }
+
+  .imp-wb-attach-footer {
+    display: flex;
+    align-items: center;
+    justify-content: stretch;
+    padding-block-start: var(--imp-space-1);
+    border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+    min-inline-size: 0;
+  }
+
+  .imp-wb-attach-footer[hidden] {
+    display: none;
+  }
+
+  .imp-wb-attach-upload-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--imp-space-1);
+    inline-size: 100%;
+    min-block-size: var(--imp-control-sm);
+    padding-block: var(--imp-space-1);
+    padding-inline: var(--imp-space-2);
+    border: var(--imp-border-width) solid var(--imp-border-subtle);
+    border-radius: var(--imp-radius-sm);
+    background-color: var(--imp-surface-2);
+    color: var(--imp-fg);
+    font: inherit;
+    font-weight: var(--imp-fw-medium);
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  .imp-wb-attach-upload-btn:focus-visible {
+    outline: 2px solid var(--imp-focus-ring);
+    outline-offset: 1px;
+  }
+
+  .imp-wb-attach-upload-btn:disabled {
+    opacity: 0.55;
+    cursor: wait;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .imp-wb-attach-icon-btn:hover,
+    .imp-wb-attach-up:hover,
+    .imp-wb-attach-row:not(:disabled):hover,
+    .imp-wb-attach-upload-btn:not(:disabled):hover {
+      background-color: var(--imp-state-hover);
+      color: var(--imp-fg);
+    }
+  }
+
+  @media (any-pointer: coarse) {
+    .imp-wb-attach-btn,
+    .imp-wb-attach-icon-btn {
+      min-inline-size: var(--imp-touch-min);
+      min-block-size: var(--imp-touch-min);
+    }
+
+    .imp-wb-attach-row,
+    .imp-wb-attach-upload-btn {
+      min-block-size: var(--imp-touch-min);
+    }
+
+    .imp-wb-chip-remove::after {
+      content: '';
+      position: absolute;
+      inset: -0.5rem;
+    }
   }
 }

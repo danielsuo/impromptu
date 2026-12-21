@@ -5,7 +5,7 @@
 //! to in-process `Swarm`.
 
 use impromptu_core::{Context, Plugin};
-use impromptu_host::plugin::{HostContext, PluginManifest};
+use impromptu_core::plugin::{HostContext, PluginManifest};
 use impromptu_store::rpc::StoreOpenParams;
 use impromptu_store::rpc_server::{connect_in_process_for_test, MemoryStoreServerOpener};
 use impromptu_store::{in_memory_store, Caller, CommitOp, Handle, NodePutReq, Store};
@@ -477,11 +477,19 @@ deliver_leading_edge = false
 
 #[tokio::test]
 async fn oop_swarm_multi_group_toggles_individual_policy_groups_and_reloads_live() {
-    use impromptu_host::plugin::{
-        parse_plugin_manifest_str, ConfigReloadParams, ConfigReloadResult, EventHandleResult,
-        EventParams, GroupConfigEntry, HelloParams, CORE_PLUGIN_RPC_VERSION, METHOD_CONFIG_RELOAD,
-        METHOD_EVENT_HANDLE, METHOD_PLUGIN_HELLO,
+    use impromptu_core::plugin::{
+        parse_plugin_manifest_str,
+        ConfigReloadParams,
+        ConfigReloadResult,
+        EventParams,
+        GroupConfigEntry,
+        HelloParams,
+        CORE_PLUGIN_RPC_VERSION,
+        METHOD_CONFIG_RELOAD,
+        METHOD_EVENT_HANDLE,
+        METHOD_PLUGIN_HELLO,
     };
+    use impromptu_turn::plugin::EventHandleResult;
     use impromptu_store::{CommitOp, EVENT_STORE_COMMIT_BEFORE};
     use std::collections::BTreeMap;
 
@@ -519,12 +527,12 @@ async fn oop_swarm_multi_group_toggles_individual_policy_groups_and_reloads_live
         .await;
     });
     let (hr, hw) = tokio::io::split(host_io);
-    let mut router = impromptu_host::rpc::RpcRegistry::new();
+    let mut router = impromptu_core::rpc::RpcRegistry::new();
     let _ = router.register_rpc("state/get", |_: serde_json::Value| async move {
         Ok(serde_json::json!({ "value": serde_json::Value::Null }))
     });
     let peer =
-        impromptu_host::rpc::RpcPeer::spawn(tokio::io::BufReader::new(hr), hw, router);
+        impromptu_core::rpc::RpcPeer::spawn(tokio::io::BufReader::new(hr), hw, router);
     let to = Some(std::time::Duration::from_secs(5));
     let mut groups = BTreeMap::new();
     groups.insert("review_gate".to_string(), GroupConfigEntry::disabled());
@@ -602,11 +610,18 @@ async fn oop_swarm_multi_group_toggles_individual_policy_groups_and_reloads_live
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oop_swarm_serves_relocated_domain_tools_and_armed_rpc_isolates_non_admin_edge_kinds() {
-    use impromptu_host::plugin::{
-        HelloParams, HelloReply, ToolCallParams, ToolCallResult, ToolsListParams, ToolsListResult,
-        METHOD_PLUGIN_HELLO, METHOD_TOOLS_CALL, METHOD_TOOLS_LIST,
+    use impromptu_core::plugin::{
+        HelloParams,
+        HelloReply,
+        ToolCallParams,
+        ToolsListParams,
+        ToolsListResult,
+        METHOD_PLUGIN_HELLO,
+        METHOD_TOOLS_CALL,
+        METHOD_TOOLS_LIST,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::plugin::ToolCallResult;
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
     use impromptu_store::{
         connect_in_process_authenticated_for_test, generate_store_secret, mint_store_auth_token,
         run_unix_store_server, SharedStoreOpener, StoreRouter, StoreServerAuth, STORE_SOCKET_ENV,
@@ -614,12 +629,12 @@ async fn oop_swarm_serves_relocated_domain_tools_and_armed_rpc_isolates_non_admi
     use impromptu_swarm::{fork_conversation, ForkReq, SWARM_DOMAIN_TOOL_NAMES};
     use std::time::Duration;
 
-    // 1. Disjointness: zero overlap between Store's 15 substrate tools and Swarm's 14 domain tools.
+    // 1. Disjointness: zero overlap between Store's 15 substrate tools and Swarm's 15 domain tools.
     let mut store_ctx = Context::new();
     StoreRouter::new(Store::noop(), Caller::new("agent")).register(&mut store_ctx);
     let store_tools: Vec<String> = store_ctx.funcs.into_iter().map(|f| f.name).collect();
     assert_eq!(store_tools.len(), 15);
-    assert_eq!(SWARM_DOMAIN_TOOL_NAMES.len(), 14);
+    assert_eq!(SWARM_DOMAIN_TOOL_NAMES.len(), 15);
     for t in SWARM_DOMAIN_TOOL_NAMES {
         assert!(!store_tools.iter().any(|s| s == t), "domain tool '{t}' leaked into StoreRouter");
     }
@@ -634,7 +649,7 @@ async fn oop_swarm_serves_relocated_domain_tools_and_armed_rpc_isolates_non_admi
         fn open(
             &self,
             _p: &StoreOpenParams,
-        ) -> Result<impromptu_store::OpenedStore, impromptu_host::rpc::RpcError> {
+        ) -> Result<impromptu_store::OpenedStore, impromptu_core::rpc::RpcError> {
             MemoryStoreServerOpener.open(&StoreOpenParams {
                 target: ":memory:".into(),
                 ..Default::default()
@@ -1058,11 +1073,16 @@ async fn oop_swarm_store_pre_isolates_forked_from_before_any_admin_commit() {
 #[cfg(unix)]
 #[tokio::test]
 async fn oop_swarm_tools_honor_host_context_env_target_and_auth_token_principal() {
-    use impromptu_host::plugin::{
-        HelloParams, HostContext, ToolCallParams, ToolCallResult, METHOD_PLUGIN_HELLO,
-        METHOD_PLUGIN_SHUTDOWN, METHOD_TOOLS_CALL,
+    use impromptu_core::plugin::{
+        HelloParams,
+        HostContext,
+        ToolCallParams,
+        METHOD_PLUGIN_HELLO,
+        METHOD_PLUGIN_SHUTDOWN,
+        METHOD_TOOLS_CALL,
     };
-    use impromptu_host::rpc::{RpcPeer, RpcRegistry};
+    use impromptu_turn::plugin::ToolCallResult;
+    use impromptu_core::rpc::{RpcPeer, RpcRegistry};
     use impromptu_store::rpc_server::{
         build_store_registry_with_auth, run_unix_store_server, StoreServerAuth,
     };
@@ -1098,7 +1118,7 @@ async fn oop_swarm_tools_honor_host_context_env_target_and_auth_token_principal(
         fn open(
             &self,
             p: &StoreOpenParams,
-        ) -> Result<impromptu_store::rpc_server::OpenedStore, impromptu_host::rpc::RpcError> {
+        ) -> Result<impromptu_store::rpc_server::OpenedStore, impromptu_core::rpc::RpcError> {
             Ok(impromptu_store::rpc_server::OpenedStore {
                 backend: self.backend_for(&p.target),
                 backend_name: "memory".into(),

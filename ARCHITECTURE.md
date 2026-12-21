@@ -4,106 +4,112 @@ Architectural reference for humans and coding agents working in Impromptu:
 layered crate dependencies, frozen kernel boundaries, extension seams, and
 the "If You Touch X -> Update Y" sync matrix.
 
-## 1. Layered Crate DAG & Kernel Boundaries
+## 1. Acyclic Crate DAG & Kernel Boundaries (`imp = core + plugins`)
 
-Impromptu is organized as a bottom-up DAG from pure primitives (`Layer 0`) to
-composition and UI (`Layer 4`). Lower layers never depend on higher layers.
+Impromptu is organized as a Kahn-verified acyclic bottom-up DAG from pure
+non-LLM primitives (`Layer 0`) to composition and UI (`Layer 4`). Lower layers
+never depend on higher layers; the former `host/` crate is permanently deleted.
 
 ```text
 Layer 4  [imp (bin + Agent)] ◄── [ui (HTTP+SSE, AgentServices, trace_rpc)]
                   │                            │
          ┌────────┼────────────────────────────┤
          ▼        ▼                            ▼
-Layer 3  [plugins/skills]                      │
+Layer 3  [plugins/services] [plugins/skills] [plugins/models] [plugins/swarm]
                   │                            │
-                  ▼                            │
-Layer 2  [plugins/store] ◄─────────────────────┘
-         [plugins/cron] [plugins/shell] [plugins/net] [eval]
+                  ▼                            ▼
+Layer 2  [plugins/store (default=[])] [plugins/shell] [plugins/fs] [plugins/cron] [plugins/net] [eval]
                   │               │
                   └───────┬───────┘
                           ▼
-Layer 1  [gemini] [tape] [telemetry] [compaction]  (under plugins/)
+Layer 1  [plugins/turn (Model, DoorClass, Turn, ExecPlugins)] [tape] [telemetry] [compaction]
                           │
                           ▼
-Layer 0  [core (Context, Event, Func, Source, emit, Plugin)]  [ui/tmux]
+Layer 0  [core (Context, Event, Func, Source, emit, Plugin + rpc/config/stack/child/plugin)]
 ```
 
 ### Crate Inventory & Direct Workspace Dependencies
 
 - **Layer 0 (Zero workspace deps)**
-  - `core/` (`impromptu_core`): Minimal single-lane turn/step loop (`Context`,
-    `Event`, `Func`, `Source`, `EventQueue`, `core::emit` `EmitRouter` /
-    `SchemeRouter`, `Plugin` + `Extensions`). Zero LLM/policy/UI, config,
-    process, or plugin-host types live in `core/`.
-  - `host/` (`impromptu_host`, depends on `core` only): `host::config`
-    (TOML/JSON/JSON5 loading, secret redaction, asset discovery),
-    `host::process` (PGID-tracked subprocess runner), `host::plugin`
-    (`PluginManifest`, `ExecPlugins`, `PluginHost`), `host::rpc` (JSON-RPC 2.0
-    / MCP wire), `host::policy` (`ToolPolicy`), `host::turn`, and `host::input`
-    (`GetInput`).
-  - `ui/tmux/` (`impromptu_tmux`, `tmux-ui`): Frozen, domain-free flex-tree
-    layout kernel (`Session -> Window -> SplitNode -> Pane`), priority
-    `EventQueue`, verb-only `TmuxEngine`, and thin web shell.
+    -   `core/` (`impromptu_core`, `<= 16,000` LOC): LLM-free single-lane event
+        microkernel (`Context`, `Event`, `Func`, `Source`, `EventQueue`,
+        `core::emit` `EmitRouter` / `SchemeRouter`, `Plugin` + `Extensions`)
+        plus domain-free substrate (`core::child`, `core::config`,
+        `core::contracts`, `core::plugin` + `RuntimeBridge`, `core::redact`,
+        `core::rpc`, `core::stack`, `core::watch`). Zero LLM/model/tool-policy,
+        store, or UI types live in `core/`.
 - **Layer 1 (`core`)**
-  - `plugins/tape/` (`impromptu_tape`): Append-only JSONL trajectory `Tape`,
+    -   `plugins/turn/` (`impromptu_turn`): Turn/model/tool contracts (`Model`,
+        `ModelSlot`, `DoorClass`, `TurnState`, `StatePatch`, `ToolAuthorizer`),
+        `Turn` `RunDriver`, `TurnRuntimeBridge`, turn-typed `ExecPlugins`, and
+        `model/complete` RPC schemas (depends strictly on `impromptu_core` among
+        workspace crates).
+    - `plugins/tape/` (`impromptu_tape`): Append-only JSONL trajectory `Tape`,
     `TraceDb` SQLite retention, deterministic replay (`--rerun-plugin`), and
     `impromptu-tape` `core::rpc` handlers (`trace/*`).
-  - `plugins/telemetry/` (`impromptu_telemetry`): Typed `Usage`, `CostSource`,
+    - `plugins/telemetry/` (`impromptu_telemetry`): Typed `Usage`, `CostSource`,
     `CostSnapshot`, `UsageAccumulator`, and `telemetry.jsonl` sink.
-  - `plugins/compaction/` (`impromptu_compaction`): `CompactionRuntime`.
-- **Layer 2 (`core` / `+ store`)**
-  - `plugins/cron/` (`impromptu_cron`): Scheduled `Event` source (`[[cron]]`).
-  - `plugins/fs/` (`impromptu_fs`): Path-jailed `FsTools` (`read_file`,
-    `edit_file`, `glob`, `grep`) and `notify` watcher / `fs.changed` hot-reload.
-  - `plugins/shell/` (`impromptu_shell`): `ShellTools` (`run_shell_command`),
-    `LoopBreaker`, declarative `[[tools]]` / `[[sources]]`, `shell_guard`,
-    and `shell_output` (`GetInput` and `ToolPolicy` live in `core/`).
-  - `plugins/net/` (`impromptu_net`): `NetEvents` (`http(s)://` and
-    `unix://` `/events` + `/spawn` transport).
-  - `plugins/store/` (`impromptu_store`): SQLite WAL `Store`, typed ORM
-    (`store_table!`), `StoreRouter`, `StoreWatcher`, `agents`, `tags`, and
-    `conversation` substrate.
-  - `eval/` (`impromptu_eval`): Isolated sparse-grid
-    `tasks x candidates x trials`
-    evaluation runner.
+    - `plugins/compaction/` (`impromptu_compaction`): `CompactionRuntime`.
+-   **Layer 2 (`core` / `turn` / `+ store`)**
+    - `plugins/cron/` (`impromptu_cron`): Scheduled `Event` source (`[[cron]]`).
+    -   `plugins/fs/` (`impromptu_fs`): Path-jailed `Fs` (`read_file`,
+        `edit_file`, `glob`, `grep`), `SafeFs` policy, and `notify` watcher /
+        `fs.changed` hot-reload.
+    -   `plugins/shell/` (`impromptu_shell`): `Shell` (`run_shell_command`),
+        `SafeShell`, `LoopBreaker`, declarative `[[tools]]` / `[[sources]]`,
+        `remote`, `spill`, and `guard`.
+    -   `plugins/net/` (`impromptu_net`): `Net` (`http(s)://` and `unix://`
+        `/events` + `/spawn` transport) and `SafeNet` policy.
+    -   `plugins/store/` (`impromptu_store`, `default = []` zero-SQLite leaf
+        with opt-in `sqlite` feature): Tag-native `Node`/`Edge`/`StoreEvent`
+        graph, CAS, typed ORM (`store_table!`), `StoreRouter`, `StoreWatcher`,
+        and `ProtectedWrites`.
+    -   `eval/` (`impromptu_eval`): Isolated sparse-grid
+        `tasks x candidates x trials` evaluation runner.
 - **Layer 3 (`Store`-coupled plugins & shared runtime services)**
-  - `plugins/models/` (`impromptu_models`): Store catalog/quota ORM (`models`,
-    `quota_buckets` / `quota_samples`), typed `CatalogDelta` applier, and
-    minimal OOP `[models].cmd`/echo `impromptu-models` server.
-  - `plugins/services/` (`impromptu_services`): Shared headless startup
-    bootstrap (`AgentServices`, `StartupDiagnostic`) and Store-backed OOP plugin
-    bridge (`StorePluginBridge`, `PluginRecord`, `oop_widgets`, `oop_layouts`)
-    used by both `imp/` and `ui/`.
-  - `plugins/skills/` (`impromptu_skills`): `SKILL.md` discovery, prefix-stable
-    `Skills` sync (`turn.start` coalesced deltas), `BundledSkills`, UI widget.
+    -   `plugins/flywheel/` (`impromptu_flywheel`): Declarative `[flywheel]`
+        config, fail-closed `LandingGate` (`store.commit.before`), automatic and
+        on-demand `WorkspaceCleaner` (`store.commit.after`, `flywheel_cleanup`
+        tool, `flywheel/cleanup` RPC), and unified bundled
+        `plugins/flywheel/skills/flywheel/` development skill.
+    -   `plugins/models/` (`impromptu_models`): Store catalog/quota ORM
+        (`models`, `quota_buckets` / `quota_samples`), typed `CatalogDelta`
+        applier, and `impromptu-models` OOP server.
+    -   `plugins/services/` (`impromptu_services`): Shared headless startup
+        bootstrap (`AgentServices`, `StartupDiagnostic`), `PluginHost`,
+        `plugin_config`, `ToolPolicy`, `Rbac`, `settings_patch`, and
+        Store-backed OOP plugin bridge (`StorePluginBridge`, `PluginRecord`)
+        used by both `imp/` and `ui/`.
+    -   `plugins/skills/` (`impromptu_skills`): `SKILL.md` discovery,
+        prefix-stable `Skills` sync (`turn.start` coalesced deltas), and
+        `SkillGuards`.
+    -   `plugins/swarm/` (`impromptu_swarm`, `default = []` store-free `Spawn` +
+        opt-in `store` feature): Agent spawning, `ActorBridge`, and Store-scope
+        coordination plugins.
 - **Layer 4 (Composition, UI & CLI)**
-  - `ui/` (`impromptu_ui`, deps: `tmux`, `core`, `models`, `services`, `skills`,
-    `store`, `telemetry`; dev-dep
-    `tape` for integration tests only): Loopback-first `axum` HTTP+SSE
-    inspector (`Ui` implements `UiBackend`), `AgentServices`, `trace_rpc`
-    queries to `impromptu-tape`, `/widget_frame`, `/tmux/api/*`, and TypeScript
-    frontend (`ui/assets/*.ts -> dist/*.js`).
-  - `imp/` (`impromptu` lib + thin `imp` binary, deps: `core`, `host`, `store`,
-    `services`, `swarm`, `turn`): Composes `Agent` (`core` + `plugins`),
-    `lifecycle`, and thin CLI entrypoint (`imp/src/bin/imp.rs`, `<= 30` LOC
-    cap).
+    -   `ui/` (`impromptu_ui`): Loopback-first `axum` HTTP+SSE inspector,
+        `AgentServices`, `trace_rpc` queries to `impromptu-tape`,
+        `/widget_frame`, and 3-folder `@imp/{theme,core,components}` ES2022
+        frontend.
+    -   `imp/` (`impromptu` lib + thin `imp` binary): Composes `Agent` (`core` +
+        `plugins/*`) with all 1P plugins in `base` (`[[stack]]` labeled
+        directory layers) and thin CLI entrypoint (`imp/src/bin/imp.rs`, `<= 30`
+        LOC cap).
 
-### Frozen `ui/tmux/` Kernel & Core Size Caps
+### Enforced Core Size Caps & Protected Roots
 
-- **`ui/tmux/` (`<= 1,500` src LOC)**: Layout-math kernel only. Must keep
-  zero workspace or SQLite dependencies, zero domain or PTY tokens
-  (`StoreBackend`, `SqliteBackend`, `TraceDb`, `ToolCall`, `AgentCli`,
-  `SkillRecord`, `portable_pty`, `termios`, `pty`), `<= 450` lines in
-  `ui/tmux/assets/index.html`, and private `TmuxEngine.state` mutated strictly
-  via `TmuxCmd` verbs.
-- **Protected roots**: `core/`, `host/`, `imp/`, `ui/tmux/` (plus
-  any downstream internal adapter root) are guarded by `doctor.sh` and
-  require explicit owner approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`).
-- **Enforced thin-shell caps**: `core/src/lib.rs <= 820` LOC,
-  `imp/src/lib.rs <= 465` LOC, `imp/src/bin/imp.rs <= 30` LOC, and
-  zero `impl Model/NativePlugin/Func/Source` or `.on/.observe/.source/.tool`
-  in `imp/src/{lib,wiring}.rs` or `imp/src/` (and zero
-  `NativePlugin` definitions anywhere).
+-   **Protected roots**: `core/` and `imp/` (plus any downstream internal
+    adapter root) are guarded by `verifiers/doctor.sh` and require explicit
+    owner approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`). `host/` is permanently
+    deleted and forbidden by `doctor.sh`, `doctor_google.sh`, and
+    `architecture_test.rs`.
+-   **Enforced thin-shell & substrate caps**: `core/src/ <= 16,000` LOC
+    (`core/src/lib.rs <= 650` LOC, zero LLM/Model/Token/Prompt/Completion/
+    DoorClass/DoorVerdict symbols), `imp/src/lib.rs <= 465` LOC,
+    `imp/src/bin/imp.rs <= 30` LOC, and zero
+    `impl Model/NativePlugin/Func/Source` or `.on/.observe/.source/.tool` in
+    `imp/src/{lib,wiring}.rs` or `imp/src/bin/` (and zero `NativePlugin` or
+    `pub struct *Plugin` definitions anywhere).
 
 ### Active Decoupling Boundaries to Preserve
 
@@ -163,39 +169,31 @@ or structural rules without a dedicated gate today are tagged `[convention]`.
    -> Update `plugins/README.md` (or `plugins/<name>/README.md` when modifying
    inside a plugin that has its own README), keeping `<= 80` cols, strict OSS
    purity, and zero dead `.rs` path references.
-4. **Touch protected roots (`core/**`, `host/**`, `imp/**`,
-   `ui/tmux/**`, or downstream internal dirs)**
-   `[enforced: doctor.sh, imp/tests/architecture_test.rs]`
-   -> Obtain explicit owner approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`), pass
-   `architecture_test`, and update the owning directory `README.md`.
-5. **Touch `ui/tmux/src/**` or `ui/tmux/assets/index.html`**
-   `[enforced: doctor.sh tmux-minimality]`
-   -> Stay `<= 1,500` total Rust src LOC (`<= 450` LOC in `index.html`), keep
-   zero workspace/SQLite deps and zero domain/PTY tokens, keep
-   `TmuxEngine.state` private, and update `ui/tmux/README.md`.
-6. **Touch any directory with an owning `README.md`** (`core/`, `imp/`,
-   `eval/`, `ui/`, `ui/tmux/`, `plugins/<name>/`, or root `Cargo.toml`)
-   `[enforced: doctor.sh]`
-   -> Update the corresponding `README.md` in the same change.
-7. **Touch `Store` ORM tables (`store_table!`) or schema** `[convention]`
-   -> Update `ensure_*_tables` in the owning plugin,
-   `AgentServices::ensure_store_tables` (`plugins/services/src/lib.rs`),
-   `ui/` initialization, and `host::plugin` table allowlists if exposed to
-   OOP widgets.
-8. **Touch `Event::kind`, `plugin_state` keys, or `trusted` keys**
-   `[convention]`
-   -> Search and update all cross-crate producers and subscribers (for
-   example `"models.refresh"`, `"quota.updated"`, `"model_hint"`,
-   `"skills.state"`, `"config_path"`).
-9. **Touch `[panes]`, `[windows]`, `[tools]`, `[skills]`, or `[plugins]`
-   config sections** `[convention]`
-   -> Check `ui/src/config.rs` (`build_config_schema` /
-   `validate_combined_config`), `host/src/config/assets.rs`,
-   `plugins/skills/src/lib.rs`, and `host/src/plugin/discovery.rs`.
-10. **Touch any OSS path (`core/`, `host/`, `imp/`, `eval/`, `ui/`, `plugins/`,
-    `verifiers/`, root docs)** `[enforced: verifiers/pre_push_audit.sh]`
-    -> Keep zero internal paths, hosts, handles, or secrets anywhere in OSS
-    files and verify with `./verifiers/pre_push_audit.sh`.
-11. **Land changes affecting installed agent or UI binaries** `[convention]`
-    -> Rebuild local binaries (`imp` and host binaries), restart any running
-    local UI service, and verify live HTTP health before reporting done.
+4.  **Touch protected roots (`core/**`, `imp/**`, or downstream internal dirs)**
+    `[enforced: doctor.sh, imp/tests/architecture_test.rs]` -> Obtain explicit
+    owner approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`), pass
+    `architecture_test`, and update the owning directory `README.md`.
+5.  **Touch any directory with an owning `README.md`** (`core/`, `imp/`,
+    `eval/`, `ui/`, `plugins/<name>/`, or root `Cargo.toml`)
+    `[enforced: doctor.sh]` -> Update the corresponding `README.md` in the same
+    change.
+6.  **Touch `Store` ORM tables (`store_table!`) or schema** `[convention]` ->
+    Update `ensure_*_tables` in the owning plugin,
+    `AgentServices::ensure_store_tables` (`plugins/services/src/lib.rs`), `ui/`
+    initialization, and `core::plugin` table allowlists if exposed to OOP
+    widgets.
+7.  **Touch `Event::kind`, `plugin_state` keys, or `trusted` keys**
+    `[convention]` -> Search and update all cross-crate producers and
+    subscribers (for example `"models.refresh"`, `"quota.updated"`,
+    `"model_hint"`, `"skills.state"`, `"config_path"`).
+8.  **Touch `[[stack]]` or `[plugins]` config sections** `[convention]` -> Check
+    `ui/src/config.rs` (`build_config_schema` / `validate_combined_config`),
+    `core/src/stack.rs`, `plugins/skills/src/lib.rs`, and
+    `core/src/plugin/discovery.rs`.
+9.  **Touch any OSS path (`core/`, `imp/`, `eval/`, `ui/`, `plugins/`,
+    `verifiers/`, root docs)** `[enforced: verifiers/pre_push_audit.sh]` -> Keep
+    zero internal paths, hosts, handles, or secrets anywhere in OSS files and
+    verify with `./verifiers/pre_push_audit.sh`.
+10. **Land changes affecting installed agent or UI binaries** `[convention]` ->
+    Rebuild local binaries (`imp` and downstream binaries), verify on isolated
+    `dev` first, and confirm live HTTP health before promotion.

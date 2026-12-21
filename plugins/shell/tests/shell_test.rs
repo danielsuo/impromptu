@@ -1,5 +1,12 @@
-use impromptu_host::{DoorClass, ToolCall, TurnState as State, ContextToolExt, ContextTurnExt, FuncToolExt};
-#[path = "../../../host/tests/common/mod.rs"]
+use impromptu_turn::{
+    DoorClass,
+    ToolCall,
+    TurnState as State,
+    ContextToolExt,
+    ContextTurnExt,
+    FuncToolExt,
+};
+#[path = "../../../plugins/turn/tests/common/mod.rs"]
 pub(crate) mod common;
 mod guard_tests;
 
@@ -61,7 +68,7 @@ pub(crate) async fn ctx_shell_call(
     name: &str,
     args: Value,
 ) -> Result<String, String> {
-    use impromptu_host::ContextToolExt;
+    use impromptu_turn::ContextToolExt;
     let q = impromptu_core::EventQueue::default();
     let stop = impromptu_core::CancellationToken::new();
     ctx.invoke_tools_checked(
@@ -298,7 +305,7 @@ async fn dropin_config_tools_and_sources_run_over_ndjson() {
         None,
     )
     .unwrap();
-    let mut oop = impromptu_host::plugin::ExecPlugins::from_specs(vec![spec]);
+    let mut oop = impromptu_turn::plugin::ExecPlugins::from_specs(vec![spec]);
     oop.prepare().await.unwrap();
     let cctx = Context::with_model(model.clone()).with(|c| oop.register(c));
     let st = common::run_turn(cctx, "go").await.unwrap();
@@ -686,7 +693,7 @@ async fn shell_paths_load_declarative_tool_configs_with_env_scrubbing_and_confin
 #[tokio::test]
 async fn would_refuse_checks_workspace_jail_credentials_and_policies_without_side_effects() {
     use impromptu_services::{ResourceScopeRule, ToolPolicy};
-    use impromptu_host::{DoorClass, TurnState as State, ToolCall};
+    use impromptu_turn::{DoorClass, TurnState as State, ToolCall};
     use impromptu_shell::{would_refuse_tool_call, SandboxConfig, Shell};
 
     let tmp = tempfile::tempdir().unwrap();

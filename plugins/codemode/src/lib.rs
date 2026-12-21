@@ -35,14 +35,23 @@ pub use search::{
 };
 
 use impromptu_core::{lock_or_recover, Context, Func, Input, Output, Plugin};
-use impromptu_host::config::{parse_toml_str, try_load_config_section};
-use impromptu_host::plugin::{
-    find_builtin_plugin_bin, find_builtin_plugin_dir, plugin_spec_from_manifest, policy_for_plugin,
-    tool_decl_from_func, ConfigReloadResult, GroupConfigEntry, PluginBuilder, PluginManifest,
-    PluginPeerSlot, PluginSpec, ToolDecl,
+use impromptu_core::config::{parse_toml_str, try_load_config_section};
+use impromptu_core::plugin::{
+    find_builtin_plugin_bin,
+    find_builtin_plugin_dir,
+    plugin_spec_from_manifest,
+    policy_for_plugin,
+    ConfigReloadResult,
+    GroupConfigEntry,
+    PluginManifest,
+    PluginPeerSlot,
+    PluginSpec,
+    ToolDecl,
 };
-use impromptu_host::rpc::{RpcError, RpcErrorCode};
-use impromptu_host::{annotate_contract, ContextToolExt, DoorClass, FuncToolExt, InputTurnExt};
+use impromptu_turn::plugin::{tool_decl_from_func, PluginBuilder};
+use impromptu_core::rpc::{RpcError, RpcErrorCode};
+use impromptu_core::annotate_contract;
+use impromptu_turn::{ContextToolExt, DoorClass, FuncToolExt, InputTurnExt};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
