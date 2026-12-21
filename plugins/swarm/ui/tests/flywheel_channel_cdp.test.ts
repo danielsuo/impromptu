@@ -146,7 +146,7 @@ function buildHtml(origin: string): string {
         `  <link rel="stylesheet" href="${origin}/plugin-assets/workbench/${c}">`,
     )
     .join('\n');
-  const swCss = ['feed.css', 'thread.css', 'agents_pet.css', 'agents.css']
+  const swCss = ['feed.css', 'thread.css', 'activity_preview.css', 'agents_pet.css', 'agents.css']
     .map(
       (c) =>
         `  <link rel="stylesheet" href="${origin}/plugin-assets/swarm/${c}">`,

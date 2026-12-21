@@ -1,6 +1,6 @@
 // swarm.feed — Fenwick-virtualized single chronological Omni-Chat stream (0 channels) + swarm.omnibox.mentions (WORKBENCH.md §§2.3, 5.2-5.3).
 
-import { type CommandSpec, type JsonSchema } from '@imp/core/dispatch.js';
+import { type CommandSpec, type JsonSchema, mintClientOpId } from '@imp/core/dispatch.js';
 import type { Capability } from '@imp/core/doors.js';
 import { attachDrivable } from '@imp/core/drivable.js';
 import { ensureFocusVisible } from '@imp/core/focus.js';
@@ -18,6 +18,18 @@ import { type ImpStateCard, defineStateCard } from '@imp/components/state_card.j
 import { showToast } from '@imp/components/toast.js';
 import { type ChannelsApiClient, bindFeedChannels } from './channel_crud.js';
 import { MAIN_CHANNEL, bindFeedFilterEscape } from './channels.js';
+import {
+  type HistoryScope,
+  type SwarmHistoryApiClient,
+  createHistoryPager,
+  historyScopeKey,
+  mergeHistoryEdges,
+  mergeHistoryNodes,
+  resolveHistoryHasMore,
+  resolveHistoryStoreId,
+  scopedHistory,
+  shouldAutoFetchHistory,
+} from './history.js';
 import {
   type AgentState,
   type ClassifyAgentOptions,
@@ -66,14 +78,18 @@ import {
   retrySwarmSend,
 } from './message_body.js';
 import {
-  type NodeLookupRef,
   TAG_SWARM_WAKE,
   type ThreadActivity,
-  applyEntryActivity,
   hasAnyActiveTurn,
-  projectThreadActivity,
-  syncMountedFeedActivity,
 } from './message_status.js';
+import {
+  acquireActivityPreviewStore,
+  applyRowActivityWhenConnected,
+  projectLiveActivity,
+  recordLiveOptimisticSend,
+  scheduleActivityExpiry,
+  syncMountedFeedActivity,
+} from './activity_preview.js';
 import { createSwarmReactionsController } from './reactions.js';
 
 export const SWARM_FEED_KIND = 'swarm.feed' as const;
@@ -248,6 +264,7 @@ export interface SwarmFeedMountOptions {
   readonly onRestoreDraft?: RestoreDraftHandler;
   readonly getViewerUserName?: () => string;
   readonly channelsApi?: ChannelsApiClient;
+  readonly historyApi?: SwarmHistoryApiClient;
   readonly getStoreId?: () => string;
   readonly now?: () => number;
   readonly staleAfterSecs?: number;
@@ -334,6 +351,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     const wakesQuery = queryNodes(ctx.state, undefined, sig, [TAG_SWARM_WAKE]);
     const taskQuerySig = signal<ReturnType<typeof queryNodes> | null>(null);
     const activityTick = signal(0);
+    const previewStore = acquireActivityPreviewStore(doc, sig);
     const nowFn = mountOpts.now ?? Date.now;
     let latestActivityByThread: ReadonlyMap<string, ThreadActivity> = new Map();
     let activityExpiryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -437,9 +455,15 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       signal: sig,
     };
 
+    const history = createHistoryPager({
+      ...(mountOpts.historyApi ? { api: mountOpts.historyApi } : {}),
+      getKnownNodes: () => msgQuery.peek().items,
+      signal: sig,
+    });
     feed.onLoadOlder = async () => {
       const qr = msgQuery.peek();
-      if (qr.hasMore && qr.loadMore) await qr.loadMore();
+      if (qr.hasMore && qr.nextCursor !== null && qr.loadMore) { await qr.loadMore(); return; }
+      await history.loadMore();
     };
     feed.onRefresh = async () => {
       await ctx.dispatch('swarm.feed.refresh').catch(() => undefined);
@@ -497,15 +521,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     feed.renderItem = (row, _idx, prev) => {
       const el = renderStreamRow(doc, row, hooks, { inThread: false, ...(prev ? { prev } : {}) });
       if (row.kind === 'message') {
-        if (latestActivityByThread.size > 0) {
-          const id = row.message.id;
-          const act = latestActivityByThread.get(id);
-          if (act && !applyEntryActivity(el, act)) {
-            queueMicrotask(() => {
-              if (!sig.aborted && el.isConnected) applyEntryActivity(el, latestActivityByThread.get(id));
-            });
-          }
-        }
+        applyRowActivityWhenConnected(el, row.message.id, () => latestActivityByThread, sig);
         if (el !== prev) {
           reactions.attachRow(el, {
             id: row.message.id,
@@ -536,20 +552,33 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       msgQuery.value.items.length > DIRECT_EDGE_SCAN_LIMIT ? activeThreadSig.value : ''
     ));
 
-    // Reactive projection: Store message + knowledge nodes + typed edges + optimistic outbox -> Omni-Chat rows.
+    const historyScopeSig = computed<HistoryScope>(() => {
+      const sid = resolveHistoryStoreId(mountOpts.getStoreId, paramsSig.value);
+      return { kind: 'channel', channel: ch.active.value, ...(sid ? { storeId: sid } : {}) };
+    });
+    effect(() => { history.setScope(historyScopeSig.value); }, { signal: sig, owner: ctx.owner });
+
+    // Reactive projection: Store message + paged history + knowledge nodes + typed edges + optimistic outbox -> Omni-Chat rows.
     const projection = computed(() => {
       const mq = msgQuery.value;
       const kq = knQuery.value;
+      const hs = scopedHistory(history.state.value, historyScopeSig.value);
       const selfId = selfIdSig.value;
       const edgeFocus = edgeFocusThreadSig.value;
+      const msgNodes = hs ? mergeHistoryNodes(hs.nodes, mq.items) : mq.items;
       const mergedNodes: NodeRecord[] = kq.items.length === 0
-        ? (mq.items as NodeRecord[])
-        : [...mq.items, ...kq.items];
-      const edges = collectGraphEdges(ctx.state, mq.items, [], edgeFocus || undefined, mountOpts.getEdges);
+        ? (msgNodes as NodeRecord[])
+        : [...msgNodes, ...kq.items];
+      const liveEdges = collectGraphEdges(ctx.state, mq.items, [], edgeFocus || undefined, mountOpts.getEdges);
+      const edges = hs ? mergeHistoryEdges(liveEdges, hs.edges) : liveEdges;
       const outbox = collectOutboxEntries(ctx.state, bus);
       return {
         graph: projectStoreGraph(mergedNodes, edges, { outbox, selfId }),
         completeness: mq.completeness,
+        hasMore: resolveHistoryHasMore(hs, mq.hasMore, mq.nextCursor),
+        queryHasMore: mq.hasMore,
+        queryNextCursor: mq.nextCursor,
+        history: hs,
         selfId,
       };
     });
@@ -557,7 +586,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     const rowStabilizer = createStreamRowStabilizer();
 
     const rowsModel = computed(() => {
-      const { graph, completeness, selfId } = projection.value;
+      const { graph, completeness, hasMore, queryHasMore, queryNextCursor, history: hs, selfId } = projection.value;
       const q = filterSig.value;
 
       // Freeze unread watermark on initial entry so new incoming arrivals never erase the user's reading place.
@@ -588,7 +617,7 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         : rawBuilt.rows;
       const built = stableRows === rawBuilt.rows ? rawBuilt : { ...rawBuilt, rows: stableRows };
       const anyStreaming = filtered.length > 0 && filtered[filtered.length - 1]!.status === 'streaming';
-      return { graph, completeness, q, wm, activeChannel, channelMessages, filtered, built, anyStreaming };
+      return { graph, completeness, hasMore, queryHasMore, queryNextCursor, history: hs, q, wm, activeChannel, channelMessages, filtered, built, anyStreaming };
     });
 
     let lastRowsRef: readonly StreamRow[] | null = null;
@@ -671,10 +700,20 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       const total = vm.graph.omniMessages.length;
       const count = vm.built.rows.length;
       const isOffline = syncPhase === 'offline' || vm.completeness === 'stale-offline';
-      const isHydrating = total === 0 && vm.completeness !== 'complete' && !isOffline;
+      const wantBackfill = !hasFilter && vm.channelMessages.length === 0
+        && shouldAutoFetchHistory(vm.history, vm.queryHasMore, vm.queryNextCursor, vm.completeness === 'complete', isOffline);
+      if (wantBackfill) {
+        const wantKey = historyScopeKey(historyScopeSig.peek());
+        queueMicrotask(() => {
+          if (!sig.aborted && history.state.peek().scopeKey === wantKey) void history.loadMore().catch(() => undefined);
+        });
+      }
+      const pagingEmpty = !hasFilter && vm.channelMessages.length === 0 && (wantBackfill || Boolean(vm.history?.loading));
+      const isHydrating = (total === 0 && vm.completeness !== 'complete' && !isOffline) || pagingEmpty;
       const retainRendered = isHydrating && !hasFilter && lastRenderedChannel === vm.activeChannel && lastRowsRef !== null && lastRowsRef.length > 0;
       const isOfflineEmpty = total === 0 && isOffline;
       const isEmpty = !isHydrating && !isOfflineEmpty && count === 0;
+      feed.hasMore = !hasFilter && !isOfflineEmpty && !isEmpty && vm.hasMore;
 
       stateCard.hidden = !isOfflineEmpty && !isEmpty;
       feed.hidden = (isHydrating && !retainRendered) || isOfflineEmpty || isEmpty;
@@ -724,6 +763,9 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
           followSend = isNewLocalSend(vm.built.rows);
           lastRowsRef = vm.built.rows;
           applyFeedItemsPreservingFocus(doc, feed, vm.built.rows);
+          if (latestActivityByThread.size > 0) {
+            syncMountedFeedActivity(feed, latestActivityByThread, latestActivityByThread);
+          }
         }
         if (focusId && focusId !== lastFocusedParam && vm.graph.messagesById.has(focusId)) {
           lastFocusedParam = focusId;
@@ -745,13 +787,17 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
     effect(() => {
       const actors = actorsQuery.value.items;
       const wakeNodes = wakesQuery.value.items;
+      const rawOptimistic = previewStore.optimisticWakes.value;
       const tq = taskQuerySig.value;
-      const taskItems = tq ? tq.value.items : [];
+      const extraTaskItems = tq ? tq.value.items : [];
       const tick = activityTick.value;
+      void inChatSig.value;
+      void activeThreadSig.value;
       clearActivityTimer();
 
       const anyActive = hasAnyActiveTurn(actors);
-      if (actors.length === 0 || (!anyActive && wakeNodes.length === 0)) {
+      if (anyActive) void previewStore.version.value;
+      if (actors.length === 0 || (!anyActive && wakeNodes.length === 0 && rawOptimistic.length === 0)) {
         if (latestActivityByThread.size > 0) {
           const prev = latestActivityByThread;
           latestActivityByThread = new Map();
@@ -760,53 +806,34 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
         return;
       }
 
-      const messagesById = projection.value.graph.messagesById;
-      const edges = anyActive
-        ? collectGraphEdges(ctx.state, [], actors, undefined, mountOpts.getEdges)
-        : [];
-      let taskById: Map<string, NodeRecord> | null = null;
-      const stateNodeFn = typeof ctx.state.node === 'function' ? ctx.state.node.bind(ctx.state) : null;
-      const lookupNode = (id: string): NodeLookupRef | undefined => {
-        if (taskItems.length > 0) {
-          if (!taskById) {
-            taskById = new Map();
-            for (const tn of taskItems) taskById.set(tn.id, tn);
-          }
-          const hit = taskById.get(id);
-          if (hit) return hit;
-        }
-        return stateNodeFn ? stateNodeFn(id).value : undefined;
-      };
-
       const nowMs = nowFn();
-      const res = projectThreadActivity({
+      const { res, byThread, nextExpiryMs } = projectLiveActivity(previewStore, {
         actors,
         wakeNodes,
-        messagesById,
-        edges,
-        lookupNode,
+        rawOptimistic,
+        messagesById: projection.value.graph.messagesById,
+        edges: anyActive ? collectGraphEdges(ctx.state, [], actors, undefined, mountOpts.getEdges) : [],
+        nodeLists: [taskQuery.value.items, extraTaskItems],
+        state: ctx.state,
         nowMs,
         previousByThread: latestActivityByThread,
-        ...(mountOpts.staleAfterSecs !== undefined ? { staleAfterSecs: mountOpts.staleAfterSecs } : {}),
-        ...(mountOpts.pendingWakeTtlMs !== undefined ? { pendingWakeTtlMs: mountOpts.pendingWakeTtlMs } : {}),
+        staleAfterSecs: mountOpts.staleAfterSecs,
+        pendingWakeTtlMs: mountOpts.pendingWakeTtlMs,
       });
 
       const prev = latestActivityByThread;
-      latestActivityByThread = res.byThread;
-      if (syncMountedFeedActivity(feed, prev, res.byThread)) drv.bumpEpoch();
+      latestActivityByThread = byThread;
+      if (syncMountedFeedActivity(feed, prev, byThread)) drv.bumpEpoch();
 
       if (res.unresolvedRefs.length > 0 && !taskQueryStarted && !sig.aborted) {
         taskQueryStarted = true;
         taskQuerySig.value = queryNodes(ctx.state, undefined, sig, ['task', 'review']);
       }
 
-      if (res.nextExpiryMs !== null && !sig.aborted) {
-        const delay = Math.max(25, Math.min(60_000, res.nextExpiryMs - nowMs + 25));
-        activityExpiryTimer = setTimeout(() => {
-          activityExpiryTimer = null;
-          if (!sig.aborted) activityTick.value = tick + 1;
-        }, delay);
-      }
+      activityExpiryTimer = scheduleActivityExpiry(nextExpiryMs, nowMs, sig, () => {
+        activityExpiryTimer = null;
+        activityTick.value = tick + 1;
+      });
     }, { signal: sig, owner: ctx.owner });
 
     // Restore keyboard focus directly to the originating message when `swarm.thread` closes (`0px` scroll drift).
@@ -862,19 +889,43 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
           replyTo,
           typeof args['channel'] === 'string' ? args['channel'] : null,
         );
-        const entry = await enqueueSwarmMessage(ctx.state, bus, {
+        const clientOpId = opId?.trim() || mintClientOpId(createdAt);
+        const msgId = typeof args['id'] === 'string' && args['id'].trim() ? args['id'].trim() : `msg-${clientOpId}`;
+        const curMsgs = replyTo
+          ? (latestMessagesById.size > 0 ? latestMessagesById : projection.peek().graph.messagesById)
+          : latestMessagesById;
+        const parent = replyTo ? curMsgs.get(replyTo) : undefined;
+        recordLiveOptimisticSend(previewStore, {
+          isLive: (ctx.state.sync?.peek().phase ?? 'live') === 'live' && !author.startsWith('agent:'),
+          actors: actorsQuery.peek().items,
+          messageId: msgId,
           text,
           replyTo,
-          ...(targetChannel !== MAIN_CHANNEL ? { channel: targetChannel } : {}),
-          createdAt,
-          clientOpId: opId,
-          author,
-          ...(typeof args['id'] === 'string' ? { id: args['id'] } : {}),
-          ...(attachments.length ? { attachments } : {}),
-          ...(Array.isArray(args['about']) ? { about: args['about'] as string[] } : {}),
-          ...(Array.isArray(args['tags']) ? { tags: args['tags'] as string[] } : {}),
+          rootId: replyTo ? (parent?.rootId ?? parent?.id ?? replyTo) : msgId,
+          sentAtMs: nowFn(),
+          staleAfterSecs: mountOpts.staleAfterSecs,
+          messagesById: curMsgs,
         });
+        let entry: Awaited<ReturnType<typeof enqueueSwarmMessage>>;
+        try {
+          entry = await enqueueSwarmMessage(ctx.state, bus, {
+            text,
+            replyTo,
+            ...(targetChannel !== MAIN_CHANNEL ? { channel: targetChannel } : {}),
+            createdAt,
+            clientOpId,
+            author,
+            id: msgId,
+            ...(attachments.length ? { attachments } : {}),
+            ...(Array.isArray(args['about']) ? { about: args['about'] as string[] } : {}),
+            ...(Array.isArray(args['tags']) ? { tags: args['tags'] as string[] } : {}),
+          });
+        } catch (err) {
+          previewStore.clearOptimisticSend(msgId);
+          throw err;
+        }
         if (entry.status === 'failed' || entry.status === 'conflict') {
+          previewStore.clearOptimisticSend(msgId);
           const reason = entry.error?.message
             ?? entry.conflict?.reason
             ?? (entry.status === 'conflict' ? 'Message send conflicted' : 'Message send failed');

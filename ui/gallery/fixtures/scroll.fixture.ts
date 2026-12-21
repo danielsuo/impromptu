@@ -25,6 +25,21 @@ export const scrollFixture: ComponentFixture = {
           sc.appendChild(row);
         }
         sc.onRefresh = async () => { await Promise.resolve(); };
+        let oldest = 1;
+        sc.hasMore = true;
+        sc.onLoadMore = async () => {
+          await Promise.resolve();
+          const frag = document.createDocumentFragment();
+          for (let i = oldest - 6; i < oldest; i++) {
+            const row = document.createElement('div');
+            row.dataset['key'] = `entry-${i}`;
+            row.textContent = `Entry #${i} — earlier history`;
+            frag.appendChild(row);
+          }
+          oldest -= 6;
+          sc.prepend(frag);
+          sc.hasMore = oldest > -11;
+        };
         host.appendChild(sc);
         return sc;
       },

@@ -2119,4 +2119,80 @@ describe('M2a cross-module boundary regressions', () => {
       if (prevDoc) Object.defineProperty(g, 'document', prevDoc); else delete g['document'];
     }
   });
+
+  it('task-47: StoreTransport surfaces hasMore=true (nextCursor=null, totalExact=null) when StoreRead::Nodes hits the 100/500 server cap', async () => {
+    let nextCount = 0;
+    const tr = createStoreTransport({
+      useSharedWorker: false,
+      fetch: async () => {
+        const nodes = Array.from({ length: nextCount }, (_, i) => makeNode(`m-${i}`, 1, { body: `msg ${i}` }));
+        return new Response(JSON.stringify({ Nodes: nodes }), {
+          status: 200,
+          headers: { 'content-type': 'application/json', 'x-imp-store-seq': '10' },
+        });
+      },
+    });
+    const ac = new AbortController();
+    try {
+      nextCount = 99;
+      const r99 = await tr.read('default', { kind: 'nodes', anyTags: ['message', 'post'] }, ac.signal);
+      assert.equal(r99.kind, 'nodes');
+      assert.equal(r99.hasMore, false);
+      assert.equal(r99.totalExact, 99);
+      assert.equal(r99.nextCursor, null);
+
+      nextCount = 100;
+      const r100 = await tr.read('default', { kind: 'nodes', anyTags: ['message', 'post'] }, ac.signal);
+      assert.equal(r100.kind, 'nodes');
+      assert.equal(r100.hasMore, true);
+      assert.equal(r100.totalExact, null);
+      assert.equal(r100.nextCursor, null);
+
+      nextCount = 500;
+      const r500 = await tr.read('default', { kind: 'nodes', tags: ['message'], limit: 500 }, ac.signal);
+      assert.equal(r500.kind, 'nodes');
+      assert.equal(r500.hasMore, true);
+      assert.equal(r500.totalExact, null);
+      assert.equal(r500.nextCursor, null);
+
+      nextCount = 120;
+      const r120 = await tr.read('default', { kind: 'nodes', tags: ['message'], limit: 200 }, ac.signal);
+      assert.equal(r120.kind, 'nodes');
+      assert.equal(r120.hasMore, false);
+      assert.equal(r120.totalExact, 120);
+    } finally {
+      ac.abort();
+      tr.close();
+    }
+  });
+
+  it('forwards trace_delta and trace_reset events only to subscribed ports', () => {
+    const streams: FakeEventSource[] = [];
+    const hub = createSseMuxHub({
+      heartbeatMs: 0,
+      createEventSource: (u) => { const es = new FakeEventSource(u); streams.push(es); return es; },
+      probeAuth: async () => false,
+    });
+    const sub = makeMuxPortPair();
+    const idle = makeMuxPortPair();
+    hub.attachPort(sub.worker);
+    hub.attachPort(idle.worker);
+    sub.client.send({ type: 'subscribe', tabId: 't-sub', cursors: [{ storeId: 'default', storeUid: 'u1', sinceSeq: 1, schemaVersion: 1 }] });
+    streams[0]!.open();
+    const thought = {
+      seq: 12, agent_id: 'lead-f-99', turn: 2, step: 1, kind: 'model.thought', created_at: 1000,
+      payload: { text: 'Inspecting reply root' },
+    };
+    const toolCall = {
+      seq: 13, agent_id: 'lead-f-99', turn: 2, step: 1, kind: 'tool.call', created_at: 1010,
+      payload: { id: 'c1', name: 'read_file' },
+    };
+    streams[0]!.emit('trace_delta', thought);
+    streams[0]!.emit('trace_delta', toolCall);
+    streams[0]!.emit('trace_reset', {});
+    const traces = sub.client.msgs.filter((m): m is Extract<SseWorkerMsg, { type: 'trace' }> => m.type === 'trace').map((m) => m.payload);
+    assert.deepEqual(traces, [thought, toolCall, null]);
+    assert.equal(idle.client.msgs.some((m) => m.type === 'trace'), false);
+    hub.dispose();
+  });
 });

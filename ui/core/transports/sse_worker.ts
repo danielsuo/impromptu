@@ -18,7 +18,7 @@ export type SseWorkerMsg =
   | { readonly type: 'event'; readonly tabId: string; readonly event: WireStoreEvent }
   | { readonly type: 'resync'; readonly tabId: string; readonly resync: WireResync }
   | { readonly type: 'ui_version'; readonly tabId: string; readonly uiVersion: string }
-  | { readonly type: 'ui_drive_req'; readonly tabId: string; readonly payload: unknown }
+  | { readonly type: 'ui_drive_req' | 'trace'; readonly tabId: string; readonly payload: unknown }
   | { readonly type: 'status'; readonly tabId: string; readonly state: ConnectionState; readonly silent?: boolean }
   | { readonly type: 'ping' | 'locked'; readonly tabId: string };
 export interface MuxPort { onmessage: ((ev: MessageEvent) => void) | null; postMessage(msg: SseWorkerMsg): void; start?(): void; close?(): void; }
@@ -60,8 +60,7 @@ export async function probeAuthStatus(url: string, fx: typeof fetch | undefined 
   if (typeof fx !== 'function') return false;
   try {
     const r = await fx(url, { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(ms) });
-    if (r.status === 401 || r.status === 403) return true;
-    if (!r.ok) return false;
+    if (!r.ok) return r.status === 401 || r.status === 403;
     const d: unknown = await r.json().catch(() => null);
     return isO(d) && d.auth_required === true && d.authenticated === false;
   } catch { return false; }
@@ -82,7 +81,7 @@ export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
     shut = (): void => { live = false; esKey = ''; if (es) { es.onopen = es.onerror = null; try { es.close(); } catch {} es = null; } },
     send = (p: MuxPort, m: SseWorkerMsg): void => { try { p.postMessage(m); } catch { drop(p); } },
     bstat = (state: ConnectionState, silent?: boolean): void => {
-      for (let [p, s] of [...ports]) if (s.tabId && s.subs.size) send(p, silent === undefined ? { type: 'status', tabId: s.tabId, state } : { type: 'status', tabId: s.tabId, state, silent });
+      for (let [p, s] of [...ports]) if (s.tabId && s.subs.size) send(p, { type: 'status', tabId: s.tabId, state, ...(silent !== undefined && { silent }) });
     },
     gc = (): boolean => {
       let used = new Set<string>(), chg = false;
@@ -115,8 +114,8 @@ export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
           setIf(r, 'headSeq', head); setIf(r, 'eventsFloorSeq', d.events_floor_seq, isQ);
           setIf(r, 'requestedSince', d.requested_since, isQ); setIf(r, 'maxGap', d.max_gap, isQ);
           if (x) {
-            if (isS(r.storeUid)) x.storeUid = r.storeUid;
-            if (isQ(r.schemaVersion)) x.schemaVersion = r.schemaVersion;
+            setIf(x as unknown as Record<string, unknown>, 'storeUid', r.storeUid, isS);
+            setIf(x as unknown as Record<string, unknown>, 'schemaVersion', r.schemaVersion, isQ);
             if (head !== undefined) { x.sinceSeq = head; if (x.storeUid) x.meta = { storeId, storeUid: x.storeUid, schemaVersion: x.schemaVersion ?? 0, headSeq: head, eventsFloorSeq: (r.eventsFloorSeq as number) || 0 }; }
           }
           for (let [p, s] of [...ports]) if (s.subs.has(storeId)) { if (head !== undefined) s.subs.set(storeId, head); send(p, { type: 'resync', tabId: s.tabId, resync: r as unknown as WireResync }); }
@@ -162,6 +161,8 @@ export function createSseMuxHub(o: SseMuxHubOptions = {}): SseMuxHub {
         let t = str(d.tab_id) || str(d.tabId);
         if (t) for (let [p, s] of [...ports]) if (s.tabId === t) send(p, { type: 'ui_drive_req', tabId: t, payload: d });
       });
+      on('trace_delta', (d) => { for (let [p, s] of [...ports]) if (s.tabId && s.subs.size) send(p, { type: 'trace', tabId: s.tabId, payload: d }); });
+      on('trace_reset', () => { for (let [p, s] of [...ports]) if (s.tabId && s.subs.size) send(p, { type: 'trace', tabId: s.tabId, payload: null }); });
       src.onerror = () => {
         if (es !== src || dead) return; shut(); let g = ++tries;
         void probe(authUrl).then((denied) => {

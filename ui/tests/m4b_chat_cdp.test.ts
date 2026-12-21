@@ -2592,4 +2592,70 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
     assert.equal(tail.goodStart, '12');
     assert.equal(compAfter, '10.');
   });
+
+  it('task-47: <imp-feed has-more> delegates upward paging to <imp-scroll>, preserves anchor after fixed thread root, and keeps live tail unpinned', async () => {
+    const r = await cdp.eval<Record<string, unknown>>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const frames = async (n = 2) => { for (let i = 0; i < n; i++) await new Promise((res) => requestAnimationFrame(res)); };
+      const mk = (id, h) => ({ id, h });
+      const feed = document.createElement('imp-feed');
+      feed.style.blockSize = '240px';
+      feed.style.inlineSize = '320px';
+      feed.renderItem = (it, _i, prev) => {
+        const el = prev ?? document.createElement('div');
+        el.style.blockSize = it.h + 'px';
+        el.textContent = it.id;
+        return el;
+      };
+      // Thread-like rows: fixed root + divider + replies r-10..r-19.
+      const root = mk('root:t1', 50), div = mk('divider:t1', 24);
+      let replies = Array.from({ length: 10 }, (_, i) => mk('r-' + (10 + i), 56));
+      let loads = 0;
+      feed.hasMore = true;
+      feed.onLoadOlder = async () => {
+        loads++;
+        await Promise.resolve();
+        const older = Array.from({ length: 8 }, (_, i) => mk('r-' + (2 + i), i % 2 ? 84 : 48));
+        replies = [...older, ...replies];
+        feed.hasMore = false;
+        feed.items = [root, div, ...replies];
+      };
+      feed.items = [root, div, ...replies];
+      stage.appendChild(feed);
+      await frames(3);
+      const sc = feed.scrollerElement;
+      // Scroll upward into top 64px so r-10 is visible below root+divider, triggering <imp-scroll> loadMore.
+      sc.scrollTop = 20;
+      sc.dispatchEvent(new Event('scroll'));
+      // Wait for async loadOlder + RAF settle.
+      const beforeR10 = feed.querySelector('[data-key="r-10"]')?.getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      await frames(4);
+      const afterR10 = feed.querySelector('[data-key="r-10"]')?.getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      const driftPx = Math.abs(afterR10 - beforeR10);
+      const unreadAfterPrepend = feed.unreadCount.value;
+      const pinnedAfterPrepend = feed.pinned.value;
+      const scState = sc.getAttribute('data-load-state');
+      // Concurrent live SSE tail append while reading older replies stays unpinned and increments unread by 1.
+      const topBeforeTail = sc.scrollTop;
+      replies = [...replies, mk('r-live', 60)];
+      feed.items = [root, div, ...replies];
+      await frames(2);
+      const topDriftOnTail = Math.abs(sc.scrollTop - topBeforeTail);
+      const unreadAfterTail = feed.unreadCount.value;
+      const pinnedAfterTail = feed.pinned.value;
+      // Exhausted loadOlder() is a no-op.
+      await feed.loadOlder();
+      stage.replaceChildren();
+      return { loads, driftPx, unreadAfterPrepend, pinnedAfterPrepend, scState, topDriftOnTail, unreadAfterTail, pinnedAfterTail };
+    })()`);
+    assert.equal(r['loads'], 1);
+    assert.ok((r['driftPx'] as number) <= 1, `expected <= 1px thread-reply anchor drift, got ${r['driftPx']}`);
+    assert.equal(r['unreadAfterPrepend'], 0);
+    assert.equal(r['pinnedAfterPrepend'], false);
+    assert.equal(r['scState'], 'exhausted');
+    assert.ok((r['topDriftOnTail'] as number) <= 1, `expected <= 1px tail drift, got ${r['topDriftOnTail']}`);
+    assert.equal(r['unreadAfterTail'], 1);
+    assert.equal(r['pinnedAfterTail'], false);
+  });
 });

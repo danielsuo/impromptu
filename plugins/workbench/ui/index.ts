@@ -14,6 +14,8 @@ export {
   WORKBENCH_VIEW_UNREAD_EVENT,
   type AuthRequiredHandlerOptions,
   type FeedMessageItem,
+  type WorkbenchFeedCursor,
+  type WorkbenchFeedPage,
   type HotReloadController,
   type HotReloadControllerOptions,
   type HotReloadOutcome,

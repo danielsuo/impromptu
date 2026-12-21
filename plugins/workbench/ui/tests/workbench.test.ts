@@ -49,9 +49,11 @@ if (typeof globalThis.HTMLElement === 'undefined') {
 const [
   keyMod,
   wb,
+  shellMod,
 ] = await Promise.all([
   import('@imp/core/key'),
   import('../index.ts'),
+  import('../shell.ts'),
 ]);
 
 const { createKeyEngine } = keyMod;
@@ -3024,5 +3026,148 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     adapter.close();
     await adapter.saveLocal('afterClose', 1);
     assert.equal(backing.has(wb.WORKBENCH_LOCAL_STORAGE_KEY), false);
+  });
+
+  it('task-47: fetchBootstrap flags 500-node cap and fetchOlderMessages pages /api/feed with deterministic tie order & 404 thread handling', async () => {
+    const calls: string[] = [];
+    const fakeFetch = (async (input: string | URL) => {
+      const url = String(input);
+      calls.push(url);
+      if (url === '/api/read') {
+        const nodes = Array.from({ length: 500 }, (_, i) => ({
+          id: i === 0 ? 'm-a' : i === 1 ? 'm-B' : `m-${String(i).padStart(3, '0')}`,
+          owner: 'agent:lead',
+          updated_at: i < 2 ? 100 : 200 + i,
+          body: { body: `msg ${i}`, ...(i < 2 ? { created_at: 100 } : {}) },
+        }));
+        return new Response(JSON.stringify({ Snapshot: { results: [{ Nodes: [] }, { Nodes: nodes }] } }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (url.includes('thread_root_id=missing')) {
+        return new Response(JSON.stringify({ error: 'not found' }), { status: 404 });
+      }
+      if (url.includes('thread_root_id=t-1')) {
+        return new Response(JSON.stringify({
+          ok: true,
+          root: { id: 't-1', owner: 'human:owner', created_at: 50, body: { body: 'root' } },
+          replies: [{ id: 'r-1', owner: 'agent:w1', created_at: 60, body: { body: 'edge-only reply' } }],
+          has_more: false,
+          next_cursor: null,
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        posts: [{ id: 'm-old', owner: 'human:owner', created_at: 40, body: { body: 'older' } }],
+        has_more: true,
+        next_cursor: { before_ts: 40, before_id: 'm-old' },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }) as unknown as typeof fetch;
+
+    const api = wb.createHttpWorkbenchBackend(fakeFetch);
+    const boot = await api.fetchBootstrap({ includeMessages: true, viewerUserName: 'dana' });
+    assert.equal(boot.hasMoreMessages, true);
+    assert.deepEqual(boot.messages.slice(0, 2).map((m) => [m.id, m.createdMs]), [['m-B', 100], ['m-a', 100]]);
+
+    const chPage = await api.fetchOlderMessages!({
+      channel: 'main',
+      cursor: { beforeTs: 100, beforeId: 'm-B' },
+      limit: 50,
+      viewerUserName: 'dana',
+    });
+    assert.equal(chPage.hasMore, true);
+    assert.deepEqual(chPage.nextCursor, { beforeTs: 40, beforeId: 'm-old' });
+    assert.equal(chPage.messages[0]?.author, 'dana');
+    assert.equal(chPage.messages[0]?.createdMs, 40);
+
+    const thPage = await api.fetchOlderMessages!({ threadRootId: 't-1', cursor: null, limit: 25 });
+    assert.equal(thPage.hasMore, false);
+    assert.equal(thPage.nextCursor, null);
+    assert.deepEqual(thPage.messages.map((m) => [m.id, m.threadId, m.replyTo]), [['t-1', '', ''], ['r-1', 't-1', 't-1']]);
+
+    const miss = await api.fetchOlderMessages!({ threadRootId: 'missing', cursor: null });
+    assert.deepEqual(miss, { messages: [], hasMore: false, nextCursor: null });
+
+    assert.deepEqual(calls.slice(1), [
+      '/api/feed?channel=main&limit=50&before_ts=100&before_id=m-B',
+      '/api/feed?thread_root_id=t-1&limit=25',
+      '/api/feed?thread_root_id=missing&limit=50',
+    ]);
+  });
+
+  it('projects allowlisted trace_delta payloads into compact imp-trace-progress details (task-46)', () => {
+    assert.deepEqual(
+      shellMod.projectTraceProgressDetail({
+        seq: 12,
+        agent_id: 'agent:lead-f-99',
+        turn: 2,
+        step: 1,
+        kind: 'model.thought',
+        created_at: 1000,
+        payload: { text: 'Inspecting reply root', signature: 'must-drop' },
+      }),
+      { seq: 12, agentId: 'lead-f-99', turn: 2, step: 1, kind: 'model.thought', createdAt: 1000, text: 'Inspecting reply root' },
+    );
+    assert.deepEqual(
+      shellMod.projectTraceProgressDetail({
+        seq: 13,
+        agent_id: 'lead-f-99',
+        turn: 2,
+        step: 1,
+        kind: 'tool.call',
+        created_at: 1010,
+        payload: { id: 'c1', name: 'read_file', args: { secret: 'ignored' } },
+      }),
+      { seq: 13, agentId: 'lead-f-99', turn: 2, step: 1, kind: 'tool.call', createdAt: 1010, tool: 'read_file', callId: 'c1' },
+    );
+    assert.deepEqual(
+      shellMod.projectTraceProgressDetail({
+        seq: 14,
+        agent_id: 'lead-f-99',
+        turn: 2,
+        step: 1,
+        kind: 'tool.done',
+        created_at: 1015,
+        payload: { id: 'c1', name: 'read_file', ok: true, output: 'ignored' },
+      }),
+      { seq: 14, agentId: 'lead-f-99', turn: 2, step: 1, kind: 'tool.done', createdAt: 1015, tool: 'read_file', callId: 'c1', ok: true },
+    );
+    assert.deepEqual(
+      shellMod.projectTraceProgressDetail({
+        seq: 15,
+        agent_id: 'lead-f-99',
+        turn: 2,
+        step: 1,
+        kind: 'step.done',
+        created_at: 1020,
+        payload: { thought: 'Done checking', endpoint: 'must-drop', text: 'draft-ignored' },
+      }),
+      { seq: 15, agentId: 'lead-f-99', turn: 2, step: 1, kind: 'step.done', createdAt: 1020, text: 'Done checking' },
+    );
+    assert.equal(
+      shellMod.projectTraceProgressDetail({
+        seq: 16,
+        agent_id: 'lead-f-99',
+        turn: 2,
+        step: 1,
+        kind: 'model.chunk',
+        created_at: 1025,
+        payload: { text: 'draft reply must stay out of trace progress' },
+      }),
+      null,
+    );
+    assert.equal(
+      shellMod.projectTraceProgressDetail({
+        seq: 17,
+        agent_id: 'agent:   ',
+        turn: 2,
+        step: 1,
+        kind: 'turn.done',
+        created_at: 1030,
+        payload: { status: 'completed' },
+      }),
+      null,
+    );
   });
 });

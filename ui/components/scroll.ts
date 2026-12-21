@@ -1,4 +1,4 @@
-// <imp-scroll> — native 60fps scroll container, sticky pin="bottom", native OS overscroll & opt-in root PTR (ui/SPEC.md §7.2.1, §7.3 #77).
+// <imp-scroll> — native 60fps scroll container, sticky pin="bottom", opt-in root PTR & progressive load-more (ui/SPEC.md §7.2.1, §7.3 #77).
 import { type DrivableHandle, attachDrivable } from '../core/drivable';
 import { getActiveModalRoot } from '../core/focus';
 import { isInOsEdgeGuard } from '../core/gesture';
@@ -8,21 +8,31 @@ import { type ReadonlySignal, type Signal, computed, effect, signal } from '../c
 
 export type ScrollAxis = 'y' | 'x' | 'both';
 export type ScrollPin = 'none' | 'bottom';
+export type ScrollLoadDir = 'start' | 'end';
+export type ScrollLoadMoreState = 'idle' | 'loading' | 'error' | 'exhausted';
 export type ScrollRefreshHandler = () => Promise<void>;
+export type ScrollLoadMoreHandler = () => void | Promise<void>;
+interface StartAnchor { readonly el: HTMLElement | null; readonly relTop: number; readonly top: number; readonly h: number; }
 export const BOTTOM_THRESHOLD_PX = 24;
+export const LOAD_MORE_THRESHOLD_PX = 64;
 const PTR_THRESHOLD_PX = 64, PTR_SLOP_PX = 10, BOUNDARY_EPS_PX = 1;
 const PTR_BLOCK_SEL = 'dialog,imp-dialog,imp-sheet,imp-drawer,[role="dialog"],[role="alertdialog"],[aria-modal="true"],[data-overlay],[data-ptr-block]';
 
 export class ImpScroll extends HTMLElement {
-  static readonly observedAttributes = ['axis', 'pin', 'bounce', 'fade'];
+  static readonly observedAttributes = ['axis', 'pin', 'bounce', 'fade', 'has-more', 'load-dir'];
   private readonly _atBottom: Signal<boolean> = signal(true); private readonly _unread: Signal<number> = signal(0);
-  private readonly _refreshing: Signal<boolean> = signal(false); private readonly _pinSig: Signal<ScrollPin> = signal('none');
+  private readonly _refreshing: Signal<boolean> = signal(false); private readonly _loadingMore: Signal<boolean> = signal(false);
+  private readonly _pinSig: Signal<ScrollPin> = signal('none');
   private _onRefresh: ScrollRefreshHandler | null = null; private _inflight: Promise<void> | null = null;
-  private _ac: AbortController | null = null; private _ptrAc: AbortController | null = null;
+  private _onLoadMore: ScrollLoadMoreHandler | null = null; private _moreInflight: Promise<void> | null = null;
+  private _ac: AbortController | null = null; private _ptrAc: AbortController | null = null; private _morePressAc: AbortController | null = null;
   private _mo: MutationObserver | null = null; private _ro: ResizeObserver | null = null;
   private _jumpAnchor: HTMLDivElement | null = null; private _jumpBtn: HTMLButtonElement | null = null;
+  private _moreEl: HTMLDivElement | null = null; private _moreStatus: HTMLSpanElement | null = null;
+  private _moreLabel: HTMLSpanElement | null = null; private _moreBtn: HTMLButtonElement | null = null;
   private _drivable: DrivableHandle | null = null; private _followRaf: number | null = null;
   private _pinned = true; private _autoScroll = false; private _mutating = false; private _lastTop = 0; private _lastCh = 0; private _lastH = 0;
+  private _moreBusy = false; private _moreError = false; private _moreArmed = true; private _moreSeen = false; private _moreAnchored = false;
 
   get axis(): ScrollAxis { const v = this.getAttribute('axis'); return v === 'x' || v === 'both' ? v : 'y'; }
   set axis(v: ScrollAxis) { this.setAttribute('axis', v === 'x' || v === 'both' ? v : 'y'); }
@@ -32,11 +42,24 @@ export class ImpScroll extends HTMLElement {
   set bounce(v: boolean) { this.setAttribute('bounce', v ? 'true' : 'false'); }
   get fade(): boolean { return this.hasAttribute('fade') && this.getAttribute('fade') !== 'false'; }
   set fade(v: boolean) { this.toggleAttribute('fade', v); }
+  get hasMore(): boolean { return this.hasAttribute('has-more') && this.getAttribute('has-more') !== 'false'; }
+  set hasMore(v: boolean) { this.toggleAttribute('has-more', Boolean(v)); }
+  get loadDir(): ScrollLoadDir { const v = this.getAttribute('load-dir'); return v === 'start' || v === 'end' ? v : (this.pin === 'bottom' ? 'start' : 'end'); }
+  set loadDir(v: ScrollLoadDir) { this.setAttribute('load-dir', v === 'start' ? 'start' : 'end'); }
   get onRefresh(): ScrollRefreshHandler | null { return this._onRefresh; }
   set onRefresh(fn: ScrollRefreshHandler | null) { this._onRefresh = fn; if (this.isConnected) { this._bindPtr(); this._drivable?.bumpEpoch(); } }
+  get onLoadMore(): ScrollLoadMoreHandler | null { return this._onLoadMore; }
+  set onLoadMore(fn: ScrollLoadMoreHandler | null) { this._onLoadMore = typeof fn === 'function' ? fn : null; if (this.isConnected) { this._syncMore(); this._drivable?.bumpEpoch(); } }
   get atBottom(): ReadonlySignal<boolean> { return this._atBottom; }
   get unreadCount(): ReadonlySignal<number> { return this._unread; }
   get refreshing(): ReadonlySignal<boolean> { return this._refreshing; }
+  get loadingMore(): ReadonlySignal<boolean> { return this._loadingMore; }
+  scrollToOffset(top: number): void {
+    const max = Math.max(0, this.scrollHeight - this.clientHeight); this._autoScroll = true;
+    try { this.scrollTop = Math.max(0, this.clientHeight > 0 ? Math.min(max, top) : top); this._lastTop = this.scrollTop; this._lastCh = this.clientHeight; this._lastH = this.scrollHeight; } finally { this._autoScroll = false; }
+    if (this._moreBusy) this._moreAnchored = true;
+    this._syncFade();
+  }
   scrollToBottom(opts?: { readonly behavior?: ScrollBehavior }): void {
     this._cancelFollow(); const target = Math.max(0, this.scrollHeight - this.clientHeight); this._autoScroll = true;
     try {
@@ -44,12 +67,16 @@ export class ImpScroll extends HTMLElement {
       else this.scrollTop = target;
       this._lastTop = this.scrollTop; this._lastCh = this.clientHeight; this._lastH = this.scrollHeight;
     } finally { this._autoScroll = false; }
+    if (this._moreBusy) this._moreAnchored = true;
+    if (this.loadDir === 'start') { this._moreArmed = true; if (this._moreError) { this._moreError = false; this._syncMore(); } }
     this._setBottom(true, true); this._syncFade();
   }
   scrollToTop(opts?: { readonly behavior?: ScrollBehavior }): void {
     this._cancelFollow();
     if (opts?.behavior === 'smooth' && getMotionScale(this) > 0 && typeof this.scrollTo === 'function') this.scrollTo({ top: 0, behavior: 'smooth' });
     else this.scrollTop = 0;
+    if (this._moreBusy) this._moreAnchored = true;
+    if (this.loadDir === 'end') { this._moreArmed = true; if (this._moreError) { this._moreError = false; this._syncMore(); } }
     this._lastTop = this.scrollTop; this._lastCh = this.clientHeight; this._lastH = this.scrollHeight; this._setBottom(this._distBottom() <= BOTTOM_THRESHOLD_PX, true); this._syncFade();
   }
   scrollToKey(key: string): boolean {
@@ -72,29 +99,62 @@ export class ImpScroll extends HTMLElement {
     });
     this._inflight = p; return p;
   }
+  loadMore(): Promise<void> {
+    if (this._moreInflight) return this._moreInflight;
+    if (!this.hasMore) return Promise.resolve();
+    const dir = this.loadDir, fn = this._onLoadMore;
+    if (!fn) { this._moreArmed = false; this.dispatchEvent(new CustomEvent('imp-load-more', { bubbles: true, composed: true, detail: { direction: dir } })); return Promise.resolve(); }
+    const start = dir === 'start', anchor = start && this.isConnected ? this._captureAnchor() : null;
+    this._moreBusy = true; this._moreError = false; this._moreArmed = false; this._moreAnchored = false;
+    this.dispatchEvent(new CustomEvent('imp-load-more', { bubbles: true, composed: true, detail: { direction: dir } }));
+    this._syncMore(); this._loadingMore.value = true; this._drivable?.bumpEpoch();
+    const p = Promise.resolve().then(() => fn()).catch((err: unknown) => { this._moreError = true; throw err; }).finally(() => {
+      const anchored = this._moreAnchored;
+      if (this.isConnected && start && this._mo?.takeRecords().length) { this._ensureMore(); if (this.pin === 'bottom') this._ensureJump(); }
+      const prevMoreH = start && this.isConnected && this._moreEl && !this._moreEl.hidden ? this._moreEl.offsetHeight : 0;
+      this._moreInflight = null; this._moreBusy = false; this._moreAnchored = false;
+      if (this.isConnected) {
+        this._syncMore();
+        const nextMoreH = start && this._moreEl && !this._moreEl.hidden ? this._moreEl.offsetHeight : 0;
+        if (start && anchor && !anchored) this._restoreAnchor(anchor);
+        else if (start && anchored && !(this.pin === 'bottom' && this._pinned) && nextMoreH !== prevMoreH) this.scrollToOffset(this.scrollTop + (nextMoreH - prevMoreH));
+      }
+      this._loadingMore.value = false;
+      if (this.isConnected) {
+        if (!this._moreError && this._edgeDist() > LOAD_MORE_THRESHOLD_PX) this._moreArmed = true;
+        if (this.clientHeight > 0) {
+          if (this._distBottom() <= BOTTOM_THRESHOLD_PX) this._setBottom(true, true);
+          else if (start && this._pinned) this._setBottom(false, true);
+        }
+        this._lastH = this.scrollHeight; this._syncFade(); this._drivable?.bumpEpoch();
+      }
+    });
+    this._moreInflight = p; return p;
+  }
 
   connectedCallback(): void {
-    for (const k of ['axis', 'pin', 'bounce', 'fade', 'onRefresh'] as const) {
+    for (const k of ['axis', 'pin', 'bounce', 'fade', 'hasMore', 'loadDir', 'onRefresh', 'onLoadMore'] as const) {
       if (Object.prototype.hasOwnProperty.call(this, k)) { const s = this as unknown as Record<string, unknown>, v = s[k]; delete s[k]; s[k] = v; }
     }
+    const doc = this.ownerDocument ?? document;
     if (!this._jumpAnchor) {
-      const a = document.createElement('div'), b = document.createElement('button');
+      const a = doc.createElement('div'), b = doc.createElement('button');
       a.className = 'imp-scroll-jump-anchor'; a.dataset['part'] = 'jump-anchor'; b.type = 'button'; b.dataset['part'] = 'jump'; b.textContent = 'Jump to latest'; b.hidden = true;
       a.appendChild(b); this._jumpAnchor = a; this._jumpBtn = b;
     }
     this._ac?.abort(); const ac = (this._ac = new AbortController());
     this._pinned = this.pin === 'bottom' || this._distBottom() <= BOTTOM_THRESHOLD_PX;
-    this._pinSig.value = this.pin; this._atBottom.value = this._pinned; this._unread.value = 0; this.toggleAttribute('data-at-bottom', this._pinned);
+    this._pinSig.value = this.pin; this._atBottom.value = this._pinned; this._unread.value = 0; this._moreArmed = true; this.toggleAttribute('data-at-bottom', this._pinned);
     presence(this._jumpBtn!, computed(() => this._pinSig.value === 'bottom' && !this._atBottom.value && this._unread.value > 0), { keepAlive: true, effect, signal: ac.signal });
     attachPress(this._jumpBtn!, { signal: ac.signal, onPress: () => this.scrollToBottom() });
     this.addEventListener('scroll', () => this._onScroll(), { passive: true, signal: ac.signal });
-    this._bindPtr();
+    this._bindPtr(); this._bindMorePress(); this._syncMore();
     if (this.pin === 'bottom') { this._ensureJump(); this._pinFlush(); } else { this._lastTop = this.scrollTop; this._lastCh = this.clientHeight; this._lastH = this.scrollHeight; }
     if (typeof MutationObserver === 'function') { this._mo = new MutationObserver((ms) => this._onMutate(ms)); this._mo.observe(this, { childList: true, subtree: true, characterData: true }); }
     if (typeof ResizeObserver === 'function') { this._ro = new ResizeObserver(() => { if (this.clientHeight <= 0) { if (this._pinned) { this._lastTop = 0; this._lastCh = 0; } return; } if (this.pin === 'bottom' && this._pinned) this._pinFlush(); else if (this._distBottom() <= BOTTOM_THRESHOLD_PX) this._setBottom(true, true); this._lastCh = this.clientHeight; this._lastH = this.scrollHeight; this._syncFade(); }); this._ro.observe(this); }
     this._drivable = attachDrivable(this, {
       kind: 'scroll', label: () => this.getAttribute('aria-label') ?? 'Scroll region',
-      state: () => ({ axis: this.axis, pin: this.pin, atBottom: this._atBottom.peek(), unreadCount: this._unread.peek(), refreshing: this._refreshing.peek() }),
+      state: () => ({ axis: this.axis, pin: this.pin, atBottom: this._atBottom.peek(), unreadCount: this._unread.peek(), refreshing: this._refreshing.peek(), hasMore: this.hasMore, loadDir: this.loadDir, loadingMore: this._loadingMore.peek() }),
       commands: [
         { id: 'scroll.to', title: 'Scroll to position', description: 'Scroll to top, bottom, or keyed item.', door: 'read', capabilities: ['ui.navigate'],
           argsSchema: { type: 'object', required: ['target'], additionalProperties: false, properties: { target: { type: 'string', enum: ['top', 'bottom', 'key'] }, key: { type: 'string' } } },
@@ -104,6 +164,8 @@ export class ImpScroll extends HTMLElement {
           run: (a) => { this.scrollPage(a['direction'] === 'up' ? 'up' : 'down'); return this.scrollTop; } },
         { id: 'scroll.refresh', title: 'Refresh', description: 'Trigger scroll pull-to-refresh callback.', door: 'read', capabilities: ['ui.read'],
           run: async () => { if (!this._onRefresh) return false; await this.refresh(); return true; } },
+        { id: 'scroll.load_more', title: 'Load more', description: 'Page in more items at the configured scroll edge.', door: 'read', capabilities: ['ui.read'],
+          run: async () => { if (!this.hasMore || !this._onLoadMore) return false; await this.loadMore(); return true; } },
       ],
     }, { signal: ac.signal });
     this._syncFade();
@@ -111,19 +173,84 @@ export class ImpScroll extends HTMLElement {
 
   disconnectedCallback(): void {
     this._cancelFollow(); this._mo?.disconnect(); this._mo = null; this._ro?.disconnect(); this._ro = null;
-    this._ptrAc?.abort(); this._ptrAc = null; this._ac?.abort(); this._ac = null; this._drivable = null;
+    this._morePressAc?.abort(); this._morePressAc = null; this._ptrAc?.abort(); this._ptrAc = null; this._ac?.abort(); this._ac = null; this._drivable = null;
   }
 
   attributeChangedCallback(name: string, prev: string | null, next: string | null): void {
     if (prev === next || !this.isConnected) return;
     if (name === 'axis') this._bindPtr();
-    if (name === 'pin') { this._pinSig.value = this.pin; this._lastCh = this.clientHeight; this._lastH = this.scrollHeight; if (this.pin === 'bottom') { this._ensureJump(); if (this._distBottom() <= BOTTOM_THRESHOLD_PX) { this._setBottom(true, false); this._pinFlush(); } } else { this._cancelFollow(); this._unread.value = 0; this._syncJump(); } }
+    if (name === 'pin') { this._pinSig.value = this.pin; this._lastCh = this.clientHeight; this._lastH = this.scrollHeight; if (this.pin === 'bottom') { this._ensureJump(); if (this._distBottom() <= BOTTOM_THRESHOLD_PX) { this._setBottom(true, false); this._pinFlush(); } } else { this._cancelFollow(); this._unread.value = 0; this._syncJump(); } this._syncMore(); }
+    if (name === 'has-more' || name === 'load-dir') { if (name === 'has-more' && this.hasMore) { this._moreError = false; this._moreArmed = true; } this._syncMore(); this._drivable?.bumpEpoch(); }
     this._syncFade();
   }
 
   private _distBottom(): number { return Math.max(0, this.scrollHeight - this.clientHeight - this.scrollTop); }
+  private _edgeDist(): number { return this.loadDir === 'start' ? this.scrollTop : this._distBottom(); }
   private _cancelFollow(): void { if (this._followRaf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this._followRaf); this._followRaf = null; }
   private _syncJump(): void { if (this._jumpBtn) { const n = this._unread.peek(); this._jumpBtn.textContent = n > 0 ? `Jump to latest (${n})` : 'Jump to latest'; } }
+  private _bindMorePress(): void {
+    this._morePressAc?.abort(); this._morePressAc = null;
+    if (!this._moreBtn || !this._ac || this._ac.signal.aborted) return;
+    const mac = (this._morePressAc = new AbortController());
+    attachPress(this._moreBtn, { signal: mac.signal, onPress: () => { void this.loadMore().catch(() => undefined); } });
+  }
+  private _ensureMore(): void {
+    const el = this._moreEl; if (!el || el.hidden) return;
+    const ref = this.loadDir === 'start' ? this.firstChild : (this._jumpAnchor?.parentElement === this ? this._jumpAnchor : null);
+    if (el.parentElement === this && (this.loadDir === 'start' ? el.previousSibling === null : el.nextSibling === ref)) return;
+    this._mutating = true; try { this.insertBefore(el, ref === el ? null : ref); } finally { this._mo?.takeRecords(); this._mutating = false; }
+  }
+  private _syncMore(): void {
+    const hm = this.hasMore, active = this._onLoadMore !== null || hm || this._moreBusy;
+    if (!active && !this._moreSeen) { this.removeAttribute('data-load-state'); this.removeAttribute('data-loading-more'); return; }
+    this._moreSeen = true;
+    const dir = this.loadDir, start = dir === 'start';
+    const st: ScrollLoadMoreState = this._moreBusy ? 'loading' : !hm ? 'exhausted' : this._moreError ? 'error' : 'idle';
+    this.setAttribute('data-load-state', st); this.toggleAttribute('data-loading-more', this._moreBusy);
+    const show = this._moreBusy || hm;
+    const wasShown = Boolean(this._moreEl && !this._moreEl.hidden && this._moreEl.parentElement === this);
+    if (!show) {
+      if (this._moreEl) this._moreEl.hidden = true;
+      if (wasShown && this.pin === 'bottom' && this._pinned && !this._moreBusy && this.clientHeight > 0) this._pinFlush();
+      return;
+    }
+    if (!this._moreEl) {
+      const doc = this.ownerDocument ?? document, el = doc.createElement('div'), status = doc.createElement('span');
+      const spin = doc.createElement('span'), lbl = doc.createElement('span'), btn = doc.createElement('button');
+      el.dataset['part'] = 'load-more';
+      status.dataset['part'] = 'load-more-status'; status.setAttribute('role', 'status'); status.setAttribute('aria-live', 'polite');
+      spin.className = 'imp-scroll-more-spinner'; spin.setAttribute('aria-hidden', 'true'); lbl.dataset['part'] = 'load-more-label';
+      btn.type = 'button'; btn.dataset['part'] = 'load-more-btn';
+      status.append(spin, lbl); el.append(status, btn);
+      this._moreEl = el; this._moreStatus = status; this._moreLabel = lbl; this._moreBtn = btn; this._bindMorePress();
+    }
+    this._moreEl.dataset['dir'] = dir; this._moreEl.hidden = false;
+    this._moreStatus!.hidden = !this._moreBusy; this._moreBtn!.hidden = this._moreBusy;
+    this._moreLabel!.textContent = start ? 'Loading earlier…' : 'Loading more…';
+    this._moreBtn!.textContent = this._moreError ? (start ? 'Retry loading earlier' : 'Retry loading more') : (start ? 'Load earlier' : 'Load more');
+    this._ensureMore();
+    if (!wasShown && this.pin === 'bottom' && this._pinned && !this._moreBusy && this.clientHeight > 0) this._pinFlush();
+  }
+  private _captureAnchor(): StartAnchor {
+    const base = this.getBoundingClientRect().top, keyed = this.querySelectorAll<HTMLElement>('[data-key]');
+    let pool: Iterable<Element> = keyed;
+    if (!keyed.length) {
+      const kids = Array.from(this.children).filter((c) => c !== this._jumpAnchor && c !== this._moreEl);
+      pool = kids.length === 1 && kids[0]!.children.length > 0 ? kids[0]!.children : kids;
+    }
+    for (const c of pool) {
+      if (c === this._jumpAnchor || c === this._moreEl || (this._moreEl && this._moreEl.contains(c))) continue;
+      const r = c.getBoundingClientRect();
+      if (r.bottom > base + 0.5) return { el: c as HTMLElement, relTop: r.top - base, top: this.scrollTop, h: this.scrollHeight };
+    }
+    return { el: null, relTop: 0, top: this.scrollTop, h: this.scrollHeight };
+  }
+  private _restoreAnchor(a: StartAnchor): void {
+    if (a.el && a.el.isConnected && this.contains(a.el)) {
+      const drift = a.el.getBoundingClientRect().top - this.getBoundingClientRect().top - a.relTop;
+      if (Math.abs(drift) > 0.25) this.scrollToOffset(this.scrollTop + drift);
+    } else if (this.scrollHeight > a.h) { this.scrollToOffset(a.top + (this.scrollHeight - a.h)); }
+  }
 
   private _bindPtr(): void {
     this._ptrAc?.abort(); this._ptrAc = null;
@@ -164,26 +291,38 @@ export class ImpScroll extends HTMLElement {
 
   private _onScroll(): void {
     const ch = this.clientHeight; if (ch <= 0) { if (this._pinned) { this._lastTop = 0; this._lastCh = 0; } return; }
-    const top = this.scrollTop, dist = this._distBottom(), up = top < this._lastTop - 1 && (this._lastCh <= 0 || top + ch < this._lastTop + this._lastCh - 1);
+    const top = this.scrollTop, dist = this._distBottom(), up = top < this._lastTop - 1 && (this._lastCh <= 0 || top + ch < this._lastTop + this._lastCh - 1), down = top > this._lastTop + 1;
     if (Math.abs(top - this._lastTop) > 1 || ch !== this._lastCh || dist <= BOTTOM_THRESHOLD_PX) { this._lastTop = top; this._lastCh = ch; }
     this._lastH = this.scrollHeight; if (this._autoScroll) { this._syncFade(); return; }
     if (up && dist > BOTTOM_THRESHOLD_PX) { this._cancelFollow(); this._setBottom(false, true); }
     else if (dist <= BOTTOM_THRESHOLD_PX) this._setBottom(true, true);
     else if (this.pin !== 'bottom') this._setBottom(false, false);
+    if (this.axis !== 'x' && this.hasMore && !this._moreInflight) {
+      const start = this.loadDir === 'start', ed = start ? top : dist, toward = start ? up : down;
+      if (ed > LOAD_MORE_THRESHOLD_PX) { this._moreArmed = true; if (this._moreError) { this._moreError = false; this._syncMore(); } }
+      else if (toward && this._moreArmed && !this._moreError) void this.loadMore().catch(() => undefined);
+    }
     this._syncFade();
   }
 
   private _onMutate(ms: readonly MutationRecord[]): void {
-    if (this._mutating || this.pin !== 'bottom') return;
+    if (this._mutating) return;
+    const pinnedMode = this.pin === 'bottom', hasMoreChrome = Boolean(this._moreEl && !this._moreEl.hidden);
+    if (!pinnedMode && !hasMoreChrome) return;
     const roots = new Set<Node>(); let added = 0, hit = false;
     for (const m of ms) {
       if (this._jumpAnchor && (m.target === this._jumpAnchor || this._jumpAnchor.contains(m.target))) continue;
+      if (this._moreEl && (m.target === this._moreEl || this._moreEl.contains(m.target))) continue;
       hit = true;
+      if (!pinnedMode) continue;
       let a: Node | null = m.target; while (a && a !== this && !roots.has(a)) a = a.parentNode;
-      if (m.type === 'childList' && a === this) for (const n of Array.from(m.addedNodes)) if (n !== this._jumpAnchor && n.nodeType === 1) { roots.add(n); added++; }
+      if (m.type === 'childList' && a === this) for (const n of Array.from(m.addedNodes)) if (n !== this._jumpAnchor && n !== this._moreEl && n.nodeType === 1) { roots.add(n); added++; }
     }
     if (!hit) return;
+    if (hasMoreChrome) this._ensureMore();
+    if (!pinnedMode) { this._lastH = this.scrollHeight; return; }
     this._ensureJump();
+    if (this._moreBusy && this.loadDir === 'start') { this._lastH = this.scrollHeight; return; }
     const ch = this.clientHeight, pd = Math.max(0, this._lastH - ch) - this.scrollTop, wasBot = !this._pinned && ch > 0 && this._lastH > 0 && pd >= -1 && pd <= BOTTOM_THRESHOLD_PX;
     if (this._pinned || wasBot || (ch > 0 && this._distBottom() <= BOTTOM_THRESHOLD_PX)) {
       if (!this._pinned) this._setBottom(true, true);

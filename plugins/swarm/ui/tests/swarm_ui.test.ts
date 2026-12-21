@@ -63,6 +63,8 @@ assert.equal(typeof pureGraph.projectStoreGraph, 'function');
 assert.equal(typeof pureGraph.classifyAgentsMood, 'function');
 const msgStatus = await import('../message_status.ts');
 assert.equal(typeof msgStatus.projectThreadActivity, 'function');
+const actPreview = await import('../activity_preview.ts');
+assert.equal(typeof actPreview.reduceAgentTrace, 'function');
 
 // Minimal class stub solely so `@imp/components/*.ts` custom-element subclasses load in Node for registry checks.
 Object.assign(globalThis, { HTMLElement: class {} });
@@ -255,7 +257,7 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
     }
 
     const coreCssFiles = ['feed.css', 'thread.css', 'agents_pet.css', 'agents.css'] as const;
-    const cssFiles = [...coreCssFiles, 'reactions.css'] as const;
+    const cssFiles = [...coreCssFiles, 'reactions.css', 'activity_preview.css'] as const;
     const definedTokens = collectDefinedThemeTokens();
     const combinedCoreCss: string[] = [];
     const combinedCss: string[] = [];
@@ -285,18 +287,23 @@ describe('W4 plugins/swarm/ui structural, manifest, budget & hygiene gates', () 
       { level: 9 },
     ).byteLength;
     // Note: the 4 untouched base CSS files sit at 4131 B stripped-gz @HEAD after native-scroll rules;
-    // keep per-file reactions.css <= 2.5 KiB and combined 5-stylesheet budget <= 6 KiB.
+    // keep per-file reactions.css <= 2.5 KiB, activity_preview.css <= 2 KiB, and combined 6-stylesheet budget <= 7 KiB.
     assert.ok(combinedCoreStrippedGz <= 4608, `combined core widget CSS stripped-gz ${combinedCoreStrippedGz} B exceeds 4.5 KiB`);
     const reactionsStrippedGz = gzipSync(
       Buffer.from(stripForGzip(readFileSync(join(SWARM_UI_ROOT, 'reactions.css'), 'utf8'), true), 'utf8'),
       { level: 9 },
     ).byteLength;
     assert.ok(reactionsStrippedGz <= 2560, `reactions.css stripped-gz ${reactionsStrippedGz} B exceeds 2.5 KiB`);
+    const activityStrippedGz = gzipSync(
+      Buffer.from(stripForGzip(readFileSync(join(SWARM_UI_ROOT, 'activity_preview.css'), 'utf8'), true), 'utf8'),
+      { level: 9 },
+    ).byteLength;
+    assert.ok(activityStrippedGz <= 2048, `activity_preview.css stripped-gz ${activityStrippedGz} B exceeds 2 KiB`);
     const combinedStrippedGz = gzipSync(
       Buffer.from(stripForGzip(combinedCss.join('\n'), true), 'utf8'),
       { level: 9 },
     ).byteLength;
-    assert.ok(combinedStrippedGz <= 6 * 1024, `combined widget CSS stripped-gz ${combinedStrippedGz} B exceeds 6 KiB`);
+    assert.ok(combinedStrippedGz <= 7 * 1024, `combined widget CSS stripped-gz ${combinedStrippedGz} B exceeds 7 KiB`);
 
     const tsFiles = readdirSync(SWARM_UI_ROOT).filter((f) => f.endsWith('.ts')).sort();
     for (const tf of tsFiles) {
@@ -2694,7 +2701,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
 
       if (compact) {
         // Live agent activity on a compact replied row inserts strictly before `.swarm-reply-bar`.
-        const changed = msgStatus.applyEntryActivity(el as unknown as HTMLElement, {
+        const changed = actPreview.applyEntryActivity(el as unknown as HTMLElement, {
           phase: 'working',
           agents: ['lead'],
         });
@@ -2703,7 +2710,7 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
         assert.deepEqual(actions.children.map((c) => c.className), ['swarm-entry-status', 'swarm-reply-bar']);
         // Even if a stale slot were moved after the bar, re-applying moves it back before `.swarm-reply-bar`.
         actions.appendChild(actions.children[0]!);
-        msgStatus.applyEntryActivity(el as unknown as HTMLElement, {
+        actPreview.applyEntryActivity(el as unknown as HTMLElement, {
           phase: 'looking',
           agents: ['lead'],
         });
@@ -3408,6 +3415,7 @@ describe('message_status live pre-LLM thread activity (task-6344)', () => {
 
   it('parses phases, normalizes node refs, strips agent: prefix, and formats compact +N labels', () => {
     assert.equal(msgStatus.parseActivityPhase('looking'), 'looking');
+    assert.equal(msgStatus.parseActivityPhase('thinking'), 'thinking');
     assert.equal(msgStatus.parseActivityPhase('working'), 'working');
     assert.equal(msgStatus.parseActivityPhase('reviewing'), 'reviewing');
     assert.equal(msgStatus.parseActivityPhase('bogus'), null);
@@ -3731,6 +3739,306 @@ describe('message_status live pre-LLM thread activity (task-6344)', () => {
     assert.deepEqual(coalesced.byMessage.get('r-b'), { phase: 'working', agents: ['lead'] });
     assert.equal(coalesced.byMessage.has('root'), false);
     assert.deepEqual(coalesced.byThread.get('root'), { phase: 'working', agents: ['lead', 'worker1'] });
+  });
+
+  it('folds prefix-forked turns, resolves unsynced thread-reply wakes, supports paged-out agents, and clears completed fork wakes (task-46)', () => {
+    const rootOnly = new Map([['root-1', { id: 'root-1', rootId: 'root-1' }], ['root-2', { id: 'root-2', rootId: 'root-2' }]]);
+    const trunk = mkActor('lead', {
+      role: 'lead',
+      meta: { active_turn: true, active_phase: 'working', active_thread: 'root-2', active_node: 'root-2', active_turn_started_ms: NOW - 5_000, consumed_wake_seq: 10 },
+    });
+    const replyWake = mkWake('agent:lead', [
+      { node_id: 'reply-unsynced', thread_id: 'root-1', source_seq: 42, at_ms: NOW - 400 },
+    ]);
+    // 1. Unsynced child reply wake carrying thread_id marks root-1 in channel view immediately without mis-attaching to root-1's own message row.
+    const preFork = msgStatus.projectThreadActivity({ actors: [trunk], wakeNodes: [replyWake], messagesById: rootOnly, nowMs: NOW });
+    assert.deepEqual(preFork.byThread.get('root-1'), { phase: 'looking', agents: ['lead'] });
+    assert.equal(preFork.byMessage.has('root-1'), false);
+
+    // 2. Prefix fork `lead-f-3e4124` picks up reply-unsynced -> merges into `@lead thinking…` (no duplicate `@lead +1`) while keeping raw actorId for trace correlation.
+    const forkThinking = mkActor('lead-f-3e4124', {
+      tags: ['actor', 'agent', 'ephemeral', 'role:lead', 'fork_of:lead'],
+      role: 'lead',
+      meta: {
+        fork_of: 'lead',
+        fork_origin_thread: 'root-1',
+        fork_origin_node: 'reply-unsynced',
+        active_turn: true,
+        active_phase: 'thinking',
+        active_thread: 'root-1',
+        active_node: 'reply-unsynced',
+        active_turn_started_ms: NOW - 200,
+        active_since_ms: NOW - 400,
+        active_wake_seq: 43,
+      },
+    });
+    const midFork = msgStatus.projectThreadActivity({ actors: [trunk, forkThinking], wakeNodes: [replyWake], messagesById: rootOnly, nowMs: NOW });
+    assert.deepEqual(midFork.byThread.get('root-1'), { phase: 'thinking', agents: ['lead'] });
+    assert.equal(midFork.activeTurnsByThread.get('root-1')?.[0]?.actorId, 'lead-f-3e4124');
+    assert.equal(midFork.activeTurnsByThread.get('root-1')?.[0]?.exclusiveThread, true);
+    assert.deepEqual(midFork.byThread.get('root-2'), { phase: 'working', agents: ['lead'] });
+
+    // 3. Completed fork clears trunk's pending wake immediately even before trunk bumps consumed_wake_seq.
+    const forkDone = mkActor('lead-f-3e4124', {
+      tags: ['actor', 'agent', 'ephemeral', 'retired', 'offline', 'role:lead', 'fork_of:lead'],
+      offline: true,
+      meta: {
+        fork_of: 'lead',
+        fork_origin_thread: 'root-1',
+        fork_origin_node: 'reply-unsynced',
+        retired: true,
+        consumed_wake_seq: 43,
+        last_turn_done_ms: NOW - 50,
+        last_turn_status: 'completed',
+      },
+    });
+    const afterFork = msgStatus.projectThreadActivity({ actors: [trunk, forkDone], wakeNodes: [replyWake], messagesById: rootOnly, nowMs: NOW });
+    assert.equal(afterFork.byThread.has('root-1'), false);
+    assert.deepEqual(afterFork.byThread.get('root-2'), { phase: 'working', agents: ['lead'] });
+
+    // 4. Errored fork does NOT suppress the trunk's pending wake (recovery wake still owed), while fork_consumed_seqs clears it once handled.
+    const forkErr = mkActor('lead-f-err', {
+      tags: ['actor', 'agent', 'ephemeral', 'retired', 'offline', 'fork_of:lead'],
+      offline: true,
+      meta: { fork_of: 'lead', fork_origin_thread: 'root-1', fork_origin_node: 'reply-unsynced', retired: true, consumed_wake_seq: 43, last_turn_done_ms: NOW - 50, last_turn_status: 'error' },
+    });
+    const afterErr = msgStatus.projectThreadActivity({ actors: [trunk, forkErr], wakeNodes: [replyWake], messagesById: rootOnly, nowMs: NOW });
+    assert.deepEqual(afterErr.byThread.get('root-1'), { phase: 'looking', agents: ['lead'] });
+    const trunkConsumed = mkActor('lead', { role: 'lead', meta: { consumed_wake_seq: 10, fork_consumed_seqs: [42, 43] } });
+    const afterConsumed = msgStatus.projectThreadActivity({ actors: [trunkConsumed], wakeNodes: [replyWake], messagesById: rootOnly, nowMs: NOW });
+    assert.equal(afterConsumed.byThread.has('root-1'), false);
+
+    // 5. Multi-hop replyTo chain without pre-computed rootId resolves to root-1.
+    const nested = new Map([
+      ['root-1', { id: 'root-1', rootId: null, replyTo: null }],
+      ['r-1', { id: 'r-1', rootId: null, replyTo: 'root-1' }],
+      ['r-2', { id: 'r-2', rootId: null, replyTo: 'r-1' }],
+    ]);
+    const nestedRes = msgStatus.projectThreadActivity({
+      actors: [mkActor('lead', { role: 'lead', meta: { active_turn: true, active_phase: 'working', active_node: 'r-2', active_tool: 'grep' } })],
+      wakeNodes: [],
+      messagesById: nested,
+      nowMs: NOW,
+    });
+    assert.deepEqual(nestedRes.byThread.get('root-1'), { phase: 'working', agents: ['lead'] });
+    assert.deepEqual(nestedRes.byMessage.get('r-2'), { phase: 'working', agents: ['lead'] });
+    assert.equal(nestedRes.activeTurnsByThread.get('root-1')?.[0]?.activeTool, 'grep');
+
+    // 6. Paged-out agent with a spawnable spec shows pending wake (and hides stale active_turn); manually stopped stays hidden.
+    const pagedOut: NodeRecord = {
+      ...mkActor('reviewer', { tags: ['actor', 'agent', 'role:reviewer', 'offline', 'paged_out'], offline: true, heartbeatMs: NOW - 600_000, meta: { paged_out: true } }),
+      body: { id: 'reviewer', role: 'reviewer', offline: true, heartbeat_ms: NOW - 600_000, spec: { role: 'reviewer', model: 'm1' }, meta: { paged_out: true } },
+    };
+    const revWake = mkWake('agent:reviewer', [{ node_id: 'root-1', source_seq: 9, at_ms: NOW - 100 }]);
+    const pagedRes = msgStatus.projectThreadActivity({ actors: [pagedOut], wakeNodes: [revWake], messagesById: rootOnly, nowMs: NOW });
+    assert.deepEqual(pagedRes.byThread.get('root-1'), { phase: 'looking', agents: ['reviewer'] });
+    const stopped: NodeRecord = { ...pagedOut, body: { ...(pagedOut.body as Record<string, unknown>), meta: { paged_out: true, manually_stopped: true } } };
+    assert.equal(msgStatus.projectThreadActivity({ actors: [stopped], wakeNodes: [revWake], messagesById: rootOnly, nowMs: NOW }).byThread.size, 0);
+  });
+
+  it('reduces model-agnostic trace previews, strips internal debug tokens, prevents cross-thread bleed, and manages 0-gap optimistic wakes (task-46)', async () => {
+    const ac = new AbortController();
+    const store = actPreview.createActivityPreviewStore(undefined, ac.signal);
+    const turnRef = {
+      actorId: 'lead-f-99',
+      handle: 'lead',
+      phase: 'looking' as const,
+      isReviewer: false,
+      startedMs: NOW - 1_000,
+      turnStartedMs: NOW - 800,
+      activeTool: 'old_tool',
+      taskId: 'task-1',
+      exclusiveThread: true,
+    };
+
+    // Stale trace from an earlier turn must never bleed into a newer turn.
+    store.ingestTrace({ seq: 1, agentId: 'lead-f-99', turn: 1, step: 1, kind: 'model.thought', createdAt: NOW - 10_000, text: 'Old turn thought' });
+    assert.equal(actPreview.matchTraceForTurn(turnRef, store.getTrace('lead-f-99')), null);
+
+    // Phase-only / task active_form fallback when no thought text is emitted yet.
+    const fb = actPreview.resolveThreadPreview({
+      rootId: 'root-1',
+      activity: { phase: 'looking', agents: ['lead'] },
+      turns: [{ ...turnRef, activeTool: null }],
+      optimistic: [],
+      getTrace: store.getTrace,
+      lookupTaskActiveForm: () => 'Running scoped checks',
+    });
+    assert.equal(fb?.activity.phase, 'looking');
+    assert.equal(fb?.previewKind, 'step');
+    assert.equal(fb?.previewText, 'Running scoped checks');
+    assert.equal(fb?.hasDetails, false);
+
+    // Live thought chunks upgrade looking -> thinking, drop internal Store debug lines, and cap summary at 94 chars.
+    store.ingestTrace({ seq: 2, agentId: 'lead-f-99', turn: 2, step: 1, kind: 'turn.start', createdAt: NOW - 700 });
+    store.ingestTrace({ seq: 3, agentId: 'lead-f-99', turn: 2, step: 1, kind: 'model.thought', createdAt: NOW - 600, text: '[store:default seq=77 kind=wake.deliver]\nstate:store:swarm.attention.wake.lead\n## Tracing reply root resolution cleanly' });
+    const thinking = actPreview.resolveThreadPreview({
+      rootId: 'root-1',
+      activity: { phase: 'looking', agents: ['lead'] },
+      turns: [turnRef],
+      optimistic: [],
+      getTrace: store.getTrace,
+    });
+    assert.equal(thinking?.activity.phase, 'thinking');
+    assert.equal(thinking?.previewKind, 'thought');
+    assert.equal(thinking?.previewText, 'Tracing reply root resolution cleanly');
+    assert.equal(thinking?.thoughtText.includes('state:store:'), false);
+    assert.equal(thinking?.metaText, ''); // live trace overrides stale persisted activeTool
+    assert.equal(thinking?.hasDetails, true);
+    assert.ok(actPreview.summarizeThoughtText('x'.repeat(200)).length <= 94);
+
+    // Non-exclusive multi-thread coalesced turn suppresses thought preview to prevent cross-thread bleed.
+    assert.equal(actPreview.matchTraceForTurn({ ...turnRef, exclusiveThread: false }, store.getTrace('lead-f-99')), null);
+
+    // tool.call upgrades to working + records running step; tool.done marks done and clears activeTool.
+    store.ingestTrace({ seq: 4, agentId: 'lead-f-99', turn: 2, step: 2, kind: 'tool.call', createdAt: NOW - 500, tool: 'read_file', callId: 'c1' });
+    const working = actPreview.resolveThreadPreview({
+      rootId: 'root-1',
+      activity: { phase: 'thinking', agents: ['lead'] },
+      turns: [turnRef],
+      optimistic: [],
+      getTrace: store.getTrace,
+    });
+    assert.equal(working?.activity.phase, 'working');
+    assert.equal(working?.metaText, '· running read_file · 2 steps');
+    assert.deepEqual(working?.steps, [{ key: 'c1', name: 'read_file', state: 'running' }]);
+
+    store.ingestTrace({ seq: 5, agentId: 'lead-f-99', turn: 2, step: 2, kind: 'tool.done', createdAt: NOW - 400, tool: 'read_file', callId: 'c1', ok: false });
+    assert.equal(store.getTrace('lead-f-99')?.activeTool, null);
+    assert.equal(store.getTrace('lead-f-99')?.steps[0]?.state, 'error');
+
+    // model.error clears aborted in-step thought; turn.done deletes trace state.
+    store.ingestTrace({ seq: 6, agentId: 'lead-f-99', turn: 2, step: 2, kind: 'model.error', createdAt: NOW - 300 });
+    assert.equal(store.getTrace('lead-f-99')?.thought, '');
+    store.ingestTrace({ seq: 7, agentId: 'lead-f-99', turn: 2, step: 2, kind: 'turn.done', createdAt: NOW - 200, status: 'completed' });
+    assert.equal(store.getTrace('lead-f-99'), undefined);
+
+    // Optimistic wake picks @mention or lead, merges on both root and message, and clears on real wake / turn done / TTL.
+    const lead = mkActor('lead', { role: 'lead', meta: { last_turn_done_ms: NOW - 5_000 } });
+    const worker = mkActor('worker1', { role: 'worker' });
+    assert.equal(actPreview.resolveOptimisticWakeTarget([lead, worker], 'hey @worker1 check', NOW)?.handle, 'worker1');
+    assert.equal(actPreview.resolveOptimisticWakeTarget([lead, worker], 'hello there', NOW)?.handle, 'lead');
+    assert.equal(actPreview.resolveOptimisticWakeTarget([], 'hello', NOW), null);
+
+    store.recordOptimisticSend({ messageId: 'r-new', rootId: 'root-1', handle: 'lead', sentAtMs: NOW, targetWasIdle: true, baseDoneMs: NOW - 5_000, baseAgentReplyAtMs: 0 });
+    const mergedRoot = actPreview.mergeLiveActivity(new Map(), { optimistic: store.optimisticWakes.peek(), keyBy: 'root' });
+    const mergedMsg = actPreview.mergeLiveActivity(new Map(), { optimistic: store.optimisticWakes.peek(), keyBy: 'message' });
+    assert.deepEqual(mergedRoot.get('root-1'), { phase: 'looking', agents: ['lead'] });
+    assert.deepEqual(mergedMsg.get('r-new'), { phase: 'looking', agents: ['lead'] });
+
+    // Superseded once real activity lands on root-1.
+    const keptAfterReal = store.pruneOptimistic(NOW + 50, new Map([['root-1', { phase: 'looking', agents: ['lead'] }]]), new Map(), [lead], new Map());
+    assert.equal(keptAfterReal.length, 0);
+    await Promise.resolve();
+    assert.equal(store.optimisticWakes.peek().length, 0);
+
+    // Cleared on TTL expiry.
+    store.recordOptimisticSend({ messageId: 'r-ttl', rootId: 'root-1', handle: 'lead', sentAtMs: NOW, targetWasIdle: true, baseDoneMs: NOW - 5_000 });
+    assert.equal(store.pruneOptimistic(NOW + actPreview.DEFAULT_OPTIMISTIC_WAKE_TTL_MS, new Map(), new Map(), [lead], new Map()).length, 0);
+
+    // Elapsed formatter.
+    assert.equal(actPreview.formatElapsed(NOW, NOW + 500), '');
+    assert.equal(actPreview.formatElapsed(NOW, NOW + 4_200), '4s');
+    assert.equal(actPreview.formatElapsed(NOW, NOW + 72_000), '1m 12s');
+    ac.abort();
+  });
+
+  it('task-46: global registerWidgets swarm.message.send (omnibox path) records 0-gap optimistic wake on nested reply root and clears on failure', async () => {
+    const base = createMemoryTransport({ storeId: 'default' });
+    let releaseHold: (() => void) | null = null;
+    const holdOps = new Set<string>(['omni-op-1']);
+    const failOps = new Set<string>(['omni-op-fail']);
+    const transport: typeof base = {
+      ...base,
+      async commit(tx, sig) {
+        if (holdOps.has(tx.clientOpId)) {
+          await new Promise<void>((r) => { releaseHold = r; });
+        }
+        if (failOps.has(tx.clientOpId)) {
+          return { ok: false, kind: 'validation', message: 'rejected', sent: false };
+        }
+        return base.commit(tx, sig);
+      },
+    };
+    const now = Date.now();
+    await base.commit({
+      storeId: 'default',
+      clientOpId: 'seed-t46-omni',
+      preconditions: [],
+      ops: [
+        { PutNode: { id: 'agent:lead', tags: ['actor', 'agent', 'role:lead'], body: { id: 'lead', role: 'lead', heartbeat_ms: now, meta: { last_turn_done_ms: now - 5_000 } } } },
+        { PutNode: { id: 'omni-root', tags: ['message'], body: { body: 'root', author: 'human:alice', created_at: now - 2_000 } } },
+        { PutNode: { id: 'omni-r1', tags: ['message'], body: { body: 'reply 1', author: 'agent:lead', reply_to: 'omni-root', thread_id: 'omni-root', created_at: now - 1_000 } } },
+      ],
+    }, new AbortController().signal);
+
+    const state = createState({ transport, storeId: 'default', storage: null, channelFactory: null, url: null, retryBaseMs: 5 });
+    const ac = new AbortController();
+    const docStub = { defaultView: null } as unknown as Document;
+    const dispatcher = createDispatcher();
+    const reg = createWidgetRegistry({ dispatcher });
+    swarm.registerWidgets(reg, {
+      state,
+      document: docStub,
+      signal: ac.signal,
+      getViewerUserName: () => 'alice',
+      registerCommand: (spec, sig) => dispatcher.registerCommand(null, spec, sig ?? ac.signal),
+    });
+    const preview = actPreview.acquireActivityPreviewStore(docStub, ac.signal);
+    const { queryNodes } = await import('../bus.ts');
+    const msgs = queryNodes(state, undefined, ac.signal, ['message']);
+    const actors = queryNodes(state, undefined, ac.signal, ['actor', 'agent']);
+    try {
+      for (let i = 0; i < 40 && (state.sync.peek().phase !== 'live' || msgs.peek().items.length < 2 || actors.peek().items.length < 1); i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(state.sync.peek().phase, 'live');
+      assert.equal(msgs.peek().items.length, 2);
+      assert.equal(actors.peek().items.length, 1);
+
+      // Dispatch globally (no feedSlot target), matching plugins/workbench/ui/omnibox.ts.
+      const sendP = dispatcher.dispatch(
+        'swarm.message.send',
+        { id: 'omni-r2', clientOpId: 'omni-op-1', body: 'follow-up from omnibox', replyTo: 'omni-r1' },
+        { source: 'omnibox' },
+      );
+      await Promise.resolve();
+      const pending = preview.optimisticWakes.peek();
+      assert.equal(pending.length, 1);
+      assert.equal(pending[0]?.messageId, 'omni-r2');
+      assert.equal(pending[0]?.rootId, 'omni-root');
+      assert.equal(pending[0]?.handle, 'lead');
+
+      for (let i = 0; i < 20 && !releaseHold; i++) await new Promise((r) => setTimeout(r, 2));
+      assert.ok(releaseHold, 'expected commit to be held in flight');
+      (releaseHold as () => void)();
+      const res = await sendP;
+      assert.equal(res.ok, true);
+
+      // Failed commit clears its optimistic wake immediately.
+      const failRes = await dispatcher.dispatch(
+        'swarm.message.send',
+        { id: 'omni-r-fail', clientOpId: 'omni-op-fail', body: 'will fail', replyTo: 'omni-root' },
+        { source: 'omnibox' },
+      );
+      assert.equal(failRes.ok, true);
+      assert.equal((failRes.value as { status?: string })?.status, 'failed');
+      assert.equal(preview.optimisticWakes.peek().some((w) => w.messageId === 'omni-r-fail'), false);
+
+      // Offline send does not record an optimistic wake.
+      base.setFaults({ offline: true });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(state.sync.peek().phase, 'offline');
+      await dispatcher.dispatch(
+        'swarm.message.send',
+        { id: 'omni-r-off', clientOpId: 'omni-op-off', body: 'offline send', replyTo: 'omni-root' },
+        { source: 'omnibox' },
+      );
+      assert.equal(preview.optimisticWakes.peek().some((w) => w.messageId === 'omni-r-off'), false);
+    } finally {
+      ac.abort();
+      state.dispose();
+    }
   });
 });
 
@@ -5477,5 +5785,291 @@ describe('User channel CRUD validation, projection, overlay & HTTP client (task-
       'PATCH /api/channels/design?store_id=team-a',
       'DELETE /api/channels/design?store_id=team-a',
     ]);
+  });
+
+  it('task-47: history pager handles timestamp ties, overlap bridging, live SSE dedup, in-flight dedup, error/retry, scope-switch abort & exhaustion', async () => {
+    const hist = await import('../dist/history.js');
+    const mkNode = (id: string, ts: number, text = id, version = 1, extraBody: Record<string, unknown> = {}) => ({
+      id,
+      tags: ['message', 'channel:main'],
+      owner: 'human:alice',
+      body: { body: text, created_at: ts, ...extraBody },
+      version,
+      updated_at: ts,
+    });
+
+    // 1. HTTP client URL encoding, created_at backfill, cursor parsing, and 404 thread handling.
+    const seenUrls: string[] = [];
+    const httpApi = hist.createHttpHistoryApi({
+      fetchFn: (async (url: string) => {
+        seenUrls.push(url);
+        if (url.includes('thread_root_id=gone')) return new Response('{}', { status: 404 });
+        return new Response(JSON.stringify({
+          ok: true,
+          posts: [{ id: 'p-1', tags: ['message'], owner: 'agent:lead', body: { body: 'hi' }, version: 2, updated_at: 999, created_at: 500 }],
+          edges: [{ src: 'p-1', dst: 'node:p-0', kind: 'reply_to', created_at: 500 }, { src: 'bad', dst: 'raw', kind: '' }],
+          has_more: true,
+          next_cursor: { before_ts: 500, before_id: 'p-1' },
+        }), { status: 200 });
+      }) as typeof fetch,
+    });
+    const hp = await httpApi.fetchPage({
+      scope: { kind: 'channel', channel: 'imp::flywheel', storeId: 's1' },
+      cursor: { beforeTs: 600, beforeId: 'p-2' },
+      limit: 50,
+      signal: new AbortController().signal,
+    });
+    assert.equal(seenUrls[0], '/api/feed?store_id=s1&channel=imp%3A%3Aflywheel&limit=50&before_ts=600&before_id=p-2');
+    assert.equal(hp.items[0]?.body['created_at'], 500, 'immutable index created_at backfills body when absent');
+    assert.equal(hp.edges.length, 1, 'non-handle edges are ignored');
+    assert.deepEqual(hp.nextCursor, { beforeTs: 500, beforeId: 'p-1' });
+    const gone = await httpApi.fetchPage({
+      scope: { kind: 'thread', threadRootId: 'gone' },
+      cursor: null,
+      limit: 50,
+      signal: new AbortController().signal,
+    });
+    assert.equal(gone.notFound, true);
+    assert.equal(gone.hasMore, false);
+
+    // 2. Overlap bridging across initial live window, same-ms ASCII tie ordering, in-flight dedup,
+    //    concurrent live SSE arrival + edit, transient error/retry, and has_more=false exhaustion.
+    const ac = new AbortController();
+    const live = [mkNode('m-c', 1000, 'live-c', 1), mkNode('m-d', 1000, 'live-d', 1)];
+    const calls: { key: string; cursor: { beforeTs: number; beforeId: string } | null }[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+    let failNext = false;
+    const pager = hist.createHistoryPager({
+      pageSize: 2,
+      getKnownNodes: () => live,
+      signal: ac.signal,
+      api: {
+        async fetchPage(req) {
+          calls.push({ key: hist.historyScopeKey(req.scope), cursor: req.cursor });
+          if (failNext) { failNext = false; throw new Error('boom'); }
+          if (req.cursor === null) {
+            await firstGate;
+            // Fully overlaps live window -> pager should bridge automatically to next cursor.
+            return {
+              root: null,
+              items: [mkNode('m-c', 1000, 'stale-c', 1), mkNode('m-d', 1000, 'live-d', 1)],
+              edges: [],
+              hasMore: true,
+              nextCursor: { beforeTs: 1000, beforeId: 'm-c' },
+            };
+          }
+          if (req.cursor.beforeId === 'm-c') {
+            return {
+              root: null,
+              items: [mkNode('m-a', 1000, 'old-a', 1), mkNode('m-b', 1000, 'old-b', 1)],
+              edges: [],
+              hasMore: true,
+              nextCursor: { beforeTs: 1000, beforeId: 'm-a' },
+            };
+          }
+          return {
+            root: null,
+            items: [mkNode('m-A', 1000, 'oldest-A', 1)],
+            edges: [],
+            hasMore: false,
+            nextCursor: null,
+          };
+        },
+      },
+    });
+    const mainScope = { kind: 'channel' as const, channel: 'main' };
+    pager.setScope(mainScope);
+    assert.equal(hist.resolveHistoryHasMore(pager.state.peek(), true, null), true);
+    assert.equal(hist.resolveHistoryHasMore(pager.state.peek(), false, null), false);
+
+    // Concurrent loadMore() deduplicates to a single in-flight request.
+    const p1 = pager.loadMore();
+    const p2 = pager.loadMore();
+    assert.equal(p1, p2);
+    assert.equal(pager.state.peek().loading, true);
+    // Live SSE appends a newer message and bumps m-c to v2 while page 1 is in flight.
+    live[0] = mkNode('m-c', 1000, 'edited-c-v2', 2);
+    live.push(mkNode('m-live', 2000, 'tail', 1));
+    releaseFirst();
+    assert.equal(await p1, true);
+    assert.equal(calls.length, 2, 'bridged overlapping page 1 into page 2');
+    assert.deepEqual(pager.state.peek().cursor, { beforeTs: 1000, beforeId: 'm-a' });
+    assert.equal(pager.state.peek().hasMore, true);
+    assert.equal(pager.state.peek().loading, false);
+
+    // Transient error sets error=true, clears loading, and recovers on retry.
+    failNext = true;
+    await assert.rejects(() => pager.loadMore(), /boom/);
+    assert.equal(pager.state.peek().loading, false);
+    assert.equal(pager.state.peek().error, true);
+    assert.equal(pager.state.peek().hasMore, true);
+    assert.equal(await pager.loadMore(), true);
+    assert.equal(pager.state.peek().error, false);
+    assert.equal(pager.state.peek().hasMore, false);
+    assert.equal(pager.state.peek().cursor, null);
+    assert.equal(hist.resolveHistoryHasMore(pager.state.peek(), true, null), false);
+
+    // Exhausted pager does not fire further requests.
+    const callsAfterExhaust = calls.length;
+    assert.equal(await pager.loadMore(), false);
+    assert.equal(calls.length, callsAfterExhaust);
+
+    // Merged projection preserves exact code-point tie order (m-A < m-a < m-b < m-c < m-d < m-live) & live v2.
+    const merged = hist.mergeHistoryNodes(pager.state.peek().nodes, live);
+    const graph = swarm.projectStoreGraph(merged, []);
+    assert.deepEqual(graph.omniMessages.map((m) => m.id), ['m-A', 'm-a', 'm-b', 'm-c', 'm-d', 'm-live']);
+    assert.equal(graph.messagesById.get('m-c')?.body, 'edited-c-v2');
+
+    // 3. Channel/thread switch race aborts in-flight fetch & discards stale late resolution (even if caller ignores signal).
+    let resolveStale!: (v: import('../history.js').HistoryPageResult) => void;
+    let staleAborted = false;
+    const racePager = hist.createHistoryPager({
+      signal: ac.signal,
+      api: {
+        fetchPage(req) {
+          if (req.scope.kind === 'channel' && req.scope.channel === 'alpha') {
+            req.signal.addEventListener('abort', () => { staleAborted = true; }, { once: true });
+            return new Promise((r) => { resolveStale = r; });
+          }
+          return Promise.resolve({
+            root: null,
+            items: [mkNode('beta-1', 100, 'beta')],
+            edges: [],
+            hasMore: false,
+            nextCursor: null,
+          });
+        },
+      },
+    });
+    racePager.setScope({ kind: 'channel', channel: 'alpha' });
+    const stalePromise = racePager.loadMore();
+    await Promise.resolve();
+    racePager.setScope({ kind: 'channel', channel: 'beta' });
+    assert.equal(staleAborted, true, 'switching scope aborts in-flight request');
+    assert.equal(await stalePromise, false, 'aborted loadMore resolves immediately without wedging caller');
+    assert.equal(await racePager.loadMore(), true);
+    resolveStale({ root: null, items: [mkNode('alpha-leak', 50, 'leak')], edges: [], hasMore: true, nextCursor: { beforeTs: 50, beforeId: 'alpha-leak' } });
+    await Promise.resolve();
+    assert.deepEqual(racePager.state.peek().nodes.map((n) => n.id), ['beta-1']);
+    assert.equal(racePager.state.peek().hasMore, false);
+    assert.equal(hist.scopedHistory(racePager.state.peek(), { kind: 'channel', channel: 'alpha' }), null);
+
+    // 4. Thread scope isolation and shouldAutoFetchHistory guard.
+    racePager.setScope({ kind: 'thread', threadRootId: 't-1' });
+    assert.equal(racePager.state.peek().nodes.length, 0);
+    assert.equal(hist.shouldAutoFetchHistory(racePager.state.peek(), true, null, true, false), true);
+    assert.equal(hist.shouldAutoFetchHistory(racePager.state.peek(), true, '50', true, false), false);
+    assert.equal(hist.shouldAutoFetchHistory(racePager.state.peek(), true, null, false, false), false);
+    assert.equal(hist.shouldAutoFetchHistory(racePager.state.peek(), true, null, true, true), false);
+    ac.abort();
+  });
+});
+
+describe('Deep-linked thread hydration outside 100-node window (task-6453)', () => {
+  it('createHttpHistoryApi + createHistoryPager capture rootId/channel for reply-ID deep-links and route swarm.message.send via hydrated cache', async () => {
+    const hist = await import('../history.ts');
+    const busMod = await import('../bus.ts');
+    const ac = new AbortController();
+    const seenUrls: string[] = [];
+    const page1 = {
+      ok: true,
+      channel: 'impromptu',
+      thread_root_id: 'old-root',
+      root: { id: 'old-root', tags: ['message', 'channel:impromptu'], owner: 'human:alice', body: { text: 'Root', created_at: 10 }, version: 1, updated_at: 10 },
+      replies: [
+        { id: 'r2', tags: ['message'], owner: 'agent:worker1', body: { text: 'Reply 2', reply_to: 'old-root', created_at: 30 }, version: 1, updated_at: 30 },
+      ],
+      edges: [{ src: 'r2', kind: 'reply_to', dst: 'node:old-root', created_at: 30 }],
+      has_more: true,
+      next_cursor: { before_ts: 30, before_id: 'r2' },
+    };
+    const api = hist.createHttpHistoryApi({
+      fetchFn: (async (input: RequestInfo | URL) => {
+        seenUrls.push(String(input));
+        return new Response(JSON.stringify(page1), { status: 200 });
+      }) as typeof fetch,
+    });
+    const pager = hist.createHistoryPager({ api, signal: ac.signal });
+    pager.setScope({ kind: 'thread', threadRootId: 'r2', storeId: 'team-a' });
+    const loaded = await pager.loadMore();
+    assert.equal(loaded, true);
+    assert.equal(pager.state.peek().rootId, 'old-root');
+    assert.equal(pager.state.peek().channel, 'impromptu');
+    assert.equal(pager.state.peek().hasMore, true);
+    assert.deepEqual(seenUrls, ['/api/feed?store_id=team-a&thread_root_id=r2&limit=50']);
+
+    const mem = createMemoryTransport({ storeId: 's-6453' });
+    const state = createState({ transport: mem, storeId: 's-6453', storage: null, channelFactory: null, url: null });
+    const doc = { defaultView: null } as unknown as Document;
+    const bus = busMod.acquireSwarmBus(doc, ac.signal);
+
+    try {
+      await mem.commit({
+        storeId: 's-6453',
+        clientOpId: 'seed-ch-6453',
+        preconditions: [],
+        ops: [{
+          PutNode: {
+            id: 'channel:impromptu',
+            tags: ['channel', 'user_channel'],
+            body: { name: 'impromptu', label: 'impromptu', source: 'user', created_at: 1 },
+          },
+        }],
+      }, ac.signal);
+      await new Promise((r) => setTimeout(r, 15));
+
+      const oldRoot: NodeRecord = {
+        id: 'old-root',
+        tags: ['message', 'channel:impromptu'],
+        owner: 'human:alice',
+        body: { text: 'Old root', created_at: 10 },
+        version: 1,
+        updated_at: 10,
+      };
+      const oldReply: NodeRecord = {
+        id: 'old-reply',
+        tags: ['message'],
+        owner: 'agent:worker1',
+        body: { text: 'Old reply', reply_to: 'old-root', created_at: 20 },
+        version: 1,
+        updated_at: 20,
+      };
+
+      // Hydrated node/channel cache lets `swarm.message.send` route replies to `impromptu` even when `old-reply` is outside `state`.
+      hist.recordHydratedThread(bus, 'old-reply', 'old-root', 'impromptu', [oldRoot, oldReply]);
+      assert.equal(hist.lookupHydratedNode(bus, 'old-reply')?.id, 'old-reply');
+      assert.equal(hist.lookupHydratedThreadChannel(bus, 'old-reply'), 'impromptu');
+
+      const registeredCmds: Array<{ id: string; run: (args: Record<string, unknown>, ctx: { readonly clientOpId: string }) => Promise<unknown> }> = [];
+      const reg = createWidgetRegistry({ dispatcher: createDispatcher() });
+      swarm.registerWidgets(reg, {
+        signal: ac.signal,
+        document: doc,
+        state,
+        getViewerUserName: () => 'alice',
+        registerCommand: (spec) => {
+          registeredCmds.push({
+            id: spec.id,
+            run: spec.run as (args: Record<string, unknown>, ctx: { readonly clientOpId: string }) => Promise<unknown>,
+          });
+        },
+      });
+      const sendCmd = registeredCmds.find((c) => c.id === 'swarm.message.send');
+      assert.ok(sendCmd);
+      const chQ = state.query({ kind: 'nodes', tags: ['channel'] }, { signal: ac.signal });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(chQ.peek().items.length, 1);
+
+      const sendRes = await sendCmd.run({ text: 'Follow-up on deep link', replyTo: 'old-reply' }, { clientOpId: 'op-send-hydrated-6453' });
+      const readRes = await mem.read('s-6453', { kind: 'nodes', tags: ['message'] }, ac.signal);
+      const sent = readRes.items.find((n) => (n.body as Record<string, unknown>)['body'] === 'Follow-up on deep link');
+      assert.ok(sent, `followup reply must commit to Store (sendRes=${JSON.stringify(sendRes)})`);
+      assert.ok(sent.tags.includes('channel:impromptu'), `expected channel:impromptu tag, got ${JSON.stringify(sent.tags)}`);
+      assert.equal((sent.body as Record<string, unknown>)['channel'], 'impromptu');
+    } finally {
+      ac.abort();
+      state.dispose();
+    }
   });
 });

@@ -22,6 +22,7 @@
       min-inline-size: 0;
       min-block-size: 0;
       block-size: 100%;
+      overflow-anchor: none;
     }
 
     .imp-feed-log {
@@ -32,7 +33,6 @@
     }
 
     .imp-feed-log[hidden],
-    .imp-feed-older[hidden],
     .imp-feed-empty[hidden],
     .imp-feed-jump[hidden],
     :scope[data-pinned] .imp-feed-jump,
@@ -64,15 +64,6 @@
       font-size: var(--imp-fs-base);
       line-height: var(--imp-lh-prose);
       overflow-wrap: break-word;
-    }
-
-    .imp-feed-older {
-      padding-block: var(--imp-space-2);
-      padding-inline: var(--imp-space-3);
-      color: var(--imp-fg-muted);
-      font-size: var(--imp-fs-xs);
-      font-weight: var(--imp-fw-medium);
-      text-align: center;
     }
 
     /* Crisp unread divider between last-read item and first unread entry. */

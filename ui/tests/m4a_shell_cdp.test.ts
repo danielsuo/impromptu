@@ -1540,4 +1540,183 @@ describe('M4-A V0 layout & shell — real headless Chrome CDP suite', { skip: !c
     assert.deepEqual(r, { ltrOk: true, rtlOk: true, vkDropOk: true, safeRectOk: true });
     assert.deepEqual(cdp.errors, []);
   });
+
+  it('task-47: <imp-scroll> direction-aware progressive load-more, anchor retention, dedup, error/retry, exhaustion & non-overflow fallback', async () => {
+    const r = await cdp.eval<Record<string, unknown>>(`(async () => {
+      const st = document.getElementById('stage');
+      st.replaceChildren();
+      const mkRow = (id, h = 40) => {
+        const d = document.createElement('div');
+        d.dataset.key = id;
+        d.style.blockSize = h + 'px';
+        d.textContent = id;
+        return d;
+      };
+
+      // 1. Upward (pin="bottom" -> default loadDir="start"): non-overflowing initial page exposes clickable fallback button.
+      const sc = document.createElement('imp-scroll');
+      sc.pin = 'bottom';
+      sc.hasMore = true;
+      sc.style.blockSize = '200px';
+      sc.style.inlineSize = '300px';
+      sc.setAttribute('aria-label', 'History');
+      sc.append(mkRow('m-10', 48), mkRow('m-11', 48));
+      const events = [];
+      sc.addEventListener('imp-load-more', (e) => events.push(e.detail.direction));
+      let calls = 0, gateResolve = null, mode = 'fill';
+      sc.onLoadMore = async () => {
+        calls++;
+        if (mode === 'fill') {
+          const frag = document.createDocumentFragment();
+          for (let i = 0; i < 10; i++) frag.appendChild(mkRow('m-' + i, 44));
+          sc.prepend(frag);
+        } else if (mode === 'gated') {
+          await new Promise((res) => { gateResolve = res; });
+          const frag = document.createDocumentFragment();
+          for (let i = -6; i < 0; i++) frag.appendChild(mkRow('m-' + i, i % 2 === 0 ? 72 : 36));
+          sc.prepend(frag);
+        } else if (mode === 'fail') {
+          throw new Error('transient');
+        } else if (mode === 'last') {
+          sc.prepend(mkRow('m-oldest', 90));
+          sc.hasMore = false;
+        }
+      };
+      st.appendChild(sc);
+      await window.__frames(2);
+      const defaultDir = sc.loadDir;
+      const idleState = sc.getAttribute('data-load-state');
+      const fallbackBtn = sc.querySelector('[data-part="load-more-btn"]');
+      const fallbackVisible = Boolean(
+        fallbackBtn && !fallbackBtn.hidden && fallbackBtn.getBoundingClientRect().height > 0
+        && getComputedStyle(sc.querySelector('[data-part="load-more-status"]')).display === 'none',
+      );
+      const nonOverflow = sc.scrollHeight <= sc.clientHeight;
+      fallbackBtn.click();
+      await window.__frames(2);
+      const afterFillCalls = calls;
+      const afterFillOverflow = sc.scrollHeight > sc.clientHeight;
+
+      // 2. Scroll near top triggers once, deduplicates rapid scroll/loadMore(), keeps anchor <= 1px, 0 unread bump, no cascade.
+      sc.scrollToBottom();
+      await window.__frames(1);
+      mode = 'gated';
+      sc.scrollTop = 20;
+      sc.dispatchEvent(new Event('scroll'));
+      sc.scrollTop = 8;
+      sc.dispatchEvent(new Event('scroll'));
+      const dupP = sc.loadMore();
+      const loadingState = sc.getAttribute('data-load-state');
+      const loadingSig = sc.loadingMore.value;
+      const statusEl = sc.querySelector('[data-part="load-more-status"]');
+      const spinnerVisible = !statusEl.hidden && getComputedStyle(statusEl).display !== 'none' && getComputedStyle(fallbackBtn).display === 'none';
+      await Promise.resolve();
+      const callsWhileGated = calls;
+      // Anchor captured when loadMore started was m-0 (at scrollTop=20).
+      const anchorEl = sc.querySelector('[data-key="m-0"]');
+      const beforeRel = anchorEl.getBoundingClientRect().top - sc.getBoundingClientRect().top + (sc.scrollTop - 20);
+      gateResolve();
+      await dupP;
+      await window.__frames(3);
+      const afterRel = anchorEl.getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      const anchorDriftPx = Math.abs(afterRel - beforeRel);
+      const callsAfterPrepend = calls; // no infinite cascade
+      const unreadAfterPrepend = sc.unreadCount.value;
+      const stillUnpinned = !sc.atBottom.value;
+      const barStillFirst = sc.firstElementChild === sc.querySelector('[data-part="load-more"]');
+
+      // 3. Transient error clears loading, surfaces retry state, and clicking retry recovers + exhausts cleanly.
+      mode = 'fail';
+      sc.scrollTop = 10;
+      sc.dispatchEvent(new Event('scroll'));
+      await window.__frames(2);
+      const errState = sc.getAttribute('data-load-state');
+      const errLoading = sc.loadingMore.value;
+      const retryLabel = fallbackBtn.textContent;
+      mode = 'last';
+      const anchor2 = sc.querySelector('[data-key="m--6"]');
+      const beforeRel2 = anchor2.getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      fallbackBtn.click();
+      await window.__frames(2);
+      const afterRel2 = anchor2.getBoundingClientRect().top - sc.getBoundingClientRect().top;
+      const exhaustDriftPx = Math.abs(afterRel2 - beforeRel2);
+      const exhaustedState = sc.getAttribute('data-load-state');
+      const barHidden = sc.querySelector('[data-part="load-more"]').hidden;
+      const callsBeforeNoop = calls;
+      sc.scrollTop = 0;
+      sc.dispatchEvent(new Event('scroll'));
+      await sc.loadMore();
+      const callsAfterNoop = calls;
+
+      // 4. Downward (pin="none" -> default loadDir="end") + drivable scroll.load_more.
+      const down = document.createElement('imp-scroll');
+      down.hasMore = true;
+      down.style.blockSize = '120px';
+      down.style.inlineSize = '240px';
+      down.setAttribute('aria-label', 'Down');
+      for (let i = 0; i < 8; i++) down.appendChild(mkRow('d-' + i, 40));
+      let downCalls = 0;
+      down.onLoadMore = async () => {
+        downCalls++;
+        down.appendChild(mkRow('d-more-' + downCalls, 40));
+        if (downCalls >= 2) down.hasMore = false;
+      };
+      st.appendChild(down);
+      await window.__frames(1);
+      const downDir = down.loadDir;
+      const downBarLast = down.lastElementChild === down.querySelector('[data-part="load-more"]');
+      down.scrollTop = down.scrollHeight - down.clientHeight - 12;
+      down.dispatchEvent(new Event('scroll'));
+      await window.__frames(2);
+      const downAfterScroll = downCalls;
+      const flat = (xs) => xs.flatMap((x) => [x, ...flat(x.children ?? [])]);
+      const snap = flat(window.__M4A.drivable.enumerateDrivables()).find((n) => n.kind === 'scroll' && n.label === 'Down');
+      const cmdRes = await window.__M4A.drivable.actOnDrivable(
+        { ref: snap.ref, expectEpoch: snap.stateEpoch, command: 'scroll.load_more', args: {} },
+        { source: 'webmcp', actorLabel: 'test', manifest: window.__M4A.doors.FIRST_PARTY_MANIFEST },
+      );
+      if (!cmdRes.ok) throw new Error('scroll.load_more failed: ' + JSON.stringify(cmdRes));
+      await window.__frames(1);
+      const downAfterCmd = downCalls;
+      const downExhausted = down.getAttribute('data-load-state');
+
+      st.replaceChildren();
+      return {
+        defaultDir, idleState, fallbackVisible, nonOverflow, afterFillCalls, afterFillOverflow,
+        loadingState, loadingSig, spinnerVisible, callsWhileGated, anchorDriftPx, callsAfterPrepend,
+        unreadAfterPrepend, stillUnpinned, barStillFirst, errState, errLoading, retryLabel,
+        exhaustDriftPx, exhaustedState, barHidden, noopDelta: callsAfterNoop - callsBeforeNoop,
+        events, downDir, downBarLast, downAfterScroll, downAfterCmd, downExhausted,
+      };
+    })()`);
+    assert.equal(r['defaultDir'], 'start');
+    assert.equal(r['idleState'], 'idle');
+    assert.equal(r['fallbackVisible'], true);
+    assert.equal(r['nonOverflow'], true);
+    assert.equal(r['afterFillCalls'], 1);
+    assert.equal(r['afterFillOverflow'], true);
+    assert.equal(r['loadingState'], 'loading');
+    assert.equal(r['loadingSig'], true);
+    assert.equal(r['spinnerVisible'], true);
+    assert.equal(r['callsWhileGated'], 2);
+    assert.ok((r['anchorDriftPx'] as number) <= 1, `expected <= 1px anchor drift, got ${r['anchorDriftPx']}`);
+    assert.equal(r['callsAfterPrepend'], 2);
+    assert.equal(r['unreadAfterPrepend'], 0);
+    assert.equal(r['stillUnpinned'], true);
+    assert.equal(r['barStillFirst'], true);
+    assert.equal(r['errState'], 'error');
+    assert.equal(r['errLoading'], false);
+    assert.equal(r['retryLabel'], 'Retry loading earlier');
+    assert.ok((r['exhaustDriftPx'] as number) <= 1, `expected <= 1px exhaust drift, got ${r['exhaustDriftPx']}`);
+    assert.equal(r['exhaustedState'], 'exhausted');
+    assert.equal(r['barHidden'], true);
+    assert.equal(r['noopDelta'], 0);
+    assert.deepEqual(r['events'], ['start', 'start', 'start', 'start']);
+    assert.equal(r['downDir'], 'end');
+    assert.equal(r['downBarLast'], true);
+    assert.equal(r['downAfterScroll'], 1);
+    assert.equal(r['downAfterCmd'], 2);
+    assert.equal(r['downExhausted'], 'exhausted');
+    assert.deepEqual(cdp.errors, []);
+  });
 });

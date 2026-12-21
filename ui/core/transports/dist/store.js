@@ -7,11 +7,11 @@ let G = globalThis, isA = Array.isArray, arr = (v) => isA(v) ? v : [], isO = (v)
     o[k] = v; }, isN = (v) => typeof v === 'number', isPk = (v) => isS(v) || isN(v), isVis = () => G.document?.visibilityState !== 'hidden', isAuth = (s, m) => s === 401 || (s === 403 && !/permission denied|veto/i.test(m)), hdrQ = (r, k) => { let v = r.headers.get(k)?.trim(), n = v && /^\d+$/.test(v) ? +v : -1; return isQ(n) ? n : undefined; }, rid = () => G.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`, mkErr = (m, x) => Object.assign(new Error(m), x), rJson = (r) => r.json().catch(() => null), toSql = (v) => v === null ? 'Null' : isS(v) ? { Text: v } : typeof v === 'boolean' ? { Bool: v } : Number.isSafeInteger(v) ? { Int: v } : { Real: v }, mapV = (o, fn) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, fn(v)])), unSql = (v) => v === null || v === 'Null' ? null : isPk(v) || typeof v === 'boolean' ? v
     : isO(v) ? ('Json' in v ? JSON.stringify(v.Json) : (v.Text ?? v.Int ?? v.Real ?? v.Bool ?? null)) : null, asNode = (v) => isO(v) && isS(v.id) && isO(v.body) && isQ(v.version)
     ? { id: v.id, tags: arr(v.tags).filter(isS), owner: isS(v.owner) ? v.owner : '', body: v.body, version: v.version, updated_at: isN(v.updated_at) ? v.updated_at : 0 } : null, asRow = (table, v, pkHint, pkCol) => {
-    let cols = isO(v) ? (isO(v.columns) ? v.columns : isO(v.fields) ? v.fields : null) : null;
-    if (!cols)
+    let c = isO(v) && (isO(v.columns) ? v.columns : isO(v.fields) && v.fields);
+    if (!c)
         return null;
-    let fields = mapV(cols, unSql), raw = pkHint ?? (pkCol && pkCol in fields ? fields[pkCol] : 'id' in fields ? fields.id : fields[Object.keys(fields)[0] ?? '']), pk = isPk(raw) ? raw : String(raw ?? '');
-    return { table, pk, fields, ...(isO(v) && isQ(v.version) && { version: v.version }) };
+    let fields = mapV(c, unSql), r = pkHint ?? (pkCol && pkCol in fields ? fields[pkCol] : 'id' in fields ? fields.id : fields[Object.keys(fields)[0] ?? '']), ver = v.version;
+    return { table, pk: isPk(r) ? r : String(r ?? ''), fields, ...(isQ(ver) && { version: ver }) };
 }, encRead = (q) => {
     if (q.kind === 'node')
         return { Node: { id: q.id } };
@@ -80,14 +80,20 @@ let G = globalThis, isA = Array.isArray, arr = (v) => isA(v) ? v : [], isO = (v)
         return { kind: 'snapshot', ...sh, asOfSeq: sq, results: q.reads.map((rq, i) => decRead(rq, rs[i], sq, sh)) };
     }
     if (q.kind === 'nodes') {
-        let xs = arr(d.Nodes).map(asNode).filter((n) => !!n);
+        let raw = arr(d.Nodes), xs = raw.flatMap((x) => asNode(x) ?? []);
         if (q.orderBy) {
             let { field: f, dir } = q.orderBy, m = dir === 'desc' ? -1 : 1, g = (n) => f === 'id' ? n.id : f === 'updated_at' ? n.updated_at : n.body[f.slice(5)];
             xs.sort((a, b) => { let x = g(a) ?? '', y = g(b) ?? ''; return x === y ? 0 : x < y ? -m : m; });
         }
-        return { kind: 'nodes', ...page(xs, q.cursor, q.limit), asOfSeq, ...h };
+        // StoreRead::Nodes enforces limit.unwrap_or(100).clamp(1, 500) without a cursor; surface truncation truthfully.
+        let pg = page(xs, q.cursor, q.limit);
+        if (raw.length >= (!q.orderBy && !q.cursor && isQ(q.limit) ? (q.limit < 500 ? Infinity : 500) : 100)) {
+            pg.hasMore = true;
+            pg.totalExact = null;
+        }
+        return { kind: 'nodes', ...pg, asOfSeq, ...h };
     }
-    let xs = arr(d.TableRows).map((x) => asRow(q.table, x, undefined, q.pkCol)).filter((r) => !!r);
+    let xs = arr(d.TableRows).flatMap((x) => asRow(q.table, x, undefined, q.pkCol) ?? []);
     for (let f of q.filters ?? [])
         if (f.op === 'like')
             xs = xs.filter((r) => isS(r.fields[f.col]) && isS(f.val) && sqlLike(r.fields[f.col], f.val));
@@ -144,6 +150,13 @@ export function createStoreTransport(o = {}) {
                 }
                 catch { }
         }
+        else if (m.type === 'trace') {
+            if (!auth)
+                try {
+                    o.onTrace?.(isO(m.payload) ? m.payload : null);
+                }
+                catch { }
+        }
         else if (m.type === 'status') {
             if (m.state === 'auth_required')
                 onAuth();
@@ -155,14 +168,15 @@ export function createStoreTransport(o = {}) {
                 return;
             if (m.hello.uiVersion)
                 onVer(m.hello.uiVersion);
-            let byId = new Map((m.hello.stores ?? []).map((x) => [x.storeId, x])), upd = (s, x) => { let c = s.stores.get(x.storeId); if (c)
-                s.stores.set(x.storeId, { storeId: x.storeId, storeUid: c.storeUid ?? x.storeUid, sinceSeq: c.sinceSeq, schemaVersion: c.schemaVersion ?? x.schemaVersion }); };
+            let byId = new Map((m.hello.stores ?? []).map((x) => [x.storeId, x]));
             for (let s of [...subs]) {
                 let hits = [...s.stores.keys()].flatMap((k) => byId.get(k) ?? []);
                 if (!hits.length && s.stores.has(m.hello.storeId))
                     hits = [m.hello];
                 for (let x of hits) {
-                    upd(s, x);
+                    let c = s.stores.get(x.storeId);
+                    if (c)
+                        s.stores.set(x.storeId, { storeId: x.storeId, storeUid: c.storeUid ?? x.storeUid, sinceSeq: c.sinceSeq, schemaVersion: c.schemaVersion ?? x.schemaVersion });
                     s.emit({ kind: 'hello', ...m.hello, ...x });
                 }
             }
@@ -201,7 +215,7 @@ export function createStoreTransport(o = {}) {
             return br;
         if (wantSw && !swFail)
             try {
-                let u = o.workerUrl ?? `${base}/core/transports/sse_worker.js`, w = o.createSharedWorker ? o.createSharedWorker(u) : new SharedWorker(u, { type: 'module', name: 'imp-sse-v1' }), ac = new AbortController(), c = { send: (m) => w.port.postMessage(m), close: () => { ac.abort(); w.onerror = w.port.onmessage = null; try {
+                let u = o.workerUrl ?? `${base}/core/transports/sse_worker.js`, w = o.createSharedWorker ? o.createSharedWorker(u) : new SharedWorker(u, { type: 'module', name: 'imp-sse-v2' }), ac = new AbortController(), c = { send: (m) => w.port.postMessage(m), close: () => { ac.abort(); w.onerror = w.port.onmessage = null; try {
                         w.port.postMessage({ type: 'close', tabId });
                         w.port.close?.();
                     }
@@ -387,7 +401,8 @@ export function createStoreTransport(o = {}) {
             if (!subs.size)
                 hide();
         }, { once: true });
-    }, close = () => {
+    }, bind = (k) => { for (let [ev, fn] of evs)
+        G[k]?.(ev, fn); G.document?.[k]?.('visibilitychange', vis); }, close = () => {
         if (closed)
             return;
         closed = true;
@@ -399,13 +414,9 @@ export function createStoreTransport(o = {}) {
             c.ac.abort();
         inflight.clear();
         hide();
-        for (let [ev, fn] of evs)
-            G.removeEventListener?.(ev, fn);
-        G.document?.removeEventListener?.('visibilitychange', vis);
+        bind('removeEventListener');
     };
-    for (let [ev, fn] of evs)
-        G.addEventListener?.(ev, fn);
-    G.document?.addEventListener?.('visibilitychange', vis);
+    bind('addEventListener');
     o.signal?.aborted ? close() : o.signal?.addEventListener('abort', close, { once: true });
     return {
         tabId, get mode() { return mode; }, get uiVersion() { return uiVer; },
@@ -482,7 +493,7 @@ export function createStoreTransport(o = {}) {
             if (s === 409) {
                 if (code === 'E_IDEMPOTENCY_MISMATCH' || code === 'E_OP_UNKNOWN')
                     return fail(code === 'E_OP_UNKNOWN' ? 'unknown' : 'idempotency', msg, true, { code });
-                let serverRecord = (d.server_record ?? null), serverNode = asNode(serverRecord), tv = req.preconditions.find((p) => 'TableVersion' in p)?.TableVersion, serverRow = !serverNode && tv && isPk(tv.pk) ? asRow(tv.table, serverRecord, tv.pk) : null, out = { code: code ?? 'E_CAS_CONFLICT', serverRecord, serverNode, serverRow };
+                let sr = (d.server_record ?? null), sn = asNode(sr), tv = req.preconditions.find((p) => 'TableVersion' in p)?.TableVersion, out = { code: code ?? 'E_CAS_CONFLICT', serverRecord: sr, serverNode: sn, serverRow: !sn && tv && isPk(tv.pk) ? asRow(tv.table, sr, tv.pk) : null };
                 setIf(out, 'seq', d.seq, isQ);
                 setIf(out, 'storeUid', d.store_uid, isS);
                 setIf(out, 'serverVersion', d.server_version, isQ);
@@ -504,7 +515,7 @@ export function createStoreTransport(o = {}) {
             let d = await rJson(r);
             if (!r.ok || !isO(d))
                 throw new Error(isO(d) && isS(d.error) ? d.error : `probe ${r.status}`);
-            let st = d.status, status = st === 'pending' || st === 'committed' || st === 'rejected' ? st : 'unknown', out = { status, committed: status === 'committed' };
+            let status = ['pending', 'committed', 'rejected'].includes(d.status) ? d.status : 'unknown', out = { status, committed: status === 'committed' };
             setIf(out, 'headSeq', d.seq, isQ);
             setIf(out, 'bootId', d.boot_id, isS);
             setIf(out, 'error', d.error, isS);

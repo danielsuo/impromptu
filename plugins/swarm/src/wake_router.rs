@@ -988,6 +988,7 @@ impl WakeRouter {
 
         let mut out = Output::default();
         let mut preview_ops = Vec::new();
+        let mut thread_id_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
         for (target, target_cands) in grouped {
             let Some(actor_node) = read_node(sf, &target).await? else {
                 continue;
@@ -1065,8 +1066,15 @@ impl WakeRouter {
                     cur.recent_keys.drain(0..drop_n);
                 }
             }
+            let thread_id = if let Some(cached) = thread_id_cache.get(&cand.node_id) {
+                cached.clone()
+            } else {
+                let resolved = resolve_wake_thread_id(&cand.node_id, sf).await?;
+                thread_id_cache.insert(cand.node_id.clone(), resolved.clone());
+                resolved
+            };
             let handle_kind = if is_human { TAG_HUMAN } else { TAG_AGENT };
-            let payload = json!({
+            let mut payload = json!({
                 "target": target,
                 "actor_kind": handle_kind,
                 "delivery": cand.delivery,
@@ -1077,6 +1085,11 @@ impl WakeRouter {
                 "source_seq": cand.source_seq,
                 "summary": cand.summary,
             });
+            if let Some(tid) = thread_id {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("thread_id".into(), json!(tid));
+                }
+            }
             out = out.with_state_put(ckey, json!(cur));
             match cand.delivery {
                 WakeDelivery::Wake => {
@@ -1244,6 +1257,63 @@ fn push_unique(out: &mut Vec<String>, item: String) {
     if !out.contains(&item) {
         out.push(item);
     }
+}
+
+/// Resolves the originating root thread ID for a wake's `node_id` (when distinct from `node_id`)
+/// so `wake.dispatch`, `wake.deliver`, and projected `swarm_wake` nodes carry `thread_id` for
+/// thread-initiated replies even before a UI client has hydrated the child reply node.
+async fn resolve_wake_thread_id(node_id: &str, sf: &StateFn) -> Result<Option<String>, String> {
+    const MAX_HOPS: usize = 8;
+    let Some(start) = crate::activity::normalize_node_ref(node_id) else {
+        return Ok(None);
+    };
+    let Some(mut cur) = read_node(sf, &start).await?.filter(|n| !n.deleted) else {
+        return Ok(None);
+    };
+    let mut seen = BTreeSet::from([cur.id.clone()]);
+    let mut last_post: Option<String> = None;
+    for _ in 0..MAX_HOPS {
+        let body_thread = body_str(&cur.body, "thread_id")
+            .or_else(|| body_str(&cur.body, "threadId"))
+            .and_then(crate::activity::normalize_node_ref);
+        let body_parent = ["reply_to", "replyTo", "parent_id", "parentId"]
+            .into_iter()
+            .find_map(|k| body_str(&cur.body, k).and_then(crate::activity::normalize_node_ref))
+            .filter(|id| id != &cur.id);
+        let mut next_id = body_parent.or_else(|| body_thread.clone().filter(|id| id != &cur.id));
+        if next_id.is_none() && body_thread.is_none() {
+            next_id = body_str(&cur.body, "node_id")
+                .and_then(crate::activity::normalize_node_ref)
+                .filter(|id| id != &cur.id);
+        }
+        if next_id.is_none() {
+            for e in read_edges(sf, &format!("edges?src={}", cur.id)).await? {
+                if matches!(e.kind.trim(), "replies_to" | "reply_to" | "parent")
+                    && e.dst.starts_with("node:")
+                {
+                    if let Some(dst) = crate::activity::normalize_node_ref(&e.dst)
+                        .filter(|id| id != &cur.id)
+                    {
+                        next_id = Some(dst);
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(nid) = next_id.filter(|id| seen.insert(id.clone())) else {
+            break;
+        };
+        let Some(parent) = read_node(sf, &nid).await?.filter(|n| !n.deleted) else {
+            break;
+        };
+        if !is_non_post_node(&parent)
+            && (has_tag(&parent.tags, MESSAGE_TAG) || has_tag(&parent.tags, "post"))
+        {
+            last_post = Some(parent.id.clone());
+        }
+        cur = parent;
+    }
+    Ok(last_post.filter(|root| root != &start))
 }
 
 fn node_scopes(node: &Node) -> Vec<String> {

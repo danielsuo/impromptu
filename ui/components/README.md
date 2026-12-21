@@ -160,15 +160,17 @@ Custom Elements reference.
 :                         :                     : `Download Bundle`) on reopen, and     :
 :                         :                     : optional `Compose | Triage` mode      :
 :                         :                     : switch via `renderTriage`.            :
-| `<imp-scroll>`          | `scroll.ts`         | Unified general scroll primitive      |
-:                         :                     : preserving native 60fps in-bounds     :
-:                         :                     : scrolling with `@imp/core/motion`     :
-:                         :                     : interruptible smooth programmatic     :
-:                         :                     : scroll, subtle GPU-composited elastic :
-:                         :                     : boundary stretch & spring-back bounce :
-:                         :                     : (zero CLS, `transform: none` at rest, :
-:                         :                     : `prefers-reduced-motion` bypass,      :
-:                         :                     : nested-scroller safe).                :
+| `<imp-scroll>`          | `scroll.ts`         | Native 60fps scroll primitive with    |
+:                         :                     : sticky `pin="bottom"` + jump pill,    :
+:                         :                     : opt-in root pull-to-refresh           :
+:                         :                     : (`onRefresh`, `scroll.refresh`), and  :
+:                         :                     : direction-aware progressive load-more :
+:                         :                     : (`has-more`, `load-dir="start|end"`,  :
+:                         :                     : `onLoadMore`, `loadMore()`,           :
+:                         :                     : `loadingMore`, `imp-load-more`,       :
+:                         :                     : `scroll.load_more`, anchor retention, :
+:                         :                     : in-flight dedup, retry & fallback     :
+:                         :                     : button for non-overflowing views).    :
 
 ## Motion & Accessibility Rules
 

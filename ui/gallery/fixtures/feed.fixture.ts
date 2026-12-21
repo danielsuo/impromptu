@@ -38,10 +38,12 @@ export const feedFixture: ComponentFixture = {
         let first = 50;
         el.items = makeMessages(200, first);
         el.unreadAfterKey = 'msg-246';
+        el.hasMore = first > 0;
         el.onLoadOlder = () => {
           if (first <= 0) return;
           const step = Math.min(25, first);
           first -= step;
+          el.hasMore = first > 0;
           el.items = [...makeMessages(step, first), ...el.items];
         };
         host.appendChild(el);

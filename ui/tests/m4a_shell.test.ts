@@ -13,7 +13,7 @@ const FIX_DIR = join(UI_DIR, 'gallery', 'fixtures');
 const THEME_DIR = join(UI_DIR, 'theme');
 
 const M4A = ['shell', 'split', 'pane', 'stack', 'grid', 'scroll', 'toolbar', 'statusbar', 'section'] as const;
-const MAX_TOTAL_LOC = 1650;
+const MAX_TOTAL_LOC = 1800;
 const MAX_MODULE_GZ = 12 * 1024;
 
 function stripComments(src: string): string {
@@ -43,7 +43,7 @@ function collectThemeTokens(): Set<string> {
 }
 
 describe('M4-A V0 layout & shell components — static invariants & budgets', () => {
-  it('ships all 9 .ts/.css/dist/.fixture.ts files within <= 1,650 total LOC and <= 12 KiB/module gz', () => {
+  it('ships all 9 .ts/.css/dist/.fixture.ts files within <= 1,800 total LOC and <= 12 KiB/module gz', () => {
     let totalLoc = 0;
     for (const name of M4A) {
       const tsPath = join(COMP_DIR, `${name}.ts`);
@@ -170,6 +170,7 @@ describe('M4-A V0 layout & shell components — static invariants & budgets', ()
       assert.equal(split.COLLAPSE_DRAG_PX, 48);
       assert.equal(pane.SAFE_FLOAT_MARGIN_PX, 8);
       assert.equal(scroll.BOTTOM_THRESHOLD_PX, 24);
+      assert.equal(scroll.LOAD_MORE_THRESHOLD_PX, 64);
       for (const fn of [
         shell.defineShell, split.defineSplit, pane.definePane, stack.defineStack, grid.defineGrid,
         scroll.defineScroll, toolbar.defineToolbar, statusbar.defineStatusbar, section.defineSection,

@@ -657,8 +657,25 @@ describe('M4-E CEM 2.1.0, /llms.txt, doctor.sh #10h, boot budget & dev gallery g
         'omnibox.run_command',
       ],
     });
+    expectComponent('imp-scroll', {
+      attrs: ['axis', 'pin', 'bounce', 'fade', 'has-more', 'load-dir'],
+      members: [
+        'atBottom',
+        'unreadCount',
+        'refreshing',
+        'loadingMore',
+        'onRefresh',
+        'onLoadMore',
+        'refresh',
+        'loadMore',
+        'scrollToOffset',
+      ],
+      events: ['imp-pin-change', 'imp-load-more'],
+      drivable: true,
+      commands: ['scroll.to', 'scroll.page', 'scroll.refresh', 'scroll.load_more'],
+    });
     expectComponent('imp-feed', {
-      attrs: ['pin', 'streaming', 'unread-after-key'],
+      attrs: ['pin', 'streaming', 'unread-after-key', 'has-more'],
       members: [
         'items',
         'pinned',

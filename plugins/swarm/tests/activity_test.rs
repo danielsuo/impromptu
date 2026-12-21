@@ -5,15 +5,17 @@ use impromptu_core::Event;
 use impromptu_store::{Caller, CommitOp, Handle, MemoryBackend, NodePutReq, Store, StoreEvent};
 use impromptu_swarm::wake_router::EDGE_LEADS;
 use impromptu_swarm::{
-    actor_get, actor_upsert, collect_activity_snapshot, collect_thread_activity,
-    configure_swarm_store, delivered_wake_node_id, mark_actor_offline, mark_actor_retired_as,
-    now_epoch_ms, promote_turn_activity, record_turn_end, record_turn_start, register_agent_spec,
-    ActivityPhase, ActorUpsertReq, AttentionCap, StoreAgentSpec, ThreadActivity,
-    ThreadActivityOpts, WakeRouter, ACTIVE_TURN_META_KEYS, DEFAULT_PENDING_WAKE_TTL_MS,
-    EDGE_WORKING_ON, EVENT_CRON_TICK, EVENT_WAKE_DELIVER, EVENT_WAKE_DISPATCH,
-    EVENT_WORKER_ERROR, META_ACTIVE_NODE, META_ACTIVE_NODES, META_ACTIVE_PHASE,
-    META_ACTIVE_SINCE_MS, META_ACTIVE_THREAD, META_ACTIVE_TURN, META_CONSUMED_WAKE_SEQ,
-    TAG_SWARM_WAKE,
+    actor_get, actor_patch_meta, actor_upsert, collect_activity_snapshot, collect_thread_activity,
+    configure_swarm_store, delivered_wake_node_id, format_fork_wake_prompt, mark_actor_offline,
+    mark_actor_retired_as, now_epoch_ms, promote_turn_activity, promote_turn_thinking,
+    record_fork_consumed_wake, record_turn_end, record_turn_start, record_turn_tool_call,
+    register_agent_spec, ActivityPhase, ActorUpsertReq, AttentionCap, StoreAgentSpec,
+    ThreadActivity, ThreadActivityOpts, WakeRouter, ACTIVE_TURN_META_KEYS,
+    DEFAULT_PENDING_WAKE_TTL_MS, EDGE_WORKING_ON, EVENT_CRON_TICK, EVENT_WAKE_DELIVER,
+    EVENT_WAKE_DISPATCH, EVENT_WORKER_ERROR, META_ACTIVE_NODE, META_ACTIVE_NODES,
+    META_ACTIVE_PHASE, META_ACTIVE_SINCE_MS, META_ACTIVE_THREAD, META_ACTIVE_TOOL,
+    META_ACTIVE_TURN, META_CONSUMED_WAKE_SEQ, META_FORK_CONSUMED_SEQS, META_FORK_OF,
+    META_FORK_ORIGIN_NODE, META_FORK_ORIGIN_THREAD, TAG_SWARM_WAKE,
 };
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -961,4 +963,137 @@ async fn coalesced_reply_wakes_attribute_to_each_reply_and_clear_on_turn_end_or_
     assert!(lead_after.meta.get(META_ACTIVE_NODES).is_none());
     let done = collect_activity_snapshot(&st, flush_ms + 200, Default::default()).unwrap();
     assert!(done.by_thread.is_empty() && done.by_message.is_empty(), "coalesced batch must clear: {done:?}");
+}
+
+#[test]
+fn thread_reply_wake_carries_root_thread_id_and_prefix_fork_lifecycle_clears_cleanly() {
+    let (st, clk) = clocked_store(true, 0, true);
+    register_agent(&st, "lead", &["lead"], &[]);
+    bind_channel_lead(&st, "agent:lead", "main");
+
+    // Trunk is busy on root-other while a human posts a nested reply inside root-1.
+    put_node(&st, &human("alice"), "root-other", &["message"], json!({ "body": "other @lead" }));
+    let other_wake = wake_deliver_events(&st).last().unwrap().clone();
+    record_turn_start(&st, "lead", &json!({ "node_id": "root-other" }), Some(other_wake.seq)).unwrap();
+    promote_turn_thinking(&st, "lead").unwrap();
+    assert_activity(
+        &collect_thread_activity(&st, clk.load(Ordering::SeqCst), Default::default()).unwrap(),
+        "root-other",
+        ActivityPhase::Thinking,
+        &["lead"],
+    );
+    record_turn_tool_call(&st, "lead", Some("read_file")).unwrap();
+    assert_eq!(actor_get(&st, "lead").unwrap().unwrap().meta[META_ACTIVE_TOOL], json!("read_file"));
+    // `promote_turn_thinking` must never regress `working` back to `thinking`.
+    promote_turn_thinking(&st, "lead").unwrap();
+    assert_eq!(actor_get(&st, "lead").unwrap().unwrap().meta[META_ACTIVE_PHASE], json!("working"));
+
+    // Create root-1 -> reply-1 -> reply-2 (thread-initiated follow-up).
+    clk.fetch_add(1_000, Ordering::SeqCst);
+    put_node(&st, &human("alice"), "root-1", &["message"], json!({ "body": "start thread" }));
+    put_node(
+        &st,
+        &agent("lead"),
+        "reply-1",
+        &["message"],
+        json!({ "body": "initial answer", "reply_to": "root-1", "thread_id": "root-1" }),
+    );
+    clk.fetch_add(500, Ordering::SeqCst);
+    let t_reply = clk.load(Ordering::SeqCst);
+    put_node(
+        &st,
+        &human("alice"),
+        "reply-2",
+        &["message"],
+        json!({ "body": "follow-up @lead", "reply_to": "reply-1" }),
+    );
+
+    // Both `wake.deliver` and projected `swarm_wake` must include `thread_id = "root-1"`.
+    let reply_wake = wake_deliver_events(&st)
+        .into_iter()
+        .rfind(|e| e.target == "agent:lead" && e.payload["node_id"] == "reply-2")
+        .expect("reply-2 wake.deliver");
+    assert_eq!(reply_wake.payload["thread_id"], json!("root-1"));
+    let wake_node = st.node_get(&delivered_wake_node_id("agent:lead")).unwrap().expect("swarm_wake node");
+    let wakes = wake_node.body["wakes"].as_array().expect("wakes array");
+    let proj_reply = wakes.iter().find(|w| w["node_id"] == "reply-2").expect("projected reply-2 wake");
+    assert_eq!(proj_reply["thread_id"], json!("root-1"));
+
+    // Clear the earlier root-1 wake by simulating it being consumed, leaving only reply-2 pending.
+    let root1_wake = wake_deliver_events(&st)
+        .into_iter()
+        .find(|e| e.target == "agent:lead" && e.payload["node_id"] == "root-1");
+    if let Some(rw) = root1_wake {
+        record_fork_consumed_wake(&st, "lead", rw.seq, &rw.payload).unwrap();
+    }
+
+    // Spawn a prefix fork `lead-f-a1b2c3` with a `[fork_wake]` turn.start prompt.
+    register_agent(&st, "lead-f-a1b2c3", &["lead"], &["ephemeral", "fork_of:lead"]);
+    actor_patch_meta(
+        &st,
+        &agent("lead-f-a1b2c3"),
+        "lead-f-a1b2c3",
+        [
+            (META_FORK_OF.into(), Some(json!("lead"))),
+            (META_FORK_ORIGIN_THREAD.into(), Some(json!("root-1"))),
+            (META_FORK_ORIGIN_NODE.into(), Some(json!("reply-2"))),
+        ],
+        None,
+    )
+    .unwrap();
+    let fork_prompt = format_fork_wake_prompt(
+        &reply_wake,
+        "root-1",
+        Some("reply-2"),
+        "lead",
+        "lead-f-a1b2c3",
+        "turn-1",
+    );
+    clk.fetch_add(100, Ordering::SeqCst);
+    let fork_started = record_turn_start(
+        &st,
+        "lead-f-a1b2c3",
+        &json!({ "user_input": fork_prompt }),
+        None,
+    )
+    .unwrap()
+    .expect("fork started");
+    assert_eq!(fork_started.meta[META_ACTIVE_THREAD], json!("root-1"));
+    assert_eq!(fork_started.meta[META_ACTIVE_NODE], json!("reply-2"));
+
+    // Fork transitions looking -> thinking -> working and folds into a single `@lead` badge on root-1.
+    promote_turn_thinking(&st, "lead-f-a1b2c3").unwrap();
+    let snap_think = collect_activity_snapshot(&st, t_reply + 150, Default::default()).unwrap();
+    assert_activity(&snap_think.by_thread, "root-1", ActivityPhase::Thinking, &["lead"]);
+    assert_activity(&snap_think.by_message, "reply-2", ActivityPhase::Thinking, &["lead"]);
+    assert!(!snap_think.by_message.contains_key("root-1"));
+
+    record_turn_tool_call(&st, "lead-f-a1b2c3", Some("grep")).unwrap();
+    let snap_work = collect_activity_snapshot(&st, t_reply + 200, Default::default()).unwrap();
+    assert_activity(&snap_work.by_thread, "root-1", ActivityPhase::Working, &["lead"]);
+    assert_activity(&snap_work.by_thread, "root-other", ActivityPhase::Working, &["lead"]);
+
+    // Fork finishes cleanly: root-1 clears immediately while trunk stays active on root-other,
+    // and `active_tool` is cleared from the fork's meta.
+    clk.fetch_add(200, Ordering::SeqCst);
+    record_turn_end(&st, "lead-f-a1b2c3", None).unwrap();
+    let fork_after = actor_get(&st, "lead-f-a1b2c3").unwrap().unwrap();
+    assert!(fork_after.meta.get(META_ACTIVE_TOOL).is_none());
+    let snap_after_fork = collect_activity_snapshot(&st, clk.load(Ordering::SeqCst), Default::default()).unwrap();
+    assert!(!snap_after_fork.by_thread.contains_key("root-1"), "completed fork must clear root-1: {snap_after_fork:?}");
+    assert!(!snap_after_fork.by_message.contains_key("reply-2"));
+    assert_activity(&snap_after_fork.by_thread, "root-other", ActivityPhase::Working, &["lead"]);
+
+    // Persisting `record_fork_consumed_wake` also clears the wake on the trunk even if the fork node is retired/gone.
+    record_fork_consumed_wake(&st, "lead", reply_wake.seq, &reply_wake.payload).unwrap();
+    let trunk_after = actor_get(&st, "lead").unwrap().unwrap();
+    assert!(trunk_after.meta[META_FORK_CONSUMED_SEQS].as_array().unwrap().contains(&json!(reply_wake.seq)));
+    // Trunk's `consumed_wake_seq` must NOT have been bumped past unrelated wakes.
+    assert_eq!(trunk_after.meta.get(META_CONSUMED_WAKE_SEQ).and_then(Value::as_u64).unwrap_or(0), 0);
+
+    // Trunk ends -> everything clears, including `active_tool`.
+    record_turn_end(&st, "lead", None).unwrap();
+    assert!(actor_get(&st, "lead").unwrap().unwrap().meta.get(META_ACTIVE_TOOL).is_none());
+    let snap_done = collect_activity_snapshot(&st, clk.load(Ordering::SeqCst) + 10, Default::default()).unwrap();
+    assert!(snap_done.by_thread.is_empty(), "all activity must clear: {snap_done:?}");
 }

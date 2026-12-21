@@ -195,6 +195,7 @@ class SharedStoreServer {
   blockedSids = new Set<string>();
   suppressReplaySids = new Set<string>();
   commitGate: ((clientOpId: string) => Promise<void> | void) | null = null;
+  feedCursorGate: (() => Promise<void> | void) | null = null;
   headSeq = 0;
   floorSeq = 0;
   nextClientId = 1;
@@ -477,7 +478,8 @@ class SharedStoreServer {
         return true;
       });
       xs.sort((a, b) => b.updated_at - a.updated_at || b.id.localeCompare(a.id));
-      if (typeof q.limit === 'number') xs = xs.slice(0, q.limit);
+      const lim = Math.min(500, Math.max(1, typeof q.limit === 'number' ? Math.trunc(q.limit) : 100));
+      xs = xs.slice(0, lim);
       return {Nodes: xs};
     }
     if ('Edges' in o) {
@@ -1019,6 +1021,82 @@ describe(
         if (url.pathname === '/api/blobs/shipit.svg') {
           res.writeHead(200, {'content-type': 'image/svg+xml'});
           res.end('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="currentColor"/></svg>');
+          return;
+        }
+        if (url.pathname === '/api/feed' && req.method === 'GET') {
+          const reqRootId = (url.searchParams.get('thread_root_id') ?? '').trim();
+          const lim = Math.min(100, Math.max(1, Number(url.searchParams.get('limit') ?? '50') || 50));
+          const beforeTsRaw = url.searchParams.get('before_ts');
+          const beforeTs = beforeTsRaw !== null && /^-?\d+$/.test(beforeTsRaw) ? Number(beforeTsRaw) : null;
+          const beforeId = (url.searchParams.get('before_id') ?? '').trim() || null;
+          if (!reqRootId) {
+            res.writeHead(400, {'content-type': 'application/json'});
+            res.end(JSON.stringify({ok: false, error: 'thread_root_id required'}));
+            return;
+          }
+          if (beforeTs !== null && store.feedCursorGate) {
+            await store.feedCursorGate();
+          }
+          let cur = store.nodes.get(reqRootId) ?? null;
+          const seenUp = new Set<string>();
+          for (let hops = 0; cur && hops < 32 && !seenUp.has(cur.id); hops++) {
+            seenUp.add(cur.id);
+            const parentEdge = [...store.edges.values()].find(
+              (e) => e.src === cur!.id && (e.kind === 'reply_to' || e.kind === 'replies_to') && e.dst.startsWith('node:'),
+            );
+            const parentId = parentEdge
+              ? parentEdge.dst.slice(5)
+              : (typeof cur.body['reply_to'] === 'string' ? cur.body['reply_to'].trim().replace(/^node:/, '') : '');
+            const parent = parentId ? store.nodes.get(parentId) ?? null : null;
+            if (!parent) break;
+            cur = parent;
+          }
+          if (!cur) {
+            res.writeHead(404, {'content-type': 'application/json'});
+            res.end(JSON.stringify({ok: false, error: 'thread root not found'}));
+            return;
+          }
+          const root = cur;
+          const visited = new Set<string>([root.id]);
+          const q = [root.id];
+          const allReplies: StoreNode[] = [];
+          const allEdges: StoreEdge[] = [];
+          while (q.length > 0) {
+            const targetId = q.pop()!;
+            const dst = `node:${targetId}`;
+            for (const e of store.edges.values()) {
+              if ((e.kind === 'reply_to' || e.kind === 'replies_to') && e.dst === dst && !visited.has(e.src)) {
+                const rep = store.nodes.get(e.src);
+                if (!rep) continue;
+                visited.add(e.src);
+                allEdges.push(e);
+                allReplies.push(rep);
+                q.push(rep.id);
+              }
+            }
+          }
+          allReplies.sort((a, b) => a.updated_at - b.updated_at || a.id.localeCompare(b.id));
+          const filtered = beforeTs === null
+            ? allReplies
+            : allReplies.filter((n) => n.updated_at < beforeTs || (n.updated_at === beforeTs && beforeId !== null && n.id < beforeId));
+          const hasMore = filtered.length > lim;
+          const page = filtered.slice(Math.max(0, filtered.length - lim));
+          const pageIds = new Set(page.map((n) => n.id));
+          const chTag = root.tags.find((t) => t.startsWith('channel:'))?.slice(8)
+            ?? (typeof root.body['channel'] === 'string' ? root.body['channel'].trim() : '')
+            ?? '';
+          res.writeHead(200, {'content-type': 'application/json'});
+          res.end(JSON.stringify({
+            ok: true,
+            channel: chTag || 'main',
+            thread_root_id: root.id,
+            root,
+            replies: page,
+            has_more: hasMore,
+            next_cursor: hasMore && page[0] ? {before_ts: page[0].updated_at, before_id: page[0].id} : null,
+            edges: allEdges.filter((e) => pageIds.has(e.src)),
+            reactions: {},
+          }));
           return;
         }
         if (url.pathname === '/api/read' && req.method === 'POST') {
@@ -1923,6 +2001,160 @@ describe(
         assert.ok(overflow <= 0, `[${ps.label}] unexpected horizontal overflow: ${overflow}px`);
         await ps.assertNoReload();
       }
+      assert.deepEqual(errors, [], `unexpected browser errors:\n${errors.join('\n')}`);
+    });
+
+    it('hydrates deep-linked old threads outside the 100-node window via /api/feed without flashing Thread not found (task-6453)', async () => {
+      // Seed `channel:impromptu` normally, then insert historical `msg-ancient-*`, `msg-long-*`, and `msg-filler-*`
+      // directly into `store` (no SSE push) so `workbench.refresh` on `desktop` only gets `msg-filler-6..105`
+      // and has zero `msg-ancient-*` or `msg-long-*` nodes in memory before `/api/feed` hydration.
+      const oldTs = Date.UTC(2026, 10, 1, 8, 0, 0);
+      store.commit('op-ch-impromptu-6453', [], [{
+        PutNode: {
+          id: 'channel:impromptu',
+          tags: ['channel', 'user_channel'],
+          owner: 'human:alice',
+          body: {name: 'impromptu', label: 'impromptu', description: 'Impromptu work', source: 'user', created_at: oldTs},
+        },
+      }], 'human:alice');
+
+      const putRawNode = (id: string, tags: string[], owner: string, body: Record<string, unknown>, ts: number): void => {
+        store.nodes.set(id, {id, tags, owner, body, version: 1, updated_at: ts});
+      };
+      const putRawEdge = (src: string, kind: string, dst: string, ts: number): void => {
+        store.edges.set(`${src}\0${kind}\0${dst}`, {src, dst, kind, weight: 1, meta: {}, created_at: ts});
+      };
+
+      putRawNode('msg-ancient-root', ['message', 'channel:impromptu'], 'human:alice', {
+        author: 'human:alice', channel: 'impromptu', text: 'Ancient root post outside 100-node window', created_at: oldTs + 10,
+      }, oldTs + 10);
+      putRawNode('msg-ancient-reply', ['message', 'channel:impromptu'], 'agent:worker1', {
+        author: 'agent:worker1', channel: 'impromptu', reply_to: 'msg-ancient-root', text: 'Ancient reply target for deep-link', created_at: oldTs + 20,
+      }, oldTs + 20);
+      putRawEdge('msg-ancient-reply', 'reply_to', 'node:msg-ancient-root', oldTs + 20);
+
+      // Also seed a >50-reply old thread outside the 100-node window so page 1 of /api/feed omits msg-long-r01.
+      putRawNode('msg-long-root', ['message', 'channel:impromptu'], 'human:alice', {
+        author: 'human:alice', channel: 'impromptu', text: 'Long old root outside 100-node window', created_at: oldTs + 100,
+      }, oldTs + 100);
+      for (let i = 1; i <= 55; i++) {
+        const rid = `msg-long-r${String(i).padStart(2, '0')}`;
+        putRawNode(rid, ['message', 'channel:impromptu'], 'agent:worker1', {
+          author: 'agent:worker1', channel: 'impromptu', reply_to: 'msg-long-root', text: `Long reply #${i}`, created_at: oldTs + 100 + i,
+        }, oldTs + 100 + i);
+        putRawEdge(rid, 'reply_to', 'node:msg-long-root', oldTs + 100 + i);
+      }
+
+      const newBase = Date.UTC(2026, 11, 21, 10, 0, 0);
+      for (let i = 1; i <= 105; i++) {
+        putRawNode(`msg-filler-${i}`, ['message'], 'human:alice', {
+          author: 'human:alice', text: `Newer filler #${i}`, created_at: newBase + i * 1_000,
+        }, newBase + i * 1_000);
+      }
+      store.headSeq += 1;
+
+      // Close thread & refresh desktop so its 100-node query window drops msg-ancient-root & msg-ancient-reply.
+      await desktop.eval(`window.__t9.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: '', thread: '' })`);
+      await desktop.eval(`window.__t9.wb.dispatcher.dispatch('workbench.refresh', { force: true })`);
+      await desktop.waitFor(
+        `document.querySelector('.swarm-feed article[data-message-id="msg-filler-105"]') && !document.querySelector('.swarm-feed article[data-message-id="msg-ancient-root"]')`,
+        'desktop refreshed with 100-node window excluding ancient thread',
+      );
+
+      // Deep-link directly to the out-of-window reply ID (`msg-ancient-reply`) and watch for any missing-state flash.
+      await desktop.eval(`(() => {
+        const sc = document.querySelector('.swarm-thread imp-state-card');
+        window.__t6453MissingSaw = false;
+        const obs = new MutationObserver(() => {
+          if (sc && !sc.hidden && sc.title === 'Thread not found') window.__t6453MissingSaw = true;
+        });
+        if (sc) obs.observe(sc, { attributes: true });
+        window.__t6453Obs = obs;
+        return window.__t9.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'impromptu', thread: 'msg-ancient-reply' });
+      })()`);
+
+      await desktop.waitFor(
+        `document.querySelector('.swarm-thread article[data-message-id="msg-ancient-root"]') && document.querySelector('.swarm-thread article[data-message-id="msg-ancient-reply"]')`,
+        'deep-linked ancient root and reply render inside .swarm-thread',
+      );
+      const deepState = await desktop.eval<{sawMissing: boolean; cardHidden: boolean; text: string}>(`(() => {
+        window.__t6453Obs?.disconnect();
+        const pane = document.querySelector('.swarm-thread');
+        const sc = pane?.querySelector('imp-state-card');
+        return {
+          sawMissing: Boolean(window.__t6453MissingSaw),
+          cardHidden: Boolean(sc?.hidden),
+          text: pane?.textContent ?? '',
+        };
+      })()`);
+      assert.equal(deepState.sawMissing, false, 'must never flash "Thread not found." while hydrating deep link');
+      assert.equal(deepState.cardHidden, true);
+      assert.match(deepState.text, /Ancient root post outside 100-node window/);
+      assert.match(deepState.text, /Ancient reply target for deep-link/);
+
+      // Deep-linking to an older reply (`msg-long-r01`) in a >50-reply thread resolves to `msg-long-root`
+      // even when page 1 of `/api/feed?thread_root_id=msg-long-r01&limit=50` returns only `r06..r55`.
+      let releasePage2!: () => void;
+      const page2Gate = new Promise<void>((r) => { releasePage2 = r; });
+      store.feedCursorGate = () => page2Gate;
+      try {
+        await desktop.eval(`(() => {
+          const sc = document.querySelector('.swarm-thread imp-state-card');
+          window.__t6453LongMissingSaw = false;
+          const obs = new MutationObserver(() => {
+            if (sc && !sc.hidden && sc.title === 'Thread not found') window.__t6453LongMissingSaw = true;
+          });
+          if (sc) obs.observe(sc, { attributes: true });
+          window.__t6453LongObs = obs;
+          return window.__t9.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: 'impromptu', thread: 'msg-long-r01' });
+        })()`);
+        await desktop.waitFor(
+          `document.querySelector('.swarm-thread article[data-message-id="msg-long-r55"]') && document.querySelector('.swarm-thread imp-state-card')?.hidden === true`,
+          'deep-linked >50-reply thread renders newest reply without Thread not found',
+        );
+        const page1State = await desktop.eval<{sawMissing: boolean; cardHidden: boolean; msgCount: number; firstMsgId: string; hasR01: boolean; sampleIds: string[]}>(`(() => {
+          window.__t6453LongObs?.disconnect();
+          const pane = document.querySelector('.swarm-thread');
+          const sc = pane?.querySelector('imp-state-card');
+          const feed = pane?.querySelector('imp-feed');
+          const items = Array.isArray(feed?.items) ? feed.items : [];
+          const msgItems = items.filter((it) => it?.kind === 'message');
+          return {
+            sawMissing: Boolean(window.__t6453LongMissingSaw),
+            cardHidden: Boolean(sc?.hidden),
+            msgCount: msgItems.length,
+            firstMsgId: String(msgItems[0]?.message?.id ?? ''),
+            hasR01: msgItems.some((it) => it?.message?.id === 'msg-long-r01'),
+            sampleIds: msgItems.slice(0, 8).map((it) => String(it?.message?.id ?? '')),
+          };
+        })()`);
+        assert.equal(page1State.sawMissing, false, 'must not flash "Thread not found" when reply is outside page 1');
+        assert.equal(page1State.cardHidden, true);
+        assert.equal(page1State.msgCount, 51, `page 1 renders root + 50 newest replies (got ${JSON.stringify(page1State)})`);
+        assert.equal(page1State.firstMsgId, 'msg-long-root');
+        assert.equal(page1State.hasR01, false, 'page 1 of limit=50 omits r01 while still rendering resolved root');
+      } finally {
+        releasePage2();
+        store.feedCursorGate = null;
+      }
+      await desktop.eval(`(() => {
+        const scroller = document.querySelector('.swarm-thread imp-scroll');
+        if (scroller) scroller.scrollTop = 0;
+      })()`);
+      await desktop.waitFor(
+        `document.querySelector('.swarm-thread article[data-message-id="msg-long-root"]')`,
+        'deep-linked >50-reply thread renders resolved root when scrolled to top',
+      );
+      const longState = await desktop.eval<{text: string}>(`({ text: document.querySelector('.swarm-thread')?.textContent ?? '' })`);
+      assert.match(longState.text, /Long old root outside 100-node window/);
+
+      // True missing thread ID still shows "Thread not found" cleanly after /api/feed returns 404.
+      await desktop.eval(`window.__t9.wb.dispatcher.dispatch('workbench.navigate', { view: 'chat', channel: '', thread: 'missing-thread-6453' })`);
+      await desktop.waitFor(
+        `(() => { const sc = document.querySelector('.swarm-thread imp-state-card'); return Boolean(sc && !sc.hidden && sc.title === 'Thread not found'); })()`,
+        'missing thread ID renders Thread not found',
+      );
+      await desktop.assertNoReload();
       assert.deepEqual(errors, [], `unexpected browser errors:\n${errors.join('\n')}`);
     });
   },

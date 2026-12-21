@@ -227,6 +227,14 @@ async fn api_feed_cursor_pagination_beyond_global_500_cap() {
     assert_eq!(rep_collected.first().unwrap(), "fr-001");
     assert_eq!(rep_collected.last().unwrap(), "fr-060");
 
+    // Deep-linking directly to a reply ID resolves to its root thread (`fp-065`).
+    let reply_link = u
+        .req("GET", "/api/feed?thread_root_id=fr-030&limit=100", None, 200)
+        .await;
+    assert_eq!(reply_link["thread_root_id"], json!("fp-065"));
+    assert_eq!(reply_link["root"]["id"], json!("fp-065"));
+    assert_eq!(reply_link["replies"].as_array().unwrap().len(), 60);
+
     // Missing thread root returns 404.
     u.req("GET", "/api/feed?thread_root_id=missing-node", None, 404)
         .await;

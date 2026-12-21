@@ -968,10 +968,10 @@ pub fn wire_store_agent_lifecycle(
     let life_stores = wired.clone();
     let life_cursors = Arc::clone(&cursors);
     let life_turn_active = Arc::clone(&turn_active);
-    let life_phase_promoted = Arc::new(AtomicBool::new(false));
+    let life_progress = Arc::new(Mutex::new(PresenceTurnProgress::default()));
     ctx.on(
         "agent-store-lifecycle",
-        ["turn.start", "tool.call", "turn.error", "turn.done", "app.shutdown"],
+        ["turn.start", "step.start", "tool.call", "turn.error", "turn.done", "app.shutdown"],
         move |inp, _| {
             if inp.ctx.as_ref().is_some_and(|c| c.trusted().contains_key("spawn_id")) {
                 return Box::pin(async { Ok(Output::default()) })
@@ -983,7 +983,7 @@ pub fn wire_store_agent_lifecycle(
                 life_stores.clone(),
                 Arc::clone(&life_cursors),
                 Arc::clone(&life_turn_active),
-                Arc::clone(&life_phase_promoted),
+                Arc::clone(&life_progress),
                 inp,
             ))
         },
@@ -1368,27 +1368,83 @@ fn apply_store_cli_overrides(
     Ok(())
 }
 
+const ACTIVE_TOOL_WRITE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1_000);
+
+#[derive(Default)]
+struct PresenceTurnProgress {
+    thinking_promoted: bool,
+    phase_promoted: bool,
+    last_tool: Option<String>,
+    last_tool_at: Option<std::time::Instant>,
+}
+
+impl PresenceTurnProgress {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn should_record_thinking(&mut self) -> bool {
+        if self.thinking_promoted || self.phase_promoted {
+            return false;
+        }
+        self.thinking_promoted = true;
+        true
+    }
+
+    fn should_record_tool(&mut self, tool: Option<&str>) -> bool {
+        let now = std::time::Instant::now();
+        if !self.phase_promoted {
+            self.phase_promoted = true;
+            self.thinking_promoted = true;
+            self.last_tool = tool.map(str::to_string);
+            self.last_tool_at = Some(now);
+            return true;
+        }
+        let Some(name) = tool else {
+            return false;
+        };
+        if self.last_tool.as_deref() == Some(name) {
+            return false;
+        }
+        if self.last_tool_at.is_some_and(|prev| now.duration_since(prev) < ACTIVE_TOOL_WRITE_MIN_INTERVAL) {
+            return false;
+        }
+        self.last_tool = Some(name.to_string());
+        self.last_tool_at = Some(now);
+        true
+    }
+}
+
 async fn handle_presence_lifecycle(
     stores: Vec<WiredStore>,
     cursors: Arc<CursorMap>,
     turn_active: Arc<AtomicBool>,
-    phase_promoted: Arc<AtomicBool>,
+    progress: Arc<Mutex<PresenceTurnProgress>>,
     inp: Input,
 ) -> Result<Output, String> {
     let kind = inp.event.kind.clone();
     let payload = inp.event.payload.clone();
-    if kind == "tool.call" {
-        // Promote `looking` -> `working`/`reviewing` at most once per active turn.
+    let mut tool_name: Option<String> = None;
+    if kind == "step.start" {
         if !turn_active.load(Ordering::Acquire)
-            || phase_promoted
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
+            || !lock_or_recover(&progress).should_record_thinking()
         {
+            return Ok(Output::default());
+        }
+    } else if kind == "tool.call" {
+        if !turn_active.load(Ordering::Acquire) {
+            return Ok(Output::default());
+        }
+        tool_name = payload
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(crate::activity::sanitize_active_tool_name);
+        if !lock_or_recover(&progress).should_record_tool(tool_name.as_deref()) {
             return Ok(Output::default());
         }
     } else if kind == "turn.start" {
         turn_active.store(true, Ordering::Release);
-        phase_promoted.store(false, Ordering::Release);
+        lock_or_recover(&progress).reset();
     }
     let force_stop = kind == "turn.done"
         && payload["status"] == "preempted"
@@ -1432,8 +1488,10 @@ async fn handle_presence_lifecycle(
                 mark_actor_offline(&ws.store, &p);
             } else if kind == "turn.start" {
                 let _ = crate::activity::record_turn_start(&ws.store, &p, &payload, delivered_max);
+            } else if kind == "step.start" {
+                let _ = crate::activity::promote_turn_thinking(&ws.store, &p);
             } else if kind == "tool.call" {
-                let _ = crate::activity::promote_turn_activity(&ws.store, &p);
+                let _ = crate::activity::record_turn_tool_call(&ws.store, &p, tool_name.as_deref());
             } else if kind == "turn.done" || kind == "turn.error" {
                 let _ = crate::activity::record_turn_end(&ws.store, &p, delivered_max);
             } else {
@@ -1443,7 +1501,7 @@ async fn handle_presence_lifecycle(
     })
     .await;
     if reset_promoted {
-        phase_promoted.store(false, Ordering::Release);
+        lock_or_recover(&progress).reset();
     }
     if clear_turn_active {
         turn_active.store(false, Ordering::Release);

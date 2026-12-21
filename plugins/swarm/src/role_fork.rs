@@ -967,6 +967,19 @@ impl RoleForkCoordinator {
         if let Err(err) = persist_fork_receipt(store, &caller, &receipt, !needs_recovery) {
             eprintln!("[role_fork] failed to persist receipt '{}': {err}", receipt.id);
         }
+        if !needs_recovery {
+            if let Err(err) = crate::activity::record_fork_consumed_wake(
+                store,
+                &active.trunk_bare,
+                active.original_wake.seq,
+                &active.original_wake.payload,
+            ) {
+                eprintln!(
+                    "[role_fork] failed to mark wake seq={} consumed on '{}': {err}",
+                    active.original_wake.seq, active.trunk_bare
+                );
+            }
+        }
 
         Some(ForkExitPlan {
             trunk_canonical: active.trunk_canonical,
@@ -1310,6 +1323,14 @@ fn build_fork_spawn_args(inp: ForkSpawnInput<'_>) -> (AgentSpawnArgs, PendingFor
     meta.insert(META_ACTIVE_PHASE.into(), json!(ActivityPhase::Looking));
     meta.insert(META_ACTIVE_THREAD.into(), json!(inp.origin_thread));
     meta.insert(META_ACTIVE_TURN_STARTED_MS.into(), json!(inp.now_ms));
+    let since_ms = if inp.wake.created_at > 0 && inp.now_ms > 0 {
+        inp.wake.created_at.min(inp.now_ms)
+    } else if inp.wake.created_at > 0 {
+        inp.wake.created_at
+    } else {
+        inp.now_ms
+    };
+    meta.insert(crate::activity::META_ACTIVE_SINCE_MS.into(), json!(since_ms));
     if inp.wake.seq > 0 {
         meta.insert(META_ACTIVE_WAKE_SEQ.into(), json!(inp.wake.seq));
     }

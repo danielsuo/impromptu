@@ -3,12 +3,15 @@
 // plugins/swarm/ui — Single chronological Omni-Chat (`swarm.feed`, 0 channels), collapsible reply thread
 // (`swarm.thread`), passive top-right 4-mood animated cat pet (`swarm.agents_pet`), live agents roster
 // (`swarm.agents`), and `@mention` completion provider (`swarm.omnibox.mentions`) (WORKBENCH.md §§1.2, 2.3, 5.1-5.6).
+import { mintClientOpId } from '@imp/core/dispatch.js';
 import { createOmniboxVersionedCache } from '@imp/components/omnibox_helpers.js';
 import { effect } from '@imp/core/reactive.js';
 import { SWARM_AGENTS_KIND, SWARM_AGENTS_MANIFEST, createSwarmAgentsFactory, mountSwarmAgents, } from './agents.js';
 import { SWARM_AGENTS_PET_KIND, SWARM_AGENTS_PET_MANIFEST, createSwarmAgentsPetFactory, mountSwarmAgentsPet, } from './agents_pet.js';
+import { acquireActivityPreviewStore, recordLiveOptimisticSend } from './activity_preview.js';
 import { acquireSwarmBus, enqueueSwarmMessage, queryNodes } from './bus.js';
 import { mergeChannelNodes } from './channel_crud.js';
+import { lookupHydratedNode, lookupHydratedThreadChannel, } from './history.js';
 import { CHANNEL_QUERY_TAGS, MAIN_CHANNEL, PLUGIN_CHANNEL_TAG, USER_CHANNEL_TAG, buildRoutedAboutIndex, buildVisibleChannels, parsePluginChannelNode, parseUserChannelNode, projectPluginChannels, projectUserChannels, resolveNodeChannel, resolveSendChannel, } from './channels.js';
 import { SWARM_FEED_KIND, SWARM_FEED_MANIFEST, SWARM_SEND_ARGS_SCHEMA, createSwarmFeedFactory, createSwarmMentionsProvider, mountSwarmFeed, renderMentionCandidate, } from './feed.js';
 import { formatHumanPrincipal, normalizePrincipal } from './graph.js';
@@ -342,7 +345,9 @@ export function registerWidgets(registry, host) {
         if (host.registerCommand) {
             const doc = host.document ?? (typeof document !== 'undefined' ? document : null);
             const bus = doc ? acquireSwarmBus(doc, signal) : null;
+            const previewStore = doc ? acquireActivityPreviewStore(doc, signal) : null;
             const sendChQuery = queryNodes(state, undefined, signal, CHANNEL_QUERY_TAGS);
+            const sendActorsQuery = queryNodes(state, undefined, signal, ['actor', 'agent']);
             const sendSpec = {
                 id: 'swarm.message.send',
                 title: 'Send message',
@@ -382,14 +387,13 @@ export function registerWidgets(registry, host) {
                         visible,
                     });
                     const readNode = (id) => {
-                        if (typeof state.node !== 'function')
-                            return null;
-                        const raw = state.node(id).peek();
+                        const raw = (typeof state.node === 'function' ? state.node(id).peek() : undefined)
+                            ?? lookupHydratedNode(bus, id);
                         if (!raw || raw.deleted || !Array.isArray(raw.tags))
                             return null;
                         return raw;
                     };
-                    if (replyTo && (registered.length > 0 || userChannels.length > 0) && typeof state.node === 'function') {
+                    if (replyTo && (registered.length > 0 || userChannels.length > 0)) {
                         let curId = replyTo;
                         let resolved = null;
                         for (let hops = 0; curId && hops < 8; hops++) {
@@ -420,23 +424,71 @@ export function registerWidgets(registry, host) {
                             const nextId = (strOf(pBody, 'reply_to') || strOf(pBody, 'parent_id') || strOf(pBody, 'thread_id')).replace(/^node:/, '');
                             curId = nextId && nextId !== curId ? nextId : null;
                         }
+                        if (!resolved) {
+                            const hydratedCh = lookupHydratedThreadChannel(bus, replyTo);
+                            if (hydratedCh && (hydratedCh === MAIN_CHANNEL || visible.some((c) => c.id === hydratedCh) || registered.some((c) => c.id === hydratedCh) || userChannels.some((c) => c.id === hydratedCh))) {
+                                resolved = hydratedCh;
+                            }
+                        }
                         if (resolved)
                             targetChannel = resolved;
                         else if (readNode(replyTo))
                             targetChannel = MAIN_CHANNEL;
                     }
-                    const entry = await enqueueSwarmMessage(state, bus, {
+                    const clientOpId = opId?.trim() || mintClientOpId(createdAt);
+                    const msgId = typeof args['id'] === 'string' && args['id'].trim() ? args['id'].trim() : `msg-${clientOpId}`;
+                    let rootId = msgId;
+                    if (replyTo) {
+                        rootId = replyTo;
+                        const seen = new Set([replyTo]);
+                        for (let hops = 0; hops < 8; hops++) {
+                            const curNode = readNode(rootId);
+                            if (!curNode)
+                                break;
+                            const pBody = recOf(curNode.body);
+                            const nextId = (strOf(pBody, 'reply_to')
+                                || strOf(pBody, 'replyTo')
+                                || strOf(pBody, 'parent_id')
+                                || strOf(pBody, 'parentId')
+                                || strOf(pBody, 'thread_id')
+                                || strOf(pBody, 'threadId')).replace(/^node:/, '');
+                            if (!nextId || seen.has(nextId))
+                                break;
+                            seen.add(nextId);
+                            rootId = nextId;
+                        }
+                    }
+                    recordLiveOptimisticSend(previewStore, {
+                        isLive: (state.sync?.peek().phase ?? 'live') === 'live' && !author.startsWith('agent:'),
+                        actors: sendActorsQuery.peek().items,
+                        messageId: msgId,
                         text,
                         replyTo,
-                        ...(targetChannel !== MAIN_CHANNEL ? { channel: targetChannel } : {}),
-                        createdAt,
-                        clientOpId: opId,
-                        author,
-                        ...(typeof args['id'] === 'string' ? { id: args['id'] } : {}),
-                        ...(attachments.length ? { attachments } : {}),
-                        ...(Array.isArray(args['about']) ? { about: args['about'] } : {}),
-                        ...(Array.isArray(args['tags']) ? { tags: args['tags'] } : {}),
+                        rootId,
+                        sentAtMs: Date.now(),
                     });
+                    let entry;
+                    try {
+                        entry = await enqueueSwarmMessage(state, bus, {
+                            text,
+                            replyTo,
+                            ...(targetChannel !== MAIN_CHANNEL ? { channel: targetChannel } : {}),
+                            createdAt,
+                            clientOpId,
+                            author,
+                            id: msgId,
+                            ...(attachments.length ? { attachments } : {}),
+                            ...(Array.isArray(args['about']) ? { about: args['about'] } : {}),
+                            ...(Array.isArray(args['tags']) ? { tags: args['tags'] } : {}),
+                        });
+                    }
+                    catch (err) {
+                        previewStore?.clearOptimisticSend(msgId);
+                        throw err;
+                    }
+                    if (entry.status === 'failed' || entry.status === 'conflict') {
+                        previewStore?.clearOptimisticSend(msgId);
+                    }
                     return { clientOpId: entry.clientOpId, status: entry.status };
                 },
             };
@@ -476,6 +528,9 @@ export function registerSwarmWidgets(registry, opts = {}) {
     };
     const threadOpts = {
         ...frameOpts,
+        ...(opts.historyApi ? { historyApi: opts.historyApi } : {}),
+        ...(opts.fetchFn ? { fetchFn: opts.fetchFn } : {}),
+        ...(opts.getStoreId ? { getStoreId: opts.getStoreId } : {}),
         ...(opts.now ? { now: opts.now } : {}),
         ...(opts.staleAfterMs !== undefined ? { staleAfterSecs: Math.floor(opts.staleAfterMs / 1000) } : {}),
         ...(opts.pendingWakeTtlMs !== undefined ? { pendingWakeTtlMs: opts.pendingWakeTtlMs } : {}),
@@ -483,7 +538,6 @@ export function registerSwarmWidgets(registry, opts = {}) {
     const feedOpts = {
         ...threadOpts,
         ...(opts.channelsApi ? { channelsApi: opts.channelsApi } : {}),
-        ...(opts.getStoreId ? { getStoreId: opts.getStoreId } : {}),
     };
     registry.register(SWARM_FEED_MANIFEST, { ...common, factory: createSwarmFeedFactory(feedOpts) });
     registry.register(SWARM_THREAD_MANIFEST, { ...common, factory: createSwarmThreadFactory(threadOpts) });
@@ -494,5 +548,6 @@ export { SWARM_AGENTS_KIND, SWARM_AGENTS_MANIFEST, SWARM_AGENTS_PET_KIND, SWARM_
 export * from './channels.js';
 export * from './channel_crud.js';
 export * from './graph.js';
+export * from './history.js';
 export { AGENT_ROLES, EMPTY_MODEL_CATALOG, RESERVED_AGENT_IDS, agentRecordToNode, buildModelSelectEntries, clampModelSelection, createHttpAgentsApi, dedupeModelOptions, extractCustomTags, isAgentActive, isAgentRole, isManagedAgentTag, parseCustomTags, readAgentEditableFields, validateAgentId, } from './agent_crud.js';
 export { agentHandleKey, createCatalogRefresher, isDeletedAgentEdge, mergeActorNodes, reconcileActorOverlay, tableRowsDigest, } from './agent_sync.js';

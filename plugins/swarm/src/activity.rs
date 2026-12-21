@@ -60,6 +60,8 @@ pub const META_ACTIVE_NODE: &str = "active_node";
 pub const META_ACTIVE_NODES: &str = "active_nodes";
 /// Actor `meta` serialized [`ActivityPhase`] for the current turn.
 pub const META_ACTIVE_PHASE: &str = "active_phase";
+/// Actor `meta` bounded name of the most recent tool invoked during the current turn.
+pub const META_ACTIVE_TOOL: &str = "active_tool";
 /// Actor `meta` epoch-ms timestamp when the current turn started.
 pub const META_ACTIVE_TURN_STARTED_MS: &str = "active_turn_started_ms";
 /// Actor `meta` earliest active wake/turn epoch-ms timestamp anchoring the sticky first-in slot.
@@ -69,8 +71,15 @@ pub const META_ACTIVE_WAKE_SEQ: &str = "active_wake_seq";
 /// Actor `meta` monotonic high-water sequence of wakes consumed/ended by this agent.
 /// Strictly for live UI status clearing; never alters `watcher_cursors` delivery semantics.
 pub const META_CONSUMED_WAKE_SEQ: &str = "consumed_wake_seq";
+/// Actor `meta` bounded list of individual wake/source sequence numbers already handled by
+/// completed prefix forks (`fork_of:<trunk>`), without advancing `consumed_wake_seq` past
+/// unrelated earlier wakes still queued for the trunk.
+pub const META_FORK_CONSUMED_SEQS: &str = "fork_consumed_seqs";
 /// Actor `meta` monotonic epoch-ms timestamp when the agent's most recent turn ended.
 pub const META_LAST_TURN_DONE_MS: &str = "last_turn_done_ms";
+
+const MAX_ACTIVE_TOOL_CHARS: usize = 64;
+const MAX_FORK_CONSUMED_SEQS: usize = 32;
 
 /// All ephemeral per-turn `meta` keys cleared on turn end, offline, retire, or restart.
 pub const ACTIVE_TURN_META_KEYS: &[&str] = &[
@@ -79,6 +88,7 @@ pub const ACTIVE_TURN_META_KEYS: &[&str] = &[
     META_ACTIVE_NODE,
     META_ACTIVE_NODES,
     META_ACTIVE_PHASE,
+    META_ACTIVE_TOOL,
     META_ACTIVE_TURN_STARTED_MS,
     META_ACTIVE_SINCE_MS,
     META_ACTIVE_WAKE_SEQ,
@@ -88,9 +98,11 @@ pub const ACTIVE_TURN_META_KEYS: &[&str] = &[
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityPhase {
-    /// Agent has been woken (`wake.deliver`) or started a turn before its first tool call.
+    /// Agent has been woken (`wake.deliver`) or started a turn before its first model step.
     #[default]
     Looking,
+    /// Agent is actively running a model step / reasoning before its first tool call.
+    Thinking,
     /// Agent is actively executing tools/steps on the thread or a linked task.
     Working,
     /// Reviewer agent is actively executing a review turn on the thread or a linked task.
@@ -98,10 +110,11 @@ pub enum ActivityPhase {
 }
 
 impl ActivityPhase {
-    /// Canonical lowercase wire label (`"looking"`, `"working"`, or `"reviewing"`).
+    /// Canonical lowercase wire label (`"looking"`, `"thinking"`, `"working"`, or `"reviewing"`).
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Looking => "looking",
+            Self::Thinking => "thinking",
             Self::Working => "working",
             Self::Reviewing => "reviewing",
         }
@@ -111,6 +124,7 @@ impl ActivityPhase {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "looking" => Some(Self::Looking),
+            "thinking" => Some(Self::Thinking),
             "working" => Some(Self::Working),
             "reviewing" => Some(Self::Reviewing),
             _ => None,
@@ -122,7 +136,8 @@ impl ActivityPhase {
         match self {
             Self::Working => 0,
             Self::Reviewing => 1,
-            Self::Looking => 2,
+            Self::Thinking => 2,
+            Self::Looking => 3,
         }
     }
 }
@@ -356,13 +371,29 @@ fn store_clock_ms(store: &Store) -> i64 {
     if ts > 0 { ts } else { now_epoch_ms() }
 }
 
+fn parse_first_json(raw: &str) -> Option<Value> {
+    let t = raw.trim();
+    serde_json::from_str::<Value>(t)
+        .ok()
+        .or_else(|| t.lines().next().and_then(|l| serde_json::from_str::<Value>(l.trim()).ok()))
+}
+
 fn parse_user_input_json(payload: &Value) -> Option<Value> {
     let trimmed = payload.get("user_input").and_then(Value::as_str)?.trim_start();
     if trimmed.starts_with('{') {
-        serde_json::from_str::<Value>(trimmed).ok()
+        parse_first_json(trimmed)
     } else if trimmed.starts_with("[store") {
         let (_, raw_json) = trimmed.split_once("] ")?;
-        serde_json::from_str::<Value>(raw_json.trim()).ok()
+        parse_first_json(raw_json)
+    } else if trimmed.starts_with(crate::role_fork::FORK_WAKE_PREFIX) {
+        let (_, raw_json) = trimmed.split_once('\n')?;
+        parse_first_json(raw_json)
+    } else if trimmed.starts_with("[fork_recovery]") {
+        let (_, raw_json) = trimmed.rsplit_once("\noriginal_wake=")?;
+        parse_first_json(raw_json)
+    } else if trimmed.starts_with("[fork_followup]") {
+        let (_, raw_json) = trimmed.split_once("): ")?;
+        parse_first_json(raw_json)
     } else {
         None
     }
@@ -371,6 +402,17 @@ fn parse_user_input_json(payload: &Value) -> Option<Value> {
 fn bump_payload_seqs(v: &Value, bump: &mut impl FnMut(Option<u64>)) {
     bump(v.get("seq").and_then(Value::as_u64));
     bump(v.get("source_seq").and_then(Value::as_u64));
+    bump(v.get("wake_seq").and_then(Value::as_u64));
+    if let Some(wp) = v.get("wake_payload") {
+        bump(wp.get("seq").and_then(Value::as_u64));
+        bump(wp.get("source_seq").and_then(Value::as_u64));
+        if let Some(items) = wp.get("items").and_then(Value::as_array) {
+            for item in items {
+                bump(item.get("seq").and_then(Value::as_u64));
+                bump(item.get("source_seq").and_then(Value::as_u64));
+            }
+        }
+    }
     if let Some(items) = v.get("items").and_then(Value::as_array) {
         for item in items {
             bump(item.get("seq").and_then(Value::as_u64));
@@ -397,6 +439,14 @@ pub fn extract_store_trigger_seq(payload: &Value) -> Option<u64> {
                 for tok in header.split_whitespace() {
                     if let Some(num) = tok.strip_prefix("seq=") {
                         bump(num.parse::<u64>().ok());
+                    }
+                }
+            }
+        } else if trimmed.starts_with("[fork_recovery]") || trimmed.starts_with("[fork_followup]") {
+            if let Some(first_line) = trimmed.lines().next() {
+                for tok in first_line.split_whitespace() {
+                    if let Some(num) = tok.strip_prefix("seq=") {
+                        bump(num.trim_end_matches(|c: char| !c.is_ascii_digit()).parse::<u64>().ok());
                     }
                 }
             }
@@ -437,11 +487,24 @@ fn extract_explicit_trigger_refs(payload: &Value) -> (Vec<String>, Option<String
     let mut thread_hint = first_node_ref(payload, &["thread_id"]);
     collect_object_trigger_nodes(payload, TOP_KEYS, &mut nodes);
     if let Some(v) = parse_user_input_json(payload) {
+        if let Some(wp) = v.get("wake_payload").filter(|w| w.is_object()) {
+            if thread_hint.is_none() {
+                thread_hint = first_node_ref(wp, &["thread_id"]);
+            }
+            if nodes.is_empty() {
+                collect_object_trigger_nodes(wp, INNER_KEYS, &mut nodes);
+            }
+        }
         if thread_hint.is_none() {
-            thread_hint = first_node_ref(&v, &["thread_id"]);
+            thread_hint = first_node_ref(&v, &["thread_id", "origin_thread"]);
         }
         if nodes.is_empty() {
             collect_object_trigger_nodes(&v, INNER_KEYS, &mut nodes);
+        }
+        if nodes.is_empty() {
+            if let Some(origin) = first_node_ref(&v, &["origin_node"]) {
+                nodes.push(origin);
+            }
         }
     }
     if nodes.is_empty() {
@@ -604,6 +667,18 @@ fn resolve_actor_target_from_refs(
             return Some(target);
         }
     }
+    if crate::role_fork::is_fork_actor(actor) {
+        for key in [
+            crate::role_fork::META_FORK_ORIGIN_NODE,
+            crate::role_fork::META_FORK_ORIGIN_THREAD,
+        ] {
+            if let Some(raw) = actor.meta.get(key).and_then(Value::as_str) {
+                if let Some(target) = resolve_message_target_cached(store, raw, cache) {
+                    return Some(target);
+                }
+            }
+        }
+    }
     None
 }
 
@@ -679,6 +754,11 @@ fn earliest_turn_since_ms(
             .existing
             .and_then(|a| a.meta.get(META_CONSUMED_WAKE_SEQ).and_then(Value::as_u64))
             .unwrap_or(0),
+        fork_consumed_seqs: anchor
+            .existing
+            .and_then(|a| a.meta.get(META_FORK_CONSUMED_SEQS).and_then(Value::as_array))
+            .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+            .unwrap_or_default(),
         last_turn_done_ms: anchor
             .existing
             .and_then(|a| a.meta.get(META_LAST_TURN_DONE_MS).and_then(Value::as_i64))
@@ -865,6 +945,7 @@ pub fn record_turn_start(
     let patch = [
         (META_ACTIVE_TURN.into(), Some(json!(true))),
         (META_ACTIVE_PHASE.into(), Some(json!(ActivityPhase::Looking))),
+        (META_ACTIVE_TOOL.into(), None),
         (META_ACTIVE_THREAD.into(), active_thread.map(|t| json!(t))),
         (META_ACTIVE_NODE.into(), active_node.map(|n| json!(n))),
         (META_ACTIVE_NODES.into(), active_nodes_val),
@@ -876,10 +957,82 @@ pub fn record_turn_start(
     actor_patch_meta(store, &Caller::new(clean), clean, patch, None)
 }
 
+/// Normalizes an active tool name for ephemeral `meta.active_tool` display.
+pub fn sanitize_active_tool_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '/'))
+        .take(MAX_ACTIVE_TOOL_CHARS)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn backfill_active_thread_patch(
+    store: &Store,
+    actor: &Actor,
+    patch: &mut Vec<(String, Option<Value>)>,
+) {
+    let has_thread = actor
+        .meta
+        .get(META_ACTIVE_THREAD)
+        .and_then(Value::as_str)
+        .and_then(normalize_node_ref)
+        .is_some();
+    if !has_thread {
+        let active_nodes = actor_active_node_refs(actor);
+        let refs: Vec<&str> = active_nodes.iter().map(String::as_str).collect();
+        let mut cache = HashMap::new();
+        if let Some(target) = resolve_actor_target_from_refs(store, actor, &refs, &mut cache) {
+            patch.push((META_ACTIVE_THREAD.into(), Some(json!(target.root_id))));
+        }
+    }
+}
+
 /// Promotes an active turn's `meta.active_phase` from [`ActivityPhase::Looking`] to
-/// [`ActivityPhase::Reviewing`] (for reviewers) or [`ActivityPhase::Working`] (all other agents).
-/// Intended to run at most once per turn on the first `tool.call`.
+/// [`ActivityPhase::Thinking`] when the first model step starts (never regressing `Working` or
+/// `Reviewing`).
+pub fn promote_turn_thinking(store: &Store, principal: &str) -> Result<Option<Actor>, String> {
+    let clean = strip_agent_prefix(principal);
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let Some(actor) = actor_get(store, clean)? else {
+        return Ok(None);
+    };
+    if !actor.is_turn_active() {
+        return Ok(None);
+    }
+    let cur_phase =
+        actor.meta.get(META_ACTIVE_PHASE).and_then(Value::as_str).and_then(ActivityPhase::parse);
+    let mut patch = Vec::new();
+    if matches!(cur_phase, None | Some(ActivityPhase::Looking)) {
+        patch.push((META_ACTIVE_PHASE.into(), Some(json!(ActivityPhase::Thinking))));
+    }
+    backfill_active_thread_patch(store, &actor, &mut patch);
+    if patch.is_empty() {
+        return Ok(Some(actor));
+    }
+    actor_patch_meta(store, &Caller::new(clean), clean, patch, None)
+}
+
+/// Promotes an active turn's `meta.active_phase` from [`ActivityPhase::Looking`] /
+/// [`ActivityPhase::Thinking`] to [`ActivityPhase::Reviewing`] (for reviewers) or
+/// [`ActivityPhase::Working`] (all other agents).
 pub fn promote_turn_activity(store: &Store, principal: &str) -> Result<Option<Actor>, String> {
+    record_turn_tool_call(store, principal, None)
+}
+
+/// Promotes an active turn to [`ActivityPhase::Reviewing`] / [`ActivityPhase::Working`] and
+/// optionally records the bounded `meta.active_tool` name for reconnect/refresh visibility.
+pub fn record_turn_tool_call(
+    store: &Store,
+    principal: &str,
+    tool_name: Option<&str>,
+) -> Result<Option<Actor>, String> {
     let clean = strip_agent_prefix(principal);
     if clean.is_empty() {
         return Ok(None);
@@ -894,28 +1047,68 @@ pub fn promote_turn_activity(store: &Store, principal: &str) -> Result<Option<Ac
         if is_reviewer_actor(&actor) { ActivityPhase::Reviewing } else { ActivityPhase::Working };
     let cur_phase =
         actor.meta.get(META_ACTIVE_PHASE).and_then(Value::as_str).and_then(ActivityPhase::parse);
-    let has_thread = actor
-        .meta
-        .get(META_ACTIVE_THREAD)
-        .and_then(Value::as_str)
-        .and_then(normalize_node_ref)
-        .is_some();
     let mut patch = Vec::new();
     if cur_phase != Some(target_phase) {
         patch.push((META_ACTIVE_PHASE.into(), Some(json!(target_phase))));
     }
-    if !has_thread {
-        let active_nodes = actor_active_node_refs(&actor);
-        let refs: Vec<&str> = active_nodes.iter().map(String::as_str).collect();
-        let mut cache = HashMap::new();
-        if let Some(target) = resolve_actor_target_from_refs(store, &actor, &refs, &mut cache) {
-            patch.push((META_ACTIVE_THREAD.into(), Some(json!(target.root_id))));
+    if let Some(tool) = tool_name.and_then(sanitize_active_tool_name) {
+        if actor.meta.get(META_ACTIVE_TOOL).and_then(Value::as_str) != Some(tool.as_str()) {
+            patch.push((META_ACTIVE_TOOL.into(), Some(json!(tool))));
         }
     }
+    backfill_active_thread_patch(store, &actor, &mut patch);
     if patch.is_empty() {
         return Ok(Some(actor));
     }
     actor_patch_meta(store, &Caller::new(clean), clean, patch, None)
+}
+
+/// Records the `wake.seq` and `source_seq` values handled by a completed prefix fork on its trunk
+/// actor's `meta.fork_consumed_seqs` so the trunk's projected `swarm_wake` clears immediately
+/// without advancing `consumed_wake_seq` past unrelated earlier wakes.
+pub fn record_fork_consumed_wake(
+    store: &Store,
+    trunk_principal: &str,
+    wake_seq: u64,
+    wake_payload: &Value,
+) -> Result<Option<Actor>, String> {
+    let clean = strip_agent_prefix(trunk_principal);
+    if clean.is_empty() {
+        return Ok(None);
+    }
+    let Some(actor) = actor_get(store, clean)? else {
+        return Ok(None);
+    };
+    let mut seqs: Vec<u64> = actor
+        .meta
+        .get(META_FORK_CONSUMED_SEQS)
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_u64).filter(|&s| s > 0).collect())
+        .unwrap_or_default();
+    let orig_len = seqs.len();
+    let mut push_seq = |v: Option<u64>| {
+        if let Some(s) = v.filter(|&s| s > 0) {
+            if !seqs.contains(&s) {
+                seqs.push(s);
+            }
+        }
+    };
+    push_seq(Some(wake_seq));
+    bump_payload_seqs(wake_payload, &mut push_seq);
+    if seqs.len() == orig_len {
+        return Ok(Some(actor));
+    }
+    if seqs.len() > MAX_FORK_CONSUMED_SEQS {
+        let drop_n = seqs.len() - MAX_FORK_CONSUMED_SEQS;
+        seqs.drain(0..drop_n);
+    }
+    actor_patch_meta(
+        store,
+        &Caller::new(clean),
+        clean,
+        [(META_FORK_CONSUMED_SEQS.into(), Some(json!(seqs)))],
+        None,
+    )
 }
 
 /// Clears all ephemeral active-turn metadata on `agent:<principal>` and monotonically advances
@@ -995,7 +1188,15 @@ impl LiveAgentEntry {
 struct OnlineAgentMeta {
     handle: String,
     consumed_wake_seq: u64,
+    fork_consumed_seqs: HashSet<u64>,
     last_turn_done_ms: i64,
+}
+
+struct FinishedForkWake {
+    origin_node: Option<String>,
+    origin_thread: Option<String>,
+    consumed_seq: u64,
+    done_ms: i64,
 }
 
 fn upsert_entry(
@@ -1054,14 +1255,39 @@ fn is_wake_consumed(
     last_err: (u64, i64),
 ) -> bool {
     let floor = meta.consumed_wake_seq.max(last_err.0);
-    if wake_seq > 0 && wake_seq <= floor {
+    if wake_seq > 0 && (wake_seq <= floor || meta.fork_consumed_seqs.contains(&wake_seq)) {
         return true;
     }
-    if source_seq > 0 && source_seq <= floor {
+    if source_seq > 0 && (source_seq <= floor || meta.fork_consumed_seqs.contains(&source_seq)) {
         return true;
     }
     let done_ms = meta.last_turn_done_ms.max(last_err.1);
     wake_seq == 0 && source_seq == 0 && done_ms > 0 && at_ms <= done_ms
+}
+
+fn is_wake_handled_by_finished_fork(
+    forks: Option<&Vec<FinishedForkWake>>,
+    node_id: &str,
+    root_id: &str,
+    wake_seq: u64,
+    source_seq: u64,
+    at_ms: i64,
+) -> bool {
+    let Some(list) = forks else {
+        return false;
+    };
+    list.iter().any(|f| {
+        let same_target = match f.origin_node.as_deref() {
+            Some(on) => on == node_id,
+            None => f.origin_thread.as_deref() == Some(root_id),
+        };
+        if !same_target {
+            return false;
+        }
+        (wake_seq > 0 && f.consumed_seq > 0 && wake_seq <= f.consumed_seq)
+            || (source_seq > 0 && f.consumed_seq > 0 && source_seq <= f.consumed_seq)
+            || (wake_seq == 0 && source_seq == 0 && f.done_ms > 0 && at_ms <= f.done_ms)
+    })
 }
 
 /// Aggregates live per-thread agent activity from `Store` actor nodes, projected
@@ -1091,11 +1317,57 @@ pub fn collect_activity_snapshot(
     }
 
     let mut online_by_id: HashMap<String, OnlineAgentMeta> = HashMap::new();
+    let mut finished_forks_by_trunk: HashMap<String, Vec<FinishedForkWake>> = HashMap::new();
     let mut by_thread: BTreeMap<String, HashMap<String, LiveAgentEntry>> = BTreeMap::new();
     let mut by_message: BTreeMap<String, HashMap<String, LiveAgentEntry>> = BTreeMap::new();
     let mut target_cache: TargetCache = HashMap::new();
 
     for actor in &actors {
+        let fork_parent = crate::role_fork::fork_parent_of_actor(actor)
+            .map(|p| strip_agent_prefix(&p).trim().to_string())
+            .filter(|p| !p.is_empty());
+        let consumed_wake_seq =
+            actor.meta.get(META_CONSUMED_WAKE_SEQ).and_then(Value::as_u64).unwrap_or(0);
+        let last_turn_done_ms =
+            actor.meta.get(META_LAST_TURN_DONE_MS).and_then(Value::as_i64).unwrap_or(0);
+        if let Some(ref trunk) = fork_parent {
+            if !actor.is_turn_active() {
+                let status = actor
+                    .meta
+                    .get(crate::role_fork::META_LAST_TURN_STATUS)
+                    .and_then(Value::as_str)
+                    .map(str::trim);
+                let errored = status
+                    .is_some_and(|s| matches!(s, "error" | "denied" | "preempted" | "aborted"));
+                let completed = last_turn_done_ms > 0 || status == Some("completed");
+                let done_ms = last_turn_done_ms.max(
+                    actor
+                        .meta
+                        .get(crate::actors::META_RETIRED_AT_MS)
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0),
+                );
+                if !errored && completed && (consumed_wake_seq > 0 || done_ms > 0) {
+                    finished_forks_by_trunk
+                        .entry(format!("agent:{trunk}"))
+                        .or_default()
+                        .push(FinishedForkWake {
+                            origin_node: actor
+                                .meta
+                                .get(crate::role_fork::META_FORK_ORIGIN_NODE)
+                                .and_then(Value::as_str)
+                                .and_then(normalize_node_ref),
+                            origin_thread: actor
+                                .meta
+                                .get(crate::role_fork::META_FORK_ORIGIN_THREAD)
+                                .and_then(Value::as_str)
+                                .and_then(normalize_node_ref),
+                            consumed_seq: consumed_wake_seq,
+                            done_ms,
+                        });
+                }
+            }
+        }
         let (online, _stale, _age) = eval_actor_liveness(actor, opts.stale_after_secs, now_ms);
         let paged_out_wakeable = !online && is_paged_out_wakeable_actor(actor);
         if !paged_out_wakeable
@@ -1105,14 +1377,19 @@ pub fn collect_activity_snapshot(
         {
             continue;
         }
-        let handle = strip_agent_prefix(actor.short_id()).trim().to_string();
-        if handle.is_empty() {
+        let raw_handle = strip_agent_prefix(actor.short_id()).trim().to_string();
+        if raw_handle.is_empty() {
             continue;
         }
-        let consumed_wake_seq =
-            actor.meta.get(META_CONSUMED_WAKE_SEQ).and_then(Value::as_u64).unwrap_or(0);
-        let last_turn_done_ms =
-            actor.meta.get(META_LAST_TURN_DONE_MS).and_then(Value::as_i64).unwrap_or(0);
+        // Fold ephemeral prefix-fork display handles (`lead-f-<hex>`) onto their owning trunk so
+        // the trunk's pending wake and the fork's live turn merge into one `@lead working…` badge.
+        let handle = fork_parent.unwrap_or(raw_handle);
+        let fork_consumed_seqs: HashSet<u64> = actor
+            .meta
+            .get(META_FORK_CONSUMED_SEQS)
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_u64).filter(|&s| s > 0).collect())
+            .unwrap_or_default();
 
         if online && actor.is_turn_active() {
             let active_refs = actor_active_node_refs(actor);
@@ -1142,7 +1419,7 @@ pub fn collect_activity_snapshot(
                     .unwrap_or_else(|| {
                         let has_tool = actor
                             .meta
-                            .get("active_tool")
+                            .get(META_ACTIVE_TOOL)
                             .and_then(Value::as_str)
                             .is_some_and(|s| !s.trim().is_empty());
                         if has_tool {
@@ -1195,7 +1472,7 @@ pub fn collect_activity_snapshot(
 
         online_by_id.insert(
             actor.id.clone(),
-            OnlineAgentMeta { handle, consumed_wake_seq, last_turn_done_ms },
+            OnlineAgentMeta { handle, consumed_wake_seq, fork_consumed_seqs, last_turn_done_ms },
         );
     }
 
@@ -1228,7 +1505,13 @@ pub fn collect_activity_snapshot(
     }
 
     if opts.pending_wake_ttl_ms > 0 {
-        let mut record_wake = |handle: &str, node_id: &str, thread_hint: Option<&str>, at_ms: i64| {
+        let mut record_wake = |target: &str,
+                               handle: &str,
+                               node_id: &str,
+                               thread_hint: Option<&str>,
+                               wake_seq: u64,
+                               source_seq: u64,
+                               at_ms: i64| {
             let node_target = resolve_message_target_cached(store, node_id, &mut target_cache);
             let thread_target =
                 thread_hint.and_then(|t| resolve_message_target_cached(store, t, &mut target_cache));
@@ -1239,6 +1522,16 @@ pub fn collect_activity_snapshot(
             else {
                 return;
             };
+            if is_wake_handled_by_finished_fork(
+                finished_forks_by_trunk.get(target),
+                node_id,
+                &root_id,
+                wake_seq,
+                source_seq,
+                at_ms,
+            ) {
+                return;
+            }
             let entry = LiveAgentEntry {
                 handle: handle.to_string(),
                 phase: ActivityPhase::Looking,
@@ -1271,7 +1564,15 @@ pub fn collect_activity_snapshot(
                 if !fresh || is_wake_consumed(ev.seq, source_seq, ev.created_at, meta, err) {
                     continue;
                 }
-                record_wake(&meta.handle, &node_id, thread_hint.as_deref(), ev.created_at);
+                record_wake(
+                    target,
+                    &meta.handle,
+                    &node_id,
+                    thread_hint.as_deref(),
+                    ev.seq,
+                    source_seq,
+                    ev.created_at,
+                );
             }
         }
 
@@ -1303,7 +1604,15 @@ pub fn collect_activity_snapshot(
                 if is_wake_consumed(0, w.source_seq, at_ms, meta, err) {
                     continue;
                 }
-                record_wake(&meta.handle, &w.node_id, w.thread_id.as_deref(), at_ms);
+                record_wake(
+                    target,
+                    &meta.handle,
+                    &w.node_id,
+                    w.thread_id.as_deref(),
+                    0,
+                    w.source_seq,
+                    at_ms,
+                );
             }
         }
     }

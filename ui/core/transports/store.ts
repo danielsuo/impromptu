@@ -39,6 +39,7 @@ export interface StoreTransportOptions {
   readonly createSharedWorker?: (url: string) => SharedWorkerLike; readonly createEventSource?: (url: string) => EventSourceLike; readonly probeAuth?: (url: string) => Promise<boolean>;
   readonly silentWindowMs?: number; readonly baseDelayMs?: number; readonly maxDelayMs?: number; readonly random?: () => number; readonly signal?: AbortSignal;
   readonly onAuthRequired?: () => void; readonly onUiVersion?: (uiVersion: string) => void; readonly onDriveRequest?: (payload: JsonObject) => void;
+  readonly onTrace?: (payload: JsonObject | null) => void;
 }
 export interface StoreTransport extends SyncTransport { readonly tabId: string; readonly mode: 'shared-worker' | 'direct'; readonly uiVersion: string | null; connectMany(cursors: readonly SyncCursor[], onEvent: (ev: InboundSyncEvent) => void, signal: AbortSignal): void; resumeAuth(): void; close(): void; }
 
@@ -61,11 +62,10 @@ let G = globalThis, isA = Array.isArray, arr = (v: unknown): unknown[] => isA(v)
   asNode = (v: unknown): NodeRecord | null => isO(v) && isS(v.id) && isO(v.body) && isQ(v.version)
     ? { id: v.id, tags: arr(v.tags).filter(isS), owner: isS(v.owner) ? v.owner : '', body: v.body as JsonObject, version: v.version, updated_at: isN(v.updated_at) ? v.updated_at : 0 } : null,
   asRow = (table: string, v: unknown, pkHint?: string | number, pkCol?: string): TableRowRecord | null => {
-    let cols = isO(v) ? (isO(v.columns) ? v.columns : isO(v.fields) ? v.fields : null) : null;
-    if (!cols) return null;
-    let fields = mapV(cols, unSql), raw = pkHint ?? (pkCol && pkCol in fields ? fields[pkCol] : 'id' in fields ? fields.id : fields[Object.keys(fields)[0] ?? '']),
-      pk = isPk(raw) ? raw : String(raw ?? '');
-    return { table, pk, fields, ...(isO(v) && isQ(v.version) && { version: v.version }) };
+    let c = isO(v) && (isO(v.columns) ? v.columns : isO(v.fields) && v.fields);
+    if (!c) return null;
+    let fields = mapV(c, unSql), r = pkHint ?? (pkCol && pkCol in fields ? fields[pkCol] : 'id' in fields ? fields.id : fields[Object.keys(fields)[0] ?? '']), ver = (v as Record<string, unknown>).version;
+    return { table, pk: isPk(r) ? r : String(r ?? ''), fields, ...(isQ(ver) && { version: ver }) };
   },
   encRead = (q: TransportReadQuery): unknown => {
     if (q.kind === 'node') return { Node: { id: q.id } };
@@ -105,11 +105,14 @@ let G = globalThis, isA = Array.isArray, arr = (v: unknown): unknown[] => isA(v)
       return { kind: 'snapshot', ...sh, asOfSeq: sq, results: q.reads.map((rq, i) => decRead(rq, rs[i], sq, sh)) };
     }
     if (q.kind === 'nodes') {
-      let xs = arr(d.Nodes).map(asNode).filter((n): n is NodeRecord => !!n);
+      let raw = arr(d.Nodes), xs = raw.flatMap((x) => asNode(x) ?? []);
       if (q.orderBy) { let { field: f, dir } = q.orderBy, m = dir === 'desc' ? -1 : 1, g = (n: NodeRecord) => f === 'id' ? n.id : f === 'updated_at' ? n.updated_at : n.body[f.slice(5)]; xs.sort((a, b) => { let x = g(a) ?? '', y = g(b) ?? ''; return x === y ? 0 : x < y ? -m : m; }); }
-      return { kind: 'nodes', ...page(xs, q.cursor, q.limit), asOfSeq, ...h };
+      // StoreRead::Nodes enforces limit.unwrap_or(100).clamp(1, 500) without a cursor; surface truncation truthfully.
+      let pg = page(xs, q.cursor, q.limit);
+      if (raw.length >= (!q.orderBy && !q.cursor && isQ(q.limit) ? (q.limit! < 500 ? Infinity : 500) : 100)) { pg.hasMore = true; pg.totalExact = null; }
+      return { kind: 'nodes', ...pg, asOfSeq, ...h };
     }
-    let xs = arr(d.TableRows).map((x) => asRow(q.table, x, undefined, q.pkCol)).filter((r): r is TableRowRecord => !!r);
+    let xs = arr(d.TableRows).flatMap((x) => asRow(q.table, x, undefined, q.pkCol) ?? []);
     for (let f of q.filters ?? []) if (f.op === 'like') xs = xs.filter((r) => isS(r.fields[f.col]) && isS(f.val) && sqlLike(r.fields[f.col] as string, f.val));
     return { kind: 'table', ...page(xs, q.cursor, q.limit), asOfSeq, ...h };
   },
@@ -151,18 +154,22 @@ export function createStoreTransport(o: StoreTransportOptions = {}): StoreTransp
       if (m.type === 'ping') br?.send({ type: 'pong', tabId });
       else if (m.type === 'ui_version') onVer(m.uiVersion);
       else if (m.type === 'ui_drive_req') { if (m.tabId === tabId && isO(m.payload)) try { o.onDriveRequest?.(m.payload as JsonObject); } catch {} }
+      else if (m.type === 'trace') { if (!auth) try { o.onTrace?.(isO(m.payload) ? m.payload as JsonObject : null); } catch {} }
       else if (m.type === 'status') {
         if (m.state === 'auth_required') onAuth();
         else if (!auth) bcast({ kind: 'status', state: m.state, ...(m.silent !== undefined && { silent: m.silent }) });
       } else if (m.type === 'hello') {
         if (auth) return;
         if (m.hello.uiVersion) onVer(m.hello.uiVersion);
-        let byId = new Map((m.hello.stores ?? []).map((x) => [x.storeId, x])),
-          upd = (s: { stores: Map<string, WireStoreCursor> }, x: WireStoreMeta): void => { let c = s.stores.get(x.storeId); if (c) s.stores.set(x.storeId, { storeId: x.storeId, storeUid: c.storeUid ?? x.storeUid, sinceSeq: c.sinceSeq, schemaVersion: c.schemaVersion ?? x.schemaVersion }); };
+        let byId = new Map((m.hello.stores ?? []).map((x) => [x.storeId, x]));
         for (let s of [...subs]) {
           let hits = [...s.stores.keys()].flatMap((k) => byId.get(k) ?? []);
           if (!hits.length && s.stores.has(m.hello.storeId)) hits = [m.hello];
-          for (let x of hits) { upd(s, x); s.emit({ kind: 'hello', ...m.hello, ...x }); }
+          for (let x of hits) {
+            let c = s.stores.get(x.storeId);
+            if (c) s.stores.set(x.storeId, { storeId: x.storeId, storeUid: c.storeUid ?? x.storeUid, sinceSeq: c.sinceSeq, schemaVersion: c.schemaVersion ?? x.schemaVersion });
+            s.emit({ kind: 'hello', ...m.hello, ...x });
+          }
         }
       } else if (m.type === 'resync') {
         if (auth) return;
@@ -179,7 +186,7 @@ export function createStoreTransport(o: StoreTransportOptions = {}): StoreTransp
     openBr = () => {
       if (br) return br;
       if (wantSw && !swFail) try {
-        let u = o.workerUrl ?? `${base}/core/transports/sse_worker.js`, w = o.createSharedWorker ? o.createSharedWorker(u) : new SharedWorker(u, { type: 'module', name: 'imp-sse-v1' }),
+        let u = o.workerUrl ?? `${base}/core/transports/sse_worker.js`, w = o.createSharedWorker ? o.createSharedWorker(u) : new SharedWorker(u, { type: 'module', name: 'imp-sse-v2' }),
           ac = new AbortController(), c = { send: (m: SseClientMsg) => w.port.postMessage(m), close: () => { ac.abort(); w.onerror = w.port.onmessage = null; try { w.port.postMessage({ type: 'close', tabId }); w.port.close?.(); } catch {} } };
         w.onerror = () => { if (!closed && !swFail) { swFail = true; hide(); resub(); } };
         w.port.onmessage = (e) => { let d = e.data; if (isO(d)) d.type === 'locked' && isS(d.tabId) ? void G.navigator?.locks?.request(d.tabId, { signal: ac.signal }, () => { if (!closed && !auth && br === c) { hide(); resub(); } }).catch(() => {}) : onMsg(d as unknown as SseWorkerMsg); };
@@ -287,14 +294,12 @@ export function createStoreTransport(o: StoreTransportOptions = {}): StoreTransp
         if (!subs.size) hide();
       }, { once: true });
     },
+    bind = (k: 'addEventListener' | 'removeEventListener'): void => { for (let [ev, fn] of evs) G[k]?.(ev, fn); G.document?.[k]?.('visibilitychange', vis); },
     close = (): void => {
       if (closed) return; closed = true; o.signal?.removeEventListener('abort', close);
-      for (let s of subs) s.reset(); subs.clear(); for (let c of inflight.values()) c.ac.abort(); inflight.clear(); hide();
-      for (let [ev, fn] of evs) G.removeEventListener?.(ev, fn);
-      G.document?.removeEventListener?.('visibilitychange', vis);
+      for (let s of subs) s.reset(); subs.clear(); for (let c of inflight.values()) c.ac.abort(); inflight.clear(); hide(); bind('removeEventListener');
     };
-  for (let [ev, fn] of evs) G.addEventListener?.(ev, fn);
-  G.document?.addEventListener?.('visibilitychange', vis);
+  bind('addEventListener');
   o.signal?.aborted ? close() : o.signal?.addEventListener('abort', close, { once: true });
 
   return {
@@ -331,10 +336,9 @@ export function createStoreTransport(o: StoreTransportOptions = {}): StoreTransp
       if (s === 403) return fail(/veto/i.test(msg) ? 'vetoed' : 'permission', msg);
       if (s === 409) {
         if (code === 'E_IDEMPOTENCY_MISMATCH' || code === 'E_OP_UNKNOWN') return fail(code === 'E_OP_UNKNOWN' ? 'unknown' : 'idempotency', msg, true, { code });
-        let serverRecord = (d.server_record ?? null) as JsonValue, serverNode = asNode(serverRecord),
+        let sr = (d.server_record ?? null) as JsonValue, sn = asNode(sr),
           tv = req.preconditions.find((p): p is Extract<Precondition, { TableVersion: unknown }> => 'TableVersion' in p)?.TableVersion,
-          serverRow = !serverNode && tv && isPk(tv.pk) ? asRow(tv.table, serverRecord, tv.pk) : null,
-          out: Record<string, unknown> = { code: code ?? 'E_CAS_CONFLICT', serverRecord, serverNode, serverRow };
+          out: Record<string, unknown> = { code: code ?? 'E_CAS_CONFLICT', serverRecord: sr, serverNode: sn, serverRow: !sn && tv && isPk(tv.pk) ? asRow(tv.table, sr, tv.pk) : null };
         setIf(out, 'seq', d.seq, isQ); setIf(out, 'storeUid', d.store_uid, isS); setIf(out, 'serverVersion', d.server_version, isQ);
         return fail('precondition', msg, true, out);
       }
@@ -348,7 +352,7 @@ export function createStoreTransport(o: StoreTransportOptions = {}): StoreTransp
       if (r.status === 404) return { status: 'not_found', committed: false, notFound: true };
       let d = await rJson(r);
       if (!r.ok || !isO(d)) throw new Error(isO(d) && isS(d.error) ? d.error : `probe ${r.status}`);
-      let st = d.status, status: OpProbeStatus = st === 'pending' || st === 'committed' || st === 'rejected' ? st : 'unknown',
+      let status: OpProbeStatus = (['pending', 'committed', 'rejected'] as unknown[]).includes(d.status) ? d.status as OpProbeStatus : 'unknown',
         out: Record<string, unknown> = { status, committed: status === 'committed' };
       setIf(out, 'headSeq', d.seq, isQ); setIf(out, 'bootId', d.boot_id, isS); setIf(out, 'error', d.error, isS);
       if ('outcome' in d) out.outcome = d.outcome;

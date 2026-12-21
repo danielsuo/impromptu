@@ -225,3 +225,124 @@ async fn api_state_reads_usage_table_without_scanning_traces_db() {
     u.end().await;
 }
 
+#[tokio::test] // allow_core_test
+async fn trace_delta_and_trajectory_strip_internal_fields_and_normalize_agent_prefix() {
+    let u = Ui::start_cfg("trace_delta_sanitize.db", |mut c| {
+        c.poll_ms = 20;
+        with_tape_plugin(c)
+    })
+    .await;
+
+    let mut sse = SseConn::connect(u.addr, "/api/events?agent=agent:lead-f-a1b2c3").await.unwrap();
+    sse.until(2, |b| b.contains("event: ready"), "sanitize_ready").await;
+
+    let tdb =
+        impromptu_tape::TraceDb::open(impromptu_tape::traces_db_path_for_store(&u.db)).unwrap();
+    tdb.append(
+        "lead-f-a1b2c3",
+        1,
+        0,
+        "turn.start",
+        json!({
+            "turn": 1,
+            "trigger_kind": "store.event",
+            "cwd": "/secret/workspace/path",
+            "user_input": "secret-prompt-envelope",
+        }),
+    )
+    .unwrap();
+    tdb.append(
+        "lead-f-a1b2c3",
+        1,
+        1,
+        "model.thought",
+        json!({
+            "turn": 1,
+            "step": 1,
+            "text": "Checking thread root mapping",
+            "signature": "opaque-sig-thought",
+        }),
+    )
+    .unwrap();
+    tdb.append(
+        "lead-f-a1b2c3",
+        1,
+        1,
+        "tool.call",
+        json!({
+            "id": "call-1",
+            "name": "read_file",
+            "args": {"file_path": "a.rs", "signature": "nested-sig-leak"},
+            "signature": "opaque-sig-tool",
+            "meta": {"internal": "drop-me"},
+        }),
+    )
+    .unwrap();
+    tdb.append(
+        "lead-f-a1b2c3",
+        1,
+        1,
+        "step.done",
+        json!({
+            "turn": 1,
+            "step": 1,
+            "thought": "Checking thread root mapping",
+            "signature": "opaque-sig-step",
+            "endpoint": "internal-endpoint-host",
+            "catalog_delta": {"secret": true},
+            "finishReason": "STOP_VENDOR",
+            "reply": {"text": "dup-reply-leak", "signature": "opaque-sig-reply"},
+            "calls": [{"id": "call-1", "name": "read_file", "signature": "opaque-sig-call"}],
+        }),
+    )
+    .unwrap();
+    tdb.append(
+        "lead-f-a1b2c3",
+        1,
+        1,
+        "turn.done",
+        json!({"turn": 1, "status": "completed", "reply": {"text": "turn-reply-leak"}}),
+    )
+    .unwrap();
+
+    let buf = sse
+        .until(3, |b| b.contains("event: trace_delta") && b.contains("\"kind\":\"turn.done\""), "sanitize_done")
+        .await;
+    assert!(buf.contains("Checking thread root mapping"), "missing thought:\n{buf}");
+    assert!(buf.contains("\"name\":\"read_file\""), "missing tool name:\n{buf}");
+    for forbidden in [
+        "opaque-sig-",
+        "nested-sig-leak",
+        "internal-endpoint-host",
+        "catalog_delta",
+        "STOP_VENDOR",
+        "dup-reply-leak",
+        "turn-reply-leak",
+        "secret-prompt-envelope",
+        "/secret/workspace/path",
+        "drop-me",
+    ] {
+        assert!(!buf.contains(forbidden), "trace_delta leaked `{forbidden}`:\n{buf}");
+    }
+
+    // `/api/agents/agent:<id>/trajectory` strips `agent:` prefix and applies the same allowlist.
+    let mut traj = SseConn::connect(u.addr, "/api/agents/agent:lead-f-a1b2c3/trajectory?limit=50")
+        .await
+        .unwrap();
+    let tbuf = traj.until(3, |b| b.contains("event: ready"), "traj_ready").await;
+    assert!(tbuf.contains("\"agent_id\":\"lead-f-a1b2c3\""), "missing normalized agent_id:\n{tbuf}");
+    assert!(tbuf.contains("Checking thread root mapping"), "missing trajectory thought:\n{tbuf}");
+    for forbidden in ["opaque-sig-", "internal-endpoint-host", "catalog_delta", "secret-prompt-envelope", "dup-reply-leak"] {
+        assert!(!tbuf.contains(forbidden), "trajectory leaked `{forbidden}`:\n{tbuf}");
+    }
+
+    // Raw TraceDb row keeps `endpoint` intact for telemetry rollups.
+    let raw_rows = tdb.since_seq(0, Some("lead-f-a1b2c3"), 50).unwrap();
+    let step_row = raw_rows.iter().find(|r| r.kind == "step.done").expect("step.done row");
+    assert_eq!(step_row.payload["endpoint"], "internal-endpoint-host");
+
+    drop(traj);
+    drop(sse);
+    u.end().await;
+}
+

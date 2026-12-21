@@ -60,6 +60,8 @@ pub const PLUGIN_NAME: &str = "swarm";
 /// on-disk `plugins/swarm/` tree.
 pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("plugin.toml", include_bytes!("../plugin.toml")),
+    ("ui/dist/activity_preview.css", include_bytes!("../ui/dist/activity_preview.css")),
+    ("ui/dist/activity_preview.js", include_bytes!("../ui/dist/activity_preview.js")),
     ("ui/dist/agent_crud.js", include_bytes!("../ui/dist/agent_crud.js")),
     ("ui/dist/agent_detail.js", include_bytes!("../ui/dist/agent_detail.js")),
     ("ui/dist/agent_sync.js", include_bytes!("../ui/dist/agent_sync.js")),
@@ -74,6 +76,7 @@ pub const EMBEDDED_UI_ASSETS: &[(&str, &[u8])] = &[
     ("ui/dist/feed.css", include_bytes!("../ui/dist/feed.css")),
     ("ui/dist/feed.js", include_bytes!("../ui/dist/feed.js")),
     ("ui/dist/graph.js", include_bytes!("../ui/dist/graph.js")),
+    ("ui/dist/history.js", include_bytes!("../ui/dist/history.js")),
     ("ui/dist/index.js", include_bytes!("../ui/dist/index.js")),
     ("ui/dist/message_body.js", include_bytes!("../ui/dist/message_body.js")),
     ("ui/dist/message_status.js", include_bytes!("../ui/dist/message_status.js")),
@@ -142,13 +145,14 @@ pub use activity::{
     build_delivered_wake_put_op, clear_active_turn_meta, clear_active_turn_patch,
     collect_activity_snapshot, collect_thread_activity, delivered_wake_node_id,
     delivered_wake_state_key, extract_store_trigger_seq, is_lead_actor, is_reviewer_actor,
-    normalize_node_ref, promote_turn_activity, record_turn_end, record_turn_start,
-    resolve_thread_root_id, ActivityPhase, ActivitySnapshot, DeliveredWake, DeliveredWakeState,
+    normalize_node_ref, promote_turn_activity, promote_turn_thinking, record_fork_consumed_wake,
+    record_turn_end, record_turn_start, record_turn_tool_call, resolve_thread_root_id,
+    sanitize_active_tool_name, ActivityPhase, ActivitySnapshot, DeliveredWake, DeliveredWakeState,
     ThreadActivity, ThreadActivityOpts, ACTIVE_TURN_META_KEYS, DEFAULT_PENDING_WAKE_TTL_MS,
     EVENT_WORKER_ERROR, MAX_DELIVERED_WAKES_PER_ACTOR, META_ACTIVE_NODE, META_ACTIVE_NODES,
-    META_ACTIVE_PHASE, META_ACTIVE_SINCE_MS, META_ACTIVE_THREAD, META_ACTIVE_TURN,
-    META_ACTIVE_TURN_STARTED_MS, META_ACTIVE_WAKE_SEQ, META_CONSUMED_WAKE_SEQ,
-    META_LAST_TURN_DONE_MS, TAG_SWARM_WAKE,
+    META_ACTIVE_PHASE, META_ACTIVE_SINCE_MS, META_ACTIVE_THREAD, META_ACTIVE_TOOL,
+    META_ACTIVE_TURN, META_ACTIVE_TURN_STARTED_MS, META_ACTIVE_WAKE_SEQ, META_CONSUMED_WAKE_SEQ,
+    META_FORK_CONSUMED_SEQS, META_LAST_TURN_DONE_MS, TAG_SWARM_WAKE,
 };
 #[cfg(feature = "store")]
 pub use actors::{

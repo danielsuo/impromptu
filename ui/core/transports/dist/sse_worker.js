@@ -30,10 +30,8 @@ export async function probeAuthStatus(url, fx = G.fetch, ms = 2500) {
         return false;
     try {
         const r = await fx(url, { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(ms) });
-        if (r.status === 401 || r.status === 403)
-            return true;
         if (!r.ok)
-            return false;
+            return r.status === 401 || r.status === 403;
         const d = await r.json().catch(() => null);
         return isO(d) && d.auth_required === true && d.authenticated === false;
     }
@@ -59,7 +57,7 @@ export function createSseMuxHub(o = {}) {
     } }, bstat = (state, silent) => {
         for (let [p, s] of [...ports])
             if (s.tabId && s.subs.size)
-                send(p, silent === undefined ? { type: 'status', tabId: s.tabId, state } : { type: 'status', tabId: s.tabId, state, silent });
+                send(p, { type: 'status', tabId: s.tabId, state, ...(silent !== undefined && { silent }) });
     }, gc = () => {
         let used = new Set(), chg = false;
         for (let s of ports.values())
@@ -122,10 +120,8 @@ export function createSseMuxHub(o = {}) {
             setIf(r, 'requestedSince', d.requested_since, isQ);
             setIf(r, 'maxGap', d.max_gap, isQ);
             if (x) {
-                if (isS(r.storeUid))
-                    x.storeUid = r.storeUid;
-                if (isQ(r.schemaVersion))
-                    x.schemaVersion = r.schemaVersion;
+                setIf(x, 'storeUid', r.storeUid, isS);
+                setIf(x, 'schemaVersion', r.schemaVersion, isQ);
                 if (head !== undefined) {
                     x.sinceSeq = head;
                     if (x.storeUid)
@@ -216,6 +212,12 @@ export function createSseMuxHub(o = {}) {
                     if (s.tabId === t)
                         send(p, { type: 'ui_drive_req', tabId: t, payload: d });
         });
+        on('trace_delta', (d) => { for (let [p, s] of [...ports])
+            if (s.tabId && s.subs.size)
+                send(p, { type: 'trace', tabId: s.tabId, payload: d }); });
+        on('trace_reset', () => { for (let [p, s] of [...ports])
+            if (s.tabId && s.subs.size)
+                send(p, { type: 'trace', tabId: s.tabId, payload: null }); });
         src.onerror = () => {
             if (es !== src || dead)
                 return;

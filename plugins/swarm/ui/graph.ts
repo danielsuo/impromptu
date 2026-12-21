@@ -302,6 +302,10 @@ function isMessageNode(node: NodeRecord): boolean {
 /** Threshold below which explicit `body.seq` values represent monotonic sequence counters rather than epoch-ms timestamps. */
 const MONOTONIC_SEQ_MAX = 1e11;
 
+function compareIds(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function compareDrafts(a: RawMsgDraft, b: RawMsgDraft): number {
   if (a.pending !== b.pending && a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
   if (a.explicitSeq !== null && b.explicitSeq !== null && a.explicitSeq !== b.explicitSeq) {
@@ -311,9 +315,9 @@ function compareDrafts(a: RawMsgDraft, b: RawMsgDraft): number {
     if (a.createdAt !== b.createdAt) return a.createdAt - b.createdAt;
     if (a.explicitSeq !== null && b.explicitSeq === null) return -1;
     if (a.explicitSeq === null && b.explicitSeq !== null) return 1;
-    return a.id.localeCompare(b.id);
+    return compareIds(a.id, b.id);
   }
-  return (a.seq - b.seq) || (a.createdAt - b.createdAt) || a.id.localeCompare(b.id);
+  return (a.seq - b.seq) || (a.createdAt - b.createdAt) || compareIds(a.id, b.id);
 }
 
 /**

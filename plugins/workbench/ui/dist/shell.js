@@ -19,6 +19,7 @@ import { defineIcon } from '@imp/components/icon.js';
 import { defineMarkdown } from '@imp/components/markdown.js';
 import { isInHorizontalScroller } from '@imp/components/nav_stack.js';
 import { definePane } from '@imp/components/pane.js';
+import { defineScroll } from '@imp/components/scroll.js';
 import { defineShell } from '@imp/components/shell.js';
 import { defineSplit } from '@imp/components/split.js';
 import { defineStateCard } from '@imp/components/state_card.js';
@@ -28,6 +29,56 @@ import { FEEDBACK_BUTTON_ID, createWorkbenchFeedback, scrubSecrets, } from './fe
 import { AttachmentSourceError, DEFAULT_DRAFT_LIMIT, MAX_ATTACHMENT_BYTES, createBrowserDraftPersistence, createBrowserOutboxPersistence, createDraftStore, createMessageOutbox, formatThreadShortId, mergeAttachmentSources, mountWorkbenchOmnibox, normalizeMentionCandidates, parseAttachmentSourceDescriptor, } from './omnibox.js';
 import { applyLiveSnapshotEffects, findSettingField, mountWorkbenchSettings, } from './settings.js';
 import { mountWorkbenchTopbar, } from './topbar.js';
+const TRACE_PROGRESS_KINDS = new Set([
+    'turn.start',
+    'step.start',
+    'model.thought',
+    'tool.call',
+    'tool.done',
+    'step.done',
+    'model.error',
+    'turn.done',
+    'turn.preempted',
+]);
+/** Projects a server-sanitized `trace_delta` object to the compact, model-agnostic `imp-trace-progress` payload. */
+export function projectTraceProgressDetail(raw) {
+    const kind = typeof raw['kind'] === 'string' ? raw['kind'] : '';
+    if (!TRACE_PROGRESS_KINDS.has(kind))
+        return null;
+    const rawAgent = typeof raw['agent_id'] === 'string' ? raw['agent_id'].trim() : '';
+    const agentId = rawAgent.startsWith('agent:') ? rawAgent.slice(6).trim() : rawAgent;
+    if (!agentId)
+        return null;
+    const pl = raw['payload'] && typeof raw['payload'] === 'object' && !Array.isArray(raw['payload'])
+        ? raw['payload']
+        : {};
+    const detail = {
+        seq: typeof raw['seq'] === 'number' && Number.isSafeInteger(raw['seq']) && raw['seq'] >= 0 ? raw['seq'] : 0,
+        agentId,
+        turn: typeof raw['turn'] === 'number' && Number.isSafeInteger(raw['turn']) && raw['turn'] >= 0 ? raw['turn'] : 0,
+        step: typeof raw['step'] === 'number' && Number.isSafeInteger(raw['step']) && raw['step'] >= 0 ? raw['step'] : 0,
+        kind,
+        createdAt: typeof raw['created_at'] === 'number' ? raw['created_at'] : 0,
+    };
+    if (kind === 'model.thought' && typeof pl['text'] === 'string' && pl['text']) {
+        detail['text'] = pl['text'].slice(0, 2048);
+    }
+    else if (kind === 'step.done' && typeof pl['thought'] === 'string' && pl['thought'].trim()) {
+        detail['text'] = pl['thought'].slice(0, 1024);
+    }
+    else if (kind === 'tool.call' || kind === 'tool.done') {
+        if (typeof pl['name'] === 'string' && pl['name'].trim())
+            detail['tool'] = pl['name'].trim().slice(0, 64);
+        if (typeof pl['id'] === 'string' && pl['id'].trim())
+            detail['callId'] = pl['id'].trim().slice(0, 96);
+        if (kind === 'tool.done' && typeof pl['ok'] === 'boolean')
+            detail['ok'] = pl['ok'];
+    }
+    else if ((kind === 'turn.done' || kind === 'turn.preempted') && typeof pl['status'] === 'string' && pl['status'].trim()) {
+        detail['status'] = pl['status'].trim().slice(0, 32);
+    }
+    return detail;
+}
 /** Bubbling CustomEvent name allowing a mounted view widget to bind its root topbar breadcrumb button. */
 export const WORKBENCH_VIEW_ACTION_EVENT = 'imp-workbench-view-action';
 /** Bubbling CustomEvent name allowing a mounted view widget to publish inline `#pane-topbar` actions and depth-1 tabs. */
@@ -633,7 +684,7 @@ export function createBrowserUrlDriver(win) {
  * Guards `StoreTransport.onAuthRequired` with `GET /api/auth/status` so:
  * 1. Only a genuinely unauthenticated session (`401` or `auth_required && !authenticated`) reloads `/` to the login wall.
  * 2. Non-auth `403`s (e.g. CSRF / `Origin` mismatch) never trigger a reload loop and never loop `resumeAuth()`.
- * 3. A stale `auth = true` latch in `SharedWorker('imp-sse-v1')` after re-login clears via a single `resumeAuth()` with zero reload.
+ * 3. A stale `auth = true` latch in `SharedWorker('imp-sse-v2')` after re-login clears via a single `resumeAuth()` with zero reload.
  */
 export function createAuthRequiredHandler(opts) {
     let probeInflight = false;
@@ -1194,6 +1245,9 @@ function withRoleMentions(rawAgents) {
     }
     return normalizeMentionCandidates([...dedupedAgents, ...roleMentions]);
 }
+function compareFeedMessages(a, b) {
+    return (a.createdMs - b.createdMs) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
 /**
  * Parses a raw Store message node into a normalized solo-fallback feed item,
  * resolving agent/system/store/human attribution and viewer fallback handles.
@@ -1221,7 +1275,11 @@ export function parseFeedMessage(raw, viewerUserName) {
         'user';
     const createdMs = typeof raw['created_at'] === 'number'
         ? raw['created_at']
-        : (typeof body['created_ms'] === 'number' ? body['created_ms'] : 0);
+        : typeof body['created_at'] === 'number'
+            ? body['created_at']
+            : typeof body['created_ms'] === 'number'
+                ? body['created_ms']
+                : (typeof raw['updated_at'] === 'number' ? raw['updated_at'] : 0);
     const resolved = resolveFeedMessageAuthor(rawAuthor, viewerUserName);
     const streaming = body['streaming'] === true || body['status'] === 'streaming';
     const item = Object.freeze({
@@ -1701,9 +1759,11 @@ export function createHttpWorkbenchBackend(fetchImpl = globalThis.fetch.bind(glo
             }
             const mentions = withRoleMentions(rawMentions);
             const messages = [];
+            let hasMoreMessages = false;
             if (includeMessages) {
                 const r1 = isRecord(results[1]) ? results[1] : null;
                 const rawNodes = r1 && Array.isArray(r1['Nodes']) ? r1['Nodes'] : [];
+                hasMoreMessages = rawNodes.length >= 500;
                 for (const n of rawNodes) {
                     if (!isRecord(n))
                         continue;
@@ -1711,13 +1771,73 @@ export function createHttpWorkbenchBackend(fetchImpl = globalThis.fetch.bind(glo
                     if (parsed)
                         messages.push(parsed);
                 }
-                messages.sort((a, b) => a.createdMs - b.createdMs || a.id.localeCompare(b.id));
+                messages.sort(compareFeedMessages);
             }
             return {
                 ...(lastSeq !== undefined ? { lastSeq } : {}),
                 mentions,
                 messages,
+                ...(hasMoreMessages ? { hasMoreMessages: true } : {}),
             };
+        },
+        async fetchOlderMessages(req) {
+            const sp = new URLSearchParams();
+            if (req.threadRootId)
+                sp.set('thread_root_id', req.threadRootId);
+            else
+                sp.set('channel', req.channel?.trim() || 'main');
+            sp.set('limit', String(Math.max(1, Math.min(100, Math.trunc(req.limit ?? 50)))));
+            if (req.cursor) {
+                sp.set('before_ts', String(req.cursor.beforeTs));
+                sp.set('before_id', req.cursor.beforeId);
+            }
+            const res = await fetchImpl(`/api/feed?${sp.toString()}`, {
+                method: 'GET',
+                credentials: 'same-origin',
+                cache: 'no-store',
+                headers: { accept: 'application/json' },
+                ...(req.signal ? { signal: req.signal } : {}),
+            });
+            if (res.status === 404 && req.threadRootId)
+                return { messages: [], hasMore: false, nextCursor: null };
+            if (!res.ok)
+                throw new Error(`GET /api/feed failed (${res.status})`);
+            const data = await res.json();
+            if (!isRecord(data))
+                throw new Error('Invalid /api/feed payload');
+            const rawList = req.threadRootId ? data['replies'] : data['posts'];
+            const messages = [];
+            if (req.threadRootId && isRecord(data['root'])) {
+                const rootMsg = parseFeedMessage(data['root'], req.viewerUserName);
+                if (rootMsg)
+                    messages.push(rootMsg);
+            }
+            if (Array.isArray(rawList)) {
+                for (const n of rawList) {
+                    const parsed = parseFeedMessage(n, req.viewerUserName);
+                    if (!parsed)
+                        continue;
+                    if (req.threadRootId && parsed.id !== req.threadRootId && (!parsed.threadId || !parsed.replyTo)) {
+                        const linked = Object.freeze({
+                            ...parsed,
+                            threadId: parsed.threadId || req.threadRootId,
+                            replyTo: parsed.replyTo || req.threadRootId,
+                        });
+                        if (genericHumanFeedMessages.has(parsed))
+                            genericHumanFeedMessages.add(linked);
+                        messages.push(linked);
+                    }
+                    else {
+                        messages.push(parsed);
+                    }
+                }
+            }
+            const rc = isRecord(data['next_cursor']) ? data['next_cursor'] : null;
+            const bts = rc && typeof rc['before_ts'] === 'number' && Number.isFinite(rc['before_ts']) ? Math.trunc(rc['before_ts']) : null;
+            const bid = rc && typeof rc['before_id'] === 'string' && rc['before_id'].trim() ? rc['before_id'].trim() : '';
+            const nextCursor = bts !== null && bid ? Object.freeze({ beforeTs: bts, beforeId: bid }) : null;
+            const hasMore = data['has_more'] === true && nextCursor !== null;
+            return { messages, hasMore, nextCursor: hasMore ? nextCursor : null };
         },
         async fetchPluginManifest() {
             try {
@@ -1958,6 +2078,7 @@ const CORE_SLASH_ALIASES = [
 export function mountWorkbench(root, options = {}) {
     defineShell();
     definePane();
+    defineScroll();
     defineSplit();
     defineStateCard();
     defineConfirmGate();
@@ -2190,6 +2311,30 @@ export function mountWorkbench(root, options = {}) {
     };
     const mentionCandidates = signal(options.initialMentions ?? []);
     const feedMessages = signal([]);
+    const feedHasMore = signal(false);
+    const feedBootstrapCapped = signal(false);
+    let feedOlderCursor = null;
+    let feedOlderGen = 0;
+    let feedOlderAc = null;
+    const mergeOlderFeedMessages = (incoming) => {
+        if (incoming.length === 0)
+            return 0;
+        const cur = feedMessages.peek();
+        const seen = new Set(cur.map((m) => m.id));
+        const added = [];
+        for (const m of incoming) {
+            if (!seen.has(m.id)) {
+                seen.add(m.id);
+                added.push(m);
+            }
+        }
+        if (added.length === 0)
+            return 0;
+        const next = [...added, ...cur];
+        next.sort(compareFeedMessages);
+        feedMessages.value = next;
+        return added.length;
+    };
     const agentMentionNodeIds = new Map();
     const removeFeedMessage = (id) => {
         const cur = feedMessages.peek();
@@ -2224,12 +2369,12 @@ export function mountWorkbench(root, options = {}) {
             }
             const next = [...cur];
             next[idx] = nextItem;
-            next.sort((a, b) => a.createdMs - b.createdMs || a.id.localeCompare(b.id));
+            next.sort(compareFeedMessages);
             feedMessages.value = next;
             return;
         }
         const next = [...cur, parsed];
-        next.sort((a, b) => a.createdMs - b.createdMs || a.id.localeCompare(b.id));
+        next.sort(compareFeedMessages);
         feedMessages.value = next;
     };
     const sameMentions = (a, b) => a.length === b.length && a.every((x, i) => {
@@ -2542,6 +2687,15 @@ export function mountWorkbench(root, options = {}) {
             onUiVersion: (ver) => {
                 uiVersion = ver;
                 hotReload.handleServerBuild(ver);
+            },
+            onTrace: (raw) => {
+                if (!raw) {
+                    doc.dispatchEvent(new CustomEvent('imp-trace-reset'));
+                    return;
+                }
+                const detail = projectTraceProgressDetail(raw);
+                if (detail)
+                    doc.dispatchEvent(new CustomEvent('imp-trace-progress', { detail }));
             },
         });
         storeTransport = tr;
@@ -4929,9 +5083,80 @@ export function mountWorkbench(root, options = {}) {
         wrap.append(sc);
         host.replaceChildren(wrap);
     };
+    const loadOlderSoloPage = async (scope, startCursor, reqSignal, isCurrent) => {
+        const fetchOlder = backend.fetchOlderMessages;
+        if (!fetchOlder)
+            return { cursor: null, hasMore: false };
+        const viewer = viewerUserName.peek() || undefined;
+        const known = new Set(feedMessages.peek().map((m) => m.id));
+        const collected = [];
+        let cursor = startCursor;
+        let hasMore = true;
+        for (let hop = 0; hop < 8; hop++) {
+            const page = await fetchOlder({
+                ...scope,
+                cursor,
+                limit: hop === 0 && cursor !== null ? 50 : 100,
+                ...(viewer ? { viewerUserName: viewer } : {}),
+                signal: reqSignal,
+            });
+            if (reqSignal.aborted || ac.signal.aborted || !isCurrent())
+                return null;
+            let fresh = 0;
+            for (const m of page.messages) {
+                if (!known.has(m.id)) {
+                    known.add(m.id);
+                    collected.push(m);
+                    fresh += 1;
+                }
+            }
+            const nextCur = page.hasMore ? page.nextCursor : null;
+            const stalled = Boolean(cursor && nextCur && cursor.beforeTs === nextCur.beforeTs && cursor.beforeId === nextCur.beforeId);
+            if (!nextCur || stalled) {
+                cursor = null;
+                hasMore = false;
+                break;
+            }
+            cursor = nextCur;
+            hasMore = true;
+            if (fresh > 0)
+                break;
+        }
+        if (reqSignal.aborted || ac.signal.aborted || !isCurrent())
+            return null;
+        if (collected.length > 0)
+            mergeOlderFeedMessages(collected);
+        return { cursor, hasMore };
+    };
     const mountFallbackFeed = (host, sig) => {
-        const scroll = doc.createElement('div');
+        const scroll = doc.createElement('imp-scroll');
         scroll.className = 'imp-wb-solo-scroll';
+        scroll.pin = 'bottom';
+        scroll.loadDir = 'start';
+        scroll.onLoadMore = async () => {
+            if (sig.aborted || !feedHasMore.peek())
+                return;
+            const myGen = ++feedOlderGen;
+            feedOlderAc?.abort();
+            const reqAc = new AbortController();
+            feedOlderAc = reqAc;
+            try {
+                const res = await loadOlderSoloPage({ channel: 'main' }, feedOlderCursor, reqAc.signal, () => myGen === feedOlderGen && !sig.aborted);
+                if (!res)
+                    return;
+                feedOlderCursor = res.cursor;
+                feedHasMore.value = res.hasMore;
+            }
+            catch (err) {
+                if (reqAc.signal.aborted || sig.aborted || myGen !== feedOlderGen)
+                    return;
+                throw err;
+            }
+            finally {
+                if (feedOlderAc === reqAc)
+                    feedOlderAc = null;
+            }
+        };
         const stream = doc.createElement('div');
         stream.className = 'imp-wb-solo-stream';
         stream.dataset['part'] = 'omni-feed';
@@ -4953,6 +5178,8 @@ export function mountWorkbench(root, options = {}) {
             const roots = feedMessages.value.filter((m) => !m.replyTo && (!q || m.body.toLowerCase().includes(q) || m.author.toLowerCase().includes(q)));
             const pending = outbox.items.value.filter((r) => r.target.kind === 'omni');
             const bootDone = bootstrapSettled.value;
+            const moreAvail = feedHasMore.value;
+            scroll.hasMore = !isSwarmDisabled && !q && bootDone && moreAvail && Boolean(backend.fetchOlderMessages);
             if (!isSwarmDisabled && roots.length === 0 && pending.length === 0 && !bootDone) {
                 untrack(() => { stream.replaceChildren(); });
                 return;
@@ -5008,6 +5235,7 @@ export function mountWorkbench(root, options = {}) {
                         row = doc.createElement('article');
                         row.className = 'imp-wb-solo-msg';
                         row.dataset['messageId'] = msg.id;
+                        row.dataset['key'] = msg.id;
                         const head = doc.createElement('div');
                         head.className = 'imp-wb-solo-msg-head';
                         const author = doc.createElement('span');
@@ -5083,11 +5311,13 @@ export function mountWorkbench(root, options = {}) {
                     if (cur !== want)
                         stream.insertBefore(want, cur ?? null);
                 }
-                if (atBottom && scroll.scrollHeight > scroll.clientHeight) {
-                    scroll.scrollTop = scroll.scrollHeight;
-                }
-                else if (prevTop > 0 && scroll.scrollTop !== prevTop) {
-                    scroll.scrollTop = prevTop;
+                if (!scroll.loadingMore.peek()) {
+                    if (atBottom && scroll.scrollHeight > scroll.clientHeight) {
+                        scroll.scrollToBottom();
+                    }
+                    else if (prevTop > 0 && scroll.scrollTop !== prevTop) {
+                        scroll.scrollToOffset(prevTop);
+                    }
                 }
                 if (scroll.clientHeight > 0) {
                     fallbackFeedAtBottom = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 24;
@@ -5096,6 +5326,9 @@ export function mountWorkbench(root, options = {}) {
         });
         const cleanup = () => {
             stop();
+            feedOlderGen += 1;
+            feedOlderAc?.abort();
+            feedOlderAc = null;
             if (fallbackFeedScroll === scroll) {
                 fallbackFeedScroll = null;
                 fallbackFeedAtBottom = true;
@@ -5119,8 +5352,41 @@ export function mountWorkbench(root, options = {}) {
         closeBtn.textContent = '\u00d7';
         closeBtn.addEventListener('click', () => { closeThread(); });
         head.append(title, closeBtn);
-        const scroll = doc.createElement('div');
+        const scroll = doc.createElement('imp-scroll');
         scroll.className = 'imp-wb-solo-scroll';
+        scroll.pin = 'bottom';
+        scroll.loadDir = 'start';
+        let activeTid = '';
+        let threadCursor = null;
+        let threadGen = 0;
+        let threadAc = null;
+        const threadExhausted = signal(false);
+        scroll.onLoadMore = async () => {
+            const tid = activeTid;
+            if (!tid || sig.aborted || threadExhausted.peek())
+                return;
+            const myGen = ++threadGen;
+            threadAc?.abort();
+            const reqAc = new AbortController();
+            threadAc = reqAc;
+            try {
+                const res = await loadOlderSoloPage({ threadRootId: tid }, threadCursor, reqAc.signal, () => myGen === threadGen && activeTid === tid && !sig.aborted);
+                if (!res)
+                    return;
+                threadCursor = res.cursor;
+                if (!res.hasMore)
+                    threadExhausted.value = true;
+            }
+            catch (err) {
+                if (reqAc.signal.aborted || sig.aborted || myGen !== threadGen || activeTid !== tid)
+                    return;
+                throw err;
+            }
+            finally {
+                if (threadAc === reqAc)
+                    threadAc = null;
+            }
+        };
         const list = doc.createElement('div');
         list.className = 'imp-wb-solo-stream';
         scroll.append(list);
@@ -5128,6 +5394,19 @@ export function mountWorkbench(root, options = {}) {
         host.replaceChildren(wrap);
         const stop = effect(() => {
             const tid = params.value.thread;
+            const capped = feedBootstrapCapped.value;
+            const exhausted = threadExhausted.value;
+            const threadChanged = tid !== activeTid;
+            if (threadChanged) {
+                activeTid = tid;
+                threadCursor = null;
+                threadGen += 1;
+                threadAc?.abort();
+                threadAc = null;
+                if (exhausted)
+                    threadExhausted.value = false;
+            }
+            scroll.hasMore = Boolean(tid && capped && !(threadChanged ? false : exhausted) && backend.fetchOlderMessages);
             title.textContent = 'Thread';
             const items = feedMessages.value.filter((m) => m.id === tid || m.replyTo === tid || m.threadId === tid);
             const pending = outbox.items.value.filter((r) => r.target.kind === 'thread' && r.target.threadId === tid);
@@ -5160,6 +5439,7 @@ export function mountWorkbench(root, options = {}) {
                         row = doc.createElement('article');
                         row.className = 'imp-wb-solo-msg';
                         row.dataset['messageId'] = m.id;
+                        row.dataset['key'] = m.id;
                         const body = doc.createElement('imp-markdown');
                         body.className = 'imp-wb-solo-msg-body';
                         if (m.streaming)
@@ -5199,16 +5479,27 @@ export function mountWorkbench(root, options = {}) {
                     if (cur !== want)
                         list.insertBefore(want, cur ?? null);
                 }
-                if (atBottom && scroll.scrollHeight > scroll.clientHeight) {
-                    scroll.scrollTop = scroll.scrollHeight;
+                if (threadChanged) {
+                    scroll.scrollToBottom();
                 }
-                else if (prevTop > 0 && scroll.scrollTop !== prevTop) {
-                    scroll.scrollTop = prevTop;
+                else if (!scroll.loadingMore.peek()) {
+                    if (atBottom && scroll.scrollHeight > scroll.clientHeight) {
+                        scroll.scrollToBottom();
+                    }
+                    else if (prevTop > 0 && scroll.scrollTop !== prevTop) {
+                        scroll.scrollToOffset(prevTop);
+                    }
                 }
             });
         });
-        sig.addEventListener('abort', stop, { once: true });
-        return stop;
+        const cleanup = () => {
+            stop();
+            threadGen += 1;
+            threadAc?.abort();
+            threadAc = null;
+        };
+        sig.addEventListener('abort', cleanup, { once: true });
+        return cleanup;
     };
     const mountedSlots = new Map();
     let mountedSettings = null;
@@ -5431,7 +5722,16 @@ export function mountWorkbench(root, options = {}) {
                 if (!explicitMentions.peek())
                     mentionCandidates.value = data.mentions;
                 if (data.messages.length > 0 || (includeMessages && typeof data.lastSeq === 'number' && data.lastSeq >= prevSeq)) {
-                    feedMessages.value = data.messages;
+                    feedOlderGen += 1;
+                    feedOlderAc?.abort();
+                    feedOlderAc = null;
+                    feedOlderCursor = null;
+                    const capped = Boolean(data.hasMoreMessages);
+                    batch(() => {
+                        feedMessages.value = data.messages;
+                        feedBootstrapCapped.value = capped;
+                        feedHasMore.value = capped;
+                    });
                 }
             }
             catch {

@@ -277,14 +277,49 @@ async fn builtin_tape_plugin_serves_chat_trajectory_and_live_updates() {
     .await;
 
     let tdb = TraceDb::open(traces_db_path_for_store(&u.db)).unwrap();
-    tdb.append("chat", 1, 0, "turn.start", json!({"prompt": "hello chat"})).unwrap();
+    tdb.append(
+        "chat",
+        1,
+        0,
+        "turn.start",
+        json!({
+            "turn": 1,
+            "trigger_kind": "user.message",
+            "source": "chat-ui",
+            "prompt": "hello chat",
+        }),
+    )
+    .unwrap();
+    tdb.append(
+        "chat",
+        1,
+        1,
+        "model.thought",
+        json!({"turn": 1, "step": 1, "text": "planning chat reply"}),
+    )
+    .unwrap();
 
     let mut traj = SseConn::connect(u.addr, "/api/agents/chat/trajectory").await.unwrap();
-    traj.until(3, |b| b.contains("event: trace") && b.contains("hello chat"), "builtin-init")
+    let init_buf = traj
+        .until(
+            3,
+            |b| {
+                b.contains("event: trace")
+                    && b.contains("turn.start")
+                    && b.contains("user.message")
+                    && b.contains("chat-ui")
+                    && b.contains("planning chat reply")
+            },
+            "builtin-init",
+        )
         .await;
+    assert!(!init_buf.contains("hello chat"), "trajectory leaked raw prompt:\n{init_buf}");
 
-    tdb.append("chat", 1, 1, "turn.done", json!({"ok": true})).unwrap();
-    traj.until(3, |b| b.contains("turn.done"), "builtin-live").await;
+    tdb.append("chat", 1, 1, "turn.done", json!({"turn": 1, "status": "ok"})).unwrap();
+    let live_buf = traj
+        .until(3, |b| b.contains("turn.done") && b.contains("\"status\":\"ok\""), "builtin-live")
+        .await;
+    assert!(!live_buf.contains("hello chat"), "trajectory leaked raw prompt:\n{live_buf}");
     drop(traj);
     drop(tdb);
 

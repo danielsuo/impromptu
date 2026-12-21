@@ -217,13 +217,13 @@ fn resolve_feed_node_channel(
     Ok(MAIN_CHANNEL.to_string())
 }
 
-/// Evaluates reply status and returns the node's outgoing edges so the caller can reuse them
-/// without a second `edge_list` query.
-fn check_reply_and_edges(
+/// Resolves the reply parent of `node` (if any) and returns the node's outgoing edges so the
+/// caller can reuse them without a second `edge_list` query.
+fn find_reply_parent(
     store: &Store,
     node: &Node,
     stats: &mut FeedQueryStats,
-) -> Result<(bool, Vec<Edge>), ApiErr> {
+) -> Result<(Option<Node>, Vec<Edge>), ApiErr> {
     stats.edge_lists += 1;
     let out_edges = store
         .edge_list(Some(&node.id), None)
@@ -240,7 +240,7 @@ fn check_reply_and_edges(
                 // Untyped edges from a task-root audit message to its `task` node express
                 // subject linkage, not a reply to a chat parent.
                 if !is_untyped || is_thread_parent_node(&target) {
-                    return Ok((true, out_edges));
+                    return Ok((Some(target), out_edges));
                 }
             }
         }
@@ -257,12 +257,11 @@ fn check_reply_and_edges(
         .filter(|s| !s.is_empty() && *s != node.id);
     if let Some(target_id) = reply_ref {
         stats.node_gets += 1;
-        if store
+        if let Some(target) = store
             .node_get(target_id)
             .map_err(|err| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err))?
-            .is_some()
         {
-            return Ok((true, out_edges));
+            return Ok((Some(target), out_edges));
         }
     }
     if let Some(target_id) = node.body["node_id"]
@@ -272,15 +271,50 @@ fn check_reply_and_edges(
         .filter(|s| !s.is_empty() && *s != node.id)
     {
         stats.node_gets += 1;
-        if store
+        if let Some(target) = store
             .node_get(target_id)
             .map_err(|err| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, err))?
-            .is_some_and(|target| is_thread_parent_node(&target))
+            .filter(is_thread_parent_node)
         {
-            return Ok((true, out_edges));
+            return Ok((Some(target), out_edges));
         }
     }
-    Ok((false, out_edges))
+    Ok((None, out_edges))
+}
+
+fn check_reply_and_edges(
+    store: &Store,
+    node: &Node,
+    stats: &mut FeedQueryStats,
+) -> Result<(bool, Vec<Edge>), ApiErr> {
+    let (parent, out_edges) = find_reply_parent(store, node, stats)?;
+    Ok((parent.is_some(), out_edges))
+}
+
+/// Walks reply-parent edges/fields up to the thread root (cycle-safe, max 32 hops) so deep-links
+/// targeting a reply ID resolve to the enclosing thread root.
+fn resolve_thread_root_node(
+    store: &Store,
+    start_id: &str,
+    stats: &mut FeedQueryStats,
+) -> Result<Node, ApiErr> {
+    stats.node_gets += 1;
+    let mut cur = store
+        .node_get(start_id)
+        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
+        .filter(|n| !n.deleted)
+        .ok_or_else(|| ApiErr::not_found("thread root not found"))?;
+    let mut visited: HashSet<String> = HashSet::new();
+    visited.insert(cur.id.clone());
+    for _ in 0..32 {
+        let (parent, _) = find_reply_parent(store, &cur, stats)?;
+        let Some(p) = parent.filter(|n| !n.deleted && !visited.contains(&n.id)) else {
+            break;
+        };
+        visited.insert(p.id.clone());
+        cur = p;
+    }
+    Ok(cur)
 }
 
 fn fetch_tag_batch(
@@ -376,14 +410,27 @@ fn cmp_pending_entry_desc(a: &PendingTagEntry, b: &PendingTagEntry) -> std::cmp:
         .then_with(|| a.from_message.cmp(&b.from_message))
 }
 
+fn parse_before_cursor(q: &FeedQueryParams) -> Result<Option<(i64, Option<String>)>, ApiErr> {
+    let bid = q.before_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    match (q.before_ts, bid) {
+        (Some(ts), id) => Ok(Some((ts, id))),
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(ApiErr::bad("before_id requires before_ts")),
+    }
+}
+
 fn node_with_activity(
     node: Node,
+    created_at: Option<i64>,
     activity_by_thread: &BTreeMap<String, ThreadActivity>,
 ) -> Result<Value, ApiErr> {
     let activity = activity_by_thread.get(&node.id).cloned();
     let mut val =
         serde_json::to_value(node).map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Some(obj) = val.as_object_mut() {
+        if let Some(ts) = created_at {
+            obj.entry("created_at").or_insert_with(|| json!(ts));
+        }
         obj.insert("activity".into(), match activity {
             Some(act) => json!(act),
             None => Value::Null,
@@ -419,10 +466,9 @@ pub(crate) fn query_channel_feed_with_opts(
         .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     let batch_limit = ((limit + 1) * 3).clamp(64, 500);
-    let init_id: Option<String> =
-        q.before_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let mut cur_msg: Option<(i64, Option<String>)> = q.before_ts.map(|ts| (ts, init_id.clone()));
-    let mut cur_post: Option<(i64, Option<String>)> = q.before_ts.map(|ts| (ts, init_id.clone()));
+    let init_cursor = parse_before_cursor(q)?;
+    let mut cur_msg: Option<(i64, Option<String>)> = init_cursor.clone();
+    let mut cur_post: Option<(i64, Option<String>)> = init_cursor;
     let mut exhausted_msg = false;
     let mut exhausted_post = false;
     let mut pending: Vec<PendingTagEntry> = Vec::new();
@@ -562,7 +608,7 @@ pub(crate) fn query_channel_feed_with_opts(
     .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let posts: Vec<Value> = picked_desc
         .into_iter()
-        .map(|(_, n, _)| node_with_activity(n, &activity_by_thread))
+        .map(|(ts, n, _)| node_with_activity(n, Some(ts), &activity_by_thread))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok((
@@ -601,11 +647,8 @@ fn query_thread_feed(
 ) -> Result<(StatusCode, Value), ApiErr> {
     let mut stats = FeedQueryStats::default();
     let limit = q.limit.unwrap_or(DEFAULT_THREAD_LIMIT).clamp(1, MAX_FEED_LIMIT);
-    let root = store
-        .node_get(root_id)
-        .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .filter(|n| !n.deleted)
-        .ok_or_else(|| ApiErr::not_found("thread root not found"))?;
+    let root = resolve_thread_root_node(store, root_id, &mut stats)?;
+    let resolved_root_id = root.id.clone();
 
     let registered = list_registered_plugin_channels(store)
         .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
@@ -617,13 +660,17 @@ fn query_thread_feed(
     let exclude_channels: &[RegisteredPluginChannel] =
         if root_channel == MAIN_CHANNEL { &registered } else { &[] };
     let DescendantReplies { entries: mut all_replies, edges: mut all_edges } =
-        collect_descendant_replies(store, root_id, exclude_channels, &mut stats)?;
+        collect_descendant_replies(store, &resolved_root_id, exclude_channels, &mut stats)?;
     sort_chrono_entries(&mut all_replies);
 
-    let before_id = q.before_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let cursor = parse_before_cursor(q)?;
+    let (before_ts, before_id) = match cursor.as_ref() {
+        Some((ts, bid)) => (Some(*ts), bid.as_deref()),
+        None => (None, None),
+    };
     let filtered: Vec<(i64, Node)> = all_replies
         .into_iter()
-        .filter(|(ts, n)| is_before_cursor(*ts, &n.id, q.before_ts, before_id))
+        .filter(|(ts, n)| is_before_cursor(*ts, &n.id, before_ts, before_id))
         .collect();
     let has_more = filtered.len() > limit;
     let slice_start = filtered.len().saturating_sub(limit);
@@ -639,9 +686,13 @@ fn query_thread_feed(
     all_edges.retain(|e| page_ids.contains(&e.src));
     let id_vec: Vec<String> = page_ids.into_iter().collect();
     let node_tags = load_node_tags_for_nodes(store, &id_vec)?;
+    let root_created_at = node_tags
+        .iter()
+        .filter(|nt| nt.node_id == root.id && (nt.tag == "post" || nt.tag == MESSAGE_TAG))
+        .map(|nt| nt.created_at)
+        .min();
     let reactions = impromptu_swarm::reactions_for_messages(store, &id_vec, None)
         .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let page: Vec<Node> = page_entries.into_iter().map(|(_, n)| n).collect();
     let snapshot = collect_activity_snapshot(
         store,
         store.now_ms(),
@@ -649,10 +700,10 @@ fn query_thread_feed(
     )
     .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let thread_activity = snapshot.by_thread.get(&root.id).cloned();
-    let root_val = node_with_activity(root, &snapshot.by_message)?;
-    let replies_val: Vec<Value> = page
+    let root_val = node_with_activity(root, root_created_at, &snapshot.by_message)?;
+    let replies_val: Vec<Value> = page_entries
         .into_iter()
-        .map(|n| node_with_activity(n, &snapshot.by_message))
+        .map(|(ts, n)| node_with_activity(n, Some(ts), &snapshot.by_message))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok((
@@ -660,7 +711,7 @@ fn query_thread_feed(
         json!({
             "ok": true,
             "channel": root_channel,
-            "thread_root_id": root_id,
+            "thread_root_id": resolved_root_id,
             "thread_activity": thread_activity,
             "root": root_val,
             "replies": replies_val,
@@ -1401,5 +1452,307 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
         let root_post2 = cv2["posts"].as_array().unwrap().iter().find(|p| p["id"] == "m-active").unwrap();
         assert_eq!(root_post2["activity"], json!({ "phase": "working", "agents": ["worker1"] }));
+    }
+
+    #[test]
+    fn channel_and_thread_cursor_pagination_handles_ties_live_tail_and_bad_cursor() {
+        let clock = Arc::new(AtomicI64::new(5_000));
+        let c2 = Arc::clone(&clock);
+        let backend = MemoryBackend::new().with_clock(Arc::new(move || c2.load(Ordering::SeqCst)));
+        let store = Store::from_backend(Arc::new(backend));
+        let alice = Caller::new("human:alice");
+
+        // 7 channel roots sharing the exact same millisecond (5_000), plus mixed ASCII case/order.
+        let mut expected_roots = vec!["m-A", "m-B", "m-a", "m-b", "m-c", "m-d", "m-e"];
+        expected_roots.sort();
+        let root_ops: Vec<CommitOp> = expected_roots
+            .iter()
+            .map(|id| CommitOp::PutNode {
+                id: Some((*id).to_string()),
+                tags: vec![MESSAGE_TAG.into(), "channel:main".into()],
+                owner: "human:alice".into(),
+                body: json!({ "body": format!("root {id}") }),
+            })
+            .collect();
+        store.commit_as(&alice, &[], &root_ops).unwrap();
+
+        // Edit the oldest root at a later timestamp; immutable node_tag_index created_at stays 5_000.
+        clock.store(9_000, Ordering::SeqCst);
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[CommitOp::PutNode {
+                    id: Some("m-A".into()),
+                    tags: vec![MESSAGE_TAG.into(), "channel:main".into()],
+                    owner: "human:alice".into(),
+                    body: json!({ "body": "root m-A edited" }),
+                }],
+            )
+            .unwrap();
+
+        // 5 replies to m-e sharing the exact same millisecond (6_000).
+        clock.store(6_000, Ordering::SeqCst);
+        let expected_replies = vec!["r-1", "r-2", "r-3", "r-4", "r-5"];
+        let mut rep_ops = Vec::new();
+        for id in &expected_replies {
+            rep_ops.push(CommitOp::PutNode {
+                id: Some((*id).to_string()),
+                tags: vec![MESSAGE_TAG.into(), "channel:main".into()],
+                owner: "human:alice".into(),
+                body: json!({ "body": format!("reply {id}"), "thread_id": "m-e" }),
+            });
+            rep_ops.push(CommitOp::PutEdge {
+                actor: "human:alice".into(),
+                src: (*id).to_string(),
+                dst: impromptu_store::Handle::Node("m-e".into()),
+                kind: Some("reply_to".into()),
+            });
+        }
+        store.commit_as(&alice, &[], &rep_ops).unwrap();
+
+        // before_id without before_ts must fail fast with 400 Bad Request on both endpoints.
+        let bad = FeedQueryParams { before_id: Some("m-c".into()), ..Default::default() };
+        assert_eq!(
+            query_channel_feed(&store, &bad, MAIN_CHANNEL, 60).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            query_thread_feed(&store, &bad, "m-e", 60).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Page backward through channel roots (limit=3), inserting a live tail message mid-walk.
+        let mut collected_roots: Vec<String> = Vec::new();
+        let mut cursor: Option<(i64, String)> = None;
+        let mut pages = 0usize;
+        let mut edited_created_at = None;
+        loop {
+            let q = FeedQueryParams {
+                limit: Some(3),
+                before_ts: cursor.as_ref().map(|c| c.0),
+                before_id: cursor.as_ref().map(|c| c.1.clone()),
+                ..Default::default()
+            };
+            let (_, val) = query_channel_feed(&store, &q, MAIN_CHANNEL, 60)
+                .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+            let posts = val["posts"].as_array().unwrap();
+            let mut page_ids = Vec::new();
+            for p in posts {
+                let id = p["id"].as_str().unwrap().to_string();
+                if id == "m-A" {
+                    edited_created_at = p["created_at"].as_i64();
+                }
+                page_ids.push(id);
+            }
+            page_ids.extend(collected_roots);
+            collected_roots = page_ids;
+            pages += 1;
+            if pages == 1 {
+                clock.store(12_000, Ordering::SeqCst);
+                store
+                    .commit_as(
+                        &alice,
+                        &[],
+                        &[CommitOp::PutNode {
+                            id: Some("m-live".into()),
+                            tags: vec![MESSAGE_TAG.into(), "channel:main".into()],
+                            owner: "human:alice".into(),
+                            body: json!({ "body": "live tail" }),
+                        }],
+                    )
+                    .unwrap();
+            }
+            if val["has_more"] == json!(true) {
+                let nc = &val["next_cursor"];
+                cursor = Some((
+                    nc["before_ts"].as_i64().unwrap(),
+                    nc["before_id"].as_str().unwrap().to_string(),
+                ));
+            } else {
+                assert_eq!(val["next_cursor"], Value::Null);
+                break;
+            }
+            assert!(pages <= 5, "channel cursor failed to terminate");
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(collected_roots, expected_roots);
+        assert_eq!(edited_created_at, Some(5_000));
+
+        // Page backward through tied thread replies (limit=2), inserting a live reply mid-walk.
+        let mut collected_replies: Vec<String> = Vec::new();
+        let mut rcur: Option<(i64, String)> = None;
+        let mut rpages = 0usize;
+        loop {
+            let q = FeedQueryParams {
+                limit: Some(2),
+                before_ts: rcur.as_ref().map(|c| c.0),
+                before_id: rcur.as_ref().map(|c| c.1.clone()),
+                ..Default::default()
+            };
+            let (_, val) = query_thread_feed(&store, &q, "m-e", 60)
+                .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+            assert_eq!(val["root"]["created_at"], json!(5_000));
+            let mut page_ids: Vec<String> = val["replies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| {
+                    assert_eq!(r["created_at"], json!(6_000));
+                    r["id"].as_str().unwrap().to_string()
+                })
+                .collect();
+            page_ids.extend(collected_replies);
+            collected_replies = page_ids;
+            rpages += 1;
+            if rpages == 1 {
+                clock.store(13_000, Ordering::SeqCst);
+                store
+                    .commit_as(
+                        &alice,
+                        &[],
+                        &[
+                            CommitOp::PutNode {
+                                id: Some("r-live".into()),
+                                tags: vec![MESSAGE_TAG.into(), "channel:main".into()],
+                                owner: "human:alice".into(),
+                                body: json!({ "body": "live reply", "thread_id": "m-e" }),
+                            },
+                            CommitOp::PutEdge {
+                                actor: "human:alice".into(),
+                                src: "r-live".into(),
+                                dst: impromptu_store::Handle::Node("m-e".into()),
+                                kind: Some("reply_to".into()),
+                            },
+                        ],
+                    )
+                    .unwrap();
+            }
+            if val["has_more"] == json!(true) {
+                let nc = &val["next_cursor"];
+                rcur = Some((
+                    nc["before_ts"].as_i64().unwrap(),
+                    nc["before_id"].as_str().unwrap().to_string(),
+                ));
+            } else {
+                assert_eq!(val["next_cursor"], Value::Null);
+                break;
+            }
+            assert!(rpages <= 5, "thread cursor failed to terminate");
+        }
+        assert_eq!(rpages, 3);
+        assert_eq!(collected_replies, expected_replies);
+    }
+
+    #[test]
+    fn thread_feed_resolves_nested_reply_id_routed_channel_and_deleted_404() {
+        let clock = Arc::new(AtomicI64::new(1000));
+        let c2 = Arc::clone(&clock);
+        let backend = MemoryBackend::new().with_clock(Arc::new(move || c2.load(Ordering::Relaxed)));
+        let store = Store::from_backend(Arc::new(backend));
+        let alice = Caller::new("human:alice");
+
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("channel:impromptu".into()),
+                        tags: vec!["channel".into(), "user_channel".into()],
+                        owner: "human:alice".into(),
+                        body: json!({ "name": "impromptu", "label": "impromptu", "source": "user" }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some("task-99".into()),
+                        tags: vec!["task".into(), "channel:impromptu".into()],
+                        owner: "human:alice".into(),
+                        body: json!({ "title": "Old task", "channel": "impromptu" }),
+                    },
+                    CommitOp::PutNode {
+                        id: Some("old-root".into()),
+                        tags: vec!["message".into()],
+                        owner: "human:alice".into(),
+                        body: json!({ "text": "Old root", "node_id": "task-99", "created_at": 1000 }),
+                    },
+                    CommitOp::PutEdge {
+                        actor: "human:alice".into(),
+                        src: "old-root".into(),
+                        dst: impromptu_store::Handle::Node("task-99".into()),
+                        kind: None,
+                    },
+                ],
+            )
+            .unwrap();
+        clock.store(1001, Ordering::Relaxed);
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("r1".into()),
+                        tags: vec!["message".into()],
+                        owner: "human:alice".into(),
+                        body: json!({ "text": "Reply 1", "reply_to": "old-root", "created_at": 1001 }),
+                    },
+                    CommitOp::PutEdge {
+                        actor: "human:alice".into(),
+                        src: "r1".into(),
+                        dst: impromptu_store::Handle::Node("old-root".into()),
+                        kind: Some("reply_to".into()),
+                    },
+                ],
+            )
+            .unwrap();
+        clock.store(1002, Ordering::Relaxed);
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[
+                    CommitOp::PutNode {
+                        id: Some("r2".into()),
+                        tags: vec!["message".into()],
+                        owner: "human:alice".into(),
+                        body: json!({ "text": "Nested reply 2", "reply_to": "r1", "created_at": 1002 }),
+                    },
+                    CommitOp::PutEdge {
+                        actor: "human:alice".into(),
+                        src: "r2".into(),
+                        dst: impromptu_store::Handle::Node("r1".into()),
+                        kind: Some("reply_to".into()),
+                    },
+                ],
+            )
+            .unwrap();
+
+        let (st, v) = query_thread_feed(&store, &FeedQueryParams::default(), "r2", DEFAULT_STALE_AFTER_SECS)
+            .unwrap_or_else(|e| panic!("{}: {}", e.0, e.1));
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["thread_root_id"], json!("old-root"));
+        assert_eq!(v["channel"], json!("impromptu"));
+        assert_eq!(v["root"]["id"], json!("old-root"));
+        let r_ids: Vec<&str> = v["replies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(r_ids, vec!["r1", "r2"]);
+
+        store
+            .commit_as(
+                &alice,
+                &[],
+                &[CommitOp::DeleteNode {
+                    id: "old-root".into(),
+                    actor: alice.principal.clone(),
+                }],
+            )
+            .unwrap();
+        let err = query_thread_feed(&store, &FeedQueryParams::default(), "old-root", DEFAULT_STALE_AFTER_SECS)
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::NOT_FOUND);
     }
 }

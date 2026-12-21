@@ -2,7 +2,7 @@
 // (`swarm.thread`), passive top-right 4-mood animated cat pet (`swarm.agents_pet`), live agents roster
 // (`swarm.agents`), and `@mention` completion provider (`swarm.omnibox.mentions`) (WORKBENCH.md §§1.2, 2.3, 5.1-5.6).
 
-import type { CommandSpec } from '@imp/core/dispatch.js';
+import { type CommandSpec, mintClientOpId } from '@imp/core/dispatch.js';
 import { createOmniboxVersionedCache } from '@imp/components/omnibox_helpers.js';
 import { effect } from '@imp/core/reactive.js';
 import type { EdgeRecord, NodeRecord } from '@imp/core/state.js';
@@ -24,8 +24,14 @@ import {
   createSwarmAgentsPetFactory,
   mountSwarmAgentsPet,
 } from './agents_pet.js';
+import { acquireActivityPreviewStore, recordLiveOptimisticSend } from './activity_preview.js';
 import { type AnyUiState, acquireSwarmBus, enqueueSwarmMessage, queryNodes } from './bus.js';
 import { type ChannelsApiClient, mergeChannelNodes } from './channel_crud.js';
+import {
+  type SwarmHistoryApiClient,
+  lookupHydratedNode,
+  lookupHydratedThreadChannel,
+} from './history.js';
 import {
   CHANNEL_QUERY_TAGS,
   MAIN_CHANNEL,
@@ -85,6 +91,8 @@ export interface RegisterSwarmWidgetsOptions extends ClassifyMoodOptions {
   readonly getViewerUserName?: () => string;
   readonly agentsApi?: AgentsApiClient;
   readonly channelsApi?: ChannelsApiClient;
+  readonly historyApi?: SwarmHistoryApiClient;
+  readonly fetchFn?: typeof fetch;
   readonly getStoreId?: () => string;
   readonly loadCatalog?: boolean;
   readonly now?: () => number;
@@ -458,7 +466,9 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
     if (host.registerCommand) {
       const doc = host.document ?? (typeof document !== 'undefined' ? document : null);
       const bus = doc ? acquireSwarmBus(doc, signal) : null;
+      const previewStore = doc ? acquireActivityPreviewStore(doc, signal) : null;
       const sendChQuery = queryNodes(state, undefined, signal, CHANNEL_QUERY_TAGS);
+      const sendActorsQuery = queryNodes(state, undefined, signal, ['actor', 'agent']);
       const sendSpec: CommandSpec = {
         id: 'swarm.message.send',
         title: 'Send message',
@@ -500,12 +510,12 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
             visible,
           });
           const readNode = (id: string): NodeRecord | null => {
-            if (typeof state.node !== 'function') return null;
-            const raw = state.node(id).peek() as NodeRecord | null | undefined;
+            const raw = (typeof state.node === 'function' ? state.node(id).peek() : undefined)
+              ?? lookupHydratedNode(bus, id);
             if (!raw || raw.deleted || !Array.isArray(raw.tags)) return null;
-            return raw;
+            return raw as NodeRecord;
           };
-          if (replyTo && (registered.length > 0 || userChannels.length > 0) && typeof state.node === 'function') {
+          if (replyTo && (registered.length > 0 || userChannels.length > 0)) {
             let curId: string | null = replyTo;
             let resolved: string | null = null;
             for (let hops = 0; curId && hops < 8; hops++) {
@@ -533,21 +543,68 @@ export function registerWidgets(registry: WidgetRegistry, host?: SwarmPluginWidg
               const nextId = (strOf(pBody, 'reply_to') || strOf(pBody, 'parent_id') || strOf(pBody, 'thread_id')).replace(/^node:/, '');
               curId = nextId && nextId !== curId ? nextId : null;
             }
+            if (!resolved) {
+              const hydratedCh = lookupHydratedThreadChannel(bus, replyTo);
+              if (hydratedCh && (hydratedCh === MAIN_CHANNEL || visible.some((c) => c.id === hydratedCh) || registered.some((c) => c.id === hydratedCh) || userChannels.some((c) => c.id === hydratedCh))) {
+                resolved = hydratedCh;
+              }
+            }
             if (resolved) targetChannel = resolved;
             else if (readNode(replyTo)) targetChannel = MAIN_CHANNEL;
           }
-          const entry = await enqueueSwarmMessage(state, bus, {
+          const clientOpId = opId?.trim() || mintClientOpId(createdAt);
+          const msgId = typeof args['id'] === 'string' && args['id'].trim() ? args['id'].trim() : `msg-${clientOpId}`;
+          let rootId = msgId;
+          if (replyTo) {
+            rootId = replyTo;
+            const seen = new Set<string>([replyTo]);
+            for (let hops = 0; hops < 8; hops++) {
+              const curNode = readNode(rootId);
+              if (!curNode) break;
+              const pBody = recOf(curNode.body);
+              const nextId = (
+                strOf(pBody, 'reply_to')
+                || strOf(pBody, 'replyTo')
+                || strOf(pBody, 'parent_id')
+                || strOf(pBody, 'parentId')
+                || strOf(pBody, 'thread_id')
+                || strOf(pBody, 'threadId')
+              ).replace(/^node:/, '');
+              if (!nextId || seen.has(nextId)) break;
+              seen.add(nextId);
+              rootId = nextId;
+            }
+          }
+          recordLiveOptimisticSend(previewStore, {
+            isLive: (state.sync?.peek().phase ?? 'live') === 'live' && !author.startsWith('agent:'),
+            actors: sendActorsQuery.peek().items,
+            messageId: msgId,
             text,
             replyTo,
-            ...(targetChannel !== MAIN_CHANNEL ? { channel: targetChannel } : {}),
-            createdAt,
-            clientOpId: opId,
-            author,
-            ...(typeof args['id'] === 'string' ? { id: args['id'] } : {}),
-            ...(attachments.length ? { attachments } : {}),
-            ...(Array.isArray(args['about']) ? { about: args['about'] as string[] } : {}),
-            ...(Array.isArray(args['tags']) ? { tags: args['tags'] as string[] } : {}),
+            rootId,
+            sentAtMs: Date.now(),
           });
+          let entry: Awaited<ReturnType<typeof enqueueSwarmMessage>>;
+          try {
+            entry = await enqueueSwarmMessage(state, bus, {
+              text,
+              replyTo,
+              ...(targetChannel !== MAIN_CHANNEL ? { channel: targetChannel } : {}),
+              createdAt,
+              clientOpId,
+              author,
+              id: msgId,
+              ...(attachments.length ? { attachments } : {}),
+              ...(Array.isArray(args['about']) ? { about: args['about'] as string[] } : {}),
+              ...(Array.isArray(args['tags']) ? { tags: args['tags'] as string[] } : {}),
+            });
+          } catch (err) {
+            previewStore?.clearOptimisticSend(msgId);
+            throw err;
+          }
+          if (entry.status === 'failed' || entry.status === 'conflict') {
+            previewStore?.clearOptimisticSend(msgId);
+          }
           return { clientOpId: entry.clientOpId, status: entry.status };
         },
       };
@@ -588,6 +645,9 @@ export function registerSwarmWidgets(registry: WidgetRegistry, opts: RegisterSwa
   };
   const threadOpts: SwarmThreadMountOptions = {
     ...frameOpts,
+    ...(opts.historyApi ? { historyApi: opts.historyApi } : {}),
+    ...(opts.fetchFn ? { fetchFn: opts.fetchFn } : {}),
+    ...(opts.getStoreId ? { getStoreId: opts.getStoreId } : {}),
     ...(opts.now ? { now: opts.now } : {}),
     ...(opts.staleAfterMs !== undefined ? { staleAfterSecs: Math.floor(opts.staleAfterMs / 1000) } : {}),
     ...(opts.pendingWakeTtlMs !== undefined ? { pendingWakeTtlMs: opts.pendingWakeTtlMs } : {}),
@@ -595,7 +655,6 @@ export function registerSwarmWidgets(registry: WidgetRegistry, opts: RegisterSwa
   const feedOpts: SwarmFeedMountOptions = {
     ...threadOpts,
     ...(opts.channelsApi ? { channelsApi: opts.channelsApi } : {}),
-    ...(opts.getStoreId ? { getStoreId: opts.getStoreId } : {}),
   };
   registry.register(SWARM_FEED_MANIFEST, { ...common, factory: createSwarmFeedFactory(feedOpts) });
   registry.register(SWARM_THREAD_MANIFEST, { ...common, factory: createSwarmThreadFactory(threadOpts) });
@@ -642,6 +701,7 @@ export type {
 export * from './channels.js';
 export * from './channel_crud.js';
 export * from './graph.js';
+export * from './history.js';
 export {
   AGENT_ROLES,
   EMPTY_MODEL_CATALOG,

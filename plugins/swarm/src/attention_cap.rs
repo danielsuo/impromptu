@@ -343,7 +343,7 @@ fn build_wake_delivery(
     coalesced_count: usize,
     items: Vec<Value>,
 ) -> (CommitOp, Event) {
-    let payload = json!({
+    let mut payload = json!({
         "target": target,
         "actor_kind": head.get("actor_kind").cloned().unwrap_or(Value::Null),
         "reason": if coalesced_count > 1 {
@@ -359,6 +359,11 @@ fn build_wake_delivery(
         "coalesced_count": coalesced_count,
         "items": items,
     });
+    if let Some(tid) = head.get("thread_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("thread_id".into(), json!(tid));
+        }
+    }
     let op = CommitOp::EmitEvent {
         kind: EVENT_WAKE_DELIVER.into(),
         target: target.to_string(),

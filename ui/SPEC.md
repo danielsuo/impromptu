@@ -1285,8 +1285,8 @@ UI component libraries are one of the best-studied domains in software engineeri
 
 #### 7.2.1 `<imp-scroll>` (`ui/components/scroll.{ts,css}`)
 
-- **Props (5):** `axis?: 'y' | 'x' | 'both'` (default `'y'`), `pin?: 'none' | 'bottom'` (default `'none'`), `bounce?: boolean` (default `true`), `onRefresh?: () => Promise<void>` (enables root PTR when absent from sheets/dialogs; auto-registers `scroll.refresh`), `fade?: boolean` (subtle edge overflow mask).
-- **Invariants:** 100% native browser scrolling (`touch-action: pan-y`/`pan-x`, passive default, `scrollbar-gutter: stable`, consumes `--imp-reserve-bottom`); GPU `rubberBand` overscroll transform (`0` under `reducedMotion`); `pin="bottom"` auto-follows live tail within `24px` of bottom, unpins instantly on upward user scroll, and reveals a `Jump to latest (N)` pill via `presence()` clear of reserved bottom insets; drivable commands: `scroll.to` (`top | bottom | key`), `scroll.page` (`up | down`), `scroll.refresh`.
+- **Props (8):** `axis?: 'y' | 'x' | 'both'` (default `'y'`), `pin?: 'none' | 'bottom'` (default `'none'`), `bounce?: boolean` (default `true`), `onRefresh?: () => Promise<void>` (enables root PTR when absent from sheets/dialogs; auto-registers `scroll.refresh`), `fade?: boolean` (subtle edge overflow mask), `hasMore?: boolean` (`has-more` attr, default `false`), `loadDir?: 'start' | 'end'` (`load-dir` attr, defaults to `'start'` when `pin="bottom"` else `'end'`), `onLoadMore?: () => void | Promise<void>` (direction-aware progressive page-in with in-flight dedup, `loadingMore` signal, `data-load-state="idle|loading|error|exhausted"`, `imp-load-more` event, and explicit fallback/retry button).
+- **Invariants:** 100% native browser scrolling (`touch-action: pan-y`/`pan-x`, passive default, `scrollbar-gutter: stable`, consumes `--imp-reserve-bottom`); `pin="bottom"` auto-follows live tail within `24px` of bottom, unpins instantly on upward user scroll, and reveals a `Jump to latest (N)` pill via `presence()` clear of reserved bottom insets; `has-more` + `onLoadMore` triggers within `64px` of the active edge, preserves the first visible `[data-key]`/child anchor on `'start'` prepends without bumping `unreadCount`, and stays reachable via an explicit button when content does not yet overflow; drivable commands: `scroll.to` (`top | bottom | key`), `scroll.page` (`up | down`), `scroll.refresh`, `scroll.load_more`.
 
 #### 7.2.2 `<imp-plot>` (`ui/components/plot.{ts,css}` + lazy `ui/core/plot_math.ts`, `<= 18 KiB` gz total)
 Zero-dependency Observable-Plot-inspired layered SVG + Canvas 2D chart retiring bespoke chart files:
@@ -1516,7 +1516,7 @@ Cohort legend: **`E`** = 12 Flagship Exemplars (certified first) · **`V0`** = M
 | 74 | `<imp-stack>` | V0 | `direction ('row'|'column'), gap?, align?, justify?, wrap?` — 1D flex layout primitive |
 | 75 | `<imp-grid>` | V0 | `columns?, minColWidth?, gap?` (children: `data-col-span`, `data-row-span`) — 2D responsive dashboard grid |
 | 76 | `<imp-surface>` | S | `level (1|2|3|4), padding?, radius?, aspect?` — tonal container & container-query root |
-| 77 | `<imp-scroll>` | V0 | §7.2.1 — native 60fps scroll, `pin="bottom"`, GPU rubber-band, root `onRefresh`, safe-inset aware |
+| 77 | `<imp-scroll>` | V0 | §7.2.1 — native 60fps scroll, `pin="bottom"`, root `onRefresh`, direction-aware `has-more`/`load-dir`/`onLoadMore`, safe-inset aware |
 | 78 | `<imp-toolbar>` | V0 | §7.2.5 — single-row roving toolbar w/ auto overflow menu |
 | 79 | `<imp-statusbar>` | V0 | §7.2.5 — compact priority-slotted workspace status footer |
 | 80 | `<imp-card>` | S | `interactive?, padding?` + `header/actions/default/footer` slots (`@scope` isolated, 0-reparent grid areas) |
@@ -1524,7 +1524,7 @@ Cohort legend: **`E`** = 12 Flagship Exemplars (certified first) · **`V0`** = M
 | 82 | `<imp-tabs>` | **E** | `tabs ({ id, label, icon?, closable?, pinned? }[]), value, variant ('line'|'pill'), keepAlive?, lazy?` — roving + `glide()` indicator + tab pin |
 | 83 | `<imp-list>` | S | `items, itemKey?, selection?, selectedKeys?, renderItem` — keyed + virtualized 1D list w/ roving focus & `itemKey` WebMCP |
 | 84 | `<imp-row>` | S | `title, subtitle?, selected?, interactive?, disabled` + `leading/trailing` slots — uniform dense list/menu/settings row |
-| 85 | `<imp-feed>` | V0 | `items, pin?, onLoadOlder?, onRefresh?, streaming?` — variable-height virtualized stream over `<imp-scroll pin="bottom">`, unread divider, `role="log"` |
+| 85 | `<imp-feed>` | V0 | `items, pin?, hasMore?, onLoadOlder?, onRefresh?, streaming?` — variable-height virtualized stream over `<imp-scroll pin="bottom">`, unread divider, `role="log"` |
 | 86 | `<imp-table>` | **E** | §7.2.3 — virtualized 50k–100k row data grid, pinned cols, multi-sort, resize, selection, inline edit, `QueryCompleteness`, `itemKey` WebMCP |
 | 87 | `<imp-tree>` | S | `nodes, expandedIds?, selectedId?, lazyLoad?` — virtualized WAI-ARIA `tree` (`Arrow*`, `*`, typeahead, RTL-mirrored) |
 | 88 | `<imp-board>` | S | `columns, cards, onMove` — virtualized kanban lanes, pointer + keyboard (`Space`+`Arrow*`) + `Move to…` menu, FLIP, `two-way` undo |

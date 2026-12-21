@@ -12,7 +12,7 @@ use impromptu_store::{
     opt_trimmed, pubsub::event_matches_handles, validate_identifier, Handle, Store,
 };
 use crate::trace_rpc::TraceEntry;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
@@ -1278,8 +1278,9 @@ async fn run_sse_loop(
             res = c.trace_rx.recv() => {
                 match res {
                     Ok(entry) => {
-                        if c.agent_filter.as_deref().is_none_or(|a| a == entry.agent_id) {
-                            sse_send(&tx, None, "trace_delta", &entry).await?;
+                        let bare = entry.agent_id.strip_prefix("agent:").unwrap_or(&entry.agent_id);
+                        if c.agent_filter.as_deref().is_none_or(|a| a == bare) {
+                            sse_send(&tx, None, "trace_delta", &sanitize_trace_entry(&entry)).await?;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => sse_send(&tx, None, "trace_reset", &json!({})).await?,
@@ -1335,7 +1336,10 @@ pub(crate) async fn handle_get_events(
     };
     let agent_filter = q
         .get("agent")
-        .map(|v| v.trim())
+        .map(|v| {
+            let t = v.trim();
+            t.strip_prefix("agent:").unwrap_or(t).trim()
+        })
         .filter(|v| !v.is_empty())
         .map(|v| validate_identifier("principal", v))
         .transpose()?;
@@ -1519,13 +1523,143 @@ pub(crate) async fn handle_get_events(
     Ok(spawn_sse(move |tx| run_sse_loop(ctx, tx)))
 }
 
+/// Projects a `TraceEntry` through a strict, model-agnostic payload allowlist at the HTTP/SSE
+/// boundary so opaque reasoning signatures, internal endpoints, catalog deltas, and raw prompt
+/// inputs never leak to UI clients (while leaving `TraceDb` rows intact for telemetry rollups).
+fn allowed_trace_keys(kind: &str) -> Option<&'static [&'static str]> {
+    match kind {
+        "model.thought" | "model.chunk" => Some(&["turn", "step", "text", "truncated"]),
+        "step.start" => Some(&["turn", "step", "now"]),
+        "tool.call" => Some(&["id", "name", "args", "ui_renderer", "truncated"]),
+        "tool.done" => {
+            Some(&["id", "name", "ok", "ms", "output", "error", "ui_renderer", "truncated"])
+        }
+        "step.done" => Some(&[
+            "turn",
+            "step",
+            "steps",
+            "status",
+            "code",
+            "now",
+            "ms",
+            "ttft_ms",
+            "model",
+            "provider",
+            "text",
+            "thought",
+            "calls",
+            "stop_reason",
+            "finish_reason",
+            "truncated",
+            "usage",
+            "tokens_in",
+            "tokens_out",
+            "tokens_cached",
+            "tokens_thought",
+            "cost_usd",
+            "cost_source",
+            "error",
+        ]),
+        "model.error" => {
+            Some(&["turn", "step", "status", "code", "error", "message", "model", "provider", "ms"])
+        }
+        "turn.start" => Some(&["turn", "trigger_kind", "source", "truncated"]),
+        "turn.done" | "turn.preempted" => {
+            Some(&["turn", "step", "steps", "status", "final_text", "error", "truncated"])
+        }
+        _ => None,
+    }
+}
+
+fn is_redacted_trace_key(key: &str) -> bool {
+    let low = key.to_ascii_lowercase();
+    low.ends_with("signature")
+        || low.ends_with("_sig")
+        || matches!(
+            low.as_str(),
+            "endpoint" | "catalog_delta" | "meta" | "cwd" | "user_input" | "reply"
+        )
+}
+
+fn sanitize_trace_value(val: &Value, depth: usize) -> Value {
+    if depth > 12 {
+        return Value::Null;
+    }
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if !is_redacted_trace_key(k) {
+                    out.insert(k.clone(), sanitize_trace_value(v, depth + 1));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|v| sanitize_trace_value(v, depth + 1)).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+fn sanitize_trace_calls(val: &Value) -> Value {
+    let Some(items) = val.as_array() else {
+        return Value::Null;
+    };
+    Value::Array(
+        items
+            .iter()
+            .filter_map(Value::as_object)
+            .map(|call| {
+                let mut out = serde_json::Map::new();
+                for k in ["id", "name", "args"] {
+                    if let Some(v) = call.get(k) {
+                        out.insert(k.to_string(), sanitize_trace_value(v, 1));
+                    }
+                }
+                Value::Object(out)
+            })
+            .collect(),
+    )
+}
+
+fn sanitize_trace_entry(entry: &TraceEntry) -> TraceEntry {
+    let payload = match (allowed_trace_keys(&entry.kind), entry.payload.as_object()) {
+        (Some(keys), Some(map)) => {
+            let mut out = serde_json::Map::new();
+            for &k in keys {
+                if let Some(v) = map.get(k) {
+                    let clean = if entry.kind == "step.done" && k == "calls" {
+                        sanitize_trace_calls(v)
+                    } else {
+                        sanitize_trace_value(v, 1)
+                    };
+                    out.insert(k.to_string(), clean);
+                }
+            }
+            Value::Object(out)
+        }
+        _ => sanitize_trace_value(&entry.payload, 0),
+    };
+    TraceEntry {
+        seq: entry.seq,
+        agent_id: entry.agent_id.strip_prefix("agent:").unwrap_or(&entry.agent_id).to_string(),
+        turn: entry.turn,
+        step: entry.step,
+        kind: entry.kind.clone(),
+        payload,
+        created_at: entry.created_at,
+    }
+}
+
 pub(crate) async fn handle_get_agent_trajectory(
     State(state): State<AppState>,
     AxumPath(raw_id): AxumPath<String>,
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Result<Response, ApiErr> {
-    let agent_id = req_str("agent id", &raw_id)?;
+    let trimmed_id = raw_id.trim();
+    let agent_id = req_str("agent id", trimmed_id.strip_prefix("agent:").unwrap_or(trimmed_id))?;
     let su = parse_sse_since(q.get("since").map(String::as_str), &headers)?.unwrap_or(0);
     let since = i64::try_from(su).map_err(|_| ApiErr::bad("since exceeds i64"))?;
     let limit = q
@@ -1559,7 +1693,7 @@ pub(crate) async fn handle_get_agent_trajectory(
             .unwrap_or_default();
             for r in &rows {
                 last_seq = last_seq.max(r.seq);
-                sse_send(&tx, Some(r.seq), "trace", r).await?;
+                sse_send(&tx, Some(r.seq), "trace", &sanitize_trace_entry(r)).await?;
             }
             if init {
                 sse_send(

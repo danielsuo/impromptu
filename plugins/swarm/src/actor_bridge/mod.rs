@@ -122,7 +122,10 @@ pub type ControlAuthorizer = Arc<dyn Fn(&impromptu_store::StoreEvent) -> bool + 
 #[derive(Default)]
 struct ActorTurnRecord {
     turn_active: Option<bool>,
+    thinking_promoted: bool,
     phase_promoted: bool,
+    last_tool: Option<String>,
+    last_tool_at: Option<Instant>,
     last_turn_ms: Option<i64>,
     briefed: bool,
     last_turn_was_nudge: bool,
@@ -134,7 +137,10 @@ struct ActorTurnRecord {
 impl ActorTurnRecord {
     fn stamp_turn(&mut self, active: bool) {
         self.turn_active = Some(active);
+        self.thinking_promoted = false;
         self.phase_promoted = false;
+        self.last_tool = None;
+        self.last_tool_at = None;
         let now = epoch_now_ms();
         self.last_turn_ms = Some(self.last_turn_ms.map_or(now, |prev| prev.max(now)));
     }
@@ -724,14 +730,32 @@ impl ActorBridge {
         .await;
     }
 
-    async fn persist_inproc_turn_promote(&self, store: &Store, bare_principal: &str) {
+    async fn persist_inproc_turn_thinking(&self, store: &Store, bare_principal: &str) {
         let st = store.clone();
         let extras = self.cfg.extra_stores.clone();
         let bare = bare_principal.to_string();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = crate::activity::promote_turn_activity(&st, &bare);
+            let _ = crate::activity::promote_turn_thinking(&st, &bare);
             for ex in &extras {
-                let _ = crate::activity::promote_turn_activity(ex, &bare);
+                let _ = crate::activity::promote_turn_thinking(ex, &bare);
+            }
+        })
+        .await;
+    }
+
+    async fn persist_inproc_turn_promote(
+        &self,
+        store: &Store,
+        bare_principal: &str,
+        tool_name: Option<String>,
+    ) {
+        let st = store.clone();
+        let extras = self.cfg.extra_stores.clone();
+        let bare = bare_principal.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = crate::activity::record_turn_tool_call(&st, &bare, tool_name.as_deref());
+            for ex in &extras {
+                let _ = crate::activity::record_turn_tool_call(ex, &bare, tool_name.as_deref());
             }
         })
         .await;
@@ -811,22 +835,68 @@ impl ActorBridge {
         let is_inproc_child =
             inp.ctx.as_ref().is_some_and(|c| c.trusted().contains_key("spawn_id"));
         match inp.event.kind.as_str() {
-            "tool.call" => {
+            "step.start" => {
                 if !is_inproc_child {
                     return Output::default();
                 }
-                let should_promote = {
+                let should_think = {
                     let mut st = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
                     let rec = st.actors.entry(actor_id).or_default();
-                    if rec.turn_active == Some(true) && !rec.phase_promoted {
-                        rec.phase_promoted = true;
+                    if rec.turn_active == Some(true)
+                        && !rec.thinking_promoted
+                        && !rec.phase_promoted
+                    {
+                        rec.thinking_promoted = true;
                         true
                     } else {
                         false
                     }
                 };
+                if should_think {
+                    self.persist_inproc_turn_thinking(&store, &bare).await;
+                }
+                Output::default()
+            }
+            "tool.call" => {
+                if !is_inproc_child {
+                    return Output::default();
+                }
+                let tool_name = inp
+                    .event
+                    .payload
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .and_then(crate::activity::sanitize_active_tool_name);
+                let should_promote = {
+                    let mut st = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+                    let rec = st.actors.entry(actor_id).or_default();
+                    let now = Instant::now();
+                    if rec.turn_active != Some(true) {
+                        false
+                    } else if !rec.phase_promoted {
+                        rec.phase_promoted = true;
+                        rec.thinking_promoted = true;
+                        rec.last_tool = tool_name.clone();
+                        rec.last_tool_at = Some(now);
+                        true
+                    } else if let Some(ref name) = tool_name {
+                        if rec.last_tool.as_deref() != Some(name.as_str())
+                            && rec.last_tool_at.is_none_or(|prev| {
+                                now.duration_since(prev) >= Duration::from_millis(1_000)
+                            })
+                        {
+                            rec.last_tool = Some(name.clone());
+                            rec.last_tool_at = Some(now);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
                 if should_promote {
-                    self.persist_inproc_turn_promote(&store, &bare).await;
+                    self.persist_inproc_turn_promote(&store, &bare, tool_name).await;
                 }
                 Output::default()
             }
@@ -1244,7 +1314,7 @@ impl Plugin for ActorBridge {
         ctx.func(impromptu_core::annotate_contract(
             Func::on(
                 "actor_bridge.turn_lifecycle",
-                ["turn.start", "tool.call", "turn.parked", "turn.resumed", "turn.error", "turn.done"],
+                ["turn.start", "step.start", "tool.call", "turn.parked", "turn.resumed", "turn.error", "turn.done"],
                 move |inp: Input, _| {
                     let ab_turn = ab_turn.clone();
                     async move { Ok(ab_turn.handle_turn_lifecycle(&inp).await) }

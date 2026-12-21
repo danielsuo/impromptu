@@ -164,6 +164,9 @@ function isMessageNode(node) {
 }
 /** Threshold below which explicit `body.seq` values represent monotonic sequence counters rather than epoch-ms timestamps. */
 const MONOTONIC_SEQ_MAX = 1e11;
+function compareIds(a, b) {
+    return a < b ? -1 : a > b ? 1 : 0;
+}
 function compareDrafts(a, b) {
     if (a.pending !== b.pending && a.createdAt !== b.createdAt)
         return a.createdAt - b.createdAt;
@@ -177,9 +180,9 @@ function compareDrafts(a, b) {
             return -1;
         if (a.explicitSeq === null && b.explicitSeq !== null)
             return 1;
-        return a.id.localeCompare(b.id);
+        return compareIds(a.id, b.id);
     }
-    return (a.seq - b.seq) || (a.createdAt - b.createdAt) || a.id.localeCompare(b.id);
+    return (a.seq - b.seq) || (a.createdAt - b.createdAt) || compareIds(a.id, b.id);
 }
 /**
  * Normalizes `seq` on mixed monotonic-`seq` streams (where committed server messages carry `body.seq = 1, 2, 3`

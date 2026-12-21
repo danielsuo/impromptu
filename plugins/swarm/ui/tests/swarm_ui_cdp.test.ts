@@ -207,7 +207,7 @@ function buildHostHtml(origin: string): string {
     .sort()
     .map((k) => `  <link rel="stylesheet" href="${uiBase}/${k.slice(3)}">`)
     .join('\n');
-  const swCss = ['feed.css', 'thread.css', 'reactions.css', 'agents_pet.css', 'agents.css']
+  const swCss = ['feed.css', 'thread.css', 'activity_preview.css', 'reactions.css', 'agents_pet.css', 'agents.css']
     .map((c) => `  <link rel="stylesheet" href="${swBase}/${c}">`)
     .join('\n');
   return `<!doctype html>
@@ -6244,6 +6244,335 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       }
     } finally {
       await setViewport(cdp!, 1280, 800, false);
+    }
+  });
+
+  it('task-46: instant thread-reply activity in feed + bottom-of-thread bar with live thought/tool preview, fork fold, scroll/focus safety & 0 overflow at 1440x900 and 443x862', async () => {
+    assert.ok(cdp && server);
+    const session = cdp;
+    const shotDir = process.env['IMP_SCREENSHOT_TASK46_DIR']?.trim() || '';
+    const saveShot = async (name: string): Promise<void> => {
+      if (!shotDir) return;
+      mkdirSync(shotDir, { recursive: true });
+      const png = await session.send<{ data: string }>('Page.captureScreenshot', { format: 'png' });
+      writeFileSync(join(shotDir, `${name}.png`), Buffer.from(png.data, 'base64'));
+    };
+
+    try {
+      await setViewport(session, 1440, 900, false);
+      const step1 = await session.eval<{
+        idleHidden: boolean;
+        optFeed: string;
+        optBarHidden: boolean;
+        optBarLabel: string;
+        optBarPhase: string;
+        optSr: string;
+        optSrRole: string;
+        optSrLive: string;
+        optPinned: boolean;
+      }>(`(async () => {
+        window.__w4Errors.length = 0;
+        const { createHarness, swarm } = window.__w4;
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        window.history.replaceState({}, '', '/?view=chat&thread=t46-root');
+        const base = Date.now();
+        let clock = base;
+        const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+        const frames = () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const settle = async (ms = 40) => { await wait(ms); await frames(); };
+
+        const mkMsg = (id, author, body, createdAt, seq, parentId = null) => ({
+          id, tags: ['message'], owner: author,
+          body: { body, author, created_at: createdAt, seq, ...(parentId ? { thread_id: 't46-root', reply_to: parentId } : {}) },
+          version: 1, created_at: createdAt, updated_at: createdAt, deleted: false,
+        });
+        const mkAgent = (id, role, meta = {}, extraTags = []) => ({
+          id: 'agent:' + id, tags: ['actor', 'agent', 'role:' + role, ...extraTags], owner: 'agent:' + id,
+          body: { id, name: id, role, heartbeat_ms: clock - 100, meta },
+          version: 1, created_at: base - 60_000, updated_at: clock - 100, deleted: false,
+        });
+        const mkWake = (target, wakes) => ({
+          id: 'state:store:swarm.attention.wake.' + target.replace(/[^a-zA-Z0-9_]/g, '_'),
+          tags: ['state', 'swarm_wake'], owner: 'system', body: { target, wakes },
+          version: 1, created_at: clock, updated_at: clock, deleted: false,
+        });
+
+        const root = mkMsg('t46-root', 'human:jdoe', 'Can we see live thinking and working state in both views?', base - 600_000, 1);
+        const other = mkMsg('t46-other', 'human:alice', 'Separate channel discussion', base - 500_000, 2);
+        const filler = [];
+        for (let i = 0; i < 16; i++) {
+          filler.push(mkMsg('t46-f-' + i, i % 2 === 0 ? 'agent:lead' : 'human:jdoe', 'Thread reply #' + (i + 1) + ' with enough context to scroll cleanly.', base - 450_000 + i * 15_000, 3 + i, 't46-root'));
+        }
+        const baseMsgs = [root, other, ...filler];
+        const h = createHarness({
+          nodes: [...baseMsgs, mkAgent('lead', 'lead', { active_turn: true, active_phase: 'working', active_thread: 't46-other', active_node: 't46-other', active_turn_started_ms: base - 5_000 })],
+          edges: [], now: () => clock, staleAfterMs: 120_000, pendingWakeTtlMs: 30_000, tickMs: 0,
+        });
+
+        const shell = document.createElement('div');
+        shell.style.cssText = 'display:flex;flex-direction:column;inline-size:100%;block-size:100%;min-block-size:0;background:var(--imp-surface-1);';
+        const chatBox = document.createElement('div');
+        chatBox.style.cssText = 'flex:1 1 auto;min-block-size:0;inline-size:100%;';
+        const feedSlot = document.createElement('div');
+        const threadSlot = document.createElement('div');
+        const composer = document.createElement('textarea');
+        composer.setAttribute('aria-label', 'Composer');
+        composer.style.cssText = 'flex:0 0 40px;margin:0;box-sizing:border-box;inline-size:100%;';
+        shell.append(chatBox, composer);
+        stage.append(shell);
+
+        const ac = new AbortController();
+        const resp = swarm.attachResponsiveChatStage({ container: chatBox, feedSlot, threadSlot, signal: ac.signal, onRequestCloseThread: () => {} });
+        resp.sync('t46-root', 1440);
+        const fm = await h.mountWidget('swarm.feed', feedSlot, { view: 'chat', thread: 't46-root', selfId: 'jdoe' });
+        const tm = await h.mountWidget('swarm.thread', threadSlot, { view: 'chat', thread: 't46-root', selfId: 'jdoe' });
+        await settle(80);
+
+        const readFeed = (id) => {
+          const s = feedSlot.querySelector('article[data-message-id="' + id + '"] .swarm-entry-status');
+          return s && !s.hidden && getComputedStyle(s).display !== 'none' ? (s.textContent ?? '') : '';
+        };
+        const bar = threadSlot.querySelector('.swarm-thread-activity');
+        const idleHidden = bar.hidden;
+        const threadFeed = threadSlot.querySelector('imp-feed');
+        threadFeed.jumpToLatest();
+        await settle();
+
+        // 1. Instant 0-gap optimistic feedback when replying inside thread view (before swarm_wake arrives).
+        await h.dispatcher.dispatch('swarm.message.send', {
+          id: 't46-reply-new', clientOpId: 't46-op-1', text: 'Following up inside the thread!', replyTo: 't46-root',
+        }, { target: feedSlot, manifest: swarm.SWARM_FEED_MANIFEST.capabilities });
+        await settle(80);
+
+        const sr = bar.querySelector('.swarm-activity-sr');
+        const sc = threadFeed.scrollerElement;
+        const optPinned = sc.scrollHeight - sc.clientHeight - sc.scrollTop <= 24;
+        window.__t46 = {
+          h, fm, tm, ac, resp, stage, feedSlot, threadSlot, threadFeed, composer, bar,
+          baseMsgs, mkMsg, mkAgent, mkWake, readFeed, settle,
+          setClock: (v) => { clock = v; }, getClock: () => clock,
+        };
+        return {
+          idleHidden,
+          optFeed: readFeed('t46-root'),
+          optBarHidden: bar.hidden,
+          optBarLabel: bar.querySelector('[data-part="activity-label"]')?.textContent ?? '',
+          optBarPhase: bar.dataset.phase ?? '',
+          optSr: sr?.textContent ?? '',
+          optSrRole: sr?.getAttribute('role') ?? '',
+          optSrLive: sr?.getAttribute('aria-live') ?? '',
+          optPinned,
+        };
+      })()`);
+      assert.equal(step1.idleHidden, true);
+      assert.equal(step1.optFeed, '@lead looking\u2026');
+      assert.equal(step1.optBarHidden, false);
+      assert.equal(step1.optBarLabel, '@lead looking\u2026');
+      assert.equal(step1.optBarPhase, 'looking');
+      assert.equal(step1.optSr, '@lead looking\u2026');
+      assert.equal(step1.optSrRole, 'status');
+      assert.equal(step1.optSrLive, 'polite');
+      assert.equal(step1.optPinned, true);
+      await saveShot('t46_01_looking_1440x900');
+
+      // 2. Server wake + prefix-forked `lead-f-9a1b2c` turn + live trace thought & tool preview (while scrolled up + composer focused).
+      const step2 = await session.eval<{
+        thinkFeed: string;
+        thinkLabel: string;
+        thinkPreviewKind: string;
+        thinkPreviewText: string;
+        thinkSameBar: boolean;
+        workFeed: string;
+        workLabel: string;
+        workMeta: string;
+        workElapsed: string;
+        srUnchangedOnThought: boolean;
+        focusKept: boolean;
+        draftKept: boolean;
+        scrollDelta: number;
+        docOverflow: number;
+        threadOverflow: number;
+        barOverflow: number;
+      }>(`(async () => {
+        const S = window.__t46;
+        const t0 = S.getClock();
+        S.setClock(t0 + 2_500);
+        const now = S.getClock();
+        const reply = S.mkMsg('t46-reply-new', 'human:jdoe', 'Following up inside the thread!', t0, 30, 't46-root');
+        const trunk = S.mkAgent('lead', 'lead', { active_turn: true, active_phase: 'working', active_thread: 't46-other', active_node: 't46-other', active_turn_started_ms: t0 - 5_000 });
+        const wake = S.mkWake('agent:lead', [{ node_id: 't46-reply-new', thread_id: 't46-root', source_seq: 30, at_ms: t0 }]);
+        const fork = S.mkAgent('lead-f-9a1b2c', 'lead', {
+          fork_of: 'lead', fork_origin_thread: 't46-root', fork_origin_node: 't46-reply-new',
+          active_turn: true, active_phase: 'looking', active_thread: 't46-root', active_node: 't46-reply-new',
+          active_turn_started_ms: t0 + 100, active_since_ms: t0, active_wake_seq: 31,
+        }, ['ephemeral', 'fork_of:lead']);
+        S.h.state.setNodes([...S.baseMsgs, reply, trunk, fork, wake]);
+        await S.settle(60);
+
+        // Scroll up and focus composer before streaming thoughts & tool calls.
+        const sc = S.threadFeed.scrollerElement;
+        sc.scrollTop = Math.max(0, sc.scrollHeight - sc.clientHeight - 160);
+        sc.dispatchEvent(new Event('scroll'));
+        await S.settle(40);
+        const preScroll = sc.scrollTop;
+        S.composer.value = 'unsent follow-up draft';
+        S.composer.focus();
+
+        document.dispatchEvent(new CustomEvent('imp-trace-progress', {
+          detail: { seq: 101, agentId: 'lead-f-9a1b2c', turn: 1, step: 1, kind: 'model.thought', createdAt: now - 1_000, text: 'Checking how child reply wakes resolve to the parent thread root.' },
+        }));
+        await S.settle(90);
+        const sr = S.bar.querySelector('.swarm-activity-sr');
+        const srAfterThink = sr.textContent;
+        const thinkFeed = S.readFeed('t46-root');
+        const thinkLabel = S.bar.querySelector('[data-part="activity-label"]').textContent;
+        const thinkPreviewKind = S.bar.querySelector('[data-part="activity-preview-kind"]').textContent;
+        const thinkPreviewText = S.bar.querySelector('[data-part="activity-preview-text"]').textContent;
+        const thinkSameBar = S.threadSlot.querySelector('.swarm-thread-activity') === S.bar;
+
+        // Second thought chunk should NOT change SR text.
+        document.dispatchEvent(new CustomEvent('imp-trace-progress', {
+          detail: { seq: 102, agentId: 'lead-f-9a1b2c', turn: 1, step: 1, kind: 'model.thought', createdAt: now - 500, text: '\\nInspecting thread activity projection and SSE trace forwarding.' },
+        }));
+        await S.settle(100);
+        const srUnchangedOnThought = sr.textContent === srAfterThink;
+
+        // Tool call upgrades both channel & thread bar to working with active tool label.
+        document.dispatchEvent(new CustomEvent('imp-trace-progress', {
+          detail: { seq: 103, agentId: 'lead-f-9a1b2c', turn: 1, step: 2, kind: 'tool.call', createdAt: now - 100, tool: 'read_file', callId: 'call-1' },
+        }));
+        await S.settle(90);
+        const threadEl = S.threadSlot.querySelector('.swarm-thread');
+        return {
+          thinkFeed, thinkLabel, thinkPreviewKind, thinkPreviewText, thinkSameBar,
+          workFeed: S.readFeed('t46-root'),
+          workLabel: S.bar.querySelector('[data-part="activity-label"]').textContent,
+          workMeta: S.bar.querySelector('[data-part="activity-meta"]').textContent,
+          workElapsed: S.bar.querySelector('[data-part="activity-elapsed"]').textContent,
+          srUnchangedOnThought,
+          focusKept: document.activeElement === S.composer,
+          draftKept: S.composer.value === 'unsent follow-up draft',
+          scrollDelta: Math.abs(sc.scrollTop - preScroll),
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          threadOverflow: threadEl.scrollWidth - threadEl.clientWidth,
+          barOverflow: S.bar.scrollWidth - S.bar.clientWidth,
+        };
+      })()`);
+      assert.equal(step2.thinkFeed, '@lead thinking\u2026');
+      assert.equal(step2.thinkLabel, '@lead thinking\u2026');
+      assert.equal(step2.thinkPreviewKind, 'Thought');
+      assert.equal(step2.thinkPreviewText, 'Checking how child reply wakes resolve to the parent thread root.');
+      assert.equal(step2.thinkSameBar, true);
+      assert.equal(step2.srUnchangedOnThought, true);
+      assert.equal(step2.workFeed, '@lead working\u2026');
+      assert.equal(step2.workLabel, '@lead working\u2026');
+      assert.equal(step2.workMeta, '\u00b7 running read_file \u00b7 2 steps');
+      assert.equal(step2.workElapsed, '2s');
+      assert.equal(step2.focusKept, true);
+      assert.equal(step2.draftKept, true);
+      assert.ok(step2.scrollDelta <= 1, `expected scroll preserved when scrolled up, delta=${step2.scrollDelta}`);
+      assert.ok(step2.docOverflow <= 0, `desktop docOverflow=${step2.docOverflow}`);
+      assert.ok(step2.threadOverflow <= 0, `desktop threadOverflow=${step2.threadOverflow}`);
+      assert.ok(step2.barOverflow <= 0, `desktop barOverflow=${step2.barOverflow}`);
+      await saveShot('t46_02_working_preview_1440x900');
+
+      // 3. Expand Details drawer, check keyed step list & thought text, then check mobile 443x862 (0 overflow, >=44px toggle).
+      const step3 = await session.eval<{
+        expanded: boolean;
+        detailsHidden: boolean;
+        previewHidden: boolean;
+        thoughtHasBoth: boolean;
+        stepText: string;
+        sameStepLi: boolean;
+        replyStatus: string;
+      }>(`(async () => {
+        const S = window.__t46;
+        S.threadFeed.jumpToLatest();
+        const toggle = S.bar.querySelector('[data-part="activity-toggle"]');
+        toggle.click();
+        await S.settle(60);
+        const li0 = S.bar.querySelector('.swarm-activity-step');
+        document.dispatchEvent(new CustomEvent('imp-trace-progress', {
+          detail: { seq: 104, agentId: 'lead-f-9a1b2c', turn: 1, step: 2, kind: 'tool.done', createdAt: S.getClock(), tool: 'read_file', callId: 'call-1', ok: true },
+        }));
+        await S.settle(60);
+        const li1 = S.bar.querySelector('.swarm-activity-step');
+        const thought = S.bar.querySelector('[data-part="activity-thought"]').textContent ?? '';
+        const replyStatus = S.threadSlot.querySelector('article[data-message-id="t46-reply-new"] .swarm-entry-status')?.textContent ?? '';
+        return {
+          expanded: toggle.getAttribute('aria-expanded') === 'true',
+          detailsHidden: S.bar.querySelector('[data-part="activity-details"]').hidden,
+          previewHidden: S.bar.querySelector('[data-part="activity-preview"]').hidden,
+          thoughtHasBoth: thought.includes('Checking how child reply') && thought.includes('Inspecting thread activity'),
+          stepText: li1?.textContent ?? '',
+          sameStepLi: li0 === li1,
+          replyStatus,
+        };
+      })()`);
+      assert.equal(step3.expanded, true);
+      assert.equal(step3.detailsHidden, false);
+      assert.equal(step3.previewHidden, true);
+      assert.equal(step3.thoughtHasBoth, true);
+      assert.equal(step3.stepText, 'read_file');
+      assert.equal(step3.sameStepLi, true);
+      assert.equal(step3.replyStatus, '@lead thinking\u2026');
+      await saveShot('t46_03_expanded_1440x900');
+
+      await setViewport(session, 443, 862, true);
+      const mob = await session.eval<{ docOverflow: number; barOverflow: number; toggleH: number; toggleW: number; barVisible: boolean }>(`(async () => {
+        const S = window.__t46;
+        S.resp.sync('t46-root', 443);
+        const toggle = S.bar.querySelector('[data-part="activity-toggle"]');
+        toggle.click(); // collapse back to compact preview for mobile screenshot
+        await S.settle(120);
+        const tr = toggle.getBoundingClientRect();
+        return {
+          docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          barOverflow: S.bar.scrollWidth - S.bar.clientWidth,
+          toggleH: tr.height,
+          toggleW: tr.width,
+          barVisible: !S.bar.hidden && S.bar.getBoundingClientRect().height > 0,
+        };
+      })()`);
+      assert.equal(mob.barVisible, true);
+      assert.ok(mob.docOverflow <= 0, `mobile docOverflow=${mob.docOverflow}`);
+      assert.ok(mob.barOverflow <= 0, `mobile barOverflow=${mob.barOverflow}`);
+      assert.ok(mob.toggleH >= 44 && mob.toggleW >= 44, `mobile toggle touch target ${mob.toggleW}x${mob.toggleH} < 44x44`);
+      await saveShot('t46_04_mobile_thread_443x862');
+
+      // 4. Fork completes -> clears both feed root badge and bottom-of-thread bar immediately, leaving t46-other active.
+      await setViewport(session, 1440, 900, false);
+      const step4 = await session.eval<{ feedRoot: string; feedOther: string; barHidden: boolean; errors: string[] }>(`(async () => {
+        const S = window.__t46;
+        S.resp.sync('t46-root', 1440);
+        const now = S.getClock() + 500;
+        S.setClock(now);
+        const reply = S.mkMsg('t46-reply-new', 'human:jdoe', 'Following up inside the thread!', now - 3_000, 30, 't46-root');
+        const ans = S.mkMsg('t46-ans', 'agent:lead', 'All set — live activity now tracks thread replies.', now, 32, 't46-root');
+        const trunk = S.mkAgent('lead', 'lead', { active_turn: true, active_phase: 'working', active_thread: 't46-other', active_node: 't46-other', active_turn_started_ms: now - 8_000, fork_consumed_seqs: [30, 31] });
+        const wake = S.mkWake('agent:lead', [{ node_id: 't46-reply-new', thread_id: 't46-root', source_seq: 30, at_ms: now - 3_000 }]);
+        document.dispatchEvent(new CustomEvent('imp-trace-progress', {
+          detail: { seq: 105, agentId: 'lead-f-9a1b2c', turn: 1, step: 2, kind: 'turn.done', createdAt: now, status: 'completed' },
+        }));
+        S.h.state.setNodes([...S.baseMsgs, reply, ans, trunk, wake]);
+        await S.settle(90);
+        return {
+          feedRoot: S.readFeed('t46-root'),
+          feedOther: S.readFeed('t46-other'),
+          barHidden: S.bar.hidden,
+          errors: [...window.__w4Errors],
+        };
+      })()`);
+      assert.equal(step4.feedRoot, '');
+      assert.equal(step4.feedOther, '@lead working\u2026');
+      assert.equal(step4.barHidden, true);
+      assert.deepEqual(step4.errors, []);
+      await saveShot('t46_05_cleared_1440x900');
+      await session.eval(`(() => { const S = window.__t46; if (!S) return; S.fm.unmount(); S.tm.unmount(); S.ac.abort(); S.h.destroy(); S.stage.replaceChildren(); delete window.__t46; })()`);
+    } finally {
+      await session.eval(`(() => { const S = window.__t46; if (!S) return; S.fm.unmount(); S.tm.unmount(); S.ac.abort(); S.h.destroy(); S.stage.replaceChildren(); delete window.__t46; })()`).catch(() => undefined);
+      await setViewport(session, 1280, 800, false);
     }
   });
 });

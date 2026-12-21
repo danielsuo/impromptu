@@ -1,0 +1,290 @@
+/* Live agent activity pulse + bottom-of-thread collapsible thought/step preview (100% --imp-* tokens). */
+@layer widgets {
+  @keyframes swarm-activity-pulse {
+    0%, 100% { opacity: 0.4; transform: scale(0.88); }
+    50% { opacity: 1; transform: scale(1); }
+  }
+
+  @scope (.swarm-entry) to (imp-frame, imp-markdown) {
+    .swarm-entry-status:not([hidden]) {
+      color: var(--imp-accent);
+      font-weight: var(--imp-fw-medium);
+    }
+
+    .swarm-entry-status[data-phase='looking']:not([hidden]) {
+      color: var(--imp-fg-muted);
+      font-weight: var(--imp-fw-regular);
+    }
+
+    .swarm-entry-status:not([hidden])::before {
+      content: '';
+      display: inline-block;
+      inline-size: 0.375rem;
+      block-size: 0.375rem;
+      margin-inline-end: var(--imp-space-1);
+      border-radius: var(--imp-radius-full);
+      background: currentColor;
+      vertical-align: 0.0625rem;
+      animation: swarm-activity-pulse 1.4s var(--imp-ease-standard) infinite;
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope .swarm-entry-status:not([hidden])::before {
+      animation: none;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope .swarm-entry-status:not([hidden])::before {
+        animation: none;
+      }
+    }
+  }
+
+  @scope (.swarm-thread-activity) {
+    :scope {
+      position: relative;
+      box-sizing: border-box;
+      flex: 0 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-1);
+      inline-size: 100%;
+      min-inline-size: 0;
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+      border-block-start: var(--imp-border-width) solid var(--imp-border-subtle);
+      background: var(--imp-surface-2);
+      color: var(--imp-fg);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-xs);
+      line-height: var(--imp-lh-control);
+      overflow: hidden;
+    }
+
+    :scope[hidden],
+    :scope [hidden] {
+      display: none;
+    }
+
+    .swarm-activity-sr {
+      position: absolute;
+      inline-size: 1px;
+      block-size: 1px;
+      overflow: hidden;
+      clip-path: inset(50%);
+      white-space: nowrap;
+    }
+
+    .swarm-activity-head {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      min-block-size: 1.5rem;
+    }
+
+    .swarm-activity-dot {
+      flex: 0 0 auto;
+      inline-size: 0.4375rem;
+      block-size: 0.4375rem;
+      border-radius: var(--imp-radius-full);
+      background: var(--imp-accent);
+      animation: swarm-activity-pulse 1.4s var(--imp-ease-standard) infinite;
+    }
+
+    :scope[data-phase='looking'] .swarm-activity-dot {
+      background: var(--imp-fg-subtle);
+    }
+
+    :scope[data-phase='reviewing'] .swarm-activity-dot {
+      background: var(--imp-info);
+    }
+
+    .swarm-activity-label {
+      flex: 0 1 auto;
+      min-inline-size: 0;
+      font-weight: var(--imp-fw-medium);
+      color: var(--imp-fg);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .swarm-activity-meta {
+      flex: 1 1 0;
+      min-inline-size: 0;
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-2xs);
+      font-family: var(--imp-font-mono);
+      font-variant-numeric: tabular-nums lining-nums;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .swarm-activity-elapsed {
+      flex: 0 0 auto;
+      margin-inline-start: auto;
+      color: var(--imp-fg-subtle);
+      font-size: var(--imp-fs-2xs);
+      font-variant-numeric: tabular-nums lining-nums;
+      white-space: nowrap;
+    }
+
+    .swarm-activity-toggle {
+      flex: 0 0 auto;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-block-size: 1.5rem;
+      padding-block: 0;
+      padding-inline: var(--imp-space-2);
+      border: var(--imp-border-width) solid var(--imp-border-subtle);
+      border-radius: var(--imp-radius-sm);
+      background: transparent;
+      color: var(--imp-fg-muted);
+      font: inherit;
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-medium);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: opacity var(--imp-duration-fast) var(--imp-ease-standard);
+    }
+
+    .swarm-activity-elapsed[hidden] + .swarm-activity-toggle {
+      margin-inline-start: auto;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .swarm-activity-toggle:hover {
+        background: var(--imp-state-hover);
+        color: var(--imp-fg);
+      }
+    }
+
+    .swarm-activity-toggle:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 1px;
+    }
+
+    @media (any-pointer: coarse), (max-width: 47.99rem) {
+      .swarm-activity-toggle {
+        min-block-size: max(2.75rem, var(--imp-touch-min));
+        min-inline-size: max(2.75rem, var(--imp-touch-min));
+      }
+    }
+
+    .swarm-activity-preview {
+      display: flex;
+      align-items: baseline;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      padding-inline-start: calc(0.4375rem + var(--imp-space-2));
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-2xs);
+    }
+
+    .swarm-activity-preview-kind {
+      flex: 0 0 auto;
+      padding-inline: var(--imp-space-1);
+      border-radius: var(--imp-radius-sm);
+      background: var(--imp-accent-soft);
+      color: var(--imp-on-accent-soft);
+      font-weight: var(--imp-fw-medium);
+      white-space: nowrap;
+    }
+
+    .swarm-activity-preview-text {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      font-style: italic;
+    }
+
+    .swarm-activity-preview[data-kind='tool'] .swarm-activity-preview-text {
+      font-family: var(--imp-font-mono);
+      font-style: normal;
+    }
+
+    .swarm-activity-preview[data-kind='step'] .swarm-activity-preview-text {
+      font-style: normal;
+    }
+
+    .swarm-activity-details {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      max-block-size: 10rem;
+      overflow-y: auto;
+      overflow-x: hidden;
+      padding: var(--imp-space-2);
+      border: var(--imp-border-width) solid var(--imp-border-subtle);
+      border-radius: var(--imp-radius-md);
+      background: var(--imp-surface-3);
+      font-size: var(--imp-fs-2xs);
+      line-height: var(--imp-lh-prose);
+    }
+
+    .swarm-activity-thought {
+      margin: 0;
+      min-inline-size: 0;
+      color: var(--imp-fg-muted);
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+
+    .swarm-activity-steps {
+      display: flex;
+      flex-direction: column;
+      gap: var(--imp-space-1);
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      font-family: var(--imp-font-mono);
+    }
+
+    .swarm-activity-step {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      min-inline-size: 0;
+      color: var(--imp-fg-muted);
+    }
+
+    .swarm-activity-step-mark {
+      flex: 0 0 auto;
+      inline-size: 0.375rem;
+      block-size: 0.375rem;
+      border-radius: var(--imp-radius-full);
+      background: var(--imp-accent);
+    }
+
+    .swarm-activity-step[data-state='done'] .swarm-activity-step-mark {
+      background: var(--imp-ok);
+    }
+
+    .swarm-activity-step[data-state='error'] .swarm-activity-step-mark {
+      background: var(--imp-danger);
+    }
+
+    .swarm-activity-step-name {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope .swarm-activity-dot {
+      animation: none;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      :root:not([data-motion='full']) :scope .swarm-activity-dot {
+        animation: none;
+      }
+    }
+  }
+}

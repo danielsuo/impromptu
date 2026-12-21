@@ -1,5 +1,6 @@
 /* <imp-scroll> — native 60fps scroll container with sticky tail & safe-inset awareness (ui/SPEC.md §7.2.1, §7.3 #77) */
 @layer components {
+  @keyframes imp-scroll-spin { to { transform: rotate(360deg); } }
   @scope (imp-scroll) {
     :scope {
       display: block;
@@ -44,6 +45,65 @@
     }
     :scope[fade][data-fade-start][data-fade-end] {
       mask-image: linear-gradient(var(--_fade-s), transparent, CanvasText var(--imp-space-4), CanvasText calc(100% - var(--imp-space-4)), transparent);
+    }
+
+    /* Subtle progressive load-more bar (start or end edge) + explicit fallback/retry trigger. */
+    :scope:is([has-more], [data-loading-more]) { overflow-anchor: none; }
+    :scope > [data-part='load-more'] {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-block-size: calc(var(--imp-control-sm) + var(--imp-space-2));
+      padding-block: var(--imp-space-1);
+      padding-inline: var(--imp-space-3);
+      overflow-anchor: none;
+    }
+    :scope > [data-part='load-more'] > [data-part='load-more-status'] {
+      display: inline-flex;
+      align-items: center;
+      gap: var(--imp-space-2);
+      color: var(--imp-fg-muted);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+    }
+    :scope > [data-part='load-more'] .imp-scroll-more-spinner {
+      inline-size: 12px;
+      block-size: 12px;
+      flex: none;
+      border-radius: var(--imp-radius-full);
+      border: 1.5px solid var(--imp-border-strong);
+      border-block-start-color: var(--imp-fg-muted);
+      animation: imp-scroll-spin 850ms linear infinite;
+    }
+    :scope > [data-part='load-more'] > [data-part='load-more-btn'] {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-block-size: var(--imp-control-sm);
+      padding-block: var(--imp-space-0h);
+      padding-inline: var(--imp-space-3);
+      border: var(--imp-border-width) solid var(--imp-border);
+      border-radius: var(--imp-radius-full);
+      background: transparent;
+      color: var(--imp-fg-muted);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
+      white-space: nowrap;
+      cursor: pointer;
+      touch-action: manipulation;
+    }
+    :scope > [data-part='load-more'][hidden],
+    :scope > [data-part='load-more'] > [data-part][hidden] { display: none; }
+    :scope[data-load-state='error'] > [data-part='load-more'] > [data-part='load-more-btn'] {
+      border-color: var(--imp-border-strong);
+      color: var(--imp-fg);
+    }
+    :scope > [data-part='load-more'] > [data-part='load-more-btn']:focus-visible {
+      outline: 2px solid var(--imp-focus-ring);
+      outline-offset: 2px;
     }
 
     /* Zero-layout-shift sticky Jump-to-latest pill anchored clear of --imp-reserve-bottom. */
@@ -92,6 +152,10 @@
     }
     @media (hover: hover) {
       :scope > [data-part='jump-anchor'] > [data-part='jump']:hover { background: var(--imp-surface-3); }
+      :scope > [data-part='load-more'] > [data-part='load-more-btn']:hover {
+        background: var(--imp-surface-2);
+        color: var(--imp-fg);
+      }
     }
     :scope > [data-part='jump-anchor'] > [data-part='jump']:focus-visible {
       outline: 2px solid var(--imp-focus-ring);
@@ -101,25 +165,35 @@
     :scope[data-at-bottom] > [data-part='jump-anchor'] > [data-part='jump'] { display: none; }
 
     @media (any-pointer: coarse) {
-      :scope > [data-part='jump-anchor'] > [data-part='jump'] {
+      :scope > [data-part='load-more'] {
+        min-block-size: calc(var(--imp-touch-min) + var(--imp-space-2));
+      }
+      :scope > [data-part='jump-anchor'] > [data-part='jump'],
+      :scope > [data-part='load-more'] > [data-part='load-more-btn'] {
         min-inline-size: var(--imp-touch-min);
         min-block-size: var(--imp-touch-min);
       }
     }
     @media (prefers-reduced-motion: reduce) {
       :scope > [data-part='jump-anchor'] > [data-part='jump'] { transition-duration: 0ms; transform: none; }
+      :scope > [data-part='load-more'] .imp-scroll-more-spinner { animation: none; }
     }
     :root:is([data-motion='reduce'], [data-motion='reduced']) :scope > [data-part='jump-anchor'] > [data-part='jump'] {
       transition-duration: 0ms;
       transform: none;
     }
+    :root:is([data-motion='reduce'], [data-motion='reduced']) :scope > [data-part='load-more'] .imp-scroll-more-spinner {
+      animation: none;
+    }
     @media (forced-colors: active) {
-      :scope > [data-part='jump-anchor'] > [data-part='jump'] {
+      :scope > [data-part='jump-anchor'] > [data-part='jump'],
+      :scope > [data-part='load-more'] > [data-part='load-more-btn'] {
         background: ButtonFace;
         color: ButtonText;
         border-color: ButtonBorder;
       }
-      :scope > [data-part='jump-anchor'] > [data-part='jump']:focus-visible { outline: 2px solid Highlight; }
+      :scope > [data-part='jump-anchor'] > [data-part='jump']:focus-visible,
+      :scope > [data-part='load-more'] > [data-part='load-more-btn']:focus-visible { outline: 2px solid Highlight; }
     }
   }
 }

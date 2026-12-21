@@ -19,10 +19,14 @@ export const DEFAULT_PENDING_WAKE_TTL_MS = 30_000;
 const MAX_THREAD_ROOT_HOPS = 16;
 const MAX_ACTIVE_NODE_REFS = 16;
 const TAG_PREFIX_EPHEMERAL_FOR = 'ephemeral_for:';
+const TAG_PREFIX_FORK_OF = 'fork_of:';
+const FORK_ERROR_STATUSES = new Set(['error', 'denied', 'preempted', 'aborted']);
+const NON_SPAWNABLE_SCHEMES = new Set(['agent', 'unix', 'http', 'https', 'ws', 'wss', 'ui', 'human', 'store']);
 
 /** Typed live agent activity phases matching Rust `ActivityPhase`. */
 export const ACTIVITY_PHASE = Object.freeze({
   looking: 'looking',
+  thinking: 'thinking',
   working: 'working',
   reviewing: 'reviewing',
 } as const);
@@ -41,10 +45,29 @@ export const ACTIVITY_META_KEYS = Object.freeze({
   activeSinceMs: 'active_since_ms',
   activeWakeSeq: 'active_wake_seq',
   consumedWakeSeq: 'consumed_wake_seq',
+  forkConsumedSeqs: 'fork_consumed_seqs',
   lastTurnDoneMs: 'last_turn_done_ms',
   lastTurnMs: 'last_turn_ms',
   activeTool: 'active_tool',
+  forkOf: 'fork_of',
+  forkOriginThread: 'fork_origin_thread',
+  forkOriginNode: 'fork_origin_node',
+  lastTurnStatus: 'last_turn_status',
 } as const);
+
+/** Executing actor metadata for correlating live trace progress with a single active thread. */
+export interface ActiveTurnRef {
+  readonly actorId: string;
+  readonly handle: string;
+  readonly phase: ActivityPhase;
+  readonly isReviewer: boolean;
+  readonly startedMs: number;
+  readonly turnStartedMs: number;
+  readonly activeTool: string | null;
+  readonly taskId: string | null;
+  readonly exclusiveThread: boolean;
+  readonly messageIds?: readonly string[];
+}
 
 /** Compact per-thread live agent activity summary matching `/api/feed` `activity`. */
 export interface ThreadActivity {
@@ -98,6 +121,10 @@ export interface ThreadActivityProjection {
   readonly nextExpiryMs: number | null;
   /** Non-message node IDs referenced by active turns/wakes that `lookupNode` could not resolve yet. */
   readonly unresolvedRefs: readonly string[];
+  /** Executing active-turn refs keyed by root thread ID (preserves `lead-f-*` `actorId` for traces). */
+  readonly activeTurnsByThread: ReadonlyMap<string, readonly ActiveTurnRef[]>;
+  /** Earliest positive pending-wake or active-turn timestamp keyed by root thread ID. */
+  readonly startedMsByThread: ReadonlyMap<string, number>;
 }
 
 const OFFLINE_STATUSES = new Set(['offline', 'stopped', 'exited', 'dead']);
@@ -142,6 +169,8 @@ export function parseActivityPhase(raw: unknown): ActivityPhase | null {
   switch (raw.trim()) {
     case ACTIVITY_PHASE.looking:
       return ACTIVITY_PHASE.looking;
+    case ACTIVITY_PHASE.thinking:
+      return ACTIVITY_PHASE.thinking;
     case ACTIVITY_PHASE.working:
       return ACTIVITY_PHASE.working;
     case ACTIVITY_PHASE.reviewing:
@@ -231,7 +260,75 @@ function collectActiveNodeRefs(body: PlainObj, meta: PlainObj | null): string[] 
 function phaseTieRank(phase: ActivityPhase): number {
   if (phase === ACTIVITY_PHASE.working) return 0;
   if (phase === ACTIVITY_PHASE.reviewing) return 1;
-  return 2;
+  if (phase === ACTIVITY_PHASE.thinking) return 2;
+  return 3;
+}
+
+/** Extracts the owning trunk bare handle for a prefix-fork actor (`fork_of:<trunk>`), if any. */
+export function readForkParentHandle(node: NodeRecord): string | null {
+  for (const t of node.tags) {
+    const s = t.trim();
+    if (s.startsWith(TAG_PREFIX_FORK_OF)) {
+      const h = stripAgentHandle(s.slice(TAG_PREFIX_FORK_OF.length));
+      if (h) return h;
+    }
+  }
+  const body = asObj(node.body);
+  const meta = body ? asObj(body['meta']) : null;
+  const raw = asStr(meta?.[ACTIVITY_META_KEYS.forkOf]);
+  return raw ? (stripAgentHandle(raw) || null) : null;
+}
+
+function isSpawnableUri(raw: unknown): boolean {
+  const s = asStr(raw);
+  if (!s) return false;
+  const i = s.indexOf('://');
+  if (i <= 0) return false;
+  const scheme = s.slice(0, i).toLowerCase();
+  return !NON_SPAWNABLE_SCHEMES.has(scheme) && s.length > i + 3;
+}
+
+function isPagedOutWakeable(node: NodeRecord, body: PlainObj, meta: PlainObj | null, spec: PlainObj | null, status: string): boolean {
+  if (meta?.['manually_stopped'] === true || !spec) return false;
+  const pagedOut = meta?.['paged_out'] === true || status === 'paged_out' || node.tags.some((t) => t.trim().toLowerCase() === 'paged_out');
+  if (!pagedOut) return false;
+  const eps = body['endpoints'];
+  if (Array.isArray(eps)) {
+    const first = eps.find((e) => asStr(e) !== null);
+    if (first !== undefined && !isSpawnableUri(first)) return false;
+  }
+  if (spec['target'] !== undefined && spec['target'] !== null) return isSpawnableUri(spec['target']);
+  const hasList = (k: string): boolean => Array.isArray(spec[k]) && (spec[k] as unknown[]).some((v) => asStr(v) !== null);
+  return Boolean(asStr(spec['role']) || asStr(spec['model']) || asStr(spec['command']) || hasList('cmd') || hasList('args') || asObj(spec['inproc']));
+}
+
+function classifyActorLiveness(
+  node: NodeRecord,
+  nowMs: number,
+  staleAfterSecs: number,
+): { online: boolean; wakeable: boolean; heartbeatExpiryMs: number; body: PlainObj; meta: PlainObj | null; spec: PlainObj | null } | null {
+  if (node.deleted) return null;
+  const isAgentTag = node.tags.includes('agent');
+  if ((node.id.startsWith('human:') || node.tags.includes('human')) && !isAgentTag) return null;
+  if (!node.id.startsWith('agent:') && !isAgentTag && !node.tags.includes('actor')) return null;
+  const body = asObj(node.body) ?? {};
+  const meta = asObj(body['meta']);
+  const spec = asObj(body['spec']);
+  const status = (asStr(pickField(body, meta, 'status')) ?? '').toLowerCase();
+  const isRetired = node.tags.includes('retired') || body['retired'] === true || meta?.['retired'] === true
+    || asStr(meta?.['lifecycle']) === 'retired' || status === 'retired';
+  if (isRetired) return { online: false, wakeable: false, heartbeatExpiryMs: 0, body, meta, spec };
+  const isOffline = node.tags.includes('offline') || body['offline'] === true || meta?.['offline'] === true || OFFLINE_STATUSES.has(status);
+  const lastMs = asNum(pickField(body, meta, 'heartbeat_ms')) ?? asNum(pickField(body, meta, 'heartbeatMs')) ?? node.updated_at;
+  const ageSecs = lastMs > 0 ? (nowMs <= lastMs ? 0 : Math.floor((nowMs - lastMs) / 1000)) : staleAfterSecs + 1;
+  const online = !isOffline && lastMs > 0 && ageSecs <= staleAfterSecs;
+  const wakeable = online || isPagedOutWakeable(node, body, meta, spec, status);
+  return { online, wakeable, heartbeatExpiryMs: online ? lastMs + (staleAfterSecs + 1) * 1000 : Number.POSITIVE_INFINITY, body, meta, spec };
+}
+
+/** Returns `true` when an actor node is online or intentionally paged out with a valid respawn spec. */
+export function isActorWakeableNode(node: NodeRecord, nowMs: number, staleAfterSecs = DEFAULT_ACTIVITY_STALE_AFTER_SECS): boolean {
+  return classifyActorLiveness(node, nowMs, Math.max(0, Math.floor(staleAfterSecs)))?.wakeable === true;
 }
 
 interface LiveAgentEntry {
@@ -303,8 +400,16 @@ function finalizeBuckets(
 interface OnlineAgentMeta {
   readonly handle: string;
   readonly consumedWakeSeq: number;
+  readonly forkConsumedSeqs: ReadonlySet<number>;
   readonly lastTurnDoneMs: number;
   readonly heartbeatExpiryMs: number;
+}
+
+interface FinishedForkWake {
+  readonly originNode: string | null;
+  readonly originThread: string | null;
+  readonly consumedSeq: number;
+  readonly doneMs: number;
 }
 
 function effectiveWakeAtMs(rawAtMs: number, nodeUpdatedAt: number, nowMs: number): number {
@@ -320,7 +425,7 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
   const pendingWakeTtlMs = Math.max(0, input.pendingWakeTtlMs ?? DEFAULT_PENDING_WAKE_TTL_MS);
 
   if (actors.length === 0 || messagesById.size === 0) {
-    return { byThread: new Map(), byMessage: new Map(), nextExpiryMs: null, unresolvedRefs: [] };
+    return { byThread: new Map(), byMessage: new Map(), nextExpiryMs: null, unresolvedRefs: [], activeTurnsByThread: new Map(), startedMsByThread: new Map() };
   }
 
   let workingOnByActor: Map<string, string> | null = null;
@@ -351,6 +456,21 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
     return n !== undefined && n.deleted !== true;
   };
 
+  const resolveMsgRoot = (msg: MessageRootRef): string => {
+    const start = msg.rootId ?? msg.replyTo ?? msg.id;
+    let cur = start;
+    const seen = new Set<string>([msg.id]);
+    for (let hop = 0; hop < MAX_THREAD_ROOT_HOPS; hop++) {
+      if (!cur || seen.has(cur)) break;
+      seen.add(cur);
+      const parent = messagesById.get(cur);
+      const next = parent ? (parent.rootId ?? parent.replyTo ?? null) : (replyEdgeBySrc?.get(cur) ?? null);
+      if (!next || next === cur) break;
+      cur = next;
+    }
+    return cur || msg.id;
+  };
+
   const resolveTarget = (raw: unknown): ResolvedTarget | null => {
     const start = normalizeNodeRef(raw);
     if (!start) return null;
@@ -359,7 +479,7 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
 
     const direct = messagesById.get(start);
     if (direct) {
-      const hit: ResolvedTarget = { messageId: direct.id, rootId: direct.rootId ?? direct.id };
+      const hit: ResolvedTarget = { messageId: direct.id, rootId: resolveMsgRoot(direct) };
       targetCache.set(start, hit);
       return hit;
     }
@@ -368,40 +488,46 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
     let curId = start;
     for (let hop = 0; hop < MAX_THREAD_ROOT_HOPS; hop++) {
       const node = lookupNode?.(curId);
-      if (!node) {
-        unresolved.add(curId);
-        targetCache.set(start, null);
-        return null;
-      }
-      if (node.deleted === true) {
-        targetCache.set(start, null);
-        return null;
-      }
-      const b = asObj(node.body);
       let nextId: string | null = null;
-      if (b) {
-        const bodyThread = normalizeNodeRef(b['thread_id'] ?? b['threadId']);
-        for (const k of PARENT_BODY_KEYS) {
-          const cand = normalizeNodeRef(b[k]);
-          if (cand && cand !== curId) {
-            nextId = cand;
-            break;
+      if (!node) {
+        const edgeDst = replyEdgeBySrc?.get(curId);
+        if (edgeDst && edgeDst !== curId) {
+          nextId = edgeDst;
+        } else {
+          unresolved.add(curId);
+          targetCache.set(start, null);
+          return null;
+        }
+      } else {
+        if (node.deleted === true) {
+          targetCache.set(start, null);
+          return null;
+        }
+        const b = asObj(node.body);
+        if (b) {
+          const bodyThread = normalizeNodeRef(b['thread_id'] ?? b['threadId']);
+          for (const k of PARENT_BODY_KEYS) {
+            const cand = normalizeNodeRef(b[k]);
+            if (cand && cand !== curId) {
+              nextId = cand;
+              break;
+            }
+          }
+          if (!nextId && bodyThread && bodyThread !== curId) nextId = bodyThread;
+          if (!nextId && !bodyThread) {
+            const cand = normalizeNodeRef(b['node_id']);
+            if (cand && cand !== curId) nextId = cand;
           }
         }
-        if (!nextId && bodyThread && bodyThread !== curId) nextId = bodyThread;
-        if (!nextId && !bodyThread) {
-          const cand = normalizeNodeRef(b['node_id']);
-          if (cand && cand !== curId) nextId = cand;
+        if (!nextId) {
+          const edgeDst = replyEdgeBySrc?.get(curId);
+          if (edgeDst && edgeDst !== curId) nextId = edgeDst;
         }
-      }
-      if (!nextId) {
-        const edgeDst = replyEdgeBySrc?.get(curId);
-        if (edgeDst && edgeDst !== curId) nextId = edgeDst;
       }
       if (!nextId || seen.has(nextId)) break;
       const msgHit = messagesById.get(nextId);
       if (msgHit) {
-        const hit: ResolvedTarget = { messageId: msgHit.id, rootId: msgHit.rootId ?? msgHit.id };
+        const hit: ResolvedTarget = { messageId: msgHit.id, rootId: resolveMsgRoot(msgHit) };
         targetCache.set(start, hit);
         return hit;
       }
@@ -418,56 +544,64 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
   };
 
   const onlineById = new Map<string, OnlineAgentMeta>();
+  const finishedForksByTrunk = new Map<string, FinishedForkWake[]>();
   const byThreadRaw = new Map<string, Map<string, LiveAgentEntry>>();
   const byMessageRaw = new Map<string, Map<string, LiveAgentEntry>>();
+  const activeTurnsByThread = new Map<string, ActiveTurnRef[]>();
+  const startedMsByThread = new Map<string, number>();
   let nextExpiryMs: number | null = null;
 
   const trackExpiry = (ts: number): void => {
     if (!Number.isFinite(ts)) return;
     if (nextExpiryMs === null || ts < nextExpiryMs) nextExpiryMs = ts;
   };
+  const trackStart = (rootId: string, ts: number): void => {
+    if (ts <= 0) return;
+    const prev = startedMsByThread.get(rootId);
+    if (prev === undefined || ts < prev) startedMsByThread.set(rootId, ts);
+  };
 
   for (const node of actors) {
-    if (node.deleted) continue;
-    const isAgentTag = node.tags.includes('agent');
-    const isHumanOnly = (node.id.startsWith('human:') || node.tags.includes('human')) && !isAgentTag;
-    if (isHumanOnly) continue;
-    if (!node.id.startsWith('agent:') && !isAgentTag && !node.tags.includes('actor')) continue;
-
-    const body = asObj(node.body) ?? {};
-    const meta = asObj(body['meta']);
-    const spec = asObj(body['spec']);
-    const status = (asStr(pickField(body, meta, 'status')) ?? '').toLowerCase();
-    const isOffline = node.tags.includes('offline')
-      || body['offline'] === true
-      || meta?.['offline'] === true
-      || OFFLINE_STATUSES.has(status);
-    if (isOffline) continue;
-    const isRetired = node.tags.includes('retired')
-      || body['retired'] === true
-      || meta?.['retired'] === true
-      || asStr(meta?.['lifecycle']) === 'retired'
-      || status === 'retired';
-    if (isRetired) continue;
-
-    const lastMs = asNum(pickField(body, meta, 'heartbeat_ms'))
-      ?? asNum(pickField(body, meta, 'heartbeatMs'))
-      ?? node.updated_at;
-    if (lastMs <= 0) continue;
-    const ageSecs = nowMs <= lastMs ? 0 : Math.floor((nowMs - lastMs) / 1000);
-    if (ageSecs > staleAfterSecs) continue;
-
-    const handle = stripAgentHandle(node.id);
-    if (!handle) continue;
-    const canonicalId = `agent:${handle}`;
-    const isReviewer = hasRole(node, body, meta, spec, handle, 'reviewer');
-    const heartbeatExpiryMs = lastMs + (staleAfterSecs + 1) * 1000;
+    const live = classifyActorLiveness(node, nowMs, staleAfterSecs);
+    if (!live) continue;
+    const { online, wakeable, heartbeatExpiryMs, body, meta, spec } = live;
+    const rawHandle = stripAgentHandle(node.id);
+    if (!rawHandle) continue;
+    const forkParent = readForkParentHandle(node);
     const consumedWakeSeq = asSeq(pickField(body, meta, ACTIVITY_META_KEYS.consumedWakeSeq));
     const lastTurnDoneMs = asNum(pickField(body, meta, ACTIVITY_META_KEYS.lastTurnDoneMs)) ?? 0;
-
     const activeTurn = pickField(body, meta, ACTIVITY_META_KEYS.activeTurn) === true
       || pickField(body, meta, 'activeTurn') === true;
-    if (activeTurn) {
+
+    if (forkParent && !activeTurn) {
+      const turnStatus = asStr(meta?.[ACTIVITY_META_KEYS.lastTurnStatus]);
+      const errored = turnStatus !== null && FORK_ERROR_STATUSES.has(turnStatus);
+      const completed = lastTurnDoneMs > 0 || turnStatus === 'completed';
+      const doneMs = Math.max(lastTurnDoneMs, asNum(meta?.['retired_at_ms']) ?? 0);
+      if (!errored && completed && (consumedWakeSeq > 0 || doneMs > 0)) {
+        const key = `agent:${forkParent}`;
+        const list = finishedForksByTrunk.get(key) ?? [];
+        list.push({
+          originNode: normalizeNodeRef(meta?.[ACTIVITY_META_KEYS.forkOriginNode]),
+          originThread: normalizeNodeRef(meta?.[ACTIVITY_META_KEYS.forkOriginThread]),
+          consumedSeq: consumedWakeSeq,
+          doneMs,
+        });
+        finishedForksByTrunk.set(key, list);
+      }
+    }
+    if (!wakeable) continue;
+
+    const handle = forkParent ?? rawHandle;
+    const canonicalId = `agent:${rawHandle}`;
+    const isReviewer = hasRole(node, body, meta, spec, handle, 'reviewer');
+    const forkConsumedSeqs = new Set<number>();
+    const rawForkSeqs = pickField(body, meta, ACTIVITY_META_KEYS.forkConsumedSeqs);
+    if (Array.isArray(rawForkSeqs)) {
+      for (const s of rawForkSeqs) { const n = asSeq(s); if (n > 0) forkConsumedSeqs.add(n); }
+    }
+
+    if (online && activeTurn) {
       const activeRefs = collectActiveNodeRefs(body, meta);
       const targets: ResolvedTarget[] = [];
       for (const ref of activeRefs) {
@@ -475,22 +609,27 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
         if (hit) targets.push(hit);
       }
       const explicitThread = resolveTarget(pickField(body, meta, ACTIVITY_META_KEYS.activeThread));
+      const workingOn = normalizeNodeRef(workingOnByActor?.get(node.id) ?? workingOnByActor?.get(canonicalId) ?? pickField(body, meta, 'working_on'));
+      const ephTasks = collectEphemeralForTasks(node, body, meta, spec);
       let fallback: ResolvedTarget | null = null;
       if (targets.length === 0) {
-        fallback = explicitThread
-          ?? resolveTarget(workingOnByActor?.get(node.id) ?? workingOnByActor?.get(canonicalId) ?? pickField(body, meta, 'working_on'));
+        fallback = explicitThread ?? resolveTarget(workingOn);
         if (!fallback) {
-          for (const taskId of collectEphemeralForTasks(node, body, meta, spec)) {
+          for (const taskId of ephTasks) {
             fallback = resolveTarget(taskId);
             if (fallback) break;
           }
         }
+        if (!fallback && forkParent) {
+          fallback = resolveTarget(meta?.[ACTIVITY_META_KEYS.forkOriginNode])
+            ?? resolveTarget(meta?.[ACTIVITY_META_KEYS.forkOriginThread]);
+        }
       }
       if (targets.length > 0 || fallback) {
         const parsedPhase = parseActivityPhase(pickField(body, meta, ACTIVITY_META_KEYS.activePhase));
-        const hasTool = asStr(pickField(body, meta, ACTIVITY_META_KEYS.activeTool)) !== null;
+        const activeTool = asStr(pickField(body, meta, ACTIVITY_META_KEYS.activeTool));
         const phase: ActivityPhase = parsedPhase
-          ?? (hasTool ? (isReviewer ? ACTIVITY_PHASE.reviewing : ACTIVITY_PHASE.working) : ACTIVITY_PHASE.looking);
+          ?? (activeTool ? (isReviewer ? ACTIVITY_PHASE.reviewing : ACTIVITY_PHASE.working) : ACTIVITY_PHASE.looking);
         const turnStartedMs = asNum(pickField(body, meta, ACTIVITY_META_KEYS.activeTurnStartedMs))
           ?? asNum(pickField(body, meta, ACTIVITY_META_KEYS.lastTurnMs))
           ?? node.updated_at;
@@ -499,24 +638,49 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
           ? (turnStartedMs > 0 ? Math.min(sinceMs, turnStartedMs) : sinceMs)
           : turnStartedMs;
         const entry: LiveAgentEntry = { handle, phase, startedMs };
+        const roots = new Set<string>();
+        const msgIds: string[] = [];
         if (fallback) {
+          roots.add(fallback.rootId);
           upsertEntry(byThreadRaw, fallback.rootId, entry);
           const allMissing = activeRefs.length > 0 && activeRefs.every((id) => !hasLiveLookupNode(id));
-          if (!allMissing) upsertEntry(byMessageRaw, fallback.messageId, entry);
+          if (!allMissing) { upsertEntry(byMessageRaw, fallback.messageId, entry); msgIds.push(fallback.messageId); }
         } else {
           if (explicitThread && !targets.some((t) => t.rootId === explicitThread.rootId)) {
+            roots.add(explicitThread.rootId);
             upsertEntry(byThreadRaw, explicitThread.rootId, entry);
           }
           for (const t of targets) {
+            roots.add(t.rootId);
             upsertEntry(byThreadRaw, t.rootId, entry);
             upsertEntry(byMessageRaw, t.messageId, entry);
+            msgIds.push(t.messageId);
           }
+        }
+        const taskId = workingOn ?? ephTasks[0] ?? activeRefs.find((r) => !messagesById.has(r)) ?? null;
+        const turnRef: ActiveTurnRef = {
+          actorId: rawHandle,
+          handle,
+          phase,
+          isReviewer,
+          startedMs,
+          turnStartedMs,
+          activeTool,
+          taskId,
+          exclusiveThread: roots.size === 1,
+          messageIds: msgIds,
+        };
+        for (const rid of roots) {
+          trackStart(rid, startedMs);
+          const list = activeTurnsByThread.get(rid) ?? [];
+          list.push(turnRef);
+          activeTurnsByThread.set(rid, list);
         }
         trackExpiry(heartbeatExpiryMs);
       }
     }
 
-    onlineById.set(canonicalId, { handle, consumedWakeSeq, lastTurnDoneMs, heartbeatExpiryMs });
+    onlineById.set(canonicalId, { handle, consumedWakeSeq, forkConsumedSeqs, lastTurnDoneMs, heartbeatExpiryMs });
   }
 
   if (onlineById.size > 0 && pendingWakeTtlMs > 0) {
@@ -529,6 +693,7 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
       const canonicalTarget = rawTarget.startsWith('agent:') ? rawTarget : `agent:${rawTarget}`;
       const agent = onlineById.get(canonicalTarget);
       if (!agent) continue;
+      const doneForks = finishedForksByTrunk.get(canonicalTarget);
       const wakes = body['wakes'];
       if (!Array.isArray(wakes)) continue;
       for (const item of wakes) {
@@ -539,15 +704,20 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
         if (atMs <= 0) continue;
         if (atMs <= nowMs && nowMs - atMs > pendingWakeTtlMs) continue;
         const sourceSeq = asSeq(w['source_seq']);
-        if (sourceSeq > 0 && sourceSeq <= agent.consumedWakeSeq) continue;
+        if (sourceSeq > 0 && (sourceSeq <= agent.consumedWakeSeq || agent.forkConsumedSeqs.has(sourceSeq))) continue;
         if (sourceSeq === 0 && agent.lastTurnDoneMs > 0 && atMs <= agent.lastTurnDoneMs) continue;
         const rawNodeId = normalizeNodeRef(w['node_id']);
         const nodeTarget = resolveTarget(rawNodeId);
         const threadTarget = resolveTarget(w['thread_id']);
         const rootId = threadTarget?.rootId ?? nodeTarget?.rootId ?? null;
         if (!rootId) continue;
+        if (doneForks?.some((f) => (f.originNode ? f.originNode === rawNodeId : f.originThread === rootId)
+          && ((sourceSeq > 0 && f.consumedSeq > 0 && sourceSeq <= f.consumedSeq) || (sourceSeq === 0 && f.doneMs > 0 && atMs <= f.doneMs)))) {
+          continue;
+        }
         const entry: LiveAgentEntry = { handle: agent.handle, phase: ACTIVITY_PHASE.looking, startedMs: atMs };
         upsertEntry(byThreadRaw, rootId, entry);
+        trackStart(rootId, atMs);
         const msgId = nodeTarget?.messageId
           ?? ((!rawNodeId || hasLiveLookupNode(rawNodeId)) ? (threadTarget?.messageId ?? null) : null);
         if (msgId) upsertEntry(byMessageRaw, msgId, entry);
@@ -564,6 +734,8 @@ export function projectThreadActivity(input: ProjectThreadActivityInput): Thread
     byMessage,
     nextExpiryMs: byThread.size > 0 || byMessage.size > 0 ? nextExpiryMs : null,
     unresolvedRefs: [...unresolved],
+    activeTurnsByThread,
+    startedMsByThread,
   };
 }
 
@@ -610,115 +782,6 @@ export function formatThreadActivity(activity: ThreadActivity | null | undefined
   const text = extra > 0 ? `@${primary} +${extra} ${activity.phase}…` : `@${primary} ${activity.phase}…`;
   const label = `${handles.map((h) => `@${h}`).join(', ')} ${activity.phase}…`;
   return { text, label, phase: activity.phase, count: handles.length };
-}
-
-function escapeAttrValue(raw: string): string {
-  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
-    return CSS.escape(raw);
-  }
-  return raw.replace(/["\\]/g, '\\$&');
-}
-
-function ensureStatusSlot(article: HTMLElement, actions: HTMLElement | null): HTMLElement | null {
-  const head = article.querySelector<HTMLElement>(':scope > imp-message > .imp-message-header');
-  // Defer on detached `<imp-message>` rows until `connectedCallback` builds `.imp-message-header`
-  // so status sits at the trailing end of column 2's header row (0px overlap, 0px col-3 reflow).
-  if (!head && !article.isConnected && article.querySelector(':scope > imp-message')) {
-    return null;
-  }
-  const isCompact = article.dataset['compact'] === 'true';
-  if (!head && !actions && !isCompact) return null;
-  let slot = article.querySelector<HTMLElement>('.swarm-entry-status');
-  if (!slot) {
-    slot = article.ownerDocument.createElement('span');
-    slot.className = 'swarm-entry-status';
-    slot.dataset['part'] = 'message-status';
-    slot.setAttribute('role', 'status');
-    slot.setAttribute('aria-live', 'polite');
-    slot.setAttribute('aria-atomic', 'true');
-    slot.hidden = true;
-  }
-  if (head) {
-    if (slot.parentElement !== head || head.lastElementChild !== slot) {
-      head.appendChild(slot);
-    }
-  } else if (actions) {
-    const replyAnchor = actions.querySelector<HTMLElement>(':scope > .swarm-reply-action, :scope > .swarm-reply-bar');
-    if (slot.parentElement !== actions || (replyAnchor ? slot.nextElementSibling !== replyAnchor : actions.firstElementChild !== slot)) {
-      actions.insertBefore(slot, replyAnchor ?? actions.firstChild);
-    }
-  } else if (slot.parentElement !== article) {
-    article.appendChild(slot);
-  }
-  return slot;
-}
-
-/**
- * Applies or clears live agent activity in-place on a feed or thread `.swarm-entry` row:
- * trailing end of `.imp-message-header` on full rows, inside `.swarm-entry-actions` before
- * `.swarm-reply-action` / `.swarm-reply-bar` on compact feed rows, or in trailing grid column 3
- * on compact thread rows. Returns `true` if DOM changed.
- */
-export function applyEntryActivity(article: HTMLElement, activity: ThreadActivity | null | undefined): boolean {
-  const actions = article.querySelector<HTMLElement>('.swarm-entry-actions');
-  const fmt = article.dataset['status'] === 'failed' ? null : formatThreadActivity(activity);
-  let changed = false;
-
-  if (!fmt) {
-    const slot = article.querySelector<HTMLElement>('.swarm-entry-status');
-    if (slot) {
-      if (!slot.hidden) { slot.hidden = true; changed = true; }
-      if (slot.textContent !== '') { slot.textContent = ''; changed = true; }
-      if (slot.hasAttribute('title')) { slot.removeAttribute('title'); changed = true; }
-      if (slot.hasAttribute('aria-label')) { slot.removeAttribute('aria-label'); changed = true; }
-      if ('phase' in slot.dataset) { delete slot.dataset['phase']; changed = true; }
-      if ('agentCount' in slot.dataset) { delete slot.dataset['agentCount']; changed = true; }
-    }
-    if (actions && 'hasActivity' in actions.dataset) { delete actions.dataset['hasActivity']; changed = true; }
-    if ('hasActivity' in article.dataset) { delete article.dataset['hasActivity']; changed = true; }
-    return changed;
-  }
-
-  const slot = ensureStatusSlot(article, actions);
-  if (!slot) return false;
-
-  if (slot.textContent !== fmt.text) { slot.textContent = fmt.text; changed = true; }
-  if (slot.getAttribute('title') !== fmt.label) { slot.setAttribute('title', fmt.label); changed = true; }
-  if (slot.getAttribute('aria-label') !== fmt.label) { slot.setAttribute('aria-label', fmt.label); changed = true; }
-  if (slot.dataset['phase'] !== fmt.phase) { slot.dataset['phase'] = fmt.phase; changed = true; }
-  const countStr = String(fmt.count);
-  if (slot.dataset['agentCount'] !== countStr) { slot.dataset['agentCount'] = countStr; changed = true; }
-  if (slot.hidden) { slot.hidden = false; changed = true; }
-  if (actions && actions.dataset['hasActivity'] !== 'true') { actions.dataset['hasActivity'] = 'true'; changed = true; }
-  if (article.dataset['hasActivity'] !== 'true') { article.dataset['hasActivity'] = 'true'; changed = true; }
-  return changed;
-}
-
-/**
- * Updates only mounted `.swarm-entry` elements referenced by `prev` or `next` (O(active threads)),
- * avoiding full feed re-renders or DOM flicker when agent activity changes.
- */
-export function syncMountedFeedActivity(
-  container: ParentNode,
-  prev: ReadonlyMap<string, ThreadActivity>,
-  next: ReadonlyMap<string, ThreadActivity>,
-): boolean {
-  if (prev.size === 0 && next.size === 0) return false;
-  let changed = false;
-  const visited = new Set<string>();
-  const syncId = (id: string, act: ThreadActivity | null): void => {
-    if (visited.has(id)) return;
-    visited.add(id);
-    const article = container.querySelector<HTMLElement>(`article.swarm-entry[data-message-id="${escapeAttrValue(id)}"]`);
-    if (article && applyEntryActivity(article, act)) changed = true;
-  };
-  for (const [id, act] of next) {
-    syncId(id, act);
-  }
-  for (const id of prev.keys()) {
-    if (!next.has(id)) syncId(id, null);
-  }
-  return changed;
 }
 
 // ---------------------------------------------------------------------------

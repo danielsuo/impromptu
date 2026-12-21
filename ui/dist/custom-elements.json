@@ -3495,9 +3495,25 @@
                 "text": "string | null"
               },
               "fieldName": "unreadAfterKey"
+            },
+            {
+              "name": "has-more",
+              "type": {
+                "text": "boolean"
+              },
+              "fieldName": "hasMore"
             }
           ],
           "members": [
+            {
+              "kind": "field",
+              "name": "hasMore",
+              "privacy": "public",
+              "type": {
+                "text": "boolean"
+              },
+              "attribute": "has-more"
+            },
             {
               "kind": "field",
               "name": "itemKey",
@@ -9411,7 +9427,7 @@
       "declarations": [
         {
           "kind": "class",
-          "description": "<imp-scroll> — native 60fps scroll container, sticky pin=\"bottom\", native OS overscroll & opt-in root PTR.",
+          "description": "<imp-scroll> — native 60fps scroll container, sticky pin=\"bottom\", opt-in root PTR & progressive load-more.",
           "name": "ImpScroll",
           "superclass": {
             "name": "HTMLElement"
@@ -9446,6 +9462,20 @@
                 "text": "boolean"
               },
               "fieldName": "fade"
+            },
+            {
+              "name": "has-more",
+              "type": {
+                "text": "boolean"
+              },
+              "fieldName": "hasMore"
+            },
+            {
+              "name": "load-dir",
+              "type": {
+                "text": "ScrollLoadDir"
+              },
+              "fieldName": "loadDir"
             }
           ],
           "members": [
@@ -9487,6 +9517,41 @@
             },
             {
               "kind": "field",
+              "name": "hasMore",
+              "privacy": "public",
+              "type": {
+                "text": "boolean"
+              },
+              "attribute": "has-more"
+            },
+            {
+              "kind": "field",
+              "name": "loadDir",
+              "privacy": "public",
+              "type": {
+                "text": "ScrollLoadDir"
+              },
+              "attribute": "load-dir"
+            },
+            {
+              "kind": "field",
+              "name": "loadingMore",
+              "privacy": "public",
+              "readonly": true,
+              "type": {
+                "text": "ReadonlySignal<boolean>"
+              }
+            },
+            {
+              "kind": "field",
+              "name": "onLoadMore",
+              "privacy": "public",
+              "type": {
+                "text": "ScrollLoadMoreHandler | null"
+              }
+            },
+            {
+              "kind": "field",
               "name": "onRefresh",
               "privacy": "public",
               "type": {
@@ -9518,6 +9583,16 @@
               "readonly": true,
               "type": {
                 "text": "ReadonlySignal<number>"
+              }
+            },
+            {
+              "kind": "method",
+              "name": "loadMore",
+              "privacy": "public",
+              "return": {
+                "type": {
+                  "text": "Promise<void>"
+                }
               }
             },
             {
@@ -9587,6 +9662,24 @@
             },
             {
               "kind": "method",
+              "name": "scrollToOffset",
+              "privacy": "public",
+              "parameters": [
+                {
+                  "name": "top",
+                  "type": {
+                    "text": "number"
+                  }
+                }
+              ],
+              "return": {
+                "type": {
+                  "text": "void"
+                }
+              }
+            },
+            {
+              "kind": "method",
               "name": "scrollToTop",
               "privacy": "public",
               "parameters": [
@@ -9607,6 +9700,12 @@
           ],
           "events": [
             {
+              "name": "imp-load-more",
+              "type": {
+                "text": "CustomEvent"
+              }
+            },
+            {
               "name": "imp-pin-change",
               "type": {
                 "text": "CustomEvent"
@@ -9625,6 +9724,15 @@
             },
             {
               "name": "jump-anchor"
+            },
+            {
+              "name": "load-more"
+            },
+            {
+              "name": "load-more-btn"
+            },
+            {
+              "name": "load-more-status"
             }
           ],
           "custom": {
@@ -9635,6 +9743,15 @@
               "registered": true,
               "kind": "scroll",
               "commands": [
+                {
+                  "id": "scroll.load_more",
+                  "door": "read",
+                  "capabilities": [
+                    "ui.read"
+                  ],
+                  "title": "Load more",
+                  "description": "Page in more items at the configured scroll edge."
+                },
                 {
                   "id": "scroll.page",
                   "door": "read",
@@ -9682,6 +9799,14 @@
           "name": "ImpScroll",
           "declaration": {
             "name": "ImpScroll",
+            "module": "ui/components/scroll.js"
+          }
+        },
+        {
+          "kind": "js",
+          "name": "LOAD_MORE_THRESHOLD_PX",
+          "declaration": {
+            "name": "LOAD_MORE_THRESHOLD_PX",
             "module": "ui/components/scroll.js"
           }
         },
