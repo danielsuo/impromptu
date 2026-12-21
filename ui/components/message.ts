@@ -173,7 +173,7 @@ export class ImpMessage extends HTMLElement {
     this.setAttribute('aria-busy', String(streaming || st === 'sending'));
     const src = this.body, md = this._md!;
     md.hidden = !src;
-    if (src) { md.streaming = streaming; md.src = src; } else if (md.src) md.src = '';
+    if (src) { md.streaming = streaming; md.src = src; } else { md.streaming = false; if (md.src) md.src = ''; }
     this._retryBtn!.hidden = !failed; this._replyBtn!.hidden = replies <= 0;
     if (replies > 0) this._replyLbl!.textContent = replies === 1 ? '1 reply' : `${formatCount(replies, { decimals: 0 })} replies`;
     this._foot!.hidden = !failed && replies <= 0;

@@ -387,6 +387,18 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       wb.parseFeedMessage({ id: 'm-store-ns', owner: 'store:compactor', body: { body: 'Compacted.' } })?.author,
       'compactor',
     );
+    assert.equal(
+      wb.parseFeedMessage({ id: 'm-str-1', owner: 'agent:lead', body: { body: '```ts', streaming: true } })?.streaming,
+      true,
+    );
+    assert.equal(
+      wb.parseFeedMessage({ id: 'm-str-2', owner: 'agent:lead', body: { body: 'Hi', status: 'streaming' } })?.streaming,
+      true,
+    );
+    assert.equal(
+      wb.parseFeedMessage({ id: 'm-str-3', owner: 'agent:lead', body: { body: 'Done', status: 'sent' } })?.streaming,
+      undefined,
+    );
 
     // Generic human placeholders map to viewer username when non-generic, else 'user' (never raw 'owner').
     for (const generic of ['human', 'owner', 'human:owner', 'local', 'user', 'you', 'human:user', 'human:local', 'human:you', '']) {

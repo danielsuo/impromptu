@@ -12,7 +12,7 @@ import { defineStateCard } from '@imp/components/state_card.js';
 import { showToast } from '@imp/components/toast.js';
 import { MAIN_CHANNEL, PLUGIN_CHANNEL_TAG, buildChatBreadcrumbSegments, buildRoutedAboutIndex, buildVisibleChannels, filterRepliesForRoot, projectPluginChannels, resolveActiveChannel, resolveMessageChannel, } from './channels.js';
 import { buildThreadRows, projectStoreGraph, resolveViewerHandle, } from './graph.js';
-import { acquireSwarmBus, applyFeedItemsPreservingFocus, attachControlTooltip, bindSwarmResumeSync, collectGraphEdges, collectOutboxEntries, createAuxOverlayController, createStreamRowStabilizer, focusOmniboxInput, makeIconEl, navigateSwarm, observeParams, queryNodes, readRouteParam, refreshSwarmState, renderStreamRow, restoreFailedDraft, retrySwarmSend, } from './message_body.js';
+import { acquireSwarmBus, applyFeedItemsPreservingFocus, attachControlTooltip, bindSwarmResumeSync, collectGraphEdges, collectOutboxEntries, createAuxOverlayController, createLocalSendTracker, createStreamRowStabilizer, focusOmniboxInput, makeIconEl, navigateSwarm, observeParams, queryNodes, readRouteParam, refreshSwarmState, renderStreamRow, restoreFailedDraft, retrySwarmSend, } from './message_body.js';
 import { TAG_SWARM_WAKE, applyEntryActivity, hasAnyActiveTurn, projectThreadActivity, syncMountedFeedActivity, } from './message_status.js';
 import { createSwarmReactionsController } from './reactions.js';
 export const SWARM_THREAD_KIND = 'swarm.thread';
@@ -178,6 +178,7 @@ export function createSwarmThreadFactory(mountOpts = {}) {
         let lastOpenedThread = '';
         let lastContextKey = '';
         let lastRowsRef = null;
+        const isNewLocalSend = createLocalSendTracker(bus);
         const closeThread = (restoreFocus = true) => {
             const closing = currentRootId || currentRequestedId;
             if (!closing)
@@ -281,8 +282,8 @@ export function createSwarmThreadFactory(mountOpts = {}) {
             selfIdSignal: selfIdSig,
             signal: sig,
         });
-        feed.renderItem = (row) => {
-            const el = renderStreamRow(doc, row, hooks, { inThread: true });
+        feed.renderItem = (row, _idx, prev) => {
+            const el = renderStreamRow(doc, row, hooks, { inThread: true, ...(prev ? { prev } : {}) });
             if (row.kind === 'message') {
                 if (latestActivityByMessage.size > 0) {
                     const id = row.message.id;
@@ -294,12 +295,14 @@ export function createSwarmThreadFactory(mountOpts = {}) {
                         });
                     }
                 }
-                reactions.attachRow(el, {
-                    id: row.message.id,
-                    createdAt: row.message.createdAt,
-                    compact: Boolean(row.compact),
-                    canReact: !row.message.pending && row.message.status !== 'failed',
-                });
+                if (el !== prev) {
+                    reactions.attachRow(el, {
+                        id: row.message.id,
+                        createdAt: row.message.createdAt,
+                        compact: Boolean(row.compact),
+                        canReact: !row.message.pending && row.message.status !== 'failed',
+                    });
+                }
             }
             return el;
         };
@@ -465,12 +468,17 @@ export function createSwarmThreadFactory(mountOpts = {}) {
                 rowStabilizer.reset();
             }
             else if (!vm.hydrating) {
+                const threadChanged = lastRenderedThreadId !== vm.requestedId;
                 lastRenderedThreadId = vm.requestedId;
                 feed.streaming = vm.streaming;
+                let followSend = false;
                 if (lastRowsRef !== vm.rows) {
+                    followSend = isNewLocalSend(vm.rows);
                     lastRowsRef = vm.rows;
                     applyFeedItemsPreservingFocus(doc, feed, vm.rows);
                 }
+                if (threadChanged || followSend)
+                    feed.jumpToLatest();
             }
             if (vm.requestedId !== lastOpenedThread) {
                 lastOpenedThread = vm.requestedId;

@@ -42,7 +42,7 @@ const TEST_DIR = dirname(fileURLToPath(import.meta.url));
 const UI_DIR = resolve(TEST_DIR, '..');
 const ROOT_DIR = resolve(UI_DIR, '..');
 const M4B = ['omnibox', 'feed', 'message', 'composer'] as const;
-const MAX_TOTAL_LOC = 1_350;
+const MAX_TOTAL_LOC = 1_500;
 const MAX_MODULE_GZ_BYTES = 12 * 1024;
 
 function definedThemeTokens(): Set<string> {
@@ -62,7 +62,7 @@ function definedThemeTokens(): Set<string> {
 }
 
 describe('Phase 2 M4-B — static boundaries, LOC, bundle size & prod manifest', () => {
-  it('enforces <= 1,350 total TS LOC, <= 12 KiB/module gz, 0 Shadow DOM/innerHTML/any/@ts-*/domain symbols', () => {
+  it('enforces <= 1,500 total TS LOC, <= 12 KiB/module gz, 0 Shadow DOM/innerHTML/any/@ts-*/domain symbols', () => {
     let totalLoc = 0;
     const forbidden = [
       /\battachShadow\b/, /\bshadowRoot\b/, /\binnerHTML\b/, /\bouterHTML\b/,

@@ -268,8 +268,11 @@ export class ImpMessage extends HTMLElement {
             md.streaming = streaming;
             md.src = src;
         }
-        else if (md.src)
-            md.src = '';
+        else {
+            md.streaming = false;
+            if (md.src)
+                md.src = '';
+        }
         this._retryBtn.hidden = !failed;
         this._replyBtn.hidden = replies <= 0;
         if (replies > 0)

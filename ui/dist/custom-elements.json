@@ -6393,6 +6393,14 @@
         },
         {
           "kind": "js",
+          "name": "appendMarkdownInline",
+          "declaration": {
+            "name": "appendMarkdownInline",
+            "module": "ui/components/markdown.js"
+          }
+        },
+        {
+          "kind": "js",
           "name": "defineMarkdown",
           "declaration": {
             "name": "defineMarkdown",

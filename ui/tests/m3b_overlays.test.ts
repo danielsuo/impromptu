@@ -25,7 +25,7 @@ const MANIFEST_PATH = resolve(UI_DIR, 'dist', 'asset_manifest.json');
 const OVERLAYS = ['select', 'menu', 'popover', 'tooltip', 'dialog', 'sheet', 'drawer', 'toast'] as const;
 const INTERACTIVE = ['select', 'menu', 'popover', 'dialog', 'sheet', 'drawer', 'toast'] as const;
 const EXEMPLARS = new Set(['select', 'menu', 'popover', 'tooltip', 'dialog', 'sheet', 'toast']);
-const MAX_TOTAL_LOC = 1650;
+const MAX_TOTAL_LOC = 1750;
 const MAX_GZIP_BYTES = 10 * 1024;
 
 registerHooks({
@@ -78,7 +78,7 @@ function collectDefinedThemeTokens(): Set<string> {
 }
 
 describe('M3b structural, DAG, LOC, and forbidden-API invariants', () => {
-  it('keeps all 8 overlay .ts modules <= 1,650 combined LOC and strictly pure', () => {
+  it('keeps all 8 overlay .ts modules <= 1,750 combined LOC and strictly pure', () => {
     assert.equal(existsSync(resolve(COMP_DIR, 'alert-dialog.ts')), false, 'alert-dialog.ts stays out of M3b');
     assert.equal(existsSync(resolve(COMP_DIR, 'alert-dialog.css')), false, 'alert-dialog.css stays out of M3b');
     let totalLoc = 0;

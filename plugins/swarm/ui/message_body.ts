@@ -20,6 +20,8 @@ import {
   type ResolvedAuxRef,
   type StreamRow,
   buildSandboxFramePayload,
+  extractAuxRefs,
+  maskCodeSpans,
   parseRichMessageBody,
   resolveAuxRef,
   tokenizeSwarmInline,
@@ -279,10 +281,20 @@ function enhanceMarkdownTokens(md: ImpMarkdown, hooks: MessageRenderHooks): void
   }
 }
 
-/** Pre-rewrites `[label](aux://id)` links into bare `aux://id` outside code spans so `<imp-markdown>` passes them cleanly to chip hydration. */
-function normalizeMarkdownAuxLinks(mdText: string): string {
-  if (!mdText.includes('](aux://') && !mdText.includes('](artifact://')) return mdText;
-  return mdText.replace(/\[([^\]\n]{1,160})\]\((aux|artifact):\/\/([a-z0-9][a-z0-9._-]{0,63})\)/gi, (_m, _lbl: string, sc: string, id: string) => `${sc.toLowerCase()}://${id}`);
+/** Pre-rewrites `[label](aux://id)` links into bare `aux://id` outside fenced/inline code so `<imp-markdown>` passes them cleanly to chip hydration. */
+export function normalizeMarkdownAuxLinks(mdText: string): string {
+  const low = mdText.toLowerCase();
+  if (!low.includes('](aux://') && !low.includes('](artifact://')) return mdText;
+  const masked = maskCodeSpans(mdText);
+  const re = /\[([^\]\n]{1,160})\]\((aux|artifact):\/\/([a-z0-9][a-z0-9._-]{0,63})\)/gi;
+  let out = '';
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(masked)) !== null) {
+    out += `${mdText.slice(cursor, m.index)}${m[2]!.toLowerCase()}://${m[3]!}`;
+    cursor = m.index + m[0].length;
+  }
+  return cursor === 0 ? mdText : `${out}${mdText.slice(cursor)}`;
 }
 
 export function renderRichBody(doc: Document, msg: GraphMessage, hooks: MessageRenderHooks): HTMLDivElement {
@@ -384,8 +396,113 @@ function queueEnhance(md: ImpMarkdown, src: string, hooks: MessageRenderHooks, _
   });
 }
 
-/** Renders a single virtualized stream row (`message` | compact `message` | `audit` | `audit-cluster` | `replies-divider`). */
-export function renderStreamRow(doc: Document, row: StreamRow, hooks: MessageRenderHooks, opts: { readonly inThread?: boolean; readonly nowMs?: number } = {}): HTMLElement {
+interface MountedMessageMeta {
+  readonly msg: GraphMessage;
+  readonly compact: boolean;
+  readonly isRoot: boolean;
+  readonly inThread: boolean;
+  readonly hasSpecial: boolean;
+  readonly hasEmbed: boolean;
+  readonly auxSig: string;
+}
+
+const mountedMessageMeta = new WeakMap<HTMLElement, MountedMessageMeta>();
+
+function sameList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+function sameAtts(a: readonly MessageAttachment[], b: readonly MessageAttachment[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i]!, y = b[i]!;
+    if (x.url !== y.url || x.mime !== y.mime || x.name !== y.name || x.width !== y.width || x.height !== y.height) return false;
+  }
+  return true;
+}
+
+function computeAuxSig(msg: GraphMessage, kn: ReadonlyMap<string, KnowledgeDoc>): string {
+  if (msg.cites.length === 0 && !msg.body.includes('aux://') && !msg.body.includes('artifact://')) return '';
+  const parts: string[] = [];
+  const push = (scheme: 'aux' | 'artifact', id: string): void => {
+    const r = resolveAuxRef(scheme, id, kn);
+    parts.push(`${r.uri}:${r.resolved ? 1 : 0}:${r.kind}:${r.format}:${r.title}:${r.doc?.version ?? 0}`);
+  };
+  for (const cid of msg.cites) push(/^[0-9a-f]{64}$/i.test(cid) ? 'artifact' : 'aux', cid);
+  for (const ref of extractAuxRefs(msg.body)) push(ref.scheme, ref.id);
+  return parts.join('\x1f');
+}
+
+/** Patches an existing message row in place when only `body`/`status` changed (preserving selection & `<imp-markdown>` blocks). */
+function tryPatchMessageRow(
+  prev: HTMLElement,
+  nextMeta: MountedMessageMeta,
+  hooks: MessageRenderHooks,
+): boolean {
+  const pm = mountedMessageMeta.get(prev);
+  if (!pm || pm.hasEmbed || nextMeta.hasEmbed) return false;
+  const a = pm.msg, b = nextMeta.msg;
+  if (
+    a.id !== b.id
+    || pm.compact !== nextMeta.compact
+    || pm.isRoot !== nextMeta.isRoot
+    || pm.inThread !== nextMeta.inThread
+    || pm.hasSpecial !== nextMeta.hasSpecial
+    || pm.auxSig !== nextMeta.auxSig
+    || a.author !== b.author
+    || a.authorKind !== b.authorKind
+    || a.avatar !== b.avatar
+    || a.createdAt !== b.createdAt
+    || a.pending !== b.pending
+    || a.tainted !== b.tainted
+    || a.status === 'failed'
+    || b.status === 'failed'
+    || a.replyCount !== b.replyCount
+    || a.lastReplyAt !== b.lastReplyAt
+    || !sameList(a.replyAuthors, b.replyAuthors)
+    || !sameList(a.cites, b.cites)
+    || !sameList(a.about, b.about)
+    || !sameAtts(a.attachments, b.attachments)
+  ) return false;
+
+  if (!nextMeta.compact && !nextMeta.hasSpecial) {
+    const im = prev.querySelector(':scope > imp-message') as ImpMessage | null;
+    if (!im) return false;
+    prev.dataset['status'] = b.status;
+    im.status = b.status;
+    if (im.body !== b.body) im.body = b.body;
+    mountedMessageMeta.set(prev, nextMeta);
+    return true;
+  }
+
+  const md = prev.querySelector('.swarm-msg-md') as ImpMarkdown | null;
+  if (!md) return false;
+  if (!nextMeta.compact) {
+    const im = prev.querySelector(':scope > imp-message') as ImpMessage | null;
+    if (!im) return false;
+    im.status = b.status;
+  }
+  prev.dataset['status'] = b.status;
+  const nextStreaming = b.status === 'streaming';
+  const streamingChanged = md.streaming !== nextStreaming;
+  md.streaming = nextStreaming;
+  const src = normalizeMarkdownAuxLinks(b.body);
+  const srcChanged = md.src !== src;
+  if (srcChanged) md.src = src;
+  if (srcChanged || streamingChanged) queueEnhance(md, src, hooks, new Set());
+  mountedMessageMeta.set(prev, nextMeta);
+  return true;
+}
+
+/** Renders (or patches in place via `opts.prev`) a single virtualized stream row (`message` | compact `message` | `audit` | `audit-cluster` | `replies-divider`). */
+export function renderStreamRow(
+  doc: Document,
+  row: StreamRow,
+  hooks: MessageRenderHooks,
+  opts: { readonly inThread?: boolean; readonly nowMs?: number; readonly prev?: HTMLElement } = {},
+): HTMLElement {
   ensureMessageComponents();
   const nowMs = opts.nowMs ?? Date.now();
 
@@ -441,6 +558,29 @@ export function renderStreamRow(doc: Document, row: StreamRow, hooks: MessageRen
   }
 
   const msg = row.message;
+  const bodyLower = msg.body.toLowerCase();
+  const hasEmbed = bodyLower.includes('<html-inline') || bodyLower.includes('<html-widget');
+  const hasSpecialBody = hasEmbed
+    || bodyLower.includes('aux://')
+    || bodyLower.includes('artifact://')
+    || msg.body.includes('@')
+    || msg.body.includes('about:')
+    || msg.cites.length > 0
+    || msg.about.length > 0
+    || msg.attachments.length > 0;
+  const meta: MountedMessageMeta = {
+    msg,
+    compact: Boolean(row.compact),
+    isRoot: Boolean(row.isRoot),
+    inThread: Boolean(opts.inThread),
+    hasSpecial: hasSpecialBody,
+    hasEmbed,
+    auxSig: hasSpecialBody ? computeAuxSig(msg, hooks.getKnowledge()) : '',
+  };
+  if (opts.prev && tryPatchMessageRow(opts.prev, meta, hooks)) {
+    return opts.prev;
+  }
+
   const article = doc.createElement('article');
   article.className = 'swarm-entry';
   article.dataset['messageId'] = msg.id;
@@ -451,16 +591,7 @@ export function renderStreamRow(doc: Document, row: StreamRow, hooks: MessageRen
   if (row.isRoot) article.dataset['threadRoot'] = 'true';
   if (msg.pending) article.dataset['pending'] = 'true';
   if (msg.tainted) article.dataset['tainted'] = 'true';
-
-  const hasSpecialBody = msg.body.includes('<html-inline')
-    || msg.body.includes('<html-widget')
-    || msg.body.includes('aux://')
-    || msg.body.includes('artifact://')
-    || msg.body.includes('@')
-    || msg.body.includes('about:')
-    || msg.cites.length > 0
-    || msg.about.length > 0
-    || msg.attachments.length > 0;
+  mountedMessageMeta.set(article, meta);
 
   let impMsg: ImpMessage | null = null;
   if (!row.compact) {

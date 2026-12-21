@@ -645,6 +645,23 @@ export function createOptimisticSlotStore(state) {
         },
     };
 }
+/** Returns `true` once per new tail message originating from a local `enqueueSwarmMessage` call. */
+export function createLocalSendTracker(bus) {
+    const seen = new Set(bus.sendCache.keys());
+    return (rows) => {
+        const tail = rows[rows.length - 1];
+        const op = tail?.kind === 'message' ? tail.message.clientOpId : undefined;
+        if (!op || !bus.sendCache.has(op) || seen.has(op))
+            return false;
+        seen.add(op);
+        if (seen.size > 128) {
+            const oldest = seen.values().next().value;
+            if (oldest !== undefined)
+                seen.delete(oldest);
+        }
+        return true;
+    };
+}
 /** Assigns `<imp-feed>.items` while restoring focus inside a re-rendered message row (never stealing external focus). */
 export function applyFeedItemsPreservingFocus(doc, feed, rows) {
     const ae = doc.activeElement;

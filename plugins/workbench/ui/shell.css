@@ -299,10 +299,11 @@
 
   .imp-wb-solo-msg-body {
     margin: 0;
+    min-inline-size: 0;
+    max-inline-size: min(100%, var(--imp-measure));
     font-size: var(--imp-fs-base);
     line-height: var(--imp-lh-prose);
     color: var(--imp-fg);
-    white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
 

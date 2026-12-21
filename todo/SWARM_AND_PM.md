@@ -73,6 +73,29 @@ flywheels, proactive pulse loops, and project-management boundaries
     storage backend specifics) — while deliberately preserving durable tasks,
     goals, review verdicts, nested threads, and Aux Artifacts over flat chat +
     ephemeral plan files.
+-   **`[P2]` Multi-human user model (`plugins/swarm/`, `plugins/store/`,
+    `ui/`)**: Decide how multi-human user support should work past single-owner
+    sessions and the channel ACLs above — covering `human:<id>` identity and
+    attribution, shared vs. per-human ownership, approvals, trust/permissions,
+    and coordination alongside agents — and whether to keep it here or under a
+    dedicated human-swarm `.md` doc (e.g., `HUMAN_SWARM.md`).
+
+--------------------------------------------------------------------------------
+
+## Malleable Tools & Friction Visibility (`Requires human thinking`)
+
+-   **`[P2]` Curated defaults vs. tools molding to people (`ui/`,
+    `plugins/swarm/`)**: Most people prefer a curated experience and do not
+    naturally customize, so the thesis that tools should mold to people requires
+    a behavior change. Design how to (1) surface friction that otherwise goes
+    invisible, (2) make the barrier to removing it visibly and genuinely low,
+    and (3) consistently deliver high-taste, reversible changes so speaking up
+    feels worthwhile and safe — while balancing papercut accretion (local maxima
+    vs. coherent subtraction) and personal molding vs. shared multi-human
+    invariants. Nail out-of-the-box onboarding (open question: single sharp
+    default vs. guided walkthrough vs. sharp default + a small real "first mold"
+    early on) and tasteful, high-signal happy-path nudges so users recognize
+    friction exists, feel empowered to change it, and see real change land.
 
 --------------------------------------------------------------------------------
 

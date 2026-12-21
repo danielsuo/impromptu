@@ -13,7 +13,7 @@ import { defineStateCard } from '@imp/components/state_card.js';
 import { showToast } from '@imp/components/toast.js';
 import { MAIN_CHANNEL, PLUGIN_CHANNEL_TAG, bindFeedFilterEscape, buildChatBreadcrumbSegments, buildRoutedAboutIndex, buildVisibleChannels, createChannelListController, filterMessagesForChannel, projectPluginChannels, resolveActiveChannel, resolveHiddenChannelFallback, resolveSendChannel, } from './channels.js';
 import { SWARM_MENTIONS_PROVIDER_ID, buildOmniRows, filterOmniMessages, formatHumanPrincipal, normalizePrincipal, projectAgents, projectStoreGraph, rankMentionCandidates, resolveAuxRef, resolveViewerHandle, } from './graph.js';
-import { DIRECT_EDGE_SCAN_LIMIT, acquireSwarmBus, applyFeedItemsPreservingFocus, attachControlTooltip, bindSwarmResumeSync, collectGraphEdges, collectOutboxEntries, createAuxOverlayController, createStreamRowStabilizer, createSwarmRefreshCommand, enqueueSwarmMessage, focusOmniboxInput, makeIconEl, navigateSwarm, observeParams, queryNodes, readRouteParam, renderStreamRow, restoreFailedDraft, retrySwarmSend, } from './message_body.js';
+import { DIRECT_EDGE_SCAN_LIMIT, acquireSwarmBus, applyFeedItemsPreservingFocus, attachControlTooltip, bindSwarmResumeSync, collectGraphEdges, collectOutboxEntries, createAuxOverlayController, createLocalSendTracker, createStreamRowStabilizer, createSwarmRefreshCommand, enqueueSwarmMessage, focusOmniboxInput, makeIconEl, navigateSwarm, observeParams, queryNodes, readRouteParam, renderStreamRow, restoreFailedDraft, retrySwarmSend, } from './message_body.js';
 import { TAG_SWARM_WAKE, applyEntryActivity, hasAnyActiveTurn, projectThreadActivity, syncMountedFeedActivity, } from './message_status.js';
 import { createSwarmReactionsController } from './reactions.js';
 export const SWARM_FEED_KIND = 'swarm.feed';
@@ -426,8 +426,8 @@ export function createSwarmFeedFactory(mountOpts = {}) {
             selfIdSignal: selfIdSig,
             signal: sig,
         });
-        feed.renderItem = (row) => {
-            const el = renderStreamRow(doc, row, hooks, { inThread: false });
+        feed.renderItem = (row, _idx, prev) => {
+            const el = renderStreamRow(doc, row, hooks, { inThread: false, ...(prev ? { prev } : {}) });
             if (row.kind === 'message') {
                 if (latestActivityByThread.size > 0) {
                     const id = row.message.id;
@@ -439,12 +439,14 @@ export function createSwarmFeedFactory(mountOpts = {}) {
                         });
                     }
                 }
-                reactions.attachRow(el, {
-                    id: row.message.id,
-                    createdAt: row.message.createdAt,
-                    compact: Boolean(row.compact),
-                    canReact: !row.message.pending && row.message.status !== 'failed',
-                });
+                if (el !== prev) {
+                    reactions.attachRow(el, {
+                        id: row.message.id,
+                        createdAt: row.message.createdAt,
+                        compact: Boolean(row.compact),
+                        canReact: !row.message.pending && row.message.status !== 'failed',
+                    });
+                }
             }
             return el;
         };
@@ -517,6 +519,8 @@ export function createSwarmFeedFactory(mountOpts = {}) {
         });
         let lastRowsRef = null;
         let lastRenderedChannel = MAIN_CHANNEL;
+        let lastRenderedFilter = '';
+        const isNewLocalSend = createLocalSendTracker(bus);
         let lastUnreadKey;
         let lastFallbackReq = '';
         let lastChannelCrumbSig = '';
@@ -628,6 +632,8 @@ export function createSwarmFeedFactory(mountOpts = {}) {
             stateCard.hidden = !isOfflineEmpty && !isEmpty;
             feed.hidden = (isHydrating && !retainRendered) || isOfflineEmpty || isEmpty;
             if (isOfflineEmpty || isEmpty) {
+                lastRenderedChannel = vm.activeChannel;
+                lastRenderedFilter = vm.q;
                 if (lastRowsRef !== null) {
                     lastRowsRef = null;
                     feed.items = [];
@@ -667,24 +673,32 @@ export function createSwarmFeedFactory(mountOpts = {}) {
                 }
             }
             else if (!isHydrating) {
+                const streamChanged = lastRenderedChannel !== vm.activeChannel || lastRenderedFilter !== vm.q;
                 lastRenderedChannel = vm.activeChannel;
+                lastRenderedFilter = vm.q;
                 feed.streaming = vm.anyStreaming;
                 if (lastUnreadKey !== vm.built.unreadAfterKey) {
                     lastUnreadKey = vm.built.unreadAfterKey;
                     feed.unreadAfterKey = vm.built.unreadAfterKey;
                 }
+                let followSend = false;
                 if (lastRowsRef !== vm.built.rows) {
+                    followSend = isNewLocalSend(vm.built.rows);
                     lastRowsRef = vm.built.rows;
                     applyFeedItemsPreservingFocus(doc, feed, vm.built.rows);
                 }
                 if (focusId && focusId !== lastFocusedParam && vm.graph.messagesById.has(focusId)) {
                     lastFocusedParam = focusId;
                     const target = vm.graph.messagesById.get(focusId);
-                    const key = target.rootId ?? target.id;
-                    feed.scrollToItem(key, { align: 'center', focus: true });
+                    if (streamChanged)
+                        feed.jumpToLatest();
+                    feed.scrollToItem(target.rootId ?? target.id, { align: 'center', focus: true });
                 }
-                else if (!focusId) {
-                    lastFocusedParam = '';
+                else {
+                    if (streamChanged || followSend)
+                        feed.jumpToLatest();
+                    if (!focusId)
+                        lastFocusedParam = '';
                 }
             }
             drv.bumpEpoch();

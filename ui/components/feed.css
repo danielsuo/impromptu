@@ -34,7 +34,9 @@
     .imp-feed-log[hidden],
     .imp-feed-older[hidden],
     .imp-feed-empty[hidden],
-    .imp-feed-jump[hidden] {
+    .imp-feed-jump[hidden],
+    :scope[data-pinned] .imp-feed-jump,
+    :scope > .imp-feed-scroll > .imp-scroll-jump-anchor {
       display: none;
     }
 

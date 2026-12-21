@@ -9,7 +9,7 @@ import { DEFAULT_FRAME_CAPABILITIES } from '@imp/components/frame.js';
 import { defineIcon } from '@imp/components/icon.js';
 import { defineMarkdown } from '@imp/components/markdown.js';
 import { defineMessage } from '@imp/components/message.js';
-import { MAX_INLINE_FRAME_PX, buildSandboxFramePayload, parseRichMessageBody, resolveAuxRef, tokenizeSwarmInline, } from './graph.js';
+import { MAX_INLINE_FRAME_PX, buildSandboxFramePayload, extractAuxRefs, maskCodeSpans, parseRichMessageBody, resolveAuxRef, tokenizeSwarmInline, } from './graph.js';
 export * from './bus.js';
 const KIND_ICON = {
     doc: 'file', report: 'file', plot: 'gauge', dataset: 'folder', snapshot: 'eye',
@@ -242,11 +242,21 @@ function enhanceMarkdownTokens(md, hooks) {
         tn.replaceWith(frag);
     }
 }
-/** Pre-rewrites `[label](aux://id)` links into bare `aux://id` outside code spans so `<imp-markdown>` passes them cleanly to chip hydration. */
-function normalizeMarkdownAuxLinks(mdText) {
-    if (!mdText.includes('](aux://') && !mdText.includes('](artifact://'))
+/** Pre-rewrites `[label](aux://id)` links into bare `aux://id` outside fenced/inline code so `<imp-markdown>` passes them cleanly to chip hydration. */
+export function normalizeMarkdownAuxLinks(mdText) {
+    const low = mdText.toLowerCase();
+    if (!low.includes('](aux://') && !low.includes('](artifact://'))
         return mdText;
-    return mdText.replace(/\[([^\]\n]{1,160})\]\((aux|artifact):\/\/([a-z0-9][a-z0-9._-]{0,63})\)/gi, (_m, _lbl, sc, id) => `${sc.toLowerCase()}://${id}`);
+    const masked = maskCodeSpans(mdText);
+    const re = /\[([^\]\n]{1,160})\]\((aux|artifact):\/\/([a-z0-9][a-z0-9._-]{0,63})\)/gi;
+    let out = '';
+    let cursor = 0;
+    let m;
+    while ((m = re.exec(masked)) !== null) {
+        out += `${mdText.slice(cursor, m.index)}${m[2].toLowerCase()}://${m[3]}`;
+        cursor = m.index + m[0].length;
+    }
+    return cursor === 0 ? mdText : `${out}${mdText.slice(cursor)}`;
 }
 export function renderRichBody(doc, msg, hooks) {
     const wrap = doc.createElement('div');
@@ -351,7 +361,100 @@ function queueEnhance(md, src, hooks, _seen) {
         }
     });
 }
-/** Renders a single virtualized stream row (`message` | compact `message` | `audit` | `audit-cluster` | `replies-divider`). */
+const mountedMessageMeta = new WeakMap();
+function sameList(a, b) {
+    if (a.length !== b.length)
+        return false;
+    for (let i = 0; i < a.length; i++)
+        if (a[i] !== b[i])
+            return false;
+    return true;
+}
+function sameAtts(a, b) {
+    if (a.length !== b.length)
+        return false;
+    for (let i = 0; i < a.length; i++) {
+        const x = a[i], y = b[i];
+        if (x.url !== y.url || x.mime !== y.mime || x.name !== y.name || x.width !== y.width || x.height !== y.height)
+            return false;
+    }
+    return true;
+}
+function computeAuxSig(msg, kn) {
+    if (msg.cites.length === 0 && !msg.body.includes('aux://') && !msg.body.includes('artifact://'))
+        return '';
+    const parts = [];
+    const push = (scheme, id) => {
+        const r = resolveAuxRef(scheme, id, kn);
+        parts.push(`${r.uri}:${r.resolved ? 1 : 0}:${r.kind}:${r.format}:${r.title}:${r.doc?.version ?? 0}`);
+    };
+    for (const cid of msg.cites)
+        push(/^[0-9a-f]{64}$/i.test(cid) ? 'artifact' : 'aux', cid);
+    for (const ref of extractAuxRefs(msg.body))
+        push(ref.scheme, ref.id);
+    return parts.join('\x1f');
+}
+/** Patches an existing message row in place when only `body`/`status` changed (preserving selection & `<imp-markdown>` blocks). */
+function tryPatchMessageRow(prev, nextMeta, hooks) {
+    const pm = mountedMessageMeta.get(prev);
+    if (!pm || pm.hasEmbed || nextMeta.hasEmbed)
+        return false;
+    const a = pm.msg, b = nextMeta.msg;
+    if (a.id !== b.id
+        || pm.compact !== nextMeta.compact
+        || pm.isRoot !== nextMeta.isRoot
+        || pm.inThread !== nextMeta.inThread
+        || pm.hasSpecial !== nextMeta.hasSpecial
+        || pm.auxSig !== nextMeta.auxSig
+        || a.author !== b.author
+        || a.authorKind !== b.authorKind
+        || a.avatar !== b.avatar
+        || a.createdAt !== b.createdAt
+        || a.pending !== b.pending
+        || a.tainted !== b.tainted
+        || a.status === 'failed'
+        || b.status === 'failed'
+        || a.replyCount !== b.replyCount
+        || a.lastReplyAt !== b.lastReplyAt
+        || !sameList(a.replyAuthors, b.replyAuthors)
+        || !sameList(a.cites, b.cites)
+        || !sameList(a.about, b.about)
+        || !sameAtts(a.attachments, b.attachments))
+        return false;
+    if (!nextMeta.compact && !nextMeta.hasSpecial) {
+        const im = prev.querySelector(':scope > imp-message');
+        if (!im)
+            return false;
+        prev.dataset['status'] = b.status;
+        im.status = b.status;
+        if (im.body !== b.body)
+            im.body = b.body;
+        mountedMessageMeta.set(prev, nextMeta);
+        return true;
+    }
+    const md = prev.querySelector('.swarm-msg-md');
+    if (!md)
+        return false;
+    if (!nextMeta.compact) {
+        const im = prev.querySelector(':scope > imp-message');
+        if (!im)
+            return false;
+        im.status = b.status;
+    }
+    prev.dataset['status'] = b.status;
+    const nextStreaming = b.status === 'streaming';
+    const streamingChanged = md.streaming !== nextStreaming;
+    md.streaming = nextStreaming;
+    const src = normalizeMarkdownAuxLinks(b.body);
+    const srcChanged = md.src !== src;
+    if (srcChanged)
+        md.src = src;
+    if (srcChanged || streamingChanged)
+        queueEnhance(md, src, hooks, new Set());
+    mountedMessageMeta.set(prev, nextMeta);
+    return true;
+}
+/** Renders (or patches in place via `opts.prev`) a single virtualized stream row (`message` | compact `message` | `audit` | `audit-cluster` | `replies-divider`). */
 export function renderStreamRow(doc, row, hooks, opts = {}) {
     ensureMessageComponents();
     const nowMs = opts.nowMs ?? Date.now();
@@ -397,6 +500,28 @@ export function renderStreamRow(doc, row, hooks, opts = {}) {
         return el;
     }
     const msg = row.message;
+    const bodyLower = msg.body.toLowerCase();
+    const hasEmbed = bodyLower.includes('<html-inline') || bodyLower.includes('<html-widget');
+    const hasSpecialBody = hasEmbed
+        || bodyLower.includes('aux://')
+        || bodyLower.includes('artifact://')
+        || msg.body.includes('@')
+        || msg.body.includes('about:')
+        || msg.cites.length > 0
+        || msg.about.length > 0
+        || msg.attachments.length > 0;
+    const meta = {
+        msg,
+        compact: Boolean(row.compact),
+        isRoot: Boolean(row.isRoot),
+        inThread: Boolean(opts.inThread),
+        hasSpecial: hasSpecialBody,
+        hasEmbed,
+        auxSig: hasSpecialBody ? computeAuxSig(msg, hooks.getKnowledge()) : '',
+    };
+    if (opts.prev && tryPatchMessageRow(opts.prev, meta, hooks)) {
+        return opts.prev;
+    }
     const article = doc.createElement('article');
     article.className = 'swarm-entry';
     article.dataset['messageId'] = msg.id;
@@ -411,15 +536,7 @@ export function renderStreamRow(doc, row, hooks, opts = {}) {
         article.dataset['pending'] = 'true';
     if (msg.tainted)
         article.dataset['tainted'] = 'true';
-    const hasSpecialBody = msg.body.includes('<html-inline')
-        || msg.body.includes('<html-widget')
-        || msg.body.includes('aux://')
-        || msg.body.includes('artifact://')
-        || msg.body.includes('@')
-        || msg.body.includes('about:')
-        || msg.cites.length > 0
-        || msg.about.length > 0
-        || msg.attachments.length > 0;
+    mountedMessageMeta.set(article, meta);
     let impMsg = null;
     if (!row.compact) {
         // Full editorial entry composed directly over `<imp-message>` (zero duplicate message chrome).

@@ -655,6 +655,29 @@ fn bundled_flywheel_skills_are_discovered_valid_and_have_live_relative_links() {
             checked_refs >= 10,
             "expected >=10 live reference links in flywheel SKILL.md, got {checked_refs}"
         );
+        // SKILL.md must carry the OSS-pure deploy-dev-first parallel workflow contract and drop
+        // the superseded ephemeral-only pre-review restriction.
+        for required in [
+            "Deploy-`dev`-First, Upload & Test in Parallel",
+            "<= 100",
+            "[swarm.review_fast_track]",
+            "[swarm.task_dispatch].stage_cleanup_cmd",
+            "zero rebuild and zero re-test",
+            "exit `75`",
+            "--port 0",
+        ] {
+            assert!(
+                raw.contains(required),
+                "flywheel SKILL.md missing deploy-dev-first phrase `{required}`"
+            );
+        }
+        for stale in [
+            "strictly reserved for post-submit",
+            "never target the\n        shared post-submit `dev` canary",
+            "never restart the shared post-submit `dev` canary",
+        ] {
+            assert!(!raw.contains(stale), "flywheel SKILL.md still contains stale phrase `{stale}`");
+        }
         // Every markdown file in the skill bundle must be free of stale pre-consolidation paths
         // and wrong-depth relative links (SKILL.md is 4 levels deep; references/*.md is 5 levels).
         for md in walk(skill_dir).into_iter().filter(|p| p.extension().is_some_and(|e| e == "md")) {

@@ -8,9 +8,7 @@ import { getMotionScale, presence } from '../core/motion.js';
 import { attachPress } from '../core/press.js';
 import { computed, effect, signal } from '../core/reactive.js';
 export const BOTTOM_THRESHOLD_PX = 24;
-const PTR_THRESHOLD_PX = 64;
-const PTR_SLOP_PX = 10;
-const BOUNDARY_EPS_PX = 1;
+const PTR_THRESHOLD_PX = 64, PTR_SLOP_PX = 10, BOUNDARY_EPS_PX = 1;
 const PTR_BLOCK_SEL = 'dialog,imp-dialog,imp-sheet,imp-drawer,[role="dialog"],[role="alertdialog"],[aria-modal="true"],[data-overlay],[data-ptr-block]';
 export class ImpScroll extends HTMLElement {
     static observedAttributes = ['axis', 'pin', 'bounce', 'fade'];
@@ -32,6 +30,8 @@ export class ImpScroll extends HTMLElement {
     _autoScroll = false;
     _mutating = false;
     _lastTop = 0;
+    _lastCh = 0;
+    _lastH = 0;
     get axis() { const v = this.getAttribute('axis'); return v === 'x' || v === 'both' ? v : 'y'; }
     set axis(v) { this.setAttribute('axis', v === 'x' || v === 'both' ? v : 'y'); }
     get pin() { return this.getAttribute('pin') === 'bottom' ? 'bottom' : 'none'; }
@@ -58,13 +58,13 @@ export class ImpScroll extends HTMLElement {
             else
                 this.scrollTop = target;
             this._lastTop = this.scrollTop;
+            this._lastCh = this.clientHeight;
+            this._lastH = this.scrollHeight;
         }
         finally {
             this._autoScroll = false;
         }
         this._setBottom(true, true);
-        this._unread.value = 0;
-        this._syncJump();
         this._syncFade();
     }
     scrollToTop(opts) {
@@ -74,6 +74,8 @@ export class ImpScroll extends HTMLElement {
         else
             this.scrollTop = 0;
         this._lastTop = this.scrollTop;
+        this._lastCh = this.clientHeight;
+        this._lastH = this.scrollHeight;
         this._setBottom(this._distBottom() <= BOTTOM_THRESHOLD_PX, true);
         this._syncFade();
     }
@@ -121,6 +123,7 @@ export class ImpScroll extends HTMLElement {
         }
         if (!this._jumpAnchor) {
             const a = document.createElement('div'), b = document.createElement('button');
+            a.className = 'imp-scroll-jump-anchor';
             a.dataset['part'] = 'jump-anchor';
             b.type = 'button';
             b.dataset['part'] = 'jump';
@@ -145,13 +148,26 @@ export class ImpScroll extends HTMLElement {
             this._ensureJump();
             this._pinFlush();
         }
+        else {
+            this._lastTop = this.scrollTop;
+            this._lastCh = this.clientHeight;
+            this._lastH = this.scrollHeight;
+        }
         if (typeof MutationObserver === 'function') {
             this._mo = new MutationObserver((ms) => this._onMutate(ms));
             this._mo.observe(this, { childList: true, subtree: true, characterData: true });
         }
         if (typeof ResizeObserver === 'function') {
-            this._ro = new ResizeObserver(() => { if (this.pin === 'bottom' && this._pinned)
-                this._pinFlush(); this._syncFade(); });
+            this._ro = new ResizeObserver(() => { if (this.clientHeight <= 0) {
+                if (this._pinned) {
+                    this._lastTop = 0;
+                    this._lastCh = 0;
+                }
+                return;
+            } if (this.pin === 'bottom' && this._pinned)
+                this._pinFlush();
+            else if (this._distBottom() <= BOTTOM_THRESHOLD_PX)
+                this._setBottom(true, true); this._lastCh = this.clientHeight; this._lastH = this.scrollHeight; this._syncFade(); });
             this._ro.observe(this);
         }
         this._drivable = attachDrivable(this, {
@@ -196,6 +212,8 @@ export class ImpScroll extends HTMLElement {
             this._bindPtr();
         if (name === 'pin') {
             this._pinSig.value = this.pin;
+            this._lastCh = this.clientHeight;
+            this._lastH = this.scrollHeight;
             if (this.pin === 'bottom') {
                 this._ensureJump();
                 if (this._distBottom() <= BOTTOM_THRESHOLD_PX) {
@@ -290,8 +308,20 @@ export class ImpScroll extends HTMLElement {
         return true;
     }
     _onScroll() {
-        const top = this.scrollTop, dist = this._distBottom(), up = top < this._lastTop - 0.5;
-        this._lastTop = top;
+        const ch = this.clientHeight;
+        if (ch <= 0) {
+            if (this._pinned) {
+                this._lastTop = 0;
+                this._lastCh = 0;
+            }
+            return;
+        }
+        const top = this.scrollTop, dist = this._distBottom(), up = top < this._lastTop - 1 && (this._lastCh <= 0 || top + ch < this._lastTop + this._lastCh - 1);
+        if (Math.abs(top - this._lastTop) > 1 || ch !== this._lastCh || dist <= BOTTOM_THRESHOLD_PX) {
+            this._lastTop = top;
+            this._lastCh = ch;
+        }
+        this._lastH = this.scrollHeight;
         if (this._autoScroll) {
             this._syncFade();
             return;
@@ -300,11 +330,8 @@ export class ImpScroll extends HTMLElement {
             this._cancelFollow();
             this._setBottom(false, true);
         }
-        else if (dist <= BOTTOM_THRESHOLD_PX) {
-            this._unread.value = 0;
-            this._syncJump();
+        else if (dist <= BOTTOM_THRESHOLD_PX)
             this._setBottom(true, true);
-        }
         else if (this.pin !== 'bottom')
             this._setBottom(false, false);
         this._syncFade();
@@ -331,18 +358,21 @@ export class ImpScroll extends HTMLElement {
         if (!hit)
             return;
         this._ensureJump();
-        if (this._pinned) {
+        const ch = this.clientHeight, pd = Math.max(0, this._lastH - ch) - this.scrollTop, wasBot = !this._pinned && ch > 0 && this._lastH > 0 && pd >= -1 && pd <= BOTTOM_THRESHOLD_PX;
+        if (this._pinned || wasBot || (ch > 0 && this._distBottom() <= BOTTOM_THRESHOLD_PX)) {
+            if (!this._pinned)
+                this._setBottom(true, true);
             this._pinFlush();
-            if (this._followRaf === null && typeof requestAnimationFrame === 'function') {
+            if (this._followRaf === null && typeof requestAnimationFrame === 'function')
                 this._followRaf = requestAnimationFrame(() => { this._followRaf = null; if (this.isConnected && this.pin === 'bottom' && this._pinned)
                     this._pinFlush(); });
-            }
         }
         else if (added > 0) {
             this._unread.value = this._unread.peek() + added;
             this._syncJump();
             this._drivable?.bumpEpoch();
         }
+        this._lastH = this.scrollHeight;
     }
     _ensureJump() {
         const a = this._jumpAnchor;
@@ -362,6 +392,8 @@ export class ImpScroll extends HTMLElement {
         try {
             this.scrollTop = Math.max(0, this.scrollHeight - this.clientHeight);
             this._lastTop = this.scrollTop;
+            this._lastCh = this.clientHeight;
+            this._lastH = this.scrollHeight;
         }
         finally {
             this._autoScroll = false;
@@ -371,8 +403,14 @@ export class ImpScroll extends HTMLElement {
     _setBottom(next, emit) {
         const changed = next !== this._pinned || next !== this._atBottom.peek();
         this._pinned = next;
-        this._atBottom.value = next;
         this.toggleAttribute('data-at-bottom', next);
+        if (next && this._jumpBtn)
+            this._jumpBtn.hidden = true;
+        if (next && this._unread.peek() > 0) {
+            this._unread.value = 0;
+            this._syncJump();
+        }
+        this._atBottom.value = next;
         if (changed) {
             this._drivable?.bumpEpoch();
             if (emit && this.pin === 'bottom')

@@ -16,6 +16,7 @@ import { defineBadge } from '@imp/components/badge.js';
 import { defineButton } from '@imp/components/button.js';
 import { defineConfirmGate } from '@imp/components/confirm_gate.js';
 import { defineIcon } from '@imp/components/icon.js';
+import { defineMarkdown } from '@imp/components/markdown.js';
 import { isInHorizontalScroller } from '@imp/components/nav_stack.js';
 import { definePane } from '@imp/components/pane.js';
 import { defineShell } from '@imp/components/shell.js';
@@ -1144,6 +1145,7 @@ export function parseFeedMessage(raw, viewerUserName) {
         ? raw['created_at']
         : (typeof body['created_ms'] === 'number' ? body['created_ms'] : 0);
     const resolved = resolveFeedMessageAuthor(rawAuthor, viewerUserName);
+    const streaming = body['streaming'] === true || body['status'] === 'streaming';
     const item = Object.freeze({
         id: raw['id'],
         threadId,
@@ -1151,6 +1153,7 @@ export function parseFeedMessage(raw, viewerUserName) {
         author: resolved.author,
         body: text,
         createdMs,
+        ...(streaming ? { streaming: true } : {}),
     });
     if (resolved.isGenericHuman)
         genericHumanFeedMessages.add(item);
@@ -1761,6 +1764,7 @@ export function mountWorkbench(root, options = {}) {
     defineButton();
     defineBadge();
     defineIcon();
+    defineMarkdown();
     const doc = root.ownerDocument;
     const win = doc.defaultView;
     const ac = new AbortController();
@@ -1991,7 +1995,8 @@ export function mountWorkbench(root, options = {}) {
                 prev.body === nextItem.body &&
                 prev.threadId === nextItem.threadId &&
                 prev.replyTo === nextItem.replyTo &&
-                prev.createdMs === nextItem.createdMs) {
+                prev.createdMs === nextItem.createdMs &&
+                Boolean(prev.streaming) === Boolean(nextItem.streaming)) {
                 return;
             }
             const next = [...cur];
@@ -4664,8 +4669,11 @@ export function mountWorkbench(root, options = {}) {
                         if (authorEl && authorEl.textContent !== msg.author)
                             authorEl.textContent = msg.author;
                         const bodyEl = row.querySelector('.imp-wb-solo-msg-body');
-                        if (bodyEl && bodyEl.textContent !== msg.body)
-                            bodyEl.textContent = msg.body;
+                        if (bodyEl) {
+                            bodyEl.streaming = Boolean(msg.streaming);
+                            if (bodyEl.src !== msg.body)
+                                bodyEl.src = msg.body;
+                        }
                     }
                     else {
                         row = doc.createElement('article');
@@ -4684,9 +4692,11 @@ export function mountWorkbench(root, options = {}) {
                         replyBtn.textContent = 'Reply';
                         replyBtn.addEventListener('click', () => openThread(msg.id, { focusOmnibox: true }));
                         head.append(author, replyBtn);
-                        const body = doc.createElement('p');
+                        const body = doc.createElement('imp-markdown');
                         body.className = 'imp-wb-solo-msg-body';
-                        body.textContent = msg.body;
+                        if (msg.streaming)
+                            body.streaming = true;
+                        body.src = msg.body;
                         row.append(head, body);
                     }
                     desired.push(row);
@@ -4708,8 +4718,8 @@ export function mountWorkbench(root, options = {}) {
                                 badgeEl.textContent = label;
                         }
                         const bodyEl = row.querySelector('.imp-wb-solo-msg-body');
-                        if (bodyEl && bodyEl.textContent !== rec.body)
-                            bodyEl.textContent = rec.body;
+                        if (bodyEl && bodyEl.src !== rec.body)
+                            bodyEl.src = rec.body;
                     }
                     else {
                         row = doc.createElement('article');
@@ -4726,9 +4736,9 @@ export function mountWorkbench(root, options = {}) {
                         b.tone = tone;
                         b.textContent = label;
                         head.append(author, b);
-                        const body = doc.createElement('p');
+                        const body = doc.createElement('imp-markdown');
                         body.className = 'imp-wb-solo-msg-body';
-                        body.textContent = rec.body;
+                        body.src = rec.body;
                         row.append(head, body);
                     }
                     desired.push(row);
@@ -4801,16 +4811,21 @@ export function mountWorkbench(root, options = {}) {
                     let row = existingMsgs.get(m.id);
                     if (row) {
                         const bodyEl = row.querySelector('.imp-wb-solo-msg-body');
-                        if (bodyEl && bodyEl.textContent !== m.body)
-                            bodyEl.textContent = m.body;
+                        if (bodyEl) {
+                            bodyEl.streaming = Boolean(m.streaming);
+                            if (bodyEl.src !== m.body)
+                                bodyEl.src = m.body;
+                        }
                     }
                     else {
                         row = doc.createElement('article');
                         row.className = 'imp-wb-solo-msg';
                         row.dataset['messageId'] = m.id;
-                        const body = doc.createElement('p');
+                        const body = doc.createElement('imp-markdown');
                         body.className = 'imp-wb-solo-msg-body';
-                        body.textContent = m.body;
+                        if (m.streaming)
+                            body.streaming = true;
+                        body.src = m.body;
                         row.append(body);
                     }
                     desired.push(row);
@@ -4819,17 +4834,17 @@ export function mountWorkbench(root, options = {}) {
                     let row = existingPending.get(rec.clientOpId);
                     if (row) {
                         const bodyEl = row.querySelector('.imp-wb-solo-msg-body');
-                        if (bodyEl && bodyEl.textContent !== rec.body)
-                            bodyEl.textContent = rec.body;
+                        if (bodyEl && bodyEl.src !== rec.body)
+                            bodyEl.src = rec.body;
                     }
                     else {
                         row = doc.createElement('article');
                         row.className = 'imp-wb-solo-msg';
                         row.dataset['pendingOp'] = rec.clientOpId;
                         row.dataset['pending'] = 'true';
-                        const body = doc.createElement('p');
+                        const body = doc.createElement('imp-markdown');
                         body.className = 'imp-wb-solo-msg-body';
-                        body.textContent = rec.body;
+                        body.src = rec.body;
                         row.append(body);
                     }
                     desired.push(row);

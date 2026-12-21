@@ -6067,4 +6067,143 @@ describe('W4 plugins/swarm/ui live headless Chrome CDP suite', { skip: SKIP_CDP 
       mockCatalog = { models: [], default_model: null, source_plugins: [] };
     }
   });
+
+  it('task-28: swarm.feed and swarm.thread hide new-message pill at bottom across channel/filter/thread switches and local sends (desktop & mobile)', async () => {
+    const runCheck = async (width: number, height: number, mobile: boolean) => {
+      await setViewport(cdp!, width, height, mobile);
+      return cdp!.eval<Record<string, { unread: number; hidden: boolean; pinned: boolean }>>(`(async () => {
+        const { createHarness, swarm } = window.__w4;
+        const stage = document.getElementById('stage');
+        stage.replaceChildren();
+        stage.style.cssText = 'display:flex;inline-size:100%;block-size:420px;';
+        window.history.replaceState({}, '', '/?view=chat');
+        const frames = (n = 3) => new Promise((r) => { const s = (k) => k <= 0 ? r() : requestAnimationFrame(() => s(k - 1)); s(n); });
+        const t0 = Date.now() - 120_000;
+        const nodes = [
+          {
+            id: 'channel:imp::ops', version: 1, updated_at: t0, owner: 'system', deleted: false,
+            tags: ['channel', 'plugin_channel', 'plugin:ops', 'channel:imp::ops'],
+            body: { name: 'imp::ops', plugin: 'ops', source: 'plugin', enabled: true, show_in_chat: true, visible: true, order: 10 },
+          },
+        ];
+        const edges = [];
+        for (let i = 1; i <= 30; i++) {
+          nodes.push({
+            id: 'm-' + i, version: 1, updated_at: t0 + i * 1000, owner: 'agent:worker1', deleted: false, tags: ['message'],
+            body: { seq: i, author: 'agent:worker1', body: (i % 2 === 0 ? 'keep ' : '') + 'Main message #' + i, created_at: t0 + i * 1000 },
+          });
+        }
+        for (let i = 1; i <= 3; i++) {
+          nodes.push({
+            id: 'o-' + i, version: 1, updated_at: t0 + (30 + i) * 1000, owner: 'agent:lead', deleted: false,
+            tags: ['message', 'channel:imp::ops'],
+            body: { seq: 30 + i, channel: 'imp::ops', author: 'agent:lead', body: 'Ops message #' + i, created_at: t0 + (30 + i) * 1000 },
+          });
+        }
+        for (let i = 1; i <= 25; i++) {
+          const id = 'tr1-' + i;
+          nodes.push({
+            id, version: 1, updated_at: t0 + (40 + i) * 1000, owner: 'agent:worker1', deleted: false, tags: ['message'],
+            body: { seq: 40 + i, author: 'agent:worker1', body: 'Thread 1 reply #' + i, created_at: t0 + (40 + i) * 1000 },
+          });
+          edges.push({ src: id, kind: 'reply_to', dst: 'node:m-1', created_at: t0 + (40 + i) * 1000, created_by: 'agent:worker1', meta: null });
+        }
+        nodes.push({
+          id: 'tr2-1', version: 1, updated_at: t0 + 70_000, owner: 'agent:lead', deleted: false, tags: ['message'],
+          body: { seq: 70, author: 'agent:lead', body: 'Thread 2 short reply', created_at: t0 + 70_000 },
+        });
+        edges.push({ src: 'tr2-1', kind: 'reply_to', dst: 'node:m-2', created_at: t0 + 70_000, created_by: 'agent:lead', meta: null });
+
+        const h = createHarness({ nodes, edges, selfId: 'alex' });
+        const feedPane = document.createElement('div');
+        feedPane.style.cssText = 'flex:1;min-inline-size:0;block-size:420px;display:flex;';
+        const threadPane = document.createElement('div');
+        threadPane.style.cssText = 'flex:1;min-inline-size:0;block-size:420px;display:flex;';
+        stage.append(feedPane, threadPane);
+        const feedM = await h.mountWidget('swarm.feed', feedPane, { channel: '', q: '', thread: '' });
+        const threadM = await h.mountWidget('swarm.thread', threadPane, { thread: 'm-1' });
+        await frames(4);
+        const fEl = feedPane.querySelector('imp-feed');
+        const tEl = threadPane.querySelector('imp-feed');
+        const read = (el) => ({ unread: el.unreadCount.value, hidden: el.querySelector('.imp-feed-jump').hidden, pinned: el.pinned.value });
+
+        const initialFeed = read(fEl);
+        const initialThread = read(tEl);
+
+        // Scroll feed up, append unseen, switch channel -> clears & pins; switch back, filter -> clear filter -> clears & pins.
+        fEl.scrollerElement.scrollTop = 0;
+        fEl.scrollerElement.dispatchEvent(new Event('scroll'));
+        h.state.appendNode({ id: 'm-31', version: 1, updated_at: t0 + 80_000, owner: 'agent:worker1', deleted: false, tags: ['message'], body: { seq: 80, author: 'agent:worker1', body: 'Unseen main', created_at: t0 + 80_000 } });
+        await frames(3);
+        const feedScrolledUp = read(fEl);
+
+        feedM.paramsSig.set({ channel: 'imp::ops', q: '', thread: '' });
+        await frames(3);
+        const afterChannelSwitch = read(fEl);
+
+        feedM.paramsSig.set({ channel: '', q: 'keep', thread: '' });
+        await frames(3);
+        fEl.scrollerElement.scrollTop = 0;
+        fEl.scrollerElement.dispatchEvent(new Event('scroll'));
+        feedM.paramsSig.set({ channel: '', q: '', thread: '' });
+        await frames(3);
+        const afterFilterClear = read(fEl);
+
+        // Scroll feed up and send a local root message -> jumps to bottom & clears indicator.
+        fEl.scrollerElement.scrollTop = 0;
+        fEl.scrollerElement.dispatchEvent(new Event('scroll'));
+        await h.dispatcher.dispatch('swarm.message.send', { text: 'My own message', clientOpId: 't28-send-' + ${width} }, { target: feedPane, manifest: swarm.SWARM_FEED_MANIFEST.capabilities });
+        await frames(3);
+        const afterLocalSend = read(fEl);
+
+        // Scroll thread 1 up, append reply, switch to short thread 2 -> clears & pins; close & reopen thread 1 -> clears & pins.
+        tEl.scrollerElement.scrollTop = 0;
+        tEl.scrollerElement.dispatchEvent(new Event('scroll'));
+        h.state.appendNode({ id: 'tr1-26', version: 1, updated_at: t0 + 85_000, owner: 'agent:worker1', deleted: false, tags: ['message'], body: { seq: 85, reply_to: 'm-1', author: 'agent:worker1', body: 'Unseen reply', created_at: t0 + 85_000 } });
+        await frames(3);
+        const threadScrolledUp = read(tEl);
+
+        threadM.paramsSig.set({ thread: 'm-2' });
+        await frames(3);
+        const afterThreadSwitch = read(tEl);
+
+        threadM.paramsSig.set({ thread: 'm-1' });
+        await frames(3);
+        tEl.scrollerElement.scrollTop = 0;
+        tEl.scrollerElement.dispatchEvent(new Event('scroll'));
+        await h.dispatcher.dispatch('swarm.message.send', { text: 'My thread reply', replyTo: 'm-1', clientOpId: 't28-rep-' + ${width} }, { target: feedPane, manifest: swarm.SWARM_FEED_MANIFEST.capabilities });
+        await frames(3);
+        const afterThreadSend = read(tEl);
+
+        tEl.scrollerElement.scrollTop = 0;
+        tEl.scrollerElement.dispatchEvent(new Event('scroll'));
+        threadM.paramsSig.set({ thread: '' });
+        await frames(2);
+        threadM.paramsSig.set({ thread: 'm-1' });
+        await frames(3);
+        const afterThreadReopen = read(tEl);
+
+        feedM.unmount(); threadM.unmount(); h.destroy();
+        stage.style.cssText = ''; stage.replaceChildren();
+        return { initialFeed, initialThread, feedScrolledUp, afterChannelSwitch, afterFilterClear, afterLocalSend, threadScrolledUp, afterThreadSwitch, afterThreadSend, afterThreadReopen };
+      })()`);
+    };
+
+    try {
+      for (const [label, w, h, mob] of [['desktop', 1440, 900, false], ['mobile', 390, 844, true]] as const) {
+        const res = await runCheck(w, h, mob);
+        for (const k of ['initialFeed', 'initialThread', 'afterChannelSwitch', 'afterFilterClear', 'afterLocalSend', 'afterThreadSwitch', 'afterThreadSend', 'afterThreadReopen']) {
+          assert.deepEqual(res[k], { unread: 0, hidden: true, pinned: true }, `${label}.${k}`);
+        }
+        assert.equal(res['feedScrolledUp']!.pinned, false, `${label}.feedScrolledUp.pinned`);
+        assert.equal(res['feedScrolledUp']!.hidden, false, `${label}.feedScrolledUp.hidden`);
+        assert.ok(res['feedScrolledUp']!.unread >= 1, `${label}.feedScrolledUp.unread`);
+        assert.equal(res['threadScrolledUp']!.pinned, false, `${label}.threadScrolledUp.pinned`);
+        assert.equal(res['threadScrolledUp']!.hidden, false, `${label}.threadScrolledUp.hidden`);
+        assert.ok(res['threadScrolledUp']!.unread >= 1, `${label}.threadScrolledUp.unread`);
+      }
+    } finally {
+      await setViewport(cdp!, 1280, 800, false);
+    }
+  });
 });

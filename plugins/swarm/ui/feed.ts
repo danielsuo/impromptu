@@ -61,6 +61,7 @@ import {
   collectGraphEdges,
   collectOutboxEntries,
   createAuxOverlayController,
+  createLocalSendTracker,
   createStreamRowStabilizer,
   createSwarmRefreshCommand,
   enqueueSwarmMessage,
@@ -520,8 +521,8 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       selfIdSignal: selfIdSig,
       signal: sig,
     });
-    feed.renderItem = (row) => {
-      const el = renderStreamRow(doc, row, hooks, { inThread: false });
+    feed.renderItem = (row, _idx, prev) => {
+      const el = renderStreamRow(doc, row, hooks, { inThread: false, ...(prev ? { prev } : {}) });
       if (row.kind === 'message') {
         if (latestActivityByThread.size > 0) {
           const id = row.message.id;
@@ -532,12 +533,14 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
             });
           }
         }
-        reactions.attachRow(el, {
-          id: row.message.id,
-          createdAt: row.message.createdAt,
-          compact: Boolean(row.compact),
-          canReact: !row.message.pending && row.message.status !== 'failed',
-        });
+        if (el !== prev) {
+          reactions.attachRow(el, {
+            id: row.message.id,
+            createdAt: row.message.createdAt,
+            compact: Boolean(row.compact),
+            canReact: !row.message.pending && row.message.status !== 'failed',
+          });
+        }
       }
       return el;
     };
@@ -617,6 +620,8 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
 
     let lastRowsRef: readonly StreamRow[] | null = null;
     let lastRenderedChannel: string = MAIN_CHANNEL;
+    let lastRenderedFilter = '';
+    const isNewLocalSend = createLocalSendTracker(bus);
     let lastUnreadKey: string | null | undefined;
     let lastFallbackReq = '';
     let lastChannelCrumbSig = '';
@@ -743,6 +748,8 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
       feed.hidden = (isHydrating && !retainRendered) || isOfflineEmpty || isEmpty;
 
       if (isOfflineEmpty || isEmpty) {
+        lastRenderedChannel = vm.activeChannel;
+        lastRenderedFilter = vm.q;
         if (lastRowsRef !== null) { lastRowsRef = null; feed.items = []; }
         if (lastUnreadKey !== null) { lastUnreadKey = null; feed.unreadAfterKey = null; }
         rowStabilizer.reset();
@@ -772,23 +779,28 @@ export function createSwarmFeedFactory(mountOpts: SwarmFeedMountOptions = {}): W
           clearFilterAction.hidden = true;
         }
       } else if (!isHydrating) {
+        const streamChanged = lastRenderedChannel !== vm.activeChannel || lastRenderedFilter !== vm.q;
         lastRenderedChannel = vm.activeChannel;
+        lastRenderedFilter = vm.q;
         feed.streaming = vm.anyStreaming;
         if (lastUnreadKey !== vm.built.unreadAfterKey) {
           lastUnreadKey = vm.built.unreadAfterKey;
           feed.unreadAfterKey = vm.built.unreadAfterKey;
         }
+        let followSend = false;
         if (lastRowsRef !== vm.built.rows) {
+          followSend = isNewLocalSend(vm.built.rows);
           lastRowsRef = vm.built.rows;
           applyFeedItemsPreservingFocus(doc, feed, vm.built.rows);
         }
         if (focusId && focusId !== lastFocusedParam && vm.graph.messagesById.has(focusId)) {
           lastFocusedParam = focusId;
           const target = vm.graph.messagesById.get(focusId)!;
-          const key = target.rootId ?? target.id;
-          feed.scrollToItem(key, { align: 'center', focus: true });
-        } else if (!focusId) {
-          lastFocusedParam = '';
+          if (streamChanged) feed.jumpToLatest();
+          feed.scrollToItem(target.rootId ?? target.id, { align: 'center', focus: true });
+        } else {
+          if (streamChanged || followSend) feed.jumpToLatest();
+          if (!focusId) lastFocusedParam = '';
         }
       }
       drv.bumpEpoch();

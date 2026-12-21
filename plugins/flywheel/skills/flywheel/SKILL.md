@@ -40,8 +40,11 @@ matches your task, and update its `Live at HEAD`, `In-Flight`, and
 
 ### 1.1 Fast-Landing Change Loop (Single-Concern, Rolling Immediate Submit)
 
-Target **`<= 6–8 min` end-to-end** (`<= 15–20` worker steps / `<= 5 min` worker,
-`<= 60s` single-pass `1/1` review, `<= 1 min` submit & promote):
+Target **`~2–3 min` end-to-end for small UI fixes** (`<= 100` non-test prod LOC
+excl. generated `dist/`, live on `dev` in `~1–2 min`, auto-fast-tracked with no
+reviewer spawn) and **`~5–8 min` for larger UI and Rust changes** (live on `dev`
+in `~2–4 min`, `<= 15–20` worker steps, `<= 60s` single-pass `1/1` review,
+digest-matched zero-rebuild/zero-retest promote):
 
 1.  **Lead Zero-Diagnosis Fast-Delegate & Small Single-Concern Slice**:
     -   **Lead zero-diagnosis fast-delegate:** Leads never spend 20 steps
@@ -68,48 +71,67 @@ Target **`<= 6–8 min` end-to-end** (`<= 15–20` worker steps / `<= 5 min` wor
         workspaces so cold compiles stay fast, and let cleanup prune
         per-workspace cold `target`/build artifacts.
 3.  **Lean Plan-First Contract (`<= 3` Bullets) & Fast First Edit**:
-    -   Start editing after **`<= 3–5` targeted reads** (batch independent reads
-        and searches in parallel; skip broad exploratory tours).
-    -   Post a `<= 3`-bullet plan on the task thread with an explicit
-        `### Principles Applied` citation (`>= 1` principle from
+    -   Start editing after **`<= 2–3` targeted reads** on small UI fixes and
+        **`<= 3–5` targeted reads** on larger/Rust tasks (batch independent
+        reads and searches in parallel; skip broad exploratory tours).
+    -   For non-trivial tasks, post a `<= 3`-bullet plan on the task thread with
+        an explicit `### Principles Applied` citation (`>= 1` principle from
         [`../../../../skills/references/principles/`](../../../../skills/references/principles/)).
-4.  **Writer Hygiene, Subtraction Gate & Regression-Test-Before-Patch**:
+        Skip separate Plan-First posts on small (`<= 100` non-test prod LOC)
+        single-package UI fixes.
+4.  **Writer Hygiene, Subtraction Gate & Proportional Tests**:
     -   Search workspace and existing dependencies before writing new helpers;
         delete replaced legacy code and tests in the same change.
     -   Reject raw HTTP-1.1/socket stacks, `#[allow(dead_code)]`,
         `#[allow(clippy::...)]`, silent `.unwrap_or_default()` on config parses,
         secrets in subprocess `argv`, and raw magic status/event strings.
-    -   For bug fixes, encode a failing automated regression test before
-        patching the root cause.
-5.  **One Fast Inner-Loop Pass, Early Draft Upload, Then Parallel Offload & Dev
-    Staging**:
-    -   Run **ONE** fast deterministic inner-loop pass first
-        (`./verifiers/doctor.sh --strict`, fast OSS leak check
-        `./verifiers/pre_push_audit.sh --fast` — falling back to
-        `./verifiers/pre_push_audit.sh --skip-tests` if `--fast` is unavailable
-        — and a targeted unit/TypeScript check). Never re-run the same green
-        suite 3x on unchanged bytes, and skip full-repo suites on every edit.
-    -   Step-gating: never advance on `exit != 0` (up to 5 retries).
-    -   **Upload pending draft immediately (before heavy tests or `dev`
-        staging):** As soon as that fast inner-loop pass succeeds, upload a
-        draft pending change (`[flywheel.landing].upload_draft_cmd`) and
-        immediately record `task_update(..., pending_cl="<id>")` so remote CI,
-        static analyzers, and automated reviewers run in parallel (and retries
-        resume the same change instead of duplicating it).
-    -   **Run scoped tests and ephemeral `dev` verification in parallel:** Run
-        offloaded tests on **only** the touched package(s) (`[flywheel.verify]`)
-        in parallel with an isolated per-worker **ephemeral** loopback
-        `dev`-server (`--bind 127.0.0.1 --port 0`, fresh temp config/store dir,
-        reaped on exit) + proportional visual proof (§5b). Never restart or
-        overwrite a shared post-submit `dev` canary (e.g. `:7701`) from
-        pre-review workers, and skip ephemeral server startup on pure docs,
-        test-only, or offline-CLI tasks that do not affect the running
-        server/UI.
-    -   If any edits follow the initial draft upload (fixes from tests,
-        ephemeral `dev` verification, visual inspection, or review), re-run
-        **only** affected checks (and re-run ephemeral `dev` verify/capture if
-        server/UI files changed) and re-upload a fresh snapshot to the same
-        `pending_cl` before transitioning to `status:in_review`.
+    -   For non-trivial/backend bug fixes, encode a failing automated regression
+        test before patching the root cause. On **small UI fixes** (`<= 100`
+        non-test prod LOC, excl. `dist/`), do **not** write new unit or CDP
+        tests — only fix an existing test if one breaks.
+5.  **Deploy-`dev`-First, Upload & Test in Parallel**:
+    -   **Small UI (`TS/CSS/HTML/SVG` `<= 100` non-test prod LOC, excl.
+        `dist/`):** Compile the frontend (`./ui/scripts/build_frontend.sh`),
+        then **immediately** stage to the lease-guarded `dev` server via the
+        stack's staging command (hot-swapping UI assets with zero restart; if
+        another live task holds the `dev` lease and staging exits `75`, the
+        stage-check step automatically falls back to an isolated ephemeral
+        loopback `--bind 127.0.0.1 --port 0` instance). In **one parallel
+        step**, upload a draft pending change
+        (`[flywheel.landing].upload_draft_cmd`, recording `pending_cl`) and run
+        the stack's stage-check command: live
+        `dev` capture on the reported route/viewport (zero console, HTTP,
+        network, and overflow errors), existing affected fast `*.test.ts` unit
+        tests, and `./verifiers/pre_push_audit.sh --fast` (skipping the full
+        `doctor.sh` sweep, `*_cdp.test.ts`, and backend/Rust test suites).
+        Inspect captured screenshots once and move to `status:in_review`
+        (auto-fast-tracked to `status:approved` when `[swarm.review_fast_track]`
+        is enabled and the diff qualifies).
+    -   **Larger UI (`> 100` prod LOC) / Rust / multi-package:** Compile
+        (`./ui/scripts/build_frontend.sh` or a single candidate binary build),
+        then **immediately** stage straight to the lease-guarded `dev` server
+        gated **only** on `/readyz` (before tests; auto-rolling back `dev` on
+        probe failure, and falling back to an isolated ephemeral `--port 0`
+        instance when the lease is held by another task). In **one parallel
+        step**, upload the draft pending change
+        (`[flywheel.landing].upload_draft_cmd` +
+        `task_update(..., pending_cl="<id>")` so remote CI, static analyzers,
+        and automated reviewers run in parallel, and retries resume the same
+        change) and run stage checks: touched-package tests only
+        (`[flywheel.verify]`), `./verifiers/pre_push_audit.sh --fast`, and live
+        `dev` capture when server/UI behavior changed.
+    -   **Pure docs, test-only, or offline-CLI tasks:** Skip `dev` staging and
+        ephemeral server startup; run `./verifiers/pre_push_audit.sh --fast`
+        plus the targeted check once and upload the draft change.
+    -   **Step-gating & post-upload edits:** Never advance on `exit != 0` (up to
+        5 retries), and never re-run the same green suite 3x on unchanged bytes.
+        If any test, `dev` check, visual inspection, or review requires edits,
+        fix, re-stage `dev` and re-run stage checks (or only the affected checks
+        for non-server/UI edits), and re-upload a fresh snapshot to the same
+        `pending_cl` before transitioning to `status:in_review`. Abandoned
+        stages are reset automatically when a dispatched task transitions to
+        `status:blocked`, `status:cancelled`, or `circuit-open` (via
+        `[swarm.task_dispatch].stage_cleanup_cmd`).
     -   Draft-only pending changes (`hold_pending` / `draft_only`) headed
         straight to external automated review may skip internal board review.
 6.  **30-Second Worker Pre-Review Self-Diff Audit**:
@@ -123,16 +145,26 @@ Target **`<= 6–8 min` end-to-end** (`<= 15–20` worker steps / `<= 5 min` wor
 
 ### 1.2 Risk-Tiered Single-Pass `1/1` Review & `2x` Shift-Left Rule
 
+-   **Small-UI/doc review fast-track** (opt-in `[swarm.review_fast_track]`,
+    default `enabled = false` in OSS): Diff-verified single-scope UI/copy/doc
+    changes with `<= 100` non-test changed lines and `<= 500` total non-test +
+    test lines (excluding generated UI `dist/*.{js,css,map}` and
+    `asset_manifest.json`; `max_total_lines = 0` allows unlimited test lines)
+    and zero Rust, build, config, script, or protected-root files advance
+    directly from `status:in_review` to `status:approved` without spawning a
+    reviewer, bound to the exact `snapshot_hash`.
 -   **Default `1/1` review routing** (`default_required_approvals = 1`, target
     **`<= 60s`** single-pass audit):
     -   Route core, ABI, concurrency, and store tasks to a strong/deep reviewer
         model.
-    -   Route UI, documentation, and mechanical tasks to a fast reviewer model.
+    -   Route larger UI (`> 100` non-test prod LOC), documentation, and
+        mechanical tasks to a fast reviewer model.
     -   Reserve `2/2` strictly for high-risk ABI or production infrastructure.
 -   **Zero duplicate passing runs**: Reviewers complete a single-pass `1/1`
-    audit in `<= 60s` — checking the diff, principles citation, hygiene gates,
-    and verbatim CLI/CI receipts without re-running identical passing suites
-    unless concrete suspicion or P0/P1 risk exists.
+    audit in `<= 60s` — checking the diff, live `dev` stage capture/results (or
+    ephemeral fallback), principles citation, hygiene gates, and verbatim CLI/CI
+    receipts without re-running identical passing suites unless concrete
+    suspicion or P0/P1 risk exists.
 -   **Approve over P2/P3 nits**: Never block `approve` on P2/P3 nits or 1–5 line
     cleanup items — approve with a non-blocking fold-before-submit note. Reject
     (`verdict = "changes"`) only on P0/P1 correctness, safety, spec, or gate
@@ -415,36 +447,40 @@ user repositories/tasks do not trigger this Impromptu dev-server gate; pure
 docs, test-only, and offline-CLI tasks that do not affect the running server/UI
 skip worker-side `dev`-server deployment.)
 
-Execute this 4-step promotion gate before flipping `main` (after uploading the
-early draft `pending_cl` once the single fast inner-loop pass succeeds per §1.1
-step 5, running steps 1 and 2 in parallel; re-upload a fresh snapshot if any
-edits follow before `status:in_review`):
+Execute this 4-step **deploy-`dev`-first, test & review in parallel** promotion
+gate before flipping `main` (re-staging, re-checking, and re-uploading a fresh
+snapshot if any edits follow before `status:in_review`):
 
-1.  **Pre-Review: Verify on an Isolated Ephemeral `--port 0` Server** (skip for
-    pure docs, test-only, or offline-CLI tasks): Compile the candidate binary
-    and frontend bundle (`./ui/scripts/build_frontend.sh` for UI changes) and
-    run pre-review verification against an isolated per-worker ephemeral
+1.  **Stage `dev` Immediately Under a Short Lease** (skip for pure docs,
+    test-only, or offline-CLI tasks): Compile the frontend bundle
+    (`./ui/scripts/build_frontend.sh` for UI changes) or candidate binary and
+    deploy straight to the shared `dev` server via the stack's lease-guarded
+    staging command (`stage_dev_cmd`, serialized by a per-candidate lease and
+    target-scoped `<dev_install_dir>/.dev_deploy.lock` independent of per-agent
+    `XDG_STATE_HOME`), gated **only** on `/readyz` (before tests; hot-swapping
+    UI assets with zero restart, and rolling `dev` back immediately if `/readyz`
+    fails). If another live task holds the `dev` lease (exit `75`), step 2/3
+    automatically falls back to an isolated per-worker ephemeral
     `--bind 127.0.0.1 --port 0` instance (fresh temp config/store/log dir,
-    unconditionally killed and reaped on exit), leaving both `main` and the
-    shared post-submit `dev` canary untouched so parallel workers never queue or
-    clobber each other's `boot_id` or staged binaries. Verify `/readyz` and
-    `/healthz` probes pass. (The shared `dev` canary via `stage_dev_cmd` and its
-    `dev_verified` receipt are strictly reserved for post-submit canary/promote
-    and explicit operator deploys, serialized by a target-scoped
-    `<dev_install_dir>/.dev_deploy.lock` independent of per-agent
-    `XDG_STATE_HOME`.)
-2.  **Pass the Proportional Automated Test Gate (in parallel with step 1)**:
-    Reuse the green `./verifiers/doctor.sh --strict` and fast OSS leak-check
-    receipts from §1.1 step 5 when bytes are unchanged, and run tests on
-    **only** the touched package(s) (scoped unit/integration tests for
-    backend/core/plugin changes; fail-closed headless Chrome CDP
-    `--ui`/`--full-ui` with `IMP_REQUIRE_CDP=1` for UI/UX).
-3.  **Single-Command Screenshot Capture (UI Changes) & Motion-Only Video**:
-    -   Run the single prebuilt capture command configured by the stack against
-        the worker's isolated ephemeral `--port 0` server (never target the
-        shared post-submit `dev` canary pre-review, and never hand-write ad-hoc
-        CDP/ffmpeg scripts) to capture real rendered desktop + mobile PNG
-        screenshots and check zero console/network errors and zero
+    unconditionally killed and reaped on exit) so parallel workers never clobber
+    each other. Abandoned stages reset automatically on `status:blocked`,
+    `status:cancelled`, or `circuit-open` via
+    `[swarm.task_dispatch].stage_cleanup_cmd`.
+2.  **Upload Draft & Pass the Proportional Automated Test Gate in Parallel**:
+    In parallel with draft upload (`pending_cl`), run
+    `./verifiers/pre_push_audit.sh --fast` and diff-matched checks against the
+    staged bytes: existing affected fast `*.test.ts` unit tests only for small
+    UI diffs (`<= 100` non-test prod LOC excl. `dist/`; no new unit/CDP tests
+    required, skipping full `doctor.sh`, `*_cdp.test.ts`, and backend/Rust
+    suites), or tests on **only** the touched package(s) for larger UI,
+    backend, core, or plugin changes. Confirm the staged tree/bundle digest did
+    not drift mid-check before marking the stage verified.
+3.  **Parallel Live `dev` Screenshot Capture (UI Changes) & Motion-Only Video**:
+    -   Run the stack's single prebuilt stage-check/capture command against the
+        already-live staged `dev` server (or the ephemeral `--port 0` fallback
+        when the lease is busy; never hand-write ad-hoc CDP/ffmpeg scripts) on
+        the reported route and reported viewport (+ 1 desktop viewport only if
+        layout changed), checking zero console/HTTP/network errors and zero
         clipping/overflow.
     -   Capture a screen-capture video walkthrough **ONLY** when animation,
         transition, gesture, or streaming UI behavior changed — **not** on
@@ -453,18 +489,23 @@ edits follow before `status:in_review`):
         captured) **once** against
         [`../../../../docs/VISUAL_STYLE.md`](../../../../docs/VISUAL_STYLE.md),
         attach the paths and verbatim `exit 0` receipts on the task thread, and
-        move straight to `status:in_review`. The `reviewer` inspects them once
+        move straight to `status:in_review`. Eligible small UI diffs
+        auto-fast-track when `[swarm.review_fast_track]` is enabled; otherwise
+        the `reviewer` inspects the diff and live `dev` capture/results once
         before calling `task_review(verdict="approve")`.
     -   **Fail-closed invariant**: Missing or failing required `dev` health,
         tests, screenshots, or required motion video leaves `main` untouched and
         yields `task_review(verdict="changes")`.
-4.  **Post-Submit Shared `dev` Canary & Atomic Promotion to `main`**: Only after
-    `reviewer` approval + verified submit, stage and verify the submitted
-    revision on the shared `dev` canary (`stage_dev_cmd`, serialized under
-    `<dev_install_dir>/.dev_deploy.lock`) to record `dev_verified`, then
-    atomically promote from a clean tree to `main` (`promote_main_cmd`) while
-    preserving a `.prev` rollback copy (`rollback_cmd`), and verify `/readyz`
-    immediately (auto-rolling back on probe failure).
+4.  **Post-Submit Digest-Matched Promotion to `main`**: Only after approval
+    (verified fast-track or `reviewer` quorum) + verified submit, fast-forward
+    the already-verified `dev` stage directly to `main` (`promote_main_cmd`)
+    with **zero rebuild and zero re-test** when the synced submitted tree and
+    bundle digests match the verified stage (upgrading `dev_verified` and
+    releasing the lease). If an intervening change landed so digests differ,
+    fall back cleanly to staging and verifying the submitted revision on `dev`
+    (`stage_dev_cmd`, serialized under `<dev_install_dir>/.dev_deploy.lock`)
+    before promoting. Always preserve a `.prev` rollback copy (`rollback_cmd`)
+    and verify `/readyz` immediately (auto-rolling back on probe failure).
 
 --------------------------------------------------------------------------------
 
@@ -478,5 +519,5 @@ Plugin capabilities, callbacks, tables, or `[[groups]]` (`plugins/*/plugin.toml`
 Crate deps, `.rs` files, or top-level crates (`core/`, `imp/`, `ui/`, `eval/`, `verifiers/`, `plugins/*`)                                   | Update owning `Cargo.toml` (and co-located build manifest if present) + owning `README.md` (`plugins/README.md` tracks `plugins/*`)                                                                                                                                                                             | `doctor.sh`, `compile.sh`
 Protected root (`core/`, `imp/`)                                                                                                            | Apply §2.3 Gate, get owner approval (`IMPROMPTU_OWNER_APPROVED_CORE=1`), pass `imp/tests/architecture_test.rs`                                                                                                                                                                                                  | `doctor.sh`
 `ui/skills/*`                                                                                                                               | Update `ui/src/api_skills.rs` registration and shipped UI skill inventory                                                                                                                                                                                                                                       | `doctor.sh` `#11i`
-Any Impromptu self-development change before flipping live `main`                                                                           | Verify pre-review on an isolated ephemeral `--port 0` server/UI (skip for pure docs/test-only/offline-CLI; never restart the shared post-submit `dev` canary), pass proportional tests + `verifiers/doctor.sh --strict` once, capture & inspect mobile+desktop screenshots for UI changes (video ONLY for animation/transition/gesture/streaming changes), obtain `reviewer` `approve`, then verify post-submit on the shared `dev` canary (`.dev_deploy.lock`) before atomic `main` promotion with `.prev` rollback (§5b) | Review + §5b Dev -> Main Gate
+Any Impromptu self-development change before flipping live `main`                                                                           | Stage immediately onto lease-guarded `dev` (gated on `/readyz`; ephemeral `--port 0` fallback when lease-busy; skip for pure docs/test-only/offline-CLI), upload draft + run proportional tests, `pre_push_audit.sh --fast`, and live `dev` screenshot capture in parallel (video ONLY for animation/transition/gesture/streaming changes; no new unit/CDP tests on small `<= 100` prod-LOC UI fixes), obtain verified fast-track or `reviewer` `approve`, then digest-matched zero-rebuild/zero-retest promote to `main` with `.prev` rollback (falling back to full `dev` gate on intervening changes; §5b) | Review / Fast-Track + §5b Dev -> Main Gate
 Any OSS file (`core/`, `plugins/`, `imp/`, `ui/`, `eval/`, `skills/`, `verifiers/`)                                                         | Keep 100% OSS-pure, verify all cited repo-relative paths exist, run `./verifiers/doctor.sh --strict`, `./verifiers/pre_push_audit.sh`, and §5a                                                                                                                                                                  | Enforced

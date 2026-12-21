@@ -2700,6 +2700,39 @@ describe('Inline reply count & reply-to-thread omnibox focus (task-6342)', () =>
     }
 
     assert.deepEqual(opened, ['m-0:reply', 'm-1:reply', 'm-1:reply', 'm-2:reply']);
+
+    // normalizeMarkdownAuxLinks rewrites prose [label](aux://id) while leaving inline/fenced code untouched.
+    assert.equal(
+      msgBody.normalizeMarkdownAuxLinks('See [Spec](aux://kn-1), `[Keep](aux://kn-2)`, and\n```md\n[Fence](artifact://ab12)\n```'),
+      'See aux://kn-1, `[Keep](aux://kn-2)`, and\n```md\n[Fence](artifact://ab12)\n```',
+    );
+
+    // renderStreamRow patches streaming/updated message rows in place when only body/status change (preserveDom).
+    const baseMsg = graph.messagesById.get('m-0')!;
+    const s1 = { ...baseMsg, status: 'streaming' as const, body: 'Hello **wo' };
+    const row1 = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: s1, compact: false }, hooks, { nowMs: now }) as unknown as FakeEl;
+    const im1 = row1.querySelector(':scope > imp-message') as unknown as Record<string, unknown>;
+    const s2 = { ...baseMsg, status: 'sent' as const, body: 'Hello **world**' };
+    const row2 = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: s2, compact: false }, hooks, { nowMs: now, prev: row1 as unknown as HTMLElement }) as unknown as FakeEl;
+    assert.equal(row2, row1, 'full message row should patch in place');
+    assert.equal(row2.querySelector(':scope > imp-message'), im1);
+    assert.equal(im1['body'], 'Hello **world**');
+    assert.equal(im1['status'], 'sent');
+    assert.equal(row2.dataset['status'], 'sent');
+
+    // Compact row patches its <imp-markdown> in place; replyCount or failed-status change rebuilds.
+    const c1 = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: s1, compact: true }, hooks, { nowMs: now }) as unknown as FakeEl;
+    const md1 = c1.querySelector('.swarm-msg-md') as unknown as Record<string, unknown>;
+    const c2 = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: s2, compact: true }, hooks, { nowMs: now, prev: c1 as unknown as HTMLElement }) as unknown as FakeEl;
+    assert.equal(c2, c1, 'compact message row should patch in place');
+    assert.equal(c2.querySelector('.swarm-msg-md'), md1);
+    assert.equal(md1['src'], 'Hello **world**');
+    assert.equal(md1['streaming'], false);
+    const failedRow = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: { ...s2, status: 'failed' }, compact: false }, hooks, { nowMs: now, prev: row2 as unknown as HTMLElement }) as unknown as FakeEl;
+    assert.notEqual(failedRow, row2, 'failed transition must rebuild to mount retry controls');
+    const repliedRow = msgBody.renderStreamRow(doc as unknown as Document, { kind: 'message', key: 'm-0', message: { ...s2, replyCount: 1 }, compact: false }, hooks, { nowMs: now, prev: row2 as unknown as HTMLElement }) as unknown as FakeEl;
+    assert.notEqual(repliedRow, row2, 'replyCount change must rebuild reply bar');
+
     ac.abort();
   });
 

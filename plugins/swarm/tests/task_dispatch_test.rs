@@ -5742,3 +5742,203 @@ fn extract_task_file_scopes_maps_plugins_verifiers_and_discovers_repo_layers() {
     assert!(plan.dispatches[0].scopes.contains(&"vendor/deploy/**".to_string()));
     assert!(plan.dispatches[0].scopes.contains(&"plugins/custom_plug/**".to_string()));
 }
+
+#[test]
+fn stage_cleanup_cmd_config_validation_and_omission() {
+    let def = TaskDispatchConfig::default();
+    assert!(def.stage_cleanup_cmd.is_empty());
+    assert_eq!(impromptu_swarm::DEFAULT_STAGE_CLEANUP_TIMEOUT_SECS, 60);
+    let ser = serde_json::to_value(&def).unwrap();
+    assert!(ser.get("stage_cleanup_cmd").is_none(), "empty stage_cleanup_cmd must be omitted");
+
+    let empty_prog = TaskDispatchConfig {
+        stage_cleanup_cmd: vec!["   ".into(), "--if-task".into(), "{task_id}".into()],
+        ..TaskDispatchConfig::default()
+    };
+    assert!(empty_prog.validate().is_err());
+
+    let nul_arg = TaskDispatchConfig {
+        stage_cleanup_cmd: vec!["/bin/true".into(), "bad\0arg".into()],
+        ..TaskDispatchConfig::default()
+    };
+    assert!(nul_arg.validate().is_err());
+}
+
+#[tokio::test]
+async fn stage_cleanup_cmd_runs_once_on_blocked_cancelled_and_circuit_open_only() {
+    let root = TempDir::new().unwrap();
+    let log_path = root.path().join("cleanup.log");
+    let script_path = root.path().join("cleanup.sh");
+    let script_tmp = root.path().join("cleanup.sh.tmp");
+    std::fs::write(
+        &script_tmp,
+        format!(
+            "#!/bin/sh\nprintf 'env=%s args=%s\\n' \"${{IMP_TASK_ID:-}}\" \"$*\" >> '{}'\n",
+            log_path.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script_tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::rename(&script_tmp, &script_path).unwrap();
+
+    let read_lines = || -> Vec<String> {
+        std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    };
+
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+
+    // Undispatched task already in `blocked` must never trigger cleanup.
+    put_task(&store, "t-never", "blocked", 1, &["docs"], json!({}));
+    put_task(&store, "t-block", "todo", 1, &["ui"], json!({}));
+    put_task(&store, "t-cancel", "todo", 1, &["store"], json!({}));
+    put_task(&store, "t-ok", "todo", 1, &["tape"], json!({ "required_approvals": 0 }));
+
+    let cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 4,
+        max_consecutive_failures: 2,
+        canary_retry_backoff_ms: 0,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        stage_cleanup_cmd: vec![
+            script_path.to_string_lossy().into_owned(),
+            "reset-dev".into(),
+            "--if-task".into(),
+            "{task_id}".into(),
+            "--json".into(),
+        ],
+        ..TaskDispatchConfig::default()
+    };
+    let dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg.clone())
+        .unwrap()
+        .with_canary_gate(StubCanaryGate::always_pass());
+
+    let r1 = dispatcher.run_once().await.unwrap();
+    assert_eq!(r1.dispatched.len(), 3);
+    assert!(read_lines().is_empty(), "active dispatches must not trigger stage_cleanup_cmd");
+
+    // Move t-block -> blocked, t-cancel -> cancelled, t-ok -> approved (promotes to done).
+    put_task(&store, "t-block", "blocked", 1, &["ui"], json!({}));
+    put_task(&store, "t-cancel", "cancelled", 1, &["store"], json!({}));
+    put_task(&store, "t-ok", "approved", 1, &["tape"], json!({ "required_approvals": 0 }));
+
+    let r2 = dispatcher.run_once().await.unwrap();
+    assert_eq!(r2.promoted, vec!["t-ok"]);
+    assert_eq!(
+        read_lines(),
+        vec![
+            "env=t-block args=reset-dev --if-task t-block --json",
+            "env=t-cancel args=reset-dev --if-task t-cancel --json",
+        ],
+        "cleanup must run for blocked/cancelled only (never approved/done or undispatched)"
+    );
+
+    // Subsequent sweep must not re-run cleanup for already-cleaned tasks.
+    let _ = dispatcher.run_once().await.unwrap();
+    assert_eq!(read_lines().len(), 2, "stage_cleanup_cmd must be once per abandonment");
+
+    // Requeueing t-block -> todo -> dispatched -> blocked again triggers cleanup a second time.
+    put_task(&store, "t-block", "todo", 1, &["ui"], json!({}));
+    let r_re = dispatcher.run_once().await.unwrap();
+    assert_eq!(
+        r_re.dispatched.iter().map(|d| d.task_id.as_str()).collect::<Vec<_>>(),
+        vec!["t-block"]
+    );
+    assert_eq!(read_lines().len(), 2);
+    put_task(&store, "t-block", "blocked", 1, &["ui"], json!({}));
+    let _ = dispatcher.run_once().await.unwrap();
+    assert_eq!(read_lines().len(), 3);
+    assert_eq!(read_lines()[2], "env=t-block args=reset-dev --if-task t-block --json");
+
+    // Tripping circuit-open on an approved task invokes stage_cleanup_cmd once (and NOT on the
+    // first non-tripping failure while the task remains `approved`).
+    let fail_dispatcher = TaskDispatcher::new(store.clone(), spawn.handle(), cfg)
+        .unwrap()
+        .with_canary_gate(StubCanaryGate::fail_first_n(10));
+    put_task(&store, "t-circuit", "approved", 1, &["core"], json!({ "required_approvals": 0 }));
+    let rf1 = fail_dispatcher.run_once().await.unwrap();
+    assert_eq!(rf1.failed, vec!["t-circuit"]);
+    assert!(rf1.circuit_opened.is_empty());
+    assert_eq!(read_lines().len(), 3, "non-tripping approved retry must not clean stage");
+
+    let rf2 = fail_dispatcher.run_once().await.unwrap();
+    assert_eq!(rf2.circuit_opened, vec!["t-circuit"]);
+    assert_eq!(read_lines().len(), 4);
+    assert_eq!(read_lines()[3], "env=t-circuit args=reset-dev --if-task t-circuit --json");
+
+    let _ = fail_dispatcher.run_once().await.unwrap();
+    assert_eq!(read_lines().len(), 4);
+}
+
+#[tokio::test]
+async fn stage_cleanup_cmd_nonzero_exit_and_timeout_are_non_fatal_and_bounded() {
+    let root = TempDir::new().unwrap();
+    let store = open_memory_store_with_swarm();
+    let (spawn, _bridge, _remote, _ctx) = build_supervisor(store.clone(), &root, false);
+
+    // Non-zero exit code must not fail or panic the sweep.
+    put_task(&store, "t-err", "todo", 1, &["ui"], json!({}));
+    let fail_cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 2,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        stage_cleanup_cmd: vec!["/bin/sh".into(), "-c".into(), "echo boom >&2; exit 42".into()],
+        ..TaskDispatchConfig::default()
+    };
+    let d_fail = TaskDispatcher::new(store.clone(), spawn.handle(), fail_cfg).unwrap();
+    assert_eq!(
+        d_fail
+            .run_once()
+            .await
+            .unwrap()
+            .dispatched
+            .iter()
+            .map(|d| d.task_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["t-err"]
+    );
+    put_task(&store, "t-err", "blocked", 1, &["ui"], json!({}));
+    d_fail.run_once().await.expect("non-zero stage_cleanup_cmd must be non-fatal");
+
+    // Hung command must be terminated within bounded timeout (`gate_cmd_timeout_secs.clamp(1, 60)`).
+    put_task(&store, "t-hang", "todo", 1, &["store"], json!({}));
+    let hang_cfg = TaskDispatchConfig {
+        enabled: true,
+        max_concurrent_tasks: 2,
+        gate_cmd_timeout_secs: 1,
+        worker_target_scheme: "mock".into(),
+        dev_workspace: None,
+        stage_cleanup_cmd: vec!["/bin/sleep".into(), "15".into()],
+        ..TaskDispatchConfig::default()
+    };
+    let d_hang = TaskDispatcher::new(store.clone(), spawn.handle(), hang_cfg).unwrap();
+    assert_eq!(
+        d_hang
+            .run_once()
+            .await
+            .unwrap()
+            .dispatched
+            .iter()
+            .map(|d| d.task_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["t-hang"]
+    );
+    put_task(&store, "t-hang", "cancelled", 1, &["store"], json!({}));
+    let started = std::time::Instant::now();
+    d_hang.run_once().await.expect("timed-out stage_cleanup_cmd must be non-fatal");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "stage_cleanup_cmd exceeded bounded timeout: {:?}",
+        started.elapsed()
+    );
+}

@@ -109,11 +109,11 @@
     :scope > :not([data-imp-chrome]):not([data-slot='attachments']):not([data-slot='actions']) {
       grid-column: 2;
       min-inline-size: 0;
-      max-inline-size: var(--imp-measure);
+      max-inline-size: min(100%, var(--imp-measure));
       color: var(--imp-fg);
       font-size: var(--imp-fs-base);
       line-height: var(--imp-lh-prose);
-      overflow-wrap: break-word;
+      overflow-wrap: anywhere;
       text-wrap: pretty;
     }
 

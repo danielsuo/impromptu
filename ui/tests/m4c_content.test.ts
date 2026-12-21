@@ -37,7 +37,7 @@ const { CONFIRM_GUARD_MS } = await import('../components/confirm_gate.ts');
 const { formatBoundaryError } = await import('../components/error_boundary.ts');
 const { ICON_GLYPHS, RTL_FLIP_ICONS, hasIcon, listIcons } = await import('../components/icon.ts');
 const { formatKbdSequence } = await import('../components/kbd.ts');
-const { parseMarkdownBlocks, sanitizeMarkdownUrl } = await import('../components/markdown.ts');
+const { appendMarkdownInline, parseMarkdownBlocks, sanitizeMarkdownUrl } = await import('../components/markdown.ts');
 
 const M4C = [
   'markdown', 'code_block', 'badge', 'chip', 'icon', 'avatar',
@@ -52,7 +52,7 @@ const TAG_OF: Readonly<Record<(typeof M4C)[number], string>> = {
 const stripComments = (s: string): string => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1');
 
 describe('M4-C structural, LOC, bundle-size, CSS & manifest invariants', () => {
-  it('enforces <= 1,650 combined .ts LOC, zero Shadow DOM/innerHTML/eval/any/@ts-*, and zero domain symbols', () => {
+  it('enforces <= 2,100 combined .ts LOC, zero Shadow DOM/innerHTML/eval/any/@ts-*, and zero domain symbols', () => {
     let totalLoc = 0;
     const domainRe = /\b(session|sessions|agent|agents|channel|channels|kanban|swarm|tmux|pane_id|board_id)\b/i;
     for (const name of M4C) {
@@ -73,7 +73,8 @@ describe('M4-C structural, LOC, bundle-size, CSS & manifest invariants', () => {
       assert.equal(domainRe.test(fxCode), false, `${name}.fixture.ts must be free of domain symbols`);
       assert.equal(/#[0-9a-fA-F]{3,8}\b|\b(?:rgb|rgba|hsl|hsla|oklch)\s*\(/.test(fxCode), false, `${name}.fixture.ts must not embed raw colors`);
     }
-    assert.ok(totalLoc <= 1650, `expected combined .ts LOC <= 1,650, got ${totalLoc}`);
+    // Budget accounts for the self-contained full-GFM parser & inline renderer in markdown.ts (still <= 12 KiB gz).
+    assert.ok(totalLoc <= 2100, `expected combined .ts LOC <= 2,100, got ${totalLoc}`);
   });
 
   it('enforces @layer components + @scope, 100% --imp-* tokens, logical CSS, and markdown donut scope', () => {
@@ -189,6 +190,178 @@ describe('M4-C pure behavioral contracts (markdown, code-block, icon, avatar, kb
     assert.deepEqual(tbl.rows, [['a|b', '12', '99.5%']]);
     const list = gfm[2] as Extract<(typeof gfm)[number], { kind: 'list' }>;
     assert.deepEqual(list.items.map((x) => x.task), [true, false, null]);
+  });
+
+  it('parseMarkdownBlocks handles nested/loose/deep lists, alerts, code-span table pipes & streaming guards', () => {
+    assert.deepEqual(parseMarkdownBlocks(''), []);
+    assert.deepEqual(parseMarkdownBlocks('   \n\n  '), []);
+
+    // Nested unordered, ordered, task ([x]/[ ]/[~]), bullet (•), and fenced code inside list items.
+    const nestedList = parseMarkdownBlocks([
+      '- Parent',
+      '  - Child A',
+      '    1. Grandchild 1',
+      '    2. Grandchild 2',
+      '  - [~] In progress',
+      '  ```rs',
+      '  fn run() {',
+      '      let x = 1;',
+      '  }',
+      '  ```',
+      '• Bullet sibling',
+    ].join('\n'));
+    assert.equal(nestedList.length, 1);
+    const root = nestedList[0] as Extract<(typeof nestedList)[number], { kind: 'list' }>;
+    assert.equal(root.kind, 'list');
+    assert.equal(root.ordered, false);
+    assert.equal(root.items.length, 2);
+    assert.equal(root.items[0]?.text, 'Parent');
+    assert.equal(root.items[1]?.text, 'Bullet sibling');
+    const [subUl, subCode] = root.items[0]?.children ?? [];
+    assert.equal(subUl?.kind, 'list');
+    if (subUl?.kind === 'list') {
+      assert.equal(subUl.items[0]?.text, 'Child A');
+      assert.equal(subUl.items[0]?.children?.[0]?.kind, 'list');
+      if (subUl.items[0]?.children?.[0]?.kind === 'list') {
+        assert.equal(subUl.items[0].children[0].ordered, true);
+        assert.deepEqual(subUl.items[0].children[0].items.map((x) => x.text), ['Grandchild 1', 'Grandchild 2']);
+      }
+      assert.equal(subUl.items[1]?.task, false);
+      assert.equal(subUl.items[1]?.inProgress, true);
+      assert.equal(subUl.items[1]?.text, 'In progress');
+    }
+    assert.equal(subCode?.kind, 'code');
+    if (subCode?.kind === 'code') {
+      assert.equal(subCode.lang, 'rs');
+      assert.equal(subCode.code, 'fn run() {\n    let x = 1;\n}');
+    }
+
+    // Loose list separated by blank lines keeps single ordered list and start index.
+    const loose = parseMarkdownBlocks('3. First\n\n   Continuation\n\n4. Second');
+    assert.equal(loose.length, 1);
+    if (loose[0]?.kind === 'list') {
+      assert.equal(loose[0].ordered, true);
+      assert.equal(loose[0].start, 3);
+      assert.equal(loose[0].loose, true);
+      assert.equal(loose[0].items.length, 2);
+      assert.equal(loose[0].items[0]?.children?.[0]?.kind, 'p');
+    }
+
+    // Deeply nested lists are bounded without overflowing the stack.
+    const deepSrc = Array.from({ length: 30 }, (_, d) => `${'  '.repeat(d)}- lvl ${d}`).join('\n');
+    const deep = parseMarkdownBlocks(deepSrc);
+    let maxDepth = 0;
+    const walk = (bs: readonly (typeof deep)[number][], d: number): void => {
+      if (d > maxDepth) maxDepth = d;
+      for (const b of bs) if (b.kind === 'list') for (const it of b.items) if (it.children) walk(it.children, d + 1);
+    };
+    walk(deep, 1);
+    assert.ok(maxDepth >= 10 && maxDepth <= 15, `expected bounded list depth, got ${maxDepth}`);
+
+    // GFM blockquote alerts split cleanly from adjacent alerts and regular quotes.
+    const alerts = parseMarkdownBlocks('> [!NOTE]\n> Heads up\n> [!WARNING] Careful\n\n> Plain quote');
+    assert.deepEqual(alerts.map((b) => (b.kind === 'quote' ? [b.alert ?? null, b.inner] : null)), [
+      ['note', 'Heads up'],
+      ['warning', 'Careful'],
+      [null, 'Plain quote'],
+    ]);
+
+    // Pipes inside inline code spans do not split GFM table cells; partial streaming rows pad safely.
+    const tbl = parseMarkdownBlocks('| Expr | Note |\n| --- | --- |\n| `a | b` | `c \\| d` |\n| partial', true);
+    assert.equal(tbl[0]?.kind, 'table');
+    if (tbl[0]?.kind === 'table') {
+      assert.deepEqual(tbl[0].rows, [['`a | b`', '`c | d`'], ['partial', '']]);
+    }
+
+    // Setext guard prevents `Intro:\n-` from flashing as <h2> during streaming; real setext still works.
+    assert.equal(parseMarkdownBlocks('Intro:\n-', true)[0]?.kind, 'p');
+    assert.equal(parseMarkdownBlocks('Intro:\n--', true)[0]?.kind, 'p');
+    assert.equal(parseMarkdownBlocks('Title\n---', false)[0]?.kind, 'h');
+    assert.equal(parseMarkdownBlocks('Title\n===', false)[0]?.kind, 'h');
+    // Thematic break after list item does not get swallowed as a list item.
+    assert.deepEqual(parseMarkdownBlocks('- item\n- - -').map((b) => b.kind), ['list', 'hr']);
+  });
+
+  it('appendMarkdownInline renders safe DOM, protects code spans, and handles emphasis/links/line breaks/partials', () => {
+    interface MiniNode {
+      tag?: string;
+      text?: string;
+      attrs: Record<string, string>;
+      dataset: Record<string, string>;
+      children: MiniNode[];
+      textContent?: string;
+      target?: string;
+      rel?: string;
+      title?: string;
+      src?: string;
+      alt?: string;
+      appendChild(n: MiniNode): MiniNode;
+      setAttribute(k: string, v: string): void;
+    }
+    const makeNode = (tag?: string, text?: string): MiniNode => {
+      const node: MiniNode = {
+        ...(tag !== undefined ? { tag } : {}),
+        ...(text !== undefined ? { text } : {}),
+        attrs: {},
+        dataset: {},
+        children: [],
+        appendChild(ch) { node.children.push(ch); return ch; },
+        setAttribute(k, v) { node.attrs[k] = v; },
+      };
+      return node;
+    };
+    const fakeDoc = {
+      createElement: (tag: string) => makeNode(tag),
+      createTextNode: (t: string) => makeNode(undefined, t),
+    } as unknown as Document;
+    const ser = (n: MiniNode): string => {
+      if (!n.tag) return (n.text ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+      const attrs = [
+        ...Object.entries(n.attrs).map(([k, v]) => `${k}="${v}"`),
+        ...(n.src !== undefined ? [`src="${n.src}"`] : []),
+        ...(n.alt !== undefined ? [`alt="${n.alt}"`] : []),
+        ...(n.target ? [`target="${n.target}"`] : []),
+        ...(n.rel ? [`rel="${n.rel}"`] : []),
+        ...(n.title ? [`title="${n.title}"`] : []),
+        ...Object.entries(n.dataset).map(([k, v]) => `data-${k}="${v}"`),
+      ];
+      const open = attrs.length ? `<${n.tag} ${attrs.join(' ')}>` : `<${n.tag}>`;
+      if (n.tag === 'br' || n.tag === 'img') return open;
+      const inner = n.textContent !== undefined
+        ? n.textContent.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+        : n.children.map(ser).join('');
+      return `${open}${inner}</${n.tag}>`;
+    };
+    const render = (src: string, allowBr = false): string => {
+      const root = makeNode('div');
+      appendMarkdownInline(fakeDoc, root as unknown as Node, src, allowBr);
+      return root.children.map(ser).join('');
+    };
+
+    // XSS payloads & generics stay literal text nodes; unsafe hrefs/images are blocked; zero style attrs.
+    assert.equal(render('<script>alert(1)</script> <img onerror=alert(1)> Vec<String>'),
+      '&lt;script&gt;alert(1)&lt;/script&gt; &lt;img onerror=alert(1)&gt; Vec&lt;String&gt;');
+    assert.equal(render('[js](javascript:alert(1)) [d](data:text/html,x) [v](vbscript:1) ![i](data:image/svg+xml,x)'),
+      '<span data-blockedLink="">js</span> <span data-blockedLink="">d</span> <span data-blockedLink="">v</span> <span data-blockedMedia="">i</span>');
+    assert.equal(render('[ext](https://example.com/a_(b) "Tip") [rel](./doc.md) [m](mailto:a@b.c)'),
+      '<a href="https://example.com/a_(b)" target="_blank" rel="noopener noreferrer" title="Tip">ext</a> <a href="./doc.md">rel</a> <a href="mailto:a@b.c" rel="noopener noreferrer">m</a>');
+
+    // Exact-run backticks protect HTML, markdown, links, and @mentions; emphasis skips code spans & URLs.
+    assert.equal(render('`` `code` `` and `a `` b` and `*x* @lead https://example.com <b>`'),
+      '<code>`code`</code> and <code>a `` b</code> and <code>*x* @lead https://example.com &lt;b&gt;</code>');
+    assert.equal(render('*a `b*c` d* and *unclosed `x*` and ~~s `t~~u` v~~'),
+      '<em>a <code>b*c</code> d</em> and *unclosed <code>x*</code> and <del>s <code>t~~u</code> v</del>');
+    assert.equal(render('***both*** **b *i*** ***b** i* foo_bar_baz _em_'),
+      '<strong><em>both</em></strong> <strong>b <em>i</em></strong> <em><strong>b</strong> i</em> foo_bar_baz <em>em</em>');
+    assert.equal(render('See (https://example.com/a_b_(c)). and _https://example.com/x_y_'),
+      'See (<a href="https://example.com/a_b_(c)" target="_blank" rel="noopener noreferrer">https://example.com/a_b_(c)</a>). and <em><a href="https://example.com/x_y" target="_blank" rel="noopener noreferrer">https://example.com/x_y</a></em>');
+
+    // Single-newline breaks, table-cell-only <br>, and unclosed mid-stream tokens degrade cleanly.
+    assert.equal(render('line 1  \nline 2\nline 3'), 'line 1<br>line 2<br>line 3');
+    assert.equal(render('a<br/>b', false), 'a&lt;br/&gt;b');
+    assert.equal(render('a<br/>b', true), 'a<br>b');
+    assert.equal(render('trail * and ** and _ and ` and ~~ and [open](https://ex'),
+      'trail * and ** and _ and ` and ~~ and [open](<a href="https://ex" target="_blank" rel="noopener noreferrer">https://ex</a>');
   });
 
   it('code_block parses highlight ranges and tokenizes all 10 languages losslessly', () => {

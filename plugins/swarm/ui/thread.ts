@@ -45,6 +45,7 @@ import {
   collectGraphEdges,
   collectOutboxEntries,
   createAuxOverlayController,
+  createLocalSendTracker,
   createStreamRowStabilizer,
   focusOmniboxInput,
   makeIconEl,
@@ -264,6 +265,7 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
     let lastOpenedThread = '';
     let lastContextKey = '';
     let lastRowsRef: readonly StreamRow[] | null = null;
+    const isNewLocalSend = createLocalSendTracker(bus);
 
     const closeThread = (restoreFocus = true): string => {
       const closing = currentRootId || currentRequestedId;
@@ -365,8 +367,8 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
       selfIdSignal: selfIdSig,
       signal: sig,
     });
-    feed.renderItem = (row) => {
-      const el = renderStreamRow(doc, row, hooks, { inThread: true });
+    feed.renderItem = (row, _idx, prev) => {
+      const el = renderStreamRow(doc, row, hooks, { inThread: true, ...(prev ? { prev } : {}) });
       if (row.kind === 'message') {
         if (latestActivityByMessage.size > 0) {
           const id = row.message.id;
@@ -377,12 +379,14 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
             });
           }
         }
-        reactions.attachRow(el, {
-          id: row.message.id,
-          createdAt: row.message.createdAt,
-          compact: Boolean(row.compact),
-          canReact: !row.message.pending && row.message.status !== 'failed',
-        });
+        if (el !== prev) {
+          reactions.attachRow(el, {
+            id: row.message.id,
+            createdAt: row.message.createdAt,
+            compact: Boolean(row.compact),
+            canReact: !row.message.pending && row.message.status !== 'failed',
+          });
+        }
       }
       return el;
     };
@@ -557,12 +561,16 @@ export function createSwarmThreadFactory(mountOpts: SwarmThreadMountOptions = {}
         if (lastRowsRef !== null) { lastRowsRef = null; feed.items = []; }
         rowStabilizer.reset();
       } else if (!vm.hydrating) {
+        const threadChanged = lastRenderedThreadId !== vm.requestedId;
         lastRenderedThreadId = vm.requestedId;
         feed.streaming = vm.streaming;
+        let followSend = false;
         if (lastRowsRef !== vm.rows) {
+          followSend = isNewLocalSend(vm.rows);
           lastRowsRef = vm.rows;
           applyFeedItemsPreservingFocus(doc, feed, vm.rows);
         }
+        if (threadChanged || followSend) feed.jumpToLatest();
       }
 
       if (vm.requestedId !== lastOpenedThread) {

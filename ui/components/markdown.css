@@ -9,7 +9,7 @@
       font-family: var(--imp-font-sans);
       font-size: var(--imp-fs-base);
       line-height: var(--imp-lh-prose);
-      overflow-wrap: break-word;
+      overflow-wrap: anywhere;
     }
 
     :scope[hidden] {
@@ -17,7 +17,20 @@
     }
 
     :scope > :where([data-md-block]) + :where([data-md-block]) {
+      margin-block-start: var(--imp-space-2);
+    }
+
+    :scope > :where([data-md-block]) + :where(imp-code-block, .imp-md-table-wrap, blockquote, hr),
+    :scope > :where(imp-code-block, .imp-md-table-wrap, blockquote, hr) + :where([data-md-block]) {
       margin-block-start: var(--imp-space-3);
+    }
+
+    :scope > :where([data-md-block]) + :where(h1, h2, h3, h4, h5, h6) {
+      margin-block-start: var(--imp-space-4);
+    }
+
+    :scope > :where(h1, h2, h3, h4, h5, h6) + :where([data-md-block]) {
+      margin-block-start: var(--imp-space-1);
     }
 
     h1,
@@ -35,6 +48,8 @@
     h1 {
       font-size: var(--imp-fs-xl);
       letter-spacing: var(--imp-track-display);
+      padding-block-end: var(--imp-space-1);
+      border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
     }
 
     h2 {
@@ -46,14 +61,27 @@
       font-size: var(--imp-fs-md);
     }
 
-    h4,
+    h4 {
+      font-size: var(--imp-fs-base);
+    }
+
     h5,
     h6 {
-      font-size: var(--imp-fs-base);
+      font-size: var(--imp-fs-sm);
+      color: var(--imp-fg-muted);
     }
 
     p {
       text-wrap: pretty;
+    }
+
+    strong {
+      font-weight: var(--imp-fw-semibold);
+    }
+
+    del {
+      color: var(--imp-fg-muted);
+      text-decoration-line: line-through;
     }
 
     a {
@@ -62,6 +90,11 @@
       text-decoration-thickness: var(--imp-border-width);
       text-underline-offset: 0.18em;
       border-radius: var(--imp-radius-xs);
+      overflow-wrap: anywhere;
+    }
+
+    a > code {
+      color: inherit;
     }
 
     a:focus-visible,
@@ -79,12 +112,23 @@
       color: var(--imp-fg);
       font-family: var(--imp-font-mono);
       font-size: var(--imp-fs-xs);
+      overflow-wrap: anywhere;
+      box-decoration-break: clone;
+      -webkit-box-decoration-break: clone;
+    }
+
+    :is(h1, h2, h3) code {
+      font-size: 0.85em;
     }
 
     blockquote {
+      min-inline-size: 0;
       padding-block: var(--imp-space-1);
-      padding-inline-start: var(--imp-space-3);
-      border-inline-start: 3px solid var(--imp-border-strong);
+      padding-inline: var(--imp-space-3);
+      border-inline-start: 3px solid var(--imp-accent);
+      border-start-end-radius: var(--imp-radius-sm);
+      border-end-end-radius: var(--imp-radius-sm);
+      background-color: var(--imp-surface-1);
       color: var(--imp-fg-muted);
     }
 
@@ -92,27 +136,160 @@
       margin-block-start: var(--imp-space-2);
     }
 
+    .imp-md-alert {
+      padding-block: var(--imp-space-2);
+      padding-inline: var(--imp-space-3);
+      border: var(--imp-border-width) solid var(--imp-border-subtle);
+      border-inline-start: 3px solid var(--imp-info);
+      border-radius: var(--imp-radius-md);
+      background-color: var(--imp-info-soft);
+      color: var(--imp-fg);
+    }
+
+    .imp-md-alert-title {
+      display: flex;
+      align-items: center;
+      gap: var(--imp-space-1);
+      color: var(--imp-on-info-soft);
+      font-size: var(--imp-fs-xs);
+      font-weight: var(--imp-fw-semibold);
+      line-height: var(--imp-lh-control);
+      letter-spacing: var(--imp-track-caps);
+      text-transform: uppercase;
+    }
+
+    .imp-md-alert[data-alert='tip'] {
+      border-inline-start-color: var(--imp-ok);
+      background-color: var(--imp-ok-soft);
+    }
+
+    .imp-md-alert[data-alert='tip'] > .imp-md-alert-title {
+      color: var(--imp-on-ok-soft);
+    }
+
+    .imp-md-alert[data-alert='important'] {
+      border-inline-start-color: var(--imp-accent);
+      background-color: var(--imp-accent-soft);
+    }
+
+    .imp-md-alert[data-alert='important'] > .imp-md-alert-title {
+      color: var(--imp-on-accent-soft);
+    }
+
+    .imp-md-alert[data-alert='warning'] {
+      border-inline-start-color: var(--imp-warn);
+      background-color: var(--imp-warn-soft);
+    }
+
+    .imp-md-alert[data-alert='warning'] > .imp-md-alert-title {
+      color: var(--imp-on-warn-soft);
+    }
+
+    .imp-md-alert[data-alert='caution'] {
+      border-inline-start-color: var(--imp-danger);
+      background-color: var(--imp-danger-soft);
+    }
+
+    .imp-md-alert[data-alert='caution'] > .imp-md-alert-title {
+      color: var(--imp-on-danger-soft);
+    }
+
     ul,
     ol {
+      min-inline-size: 0;
       padding-inline-start: var(--imp-space-5);
+    }
+
+    ul {
+      list-style-type: disc;
+    }
+
+    ul ul {
+      list-style-type: circle;
+    }
+
+    ul ul ul {
+      list-style-type: square;
+    }
+
+    ol {
+      list-style-type: decimal;
+    }
+
+    ol ol {
+      list-style-type: lower-alpha;
+    }
+
+    ol ol ol {
+      list-style-type: lower-roman;
+    }
+
+    li {
+      min-inline-size: 0;
     }
 
     li + li {
       margin-block-start: var(--imp-space-1);
     }
 
+    :is(ul, ol)[data-loose] > li + li {
+      margin-block-start: var(--imp-space-2);
+    }
+
+    li > :where(ul, ol) {
+      padding-inline-start: var(--imp-space-4);
+      margin-block-start: var(--imp-space-1);
+    }
+
+    li li li li > :where(ul, ol) {
+      padding-inline-start: var(--imp-space-3);
+    }
+
+    li li li li li > :where(ul, ol) {
+      padding-inline-start: var(--imp-space-2);
+    }
+
+    li > :where(p, blockquote, imp-code-block, .imp-md-table-wrap, hr, h1, h2, h3, h4, h5, h6) {
+      margin-block-start: var(--imp-space-2);
+    }
+
+    li[data-no-lead]:not([data-task]) > :first-child,
+    li[data-task][data-no-lead] > input[type='checkbox'] + * {
+      margin-block-start: 0;
+    }
+
     li[data-task] {
       list-style: none;
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      column-gap: var(--imp-space-2);
+      align-items: start;
       margin-inline-start: calc(-1 * var(--imp-space-4));
     }
 
+    /* Read-only disabled marker: override @layer base's 44px coarse-pointer input floor. */
     li[data-task] > input[type='checkbox'] {
+      grid-column: 1;
+      inline-size: 0.95em;
+      block-size: 0.95em;
+      min-inline-size: 0;
+      min-block-size: 0;
+      margin-block-start: 0.28em;
+      margin-inline: 0;
       accent-color: var(--imp-accent);
-      vertical-align: middle;
-      margin-inline-end: var(--imp-space-1);
+    }
+
+    li[data-task] > :not(input[type='checkbox']) {
+      grid-column: 2;
+      min-inline-size: 0;
+    }
+
+    li[data-task='done'] > .imp-md-task-label {
+      color: var(--imp-fg-muted);
     }
 
     hr {
+      margin-inline: 0;
       border: 0;
       border-block-start: var(--imp-border-width) solid var(--imp-border);
     }
@@ -134,28 +311,61 @@
       touch-action: pan-x pan-y;
       border: var(--imp-border-width) solid var(--imp-border);
       border-radius: var(--imp-radius-md);
+      background-color: var(--imp-bg);
     }
 
     table {
       inline-size: 100%;
       border-collapse: collapse;
       font-size: var(--imp-fs-sm);
+      line-height: var(--imp-lh-code);
       font-variant-numeric: tabular-nums lining-nums;
+    }
+
+    .imp-md-table-wrap[data-wide] > table {
+      inline-size: max-content;
+      min-inline-size: 100%;
     }
 
     th,
     td {
+      min-inline-size: 6ch;
       padding-block: var(--imp-space-2);
       padding-inline: var(--imp-space-3);
       border-block-end: var(--imp-border-width) solid var(--imp-border-subtle);
+      border-inline-end: var(--imp-border-width) solid var(--imp-border-subtle);
+      vertical-align: top;
       text-align: start;
+      overflow-wrap: normal;
+      word-break: normal;
+    }
+
+    .imp-md-table-wrap[data-wide] td {
+      max-inline-size: 36ch;
+      overflow-wrap: break-word;
+    }
+
+    th:last-child,
+    td:last-child {
+      border-inline-end: 0;
     }
 
     th {
-      background-color: var(--imp-surface-1);
+      background-color: var(--imp-surface-2);
       color: var(--imp-fg);
       font-weight: var(--imp-fw-semibold);
       border-block-end-color: var(--imp-border);
+      white-space: nowrap;
+    }
+
+    tbody tr:nth-child(even) td {
+      background-color: var(--imp-surface-1);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      tbody tr:hover td {
+        background-color: var(--imp-state-hover);
+      }
     }
 
     tbody tr:last-child td {
@@ -189,10 +399,25 @@
         color: LinkText;
       }
 
+      h1,
+      hr,
       blockquote,
+      .imp-md-alert,
       .imp-md-table-wrap,
+      th,
+      td,
       :not(pre) > code {
         border-color: CanvasText;
+      }
+
+      blockquote,
+      .imp-md-alert {
+        background-color: Canvas;
+        color: CanvasText;
+      }
+
+      .imp-md-alert-title {
+        color: CanvasText;
       }
     }
   }

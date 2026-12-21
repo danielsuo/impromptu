@@ -97,7 +97,8 @@
       outline: 2px solid var(--imp-focus-ring);
       outline-offset: 2px;
     }
-    :scope > [data-part='jump-anchor'] > [data-part='jump'][hidden] { display: none; }
+    :scope > [data-part='jump-anchor'] > [data-part='jump'][hidden],
+    :scope[data-at-bottom] > [data-part='jump-anchor'] > [data-part='jump'] { display: none; }
 
     @media (any-pointer: coarse) {
       :scope > [data-part='jump-anchor'] > [data-part='jump'] {

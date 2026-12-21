@@ -4,7 +4,7 @@
 //! disjoint-first scheduling with `LockMode::Shared` across isolated `dev_workspace` sandboxes)
 //! and WIP caps, spawns ephemeral workers inside isolated `dev` sandboxes
 //! (`SpawnWorkspace` + `IMP_TIER=dev`), trips a circuit breaker on `>=2` consecutive failures,
-//! and routes `status:approved` tasks through pluggable `:7701` canary verification before LKG
+//! and routes `status:approved` tasks through pluggable `dev` canary verification before LKG
 //! promotion (`status:done`).
 
 use super::actor_bridge::{
@@ -55,6 +55,7 @@ use crate::spawn::{AgentStopArgs, ChildSpec, SpawnHandle, SpawnWorkspace, INPROC
 use crate::store_util::{has_tag, sanitize_state_segment, status_of};
 use crate::edges::workflow::{append_audit_post_ops, current_task_channel};
 use async_trait::async_trait;
+use impromptu_core::child::{run_command_pgid, scrub_std_child_env, CommandRunOutcome};
 use impromptu_core::{lock_or_recover, EventQueue};
 use impromptu_core::config::{resolve_role_and_swarm_models, try_load_config};
 use impromptu_turn::{ContextToolExt, FuncToolExt, ToolCall};
@@ -121,6 +122,9 @@ pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 15;
 pub const DEFAULT_LOCK_TTL_MS: i64 = 300_000;
 pub const DEFAULT_CANARY_RETRY_BACKOFF_MS: i64 = 30_000;
 pub const DEFAULT_GATE_CMD_TIMEOUT_SECS: u64 = 120;
+/// Hard upper bound (seconds) for best-effort `stage_cleanup_cmd` invocations.
+pub const DEFAULT_STAGE_CLEANUP_TIMEOUT_SECS: u64 = 60;
+const STAGE_CLEANUP_TASK_ID_PLACEHOLDER: &str = "{task_id}";
 
 fn default_max_concurrent_tasks() -> usize {
     DEFAULT_MAX_CONCURRENT_TASKS
@@ -244,6 +248,13 @@ pub struct TaskDispatchConfig {
     pub lkg_promote_cmd: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_cmd: Option<Vec<String>>,
+    /// Optional best-effort command invoked when a dispatched task transitions to
+    /// `status:blocked`, `status:cancelled`, or `circuit-open` without promoting (never on normal
+    /// `approved`/`done`). Substitutes `{task_id}` in arguments after `argv[0]` and sets
+    /// `IMP_TASK_ID=<task_id>` in the child environment. Omitted when empty so older
+    /// `deny_unknown_fields` rollback binaries keep parsing configs that do not set it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_cleanup_cmd: Vec<String>,
     #[serde(default = "default_true")]
     pub require_review_approval: bool,
     /// When `true`, automatically resets a non-external-pause `circuit_open` breaker and unparks
@@ -294,6 +305,7 @@ impl Default for TaskDispatchConfig {
             canary_verify_cmd: None,
             lkg_promote_cmd: None,
             rollback_cmd: None,
+            stage_cleanup_cmd: Vec::new(),
             require_review_approval: true,
             auto_clear_circuit_on_upgrade: false,
             promotion_rev: None,
@@ -325,6 +337,16 @@ impl TaskDispatchConfig {
         }
         if self.submit_cmd.as_ref().is_some_and(Vec::is_empty) {
             return Err("task_dispatch.submit_cmd must be non-empty when set".into());
+        }
+        if let Some(prog) = self.stage_cleanup_cmd.first() {
+            if prog.trim().is_empty() {
+                return Err(
+                    "task_dispatch.stage_cleanup_cmd[0] must be a non-empty executable".into(),
+                );
+            }
+            if self.stage_cleanup_cmd.iter().any(|a| a.contains('\0')) {
+                return Err("task_dispatch.stage_cleanup_cmd must not contain NUL bytes".into());
+            }
         }
         let mut seen_tags = HashSet::new();
         for (raw_tag, raw_model) in &self.model_by_tag {
@@ -520,7 +542,7 @@ pub struct SubmitReceipt {
     pub summary: String,
 }
 
-/// Result of running `:7701` canary verification and LKG promotion for an approved task.
+/// Result of running `dev` canary verification and LKG promotion for an approved task.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromotionReceipt {
     pub canary_passed: bool,
@@ -794,6 +816,76 @@ async fn run_gate_cmd(
     Ok(if stdout.is_empty() { format!("{stage} ok") } else { stdout })
 }
 
+fn stage_cleanup_timeout(cfg: &TaskDispatchConfig) -> Duration {
+    Duration::from_secs(cfg.gate_cmd_timeout_secs.clamp(1, DEFAULT_STAGE_CLEANUP_TIMEOUT_SECS))
+}
+
+fn expand_stage_cleanup_args<'a>(
+    argv: &'a [String],
+    task_id: &str,
+) -> Result<(&'a str, Vec<String>), String> {
+    let Some((prog, args)) = argv.split_first() else {
+        return Err("stage_cleanup_cmd is empty".into());
+    };
+    if prog.trim().is_empty() {
+        return Err("stage_cleanup_cmd[0] is empty".into());
+    }
+    if task_id.is_empty()
+        || task_id.trim() != task_id
+        || task_id.contains('\0')
+        || task_id.starts_with('-')
+    {
+        return Err(format!("unsafe task_id '{task_id}'"));
+    }
+    let expanded =
+        args.iter().map(|a| a.replace(STAGE_CLEANUP_TASK_ID_PLACEHOLDER, task_id)).collect();
+    Ok((prog.as_str(), expanded))
+}
+
+async fn run_stage_cleanup_cmd(argv: &[String], task_id: &str, timeout: Duration) {
+    let (prog, expanded) = match expand_stage_cleanup_args(argv, task_id) {
+        Ok(parts) => parts,
+        Err(err) => {
+            eprintln!("[task_dispatch] stage_cleanup_cmd skipped for '{task_id}': {err}");
+            return;
+        }
+    };
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(&expanded);
+    scrub_std_child_env(&mut cmd, &[]);
+    cmd.env("IMP_TASK_ID", task_id);
+    match run_command_pgid(cmd, None, timeout, None).await {
+        Ok(CommandRunOutcome::Exited { code: 0, .. }) => {
+            eprintln!("[task_dispatch] stage_cleanup_cmd completed for '{task_id}'");
+        }
+        Ok(CommandRunOutcome::Exited { code, stdout, stderr }) => {
+            let err = String::from_utf8_lossy(&stderr).trim().to_string();
+            let detail = if err.is_empty() {
+                String::from_utf8_lossy(&stdout).trim().to_string()
+            } else {
+                err
+            };
+            eprintln!(
+                "[task_dispatch] stage_cleanup_cmd exited {code} for '{task_id}' (ignored): {detail}"
+            );
+        }
+        Ok(CommandRunOutcome::TimedOut) => {
+            eprintln!(
+                "[task_dispatch] stage_cleanup_cmd timed out after {}s for '{task_id}' (ignored)",
+                timeout.as_secs()
+            );
+        }
+        Ok(CommandRunOutcome::Cancelled) => {
+            eprintln!("[task_dispatch] stage_cleanup_cmd cancelled for '{task_id}' (ignored)");
+        }
+        Err(err) => {
+            eprintln!(
+                "[task_dispatch] stage_cleanup_cmd failed to run '{prog}' for '{task_id}' (ignored): {err}"
+            );
+        }
+    }
+}
+
 #[async_trait]
 impl CanaryPromotionGate for CmdCanaryPromotionGate {
     async fn submit(&self, task: &Node) -> Result<Option<SubmitReceipt>, GateError> {
@@ -914,6 +1006,11 @@ pub struct TaskDispatchRecord {
     pub submitted_cl: Option<u64>,
     #[serde(default)]
     pub parked: bool,
+    /// True once `stage_cleanup_cmd` has been triggered for the current abandoned
+    /// (`blocked`/`cancelled`/`circuit-open`) transition; cleared when the task returns to an
+    /// active/queued state so a subsequent abandonment triggers cleanup again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stage_cleaned: bool,
     /// Per-`(role, seat)` lifecycle, tape-resume, and retry state (keyed by [`role_slot_key`]).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub role_slots: BTreeMap<String, RoleSlotState>,
@@ -4689,32 +4786,61 @@ impl TaskDispatcher {
                         };
                         let res = this.execute_promotion_pipeline(&approved_task).await;
                         let caller = this.caller();
-                        let _lg = lock_or_recover(&this.ledger_lock);
-                        match this.load_ledger() {
-                            Ok(mut bg_ledger) => {
-                                let mut bg_snap = Some(bg_ledger.clone());
-                                let mut bg_rep = DispatchSweepReport::default();
-                                let mut bg_ctx = PromotionCtx {
-                                    caller: &caller,
-                                    ledger: &mut bg_ledger,
-                                    saved_snapshot: &mut bg_snap,
-                                    now_ms: now_epoch_ms(),
-                                    report: &mut bg_rep,
-                                };
-                                if let Err(err) =
-                                    this.apply_promotion_outcome(&mut bg_ctx, &task_id, res)
-                                {
+                        let bg_cfg = this.effective_config();
+                        let bg_cleanups = {
+                            let _lg = lock_or_recover(&this.ledger_lock);
+                            match this.load_ledger() {
+                                Ok(mut bg_ledger) => {
+                                    let mut bg_snap = Some(bg_ledger.clone());
+                                    let mut bg_rep = DispatchSweepReport::default();
+                                    let mut bg_ctx = PromotionCtx {
+                                        caller: &caller,
+                                        ledger: &mut bg_ledger,
+                                        saved_snapshot: &mut bg_snap,
+                                        now_ms: now_epoch_ms(),
+                                        report: &mut bg_rep,
+                                    };
+                                    if let Err(err) =
+                                        this.apply_promotion_outcome(&mut bg_ctx, &task_id, res)
+                                    {
+                                        eprintln!(
+                                            "[task_dispatch] background promotion commit failed for '{task_id}': {err}"
+                                        );
+                                    }
+                                    if bg_rep.circuit_opened.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        let pending = this.collect_pending_stage_cleanups(
+                                            &bg_cfg,
+                                            &mut bg_ledger,
+                                            &bg_rep.circuit_opened,
+                                        );
+                                        if let Err(err) =
+                                            this.save_ledger_if_dirty(&bg_ledger, &mut bg_snap)
+                                        {
+                                            eprintln!(
+                                                "[task_dispatch] background stage-cleanup ledger save failed for '{task_id}': {err}"
+                                            );
+                                        }
+                                        pending
+                                    }
+                                }
+                                Err(err) => {
                                     eprintln!(
-                                        "[task_dispatch] background promotion commit failed for '{task_id}': {err}"
+                                        "[task_dispatch] background promotion ledger load failed for '{task_id}': {err}"
                                     );
+                                    Vec::new()
                                 }
                             }
-                            Err(err) => {
-                                eprintln!(
-                                    "[task_dispatch] background promotion ledger load failed for '{task_id}': {err}"
-                                );
-                            }
-                        }
+                        };
+                        let cleanup_timeout = stage_cleanup_timeout(&bg_cfg);
+                        Self::execute_stage_cleanups(
+                            bg_cfg.stage_cleanup_cmd,
+                            bg_cleanups,
+                            cleanup_timeout,
+                            false,
+                        )
+                        .await;
                     });
                 }
             }
@@ -5365,18 +5491,31 @@ impl TaskDispatcher {
             &mut report,
         )
         .await?;
-        {
+        let pending_stage_cleanups = {
             let _lg = lock_or_recover(&self.ledger_lock);
             let mut end_ledger = self.load_ledger()?;
             let mut end_snap = Some(end_ledger.clone());
             self.retire_terminal_role_slots(&mut end_ledger, now_ms, &mut report);
+            let pending = self.collect_pending_stage_cleanups(
+                &eff_cfg,
+                &mut end_ledger,
+                &report.circuit_opened,
+            );
             if end_ledger.active_boot_token.as_deref() != Some(self.boot_token.as_str())
                 && end_ledger != DispatchLedger::default()
             {
                 end_ledger.active_boot_token = Some(self.boot_token.clone());
             }
             self.save_ledger_if_dirty(&end_ledger, &mut end_snap)?;
-        }
+            pending
+        };
+        Self::execute_stage_cleanups(
+            eff_cfg.stage_cleanup_cmd.clone(),
+            pending_stage_cleanups,
+            stage_cleanup_timeout(&eff_cfg),
+            spawn_bg_promotions,
+        )
+        .await;
         if let Err(err) = self.reap_stale_ephemeral_workers(now_ms, &mut report).await {
             eprintln!("[task_dispatch] ephemeral worker reap sweep skipped: {err}");
         }
@@ -5384,6 +5523,94 @@ impl TaskDispatcher {
             eprintln!("[task_dispatch] workspace GC sweep skipped: {err}");
         }
         Ok(report)
+    }
+
+    fn collect_pending_stage_cleanups(
+        &self,
+        cfg: &TaskDispatchConfig,
+        ledger: &mut DispatchLedger,
+        circuit_opened: &[String],
+    ) -> Vec<String> {
+        if cfg.stage_cleanup_cmd.is_empty() {
+            return Vec::new();
+        }
+        let tripped: HashSet<&str> = circuit_opened.iter().map(String::as_str).collect();
+        let task_ids: Vec<String> = ledger.tasks.keys().cloned().collect();
+        let mut pending = Vec::new();
+        for task_id in task_ids {
+            let node = match self.store.node_get(&task_id) {
+                Ok(n) => n.filter(|n| !n.deleted),
+                Err(err) => {
+                    eprintln!(
+                        "[task_dispatch] stage_cleanup_cmd lookup skipped for '{task_id}': {err}"
+                    );
+                    continue;
+                }
+            };
+            let Some(rec) = ledger.tasks.get_mut(&task_id) else {
+                continue;
+            };
+            let was_tripped = tripped.contains(task_id.as_str());
+            let was_dispatched = rec.dispatch_attempts > 0
+                || rec.last_worker.is_some()
+                || rec.last_workspace_id.is_some()
+                || !rec.role_slots.is_empty()
+                || was_tripped
+                || node.as_ref().is_some_and(|n| {
+                    n.body.get("auto_dispatched").and_then(Value::as_bool) == Some(true)
+                });
+            if !was_dispatched {
+                continue;
+            }
+            let cur_status = node
+                .as_ref()
+                .and_then(|n| status_of(&n.tags, &n.body))
+                .map(|s| s.trim().to_ascii_lowercase());
+            let has_circuit_open = was_tripped
+                || node.as_ref().is_some_and(|n| {
+                    has_tag(&n.tags, TAG_CIRCUIT_OPEN)
+                        || n.body.get("circuit_open").and_then(Value::as_bool) == Some(true)
+                });
+            let is_done = cur_status.as_deref() == Some("done");
+            let is_abandoned = !is_done
+                && (matches!(cur_status.as_deref(), Some("blocked" | "cancelled" | "canceled"))
+                    || has_circuit_open);
+            if is_abandoned {
+                if !rec.stage_cleaned || was_tripped {
+                    rec.stage_cleaned = true;
+                    pending.push(task_id);
+                }
+            } else if rec.stage_cleaned
+                && matches!(
+                    cur_status.as_deref(),
+                    Some("todo" | "in_progress" | "in_review" | "approved")
+                )
+            {
+                rec.stage_cleaned = false;
+            }
+        }
+        pending
+    }
+
+    async fn execute_stage_cleanups(
+        argv: Vec<String>,
+        task_ids: Vec<String>,
+        timeout: Duration,
+        background: bool,
+    ) {
+        if argv.is_empty() || task_ids.is_empty() {
+            return;
+        }
+        let fut = async move {
+            for task_id in task_ids {
+                run_stage_cleanup_cmd(&argv, &task_id, timeout).await;
+            }
+        };
+        if background {
+            tokio::spawn(fut);
+        } else {
+            fut.await;
+        }
     }
 
     fn read_events_since_bounded(&self, since: u64) -> (Vec<StoreEvent>, bool) {

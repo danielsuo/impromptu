@@ -39,18 +39,27 @@
       text-transform: lowercase;
     }
 
+    .imp-cb-lang:empty::before {
+      content: 'text';
+    }
+
     .imp-cb-copy {
       display: inline-flex;
       align-items: center;
       justify-content: center;
+      gap: var(--imp-space-1);
       min-inline-size: var(--imp-control-xs);
       min-block-size: var(--imp-control-xs);
       padding-block: 0;
-      padding-inline: var(--imp-space-1);
+      padding-inline: var(--imp-space-2);
       border: var(--imp-border-width) solid transparent;
       border-radius: var(--imp-radius-xs);
       background-color: transparent;
       color: var(--imp-fg-muted);
+      font-family: var(--imp-font-sans);
+      font-size: var(--imp-fs-2xs);
+      font-weight: var(--imp-fw-medium);
+      line-height: var(--imp-lh-control);
       cursor: pointer;
       touch-action: manipulation;
       transition-property: transform;
@@ -58,8 +67,16 @@
       transition-timing-function: var(--imp-ease-standard);
     }
 
+    .imp-cb-copy::after {
+      content: 'Copy';
+    }
+
     :scope[data-copied] .imp-cb-copy {
       color: var(--imp-on-ok-soft);
+    }
+
+    :scope[data-copied] .imp-cb-copy::after {
+      content: 'Copied';
     }
 
     @media (hover: hover) and (pointer: fine) {

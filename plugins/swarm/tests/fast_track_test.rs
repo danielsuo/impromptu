@@ -46,7 +46,12 @@ fn file_stat(path: &str, added: usize, deleted: usize) -> DiffFileStat {
 }
 
 fn report(change_id: &str, hash: &str, files: Vec<DiffFileStat>) -> DiffStatReport {
-    DiffStatReport { change_id: change_id.into(), snapshot_hash: hash.into(), files }
+    DiffStatReport {
+        change_id: change_id.into(),
+        snapshot_hash: hash.into(),
+        files,
+        generated_lines: None,
+    }
 }
 
 fn write_exec(path: &Path, body: &str) {
@@ -330,16 +335,36 @@ fn thread_messages(store: &Store, thread_id: &str) -> Vec<String> {
 fn config_defaults_safe_and_preserves_rollback_serialization() {
     let def = ReviewFastTrackConfig::default();
     assert!(!def.enabled, "OSS default must be disabled");
-    assert_eq!(def.max_non_test_lines, 49);
-    assert_eq!(def.max_total_lines, 120);
+    assert_eq!(def.max_non_test_lines, 100);
+    assert_eq!(def.max_total_lines, 500);
     assert_eq!(def.timeout_secs, 15);
     assert!(def.diff_cmd.is_none());
     def.validate().unwrap();
 
-    // `TaskDispatchConfig` must never emit `review_fast_track` into `[swarm.task_dispatch]`.
+    // `max_total_lines = 0` is valid and means unlimited test lines while `max_non_test_lines`
+    // stays enforced; `max_non_test_lines = 0` is rejected.
+    ReviewFastTrackConfig {
+        enabled: true,
+        max_non_test_lines: 100,
+        max_total_lines: 0,
+        ..Default::default()
+    }
+    .validate()
+    .unwrap();
+    assert!(ReviewFastTrackConfig {
+        enabled: true,
+        max_non_test_lines: 0,
+        ..Default::default()
+    }
+    .validate()
+    .is_err());
+
+    // `TaskDispatchConfig` must never emit `review_fast_track` or empty `stage_cleanup_cmd` into
+    // `[swarm.task_dispatch]`.
     let td = TaskDispatchConfig { review_fast_track: enabled_cfg(), ..Default::default() };
     let serialized = serde_json::to_value(&td).unwrap();
     assert!(serialized.get("review_fast_track").is_none());
+    assert!(serialized.get("stage_cleanup_cmd").is_none());
 
     // Strict unknown-field and bound rejection.
     let bad_unknown = json!({ "swarm": { "review_fast_track": { "enabled": true, "bogus": 1 } } });
@@ -415,31 +440,22 @@ fn evaluate_fast_track_allowlist_boundaries_and_scopes() {
             file_stat("plugins/workbench/README.md", 3, 0),
             file_stat("plugins/workbench/ui/icon.svg", 2, 0),
             file_stat("plugins/workbench/ui/page.html", 1, 0),
+            file_stat("plugins/workbench/ui/widget.tsx", 4, 0),
+            file_stat("plugins/workbench/ui/app.webmanifest", 2, 0),
+            file_stat("plugins/workbench/ui/widget.test.tsx", 12, 0),
         ],
     );
     assert!(matches!(
         evaluate_fast_track(&cfg, "11", &same_plugin_doc, 1),
-        FastTrackDecision::Eligible(_)
+        FastTrackDecision::Eligible(r) if r.non_test_lines == 12 && r.test_lines == 12
     ));
 
-    // Exact line-count boundaries: 49 ok, 50 rejected, 60 rejected; total 120 ok, 121 rejected.
-    assert!(matches!(
-        evaluate_fast_track(&cfg, "12", &report("12", HASH_A, vec![file_stat("ui/a.ts", 49, 0)]), 1),
-        FastTrackDecision::Eligible(_)
-    ));
-    assert!(matches!(
-        evaluate_fast_track(&cfg, "12", &report("12", HASH_A, vec![file_stat("ui/a.ts", 25, 25)]), 1),
-        FastTrackDecision::Ineligible(_)
-    ));
-    assert!(matches!(
-        evaluate_fast_track(&cfg, "12", &report("12", HASH_A, vec![file_stat("ui/a.ts", 60, 0)]), 1),
-        FastTrackDecision::Ineligible(_)
-    ));
+    // Exact line-count boundaries: 100 ok, 101 rejected; total 500 ok, 501 rejected.
     assert!(matches!(
         evaluate_fast_track(
             &cfg,
             "12",
-            &report("12", HASH_A, vec![file_stat("ui/a.ts", 40, 0), file_stat("ui/a.test.ts", 80, 0)]),
+            &report("12", HASH_A, vec![file_stat("ui/a.ts", 60, 40)]),
             1,
         ),
         FastTrackDecision::Eligible(_)
@@ -448,7 +464,67 @@ fn evaluate_fast_track_allowlist_boundaries_and_scopes() {
         evaluate_fast_track(
             &cfg,
             "12",
-            &report("12", HASH_A, vec![file_stat("ui/a.ts", 40, 0), file_stat("ui/a.test.ts", 81, 0)]),
+            &report("12", HASH_A, vec![file_stat("ui/a.ts", 51, 50)]),
+            1,
+        ),
+        FastTrackDecision::Ineligible(_)
+    ));
+    assert!(matches!(
+        evaluate_fast_track(
+            &cfg,
+            "12",
+            &report("12", HASH_A, vec![file_stat("ui/a.ts", 101, 0)]),
+            1,
+        ),
+        FastTrackDecision::Ineligible(_)
+    ));
+    assert!(matches!(
+        evaluate_fast_track(
+            &cfg,
+            "12",
+            &report(
+                "12",
+                HASH_A,
+                vec![file_stat("ui/a.ts", 100, 0), file_stat("ui/a.test.ts", 400, 0)],
+            ),
+            1,
+        ),
+        FastTrackDecision::Eligible(_)
+    ));
+    assert!(matches!(
+        evaluate_fast_track(
+            &cfg,
+            "12",
+            &report(
+                "12",
+                HASH_A,
+                vec![file_stat("ui/a.ts", 100, 0), file_stat("ui/a.test.ts", 401, 0)],
+            ),
+            1,
+        ),
+        FastTrackDecision::Ineligible(_)
+    ));
+
+    // `max_total_lines = 0` allows unlimited test lines while still capping `non_test_lines`.
+    let unlimited_tests = ReviewFastTrackConfig { max_total_lines: 0, ..enabled_cfg() };
+    assert!(matches!(
+        evaluate_fast_track(
+            &unlimited_tests,
+            "12",
+            &report(
+                "12",
+                HASH_A,
+                vec![file_stat("ui/a.ts", 100, 0), file_stat("ui/a.test.ts", 900, 0)],
+            ),
+            1,
+        ),
+        FastTrackDecision::Eligible(r) if r.non_test_lines == 100 && r.total_lines == 1000
+    ));
+    assert!(matches!(
+        evaluate_fast_track(
+            &unlimited_tests,
+            "12",
+            &report("12", HASH_A, vec![file_stat("ui/a.ts", 101, 0)]),
             1,
         ),
         FastTrackDecision::Ineligible(_)
@@ -490,12 +566,24 @@ fn evaluate_fast_track_denylist_modes_renames_and_spoofed_ids() {
         "plugins/workbench/ui/msg.proto",
         "plugins/workbench/Cargo.toml",
         "plugins/workbench/Cargo.lock",
+        "plugins/workbench/Cargo.toml.orig",
         "plugins/workbench/plugin.toml",
         "plugins/workbench/ui/build.sh",
         "plugins/workbench/ui/gen.py",
         "plugins/workbench/ui/tsconfig.json",
         "plugins/workbench/ui/cfg.yaml",
+        "plugins/workbench/ui/hand_written.js",
+        "plugins/workbench/ui/tests/foo.test.js",
+        "plugins/workbench/asset_manifest.json",
+        "ui/app.js",
+        "ui/app.js.map",
+        "ui/dist/embedded_assets.in",
+        "ui/dist/custom-elements.json",
+        "ui/tests/asset_manifest.json",
+        "ui/tests/dist/a.js",
+        "ui/dist/dist/a.js",
         "verifiers/README.md",
+        "verifiers/check.sh",
         "systemd/unit.service",
         "ui/scripts/gen_cem.ts",
         "core/README.md",
@@ -517,6 +605,27 @@ fn evaluate_fast_track_denylist_modes_renames_and_spoofed_ids() {
         );
     }
 
+    // A 2-line denied file alongside a valid UI `.ts` edit still requires 1/1 review.
+    for path in [
+        "plugins/workbench/src/lib.rs",
+        "plugins/workbench/plugin.toml",
+        "plugins/workbench/BUILD",
+        "verifiers/check.sh",
+        "plugins/workbench/ui/hand_written.js",
+        "plugins/workbench/ui/dist/embedded_assets.in",
+        "plugins/workbench/ui/dist/custom-elements.json",
+    ] {
+        let rep = report(
+            "20",
+            HASH_A,
+            vec![file_stat("plugins/workbench/ui/topbar.ts", 5, 0), file_stat(path, 2, 0)],
+        );
+        assert!(
+            matches!(evaluate_fast_track(&cfg, "20", &rep, 1), FastTrackDecision::Ineligible(_)),
+            "expected mixed diff with '{path}' to fail closed"
+        );
+    }
+
     // Binary & special file modes fail closed.
     let mut bin = file_stat("ui/logo.svg", 1, 0);
     bin.binary = true;
@@ -524,7 +633,7 @@ fn evaluate_fast_track_denylist_modes_renames_and_spoofed_ids() {
         evaluate_fast_track(&cfg, "20", &report("20", HASH_A, vec![bin]), 1),
         FastTrackDecision::Ineligible(_)
     ));
-    let mut special = file_stat("ui/app.js", 1, 0);
+    let mut special = file_stat("ui/app.ts", 1, 0);
     special.special_mode = true;
     assert!(matches!(
         evaluate_fast_track(&cfg, "20", &report("20", HASH_A, vec![special]), 1),
@@ -582,8 +691,8 @@ fn evaluate_fast_track_denylist_modes_renames_and_spoofed_ids() {
 fn evaluate_fast_track_dist_bundle_rule() {
     let cfg = enabled_cfg();
 
-    // 10-line `.ts` + matching `dist/*.js` and `dist/*.js.map` qualifies; dist excluded from
-    // `non_test_lines` and counted in `total_lines`.
+    // 10-line `.ts` + `dist/*.{js,css,map}` qualifies; generated lines are tracked in `dist_lines`
+    // and excluded from both `non_test_lines` and `total_lines`.
     let ok = report(
         "30",
         HASH_A,
@@ -591,58 +700,132 @@ fn evaluate_fast_track_dist_bundle_rule() {
             file_stat("plugins/workbench/ui/topbar.ts", 6, 4),
             file_stat("plugins/workbench/ui/dist/topbar.js", 8, 4),
             file_stat("plugins/workbench/ui/dist/topbar.js.map", 1, 1),
+            file_stat("plugins/workbench/ui/dist/topbar.css.map", 2, 0),
         ],
     );
     match evaluate_fast_track(&cfg, "30", &ok, 1) {
         FastTrackDecision::Eligible(r) => {
             assert_eq!(r.non_test_lines, 10);
-            assert_eq!(r.dist_lines, 14);
-            assert_eq!(r.total_lines, 24);
+            assert_eq!(r.dist_lines, 16);
+            assert_eq!(r.total_lines, 10);
         }
         FastTrackDecision::Ineligible(why) => panic!("expected eligible, got: {why}"),
     }
 
-    // 45-line `ui/core/app.ts` + 45-line `ui/dist/core/app.js` is not double-counted against < 50.
-    let nested = report(
-        "31",
+    // `task-20`-shaped diff: 45 non-test TS/CSS lines + 180 test lines + rebuilt
+    // `plugins/models/ui/dist/*.js` + shared `ui/dist/asset_manifest.json` qualifies (both with
+    // raw generated line counts > 500 and with zeroed `0/0` counts from `diff-stat`).
+    for (dist_a, manifest_a, expected_dist) in [(520, 40, 560), (0, 0, 0)] {
+        let task20 = report(
+            "31",
+            HASH_A,
+            vec![
+                file_stat("plugins/models/ui/quota.ts", 20, 10),
+                file_stat("plugins/models/ui/quota_guardrails.ts", 5, 5),
+                file_stat("plugins/models/ui/quota.css", 0, 5),
+                file_stat("plugins/models/ui/dist/quota.js", dist_a, 0),
+                file_stat("plugins/models/ui/dist/quota_guardrails.js", 0, 0),
+                file_stat("ui/dist/asset_manifest.json", manifest_a, 0),
+                file_stat("plugins/models/ui/tests/models_ui.test.ts", 120, 60),
+            ],
+        );
+        match evaluate_fast_track(&cfg, "31", &task20, 1) {
+            FastTrackDecision::Eligible(r) => {
+                assert_eq!(r.scope, "plugins/models");
+                assert_eq!(r.non_test_lines, 45);
+                assert_eq!(r.test_lines, 180);
+                assert_eq!(r.dist_lines, expected_dist);
+                assert_eq!(r.total_lines, 225);
+            }
+            FastTrackDecision::Ineligible(why) => panic!("expected task-20 eligible, got: {why}"),
+        }
+    }
+
+    // Packed `ui/dist/{boot.js,boot.css,theme.css,asset_manifest.json}` (no 1:1 source stem)
+    // qualifies and does not push `total_lines` past `max_total_lines`.
+    let bundled = report(
+        "31b",
         HASH_A,
-        vec![file_stat("ui/core/app.ts", 45, 0), file_stat("ui/dist/core/app.js", 45, 0)],
+        vec![
+            file_stat("ui/theme/tokens.css", 12, 4),
+            file_stat("ui/dist/boot.js", 400, 400),
+            file_stat("ui/dist/boot.css", 50, 50),
+            file_stat("ui/dist/theme.css", 80, 80),
+            file_stat("ui/dist/asset_manifest.json", 4, 4),
+        ],
     );
     assert!(matches!(
-        evaluate_fast_track(&cfg, "31", &nested, 1),
-        FastTrackDecision::Eligible(r) if r.non_test_lines == 45 && r.total_lines == 90
+        evaluate_fast_track(&cfg, "31b", &bundled, 1),
+        FastTrackDecision::Eligible(r) if r.non_test_lines == 16 && r.total_lines == 16 && r.dist_lines == 1068
     ));
 
-    // Standalone `dist/*.js` fails closed.
+    // Optional `generated_lines` wire field deserializes cleanly and is ignored against caps,
+    // while still failing closed on doc-only or test-only diffs when `generated_lines > 0`.
+    let with_gen: DiffStatReport = serde_json::from_value(json!({
+        "change_id": "31c",
+        "snapshot_hash": HASH_A,
+        "files": [
+            { "path": "plugins/models/ui/quota.ts", "added": 10, "deleted": 0 },
+            { "path": "plugins/models/ui/dist/quota.js", "added": 0, "deleted": 0 }
+        ],
+        "generated_lines": 600
+    }))
+    .unwrap();
     assert!(matches!(
-        evaluate_fast_track(
-            &cfg,
-            "32",
-            &report("32", HASH_A, vec![file_stat("plugins/workbench/ui/dist/topbar.js", 2, 0)]),
-            1,
-        ),
+        evaluate_fast_track(&cfg, "31c", &with_gen, 1),
+        FastTrackDecision::Eligible(r) if r.non_test_lines == 10 && r.total_lines == 10 && r.dist_lines == 600
+    ));
+    let mut doc_with_gen = report("31d", HASH_A, vec![file_stat("docs/guide.md", 3, 0)]);
+    doc_with_gen.generated_lines = Some(10);
+    assert!(matches!(
+        evaluate_fast_track(&cfg, "31d", &doc_with_gen, 1),
         FastTrackDecision::Ineligible(_)
     ));
-
-    // Mismatched stem fails closed.
+    doc_with_gen.generated_lines = Some(0);
     assert!(matches!(
-        evaluate_fast_track(
-            &cfg,
-            "33",
-            &report(
-                "33",
-                HASH_A,
-                vec![
-                    file_stat("plugins/workbench/ui/topbar.ts", 5, 0),
-                    file_stat("plugins/workbench/ui/dist/shell.js", 5, 0),
-                ],
+        evaluate_fast_track(&cfg, "31d", &doc_with_gen, 1),
+        FastTrackDecision::Eligible(_)
+    ));
+
+    // Standalone `dist/*.js` (non-zero or zeroed) and standalone `asset_manifest.json` fail closed.
+    for (path, added) in [
+        ("plugins/workbench/ui/dist/topbar.js", 2),
+        ("plugins/workbench/ui/dist/topbar.js", 0),
+        ("ui/dist/asset_manifest.json", 4),
+    ] {
+        assert!(
+            matches!(
+                evaluate_fast_track(&cfg, "32", &report("32", HASH_A, vec![file_stat(path, added, 0)]), 1),
+                FastTrackDecision::Ineligible(_)
             ),
-            1,
-        ),
-        FastTrackDecision::Ineligible(_)
-    ));
+            "expected standalone '{path}' (added={added}) to fail closed"
+        );
+    }
 
-    // Oversized dist delta (> source * 3 + 10 = 16 for 2-line source) fails closed.
+    // Cross-plugin `dist/` or cross-plugin `asset_manifest.json` fails closed.
+    for other in [
+        "plugins/workbench/ui/dist/shell.js",
+        "plugins/workbench/ui/dist/asset_manifest.json",
+    ] {
+        assert!(
+            matches!(
+                evaluate_fast_track(
+                    &cfg,
+                    "33",
+                    &report(
+                        "33",
+                        HASH_A,
+                        vec![file_stat("plugins/models/ui/quota.ts", 5, 0), file_stat(other, 2, 0)],
+                    ),
+                    1,
+                ),
+                FastTrackDecision::Ineligible(_)
+            ),
+            "expected cross-plugin generated artifact '{other}' to fail closed"
+        );
+    }
+
+    // Mixing a non-UI doc file with generated `dist/` artifacts fails closed.
     assert!(matches!(
         evaluate_fast_track(
             &cfg,
@@ -651,8 +834,9 @@ fn evaluate_fast_track_dist_bundle_rule() {
                 "34",
                 HASH_A,
                 vec![
+                    file_stat("plugins/workbench/README.md", 2, 0),
                     file_stat("plugins/workbench/ui/topbar.ts", 2, 0),
-                    file_stat("plugins/workbench/ui/dist/topbar.js", 17, 0),
+                    file_stat("plugins/workbench/ui/dist/topbar.js", 2, 0),
                 ],
             ),
             1,
@@ -660,7 +844,7 @@ fn evaluate_fast_track_dist_bundle_rule() {
         FastTrackDecision::Ineligible(_)
     ));
 
-    // 0-line source with non-zero dist fails closed.
+    // 0-line source with generated `dist/` fails closed.
     assert!(matches!(
         evaluate_fast_track(
             &cfg,
@@ -678,25 +862,7 @@ fn evaluate_fast_track_dist_bundle_rule() {
         FastTrackDecision::Ineligible(_)
     ));
 
-    // Dist pushing `total_lines` past 120 fails closed even within 3x+10 ratio.
-    assert!(matches!(
-        evaluate_fast_track(
-            &cfg,
-            "36",
-            &report(
-                "36",
-                HASH_A,
-                vec![
-                    file_stat("plugins/workbench/ui/topbar.ts", 40, 0),
-                    file_stat("plugins/workbench/ui/dist/topbar.js", 85, 0),
-                ],
-            ),
-            1,
-        ),
-        FastTrackDecision::Ineligible(_)
-    ));
-
-    // Test `.ts` cannot authorize a `dist/` artifact, and renamed `dist/` fails closed.
+    // Test `.ts` cannot authorize a `dist/` artifact, and renamed generated files fail closed.
     assert!(matches!(
         evaluate_fast_track(
             &cfg,
@@ -724,6 +890,17 @@ fn evaluate_fast_track_dist_bundle_rule() {
                 HASH_A,
                 vec![file_stat("plugins/workbench/ui/topbar.ts", 2, 0), renamed_dist],
             ),
+            1,
+        ),
+        FastTrackDecision::Ineligible(_)
+    ));
+    let mut renamed_manifest = file_stat("ui/dist/asset_manifest.json", 2, 0);
+    renamed_manifest.old_path = Some("ui/dist/old.js".into());
+    assert!(matches!(
+        evaluate_fast_track(
+            &cfg,
+            "39",
+            &report("39", HASH_A, vec![file_stat("ui/a.ts", 2, 0), renamed_manifest]),
             1,
         ),
         FastTrackDecision::Ineligible(_)
@@ -798,6 +975,33 @@ async fn dispatcher_fast_tracks_small_ui_cl_without_spawning_reviewer() {
         "missing fast-track audit comment in {msgs:?}"
     );
 
+    // Also fast-track a 75-line TS/CSS + rebuilt `dist/*.js` + `ui/dist/asset_manifest.json` +
+    // 150-line test diff (`task-20` shape) in the same sweep with zero reviewer spawn.
+    provider.set(
+        "42020",
+        Ok(report(
+            "42020",
+            HASH_A,
+            vec![
+                file_stat("plugins/models/ui/quota.ts", 35, 20),
+                file_stat("plugins/models/ui/quota.css", 10, 10),
+                file_stat("plugins/models/ui/dist/quota.js", 180, 120),
+                file_stat("ui/dist/asset_manifest.json", 12, 12),
+                file_stat("plugins/models/ui/tests/models_ui.test.ts", 100, 50),
+            ],
+        )),
+    );
+    put_in_review_task(&store, "task-20", &[], json!({ "pending_cl": "cl/42020" }));
+    let sweep20 = dispatcher.run_once().await.unwrap();
+    assert_eq!(sweep20.fast_tracked, vec!["task-20"]);
+    assert_eq!(sweep20.promoted, vec!["task-20"]);
+    assert!(sweep20.role_dispatched.is_empty(), "task-20 must not dispatch reviewer pool");
+    assert!(remote.principals().is_empty(), "expected 0 spawned reviewer processes");
+    let done20 = store.node_get("task-20").unwrap().unwrap();
+    assert_eq!(status_of(&done20.tags, &done20.body).as_deref(), Some("done"));
+    let r20 = FastTrackReceipt::from_task_body(&done20.body).unwrap().unwrap();
+    assert_eq!((r20.non_test_lines, r20.test_lines, r20.dist_lines, r20.total_lines), (75, 150, 324, 225));
+
     spawn.handle().shutdown_all().await;
 }
 
@@ -811,7 +1015,7 @@ async fn dispatcher_fails_closed_to_reviewer_for_ineligible_and_spoofed_cls() {
     provider.set("104", Ok(report("104", HASH_A, vec![file_stat("ui/run.sh", 1, 0)])));
     provider.set("105", Ok(report("105", HASH_A, vec![file_stat("verifiers/README.md", 1, 0)])));
     provider.set("106", Ok(report("106", HASH_A, vec![file_stat("ui/../README.md", 1, 0)])));
-    provider.set("107", Ok(report("107", HASH_A, vec![file_stat("ui/big.ts", 60, 0)])));
+    provider.set("107", Ok(report("107", HASH_A, vec![file_stat("ui/big.ts", 101, 0)])));
     provider.set("108", Ok(report("108", HASH_A, vec![file_stat("ui/dist/only.js", 4, 0)])));
     provider.set("109", Err("diff command failed".into()));
     provider.set("110", Ok(report("999", HASH_A, vec![file_stat("ui/a.css", 1, 0)])));

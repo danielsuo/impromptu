@@ -2164,4 +2164,164 @@ describe('Phase 2 M4-B — live Chromium CDP suite', { skip: !chromePath }, () =
       assert.equal(val, 'contain', `${name} overscrollBehaviorY must be 'contain' (got '${val}')`);
     }
   });
+
+  it('task-28: <imp-feed> & <imp-scroll> keep new-message indicator hidden at bottom (short, sub-pixel DPR, wheel, growth, resize, replace) and show/clear when scrolled up', async (t) => {
+    if (!cdp) return t.skip('Chrome unavailable');
+    const r = await cdp.eval<Record<string, unknown>>(`(async () => {
+      const stage = document.getElementById('stage');
+      stage.replaceChildren();
+      const frames = (n = 2) => new Promise((res) => { const s = (k) => k <= 0 ? res() : requestAnimationFrame(() => s(k - 1)); s(n); });
+      const mk = (id, h = 64) => ({ id, h, text: 'Msg ' + id });
+      const feed = document.createElement('imp-feed');
+      feed.style.cssText = 'inline-size:420px;block-size:260px;';
+      feed.renderItem = (it) => {
+        const el = document.createElement('div');
+        el.dataset.row = it.id;
+        el.style.cssText = 'box-sizing:border-box;block-size:' + it.h + 'px;';
+        el.textContent = it.text;
+        return el;
+      };
+      stage.appendChild(feed);
+      const sc = feed.scrollerElement;
+      const jump = feed.querySelector('.imp-feed-jump');
+      const innerAnchor = sc.querySelector(':scope > [data-part="jump-anchor"]');
+      const snap = () => ({
+        pinned: feed.pinned.value,
+        unread: feed.unreadCount.value,
+        hidden: jump.hidden,
+        display: getComputedStyle(jump).display,
+        dist: Math.max(0, sc.scrollHeight - sc.clientHeight - sc.scrollTop),
+      });
+
+      // 1. Short / non-overflowing feed stays pinned with 0 unread across append + loadOlder no-op.
+      feed.items = [mk('s1', 40), mk('s2', 40)];
+      await frames();
+      feed.onLoadOlder = async () => {};
+      await feed.loadOlder();
+      feed.items = [...feed.items, mk('s3', 40)];
+      await frames();
+      const shortFeed = snap();
+
+      // 2. Overflowing feed with fractional heights: stray upward wheel + near-bottom (<= 24px) & sub-pixel offset auto-follow.
+      feed.items = Array.from({ length: 20 }, (_, i) => mk('m' + i, 63.4));
+      await frames();
+      sc.dispatchEvent(new WheelEvent('wheel', { deltaY: -4, bubbles: true, cancelable: true }));
+      sc.scrollTop = Math.max(0, sc.scrollHeight - sc.clientHeight - 0.6);
+      sc.dispatchEvent(new Event('scroll'));
+      feed.items = [...feed.items, mk('m20', 63.4)];
+      await frames();
+      const afterWheelAndSubpx = snap();
+
+      sc.scrollTop = Math.max(0, sc.scrollHeight - sc.clientHeight - 16);
+      sc.dispatchEvent(new Event('scroll'));
+      feed.items = [...feed.items, mk('m21', 80)];
+      await frames();
+      const afterNearBottom = snap();
+
+      // 3. Dynamic row height growth, composer/viewport shrink & --imp-reserve-bottom growth, and display:none cycle stay pinned.
+      const lastRow = feed.querySelector('[data-row="m21"]');
+      lastRow.style.blockSize = '190px';
+      feed.style.blockSize = '180px';
+      feed.style.setProperty('--imp-reserve-bottom', '36px');
+      await frames(3);
+      feed.items = [...feed.items, mk('m22', 64)];
+      await frames();
+      const afterGrowth = snap();
+
+      feed.style.display = 'none';
+      await frames(2);
+      feed.items = [...feed.items, mk('m23', 64)];
+      feed.style.display = '';
+      await frames(3);
+      const afterUnhide = snap();
+
+      // 4. Genuinely scrolled up: 0px jump, count increments, pill visible, inner <imp-scroll> jump-anchor stays hidden.
+      sc.scrollTop = 100;
+      sc.dispatchEvent(new Event('scroll'));
+      await frames();
+      const lockedTop = sc.scrollTop;
+      feed.items = [...feed.items, mk('m24', 64), mk('m25', 64)];
+      await frames();
+      const scrolledUp = {
+        ...snap(),
+        drift: Math.abs(sc.scrollTop - lockedTop),
+        label: jump.textContent.trim(),
+        innerAnchorDisplay: innerAnchor ? getComputedStyle(innerAnchor).display : 'none',
+      };
+
+      // 5. Clicking pill clears & hides synchronously (no lingering exit state).
+      jump.click();
+      const afterClickSync = snap();
+
+      // 6. Scroll up -> append -> manual scroll to bottom + immediate append BEFORE scroll event fires -> 0 unread.
+      sc.scrollTop = 80;
+      sc.dispatchEvent(new Event('scroll'));
+      feed.items = [...feed.items, mk('m26', 64)];
+      sc.scrollTop = sc.scrollHeight - sc.clientHeight;
+      feed.items = [...feed.items, mk('m27', 64)];
+      const afterSyncBottomAppend = snap();
+
+      // 7. Scroll up -> append -> disjoint stream replacement (e.g. channel/thread switch) resets unread & pins.
+      sc.scrollTop = 80;
+      sc.dispatchEvent(new Event('scroll'));
+      feed.items = [...feed.items, mk('m28', 64)];
+      feed.items = Array.from({ length: 12 }, (_, i) => mk('b' + i, 50));
+      await frames();
+      const afterReplace = snap();
+
+      // 8. Scroll up -> append -> viewport grows to fit all items -> clears & hides pill without a scroll event.
+      sc.scrollTop = 0;
+      sc.dispatchEvent(new Event('scroll'));
+      feed.items = [...feed.items, mk('b12', 50)];
+      const beforeGrowUnread = feed.unreadCount.value;
+      feed.style.blockSize = '900px';
+      await frames(3);
+      const afterViewportGrow = { beforeGrowUnread, ...snap() };
+
+      // 9. Standalone <imp-scroll pin="bottom">: sync scroll-to-bottom before append & shrink-to-fit clear unread.
+      const plain = document.createElement('imp-scroll');
+      plain.pin = 'bottom';
+      plain.style.cssText = 'inline-size:300px;block-size:120px;';
+      const addP = (txt) => { const d = document.createElement('div'); d.style.blockSize = '40px'; d.textContent = txt; plain.appendChild(d); };
+      stage.appendChild(plain);
+      for (let i = 0; i < 10; i++) addP('p' + i);
+      await frames();
+      plain.scrollTop = 0;
+      plain.dispatchEvent(new Event('scroll'));
+      addP('p10');
+      await frames();
+      const pJump = plain.querySelector('[data-part="jump"]');
+      const plainUp = { unread: plain.unreadCount.value, hidden: pJump.hidden };
+      plain.scrollTop = plain.scrollHeight - plain.clientHeight;
+      addP('p11');
+      await frames();
+      const plainAfterSyncBot = { unread: plain.unreadCount.value, hidden: pJump.hidden, atBottom: plain.atBottom.value };
+
+      stage.replaceChildren();
+      return {
+        shortFeed, afterWheelAndSubpx, afterNearBottom, afterGrowth, afterUnhide,
+        scrolledUp, afterClickSync, afterSyncBottomAppend, afterReplace, afterViewportGrow,
+        plainUp, plainAfterSyncBot,
+      };
+    })()`);
+
+    for (const key of ['shortFeed', 'afterWheelAndSubpx', 'afterNearBottom', 'afterGrowth', 'afterUnhide', 'afterClickSync', 'afterSyncBottomAppend', 'afterReplace', 'afterViewportGrow']) {
+      const s = r[key] as { pinned: boolean; unread: number; hidden: boolean; display: string; dist: number };
+      assert.equal(s.pinned, true, `${key}: expected pinned`);
+      assert.equal(s.unread, 0, `${key}: expected unread=0`);
+      assert.equal(s.hidden, true, `${key}: expected jump.hidden=true`);
+      assert.equal(s.display, 'none', `${key}: expected display:none`);
+      assert.ok(s.dist <= 2, `${key}: expected dist<=2, got ${s.dist}`);
+    }
+    const up = r['scrolledUp'] as { pinned: boolean; unread: number; hidden: boolean; drift: number; label: string; innerAnchorDisplay: string };
+    assert.equal(up.pinned, false);
+    assert.equal(up.unread, 2);
+    assert.equal(up.hidden, false);
+    assert.ok(up.drift <= 1, `expected <=1px drift while scrolled up, got ${up.drift}`);
+    assert.match(up.label, /2 new/);
+    assert.equal(up.innerAnchorDisplay, 'none', 'inner <imp-scroll> jump pill must stay suppressed inside <imp-feed>');
+    assert.equal((r['afterViewportGrow'] as { beforeGrowUnread: number }).beforeGrowUnread, 1);
+    assert.deepEqual(r['plainUp'], { unread: 1, hidden: false });
+    assert.deepEqual(r['plainAfterSyncBot'], { unread: 0, hidden: true, atBottom: true });
+  });
 });
