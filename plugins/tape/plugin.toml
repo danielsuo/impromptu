@@ -19,6 +19,7 @@ consumes = [
   "app.shutdown",
   "trace.*",
 ]
+reads_edges = ["promoted_to", "dismissed_by"]
 
 [config_schema]
 type = "object"

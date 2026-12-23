@@ -62,7 +62,7 @@ pub fn env_string_list(key: &str) -> Option<Vec<String>> {
     std::env::var(key).ok().map(|raw| parse_env_string_list(&raw))
 }
 
-pub const IMP_VERSION: &str = "0.4.0";
+pub const IMP_VERSION: &str = "0.0.1";
 
 pub(crate) fn is_zero_i32(v: &i32) -> bool { *v == 0 }
 pub(crate) fn put_meta(meta: &mut Value, key: impl Into<String>, val: Value) {
