@@ -222,7 +222,7 @@ pub(crate) async fn handle_post_config(
         crate::auth::validate_auth_dir_outside_stores(&raw_auth_dir, paths).map_err(ApiErr::bad)?;
     }
     if let Some(ui_obj) = next_val.get_mut("ui").and_then(Value::as_object_mut) {
-        for key in ["logo_fg", "logo_bg"] {
+        for key in ["logo_fg", "logo_bg", "logo_accent"] {
             if let Some(val) = ui_obj.get_mut(key) {
                 if let Some(canon) = val
                     .as_str()

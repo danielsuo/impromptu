@@ -1,5 +1,5 @@
-//! Deterministic, font-independent monospace lowercase `i` logo renderer (SVG, PNG, ICO)
-//! and strictly validated `#RGB` / `#RRGGBB` color types for `[ui].logo_fg` / `[ui].logo_bg`.
+//! Deterministic, font-independent Concept B5 Prompt-Cursor `i` logo renderer (SVG, PNG, ICO)
+//! and strictly validated `#RGB` / `#RRGGBB` color types for `[ui].logo_{fg,bg,accent}`.
 
 use crate::ServerConfig;
 use flate2::write::ZlibEncoder;
@@ -11,21 +11,23 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Default logo foreground (warm porcelain off-white, `16.96:1` against [`DEFAULT_LOGO_BG`]).
+// Static default colorway (Concept B5 · M2 Pure Mono Dark, 17.0:1 WCAG AAA; `DEFAULT_LOGO_ACCENT`
+// equals `DEFAULT_LOGO_FG` for solid monochrome cursor, customizable via `[ui].logo_accent`).
 pub const DEFAULT_LOGO_FG: &str = "#fafaf9";
-/// Default logo background (deep obsidian-charcoal harmonizing with Workbench Minimal themes).
 pub const DEFAULT_LOGO_BG: &str = "#18181b";
+pub const DEFAULT_LOGO_ACCENT: &str = "#fafaf9";
 
 /// Cache-busting geometry/rasterization revision appended to [`LogoColors::cache_key`] so
 /// browsers and installed PWAs evict previously cached icons whenever the glyph or renderer changes.
-pub const LOGO_ASSET_REV: &str = "r2";
+pub const LOGO_ASSET_REV: &str = "r3";
 
 /// Canonical `64x64` vector canvas side length.
 const CANVAS: f32 = 64.0;
 const CANVAS_HALF: f32 = 32.0;
 const TILE_RADIUS: f32 = 14.0;
-/// `0.75 * (512 / 64) = 6.0` exact pixels per unit on the `512x512` maskable tile, keeping the
-/// glyph well inside both the W3C 80% safe-zone circle and Android's 61.1% adaptive-icon circle.
+/// `0.75 * (512 / 64) = 6.0` exact pixels per unit on the `512x512` maskable tile (`26.6% >= 20%`
+/// top/bottom safe padding, `> 40%` left/right padding), keeping the glyph well inside both the
+/// W3C 80% safe-zone circle and Android's 61.1% (`66/108`) adaptive-icon circle.
 const MASKABLE_GLYPH_SCALE: f32 = 0.75;
 
 /// Luminance thresholds for adding a subtle flush inset hairline so very dark or very light
@@ -35,33 +37,32 @@ const LIGHT_BG_LUM_MIN: f64 = 0.72;
 const DARK_BG_HAIRLINE_ALPHA: f32 = 0.16;
 const LIGHT_BG_HAIRLINE_ALPHA: f32 = 0.14;
 
-/// Single-path, optically centered slab-serif monospace lowercase `i` body on the `64x64` grid.
-/// Shifted `+1` horizontally to counterbalance the left-only top flag (ink CoM `x = 32.05`,
-/// convex-hull centroid `x = 32.00`) and lifted vertically to `y = 11..49` to counterbalance the
-/// heavy baseline foot against the `8x8` tittle (`0.5 * (CoM_y + bbox_cy) = 32.20`, circular rim
-/// radii: dot `21.24` vs. foot `20.25` / `21.40`):
-/// - tittle dot: `29..37 x 11..19` (`rx=2`)
-/// - top-left flag: `21..37 x 24..30`
-/// - stem: `29..37 x 24..49`
-/// - symmetric baseline foot serif: `21..45 x 43..49`
-pub(crate) const LOGO_GLYPH_BODY_PATH: &str = "M21 24H37V43H45V49H21V43H29V30H21Z";
-pub(crate) const LOGO_GLYPH_DOT_X: u32 = 29;
-pub(crate) const LOGO_GLYPH_DOT_Y: u32 = 11;
+/// Concept B5 Prompt-Cursor `i` geometry on the canonical `64x64` grid (`1 unit = 16px` on the
+/// `1024x1024` B5 reference), mod-4 aligned so `16x16` (`/ 4`), `32x32` (`/ 2`), `64x64`,
+/// `192x192`, `512x512`, and `512x512` maskable (`6 px/unit`) land on exact integer pixel
+/// boundaries with symmetric vertical margins (`12` top, `12` bottom; centered on `y = 32`):
+/// - solid block-cursor tittle (`accent`): `28..36 x 12..20` (`rx=1.25`, `r=20` on `1024x1024`)
+/// - cursor-to-stem gap: `4` (`y = 20..24`, `64px` on `1024x1024`, exact `1px` at `16x16`)
+/// - monospace top-left flag (`fg`): `24..36 x 24..30` (`4`-unit / `64px` left overhang)
+/// - clean footless vertical stem (`fg`): `28..36 x 24..52`
+pub(crate) const LOGO_GLYPH_BODY_PATH: &str = "M24 24H36V52H28V30H24Z";
+pub(crate) const LOGO_GLYPH_DOT_X: u32 = 28;
+pub(crate) const LOGO_GLYPH_DOT_Y: u32 = 12;
 pub(crate) const LOGO_GLYPH_DOT_SIZE: u32 = 8;
-pub(crate) const LOGO_GLYPH_DOT_RX: u32 = 2;
+pub(crate) const LOGO_GLYPH_DOT_RX: &str = "1.25";
+const DOT_RX_UNITS: f32 = 1.25;
 const DOT_BOX: Rect = Rect {
     x0: LOGO_GLYPH_DOT_X as f32,
     y0: LOGO_GLYPH_DOT_Y as f32,
     x1: (LOGO_GLYPH_DOT_X + LOGO_GLYPH_DOT_SIZE) as f32,
     y1: (LOGO_GLYPH_DOT_Y + LOGO_GLYPH_DOT_SIZE) as f32,
-    r: LOGO_GLYPH_DOT_RX as f32,
+    r: DOT_RX_UNITS,
 };
-const FLAG_BOX: Rect = Rect { x0: 21.0, y0: 24.0, x1: 37.0, y1: 30.0, r: 0.0 };
-const STEM_BOX: Rect = Rect { x0: 29.0, y0: 24.0, x1: 37.0, y1: 49.0, r: 0.0 };
-const FOOT_BOX: Rect = Rect { x0: 21.0, y0: 43.0, x1: 45.0, y1: 49.0, r: 0.0 };
+const FLAG_BOX: Rect = Rect { x0: 24.0, y0: 24.0, x1: 36.0, y1: 30.0, r: 0.0 };
+const STEM_BOX: Rect = Rect { x0: 28.0, y0: 24.0, x1: 36.0, y1: 52.0, r: 0.0 };
 const ICO_SIZES: [u32; 6] = [16, 32, 48, 64, 128, 256];
 
-const MAX_CACHED_PALETTES: usize = 4;
+const MAX_CACHED_PALETTES: usize = 8;
 const ASSET_VARIANT_COUNT: usize = 6;
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 
@@ -71,8 +72,19 @@ const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
 pub struct HexColor([u8; 3]);
 
 impl HexColor {
-    pub const DEFAULT_FG: Self = Self([0xfa, 0xfa, 0xf9]);
-    pub const DEFAULT_BG: Self = Self([0x18, 0x18, 0x1b]);
+    pub const DEFAULT_FG: Self = Self::from_hex_const(DEFAULT_LOGO_FG);
+    pub const DEFAULT_BG: Self = Self::from_hex_const(DEFAULT_LOGO_BG);
+    pub const DEFAULT_ACCENT: Self = Self::from_hex_const(DEFAULT_LOGO_ACCENT);
+
+    const fn from_hex_const(raw: &str) -> Self {
+        let b = raw.as_bytes();
+        assert!(b.len() == 7 && b[0] == b'#', "default logo color must be #rrggbb");
+        Self([
+            (hex_nibble_const(b[1]) << 4) | hex_nibble_const(b[2]),
+            (hex_nibble_const(b[3]) << 4) | hex_nibble_const(b[4]),
+            (hex_nibble_const(b[5]) << 4) | hex_nibble_const(b[6]),
+        ])
+    }
 
     /// Parses `#RGB` or `#RRGGBB` (case-insensitive, optional surrounding ASCII spaces,
     /// zero control characters) into a canonical opaque sRGB color.
@@ -133,6 +145,14 @@ impl fmt::Display for HexColor {
     }
 }
 
+const fn hex_nibble_const(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        _ => panic!("default logo color must use lowercase hex digits"),
+    }
+}
+
 fn hex_nibble(b: u8) -> Result<u8, String> {
     match b {
         b'0'..=b'9' => Ok(b - b'0'),
@@ -150,11 +170,12 @@ pub(crate) fn validate_logo_color(raw: &str, field: &str) -> Result<String, Stri
         .map_err(|reason| format!("{field} {reason}"))
 }
 
-/// Resolved `(fg, bg)` palette used across all favicon, PWA icon, and manifest routes.
+/// Resolved `(fg, bg, accent)` palette used across all favicon, PWA icon, and manifest routes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LogoColors {
     pub fg: HexColor,
     pub bg: HexColor,
+    pub accent: HexColor,
 }
 
 impl Default for LogoColors {
@@ -162,16 +183,48 @@ impl Default for LogoColors {
         Self {
             fg: HexColor::DEFAULT_FG,
             bg: HexColor::DEFAULT_BG,
+            accent: HexColor::DEFAULT_ACCENT,
         }
     }
 }
 
 impl LogoColors {
-    /// Deterministic URL-safe cache-busting token (`<fg6>-<bg6>-<rev>`, lowercase hex).
+    /// Deterministic URL-safe cache-busting token (`<fg6>-<bg6>-<accent6>-<rev>`, lowercase hex).
     pub fn cache_key(self) -> String {
         let [fr, fg, fb] = self.fg.rgb();
         let [br, bg, bb] = self.bg.rgb();
-        format!("{fr:02x}{fg:02x}{fb:02x}-{br:02x}{bg:02x}{bb:02x}-{LOGO_ASSET_REV}")
+        let [ar, ag, ab] = self.accent.rgb();
+        format!("{fr:02x}{fg:02x}{fb:02x}-{br:02x}{bg:02x}{bb:02x}-{ar:02x}{ag:02x}{ab:02x}-{LOGO_ASSET_REV}")
+    }
+
+    /// Parses a strict lowercase `<fg6>-<bg6>-<accent6>-<LOGO_ASSET_REV>` `v` query parameter on
+    /// `/favicon.svg` so the live theme-reactive browser tab icon updates synchronously across
+    /// built-in and custom themes with zero unvalidated string interpolation and zero XSS surface.
+    pub(crate) fn from_favicon_query(query: Option<&str>) -> Option<Self> {
+        let q = query?;
+        let token = q.split('&').find_map(|pair| pair.strip_prefix("v="))?;
+        let prefix = token.strip_suffix(LOGO_ASSET_REV)?.strip_suffix('-')?;
+        let mut parts = prefix.split('-');
+        let (fg_s, bg_s, acc_s) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        let parse_lower6 = |s: &str| -> Option<HexColor> {
+            let b = s.as_bytes();
+            if b.len() != 6 || !b.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+                return None;
+            }
+            Some(HexColor([
+                (hex_nibble(b[0]).ok()? << 4) | hex_nibble(b[1]).ok()?,
+                (hex_nibble(b[2]).ok()? << 4) | hex_nibble(b[3]).ok()?,
+                (hex_nibble(b[4]).ok()? << 4) | hex_nibble(b[5]).ok()?,
+            ]))
+        };
+        Some(Self {
+            fg: parse_lower6(fg_s)?,
+            bg: parse_lower6(bg_s)?,
+            accent: parse_lower6(acc_s)?,
+        })
     }
 
     /// Optional subtle inset border `(rgb, alpha)` for rounded-tile (`any`) icons on extreme
@@ -188,32 +241,127 @@ impl LogoColors {
     }
 }
 
-/// Resolves logo colors from a single config path, falling back to defaults if absent or invalid.
-pub(crate) fn resolve_logo_colors_from_path(cfg_path: Option<&Path>) -> LogoColors {
-    let mut colors = LogoColors::default();
-    if let Ok(ui) = crate::settings::load_ui_config(cfg_path) {
-        apply_ui_logo_overrides(&mut colors, ui.logo_fg.as_deref(), ui.logo_bg.as_deref());
-    }
-    colors
+/// Explicit per-channel `[ui].logo_{fg,bg,accent}` user overrides (before falling back to defaults
+/// or the active UI theme on the live web surface).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct LogoColorOverrides {
+    pub fg: Option<HexColor>,
+    pub bg: Option<HexColor>,
+    pub accent: Option<HexColor>,
 }
 
-/// Resolves effective logo colors honoring `bundle -> user -> env -> cli` settings precedence.
-pub(crate) fn resolve_server_logo_colors(cfg: &ServerConfig) -> LogoColors {
-    let mut colors = LogoColors::default();
+impl LogoColorOverrides {
+    /// Resolves effective logo colors. When `logo_fg` is overridden and `logo_accent` is unset,
+    /// the monochrome cursor tracks `fg` (so e.g. `logo_fg = "#18181b", logo_bg = "#fafaf9"` yields
+    /// crisp Pure Mono Light instead of stranding a `#fafaf9` cursor on a `#fafaf9` tile).
+    pub(crate) fn resolve(self) -> LogoColors {
+        let def = LogoColors::default();
+        let fg = self.fg.unwrap_or(def.fg);
+        let bg = self.bg.unwrap_or(def.bg);
+        let accent = self
+            .accent
+            .unwrap_or(if self.fg.is_some() && def.accent == def.fg { fg } else { def.accent });
+        LogoColors { fg, bg, accent }
+    }
+
+    /// Emits strictly validated ` data-logo-override-{fg,bg,accent}="#rrggbb"` attributes for
+    /// frame-0 client hydration (empty string when no explicit overrides are configured).
+    pub(crate) fn html_data_attrs(self) -> String {
+        let mut out = String::new();
+        if let Some(fg) = self.fg {
+            out.push_str(&format!(" data-logo-override-fg=\"{fg}\""));
+        }
+        if let Some(bg) = self.bg {
+            out.push_str(&format!(" data-logo-override-bg=\"{bg}\""));
+        }
+        if let Some(accent) = self.accent {
+            out.push_str(&format!(" data-logo-override-accent=\"{accent}\""));
+        }
+        out
+    }
+
+    /// Resolves live theme-reactive monochrome web mark and tab-favicon colors for a built-in UI
+    /// theme, matching `@imp/theme`'s `resolveThemeLogoColors` bit-for-bit so SSR frame 0 never
+    /// flickers. `default` dark is exact M2 Pure Mono Dark (`#18181b` / `#fafaf9`); `default`
+    /// light is its exact M1 Pure Mono Light inverse (`#fafaf9` / `#18181b`); other themes use
+    /// their active `--imp-bg` + `--imp-fg`; explicit `ui.logo_{fg,bg,accent}` overrides win per
+    /// channel.
+    pub(crate) fn resolve_for_theme(self, theme: &str, scheme: &str, contrast: &str) -> LogoColors {
+        let (base_fg, base_bg) = match (theme, scheme, contrast) {
+            (_, "dark", "more") => {
+                (HexColor::from_hex_const("#ffffff"), HexColor::from_hex_const("#000000"))
+            }
+            (_, "light", "more") => {
+                (HexColor::from_hex_const("#000000"), HexColor::from_hex_const("#f2f2f2"))
+            }
+            ("default", "light", _) => (HexColor::DEFAULT_BG, HexColor::DEFAULT_FG),
+            ("default", _, _) => (HexColor::DEFAULT_FG, HexColor::DEFAULT_BG),
+            ("warm-paper", "light", _) => {
+                (HexColor::from_hex_const("#1f1610"), HexColor::from_hex_const("#efe9e0"))
+            }
+            ("warm-paper", _, _) => {
+                (HexColor::from_hex_const("#efeae2"), HexColor::from_hex_const("#0e0a07"))
+            }
+            ("terminal", "light", _) => {
+                (HexColor::from_hex_const("#0d1715"), HexColor::from_hex_const("#e7ecea"))
+            }
+            ("terminal", _, _) => {
+                (HexColor::from_hex_const("#e5edea"), HexColor::from_hex_const("#050907"))
+            }
+            ("terminal-one-dark", "light", _) => {
+                (HexColor::from_hex_const("#14171e"), HexColor::from_hex_const("#e9eaed"))
+            }
+            ("terminal-one-dark", _, _) => {
+                (HexColor::from_hex_const("#f1f3f8"), HexColor::from_hex_const("#21252b"))
+            }
+            (_, "light", _) => (HexColor::DEFAULT_BG, HexColor::DEFAULT_FG),
+            _ => (HexColor::DEFAULT_FG, HexColor::DEFAULT_BG),
+        };
+        let fg = self.fg.unwrap_or(base_fg);
+        let bg = self.bg.unwrap_or(base_bg);
+        let accent = self.accent.unwrap_or(fg);
+        LogoColors { fg, bg, accent }
+    }
+
+    fn apply_ui(&mut self, ui: &crate::settings::UiConfig) {
+        if let Some(parsed) = ui.logo_fg.as_deref().and_then(|s| HexColor::parse(s).ok()) {
+            self.fg = Some(parsed);
+        }
+        if let Some(parsed) = ui.logo_bg.as_deref().and_then(|s| HexColor::parse(s).ok()) {
+            self.bg = Some(parsed);
+        }
+        if let Some(parsed) = ui.logo_accent.as_deref().and_then(|s| HexColor::parse(s).ok()) {
+            self.accent = Some(parsed);
+        }
+    }
+}
+
+/// Resolves explicit logo overrides from a single config path.
+pub(crate) fn resolve_logo_overrides_from_path(cfg_path: Option<&Path>) -> LogoColorOverrides {
+    let mut ov = LogoColorOverrides::default();
+    if let Ok(ui) = crate::settings::load_ui_config(cfg_path) {
+        ov.apply_ui(&ui);
+    }
+    ov
+}
+
+/// Resolves explicit logo overrides honoring `bundle -> user -> env -> cli` settings precedence.
+pub(crate) fn resolve_server_logo_overrides(cfg: &ServerConfig) -> LogoColorOverrides {
+    let mut out = LogoColorOverrides::default();
     let paths = crate::api_settings::resolve_settings_paths(cfg);
     if let Some(ref bundle) = paths.bundle_path {
         if let Ok(ui) = crate::settings::load_ui_config(Some(bundle)) {
-            apply_ui_logo_overrides(&mut colors, ui.logo_fg.as_deref(), ui.logo_bg.as_deref());
+            out.apply_ui(&ui);
         }
     }
     if let Some(ref user) = paths.user_path {
         if let Ok(ui) = crate::settings::load_ui_config(Some(user)) {
-            apply_ui_logo_overrides(&mut colors, ui.logo_fg.as_deref(), ui.logo_bg.as_deref());
+            out.apply_ui(&ui);
         }
     } else if paths.bundle_path.is_none() {
         if let Some(ref cp) = cfg.config_path {
             if let Ok(ui) = crate::settings::load_ui_config(Some(cp)) {
-                apply_ui_logo_overrides(&mut colors, ui.logo_fg.as_deref(), ui.logo_bg.as_deref());
+                out.apply_ui(&ui);
             }
         }
     }
@@ -221,21 +369,18 @@ pub(crate) fn resolve_server_logo_colors(cfg: &ServerConfig) -> LogoColors {
         let Some(raw) = ov.value.as_str() else { continue };
         let Ok(parsed) = HexColor::parse(raw) else { continue };
         match ov.path.as_str() {
-            "ui.logo_fg" => colors.fg = parsed,
-            "ui.logo_bg" => colors.bg = parsed,
+            "ui.logo_fg" => out.fg = Some(parsed),
+            "ui.logo_bg" => out.bg = Some(parsed),
+            "ui.logo_accent" => out.accent = Some(parsed),
             _ => {}
         }
     }
-    colors
+    out
 }
 
-fn apply_ui_logo_overrides(colors: &mut LogoColors, fg: Option<&str>, bg: Option<&str>) {
-    if let Some(parsed) = fg.and_then(|s| HexColor::parse(s).ok()) {
-        colors.fg = parsed;
-    }
-    if let Some(parsed) = bg.and_then(|s| HexColor::parse(s).ok()) {
-        colors.bg = parsed;
-    }
+/// Resolves effective logo colors honoring `bundle -> user -> env -> cli` settings precedence.
+pub(crate) fn resolve_server_logo_colors(cfg: &ServerConfig) -> LogoColors {
+    resolve_server_logo_overrides(cfg).resolve()
 }
 
 /// Dynamic favicon / PWA icon endpoint variants.
@@ -338,10 +483,11 @@ pub fn render_logo_asset(asset: LogoAsset, colors: LogoColors) -> Arc<[u8]> {
     rendered
 }
 
-/// Renders the self-contained `64x64` monospace lowercase `i` SVG (zero external fonts/styles).
+/// Renders the self-contained `64x64` Concept B5 Prompt-Cursor `i` SVG (zero external fonts/styles).
 pub fn render_logo_svg(colors: LogoColors) -> String {
     let fg = colors.fg;
     let bg = colors.bg;
+    let accent = colors.accent;
     let hairline = match colors.inset_hairline() {
         Some((rgb, alpha)) => {
             let stroke = HexColor(rgb);
@@ -357,7 +503,7 @@ pub fn render_logo_svg(colors: LogoColors) -> String {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\" width=\"512\" height=\"512\">\n\
          \x20 <title>Impromptu</title>\n\
          {hairline}\
-         \x20 <rect x=\"{LOGO_GLYPH_DOT_X}\" y=\"{LOGO_GLYPH_DOT_Y}\" width=\"{LOGO_GLYPH_DOT_SIZE}\" height=\"{LOGO_GLYPH_DOT_SIZE}\" rx=\"{LOGO_GLYPH_DOT_RX}\" fill=\"{fg}\"/>\n\
+         \x20 <rect x=\"{LOGO_GLYPH_DOT_X}\" y=\"{LOGO_GLYPH_DOT_Y}\" width=\"{LOGO_GLYPH_DOT_SIZE}\" height=\"{LOGO_GLYPH_DOT_SIZE}\" rx=\"{LOGO_GLYPH_DOT_RX}\" fill=\"{accent}\"/>\n\
          \x20 <path d=\"{LOGO_GLYPH_BODY_PATH}\" fill=\"{fg}\"/>\n\
          </svg>\n"
     )
@@ -403,13 +549,12 @@ struct HintedGlyph {
     dot: Rect,
     flag: Rect,
     stem: Rect,
-    foot: Rect,
 }
 
 impl HintedGlyph {
-    /// Maps the canonical `64x64` glyph around `(32, 32)` by `scale` into `size x size` pixels
-    /// and snaps axis-aligned edges to integer pixel boundaries so straight stems, serifs, and
-    /// the tittle never smear across fractional pixels (e.g. `16`, `32`, `48`, `180`, `512`).
+    /// Maps the canonical `64x64` B5 glyph around `(32, 32)` by `scale` into `size x size` pixels
+    /// and snaps axis-aligned edges to integer pixel boundaries so the cursor block, top-left flag,
+    /// and vertical stem never smear across fractional pixels (`16`, `32`, `48`, `180`, `192`, `512`).
     fn for_size(size: u32, scale: f32) -> Self {
         let s = size as f32;
         let k = (s / CANVAS) * scale;
@@ -418,30 +563,28 @@ impl HintedGlyph {
 
         let stem_w = ((STEM_BOX.x1 - STEM_BOX.x0) * k).round_ties_even().max(2.0);
         let stem_cx = map(0.5 * (STEM_BOX.x0 + STEM_BOX.x1));
-        // `round_ties_even` keeps `32x32` (`14.5 -> 14`) balanced instead of over-shifting right
-        // by a full `+2` units on the `64` grid, while `>= 48` preserve the `+1` optical offset.
         let sx0 = (stem_cx - 0.5 * stem_w).round_ties_even();
         let sx1 = sx0 + stem_w;
 
         let flag_wing = ((STEM_BOX.x0 - FLAG_BOX.x0) * k).round_ties_even().max(1.0);
-        let foot_wing = ((STEM_BOX.x0 - FOOT_BOX.x0) * k).round_ties_even().max(1.0);
         let fx0 = sx0 - flag_wing;
-        let bx0 = sx0 - foot_wing;
-        let bx1 = sx1 + foot_wing;
 
         let dot_h = ((DOT_BOX.y1 - DOT_BOX.y0) * k).round_ties_even().max(2.0);
         let dy0 = map(DOT_BOX.y0).round_ties_even();
         let dy1 = dy0 + dot_h;
 
-        let serif_h = ((FLAG_BOX.y1 - FLAG_BOX.y0) * k).round_ties_even().max(1.0);
+        let flag_h = if flag_wing <= 1.0 {
+            1.0
+        } else {
+            ((FLAG_BOX.y1 - FLAG_BOX.y0) * k).round_ties_even().max(1.0)
+        };
         let gap = ((FLAG_BOX.y0 - DOT_BOX.y1) * k).round_ties_even().max(1.0);
         let fy0 = dy1 + gap;
-        let fy1 = fy0 + serif_h;
+        let fy1 = fy0 + flag_h;
 
-        let by1 = map(FOOT_BOX.y1).round_ties_even().max(fy1 + 1.0 + serif_h);
-        let by0 = by1 - serif_h;
+        let by1 = map(STEM_BOX.y1).round_ties_even().max(fy1 + 2.0);
 
-        // Keep tiny `<= 3px` tittles (e.g. `16x16`) sharp so corners do not wash out to gray.
+        // Keep tiny `<= 3px` cursor blocks (e.g. `16x16`) sharp so corners never wash out.
         let dot_r = if stem_w.min(dot_h) <= 3.0 {
             0.0
         } else {
@@ -451,17 +594,12 @@ impl HintedGlyph {
             dot: Rect { x0: sx0, y0: dy0, x1: sx1, y1: dy1, r: dot_r },
             flag: Rect { x0: fx0, y0: fy0, x1: sx1, y1: fy1, r: 0.0 },
             stem: Rect { x0: sx0, y0: fy0, x1: sx1, y1: by1, r: 0.0 },
-            foot: Rect { x0: bx0, y0: by0, x1: bx1, y1: by1, r: 0.0 },
         }
     }
 
     #[inline]
-    fn sdf(self, x: f32, y: f32) -> f32 {
-        self.dot
-            .sdf(x, y)
-            .min(self.flag.sdf(x, y))
-            .min(self.stem.sdf(x, y))
-            .min(self.foot.sdf(x, y))
+    fn body_sdf(self, x: f32, y: f32) -> f32 {
+        self.flag.sdf(x, y).min(self.stem.sdf(x, y))
     }
 }
 
@@ -562,7 +700,26 @@ fn render_logo_png(size: u32, colors: LogoColors, kind: TileKind) -> Vec<u8> {
 
     let fg_u8 = colors.fg.rgb();
     let fg_lin = fg_u8.map(srgb_to_linear);
+    let accent_u8 = colors.accent.rgb();
+    let accent_lin = accent_u8.map(srgb_to_linear);
     let [br, bg, bb] = colors.bg.rgb().map(f32::from);
+
+    let blend_ink = |r: f32, g: f32, b: f32, cov: f32, ink_u8: [u8; 3], ink_lin: [f64; 3]| -> (u8, u8, u8) {
+        if cov >= 1.0 {
+            (ink_u8[0], ink_u8[1], ink_u8[2])
+        } else {
+            // Blend curved glyph boundary coverage in linear light to avoid dark AA halos.
+            let a = f64::from(cov);
+            let dr = srgb_norm_to_linear(f64::from(r) / 255.0);
+            let dg = srgb_norm_to_linear(f64::from(g) / 255.0);
+            let db = srgb_norm_to_linear(f64::from(b) / 255.0);
+            (
+                linear_to_srgb_u8(dr + (ink_lin[0] - dr) * a),
+                linear_to_srgb_u8(dg + (ink_lin[1] - dg) * a),
+                linear_to_srgb_u8(db + (ink_lin[2] - db) * a),
+            )
+        }
+    };
 
     let stride = (size as usize) * 4 + 1;
     let mut scanlines = vec![0u8; stride * (size as usize)];
@@ -596,22 +753,17 @@ fn render_logo_png(size: u32, colors: LogoColors, kind: TileKind) -> Vec<u8> {
                 }
             }
 
-            let g_cov = pixel_coverage(px, py, |x, y| glyph.sdf(x, y));
-            let (ro, go, bo) = if g_cov >= 1.0 {
-                (fg_u8[0], fg_u8[1], fg_u8[2])
-            } else if g_cov > 0.0 {
-                // Blend curved glyph boundary coverage in linear light to avoid dark AA halos.
-                let a = f64::from(g_cov);
-                let dr = srgb_norm_to_linear(f64::from(r) / 255.0);
-                let dg = srgb_norm_to_linear(f64::from(g) / 255.0);
-                let db = srgb_norm_to_linear(f64::from(b) / 255.0);
-                (
-                    linear_to_srgb_u8(dr + (fg_lin[0] - dr) * a),
-                    linear_to_srgb_u8(dg + (fg_lin[1] - dg) * a),
-                    linear_to_srgb_u8(db + (fg_lin[2] - db) * a),
-                )
+            // Cursor block (`accent`) and stem body (`fg`) are always separated by `>= 1px`.
+            let dot_cov = pixel_coverage(px, py, |x, y| glyph.dot.sdf(x, y));
+            let (ro, go, bo) = if dot_cov > 0.0 {
+                blend_ink(r, g, b, dot_cov, accent_u8, accent_lin)
             } else {
-                (to_u8(r), to_u8(g), to_u8(b))
+                let body_cov = pixel_coverage(px, py, |x, y| glyph.body_sdf(x, y));
+                if body_cov > 0.0 {
+                    blend_ink(r, g, b, body_cov, fg_u8, fg_lin)
+                } else {
+                    (to_u8(r), to_u8(g), to_u8(b))
+                }
             };
 
             row[off] = ro;
@@ -755,6 +907,7 @@ mod tests {
         assert_eq!(HexColor::parse("  #FaFaF9 ").unwrap().to_hex(), "#fafaf9");
         assert_eq!(HexColor::parse(DEFAULT_LOGO_FG).unwrap(), HexColor::DEFAULT_FG);
         assert_eq!(HexColor::parse(DEFAULT_LOGO_BG).unwrap(), HexColor::DEFAULT_BG);
+        assert_eq!(HexColor::parse(DEFAULT_LOGO_ACCENT).unwrap(), HexColor::DEFAULT_ACCENT);
 
         for bad in [
             "",
@@ -784,22 +937,77 @@ mod tests {
     #[test]
     fn default_palette_is_wcag_aaa_and_hairline_tracks_luminance() {
         let def = LogoColors::default();
+        assert_eq!(def.fg.to_hex(), "#fafaf9");
+        assert_eq!(def.bg.to_hex(), "#18181b");
+        assert_eq!(def.accent.to_hex(), "#fafaf9");
         let ratio = def.fg.contrast_ratio(def.bg);
-        assert!(ratio >= 16.0, "expected >= 16:1 default contrast, got {ratio}");
-        assert_eq!(def.cache_key(), "fafaf9-18181b-r2");
+        assert!(ratio >= 16.0, "expected >= 16:1 M2 Pure Mono Dark contrast, got {ratio}");
+        assert_eq!(def.accent, def.fg, "M2 Pure Mono Dark cursor matches stem");
+        assert_eq!(def.cache_key(), "fafaf9-18181b-fafaf9-r3");
         assert_eq!(def.inset_hairline(), Some(([255, 255, 255], DARK_BG_HAIRLINE_ALPHA)));
 
         let light = LogoColors {
             fg: HexColor::DEFAULT_BG,
             bg: HexColor::DEFAULT_FG,
+            accent: HexColor::DEFAULT_BG,
         };
         assert_eq!(light.inset_hairline(), Some(([0, 0, 0], LIGHT_BG_HAIRLINE_ALPHA)));
 
         let mid = LogoColors {
             fg: HexColor::parse("#ffffff").unwrap(),
             bg: HexColor::parse("#3b82f6").unwrap(),
+            accent: HexColor::parse("#fde047").unwrap(),
         };
         assert_eq!(mid.inset_hairline(), None);
+
+        // Per-channel override resolution & zero-injection frame-0 HTML data attributes.
+        let empty = LogoColorOverrides::default();
+        assert_eq!(empty.resolve(), def);
+        assert_eq!(empty.html_data_attrs(), "");
+        // Setting `fg` + `bg` without `accent` keeps monochrome cursor paired to `fg` (M1 Light).
+        let mono_light = LogoColorOverrides {
+            fg: Some(HexColor::parse("#18181b").unwrap()),
+            bg: Some(HexColor::parse("#fafaf9").unwrap()),
+            accent: None,
+        };
+        assert_eq!(mono_light.resolve().accent.to_hex(), "#18181b");
+        assert_eq!(
+            mono_light.html_data_attrs(),
+            " data-logo-override-fg=\"#18181b\" data-logo-override-bg=\"#fafaf9\""
+        );
+        // Explicit `accent` independently tints the cursor block.
+        let partial = LogoColorOverrides {
+            fg: None,
+            bg: None,
+            accent: Some(HexColor::parse("#F50").unwrap()),
+        };
+        assert_eq!(partial.resolve().fg, def.fg);
+        assert_eq!(partial.resolve().bg, def.bg);
+        assert_eq!(partial.resolve().accent.to_hex(), "#ff5500");
+        assert_eq!(partial.html_data_attrs(), " data-logo-override-accent=\"#ff5500\"");
+
+        // Live theme resolution: default dark == M2, default light == M1, explicit overrides win.
+        assert_eq!(empty.resolve_for_theme("default", "dark", "normal"), def);
+        let m1 = empty.resolve_for_theme("default", "light", "normal");
+        assert_eq!((m1.fg.to_hex(), m1.bg.to_hex(), m1.accent.to_hex()), ("#18181b".into(), "#fafaf9".into(), "#18181b".into()));
+        let wp = partial.resolve_for_theme("warm-paper", "light", "normal");
+        assert_eq!((wp.fg.to_hex(), wp.bg.to_hex(), wp.accent.to_hex()), ("#1f1610".into(), "#efe9e0".into(), "#ff5500".into()));
+        let hc = empty.resolve_for_theme("terminal", "dark", "more");
+        assert_eq!((hc.fg.to_hex(), hc.bg.to_hex(), hc.accent.to_hex()), ("#ffffff".into(), "#000000".into(), "#ffffff".into()));
+
+        // Strict `/favicon.svg?v=` parser accepts canonical lowercase tokens and rejects injection.
+        assert_eq!(LogoColors::from_favicon_query(Some(&format!("v={}", wp.cache_key()))), Some(wp));
+        for bad_q in [
+            "",
+            "v=fafaf9-18181b-r2",
+            "v=FAFAF9-18181b-fafaf9-r3",
+            "v=fafaf9-18181b-fafaf9-r2",
+            "v=fafaf9-18181b-fafaf9-extra-r3",
+            "v=zzzzzz-18181b-fafaf9-r3",
+            "v=\"><script>-18181b-fafaf9-r3",
+        ] {
+            assert_eq!(LogoColors::from_favicon_query(Some(bad_q)), None, "accepted {bad_q:?}");
+        }
     }
 
     #[test]
@@ -807,16 +1015,19 @@ mod tests {
         let custom = LogoColors {
             fg: HexColor::parse("#f8e16c").unwrap(),
             bg: HexColor::parse("#102542").unwrap(),
+            accent: HexColor::parse("#2dd4bf").unwrap(),
         };
         let fg_rgba = [0xf8, 0xe1, 0x6c, 255];
         let bg_rgba = [0x10, 0x25, 0x42, 255];
+        let accent_rgba = [0x2d, 0xd4, 0xbf, 255];
 
         let svg_bytes = render_logo_asset(LogoAsset::Svg, custom);
         let svg = std::str::from_utf8(&svg_bytes).unwrap();
-        assert!(svg.contains("fill=\"#f8e16c\""));
         assert!(svg.contains("fill=\"#102542\""));
-        assert!(svg.contains("<rect x=\"29\" y=\"11\" width=\"8\" height=\"8\" rx=\"2\""));
-        assert!(svg.contains(LOGO_GLYPH_BODY_PATH));
+        assert!(svg.contains(
+            "<rect x=\"28\" y=\"12\" width=\"8\" height=\"8\" rx=\"1.25\" fill=\"#2dd4bf\"/>"
+        ));
+        assert!(svg.contains(&format!("<path d=\"{LOGO_GLYPH_BODY_PATH}\" fill=\"#f8e16c\"/>")));
         assert!(!svg.contains("@font-face") && !svg.contains("<text") && !svg.contains("<script"));
 
         for (asset, expected_sz, rounded) in [
@@ -837,31 +1048,42 @@ mod tests {
             } else {
                 assert_eq!(corner, bg_rgba, "{asset:?} corner must be opaque bg");
             }
-            // Interior bg, dot center (33,15), gap (33,21), stem center (33,36), flag/foot wings.
+            // B5 Prompt-Cursor `i`: interior bg, accent cursor (32,16), gap (32,22), fg stem (32,38),
+            // top-left flag (26,27), no right flag, and clean footless stem base (no left/right foot).
             assert_eq!(pixel(&rgba, w, w * 10 / 64, h / 2), bg_rgba, "{asset:?} bg");
-            assert_eq!(pixel(&rgba, w, w * 33 / 64, h * 15 / 64), fg_rgba, "{asset:?} dot");
-            assert_eq!(pixel(&rgba, w, w * 33 / 64, h * 21 / 64), bg_rgba, "{asset:?} dot-stem gap");
-            assert_eq!(pixel(&rgba, w, w * 33 / 64, h * 36 / 64), fg_rgba, "{asset:?} stem");
-            assert_eq!(pixel(&rgba, w, w * 23 / 64, h * 27 / 64), fg_rgba, "{asset:?} top flag");
-            assert_eq!(pixel(&rgba, w, w * 43 / 64, h * 27 / 64), bg_rgba, "{asset:?} no right flag");
-            assert_eq!(pixel(&rgba, w, w * 23 / 64, h * 46 / 64), fg_rgba, "{asset:?} left foot");
-            assert_eq!(pixel(&rgba, w, w * 43 / 64, h * 46 / 64), fg_rgba, "{asset:?} right foot");
+            assert_eq!(pixel(&rgba, w, w / 2, h * 16 / 64), accent_rgba, "{asset:?} cursor block");
+            assert_eq!(pixel(&rgba, w, w / 2, h * 22 / 64), bg_rgba, "{asset:?} cursor-stem gap");
+            assert_eq!(pixel(&rgba, w, w / 2, h * 38 / 64), fg_rgba, "{asset:?} stem");
+            assert_eq!(pixel(&rgba, w, w * 26 / 64, h * 27 / 64), fg_rgba, "{asset:?} top-left flag");
+            assert_eq!(pixel(&rgba, w, w * 39 / 64, h * 27 / 64), bg_rgba, "{asset:?} no right flag");
+            assert_eq!(pixel(&rgba, w, w * 25 / 64, h * 49 / 64), bg_rgba, "{asset:?} no left foot");
+            assert_eq!(pixel(&rgba, w, w * 39 / 64, h * 49 / 64), bg_rgba, "{asset:?} no right foot");
         }
 
-        // Maskable 512x512: opaque everywhere, every non-bg pixel strictly inside both the W3C
-        // 80% safe-zone circle (r = 0.40) and Android's 66/108 adaptive-icon circle (r = 33/108).
+        // Maskable 512x512: opaque everywhere, >= 20% safe-zone edge margin on all 4 sides, and
+        // every non-bg pixel strictly inside both the W3C 80% safe-zone circle (r = 0.40) and
+        // Android's 66/108 adaptive-icon circle (r = 33/108).
         let mask_bytes = render_logo_asset(LogoAsset::Png512Maskable, custom);
         let (mw, mh, mrgba) = decode_png_rgba(&mask_bytes);
         assert_eq!((mw, mh), (512, 512));
         assert_eq!(pixel(&mrgba, mw, 0, 0), bg_rgba);
-        assert_eq!(pixel(&mrgba, mw, 256, 256), fg_rgba);
+        assert_eq!(pixel(&mrgba, mw, 256, 160), accent_rgba, "maskable cursor block");
+        assert_eq!(pixel(&mrgba, mw, 256, 256), fg_rgba, "maskable stem");
         let safe_r = (33.0 / 108.0) * 512.0_f64;
         assert!(safe_r < 0.40 * 512.0_f64);
+        let min_safe_pad = (0.20 * 512.0_f64).ceil() as u32;
         for y in 0..mh {
             for x in 0..mw {
                 let p = pixel(&mrgba, mw, x, y);
                 assert_eq!(p[3], 255, "maskable pixel ({x},{y}) must be opaque");
                 if p != bg_rgba {
+                    assert!(
+                        x >= min_safe_pad
+                            && x < mw - min_safe_pad
+                            && y >= min_safe_pad
+                            && y < mh - min_safe_pad,
+                        "maskable glyph pixel ({x},{y}) violates >=20% safe-zone margin ({min_safe_pad}px)"
+                    );
                     let dx = f64::from(x) + 0.5 - 256.0;
                     let dy = f64::from(y) + 0.5 - 256.0;
                     let dist = dx.hypot(dy);
@@ -873,7 +1095,7 @@ mod tests {
             }
         }
 
-        // Multi-size ICO (16, 32, 48, 64, 128, 256).
+        // Multi-size ICO (16, 32, 48, 64, 128, 256) preserves distinct cursor accent & fg stem.
         let ico = render_logo_asset(LogoAsset::FaviconIco, custom);
         assert_eq!(&ico[0..6], &[0, 0, 1, 0, ICO_SIZES.len() as u8, 0]);
         for (idx, expected_sz) in ICO_SIZES.into_iter().enumerate() {
@@ -886,21 +1108,52 @@ mod tests {
             let (iw, ih, irgba) = decode_png_rgba(&ico[off..off + len]);
             assert_eq!((iw, ih), (expected_sz, expected_sz));
             assert_eq!(pixel(&irgba, iw, 0, 0)[3], 0);
-            assert_eq!(pixel(&irgba, iw, iw / 2, ih * 36 / 64), fg_rgba);
-            assert_eq!(pixel(&irgba, iw, iw * 10 / 64, ih / 2), bg_rgba);
+            assert_eq!(pixel(&irgba, iw, iw / 2, ih * 16 / 64), accent_rgba, "ico {iw} cursor");
+            assert_eq!(pixel(&irgba, iw, iw / 2, ih * 21 / 64), bg_rgba, "ico {iw} gap");
+            assert_eq!(pixel(&irgba, iw, iw / 2, ih * 38 / 64), fg_rgba, "ico {iw} stem");
+            assert_eq!(pixel(&irgba, iw, iw * 10 / 64, ih / 2), bg_rgba, "ico {iw} bg");
         }
+
+        // Monochrome colorway (`accent == fg`) renders cursor and stem in the identical ink color.
+        let mono = LogoColors { accent: custom.fg, ..custom };
+        let mono_svg = render_logo_svg(mono);
+        assert!(!mono_svg.contains("#2dd4bf") && mono_svg.matches("fill=\"#f8e16c\"").count() == 2);
+        let (mw, mh, mpx) = decode_png_rgba(&render_logo_png(64, mono, TileKind::Rounded));
+        assert_eq!(pixel(&mpx, mw, mw / 2, mh * 16 / 64), fg_rgba);
+        assert_eq!(pixel(&mpx, mw, mw / 2, mh * 38 / 64), fg_rgba);
     }
 
     #[test]
     fn glyph_is_optically_centered_and_straight_edges_are_pixel_crisp() {
         let colors = LogoColors::default();
-        let fg_rgba = [0xfa, 0xfa, 0xf9, 255];
-        let bg_rgba = [0x18, 0x18, 0x1b, 255];
-        let bg_lin = srgb_to_linear(bg_rgba[0]);
-        let fg_lin = srgb_to_linear(fg_rgba[0]);
+        let [fr, fg, fb] = colors.fg.rgb();
+        let [br, bg, bb] = colors.bg.rgb();
+        let [ar, ag, ab] = colors.accent.rgb();
+        let fg_rgba = [fr, fg, fb, 255];
+        let bg_rgba = [br, bg, bb, 255];
+        let accent_rgba = [ar, ag, ab, 255];
 
         // Linear-light 50% midpoint maps to ~188 sRGB, not dark gamma-space 128.
         assert!((186..=190).contains(&linear_to_srgb_u8(0.5)));
+
+        // Exact 16x16 pixel-grid check: cursor `7..9 x 3..5`, gap `y=5`, flag `(6,6)`, stem `7..9 x 6..13`.
+        let (_, _, px16) = decode_png_rgba(&render_logo_png(16, colors, TileKind::Rounded));
+        for y in 3..5 {
+            for x in 7..9 {
+                assert_eq!(pixel(&px16, 16, x, y), accent_rgba, "16x16 cursor ({x},{y})");
+            }
+        }
+        assert_eq!(pixel(&px16, 16, 7, 5), bg_rgba, "16x16 crisp 1px gap");
+        assert_eq!(pixel(&px16, 16, 8, 5), bg_rgba, "16x16 crisp 1px gap");
+        assert_eq!(pixel(&px16, 16, 6, 6), fg_rgba, "16x16 top-left flag");
+        assert_eq!(pixel(&px16, 16, 6, 7), bg_rgba, "16x16 below flag");
+        assert_eq!(pixel(&px16, 16, 6, 12), bg_rgba, "16x16 no left foot");
+        assert_eq!(pixel(&px16, 16, 9, 12), bg_rgba, "16x16 no right foot");
+        for y in 6..13 {
+            for x in 7..9 {
+                assert_eq!(pixel(&px16, 16, x, y), fg_rgba, "16x16 stem ({x},{y})");
+            }
+        }
 
         for (sz, kind) in [
             (16u32, TileKind::Rounded),
@@ -921,14 +1174,12 @@ mod tests {
 
             // Exclude the outer 10% ring so the rounded-tile inset hairline is ignored.
             let pad = (sz / 10).max(2);
-            let mut mass = 0.0_f64;
-            let mut sx = 0.0_f64;
-            let mut sy = 0.0_f64;
-            let (mut min_x, mut max_x, mut min_y, mut max_y) = (sz, 0u32, sz, 0u32);
+            let (mut min_y, mut max_y) = (sz, 0u32);
+            let (mut stem_min_x, mut stem_max_x) = (sz, 0u32);
             let mut body_partial = 0usize;
             let mut dot_partial_levels = std::collections::BTreeSet::new();
             let mut dot_max_r = 0.0_f64;
-            let mut foot_max_r = 0.0_f64;
+            let mut stem_max_r = 0.0_f64;
             let half = f64::from(sz) * 0.5;
 
             for y in pad..sz - pad {
@@ -937,24 +1188,22 @@ mod tests {
                     if p == bg_rgba {
                         continue;
                     }
-                    let cov = ((srgb_to_linear(p[0]) - bg_lin) / (fg_lin - bg_lin)).clamp(0.0, 1.0);
-                    let px_c = f64::from(x) + 0.5;
-                    let py_c = f64::from(y) + 0.5;
-                    mass += cov;
-                    sx += cov * px_c;
-                    sy += cov * py_c;
-                    min_x = min_x.min(x);
-                    max_x = max_x.max(x);
                     min_y = min_y.min(y);
                     max_y = max_y.max(y);
+                    let px_c = f64::from(x) + 0.5;
+                    let py_c = f64::from(y) + 0.5;
                     let dist = (px_c - half).hypot(py_c - half);
                     if (y as f32) < hinted.flag.y0 {
                         dot_max_r = dot_max_r.max(dist);
-                        if p != fg_rgba {
-                            dot_partial_levels.insert(p[0]);
+                        if p != accent_rgba {
+                            dot_partial_levels.insert((p[0], p[1], p[2]));
                         }
                     } else {
-                        foot_max_r = foot_max_r.max(dist);
+                        stem_max_r = stem_max_r.max(dist);
+                        if (y as f32) >= hinted.flag.y1 {
+                            stem_min_x = stem_min_x.min(x);
+                            stem_max_x = stem_max_x.max(x);
+                        }
                         if p != fg_rgba {
                             body_partial += 1;
                         }
@@ -966,47 +1215,30 @@ mod tests {
                 body_partial, 0,
                 "{sz}x{sz} {kind:?} glyph body must have zero fuzzy subpixel edge pixels"
             );
-            // Clear >= 1px gap between tittle dot and flag, and >= 1px waist between flag and foot.
-            assert!(hinted.flag.y0 - hinted.dot.y1 >= 1.0, "{sz}x{sz} dot-flag gap");
-            assert!(hinted.foot.y0 - hinted.flag.y1 >= 1.0, "{sz}x{sz} stem waist");
+            // Clear >= 1px gap between cursor block and flag, and clean stem tail below flag.
+            assert!(hinted.flag.y0 - hinted.dot.y1 >= 1.0, "{sz}x{sz} cursor-flag gap");
+            assert!(hinted.stem.y1 - hinted.flag.y1 >= 2.0, "{sz}x{sz} stem height below flag");
+            // Cursor block and vertical stem align dead-center on the horizontal canvas axis.
+            assert_eq!(stem_min_x, sz - 1 - stem_max_x, "{sz}x{sz} stem centered on x = size/2");
+            assert_eq!(min_y, sz - 1 - max_y, "{sz}x{sz} symmetric top/bottom padding");
 
             if sz == 16 {
-                assert!(dot_partial_levels.is_empty(), "16x16 tittle dot must stay pixel-crisp");
-            }
-            if sz == 32 {
-                assert_eq!(min_x, sz - 1 - max_x, "32x32 must not over-shift right by a full pixel");
+                assert!(dot_partial_levels.is_empty(), "16x16 cursor block must stay pixel-crisp");
             }
             if sz == 512 && kind == TileKind::Rounded {
                 assert!(
-                    dot_partial_levels.len() >= 10,
-                    "512x512 dot corners should have smooth 8x8 AA, got {} levels",
+                    dot_partial_levels.len() >= 6,
+                    "512x512 cursor corners should have smooth 8x8 AA, got {} levels",
                     dot_partial_levels.len()
                 );
             }
             if sz >= 64 {
                 let to64 = 64.0 / f64::from(sz);
-                let cx = (sx / mass) * to64;
-                let cy = (sy / mass) * to64;
-                let bbox_cy = 0.5 * f64::from(min_y + max_y + 1) * to64;
-                let opt_y = 0.5 * (cy + bbox_cy);
-                assert!(
-                    (cx - 32.0).abs() <= 0.25,
-                    "{sz}x{sz} {kind:?} horizontal ink centroid {cx:.3} not centered on 32"
-                );
-                assert!(
-                    (opt_y - 32.0).abs() <= 0.35,
-                    "{sz}x{sz} {kind:?} vertical optical center {opt_y:.3} not centered on 32"
-                );
-                // Asymmetric optical margins counterbalance left-only flag and heavier bottom foot.
-                let (margin_l, margin_r) = (min_x, sz - 1 - max_x);
-                let (margin_t, margin_b) = (min_y, sz - 1 - max_y);
-                assert!(margin_l > margin_r, "{sz}x{sz} expected left margin > right margin");
-                assert!(margin_b > margin_t, "{sz}x{sz} expected bottom margin > top margin");
-                // Balanced radial clearance inside circular masks (dot vs. wider foot corners).
-                let rad_diff = (dot_max_r - foot_max_r).abs() * to64;
+                // Balanced radial clearance inside circular/squircle masks (cursor top vs stem base).
+                let rad_diff = (dot_max_r - stem_max_r).abs() * to64;
                 assert!(
                     rad_diff <= 1.0,
-                    "{sz}x{sz} {kind:?} dot/foot radial imbalance {rad_diff:.2} on 64-grid"
+                    "{sz}x{sz} {kind:?} cursor/stem radial imbalance {rad_diff:.2} on 64-grid"
                 );
             }
         }
@@ -1014,10 +1246,25 @@ mod tests {
 
     #[test]
     fn cache_is_bounded_and_returns_consistent_bytes() {
-        for i in 0u8..8 {
+        let a = LogoColors {
+            fg: HexColor([0x11, 0x11, 0x11]),
+            bg: HexColor([0xfa, 0xfa, 0xf9]),
+            accent: HexColor([0x17, 0xa3, 0xa2]),
+        };
+        let b = LogoColors {
+            accent: HexColor([0xe1, 0x1d, 0x48]),
+            ..a
+        };
+        assert_ne!(
+            &*render_logo_asset(LogoAsset::Svg, a),
+            &*render_logo_asset(LogoAsset::Svg, b),
+            "distinct cursor accents must not collide in palette cache"
+        );
+        for i in 0u8..12 {
             let c = LogoColors {
                 fg: HexColor([i, 0xaa, 0xbb]),
                 bg: HexColor([0x11, 0x22, i]),
+                accent: HexColor([0x33, i, 0x99]),
             };
             let first = render_logo_asset(LogoAsset::Svg, c);
             let second = render_logo_asset(LogoAsset::Svg, c);

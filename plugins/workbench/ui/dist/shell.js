@@ -33,7 +33,7 @@ import { toast } from '@imp/components/toast.js';
 import { mountWorkbenchBottombar } from './bottombar.js';
 import { FEEDBACK_BUTTON_ID, createWorkbenchFeedback, scrubSecrets, } from './feedback.js';
 import { AttachmentSourceError, DEFAULT_DRAFT_LIMIT, MAX_ATTACHMENT_BYTES, PAGE_SEARCH_OMNIBOX_ID, createBlobUploadExecutor, createBrowserDraftPersistence, createDraftStore, createReplySendExecutor, createWorkbenchPageSearch, draftBlobPinRef, enqueueReplySend, extractMentions, formatThreadShortId, isRetryableUploadError, mergeAttachmentSources, mountWorkbenchOmnibox, normalizeMentionCandidates, parseAttachmentSourceDescriptor, prepareStagedAttachmentsForSend, projectReplyOutbox, releaseDraftAttachmentPins, removeStagedDraftAttachment, resolveAgentMentionPrefill, stageDraftAttachment, targetKey as omniboxTargetKey, } from './omnibox.js';
-import { applyLiveSnapshotEffects, createHttpDeviceAuthApi, findSettingField, hasConfiguredFeedbackDestination, mountWorkbenchSettings, resolveFeedbackEnabled, } from './settings.js';
+import { applyLiveSnapshotEffects, attachThemeLogoSync, createHttpDeviceAuthApi, findSettingField, hasConfiguredFeedbackDestination, mountWorkbenchSettings, resolveFeedbackEnabled, } from './settings.js';
 import { AUTH_SESSION_CAPABILITY, SHELL_WARM_CAPABILITY, SWITCHER_CAPABILITY, attachNativePlatformBridge, classifyNativeLinkClick, classifyWarmAssetUrl, createIosShellWarmer, createSingleFlightRefresh, } from './ios_shell_warm.js';
 import { ACTION_BLOB_UPLOAD, ACTION_REPLY_SEND, OFFLINE_CACHE_SYMBOL, computePrincipalHash, createOfflineCache, createWorkbenchIdbStateStorage, isFirstInstanceDb, normalizeInstanceId, parseRetryAfterMs, performInstanceSignOut, readBootSession, redactSettingsForCache, registerInstanceDb, snapPageKey, wbStorageKey, writeBootSession, } from './offline_cache.js';
 import { mountWorkbenchTopbar, } from './topbar.js';
@@ -7357,6 +7357,7 @@ export function mountWorkbench(root, options = {}) {
         });
     });
     const activeViewTabs = computed(() => viewToolbars.value[view.value]?.tabs ?? null);
+    attachThemeLogoSync(doc, ac.signal);
     mountWorkbenchTopbar(topbarPane, {
         view,
         breadcrumbs,

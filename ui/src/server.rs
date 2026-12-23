@@ -1849,6 +1849,20 @@ pub(crate) struct ResolvedServerUiTheme {
     pub surface1_hex: &'static str,
     pub manifest_href: String,
     pub logo: crate::logo::LogoColors,
+    pub live_favicon: crate::logo::LogoColors,
+    pub logo_overrides: crate::logo::LogoColorOverrides,
+}
+
+impl ResolvedServerUiTheme {
+    pub(crate) fn apply_server_logo_config(&mut self, cfg: &crate::ServerConfig) {
+        let overrides = crate::logo::resolve_server_logo_overrides(cfg);
+        let eff_scheme = if self.color_scheme_meta == "light" { "light" } else { "dark" };
+        let eff_contrast =
+            if matches!(self.surface1_hex, "#050607" | "#ffffff") { "more" } else { "normal" };
+        self.logo = overrides.resolve();
+        self.live_favicon = overrides.resolve_for_theme(self.theme, eff_scheme, eff_contrast);
+        self.logo_overrides = overrides;
+    }
 }
 
 fn normalize_builtin_theme(raw: &str) -> &'static str {
@@ -2012,7 +2026,10 @@ pub(crate) fn resolve_server_ui_theme(
             )
     };
 
-    let logo = crate::logo::resolve_logo_colors_from_path(cfg_path);
+    let logo_overrides = crate::logo::resolve_logo_overrides_from_path(cfg_path);
+    let logo = logo_overrides.resolve();
+    let live_favicon =
+        logo_overrides.resolve_for_theme(theme, effective_scheme, effective_contrast);
 
     ResolvedServerUiTheme {
         theme,
@@ -2022,6 +2039,8 @@ pub(crate) fn resolve_server_ui_theme(
         surface1_hex: hex,
         manifest_href,
         logo,
+        live_favicon,
+        logo_overrides,
     }
 }
 
@@ -2103,13 +2122,22 @@ async fn handle_static_asset(
         ));
     }
     let (ct, cc, body) = if let Some(asset) = logo_asset {
-        let colors = crate::logo::resolve_server_logo_colors(&s.cfg);
-        let rendered = crate::logo::render_logo_asset(asset, colors);
-        (
-            asset.content_type(),
-            "no-cache",
-            std::borrow::Cow::Owned(rendered.to_vec()),
-        )
+        // `/favicon.svg` honors strictly validated `?v=<fg6>-<bg6>-<accent6>-<rev>` tokens for
+        // live theme-reactive browser tab icons without touching the static LRU cache; bare
+        // `/favicon.svg` and all static PWA/ICO/Apple-Touch routes serve the configured palette
+        // (defaulting to M2 Pure Mono Dark `#18181b` / `#fafaf9`).
+        let payload = if path == "/favicon.svg" {
+            if let Some(live) = crate::logo::LogoColors::from_favicon_query(uri.query()) {
+                crate::logo::render_logo_svg(live).into_bytes()
+            } else {
+                let colors = crate::logo::resolve_server_logo_colors(&s.cfg);
+                crate::logo::render_logo_asset(asset, colors).to_vec()
+            }
+        } else {
+            let colors = crate::logo::resolve_server_logo_colors(&s.cfg);
+            crate::logo::render_logo_asset(asset, colors).to_vec()
+        };
+        (asset.content_type(), "no-cache", std::borrow::Cow::Owned(payload))
     } else if path == "/sw.js" {
         let overlay = crate::asset_pack::UiAssetOverlay::from_config(&s.cfg);
         let ui_version = refresh_ui_version(&s).await;

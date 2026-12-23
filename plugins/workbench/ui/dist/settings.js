@@ -4,7 +4,7 @@ import { copyText, formatDate } from '@imp/core/format.js';
 import { KEYMAP_PRESET_IDS, canonicalizeChord } from '@imp/core/key.js';
 import { LOADING_DELAY_MS, tierDurationMs } from '@imp/core/motion.js';
 import { computed, effect, signal, untrack } from '@imp/core/reactive.js';
-import { DENSITY_PRESETS, setTheme, setUserPrefs, } from '@imp/theme';
+import { DENSITY_PRESETS, getResolvedTheme, onThemeChange, setTheme, setUserPrefs, } from '@imp/theme';
 import { defineBadge } from '@imp/components/badge.js';
 import { defineButton } from '@imp/components/button.js';
 import { defineCallout } from '@imp/components/callout.js';
@@ -341,12 +341,20 @@ function applyAppearanceValue(path, value) {
         }
     }
 }
-/** Cache-busting logo geometry/rasterization revision (matches `LOGO_ASSET_REV` in `ui/src/logo.rs`). */
-export const LOGO_ASSET_REV = 'r2';
-/** Canonical optically centered slab-serif monospace lowercase `i` body path on the 64x64 grid (matches `ui/src/logo.rs`). */
-export const LOGO_GLYPH_BODY_PATH = 'M21 24H37V43H45V49H21V43H29V30H21Z';
-/** Canonical tittle dot rectangle on the 64x64 grid (matches `ui/src/logo.rs`). */
-export const LOGO_GLYPH_DOT = Object.freeze({ x: 29, y: 11, width: 8, height: 8, rx: 2 });
+function srgbBytesToHex(r, g, b) {
+    const byte = (v) => Math.round(Math.min(255, Math.max(0, v))).toString(16).padStart(2, '0');
+    return `#${byte(r)}${byte(g)}${byte(b)}`;
+}
+/** Static default Concept B5 · M2 Pure Mono Dark sRGB palette (1:1 with `ui/src/logo.rs`). */
+export const DEFAULT_LOGO_FG = srgbBytesToHex(0xfa, 0xfa, 0xf9);
+export const DEFAULT_LOGO_BG = srgbBytesToHex(0x18, 0x18, 0x1b);
+export const DEFAULT_LOGO_ACCENT = DEFAULT_LOGO_FG;
+/** Cache-busting logo geometry/rasterization revision (1:1 with `LOGO_ASSET_REV` in `ui/src/logo.rs`). */
+export const LOGO_ASSET_REV = 'r3';
+/** Concept B5 Prompt-Cursor `i` stem + top-left monospace flag path on `64x64` (`ui/src/logo.rs`). */
+export const LOGO_GLYPH_BODY_PATH = 'M24 24H36V52H28V30H24Z';
+/** Concept B5 Prompt-Cursor `i` solid block-cursor tittle on `64x64` (`ui/src/logo.rs`). */
+export const LOGO_GLYPH_DOT = Object.freeze({ x: 28, y: 12, width: 8, height: 8, rx: 1.25 });
 const LOGO_PNG_ICON_PATHS = new Set([
     '/icon-192.png',
     '/icon-512.png',
@@ -354,25 +362,57 @@ const LOGO_PNG_ICON_PATHS = new Set([
 ]);
 const LOGO_SVG_NS = 'http://www.w3.org/2000/svg';
 const LOGO_HEX_RE = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+const LOGO_P3_RE = /^color\(\s*display-p3\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s+([+-]?(?:\d+\.?\d*|\.\d+))\s*(?:\/\s*[^)]+)?\)$/i;
 const LOGO_CTRL_RE = /[\u0000-\u001f\u007f]/;
 const LOGO_LOW_CONTRAST_RATIO = 3;
 const LOGO_DARK_BG_LUM_MAX = 0.15;
 const LOGO_LIGHT_BG_LUM_MIN = 0.72;
 const LOGO_FG_PATH = 'ui.logo_fg';
 const LOGO_BG_PATH = 'ui.logo_bg';
+const LOGO_ACCENT_PATH = 'ui.logo_accent';
+const LOGO_SETTING_PATHS = new Set([
+    LOGO_FG_PATH,
+    LOGO_BG_PATH,
+    LOGO_ACCENT_PATH,
+]);
 /** Strictly normalizes `#RGB` or `#RRGGBB` (optional surrounding ASCII spaces) to lowercase `#rrggbb`. */
 export function normalizeLogoHexColor(raw) {
-    if (LOGO_CTRL_RE.test(raw))
+    if (typeof raw !== 'string' || LOGO_CTRL_RE.test(raw))
         return null;
     const trimmed = raw.replace(/^ +| +$/g, '');
     const m = LOGO_HEX_RE.exec(trimmed);
     if (!m)
         return null;
-    const digits = m[1].toLowerCase();
-    if (digits.length === 3) {
-        return `#${digits[0]}${digits[0]}${digits[1]}${digits[1]}${digits[2]}${digits[2]}`;
-    }
-    return `#${digits}`;
+    const d = m[1].toLowerCase();
+    return d.length === 3 ? `#${d[0]}${d[0]}${d[1]}${d[1]}${d[2]}${d[2]}` : `#${d}`;
+}
+/** Converts an `@imp/theme` resolved token (`#rrggbb` or wide-gamut `color(display-p3 r g b)`) to `#rrggbb`. */
+export function themeColorTokenToHex(raw) {
+    if (!raw)
+        return null;
+    const direct = normalizeLogoHexColor(raw);
+    if (direct)
+        return direct;
+    const p3 = LOGO_P3_RE.exec(raw.trim());
+    if (!p3)
+        return null;
+    const toLin = (c) => {
+        const s = Math.min(1, Math.max(0, c));
+        return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    };
+    const toByte = (lin) => {
+        const c = Math.min(1, Math.max(0, lin));
+        const s = c <= 0.0031308 ? 12.92 * c : 1.055 * (c ** (1 / 2.4)) - 0.055;
+        return Math.round(Math.min(1, Math.max(0, s)) * 255).toString(16).padStart(2, '0');
+    };
+    const lr = toLin(Number(p3[1]));
+    const lg = toLin(Number(p3[2]));
+    const lb = toLin(Number(p3[3]));
+    // CIE D65 linear Display-P3 -> linear sRGB matrix (CSS Color 4 §10.2).
+    const sr = 1.2249401 * lr - 0.2249404 * lg;
+    const sg = -0.0420569 * lr + 1.0420571 * lg;
+    const sb = -0.0196376 * lr - 0.0786361 * lg + 1.0982735 * lb;
+    return `#${toByte(sr)}${toByte(sg)}${toByte(sb)}`;
 }
 function logoRelativeLuminance(normalizedHex) {
     const lin = (offset) => {
@@ -393,47 +433,139 @@ export function logoContrastRatio(fgRaw, bgRaw) {
     const lo = Math.min(a, b);
     return (hi + 0.05) / (lo + 0.05);
 }
-/** Returns the `<fg6>-<bg6>-<rev>` cache-busting query token matching `ui/src/logo.rs`. */
-export function logoCacheKey(fgRaw, bgRaw) {
+/** Returns the `<fg6>-<bg6>-<accent6>-<rev>` cache-busting token matching `ui/src/logo.rs`. */
+export function logoCacheKey(fgRaw, bgRaw, accentRaw) {
     const fg = normalizeLogoHexColor(fgRaw);
     const bg = normalizeLogoHexColor(bgRaw);
     if (!fg || !bg)
         return null;
-    return `${fg.slice(1)}-${bg.slice(1)}-${LOGO_ASSET_REV}`;
+    const accent = accentRaw !== undefined ? normalizeLogoHexColor(accentRaw) : fg;
+    if (!accent)
+        return null;
+    return `${fg.slice(1)}-${bg.slice(1)}-${accent.slice(1)}-${LOGO_ASSET_REV}`;
 }
-function updateLogoRingAttrs(ring, normalizedBg) {
-    const lum = logoRelativeLuminance(normalizedBg);
-    if (lum < LOGO_DARK_BG_LUM_MAX) {
-        ring.setAttribute('stroke', 'white');
-        ring.setAttribute('stroke-opacity', '0.16');
+function setLogoAttr(el, name, value) {
+    if (el.getAttribute(name) !== value)
+        el.setAttribute(name, value);
+}
+function readDocBasePath(d) {
+    if (typeof d.querySelector !== 'function')
+        return '';
+    const raw = d.querySelector('meta[name="imp-base-path"]')?.getAttribute('content') ?? '';
+    if (!raw || raw === '/' || !raw.startsWith('/') || raw.includes('..'))
+        return '';
+    return raw.endsWith('/') ? raw.slice(0, -1) : raw;
+}
+function readDomLogoOverrides(d) {
+    const root = d.documentElement;
+    if (!root || typeof root.getAttribute !== 'function')
+        return {};
+    const fg = root.getAttribute('data-logo-override-fg');
+    const bg = root.getAttribute('data-logo-override-bg');
+    const accent = root.getAttribute('data-logo-override-accent');
+    return {
+        fg: fg ? normalizeLogoHexColor(fg) : null,
+        bg: bg ? normalizeLogoHexColor(bg) : null,
+        accent: accent ? normalizeLogoHexColor(accent) : null,
+    };
+}
+function writeDomLogoOverrides(d, overrides) {
+    const norm = {
+        fg: overrides.fg ? normalizeLogoHexColor(overrides.fg) : null,
+        bg: overrides.bg ? normalizeLogoHexColor(overrides.bg) : null,
+        accent: overrides.accent ? normalizeLogoHexColor(overrides.accent) : null,
+    };
+    const root = d.documentElement;
+    if (root && typeof root.setAttribute === 'function' && typeof root.removeAttribute === 'function') {
+        const sync = (attr, val) => {
+            if (val)
+                setLogoAttr(root, attr, val);
+            else if (root.getAttribute(attr) !== null)
+                root.removeAttribute(attr);
+        };
+        sync('data-logo-override-fg', norm.fg);
+        sync('data-logo-override-bg', norm.bg);
+        sync('data-logo-override-accent', norm.accent);
     }
-    else if (lum > LOGO_LIGHT_BG_LUM_MIN) {
-        ring.setAttribute('stroke', 'black');
-        ring.setAttribute('stroke-opacity', '0.14');
+    return norm;
+}
+/** Resolves the static PWA/Apple-Touch/ICO palette (M2 Pure Mono Dark + explicit `ui.logo_*` overrides). */
+export function resolveStaticLogoColors(overrides = {}) {
+    const fgOvr = overrides.fg ? normalizeLogoHexColor(overrides.fg) : null;
+    const bgOvr = overrides.bg ? normalizeLogoHexColor(overrides.bg) : null;
+    const accOvr = overrides.accent ? normalizeLogoHexColor(overrides.accent) : null;
+    const fg = fgOvr ?? DEFAULT_LOGO_FG;
+    const bg = bgOvr ?? DEFAULT_LOGO_BG;
+    const accent = accOvr ?? (fgOvr && DEFAULT_LOGO_ACCENT === DEFAULT_LOGO_FG ? fg : DEFAULT_LOGO_ACCENT);
+    return { fg, bg, accent };
+}
+/**
+ * Resolves the live theme-reactive monochrome web mark & SVG tab favicon palette (1:1 with
+ * `LogoColorOverrides::resolve_for_theme` in `ui/src/logo.rs`, plus arbitrary custom themes).
+ */
+export function resolveThemeLogoColors(theme, overrides = {}) {
+    let baseFg;
+    let baseBg;
+    if (theme.id === 'default' && theme.contrast === 'normal') {
+        baseFg = theme.scheme === 'light' ? DEFAULT_LOGO_BG : DEFAULT_LOGO_FG;
+        baseBg = theme.scheme === 'light' ? DEFAULT_LOGO_FG : DEFAULT_LOGO_BG;
     }
     else {
-        ring.setAttribute('stroke', 'none');
-        ring.setAttribute('stroke-opacity', '0');
+        const fallbackFg = theme.scheme === 'light' ? DEFAULT_LOGO_BG : DEFAULT_LOGO_FG;
+        const fallbackBg = theme.scheme === 'light' ? DEFAULT_LOGO_FG : DEFAULT_LOGO_BG;
+        baseFg = themeColorTokenToHex(theme.colors['--imp-fg']) ?? fallbackFg;
+        baseBg = themeColorTokenToHex(theme.colors['--imp-bg']) ?? fallbackBg;
     }
+    const fg = (overrides.fg && normalizeLogoHexColor(overrides.fg)) || baseFg;
+    const bg = (overrides.bg && normalizeLogoHexColor(overrides.bg)) || baseBg;
+    const accent = (overrides.accent && normalizeLogoHexColor(overrides.accent)) || fg;
+    return { fg, bg, accent };
 }
-function paintLogoMarkSvg(svg, normalizedFg, normalizedBg) {
-    svg.setAttribute('data-logo-fg', normalizedFg);
-    svg.setAttribute('data-logo-bg', normalizedBg);
-    for (const el of svg.querySelectorAll('[data-logo-part="bg"]'))
-        el.setAttribute('fill', normalizedBg);
-    for (const el of svg.querySelectorAll('[data-logo-part="fg"]'))
-        el.setAttribute('fill', normalizedFg);
-    for (const el of svg.querySelectorAll('[data-logo-part="ring"]'))
-        updateLogoRingAttrs(el, normalizedBg);
+/** Paints an inline Concept B5 `[data-imp-logo-mark]` SVG with validated hex colors (zero innerHTML). */
+export function paintLogoMarkSvg(svg, fgRaw, bgRaw, accentRaw) {
+    const fg = normalizeLogoHexColor(fgRaw);
+    const bg = normalizeLogoHexColor(bgRaw);
+    if (!fg || !bg)
+        return false;
+    const accent = accentRaw !== undefined ? normalizeLogoHexColor(accentRaw) : fg;
+    if (!accent)
+        return false;
+    setLogoAttr(svg, 'data-logo-fg', fg);
+    setLogoAttr(svg, 'data-logo-bg', bg);
+    setLogoAttr(svg, 'data-logo-accent', accent);
+    const lum = logoRelativeLuminance(bg);
+    const stroke = lum < LOGO_DARK_BG_LUM_MAX ? 'white' : (lum > LOGO_LIGHT_BG_LUM_MIN ? 'black' : 'none');
+    const opacity = lum < LOGO_DARK_BG_LUM_MAX ? '0.16' : (lum > LOGO_LIGHT_BG_LUM_MIN ? '0.14' : '0');
+    for (const el of Array.from(svg.children)) {
+        const part = el.getAttribute('data-logo-part');
+        if (part === 'bg')
+            setLogoAttr(el, 'fill', bg);
+        else if (part === 'dot')
+            setLogoAttr(el, 'fill', accent);
+        else if (part === 'fg')
+            setLogoAttr(el, 'fill', fg);
+        else if (part === 'ring') {
+            setLogoAttr(el, 'stroke', stroke);
+            setLogoAttr(el, 'stroke-opacity', opacity);
+        }
+    }
+    return true;
 }
-function createLogoMarkSvg(doc, sizePx) {
+/** Creates an inline Concept B5 Prompt-Cursor `i` SVG (`kind: 'brand'` tracks active theme live). */
+export function createLogoMarkSvg(doc, sizePx, opts) {
+    const kind = opts?.kind ?? 'preview';
     const svg = doc.createElementNS(LOGO_SVG_NS, 'svg');
     svg.setAttribute('viewBox', '0 0 64 64');
     svg.setAttribute('width', String(sizePx));
     svg.setAttribute('height', String(sizePx));
-    svg.setAttribute('role', 'img');
-    svg.setAttribute('aria-label', 'Logo preview');
-    svg.setAttribute('data-imp-logo-mark', 'preview');
+    svg.setAttribute('data-imp-logo-mark', kind);
+    if (kind === 'preview') {
+        svg.setAttribute('role', 'img');
+        svg.setAttribute('aria-label', 'Logo preview');
+    }
+    else {
+        svg.setAttribute('aria-hidden', 'true');
+    }
     const bgRect = doc.createElementNS(LOGO_SVG_NS, 'rect');
     bgRect.setAttribute('width', '64');
     bgRect.setAttribute('height', '64');
@@ -454,60 +586,119 @@ function createLogoMarkSvg(doc, sizePx) {
     dotRect.setAttribute('width', String(LOGO_GLYPH_DOT.width));
     dotRect.setAttribute('height', String(LOGO_GLYPH_DOT.height));
     dotRect.setAttribute('rx', String(LOGO_GLYPH_DOT.rx));
-    dotRect.setAttribute('data-logo-part', 'fg');
+    dotRect.setAttribute('data-logo-part', 'dot');
     const bodyPath = doc.createElementNS(LOGO_SVG_NS, 'path');
     bodyPath.setAttribute('d', LOGO_GLYPH_BODY_PATH);
     bodyPath.setAttribute('data-logo-part', 'fg');
     svg.append(bgRect, ringRect, dotRect, bodyPath);
+    const initial = opts?.colors ??
+        (kind === 'brand'
+            ? resolveThemeLogoColors(getResolvedTheme(), readDomLogoOverrides(doc))
+            : { fg: DEFAULT_LOGO_FG, bg: DEFAULT_LOGO_BG, accent: DEFAULT_LOGO_ACCENT });
+    paintLogoMarkSvg(svg, initial.fg, initial.bg, initial.accent);
     return svg;
 }
-/** Updates `<link rel="icon">`, `<link rel="apple-touch-icon">`, and any in-app `[data-imp-logo-mark]`. */
-export function applyLogoColorsToDocument(fgRaw, bgRaw, targetDoc) {
-    const fg = normalizeLogoHexColor(fgRaw);
-    const bg = normalizeLogoHexColor(bgRaw);
-    if (!fg || !bg)
-        return false;
-    const d = targetDoc ?? (typeof document !== 'undefined' ? document : undefined);
-    if (!d)
-        return false;
-    const key = `${fg.slice(1)}-${bg.slice(1)}-${LOGO_ASSET_REV}`;
-    const svgHref = `/favicon.svg?v=${key}`;
+function syncDocumentLogoLinks(d, live, stat, createIfMissing, paintPreview) {
+    const liveKey = logoCacheKey(live.fg, live.bg, live.accent);
+    const staticKey = stat ? logoCacheKey(stat.fg, stat.bg, stat.accent) : null;
+    const prefix = readDocBasePath(d);
+    const liveSvgHref = `${prefix}/favicon.svg?v=${liveKey}`;
     const iconLinks = d.querySelectorAll('link[rel="icon"]');
+    let sawSvg = false;
     if (iconLinks.length > 0) {
         for (const link of iconLinks) {
             const type = (link.getAttribute('type') ?? '').toLowerCase();
             const href = link.getAttribute('href') ?? '';
             const basePath = href.split('?')[0] ?? '';
-            if (type === 'image/x-icon' || basePath === '/favicon.ico' || href.includes('favicon.ico')) {
-                link.setAttribute('href', `/favicon.ico?v=${key}`);
+            const relPath = prefix && basePath.startsWith(prefix) ? basePath.slice(prefix.length) : basePath;
+            if (type === 'image/x-icon' || relPath === '/favicon.ico' || href.includes('favicon.ico')) {
+                if (staticKey)
+                    setLogoAttr(link, 'href', `${prefix}/favicon.ico?v=${staticKey}`);
             }
-            else if (type === 'image/png' && LOGO_PNG_ICON_PATHS.has(basePath)) {
-                link.setAttribute('href', `${basePath}?v=${key}`);
+            else if (type === 'image/png' && LOGO_PNG_ICON_PATHS.has(relPath)) {
+                if (staticKey)
+                    setLogoAttr(link, 'href', `${basePath}?v=${staticKey}`);
             }
-            else {
-                link.setAttribute('type', 'image/svg+xml');
-                link.setAttribute('sizes', 'any');
-                link.setAttribute('href', svgHref);
+            else if (type === 'image/svg+xml' || relPath === '/favicon.svg' || staticKey !== null) {
+                sawSvg = true;
+                setLogoAttr(link, 'type', 'image/svg+xml');
+                setLogoAttr(link, 'sizes', 'any');
+                setLogoAttr(link, 'href', liveSvgHref);
             }
         }
     }
-    else if (d.head) {
+    if (!sawSvg && createIfMissing && d.head) {
         const link = d.createElement('link');
         link.setAttribute('rel', 'icon');
         link.setAttribute('type', 'image/svg+xml');
         link.setAttribute('sizes', 'any');
-        link.setAttribute('href', svgHref);
+        link.setAttribute('href', liveSvgHref);
         d.head.append(link);
     }
-    for (const link of d.querySelectorAll('link[rel="apple-touch-icon"]')) {
-        link.setAttribute('href', `/apple-touch-icon.png?v=${key}`);
+    if (staticKey) {
+        for (const link of d.querySelectorAll('link[rel="apple-touch-icon"]')) {
+            setLogoAttr(link, 'href', `${prefix}/apple-touch-icon.png?v=${staticKey}`);
+        }
     }
     for (const img of d.querySelectorAll('img[data-imp-logo-mark]')) {
-        img.setAttribute('src', svgHref);
+        setLogoAttr(img, 'src', liveSvgHref);
     }
-    for (const svg of d.querySelectorAll('svg[data-imp-logo-mark]')) {
-        paintLogoMarkSvg(svg, fg, bg);
+    const svgSel = paintPreview ? 'svg[data-imp-logo-mark]' : 'svg[data-imp-logo-mark="brand"]';
+    for (const svg of d.querySelectorAll(svgSel)) {
+        paintLogoMarkSvg(svg, live.fg, live.bg, live.accent);
     }
+}
+/** Syncs the live SVG tab favicon + in-app header brand mark to the active theme (honoring `ui.logo_*`). */
+export function syncThemeLogoToDocument(theme = getResolvedTheme(), targetDoc) {
+    const d = targetDoc ?? (typeof document !== 'undefined' ? document : undefined);
+    const overrides = d ? readDomLogoOverrides(d) : {};
+    const live = resolveThemeLogoColors(theme, overrides);
+    if (d)
+        syncDocumentLogoLinks(d, live, null, false, false);
+    return live;
+}
+/** Subscribes `doc` to live `@imp/theme` changes (immediate sync + abort-safe cleanup). */
+export function attachThemeLogoSync(doc, signal) {
+    syncThemeLogoToDocument(getResolvedTheme(), doc);
+    const unsub = onThemeChange((resolved) => {
+        syncThemeLogoToDocument(resolved, doc);
+    });
+    if (signal) {
+        if (signal.aborted) {
+            unsub();
+        }
+        else {
+            signal.addEventListener('abort', unsub, { once: true });
+        }
+    }
+    return unsub;
+}
+/** Applies explicit `[ui].logo_{fg,bg,accent}` overrides (`null` = track active theme / M2 static default). */
+export function setLogoColorOverrides(overrides, targetDoc) {
+    const d = targetDoc ?? (typeof document !== 'undefined' ? document : undefined);
+    const norm = d ? writeDomLogoOverrides(d, overrides) : overrides;
+    const live = resolveThemeLogoColors(getResolvedTheme(), norm);
+    const stat = resolveStaticLogoColors(norm);
+    if (d)
+        syncDocumentLogoLinks(d, live, stat, true, false);
+    return live;
+}
+/** Updates `<link rel="icon">`, `<link rel="apple-touch-icon">`, and any in-app `[data-imp-logo-mark]`. */
+export function applyLogoColorsToDocument(fgRaw, bgRaw, accentOrDoc, targetDoc) {
+    const fg = normalizeLogoHexColor(fgRaw);
+    const bg = normalizeLogoHexColor(bgRaw);
+    if (!fg || !bg)
+        return false;
+    const accentRaw = typeof accentOrDoc === 'string' ? accentOrDoc : undefined;
+    const accent = accentRaw !== undefined ? normalizeLogoHexColor(accentRaw) : fg;
+    if (!accent)
+        return false;
+    const d = (typeof accentOrDoc === 'object' && accentOrDoc !== null ? accentOrDoc : targetDoc) ??
+        (typeof document !== 'undefined' ? document : undefined);
+    if (!d)
+        return false;
+    const colors = { fg, bg, accent };
+    syncDocumentLogoLinks(d, colors, colors, true, true);
     return true;
 }
 function resolveLogoFieldHex(field) {
@@ -520,6 +711,18 @@ function resolveLogoFieldHex(field) {
     }
     if (typeof field.defaultValue === 'string') {
         return normalizeLogoHexColor(field.defaultValue);
+    }
+    return null;
+}
+function resolveLogoExplicitOverrideHex(field) {
+    if (!field || (field.source === 'default' && !field.modified && field.userValue == null)) {
+        return null;
+    }
+    if (typeof field.effectiveValue === 'string') {
+        return normalizeLogoHexColor(field.effectiveValue);
+    }
+    if (typeof field.userValue === 'string') {
+        return normalizeLogoHexColor(field.userValue);
     }
     return null;
 }
@@ -591,11 +794,13 @@ export function applyLiveSnapshotEffects(snapshot, hooks) {
     }
     const logoFgField = findSettingField(snapshot, LOGO_FG_PATH);
     const logoBgField = findSettingField(snapshot, LOGO_BG_PATH);
-    if (shouldApply(logoFgField) || shouldApply(logoBgField)) {
-        const fg = resolveLogoFieldHex(logoFgField);
-        const bg = resolveLogoFieldHex(logoBgField);
-        if (fg && bg)
-            applyLogoColorsToDocument(fg, bg);
+    const logoAccentField = findSettingField(snapshot, LOGO_ACCENT_PATH);
+    if (logoFgField || logoBgField || logoAccentField) {
+        setLogoColorOverrides({
+            fg: resolveLogoExplicitOverrideHex(logoFgField),
+            bg: resolveLogoExplicitOverrideHex(logoBgField),
+            accent: resolveLogoExplicitOverrideHex(logoAccentField),
+        });
     }
     hooks.applyShortcuts(extractShortcutOverrides(snapshot));
     hooks.setPendingRestart(snapshot.pendingRestartKeys);
@@ -1421,7 +1626,7 @@ export function buildSettingsSearchItems(snapshot, opts = {}) {
                         kws.add('restart');
                     if (field.advanced)
                         kws.add('advanced');
-                    if (field.path === LOGO_FG_PATH || field.path === LOGO_BG_PATH)
+                    if (LOGO_SETTING_PATHS.has(field.path))
                         kws.add('Logo');
                     for (const kw of meta.keywords)
                         if (kw)
@@ -2447,22 +2652,31 @@ export function mountWorkbenchSettings(root, opts) {
         }
         return wrap;
     };
-    const buildLogoRow = (fgField, bgField, snap) => {
-        const anyModified = fgField.modified || bgField.modified;
+    const buildLogoRow = (fgField, bgField, accentField, snap) => {
+        const logoFields = accentField ? [fgField, bgField, accentField] : [fgField, bgField];
+        const accentExplicit = Boolean(accentField && (accentField.modified || accentField.source !== 'default' || accentField.userValue !== undefined));
+        const anyModified = logoFields.some((f) => f.modified);
         const row = doc.createElement('div');
         row.className = 'imp-wb-setting-row imp-wb-logo-row';
         row.dataset['settingGroup'] = 'ui.logo';
         row.dataset['modified'] = anyModified ? 'true' : 'false';
         const defaultFg = typeof fgField.defaultValue === 'string' ? normalizeLogoHexColor(fgField.defaultValue) ?? '' : '';
         const defaultBg = typeof bgField.defaultValue === 'string' ? normalizeLogoHexColor(bgField.defaultValue) ?? '' : '';
+        const defaultAccent = accentField && typeof accentField.defaultValue === 'string'
+            ? normalizeLogoHexColor(accentField.defaultValue) ?? defaultFg
+            : defaultFg;
         let draftFg = resolveLogoFieldHex(fgField) ?? defaultFg;
         let draftBg = resolveLogoFieldHex(bgField) ?? defaultBg;
+        let accentPinned = accentExplicit;
+        let draftAccent = accentExplicit
+            ? (resolveLogoFieldHex(accentField) ?? draftFg)
+            : draftFg;
         const infoWrap = doc.createElement('div');
         infoWrap.className = 'imp-wb-logo-info';
         const previewWrap = doc.createElement('div');
         previewWrap.className = 'imp-wb-logo-preview';
         previewWrap.dataset['part'] = 'logo-preview';
-        const previewSvg = createLogoMarkSvg(doc, 44);
+        const previewSvg = createLogoMarkSvg(doc, 44, { kind: 'preview' });
         previewWrap.append(previewSvg);
         const info = doc.createElement('div');
         info.className = 'imp-wb-setting-info';
@@ -2473,7 +2687,7 @@ export function mountWorkbenchSettings(root, opts) {
         titleEl.textContent = 'Logo';
         titleLine.append(titleEl);
         const seenProv = new Set();
-        for (const f of [fgField, bgField]) {
+        for (const f of logoFields) {
             const prov = provenanceBadgeSpec(f);
             if (!prov || seenProv.has(prov.label))
                 continue;
@@ -2487,7 +2701,7 @@ export function mountWorkbenchSettings(root, opts) {
         }
         const keysLine = doc.createElement('div');
         keysLine.className = 'imp-wb-logo-keys';
-        for (const f of [fgField, bgField]) {
+        for (const f of logoFields) {
             const keyBtn = doc.createElement('button');
             keyBtn.type = 'button';
             keyBtn.className = 'imp-wb-setting-key';
@@ -2503,13 +2717,13 @@ export function mountWorkbenchSettings(root, opts) {
         }
         const desc = doc.createElement('p');
         desc.className = 'imp-wb-setting-desc';
-        desc.textContent = 'Monospace lowercase i icon for browser tabs and the installed app.';
+        desc.textContent = 'Prompt-Cursor lowercase i icon — live tab and header follow the active theme unless overridden.';
         const contrastEl = doc.createElement('p');
         contrastEl.className = 'imp-wb-logo-contrast';
         contrastEl.dataset['part'] = 'logo-contrast';
         const syncPreview = () => {
             if (draftFg && draftBg)
-                paintLogoMarkSvg(previewSvg, draftFg, draftBg);
+                paintLogoMarkSvg(previewSvg, draftFg, draftBg, draftAccent || draftFg);
             const ratio = logoContrastRatio(draftFg, draftBg);
             if (ratio === null) {
                 contrastEl.dataset['lowContrast'] = 'false';
@@ -2530,7 +2744,7 @@ export function mountWorkbenchSettings(root, opts) {
         };
         syncPreview();
         info.append(titleLine, keysLine, desc, contrastEl);
-        for (const f of [fgField, bgField]) {
+        for (const f of logoFields) {
             const err = fieldErrors.get(f.path);
             if (!err)
                 continue;
@@ -2546,9 +2760,18 @@ export function mountWorkbenchSettings(root, opts) {
         ctl.className = 'imp-wb-setting-ctl imp-wb-logo-ctl';
         const fileWritable = snap.file.writable;
         const specs = [
-            { field: fgField, label: 'Text', ariaPrefix: 'Logo text color', fallback: defaultFg, isFg: true },
-            { field: bgField, label: 'Background', ariaPrefix: 'Logo background color', fallback: defaultBg, isFg: false },
+            { field: fgField, label: 'Text', ariaPrefix: 'Logo text color', fallback: defaultFg, channel: 'fg' },
+            { field: bgField, label: 'Background', ariaPrefix: 'Logo background color', fallback: defaultBg, channel: 'bg' },
         ];
+        if (accentField) {
+            specs.push({
+                field: accentField,
+                label: 'Cursor',
+                ariaPrefix: 'Logo cursor color',
+                fallback: defaultAccent,
+                channel: 'accent',
+            });
+        }
         for (const spec of specs) {
             const { field } = spec;
             const disabledReason = !fileWritable
@@ -2557,7 +2780,9 @@ export function mountWorkbenchSettings(root, opts) {
                     ? (field.lockReason?.trim() || `Locked by ${field.source}`)
                     : '';
             const disabled = disabledReason.length > 0;
-            let lastCommitted = resolveLogoFieldHex(field) ?? spec.fallback;
+            let lastCommitted = spec.channel === 'accent' && !accentExplicit
+                ? draftAccent
+                : (resolveLogoFieldHex(field) ?? spec.fallback);
             const fieldRow = doc.createElement('div');
             fieldRow.className = 'imp-wb-logo-field';
             fieldRow.dataset['settingPath'] = field.path;
@@ -2597,10 +2822,18 @@ export function mountWorkbenchSettings(root, opts) {
             if (disabledReason)
                 hexInp.title = disabledReason;
             const setDraft = (hex) => {
-                if (spec.isFg)
+                if (spec.channel === 'fg') {
                     draftFg = hex;
-                else
+                    if (!accentPinned)
+                        draftAccent = hex;
+                }
+                else if (spec.channel === 'bg') {
                     draftBg = hex;
+                }
+                else {
+                    accentPinned = true;
+                    draftAccent = hex;
+                }
                 syncPreview();
             };
             const commitColor = (raw) => {
@@ -2659,7 +2892,7 @@ export function mountWorkbenchSettings(root, opts) {
             fieldRow.append(labelEl, inputsWrap);
             ctl.append(fieldRow);
         }
-        const resettable = [fgField, bgField].filter((f) => fileWritable && (f.modified || f.userValue !== undefined) && (!f.locked || f.userValue !== undefined));
+        const resettable = logoFields.filter((f) => fileWritable && (f.modified || f.userValue !== undefined) && (!f.locked || f.userValue !== undefined));
         if (resettable.length > 0) {
             const actions = doc.createElement('div');
             actions.className = 'imp-wb-logo-actions';
@@ -4105,14 +4338,15 @@ export function mountWorkbenchSettings(root, opts) {
                 }
                 let logoRendered = false;
                 for (const field of sec.fields) {
-                    if (field.path === LOGO_FG_PATH || field.path === LOGO_BG_PATH) {
+                    if (LOGO_SETTING_PATHS.has(field.path)) {
                         if (logoRendered)
                             continue;
                         const fgField = findSettingField(snap, LOGO_FG_PATH);
                         const bgField = findSettingField(snap, LOGO_BG_PATH);
+                        const accentField = findSettingField(snap, LOGO_ACCENT_PATH);
                         if (fgField && bgField) {
                             logoRendered = true;
-                            secEl.append(buildLogoRow(fgField, bgField, snap));
+                            secEl.append(buildLogoRow(fgField, bgField, accentField, snap));
                             continue;
                         }
                     }
@@ -4203,7 +4437,7 @@ export function mountWorkbenchSettings(root, opts) {
         const direct = content.querySelector(`[data-setting-path="${escAttr(path)}"]`);
         if (direct)
             return direct;
-        if (path === LOGO_FG_PATH || path === LOGO_BG_PATH) {
+        if (LOGO_SETTING_PATHS.has(path)) {
             return content.querySelector('[data-setting-group="ui.logo"]');
         }
         return null;

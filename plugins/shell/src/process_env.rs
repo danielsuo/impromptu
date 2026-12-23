@@ -1,22 +1,16 @@
 //! Unix pseudo-terminal (PTY) allocation, FD readiness polling, and termios inspection helpers.
 
-/// Opens a new Unix pseudo-terminal `(master, slave)` pair with `O_CLOEXEC`.
+/// Opens a new Unix pseudo-terminal `(master, slave)` pair with `FD_CLOEXEC`.
 #[cfg(unix)]
 pub fn open_pty_pair() -> Result<(std::fs::File, std::fs::File), String> {
-    use nix::fcntl::OFlag;
-    use nix::pty::{grantpt, posix_openpt, ptsname_r, unlockpt};
-    use std::os::fd::OwnedFd;
-    let master = posix_openpt(OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC)
-        .map_err(|e| format!("posix_openpt: {e}"))?;
-    grantpt(&master).map_err(|e| format!("grantpt: {e}"))?;
-    unlockpt(&master).map_err(|e| format!("unlockpt: {e}"))?;
-    let slave_path = ptsname_r(&master).map_err(|e| format!("ptsname_r: {e}"))?;
-    let slave = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&slave_path)
-        .map_err(|e| format!("open pty slave '{slave_path}': {e}"))?;
-    Ok((std::fs::File::from(OwnedFd::from(master)), slave))
+    use nix::fcntl::{fcntl, FcntlArg, FdFlag};
+    use nix::pty::openpty;
+    let pty = openpty(None, None).map_err(|e| format!("openpty: {e}"))?;
+    fcntl(&pty.master, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
+        .map_err(|e| format!("fcntl master FD_CLOEXEC: {e}"))?;
+    fcntl(&pty.slave, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))
+        .map_err(|e| format!("fcntl slave FD_CLOEXEC: {e}"))?;
+    Ok((std::fs::File::from(pty.master), std::fs::File::from(pty.slave)))
 }
 
 /// Polls an arbitrary Unix file descriptor for `POLLIN` up to `timeout_ms`.

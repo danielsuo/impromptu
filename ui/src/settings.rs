@@ -482,6 +482,8 @@ pub struct UiConfig {
     pub logo_fg: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logo_bg: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logo_accent: Option<String>,
     pub user_name: Option<String>,
 }
 
@@ -528,6 +530,9 @@ impl UiConfig {
         }
         if let Some(ref raw) = self.logo_bg {
             self.logo_bg = Some(crate::logo::validate_logo_color(raw, "ui.logo_bg")?);
+        }
+        if let Some(ref raw) = self.logo_accent {
+            self.logo_accent = Some(crate::logo::validate_logo_color(raw, "ui.logo_accent")?);
         }
         Ok(())
     }
@@ -939,7 +944,7 @@ pub(crate) fn validate_ui_settings_value(ui: &Value) -> Result<(), String> {
             }
         }
     }
-    for key in ["logo_fg", "logo_bg"] {
+    for key in ["logo_fg", "logo_bg", "logo_accent"] {
         if let Some(v) = ui_obj.get(key).filter(|v| !v.is_null()) {
             let raw = v
                 .as_str()
@@ -1051,6 +1056,7 @@ pub(crate) fn ui_schema_sections() -> Vec<Value> {
                 { "key": "theme", "type": "string", "nullable": true, "default": Value::Null, "description": "Active plugin theme ID (e.g. plugin:theme_id or default)" },
                 { "key": "logo_fg", "type": "string", "nullable": true, "default": crate::logo::DEFAULT_LOGO_FG, "description": "Logo glyph hex color (#RGB or #RRGGBB)" },
                 { "key": "logo_bg", "type": "string", "nullable": true, "default": crate::logo::DEFAULT_LOGO_BG, "description": "Logo background hex color (#RGB or #RRGGBB)" },
+                { "key": "logo_accent", "type": "string", "nullable": true, "default": crate::logo::DEFAULT_LOGO_ACCENT, "description": "Logo block-cursor hex color (#RGB or #RRGGBB; tracks logo_fg when unset)" },
                 { "key": "user_name", "type": "string", "nullable": true, "default": Value::Null, "description": "Display handle for human-authored messages (defaults to OS username)" },
             ],
         }),
@@ -1326,6 +1332,7 @@ mod tests {
         let default_json = serde_json::to_value(UiConfig::default()).unwrap();
         assert!(default_json.get("logo_fg").is_none(), "unset logo_fg must be omitted");
         assert!(default_json.get("logo_bg").is_none(), "unset logo_bg must be omitted");
+        assert!(default_json.get("logo_accent").is_none(), "unset logo_accent must be omitted");
 
         // .prev rollback compatibility: an older `[ui]` struct without logo_fg/logo_bg
         // deserializes cleanly from a config that sets both keys.
@@ -1340,6 +1347,7 @@ mod tests {
             theme: Some("warm-paper".into()),
             logo_fg: Some("#fff0d4".into()),
             logo_bg: Some("#1f2937".into()),
+            logo_accent: Some("#17a3a2".into()),
             ..UiConfig::default()
         };
         let prev: PrevUiConfig =
@@ -1349,13 +1357,19 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let ok_cfg = tmp.path().join("logo_ok.toml");
-        std::fs::write(&ok_cfg, "[ui]\nlogo_fg = \"#F0A\"\nlogo_bg = \" #1234AB \"\n").unwrap();
+        std::fs::write(
+            &ok_cfg,
+            "[ui]\nlogo_fg = \"#F0A\"\nlogo_bg = \" #1234AB \"\nlogo_accent = \"#2DC\"\n",
+        )
+        .unwrap();
         let loaded = load_ui_config(Some(&ok_cfg)).unwrap();
         assert_eq!(loaded.logo_fg.as_deref(), Some("#ff00aa"));
         assert_eq!(loaded.logo_bg.as_deref(), Some("#1234ab"));
+        assert_eq!(loaded.logo_accent.as_deref(), Some("#22ddcc"));
         let loaded_full = load_ui_settings(Some(&ok_cfg)).unwrap();
         assert_eq!(loaded_full.core.logo_fg.as_deref(), Some("#ff00aa"));
         assert_eq!(loaded_full.core.logo_bg.as_deref(), Some("#1234ab"));
+        assert_eq!(loaded_full.core.logo_accent.as_deref(), Some("#22ddcc"));
 
         let bad_cfg = tmp.path().join("logo_bad.toml");
         std::fs::write(&bad_cfg, "[ui]\nlogo_fg = '\"><script>'\n").unwrap();
@@ -1365,9 +1379,16 @@ mod tests {
         for bad in ["", "#12", "#1234", "#12345678", "url(#x)", "\"><script>", "red", "18181b"] {
             assert!(validate_ui_settings_value(&json!({"logo_fg": bad})).is_err(), "{bad}");
             assert!(validate_ui_settings_value(&json!({"logo_bg": bad})).is_err(), "{bad}");
+            assert!(validate_ui_settings_value(&json!({"logo_accent": bad})).is_err(), "{bad}");
         }
         assert!(validate_ui_settings_value(&json!({"logo_fg": 123})).is_err());
-        assert!(validate_ui_settings_value(&json!({"logo_fg": Value::Null, "logo_bg": "#abc"})).is_ok());
+        assert!(validate_ui_settings_value(&json!({"logo_accent": 123})).is_err());
+        assert!(validate_ui_settings_value(&json!({
+            "logo_fg": Value::Null,
+            "logo_bg": "#abc",
+            "logo_accent": "#17a3a2",
+        }))
+        .is_ok());
     }
 
     #[test]

@@ -18,6 +18,16 @@
     min-inline-size: 0;
   }
 
+  .imp-wb-brand-mark {
+    display: block;
+    flex: 0 0 auto;
+    inline-size: 20px;
+    block-size: 20px;
+    margin-inline-end: var(--imp-space-1);
+    user-select: none;
+    pointer-events: none;
+  }
+
   .imp-wb-topbar-title {
     display: flex;
     align-items: center;

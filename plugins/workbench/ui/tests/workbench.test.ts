@@ -1277,7 +1277,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       },
     });
 
-    const right = root.children[0]!.children[1]!;
+    const right = root.children[0]!.children[2]!;
     // Disabled initially -> feedback omitted from DOM; right cluster stays visible for always-visible reload-ui.
     assert.equal(right.children.length, 2);
     assert.equal(right.hidden, false);
@@ -2302,6 +2302,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     class FakeDoc {
       readonly documentElement = { dir: 'ltr' };
       createElement(tag: string): FakeEl { return new FakeEl(tag, this); }
+      createElementNS(_ns: string, tag: string): FakeEl { return new FakeEl(tag, this); }
     }
 
     const doc = new FakeDoc();
@@ -2323,9 +2324,10 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     });
 
     const bar = root.children[0]!;
-    const titleNav = bar.children[0]!;
+    assert.equal(bar.children[0]!.getAttribute('data-imp-logo-mark'), 'brand');
+    const titleNav = bar.children[1]!;
     const crumbList = titleNav.children[0]!;
-    const right = bar.children[1]!;
+    const right = bar.children[2]!;
     assert.equal(right.className, 'imp-wb-topbar-right');
     assert.equal(right.children.length, 2, 'status toolbar + single reload button');
     assert.equal(right.children[0]!.dataset['part'], 'top-status', 'status slots sit before rightmost reload button');
@@ -2423,7 +2425,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       } as unknown as import('@imp/core/dispatch').Dispatcher,
       signal: ac2.signal,
     });
-    const btn2 = root2.children[0]!.children[1]!.children[1]!;
+    const btn2 = root2.children[0]!.children[2]!.children[1]!;
     assert.equal(btn2.hidden, false);
     btn2.fireClick(0);
     btn2.fireClick(0);
@@ -2445,7 +2447,7 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       onReload: async () => false,
       signal: ac3.signal,
     });
-    const right3 = root3.children[0]!.children[1]!;
+    const right3 = root3.children[0]!.children[2]!;
     const swBtn = right3.children[1]!;
     const relBtn3 = right3.children[2]!;
     assert.equal(swBtn.dataset['action'], 'open-instance-switcher');
@@ -2582,9 +2584,16 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
         && logoRs.includes(`LOGO_GLYPH_DOT_Y: u32 = ${String(settings.LOGO_GLYPH_DOT.y)};`)
         && logoRs.includes(`LOGO_GLYPH_DOT_SIZE: u32 = ${String(settings.LOGO_GLYPH_DOT.width)};`)
         && settings.LOGO_GLYPH_DOT.width === settings.LOGO_GLYPH_DOT.height
-        && logoRs.includes(`LOGO_GLYPH_DOT_RX: u32 = ${String(settings.LOGO_GLYPH_DOT.rx)};`),
+        && logoRs.includes(`LOGO_GLYPH_DOT_RX: &str = "${String(settings.LOGO_GLYPH_DOT.rx)}";`),
       true,
       'LOGO_GLYPH_DOT must match ui/src/logo.rs verbatim',
+    );
+    assert.equal(
+      logoRs.includes(`pub const DEFAULT_LOGO_FG: &str = "${settings.DEFAULT_LOGO_FG}";`)
+        && logoRs.includes(`pub const DEFAULT_LOGO_BG: &str = "${settings.DEFAULT_LOGO_BG}";`)
+        && logoRs.includes(`pub const DEFAULT_LOGO_ACCENT: &str = "${settings.DEFAULT_LOGO_ACCENT}";`),
+      true,
+      'DEFAULT_LOGO_{FG,BG,ACCENT} (M2 Pure Mono Dark) must match ui/src/logo.rs verbatim',
     );
 
     // Superseded static logo assets are removed from ui/static/.
@@ -2632,8 +2641,36 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const lowContrast = settings.logoContrastRatio('#2a2a2e', '#18181b');
     assert.ok(lowContrast !== null && lowContrast < 3, `expected low contrast < 3, got ${String(lowContrast)}`);
     assert.equal(settings.logoContrastRatio('bad', '#18181b'), null);
-    assert.equal(settings.logoCacheKey('#fff', '#18181B'), 'ffffff-18181b-r2');
+    assert.equal(settings.logoCacheKey('#fff', '#18181B'), 'ffffff-18181b-ffffff-r3');
+    assert.equal(settings.logoCacheKey('#FAFAF9', '#18181B', '#17A3A2'), 'fafaf9-18181b-17a3a2-r3');
     assert.equal(settings.logoCacheKey('#fff', 'nope'), null);
+    assert.equal(settings.logoCacheKey('#fff', '#18181b', 'nope'), null);
+
+    // Wide-gamut display-p3 & sRGB token -> hex conversion + live theme-reactive palette parity.
+    assert.equal(settings.themeColorTokenToHex('#21252b'), '#21252b');
+    assert.equal(settings.themeColorTokenToHex('color(display-p3 0 0 0)'), '#000000');
+    assert.equal(settings.themeColorTokenToHex('color(display-p3 1 1 1)'), '#ffffff');
+    assert.equal(settings.themeColorTokenToHex('color(display-p3 0.1304 0.145 0.1674)'), '#20252b');
+    assert.equal(settings.themeColorTokenToHex('url(javascript:alert(1))'), null);
+    assert.deepEqual(
+      settings.resolveThemeLogoColors({ id: 'default', scheme: 'dark', contrast: 'normal', colors: { '--imp-bg': '#08090a', '--imp-fg': '#e9eaec' } as never }),
+      { fg: '#fafaf9', bg: '#18181b', accent: '#fafaf9' },
+    );
+    assert.deepEqual(
+      settings.resolveThemeLogoColors({ id: 'default', scheme: 'light', contrast: 'normal', colors: { '--imp-bg': '#f7f7f5', '--imp-fg': '#141517' } as never }),
+      { fg: '#18181b', bg: '#fafaf9', accent: '#18181b' },
+    );
+    assert.deepEqual(
+      settings.resolveThemeLogoColors(
+        { id: 'warm-paper', scheme: 'light', contrast: 'normal', colors: { '--imp-bg': '#efe9e0', '--imp-fg': '#1f1610' } as never },
+        { accent: '#17A3A2' },
+      ),
+      { fg: '#1f1610', bg: '#efe9e0', accent: '#17a3a2' },
+    );
+    assert.deepEqual(
+      settings.resolveStaticLogoColors({ fg: '#18181b', bg: '#fafaf9' }),
+      { fg: '#18181b', bg: '#fafaf9', accent: '#18181b' },
+    );
 
     // Live DOM update of <link rel="icon">, <link rel="apple-touch-icon">, and [data-imp-logo-mark].
     const mkEl = (initial: Record<string, string> = {}, children: Record<string, Array<{ setAttribute(k: string, v: string): void; getAttribute(k: string): string | null }>> = {}) => {
@@ -2642,60 +2679,75 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
         attrs,
         getAttribute: (k: string) => attrs.get(k) ?? null,
         setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+        removeAttribute: (k: string) => { attrs.delete(k); },
         querySelectorAll: (sel: string) => children[sel] ?? [],
       };
     };
-    const png192Link = mkEl({ rel: 'icon', type: 'image/png', sizes: '192x192', href: '/icon-192.png?v=fafaf9-18181b-r2' });
-    const png512Link = mkEl({ rel: 'icon', type: 'image/png', sizes: '512x512', href: '/icon-512.png?v=fafaf9-18181b-r2' });
-    const svgLink = mkEl({ rel: 'icon', type: 'image/svg+xml', sizes: 'any', href: '/favicon.svg?v=fafaf9-18181b-r2' });
-    const icoLink = mkEl({ rel: 'icon', type: 'image/x-icon', href: '/favicon.ico?v=fafaf9-18181b-r2' });
-    const appleLink = mkEl({ rel: 'apple-touch-icon', sizes: '180x180', href: '/apple-touch-icon.png?v=fafaf9-18181b-r2' });
-    const imgMark = mkEl({ src: '/favicon.svg?v=fafaf9-18181b-r2' });
-    const bgPart = mkEl();
-    const fgPart = mkEl();
-    const ringPart = mkEl();
-    const svgMark = mkEl({}, {
-      '[data-logo-part="bg"]': [bgPart],
-      '[data-logo-part="fg"]': [fgPart],
-      '[data-logo-part="ring"]': [ringPart],
-    });
+    const png192Link = mkEl({ rel: 'icon', type: 'image/png', sizes: '192x192', href: '/icon-192.png?v=fafaf9-18181b-fafaf9-r3' });
+    const png512Link = mkEl({ rel: 'icon', type: 'image/png', sizes: '512x512', href: '/icon-512.png?v=fafaf9-18181b-fafaf9-r3' });
+    const svgLink = mkEl({ rel: 'icon', type: 'image/svg+xml', sizes: 'any', href: '/favicon.svg?v=fafaf9-18181b-fafaf9-r3' });
+    const icoLink = mkEl({ rel: 'icon', type: 'image/x-icon', href: '/favicon.ico?v=fafaf9-18181b-fafaf9-r3' });
+    const appleLink = mkEl({ rel: 'apple-touch-icon', sizes: '180x180', href: '/apple-touch-icon.png?v=fafaf9-18181b-fafaf9-r3' });
+    const imgMark = mkEl({ src: '/favicon.svg?v=fafaf9-18181b-fafaf9-r3' });
+    const bgPart = mkEl({ 'data-logo-part': 'bg' });
+    const dotPart = mkEl({ 'data-logo-part': 'dot' });
+    const fgPart = mkEl({ 'data-logo-part': 'fg' });
+    const ringPart = mkEl({ 'data-logo-part': 'ring' });
+    const svgMark = Object.assign(mkEl(), { children: [bgPart, ringPart, dotPart, fgPart] });
     const fakeDoc = {
+      documentElement: mkEl(),
       head: { append: () => { throw new Error('should reuse existing icon link'); } },
       createElement: () => mkEl(),
+      querySelector: () => null,
       querySelectorAll: (sel: string) => {
         if (sel === 'link[rel="icon"]') return [png192Link, png512Link, svgLink, icoLink];
         if (sel === 'link[rel="apple-touch-icon"]') return [appleLink];
         if (sel === 'img[data-imp-logo-mark]') return [imgMark];
-        if (sel === 'svg[data-imp-logo-mark]') return [svgMark];
+        if (sel === 'svg[data-imp-logo-mark]' || sel === 'svg[data-imp-logo-mark="brand"]') return [svgMark];
         return [];
       },
     } as unknown as Document;
 
     // Invalid input is a strict no-op.
     assert.equal(settings.applyLogoColorsToDocument('"><svg>', '#18181b', fakeDoc), false);
-    assert.equal(svgLink.getAttribute('href'), '/favicon.svg?v=fafaf9-18181b-r2');
+    assert.equal(svgLink.getAttribute('href'), '/favicon.svg?v=fafaf9-18181b-fafaf9-r3');
 
     // Light background gets subtle black inset hairline; PNG icon links keep type/sizes.
     assert.equal(settings.applyLogoColorsToDocument('#111', '#f8f5ef', fakeDoc), true);
-    assert.equal(png192Link.getAttribute('href'), '/icon-192.png?v=111111-f8f5ef-r2');
+    assert.equal(png192Link.getAttribute('href'), '/icon-192.png?v=111111-f8f5ef-111111-r3');
     assert.equal(png192Link.getAttribute('type'), 'image/png');
     assert.equal(png192Link.getAttribute('sizes'), '192x192');
-    assert.equal(png512Link.getAttribute('href'), '/icon-512.png?v=111111-f8f5ef-r2');
+    assert.equal(png512Link.getAttribute('href'), '/icon-512.png?v=111111-f8f5ef-111111-r3');
     assert.equal(png512Link.getAttribute('type'), 'image/png');
-    assert.equal(svgLink.getAttribute('href'), '/favicon.svg?v=111111-f8f5ef-r2');
+    assert.equal(svgLink.getAttribute('href'), '/favicon.svg?v=111111-f8f5ef-111111-r3');
     assert.equal(svgLink.getAttribute('sizes'), 'any');
-    assert.equal(icoLink.getAttribute('href'), '/favicon.ico?v=111111-f8f5ef-r2');
-    assert.equal(appleLink.getAttribute('href'), '/apple-touch-icon.png?v=111111-f8f5ef-r2');
-    assert.equal(imgMark.getAttribute('src'), '/favicon.svg?v=111111-f8f5ef-r2');
+    assert.equal(icoLink.getAttribute('href'), '/favicon.ico?v=111111-f8f5ef-111111-r3');
+    assert.equal(appleLink.getAttribute('href'), '/apple-touch-icon.png?v=111111-f8f5ef-111111-r3');
+    assert.equal(imgMark.getAttribute('src'), '/favicon.svg?v=111111-f8f5ef-111111-r3');
     assert.equal(bgPart.getAttribute('fill'), '#f8f5ef');
+    assert.equal(dotPart.getAttribute('fill'), '#111111');
     assert.equal(fgPart.getAttribute('fill'), '#111111');
     assert.equal(ringPart.getAttribute('stroke'), 'black');
     assert.equal(ringPart.getAttribute('stroke-opacity'), '0.14');
 
-    // Dark background gets subtle white inset hairline; mid-tone omits hairline.
-    assert.equal(settings.applyLogoColorsToDocument('#fafaf9', '#18181b', fakeDoc), true);
+    // Explicit cursor accent tints dot independently while static PNGs stay M2 on theme switches.
+    assert.equal(settings.applyLogoColorsToDocument('#fafaf9', '#18181b', '#17a3a2', fakeDoc), true);
+    assert.equal(svgLink.getAttribute('href'), '/favicon.svg?v=fafaf9-18181b-17a3a2-r3');
+    assert.equal(dotPart.getAttribute('fill'), '#17a3a2');
+    assert.equal(fgPart.getAttribute('fill'), '#fafaf9');
     assert.equal(ringPart.getAttribute('stroke'), 'white');
     assert.equal(ringPart.getAttribute('stroke-opacity'), '0.16');
+    settings.setLogoColorOverrides({}, fakeDoc);
+    assert.equal(png512Link.getAttribute('href'), '/icon-512.png?v=fafaf9-18181b-fafaf9-r3');
+    settings.syncThemeLogoToDocument(
+      { id: 'terminal', scheme: 'dark', contrast: 'normal', colors: { '--imp-bg': '#050907', '--imp-fg': '#e5edea' } as never },
+      fakeDoc,
+    );
+    assert.equal(svgLink.getAttribute('href'), '/favicon.svg?v=e5edea-050907-e5edea-r3');
+    assert.equal(png512Link.getAttribute('href'), '/icon-512.png?v=fafaf9-18181b-fafaf9-r3', 'static PWA link stays M2');
+    assert.equal(bgPart.getAttribute('fill'), '#050907');
+    assert.equal(fgPart.getAttribute('fill'), '#e5edea');
+    assert.equal(dotPart.getAttribute('fill'), '#e5edea');
     assert.equal(settings.applyLogoColorsToDocument('#ffffff', '#3b82f6', fakeDoc), true);
     assert.equal(ringPart.getAttribute('stroke'), 'none');
 
@@ -2704,11 +2756,12 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     const emptyDoc = {
       head: { append: (el: ReturnType<typeof mkEl>) => { appended.push(el); } },
       createElement: () => mkEl(),
+      querySelector: () => null,
       querySelectorAll: () => [],
     } as unknown as Document;
     assert.equal(settings.applyLogoColorsToDocument('#fef3c7', '#1e3a5f', emptyDoc), true);
     assert.equal(appended.length, 1);
-    assert.equal(appended[0]!.getAttribute('href'), '/favicon.svg?v=fef3c7-1e3a5f-r2');
+    assert.equal(appended[0]!.getAttribute('href'), '/favicon.svg?v=fef3c7-1e3a5f-fef3c7-r3');
     assert.equal(appended[0]!.getAttribute('type'), 'image/svg+xml');
     assert.equal(appended[0]!.getAttribute('sizes'), 'any');
   });
@@ -2880,7 +2933,8 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     });
 
     const bar = root.children[0]!;
-    const right = bar.children[1]!;
+    assert.equal(bar.children[0]!.getAttribute('data-imp-logo-mark'), 'brand');
+    const right = bar.children[2]!;
     assert.equal(right.hidden, false, 'right cluster stays visible for always-visible reload-ui');
     assert.equal(right.children.length, 2, 'view-actions stays detached when empty');
     assert.equal(bar.dataset['hasTabs'], undefined);
@@ -2975,8 +3029,8 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
       onChange: (id) => picked.push(id),
     };
     assert.equal(bar.dataset['hasTabs'], 'true');
-    assert.equal(bar.children.length, 3);
-    const tabsEl = bar.children[1]!;
+    assert.equal(bar.children.length, 4);
+    const tabsEl = bar.children[2]!;
     assert.equal(tabsEl.dataset['part'], 'view-tabs');
     assert.equal(tabsEl.children[0]!.getAttribute('aria-selected'), 'false');
     assert.equal(tabsEl.children[1]!.getAttribute('aria-selected'), 'true');
@@ -3030,12 +3084,12 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     }
 
     breadcrumbs.value = [{ label: 'Quota' }, { label: 'Slot 1' }];
-    assert.equal(bar.children.length, 2, 'depth>1 detaches inline view-tabs so detail breadcrumb gets full width');
+    assert.equal(bar.children.length, 3, 'depth>1 detaches inline view-tabs so detail breadcrumb gets full width');
     assert.equal(bar.dataset['hasTabs'], undefined);
     assert.equal(tabsEl.hasAttribute('data-fade-start'), false);
     assert.equal(tabsEl.hasAttribute('data-fade-end'), false);
     breadcrumbs.value = [{ label: 'Quota' }];
-    assert.equal(bar.children.length, 3, 'returning to depth=1 restores inline view-tabs');
+    assert.equal(bar.children.length, 4, 'returning to depth=1 restores inline view-tabs');
 
     // Switching views with the same action id isolates DOM nodes and notifies prior onTriggerChange(null).
     view.value = 'agents';
@@ -3061,10 +3115,10 @@ describe('plugins/workbench/ui — W2 unit & structural oracles', () => {
     assert.equal(reloadBtn.hidden, false);
     assert.equal(right.children.length, 2);
     assert.equal(right.hidden, false);
-    assert.equal(bar.children.length, 2);
+    assert.equal(bar.children.length, 3);
 
     // Leaf & depth-1 root-action breadcrumb unread badge updates in place (preserveDom, 99+ cap, hidden at 0).
-    const crumbList = bar.children[0]!.children[0]!;
+    const crumbList = bar.children[1]!.children[0]!;
     const setCrumbs = (next: readonly import('../topbar.ts').BreadcrumbSegment[]): void => {
       (breadcrumbs as unknown as { value: readonly import('../topbar.ts').BreadcrumbSegment[] }).value = next;
     };

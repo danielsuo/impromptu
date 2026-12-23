@@ -3,6 +3,7 @@
 import { effect, untrack } from '@imp/core/reactive.js';
 import { defineBadge } from '@imp/components/badge.js';
 import { defineIcon } from '@imp/components/icon.js';
+import { createLogoMarkSvg } from './settings.js';
 import '@imp/components/popover.js';
 import '@imp/components/tooltip.js';
 import { FEEDBACK_BUTTON_ID, FEEDBACK_DIALOG_ID, attachFeedbackTriggerGuard, makeFeedbackBugIcon } from './feedback.js';
@@ -88,6 +89,9 @@ export function mountWorkbenchTopbar(root, opts) {
     const bar = doc.createElement('div');
     bar.className = 'imp-wb-topbar';
     bar.dataset['widget'] = 'workbench.topbar';
+    const brandMark = createLogoMarkSvg(doc, 20, { kind: 'brand' });
+    brandMark.setAttribute('class', 'imp-wb-brand-mark');
+    brandMark.setAttribute('data-part', 'brand-mark');
     const titleEl = doc.createElement('nav');
     titleEl.className = 'imp-wb-topbar-title';
     titleEl.dataset['part'] = 'context-title';
@@ -248,7 +252,7 @@ export function mountWorkbenchTopbar(root, opts) {
         rightEl.append(statusEl, switcherBtn, reloadBtn);
     else
         rightEl.append(statusEl, reloadBtn);
-    bar.append(titleEl, rightEl);
+    bar.append(brandMark, titleEl, rightEl);
     root.replaceChildren(bar);
     let mounted = [];
     const syncRoving = attachBarRoving(statusEl, () => mounted.map((m) => m.getButton()).filter((b) => b !== null), opts.signal);

@@ -3,6 +3,7 @@ import type { Dispatcher } from '@imp/core/dispatch';
 import { type ReadonlySignal, effect, untrack } from '@imp/core/reactive';
 import { type ImpBadge, defineBadge } from '@imp/components/badge';
 import { type ImpIcon, defineIcon } from '@imp/components/icon';
+import { createLogoMarkSvg } from './settings';
 import '@imp/components/popover';
 import type { ImpPopover } from '@imp/components/popover';
 import '@imp/components/tooltip';
@@ -234,6 +235,10 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
   bar.className = 'imp-wb-topbar';
   bar.dataset['widget'] = 'workbench.topbar';
 
+  const brandMark = createLogoMarkSvg(doc, 20, { kind: 'brand' });
+  brandMark.setAttribute('class', 'imp-wb-brand-mark');
+  brandMark.setAttribute('data-part', 'brand-mark');
+
   const titleEl = doc.createElement('nav');
   titleEl.className = 'imp-wb-topbar-title';
   titleEl.dataset['part'] = 'context-title';
@@ -405,7 +410,7 @@ export function mountWorkbenchTopbar(root: HTMLElement, opts: WorkbenchTopbarOpt
 
   if (switcherBtn) rightEl.append(statusEl, switcherBtn, reloadBtn);
   else rightEl.append(statusEl, reloadBtn);
-  bar.append(titleEl, rightEl);
+  bar.append(brandMark, titleEl, rightEl);
   root.replaceChildren(bar);
 
   interface MountedTopSlotEntry {

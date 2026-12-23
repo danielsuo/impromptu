@@ -1018,6 +1018,8 @@ pub(crate) struct StaticShellRenderArgs<'a> {
     pub(crate) ui_css_bundled: bool,
     pub(crate) base_path: &'a str,
     pub(crate) logo_v: &'a str,
+    pub(crate) favicon_v: &'a str,
+    pub(crate) logo_override_attrs: &'a str,
 }
 
 struct MvpPluginsPrecache<'a> {
@@ -1056,14 +1058,11 @@ fn collect_ui_precache_urls(
         urls.insert(format!("{base_path}/assets/{hash}/{key}"));
     }
     let logo_v = ssr_theme.logo.cache_key();
-    for icon in [
-        "icon-192.png",
-        "icon-512.png",
-        "favicon.svg",
-        "apple-touch-icon.png",
-    ] {
+    let favicon_v = ssr_theme.live_favicon.cache_key();
+    for icon in ["icon-192.png", "icon-512.png", "apple-touch-icon.png"] {
         urls.insert(format!("{base_path}/{icon}?v={logo_v}"));
     }
+    urls.insert(format!("{base_path}/favicon.svg?v={favicon_v}"));
     urls.insert(pfx(&ssr_theme.manifest_href));
     urls.into_iter().collect()
 }
@@ -1093,6 +1092,8 @@ pub(crate) fn render_static_shell_html(
         ui_css_bundled,
         base_path,
         logo_v,
+        favicon_v,
+        logo_override_attrs,
     } = args;
     if manifest.asset_url("ui/theme.css").is_none() {
         return Err("manifest missing ui/theme.css".into());
@@ -1134,7 +1135,7 @@ pub(crate) fn render_static_shell_html(
     let manifest_href = crate::settings::prefix_base_path(base_path, "/manifest.webmanifest");
     let html = format!(
         "<!doctype html>\n\
-<html lang=\"en\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\">\n\
+<html lang=\"en\" data-theme=\"terminal-one-dark\" data-scheme=\"dark\"{logo_override_attrs}>\n\
 <head>\n\
   <meta charset=\"utf-8\">\n\
   <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content\">\n\
@@ -1153,7 +1154,7 @@ pub(crate) fn render_static_shell_html(
   <link rel=\"manifest\" href=\"{manifest_href}\" crossorigin=\"use-credentials\">\n\
   <link rel=\"icon\" href=\"{base_path}/icon-192.png?v={logo_v}\" type=\"image/png\" sizes=\"192x192\">\n\
   <link rel=\"icon\" href=\"{base_path}/icon-512.png?v={logo_v}\" type=\"image/png\" sizes=\"512x512\">\n\
-  <link rel=\"icon\" href=\"{base_path}/favicon.svg?v={logo_v}\" type=\"image/svg+xml\" sizes=\"any\">\n\
+  <link rel=\"icon\" href=\"{base_path}/favicon.svg?v={favicon_v}\" type=\"image/svg+xml\" sizes=\"any\">\n\
   <link rel=\"apple-touch-icon\" href=\"{base_path}/apple-touch-icon.png?v={logo_v}\" sizes=\"180x180\">\n\
   <meta name=\"mobile-web-app-capable\" content=\"yes\">\n\
   <meta name=\"apple-mobile-web-app-capable\" content=\"yes\">\n\
@@ -1306,10 +1307,12 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
     if matches!(ssr_theme.contrast_pref, "normal" | "more") {
         html_attrs.push_str(&format!(" data-contrast=\"{}\"", ssr_theme.contrast_pref));
     }
+    html_attrs.push_str(&ssr_theme.logo_overrides.html_data_attrs());
     let color_scheme_meta = ssr_theme.color_scheme_meta;
     let theme_color_hex = ssr_theme.surface1_hex;
     let manifest_href = pfx(&ssr_theme.manifest_href);
     let logo_v = ssr_theme.logo.cache_key();
+    let favicon_v = ssr_theme.live_favicon.cache_key();
     let esc_inst = escape_html_attr(instance_id);
     let esc_base = escape_html_attr(base_path);
     let hot_reload_meta = if hot_reload {
@@ -1341,7 +1344,7 @@ pub(crate) fn render_shell_html(args: ShellRenderArgs<'_>) -> Result<String, Str
   <link rel=\"manifest\" href=\"{manifest_href}\" crossorigin=\"use-credentials\">\n\
   <link rel=\"icon\" href=\"{base_path}/icon-192.png?v={logo_v}\" type=\"image/png\" sizes=\"192x192\">\n\
   <link rel=\"icon\" href=\"{base_path}/icon-512.png?v={logo_v}\" type=\"image/png\" sizes=\"512x512\">\n\
-  <link rel=\"icon\" href=\"{base_path}/favicon.svg?v={logo_v}\" type=\"image/svg+xml\" sizes=\"any\">\n\
+  <link rel=\"icon\" href=\"{base_path}/favicon.svg?v={favicon_v}\" type=\"image/svg+xml\" sizes=\"any\">\n\
   <link rel=\"apple-touch-icon\" href=\"{base_path}/apple-touch-icon.png?v={logo_v}\" sizes=\"180x180\">\n\
   <meta name=\"mobile-web-app-capable\" content=\"yes\">\n\
   <meta name=\"apple-mobile-web-app-capable\" content=\"yes\">\n\
@@ -1508,7 +1511,7 @@ pub(crate) async fn handle_shell(
     })
     .await?;
     let mut ssr_theme = resolve_server_ui_theme(s.cfg.config_path.as_deref(), Some(&headers), None);
-    ssr_theme.logo = crate::logo::resolve_server_logo_colors(&s.cfg);
+    ssr_theme.apply_server_logo_config(&s.cfg);
     let (viewer_user, viewer_from_header) =
         crate::resolve_request_human_user_with_source(&s.cfg, &headers);
     let shell_plugin = bundles
@@ -1618,7 +1621,12 @@ pub(crate) async fn handle_static_shell(
         Ok::<_, ApiErr>((m, fp, schema_version, ui_bundled))
     })
     .await?;
-    let logo_v = crate::logo::resolve_server_logo_colors(&s.cfg).cache_key();
+    let logo_overrides = crate::logo::resolve_server_logo_overrides(&s.cfg);
+    let logo_v = logo_overrides.resolve().cache_key();
+    let favicon_v = logo_overrides
+        .resolve_for_theme("terminal-one-dark", "dark", "normal")
+        .cache_key();
+    let logo_override_attrs = logo_overrides.html_data_attrs();
     let (html, csp) = render_static_shell_html(StaticShellRenderArgs {
         manifest: &manifest,
         ui_build_id: &fp.ui_build_id,
@@ -1627,6 +1635,8 @@ pub(crate) async fn handle_static_shell(
         ui_css_bundled: ui_bundled,
         base_path: &s.cfg.base_path,
         logo_v: &logo_v,
+        favicon_v: &favicon_v,
+        logo_override_attrs: &logo_override_attrs,
     })
     .map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let csp_hdr = HeaderValue::from_str(&csp).map_err(|_| {
@@ -1779,9 +1789,10 @@ fn render_dev_gallery_html(
     } else {
         "normal"
     };
+    html_attrs.push_str(&ssr_theme.logo_overrides.html_data_attrs());
     let color_scheme_meta = ssr_theme.color_scheme_meta;
     let theme_color_hex = ssr_theme.surface1_hex;
-    let logo_v = ssr_theme.logo.cache_key();
+    let favicon_v = ssr_theme.live_favicon.cache_key();
     Ok(format!(
         "<!doctype html>\n\
 <html lang=\"en\"{html_attrs} data-contrast=\"{contrast_attr}\" data-motion=\"full\" data-density=\"default\" data-pointer=\"fine\" dir=\"ltr\">\n\
@@ -1795,7 +1806,7 @@ fn render_dev_gallery_html(
   <script nonce=\"{nonce}\">{bootstrap}</script>\n\
   <script type=\"importmap\" nonce=\"{nonce}\">{importmap_json}</script>\n\
 {head_links}\
-  <link rel=\"icon\" href=\"/favicon.svg?v={logo_v}\" type=\"image/svg+xml\" sizes=\"any\">\n\
+  <link rel=\"icon\" href=\"/favicon.svg?v={favicon_v}\" type=\"image/svg+xml\" sizes=\"any\">\n\
 </head>\n\
 <body>\n\
   <main id=\"gallery-root\" data-gallery-root></main>\n\
@@ -1923,7 +1934,7 @@ pub(crate) async fn handle_dev_gallery(
         ));
     };
     let mut ssr_theme = resolve_server_ui_theme(s.cfg.config_path.as_deref(), Some(&headers), None);
-    ssr_theme.logo = crate::logo::resolve_server_logo_colors(&s.cfg);
+    ssr_theme.apply_server_logo_config(&s.cfg);
     let nonce = CspNonce::generate().map_err(|e| ApiErr(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let csp = build_v2_shell_csp(&nonce);
     let html = render_dev_gallery_html(
@@ -2108,7 +2119,7 @@ pub(crate) async fn handle_mvp_plugins(
     })
     .await?;
     let mut ssr_theme = resolve_server_ui_theme(s.cfg.config_path.as_deref(), Some(&headers), None);
-    ssr_theme.logo = crate::logo::resolve_server_logo_colors(&s.cfg);
+    ssr_theme.apply_server_logo_config(&s.cfg);
     let precache = MvpPluginsPrecache {
         ui_version: &fp.ui_build_id,
         asset_manifest_hash: &manifest.asset_manifest_hash,

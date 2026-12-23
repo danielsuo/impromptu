@@ -2403,6 +2403,9 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
     assert_eq!(find_field(&snap0, "ui.logo_bg")["effectiveValue"], "#18181b");
     assert_eq!(find_field(&snap0, "ui.logo_fg")["reload"], "hot");
     assert_eq!(find_field(&snap0, "ui.logo_bg")["reload"], "hot");
+    assert_eq!(find_field(&snap0, "ui.logo_accent")["effectiveValue"], "#fafaf9");
+    assert_eq!(find_field(&snap0, "ui.logo_accent")["modified"], false);
+    assert_eq!(find_field(&snap0, "ui.logo_accent")["reload"], "hot");
     let base0 = snap0["file"]["baseHash"].as_str().unwrap().to_string();
 
     let svg0 = raw_http(addr, "GET", "/favicon.svg", &[], None).await;
@@ -2415,6 +2418,16 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
     let etag0 = header_value(&svg0.headers, "etag").expect("etag on /favicon.svg");
     assert!(svg0.body().contains("fill=\"#fafaf9\""));
     assert!(svg0.body().contains("fill=\"#18181b\""));
+    assert!(
+        svg0.body().contains("d=\"M24 24H36V52H28V30H24Z\" fill=\"#fafaf9\""),
+        "Concept B5 footless Prompt-Cursor i body: {}",
+        svg0.body()
+    );
+    assert!(
+        svg0.body().contains("<rect x=\"28\" y=\"12\" width=\"8\" height=\"8\" rx=\"1.25\" fill=\"#fafaf9\"/>"),
+        "Concept B5 M2 Pure Mono Dark cursor tittle: {}",
+        svg0.body()
+    );
     assert_eq!(
         raw_http(addr, "GET", "/favicon.svg", &[("If-None-Match", &etag0)], None).await.status,
         304
@@ -2422,10 +2435,62 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
     let icon_svg0 = raw_http(addr, "GET", "/icon.svg", &[], None).await;
     assert_eq!(icon_svg0.bytes, svg0.bytes);
 
+    // Live theme-reactive `/favicon.svg?v=<fg6>-<bg6>-<accent6>-r3` serves validated hex palettes
+    // while rejecting malformed/injected queries (falling back cleanly to server M2 default) and
+    // keeping `/icon.svg` locked to server M2 default regardless of query.
+    let live_wp = raw_http(addr, "GET", "/favicon.svg?v=1f1610-efe9e0-17a3a2-r3", &[], None).await;
+    assert_eq!(live_wp.status, 200);
+    assert_eq!(
+        header_value(&live_wp.headers, "content-security-policy").as_deref(),
+        Some("default-src 'none'; sandbox")
+    );
+    assert!(live_wp.body().contains("fill=\"#efe9e0\""));
+    assert!(live_wp.body().contains("rx=\"1.25\" fill=\"#17a3a2\""));
+    assert!(live_wp.body().contains("d=\"M24 24H36V52H28V30H24Z\" fill=\"#1f1610\""));
+    let bad_live = raw_http(addr, "GET", "/favicon.svg?v=BADHEX-18181b-fafaf9-r3", &[], None).await;
+    assert_eq!(bad_live.bytes, svg0.bytes);
+    let icon_ignores_q =
+        raw_http(addr, "GET", "/icon.svg?v=1f1610-efe9e0-17a3a2-r3", &[], None).await;
+    assert_eq!(icon_ignores_q.bytes, svg0.bytes);
+
+    // SSR `/` follows theme cookie on `<link rel="icon" type="image/svg+xml">` while static PWA
+    // PNG/apple-touch icons stay locked to M2 Pure Mono Dark (`fafaf9-18181b-fafaf9-r3`).
+    let ssr_m2 = raw_http(
+        addr,
+        "GET",
+        "/",
+        &[("Cookie", "imp_theme=default.dark.normal.d")],
+        None,
+    )
+    .await;
+    assert!(ssr_m2.body().contains("href=\"/favicon.svg?v=fafaf9-18181b-fafaf9-r3\""));
+    let ssr_m1 = raw_http(
+        addr,
+        "GET",
+        "/",
+        &[("Cookie", "imp_theme=default.light.normal.l")],
+        None,
+    )
+    .await;
+    assert!(ssr_m1.body().contains("href=\"/favicon.svg?v=18181b-fafaf9-18181b-r3\""));
+    assert!(ssr_m1.body().contains("href=\"/icon-512.png?v=fafaf9-18181b-fafaf9-r3\""));
+    let ssr_wp = raw_http(
+        addr,
+        "GET",
+        "/",
+        &[("Cookie", "imp_theme=warm-paper.light.normal.l")],
+        None,
+    )
+    .await;
+    assert!(ssr_wp.body().contains("href=\"/favicon.svg?v=1f1610-efe9e0-1f1610-r3\""));
+    assert!(ssr_wp.body().contains("href=\"/icon-512.png?v=fafaf9-18181b-fafaf9-r3\""));
+
     let (mst0, _, mf0) = http_json(addr, "GET", "/manifest.webmanifest", &[], None).await;
     assert_eq!(mst0, 200);
     let icons0 = mf0["icons"].as_array().unwrap();
-    assert!(icons0.iter().all(|ic| ic["src"].as_str().unwrap().ends_with("?v=fafaf9-18181b-r2")));
+    assert!(icons0
+        .iter()
+        .all(|ic| ic["src"].as_str().unwrap().ends_with("?v=fafaf9-18181b-fafaf9-r3")));
 
     // 2. Reject invalid / XSS color strings with 400 on both PATCH /api/settings and POST /api/config.
     for bad in [
@@ -2465,9 +2530,22 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
         )
         .await;
         assert_eq!(cst, 400, "POST /api/config should reject {bad}: {cbody}");
+        let (ast, _, abody) = http_json(
+            addr,
+            "PATCH",
+            "/api/settings",
+            &[],
+            Some(json!({
+                "baseHash": base0,
+                "ops": [{ "op": "set", "path": "ui.logo_accent", "value": bad }],
+            })),
+        )
+        .await;
+        assert_eq!(ast, 400, "PATCH logo_accent should reject {bad}: {abody}");
+        assert_eq!(abody["code"], "E_SETTING_INVALID");
     }
 
-    // 3. Patch #RGB + uppercase #RRGGBB -> normalized lowercase #rrggbb, symlink & comment preserved.
+    // 3. Patch #RGB + uppercase #RRGGBB (+ optional cursor logo_accent) -> lowercase #rrggbb, symlink & comment preserved.
     let (pst, _, patched) = http_json(
         addr,
         "PATCH",
@@ -2478,6 +2556,7 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
             "ops": [
                 { "op": "set", "path": "ui.logo_fg", "value": "#F0A" },
                 { "op": "set", "path": "ui.logo_bg", "value": "#102030" },
+                { "op": "set", "path": "ui.logo_accent", "value": "#2DC" },
             ],
         })),
     )
@@ -2486,6 +2565,7 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
     assert_eq!(patched["pendingRestartKeys"], json!([]));
     assert_eq!(find_field(&patched, "ui.logo_fg")["effectiveValue"], "#ff00aa");
     assert_eq!(find_field(&patched, "ui.logo_bg")["effectiveValue"], "#102030");
+    assert_eq!(find_field(&patched, "ui.logo_accent")["effectiveValue"], "#22ddcc");
     let base1 = patched["file"]["baseHash"].as_str().unwrap().to_string();
 
     assert!(fs::symlink_metadata(&link_cfg).unwrap().file_type().is_symlink());
@@ -2493,22 +2573,33 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
     assert!(disk.contains("# keep this comment"), "{disk}");
     assert!(disk.contains("logo_fg = \"#ff00aa\""), "{disk}");
     assert!(disk.contains("logo_bg = \"#102030\""), "{disk}");
+    assert!(disk.contains("logo_accent = \"#22ddcc\""), "{disk}");
 
     // 4. Zero-restart live update across SVG, PNGs, apple-touch-icon, ICO, manifest, ETag, and SSR /.
-    let svg1 = raw_http(addr, "GET", "/favicon.svg?v=ff00aa-102030-r2", &[("If-None-Match", &etag0)], None).await;
+    let svg1 = raw_http(
+        addr,
+        "GET",
+        "/favicon.svg?v=ff00aa-102030-22ddcc-r3",
+        &[("If-None-Match", &etag0)],
+        None,
+    )
+    .await;
     assert_eq!(svg1.status, 200);
     let etag1 = header_value(&svg1.headers, "etag").unwrap();
     assert_ne!(etag0, etag1);
     assert!(svg1.body().contains("fill=\"#ff00aa\""));
     assert!(svg1.body().contains("fill=\"#102030\""));
+    assert!(svg1.body().contains("fill=\"#22ddcc\""));
+    assert_eq!(raw_http(addr, "GET", "/favicon.svg", &[], None).await.bytes, svg1.bytes);
 
     let fg_px = [0xff, 0x00, 0xaa, 255];
     let bg_px = [0x10, 0x20, 0x30, 255];
-    for (route, sz, opaque_corner) in [
-        ("/icon-192.png", 192u32, false),
-        ("/icon-512.png", 512u32, false),
-        ("/icon-512-maskable.png", 512u32, true),
-        ("/apple-touch-icon.png", 180u32, true),
+    let acc_px = [0x22, 0xdd, 0xcc, 255];
+    for (route, sz, opaque_corner, dot_y) in [
+        ("/icon-192.png", 192u32, false, 48u32),
+        ("/icon-512.png", 512u32, false, 128u32),
+        ("/icon-512-maskable.png", 512u32, true, 160u32),
+        ("/apple-touch-icon.png", 180u32, true, 45u32),
     ] {
         let r = raw_http(addr, "GET", route, &[], None).await;
         assert_eq!(r.status, 200, "{route}");
@@ -2519,6 +2610,7 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
             let i = ((y * w + x) * 4) as usize;
             [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
         };
+        assert_eq!(px(w / 2, dot_y), acc_px, "{route} B5 cursor block");
         assert_eq!(px(w / 2, h / 2), fg_px, "{route} center stem");
         assert_eq!(px(w * 10 / 64, h / 2), bg_px, "{route} interior bg");
         if opaque_corner {
@@ -2535,8 +2627,12 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
     let ico16_off = u32::from_le_bytes(ico.bytes[18..22].try_into().unwrap()) as usize;
     let (iw, ih, irgba) = decode_test_png_rgba(&ico.bytes[ico16_off..ico16_off + ico16_len]);
     assert_eq!((iw, ih), (16, 16));
+    let di = ((4 * 16 + 8) * 4) as usize;
+    assert_eq!(&irgba[di..di + 4], &acc_px, "16x16 B5 cursor block");
+    let gi = ((5 * 16 + 8) * 4) as usize;
+    assert_eq!(&irgba[gi..gi + 4], &bg_px, "16x16 B5 1px cursor-stem gap");
     let ci = ((9 * 16 + 8) * 4) as usize;
-    assert_eq!(&irgba[ci..ci + 4], &fg_px);
+    assert_eq!(&irgba[ci..ci + 4], &fg_px, "16x16 B5 stem");
     // Final entry is the 256x256 high-DPI PNG frame (ICO encodes 256 as width/height byte 0).
     let ico256_entry = &ico.bytes[6 + 5 * 16..6 + 6 * 16];
     assert_eq!((ico256_entry[0], ico256_entry[1]), (0, 0));
@@ -2550,12 +2646,23 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
         .as_array()
         .unwrap()
         .iter()
-        .all(|ic| ic["src"].as_str().unwrap().ends_with("?v=ff00aa-102030-r2")));
+        .all(|ic| ic["src"].as_str().unwrap().ends_with("?v=ff00aa-102030-22ddcc-r3")));
     let shell1 = raw_http(addr, "GET", "/", &[], None).await;
-    assert!(shell1.body().contains("href=\"/icon-192.png?v=ff00aa-102030-r2\" type=\"image/png\" sizes=\"192x192\""));
-    assert!(shell1.body().contains("href=\"/icon-512.png?v=ff00aa-102030-r2\" type=\"image/png\" sizes=\"512x512\""));
-    assert!(shell1.body().contains("href=\"/favicon.svg?v=ff00aa-102030-r2\" type=\"image/svg+xml\" sizes=\"any\""));
-    assert!(shell1.body().contains("href=\"/apple-touch-icon.png?v=ff00aa-102030-r2\" sizes=\"180x180\""));
+    assert!(shell1.body().contains(
+        "href=\"/icon-192.png?v=ff00aa-102030-22ddcc-r3\" type=\"image/png\" sizes=\"192x192\""
+    ));
+    assert!(shell1.body().contains(
+        "href=\"/icon-512.png?v=ff00aa-102030-22ddcc-r3\" type=\"image/png\" sizes=\"512x512\""
+    ));
+    assert!(shell1.body().contains(
+        "href=\"/favicon.svg?v=ff00aa-102030-22ddcc-r3\" type=\"image/svg+xml\" sizes=\"any\""
+    ));
+    assert!(shell1.body().contains(
+        "href=\"/apple-touch-icon.png?v=ff00aa-102030-22ddcc-r3\" sizes=\"180x180\""
+    ));
+    assert!(shell1.body().contains(
+        "data-logo-override-fg=\"#ff00aa\" data-logo-override-bg=\"#102030\" data-logo-override-accent=\"#22ddcc\""
+    ));
 
     // 5. Reset (unset + uppercase default collapse) removes overrides byte-cleanly.
     let (rst, _, reset) = http_json(
@@ -2568,6 +2675,7 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
             "ops": [
                 { "op": "set", "path": "ui.logo_fg", "value": "#FAFAF9" },
                 { "op": "unset", "path": "ui.logo_bg" },
+                { "op": "unset", "path": "ui.logo_accent" },
             ],
         })),
     )
@@ -2575,6 +2683,7 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
     assert_eq!(rst, 200, "{reset}");
     assert_eq!(find_field(&reset, "ui.logo_fg")["modified"], false);
     assert_eq!(find_field(&reset, "ui.logo_bg")["modified"], false);
+    assert_eq!(find_field(&reset, "ui.logo_accent")["modified"], false);
     assert_eq!(fs::read_to_string(&real_cfg).unwrap(), initial_toml);
     let svg2 = raw_http(addr, "GET", "/favicon.svg", &[], None).await;
     assert_eq!(header_value(&svg2.headers, "etag").as_deref(), Some(etag0.as_str()));
@@ -2590,8 +2699,12 @@ async fn logo_colors_live_icons_manifest_etag_validation_symlink_and_reset() {
     assert_eq!(auth_svg.status, 200);
     let login_page = raw_http(auth_srv.addr(), "GET", "/", &[], None).await;
     assert_eq!(login_page.status, 401);
-    assert!(login_page.body().contains("href=\"/favicon.svg?v=fafaf9-18181b-r2\" type=\"image/svg+xml\" sizes=\"any\""));
-    assert!(login_page.body().contains("href=\"/apple-touch-icon.png?v=fafaf9-18181b-r2\" sizes=\"180x180\""));
+    assert!(login_page.body().contains(
+        "href=\"/favicon.svg?v=fafaf9-18181b-fafaf9-r3\" type=\"image/svg+xml\" sizes=\"any\""
+    ));
+    assert!(login_page.body().contains(
+        "href=\"/apple-touch-icon.png?v=fafaf9-18181b-fafaf9-r3\" sizes=\"180x180\""
+    ));
     assert!(!login_page.body().contains("__IMP_LOGO_V__"));
     auth_srv.shutdown().await;
 }

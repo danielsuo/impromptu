@@ -291,7 +291,7 @@ describe('workbench feedback enablement parity (task-191)', () => {
       feedback: { enabled, open: signal(false) },
     });
 
-    const right = root.children[0]!.children[1]!;
+    const right = root.children[0]!.children[2]!;
     const findFb = (): FakeEl | undefined => right.children.find((c) => c.id === wb.FEEDBACK_BUTTON_ID);
 
     // Cold boot before /api/settings with feedback plugin disabled and empty cache.

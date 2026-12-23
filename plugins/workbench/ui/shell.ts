@@ -122,6 +122,7 @@ import {
   type ShortcutOverrides,
   type WorkbenchSettingsApi,
   applyLiveSnapshotEffects,
+  attachThemeLogoSync,
   createHttpDeviceAuthApi,
   findSettingField,
   hasConfiguredFeedbackDestination,
@@ -7997,6 +7998,7 @@ export function mountWorkbench(root: HTMLElement, options: MountWorkbenchOptions
     () => viewToolbars.value[view.value]?.tabs ?? null,
   );
 
+  attachThemeLogoSync(doc, ac.signal);
   mountWorkbenchTopbar(topbarPane, {
     view,
     breadcrumbs,

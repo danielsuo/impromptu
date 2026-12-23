@@ -227,7 +227,7 @@ pub fn build_core_settings_catalog(plugin_specs: &[PluginSpec]) -> SettingsCatal
                     "type": "string",
                     "default": crate::logo::DEFAULT_LOGO_FG,
                     "title": "Logo text color",
-                    "description": "Hex color (#RGB or #RRGGBB) for the monospace lowercase i glyph.",
+                    "description": "Hex color (#RGB or #RRGGBB) for the Prompt-Cursor lowercase i stem.",
                     "x-reload": "hot"
                 },
                 "logo_bg": {
@@ -235,6 +235,13 @@ pub fn build_core_settings_catalog(plugin_specs: &[PluginSpec]) -> SettingsCatal
                     "default": crate::logo::DEFAULT_LOGO_BG,
                     "title": "Logo background color",
                     "description": "Hex color (#RGB or #RRGGBB) for the logo tile background.",
+                    "x-reload": "hot"
+                },
+                "logo_accent": {
+                    "type": "string",
+                    "default": crate::logo::DEFAULT_LOGO_ACCENT,
+                    "title": "Logo cursor color",
+                    "description": "Hex color (#RGB or #RRGGBB) for the Prompt-Cursor block tittle (tracks text color when unset).",
                     "x-reload": "hot"
                 },
                 "enabled": {
@@ -1623,18 +1630,19 @@ fn is_browser_only_ui_setting(path: &str) -> bool {
             | "ui.contrast"
             | "ui.logo_fg"
             | "ui.logo_bg"
+            | "ui.logo_accent"
     ) || path == "ui.shortcuts"
         || path.starts_with("ui.shortcuts.")
 }
 
-/// Normalizes valid `#RGB` / `#RRGGBB` `ui.logo_fg` and `ui.logo_bg` patch values to canonical
+/// Normalizes valid `#RGB` / `#RRGGBB` `ui.logo_{fg,bg,accent}` patch values to canonical
 /// lowercase `#rrggbb` before applying so equivalent spellings (e.g. `#FAFAF9`) collapse cleanly
 /// against the default. Invalid values pass through so `patch_user_config_toml` preserves error
 /// priority (`ConfigChanged` / `SettingLocked` / `ConfigReadOnly` before `SettingInvalid`).
 fn normalize_logo_patch_ops(ops: &mut [SettingsPatchOp]) {
     for op in ops {
         if let SettingsPatchOp::Set { path, value } = op {
-            if matches!(path.as_str(), "ui.logo_fg" | "ui.logo_bg") {
+            if matches!(path.as_str(), "ui.logo_fg" | "ui.logo_bg" | "ui.logo_accent") {
                 if let Some(canon) = value
                     .as_str()
                     .and_then(|raw| crate::logo::HexColor::parse(raw).ok())
@@ -2000,6 +2008,7 @@ mod tests {
             "ui.contrast",
             "ui.logo_fg",
             "ui.logo_bg",
+            "ui.logo_accent",
             "ui.shortcuts",
             "ui.shortcuts.preset",
             "ui.shortcuts.bindings.\"workbench.view.chat\"",
